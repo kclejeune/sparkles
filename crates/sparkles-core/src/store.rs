@@ -113,7 +113,9 @@ pub(crate) mod replay_contract;
 pub use replay_contract::{ControlReplayPage, PublicationBaseline, ReplayFence, ReplayPage};
 mod replication;
 pub(crate) use changelog::reidentify_changelog_dir;
-pub use replication::{DEFAULT_APPLY_BATCH, HistoryEpoch, MAX_APPLY_BATCH_BYTES};
+#[cfg(any(test, feature = "failpoints"))]
+pub use replication::next_bnode_stats;
+pub use replication::{CommitNextBnodes, DEFAULT_APPLY_BATCH, HistoryEpoch, MAX_APPLY_BATCH_BYTES};
 #[cfg(any(test, feature = "failpoints"))]
 pub use replication::{
     inspect_wal_committed_head, set_adopt_crash_point, set_replication_apply_hook,

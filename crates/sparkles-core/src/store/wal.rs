@@ -965,6 +965,94 @@ pub(crate) mod cursor_stats {
     }
 }
 
+/// The read buffer of a [`WalNextBnodes`] walk, which is all the memory it holds.
+pub(crate) const NEXT_BNODES_BUFFER: usize = 64 << 10;
+
+/// Reads the commit records of a log forward from its start for their `next_bnode`
+/// counters, verifying each transaction's checksum as its records stream past. It keeps
+/// no transaction data: a fixed read buffer of [`NEXT_BNODES_BUFFER`] bytes, one record
+/// and a running checksum, whatever the size of a transaction.
+///
+/// It accepts exactly the records the whole-log `next_bnode` scan accepts, and it also
+/// stops at a commit numbered out of sequence, so every commit it returns is the first
+/// commit of that number the scan would reach.
+pub(crate) struct WalNextBnodes {
+    r: BufReader<File>,
+    /// the last commit read, the generation's base before the first
+    seq: u64,
+    /// whether the walk reached the log's end or a record it does not accept
+    done: bool,
+}
+
+impl WalNextBnodes {
+    /// A walk of the log at `path` from its first transaction, whose commit must be
+    /// `base + 1`.
+    pub(crate) fn open(path: &Path, base: u64) -> Result<WalNextBnodes> {
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(HEADER_BYTES))?;
+        Ok(WalNextBnodes {
+            r: BufReader::with_capacity(NEXT_BNODES_BUFFER, file),
+            seq: base,
+            done: false,
+        })
+    }
+
+    /// The last commit read, or the generation's base before the first.
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// The bytes the walk holds for reading.
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        self.r.capacity()
+    }
+
+    /// The next commit's number and the `next_bnode` counter sealed in its commit record,
+    /// once the checksum over the transaction's records matched. `None` ends the walk:
+    /// the log's end or a torn final transaction, a checksum mismatch, a commit record
+    /// without a checksum, a record of another type or a commit number out of sequence.
+    pub(crate) fn next(&mut self) -> Result<Option<(u64, u64)>> {
+        if self.done {
+            return Ok(None);
+        }
+        let mut crc = flate2::Crc::new();
+        let mut rec = [0u8; WAL_REC];
+        loop {
+            match self.r.read_exact(&mut rec) {
+                Ok(()) => {}
+                Err(e) => {
+                    self.done = true;
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        return Ok(None);
+                    }
+                    return Err(e.into());
+                }
+            }
+            match rec[0] {
+                WAL_INSERT | WAL_DELETE | WAL_CONFIGURATION | WAL_CONTROL => crc.update(&rec),
+                WAL_COMMIT => break,
+                _ => {
+                    self.done = true;
+                    return Ok(None);
+                }
+            }
+        }
+        match commit::open_wal_commit_with_crc(&rec, crc) {
+            Some(Ok((seq, ..))) if Some(seq) == self.seq.checked_add(1) => {
+                self.seq = seq;
+                Ok(Some((
+                    seq,
+                    u64::from_le_bytes(rec[1..9].try_into().unwrap()),
+                )))
+            }
+            _ => {
+                self.done = true;
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// Reads the transactions of a log forward from a [`WalPoint`].
 pub(crate) struct WalCursor {
     r: BufReader<File>,

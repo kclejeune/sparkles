@@ -499,6 +499,8 @@ fn scan_wal_next_bnode(wal_path: &Path, target_seq: u64) -> Result<Option<u64>> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    #[cfg(any(test, feature = "failpoints"))]
+    next_bnode_stats::on_scan(wal_path, bytes.len() as u64);
     if (bytes.len() as u64) < wal::HEADER_BYTES {
         return Ok(None);
     }
@@ -528,6 +530,210 @@ fn scan_wal_next_bnode(wal_path: &Path, target_seq: u64) -> Result<Option<u64>> 
         }
     }
     Ok(None)
+}
+
+/// Reads historical `next_bnode` counters for ascending commits (see
+/// [`Store::commit_next_bnodes`]).
+///
+/// Each answer is the value [`Store::commit_next_bnode`] gives. A commit the open walk
+/// cannot answer, because it lies outside the walk's log, the log ends or is damaged
+/// before it, or the live generation changed, is answered by `commit_next_bnode`, and
+/// the next commit after it opens a new walk.
+pub struct CommitNextBnodes<'a> {
+    store: &'a Store,
+    walk: Option<NextBnodeWalk>,
+}
+
+impl CommitNextBnodes<'_> {
+    /// The `next_bnode` counter committed at `seq`.
+    pub fn get(&mut self, seq: u64) -> Result<u64> {
+        if seq == 0 || self.store.root.is_none() {
+            return self.store.commit_next_bnode(seq);
+        }
+        if self
+            .walk
+            .as_ref()
+            .is_some_and(|w| !self.store.next_bnode_walk_valid(w, seq))
+        {
+            self.walk = None;
+        }
+        if self.walk.is_none() {
+            self.walk = self.store.open_next_bnode_walk(seq)?;
+        }
+        if let Some(walk) = &mut self.walk {
+            if let Some(nb) = walk.advance_to(seq) {
+                return Ok(nb);
+            }
+            self.walk = None;
+        }
+        self.store.commit_next_bnode(seq)
+    }
+}
+
+/// A forward walk of one generation's log for [`CommitNextBnodes`]. It reads from the
+/// log's first transaction, so every commit it answers for comes after a prefix whose
+/// checksums it verified in the file's current contents, as the per-commit scan does.
+struct NextBnodeWalk {
+    walk: wal::WalNextBnodes,
+    /// the last commit the walk may answer for
+    upper: u64,
+    /// the live generation's name when the walk opened
+    live_generation: String,
+    /// a sealed generation's number, directory and base commit (`None`: the live log)
+    sealed: Option<(u32, PathBuf, u64)>,
+    /// the store root whose test counters the walk updates
+    #[cfg(any(test, feature = "failpoints"))]
+    stats_root: PathBuf,
+}
+
+impl NextBnodeWalk {
+    /// A walk of `path` from the start of a generation whose base is `base`, or `None`
+    /// when the log cannot be opened.
+    fn open(
+        path: &Path,
+        base: u64,
+        upper: u64,
+        live_generation: String,
+        sealed: Option<(u32, PathBuf, u64)>,
+    ) -> Option<NextBnodeWalk> {
+        let walk = wal::WalNextBnodes::open(path, base).ok()?;
+        #[cfg(any(test, feature = "failpoints"))]
+        let stats_root = next_bnode_stats::root_of(path);
+        #[cfg(any(test, feature = "failpoints"))]
+        next_bnode_stats::on_walk_open(&stats_root, walk.buffer_bytes() as u64);
+        Some(NextBnodeWalk {
+            walk,
+            upper,
+            live_generation,
+            sealed,
+            #[cfg(any(test, feature = "failpoints"))]
+            stats_root,
+        })
+    }
+
+    /// Read forward to commit `seq` and return its verified `next_bnode`, or `None` when
+    /// the log ends, is damaged or skips past `seq` first.
+    fn advance_to(&mut self, seq: u64) -> Option<u64> {
+        loop {
+            if self.walk.seq() >= seq {
+                return None;
+            }
+            match self.walk.next() {
+                Ok(Some((got, nb))) => {
+                    #[cfg(any(test, feature = "failpoints"))]
+                    next_bnode_stats::on_walk_txn(&self.stats_root);
+                    if got == seq {
+                        return Some(nb);
+                    }
+                }
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// Test counters of the log reads behind historical `next_bnode` lookups, per thread and
+/// per store root. The per-root counters see lookups made on any thread, such as a
+/// server's blocking workers.
+#[cfg(any(test, feature = "failpoints"))]
+pub mod next_bnode_stats {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    /// What has been read for `next_bnode` lookups since the last reset.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct NextBnodeWalStats {
+        /// whole-log scans by [`Store::commit_next_bnode`](crate::store::Store::commit_next_bnode)
+        pub whole_log_scans: u64,
+        /// bytes those scans read
+        pub whole_log_bytes: u64,
+        /// forward walks opened by [`CommitNextBnodes`](crate::store::CommitNextBnodes)
+        pub walks_opened: u64,
+        /// transactions those walks read and verified
+        pub walk_transactions: u64,
+        /// the largest read buffer a walk held, which is all the memory a walk holds
+        pub walk_buffer_bytes: u64,
+    }
+
+    thread_local! {
+        static STATS: Cell<NextBnodeWalStats> = const {
+            Cell::new(NextBnodeWalStats {
+                whole_log_scans: 0,
+                whole_log_bytes: 0,
+                walks_opened: 0,
+                walk_transactions: 0,
+                walk_buffer_bytes: 0,
+            })
+        };
+    }
+
+    static BY_ROOT: Mutex<BTreeMap<PathBuf, NextBnodeWalStats>> = Mutex::new(BTreeMap::new());
+
+    /// The store root of a generation's `wal.log`.
+    pub(super) fn root_of(wal: &Path) -> PathBuf {
+        wal.parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new(""))
+            .to_path_buf()
+    }
+
+    fn update(root: &Path, f: impl Fn(&mut NextBnodeWalStats)) {
+        STATS.with(|s| {
+            let mut v = s.get();
+            f(&mut v);
+            s.set(v);
+        });
+        let mut by_root = BY_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+        f(by_root.entry(root.to_path_buf()).or_default());
+    }
+
+    /// The current thread's counters.
+    pub fn get() -> NextBnodeWalStats {
+        STATS.with(Cell::get)
+    }
+
+    /// Reset the current thread's counters.
+    pub fn reset() {
+        STATS.with(|s| s.set(NextBnodeWalStats::default()));
+    }
+
+    /// The counters of lookups on the store at `root`, made on any thread.
+    pub fn for_root(root: &Path) -> NextBnodeWalStats {
+        BY_ROOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(root)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Reset the counters of the store at `root`.
+    pub fn reset_root(root: &Path) {
+        BY_ROOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(root);
+    }
+
+    pub(super) fn on_scan(wal: &Path, bytes: u64) {
+        update(&root_of(wal), |s| {
+            s.whole_log_scans += 1;
+            s.whole_log_bytes += bytes;
+        });
+    }
+
+    pub(super) fn on_walk_open(root: &Path, buffer: u64) {
+        update(root, |s| {
+            s.walks_opened += 1;
+            s.walk_buffer_bytes = s.walk_buffer_bytes.max(buffer);
+        });
+    }
+
+    pub(super) fn on_walk_txn(root: &Path) {
+        update(root, |s| s.walk_transactions += 1);
+    }
 }
 
 /// Relabel blank nodes inside a replicated term by parsing stored `b<hex>` labels directly
@@ -1266,6 +1472,107 @@ impl Store {
             }
         }
         Err(self.history_gone_err(seq))
+    }
+
+    /// A reader of historical [`commit_next_bnode`](Self::commit_next_bnode) counters for
+    /// commits requested in ascending order, as replication catch-up and hash
+    /// reconstruction request them. It walks the covering generation's log forward once
+    /// from its first transaction, verifying every checksum on the way as the per-commit
+    /// lookup does, instead of reading and verifying the whole log for every commit. The
+    /// walk streams the log through a fixed buffer and keeps no transaction data.
+    pub fn commit_next_bnodes(&self) -> CommitNextBnodes<'_> {
+        CommitNextBnodes {
+            store: self,
+            walk: None,
+        }
+    }
+
+    /// Open a forward walk of the log that [`commit_next_bnode`](Self::commit_next_bnode)
+    /// would scan first for `seq`, bounded to the commits for which that log is the one
+    /// it consults first. `None` when the first source is not a log scan (a generation's
+    /// base, the memory store) or the log cannot be opened, in which case the caller
+    /// asks `commit_next_bnode` itself.
+    fn open_next_bnode_walk(&self, seq: u64) -> Result<Option<NextBnodeWalk>> {
+        let Some(root) = self.root.as_deref() else {
+            return Ok(None);
+        };
+        let snap = self.current.load_full();
+        let cur_name = snap.generation.name.clone();
+        let cur_dir = root.join(&cur_name);
+        let cur_base = commit::read_gen_commit(&cur_dir)?.map(|(_, base, _)| base.seq);
+        if let Some(base) = cur_base {
+            if seq == base {
+                return Ok(None);
+            }
+            if seq > base && seq <= snap.commit {
+                return Ok(NextBnodeWalk::open(
+                    &cur_dir.join("wal.log"),
+                    base,
+                    snap.commit,
+                    cur_name,
+                    None,
+                ));
+            }
+        }
+
+        let Some(hist) = &self.history else {
+            return Ok(None);
+        };
+        let (no, entry, upper) = {
+            let h = hist.lock();
+            let Some((&no, entry)) = h
+                .gens
+                .iter()
+                .rev()
+                .find(|(_, g)| seq >= g.base.seq && seq <= g.end)
+            else {
+                return Ok(None);
+            };
+            if seq == entry.base.seq {
+                return Ok(None);
+            }
+            // `commit_next_bnode` consults the live generation and newer generations
+            // first, so this log answers only for commits below all of their bases.
+            let mut upper = entry.end;
+            for g in h.gens.range(no + 1..).map(|(_, g)| g) {
+                upper = upper.min(g.base.seq.saturating_sub(1));
+            }
+            if let Some(base) = cur_base {
+                upper = upper.min(base.saturating_sub(1));
+            }
+            (no, entry.clone(), upper)
+        };
+        if seq > upper {
+            return Ok(None);
+        }
+        Ok(NextBnodeWalk::open(
+            &entry.dir.join("wal.log"),
+            entry.base.seq,
+            upper,
+            cur_name,
+            Some((no, entry.dir, entry.base.seq)),
+        ))
+    }
+
+    /// Whether `walk` may still answer for `seq` as `commit_next_bnode` would: the live
+    /// generation is the one it was opened under, and a sealed generation's log it reads
+    /// is still retained.
+    fn next_bnode_walk_valid(&self, walk: &NextBnodeWalk, seq: u64) -> bool {
+        if seq <= walk.walk.seq() || seq > walk.upper {
+            return false;
+        }
+        if self.current.load().generation.name != walk.live_generation {
+            return false;
+        }
+        match &walk.sealed {
+            None => true,
+            Some((no, dir, base)) => self.history.as_ref().is_some_and(|hist| {
+                hist.lock()
+                    .gens
+                    .get(no)
+                    .is_some_and(|g| g.dir == *dir && g.base.seq == *base)
+            }),
+        }
     }
 
     /// Validate a `BulkCopy` envelope against this replica's live engine state (lineage,
@@ -4116,6 +4423,252 @@ mod tests {
                 restored.annotation(seq).and_then(|a| a.digest),
                 "F06 digest mismatch after restore replay at commit {seq}"
             );
+        }
+    }
+
+    /// Commit `n` one-quad transactions, allocating a blank node in every other one so the
+    /// historical `next_bnode` counters differ between commits.
+    fn commit_bnode_txns(store: &Store, from: usize, n: usize) {
+        for i in from..from + n {
+            let mut tx = store.write_with(CommitKind::Update, Default::default());
+            let s = if i % 2 == 0 {
+                tx.new_bnode()
+            } else {
+                tx.intern(
+                    &NamedNode::new(format!("http://example.org/s{i}"))
+                        .unwrap()
+                        .into(),
+                )
+                .unwrap()
+            };
+            let p = tx
+                .intern(&NamedNode::new("http://example.org/p").unwrap().into())
+                .unwrap();
+            let o = tx
+                .intern(&Literal::new_simple_literal(format!("v{i}")).into())
+                .unwrap();
+            tx.insert([s, p, o, Id::DEFAULT_GRAPH]).unwrap();
+            tx.commit().unwrap();
+        }
+    }
+
+    /// Commit one non-bulk transaction of `quads` quads, each with a fresh blank node.
+    fn commit_large_txn(store: &Store, quads: usize) {
+        let mut tx = store.write_with(CommitKind::Update, Default::default());
+        let p = tx
+            .intern(&NamedNode::new("http://example.org/big").unwrap().into())
+            .unwrap();
+        for i in 0..quads {
+            let s = tx.new_bnode();
+            let o = tx
+                .intern(&Literal::new_simple_literal(format!("big-{i}")).into())
+                .unwrap();
+            tx.insert([s, p, o, Id::DEFAULT_GRAPH]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    fn live_wal(store: &Store) -> (PathBuf, u64) {
+        let dir = store
+            .root
+            .as_deref()
+            .unwrap()
+            .join(&store.current.load().generation.name);
+        let base = commit::read_gen_commit(&dir)
+            .unwrap()
+            .map_or(0, |(_, b, _)| b.seq);
+        (dir.join("wal.log"), base)
+    }
+
+    /// Every commit of `wal_path` the streaming walk returns, in order.
+    fn walk_all(wal_path: &Path, base: u64) -> Vec<(u64, u64)> {
+        let mut w = wal::WalNextBnodes::open(wal_path, base).unwrap();
+        let mut out = Vec::new();
+        while let Some(c) = w.next().unwrap() {
+            assert_eq!(w.buffer_bytes(), wal::NEXT_BNODES_BUFFER);
+            out.push(c);
+        }
+        out
+    }
+
+    /// A transaction far larger than the walk's buffer streams through it: the walk holds
+    /// 64 KiB however large a transaction is, verifies every checksum and answers what
+    /// the whole-log scan answers, with damage anywhere in the log as well.
+    #[test]
+    fn next_bnode_walk_streams_large_transactions_through_a_fixed_buffer() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        commit_bnode_txns(&store, 0, 4);
+        // 20,000 quads: a transaction of 660,000 bytes, ten times the walk's buffer.
+        commit_large_txn(&store, 20_000);
+        let big = store.head_commit().seq;
+        assert!(!store.commit(big).unwrap().bulk);
+        commit_bnode_txns(&store, 4, 4);
+        let head = store.head_commit().seq;
+        let (wal_path, base) = live_wal(&store);
+        let len = std::fs::metadata(&wal_path).unwrap().len();
+        assert!(len > 10 * wal::NEXT_BNODES_BUFFER as u64, "{len}");
+
+        let legacy: Vec<_> = (base + 1..=head)
+            .map(|s| (s, scan_wal_next_bnode(&wal_path, s).unwrap().unwrap()))
+            .collect();
+        assert_eq!(walk_all(&wal_path, base), legacy);
+
+        // Through the reader: one walk, no whole-log scan, and only the fixed buffer.
+        next_bnode_stats::reset();
+        let mut reader = store.commit_next_bnodes();
+        let mut walked = Vec::new();
+        let started = std::time::Instant::now();
+        for s in base + 1..=head {
+            walked.push((s, reader.get(s).unwrap()));
+        }
+        let walk_time = started.elapsed();
+        drop(reader);
+        let stats = next_bnode_stats::get();
+        assert_eq!(walked, legacy);
+        assert_eq!(stats.whole_log_scans, 0, "{stats:?}");
+        assert_eq!(stats.walks_opened, 1, "{stats:?}");
+        assert_eq!(stats.walk_buffer_bytes, wal::NEXT_BNODES_BUFFER as u64);
+        let started = std::time::Instant::now();
+        for s in base + 1..=head {
+            store.commit_next_bnode(s).unwrap();
+        }
+        eprintln!(
+            "{} commits over a {len}-byte log: walk {walk_time:?}, per-commit lookups {:?}",
+            head - base,
+            started.elapsed()
+        );
+
+        // Damage: a byte flipped in each record of the first transactions, and in the
+        // large transaction's first, middle and last records and its commit record. The
+        // walk answers exactly the commits the scan still answers.
+        let bytes = std::fs::read(&wal_path).unwrap();
+        let rec = WAL_REC as u64;
+        let big_end = walk_all(&wal_path, base)
+            .iter()
+            .position(|&(s, _)| s == big)
+            .unwrap();
+        let mut positions: Vec<u64> = (1..12).map(|r| r * rec).collect();
+        let mut at = wal::HEADER_BYTES;
+        let mut commit_ends = Vec::new();
+        for chunk in bytes[wal::HEADER_BYTES as usize..].as_chunks::<WAL_REC>().0 {
+            at += rec;
+            if chunk[0] == WAL_COMMIT {
+                commit_ends.push(at);
+            }
+        }
+        let big_start = commit_ends[big_end - 1];
+        let big_commit = commit_ends[big_end] - rec;
+        positions.extend([
+            big_start,
+            big_start + (big_commit - big_start) / rec / 2 * rec,
+            big_commit - rec,
+            big_commit,
+        ]);
+        let damaged = dir.path().join("damaged.log");
+        for record in positions {
+            for byte in [0u64, 1, 9, 26, 30] {
+                let mut copy = bytes.clone();
+                copy[(record + byte) as usize] ^= 0xff;
+                std::fs::write(&damaged, &copy).unwrap();
+                let walked: std::collections::BTreeMap<u64, u64> =
+                    walk_all(&damaged, base).into_iter().collect();
+                for s in base + 1..=head {
+                    assert_eq!(
+                        walked.get(&s).copied(),
+                        scan_wal_next_bnode(&damaged, s).unwrap(),
+                        "commit {s} with byte {byte} of the record at {record} flipped"
+                    );
+                }
+            }
+        }
+        // A torn last transaction ends both readers before it. The live log is
+        // preallocated, so the tear is inside the last commit record, not at the file end.
+        let last_end = *commit_ends.last().unwrap() as usize;
+        std::fs::write(&damaged, &bytes[..last_end - 7]).unwrap();
+        let walked = walk_all(&damaged, base);
+        assert_eq!(walked, legacy[..legacy.len() - 1]);
+        assert_eq!(scan_wal_next_bnode(&damaged, head).unwrap(), None);
+    }
+
+    /// Damage to a sealed log's first transaction after a historical read loaded the
+    /// generation's sparse index: the index knows where the later commits end, but the
+    /// reader still verifies the prefix before it, and gives `HistoryGone` as the
+    /// per-commit lookup does.
+    #[test]
+    fn next_bnode_walk_verifies_the_prefix_a_warm_sealed_index_would_skip() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        // Keep every generation.
+        store
+            .record_follower("keep-history", 0, 0, None, None, 3_600_000)
+            .unwrap();
+        commit_bnode_txns(&store, 0, 6);
+        store.compact().unwrap();
+        commit_bnode_txns(&store, 6, 2);
+        let head = store.head_commit().seq;
+
+        // Every commit before damage: both readers agree.
+        let legacy: Vec<_> = (1..=head)
+            .map(|s| store.commit_next_bnode(s).unwrap())
+            .collect();
+        let mut reader = store.commit_next_bnodes();
+        let walked: Vec<_> = (1..=head).map(|s| reader.get(s).unwrap()).collect();
+        drop(reader);
+        assert_eq!(walked, legacy);
+
+        // A historical read inside the sealed generation loads its index.
+        store
+            .diff(&At::Commit(3), &At::Commit(4), &DiffOptions::default())
+            .unwrap();
+        let (sealed_dir, sealed_end) = {
+            let h = store.history.as_ref().unwrap().lock();
+            let (&no, entry) = h
+                .gens
+                .iter()
+                .find(|(_, g)| g.base.seq < 4 && 4 <= g.end)
+                .expect("a sealed generation covers commit 4");
+            let (_, g) = h
+                .open
+                .iter()
+                .find(|(n, _)| *n == no)
+                .expect("the historical read opened the generation");
+            let ix = g.wal_index.lock();
+            let floor = ix.as_ref().expect("a loaded index").floor(3);
+            assert_eq!(floor.seq, 3, "the index knows where commit 3 ends");
+            assert!(floor.offset > 2 * WAL_REC as u64, "{floor:?}");
+            (entry.dir.clone(), entry.end)
+        };
+        assert!(sealed_end < head);
+
+        // Flip a byte of transaction 1's data record, with the store still open.
+        let wal_path = sealed_dir.join("wal.log");
+        let mut bytes = std::fs::read(&wal_path).unwrap();
+        let at = wal::HEADER_BYTES as usize + 5;
+        assert_eq!(bytes[wal::HEADER_BYTES as usize], WAL_INSERT);
+        bytes[at] ^= 0xff;
+        std::fs::write(&wal_path, &bytes).unwrap();
+
+        // Only the sealed log holds the commits before the live generation's base.
+        let (_, live_base) = live_wal(&store);
+        let gone = |r: &Result<u64>| matches!(r, Err(Error::HistoryGone(_)));
+        for s in 1..live_base.min(sealed_end + 1) {
+            assert!(gone(&store.commit_next_bnode(s)), "commit {s}");
+        }
+        let mut reader = store.commit_next_bnodes();
+        assert!(gone(&reader.get(4)), "a fresh lookup of commit 4");
+        drop(reader);
+        for start in 1..=head {
+            let mut reader = store.commit_next_bnodes();
+            for s in start..=head {
+                let walked = reader.get(s);
+                let legacy = store.commit_next_bnode(s);
+                assert_eq!(
+                    walked.as_ref().map_err(|_| gone(&walked)),
+                    legacy.as_ref().map_err(|_| gone(&legacy)),
+                    "commit {s} from {start}"
+                );
+            }
         }
     }
 }

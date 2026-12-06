@@ -248,6 +248,8 @@ fn resolve_canonical_hash_for_epoch_inner(
         .transpose()?
         .unwrap_or((0, [0u8; 32]));
 
+    // One forward walk of each covering log serves every commit of the range.
+    let mut next_bnodes = store.commit_next_bnodes();
     for seq in (start_seq + 1)..=target_seq {
         #[cfg(any(test, feature = "failpoints"))]
         if let Some((mgr, ds)) = hook {
@@ -271,7 +273,7 @@ fn resolve_canonical_hash_for_epoch_inner(
                 },
             )));
         };
-        let next_bnode = match store.commit_next_bnode(seq) {
+        let next_bnode = match next_bnodes.get(seq) {
             Ok(n) => n,
             Err(e) => {
                 if !store.check_history_epoch(expected_epoch) {
@@ -741,6 +743,9 @@ pub async fn commits(
                 }
             };
 
+            // One forward walk of each covering log serves the batch's `next_bnode`
+            // counters, instead of a whole-log read per commit.
+            let mut next_bnodes = store.commit_next_bnodes();
             for (emitted, seq) in ((q.after + 1)..=head).enumerate() {
                 if emitted >= MAX_COMMITS_PER_RESPONSE {
                     break;
@@ -767,7 +772,7 @@ pub async fn commits(
                     }
                     break;
                 };
-                let next_bnode = match store.commit_next_bnode(seq) {
+                let next_bnode = match next_bnodes.get(seq) {
                     Ok(n) => n,
                     Err(Error::HistoryGone(_)) => {
                         if !store.check_history_epoch(start_epoch) {
