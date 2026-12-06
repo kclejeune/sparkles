@@ -111,8 +111,10 @@ pub fn discard_query(q: Query) {
         } => {
             t.patterns.push(pattern);
             t.triples.extend(template);
-            t.triples
-                .extend(graph_templates.into_iter().flat_map(|g| g.triples));
+            for g in graph_templates {
+                t.term(g.name);
+                t.triples.extend(g.triples);
+            }
         }
     }
     t.run();
@@ -137,6 +139,7 @@ struct Teardown {
     exprs: Vec<Expression>,
     paths: Vec<PropertyPathExpression>,
     triples: Vec<TriplePattern>,
+    ground_triples: Vec<spargebra::term::GroundTriple>,
 }
 
 impl Teardown {
@@ -151,6 +154,8 @@ impl Teardown {
             } else if let Some(t) = self.triples.pop() {
                 self.term(t.subject);
                 self.term(t.object);
+            } else if let Some(gt) = self.ground_triples.pop() {
+                self.ground_term(gt.object);
             } else {
                 return;
             }
@@ -160,6 +165,12 @@ impl Teardown {
     fn term(&mut self, t: TermPattern) {
         if let TermPattern::Triple(t) = t {
             self.triples.push(*t);
+        }
+    }
+
+    fn ground_term(&mut self, t: GroundTerm) {
+        if let GroundTerm::Triple(t) = t {
+            self.ground_triples.push(*t);
         }
     }
 
@@ -215,7 +226,13 @@ impl Teardown {
                 self.patterns.push(*inner);
                 self.exprs.push(expression);
             }
-            GraphPattern::Values { .. } => {}
+            GraphPattern::Values { bindings, .. } => {
+                for row in bindings {
+                    for term in row.into_iter().flatten() {
+                        self.ground_term(term);
+                    }
+                }
+            }
             GraphPattern::OrderBy { inner, expression } => {
                 self.patterns.push(*inner);
                 for o in expression {

@@ -210,7 +210,7 @@ impl Inner {
         self.push_front(idx);
     }
 
-    fn evict_lru(&mut self) -> Option<Arc<ParsedQuery>> {
+    fn evict_lru(&mut self) -> Option<Slot> {
         let idx = self.tail?;
         self.unlink(idx);
         let slot = self.slots[idx].take().expect("tail slot present");
@@ -223,7 +223,7 @@ impl Inner {
         {
             self.index.remove(&slot.hash);
         }
-        Some(slot.parsed)
+        Some(slot)
     }
 
     fn insert_new(
@@ -234,7 +234,7 @@ impl Inner {
         bytes: usize,
         max_entries: usize,
         max_total_bytes: usize,
-    ) -> Vec<Arc<ParsedQuery>> {
+    ) -> Vec<Slot> {
         let mut evicted = Vec::new();
         while self.len >= max_entries || self.total_bytes.saturating_add(bytes) > max_total_bytes {
             let Some(dropped) = self.evict_lru() else {
@@ -652,6 +652,49 @@ mod tests {
             );
         }
         assert!(byte_cache.stats().evictions >= 1);
+    }
+
+    #[test]
+    fn construct_template_expansion_respects_cache_byte_cap() {
+        // A short CONSTRUCT query whose prefix expands to a long IRI in every template
+        // term must account for the expanded template payload bytes, not just inline slots.
+        let long_ns = format!("http://example.org/{}/", "a".repeat(256));
+        let mut triples = String::new();
+        for i in 0..20 {
+            triples.push_str(&format!("p:s{i} p:p{i} p:o{i} . "));
+        }
+        let query = format!("PREFIX p: <{long_ns}> CONSTRUCT {{ {triples} }} WHERE {{ ?s ?p ?o }}");
+        assert!(query.len() < 4096);
+
+        let parsed = ParsedQuery::parse(&query, None, &[]).unwrap();
+        // 20 triples * 3 expanded IRIs * >= 256 bytes = >= 15,360 bytes of owned IRI payload.
+        assert!(
+            parsed.estimated_bytes() >= 20 * 3 * 256,
+            "expected CONSTRUCT estimated_bytes ({}) to include expanded template IRIs",
+            parsed.estimated_bytes()
+        );
+
+        // Cache whose byte cap is larger than the raw query text but smaller than the
+        // expanded CONSTRUCT template must not admit the entry.
+        let tight_cap = query.len() * 2;
+        assert!(tight_cap < parsed.estimated_bytes());
+        let tight_cache = ParseCache::new(64, tight_cap, 64 * 1024);
+        let _ = tight_cache.get_or_parse(&query, None, &[], 0).unwrap();
+        assert_eq!(tight_cache.stats().entries, 0);
+        assert_eq!(tight_cache.stats().total_bytes, 0);
+
+        // Cache that fits one expanded CONSTRUCT entry but not two must evict to stay
+        // within the byte cap.
+        let one_entry_cap = parsed.estimated_bytes() + query.len() + 1024;
+        let cap_cache = ParseCache::new(64, one_entry_cap, 64 * 1024);
+        let q2 = format!("PREFIX p: <{long_ns}> CONSTRUCT {{ {triples} }} WHERE {{ ?x ?y ?z }}");
+        cap_cache.get_or_parse(&query, None, &[], 0).unwrap();
+        assert_eq!(cap_cache.stats().entries, 1);
+        cap_cache.get_or_parse(&q2, None, &[], 0).unwrap();
+        let stats = cap_cache.stats();
+        assert!(stats.total_bytes <= one_entry_cap);
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.evictions, 1);
     }
 
     #[test]

@@ -849,23 +849,76 @@ fn estimate_query_bytes(query: &Query) -> usize {
         ..
     } = query
     {
+        bytes = bytes.saturating_add(estimate_construct_template_bytes(template, graph_templates));
+    }
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+fn estimate_construct_template_bytes(
+    template: &[TriplePattern],
+    graph_templates: &[GraphTemplate],
+) -> u64 {
+    fn named_node_pattern_bytes(pattern: &NamedNodePattern) -> u64 {
+        match pattern {
+            NamedNodePattern::NamedNode(node) => node.as_str().len() as u64,
+            NamedNodePattern::Variable(var) => var.as_str().len() as u64,
+        }
+    }
+
+    let mut bytes = (template
+        .len()
+        .saturating_mul(std::mem::size_of::<TriplePattern>()) as u64)
+        .saturating_add(
+            graph_templates
+                .len()
+                .saturating_mul(std::mem::size_of::<GraphTemplate>()) as u64,
+        );
+    let mut terms: Vec<&TermPattern> = Vec::new();
+    for tp in template {
+        bytes = bytes.saturating_add(named_node_pattern_bytes(&tp.predicate));
+        terms.push(&tp.subject);
+        terms.push(&tp.object);
+    }
+    for gt in graph_templates {
         bytes = bytes.saturating_add(
-            template
+            gt.triples
                 .len()
                 .saturating_mul(std::mem::size_of::<TriplePattern>()) as u64,
         );
-        for gt in graph_templates {
-            bytes = bytes
-                .saturating_add(std::mem::size_of::<GraphTemplate>() as u64)
-                .saturating_add(
-                    gt.triples
-                        .len()
-                        .saturating_mul(std::mem::size_of::<TriplePattern>())
-                        as u64,
-                );
+        terms.push(&gt.name);
+        for tp in &gt.triples {
+            bytes = bytes.saturating_add(named_node_pattern_bytes(&tp.predicate));
+            terms.push(&tp.subject);
+            terms.push(&tp.object);
         }
     }
-    usize::try_from(bytes).unwrap_or(usize::MAX)
+    while let Some(term) = terms.pop() {
+        match term {
+            TermPattern::NamedNode(node) => {
+                bytes = bytes.saturating_add(node.as_str().len() as u64);
+            }
+            TermPattern::BlankNode(node) => {
+                bytes = bytes.saturating_add(node.as_str().len() as u64);
+            }
+            TermPattern::Variable(var) => {
+                bytes = bytes.saturating_add(var.as_str().len() as u64);
+            }
+            TermPattern::Literal(literal) => {
+                bytes = bytes
+                    .saturating_add(literal.value().len() as u64)
+                    .saturating_add(literal.datatype().as_str().len() as u64)
+                    .saturating_add(literal.language().map_or(0, |lang| lang.len() as u64));
+            }
+            TermPattern::Triple(triple) => {
+                bytes = bytes
+                    .saturating_add(std::mem::size_of::<TriplePattern>() as u64)
+                    .saturating_add(named_node_pattern_bytes(&triple.predicate));
+                terms.push(&triple.subject);
+                terms.push(&triple.object);
+            }
+        }
+    }
+    bytes
 }
 
 fn parse_query_inner(

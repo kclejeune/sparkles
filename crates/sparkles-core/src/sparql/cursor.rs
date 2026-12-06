@@ -1160,6 +1160,7 @@ fn call_parsed_cursor(
         parent,
         Instant::now(),
         0.0,
+        None,
         Some(inherited),
     )
     .map(|(cursor, graph, _)| (cursor, graph))
@@ -1192,7 +1193,7 @@ fn open_pattern_cursor_input(
         let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         open_parsed_cursor_input(
             snapshot, &parsed, query, options, cursor, expected, source, parent, started, parse_ms,
-            None,
+            None, None,
         )
     })
 }
@@ -1209,6 +1210,7 @@ fn open_parsed_cursor_input(
     parent: Option<sparkles_budget::ParentHandle>,
     started: Instant,
     parse_ms: f64,
+    known_depth: Option<usize>,
     inherited: Option<&super::ViewExecution>,
 ) -> Result<(QueryCursor, Option<graph::Spec>, QueryKind)> {
     let kind = match parsed {
@@ -1224,7 +1226,10 @@ fn open_parsed_cursor_input(
             "a {expected:?} cursor requires a {expected:?} query"
         )));
     }
-    let levels = depth::check_query(parsed)?;
+    let levels = match known_depth {
+        Some(levels) => levels,
+        None => depth::check_query(parsed)?,
+    };
     depth::with_stack(levels, || {
         let planning = Instant::now();
         // The public strict boundary validated the original invocation Arc.
@@ -2204,12 +2209,14 @@ pub fn query_execution_parsed_with_plan(
     parse_ms: f64,
 ) -> std::result::Result<QueryExecution, Box<super::Failed>> {
     super::refuse_list_bindings(options)?;
+    let levels = parsed.depth();
     if mode == ExecutionMode::Streaming
         || (mode == ExecutionMode::Auto && cursor.fallback == FallbackPolicy::RejectMaterialization)
     {
         return Ok(query_cursor_from_parsed(
             snapshot,
             parsed.query(),
+            levels,
             query,
             options,
             cursor,
@@ -2217,7 +2224,6 @@ pub fn query_execution_parsed_with_plan(
             parse_ms,
         )?);
     }
-    let levels = parsed.depth();
     depth::with_stack(levels, || {
         query_execution_parsed_inner(
             snapshot,
@@ -2349,6 +2355,7 @@ fn query_execution_parsed_inner(
                 return retry_as_cursor_parsed(
                     retry_snapshot,
                     parsed,
+                    levels,
                     query,
                     options,
                     cursor,
@@ -2415,9 +2422,11 @@ fn within_first_deadline(options: &QueryOptions, started: Instant) -> QueryOptio
 /// Run `parsed` again as a cursor after its eager run exceeded the memory budget, within
 /// the deadline the first run started under. The root of the cursor plan counts the
 /// retry as `eagerMemoryRetry`.
+#[allow(clippy::too_many_arguments)]
 fn retry_as_cursor_parsed(
     snapshot: Arc<Snapshot>,
     parsed: &spargebra::Query,
+    levels: usize,
     query: &str,
     options: &QueryOptions,
     cursor: &CursorOptions,
@@ -2428,8 +2437,9 @@ fn retry_as_cursor_parsed(
         spill.count_eager_retry();
     }
     let options = within_first_deadline(options, started);
-    let mut execution =
-        query_cursor_from_parsed(snapshot, parsed, query, &options, cursor, started, parse_ms)?;
+    let mut execution = query_cursor_from_parsed(
+        snapshot, parsed, levels, query, &options, cursor, started, parse_ms,
+    )?;
     if let QueryExecution::Select(cursor) = &mut execution {
         let counters = cursor
             .plan
@@ -2441,9 +2451,11 @@ fn retry_as_cursor_parsed(
     Ok(execution)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_cursor_from_parsed(
     snapshot: Arc<Snapshot>,
     parsed: &spargebra::Query,
+    levels: usize,
     query: &str,
     options: &QueryOptions,
     cursor: &CursorOptions,
@@ -2456,7 +2468,18 @@ fn query_cursor_from_parsed(
         ));
     }
     let (where_cursor, spec, kind) = open_parsed_cursor_input(
-        snapshot, parsed, query, options, cursor, None, None, None, started, parse_ms, None,
+        snapshot,
+        parsed,
+        query,
+        options,
+        cursor,
+        None,
+        None,
+        None,
+        started,
+        parse_ms,
+        Some(levels),
+        None,
     )?;
     match kind {
         QueryKind::Select => Ok(QueryExecution::Select(Box::new(where_cursor))),
