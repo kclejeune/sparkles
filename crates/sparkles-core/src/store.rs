@@ -2332,17 +2332,42 @@ impl Snapshot {
     /// deleted it there, so no base probe is made. Ids tagged local are the query's own
     /// terms, which only the query that made them reads.
     pub fn with_overlay(&self, quads: &[[Id; 4]], absent: bool) -> Result<Snapshot> {
+        self.with_overlay_bounded(quads, absent, None)
+    }
+
+    /// Like [`with_overlay`](Self::with_overlay), bounding stored RDF-star vocabulary
+    /// key decodes during reifier indexing to `max_decode_bytes` (`None`: unbounded).
+    pub fn with_overlay_bounded(
+        &self,
+        quads: &[[Id; 4]],
+        absent: bool,
+        max_decode_bytes: Option<u64>,
+    ) -> Result<Snapshot> {
         let mut delta = self.delta.clone();
         let spo = Perm::Spo.index();
         let mut probe_base = !absent || self.restored_base;
         let mut restored_base = self.restored_base;
+        let decode_opts = crate::history::HistoryOptions::default();
+        let decode_limit = crate::history::ReadLimit {
+            options: &decode_opts,
+            memory: max_decode_bytes,
+            held: 0,
+        };
         for q in quads {
             let k = Perm::Spo.to_key(q);
             if delta.ins[spo].contains(&k) {
                 continue;
             }
             if delta.del[spo].contains(&k) {
-                apply(&self.generation, &mut delta, q, true, true);
+                apply_with(
+                    &self.generation,
+                    &mut delta,
+                    q,
+                    true,
+                    true,
+                    &decode_limit,
+                    0,
+                )?;
                 restored_base = true;
                 probe_base = true;
                 continue;
@@ -2350,7 +2375,15 @@ impl Snapshot {
             if probe_base && self.perm(Perm::Spo).contains(&self.cache, &k)? {
                 continue;
             }
-            apply(&self.generation, &mut delta, q, true, false);
+            apply_with(
+                &self.generation,
+                &mut delta,
+                q,
+                true,
+                false,
+                &decode_limit,
+                0,
+            )?;
         }
         Ok(Snapshot {
             delta,
@@ -2366,12 +2399,14 @@ impl Snapshot {
     ///
     /// `charge` is called with the cumulative metered CoW node-copy bytes allocated by
     /// merging into the persistent delta (0 on an O(1) zero-copy attach), so callers
-    /// can enforce memory budgets while the merge runs.
+    /// can enforce memory budgets while the merge runs. `max_decode_bytes` bounds any
+    /// stored RDF-star vocabulary key decode during reifier indexing (`None`: unbounded).
     pub fn with_shared_overlay(
         &self,
         overlay: &SharedOverlay,
         absent: bool,
         hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        max_decode_bytes: Option<u64>,
         check: &mut dyn FnMut() -> Result<()>,
         charge: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<Snapshot> {
@@ -2410,6 +2445,12 @@ impl Snapshot {
             });
         }
         const CHARGE_STEP: u64 = 64 << 10;
+        let decode_opts = crate::history::HistoryOptions::default();
+        let decode_limit = crate::history::ReadLimit {
+            options: &decode_opts,
+            memory: max_decode_bytes,
+            held: 0,
+        };
         let mut metered = 0u64;
         let mut last_charged = 0u64;
         let mut report_charge = |metered: u64, force: bool| -> Result<()> {
@@ -2440,7 +2481,15 @@ impl Snapshot {
                 }
                 if !delta.ins[spo].contains(k) {
                     let q = Perm::Spo.to_quad(k);
-                    apply_metered(&self.generation, &mut delta, &q, true, false, &mut metered);
+                    apply_metered(
+                        &self.generation,
+                        &mut delta,
+                        &q,
+                        true,
+                        false,
+                        &decode_limit,
+                        &mut metered,
+                    )?;
                     report_charge(metered, false)?;
                 }
             }
@@ -2454,8 +2503,24 @@ impl Snapshot {
                     // is visible once, and mark `restored_base` so later overlays probe
                     // the base index before inserting.
                     let q = Perm::Spo.to_quad(k);
-                    apply_metered(&self.generation, &mut delta, &q, false, false, &mut metered);
-                    apply_metered(&self.generation, &mut delta, &q, true, true, &mut metered);
+                    apply_metered(
+                        &self.generation,
+                        &mut delta,
+                        &q,
+                        false,
+                        false,
+                        &decode_limit,
+                        &mut metered,
+                    )?;
+                    apply_metered(
+                        &self.generation,
+                        &mut delta,
+                        &q,
+                        true,
+                        true,
+                        &decode_limit,
+                        &mut metered,
+                    )?;
                     restored_base = true;
                     report_charge(metered, false)?;
                 }
@@ -2485,7 +2550,15 @@ impl Snapshot {
                 continue;
             }
             if delta.del[spo].contains(&k) {
-                apply_metered(&self.generation, &mut delta, &q, true, true, &mut metered);
+                apply_metered(
+                    &self.generation,
+                    &mut delta,
+                    &q,
+                    true,
+                    true,
+                    &decode_limit,
+                    &mut metered,
+                )?;
                 restored_base = true;
                 effective_absent = false;
                 report_charge(metered, false)?;
@@ -2494,7 +2567,15 @@ impl Snapshot {
             if !effective_absent && self.perm(Perm::Spo).contains(&self.cache, &k)? {
                 continue;
             }
-            apply_metered(&self.generation, &mut delta, &q, true, false, &mut metered);
+            apply_metered(
+                &self.generation,
+                &mut delta,
+                &q,
+                true,
+                false,
+                &decode_limit,
+                &mut metered,
+            )?;
             report_charge(metered, false)?;
         }
         report_charge(metered, true)?;
@@ -10350,23 +10431,22 @@ fn apply(generation: &Generation, delta: &mut Delta, q: &[Id; 4], insert: bool, 
     );
 }
 
-/// Like [`apply`], adding to `meter` the bytes of every `KeySet` node copied or created.
-fn apply_metered(
+/// Like [`apply`], adding to `meter` the bytes of every `KeySet` node copied or created
+/// and bounding stored RDF-star vocabulary key decodes with `limit`.
+fn apply_metered<C: crate::budgeted::Control>(
     generation: &Generation,
     delta: &mut Delta,
     q: &[Id; 4],
     insert: bool,
     in_base: bool,
+    limit: &C,
     meter: &mut u64,
-) {
+) -> Result<()> {
     let spo = Perm::Spo.index();
     match (insert, in_base) {
         (true, false) => {
             if !delta.ins[spo].contains(&Perm::Spo.to_key(q)) {
-                let hashes = generation
-                    .is_rdf_reifies_triple_with(q[1], q[2], &crate::budgeted::Unlimited, 0)
-                    .ok()
-                    .flatten();
+                let hashes = generation.is_rdf_reifies_triple_with(q[1], q[2], limit, *meter)?;
                 if delta.insert_quad_metered(q, meter)
                     && let Some((hs, ho)) = hashes
                 {
@@ -10381,10 +10461,7 @@ fn apply_metered(
         (false, false) => {
             if delta.ins[spo].contains(&Perm::Spo.to_key(q)) {
                 let hashes = if !delta.reifiers_ins.is_empty() {
-                    generation
-                        .is_rdf_reifies_triple_with(q[1], q[2], &crate::budgeted::Unlimited, 0)
-                        .ok()
-                        .flatten()
+                    generation.is_rdf_reifies_triple_with(q[1], q[2], limit, *meter)?
                 } else {
                     None
                 };
@@ -10410,6 +10487,7 @@ fn apply_metered(
             }
         }
     }
+    Ok(())
 }
 
 /// Full writer-state reconciliation context usable by both borrowed (`&Store`) and

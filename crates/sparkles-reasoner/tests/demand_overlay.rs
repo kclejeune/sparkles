@@ -581,10 +581,10 @@ fn overlapping_shared_overlays_emit_restored_base_quad_once() {
     .unwrap();
 
     let s1 = del_snap
-        .with_shared_overlay(&ov1, true, None, &mut || Ok(()), &mut |_| Ok(()))
+        .with_shared_overlay(&ov1, true, None, None, &mut || Ok(()), &mut |_| Ok(()))
         .unwrap();
     let s2 = s1
-        .with_shared_overlay(&ov2, true, None, &mut || Ok(()), &mut |_| Ok(()))
+        .with_shared_overlay(&ov2, true, None, None, &mut || Ok(()), &mut |_| Ok(()))
         .unwrap();
 
     // `[a0, ty, base_cls]` must appear exactly once across scans and counts.
@@ -683,7 +683,7 @@ fn cow_merge_charges_metered_node_copies_against_query_budget() {
     .unwrap();
     let mut max_cow = 0u64;
     let _merged = snap
-        .with_shared_overlay(&ov, true, None, &mut || Ok(()), &mut |b| {
+        .with_shared_overlay(&ov, true, None, None, &mut || Ok(()), &mut |b| {
             max_cow = max_cow.max(b);
             Ok(())
         })

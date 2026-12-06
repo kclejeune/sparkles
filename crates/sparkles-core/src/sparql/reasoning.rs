@@ -1617,11 +1617,16 @@ impl Overlay {
                     }
                     Ok(())
                 };
+                let decode_cap = {
+                    let room = ctx.memory_room();
+                    (room < u64::MAX / 2).then_some(room)
+                };
                 let mut check = || ctx.check();
                 let snap = self.snap.with_shared_overlay(
                     &st.overlay,
                     d.absent_from_default,
                     st.hold,
+                    decode_cap,
                     &mut check,
                     &mut charge,
                 )?;
@@ -1667,8 +1672,14 @@ impl Overlay {
         drop(seen);
         let bytes = |n: usize| (n as u64).saturating_mul(OVERLAY_QUAD_BYTES);
         let mut lease = ctx.output_lease(bytes(upper))?;
+        let decode_cap = {
+            let room = ctx.memory_room();
+            (room < u64::MAX / 2).then_some(room)
+        };
         let before = held.len();
-        let snap = self.snap.with_overlay(&quads, d.absent_from_default)?;
+        let snap = self
+            .snap
+            .with_overlay_bounded(&quads, d.absent_from_default, decode_cap)?;
         let grown = snap.delta.ins[spo].len().saturating_sub(before);
         if grown < upper {
             drop(lease);
