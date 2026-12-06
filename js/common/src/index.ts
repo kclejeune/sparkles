@@ -150,6 +150,40 @@ export class NamedNode<Iri extends string = string> extends BaseTerm implements 
 const xsdString = new NamedNode(XSD + 'string');
 const rdfLangString = new NamedNode(RDF_NS + 'langString');
 const rdfDirLangString = new NamedNode(RDF_NS + 'dirLangString');
+/**
+ * The datatypes that most typed literals carry, made once and shared by every literal of
+ * a result batch decoded without a factory. Terms are immutable, so sharing them is safe.
+ */
+const commonDatatypes = new Map<string, NamedNode>(
+  [
+    xsdString,
+    ...[
+      'integer',
+      'decimal',
+      'double',
+      'float',
+      'boolean',
+      'dateTime',
+      'date',
+      'time',
+      'long',
+      'int',
+      'short',
+      'byte',
+      'nonNegativeInteger',
+      'positiveInteger',
+      'anyURI',
+      'gYear',
+      'duration',
+      'dateTimeStamp',
+    ].map((name) => new NamedNode(XSD + name)),
+    rdfLangString,
+    rdfDirLangString,
+    new NamedNode(RDF_NS + 'HTML'),
+    new NamedNode(RDF_NS + 'XMLLiteral'),
+    new NamedNode(RDF_NS + 'JSON'),
+  ].map((node) => [node.value, node]),
+);
 /** A `NamedNode` for an IRI the engine produced, which it has already validated. */
 function trustedNamedNode(value: string) {
   trusted = true;
@@ -492,11 +526,16 @@ export class LazyBindings extends Bindings {
    * `cells` holds a term index per variable, 0 for unbound, starting at `offset`.
    * `decode` turns an index into its term.
    */
+  /**
+   * `index`, when given, maps each name to its position in `names`; a result shares one
+   * among its rows, so that `get` need not search `names`.
+   */
   constructor(
     private names: string[],
     private cells: ArrayLike<number>,
     private decode: (index: number) => RDF.Term,
     private offset = 0,
+    private index?: ReadonlyMap<string, number>,
   ) {
     super();
   }
@@ -509,7 +548,8 @@ export class LazyBindings extends Bindings {
     return n;
   }
   override get(key: string | RDF.Variable) {
-    const i = this.names.indexOf(typeof key === 'string' ? bareName(key) : key.value);
+    const name = typeof key === 'string' ? bareName(key) : key.value;
+    const i = this.index ? (this.index.get(name) ?? -1) : this.names.indexOf(name);
     const cell = i >= 0 ? this.cell(i) : 0;
     return cell ? this.decode(cell) : undefined;
   }
@@ -543,7 +583,7 @@ export function wireTerms(
   data: Uint32Array,
   f?: RDF.DataFactory,
 ): (index: number) => RDF.Term {
-  const cache: (RDF.Term | undefined)[] = [];
+  const cache: (RDF.Term | undefined)[] = new Array(data[0]);
   const decode = (i: number): RDF.Term => {
     const cached = cache[i];
     if (cached !== undefined) return cached;
@@ -561,7 +601,17 @@ export function wireTerms(
         term = f ? f.blankNode(text.slice(a, b)) : new BlankNode(text.slice(a, b));
         break;
       case 3: {
-        const datatype = decode(c) as NamedNode;
+        let datatype = cache[c] as NamedNode | undefined;
+        if (datatype === undefined) {
+          // a common datatype is shared rather than made again for every batch
+          const d = 4 + 4 * c;
+          const common =
+            f || data[d] !== 1
+              ? undefined
+              : commonDatatypes.get(text.slice(data[d + 1], data[d + 2]));
+          if (common) cache[c] = datatype = common;
+          else datatype = decode(c) as NamedNode;
+        }
         term = f
           ? f.literal(text.slice(a, b), datatype)
           : new Literal(text.slice(a, b), '', datatype);

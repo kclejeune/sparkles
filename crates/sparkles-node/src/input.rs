@@ -22,6 +22,7 @@ use oxrdf::{
     BaseDirection, BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple,
 };
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use sparkles::embed::{GraphMatch, QuadPattern};
 use sparkles::id::{Id, Tag};
 use sparkles::store::Snapshot;
@@ -198,11 +199,15 @@ impl Handles {
     }
 }
 
-/// A request's cells, `rows` rows of `width`, each a term or none.
+/// A request's cells, `rows` rows of `width`, each a term or none. Each distinct term of
+/// the request is held once in `handles`, and a cell is its index there plus one, or 0
+/// for none, so that work per term, such as its id, is done once per request rather than
+/// once per cell.
 pub struct Request {
     pub rows: usize,
     pub width: usize,
-    pub cells: Vec<Option<Arc<Handle>>>,
+    handles: Vec<Arc<Handle>>,
+    cells: Vec<u32>,
 }
 
 /// The text of a request, cut by UTF-16 offsets.
@@ -325,11 +330,43 @@ fn read_into(table: &mut Vec<Option<Arc<Handle>>>, text: &str, data: &[u32]) -> 
         }
         terms.push(Some(h));
     }
-    let cells = data[cells_at..]
-        .iter()
-        .map(|&v| resolve(table, &terms, v))
-        .collect::<Result<_>>()?;
-    Ok(Request { rows, width, cells })
+    // Each distinct cell value names one handle, so it gets one slot of the request.
+    let mut handles: Vec<Arc<Handle>> = Vec::new();
+    let mut entry_slots = vec![0u32; entries];
+    let mut handle_slots: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut cells = Vec::with_capacity(rows * width);
+    for &v in &data[cells_at..] {
+        if v == 0 {
+            cells.push(0);
+            continue;
+        }
+        let known = if v & HANDLE_BIT != 0 {
+            handle_slots.get(&v).copied()
+        } else {
+            entry_slots.get(v as usize).copied().filter(|&s| s != 0)
+        };
+        let slot = match known {
+            Some(slot) => slot,
+            None => {
+                let h = resolve(table, &terms, v)?.ok_or_else(bad)?;
+                handles.push(h);
+                let slot = handles.len() as u32;
+                if v & HANDLE_BIT != 0 {
+                    handle_slots.insert(v, slot);
+                } else {
+                    entry_slots[v as usize] = slot;
+                }
+                slot
+            }
+        };
+        cells.push(slot);
+    }
+    Ok(Request {
+        rows,
+        width,
+        handles,
+        cells,
+    })
 }
 
 fn resolve(
@@ -352,23 +389,33 @@ fn resolve(
 }
 
 impl Request {
-    fn row(&self, r: usize) -> &[Option<Arc<Handle>>] {
+    fn row(&self, r: usize) -> &[u32] {
         &self.cells[r * self.width..(r + 1) * self.width]
     }
 
-    fn quad_handles(&self, r: usize) -> Result<[&Handle; 4]> {
+    fn handle(&self, slot: u32) -> Option<&Handle> {
+        slot.checked_sub(1).map(|i| &*self.handles[i as usize])
+    }
+
+    /// The slots of row `r`'s four terms, each checked for its position in a quad.
+    fn quad_slots(&self, r: usize) -> Result<[u32; 4]> {
         let row = self.row(r);
         if row.len() != 4 {
             return Err(Error::invalid("a quad has four terms"));
         }
-        let get = |i: usize| -> Result<&Handle> {
-            let h = row[i]
-                .as_deref()
-                .ok_or_else(|| Error::invalid("a quad needs all four terms"))?;
-            h.check(i)?;
-            Ok(h)
-        };
-        Ok([get(0)?, get(1)?, get(2)?, get(3)?])
+        let mut out = [0; 4];
+        for (i, (slot, &cell)) in out.iter_mut().zip(row).enumerate() {
+            self.handle(cell)
+                .ok_or_else(|| Error::invalid("a quad needs all four terms"))?
+                .check(i)?;
+            *slot = cell;
+        }
+        Ok(out)
+    }
+
+    fn quad_handles(&self, r: usize) -> Result<[&Handle; 4]> {
+        let slots = self.quad_slots(r)?;
+        Ok(slots.map(|s| &*self.handles[s as usize - 1]))
     }
 
     /// Row `r` as a quad.
@@ -388,11 +435,12 @@ impl Request {
         if row.len() != 4 {
             return Err(Error::invalid("a quad pattern has four terms"));
         }
+        let at = |i: usize| self.handle(row[i]);
         Ok(QuadPattern {
-            subject: row[0].as_deref().map(Handle::subject).transpose()?,
-            predicate: row[1].as_deref().map(Handle::predicate).transpose()?,
-            object: row[2].as_deref().map(|h| h.term().cloned()).transpose()?,
-            graph: match row[3].as_deref() {
+            subject: at(0).map(Handle::subject).transpose()?,
+            predicate: at(1).map(Handle::predicate).transpose()?,
+            object: at(2).map(|h| h.term().cloned()).transpose()?,
+            graph: match at(3) {
                 None => GraphMatch::Any,
                 Some(h) => match &h.cell {
                     Cell::DefaultGraph => GraphMatch::Default,
@@ -403,25 +451,36 @@ impl Request {
     }
 
     /// Insert every row in `tx`, through the kept ids where they are valid; the number
-    /// of quads that were not there.
+    /// of quads that were not there. Each distinct term of the request is looked up or
+    /// added once.
     pub fn insert(&self, tx: &mut sparkles::Transaction<'_>, epoch: u64) -> Result<u32> {
         let stamp = Stamp {
             uid: tx.vocab_uid(),
             epoch,
         };
+        let mut known: Vec<Option<Id>> = vec![None; self.handles.len()];
         let mut n = 0;
         for r in 0..self.rows {
-            let hs = self.quad_handles(r)?;
+            let slots = self.quad_slots(r)?;
             let mut ids = [Id::DEFAULT_GRAPH; 4];
-            for (id, h) in ids.iter_mut().zip(hs) {
-                *id = match h.cached(stamp) {
+            for (id, slot) in ids.iter_mut().zip(slots) {
+                let i = slot as usize - 1;
+                *id = match known[i] {
                     Some(id) => id,
                     None => {
-                        let id = match &h.cell {
-                            Cell::DefaultGraph => Id::DEFAULT_GRAPH,
-                            Cell::Term(t) => tx.intern_term(t)?,
+                        let h = &self.handles[i];
+                        let id = match h.cached(stamp) {
+                            Some(id) => id,
+                            None => {
+                                let id = match &h.cell {
+                                    Cell::DefaultGraph => Id::DEFAULT_GRAPH,
+                                    Cell::Term(t) => tx.intern_term(t)?,
+                                };
+                                h.remember(stamp, id);
+                                id
+                            }
                         };
-                        h.remember(stamp, id);
+                        known[i] = Some(id);
                         id
                     }
                 };
@@ -431,11 +490,39 @@ impl Request {
         Ok(n)
     }
 
-    /// Remove every row from `tx`; the number of quads that were there.
-    pub fn remove(&self, tx: &mut sparkles::Transaction<'_>) -> Result<u32> {
+    /// Remove every row from `tx`; the number of quads that were there. A row whose four
+    /// terms all have valid kept ids is removed by its ids, and any other by its terms.
+    pub fn remove(&self, tx: &mut sparkles::Transaction<'_>, epoch: u64) -> Result<u32> {
+        let stamp = Stamp {
+            uid: tx.vocab_uid(),
+            epoch,
+        };
+        // per distinct term: not looked at yet, or its kept id if it has one
+        let mut known: Vec<Option<Option<Id>>> = vec![None; self.handles.len()];
         let mut n = 0;
         for r in 0..self.rows {
-            n += u32::from(tx.remove(self.quad(r)?.as_ref())?);
+            let slots = self.quad_slots(r)?;
+            let mut ids = [Id::DEFAULT_GRAPH; 4];
+            let mut all = true;
+            for (id, slot) in ids.iter_mut().zip(slots) {
+                let i = slot as usize - 1;
+                let kept = *known[i].get_or_insert_with(|| {
+                    let h = &self.handles[i];
+                    match &h.cell {
+                        Cell::DefaultGraph => Some(Id::DEFAULT_GRAPH),
+                        Cell::Term(_) => h.cached(stamp),
+                    }
+                });
+                match kept {
+                    Some(k) => *id = k,
+                    None => all = false,
+                }
+            }
+            n += u32::from(if all {
+                tx.remove_ids(ids)?
+            } else {
+                tx.remove(self.quad(r)?.as_ref())?
+            });
         }
         Ok(n)
     }

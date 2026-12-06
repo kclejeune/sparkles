@@ -37,6 +37,15 @@ export interface NativeTransaction {
   query(text: string, options: string, cancel: NativeCancellation): Promise<NativeResult>;
   update(text: string, options: string, cancel: NativeCancellation): Promise<string>;
   matched(pattern: string, firstRows?: number, firstBytes?: number): Promise<NativeResult>;
+  /** a match of a `TermCache` pattern, read before the call returns */
+  matchedRequest(
+    text: string,
+    data: Uint32Array,
+    firstRows: number,
+    firstBytes: number,
+  ): Promise<NativeResult>;
+  /** remove every quad matching a `TermCache` pattern; the number removed, as decimal text */
+  removeMatching(text: string, data: Uint32Array): Promise<string>;
   end(commit: boolean): Promise<string>;
 }
 export interface NativeByteStream {
@@ -79,6 +88,25 @@ export interface NativeDataset {
    */
   containsAllTerms(text: string, data: Uint32Array): Uint32Array | Promise<Uint32Array>;
   matched(pattern: string, firstRows?: number, firstBytes?: number): Promise<NativeResult>;
+  /** a match of a `TermCache` pattern on the pool, read before the call returns */
+  matchedRequest(
+    text: string,
+    data: Uint32Array,
+    firstRows: number,
+    firstBytes: number,
+  ): Promise<NativeResult>;
+  /** the non-empty named graphs, one per row of a batch */
+  graphNames(): Promise<NativeBatch>;
+  /**
+   * insert or remove the one quad of a `TermCache` request in a transaction of its own;
+   * whether it changed
+   */
+  writeOne(
+    insert: boolean,
+    text: string,
+    data: Uint32Array,
+    cancel: NativeCancellation,
+  ): Promise<boolean>;
   query(text: string, options: string, cancel: NativeCancellation): Promise<NativeResult>;
   prepare(text: string, options: string): Promise<NativePreparedQuery>;
   update(text: string, options: string, cancel: NativeCancellation): Promise<string>;
@@ -118,6 +146,13 @@ export interface NativeDataset {
     cancel: NativeCancellation,
     onProgress?: NativeProgressCallback,
   ): Promise<NativeUpload>;
+  /** load text or bytes held whole, as `loadPaths` loads a file */
+  loadBuffer(
+    input: string | Uint8Array,
+    options: string,
+    cancel: NativeCancellation,
+    onProgress?: NativeProgressCallback,
+  ): Promise<string>;
   loadPaths(
     paths: string[],
     options: string,

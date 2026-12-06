@@ -1,7 +1,7 @@
 use super::*;
 use napi::{
     Env,
-    bindgen_prelude::{Buffer, PromiseRaw},
+    bindgen_prelude::{Buffer, PromiseRaw, Uint8ArraySlice},
 };
 use oxrdfio::RdfParser;
 use std::io::{Read, Write};
@@ -418,6 +418,56 @@ impl NativeDataset {
                 progress_slot,
                 _cleanup_marker: marker,
             })
+        })
+    }
+    /// Load RDF text or bytes that JavaScript holds whole, as one source, through the
+    /// store's loader as `load_paths` loads files, so that a large input can take the
+    /// bulk path. The input is copied before the call returns.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn load_buffer<'env>(
+        &self,
+        env: &'env Env,
+        input: Either<String, Uint8ArraySlice<'_>>,
+        options: String,
+        cancel: &Cancellation,
+        on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
+    ) -> napi::Result<PromiseRaw<'env, String>> {
+        let shared = self.get(true)?;
+        let v = parse(&options)?;
+        let bytes = match input {
+            Either::A(text) => text.into_bytes(),
+            Either::B(bytes) => bytes.to_vec(),
+        };
+        let flag = cancel.flag.clone();
+        crate::progress::spawn(env, on_progress, move |progress| async move {
+            let _permit = permit(shared.writers.clone(), &v, &flag).await?;
+            blocking(move || {
+                let opts = write_options(&v, flag)?;
+                opts.check()?;
+                progress.report(0.0, "starting load");
+                let graph = v["toGraph"]
+                    .as_str()
+                    .map(oxrdf::NamedNode::new)
+                    .transpose()
+                    .map_err(|e| EngineError::invalid(e.to_string()))?;
+                let mut source = sparkles::io::Source::from_bytes(bytes, syntax(&v)?, graph);
+                source.compression = Some(codec(&v)?);
+                source.base = v["baseIri"].as_str().map(str::to_owned);
+                source.lenient = v["lenient"].as_bool() == Some(true);
+                source.name = "<input>".into();
+                let r = shared.ds.store().load_with(
+                    std::slice::from_ref(&source),
+                    sparkles::commit::CommitKind::Load,
+                    &opts,
+                )?;
+                progress.report(1.0, "loaded");
+                Ok(json!({
+                    "inserted": r.commit.inserted.to_string(),
+                    "receipt": receipt(&r),
+                })
+                .to_string())
+            })
+            .await
         })
     }
     #[napi]

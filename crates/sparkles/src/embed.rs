@@ -236,6 +236,14 @@ impl Transaction<'_> {
         self.txn.insert(q)
     }
 
+    /// Remove the quad of ids (subject, predicate, object, graph) that
+    /// [`intern_term`](Self::intern_term) gave, or [`Id::DEFAULT_GRAPH`]; true if it was
+    /// present. The ids must belong to this transaction's vocabulary generation
+    /// ([`vocab_uid`](Self::vocab_uid)).
+    pub fn remove_ids(&mut self, q: [Id; 4]) -> Result<bool> {
+        self.txn.delete(q)
+    }
+
     /// The identity of the vocabulary generation that this transaction's ids belong to.
     /// It is unique within the process.
     pub fn vocab_uid(&self) -> u64 {

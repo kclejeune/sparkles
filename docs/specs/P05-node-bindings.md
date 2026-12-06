@@ -334,6 +334,8 @@ writes. Any other label names a new node in each write, and the same label withi
 const { value, receipt } = await ds.transaction(async (tx) => {
   await tx.add(quad);
   await tx.delete(other);
+  await tx.deleteAll(quadsOrAsyncIterable);          // in requests of 4096 quads
+  await tx.removeMatching(null, null, null, graph);   // one request; the number removed
   for await (const q of tx.match(alice)) { … }      // sees the transaction's changes
   await tx.update('DELETE WHERE { ?s <urn:old> ?o }');
   const n = await tx.select('SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }');

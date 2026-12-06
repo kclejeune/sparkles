@@ -916,6 +916,91 @@ impl NativeDataset {
         })
         .map(Either::B)
     }
+    /// The names of the non-empty named graphs, as one batch in the binary form of
+    /// `wire` with a row of one cell per graph.
+    #[napi]
+    pub async fn graph_names(&self) -> napi::Result<WireBatch> {
+        let shared = self.get(false)?;
+        blocking(move || {
+            let names = shared.ds.graph_names()?;
+            let mut table = TermTable::new(names.len());
+            let mut cells = Vec::with_capacity(names.len());
+            for name in names {
+                cells.push(table.cell(Cell::Term(name.into()))?);
+            }
+            let rows = cells.len();
+            Ok(table.finish(cells, rows, 1, true))
+        })
+        .await
+    }
+    /// `matched` for a pattern in the binary form of `input.rs`, which is read before the
+    /// call returns; the scan runs on the pool.
+    #[napi(ts_return_type = "Promise<NativeResult>")]
+    pub fn matched_request<'env>(
+        &self,
+        env: &'env napi::Env,
+        text: String,
+        data: Uint32ArraySlice<'_>,
+        first_rows: u32,
+        first_bytes: u32,
+    ) -> napi::Result<PromiseRaw<'env, NativeResult>> {
+        let shared = self.get(false)?;
+        let request = input::read(&self.handles, &text, &data).map_err(err)?;
+        let pattern = request.pattern(0).map_err(err)?;
+        let first = first_batch(Some(first_rows), Some(first_bytes));
+        env.spawn_future(async move {
+            blocking(move || {
+                NativeResult::scan(sparkles::embed::quads_in(shared.ds.snapshot(), &pattern))
+                    .with_first(first)
+            })
+            .await
+        })
+    }
+    /// Insert (or remove) the one quad of a request in the binary form of `input.rs`, in
+    /// a transaction of its own that commits at once; whether the quad changed. The
+    /// request is read before the call returns. The transaction runs on the pool, after
+    /// the dataset's writer permit is free, with no transaction thread of its own.
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn write_one<'env>(
+        &self,
+        env: &'env napi::Env,
+        insert: bool,
+        text: String,
+        data: Uint32ArraySlice<'_>,
+        cancel: &Cancellation,
+    ) -> napi::Result<PromiseRaw<'env, bool>> {
+        let shared = self.get(true)?;
+        let request = input::read(&self.handles, &text, &data).map_err(err)?;
+        if request.rows != 1 {
+            return Err(invalid("expected one quad"));
+        }
+        let handles = self.handles.clone();
+        let flag = cancel.flag.clone();
+        env.spawn_future(async move {
+            let _permit = permit(shared.writers.clone(), &Value::Null, &flag).await?;
+            blocking(move || {
+                let epoch = handles.epoch();
+                let r = write_options(&Value::Null, flag).and_then(|opts| {
+                    shared.ds.transaction_receipt_with(opts, |tx| {
+                        if insert {
+                            request.insert(tx, epoch)
+                        } else {
+                            request.remove(tx, epoch)
+                        }
+                    })
+                });
+                match r {
+                    Ok((n, _)) => Ok(n > 0),
+                    Err(e) => {
+                        // the ids of terms the transaction added are gone with it
+                        handles.invalidate();
+                        Err(e)
+                    }
+                }
+            })
+            .await
+        })
+    }
     #[napi]
     pub async fn matched(
         &self,
@@ -982,6 +1067,32 @@ fn quad_pattern(v: &Value) -> sparkles::Result<QuadPattern> {
             Some(terms::term(&v[2])?)
         },
     })
+}
+
+/// Remove the quads that a match of `pattern` in `tx` gives; the number removed. Where
+/// the default graph reads as the union of the named graphs, a match of it gives each
+/// triple once, in the first graph that has it, and those are the quads removed, as when
+/// JavaScript removed each quad of the match.
+fn remove_matching(
+    tx: &mut sparkles::Transaction<'_>,
+    pattern: &QuadPattern,
+) -> sparkles::Result<u64> {
+    if matches!(pattern.graph, GraphMatch::Default) {
+        let snap = tx.snapshot();
+        if snap.union_default_graph {
+            let mut scan = sparkles::embed::quads_in(snap, pattern);
+            let mut matched = Vec::new();
+            while let Some(q) = scan.next_ids() {
+                matched.push(q?);
+            }
+            let mut n = 0;
+            for q in matched {
+                n += u64::from(tx.remove_ids(q)?);
+            }
+            return Ok(n);
+        }
+    }
+    tx.remove_matching(pattern)
 }
 
 /// The rows `query_result_row` gives for a result.
@@ -1183,6 +1294,46 @@ fn pull(
                 });
             }
             state.row += 1;
+            rows += 1;
+            continue;
+        }
+        // An eager SELECT result is a table of ids: each distinct id of a wire batch is
+        // decoded once, under the result's memory budget, and every other cell of it is
+        // the entry the table already has.
+        let eager_select = match &c.rows {
+            Rows::Query(r) if r.kind == QueryKind::Select => Some(&**r),
+            Rows::Collected(r) if r.result().kind == QueryKind::Select => Some(r.result()),
+            _ => None,
+        };
+        if let Some(r) = eager_select {
+            let view = r.table();
+            let pos = c.pos + rows;
+            if pos >= view.len() {
+                drained = true;
+                break;
+            }
+            width = view.width();
+            for column in 0..width {
+                let id = view.get(pos, column)?;
+                cells.push(if id.is_undef() {
+                    0
+                } else {
+                    let mut decode_failed = false;
+                    match table.keyed(id.0, || {
+                        r.term(id)
+                            .map(|term| term.map(|t| t.as_term().clone()))
+                            .inspect_err(|_| decode_failed = true)
+                    }) {
+                        Ok(entry) => entry,
+                        Err(e) => {
+                            if !decode_failed {
+                                close_cursor_for_wire_error(&mut lock, statistics);
+                            }
+                            return Err(e);
+                        }
+                    }
+                });
+            }
             rows += 1;
             continue;
         }
@@ -1707,7 +1858,7 @@ impl NativeTransaction {
             if insert {
                 request.insert(tx, epoch)
             } else {
-                request.remove(tx)
+                request.remove(tx, epoch)
             }
         };
         let poisoned = self.poisoned.clone();
@@ -1865,6 +2016,67 @@ impl NativeTransaction {
                 })
         })
         .await
+    }
+    /// `matched` for a pattern in the binary form of `input.rs`, which is read before the
+    /// call returns.
+    #[napi(ts_return_type = "Promise<NativeResult>")]
+    pub fn matched_request<'env>(
+        &self,
+        env: &'env napi::Env,
+        text: String,
+        data: Uint32ArraySlice<'_>,
+        first_rows: u32,
+        first_bytes: u32,
+    ) -> napi::Result<PromiseRaw<'env, NativeResult>> {
+        let request = input::read(&self.handles, &text, &data).map_err(err)?;
+        let pattern = request.pattern(0).map_err(err)?;
+        let first = first_batch(Some(first_rows), Some(first_bytes));
+        let worker = self.inner.clone();
+        env.spawn_future(async move {
+            blocking(move || {
+                let worker = worker.lock();
+                worker
+                    .as_ref()
+                    .ok_or_else(|| EngineError::invalid("transaction ended"))?
+                    .run(move |tx| {
+                        NativeResult::scan(sparkles::embed::quads_in(tx.snapshot(), &pattern))
+                            .with_first(first)
+                    })
+            })
+            .await
+        })
+    }
+    /// Remove every quad that matches a pattern in the binary form of `input.rs`, in one
+    /// request; the number removed, as decimal text. The request is read before the call
+    /// returns. A failure aborts the transaction, as a failed write does.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn remove_matching<'env>(
+        &self,
+        env: &'env napi::Env,
+        text: String,
+        data: Uint32ArraySlice<'_>,
+    ) -> napi::Result<PromiseRaw<'env, String>> {
+        if self.poisoned.load(Ordering::Relaxed) {
+            return Err(invalid("transaction was aborted by an earlier failure"));
+        }
+        let request = input::read(&self.handles, &text, &data).map_err(err)?;
+        let pattern = request.pattern(0).map_err(err)?;
+        let worker = self.inner.clone();
+        let poisoned = self.poisoned.clone();
+        env.spawn_future(async move {
+            let r = blocking(move || {
+                let worker = worker.lock();
+                worker
+                    .as_ref()
+                    .ok_or_else(|| EngineError::invalid("transaction ended"))?
+                    .run(move |tx| remove_matching(tx, &pattern).map(|n| n.to_string()))
+            })
+            .await;
+            if r.is_err() {
+                poisoned.store(true, Ordering::Relaxed);
+            }
+            r
+        })
     }
     #[napi]
     pub fn end<'env>(

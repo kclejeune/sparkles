@@ -251,6 +251,8 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
   /** `next()` calls queued or running, which a ready item must not overtake */
   private busy = 0;
   private names: string[] = [];
+  /** the position of each variable name, shared by the rows when there are many names */
+  private index?: Map<string, number>;
   /** the next batch, requested once half of the current one has been consumed */
   private prefetched?: Promise<T[] | null>;
   private exhausted = false;
@@ -270,6 +272,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     this.type = info.type;
     this.variables = (info.variables ?? []).map(factory.variable!);
     this.names = this.variables.map((v) => v.value);
+    if (this.names.length > 4) this.index = new Map(this.names.map((name, i) => [name, i]));
     this.size = info.size;
     this.timing = info.timing;
     this.plan = info.plan;
@@ -314,8 +317,9 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     let cell = 4 + 4 * entries;
     if (this.type === 'bindings') {
       const names = this.names;
+      const index = this.index;
       for (let r = 0; r < rows; r++, cell += width)
-        out[r] = new LazyBindings(names, data, decode, cell) as T;
+        out[r] = new LazyBindings(names, data, decode, cell, index) as T;
       return out;
     }
     // a quad is four cells, subject, predicate, object and graph, each a term of the batch
@@ -426,8 +430,20 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
   }
   async toArray() {
     const result: T[] = [];
-    for await (const value of this) result.push(value);
-    return result;
+    while (true) {
+      // The items of a decoded batch are taken at once, so that a batch costs one wait
+      // for the next rather than a promise per item. `next()` then fetches the next
+      // batch, keeping its order with calls made elsewhere and its abort and close checks.
+      if (this.busy === 0 && !this.closed && !this.options.signal?.aborted) {
+        const batch = this.batch;
+        for (let i = this.position; i < batch.length; i++) result.push(batch[i]);
+        this.batch = [];
+        this.position = 0;
+      }
+      const step = await this.next();
+      if (step.done) return result;
+      result.push(step.value);
+    }
   }
   toStream(): Readable {
     return Readable.from(this);
@@ -842,16 +858,10 @@ export class Dataset extends Queryable {
         completed(() => ds.addAll(stream as unknown as AsyncIterable<RDF.Quad>)),
       remove: (stream: RDF.Stream) =>
         completed(() =>
-          ds.transaction(async (tx) => {
-            for await (const q of stream as unknown as AsyncIterable<RDF.Quad>) await tx.delete(q);
-          }),
+          ds.transaction((tx) => tx.deleteAll(stream as unknown as AsyncIterable<RDF.Quad>)),
         ),
       removeMatches: (s, p, o, g) =>
-        completed(() =>
-          ds.transaction(async (tx) => {
-            for await (const q of tx.match(s, p, o, g)) await tx.delete(q);
-          }),
-        ),
+        completed(() => ds.transaction((tx) => tx.removeMatching(s, p, o, g))),
       deleteGraph: (graph) =>
         completed(() =>
           ds.clearGraph(typeof graph === 'string' ? factory.namedNode(graph) : graph),
@@ -1120,9 +1130,15 @@ export class Dataset extends Queryable {
     o?: RDF.Term | null,
     g?: RDF.Term | null,
   ): Promise<QuadsResult> {
-    return this.run<NativeResult>({}, () =>
-      this.handle.matched(pattern(s, p, o, g), defaults.batchSize, defaults.batchBytes),
-    ).then((handle) => this.result(handle, {}, scanInfo) as QuadsResult);
+    return this.run<NativeResult>({}, () => {
+      const { text, data } = this.terms.pattern(s, p, o, g);
+      try {
+        return this.handle.matchedRequest(text, data, defaults.batchSize, defaults.batchBytes);
+      } catch (e) {
+        this.terms.forget();
+        throw e;
+      }
+    }).then((handle) => this.result(handle, {}, scanInfo) as QuadsResult);
   }
   has(quad: RDF.Quad): Promise<boolean> {
     if (this.path === null) {
@@ -1186,13 +1202,39 @@ export class Dataset extends Queryable {
       return true;
     return false;
   }
-  async add(quad: RDF.Quad) {
-    const { value } = await this.transaction(async (tx) => tx.add(quad));
-    return value;
+  add(quad: RDF.Quad): Promise<boolean> {
+    return this.writeOne(true, quad);
   }
-  async delete(quad: RDF.Quad) {
-    const { value } = await this.transaction(async (tx) => tx.delete(quad));
-    return value;
+  delete(quad: RDF.Quad): Promise<boolean> {
+    return this.writeOne(false, quad);
+  }
+  /**
+   * Insert or remove one quad in a transaction of its own, which the addon runs and
+   * commits in one call. A quad that does not encode, such as one with a literal
+   * predicate, takes the general transaction path, which reports it as before.
+   */
+  private writeOne(insert: boolean, quad: RDF.Quad): Promise<boolean> {
+    let request: { text: string; data: Uint32Array };
+    try {
+      this.check(true);
+      request = this.terms.encodeQuad(quad);
+    } catch {
+      return this.transaction(async (tx) => (insert ? tx.add(quad) : tx.delete(quad))).then(
+        ({ value }) => value,
+      );
+    }
+    return this.run(
+      {},
+      (cancel) => {
+        try {
+          return this.handle.writeOne(insert, request.text, request.data, cancel);
+        } catch (e) {
+          this.terms.forget();
+          throw e;
+        }
+      },
+      true,
+    );
   }
   async addAll(quads: Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>, options: UpdateOptions = {}) {
     return this.transaction((tx) => tx.addAll(quads), options).then(({ value, receipt }) => ({
@@ -1202,33 +1244,28 @@ export class Dataset extends Queryable {
   }
   async replace(quads: Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>, options: UpdateOptions = {}) {
     const { value, receipt } = await this.transaction(async (tx) => {
-      let deleted = 0n;
-      for await (const q of tx.match()) if (await tx.delete(q)) deleted++;
+      const deleted = await tx.removeMatching();
       const inserted = await tx.addAll(quads);
       return { inserted, deleted };
     }, options);
     return { ...value, receipt };
   }
   async clearGraph(graph: RDF.Term) {
-    let deleted = 0n;
-    const { receipt } = await this.transaction(async (tx) => {
-      for await (const q of tx.match(null, null, null, graph)) if (await tx.delete(q)) deleted++;
-    });
+    const { value: deleted, receipt } = await this.transaction((tx) =>
+      tx.removeMatching(null, null, null, graph),
+    );
     return { deleted, receipt };
   }
   async clear() {
-    let deleted = 0n;
-    const { receipt } = await this.transaction(async (tx) => {
-      for await (const q of tx.match()) if (await tx.delete(q)) deleted++;
-    });
+    const { value: deleted, receipt } = await this.transaction((tx) => tx.removeMatching());
     return { deleted, receipt };
   }
-  async graphs() {
-    const result = new Map<string, RDF.Term>();
-    for await (const q of this.match())
-      if (q.graph.termType !== 'DefaultGraph')
-        result.set(q.graph.termType + '\0' + q.graph.value, q.graph);
-    return [...result.values()];
+  async graphs(): Promise<RDF.Term[]> {
+    const { text, data } = await this.run<NativeBatch>({}, () => this.handle.graphNames());
+    const decode = wireTerms(text, data);
+    const out: RDF.Term[] = new Array(data[1]);
+    for (let r = 0, cell = 4 + 4 * data[0]; r < data[1]; r++, cell++) out[r] = decode(data[cell]);
+    return out;
   }
   async beginTransaction(options: UpdateOptions = {}): Promise<Transaction> {
     if (options.dryRun)
@@ -1281,6 +1318,21 @@ export class Dataset extends Queryable {
       toGraph: options.toGraph?.value,
     });
     const progress = makeProgress(options.onProgress);
+    if (typeof input === 'string' || input instanceof Uint8Array) {
+      // Input held whole goes to the store's loader in one call, as a file does.
+      try {
+        const result = JSON.parse(
+          await this.run<string>(
+            options,
+            (cancel) => this.handle.loadBuffer(input, json, cancel, progress.callback),
+            true,
+          ),
+        );
+        return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
+      } finally {
+        progress.stop();
+      }
+    }
     try {
       return await this.run(
         options,
@@ -1901,6 +1953,50 @@ export class Transaction extends Queryable {
     if (batch.length) inserted += await this.write(true, batch);
     return BigInt(inserted);
   }
+  /**
+   * Remove the quads of an array, an iterable or an async iterable, in requests of up to
+   * 4096 quads; the number that were there.
+   */
+  async deleteAll(quads: Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>) {
+    let deleted = 0;
+    if (Array.isArray(quads)) {
+      for (let i = 0; i < quads.length; i += ADD_BATCH)
+        deleted += await this.write(false, quads.slice(i, i + ADD_BATCH));
+      return BigInt(deleted);
+    }
+    let batch: RDF.Quad[] = [];
+    for await (const q of quads) {
+      batch.push(q);
+      if (batch.length >= ADD_BATCH) {
+        deleted += await this.write(false, batch);
+        batch = [];
+      }
+    }
+    if (batch.length) deleted += await this.write(false, batch);
+    return BigInt(deleted);
+  }
+  /**
+   * Remove every quad that a match of the pattern gives, in one request; the number
+   * removed. Missing terms match any.
+   */
+  async removeMatching(
+    s?: RDF.Term | null,
+    p?: RDF.Term | null,
+    o?: RDF.Term | null,
+    g?: RDF.Term | null,
+  ): Promise<bigint> {
+    const removed = await this.call<string>({}, () => {
+      const terms = this.ds.terms;
+      const { text, data } = terms.pattern(s, p, o, g);
+      try {
+        return this.handle.removeMatching(text, data);
+      } catch (e) {
+        terms.forget();
+        throw e;
+      }
+    });
+    return BigInt(removed);
+  }
   add(quad: RDF.Quad): Promise<boolean> {
     return this.writeOne(true, quad);
   }
@@ -1909,9 +2005,16 @@ export class Transaction extends Queryable {
   }
   match(s?: RDF.Term | null, p?: RDF.Term | null, o?: RDF.Term | null, g?: RDF.Term | null) {
     return deferredQuads(
-      this.call<NativeResult>({}, () =>
-        this.handle.matched(pattern(s, p, o, g), defaults.batchSize, defaults.batchBytes),
-      ).then((handle) => this.result(handle, {}, scanInfo) as QuadsResult),
+      this.call<NativeResult>({}, () => {
+        const terms = this.ds.terms;
+        const { text, data } = terms.pattern(s, p, o, g);
+        try {
+          return this.handle.matchedRequest(text, data, defaults.batchSize, defaults.batchBytes);
+        } catch (e) {
+          terms.forget();
+          throw e;
+        }
+      }).then((handle) => this.result(handle, {}, scanInfo) as QuadsResult),
     );
   }
   async commit(): Promise<CommitReceipt> {
