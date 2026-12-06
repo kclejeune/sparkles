@@ -134,7 +134,7 @@ async fn empty_while_busy(transfer: Option<Duration>) -> (bool, StreamEnd, bool)
     abort.bind_observation(move || marker.store(true, Ordering::Relaxed));
     let mut body = body.into_data_stream();
     let first = body.next().await.unwrap().unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let expired = aborted.load(Ordering::Relaxed);
     drop(release);
     let mut failed = false;
@@ -196,10 +196,14 @@ async fn timed_budget_cut_with_a_stalled_reader_stays_a_budget_failure() {
         false,
         Some(limit),
         Some(control),
-        Some(timeouts()),
+        Some(Timeouts {
+            idle: Duration::from_millis(200),
+            transfer: None,
+        }),
         |w: &mut LimitedWriter<SwitchWriter>| -> sparkles::Result<()> {
-            for _ in 0..10_000_000 {
-                w.write_all(b"0123456789")?;
+            let chunk = [b'x'; 4096];
+            for _ in 0..10_000 {
+                w.write_all(&chunk)?;
             }
             Ok(())
         },

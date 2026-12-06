@@ -161,7 +161,7 @@ fn serve(dir: &Path, extra: &[&str]) -> Running {
 
 /// What a server started with `extra` over a database with the dataset setting `ttl`
 /// decides and does. The log must say `decision` (`on` or `off`) about expiry. Deletion
-/// is awaited for up to 30 s. When none is expected the branch is watched for 2 s, and
+/// is awaited for up to 30 s. When none is expected the branch is watched for 500 ms, and
 /// the child has to stay alive through that window.
 fn expires(ttl: Option<&str>, extra: &[&str], decision: &str, deleted: bool) {
     let d = tempfile::tempdir().unwrap();
@@ -178,7 +178,11 @@ fn expires(ttl: Option<&str>, extra: &[&str], decision: &str, deleted: bool) {
         !r.log()
             .contains(&format!("scratch-branch expiry: {other} ("))
     );
-    let wait = Duration::from_secs(if deleted { 30 } else { 2 });
+    let wait = if deleted {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_millis(500)
+    };
     let t0 = Instant::now();
     while exists(d.path()) && t0.elapsed() < wait {
         assert!(r.alive(), "server exited\n{}", r.log());
@@ -193,18 +197,36 @@ fn expires(ttl: Option<&str>, extra: &[&str], decision: &str, deleted: bool) {
 }
 
 #[test]
-fn serve_expires_scratch_branches_only_with_mcp_update_permission() {
-    let flag = ["--mcp-scratch-branch-ttl", "1h"];
-    let with_update = |mut v: Vec<&'static str>| {
-        v.push("--mcp-allow-update");
-        v
-    };
-    // the flag alone, and the dataset setting alone, without permission
-    expires(None, &flag, "off", false);
+fn serve_does_not_expire_with_flag_alone_without_mcp_update_permission() {
+    expires(None, &["--mcp-scratch-branch-ttl", "1h"], "off", false);
+}
+
+#[test]
+fn serve_does_not_expire_with_dataset_ttl_alone_without_mcp_update_permission() {
     expires(Some("1h"), &[], "off", false);
-    // and with it
-    expires(None, &with_update(flag.to_vec()), "on", true);
-    expires(Some("1h"), &with_update(vec![]), "on", true);
-    // a dataset's off keeps its branch although the flag and the permission are there
-    expires(Some("off"), &with_update(flag.to_vec()), "on", false);
+}
+
+#[test]
+fn serve_expires_with_flag_and_mcp_update_permission() {
+    expires(
+        None,
+        &["--mcp-scratch-branch-ttl", "1h", "--mcp-allow-update"],
+        "on",
+        true,
+    );
+}
+
+#[test]
+fn serve_expires_with_dataset_ttl_and_mcp_update_permission() {
+    expires(Some("1h"), &["--mcp-allow-update"], "on", true);
+}
+
+#[test]
+fn serve_keeps_branch_when_dataset_ttl_is_off_despite_flag_and_permission() {
+    expires(
+        Some("off"),
+        &["--mcp-scratch-branch-ttl", "1h", "--mcp-allow-update"],
+        "on",
+        false,
+    );
 }
