@@ -1231,7 +1231,63 @@ pub fn pairs(
                     .map(|chunk| {
                         let mut st = SearchStats::default();
                         let out_charge = ctx.charge(0)?;
-                        let mut out = Vec::new();
+                        let mut out: Vec<Pair> = Vec::new();
+                        let mut out_charged = 0u64;
+                        let mut local_cands = 0u64;
+                        let mut outer_seen = 0usize;
+                        if !has_complex {
+                            for &o in chunk {
+                                let it = &outer[o];
+                                let found = tree.search(&windows(test, it.bbox84), &mut st.nodes);
+                                if found.is_empty() {
+                                    continue;
+                                }
+                                let n = found.len() as u64;
+                                st.candidates += n;
+                                local_cands += n;
+                                outer_seen += 1;
+                                if outer_seen.is_multiple_of(64) || local_cands >= 4096 {
+                                    budget.add(local_cands)?;
+                                    local_cands = 0;
+                                }
+                                for c in found {
+                                    let other = &inner[ib[c as usize]];
+                                    st.refined += 1;
+                                    if st.refined.is_multiple_of(CHECK_TESTS) {
+                                        ctx.check()?;
+                                    }
+                                    let (ok, skipped) = if left_outer {
+                                        exact.holds(&it.geom, &other.geom)
+                                    } else {
+                                        exact.holds(&other.geom, &it.geom)
+                                    };
+                                    st.approx_skipped += u64::from(skipped);
+                                    if ok {
+                                        let pair = if left_outer {
+                                            (it.row, other.row)
+                                        } else {
+                                            (other.row, it.row)
+                                        };
+                                        if out.len() == out.capacity() {
+                                            let next_cap = out.capacity().saturating_mul(2).max(16);
+                                            let want = (next_cap as u64)
+                                                .saturating_mul(std::mem::size_of::<Pair>() as u64);
+                                            if want > out_charged {
+                                                out_charge.add(want - out_charged)?;
+                                                out_charged = want;
+                                            }
+                                            out.reserve(next_cap - out.len());
+                                        }
+                                        out.push(pair);
+                                    }
+                                }
+                            }
+                            if local_cands > 0 {
+                                budget.add(local_cands)?;
+                            }
+                            st.matched = out.len() as u64;
+                            return Ok((out, out_charge, st));
+                        }
                         let prep_charge = ctx.charge(0)?;
                         let mut prep_charged = 0u64;
                         let mut cache = PreparedCache::for_worker(ctx, workers);
@@ -1241,8 +1297,14 @@ pub fn pairs(
                             if found.is_empty() {
                                 continue;
                             }
-                            st.candidates += found.len() as u64;
-                            budget.add(found.len() as u64)?;
+                            let n = found.len() as u64;
+                            st.candidates += n;
+                            local_cands += n;
+                            outer_seen += 1;
+                            if outer_seen.is_multiple_of(64) || local_cands >= 4096 {
+                                budget.add(local_cands)?;
+                                local_cands = 0;
+                            }
                             let hint_outer = exact.prepares()
                                 && found.len() >= PREPARE_ABOVE
                                 && it.geom.vertices >= PREPARE_MIN_VERTICES;
@@ -1286,6 +1348,9 @@ pub fn pairs(
                                     )?;
                                 }
                             }
+                        }
+                        if local_cands > 0 {
+                            budget.add(local_cands)?;
                         }
                         st.matched = out.len() as u64;
                         drop(cache);

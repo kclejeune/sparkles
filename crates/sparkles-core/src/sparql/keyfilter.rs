@@ -680,17 +680,33 @@ impl BoundKeyFilter<'_> {
             Ok::<(), crate::error::Error>(())
         };
         if let Some(bp) = block_pf {
+            let uncompressed = bp.fsst_split.is_none();
             let mut blocks_checked = 0usize;
+            let mut blocks_skipped = 0usize;
+            let mut active = true;
             let mut bytes_since_check = 0usize;
             let mut poll = || ctx.check();
             vocab.get_sorted_checked_filtered(
                 payloads,
                 |b, raw| {
+                    if !active {
+                        return Ok(true);
+                    }
                     if blocks_checked.is_multiple_of(256) {
                         poll()?;
                     }
                     blocks_checked += 1;
-                    bp.may_match_block_checked(b, raw, &mut bytes_since_check, &mut poll)
+                    let may =
+                        bp.may_match_block_checked(b, raw, &mut bytes_since_check, &mut poll)?;
+                    if !may {
+                        blocks_skipped += 1;
+                    } else if uncompressed && blocks_checked == 16 && blocks_skipped == 0 {
+                        // On uncompressed front-coded blocks, if the first 16 blocks all pass
+                        // the single-byte raw checks, skip redundant pre-scans for the rest
+                        // of this payload slice and decode directly.
+                        active = false;
+                    }
+                    Ok(may)
                 },
                 reserve,
                 on_key,
