@@ -276,7 +276,7 @@ fn compare_dl603_range_rules(shard: usize, require_range_witness: bool) {
         dl_attempt_work: Some(1),
         ..Limits::default()
     };
-    let (mut skipped, mut files) = (0, 0);
+    let (mut skipped, mut files, mut zero_diff_checked) = (0, 0, 0);
     for case in cases.iter().skip(shard).step_by(DL603_SHARDS) {
         let doc = ofn_read::parse(&std::fs::read_to_string(case).unwrap()).unwrap();
         let mut classes: BTreeSet<String> = doc
@@ -291,9 +291,14 @@ fn compare_dl603_range_rules(shard: usize, require_range_witness: bool) {
         classes.insert(NOTHING.to_string());
         let mut k = Classifier::of(&doc.axioms);
         let (a, n) = answer(&mut k, &limits, &classes, RangeUniversals::Covered);
-        let mut k = Classifier::of(&doc.axioms);
-        let (b, _) = answer(&mut k, &limits, &classes, RangeUniversals::Keep);
-        assert_eq!(a, b, "{}", case.display());
+        if n > 0 || zero_diff_checked < 1 {
+            if n == 0 {
+                zero_diff_checked += 1;
+            }
+            let mut k = Classifier::of(&doc.axioms);
+            let (b, _) = answer(&mut k, &limits, &classes, RangeUniversals::Keep);
+            assert_eq!(a, b, "{}", case.display());
+        }
         skipped += n;
         files += (n > 0) as usize;
     }

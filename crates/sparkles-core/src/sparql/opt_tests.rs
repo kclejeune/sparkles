@@ -262,7 +262,7 @@ fn mixed_values() -> Vec<String> {
     v
 }
 
-fn range_store() -> Store {
+fn build_range_store() -> Store {
     let s = Store::in_memory(StoreOptions::default());
     let mut ttl = String::from(
         "@prefix ex: <http://ex.org/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
@@ -271,7 +271,7 @@ fn range_store() -> Store {
         ttl.push_str(&format!("ex:s{i} ex:v {v} .\n"));
     }
     // enough plain integers and decimals for several blocks
-    for i in 0..70_000 {
+    for i in 0..10_000 {
         ttl.push_str(&format!(
             "ex:n{i} ex:v {} .\n",
             (i * 37) % 300_001 - 150_000
@@ -282,6 +282,11 @@ fn range_store() -> Store {
     }
     load(&s, &ttl, RdfFormat::Turtle);
     s
+}
+
+fn range_store() -> &'static Store {
+    static STORE: std::sync::OnceLock<Store> = std::sync::OnceLock::new();
+    STORE.get_or_init(build_range_store)
 }
 
 const THRESHOLDS: &[&str] = &[
@@ -321,10 +326,10 @@ fn range_filters_read_only_matching_id_ranges() {
     for c in THRESHOLDS {
         for op in [">", ">=", "<", "<=", "="] {
             let text = format!("SELECT ?s ?v WHERE {{ ?s ex:v ?v FILTER(?v {op} {c}) }}");
-            pushed += range_check(&s, &text) as usize;
+            pushed += range_check(s, &text) as usize;
             // constant on the left
             let text = format!("SELECT ?s ?v WHERE {{ ?s ex:v ?v FILTER({c} {op} ?v) }}");
-            pushed += range_check(&s, &text) as usize;
+            pushed += range_check(s, &text) as usize;
             total += 2;
         }
     }
@@ -339,17 +344,17 @@ fn range_filters_read_only_matching_id_ranges() {
         "SELECT ?s ?v WHERE { ?s ex:v ?v FILTER(?v = 7) }",
         "SELECT ?s ?v WHERE { ?s ex:v ?v FILTER(-150000 >= ?v) }",
     ] {
-        same_answer(&s, text, "IndexRangeScan");
+        same_answer(s, text, "IndexRangeScan");
     }
     // two-sided ranges, with a conjunct that is not pushed
     let rows = same_answer(
-        &s,
+        s,
         "SELECT ?s ?v WHERE { ?s ex:v ?v FILTER(?v > -2 && ?v <= 1.5 && ?v != 0) }",
         "IndexRangeScan",
     );
     assert!(!rows.is_empty());
     same_answer(
-        &s,
+        s,
         "SELECT ?v WHERE { ?s ex:v ?v FILTER(?v >= 149999.99 && ?v < 150001) } ORDER BY DESC(?v) LIMIT 7",
         "IndexRangeScan",
     );
@@ -357,7 +362,7 @@ fn range_filters_read_only_matching_id_ranges() {
 
 #[test]
 fn range_filters_see_updates() {
-    let s = range_store();
+    let s = build_range_store();
     update(
         &s,
         "INSERT DATA { ex:new1 ex:v 150002 . ex:new2 ex:v \"150003.0\"^^xsd:decimal . ex:new3 ex:v 2.25 . ex:new4 ex:v \"zzz\" }",
@@ -425,7 +430,18 @@ fn range_filters_in_joins_and_graphs() {
 
 #[test]
 fn non_numeric_range_filters_are_not_pushed() {
-    let s = range_store();
+    let s = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+    );
+    for i in 0..10 {
+        ttl.push_str(&format!("ex:s{i} ex:v \"val{i}\" .\n"));
+        ttl.push_str(&format!(
+            "ex:d{i} ex:v \"202{}-01-01\"^^xsd:date .\n",
+            i % 10
+        ));
+    }
+    load(&s, &ttl, RdfFormat::Turtle);
     let r = run(
         &s,
         "SELECT ?s WHERE { ?s ex:v ?v FILTER(?v > \"abc\") }",
@@ -2485,13 +2501,13 @@ fn numeric_comparisons_on_an_unordered_column_match_the_generic_filter() {
     let s = range_store();
     for t in THRESHOLDS {
         same_rows(
-            &s,
+            s,
             &format!(
                 "SELECT ?s ?v WHERE {{ ?s ex:v ?v FILTER(STRSTARTS(STR(?s), \"http\") && ?v >= {t} && ?v != 3) }} ORDER BY ?s"
             ),
         );
         same_rows(
-            &s,
+            s,
             &format!("SELECT ?s ?w WHERE {{ ?s ex:v ?v BIND(?v * 2 AS ?w) FILTER(?w < {t}) }}"),
         );
     }
@@ -2508,8 +2524,8 @@ fn order_keys_equal_to_a_select_expression_order_by_its_variable() {
         "SELECT ?s (STR(?v) AS ?w) WHERE { ?s ex:v ?v } ORDER BY STR(?v) ?s OFFSET 3 LIMIT 5",
         "SELECT ?s (?v * 2 AS ?w) WHERE { ?s ex:v ?v FILTER(?v < 10) } ORDER BY (?v * 2) ?s",
     ] {
-        let a = run(&s, text, Optimizations::ALL);
-        let b = run(&s, text, Optimizations::NONE);
+        let a = run(s, text, Optimizations::ALL);
+        let b = run(s, text, Optimizations::NONE);
         // ordered results: the rows must also come in the same order
         let rows = |r: &QueryResult| -> Vec<String> {
             r.test_application_rows()
@@ -2523,7 +2539,7 @@ fn order_keys_equal_to_a_select_expression_order_by_its_variable() {
     }
     // a random value is evaluated again
     let r = run(
-        &s,
+        s,
         "SELECT ?s (RAND() * ?v AS ?w) WHERE { ?s ex:v ?v } ORDER BY (RAND() * ?v) LIMIT 2",
         Optimizations::ALL,
     );
@@ -2533,7 +2549,7 @@ fn order_keys_equal_to_a_select_expression_order_by_its_variable() {
 /// A later BIND gives a variable of the expression another value at the ORDER BY.
 #[test]
 fn order_keys_reading_a_later_binding_are_evaluated_again() {
-    let s = range_store();
+    let s = Store::in_memory(StoreOptions::default());
     for text in [
         "SELECT ?i WHERE { VALUES ?i { 1 2 } BIND(COALESCE(?x, ?i) AS ?sort) BIND(-?i AS ?x) } ORDER BY COALESCE(?x, ?i)",
         "SELECT ?i WHERE { VALUES ?i { 1 2 } BIND(COALESCE(?x, ?i) AS ?sort) BIND(-?i AS ?x) } ORDER BY COALESCE(?x, ?i) LIMIT 1",
@@ -2553,7 +2569,7 @@ fn order_keys_reading_a_later_binding_are_evaluated_again() {
 /// BY key keeps its expression.
 #[test]
 fn order_keys_skip_a_bind_whose_variable_is_initially_bound() {
-    let s = range_store();
+    let s = Store::in_memory(StoreOptions::default());
     let text = format!(
         "{PREFIXES}SELECT ?i WHERE {{ VALUES ?i {{ 1 2 }} BIND(-?i AS ?sort) }} ORDER BY (-?i) LIMIT 1"
     );

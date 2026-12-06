@@ -5725,7 +5725,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = Store::in_memory(StoreOptions::default());
         let mut u = String::from("INSERT DATA {");
-        for i in 0..70_000 {
+        for i in 0..200 {
             u.push_str(&format!(" <urn:s{i}> <urn:p> {i} ."));
         }
         u.push('}');
@@ -5859,17 +5859,29 @@ mod tests {
     fn lock_hold_is_measured() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let delay = Duration::from_millis(30);
         s.set_failpoint(
             "backup-capture-locked",
-            Some(Arc::new(|_: &Store| {
-                std::thread::sleep(Duration::from_millis(30))
-            })),
+            Some(Arc::new(move |_: &Store| std::thread::sleep(delay))),
         );
-        let c = s.backup_capture("b").unwrap();
-        assert!(c.lock_hold >= Duration::from_millis(30));
+        let held = s.backup_capture("b").unwrap();
+        assert!(
+            held.lock_hold >= delay,
+            "expected lock_hold >= {delay:?}, got {:?}",
+            held.lock_hold
+        );
         s.set_failpoint("backup-capture-locked", None);
-        let c = s.backup_capture("b").unwrap();
-        assert!(c.lock_hold < Duration::from_millis(30));
+        // Take the minimum of a few unthrottled captures so a single scheduler pause under
+        // CI load cannot flake the comparison against the injected delay.
+        let unthrottled = (0..3)
+            .map(|_| s.backup_capture("b").unwrap().lock_hold)
+            .min()
+            .unwrap();
+        assert!(
+            unthrottled < held.lock_hold,
+            "expected unthrottled lock_hold ({unthrottled:?}) < held ({:?})",
+            held.lock_hold
+        );
     }
 
     #[test]

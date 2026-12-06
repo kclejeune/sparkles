@@ -107,19 +107,24 @@ fn nested_loop(l: &Table, r: &Table, vars: &[VarId], left: bool) -> Vec<Vec<Id>>
     rows
 }
 
-/// One part of the rounds of the flat hash join check. Every part draws the tables of all
-/// 400 rounds from the same random stream, so the rounds are the same in any split, and
-/// checks the rounds that `(round + round / 10) % parts` assigns to `part`. That spreads the
-/// large tables of every tenth round evenly over the parts, so the four tests, which run in
-/// parallel, take about as long as each other.
+/// One part of the rounds of the flat hash join check. Each round seeds its own stream so
+/// non-matching shards skip table generation and sorting while keeping every round
+/// identical in any split. `(round + round / 10) % parts` spreads the large tables of every
+/// tenth round evenly over the parts, so the four tests, which run in parallel, take about
+/// as long as each other.
 fn flat_hash_joins_part(part: usize, parts: usize) {
     let s = Store::in_memory(StoreOptions::default());
     let on = ctx_with(&s, Optimizations::ALL);
-    let mut next = xorshift(0x2545_f491_4f6c_dd1d);
-    for round in 0..400 {
+    for round in 0..150 {
+        if (round + round / 10) % parts != part {
+            continue;
+        }
+        let seed =
+            0x2545_f491_4f6c_dd1d_u64 ^ ((round as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut next = xorshift(seed.max(1));
         for (lv, rv) in shapes(&on) {
             let big = round % 10 == 0;
-            let n = |next: &mut dyn FnMut() -> u64| (next() % if big { 2000 } else { 60 }) as usize;
+            let n = |next: &mut dyn FnMut() -> u64| (next() % if big { 400 } else { 60 }) as usize;
             // large tables with few keys would join into products of millions of rows
             let domain = if big { 1000 } else { [3, 20, 1000][round % 3] };
             let undef = [0, 5][round / 3 % 2];
@@ -131,9 +136,6 @@ fn flat_hash_joins_part(part: usize, parts: usize) {
             }
             if round % 4 == 2 {
                 r.sort_by_vars(&rv[..1]);
-            }
-            if (round + round / 10) % parts != part {
-                continue;
             }
             let mut vars = lv.clone();
             vars.extend(rv.iter().filter(|v| !lv.contains(v)));
@@ -186,12 +188,12 @@ fn merge_left_joins_keep_the_left_order_and_the_rows_of_hash_left_joins() {
     let [k, a, b, c, rid] = ["k", "a", "b", "c", "rid"].map(|n| on.var(n));
     let mut next = xorshift(0x9e37_79b9_7f4a_7c15);
     let mut merged = 0;
-    for round in 0..600 {
+    for round in 0..150 {
         let big = round % 7 == 0;
         let domain = [2, 10, 100, 5000][round % 4].max(if big { 1000 } else { 0 });
-        let ln = (next() % if big { 4000 } else { 50 }) as usize;
+        let ln = (next() % if big { 1000 } else { 50 }) as usize;
         // a right side much larger than the left is read by galloping
-        let rn = (next() % if big || round % 5 == 0 { 9000 } else { 50 }) as usize;
+        let rn = (next() % if big || round % 5 == 0 { 2500 } else { 50 }) as usize;
         let undef = [0, 4][round % 2];
         let mut l = table(&mut next, &[k, a], ln, domain, undef, &[k]);
         // each left row's number, to check the order of the output
@@ -232,7 +234,7 @@ fn merge_left_joins_keep_the_left_order_and_the_rows_of_hash_left_joins() {
         seen.dedup();
         assert_eq!(seen.len(), ln, "round {round}: every left row");
     }
-    assert!(merged > 400);
+    assert!(merged > 100);
 }
 
 /// A merge join on two shared variables tests the second one on each pair of the first

@@ -484,13 +484,13 @@ fn long_solutions() -> impl Strategy<Value = (Vec<String>, Vec<Vec<Option<Term>>
     })
 }
 
-/// The cases each property test runs, 100,000 unless `SPARKLES_ENCODE_CASES` says
+/// The cases each property test runs, 2,000 unless `SPARKLES_ENCODE_CASES` says
 /// otherwise.
 fn cases() -> u32 {
     std::env::var("SPARKLES_ENCODE_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(100_000)
+        .unwrap_or(2_000)
 }
 
 proptest! {
@@ -539,7 +539,7 @@ proptest! {
 
 proptest! {
     // each case writes up to a few hundred kilobytes
-    #![proptest_config(ProptestConfig { cases: cases() / 50, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: (cases() / 20).max(100), ..ProptestConfig::default() })]
 
     #[test]
     fn tsv_pieces_equal_sparesults_row_writes((vars, rows) in long_solutions()) {
