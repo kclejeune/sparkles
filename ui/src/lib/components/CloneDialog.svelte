@@ -130,7 +130,11 @@
       </label>
     {/if}
     <details class="disclosure" bind:open={advanced}>
-      <summary>Graphs and index files</summary>
+      <summary
+        >Graphs and index files{#if noGraphs}<span class="disclosure-error">
+            · choose at least one graph</span
+          >{/if}</summary
+      >
       <div class="disclosure-body">
         <fieldset>
           <legend>Graphs</legend>

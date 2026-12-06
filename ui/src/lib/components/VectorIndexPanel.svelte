@@ -294,6 +294,17 @@
   const indexName = $derived(editing?.name ?? (form.name.trim() || namePlaceholder));
   const checked = $derived(indexConfig({ ...form, name: indexName }, prefixes));
   const errors = $derived<IndexFormErrors>(touched ? (checked.errors ?? {}) : {});
+  /** A field behind the disclosure is wrong (after a submit attempt). */
+  const advancedInvalid = $derived(
+    !!(
+      errors.model ||
+      errors.m ||
+      errors.efConstruction ||
+      errors.efSearch ||
+      errors.exactThreshold ||
+      errors.embedding
+    ),
+  );
   const rebuilds = $derived(!!editing && !!checked.config && needsBuild(editing, checked.config));
 
   /** Packed predicates first, then the dataset's predicates that look like embeddings. */
@@ -341,9 +352,7 @@
     touched = true;
     if (!checked.config) {
       // a field the disclosure hides is wrong: show it
-      const e = checked.errors ?? {};
-      if (e.model || e.m || e.efConstruction || e.efSearch || e.exactThreshold || e.embedding)
-        advanced = true;
+      if (advancedInvalid) advanced = true;
       return;
     }
     saving = true;
@@ -769,7 +778,11 @@
     </div>
     {#if detectNote}<p class="faint small">{detectNote}</p>{/if}
     <details class="disclosure" bind:open={advanced}>
-      <summary>HNSW tuning, model and embeddings</summary>
+      <summary
+        >HNSW tuning, model and embeddings{#if advancedInvalid}<span class="disclosure-error">
+            · a setting needs a fix</span
+          >{/if}</summary
+      >
       <div class="disclosure-body">
         <label class="field">
           Model <span class="faint">(a label, optional)</span>

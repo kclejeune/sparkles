@@ -92,7 +92,18 @@ test('a backup made on the dataset page restores into a new dataset', async ({ p
   await restore.getByRole('textbox', { name: 'Name' }).fill('foaf-e2e-copy');
   // the collapsed id and check settings name what this restore does
   await expect(restore.locator('summary')).toContainText('automatic, a new id');
+  // while the request is pending the form is locked to what was sent
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  await page.route('**/restore', async (route) => {
+    await held;
+    await route.fallback();
+  });
   await restore.getByRole('button', { name: 'Restore', exact: true }).click();
+  await expect(restore.getByRole('textbox', { name: 'Name' })).toBeDisabled();
+  await expect(restore.getByRole('radio', { name: 'A new dataset' })).toBeDisabled();
+  release();
+  await expect(restore).toContainText('Restoring e2e-backup-1');
   await expect(restore).toContainText('/foaf-e2e-copy is ready', { timeout: 15_000 });
   await restore.getByRole('link', { name: 'Open' }).click();
   await expect(page).toHaveURL(/\/ui\/datasets\/foaf-e2e-copy$/);
@@ -138,10 +149,18 @@ test('the policy editor previews runs, the name template and retention', async (
   await expect(runs).toHaveCount(5);
   await expect(dialog).toContainText(/Next: e2e-weekly-foaf-\d{8}t023000z/);
 
-  await dialog.getByText('Backup names and run options').click();
+  const more = dialog.getByText('Backup names and run options');
+  await more.click();
   await dialog.getByRole('textbox', { name: /^Backup names/ }).fill('{dataset}-{nope}');
   await expect(dialog).toContainText('unknown placeholder {nope}');
+  // closed, the group still names its problem on the summary
+  await more.click();
+  await expect(dialog.getByRole('textbox', { name: /^Backup names/ })).toBeHidden();
+  await expect(dialog.locator('summary')).toContainText('the backup names need a fix');
+  await expect(dialog.getByRole('button', { name: 'Create policy' })).toBeDisabled();
+  await more.click();
   await dialog.getByRole('textbox', { name: /^Backup names/ }).fill('{dataset}-w{date:%V}');
+  await expect(dialog.locator('summary')).not.toContainText('need a fix');
 
   await dialog.getByRole('textbox', { name: 'Expire after' }).fill('30d');
   await dialog.getByRole('spinbutton', { name: 'Keep at least' }).fill('7');
@@ -159,6 +178,69 @@ test('the policy editor previews runs, the name template and retention', async (
 
   await dialog.getByRole('button', { name: 'Create policy' }).click();
   await expect(page.getByRole('row', { name: /e2e-weekly/ })).toContainText('every 12h');
+});
+
+test('the retention confirmation stacks over its preview and closes alone', async ({ page }) => {
+  await page.goto('/ui/admin/backups?tab=policies');
+  const row = page.getByRole('row', { name: /nightly/ }).first();
+  const backup = {
+    repository: 'local',
+    name: 'e2e-old-backup',
+    dataset: { id: 'e2e', name: 'foaf' },
+    commit: { seq: 1, quads: 1, time: '2026-01-01T00:00:00Z' },
+    completed: '2026-01-01T00:00:00Z',
+    logicalBytes: 1,
+  };
+  await page.route('**/$/backup-policies/*/retention?dryRun=true', (route) =>
+    route.fulfill({ json: { dryRun: true, delete: [backup], keep: [] } }),
+  );
+  await row.getByRole('button', { name: 'Retention' }).click();
+  const preview = page.getByRole('dialog', { name: /^Retention of / });
+  const apply = preview.getByRole('button', { name: 'Apply now' });
+  await expect(apply).toBeEnabled();
+  await apply.click();
+
+  // each dialog takes its name from its own heading
+  const confirm = page.getByRole('dialog', { name: 'Delete backups?' });
+  await expect(confirm).toBeVisible();
+  await expect(confirm).toContainText('Delete 1 backup of');
+  await page.keyboard.press('Escape');
+  await expect(confirm).toBeHidden();
+  await expect(preview).toBeVisible();
+  await expect(apply).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(preview).toBeHidden();
+});
+
+test('a failed policy deletion shows in its dialog, which stays open while pending', async ({
+  page,
+}) => {
+  await page.goto('/ui/admin/backups?tab=policies');
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  await page.route('**/$/backup-policies/*', async (route) => {
+    if (route.request().method() !== 'DELETE') return route.fallback();
+    await held;
+    await route.fulfill({
+      status: 500,
+      json: { error: 'disk on fire', code: 'storage-error' },
+    });
+  });
+  const row = page.getByRole('row', { name: /weekly-archive/ });
+  await row.getByRole('button', { name: /Delete/ }).click();
+  const confirm = page.getByRole('dialog', { name: 'Delete policy?' });
+  await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
+  // pending: neither Cancel nor Escape dismisses it
+  await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await expect(confirm).toBeVisible();
+  release();
+  await expect(confirm.getByRole('alert')).toContainText('Could not delete weekly-archive');
+  await expect(confirm.getByRole('alert')).toContainText('disk on fire');
+  await confirm.getByRole('button', { name: 'Cancel' }).click();
+  await expect(confirm).toBeHidden();
+  await expect(row).toBeVisible();
 });
 
 test('garbage collection starts with a dry run', async ({ page }) => {

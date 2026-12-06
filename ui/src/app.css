@@ -501,6 +501,12 @@ details.disclosure > summary:hover {
 details.disclosure[open] > summary {
   margin-bottom: var(--sp-3);
 }
+/* A problem inside the group, named on its summary so that it shows while the group is
+   closed. */
+details.disclosure > summary .disclosure-error {
+  color: var(--danger);
+  font-weight: 400;
+}
 details.disclosure > .disclosure-body {
   display: grid;
   gap: var(--sp-3);

@@ -126,3 +126,43 @@ test('the Spatial index panel shows the index and starts its tasks', async ({ pa
   await expect(panel.locator('.panel-head .badge')).toContainText(/building|ready/);
   await expect(panel).toContainText('Basic Geo points', { timeout: 15_000 });
 });
+
+test('enabling the spatial index sends the server default predicates', async ({ page }) => {
+  await page.goto('/ui/datasets/places');
+  const panel = spatialIndexPanel(page);
+  await expect(panel.locator('.panel-head .badge')).not.toHaveText('');
+  if (!(await panel.getByRole('button', { name: 'Enable…' }).isVisible())) {
+    await panel.getByRole('button', { name: 'Disable' }).click();
+    await page.getByRole('button', { name: 'Disable and delete index' }).click();
+    await expect(panel.locator('.panel-head .badge')).toHaveText('off');
+  }
+  await panel.getByRole('button', { name: 'Enable…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Enable the spatial index' });
+
+  // an emptied predicate list is named on the closed group
+  const group = dialog.getByText('Predicates and options');
+  await group.click();
+  const preds = dialog.getByRole('textbox').first();
+  const defaults = await preds.inputValue();
+  await preds.fill('');
+  await group.click();
+  await expect(dialog.locator('summary')).toContainText('the predicates need a fix');
+  await expect(dialog.getByRole('button', { name: 'Enable' })).toBeDisabled();
+  await group.click();
+  await preds.fill(defaults);
+  await group.click();
+
+  const sent = page.waitForRequest(
+    (r) => r.method() === 'PUT' && r.url().includes('/$/geo/places'),
+  );
+  await dialog.getByRole('button', { name: 'Enable' }).click();
+  const body = (await sent).postDataJSON();
+  expect(body.predicates).toEqual(
+    expect.arrayContaining([
+      'http://www.opengis.net/ont/geosparql#asGML',
+      'http://www.opengis.net/ont/geosparql#asKML',
+    ]),
+  );
+  expect(body.predicates).toHaveLength(5);
+  await expect(page.getByText('Enabling the spatial index')).toBeVisible();
+});

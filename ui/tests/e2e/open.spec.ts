@@ -39,8 +39,8 @@ open('the new dataset dialog enables full-text search', async ({ page, request }
   await expect(page.getByText('Created dataset searchable')).toBeVisible();
   const status = await (await request.get('/$/text/searchable')).json();
   expect(status.state).toBe('ready');
-  // every string literal: the Full-text panel narrows the predicates later
-  expect(status.config.predicates ?? []).toEqual([]);
+  // every predicate (`PredicateSet::All`): the Full-text panel narrows them later
+  expect(status.config.predicates).toBe('all');
 });
 
 open(

@@ -406,6 +406,8 @@
         <summary
           >Backup names and run options{#if !enabled}<span class="faint">
               · disabled</span
+            >{/if}{#if sample.error}<span class="disclosure-error">
+              · the backup names need a fix</span
             >{/if}</summary
         >
         <div class="disclosure-body">

@@ -98,18 +98,20 @@
 
   // the snapshot whose deletion waits for confirmation
   let deleting = $state<api.NamedSnapshot | null>(null);
+  let deleteError = $state<string | null>(null);
 
   async function remove() {
     const s = deleting;
     if (!s) return;
     busy = true;
+    deleteError = null;
     try {
       await api.deleteSnapshot(target, s.name);
-      deleting = null;
+      if (deleting === s) deleting = null;
       await reload();
       onchange?.();
     } catch (e) {
-      toasts.error('Could not delete the snapshot', e);
+      deleteError = `Could not delete the snapshot: ${api.errorMessage(e)}`;
     } finally {
       busy = false;
     }
@@ -294,7 +296,11 @@
   title="Delete snapshot?"
   confirmLabel="Delete"
   {busy}
-  onclose={() => (deleting = null)}
+  error={deleteError}
+  onclose={() => {
+    deleting = null;
+    deleteError = null;
+  }}
   onconfirm={remove}
 >
   {#if deleting}

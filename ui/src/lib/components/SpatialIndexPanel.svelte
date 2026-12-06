@@ -51,7 +51,14 @@
 
   const target = $derived(onBranch(name, branch));
 
-  const DEFAULT_PREDICATES = [`${GEO}asWKT`, `${GEO}asGeoJSON`, `${GEO}hasSerialization`];
+  // the server's defaults (`sparkles-core` geo/config.rs)
+  const DEFAULT_PREDICATES = [
+    `${GEO}asWKT`,
+    `${GEO}asGeoJSON`,
+    `${GEO}asGML`,
+    `${GEO}asKML`,
+    `${GEO}hasSerialization`,
+  ];
   const DEFAULT_LINKS = [`${GEO}hasDefaultGeometry`, `${GEO}hasGeometry`];
 
   type Loaded =
@@ -168,16 +175,23 @@
     configOpen = true;
   }
 
-  /** An unset list is the default one. */
+  /** An unset list is the default one; order does not matter. */
   function sameIris(a: string[] | undefined, defaults: string[]): boolean {
-    const list = a ?? defaults;
-    return list.length === defaults.length && list.every((x, i) => x === defaults[i]);
+    const list = new Set(a ?? defaults);
+    return list.size === defaults.length && defaults.every((x) => list.has(x));
   }
 
   const preds = $derived(parsePredicateList(predText, prefixes));
   const links = $derived(parsePredicateList(linkText, prefixes));
   const configValid = $derived(
     preds.iris.length > 0 && preds.bad.length === 0 && links.bad.length === 0,
+  );
+  const configProblem = $derived(
+    preds.bad.length || links.bad.length
+      ? `Not an IRI or known prefixed name: ${[...preds.bad, ...links.bad].join(', ')}`
+      : preds.iris.length === 0
+        ? 'List at least one serialization predicate.'
+        : null,
   );
 
   async function saveConfig(e: Event) {
@@ -459,7 +473,11 @@
       {/if}
     </p>
     <details class="disclosure" bind:open={customize}>
-      <summary>Predicates and options</summary>
+      <summary
+        >Predicates and options{#if configProblem}<span class="disclosure-error">
+            · the predicates need a fix</span
+          >{/if}</summary
+      >
       <div class="disclosure-body">
         <label class="field">
           Serialization predicates <span class="faint">(one per line)</span>
@@ -479,11 +497,7 @@
             spellcheck="false"
             aria-invalid={links.bad.length > 0}></textarea>
         </label>
-        {#if preds.bad.length || links.bad.length}
-          <p class="bad">
-            Not an IRI or known prefixed name: {[...preds.bad, ...links.bad].join(', ')}
-          </p>
-        {/if}
+        {#if configProblem}<p class="bad">{configProblem}</p>{/if}
         <label class="check">
           <input type="checkbox" bind:checked={wgs84} />
           <span

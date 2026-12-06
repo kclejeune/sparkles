@@ -94,18 +94,20 @@
   // the policy whose deletion waits for confirmation
   let deleting = $state<b.Policy | null>(null);
   let deleteBusy = $state(false);
+  let deleteError = $state<string | null>(null);
 
   async function remove() {
     const p = deleting;
     if (!p) return;
     deleteBusy = true;
+    deleteError = null;
     try {
       await b.deletePolicy(p.name);
       toasts.push('success', `Deleted ${p.name}`);
-      deleting = null;
+      if (deleting === p) deleting = null;
       await load();
     } catch (e) {
-      toasts.error(`Could not delete ${p.name}`, e);
+      deleteError = `Could not delete ${p.name}: ${api.errorMessage(e)}`;
     } finally {
       deleteBusy = false;
     }
@@ -363,7 +365,11 @@
   title="Delete policy?"
   confirmLabel="Delete"
   busy={deleteBusy}
-  onclose={() => (deleting = null)}
+  error={deleteError}
+  onclose={() => {
+    deleting = null;
+    deleteError = null;
+  }}
   onconfirm={remove}
 >
   {#if deleting}

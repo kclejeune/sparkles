@@ -61,18 +61,20 @@
   // the token whose revocation waits for confirmation
   let revoking = $state<authApi.TokenInfo | null>(null);
   let revokeBusy = $state(false);
+  let revokeError = $state<string | null>(null);
 
   async function revoke() {
     const t = revoking;
     if (!t) return;
     revokeBusy = true;
+    revokeError = null;
     try {
       await authApi.revokeToken(t.id);
       toasts.push('success', `Token ${t.name} revoked`);
-      revoking = null;
+      if (revoking === t) revoking = null;
       await refresh();
     } catch (e) {
-      toasts.error('Could not revoke the token', e);
+      revokeError = `Could not revoke the token: ${errorMessage(e)}`;
     } finally {
       revokeBusy = false;
     }
@@ -187,7 +189,11 @@
   title="Revoke token?"
   confirmLabel="Revoke"
   busy={revokeBusy}
-  onclose={() => (revoking = null)}
+  error={revokeError}
+  onclose={() => {
+    revoking = null;
+    revokeError = null;
+  }}
   onconfirm={revoke}
 >
   {#if revoking}

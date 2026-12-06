@@ -64,3 +64,19 @@ test('a partial in-memory clone copies the chosen graph and rebuilds', async ({ 
   await expect(page.locator('.origin')).toContainText('only http://example.org/graph/provenance');
   await expect(page.locator('.origin')).toContainText('index rebuilt');
 });
+
+test('a partial clone with no graphs says so while its group is closed', async ({ page }) => {
+  const dialog = await openClone(page, 'foaf');
+  const group = dialog.getByText('Graphs and index files');
+  await group.click();
+  await dialog.getByLabel('Only some').check();
+  await expect(dialog).toContainText('Choose at least one graph.');
+  await group.click();
+  await expect(dialog.getByLabel('Only some')).toBeHidden();
+  await expect(dialog.locator('summary')).toContainText('choose at least one graph');
+  await expect(dialog.getByRole('button', { name: 'Clone', exact: true })).toBeDisabled();
+  await group.click();
+  await dialog.getByLabel('All graphs').check();
+  await expect(dialog.locator('summary')).not.toContainText('choose at least one graph');
+  await expect(dialog.getByRole('button', { name: 'Clone', exact: true })).toBeEnabled();
+});

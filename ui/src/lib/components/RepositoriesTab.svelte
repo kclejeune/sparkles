@@ -65,18 +65,20 @@
   // the repository whose removal waits for confirmation
   let removing = $state<b.Repository | null>(null);
   let removeBusy = $state(false);
+  let removeError = $state<string | null>(null);
 
   async function remove() {
     const r = removing;
     if (!r) return;
     removeBusy = true;
+    removeError = null;
     try {
       await b.removeRepository(r.name);
       toasts.push('success', `Removed ${r.name}`);
-      removing = null;
+      if (removing === r) removing = null;
       onchanged();
     } catch (e) {
-      toasts.error(`Could not remove ${r.name}`, e);
+      removeError = `Could not remove ${r.name}: ${api.errorMessage(e)}`;
     } finally {
       removeBusy = false;
     }
@@ -263,7 +265,11 @@
   title="Remove repository?"
   confirmLabel="Remove"
   busy={removeBusy}
-  onclose={() => (removing = null)}
+  error={removeError}
+  onclose={() => {
+    removing = null;
+    removeError = null;
+  }}
   onconfirm={remove}
 >
   {#if removing}
