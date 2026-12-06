@@ -1236,6 +1236,7 @@ pub fn pairs(
                         let mut local_cands = 0u64;
                         let mut outer_seen = 0usize;
                         if !has_complex {
+                            let cand_batch = ctx.max_rows == 0 || ctx.max_rows > 100_000;
                             for &o in chunk {
                                 let it = &outer[o];
                                 let found = tree.search(&windows(test, it.bbox84), &mut st.nodes);
@@ -1244,11 +1245,15 @@ pub fn pairs(
                                 }
                                 let n = found.len() as u64;
                                 st.candidates += n;
-                                local_cands += n;
-                                outer_seen += 1;
-                                if outer_seen.is_multiple_of(64) || local_cands >= 4096 {
-                                    budget.add(local_cands)?;
-                                    local_cands = 0;
+                                if cand_batch {
+                                    local_cands += n;
+                                    outer_seen += 1;
+                                    if outer_seen.is_multiple_of(64) || local_cands >= 4096 {
+                                        budget.add(local_cands)?;
+                                        local_cands = 0;
+                                    }
+                                } else {
+                                    budget.add(n)?;
                                 }
                                 for c in found {
                                     let other = &inner[ib[c as usize]];
@@ -1269,7 +1274,7 @@ pub fn pairs(
                                             (other.row, it.row)
                                         };
                                         if out.len() == out.capacity() {
-                                            let next_cap = out.capacity().saturating_mul(2).max(16);
+                                            let next_cap = out.capacity().saturating_mul(2).max(4);
                                             let want = (next_cap as u64)
                                                 .saturating_mul(std::mem::size_of::<Pair>() as u64);
                                             if want > out_charged {
@@ -1288,6 +1293,7 @@ pub fn pairs(
                             st.matched = out.len() as u64;
                             return Ok((out, out_charge, st));
                         }
+                        let cand_batch = ctx.max_rows == 0 || ctx.max_rows > 100_000;
                         let prep_charge = ctx.charge(0)?;
                         let mut prep_charged = 0u64;
                         let mut cache = PreparedCache::for_worker(ctx, workers);
@@ -1299,11 +1305,15 @@ pub fn pairs(
                             }
                             let n = found.len() as u64;
                             st.candidates += n;
-                            local_cands += n;
-                            outer_seen += 1;
-                            if outer_seen.is_multiple_of(64) || local_cands >= 4096 {
-                                budget.add(local_cands)?;
-                                local_cands = 0;
+                            if cand_batch {
+                                local_cands += n;
+                                outer_seen += 1;
+                                if outer_seen.is_multiple_of(64) || local_cands >= 4096 {
+                                    budget.add(local_cands)?;
+                                    local_cands = 0;
+                                }
+                            } else {
+                                budget.add(n)?;
                             }
                             let hint_outer = exact.prepares()
                                 && found.len() >= PREPARE_ABOVE

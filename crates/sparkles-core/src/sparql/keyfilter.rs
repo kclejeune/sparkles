@@ -689,7 +689,12 @@ impl BoundKeyFilter<'_> {
             vocab.get_sorted_checked_filtered(
                 payloads,
                 |b, raw| {
-                    if !active {
+                    if !active && raw.len() <= 8192 {
+                        bytes_since_check = bytes_since_check.saturating_add(raw.len());
+                        if bytes_since_check >= RAW_BLOCK_POLL_BYTES {
+                            poll()?;
+                            bytes_since_check = 0;
+                        }
                         return Ok(true);
                     }
                     if blocks_checked.is_multiple_of(256) {
@@ -701,9 +706,10 @@ impl BoundKeyFilter<'_> {
                     if !may {
                         blocks_skipped += 1;
                     } else if uncompressed && blocks_checked == 16 && blocks_skipped == 0 {
-                        // On uncompressed front-coded blocks, if the first 16 blocks all pass
-                        // the single-byte raw checks, skip redundant pre-scans for the rest
-                        // of this payload slice and decode directly.
+                        // On small uncompressed front-coded blocks (<= 8 KiB), if the first
+                        // 16 blocks all pass the single-byte raw checks, skip redundant
+                        // pre-scans for subsequent small blocks while still filtering large
+                        // blocks and maintaining byte-bounded cancellation polling.
                         active = false;
                     }
                     Ok(may)
