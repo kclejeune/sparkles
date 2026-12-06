@@ -89,6 +89,8 @@ NO_RUST = [
     ".githooks/*",
     "js/*",
     "jvm/*",
+    # the product and documentation site, an Astro project with its own checks
+    "website/*",
     "deploy/*",
     "nix/*",
     "flake.nix",

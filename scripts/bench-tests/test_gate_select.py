@@ -53,6 +53,13 @@ class Selection(unittest.TestCase):
         self.assertEqual(s["spill"], [])
         self.assertEqual(s["packages"], "none")
 
+    def test_the_website_runs_only_the_cheap_checks_and_skips_the_screen(self):
+        s = self.sel(["website/src/pages/index.astro", "website/astro.config.ts", "website/pnpm-lock.yaml"])
+        self.assertEqual(s["ci"], [t for t in gs.CI_TASKS if t in BASE])
+        self.assertEqual(s["conformance"], [])
+        self.assertEqual(s["packages"], "none")
+        self.assertEqual(s["screen"][0], False, s["screen"])
+
     def test_the_rust_tasks_follow_the_chosen_packages(self):
         ci = self.ci(["crates/sparkles-office/src/lib.rs"], ["sparkles-office", "sparkles-server"])
         for t in ["lint", "test", "licenses:check", "test:quickstart"]:
