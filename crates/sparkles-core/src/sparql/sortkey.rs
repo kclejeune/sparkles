@@ -30,12 +30,9 @@ use std::cmp::Ordering;
 /// Minimum row count for which the full `ORDER BY` radix fast path is attempted.
 pub const RADIX_THRESHOLD: usize = 4_096;
 
-/// Cancellation polling stride (in rows) across key extraction, histogram, scatter,
-/// and tie-break passes.
+/// Cancellation polling stride (in rows or sift steps) across key extraction, histogram,
+/// scatter, run-scan, and tie-break passes.
 const RADIX_CHECK_INTERVAL: usize = 4_096;
-
-/// Minimum equal-key run length that uses parallel comparison sort during tie-breaking.
-const PAR_TIEBREAK_THRESHOLD: usize = 4_096;
 
 const NULL: u8 = 0;
 const BNODE: u8 = 1;
@@ -716,8 +713,62 @@ fn lsd_radix_sort(ctx: &Ctx, src: &mut [RadixEntry], dst: &mut [RadixEntry]) -> 
     Ok(in_dst)
 }
 
+/// In-place, zero-allocation heapsort on `run` with bounded cancellation polling every
+/// [`RADIX_CHECK_INTERVAL`] sift steps.
+///
+/// `cmp` must break ties by [`RadixEntry::pos`] so the order is total and matches
+/// stable comparison sort without allocating an auxiliary merge buffer.
+fn heapsort_entries_fallible<F>(ctx: &Ctx, run: &mut [RadixEntry], cmp: &F) -> Result<()>
+where
+    F: Fn(&RadixEntry, &RadixEntry) -> Ordering,
+{
+    let n = run.len();
+    if n < 2 {
+        return Ok(());
+    }
+    let mut steps = 0usize;
+
+    let sift_down =
+        |slice: &mut [RadixEntry], mut root: usize, end: usize, steps: &mut usize| -> Result<()> {
+            loop {
+                *steps += 1;
+                if (*steps).is_multiple_of(RADIX_CHECK_INTERVAL) {
+                    ctx.check()?;
+                }
+                let left = 2 * root + 1;
+                if left >= end {
+                    break;
+                }
+                let right = left + 1;
+                let mut swap = root;
+                if cmp(&slice[swap], &slice[left]) == Ordering::Less {
+                    swap = left;
+                }
+                if right < end && cmp(&slice[swap], &slice[right]) == Ordering::Less {
+                    swap = right;
+                }
+                if swap == root {
+                    break;
+                }
+                slice.swap(root, swap);
+                root = swap;
+            }
+            Ok(())
+        };
+
+    for start in (0..n / 2).rev() {
+        sift_down(run, start, n, &mut steps)?;
+    }
+    for end in (1..n).rev() {
+        run.swap(0, end);
+        sift_down(run, 0, end, &mut steps)?;
+    }
+    Ok(())
+}
+
 /// Resolve equal-key runs after radix sorting, recursing onto subsequent radix-eligible
-/// sort keys when a strict-key run is large, or sorting runs with the exact comparator.
+/// sort keys when a strict-key run is large, or sorting runs in place with the exact
+/// comparator (zero extra heap allocation and bounded cancellation polling).
 #[allow(clippy::too_many_arguments)]
 fn resolve_radix_runs<E, F>(
     ctx: &Ctx,
@@ -750,6 +801,10 @@ where
         let start = i;
         i += 1;
         while i < n && sorted[i].key == run_key {
+            if i >= next_check {
+                ctx.check()?;
+                next_check = i.saturating_add(RADIX_CHECK_INTERVAL);
+            }
             i += 1;
         }
         let run_len = i - start;
@@ -788,12 +843,13 @@ where
         }
 
         let run = &mut sorted[start..i];
-        if run_len >= PAR_TIEBREAK_THRESHOLD {
-            ctx.check()?;
-            run.par_sort_by(|a, b| cmp(a.pos as usize, b.pos as usize).then(a.pos.cmp(&b.pos)));
-            ctx.check()?;
+        let entry_cmp = |a: &RadixEntry, b: &RadixEntry| {
+            cmp(a.pos as usize, b.pos as usize).then(a.pos.cmp(&b.pos))
+        };
+        if run_len >= RADIX_CHECK_INTERVAL {
+            heapsort_entries_fallible(ctx, run, &entry_cmp)?;
         } else {
-            run.sort_by(|a, b| cmp(a.pos as usize, b.pos as usize).then(a.pos.cmp(&b.pos)));
+            run.sort_unstable_by(entry_cmp);
         }
     }
 
@@ -808,7 +864,6 @@ where
 /// radix sort with exact tie-breaking. Falls back cleanly to in-place comparison sort
 /// when `n < RADIX_THRESHOLD`, when the primary key is heterogeneous or outside the
 /// fast-key domain, or when `ctx`'s memory budget refuses the radix scratch buffer.
-#[allow(dead_code)] // Wired by exec.rs in a follow-up merge wave.
 pub(super) fn sort_positions_by_keys(
     ctx: &Ctx,
     n: usize,
@@ -1070,6 +1125,10 @@ pub fn sort_positions_by_ids(ctx: &Ctx, ids: &[Id], asc: bool) -> Result<Option<
             let start = i;
             i += 1;
             while i < n && sorted[i].key == run_key {
+                if i >= next_check {
+                    ctx.check()?;
+                    next_check = i.saturating_add(RADIX_CHECK_INTERVAL);
+                }
                 i += 1;
             }
             let run_len = i - start;
@@ -1092,12 +1151,10 @@ pub fn sort_positions_by_ids(ctx: &Ctx, ids: &[Id], asc: bool) -> Result<Option<
                 let o = if asc { o } else { o.reverse() };
                 o.then(a.pos.cmp(&b.pos))
             };
-            if run_len >= PAR_TIEBREAK_THRESHOLD {
-                ctx.check()?;
-                sorted[start..i].par_sort_by(cmp_dec);
-                ctx.check()?;
+            if run_len >= RADIX_CHECK_INTERVAL {
+                heapsort_entries_fallible(ctx, &mut sorted[start..i], &cmp_dec)?;
             } else {
-                sorted[start..i].sort_by(cmp_dec);
+                sorted[start..i].sort_unstable_by(cmp_dec);
             }
         }
     }

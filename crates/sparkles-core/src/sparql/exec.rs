@@ -9508,6 +9508,26 @@ fn order_by_rows(
     limit: Option<usize>,
     report: &mut ExprReport,
 ) -> Result<Table> {
+    // Fast path for a single inline variable key (full sort on large tables): sort
+    // directly on homogeneous inline IDs via 8-bit LSD radix sort without decoding
+    // `Option<Value>` keys.
+    if let [(Expr::Var(v), asc)] = keys
+        && let Some(c) = t.vars.iter().rposition(|var| var == v)
+        && limit.is_none_or(|k| k >= t.len())
+        && t.len() >= super::sortkey::RADIX_THRESHOLD
+    {
+        let _sort_charge = ctx.charge(
+            (t.len() as u64)
+                .saturating_mul(8)
+                .saturating_add(t.mem_bytes())
+                .saturating_add(256),
+        )?;
+        if let Some(idx) = super::sortkey::sort_positions_by_ids(ctx, &t.cols[c], *asc)? {
+            ctx.check()?;
+            ctx.check_output(idx.len(), t.width())?;
+            return Ok(t.take_rows(&idx));
+        }
+    }
     // Fast path for a single inline-integer variable key (such as grouped counts): sort
     // directly on unpacked 60-bit signed integers without allocating `Option<Value>` keys
     // or invoking Rayon on small tables.
@@ -9598,27 +9618,46 @@ fn order_by_rows(
     // for each comparison measured about 2% slower on a 102,000-row string sort, so
     // the full sort calls order_cmp directly. A cursor heap that kept every row sorts
     // its rows with the same comparator and parallel merge sort (see `sort_positions`).
-    let cmp = |a: &usize, b: &usize| {
-        for (k, (_, asc)) in keys.iter().enumerate() {
-            let o = order_cmp(key_vals[k].get(*a).as_ref(), key_vals[k].get(*b).as_ref());
-            let o = if *asc { o } else { o.reverse() };
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        a.cmp(b)
-    };
-    let mut idx: Vec<usize> = (0..t.len()).collect();
-    match limit {
-        Some(k) if k < idx.len() => {
+    let idx = match limit {
+        Some(k) if k < t.len() => {
+            let cmp = |a: &usize, b: &usize| {
+                for (k, (_, asc)) in keys.iter().enumerate() {
+                    let o = order_cmp(key_vals[k].get(*a).as_ref(), key_vals[k].get(*b).as_ref());
+                    let o = if *asc { o } else { o.reverse() };
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                a.cmp(b)
+            };
+            let mut idx: Vec<usize> = (0..t.len()).collect();
             if k > 0 {
                 idx.select_nth_unstable_by(k - 1, cmp);
             }
             idx.truncate(k);
             idx.sort_by(cmp);
+            idx
         }
-        _ => idx.par_sort_by(cmp),
-    }
+        _ if t.len() >= super::sortkey::RADIX_THRESHOLD => {
+            let asc: Vec<bool> = keys.iter().map(|(_, up)| *up).collect();
+            super::sortkey::sort_positions_by_keys(ctx, t.len(), &key_vals, &asc)?
+        }
+        _ => {
+            let cmp = |a: &usize, b: &usize| {
+                for (k, (_, asc)) in keys.iter().enumerate() {
+                    let o = order_cmp(key_vals[k].get(*a).as_ref(), key_vals[k].get(*b).as_ref());
+                    let o = if *asc { o } else { o.reverse() };
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                a.cmp(b)
+            };
+            let mut idx: Vec<usize> = (0..t.len()).collect();
+            idx.par_sort_by(cmp);
+            idx
+        }
+    };
     ctx.check()?;
     // Sorting has used the last key. Free the key columns on the pool before
     // checking room for the output table.

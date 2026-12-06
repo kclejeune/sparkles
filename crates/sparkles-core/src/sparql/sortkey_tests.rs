@@ -1097,3 +1097,301 @@ fn radix_respects_cancellation() {
     }
     assert!(heap.into_sorted_with_ctx(&ctx).is_err());
 }
+
+#[test]
+fn radix_mid_run_cancellation_in_tiebreak_and_scan() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    let n = 16_384usize;
+    let mut r = Rng(909);
+
+    // 1. Mid-run cancellation inside heapsort_entries_fallible on a 16,384-row
+    // shared-prefix string run (every row collides on the 8-byte prefix key).
+    {
+        let (_store, ctx) = test_ctx();
+        let vals: Vec<Option<Value>> = (0..n)
+            .map(|_| {
+                Some(Value::Str(
+                    format!("prefix_shared_{:06}", r.below(10_000)).into(),
+                ))
+            })
+            .collect();
+        let col = Column::Rows {
+            vals,
+            _charge: None,
+        };
+        let mut src: Vec<RadixEntry> = (0..n)
+            .map(|i| RadixEntry {
+                key: 0,
+                pos: i as u32,
+            })
+            .collect();
+        let strict = extract_value_keys(&ctx, &col, true, &mut src)
+            .unwrap()
+            .expect("homogeneous Str column");
+        assert!(!strict);
+        let mut dst = vec![RadixEntry { key: 0, pos: 0 }; n];
+        let in_dst = lsd_radix_sort(&ctx, &mut src, &mut dst).unwrap();
+        let (sorted, scratch) = if in_dst {
+            (&mut dst[..], &mut src[..])
+        } else {
+            (&mut src[..], &mut dst[..])
+        };
+
+        let comps = AtomicUsize::new(0);
+        let res = resolve_radix_runs(
+            &ctx,
+            sorted,
+            scratch,
+            0,
+            strict,
+            1,
+            &|_, _, _| Ok(None),
+            &|a, b| {
+                let c = comps.fetch_add(1, AtomicOrdering::Relaxed);
+                if c == 500 {
+                    ctx.cancel.store(true, AtomicOrdering::Relaxed);
+                }
+                order_cmp(col.get(a).as_ref(), col.get(b).as_ref())
+            },
+        );
+        assert!(res.is_err(), "expected mid-run cancellation error");
+        let total = comps.load(AtomicOrdering::Relaxed);
+        assert!(
+            total < 16_000,
+            "cancellation should stop promptly within ~4096 sift steps, ran {total} comparisons"
+        );
+    }
+
+    // 2. Mid-run cancellation on a 16,384-row repeated-decimal tie run.
+    {
+        let (_store, ctx) = test_ctx();
+        let vals: Vec<Option<Value>> = (0..n)
+            .map(|_| {
+                let raw = 100_000_000_000_000_000_000_000i128 + (r.below(1024) as i128);
+                Some(Value::Decimal(oxsdatatypes::Decimal::from_be_bytes(
+                    raw.to_be_bytes(),
+                )))
+            })
+            .collect();
+        let col = Column::Rows {
+            vals,
+            _charge: None,
+        };
+        let mut src: Vec<RadixEntry> = (0..n)
+            .map(|i| RadixEntry {
+                key: 0,
+                pos: i as u32,
+            })
+            .collect();
+        let strict = extract_value_keys(&ctx, &col, true, &mut src)
+            .unwrap()
+            .expect("homogeneous Decimal column");
+        assert!(!strict);
+        let mut dst = vec![RadixEntry { key: 0, pos: 0 }; n];
+        let in_dst = lsd_radix_sort(&ctx, &mut src, &mut dst).unwrap();
+        let (sorted, scratch) = if in_dst {
+            (&mut dst[..], &mut src[..])
+        } else {
+            (&mut src[..], &mut dst[..])
+        };
+
+        let comps = AtomicUsize::new(0);
+        let res = resolve_radix_runs(
+            &ctx,
+            sorted,
+            scratch,
+            0,
+            strict,
+            1,
+            &|_, _, _| Ok(None),
+            &|a, b| {
+                let c = comps.fetch_add(1, AtomicOrdering::Relaxed);
+                if c == 250 {
+                    ctx.cancel.store(true, AtomicOrdering::Relaxed);
+                }
+                order_cmp(col.get(a).as_ref(), col.get(b).as_ref())
+            },
+        );
+        assert!(res.is_err(), "expected mid-run decimal cancellation error");
+        let total = comps.load(AtomicOrdering::Relaxed);
+        assert!(
+            total < 16_000,
+            "decimal cancellation should stop promptly, ran {total} comparisons"
+        );
+    }
+
+    // 3. Mid-run cancellation inside the equal-key run scan itself: a tiny 2-element
+    // run triggers cancel, and the following 16,384-element constant-key run aborts
+    // during the run-length scan before even entering the comparator.
+    {
+        let (_store, ctx) = test_ctx();
+        let mut sorted = Vec::with_capacity(n + 2);
+        sorted.push(RadixEntry { key: 1, pos: 0 });
+        sorted.push(RadixEntry { key: 1, pos: 1 });
+        for i in 0..n {
+            sorted.push(RadixEntry {
+                key: 2,
+                pos: (i + 2) as u32,
+            });
+        }
+        let mut scratch = vec![RadixEntry { key: 0, pos: 0 }; sorted.len()];
+        let run2_entered = AtomicUsize::new(0);
+        let res = resolve_radix_runs(
+            &ctx,
+            &mut sorted,
+            &mut scratch,
+            0,
+            false,
+            1,
+            &|_, _, _| Ok(None),
+            &|a, b| {
+                if a < 2 && b < 2 {
+                    ctx.cancel.store(true, AtomicOrdering::Relaxed);
+                } else {
+                    run2_entered.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                a.cmp(&b)
+            },
+        );
+        assert!(
+            res.is_err(),
+            "expected cancellation during equal-key run scan"
+        );
+        assert_eq!(
+            run2_entered.load(AtomicOrdering::Relaxed),
+            0,
+            "run scan must abort before sorting the 16,384-row run"
+        );
+    }
+}
+
+#[test]
+fn e2e_select_order_by_5000_rows() {
+    use crate::io::{RdfFormat, Source};
+    use crate::sparql::{QueryOptions, query};
+    use crate::store::{Store, StoreOptions};
+    use oxrdf::Term;
+
+    let n = 5_000usize;
+    let mut r = Rng(1234);
+    let mut ttl = String::with_capacity(n * 128);
+    ttl.push_str("@prefix ex: <http://example.org/> .\n");
+    ttl.push_str("@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n");
+
+    let mut expected_int: Vec<(i64, usize)> = Vec::with_capacity(n);
+    let mut expected_double: Vec<(f64, usize)> = Vec::with_capacity(n);
+    let mut expected_multi: Vec<(i64, i64, usize)> = Vec::with_capacity(n);
+    let mut expected_str: Vec<(String, usize)> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let score = (r.below(100_000) as i64) - 50_000;
+        let bucket = (i % 5) as i64;
+        let weight = ((r.below(10_000) as i64) - 5_000) as f64 * 0.25;
+        let label = format!("lbl_{:04}_{:04}", r.below(500), i);
+        ttl.push_str(&format!(
+            "ex:r{i:04} ex:score {score} ; ex:bucket {bucket} ; ex:weight \"{weight}E0\"^^xsd:double ; ex:label \"{label}\" .\n"
+        ));
+        expected_int.push((score, i));
+        expected_double.push((weight, i));
+        expected_multi.push((bucket, score, i));
+        expected_str.push((label, i));
+    }
+
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let opts = QueryOptions::default();
+
+    let run_int_query = |sparql: &str| -> Vec<i64> {
+        query(snap.clone(), sparql, &opts)
+            .unwrap()
+            .test_application_rows()
+            .iter()
+            .map(|row| match row[0].as_ref() {
+                Some(Term::Literal(l)) => l.value().parse::<i64>().unwrap(),
+                other => panic!("unexpected term: {other:?}"),
+            })
+            .collect()
+    };
+
+    // 1. Single-key inline integer ASC (exercises sort_positions_by_ids fast path)
+    let got_int_asc =
+        run_int_query("SELECT ?s WHERE { ?x <http://example.org/score> ?s } ORDER BY ?s");
+    let mut want_int: Vec<i64> = expected_int.iter().map(|&(s, _)| s).collect();
+    want_int.sort();
+    assert_eq!(got_int_asc, want_int, "ORDER BY ?s ASC");
+
+    // 2. Single-key inline integer DESC
+    let got_int_desc =
+        run_int_query("SELECT ?s WHERE { ?x <http://example.org/score> ?s } ORDER BY DESC(?s)");
+    want_int.reverse();
+    assert_eq!(got_int_desc, want_int, "ORDER BY DESC(?s)");
+
+    // 3. Single-key inline double ASC
+    let got_double: Vec<f64> = query(
+        snap.clone(),
+        "SELECT ?w WHERE { ?x <http://example.org/weight> ?w } ORDER BY ?w",
+        &opts,
+    )
+    .unwrap()
+    .test_application_rows()
+    .iter()
+    .map(|row| match row[0].as_ref() {
+        Some(Term::Literal(l)) => l.value().parse::<f64>().unwrap(),
+        other => panic!("unexpected term: {other:?}"),
+    })
+    .collect();
+    let mut want_double: Vec<f64> = expected_double.iter().map(|&(w, _)| w).collect();
+    want_double.sort_by(f64::total_cmp);
+    assert_eq!(got_double, want_double, "ORDER BY ?w ASC");
+
+    // 4. Multi-key ORDER BY ?bucket ASC, ?score DESC (exercises sort_positions_by_keys)
+    let got_multi: Vec<(i64, i64)> = query(
+        snap.clone(),
+        "SELECT ?b ?s WHERE { ?x <http://example.org/bucket> ?b ; <http://example.org/score> ?s } ORDER BY ?b DESC(?s)",
+        &opts,
+    )
+    .unwrap()
+    .test_application_rows()
+    .iter()
+    .map(|row| {
+        let b = match row[0].as_ref() {
+            Some(Term::Literal(l)) => l.value().parse::<i64>().unwrap(),
+            other => panic!("unexpected b: {other:?}"),
+        };
+        let s = match row[1].as_ref() {
+            Some(Term::Literal(l)) => l.value().parse::<i64>().unwrap(),
+            other => panic!("unexpected s: {other:?}"),
+        };
+        (b, s)
+    })
+    .collect();
+    let mut want_multi: Vec<(i64, i64)> = expected_multi.iter().map(|&(b, s, _)| (b, s)).collect();
+    want_multi.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    assert_eq!(got_multi, want_multi, "ORDER BY ?b DESC(?s)");
+
+    // 5. String ORDER BY ?label ASC (exercises decoded Str radix + tie-break path)
+    let got_str: Vec<String> = query(
+        snap,
+        "SELECT ?l WHERE { ?x <http://example.org/label> ?l } ORDER BY ?l",
+        &opts,
+    )
+    .unwrap()
+    .test_application_rows()
+    .iter()
+    .map(|row| match row[0].as_ref() {
+        Some(Term::Literal(l)) => l.value().to_string(),
+        other => panic!("unexpected l: {other:?}"),
+    })
+    .collect();
+    let mut want_str: Vec<String> = expected_str.into_iter().map(|(l, _)| l).collect();
+    want_str.sort();
+    assert_eq!(got_str, want_str, "ORDER BY ?l ASC");
+}
