@@ -1281,7 +1281,8 @@ fn fold_sorted_range(
 ) -> std::result::Result<SortedChunk, RunErr> {
     let nk = key_cols.len();
     let width = nk + agg_list.len();
-    let mut cols: Vec<Vec<Id>> = (0..width).map(|_| Vec::new()).collect();
+    // Declare `out_memory` before `cols` so on early error return Rust drops `cols`
+    // before releasing `out_memory`'s retained budget credit.
     let mut out_memory = GroupMemory {
         charge: if charged {
             ctx.retained_charge(0)?
@@ -1292,6 +1293,7 @@ fn fold_sorted_range(
         reserved: 0,
         base: 0,
     };
+    let mut cols: Vec<Vec<Id>> = (0..width).map(|_| Vec::new()).collect();
     let mut run_memory = GroupMemory {
         charge: if charged {
             ctx.retained_charge(0)?
@@ -1510,13 +1512,12 @@ fn whole_sorted_runs(
     let agg_list: Vec<Agg> = aggs.iter().map(|(_, a)| a.clone()).collect();
     let sources = sources_of(&agg_list, &table.vars);
 
-    let expr_scratch = ctx.charge(
-        sources
-            .iter()
-            .filter(|source| matches!(source, Source::Expr(_)))
-            .count() as u64
-            * (table.len as u64 * 8 + 64),
-    )?;
+    let expr_charge_bytes = sources
+        .iter()
+        .filter(|source| matches!(source, Source::Expr(_)))
+        .count() as u64
+        * (table.len as u64 * 8 + 64);
+    let expr_scratch = ctx.charge(expr_charge_bytes)?;
     let computed = sources
         .iter()
         .map(|source| match source {
@@ -1524,6 +1525,7 @@ fn whole_sorted_runs(
             _ => Ok(None),
         })
         .collect::<Result<Vec<Option<Vec<Id>>>>>()?;
+    let mut computed_state = Some((computed, expr_scratch));
 
     if eager && table.len >= super::par::PAR_GROUP_THRESHOLD && rayon::current_num_threads() > 1 {
         let workers = rayon::current_num_threads()
@@ -1557,6 +1559,7 @@ fn whole_sorted_runs(
             if ranges.len() >= 2 {
                 let shared_groups = AtomicUsize::new(0);
                 let abort = AtomicBool::new(false);
+                let computed_ref = &computed_state.as_ref().expect("computed live").0;
                 let results: Vec<std::result::Result<SortedChunk, RunErr>> = ranges
                     .par_iter()
                     .map(|range| {
@@ -1567,7 +1570,7 @@ fn whole_sorted_runs(
                             &key_cols,
                             &sources,
                             &agg_list,
-                            &computed,
+                            computed_ref,
                             charged,
                             eager,
                             Some(&shared_groups),
@@ -1601,6 +1604,10 @@ fn whole_sorted_runs(
                     return Err(err);
                 }
                 if !memory_fallback {
+                    // Workers are finished: release computed argument columns and their
+                    // scratch BEFORE admitting the concatenated output table so tight
+                    // budgets do not suffer avoidable refusals.
+                    drop(computed_state.take());
                     let total_groups: usize = chunks.iter().map(|(_, g, _)| *g).sum();
                     let width = vars.len();
                     ctx.check_output_rows(total_groups)?;
@@ -1634,8 +1641,6 @@ fn whole_sorted_runs(
                             drop(chunk_mem);
                         }
                         drop(concat_charge);
-                        drop(computed);
-                        drop(expr_scratch);
                         ctx.check_output(total_groups, width)?;
                         out.len = total_groups;
                         out.sorted = keys.to_vec();
@@ -1648,6 +1653,24 @@ fn whole_sorted_runs(
             }
         }
     }
+
+    let (computed, expr_scratch) = match computed_state.take() {
+        Some(pair) => pair,
+        None => {
+            let scratch = ctx.charge(expr_charge_bytes)?;
+            let mut scratch_report = ExprReport::default();
+            let cols = sources
+                .iter()
+                .map(|source| match source {
+                    Source::Expr(expr) => {
+                        compute_column(ctx, table, expr, &mut scratch_report).map(Some)
+                    }
+                    _ => Ok(None),
+                })
+                .collect::<Result<Vec<Option<Vec<Id>>>>>()?;
+            (cols, scratch)
+        }
+    };
 
     let (cols, groups, out_memory) = fold_sorted_range(
         ctx,
@@ -2047,6 +2070,56 @@ mod tests {
         assert_eq!(out.len, 20_000);
         assert_eq!(out.sorted, vec![0]);
         assert_eq!(fit_ctx.live_bytes(), fit_baseline);
+
+        // Attached Ctx with a computed aggregate argument (`SUM(?v + 1)`): 16,385 one-row
+        // groups across 4 workers with a 960 KiB budget fits once `computed`/`expr_scratch`
+        // are released before `concat_charge` (~885 KiB) but would refuse if `computed`
+        // stayed live (~1,016 KiB) or if sequential retry ran (~1,049 KiB).
+        let mut comp_t = Table::new(vec![0, 1]);
+        for g in 0..16_385i64 {
+            comp_t.push_row(&[Id::from_i64(g).unwrap(), Id::from_i64(g % 7).unwrap()]);
+        }
+        comp_t.sort_by_vars(&[0]);
+        let comp_aggs = vec![
+            (10, make_agg(AggregateFunction::Count, None, false)),
+            (
+                11,
+                make_agg(
+                    AggregateFunction::Sum,
+                    Some(Expr::Arith(
+                        Box::new(Expr::Var(1)),
+                        Box::new(Expr::Const(Id::from_i64(1).unwrap())),
+                        crate::sparql::expr::ArithOp::Add,
+                    )),
+                    false,
+                ),
+            ),
+        ];
+        let mut comp_ctx = Ctx::new(snap.clone());
+        let k_var = comp_ctx.var("k");
+        let v_var = comp_ctx.var("v");
+        debug_assert_eq!((k_var, v_var), (0, 1));
+        comp_ctx.mem_limit = 960 * 1024;
+        let comp_ctx = Arc::new(comp_ctx);
+        comp_ctx.attach_owner();
+        let comp_baseline = comp_ctx.live_bytes();
+        let comp_out = pool4
+            .install(|| {
+                whole(
+                    &comp_ctx,
+                    &comp_t,
+                    &[0],
+                    &comp_aggs,
+                    true,
+                    true,
+                    &mut report,
+                )
+            })
+            .unwrap();
+        assert_eq!(comp_out.len, 16_385);
+        assert_eq!(comp_out.sorted, vec![0]);
+        assert_eq!(comp_out.cols[2][0], Id::from_i64(1).unwrap());
+        assert_eq!(comp_ctx.live_bytes(), comp_baseline);
 
         // NaN canonicalization in sorted-run fast path: [INF, -INF] must produce the exact
         // same canonical NaN Id as the generic hash path.

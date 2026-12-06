@@ -1053,19 +1053,22 @@ impl Running {
     /// Fold `undef_counts[g]` `Id::UNDEF` arguments into each `SUM`/`AVG` group `g` in O(1).
     /// Errors are never deduplicated by `DISTINCT`, and an `Id::UNDEF` argument always
     /// transitions `SUM`/`AVG` to `HardError` while adding to both `rows` and `errs`.
-    pub(super) fn add_undef_counts(&mut self, undef_counts: &[u64]) {
+    pub(super) fn add_undef_counts(&mut self, ctx: &Ctx, undef_counts: &[u64]) -> Result<()> {
         debug_assert_eq!(self.len(), undef_counts.len());
         if undef_counts.iter().all(|&c| c == 0) {
-            return;
+            return Ok(());
         }
         if matches!(
             self.storage,
             RunningStorage::IntSum(_) | RunningStorage::DoubleSum(_)
         ) {
-            let _ = self.promote_to_generic(None);
+            self.promote_to_generic(Some(ctx))?;
         }
         if let RunningStorage::Generic(states) = &mut self.storage {
-            for (state, &count) in states.iter_mut().zip(undef_counts) {
+            for (i, (state, &count)) in states.iter_mut().zip(undef_counts).enumerate() {
+                if i.is_multiple_of(4_096) {
+                    ctx.check()?;
+                }
                 if count == 0 {
                     continue;
                 }
@@ -1079,6 +1082,7 @@ impl Running {
                 }
             }
         }
+        Ok(())
     }
 
     /// Owned heap bytes currently held across all `SUM`/`AVG` group states.
@@ -1112,14 +1116,25 @@ impl Running {
                 if has_invalid_or_duplicate_dest(into, a.len()) {
                     return Err(Error::unsupported("this aggregate cannot be merged"));
                 }
-                let all_fit_i64 = b.iter().zip(into).all(|(r, &to)| {
+                let mut all_fit_i64 = true;
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
                     let l = &a[to as usize];
-                    l.sum.checked_add(r.sum).is_some()
-                        && l.sum.checked_add(r.min).is_some()
-                        && l.sum.checked_add(r.max).is_some()
-                });
+                    if l.sum.checked_add(r.sum).is_none()
+                        || l.sum.checked_add(r.min).is_none()
+                        || l.sum.checked_add(r.max).is_none()
+                    {
+                        all_fit_i64 = false;
+                        break;
+                    }
+                }
                 if all_fit_i64 {
-                    for (r, &to) in b.iter().zip(into) {
+                    for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                        if i.is_multiple_of(4_096) {
+                            ctx.check()?;
+                        }
                         let l = &mut a[to as usize];
                         let base = l.sum;
                         l.sum = base + r.sum;
@@ -1133,14 +1148,21 @@ impl Running {
                 // At least one group overflows i64 (still fits in i128): promote and merge.
             }
             (RunningStorage::DoubleSum(a), RunningStorage::DoubleSum(b)) => {
-                if has_invalid_or_duplicate_dest(into, a.len())
-                    || b.iter()
-                        .zip(into)
-                        .any(|(r, &to)| a[to as usize].rows > 0 && r.rows > 0)
-                {
+                if has_invalid_or_duplicate_dest(into, a.len()) {
                     return Err(Error::unsupported("this aggregate cannot be merged"));
                 }
-                for (r, &to) in b.iter().zip(into) {
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
+                    if a[to as usize].rows > 0 && r.rows > 0 {
+                        return Err(Error::unsupported("this aggregate cannot be merged"));
+                    }
+                }
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
                     if r.rows > 0 {
                         a[to as usize] = *r;
                     }
@@ -1611,20 +1633,34 @@ impl Accumulator for Running {
         }
         match (&mut self.storage, &mut other.storage) {
             (RunningStorage::Count(a), RunningStorage::Count(b)) => {
-                for (&c, &to) in b.iter().zip(into) {
+                for (i, (&c, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
                     a[to as usize] += c;
                 }
                 return Ok(());
             }
             (RunningStorage::IntSum(a), RunningStorage::IntSum(b)) => {
-                let all_fit_i64 = b.iter().zip(into).all(|(r, &to)| {
+                let mut all_fit_i64 = true;
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
                     let l = &a[to as usize];
-                    l.sum.checked_add(r.sum).is_some()
-                        && l.sum.checked_add(r.min).is_some()
-                        && l.sum.checked_add(r.max).is_some()
-                });
+                    if l.sum.checked_add(r.sum).is_none()
+                        || l.sum.checked_add(r.min).is_none()
+                        || l.sum.checked_add(r.max).is_none()
+                    {
+                        all_fit_i64 = false;
+                        break;
+                    }
+                }
                 if all_fit_i64 {
-                    for (r, &to) in b.iter().zip(into) {
+                    for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                        if i.is_multiple_of(4_096) {
+                            ctx.check()?;
+                        }
                         let l = &mut a[to as usize];
                         let base = l.sum;
                         l.sum = base + r.sum;
@@ -1638,7 +1674,10 @@ impl Accumulator for Running {
                 // Overflowed i64: fall through to validated Generic merge.
             }
             (RunningStorage::DoubleSum(a), RunningStorage::DoubleSum(b)) => {
-                for (r, &to) in b.iter().zip(into) {
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
                     let l = &a[to as usize];
                     if l.rows == 0 || r.rows == 0 {
                         continue;
@@ -1649,7 +1688,10 @@ impl Accumulator for Running {
                         return Err(Error::unsupported("this aggregate cannot be merged"));
                     }
                 }
-                for (r, &to) in b.iter().zip(into) {
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
                     if r.rows == 0 {
                         continue;
                     }
@@ -1676,11 +1718,15 @@ impl Accumulator for Running {
             else {
                 unreachable!()
             };
-            if rs.iter().zip(into).any(|(state, &to)| {
-                !ls[to as usize].can_merge(state)
+            for (i, (state, &to)) in rs.iter().zip(into).enumerate() {
+                if i.is_multiple_of(4_096) {
+                    ctx.check()?;
+                }
+                if !ls[to as usize].can_merge(state)
                     || is_ambiguous_singleton_float_zero(&ls[to as usize], state)
-            }) {
-                return Err(Error::unsupported("this aggregate cannot be merged"));
+                {
+                    return Err(Error::unsupported("this aggregate cannot be merged"));
+                }
             }
         } else {
             for (j, &to) in into.iter().enumerate() {
