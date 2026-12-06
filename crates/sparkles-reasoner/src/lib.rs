@@ -3155,21 +3155,10 @@ impl ClosureState {
     }
 }
 
-/// Release a full derivation's in-memory graph before commit when post-commit closure
-/// retention is proven ineligible, keeping `Terms` for metadata persistence (`maintain::save`).
-fn maybe_release_derived_graph(
-    closure: &mut Option<ClosureState>,
-    cache: Option<&Cache>,
-    written_total: u64,
-) -> bool {
-    let ineligible = matches!(
-        closure.as_ref(),
-        Some(ClosureState::Derived(d))
-            if cache.is_none_or(|c| {
-                written_total > c.limit() as u64 || d.closure_len() > c.limit()
-            })
-    );
-    if !ineligible {
+/// Release a full derivation's in-memory graph before commit when no incremental cache
+/// is configured, keeping `Terms` for metadata persistence (`maintain::save`).
+fn maybe_release_derived_graph(closure: &mut Option<ClosureState>, cache: Option<&Cache>) -> bool {
+    if cache.is_some() || !matches!(closure.as_ref(), Some(ClosureState::Derived(_))) {
         return false;
     }
     if let Some(ClosureState::Derived(d)) = closure.take() {
@@ -3514,6 +3503,26 @@ fn finish(
             None
         };
         prepare(resolved, warnings.as_slice(), &mut preparation)?;
+        // Release the in-memory derivation graph before commit (which may rebuild the
+        // storage index generation) when witnesses, analysis, pre-commit parity, and
+        // incremental closure caching are all inactive.
+        if done.witnesses.is_none()
+            && opts.analysis.is_none()
+            && parity.is_none()
+            && controls
+                .parity
+                .as_ref()
+                .is_none_or(|p| p.mode != contract::ParityMode::CompareAgainstBoundedFull)
+        {
+            maybe_release_derived_graph(&mut done.closure, inc.cache);
+        }
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            anyhow::bail!("reasoning cancelled");
+        }
         Ok((warnings, parity))
     })();
     let (warnings, parity) = match checked {
@@ -3529,23 +3538,6 @@ fn finish(
         }
     };
     laps.lap("checks");
-    // Release the in-memory derivation graph before commit (which may rebuild the
-    // storage index generation) when witnesses, analysis, pre-commit parity, and
-    // post-commit closure retention are all inactive or ineligible.
-    if done.witnesses.is_none()
-        && opts.analysis.is_none()
-        && parity.is_none()
-        && controls
-            .parity
-            .as_ref()
-            .is_none_or(|p| p.mode != contract::ParityMode::CompareAgainstBoundedFull)
-    {
-        let written_total = done
-            .written
-            .inferred
-            .saturating_add(done.written.generalized);
-        maybe_release_derived_graph(&mut done.closure, inc.cache, written_total);
-    }
     // Capture the exact published snapshot atomically before the writer lock is released.
     let (receipt, committed_snap) = txn.commit_with_snapshot()?;
     if let Some(guard) = cache_guard {
@@ -3800,11 +3792,13 @@ fn write_full(
         None => 0,
     };
 
-    // Fast path when the existing inferred graph is empty: `stream_derived` yields
-    // duplicate-free triples (both for ordinary derivations and compressed `owl:sameAs`
-    // expansion) and `store_ids` is injective across local/store IDs, so valid derived
-    // triples stream directly into `added` without reserving or building `new_set`.
-    if old_count == 0 {
+    // Fast path when the existing inferred graph is empty and no local blank nodes exist:
+    // `stream_derived` yields duplicate-free triples (both for ordinary derivations and
+    // compressed `owl:sameAs` expansion) and `store_ids` is injective across local/store
+    // IDs when no local blank-node allocation can collide with an existing rule blank-node
+    // constant, so valid derived triples stream directly into `added` without reserving or
+    // building `new_set`.
+    if old_count == 0 && !d.terms.has_local_blank_nodes() {
         let quad = size_of::<[Id; 4]>();
         let n = if compressed_non_empty {
             0
@@ -3814,7 +3808,6 @@ fn write_full(
         let mut held = Held::try_new(&d.budget, n * quad)
             .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
         let mut added: Vec<[Id; 4]> = Vec::with_capacity(n);
-        let mut graph_id = old_graph;
         let mut streamed = 0usize;
         d.stream_derived(opts.cancel.as_deref(), |t| {
             streamed += 1;
@@ -3830,15 +3823,6 @@ fn write_full(
                 return Ok(true);
             }
             let ids = store_ids(txn, &d.terms, &mut w.stored, &t)?;
-            let g = match graph_id {
-                Some(g) => g,
-                None => {
-                    let g =
-                        txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?;
-                    graph_id = Some(g);
-                    g
-                }
-            };
             if compressed_non_empty && added.len() == added.capacity() {
                 let old_cap = added.capacity();
                 let next = (old_cap * 2).max(64);
@@ -3847,12 +3831,10 @@ fn write_full(
                 added.reserve_exact(next - added.len());
                 held.shrink(old_cap * quad);
             }
-            added.push([ids[0], ids[1], ids[2], g]);
+            added.push([ids[0], ids[1], ids[2], Id(0)]);
             Ok(true)
         })?;
         if !added.is_empty() {
-            w.added = added.len() as u64;
-            w.inferred = w.added;
             if opts
                 .cancel
                 .as_ref()
@@ -3860,6 +3842,15 @@ fn write_full(
             {
                 anyhow::bail!("reasoning cancelled");
             }
+            let g = match old_graph {
+                Some(g) => g,
+                None => txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?,
+            };
+            for q in &mut added {
+                q[3] = g;
+            }
+            w.added = added.len() as u64;
+            w.inferred = w.added;
             // large batches are merged into a rebuilt index generation on commit
             txn.insert_bulk(added)?;
         }
@@ -3879,21 +3870,25 @@ fn write_full(
         n * fact + budget::table_bytes(budget::table_capacity(n), fact),
     )
     .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-    let g = old_graph.expect("old_count > 0 implies inferred graph exists");
-    held.try_grow(
-        old_count * fact + budget::table_bytes(budget::table_capacity(old_count.min(n)), fact),
-    )
-    .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-    let mut old = Vec::with_capacity(old_count);
-    snap.scan(Perm::Gspo, &[g.0], |c| {
-        match c {
-            Chunk::Block(b, s, e) => {
-                old.extend((s..e).map(|i| [Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])]))
+    let old: Vec<[Id; 3]> = if old_count > 0 {
+        let g = old_graph.expect("old_count > 0 implies inferred graph exists");
+        held.try_grow(
+            old_count * fact + budget::table_bytes(budget::table_capacity(old_count.min(n)), fact),
+        )
+        .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+        let mut old = Vec::with_capacity(old_count);
+        snap.scan(Perm::Gspo, &[g.0], |c| {
+            match c {
+                Chunk::Block(b, s, e) => old
+                    .extend((s..e).map(|i| [Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])])),
+                Chunk::Row(k) => old.push([Id(k[1]), Id(k[2]), Id(k[3])]),
             }
-            Chunk::Row(k) => old.push([Id(k[1]), Id(k[2]), Id(k[3])]),
-        }
-        Ok(true)
-    })?;
+            Ok(true)
+        })?;
+        old
+    } else {
+        Vec::new()
+    };
 
     // map local ids to store ids and collect the new graph content
     let mut new_triples: Vec<[Id; 3]> = Vec::with_capacity(n);
@@ -3937,16 +3932,21 @@ fn write_full(
         FxHashSet::with_capacity_and_hasher(overlap_bound, Default::default());
     for t in old {
         if !new_set.contains(&t) {
+            let g = old_graph.expect("old non-empty implies inferred graph exists");
             txn.delete([t[0], t[1], t[2], g])?;
             w.removed += 1;
         } else {
             old_set.insert(t);
         }
     }
-    if !new_triples.is_empty() {
-        held.try_grow(new_triples.len() * size_of::<[Id; 4]>())
+    if !new_set.is_empty() {
+        let g = match old_graph {
+            Some(g) => g,
+            None => txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?,
+        };
+        held.try_grow(new_set.len() * size_of::<[Id; 4]>())
             .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-        let added: Vec<[Id; 4]> = new_triples
+        let added: Vec<[Id; 4]> = new_set
             .iter()
             .filter(|t| !old_set.contains(*t))
             .map(|t| [t[0], t[1], t[2], g])

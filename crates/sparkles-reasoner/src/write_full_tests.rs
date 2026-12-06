@@ -250,6 +250,45 @@ fn write_full_compressed_same_as_empty_preexisting_and_limit_rollback() {
         0,
         "failed write_full must leave the inferred graph empty"
     );
+    assert!(
+        limited_store
+            .snapshot()
+            .lookup_iri(INFERRED_GRAPH)
+            .is_none(),
+        "failed empty-old expansion must not leave an orphan INFERRED_GRAPH IRI in the vocabulary"
+    );
+}
+
+#[test]
+fn write_full_local_bnode_constant_collision_deduplicates() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:a> <urn:p> <urn:o> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    // On an empty store, `_:b0` parses to store bnode 0 while the first `makeSkolem`
+    // local blank node also translates via `txn.new_bnode()` to store bnode 0.
+    // `write_full` must fall back to post-translation deduplication so counts and stored
+    // triples agree exactly.
+    let rules = Profile::Rules(
+        "[collide: (?s <urn:p> ?o), makeSkolem(?b, ?s) -> (_:b0 <urn:q> ?o), (?b <urn:q> ?o)]"
+            .into(),
+    );
+    let opts = ReasonOptions {
+        threads: Some(1),
+        ..Default::default()
+    };
+    let report = materialize(&store, &rules, &opts).unwrap();
+    let raw = inferred_count_raw(&store);
+    let unique = inferred_triples(&store);
+    assert_eq!(report.inferred, 1);
+    assert_eq!(report.inferred_added, 1);
+    assert_eq!(report.inferred_removed, 0);
+    assert_eq!(raw, 1);
+    assert_eq!(unique.len(), 1);
 }
 
 #[test]
@@ -319,7 +358,7 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
         let (d, budget) = make_derived();
         let used_with_graph = budget.used();
         let mut state = Some(ClosureState::Derived(d));
-        assert!(maybe_release_derived_graph(&mut state, None, 128));
+        assert!(maybe_release_derived_graph(&mut state, None));
         assert!(matches!(state, Some(ClosureState::TermsOnly(_))));
         assert!(
             budget.used() < used_with_graph,
@@ -331,19 +370,15 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
         assert!(state.unwrap().for_cache(&cache, None).is_none());
     }
 
-    // 2. Cache limit too small: `maybe_release_derived_graph` drops `d.graph`.
+    // 2. Cache present (even with a small pre-commit limit): `maybe_release_derived_graph`
+    //    must NOT drop `d.graph`, because `Cache::set_max_triples` can raise the limit
+    //    before post-commit retention.
     {
-        let (d, budget) = make_derived();
-        let used_with_graph = budget.used();
+        let (d, _budget) = make_derived();
         let small_cache = Cache::new(10);
         let mut state = Some(ClosureState::Derived(d));
-        assert!(maybe_release_derived_graph(
-            &mut state,
-            Some(&small_cache),
-            128
-        ));
-        assert!(matches!(state, Some(ClosureState::TermsOnly(_))));
-        assert!(budget.used() < used_with_graph);
+        assert!(!maybe_release_derived_graph(&mut state, Some(&small_cache)));
+        assert!(matches!(state, Some(ClosureState::Derived(_))));
     }
 
     // 3. Cache limit sufficient: `maybe_release_derived_graph` keeps `ClosureState::Derived`.
@@ -351,11 +386,7 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
         let (d, _budget) = make_derived();
         let big_cache = Cache::new(1024);
         let mut state = Some(ClosureState::Derived(d));
-        assert!(!maybe_release_derived_graph(
-            &mut state,
-            Some(&big_cache),
-            128
-        ));
+        assert!(!maybe_release_derived_graph(&mut state, Some(&big_cache)));
         assert!(matches!(state, Some(ClosureState::Derived(_))));
     }
 
@@ -441,7 +472,7 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
         );
     }
 
-    // 6. End-to-end with cache limit too small: early release path still commits and reports cleanly.
+    // 6. End-to-end with cache limit too small: commits and reports cleanly without retaining.
     {
         let small_store = Store::in_memory(StoreOptions::default());
         small_store
@@ -472,6 +503,51 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
         assert!(
             small_cache.kept().is_none(),
             "oversized closure must not be retained in cache"
+        );
+    }
+
+    // 7. End-to-end: raising `Cache::set_max_triples` during commit still retains the closure
+    //    because `d.graph` was not prematurely released before commit.
+    {
+        let grow_store = Store::in_memory(StoreOptions::default());
+        grow_store
+            .load(&[Source::from_bytes(
+                b"<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let cache = Arc::new(Cache::new(1));
+        let cache_for_hook = cache.clone();
+        struct HookReset;
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                test_set_post_commit_hook(None);
+            }
+        }
+        let _reset = HookReset;
+        test_set_post_commit_hook(Some(Arc::new(move || {
+            cache_for_hook.set_max_triples(1024);
+        })));
+        let opts = ReasonOptions {
+            threads: Some(1),
+            ..Default::default()
+        };
+        let r = materialize_incremental(
+            &grow_store,
+            &profile,
+            &Extras::default(),
+            Incremental {
+                since: None,
+                cache: Some(&cache),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(r.inferred, 2);
+        assert!(
+            cache.kept().is_some(),
+            "closure must be retained when cache limit is raised before post-commit retention"
         );
     }
 }
