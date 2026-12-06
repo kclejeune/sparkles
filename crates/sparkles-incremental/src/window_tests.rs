@@ -766,3 +766,120 @@ fn a_window_over_keys_without_a_total_order_rebuilds() {
     step(&s, &mut c);
     check(&c, &left);
 }
+
+/// The published rows of a version in order, one string per copy.
+fn published_rows(v: &sparkles_core::sparql::viewsvc::ViewVersion) -> Vec<String> {
+    let mut out = Vec::new();
+    for (r, n) in v.to_view_rows().rows {
+        let s = r.iter().map(canon).collect::<Vec<_>>().join(" ");
+        for _ in 0..n {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+/// An ordered pass that leaves every row of the window at its place publishes the
+/// previous table under the new commit. A pass whose rows change places with the same
+/// bag, one under another term interpretation and one that changes the window build a
+/// new table, and a reader pinned to an older version keeps reading its rows.
+#[test]
+fn an_unmoved_window_publishes_its_previous_table() {
+    let s = Store::in_memory(StoreOptions::default());
+    let data: Vec<String> = (1..=10).map(|i| triple(i, i as i64)).collect();
+    upd(&s, &format!("INSERT DATA {{ {} }}", data.join(" . ")));
+    let q = "SELECT ?s WHERE { ?s :v ?v FILTER(?v < 50) } ORDER BY ?v LIMIT 3";
+    let mut c = circuit(&s, q);
+    let version = |c: &Circuit| c.version.clone().expect("a published version");
+    let still = |c: &Circuit| {
+        let (r, a) = c.moves().expect("the pass reached the window");
+        r.is_empty() && a.is_empty()
+    };
+    let pinned = version(&c);
+    assert_eq!(published_rows(&pinned), ["s1", "s2", "s3"]);
+
+    // a row the filter drops: the window's input does not change
+    upd(&s, &format!("INSERT DATA {{ {} }}", triple(20, 100)));
+    step(&s, &mut c);
+    let v = version(&c);
+    assert!(still(&c));
+    assert_eq!(v.commit, s.snapshot().commit);
+    assert!(
+        std::sync::Arc::ptr_eq(&v.table, &pinned.table),
+        "an unmoved window's table"
+    );
+
+    // a row in the reserve after the window: the input changes and the window does not
+    upd(&s, &format!("INSERT DATA {{ {} }}", triple(21, 30)));
+    step(&s, &mut c);
+    let v = version(&c);
+    assert!(still(&c));
+    assert_eq!(v.commit, s.snapshot().commit);
+    assert!(
+        std::sync::Arc::ptr_eq(&v.table, &pinned.table),
+        "a reserve change's table"
+    );
+    assert_eq!(published_rows(&v), ["s1", "s2", "s3"]);
+
+    // s1 moves after s2: the projected bag stays and the positions change
+    upd(
+        &s,
+        &format!(
+            "DELETE DATA {{ {} }} ; INSERT DATA {{ {} }}",
+            triple(1, 1),
+            triple(1, 2)
+        ),
+    );
+    step(&s, &mut c);
+    assert!(!still(&c));
+    let v = version(&c);
+    assert!(
+        !std::sync::Arc::ptr_eq(&v.table, &pinned.table),
+        "a moved window's table"
+    );
+    assert_eq!(window(&c), ["s2", "s1", "s3"]);
+    assert_eq!(published_rows(&v), ["s2", "s1", "s3"]);
+    assert_eq!(
+        published_rows(&pinned),
+        ["s1", "s2", "s3"],
+        "a pinned reader"
+    );
+
+    // a row enters the window
+    let pinned = v;
+    upd(&s, &format!("INSERT DATA {{ {} }}", triple(0, 0)));
+    step(&s, &mut c);
+    let v = version(&c);
+    assert!(
+        !std::sync::Arc::ptr_eq(&v.table, &pinned.table),
+        "a changed window's table"
+    );
+    assert_eq!(published_rows(&v), ["s0", "s2", "s1"]);
+    assert_eq!(
+        published_rows(&pinned),
+        ["s2", "s1", "s3"],
+        "a pinned reader"
+    );
+
+    // another term interpretation: a compaction switches the generation, and a row the
+    // filter drops makes the pass that remaps the ids
+    let pinned = v;
+    let before = s.snapshot().generation.uid;
+    s.compact().expect("compact");
+    upd(&s, &format!("INSERT DATA {{ {} }}", triple(22, 200)));
+    assert_ne!(s.snapshot().generation.uid, before, "a new generation");
+    let d = DeltaSet::read(&s, c.applied, &Control::none());
+    c.advance(&d, &Control::none()).expect("advance");
+    let v = version(&c);
+    assert!(
+        !std::sync::Arc::ptr_eq(&v.table, &pinned.table),
+        "a table under remapped ids"
+    );
+    assert_eq!(v.commit, s.snapshot().commit);
+    assert_eq!(published_rows(&v), ["s0", "s2", "s1"]);
+    assert_eq!(
+        published_rows(&pinned),
+        ["s0", "s2", "s1"],
+        "a pinned reader"
+    );
+}

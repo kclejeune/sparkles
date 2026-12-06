@@ -1992,7 +1992,10 @@ impl Circuit {
         self.applied = commit;
         self.snap = Some(snap.clone());
         self.last = stats;
-        let published = if out.is_empty() && !remapped && !self.ordered() {
+        // An unchanged bag proves an unordered table unchanged. An ordered table also
+        // needs the window's own proof that no row entered, left or moved, since rows
+        // can change places while the bag stays.
+        let published = if out.is_empty() && !remapped && (!self.ordered() || self.window_still()) {
             self.bump_version_budgeted(commit, snap)
         } else {
             self.publish_updated_version_budgeted(remapped)
@@ -2445,6 +2448,16 @@ impl Circuit {
                 .collect()
         };
         Some((side(&m.removed), side(&m.added)))
+    }
+
+    /// The latest pass reached the result's ordered window and left every row at its
+    /// place: no copy entered or left the window, and the rows that stay keep their
+    /// relative order, so the window reads as before.
+    fn window_still(&self) -> bool {
+        self.root
+            .result_window()
+            .and_then(|(w, _)| w.moves.as_ref())
+            .is_some_and(|m| m.removed.is_empty() && m.added.is_empty())
     }
 
     fn clear_moves(&mut self) {
