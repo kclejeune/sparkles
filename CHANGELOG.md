@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Server and dataset configuration simplification
+
+The store and engine flags are listed under *Store and engine options* in the help of the
+commands that open a database or run a server, and are left out of `sparkles --help` and
+of commands such as `ping`, `fmt` and `openapi`, which ignore them. Low-level flags of
+`serve` (`--default-execution`, `--request-cpus`, `--no-warm-up`, `--no-code-prefault`,
+`--idle-release-ms`, `--http-compression-level`, `--http-compression-algorithms`), the
+eleven threshold, rate and partial-rewrite flags of automatic compaction, the global
+`--wal-prealloc-kb` and `--no-group-commit`, `--outbound-block-private` on `serve` and
+`mcp`, and the top-level `text-index`, `geo-index`, `vector` and `text-dict` commands are
+left out of `--help` and still parse. The `default` memory profile shrinks its caches on a
+host or container with less than about 8.3 GiB, down to the `small` sizes, and the
+derived reasoning table cache follows `--memory-profile small` with 64 MiB. `serve`
+watches its reloadable configuration files by default on Unix, now including
+`--replication-config` and `--peer-roster-file`. `PUT /$/vector/{ds}/{name}` infers a
+missing `dimension`, `POST /$/datasets` accepts `name` and `type` beside `dbName` and
+`dbType`, a new spatial configuration indexes W3C Basic Geo pairs, and
+`DELETE /$/datasets/{ds}` unregisters a dataset that failed to open and keeps its files.
+Catalog conflicts answer with the codes `dataset-busy`, `dataset-closed`,
+`dataset-recovering` and `dataset-files-exist` and no server paths. `sparkles index text
+status`, `index geo status`, their `disable` operations and the local `index vector`
+operations other than `create` refuse a path that is not a database instead of creating
+one. `SPARKLES_NO_IN_PLACE`, `SPARKLES_IO_HINTS`, `SPARKLES_DEMAND_CLOSURES` and
+`SPARKLES_GROUP_COMMIT` are documented as diagnostics. Roadmap item 1739 keeps the
+full-text language default, `vector create --dim` and the shape of the index admin APIs.
+
 ### Asynchronous read replicas (F10 Phase 2a)
 
 Sparkles adds single-dataset asynchronous read replicas on `main` under
@@ -3037,6 +3063,19 @@ item 318). `scripts/eval-ask --profile-stages` records the Ask stage diagnostics
 each evaluation child.
 
 ### Compatibility
+
+The CLI contract of `scripts/api-compat.py` records a hidden flag or command with
+`hidden: true` instead of leaving it out. A flag that becomes hidden still parses, so it
+is not reported as removed, and its later removal is.
+
+`serve` without `--watch-config` now watches its reloadable configuration files on Unix.
+`--watch-config=false`, `--no-watch-config` or `SPARKLES_WATCH_CONFIG=0` restores the
+previous behaviour, and the Helm chart passes `--no-watch-config` when
+`server.watchConfig=false`. A new spatial index configuration defaults to `"wgs84": true`,
+and existing `geo.json` files keep their explicit value. The `default` memory profile's
+caches are smaller on hosts with less than about 8.3 GiB unless a flag sets them, and
+`--memory-profile small` lowers the derived table cache from 256 MiB to 64 MiB. An empty
+dataset name in `POST /$/datasets` answers with a message that names `dbName`.
 
 `sparkles update` rejects explicit local and remote target options together with
 status 2 before reading the input. Explicit `--loc` takes precedence over

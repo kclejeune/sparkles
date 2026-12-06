@@ -471,6 +471,13 @@ happens to materialized inferences, and the limits.
 
 ### `serve` options
 
+A flag marked as a global flag below is a store or engine option. It can come before the
+command name, as in `sparkles --cache-mb 512 serve`, or after it, and every command that
+opens a database or runs a server reads it. The help of those commands lists the global
+flags under *Store and engine options*. `sparkles --help` and the help of commands that
+open no database, such as `ping`, `fmt` and `openapi`, leave them out, and those commands
+ignore them.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--host ADDR` | `127.0.0.1` | Listen address. A non-loopback address needs `--auth-config` or `--allow-open-network`. |
@@ -481,8 +488,8 @@ happens to materialized inferences, and the limits.
 | `--timeout S` | `60` | Default query timeout in seconds. `timeout=` sets it per request. |
 | `--stream-idle-timeout S` | `60` | Stop a finite streamed response when ready application data or its final end remains unread for this many seconds. This is separate from the query timeout. |
 | `--stream-transfer-timeout S` | unset | Optional whole-transfer deadline in seconds, measured from publication of a streamed response. Progress does not reset it. |
-| `--default-execution MODE` | `auto` | How a query runs when its request has no `execution=`. `auto` streams the plain scans of a thousand rows or more and the groupings of 20,000 input rows or more, which measured faster as cursors, and runs the rest eagerly. `eager` runs every query eagerly. See [incremental query execution](#incremental-query-execution). |
-| `--request-cpus MODE` | `auto` | `auto` runs request work on the performance cores of a hybrid processor on Linux while at most one request per performance core is in flight, and leaves one CPU free of query threads for every four efficiency cores. `all` lets every thread run on every CPU. See [Threads on hybrid processors](#threads-on-hybrid-processors). |
+| `--default-execution MODE` | `auto` | Advanced, and left out of `--help`. How a query runs when its request has no `execution=`. `auto` streams the plain scans of a thousand rows or more and the groupings of 20,000 input rows or more, which measured faster as cursors, and runs the rest eagerly. `eager` runs every query eagerly. See [incremental query execution](#incremental-query-execution). |
+| `--request-cpus MODE` | `auto` | Advanced, and left out of `--help`. `auto` runs request work on the performance cores of a hybrid processor on Linux while at most one request per performance core is in flight, and leaves one CPU free of query threads for every four efficiency cores. `all` lets every thread run on every CPU. See [Threads on hybrid processors](#threads-on-hybrid-processors). |
 | `--update-timeout S` | `0` | Default SPARQL update timeout in seconds; `0` means none. `timeout=` sets it per request. An update that times out changes nothing. |
 | `--max-timeout S` | `1800` | Largest `timeout=` a query or update may ask for; `0` means unlimited. Never below `--timeout` or `--update-timeout`. |
 | `--query-memory-mb N` | `8192` (`small`: `1024`) | Budget for the estimated memory of a query's intermediate results; `0` means unlimited. |
@@ -504,7 +511,7 @@ happens to materialized inferences, and the limits.
 | `--max-mem-dataset-mb N` | `4096` | Largest in-memory dataset; `0` means unlimited. A commit that would grow one past it fails with `507`. |
 | `--max-dataset-mb N` | `0` | Default storage quota of a persistent dataset, in MiB of its directory on disk; `0` means unlimited. A write that would take a dataset past its quota fails with `507`. `sparkles quota` and `/$/quota/{ds}` set a quota per dataset ([API.md](API.md#storage-quotas)). |
 | `--shutdown-grace S` | `20` | Seconds that requests in flight get to finish after SIGTERM or SIGINT. The rest are then cancelled, and a cancelled write commits nothing. |
-| `--watch-config` | off | Reload when a file of `--settings`, `--model-config`, `--auth-config`, `--backup-config` or `--rate-limit-config` changes, as SIGHUP does. The files are read every 2 seconds through their symlinks, so an updated Kubernetes ConfigMap is seen. Also `SPARKLES_WATCH_CONFIG=1`. |
+| `--watch-config[=BOOL]` | on (Unix, with a reloadable file) | Reload when a file of `--settings`, `--model-config`, `--auth-config`, `--backup-config`, `--rate-limit-config`, `--replication-config` or `--peer-roster-file` changes, as SIGHUP does. See [Configuration reload](#configuration-reload). `--watch-config=false`, `--no-watch-config` or `SPARKLES_WATCH_CONFIG=0` turns it off. |
 | `--max-tasks N` | `4` | Background tasks that may run at once: compaction, clones, reasoning, full-text, spatial and vector index builds, and N-Quads backups. More tasks wait as `queued`. `0` means no limit. |
 | `--max-clones N` | `2` | Clones that may run at once, within `--max-tasks`. More clones wait as `queued`, and other tasks still start in free slots. `0` leaves only the limit of `--max-tasks`. |
 | `--no-auto-compact` | | Never compact automatically. `POST /$/compact/{ds}` and `sparkles compact` still work. See [Automatic compaction](#automatic-compaction) for the `--auto-compact-*` flags. |
@@ -543,7 +550,7 @@ happens to materialized inferences, and the limits.
 | `--rate-limit-trusted-proxy-header H` | `x-forwarded-for` | The one header in which trusted proxies name the client: `x-forwarded-for` or `forwarded` (RFC 7239). The other is ignored. |
 | `--no-service` | | Refuse `SERVICE` for everyone. |
 | `--outbound-allow-private` | off | Let `SERVICE` and `LOAD <http…>` reach loopback, private, shared (CGNAT) and unique-local addresses (see [Outbound requests](#outbound-requests-service-and-load)). |
-| `--outbound-block-private` | | Refuse those addresses. This is already the default for `serve` and `mcp`. The local `query` and `update` allow them by default, so for those commands it is an opt-in. |
+| `--outbound-block-private` | | Refuse those addresses on the local `query` and `update`, which allow them by default. `serve` and `mcp` refuse them already, so their help leaves the flag out. |
 | `--outbound-allow HOST_OR_CIDR` | | Contact only these destinations. Repeatable. |
 | `--outbound-timeout S` | `60` | Total time of one outbound request, until the end of its response. |
 | `--outbound-max-mb N` | `256` | Largest outbound response, after decompression. |
@@ -556,13 +563,13 @@ happens to materialized inferences, and the limits.
 | `--service-cache-ttl S` | `3600` | Seconds a cached remote result answers after it was stored, unless the dataset's `service-cache.json` sets another. `0` keeps entries until they are evicted. A global flag. |
 | `--service-cache-disk-mb N` | `256` | The disk a persistent dataset's SERVICE cache may take when its `service-cache.json` sets `disk` without `diskMb`. A global flag. |
 | `--service-cache-mgmt` | off | Let callers with `admin` on a dataset remove their entries of its SERVICE cache with `se:cacheRm`. A global flag. |
-| `--cache-mb N` | `1024` (`small`: `256`) | The block cache, for the whole server. A global flag. |
-| `--no-warm-up` | | Skip the query that `serve` runs before it reports ready. That query reads no data, runs on a scratch in-memory dataset and is neither logged nor counted, and it builds the state the query path builds once, so that the first request after a start does not wait for it. See [Memory and caches](#memory-and-caches). |
-| `--no-code-prefault` | | Do not map the executable's code into memory at start. Without the flag, a background thread maps it so that the first requests do not fault it in, which adds about 100 MB of shared file pages to the resident set. The kernel can reclaim those pages under memory pressure. |
+| `--cache-mb N` | `1024` (`small`: `256`) | The block cache, for the whole server. A global flag. The `default` profile scales it down on a small host, as [Memory and caches](#memory-and-caches) describes. |
+| `--no-warm-up` | | Advanced, and left out of `--help`. Skip the query that `serve` runs before it reports ready. That query reads no data, runs on a scratch in-memory dataset and is neither logged nor counted, and it builds the state the query path builds once, so that the first request after a start does not wait for it. See [Memory and caches](#memory-and-caches). |
+| `--no-code-prefault` | | Advanced, and left out of `--help`. Do not map the executable's code into memory at start. Without the flag, a background thread maps it so that the first requests do not fault it in, which adds about 100 MB of shared file pages to the resident set. The kernel can reclaim those pages under memory pressure. |
 | `--prewarm` | off | Record the decoded blocks and file pages each persistent dataset used, and read the recorded ones again in the background after the next start is ready. See [Memory and caches](#memory-and-caches). |
 | `--prewarm-interval S` | `300` | Seconds between two recordings of the prewarm lists while the server runs, with `--prewarm`, from 1 to 1e9. The shutdown records them too. |
 | `--result-cache-mb N` | `256` (`small`: `64`) | The query result cache, for the whole server. `0` turns it off. A global flag. |
-| `--derived-table-cache-mb N` | `256` | The retained-table estimate budget for demand reasoning, shared by the process. `0` disables retention. A global flag when reasoning is built, with the same default in both memory profiles. |
+| `--derived-table-cache-mb N` | `256` (`small`: `64`) | The retained-table estimate budget for demand reasoning, shared by the process. `0` disables retention. A global flag when reasoning is built. |
 | `--history-cache-mb N` | `512` (`small`: `128`) | Materialized past states for point-in-time reads, for the whole server. A global flag. |
 | `--memory-profile NAME` | `default` | `default` or `small`. A profile sets the defaults of the cache, query budget and pool flags above, and a flag given on the command line overrides it. A global flag. |
 | `--shex-max-imports N` | `64` | Most schemas that the imports of one ShEx schema may bring in, directly or through other imports. `shex validate` and `validation` take it too. |
@@ -572,8 +579,8 @@ happens to materialized inferences, and the limits.
 | `--git-sync-root DIR` | | Let datasets sync from the Git repositories under `DIR`, each named relative to it in the dataset's `git-sync.json`. Without this flag, the server refuses Git sync remotes. |
 | `--embedding-secret NAME=SOURCE` | | A secret that vector indexes may name as their embedding API key: `NAME=env:VARIABLE` or `NAME=file:PATH`, read when a request is made. Repeatable. See [Embeddings computed on write](#embeddings-computed-on-write). |
 | `--no-embedding` | | Compute no embeddings. No worker sends text to a provider, and searches cannot pass text. The configurations are kept. |
-| `--wal-prealloc-kb N` | `4096` | The most a write-ahead log grows ahead of its commits at once, as zero bytes written and synced in advance; `0` means each commit appends to the file. A commit that overwrites preallocated bytes syncs them without a file-system journal commit, which on ext4 and XFS is faster and no longer waits behind other files' writeback. On Linux, a commit of up to 64 KiB that lands inside preallocated space is written with `O_DIRECT` and `O_DSYNC`, which the device can complete as a forced-unit-access write instead of a full cache flush. The update vocabulary `delta.vocab` grows the same way, by up to 1 MiB at a time, and a commit that adds terms writes them as one checksummed chunk with `O_DIRECT` and `O_DSYNC` at the same time as its log records, so it no longer waits for a journal commit either. Commit messages and digests in `annotations.bin` grow the same way, by up to 256 KiB at a time, and a record that fits is written with `O_DIRECT` and `O_DSYNC`, by an ordinary commit before its log records and by a group commit fence at the same time as its records. A file system that refuses direct I/O falls back to buffered writes and `fdatasync`. The log ends at its last commit and the vocabulary at its last chunk for readers, backups and the quota, and the annotations end at their last record for readers and the quota, while a backup of a running store copies their zeros too. A close trims the zeros. A global flag. |
-| `--no-group-commit` | | Give every commit its own synchronization. By default concurrent commits of a persistent dataset share one, and each is acknowledged only once it is durable. Datasets with a full-text, spatial or embedding index group their commits too, except while a full-text index recovers or rebuilds, or while a spatial index builds or after its build failed. Grouping holds up to 64 commits or 4 MiB of log records per dataset in memory, plus the speculative snapshots of the commits in flight. `SPARKLES_GROUP_COMMIT=off`, `false`, `no` or `0` does the same, and an unrecognised value logs a warning and is ignored. Node takes `groupCommit: false` and Python `group_commit=False`. The JVM library has no option and always groups a persistent dataset. A global flag. |
+| `--wal-prealloc-kb N` | `4096` | Advanced, and left out of `--help`. The most a write-ahead log grows ahead of its commits at once, as zero bytes written and synced in advance; `0` means each commit appends to the file. A commit that overwrites preallocated bytes syncs them without a file-system journal commit, which on ext4 and XFS is faster and no longer waits behind other files' writeback. On Linux, a commit of up to 64 KiB that lands inside preallocated space is written with `O_DIRECT` and `O_DSYNC`, which the device can complete as a forced-unit-access write instead of a full cache flush. The update vocabulary `delta.vocab` grows the same way, by up to 1 MiB at a time, and a commit that adds terms writes them as one checksummed chunk with `O_DIRECT` and `O_DSYNC` at the same time as its log records, so it no longer waits for a journal commit either. Commit messages and digests in `annotations.bin` grow the same way, by up to 256 KiB at a time, and a record that fits is written with `O_DIRECT` and `O_DSYNC`, by an ordinary commit before its log records and by a group commit fence at the same time as its records. A file system that refuses direct I/O falls back to buffered writes and `fdatasync`. The log ends at its last commit and the vocabulary at its last chunk for readers, backups and the quota, and the annotations end at their last record for readers and the quota, while a backup of a running store copies their zeros too. A close trims the zeros. A global flag. |
+| `--no-group-commit` | | Advanced, and left out of `--help`. Give every commit its own synchronization. By default concurrent commits of a persistent dataset share one, and each is acknowledged only once it is durable. Datasets with a full-text, spatial or embedding index group their commits too, except while a full-text index recovers or rebuilds, or while a spatial index builds or after its build failed. Grouping holds up to 64 commits or 4 MiB of log records per dataset in memory, plus the speculative snapshots of the commits in flight. `SPARKLES_GROUP_COMMIT=off`, `false`, `no` or `0` does the same, and an unrecognised value logs a warning and is ignored. Node takes `groupCommit: false` and Python `group_commit=False`. The JVM library has no option and always groups a persistent dataset. A global flag. |
 | `--no-patterns` | | This global flag skips predicate patterns unless dataset index settings enable them. Predicate listings read the permutations when the tables are absent. |
 | `--pattern-memory-mb N` | `1024` | Memory for the distinct predicate patterns while a bulk load or a compaction builds them. A generation that needs more is built without patterns, the reason is logged and kept in its `meta.json`, and queries read the permutations. A global flag. |
 | `--vocab-codec front\|fsst` | | This global flag sets the default vocabulary codec for each build. Both codecs use index format 5, and a rebuild with no configured codec inherits its current codec. A codec switch requires a full compaction. |
@@ -670,8 +677,8 @@ each cache every dataset holds, and `POST /$/cache/clear/{ds}` empties the resul
 SERVICE entries of one dataset only.
 
 Demand reasoning has a separate process-wide cache of derived tables, set by
-`--derived-table-cache-mb`. Its default is 256 MiB in either profile, and zero disables
-retention. This limit bounds the calibrated retained-table estimate across deduplicated
+`--derived-table-cache-mb`. Its default is 256 MiB, or 64 MiB with `--memory-profile
+small`, and zero disables retention. This limit bounds the calibrated retained-table estimate across deduplicated
 shared tables and chunks, spare vector capacity, cache-key strings, hash-table capacity,
 and allocator metadata, and is not RSS. Queries may keep tables alive after eviction,
 which reduces the cache's eviction allowance until those queries finish. Operators with
@@ -688,6 +695,14 @@ at the same speed with 256 MiB as with 1 GiB, but data at the scale of DBpedia t
 more, and a smaller cache costs speed when the working set no longer fits. Use `small`
 when memory matters more than the last bit of speed, and read the resolved values in the
 log line that `serve` writes at start.
+
+The `default` profile sizes its caches for the memory of the host, or of the container
+when a cgroup v2 limit is set. Its five caches take 2,112 MiB together, and when that is
+more than a quarter of the memory available to the process, each cache that no flag sets
+shrinks in the same proportion, but never below its `small` size. A host with 8.3 GiB or
+more keeps the sizes above. In a 4 GiB container the block cache is about 496 MiB, and on
+a 2 GiB host every cache has its `small` size. A cache flag always sets its cache
+exactly, and `--memory-profile small` keeps the `small` sizes on every host.
 
 `--prewarm` lets a restarted server start with the blocks and pages that the last run
 used. A server started with it writes `prewarm.json` into each persistent dataset's
@@ -937,8 +952,9 @@ rebuild has already started publishing the new index files, that step finishes b
 the cancellation returns. The native rebuild stops synchronously when cancelled. See
 [Full-text search](API.md#full-text-search).
 
-The legacy `text-index` and `geo-index` commands still accept their flags in the same
-places. A call without a mode flag corresponds to `build`, and `--status`, `--rebuild`
+The legacy `text-index` and `geo-index` commands, like `vector` and `text-dict`, are left
+out of `sparkles --help` in favour of `sparkles index`, and still accept their flags in
+the same places. A call without a mode flag corresponds to `build`, and `--status`, `--rebuild`
 and `--disable` correspond to the named operations. When combined on `text-index`,
 `--disable` takes precedence over `--status`, which takes precedence over `--rebuild`.
 The `geo-index` command rejects combined mode flags.
@@ -2103,18 +2119,18 @@ compaction waits and the status at `/$/compaction/{ds}`.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--no-auto-compact` | | Turn automatic compaction off for every dataset. |
-| `--auto-compact-min-quads N` | `10000` | The floor. The quad-count and idle triggers need a delta at least this large. |
-| `--auto-compact-ratio R` | `0.05` | Compact when the delta reaches the floor plus this share of the base index's quads. |
-| `--auto-compact-max-quads N` | `1000000` | Compact at this delta size, whatever the base; `0` means no limit. |
-| `--auto-compact-max-delta-mb N` | `512` | Compact when the delta takes about this much memory; `0` means no limit. |
-| `--auto-compact-max-wal-mb N` | `1024` | Compact when the write-ahead log passes this size; `0` means no limit. |
-| `--auto-compact-idle S` | `300` | Compact a delta of at least the floor after this many seconds without a commit; `0` turns it off. |
-| `--auto-compact-max-age S` | `86400` | Compact when the oldest change not yet compacted is this old; `0` turns it off. |
-| `--auto-compact-min-interval S` | `60` | Seconds between the end of a compaction and the start of the next automatic one. |
-| `--auto-compact-threads N` | a quarter of the cores | Threads of an automatic compaction's build. On Linux they run at nice 10. |
-| `--auto-compact-io-mb N` | `0` | The average rate, in MiB per second, at which an automatic compaction may write its new index; `0` means no limit. |
+| `--auto-compact-min-quads N` | `10000` | Advanced, and left out of `--help`. The floor. The quad-count and idle triggers need a delta at least this large. |
+| `--auto-compact-ratio R` | `0.05` | Advanced, and left out of `--help`. Compact when the delta reaches the floor plus this share of the base index's quads. |
+| `--auto-compact-max-quads N` | `1000000` | Advanced, and left out of `--help`. Compact at this delta size, whatever the base; `0` means no limit. |
+| `--auto-compact-max-delta-mb N` | `512` | Advanced, and left out of `--help`. Compact when the delta takes about this much memory; `0` means no limit. |
+| `--auto-compact-max-wal-mb N` | `1024` | Advanced, and left out of `--help`. Compact when the write-ahead log passes this size; `0` means no limit. |
+| `--auto-compact-idle S` | `300` | Advanced, and left out of `--help`. Compact a delta of at least the floor after this many seconds without a commit; `0` turns it off. |
+| `--auto-compact-max-age S` | `86400` | Advanced, and left out of `--help`. Compact when the oldest change not yet compacted is this old; `0` turns it off. |
+| `--auto-compact-min-interval S` | `60` | Advanced, and left out of `--help`. Seconds between the end of a compaction and the start of the next automatic one. |
+| `--auto-compact-threads N` | a quarter of the cores | Advanced, and left out of `--help`. Threads of an automatic compaction's build. On Linux they run at nice 10. |
+| `--auto-compact-io-mb N` | `0` | Advanced, and left out of `--help`. The average rate, in MiB per second, at which an automatic compaction may write its new index; `0` means no limit. |
 | `--auto-compact-max-running N` | `1` | Automatic compactions that may run on the server at once. |
-| `--auto-compact-partial MODE` | `auto` | Whether a compaction, automatic or not, may rewrite only the index blocks its delta touches: `auto`, `off` or `always`. |
+| `--auto-compact-partial MODE` | `auto` | Advanced, and left out of `--help`. Whether a compaction, automatic or not, may rewrite only the index blocks its delta touches: `auto`, `off` or `always`. |
 
 A dataset can override every setting but the threads, the rate and the running limit.
 The settings are stored in `compaction.json` in its directory:
@@ -7939,9 +7955,10 @@ log in through an OIDC public client.
 ### Configuration reload
 
 Kubernetes updates a mounted ConfigMap or Secret by swapping a symlink in the volume, and
-it sends the process no signal. The chart therefore passes `--watch-config`, which reads
-the files of `--settings`, `--model-config`, `--auth-config`, `--backup-config` and
-`--rate-limit-config` every 2 seconds through their symlinks. When their contents change
+it sends the process no signal. `serve` therefore watches its configuration by default on
+Unix whenever it is given one of the files that SIGHUP reads again. It reads the files of
+`--settings`, `--model-config`, `--auth-config`, `--backup-config`, `--rate-limit-config`,
+`--replication-config` and `--peer-roster-file` every 2 seconds through their symlinks. When their contents change
 and then stay the same for a second, the server runs the reload that SIGHUP runs and logs
 which files changed. A file that does not load is logged with its error and leaves the
 running configuration in place, as with `kill -HUP`. After `helm upgrade` changes a
@@ -7949,8 +7966,9 @@ value, the kubelet updates the volume within its sync period, which is usually u
 minutes. The chart mounts each ConfigMap and Secret as a directory, because Kubernetes
 never updates a file mounted with `subPath`.
 
-`--watch-config`, or `SPARKLES_WATCH_CONFIG=1`, works outside Kubernetes too. Set
-`server.watchConfig=false` to turn it off. `restartOnConfigChange=true` adds a checksum
+The watch works outside Kubernetes too. `--watch-config=false`, `--no-watch-config` or
+`SPARKLES_WATCH_CONFIG=0` turns it off, and the chart passes `--no-watch-config` when
+`server.watchConfig=false`. `restartOnConfigChange=true` adds a checksum
 of the rendered ConfigMap and inline Secrets to the pod's annotations instead, so that a
 changed value restarts the pod. It does not cover existing Secrets and ConfigMaps.
 

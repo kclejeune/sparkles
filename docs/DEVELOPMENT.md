@@ -1967,8 +1967,11 @@ excluded. Adding that marker to a covered member does not erase protection.
 Supported SPARQL and Fuseki behavior follows the existing Jena conformance scope.
 Deliberate differences stay in COMPARISON and require a changelog entry when changed.
 CLI coverage includes visible command names, aliases, flags, exit codes and explicit
-machine output such as `--format json` and `--results`. Human-readable prose and hidden
-flags are excluded.
+machine output such as `--format json` and `--results`. Human-readable prose is excluded.
+The contract records a hidden flag or command with `hidden: true`. A flag added hidden
+makes no promise, and a visible flag that becomes hidden keeps its promise, because a
+command line that passes it still parses, so only its removal or a change to how it
+parses is reported.
 
 The public Rust roots are `sparkles` and `sparkles-client`. Core items reexported
 through `sparkles` are covered even though the core crate is internal. Public Python
