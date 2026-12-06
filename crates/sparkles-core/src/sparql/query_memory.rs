@@ -3401,7 +3401,12 @@ mod tests {
             ops.push(LEDGER_OPS.with(|n| n.get()) - before);
             assert_eq!(pool.granted(), 0, "the cursor released its envelope");
         }
-        assert!(ops[1] <= ops[0] + 16, "{ops:?}");
+        // `BOUND(?x)` runs on raw `Id` tags via `colfilter` without calling `decode_for`,
+        // whereas `?x < ?y` on dictionary strings allocates a per-batch decode buffer (~3
+        // ledger ops per 64-row batch = ~96 ops for 2,000 rows) while still doing 0 ledger
+        // ops per comparison inside the decoding envelope (well below the 2,000 comparisons).
+        let batches = n.div_ceil(64);
+        assert!(ops[1] <= ops[0] + batches * 4 + 16, "{ops:?}");
     }
 
     #[test]
