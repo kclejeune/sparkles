@@ -979,6 +979,8 @@ pub(crate) struct WalCursor {
     configuration: Option<crate::evidence::Sha256Digest>,
     capture_control: bool,
     control: Vec<u8>,
+    /// the `next_bnode` counter sealed in the commit record of the transaction last read
+    next_bnode: u64,
 }
 
 #[cfg(test)]
@@ -1033,6 +1035,7 @@ impl WalCursor {
             configuration: None,
             capture_control: false,
             control: Vec::new(),
+            next_bnode: 0,
         })
     }
 
@@ -1086,6 +1089,12 @@ impl WalCursor {
 
     pub(crate) fn configuration(&self) -> Option<crate::evidence::Sha256Digest> {
         self.configuration
+    }
+
+    /// The `next_bnode` counter sealed in the commit record of the transaction last read
+    /// by `next`/`next_with`, whose checksum covered it.
+    pub(crate) fn next_bnode(&self) -> u64 {
+        self.next_bnode
     }
 
     /// The next complete transaction: its commit's number and its data records (whole
@@ -1236,6 +1245,7 @@ impl WalCursor {
             }
         };
         self.last_start_offset = txn_start;
+        self.next_bnode = u64::from_le_bytes(rec[1..9].try_into().unwrap());
         self.at = WalPoint { seq, offset };
         Ok(Some((seq, &self.txn, self.buffer_bytes())))
     }

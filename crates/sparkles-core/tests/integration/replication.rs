@@ -1892,3 +1892,292 @@ fn same_head_adoption_fences_stale_epoch_hash_cache_writes() {
         Some(env2.record_hash)
     );
 }
+
+/// Commit `n` small transactions to `store`, allocating a blank node in every other one so
+/// the historical `next_bnode` counters differ between commits.
+fn commit_small_bnode_txns(store: &Store, from: usize, n: usize) {
+    for i in from..from + n {
+        let mut w = store
+            .try_write_with(CommitKind::Update, WriteOptions::default())
+            .unwrap();
+        let p = w.intern(&ex("p").into()).unwrap();
+        let o = w
+            .intern(&Term::Literal(Literal::new_simple_literal(format!("v{i}"))))
+            .unwrap();
+        let s = if i % 2 == 0 {
+            w.new_bnode()
+        } else {
+            w.intern(&ex(&format!("s{i}")).into()).unwrap()
+        };
+        w.insert([s, p, o, sparkles_core::id::Id::DEFAULT_GRAPH])
+            .unwrap();
+        w.commit().unwrap();
+    }
+}
+
+/// [`build_envelope_from_primary`] with the `next_bnode` counter given.
+fn build_envelope_with_next_bnode(
+    primary: &Store,
+    seq: u64,
+    parent_hash: [u8; 32],
+    next_bnode: u64,
+) -> ReplicationEnvelope {
+    let info = primary.commit(seq).expect("commit exists");
+    let ann = primary.annotation(seq);
+    let diff = primary
+        .diff(
+            &At::Commit(seq - 1),
+            &At::Commit(seq),
+            &DiffOptions::default(),
+        )
+        .expect("diff available");
+    let rc = ReplicatedCommit {
+        commit: info,
+        next_bnode,
+        message: ann.as_ref().and_then(|a| a.message.clone()),
+        digest: ann.as_ref().and_then(|a| a.digest),
+        changes: diff.iter().collect(),
+    };
+    ReplicationEnvelope::data_commit(primary.origin_dataset_id(seq), seq, parent_hash, rc)
+}
+
+fn envelope_wire(env: &ReplicationEnvelope, binary: bool) -> Vec<u8> {
+    let mut wire = Vec::new();
+    {
+        let mut pw = PatchWriter::new(&mut wire, binary);
+        write_envelope(&mut pw, env).unwrap();
+    }
+    wire
+}
+
+/// The outcome of a `next_bnode` lookup, comparable across the two readers.
+fn nb_outcome(r: sparkles_core::error::Result<u64>) -> Result<u64, String> {
+    r.map_err(|e| match e {
+        Error::HistoryGone(_) => "history-gone".to_string(),
+        other => format!("{other:?}"),
+    })
+}
+
+#[test]
+fn commit_next_bnodes_late_catchup_walks_the_log_once_with_identical_envelopes() {
+    use sparkles_core::store::next_bnode_stats;
+
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let r_dir = dir.path().join("replica");
+    let primary = Store::open(&p_dir, StoreOptions::default()).unwrap();
+    materialize_capture(&primary, &r_dir);
+    let replica = Store::open(&r_dir, StoreOptions::default()).unwrap();
+    replica
+        .set_role(Role::Replica {
+            primary: primary_ref(),
+        })
+        .unwrap();
+
+    // 200 earlier commits, then the 1,000 a late follower asks for, all in one log.
+    commit_small_bnode_txns(&primary, 0, 200);
+    commit_small_bnode_txns(&primary, 200, 1000);
+    let head = primary.head_commit().seq;
+    assert_eq!(head, 1200);
+
+    // The per-commit lookup reads the whole log for every commit.
+    next_bnode_stats::reset();
+    let legacy: Vec<u64> = (201..=head)
+        .map(|s| primary.commit_next_bnode(s).unwrap())
+        .collect();
+    let legacy_stats = next_bnode_stats::get();
+    assert_eq!(legacy_stats.whole_log_scans, 1000);
+
+    // The forward walk reads each transaction of the log at most once.
+    next_bnode_stats::reset();
+    let mut reader = primary.commit_next_bnodes();
+    let walked: Vec<u64> = (201..=head).map(|s| reader.get(s).unwrap()).collect();
+    drop(reader);
+    let walk_stats = next_bnode_stats::get();
+    eprintln!("per-commit lookups: {legacy_stats:?}\nforward walk: {walk_stats:?}");
+    assert_eq!(walked, legacy);
+    assert_eq!(walk_stats.whole_log_scans, 0, "{walk_stats:?}");
+    assert_eq!(walk_stats.walks_opened, 1, "{walk_stats:?}");
+    assert!(
+        walk_stats.walk_transactions <= head,
+        "each transaction is read at most once: {walk_stats:?}"
+    );
+    assert!(
+        walk_stats.walk_transactions * 100 < legacy_stats.whole_log_bytes / 33,
+        "walk {walk_stats:?} vs whole-log reads {legacy_stats:?}"
+    );
+
+    // A walk starting near the head seeks with the sparse WAL index instead of reading
+    // the log from its start.
+    next_bnode_stats::reset();
+    let mut reader = primary.commit_next_bnodes();
+    for s in 1101..=head {
+        assert_eq!(reader.get(s).unwrap(), legacy[(s - 201) as usize]);
+    }
+    drop(reader);
+    let tail_stats = next_bnode_stats::get();
+    assert_eq!(tail_stats.whole_log_scans, 0, "{tail_stats:?}");
+    assert_eq!(tail_stats.walks_opened, 1, "{tail_stats:?}");
+    assert!(
+        tail_stats.walk_transactions < head - 1000,
+        "the walk must start near commit 1100: {tail_stats:?}"
+    );
+
+    // Envelopes and record hashes match the per-commit lookup byte for byte, and a
+    // follower applying them allocates blank nodes exactly as the primary did.
+    let mut reader = primary.commit_next_bnodes();
+    let mut parent_walk = [0u8; 32];
+    let mut parent_legacy = [0u8; 32];
+    let mut batch = Vec::new();
+    for seq in 1..=head {
+        let walk_env =
+            build_envelope_with_next_bnode(&primary, seq, parent_walk, reader.get(seq).unwrap());
+        let legacy_env = build_envelope_from_primary(&primary, seq, parent_legacy);
+        assert_eq!(walk_env.record_hash, legacy_env.record_hash, "commit {seq}");
+        for binary in [false, true] {
+            assert_eq!(
+                envelope_wire(&walk_env, binary),
+                envelope_wire(&legacy_env, binary),
+                "commit {seq}"
+            );
+        }
+        parent_walk = walk_env.record_hash;
+        parent_legacy = legacy_env.record_hash;
+        batch.push(walk_env);
+        if batch.len() == 100 {
+            replica.apply_replicated_envelopes(&batch).unwrap();
+            batch.clear();
+        }
+    }
+    drop(reader);
+    if !batch.is_empty() {
+        replica.apply_replicated_envelopes(&batch).unwrap();
+    }
+    assert_eq!(replica.head_commit().seq, head);
+    assert_eq!(dump_quads(&replica), dump_quads(&primary));
+    assert_eq!(replica.next_bnode_counter(), primary.next_bnode_counter());
+    for seq in [1, 2, 200, 201, 777, 1199, head] {
+        assert_eq!(
+            replica.commit_next_bnode(seq).unwrap(),
+            primary.commit_next_bnode(seq).unwrap(),
+            "commit {seq}"
+        );
+    }
+}
+
+#[test]
+fn commit_next_bnodes_matches_per_commit_lookup_across_generations_pruning_and_damage() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("primary");
+    let opts = StoreOptions {
+        bulk_threshold: 1,
+        history_max_generations: 8,
+        ..StoreOptions::default()
+    };
+    let primary = Store::open(&db, opts.clone()).unwrap();
+    // Keep every generation while the readers compare.
+    primary
+        .record_follower("keep-history", 0, 0, None, None, 3_600_000)
+        .unwrap();
+
+    let compare = |store: &Store, what: &str| {
+        let head = store.head_commit().seq;
+        let legacy: Vec<_> = (0..=head + 1)
+            .map(|s| nb_outcome(store.commit_next_bnode(s)))
+            .collect();
+        let mut reader = store.commit_next_bnodes();
+        let walked: Vec<_> = (0..=head + 1).map(|s| nb_outcome(reader.get(s))).collect();
+        assert_eq!(walked, legacy, "{what}");
+        // Starting the walk at every commit agrees as well.
+        for start in 0..=head {
+            let mut reader = store.commit_next_bnodes();
+            for s in start..=(start + 3).min(head) {
+                assert_eq!(
+                    nb_outcome(reader.get(s)),
+                    legacy[s as usize],
+                    "{what}: commit {s} from {start}"
+                );
+            }
+        }
+    };
+
+    // Generation 1: ordinary commits.
+    commit_small_bnode_txns(&primary, 0, 6);
+    // A bulk load starts a new generation whose base is the bulk commit.
+    primary
+        .load(&[Source::from_bytes(
+            b"<http://example.org/bk1> <http://example.org/p> \"bulk-1\" .\n\
+              <http://example.org/bk2> <http://example.org/p> \"bulk-2\" .\n\
+              <http://example.org/bk3> <http://example.org/p> \"bulk-3\" .\n\
+              <http://example.org/bk4> <http://example.org/p> \"bulk-4\" .\n\
+              <http://example.org/bk5> <http://example.org/p> \"bulk-5\" .\n\
+              <http://example.org/bk6> <http://example.org/p> \"bulk-6\" .\n"
+                .to_vec(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let bulk_seq = primary.head_commit().seq;
+    assert!(primary.commit(bulk_seq).unwrap().bulk, "commit {bulk_seq}");
+    commit_small_bnode_txns(&primary, 6, 5);
+    // Compaction seals the live log at the head and starts another generation.
+    primary.compact().unwrap();
+    commit_small_bnode_txns(&primary, 11, 5);
+    compare(&primary, "after bulk load and compaction");
+
+    // A reader whose walk opened on the live log keeps agreeing when compaction replaces
+    // the live generation between two lookups.
+    {
+        let head = primary.head_commit().seq;
+        let mut reader = primary.commit_next_bnodes();
+        let before = reader.get(head - 1).unwrap();
+        assert_eq!(before, primary.commit_next_bnode(head - 1).unwrap());
+        primary.compact().unwrap();
+        commit_small_bnode_txns(&primary, 16, 3);
+        for s in head..=primary.head_commit().seq {
+            assert_eq!(
+                nb_outcome(reader.get(s)),
+                nb_outcome(primary.commit_next_bnode(s)),
+                "commit {s} across a generation switch"
+            );
+        }
+    }
+    compare(&primary, "after a second compaction");
+
+    // Pruning old generations: both readers report the same gone commits.
+    let head = primary.head_commit().seq;
+    primary
+        .record_follower("keep-history", head, head, None, None, 3_600_000)
+        .unwrap();
+    primary.prune_commits().unwrap();
+    compare(&primary, "after pruning");
+    drop(primary);
+
+    // Damage in the middle of a sealed generation's log: neither reader answers past it.
+    let reopened = Store::open(&db, opts.clone()).unwrap();
+    compare(&reopened, "after reopen");
+    let mut sealed: Vec<_> = std::fs::read_dir(&db)
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.unwrap().path();
+            let name = p.file_name()?.to_str()?.to_string();
+            (name.starts_with("gen-") && p.join("wal.log").exists()).then_some(p)
+        })
+        .collect();
+    sealed.sort();
+    let live = db.join(std::fs::read_to_string(db.join("CURRENT")).unwrap().trim());
+    drop(reopened);
+    if let Some(gen_dir) = sealed.iter().find(|p| **p != live) {
+        let wal = gen_dir.join("wal.log");
+        let mut bytes = std::fs::read(&wal).unwrap();
+        // Flip a byte inside the third record after the header: a data record of the
+        // first transaction, so its checksum no longer matches.
+        let at = 33 * 2 + 5;
+        if bytes.len() > at {
+            bytes[at] ^= 0xff;
+            std::fs::write(&wal, &bytes).unwrap();
+        }
+    }
+    let damaged = Store::open(&db, opts).unwrap();
+    compare(&damaged, "after damage to a sealed log");
+}
