@@ -75,6 +75,8 @@ struct Locals {
     map: FxHashMap<Vec<u8>, u64>,
     /// local ids handed out
     len: u64,
+    /// whether any local blank node (`LocalTerm::BNode` or `LocalTerm::RuleBNode`) was allocated
+    has_bnode: bool,
 }
 
 /// The local terms by local id, append-only, read without a lock: segment `k` holds
@@ -798,6 +800,7 @@ impl Terms {
                 drop(prepared);
                 continue;
             }
+            let is_bnode = matches!(term, LocalTerm::BNode | LocalTerm::RuleBNode(_));
             let value = match &term {
                 LocalTerm::Key(_) => LocalTerm::Key(key.clone()),
                 LocalTerm::RuleBNode(_) => LocalTerm::RuleBNode(key.clone()),
@@ -806,6 +809,9 @@ impl Terms {
             };
             self.table.set(n, value);
             l.len += 1;
+            if is_bnode {
+                l.has_bnode = true;
+            }
             let id = Id::local(n).0;
             l.map.insert(key, id);
             if reuse > 0
@@ -843,6 +849,7 @@ impl Terms {
             }
             self.table.set(n, LocalTerm::BNode);
             l.len += 1;
+            l.has_bnode = true;
             self.credit.charged.fetch_add(bytes, Ordering::Relaxed);
             drop(l);
             drop(current);
@@ -878,6 +885,12 @@ impl Terms {
         let temporary = Held::try_new_exact(&self.budget(), n)?;
         let key = tail_key(rel, cols).ok_or_else(overflow)?;
         self.local_keyed(Some(temporary), key, LocalTerm::Tail(Vec::new()), true)
+    }
+
+    /// Whether any local blank node (`LocalTerm::BNode` or `LocalTerm::RuleBNode`) has been
+    /// allocated in this term table.
+    pub(crate) fn has_local_blank_nodes(&self) -> bool {
+        self.locals.read().unwrap().has_bnode
     }
 
     /// The handle of the tail `cols` of relation `rel` if it is interned.
