@@ -1160,6 +1160,7 @@ fn call_parsed_cursor(
         parent,
         Instant::now(),
         0.0,
+        None,
         Some(inherited),
     )
     .map(|(cursor, graph, _)| (cursor, graph))
@@ -1192,7 +1193,7 @@ fn open_pattern_cursor_input(
         let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         open_parsed_cursor_input(
             snapshot, &parsed, query, options, cursor, expected, source, parent, started, parse_ms,
-            None,
+            None, None,
         )
     })
 }
@@ -1209,6 +1210,7 @@ fn open_parsed_cursor_input(
     parent: Option<sparkles_budget::ParentHandle>,
     started: Instant,
     parse_ms: f64,
+    known_depth: Option<usize>,
     inherited: Option<&super::ViewExecution>,
 ) -> Result<(QueryCursor, Option<graph::Spec>, QueryKind)> {
     let kind = match parsed {
@@ -1224,7 +1226,10 @@ fn open_parsed_cursor_input(
             "a {expected:?} cursor requires a {expected:?} query"
         )));
     }
-    let levels = depth::check_query(parsed)?;
+    let levels = match known_depth {
+        Some(levels) => levels,
+        None => depth::check_query(parsed)?,
+    };
     depth::with_stack(levels, || {
         let planning = Instant::now();
         // The public strict boundary validated the original invocation Arc.
@@ -2123,6 +2128,24 @@ pub fn query_execution(
     query_execution_with_plan(snapshot, query, options, cursor, mode).map_err(|f| f.error)
 }
 
+/// [`query_execution`] for a query already parsed with [`super::ParsedQuery::parse`].
+#[allow(clippy::too_many_arguments)]
+pub fn query_execution_parsed(
+    snapshot: Arc<Snapshot>,
+    parsed: &super::ParsedQuery,
+    query: &str,
+    options: &QueryOptions,
+    cursor: &CursorOptions,
+    mode: ExecutionMode,
+    started: Instant,
+    parse_ms: f64,
+) -> Result<QueryExecution> {
+    query_execution_parsed_with_plan(
+        snapshot, parsed, query, options, cursor, mode, started, parse_ms,
+    )
+    .map_err(|f| f.error)
+}
+
 /// The stack left on a thread that parses without measuring the text first. It covers the
 /// parser at the deepest nesting spargebra accepts, about 1.5 MiB.
 const PARSE_STACK: usize = 2 << 20;
@@ -2154,7 +2177,6 @@ pub fn query_execution_with_plan(
             .depth
             .min(depth::MAX_ALGEBRA_DEPTH)
     };
-    let retry_snapshot = snapshot.clone();
     depth::with_stack(parser_depth, move || {
         let (parsed, unlisted) = super::parse_query_for(query, options)?;
         let options: &QueryOptions = &unlisted;
@@ -2162,112 +2184,139 @@ pub fn query_execution_with_plan(
         let levels = depth::check_query(&parsed)?;
         // the algebra is dropped on the stack sized for its depth
         depth::with_stack(levels, move || {
-            if mode == ExecutionMode::Eager {
-                let mut result =
-                    super::execute_query_with_plan(snapshot, &parsed, options, parse_ms)?;
-                if result.kind == QueryKind::Select {
-                    super::select_star_order(query, &mut result)?;
+            query_execution_parsed_inner(
+                snapshot, &parsed, levels, query, options, cursor, mode, started, parse_ms,
+            )
+        })
+    })
+}
+
+/// [`query_execution_with_plan`] for a query already parsed with
+/// [`super::ParsedQuery::parse`].
+///
+/// The caller supplies the original query text `query` for `SELECT *` column ordering and
+/// cursor sizing, `started` for relative timeout deadlines, `parse_ms` for the recorded
+/// parse timing, and per-request `options` (which must not carry `list_bindings`).
+#[allow(clippy::too_many_arguments)]
+pub fn query_execution_parsed_with_plan(
+    snapshot: Arc<Snapshot>,
+    parsed: &super::ParsedQuery,
+    query: &str,
+    options: &QueryOptions,
+    cursor: &CursorOptions,
+    mode: ExecutionMode,
+    started: Instant,
+    parse_ms: f64,
+) -> std::result::Result<QueryExecution, Box<super::Failed>> {
+    super::refuse_list_bindings(options)?;
+    let levels = parsed.depth();
+    if mode == ExecutionMode::Streaming
+        || (mode == ExecutionMode::Auto && cursor.fallback == FallbackPolicy::RejectMaterialization)
+    {
+        return Ok(query_cursor_from_parsed(
+            snapshot,
+            parsed.query(),
+            levels,
+            query,
+            options,
+            cursor,
+            started,
+            parse_ms,
+        )?);
+    }
+    depth::with_stack(levels, || {
+        query_execution_parsed_inner(
+            snapshot,
+            parsed.query(),
+            levels,
+            query,
+            options,
+            cursor,
+            mode,
+            started,
+            parse_ms,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_execution_parsed_inner(
+    snapshot: Arc<Snapshot>,
+    parsed: &spargebra::Query,
+    levels: usize,
+    query: &str,
+    options: &QueryOptions,
+    cursor: &CursorOptions,
+    mode: ExecutionMode,
+    started: Instant,
+    parse_ms: f64,
+) -> std::result::Result<QueryExecution, Box<super::Failed>> {
+    let retry_snapshot = snapshot.clone();
+    if mode == ExecutionMode::Eager {
+        let mut result = super::execute_query_with_plan(snapshot, parsed, options, parse_ms)?;
+        if result.kind == QueryKind::Select {
+            super::select_star_order(query, &mut result)?;
+        }
+        let depth = levels.max(result.plan().depth());
+        return Ok(QueryExecution::Eager(Box::new(MaterializedResult {
+            result: Some(result),
+            depth,
+        })));
+    }
+    if cursor.batch_rows == 0 || cursor.batch_bytes == 0 {
+        return Err(Error::invalid("cursor batch rows and bytes must be positive").into());
+    }
+    let planning = Instant::now();
+    let prepared = super::prepare_query(
+        snapshot,
+        parsed,
+        options,
+        Some(started),
+        Some((cursor, query)),
+    )?;
+    let plan_ms = planning.elapsed().as_secs_f64() * 1000.0;
+    let kind = prepared.kind;
+    let levels = levels.max(prepared.plan_depth);
+    // An eager SELECT that runs out of memory runs again once as a cursor that
+    // may spill (X08 §6.8). Eager execution writes nothing before it finishes,
+    // so the failure always comes before any output. Without spill it runs
+    // again when automatic admission would have streamed it had its estimates
+    // foreseen the failure: its operators all stream and their state fits.
+    // That test plans EXISTS patterns, so it waits for the failure.
+    let retry = kind == QueryKind::Select
+        && options.extensions.is_none()
+        && options.initial_bindings.is_empty()
+        && retryable(&prepared.node)
+        && !matches!(parsed, spargebra::Query::Select { pattern, .. } if calls_service(pattern));
+    if prepared.ctx.streams() {
+        match from_prepared(
+            prepared, parsed, query, options, cursor, started, parse_ms, plan_ms, levels, kind,
+        ) {
+            Ok((cursor, _, _)) => {
+                if kind == QueryKind::Ask {
+                    let depth = cursor.depth;
+                    let result = finish_ask_with_plan(cursor)?;
+                    Ok(QueryExecution::Ask(Box::new(AskResult {
+                        result: Some(result),
+                        depth,
+                    })))
+                } else {
+                    Ok(QueryExecution::Select(Box::new(cursor)))
                 }
-                let depth = levels.max(result.plan().depth());
-                return Ok(QueryExecution::Eager(Box::new(MaterializedResult {
-                    result: Some(result),
-                    depth,
-                })));
             }
-            if cursor.batch_rows == 0 || cursor.batch_bytes == 0 {
-                return Err(Error::invalid("cursor batch rows and bytes must be positive").into());
-            }
-            let planning = Instant::now();
-            let prepared = super::prepare_query(
-                snapshot,
-                &parsed,
-                options,
-                Some(started),
-                Some((cursor, query)),
-            )?;
-            let plan_ms = planning.elapsed().as_secs_f64() * 1000.0;
-            let kind = prepared.kind;
-            let levels = levels.max(prepared.plan_depth);
-            // An eager SELECT that runs out of memory runs again once as a cursor that
-            // may spill (X08 §6.8). Eager execution writes nothing before it finishes,
-            // so the failure always comes before any output. Without spill it runs
-            // again when automatic admission would have streamed it had its estimates
-            // foreseen the failure: its operators all stream and their state fits.
-            // That test plans EXISTS patterns, so it waits for the failure.
-            let retry = kind == QueryKind::Select
-                && options.extensions.is_none()
-                && options.initial_bindings.is_empty()
-                && retryable(&prepared.node)
-                && !matches!(&parsed, spargebra::Query::Select { pattern, .. } if calls_service(pattern));
-            if prepared.ctx.streams() {
-                match from_prepared(
-                    prepared, &parsed, query, options, cursor, started, parse_ms, plan_ms, levels,
-                    kind,
-                ) {
-                    Ok((cursor, _, _)) => {
-                        if kind == QueryKind::Ask {
-                            let depth = cursor.depth;
-                            let result = finish_ask_with_plan(cursor)?;
-                            Ok(QueryExecution::Ask(Box::new(AskResult {
-                                result: Some(result),
-                                depth,
-                            })))
-                        } else {
-                            Ok(QueryExecution::Select(Box::new(cursor)))
-                        }
-                    }
-                    Err(Error::BudgetExceeded(ref b))
-                        if matches!(
-                            b.kind,
-                            crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
-                        ) =>
-                    {
-                        let fallback_opts = within_first_deadline(options, started);
-                        let mut result = super::execute_query_with_plan(
-                            retry_snapshot,
-                            &parsed,
-                            &fallback_opts,
-                            parse_ms,
-                        )?;
-                        if result.kind == QueryKind::Select {
-                            super::select_star_order(query, &mut result)?;
-                        }
-                        let depth = levels.max(result.plan().depth());
-                        Ok(QueryExecution::Eager(Box::new(MaterializedResult {
-                            result: Some(result),
-                            depth,
-                        })))
-                    }
-                    Err(error) => Err(error.into()),
-                }
-            } else {
-                let ran = depth::with_stack(levels, || {
-                    super::execute_prepared(&parsed, options, parse_ms, plan_ms, prepared)
-                });
-                let mut result = match ran {
-                    Err(failed)
-                        if retry
-                            && matches!(
-                                &failed.error,
-                                Error::BudgetExceeded(b) if matches!(
-                                    b.kind,
-                                    crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
-                                )
-                            )
-                            && (options.spill.is_some()
-                                || fits_without_spill(
-                                    &retry_snapshot,
-                                    &parsed,
-                                    query,
-                                    options,
-                                    cursor,
-                                    started,
-                                )?) =>
-                    {
-                        return retry_as_cursor(retry_snapshot, query, options, cursor, started);
-                    }
-                    ran => ran?,
-                };
+            Err(Error::BudgetExceeded(ref b))
+                if matches!(
+                    b.kind,
+                    crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                ) =>
+            {
+                let fallback_opts = within_first_deadline(options, started);
+                let mut result = super::execute_query_with_plan(
+                    retry_snapshot,
+                    parsed,
+                    &fallback_opts,
+                    parse_ms,
+                )?;
                 if result.kind == QueryKind::Select {
                     super::select_star_order(query, &mut result)?;
                 }
@@ -2277,8 +2326,54 @@ pub fn query_execution_with_plan(
                     depth,
                 })))
             }
-        })
-    })
+            Err(error) => Err(error.into()),
+        }
+    } else {
+        let ran = depth::with_stack(levels, || {
+            super::execute_prepared(parsed, options, parse_ms, plan_ms, prepared)
+        });
+        let mut result = match ran {
+            Err(failed)
+                if retry
+                    && matches!(
+                        &failed.error,
+                        Error::BudgetExceeded(b) if matches!(
+                            b.kind,
+                            crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                        )
+                    )
+                    && (options.spill.is_some()
+                        || fits_without_spill(
+                            &retry_snapshot,
+                            parsed,
+                            query,
+                            options,
+                            cursor,
+                            started,
+                        )?) =>
+            {
+                return retry_as_cursor_parsed(
+                    retry_snapshot,
+                    parsed,
+                    levels,
+                    query,
+                    options,
+                    cursor,
+                    started,
+                    parse_ms,
+                );
+            }
+            ran => ran?,
+        };
+        if result.kind == QueryKind::Select {
+            super::select_star_order(query, &mut result)?;
+        }
+        let depth = levels.max(result.plan().depth());
+        Ok(QueryExecution::Eager(Box::new(MaterializedResult {
+            result: Some(result),
+            depth,
+        })))
+    }
 }
 
 /// Whether a cursor over `parsed` could run without spill, as automatic admission asks
@@ -2324,21 +2419,27 @@ fn within_first_deadline(options: &QueryOptions, started: Instant) -> QueryOptio
     options
 }
 
-/// Run `query` again as a cursor after its eager run exceeded the memory budget, within
+/// Run `parsed` again as a cursor after its eager run exceeded the memory budget, within
 /// the deadline the first run started under. The root of the cursor plan counts the
 /// retry as `eagerMemoryRetry`.
-fn retry_as_cursor(
+#[allow(clippy::too_many_arguments)]
+fn retry_as_cursor_parsed(
     snapshot: Arc<Snapshot>,
+    parsed: &spargebra::Query,
+    levels: usize,
     query: &str,
     options: &QueryOptions,
     cursor: &CursorOptions,
     started: Instant,
+    parse_ms: f64,
 ) -> std::result::Result<QueryExecution, Box<super::Failed>> {
     if let Some(spill) = &options.spill {
         spill.count_eager_retry();
     }
     let options = within_first_deadline(options, started);
-    let mut execution = query_cursor(snapshot, query, &options, cursor)?;
+    let mut execution = query_cursor_from_parsed(
+        snapshot, parsed, levels, query, &options, cursor, started, parse_ms,
+    )?;
     if let QueryExecution::Select(cursor) = &mut execution {
         let counters = cursor
             .plan
@@ -2348,6 +2449,56 @@ fn retry_as_cursor(
         counters.insert("eagerMemoryRetry".into(), 1.into());
     }
     Ok(execution)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_cursor_from_parsed(
+    snapshot: Arc<Snapshot>,
+    parsed: &spargebra::Query,
+    levels: usize,
+    query: &str,
+    options: &QueryOptions,
+    cursor: &CursorOptions,
+    started: Instant,
+    parse_ms: f64,
+) -> Result<QueryExecution> {
+    if cursor.batch_rows == 0 || cursor.batch_bytes == 0 {
+        return Err(Error::invalid(
+            "cursor batch rows and bytes must be positive",
+        ));
+    }
+    let (where_cursor, spec, kind) = open_parsed_cursor_input(
+        snapshot,
+        parsed,
+        query,
+        options,
+        cursor,
+        None,
+        None,
+        None,
+        started,
+        parse_ms,
+        Some(levels),
+        None,
+    )?;
+    match kind {
+        QueryKind::Select => Ok(QueryExecution::Select(Box::new(where_cursor))),
+        QueryKind::Ask => {
+            let levels = where_cursor.depth;
+            finish_ask(where_cursor).map(|result| {
+                QueryExecution::Ask(Box::new(AskResult {
+                    result: Some(result),
+                    depth: levels,
+                }))
+            })
+        }
+        _ => graph::from_pattern(
+            where_cursor,
+            spec.expect("graph specification"),
+            query.len(),
+        )
+        .map(|cursor| QueryExecution::Graph(Box::new(cursor))),
+    }
 }
 
 /// Explicit execution of any query form. SELECT and graph output are pull

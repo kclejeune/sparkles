@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(crate) mod parse_cache;
+
 pub(super) async fn dataset_root(
     st: St,
     Path(name): Path<String>,
@@ -441,7 +443,7 @@ pub async fn run_query(
                 let t0 = sparkles_runtime::otel::start();
                 let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
                 let seq = snap.commit;
-                let ran = sparkles::sparql::query_with_plan(snap, &query, &opts);
+                let ran = parse_cache::query_with_plan_cached(snap, &query, &opts);
                 if let Err(f) = &ran
                     && outgrew_memory(&f.error)
                 {

@@ -2063,6 +2063,9 @@ impl ParserState {
                     .expect("checked")
                     .resolve_into(&unescaped, &mut resolved)
                     .map_err(|_| "IRI parsing failed")?;
+                if resolved.capacity() > resolved.len() {
+                    resolved.shrink_to_fit();
+                }
                 if resolved.len() > bound {
                     self.charge_resolved_iri_bytes(resolved.len() - bound)?;
                 }
@@ -2090,6 +2093,9 @@ impl ParserState {
             base_iri
                 .resolve_into(&unescaped, &mut resolved)
                 .map_err(|_| "IRI parsing failed")?;
+            if resolved.capacity() > resolved.len() {
+                resolved.shrink_to_fit();
+            }
             Ok(Iri::parse_unchecked(resolved))
         } else {
             Iri::parse(unescaped.into_owned()).map_err(|_| "IRI parsing failed")

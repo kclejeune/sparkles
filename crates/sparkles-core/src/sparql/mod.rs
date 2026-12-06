@@ -93,7 +93,8 @@ pub use cursor::{
     AskResult, CursorOptions, CursorPlan, CursorStats, CursorStatus, ExecutionMode, FallbackPolicy,
     GraphBatch, GraphCursor, MaterializedResult, MemoryMeter, QueryBatch, QueryCursor,
     QueryExecution, ask_streaming, graph_cursor, query_cursor, query_execution,
-    query_execution_with_plan, select_cursor, select_source_cursor,
+    query_execution_parsed, query_execution_parsed_with_plan, query_execution_with_plan,
+    select_cursor, select_source_cursor,
 };
 pub use exec::{PlanFidelity, PlanInfo};
 pub use policy::{Consumer, PolicyError, choose_execution};
@@ -758,6 +759,168 @@ fn refuse_list_bindings(opts: &QueryOptions) -> Result<()> {
     }
 }
 
+/// The stack left on a thread that parses without measuring the text first. It covers the
+/// parser at the deepest nesting spargebra accepts, about 1.5 MiB.
+const PARSE_STACK: usize = 2 << 20;
+
+/// An immutable parsed and depth-checked SPARQL query algebra, safe to share across
+/// requests and drop on any thread without recursion.
+#[derive(Debug)]
+pub struct ParsedQuery {
+    query: Option<Query>,
+    depth: usize,
+    estimated_bytes: usize,
+}
+
+impl ParsedQuery {
+    /// Parse and validate `q` with `base` and `prefixes`, protecting the parser stack
+    /// when the calling thread has less than 2 MiB of stack remaining.
+    pub fn parse(q: &str, base: Option<&str>, prefixes: &[(String, String)]) -> Result<Self> {
+        let parser_depth = if stacker::remaining_stack().is_some_and(|left| left >= PARSE_STACK) {
+            0
+        } else {
+            spargebra::nesting::measure(q)
+                .depth
+                .min(depth::MAX_ALGEBRA_DEPTH)
+        };
+        let (query, depth) = depth::with_stack(parser_depth, || {
+            parse_query_inner_with_depth(q, base, prefixes, None, Vec::new())
+        })?;
+        let estimated_bytes = depth::with_stack(depth, || estimate_query_bytes(&query));
+        Ok(Self {
+            query: Some(query),
+            depth,
+            estimated_bytes,
+        })
+    }
+
+    /// Borrow the parsed SPARQL algebra.
+    pub fn query(&self) -> &Query {
+        self.query
+            .as_ref()
+            .expect("parsed query present until drop")
+    }
+
+    /// Measured plan depth of the parsed algebra, for [`depth::with_stack`].
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Estimated heap size in bytes of the parsed algebra.
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
+    }
+}
+
+impl Drop for ParsedQuery {
+    fn drop(&mut self) {
+        if let Some(q) = self.query.take() {
+            depth::discard_query(q);
+        }
+    }
+}
+
+fn estimate_query_bytes(query: &Query) -> usize {
+    let (pattern, dataset, base_iri) = split(query);
+    let mut bytes = std::mem::size_of::<Query>() as u64;
+    bytes = bytes.saturating_add(checked_layout::pattern_bytes(pattern));
+    if let Some(ds) = dataset {
+        bytes = bytes.saturating_add(
+            ds.default
+                .len()
+                .saturating_add(ds.named.as_ref().map_or(0, Vec::len))
+                .saturating_mul(std::mem::size_of::<oxrdf::NamedNode>()) as u64,
+        );
+        for node in &ds.default {
+            bytes = bytes.saturating_add(node.as_str().len() as u64);
+        }
+        if let Some(named) = &ds.named {
+            for node in named {
+                bytes = bytes.saturating_add(node.as_str().len() as u64);
+            }
+        }
+    }
+    if let Some(base) = base_iri {
+        bytes = bytes.saturating_add(base.as_str().len() as u64);
+    }
+    if let Query::Construct {
+        template,
+        graph_templates,
+        ..
+    } = query
+    {
+        bytes = bytes.saturating_add(estimate_construct_template_bytes(template, graph_templates));
+    }
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+fn estimate_construct_template_bytes(
+    template: &[TriplePattern],
+    graph_templates: &[GraphTemplate],
+) -> u64 {
+    fn named_node_pattern_bytes(pattern: &NamedNodePattern) -> u64 {
+        match pattern {
+            NamedNodePattern::NamedNode(node) => node.as_str().len() as u64,
+            NamedNodePattern::Variable(var) => var.as_str().len() as u64,
+        }
+    }
+
+    let mut bytes = (template
+        .len()
+        .saturating_mul(std::mem::size_of::<TriplePattern>()) as u64)
+        .saturating_add(
+            graph_templates
+                .len()
+                .saturating_mul(std::mem::size_of::<GraphTemplate>()) as u64,
+        );
+    let mut terms: Vec<&TermPattern> = Vec::new();
+    for tp in template {
+        bytes = bytes.saturating_add(named_node_pattern_bytes(&tp.predicate));
+        terms.push(&tp.subject);
+        terms.push(&tp.object);
+    }
+    for gt in graph_templates {
+        bytes = bytes.saturating_add(
+            gt.triples
+                .len()
+                .saturating_mul(std::mem::size_of::<TriplePattern>()) as u64,
+        );
+        terms.push(&gt.name);
+        for tp in &gt.triples {
+            bytes = bytes.saturating_add(named_node_pattern_bytes(&tp.predicate));
+            terms.push(&tp.subject);
+            terms.push(&tp.object);
+        }
+    }
+    while let Some(term) = terms.pop() {
+        match term {
+            TermPattern::NamedNode(node) => {
+                bytes = bytes.saturating_add(node.as_str().len() as u64);
+            }
+            TermPattern::BlankNode(node) => {
+                bytes = bytes.saturating_add(node.as_str().len() as u64);
+            }
+            TermPattern::Variable(var) => {
+                bytes = bytes.saturating_add(var.as_str().len() as u64);
+            }
+            TermPattern::Literal(literal) => {
+                bytes = bytes
+                    .saturating_add(literal.value().len() as u64)
+                    .saturating_add(literal.datatype().as_str().len() as u64)
+                    .saturating_add(literal.language().map_or(0, |lang| lang.len() as u64));
+            }
+            TermPattern::Triple(triple) => {
+                bytes = bytes
+                    .saturating_add(std::mem::size_of::<TriplePattern>() as u64)
+                    .saturating_add(named_node_pattern_bytes(&triple.predicate));
+                terms.push(&triple.subject);
+                terms.push(&triple.object);
+            }
+        }
+    }
+    bytes
+}
+
 fn parse_query_inner(
     q: &str,
     base: Option<&str>,
@@ -765,6 +928,17 @@ fn parse_query_inner(
     max_resolved_iri_bytes: Option<usize>,
     leading_values: Vec<GraphPattern>,
 ) -> Result<Query> {
+    parse_query_inner_with_depth(q, base, prefixes, max_resolved_iri_bytes, leading_values)
+        .map(|(query, _)| query)
+}
+
+fn parse_query_inner_with_depth(
+    q: &str,
+    base: Option<&str>,
+    prefixes: &[(String, String)],
+    max_resolved_iri_bytes: Option<usize>,
+    leading_values: Vec<GraphPattern>,
+) -> Result<(Query, usize)> {
     let mut p = aggext::register(SparqlParser::new());
     if !leading_values.is_empty() {
         p = p.with_leading_values(leading_values);
@@ -785,7 +959,7 @@ fn parse_query_inner(
     let (query, depth) = depth::checked_query(p.parse_query(q)?)?;
     let (pattern, _, _) = split(&query);
     depth::with_stack(depth, || validate_scoping(pattern))?;
-    Ok(query)
+    Ok((query, depth))
 }
 
 /// SPARQL 1.1 §18.2.1: the target of `BIND(... AS ?v)` / `(expr AS ?v)` must not already
@@ -1704,6 +1878,28 @@ pub fn query_with_plan(
     let opts: &QueryOptions = &unlisted;
     let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut r = execute_query_with_plan(snap, &parsed, opts, parse_ms)?;
+    if r.kind == QueryKind::Select {
+        select_star_order(q, &mut r)?;
+    }
+    Ok(r)
+}
+
+/// [`query_with_plan`] for a query already parsed with [`ParsedQuery::parse`].
+///
+/// The caller supplies the original query text `q` for `SELECT *` column ordering,
+/// `parse_ms` for the recorded parse timing, and per-request `opts` (which must not
+/// carry `list_bindings`, since list parameters are applied at parse time).
+pub fn query_parsed_with_plan(
+    snap: Arc<Snapshot>,
+    parsed: &ParsedQuery,
+    q: &str,
+    opts: &QueryOptions,
+    parse_ms: f64,
+) -> std::result::Result<QueryResult, Box<Failed>> {
+    refuse_list_bindings(opts)?;
+    let mut r = depth::with_stack(parsed.depth(), || {
+        execute_parsed(snap, parsed.query(), opts, parse_ms)
+    })?;
     if r.kind == QueryKind::Select {
         select_star_order(q, &mut r)?;
     }
