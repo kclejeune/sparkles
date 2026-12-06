@@ -15,7 +15,8 @@ use super::super::Saturation;
 use super::super::index::{Ex, Node as Ix, TOP};
 use super::super::{hash_table_size, next_hash_table_bytes};
 use super::{
-    BOTTOM_NODE, GREEDY_MAX, Halt, NONE, Node, POLL_EVERY, TOP_NODE, Taxonomy, TaxonomyData, joined,
+    BOTTOM_NODE, GREEDY_MAX, Halt, NONE, Node, POLL_EVERY, TAXONOMY_ARC_OVERHEAD, TOP_NODE,
+    Taxonomy, TaxonomyData, joined,
 };
 use crate::model::Class;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -283,6 +284,15 @@ impl RetainedTaxonomy {
         self.cached
             .as_ref()
             .is_some_and(|c| Arc::ptr_eq(c, &tax.inner))
+    }
+
+    /// Drops the cached immutable [`Taxonomy`] snapshot while keeping the compact integer
+    /// tables for incremental patching.
+    pub(in crate::classify) fn drop_cached(&mut self) {
+        if self.cached.take().is_some() {
+            let old = std::mem::take(&mut self.cached_bytes);
+            self.bytes = self.bytes.saturating_sub(old);
+        }
     }
 
     /// Number of visible met classes stored in this retained taxonomy.
@@ -1331,7 +1341,7 @@ impl RetainedTaxonomy {
             .saturating_add(crate::vocab::OWL_NOTHING.len());
         let links: usize = self.node_parents.iter().map(Vec::len).sum();
         let tax_bytes = std::mem::size_of::<Taxonomy>()
-            .saturating_add(std::mem::size_of::<TaxonomyData>())
+            .saturating_add(TAXONOMY_ARC_OVERHEAD)
             .saturating_add(num_nodes.saturating_mul(std::mem::size_of::<Node>()))
             .saturating_add(
                 self.classes
@@ -1439,12 +1449,7 @@ impl RetainedTaxonomy {
         let mut at = Vec::with_capacity(self.at.len());
         at.extend_from_slice(&self.at);
         meter.free(ids_bytes.saturating_add(joined_overlap));
-        let inner = Arc::new(TaxonomyData { nodes, at });
-        debug_assert!(
-            inner.estimated_bytes() <= tax_bytes,
-            "materialize allocated {} bytes > admitted {tax_bytes}",
-            inner.estimated_bytes()
-        );
+        let inner = Arc::new(TaxonomyData::new(nodes, at, tax_bytes));
         self.cached = Some(Arc::clone(&inner));
         self.cached_bytes = tax_bytes;
         self.bytes = self.bytes.saturating_add(tax_bytes);

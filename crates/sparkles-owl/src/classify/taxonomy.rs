@@ -23,29 +23,39 @@ pub struct Node {
     pub children: Vec<usize>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// Heap bytes of the `Arc<TaxonomyData>` wrapper (strong/weak refcounts + `TaxonomyData` struct).
+pub(super) const TAXONOMY_ARC_OVERHEAD: usize =
+    std::mem::size_of::<TaxonomyData>() + 2 * std::mem::size_of::<usize>();
+
+#[derive(Debug)]
 pub(super) struct TaxonomyData {
     pub(super) nodes: Vec<Node>,
     /// the node and the place in it of each class of the signature, in the order of
     /// their IRIs, which [`Taxonomy::node_of`] searches by the names the nodes hold
     pub(super) at: Vec<(u32, u32)>,
+    /// Precomputed estimated retained heap bytes for O(1) access without scanning nodes.
+    estimated_bytes: usize,
+    /// Shared pool lease backing this immutable `TaxonomyData` storage so zero-change
+    /// republications reuse the live lease instead of double-charging, and the lease
+    /// lives for the exact lifetime of this `Arc<TaxonomyData>`.
+    storage_lease: std::sync::OnceLock<std::sync::Arc<sparkles_budget::MemoryLease>>,
 }
 
+impl PartialEq for TaxonomyData {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes && self.at == other.at
+    }
+}
+
+impl Eq for TaxonomyData {}
+
 impl TaxonomyData {
-    pub(super) fn estimated_bytes(&self) -> usize {
+    pub(super) fn compute_estimated_bytes(nodes: &[Node], at: &[(u32, u32)]) -> usize {
         let mut bytes = std::mem::size_of::<Taxonomy>()
-            .saturating_add(std::mem::size_of::<TaxonomyData>())
-            .saturating_add(
-                self.nodes
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Node>()),
-            )
-            .saturating_add(
-                self.at
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
-            );
-        for node in &self.nodes {
+            .saturating_add(TAXONOMY_ARC_OVERHEAD)
+            .saturating_add(nodes.len().saturating_mul(std::mem::size_of::<Node>()))
+            .saturating_add(at.len().saturating_mul(std::mem::size_of::<(u32, u32)>()));
+        for node in nodes {
             bytes = bytes
                 .saturating_add(
                     node.classes
@@ -70,6 +80,35 @@ impl TaxonomyData {
                 );
         }
         bytes
+    }
+
+    pub(super) fn new(nodes: Vec<Node>, at: Vec<(u32, u32)>, estimated_bytes: usize) -> Self {
+        Self {
+            nodes,
+            at,
+            estimated_bytes,
+            storage_lease: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(super) fn from_parts(nodes: Vec<Node>, at: Vec<(u32, u32)>) -> Self {
+        let estimated_bytes = Self::compute_estimated_bytes(&nodes, &at)
+            .saturating_add(
+                nodes
+                    .capacity()
+                    .saturating_sub(nodes.len())
+                    .saturating_mul(std::mem::size_of::<Node>()),
+            )
+            .saturating_add(
+                at.capacity()
+                    .saturating_sub(at.len())
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            );
+        Self::new(nodes, at, estimated_bytes)
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
     }
 }
 
@@ -108,12 +147,27 @@ impl Taxonomy {
     }
 
     fn from_parts_unchecked(nodes: Vec<Node>, at: Vec<(u32, u32)>) -> Self {
-        Self::from_arc(std::sync::Arc::new(TaxonomyData { nodes, at }))
+        Self::from_arc(std::sync::Arc::new(TaxonomyData::from_parts(nodes, at)))
     }
 
     #[cfg(test)]
     pub(super) fn shares_storage(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Whether the underlying immutable `TaxonomyData` storage already carries a shared
+    /// pool [`sparkles_budget::MemoryLease`].
+    #[doc(hidden)]
+    pub fn has_shared_memory(&self) -> bool {
+        self.inner.storage_lease.get().is_some()
+    }
+
+    /// Attaches a shared pool [`sparkles_budget::MemoryLease`] to the underlying
+    /// immutable `TaxonomyData` storage so its lifetime matches the storage itself and
+    /// zero-change clones share the lease without double-charging.
+    #[doc(hidden)]
+    pub fn keep_shared_memory(&self, memory: std::sync::Arc<sparkles_budget::MemoryLease>) {
+        let _ = self.inner.storage_lease.set(memory);
     }
 
     #[doc(hidden)]
@@ -684,10 +738,13 @@ pub(super) fn build_with_retained(
     });
     let classes: Vec<(&Class, Ex)> = sort_by_iri(joined(found), threads);
     if !consistent {
-        // every class in the bottom node and the lookup
-        let bytes = classes.len()
-            * (std::mem::size_of::<Class>() + std::mem::size_of::<(u32, u32)>())
-            + classes.iter().map(|(c, _)| c.as_str().len()).sum::<usize>();
+        // every class in the bottom node and the lookup, plus the Arc<TaxonomyData> wrapper
+        let bytes =
+            TAXONOMY_ARC_OVERHEAD
+                .saturating_add(classes.len().saturating_mul(
+                    std::mem::size_of::<Class>() + std::mem::size_of::<(u32, u32)>(),
+                ))
+                .saturating_add(classes.iter().map(|(c, _)| c.as_str().len()).sum::<usize>());
         if !budget(bytes) {
             return Err(Halt::Memory(bytes));
         }
@@ -975,10 +1032,12 @@ pub(super) fn build_with_retained(
     if stopped.load(Ordering::Relaxed) {
         return Err(Halt::Stopped);
     }
-    // the links, each held as a parent and as a child, join the estimate before the
-    // children are built
+    // the links, each held as a parent and as a child, plus the Arc<TaxonomyData> wrapper,
+    // join the estimate before the children are built
     let links: usize = parents.iter().map(|ps| ps.len()).sum();
-    let bytes = bytes + 2 * links * std::mem::size_of::<usize>();
+    let bytes = bytes
+        .saturating_add(2 * links * std::mem::size_of::<usize>())
+        .saturating_add(TAXONOMY_ARC_OVERHEAD);
     if !budget(bytes) {
         return Err(Halt::Memory(bytes));
     }
@@ -999,7 +1058,41 @@ pub(super) fn build_with_retained(
     }
     debug_assert!(children_ascend(&nodes));
     drop(subs);
-    let inner = std::sync::Arc::new(TaxonomyData { nodes, at });
+    let mut est_bytes = std::mem::size_of::<Taxonomy>()
+        .saturating_add(TAXONOMY_ARC_OVERHEAD)
+        .saturating_add(nodes.capacity().saturating_mul(std::mem::size_of::<Node>()))
+        .saturating_add(
+            at.capacity()
+                .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+        );
+    for (idx, node) in nodes.iter().enumerate() {
+        if idx.is_multiple_of(POLL_EVERY) && stop() {
+            return Err(Halt::Stopped);
+        }
+        est_bytes = est_bytes
+            .saturating_add(
+                node.classes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Class>()),
+            )
+            .saturating_add(
+                node.classes
+                    .iter()
+                    .map(|c| c.as_str().len())
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(
+                node.parents
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(
+                node.children
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            );
+    }
+    let inner = std::sync::Arc::new(TaxonomyData::new(nodes, at, est_bytes));
     let retained = if retain && !close {
         RetainedTaxonomy::capture(k, &classes, &inner, retained_top_subs, bytes, stop, budget)?
     } else {

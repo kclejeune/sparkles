@@ -2512,6 +2512,10 @@ pub struct Saturation {
     /// set during a memory-refusal retry of a cold incremental-intent run to suppress
     /// optional cold `RetainedNorm` + `patch::Counts` capture
     cold_norm_disabled: bool,
+    /// highest *accepted* memory estimate observed in the current `run_with_all` call
+    /// (never including refused pre-allocation requests), so cap-only retries report the
+    /// genuine accepted peak rather than `max_memory`
+    accepted_peak: usize,
 }
 
 /// Payload transferred from a winning `Stop::Merge` out of `run_once` into `run_merging`.
@@ -5695,6 +5699,7 @@ impl Saturation {
             incremental_intent: false,
             cold_norm_attempted: false,
             cold_norm_disabled: false,
+            accepted_peak: 0,
         }
     }
 
@@ -5752,6 +5757,15 @@ impl Saturation {
         self.classify_with_credit(axioms, changes, limits, 0)
     }
 
+    /// Drops any cached immutable [`Taxonomy`] snapshot held inside `retained_taxonomy`
+    /// while preserving the compact integer tables for incremental patching.
+    #[doc(hidden)]
+    pub fn drop_cached_taxonomy(&mut self) {
+        if let Some(ret) = &mut self.retained_taxonomy {
+            ret.drop_cached();
+        }
+    }
+
     /// Tell the saturation that the caller guarantees every logical axiom passed to
     /// subsequent runs is distinct (no repeated [`AxiomKind`]), so incremental EL
     /// normalization patching does not need to re-hash the full input slice to check for
@@ -5805,14 +5819,40 @@ impl Saturation {
         // Coverage describes the selected taxonomy. Its memory refusal propagates
         // directly to the caller after any retries and tier fallbacks have completed.
         if !limits.cover_later && !self.excluded.is_empty() {
-            if let Err(e) = self.cover_incremental(
+            let mut cov_res = self.cover_incremental(
                 &mut admitted,
                 axioms,
                 changes,
                 prev_cov,
                 prev_cov_bytes,
                 limits,
-            ) {
+            );
+            if matches!(cov_res, Err(Error::Memory { .. }))
+                && !self.reused
+                && (self.retained_norm.is_some()
+                    || self.index.as_ref().is_some_and(|ix| ix.counts.is_some()))
+            {
+                let freed_norm = self
+                    .retained_norm
+                    .take()
+                    .map_or(0, |r| r.bytes())
+                    .saturating_add(
+                        self.index
+                            .as_mut()
+                            .and_then(|ix| ix.counts.take())
+                            .map_or(0, |c| c.bytes()),
+                    );
+                admitted.classification.stats.memory = admitted
+                    .classification
+                    .stats
+                    .memory
+                    .saturating_sub(freed_norm);
+                self.query_budget
+                    .update_base_memory(admitted.classification.stats.memory);
+                admitted.admission.initial_base_memory = admitted.classification.stats.memory;
+                cov_res = self.cover_incremental(&mut admitted, axioms, changes, None, 0, limits);
+            }
+            if let Err(e) = cov_res {
                 self.clear_query_cache();
                 self.query_budget = query::QueryBudget::disabled();
                 return Err(e);
@@ -9745,6 +9785,7 @@ impl Saturation {
         self.reused = false;
         self.cold_norm_attempted = false;
         self.cold_norm_disabled = false;
+        self.accepted_peak = 0;
         #[cfg(test)]
         let force_no_track = el_test_hooks::force_no_track();
         #[cfg(not(test))]
@@ -9771,6 +9812,7 @@ impl Saturation {
         } else {
             AttemptProvenance::OriginalDefault
         };
+        let pre_attempt_peak = call_peak;
         let mut r = self.run_attempt(
             axioms,
             changes,
@@ -9808,14 +9850,11 @@ impl Saturation {
             self.cold_norm_attempted = false;
             self.cold_norm_disabled = true;
             self.partial_over = false;
-            // A pre-allocation memory refusal on optional kept/cold state never allocated
-            // past `limits.max_memory`; clamp `call_peak` so the fresh retry does not
-            // report a refused estimate above the caller's cap.
-            if let Some(m) = limits.max_memory {
-                call_peak = call_peak.min(m);
-            }
+            // Restore `call_peak` to the highest *accepted* memory estimate observed so
+            // far (never a refused pre-allocation request or `max_memory`).
+            call_peak = pre_attempt_peak.max(self.accepted_peak);
             if limits.charge.is_some() {
-                call_peak = call_peak.min(admitted.load(Ordering::Relaxed));
+                call_peak = call_peak.max(admitted.load(Ordering::Relaxed));
             }
             #[cfg(test)]
             {
@@ -10988,6 +11027,7 @@ impl Saturation {
         self.interner.dt_run = None;
         self.numeric_halt |= self.interner.ranges.check().is_err();
         self.interner.ranges.end();
+        self.accepted_peak = self.accepted_peak.max(budget.peak());
         result.map(
             |((ax, ix, peak, outside, visible_named_classes), premises)| {
                 (
@@ -13651,6 +13691,7 @@ impl Saturation {
                 })?
             }
         };
+        self.accepted_peak = self.accepted_peak.max(outside_peak);
         let pass_limits = Limits {
             charge: Self::charge_drawing_on(limits, admitted),
             ..limits.clone()
@@ -14801,6 +14842,7 @@ impl Saturation {
         } else {
             normalized_peak
         };
+        self.accepted_peak = self.accepted_peak.max(peak_after_pre).max(pre_sat);
         // Record whether the prior completed run ran Phase 2 BEFORE any optional
         // tracking teardown so `!entangled` runs always clear stale `st.real` marks.
         let prev_phase2_ran = self.el_deps.phase2_ran;
@@ -18153,6 +18195,10 @@ impl Saturation {
             || self.retained_coverage.is_some())
             && matches!(halted, Some(Error::Memory { .. }))
         {
+            self.accepted_peak = self
+                .accepted_peak
+                .max(totals.admitted_peak)
+                .max(totals.paid);
             #[cfg(test)]
             retained_norm::PARTIAL_RETRIES.with(|c| c.set(c.get() + 1));
             return Err(halted.take().expect("a memory stop"));
@@ -19271,17 +19317,20 @@ impl Saturation {
                 &retry_budget,
             );
         }
-        let (taxonomy, tax_bytes, maybe_ret) = built.map_err(|h| match h {
-            taxonomy::Halt::Stopped => poll(limits).err().unwrap_or(Error::Cancelled),
-            taxonomy::Halt::Memory(bytes) => {
-                // The requested partial contract also applies after saturation completed.
-                if partial {
-                    self.partial_over = true;
-                    self.dirty = true;
-                }
-                Error::Memory {
-                    limit: limits.max_memory.unwrap_or(usize::MAX),
-                    used: post_drop_held.saturating_add(bytes),
+        let (taxonomy, tax_bytes, maybe_ret) = built.map_err(|h| {
+            self.accepted_peak = self.accepted_peak.max(tax_peak.get()).max(paid.get());
+            match h {
+                taxonomy::Halt::Stopped => poll(limits).err().unwrap_or(Error::Cancelled),
+                taxonomy::Halt::Memory(bytes) => {
+                    // The requested partial contract also applies after saturation completed.
+                    if partial {
+                        self.partial_over = true;
+                        self.dirty = true;
+                    }
+                    Error::Memory {
+                        limit: limits.max_memory.unwrap_or(usize::MAX),
+                        used: post_drop_held.saturating_add(bytes),
+                    }
                 }
             }
         })?;

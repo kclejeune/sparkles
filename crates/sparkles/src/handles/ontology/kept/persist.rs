@@ -2061,6 +2061,7 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
     let publication_bytes = taxonomy_memory.saturating_add(auxiliary_bytes) as u64;
     mem.cover(publication_bytes)?;
     mem.shrink_to(publication_bytes);
+    let tax_mem = mem.split(taxonomy_memory as u64)?;
     check(opts)?;
 
     Ok(LoadOutcome::Loaded(KeptClassification {
@@ -2072,6 +2073,7 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
         content_fingerprint,
         auxiliary_bytes,
         memory: Some(mem),
+        taxonomy_memory: Some(tax_mem),
         _lease: None,
     }))
 }

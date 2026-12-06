@@ -440,6 +440,7 @@ fn retention_counts_auxiliary_bytes_once_and_taxonomy_eviction_releases_owners()
                 content_fingerprint: p.content_fingerprint.clone(),
                 auxiliary_bytes: CACHE_MAX_BYTES - base,
                 memory: None,
+                taxonomy_memory: None,
                 _lease: None,
             };
             assert_eq!(classification_retained_bytes(e, &fake), CACHE_MAX_BYTES);

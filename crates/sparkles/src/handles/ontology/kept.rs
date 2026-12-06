@@ -324,7 +324,11 @@ pub(super) struct KeptClassification {
     pub excluded: Arc<ClassifiedExclusions>,
     pub content_fingerprint: String,
     pub(super) auxiliary_bytes: usize,
+    /// Pool reservation for `auxiliary_bytes` (provenance, exclusions, incomplete list, etc.).
     memory: Option<crate::reasoning::memory::Memory>,
+    /// Dedicated pool reservation for `classification.taxonomy` when its shared
+    /// `Arc<TaxonomyData>` does not yet carry a storage lease.
+    taxonomy_memory: Option<crate::reasoning::memory::Memory>,
     _lease: Option<Arc<sparkles_budget::MemoryLease>>,
 }
 impl KeptClassification {
@@ -359,9 +363,13 @@ impl KeptClassification {
             .saturating_add(classification.incomplete_bytes())
             .saturating_add(super::classify::unmapped_bytes(&classification.unmapped))
             .saturating_add(content_fingerprint.capacity());
-        let memory = working
-            .lock()
-            .split((taxonomy_bytes + auxiliary_bytes) as u64)?;
+        let already_leased = classification.taxonomy.has_shared_memory();
+        let taxonomy_memory = if already_leased {
+            None
+        } else {
+            Some(working.lock().split(taxonomy_bytes as u64)?)
+        };
+        let memory = working.lock().split(auxiliary_bytes as u64)?;
         Ok(Self {
             id: Uuid::new_v4(),
             source,
@@ -371,6 +379,7 @@ impl KeptClassification {
             content_fingerprint,
             auxiliary_bytes,
             memory: Some(memory),
+            taxonomy_memory,
             _lease: None,
         })
     }
@@ -386,6 +395,9 @@ impl KeptClassification {
                 pool,
                 self.memory.as_mut().expect("unpublished memory"),
             )?;
+            if let Some(tax_mem) = self.taxonomy_memory.as_mut() {
+                admit_cached_memory_result(opts, pool, tax_mem)?;
+            }
         }
         Ok(())
     }
@@ -401,6 +413,7 @@ impl KeptClassification {
     /// Release any caller-owned memory lease before sealing into an unpooled dataset cache.
     pub(super) fn clear_memory(&mut self) {
         self.memory = None;
+        self.taxonomy_memory = None;
     }
 
     /// Whether this publication's pinned snapshot invariants (`quad_count` and `dvocab_len`
@@ -412,19 +425,26 @@ impl KeptClassification {
     }
 
     pub(super) fn seal(mut self) -> Arc<Self> {
-        let memory = self
+        let aux_lease = self
             .memory
             .take()
             .and_then(|memory| memory.into_lease())
             .map(Arc::new);
-        Arc::get_mut(&mut self.classification)
+        let tax_lease = self
+            .taxonomy_memory
+            .take()
+            .and_then(|memory| memory.into_lease())
+            .map(Arc::new);
+        let taxonomy = &mut Arc::get_mut(&mut self.classification)
             .expect("unpublished classification")
-            .taxonomy
-            .keep_memory(memory.clone());
+            .taxonomy;
+        if let Some(lease) = tax_lease {
+            taxonomy.keep_shared_memory(lease);
+        }
         Arc::get_mut(&mut self.excluded)
             .expect("unpublished exclusions")
-            .memory = memory.clone();
-        self._lease = memory;
+            .memory = aux_lease.clone();
+        self._lease = aux_lease;
         Arc::new(self)
     }
 
