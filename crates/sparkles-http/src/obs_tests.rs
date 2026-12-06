@@ -3182,12 +3182,34 @@ async fn cache_capacities_are_server_wide_and_unlabelled() {
     assert!(!m.contains("sparkles_block_cache_capacity_bytes{"));
 }
 
-/// A dataset `big` of one million `<urn:s{i}> <urn:p> i` triples in one immutable base,
-/// the smallest scan that automatic execution streams.
-fn million(s: &Server) {
-    let mut data = String::with_capacity(32 << 20);
-    for i in 0..1_000_000 {
+/// Row count above `AUTO_SCAN_ROWS` (1,000) so automatic execution streams the scan.
+const AUTO_SCAN_TEST_ROWS: usize = 1_200;
+
+/// A dataset `big` of `AUTO_SCAN_TEST_ROWS` `<urn:s{i}> <urn:p> {i}` triples in one
+/// immutable base, enough for automatic execution to open a cursor.
+fn auto_scan_integers(s: &Server) {
+    let mut data = String::with_capacity(AUTO_SCAN_TEST_ROWS * 32);
+    for i in 0..AUTO_SCAN_TEST_ROWS {
         data.push_str(&format!("<urn:s{i}> <urn:p> {i} .\n"));
+    }
+    let ds = s.state.attach("big", DbType::Mem, None).unwrap();
+    ds.store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            oxrdfio::RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+}
+
+/// A dataset `big` of `AUTO_SCAN_TEST_ROWS` triples whose shared 3 KiB literal produces
+/// ~3.7 MiB of TSV, crossing both `AUTO_SCAN_ROWS` and the 1 MiB + 15×64 KiB stream
+/// channel buffer without loading a million triples.
+fn auto_scan_wide(s: &Server) {
+    let payload = "x".repeat(3 << 10);
+    let mut data = String::with_capacity(AUTO_SCAN_TEST_ROWS * ((3 << 10) + 32));
+    for i in 0..AUTO_SCAN_TEST_ROWS {
+        data.push_str(&format!("<urn:s{i}> <urn:p> \"{payload}\" .\n"));
     }
     let ds = s.state.attach("big", DbType::Mem, None).unwrap();
     ds.store
@@ -3205,7 +3227,7 @@ const BIG_SCAN: &str =
 #[tokio::test]
 async fn the_default_streams_a_large_scan_and_eager_opts_out() {
     let s = server();
-    million(&s);
+    auto_scan_wide(&s);
     // the default is automatic: the scan streams and stops after the rows it sends
     let auto = get(&s.app, &format!("{BIG_SCAN}&format=sparkles&send=10")).await;
     assert_eq!(auto.status, StatusCode::OK, "{}", auto.text());
@@ -3221,7 +3243,7 @@ async fn the_default_streams_a_large_scan_and_eager_opts_out() {
     .await;
     assert_eq!(eager.status, StatusCode::OK, "{}", eager.text());
     let j = eager.json();
-    assert_eq!(j["meta"]["totalRows"], 1_000_000);
+    assert_eq!(j["meta"]["totalRows"], AUTO_SCAN_TEST_ROWS);
     assert_eq!(j["meta"]["sentRows"], 10);
     // the whole streamed answer has the eager rows in the eager order
     let streamed = get(&s.app, &format!("{BIG_SCAN}&format=tsv")).await;
@@ -3231,7 +3253,7 @@ async fn the_default_streams_a_large_scan_and_eager_opts_out() {
     assert_eq!(streamed.body, collected.body);
     // A request whose row budget the scan is expected to pass stays eager, so it fails
     // with a status before any output instead of partway through a stream.
-    let capped = get(&s.app, &format!("{BIG_SCAN}&format=tsv&max-rows=500000")).await;
+    let capped = get(&s.app, &format!("{BIG_SCAN}&format=tsv&max-rows=500")).await;
     assert_eq!(
         capped.status,
         StatusCode::INSUFFICIENT_STORAGE,
@@ -3259,7 +3281,7 @@ async fn the_default_streams_a_large_scan_and_eager_opts_out() {
     // a scan expected to pass `max-rows-produced` stays eager and fails before any output
     let produced = get(
         &s.app,
-        &format!("{BIG_SCAN}&format=tsv&max-rows-produced=500000"),
+        &format!("{BIG_SCAN}&format=tsv&max-rows-produced=500"),
     )
     .await;
     assert_eq!(
@@ -3277,7 +3299,7 @@ fn the_default_streams_thrift_with_the_eager_bytes() {
     let mut bodies = Vec::new();
     let lines = access_lines_of(|| async {
         let s = server_with(|st| st.access_log = true);
-        million(&s);
+        auto_scan_integers(&s);
         for execution in ["", "&execution=eager", "&execution=streaming"] {
             let r = get(&s.app, &format!("{BIG_SCAN}&format=thrift{execution}")).await;
             assert_eq!(
@@ -3313,7 +3335,7 @@ fn the_default_streams_thrift_with_the_eager_bytes() {
 #[tokio::test]
 async fn a_stored_query_with_values_runs_eagerly() {
     let s = server();
-    million(&s);
+    auto_scan_integers(&s);
     let definition = serde_json::json!({
         "query": "SELECT ?s ?o WHERE { ?s <urn:p> ?o }",
         "parameters": { "o": { "type": "integer", "required": false } }
@@ -3340,9 +3362,9 @@ async fn a_stored_query_with_values_runs_eagerly() {
 #[tokio::test]
 async fn a_server_can_default_to_eager_execution() {
     let s = server_with(|st| st.default_execution = sparkles::sparql::ExecutionMode::Eager);
-    million(&s);
+    auto_scan_integers(&s);
     let eager = get(&s.app, &format!("{BIG_SCAN}&format=sparkles&send=10")).await;
-    assert_eq!(eager.json()["meta"]["totalRows"], 1_000_000);
+    assert_eq!(eager.json()["meta"]["totalRows"], AUTO_SCAN_TEST_ROWS);
     let auto = get(
         &s.app,
         &format!("{BIG_SCAN}&format=sparkles&send=10&execution=auto"),
@@ -3403,11 +3425,10 @@ async fn a_slow_steady_reader_completes_a_stream() {
 #[tokio::test]
 async fn a_late_failure_of_a_default_stream_aborts_the_transfer() {
     use futures_util::StreamExt;
-    let s = server_with(|st| st.stream_idle_timeout = Duration::from_secs(5));
-    million(&s);
-    // A reader that takes nothing for longer than the timeout gets a cut-off transfer
-    // after a successful status. The timeout leaves the scan room to send its first
-    // 1 MiB while the other tests load their own million rows in a debug build.
+    let s = server_with(|st| st.stream_idle_timeout = Duration::from_millis(150));
+    auto_scan_wide(&s);
+    // A reader that takes nothing for longer than the idle timeout gets a cut-off transfer
+    // after a successful status.
     let res = s
         .app
         .clone()
@@ -3426,7 +3447,7 @@ async fn a_late_failure_of_a_default_stream_aborts_the_transfer() {
     let mut body = res.into_body().into_data_stream();
     let first = body.next().await.expect("a first chunk").unwrap();
     assert!(first.starts_with(b"?s\t?o\n"));
-    tokio::time::sleep(Duration::from_millis(6500)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
     let mut failed = false;
     while let Some(chunk) = body.next().await {
         if chunk.is_err() {

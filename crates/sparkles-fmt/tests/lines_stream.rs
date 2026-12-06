@@ -16,7 +16,7 @@ use sparkles_fmt::lex::LexMode;
 use sparkles_fmt::lines::format_stream_chunked;
 use sparkles_fmt::{FormatError, Language, LinesConfig, Options, format, format_lines};
 use std::io::{self, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[global_allocator]
@@ -98,15 +98,12 @@ fn opts(sort: bool, canonicalize: bool) -> Options {
     }
 }
 
-/// An empty directory for spill files, unique to the test.
-fn spill_parent(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "sparkles-fmt-lines-stream-{}-{name}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+/// An empty temporary directory for spill files, removed automatically on drop.
+fn spill_parent(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("sparkles-fmt-lines-stream-{name}-"))
+        .tempdir()
+        .unwrap()
 }
 
 fn entries(dir: &Path) -> usize {
@@ -160,9 +157,10 @@ fn sorting_spills_past_its_budget_and_cleans_up() {
     let text = generated(50_000);
     let o = opts(true, false);
     let in_memory = format(&text, Language::NTriples, &o).unwrap().text;
-    let parent = spill_parent("spills");
+    let parent_dir = spill_parent("spills");
+    let parent = parent_dir.path();
     let cfg = LinesConfig {
-        spill_dir: parent.clone(),
+        spill_dir: parent.to_path_buf(),
         sort_memory: 4 << 10,
         threads: 2,
         ..LinesConfig::default()
@@ -172,7 +170,7 @@ fn sorting_spills_past_its_budget_and_cleans_up() {
     assert_eq!(String::from_utf8(out).unwrap(), in_memory);
     assert!(stats.changed);
     assert_eq!(stats.statements, 45_000);
-    assert_eq!(entries(&parent), 0, "spill files left behind");
+    assert_eq!(entries(parent), 0, "spill files left behind");
     // it does spill: a spill directory that cannot be made fails the run
     let missing = LinesConfig {
         spill_dir: parent.join("missing/deeper"),
@@ -195,7 +193,6 @@ fn sorting_spills_past_its_budget_and_cleans_up() {
         ..cfg
     };
     assert!(format_lines(text.as_bytes(), io::sink(), Language::NTriples, &o, &roomy).is_ok());
-    std::fs::remove_dir_all(&parent).unwrap();
 }
 
 /// Wait past the deadline after the formatter has created real spill files.
@@ -223,9 +220,10 @@ impl Read for DeadlineAfterSpill<'_> {
 fn spill_files_go_on_errors_and_cancellation() {
     let mut text = generated(50_000);
     let o = opts(true, false);
-    let parent = spill_parent("errors");
+    let parent_dir = spill_parent("errors");
+    let parent = parent_dir.path();
     let cfg = LinesConfig {
-        spill_dir: parent.clone(),
+        spill_dir: parent.to_path_buf(),
         sort_memory: 4 << 10,
         threads: 1,
         ..LinesConfig::default()
@@ -239,7 +237,7 @@ fn spill_files_go_on_errors_and_cancellation() {
             text.as_bytes(),
             half,
             "the connection went away",
-            || saw_spills = entries(&parent) > 0,
+            || saw_spills = entries(parent) > 0,
         )),
         io::sink(),
         Language::NTriples,
@@ -248,7 +246,7 @@ fn spill_files_go_on_errors_and_cancellation() {
     );
     assert!(e.is_err());
     assert!(saw_spills, "nothing spilled before the failure");
-    assert_eq!(entries(&parent), 0, "spill files left after a read error");
+    assert_eq!(entries(parent), 0, "spill files left after a read error");
 
     // Expire after the first spill, without first parsing half the large input.
     let deadline = Instant::now() + Duration::from_millis(1500);
@@ -258,7 +256,7 @@ fn spill_files_go_on_errors_and_cancellation() {
     };
     let mut r = DeadlineAfterSpill {
         reader: io::Cursor::new(text.as_bytes()),
-        parent: &parent,
+        parent,
         deadline,
         saw_spills: false,
     };
@@ -277,7 +275,7 @@ fn spill_files_go_on_errors_and_cancellation() {
         r.reader.position() < 16 << 10,
         "read too far before expiring"
     );
-    assert_eq!(entries(&parent), 0, "spill files left after a timeout");
+    assert_eq!(entries(parent), 0, "spill files left after a timeout");
 
     // the output fails (sorted output is written once the input is read)
     assert!(
@@ -290,7 +288,7 @@ fn spill_files_go_on_errors_and_cancellation() {
         )
         .is_err()
     );
-    assert_eq!(entries(&parent), 0, "spill files left after a write error");
+    assert_eq!(entries(parent), 0, "spill files left after a write error");
 
     // a syntax error at the very end
     text.push_str("<http://example.org/s> <http://example.org/p> .\n");
@@ -299,8 +297,7 @@ fn spill_files_go_on_errors_and_cancellation() {
         matches!(e, Err(FormatError::Syntax { line: 50_001, .. })),
         "{e:?}"
     );
-    assert_eq!(entries(&parent), 0, "spill files left after a syntax error");
-    std::fs::remove_dir_all(&parent).unwrap();
+    assert_eq!(entries(parent), 0, "spill files left after a syntax error");
 }
 
 #[test]
@@ -443,9 +440,10 @@ fn memory_child() {
         peak
     };
     let input = common::read_len(Generated::new(LINES));
-    let parent = spill_parent("memory");
+    let parent_dir = spill_parent("memory");
+    let parent = parent_dir.path();
     let cfg = LinesConfig {
-        spill_dir: parent.clone(),
+        spill_dir: parent.to_path_buf(),
         sort_memory: 4 << 20,
         threads: 2,
         ..LinesConfig::default()
@@ -461,8 +459,7 @@ fn memory_child() {
     assert!(input > 30 << 20);
     assert!(plain < 12 << 20, "streaming held {plain} bytes");
     assert!(sorted < 24 << 20, "sorting held {sorted} bytes");
-    assert_eq!(entries(&parent), 0);
-    std::fs::remove_dir_all(&parent).unwrap();
+    assert_eq!(entries(parent), 0);
 }
 
 #[test]

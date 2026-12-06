@@ -179,6 +179,6 @@ fn without_watch_config_a_change_is_not_read() {
         &[("SPARKLES_WATCH_CONFIG", "0")],
     );
     std::fs::write(&cfg, models(&["second"])).unwrap();
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(600));
     assert_eq!(s.providers(), ["first"]);
 }

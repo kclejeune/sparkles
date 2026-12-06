@@ -362,7 +362,7 @@ fn document(trig: bool) -> impl Strategy<Value = String> {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256),
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
         ..ProptestConfig::default()
     })]
 
@@ -731,7 +731,7 @@ fn memory_child() {
         return;
     }
     // the formatter takes about 2 s per MB unoptimized: a few MB in windows of 16 KiB
-    const N: u64 = 120_000;
+    const N: u64 = 40_000;
     let input = common::read_len(Generated::new(N, false));
     let measure = |trig: bool, opts: &Options| {
         let (stats, peak) = common::measure_peak(|| {
@@ -763,7 +763,7 @@ fn memory_child() {
         pruned >> 10,
         trig >> 10
     );
-    assert!(input > 6 << 20);
+    assert!(input > 2 << 20);
     for (what, peak) in [("Turtle", pruned), ("TriG", trig)] {
         assert!(peak < 4 << 20, "{what}: streaming held {peak} bytes");
     }

@@ -5876,6 +5876,7 @@ dependencies = [
  "spargebra",
  "sparkles-fmt",
  "sparkles-shaclc",
+ "tempfile",
  "thiserror 2.0.21",
  "toml",
  "unicode-width",

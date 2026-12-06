@@ -302,11 +302,13 @@ async fn dropping_profiled_streaming_body_releases_its_query_grant() {
 #[tokio::test]
 async fn dropping_a_default_streamed_body_releases_its_query_grant() {
     let s = server(256, Duration::from_secs(2));
-    // a million-row scan is what automatic execution streams, and the bounded channel
-    // holds the producer while this response remains unpolled
-    let mut data = String::with_capacity(32 << 20);
-    for i in 0..1_000_000 {
-        data.push_str(&format!("<urn:s{i}> <urn:q> {i} .\n"));
+    // 1,200 rows exceed `AUTO_SCAN_ROWS` (1,000) so automatic execution streams, and a
+    // shared 3 KiB literal yields ~3.7 MiB of TSV, filling the 1 MiB switch buffer and
+    // bounded channel so the producer holds its grant while the response stays unpolled.
+    let payload = "x".repeat(3 << 10);
+    let mut data = String::with_capacity(1_200 * ((3 << 10) + 32));
+    for i in 0..1_200 {
+        data.push_str(&format!("<urn:s{i}> <urn:q> \"{payload}\" .\n"));
     }
     s.state
         .get("ds")

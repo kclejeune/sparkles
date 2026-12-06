@@ -189,7 +189,7 @@ codegen-units = 1
 # test binaries dominated `cargo test`. Line tables keep file and line numbers in
 # backtraces and panics. For a debugger session that needs variables, build with
 # CARGO_PROFILE_DEV_DEBUG=true. Keep the default dev profile at opt-level = 0 so
-# `sparkles-server`, `sparkles`, `sparkles-fmt`, `sparkles-backup` and the other non-engine
+# `sparkles-server`, `sparkles`, `sparkles-backup` and the other non-engine
 # crates — along with their `--test` harness executables (which mbx does not cache across
 # pushes) — compile quickly without per-push LLVM optimization overhead, while debug
 # assertions and overflow checks remain enabled.
@@ -203,7 +203,7 @@ overflow-checks = true
 opt-level = 2
 debug = false
 
-# Ten compute-heavy engine crates stay at opt-level = 1 so their libraries and test targets
+# Eleven compute-heavy engine and formatter crates stay at opt-level = 1 so their libraries and test targets
 # execute with basic optimization while keeping debug assertions and overflow checks. Cargo's
 # per-package override applies to all targets of these crates, including their test harnesses;
 # mbx caches their `.rlib` artifacts across builds, while every other workspace crate —
@@ -238,6 +238,9 @@ opt-level = 1
 opt-level = 1
 
 [profile.dev.package.sparkles-ontology]
+opt-level = 1
+
+[profile.dev.package.sparkles-fmt]
 opt-level = 1
 
 # The formatter's browser build (scripts/build-fmt-wasm.sh, nix/fmt-wasm.nix) is built for
