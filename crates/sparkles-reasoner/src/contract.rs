@@ -1907,17 +1907,20 @@ pub(crate) fn read_staged_inferred_triples_budgeted(
         return Ok((HashSet::new(), held));
     };
     let mut out = HashSet::new();
-    stream_graph_keys(&view, g, |k| {
-        let q = Perm::Gspo.to_quad(&k);
-        let (t, t_held) = decode_snapshot_triple_admitted(&view, [q[0], q[1], q[2]], budget)?
-            .ok_or_else(|| anyhow::anyhow!("staged inferred quad could not be decoded"))?;
-        if !out.contains(&t) {
-            room_for_key_opt(&mut held, out.capacity(), out.len(), size_of::<Triple>())?;
-            merge_held_opt(&mut held, t_held)?;
-            out.insert(t);
-        }
-        Ok(())
-    })?;
+    if !txn.staged_bulk_drop_graphs().contains(&g) {
+        stream_graph_keys(&view, g, |k| {
+            let q = Perm::Gspo.to_quad(&k);
+            let (t, t_held) =
+                decode_snapshot_triple_admitted(&view, [q[0], q[1], q[2]], budget)?
+                    .ok_or_else(|| anyhow::anyhow!("staged inferred quad could not be decoded"))?;
+            if !out.contains(&t) {
+                room_for_key_opt(&mut held, out.capacity(), out.len(), size_of::<Triple>())?;
+                merge_held_opt(&mut held, t_held)?;
+                out.insert(t);
+            }
+            Ok(())
+        })?;
+    }
     for q_ids in txn.staged_bulk_quads() {
         if q_ids[3] != g {
             continue;

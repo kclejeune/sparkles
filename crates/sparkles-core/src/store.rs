@@ -3158,10 +3158,17 @@ struct BulkCommit<'a> {
     required_prefixes: BTreeSet<String>,
 }
 
+/// Transaction log slice and write options passed into a bulk generation rebuild.
+type RebuildCheck<'a> = (Option<&'a [(u8, [Id; 4])]>, &'a crate::guard::WriteOptions);
+
 /// What [`Store::build_generation_classified`] builds a bulk commit's generation from.
 struct GenerationInput<'a> {
     extra: &'a [Source],
-    extra_quads: &'a [[Id; 4]],
+    extra_quads: Vec<[Id; 4]>,
+    /// Keep `extra_quads` alive after `write_snapshot` for post-build consumers (dry-run
+    /// preview, write guard, or bounded changelog). When false, `extra_quads` is dropped
+    /// before `Builder::finish` so bulk staging memory does not overlap generation rebuild.
+    keep_extra_after_write: bool,
     drop_graphs: &'a [Id],
     /// the managed graphs the sources may not write
     fence: Option<crate::managed::GraphFence>,
@@ -3181,6 +3188,8 @@ struct BuiltGeneration {
     sourced: Option<Vec<QuadKey>>,
     /// the quads of the dropped graphs, unless there were more than the change cap
     dropped: Option<Vec<[Id; 4]>>,
+    /// `extra_quads` retained when `keep_extra_after_write` was true, otherwise empty
+    retained_extra: Vec<[Id; 4]>,
     /// the quads the sources gave, duplicates included
     parsed: u64,
 }
@@ -8572,6 +8581,8 @@ impl Store {
             idle_group,
             log: Vec::new(),
             bulk: Vec::new(),
+            bulk_drop_graphs: Vec::new(),
+            bulk_drop_net_del: 0,
             kind,
             net_ins: 0,
             net_del: 0,
@@ -8818,9 +8829,9 @@ impl Store {
                 staged_prefixes: BTreeMap::new(),
                 required_prefixes: BTreeSet::new(),
             };
-            let check = (crate::guard::Changes::Unknown, o);
+            let check = (None, o);
             Ok(self
-                .rebuild_locked_classified(&mut w, &snap, sources, &[], &[], bulk, check)?
+                .rebuild_locked_classified(&mut w, &snap, sources, Vec::new(), &[], bulk, check)?
                 .1)
         } else {
             let mut txn = self
@@ -9186,10 +9197,10 @@ impl Store {
             staged_prefixes: declared_prefixes,
             required_prefixes,
         };
-        let check = (crate::guard::Changes::Unknown, o);
+        let check = (None, o);
         // the quads parsed, as a transactional replace counts them
         let (parsed, receipt, _) =
-            self.rebuild_locked(&mut w, &snap, sources, &[], &graphs, bulk, check)?;
+            self.rebuild_locked(&mut w, &snap, sources, Vec::new(), &graphs, bulk, check)?;
         Ok((parsed, receipt))
     }
 
@@ -9214,10 +9225,10 @@ impl Store {
         w: &mut WriterState,
         snap: &Snapshot,
         extra: &[Source],
-        extra_quads: &[[Id; 4]],
+        extra_quads: Vec<[Id; 4]>,
         drop_graphs: &[Id],
         bulk: BulkCommit<'_>,
-        check: (crate::guard::Changes<'_>, &crate::guard::WriteOptions),
+        check: RebuildCheck<'_>,
     ) -> Result<(u64, Receipt, Arc<Snapshot>)> {
         self.rebuild_locked_classified(w, snap, extra, extra_quads, drop_graphs, bulk, check)
             .map_err(SparqlLoadError::into_inner)
@@ -9229,12 +9240,12 @@ impl Store {
         w: &mut WriterState,
         snap: &Snapshot,
         extra: &[Source],
-        extra_quads: &[[Id; 4]],
+        extra_quads: Vec<[Id; 4]>,
         drop_graphs: &[Id],
         bulk: BulkCommit<'_>,
-        check: (crate::guard::Changes<'_>, &crate::guard::WriteOptions),
+        check: RebuildCheck<'_>,
     ) -> std::result::Result<(u64, Receipt, Arc<Snapshot>), SparqlLoadError> {
-        let (changes, o) = check;
+        let (txn_log, o) = check;
         self.check_branch_writable()
             .map_err(SparqlLoadError::Store)?;
         // The graphs it drops are checked here, and its sources are checked quad by quad
@@ -9306,6 +9317,11 @@ impl Store {
         } else {
             None
         };
+        let extra_over_cap = change_cap.is_some_and(|cap| (extra_quads.len() as u64) > cap);
+        let needs_guard_bulk =
+            drop_graphs.is_empty() && self.guard().is_some() && !o.bypass_validation;
+        let keep_extra_after_write =
+            dry.is_some() || needs_guard_bulk || (change_cap.is_some() && !extra_over_cap);
         let BuiltGeneration {
             dir,
             name,
@@ -9313,6 +9329,7 @@ impl Store {
             meta,
             sourced,
             dropped,
+            retained_extra,
             parsed,
         } = self.build_generation_classified(
             w,
@@ -9320,12 +9337,20 @@ impl Store {
             GenerationInput {
                 extra,
                 extra_quads,
+                keep_extra_after_write,
                 drop_graphs,
                 fence,
                 change_cap,
                 opts: o,
             },
         )?;
+        let changes = match txn_log {
+            Some(log) if drop_graphs.is_empty() => crate::guard::Changes::Rebuilt {
+                log,
+                bulk: &retained_extra,
+            },
+            _ => crate::guard::Changes::Unknown,
+        };
         let cleanup_dir = |dir: &Path| {
             if self.root.is_some() {
                 let _ = std::fs::remove_dir_all(dir);
@@ -9736,17 +9761,17 @@ impl Store {
             .build();
         self.rebuild_text_locked(&mut new_snap, &prior);
         // the bulk commit's changes, while the state before it is at hand
-        let txn_log: &[(u8, [Id; 4])] = match changes {
-            crate::guard::Changes::Rebuilt { log, .. } => log,
-            _ => &[],
+        let candidates = if extra_over_cap {
+            None
+        } else {
+            change_cap.map(|_| changelog::BulkCandidates {
+                sources: sourced,
+                dropped,
+                view: snap,
+                log: txn_log.unwrap_or(&[]),
+                bulk: &retained_extra,
+            })
         };
-        let candidates = change_cap.map(|_| changelog::BulkCandidates {
-            sources: sourced,
-            dropped,
-            view: snap,
-            log: txn_log,
-            bulk: extra_quads,
-        });
         let change = self.bulk_change(
             &head,
             message.clone(),
@@ -9845,6 +9870,7 @@ impl Store {
         let GenerationInput {
             extra,
             extra_quads,
+            keep_extra_after_write,
             drop_graphs,
             fence,
             change_cap,
@@ -9879,6 +9905,7 @@ impl Store {
         let mut sourced: Option<Vec<QuadKey>> = None;
         let mut dropped: Vec<[Id; 4]> = Vec::new();
         let mut dropped_over = false;
+        let mut retained_extra: Vec<[Id; 4]> = Vec::new();
         let mut parsed = 0;
         self.failpoint("bulk-before-build-dir");
         let built = (|| -> std::result::Result<_, SparqlLoadError> {
@@ -9927,9 +9954,16 @@ impl Store {
                     }
                     Ok(false)
                 },
-                extra_quads,
+                &extra_quads,
             )
             .map_err(SparqlLoadError::Store)?;
+            // Release bulk staging memory before `Builder::finish` allocates sort and
+            // permutation buffers whenever no post-build consumer needs the raw slice.
+            if keep_extra_after_write {
+                retained_extra = extra_quads;
+            } else {
+                drop(extra_quads);
+            }
             let before = builder.input_quads();
             for s in extra {
                 builder.add_source_classified(s).map_err(|e| match e {
@@ -9957,6 +9991,7 @@ impl Store {
                 meta,
                 sourced,
                 dropped: (!dropped_over).then_some(dropped),
+                retained_extra,
                 parsed,
             }),
             Err(e) => {
@@ -10712,6 +10747,7 @@ pub(super) struct StagedCommitPrefixes<'a> {
 pub(crate) struct TxnMutationMark {
     log_len: usize,
     bulk_len: usize,
+    bulk_drop_graphs_len: usize,
     requested_len: usize,
     dvocab_len: u64,
     next_bnode: u64,
@@ -10730,6 +10766,10 @@ pub struct WriteTxn<'s> {
     log: Vec<(u8, [Id; 4])>,
     /// large insert batches applied by rebuilding the generation on commit
     bulk: Vec<[Id; 4]>,
+    /// graphs dropped wholesale during a bulk rebuild on commit
+    bulk_drop_graphs: Vec<Id>,
+    /// net deleted quads accounted for by `bulk_drop_graphs`
+    bulk_drop_net_del: u64,
     kind: CommitKind,
     /// net quads added / removed relative to `base` (the commit's counts)
     net_ins: u64,
@@ -11064,11 +11104,33 @@ impl WriteTxn<'_> {
             .delta(self.delta.clone())
             .text(match &self.base.text {
                 Some(t) if self.is_dirty() => Some(Arc::new(
-                    t.with_uncommitted_changes(self.bulk.is_empty().then(|| self.base.clone())),
+                    t.with_uncommitted_changes(
+                        (self.bulk.is_empty() && self.bulk_drop_graphs.is_empty())
+                            .then(|| self.base.clone()),
+                    ),
                 )),
                 t => t.clone(),
             })
             // the index does not cover this transaction's changes: plans without it
+            .geo(self.base.geo.as_ref().map(|v| Arc::new(v.for_txn())))
+            .build()
+    }
+
+    /// Like [`view`](Self::view), but moves `self.delta` into the returned snapshot
+    /// instead of cloning all delta permutation sets when `commit_inner` consumes `self`
+    /// on the bulk rebuild path.
+    fn take_view_for_rebuild(&mut self, dirty: bool) -> Snapshot {
+        let delta = std::mem::take(&mut self.delta);
+        SnapshotBuilder::of_base(&self.base)
+            .cacheable(false)
+            .results(Arc::new(
+                crate::sparql::cache::ResultCache::sharing_service(&self.base.results),
+            ))
+            .delta(delta)
+            .text(match &self.base.text {
+                Some(t) if dirty => Some(Arc::new(t.with_uncommitted_changes(None))),
+                t => t.clone(),
+            })
             .geo(self.base.geo.as_ref().map(|v| Arc::new(v.for_txn())))
             .build()
     }
@@ -11085,6 +11147,7 @@ impl WriteTxn<'_> {
         TxnMutationMark {
             log_len: self.log.len(),
             bulk_len: self.bulk.len(),
+            bulk_drop_graphs_len: self.bulk_drop_graphs.len(),
             requested_len: self.requested.as_ref().map_or(0, Vec::len),
             dvocab_len: self.base.generation.dvocab.len(),
             next_bnode: self.guard.next_bnode,
@@ -11400,14 +11463,93 @@ impl WriteTxn<'_> {
     }
 
     pub fn is_dirty(&self) -> bool {
-        !self.log.is_empty() || !self.bulk.is_empty()
+        !self.log.is_empty() || !self.bulk.is_empty() || !self.bulk_drop_graphs.is_empty()
     }
 
-    /// Read-only view of quads buffered via [`insert_bulk`](Self::insert_bulk) that will
-    /// be merged into a freshly built generation on commit and are not yet visible through
-    /// [`view`](Self::view).
+    /// Read-only view of quads buffered via [`insert_bulk`](Self::insert_bulk) or
+    /// [`replace_graph_bulk`](Self::replace_graph_bulk) that will be merged into a freshly
+    /// built generation on commit and are not yet visible through [`view`](Self::view).
     pub fn staged_bulk_quads(&self) -> &[[Id; 4]] {
         &self.bulk
+    }
+
+    /// Read-only view of graphs scheduled for wholesale replacement on commit via
+    /// [`replace_graph_bulk`](Self::replace_graph_bulk).
+    pub fn staged_bulk_drop_graphs(&self) -> &[Id] {
+        &self.bulk_drop_graphs
+    }
+
+    /// Whether replacing a graph of `old_count` quads with `new_count` quads will take
+    /// the bulk generation rebuild path rather than per-quad delta deletes and inserts.
+    pub fn will_bulk_replace(&self, old_count: usize, new_count: usize) -> bool {
+        self.bulk_plan(
+            load_plan::Entry::InsertBulk,
+            old_count.max(new_count),
+            false,
+        ) == LoadPlan::Bulk
+    }
+
+    /// Replace every quad in `graph` with `quads` (all of which must belong to `graph`).
+    ///
+    /// When the replacement exceeds `bulk_threshold` and the transaction is eligible for a
+    /// bulk rebuild, `graph` is dropped wholesale during generation rebuild and ownership
+    /// of `quads` is transferred directly into the bulk staging buffer without per-quad
+    /// delta deletions or WAL log entries. Otherwise, the replacement falls back to
+    /// transactional deletes and inserts.
+    pub fn replace_graph_bulk(&mut self, graph: Id, quads: Vec<[Id; 4]>) -> Result<()> {
+        self.check_graph(graph)?;
+        if quads.iter().any(|q| q[3] != graph) {
+            return Err(Error::invalid(
+                "replace_graph_bulk quads must all belong to the target graph",
+            ));
+        }
+        if quads.iter().flatten().any(|id| {
+            matches!(id.tag(), Tag::Local | Tag::Undef)
+                || id.tag() == Tag::BNode && id.payload() & Id::LOCAL_BNODE_BIT != 0
+        }) {
+            return Err(Error::invalid("cannot store query-local or unbound terms"));
+        }
+        let old_count = if self.log.is_empty() {
+            self.base.count(Perm::Gspo, &[graph.0])? as usize
+        } else {
+            self.view().count(Perm::Gspo, &[graph.0])? as usize
+        };
+        if !self.will_bulk_replace(old_count, quads.len()) {
+            let mut existing = Vec::with_capacity(old_count);
+            if self.log.is_empty() {
+                self.base.for_each_quad_in(&[graph.0], |q| {
+                    existing.push(*q);
+                    Ok(())
+                })?;
+            } else {
+                let view = self.view();
+                view.for_each_quad_in(&[graph.0], |q| {
+                    existing.push(*q);
+                    Ok(())
+                })?;
+            }
+            for q in existing {
+                self.delete(q)?;
+            }
+            for q in quads {
+                self.insert(q)?;
+            }
+            return Ok(());
+        }
+        if !self.bulk_drop_graphs.contains(&graph) {
+            self.bulk_drop_graphs.push(graph);
+            self.bulk_drop_net_del += old_count as u64;
+        } else {
+            self.bulk.retain(|q| q[3] != graph);
+        }
+        if !quads.is_empty() {
+            if self.bulk.is_empty() {
+                self.bulk = quads;
+            } else {
+                self.bulk.extend(quads);
+            }
+        }
+        Ok(())
     }
 
     /// Insert many quads. Batches above the store's `bulk_threshold` are not
@@ -11429,14 +11571,17 @@ impl WriteTxn<'_> {
             }
             return Ok(());
         }
-        if quads
-            .iter()
-            .flatten()
-            .any(|id| matches!(id.tag(), Tag::Local | Tag::Undef))
-        {
+        if quads.iter().flatten().any(|id| {
+            matches!(id.tag(), Tag::Local | Tag::Undef)
+                || id.tag() == Tag::BNode && id.payload() & Id::LOCAL_BNODE_BIT != 0
+        }) {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
-        self.bulk.extend(quads);
+        if self.bulk.is_empty() {
+            self.bulk = quads;
+        } else {
+            self.bulk.extend(quads);
+        }
         Ok(())
     }
 
@@ -11565,7 +11710,10 @@ impl WriteTxn<'_> {
                 .admit_managed_commit(
                     &self.base,
                     &self.log,
-                    self.bulk.iter().map(|q| q[3]),
+                    self.bulk
+                        .iter()
+                        .map(|q| q[3])
+                        .chain(self.bulk_drop_graphs.iter().copied()),
                     self.managed.as_ref(),
                 )
                 .map_err(|e| self.store.after_refusal(e, Some(&self.opts)))?;
@@ -11579,12 +11727,12 @@ impl WriteTxn<'_> {
         }
         // a write cancelled (its client gone) or past its deadline publishes nothing
         self.opts.check()?;
-        if self.control.is_some() && !self.bulk.is_empty() {
+        if self.control.is_some() && (!self.bulk.is_empty() || !self.bulk_drop_graphs.is_empty()) {
             return Err(Error::invalid(
                 "a bulk transaction cannot stage control records",
             ));
         }
-        if self.bulk.is_empty() {
+        if self.bulk.is_empty() && self.bulk_drop_graphs.is_empty() {
             if let Some(dr) = self.opts.dry_run.clone() {
                 self.store.failpoint("before-publish-gate");
                 let publish_gate = self.store.check_publish_gated(&self.opts)?;
@@ -11720,10 +11868,17 @@ impl WriteTxn<'_> {
             return self.publish_grouped(validation, grouped, sync, armed, fences, None);
         }
         // Build the new generation from this transaction's view (base + uncommitted delta)
-        // plus the bulk quads; switching CURRENT is the atomic commit point, so the
-        // transaction's small changes need no WAL records.
+        // plus the bulk quads (and excluding any bulk-dropped graphs); switching CURRENT
+        // is the atomic commit point, so the transaction's small changes need no WAL records.
+        let dirty = self.is_dirty();
         let bulk = std::mem::take(&mut self.bulk);
-        let view = self.view();
+        let drop_graphs = std::mem::take(&mut self.bulk_drop_graphs);
+        let drop_net_del = std::mem::take(&mut self.bulk_drop_net_del);
+        let log = std::mem::take(&mut self.log);
+        let default_graph = log.iter().any(|(_, q)| q[3] == Id::DEFAULT_GRAPH)
+            || bulk.iter().any(|q| q[3] == Id::DEFAULT_GRAPH)
+            || drop_graphs.contains(&Id::DEFAULT_GRAPH);
+        let view = self.take_view_for_rebuild(dirty);
         // A dry run builds from the terms in memory and rolls them back. Writing them
         // would rewrite a legacy file framed and raise the dataset's reader for a write
         // that never happens.
@@ -11733,26 +11888,24 @@ impl WriteTxn<'_> {
         let commit = BulkCommit {
             hook,
             kind: self.kind,
-            net_del: self.net_del,
+            net_del: self.net_del + drop_net_del,
             start_len: self.base.len(),
-            default_graph: self.log.iter().any(|(_, q)| q[3] == Id::DEFAULT_GRAPH)
-                || bulk.iter().any(|q| q[3] == Id::DEFAULT_GRAPH),
+            default_graph,
             admission: self.managed_admission.take(),
             skip_if_unchanged: false,
             staged_prefixes: std::mem::take(&mut self.staged_prefixes),
             required_prefixes,
         };
-        let log = std::mem::take(&mut self.log);
-        let check = (
-            crate::guard::Changes::Rebuilt {
-                log: &log,
-                bulk: &bulk,
-            },
-            &self.opts,
-        );
-        let (_, receipt, published_snap) =
-            self.store
-                .rebuild_locked(&mut self.guard, &view, &[], &bulk, &[], commit, check)?;
+        let check = (Some(log.as_slice()), &self.opts);
+        let (_, receipt, published_snap) = self.store.rebuild_locked(
+            &mut self.guard,
+            &view,
+            &[],
+            bulk,
+            &drop_graphs,
+            commit,
+            check,
+        )?;
         Ok((receipt, published_snap))
     }
 
@@ -11765,7 +11918,9 @@ impl WriteTxn<'_> {
         {
             Err(None) => return false,
             Err(Some(why)) => Some(why),
-            Ok(()) if !self.bulk.is_empty() => Some(Fallback::Bulk),
+            Ok(()) if !self.bulk.is_empty() || !self.bulk_drop_graphs.is_empty() => {
+                Some(Fallback::Bulk)
+            }
             // A tracked write must reserve its sequence through a solo commit.
             Ok(()) if tracked => Some(Fallback::Kind),
             // a managed commit is stamped with the sequence number after the head; a
@@ -16663,5 +16818,126 @@ mod ordinary_sync_tests {
                 "branch staged-prefix preflight must refuse before modifying main wal.log (retained={retained})"
             );
         }
+    }
+
+    #[test]
+    fn replace_graph_bulk_rebuilds_drops_rolls_back_and_persists_reifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = StoreOptions {
+            bulk_threshold: 1,
+            ..Default::default()
+        };
+        let graph_iri = "urn:g:inferred";
+        let other_iri = "urn:g:other";
+
+        {
+            let store = Store::open(dir.path(), opts.clone()).unwrap();
+            let mut txn = store.write();
+            let g = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(graph_iri)))
+                .unwrap();
+            let other = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(other_iri)))
+                .unwrap();
+            let s1 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s1")))
+                .unwrap();
+            let s2 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s2")))
+                .unwrap();
+            let p = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:p")))
+                .unwrap();
+            let o1 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:o1")))
+                .unwrap();
+            let o2 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:o2")))
+                .unwrap();
+            txn.insert([s1, p, o1, g]).unwrap();
+            txn.insert([s2, p, o2, g]).unwrap();
+            txn.insert([s1, p, o1, other]).unwrap();
+            txn.commit().unwrap();
+
+            // Uncommitted `replace_graph_bulk` rolls back cleanly when dropped.
+            {
+                let mut aborted = store.write();
+                let g = aborted
+                    .intern(&Term::NamedNode(NamedNode::new_unchecked(graph_iri)))
+                    .unwrap();
+                aborted.replace_graph_bulk(g, Vec::new()).unwrap();
+                assert_eq!(aborted.staged_bulk_drop_graphs(), &[g]);
+            }
+            let snap_after_abort = store.snapshot();
+            let g_id = snap_after_abort.lookup_iri(graph_iri).unwrap();
+            assert_eq!(snap_after_abort.count(Perm::Gspo, &[g_id.0]).unwrap(), 2);
+
+            // Committed `replace_graph_bulk` replaces `g` with new quads (including `rdf:reifies`)
+            // while leaving `other` untouched.
+            let gen_before = snap_after_abort.generation.uid;
+            let mut txn = store.write();
+            let g = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(graph_iri)))
+                .unwrap();
+            let r = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:r")))
+                .unwrap();
+            let reifies = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                    crate::reifiers::RDF_REIFIES,
+                )))
+                .unwrap();
+            let tt = txn
+                .intern(&Term::Triple(Box::new(oxrdf::Triple::new(
+                    NamedNode::new_unchecked("urn:ts"),
+                    NamedNode::new_unchecked("urn:tp"),
+                    NamedNode::new_unchecked("urn:to"),
+                ))))
+                .unwrap();
+            let s3 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s3")))
+                .unwrap();
+            let p = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:p")))
+                .unwrap();
+            let o3 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:o3")))
+                .unwrap();
+            txn.replace_graph_bulk(g, vec![[r, reifies, tt, g], [s3, p, o3, g]])
+                .unwrap();
+            let receipt = txn.commit().unwrap();
+            assert!(receipt.committed);
+            let snap = store.snapshot();
+            assert_ne!(snap.generation.uid, gen_before);
+            let g_id = snap.lookup_iri(graph_iri).unwrap();
+            let other_id = snap.lookup_iri(other_iri).unwrap();
+            assert_eq!(snap.count(Perm::Gspo, &[g_id.0]).unwrap(), 2);
+            assert_eq!(snap.count(Perm::Gspo, &[other_id.0]).unwrap(), 1);
+            assert!(snap.generation.reifiers.is_indexed());
+        }
+
+        // Reopen persistent store and verify durability + bulk emptying (`replace_graph_bulk(g, [])`).
+        let reopened = Store::open(dir.path(), opts).unwrap();
+        let snap = reopened.snapshot();
+        let g_id = snap.lookup_iri(graph_iri).unwrap();
+        let other_id = snap.lookup_iri(other_iri).unwrap();
+        assert_eq!(snap.count(Perm::Gspo, &[g_id.0]).unwrap(), 2);
+        assert_eq!(snap.count(Perm::Gspo, &[other_id.0]).unwrap(), 1);
+        assert!(snap.generation.reifiers.is_indexed());
+
+        let mut txn = reopened.write();
+        let g = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(graph_iri)))
+            .unwrap();
+        txn.replace_graph_bulk(g, Vec::new()).unwrap();
+        assert!(txn.commit().unwrap().committed);
+        let snap_empty = reopened.snapshot();
+        assert!(
+            snap_empty
+                .lookup_iri(graph_iri)
+                .is_none_or(|id| snap_empty.count(Perm::Gspo, &[id.0]).unwrap() == 0)
+        );
+        let other_id = snap_empty.lookup_iri(other_iri).unwrap();
+        assert_eq!(snap_empty.count(Perm::Gspo, &[other_id.0]).unwrap(), 1);
     }
 }

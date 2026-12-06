@@ -2744,7 +2744,7 @@ fn materialize_admitted(
                     "the shacl-af profile keeps no witnesses of its inferences"
                 ))?;
             }
-            let w = write_full(&mut txn, &snap, &d, opts)?;
+            let w = write_full(&mut txn, &snap, &d, opts, None)?;
             laps.lap("write");
             Ok((d, groups, warnings, w))
         })();
@@ -2938,22 +2938,14 @@ fn materialize_admitted(
     progress(opts, 0.8, "writing inferred graph");
     let mut warnings = WorkingWarnings::try_clone_from(d.warnings.as_slice(), &d.budget)?;
     warnings.extend_borrowed(&inspected)?;
-    let w = write_full(&mut txn, &snap, &d, opts)?;
+    let mut generalized: FxHashSet<[u64; 3]> = FxHashSet::default();
+    let w = write_full(&mut txn, &snap, &d, opts, Some(&mut generalized))?;
     laps.lap("write");
     if w.generalized > 0 {
         warnings.push_fmt(format_args!(
             "{} derived generalized triples (literal subjects or non-IRI predicates) were not written",
             w.generalized
         ))?;
-    }
-    let mut generalized: FxHashSet<[u64; 3]> = FxHashSet::default();
-    if w.generalized > 0 {
-        d.stream_derived(opts.cancel.as_deref(), |t| {
-            if !d.valid(&t) {
-                generalized.insert(t);
-            }
-            Ok(true)
-        })?;
     }
     let (rules, iterations, budget) = (d.rules, d.iterations, d.budget.clone());
     let (mut base_scans, threads) = (d.base_scans, d.threads);
@@ -3451,7 +3443,7 @@ fn finish(
         }
         // Required report storage must be admitted while the transaction can still
         // roll back. Keep the complete warning owner alive through commit/transfer.
-        let warnings = match done.final_warnings {
+        let warnings = match done.final_warnings.take() {
             Some(pre_admitted) => {
                 done.budget.check_peak()?;
                 pre_admitted
@@ -3464,6 +3456,7 @@ fn finish(
                 warnings
             }
         };
+        done.warnings = WorkingWarnings::new(&done.budget);
 
         // Atomic pre-commit parity verification: runs while holding the writer lock
         // against the exact locked `snap` and the independently read staged `txn` graph
@@ -3513,8 +3506,10 @@ fn finish(
                 .parity
                 .as_ref()
                 .is_none_or(|p| p.mode != contract::ParityMode::CompareAgainstBoundedFull)
+            && maybe_release_derived_graph(&mut done.closure, inc.cache)
         {
-            maybe_release_derived_graph(&mut done.closure, inc.cache);
+            // `done.written.stored` is only consumed when retaining the closure in `inc.cache`.
+            done.written.stored = FxHashMap::default();
         }
         if opts
             .cancel
@@ -3782,9 +3777,11 @@ fn write_full(
     snap: &Snapshot,
     d: &Derivation,
     opts: &ReasonOptions,
+    mut generalized_out: Option<&mut FxHashSet<[u64; 3]>>,
 ) -> anyhow::Result<Written> {
     let mut w = Written::default();
     let compressed_non_empty = d.graph.equiv().is_some_and(|e| !e.is_empty());
+    let needs_dedup = d.terms.has_local_blank_nodes();
     // existing inferred graph
     let old_graph = snap.lookup_iri(INFERRED_GRAPH);
     let old_count = match old_graph {
@@ -3792,106 +3789,17 @@ fn write_full(
         None => 0,
     };
 
-    // Fast path when the existing inferred graph is empty and no local blank nodes exist:
-    // `stream_derived` yields duplicate-free triples (both for ordinary derivations and
-    // compressed `owl:sameAs` expansion) and `store_ids` is injective across local/store
-    // IDs when no local blank-node allocation can collide with an existing rule blank-node
-    // constant, so valid derived triples stream directly into `added` without reserving or
-    // building `new_set`.
-    if old_count == 0 && !d.terms.has_local_blank_nodes() {
-        let quad = size_of::<[Id; 4]>();
-        let n = if compressed_non_empty {
-            0
-        } else {
-            d.closure_len()
-        };
-        let mut held = Held::try_new(&d.budget, n * quad)
-            .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-        let mut added: Vec<[Id; 4]> = Vec::with_capacity(n);
-        let mut streamed = 0usize;
-        d.stream_derived(opts.cancel.as_deref(), |t| {
-            streamed += 1;
-            if streamed > opts.max_inferred {
-                return Err(InferredLimitExceeded {
-                    limit: opts.max_inferred,
-                    context: " (expanding owl:sameAs equivalence classes)".into(),
-                }
-                .into());
-            }
-            if !d.valid(&t) {
-                w.generalized += 1;
-                return Ok(true);
-            }
-            let ids = store_ids(txn, &d.terms, &mut w.stored, &t)?;
-            if compressed_non_empty && added.len() == added.capacity() {
-                let old_cap = added.capacity();
-                let next = (old_cap * 2).max(64);
-                held.try_grow(next * quad)
-                    .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-                added.reserve_exact(next - added.len());
-                held.shrink(old_cap * quad);
-            }
-            added.push([ids[0], ids[1], ids[2], Id(0)]);
-            Ok(true)
-        })?;
-        if !added.is_empty() {
-            if opts
-                .cancel
-                .as_ref()
-                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-            {
-                anyhow::bail!("reasoning cancelled");
-            }
-            let g = match old_graph {
-                Some(g) => g,
-                None => txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?,
-            };
-            for q in &mut added {
-                q[3] = g;
-            }
-            w.added = added.len() as u64;
-            w.inferred = w.added;
-            // large batches are merged into a rebuilt index generation on commit
-            txn.insert_bulk(added)?;
-        }
-        drop(held);
-        return Ok(w);
-    }
-
-    let fact = size_of::<[Id; 3]>();
+    // Stream valid derived triples directly into a single `[Id; 4]` staging buffer charged
+    // to `d.budget`, avoiding separate `old` / `new_triples` / `new_set` / `old_set` copies.
+    let quad = size_of::<[Id; 4]>();
     let n = if compressed_non_empty {
         0
     } else {
         d.closure_len()
     };
-    // the new graph's triples and their set
-    let mut held = Held::try_new(
-        &d.budget,
-        n * fact + budget::table_bytes(budget::table_capacity(n), fact),
-    )
-    .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-    let old: Vec<[Id; 3]> = if old_count > 0 {
-        let g = old_graph.expect("old_count > 0 implies inferred graph exists");
-        held.try_grow(
-            old_count * fact + budget::table_bytes(budget::table_capacity(old_count.min(n)), fact),
-        )
+    let mut held = Held::try_new(&d.budget, n * quad)
         .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-        let mut old = Vec::with_capacity(old_count);
-        snap.scan(Perm::Gspo, &[g.0], |c| {
-            match c {
-                Chunk::Block(b, s, e) => old
-                    .extend((s..e).map(|i| [Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])])),
-                Chunk::Row(k) => old.push([Id(k[1]), Id(k[2]), Id(k[3])]),
-            }
-            Ok(true)
-        })?;
-        old
-    } else {
-        Vec::new()
-    };
-
-    // map local ids to store ids and collect the new graph content
-    let mut new_triples: Vec<[Id; 3]> = Vec::with_capacity(n);
+    let mut new_quads: Vec<[Id; 4]> = Vec::with_capacity(n);
     let mut streamed = 0usize;
     d.stream_derived(opts.cancel.as_deref(), |t| {
         streamed += 1;
@@ -3904,54 +3812,141 @@ fn write_full(
         }
         if !d.valid(&t) {
             w.generalized += 1;
+            if let Some(gen_out) = generalized_out.as_deref_mut() {
+                gen_out.insert(t);
+            }
             return Ok(true);
         }
-        if compressed_non_empty && new_triples.len() == new_triples.capacity() {
-            let old_cap = new_triples.capacity();
+        let ids = store_ids(txn, &d.terms, &mut w.stored, &t)?;
+        if new_quads.len() == new_quads.capacity() {
+            let old_cap = new_quads.capacity();
             let next = (old_cap * 2).max(64);
-            held.try_grow(next * fact)
+            held.try_grow(next * quad)
                 .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-            new_triples.reserve_exact(next - new_triples.len());
-            held.shrink(old_cap * fact);
+            new_quads.reserve_exact(next - new_quads.len());
+            held.shrink(old_cap * quad);
         }
-        new_triples.push(store_ids(txn, &d.terms, &mut w.stored, &t)?);
+        new_quads.push([ids[0], ids[1], ids[2], Id(0)]);
         Ok(true)
     })?;
-    let overlap_bound = old.len().min(new_triples.len());
-    if compressed_non_empty {
-        let new_set_bytes = budget::table_bytes(budget::table_capacity(new_triples.len()), fact);
-        let old_set_bytes = budget::table_bytes(budget::table_capacity(overlap_bound), fact);
-        held.try_grow(new_set_bytes.saturating_add(old_set_bytes))
-            .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+
+    if opts
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        anyhow::bail!("reasoning cancelled");
     }
 
-    let mut new_set: FxHashSet<[Id; 3]> =
-        FxHashSet::with_capacity_and_hasher(new_triples.len(), Default::default());
-    new_set.extend(new_triples.iter().copied());
-    let mut old_set: FxHashSet<[Id; 3]> =
-        FxHashSet::with_capacity_and_hasher(overlap_bound, Default::default());
-    for t in old {
-        if !new_set.contains(&t) {
-            let g = old_graph.expect("old non-empty implies inferred graph exists");
-            txn.delete([t[0], t[1], t[2], g])?;
-            w.removed += 1;
-        } else {
-            old_set.insert(t);
+    // Sort and deduplicate in-place (O(1) extra memory) when either local blank nodes can
+    // collide with existing rule blank-node constants or an existing inferred graph must be
+    // merge-scanned against `Perm::Gspo`.
+    if old_count > 0 || needs_dedup {
+        new_quads.sort_unstable_by_key(|q| [q[0].0, q[1].0, q[2].0]);
+        new_quads.dedup_by(|a, b| a[0] == b[0] && a[1] == b[1] && a[2] == b[2]);
+    }
+
+    if old_count == 0 {
+        if !new_quads.is_empty() {
+            let g = match old_graph {
+                Some(g) => g,
+                None => txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?,
+            };
+            for q in &mut new_quads {
+                q[3] = g;
+            }
+            w.added = new_quads.len() as u64;
+            w.inferred = w.added;
+            // large batches transfer ownership directly into the bulk rebuild buffer
+            txn.insert_bulk(new_quads)?;
+        }
+        drop(held);
+        return Ok(w);
+    }
+
+    // Non-empty existing inferred graph: `Perm::Gspo` streams existing triples in strictly
+    // ascending `(s, p, o)` order, so a single linear merge-scan computes exact overlap
+    // without allocating `old`, `new_set`, or `old_set`.
+    let g = old_graph.expect("old_count > 0 implies inferred graph exists");
+    let use_bulk = txn.will_bulk_replace(old_count, new_quads.len());
+    let mut new_idx = 0usize;
+    let mut overlap = 0usize;
+    let mut scanned = 0usize;
+    let mut cancelled = false;
+    let mut scan_old = |old_t: [Id; 3]| -> sparkles_core::Result<()> {
+        let old_k = [old_t[0].0, old_t[1].0, old_t[2].0];
+        while new_idx < new_quads.len() {
+            let nq = new_quads[new_idx];
+            let new_k = [nq[0].0, nq[1].0, nq[2].0];
+            if new_k < old_k {
+                if !use_bulk {
+                    txn.insert([nq[0], nq[1], nq[2], g])?;
+                }
+                new_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if new_idx < new_quads.len() {
+            let nq = new_quads[new_idx];
+            let new_k = [nq[0].0, nq[1].0, nq[2].0];
+            if new_k == old_k {
+                overlap += 1;
+                new_idx += 1;
+                return Ok(());
+            }
+        }
+        if !use_bulk {
+            txn.delete([old_t[0], old_t[1], old_t[2], g])?;
+        }
+        Ok(())
+    };
+    snap.scan(Perm::Gspo, &[g.0], |c| {
+        if scanned & 0x3fff == 0
+            && opts
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            cancelled = true;
+            return Ok(false);
+        }
+        match c {
+            Chunk::Block(b, s, e) => {
+                for i in s..e {
+                    scanned += 1;
+                    scan_old([Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])])?;
+                }
+            }
+            Chunk::Row(k) => {
+                scanned += 1;
+                scan_old([Id(k[1]), Id(k[2]), Id(k[3])])?;
+            }
+        }
+        Ok(true)
+    })?;
+    if cancelled {
+        anyhow::bail!("reasoning cancelled");
+    }
+    if !use_bulk {
+        for (i, nq) in new_quads[new_idx..].iter().enumerate() {
+            if i & 0x3fff == 0
+                && opts
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                anyhow::bail!("reasoning cancelled");
+            }
+            txn.insert([nq[0], nq[1], nq[2], g])?;
         }
     }
-    if !new_set.is_empty() {
-        let g = match old_graph {
-            Some(g) => g,
-            None => txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?,
-        };
-        held.try_grow(new_set.len() * size_of::<[Id; 4]>())
-            .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-        let added: Vec<[Id; 4]> = new_set
-            .iter()
-            .filter(|t| !old_set.contains(*t))
-            .map(|t| [t[0], t[1], t[2], g])
-            .collect();
-        w.added = added.len() as u64;
+
+    w.removed = (scanned - overlap) as u64;
+    w.added = (new_quads.len() - overlap) as u64;
+    w.inferred = new_quads.len() as u64;
+
+    if use_bulk && (w.added > 0 || w.removed > 0) {
         if opts
             .cancel
             .as_ref()
@@ -3959,10 +3954,13 @@ fn write_full(
         {
             anyhow::bail!("reasoning cancelled");
         }
-        // large batches are merged into a rebuilt index generation on commit
-        txn.insert_bulk(added)?;
+        for q in &mut new_quads {
+            q[3] = g;
+        }
+        // Wholesale graph replacement in the generation rebuild: drops `g` from the base
+        // scan and transfers ownership of `new_quads` directly into the bulk staging buffer.
+        txn.replace_graph_bulk(g, new_quads)?;
     }
-    w.inferred = new_set.len() as u64;
     drop(held);
     Ok(w)
 }
