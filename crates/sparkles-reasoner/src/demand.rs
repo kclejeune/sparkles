@@ -1864,14 +1864,87 @@ type AbstractFact = [Option<u64>; 3];
 /// searching for a non-critical witness before conservatively emitting the wildcard.
 const WITNESS_SCAN_LIMIT: usize = 64;
 
+/// Maximum raw store rows inspected by a single witness probe (before graph/tombstone
+/// filtering) before stopping early so excluded-graph or all-deleted ranges cannot
+/// trigger full-store scans.
+const WITNESS_RAW_LIMIT: u64 = 4096;
+
 /// Maximum distinct-key index skips in Pass 2 before falling back to a full base scan.
 const MAX_INDEXED_PROBES: usize = 1 << 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pass2Outcome {
+enum PassOutcome {
     Complete,
     Aborted,
     FallbackScan,
+}
+
+#[derive(Debug)]
+enum ProbeStop {
+    Cancelled,
+    ProbeRawLimit,
+    TotalRawLimit,
+}
+
+impl std::fmt::Display for ProbeStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProbeStop::Cancelled => f.write_str("refine_schema probe cancelled"),
+            ProbeStop::ProbeRawLimit => f.write_str("refine_schema per-probe raw row limit"),
+            ProbeStop::TotalRawLimit => f.write_str("refine_schema total raw row limit"),
+        }
+    }
+}
+
+impl std::error::Error for ProbeStop {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeResult {
+    Completed,
+    Stopped,
+    Cancelled,
+    ProbeRawLimit,
+    TotalRawLimit,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_base_metered(
+    base: &crate::facts::Base,
+    memo: &mut crate::facts::Memo,
+    s: Option<u64>,
+    p: Option<u64>,
+    o: Option<u64>,
+    cancel: &AtomicBool,
+    total_raw: &mut u64,
+    total_raw_limit: Option<u64>,
+    probe_raw_limit: Option<u64>,
+    f: impl FnMut(Triple) -> bool,
+) -> anyhow::Result<ProbeResult> {
+    let mut probe_raw = 0u64;
+    let mut meter = |n: u64| -> anyhow::Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow::Error::new(ProbeStop::Cancelled));
+        }
+        *total_raw = total_raw.saturating_add(n);
+        probe_raw = probe_raw.saturating_add(n);
+        if total_raw_limit.is_some_and(|lim| *total_raw >= lim) {
+            return Err(anyhow::Error::new(ProbeStop::TotalRawLimit));
+        }
+        if probe_raw_limit.is_some_and(|lim| probe_raw >= lim) {
+            return Err(anyhow::Error::new(ProbeStop::ProbeRawLimit));
+        }
+        Ok(())
+    };
+    match base.for_each_with_metered(memo, s, p, o, &mut meter, f) {
+        Ok(true) => Ok(ProbeResult::Completed),
+        Ok(false) => Ok(ProbeResult::Stopped),
+        Err(e) => match e.downcast_ref::<ProbeStop>() {
+            Some(ProbeStop::Cancelled) => Ok(ProbeResult::Cancelled),
+            Some(ProbeStop::ProbeRawLimit) => Ok(ProbeResult::ProbeRawLimit),
+            Some(ProbeStop::TotalRawLimit) => Ok(ProbeResult::TotalRawLimit),
+            None => Err(e),
+        },
+    }
 }
 
 /// Smallest value `v >= from` appearing in column 0 of `perm` in `snap`'s base blocks
@@ -1946,20 +2019,68 @@ fn next_col1(
 
 fn visit_visible_graph(
     graph: &crate::graph::Graph,
+    cancel: &AtomicBool,
     mut f: impl FnMut(Triple) -> bool,
 ) -> anyhow::Result<bool> {
-    if let Some(base) = graph.base()
-        && !base.for_each(None, None, None, |t| graph.is_hidden(t[1]) || f(t))?
-    {
-        return Ok(false);
+    if let Some(base) = graph.base() {
+        let mut memo = crate::facts::Memo::default();
+        let mut total_raw = 0u64;
+        let res = probe_base_metered(
+            base,
+            &mut memo,
+            None,
+            None,
+            None,
+            cancel,
+            &mut total_raw,
+            None,
+            None,
+            |t| graph.is_hidden(t[1]) || f(t),
+        )?;
+        base.add_scans(memo.scans);
+        if matches!(res, ProbeResult::Stopped | ProbeResult::Cancelled) {
+            return Ok(false);
+        }
     }
     for row in graph.offset()..graph.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let t = graph.triple(row);
         if graph.alive(row) && !graph.is_hidden(t[1]) && !f(t) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_pass1_full_scan(
+    graph: &crate::graph::Graph,
+    full: &Closed,
+    terms: &Terms,
+    facts_cap: usize,
+    cancel: &AtomicBool,
+    critical: &mut FxHashSet<u64>,
+    schema_seen: &mut FxHashSet<Triple>,
+) -> anyhow::Result<bool> {
+    visit_visible_graph(graph, cancel, |t| {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        if full.closes(&Atom {
+            s: Slot::Const(t[0]),
+            p: Slot::Const(t[1]),
+            o: Slot::Const(t[2]),
+        }) {
+            schema_seen.insert(t);
+            critical.extend(t);
+        }
+        if t[1] == terms.rdf_first || t[1] == terms.rdf_rest {
+            critical.extend(t);
+        }
+        critical.len() <= facts_cap && schema_seen.len() <= facts_cap
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1973,7 +2094,7 @@ fn collect_pass1_indexed(
     cancel: &AtomicBool,
     critical: &mut FxHashSet<u64>,
     schema_seen: &mut FxHashSet<Triple>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<PassOutcome> {
     let mut handle = |t: Triple| -> bool {
         if cancel.load(Ordering::Relaxed) {
             return false;
@@ -1996,6 +2117,10 @@ fn collect_pass1_indexed(
         && base.len() > 0
     {
         let mut memo = crate::facts::Memo::default();
+        let mut total_raw = 0u64;
+        let total_raw_limit = base
+            .one_graph()
+            .then_some((base.len() as u64).max(WITNESS_RAW_LIMIT));
         let mut preds: Vec<u64> = Vec::with_capacity(vocab.schema.len() + 2);
         preds.extend(vocab.schema.iter().copied());
         for p in [terms.rdf_first, terms.rdf_rest] {
@@ -2006,34 +2131,64 @@ fn collect_pass1_indexed(
         for p in preds {
             if cancel.load(Ordering::Relaxed) {
                 base.add_scans(memo.scans);
-                return Ok(false);
+                return Ok(PassOutcome::Aborted);
             }
-            if graph.is_hidden(p) || Id(p).tag() == sparkles_core::id::Tag::Local {
+            if graph.is_hidden(p) {
                 continue;
             }
-            if !base.for_each_with(&mut memo, None, Some(p), None, &mut handle)? {
-                base.add_scans(memo.scans);
-                return Ok(false);
+            match probe_base_metered(
+                base,
+                &mut memo,
+                None,
+                Some(p),
+                None,
+                cancel,
+                &mut total_raw,
+                total_raw_limit,
+                None,
+                &mut handle,
+            )? {
+                ProbeResult::Completed => {}
+                ProbeResult::Stopped | ProbeResult::Cancelled => {
+                    base.add_scans(memo.scans);
+                    return Ok(PassOutcome::Aborted);
+                }
+                ProbeResult::TotalRawLimit | ProbeResult::ProbeRawLimit => {
+                    base.add_scans(memo.scans);
+                    return Ok(PassOutcome::FallbackScan);
+                }
             }
         }
         let rdf_type_scanned = vocab.schema.contains(&rdf_type)
             || rdf_type == terms.rdf_first
             || rdf_type == terms.rdf_rest;
-        if !graph.is_hidden(rdf_type)
-            && !rdf_type_scanned
-            && Id(rdf_type).tag() != sparkles_core::id::Tag::Local
-        {
+        if !graph.is_hidden(rdf_type) && !rdf_type_scanned {
             for &c in &vocab.meta {
                 if cancel.load(Ordering::Relaxed) {
                     base.add_scans(memo.scans);
-                    return Ok(false);
+                    return Ok(PassOutcome::Aborted);
                 }
-                if Id(c).tag() == sparkles_core::id::Tag::Local {
-                    continue;
-                }
-                if !base.for_each_with(&mut memo, None, Some(rdf_type), Some(c), &mut handle)? {
-                    base.add_scans(memo.scans);
-                    return Ok(false);
+                match probe_base_metered(
+                    base,
+                    &mut memo,
+                    None,
+                    Some(rdf_type),
+                    Some(c),
+                    cancel,
+                    &mut total_raw,
+                    total_raw_limit,
+                    None,
+                    &mut handle,
+                )? {
+                    ProbeResult::Completed => {}
+                    ProbeResult::Stopped | ProbeResult::Cancelled => {
+                        base.add_scans(memo.scans);
+                        return Ok(PassOutcome::Aborted);
+                    }
+                    ProbeResult::TotalRawLimit | ProbeResult::ProbeRawLimit => {
+                        base.add_scans(memo.scans);
+                        return Ok(PassOutcome::FallbackScan);
+                    }
                 }
             }
         }
@@ -2041,12 +2196,15 @@ fn collect_pass1_indexed(
     }
 
     for row in graph.offset()..graph.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(PassOutcome::Aborted);
+        }
         let t = graph.triple(row);
         if graph.alive(row) && !graph.is_hidden(t[1]) && !handle(t) {
-            return Ok(false);
+            return Ok(PassOutcome::Aborted);
         }
     }
-    Ok(true)
+    Ok(PassOutcome::Complete)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2059,7 +2217,7 @@ fn collect_pass2_full_scan(
     facts: &mut Vec<AbstractFact>,
     seen: &mut FxHashSet<AbstractFact>,
 ) -> anyhow::Result<bool> {
-    visit_visible_graph(graph, |t| {
+    visit_visible_graph(graph, cancel, |t| {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
@@ -2087,7 +2245,7 @@ fn collect_pass2_indexed(
     critical: &FxHashSet<u64>,
     facts: &mut Vec<AbstractFact>,
     seen: &mut FxHashSet<AbstractFact>,
-) -> anyhow::Result<Pass2Outcome> {
+) -> anyhow::Result<PassOutcome> {
     let mut emit = |a: AbstractFact| -> bool {
         if seen.insert(a) {
             facts.push(a);
@@ -2100,6 +2258,10 @@ fn collect_pass2_indexed(
     {
         let mut memo = crate::facts::Memo::default();
         let mut probes = 0usize;
+        let mut total_raw = 0u64;
+        let total_raw_limit = base
+            .one_graph()
+            .then_some((base.len() as u64).max(WITNESS_RAW_LIMIT));
         let is_schema_or_list_pred =
             |p: u64| vocab.schema.contains(&p) || p == terms.rdf_first || p == terms.rdf_rest;
 
@@ -2107,47 +2269,60 @@ fn collect_pass2_indexed(
         for &s in critical {
             if cancel.load(Ordering::Relaxed) {
                 base.add_scans(memo.scans);
-                return Ok(Pass2Outcome::Aborted);
-            }
-            if Id(s).tag() == sparkles_core::id::Tag::Local {
-                continue;
+                return Ok(PassOutcome::Aborted);
             }
             probes += 1;
             if probes > max_probes {
                 base.add_scans(memo.scans);
-                return Ok(Pass2Outcome::FallbackScan);
+                return Ok(PassOutcome::FallbackScan);
             }
             let mut aborted = false;
-            base.for_each_with(&mut memo, Some(s), None, None, |t| {
-                if cancel.load(Ordering::Relaxed) {
-                    aborted = true;
-                    return false;
+            let res = probe_base_metered(
+                base,
+                &mut memo,
+                Some(s),
+                None,
+                None,
+                cancel,
+                &mut total_raw,
+                total_raw_limit,
+                None,
+                |t| {
+                    if cancel.load(Ordering::Relaxed) {
+                        aborted = true;
+                        return false;
+                    }
+                    if graph.is_hidden(t[1]) {
+                        return true;
+                    }
+                    let a = [
+                        Some(t[0]),
+                        Some(t[1]),
+                        (t[1] == rdf_type || critical.contains(&t[2])).then_some(t[2]),
+                    ];
+                    if !emit(a) {
+                        aborted = true;
+                        return false;
+                    }
+                    true
+                },
+            )?;
+            match res {
+                ProbeResult::Completed => {}
+                ProbeResult::Stopped if !aborted => {}
+                ProbeResult::Stopped | ProbeResult::Cancelled => {
+                    base.add_scans(memo.scans);
+                    return Ok(PassOutcome::Aborted);
                 }
-                if graph.is_hidden(t[1]) {
-                    return true;
+                ProbeResult::TotalRawLimit | ProbeResult::ProbeRawLimit => {
+                    base.add_scans(memo.scans);
+                    return Ok(PassOutcome::FallbackScan);
                 }
-                let a = [
-                    Some(t[0]),
-                    Some(t[1]),
-                    (t[1] == rdf_type || critical.contains(&t[2])).then_some(t[2]),
-                ];
-                if !emit(a) {
-                    aborted = true;
-                    return false;
-                }
-                true
-            })?;
-            if aborted {
-                base.add_scans(memo.scans);
-                return Ok(Pass2Outcome::Aborted);
             }
         }
 
         // Subset 2: s not in `critical`, p == rdf_type -> [None, Some(rdf_type), Some(o)].
-        if !graph.is_hidden(rdf_type)
-            && !is_schema_or_list_pred(rdf_type)
-            && Id(rdf_type).tag() != sparkles_core::id::Tag::Local
-        {
+        if !graph.is_hidden(rdf_type) && !is_schema_or_list_pred(rdf_type) {
             let mut from_o = 0u64;
             while let Some(o) = next_col1(
                 &base.snap,
@@ -2157,40 +2332,65 @@ fn collect_pass2_indexed(
             )? {
                 if cancel.load(Ordering::Relaxed) {
                     base.add_scans(memo.scans);
-                    return Ok(Pass2Outcome::Aborted);
+                    return Ok(PassOutcome::Aborted);
                 }
                 probes += 1;
                 if probes > max_probes {
                     base.add_scans(memo.scans);
-                    return Ok(Pass2Outcome::FallbackScan);
+                    return Ok(PassOutcome::FallbackScan);
                 }
                 if !vocab.meta.contains(&o) {
                     let mut checked = 0usize;
                     let mut has_non_critical = false;
                     let mut cancelled = false;
-                    base.for_each_with(&mut memo, None, Some(rdf_type), Some(o), |t| {
-                        if cancel.load(Ordering::Relaxed) {
-                            cancelled = true;
-                            return false;
+                    let res = probe_base_metered(
+                        base,
+                        &mut memo,
+                        None,
+                        Some(rdf_type),
+                        Some(o),
+                        cancel,
+                        &mut total_raw,
+                        total_raw_limit,
+                        Some(WITNESS_RAW_LIMIT),
+                        |t| {
+                            if cancel.load(Ordering::Relaxed) {
+                                cancelled = true;
+                                return false;
+                            }
+                            if !critical.contains(&t[0]) {
+                                has_non_critical = true;
+                                return false;
+                            }
+                            checked += 1;
+                            if checked >= WITNESS_SCAN_LIMIT {
+                                has_non_critical = true;
+                                return false;
+                            }
+                            true
+                        },
+                    )?;
+                    match res {
+                        ProbeResult::Cancelled => {
+                            base.add_scans(memo.scans);
+                            return Ok(PassOutcome::Aborted);
                         }
-                        if !critical.contains(&t[0]) {
+                        ProbeResult::TotalRawLimit => {
+                            base.add_scans(memo.scans);
+                            return Ok(PassOutcome::FallbackScan);
+                        }
+                        ProbeResult::ProbeRawLimit => {
                             has_non_critical = true;
-                            return false;
                         }
-                        checked += 1;
-                        if checked >= WITNESS_SCAN_LIMIT {
-                            has_non_critical = true;
-                            return false;
-                        }
-                        true
-                    })?;
+                        ProbeResult::Completed | ProbeResult::Stopped => {}
+                    }
                     if cancelled {
                         base.add_scans(memo.scans);
-                        return Ok(Pass2Outcome::Aborted);
+                        return Ok(PassOutcome::Aborted);
                     }
                     if has_non_critical && !emit([None, Some(rdf_type), Some(o)]) {
                         base.add_scans(memo.scans);
-                        return Ok(Pass2Outcome::Aborted);
+                        return Ok(PassOutcome::Aborted);
                     }
                 }
                 let Some(next) = o.checked_add(1) else {
@@ -2204,49 +2404,71 @@ fn collect_pass2_indexed(
         for &o in critical {
             if cancel.load(Ordering::Relaxed) {
                 base.add_scans(memo.scans);
-                return Ok(Pass2Outcome::Aborted);
-            }
-            if Id(o).tag() == sparkles_core::id::Tag::Local {
-                continue;
+                return Ok(PassOutcome::Aborted);
             }
             let mut from_p = 0u64;
             while let Some(p) = next_col1(&base.snap, sparkles_core::index::Perm::Ops, o, from_p)? {
                 if cancel.load(Ordering::Relaxed) {
                     base.add_scans(memo.scans);
-                    return Ok(Pass2Outcome::Aborted);
+                    return Ok(PassOutcome::Aborted);
                 }
                 probes += 1;
                 if probes > max_probes {
                     base.add_scans(memo.scans);
-                    return Ok(Pass2Outcome::FallbackScan);
+                    return Ok(PassOutcome::FallbackScan);
                 }
                 if p != rdf_type && !graph.is_hidden(p) && !is_schema_or_list_pred(p) {
                     let mut checked = 0usize;
                     let mut has_non_critical = false;
                     let mut cancelled = false;
-                    base.for_each_with(&mut memo, None, Some(p), Some(o), |t| {
-                        if cancel.load(Ordering::Relaxed) {
-                            cancelled = true;
-                            return false;
+                    let res = probe_base_metered(
+                        base,
+                        &mut memo,
+                        None,
+                        Some(p),
+                        Some(o),
+                        cancel,
+                        &mut total_raw,
+                        total_raw_limit,
+                        Some(WITNESS_RAW_LIMIT),
+                        |t| {
+                            if cancel.load(Ordering::Relaxed) {
+                                cancelled = true;
+                                return false;
+                            }
+                            if !critical.contains(&t[0]) {
+                                has_non_critical = true;
+                                return false;
+                            }
+                            checked += 1;
+                            if checked >= WITNESS_SCAN_LIMIT {
+                                has_non_critical = true;
+                                return false;
+                            }
+                            true
+                        },
+                    )?;
+                    match res {
+                        ProbeResult::Cancelled => {
+                            base.add_scans(memo.scans);
+                            return Ok(PassOutcome::Aborted);
                         }
-                        if !critical.contains(&t[0]) {
+                        ProbeResult::TotalRawLimit => {
+                            base.add_scans(memo.scans);
+                            return Ok(PassOutcome::FallbackScan);
+                        }
+                        ProbeResult::ProbeRawLimit => {
                             has_non_critical = true;
-                            return false;
                         }
-                        checked += 1;
-                        if checked >= WITNESS_SCAN_LIMIT {
-                            has_non_critical = true;
-                            return false;
-                        }
-                        true
-                    })?;
+                        ProbeResult::Completed | ProbeResult::Stopped => {}
+                    }
                     if cancelled {
                         base.add_scans(memo.scans);
-                        return Ok(Pass2Outcome::Aborted);
+                        return Ok(PassOutcome::Aborted);
                     }
                     if has_non_critical && !emit([None, Some(p), Some(o)]) {
                         base.add_scans(memo.scans);
-                        return Ok(Pass2Outcome::Aborted);
+                        return Ok(PassOutcome::Aborted);
                     }
                 }
                 let Some(next) = p.checked_add(1) else {
@@ -2261,40 +2483,65 @@ fn collect_pass2_indexed(
         while let Some(p) = next_col0(&base.snap, sparkles_core::index::Perm::Pso, from_p)? {
             if cancel.load(Ordering::Relaxed) {
                 base.add_scans(memo.scans);
-                return Ok(Pass2Outcome::Aborted);
+                return Ok(PassOutcome::Aborted);
             }
             probes += 1;
             if probes > max_probes {
                 base.add_scans(memo.scans);
-                return Ok(Pass2Outcome::FallbackScan);
+                return Ok(PassOutcome::FallbackScan);
             }
             if p != rdf_type && !graph.is_hidden(p) && !is_schema_or_list_pred(p) {
                 let mut checked = 0usize;
                 let mut has_non_critical = false;
                 let mut cancelled = false;
-                base.for_each_with(&mut memo, None, Some(p), None, |t| {
-                    if cancel.load(Ordering::Relaxed) {
-                        cancelled = true;
-                        return false;
+                let res = probe_base_metered(
+                    base,
+                    &mut memo,
+                    None,
+                    Some(p),
+                    None,
+                    cancel,
+                    &mut total_raw,
+                    total_raw_limit,
+                    Some(WITNESS_RAW_LIMIT),
+                    |t| {
+                        if cancel.load(Ordering::Relaxed) {
+                            cancelled = true;
+                            return false;
+                        }
+                        if !critical.contains(&t[0]) && !critical.contains(&t[2]) {
+                            has_non_critical = true;
+                            return false;
+                        }
+                        checked += 1;
+                        if checked >= WITNESS_SCAN_LIMIT {
+                            has_non_critical = true;
+                            return false;
+                        }
+                        true
+                    },
+                )?;
+                match res {
+                    ProbeResult::Cancelled => {
+                        base.add_scans(memo.scans);
+                        return Ok(PassOutcome::Aborted);
                     }
-                    if !critical.contains(&t[0]) && !critical.contains(&t[2]) {
+                    ProbeResult::TotalRawLimit => {
+                        base.add_scans(memo.scans);
+                        return Ok(PassOutcome::FallbackScan);
+                    }
+                    ProbeResult::ProbeRawLimit => {
                         has_non_critical = true;
-                        return false;
                     }
-                    checked += 1;
-                    if checked >= WITNESS_SCAN_LIMIT {
-                        has_non_critical = true;
-                        return false;
-                    }
-                    true
-                })?;
+                    ProbeResult::Completed | ProbeResult::Stopped => {}
+                }
                 if cancelled {
                     base.add_scans(memo.scans);
-                    return Ok(Pass2Outcome::Aborted);
+                    return Ok(PassOutcome::Aborted);
                 }
                 if has_non_critical && !emit([None, Some(p), None]) {
                     base.add_scans(memo.scans);
-                    return Ok(Pass2Outcome::Aborted);
+                    return Ok(PassOutcome::Aborted);
                 }
             }
             let Some(next) = p.checked_add(1) else {
@@ -2309,7 +2556,7 @@ fn collect_pass2_indexed(
     // Live derived tier.
     for row in graph.offset()..graph.len() {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(Pass2Outcome::Aborted);
+            return Ok(PassOutcome::Aborted);
         }
         let t = graph.triple(row);
         if graph.alive(row) && !graph.is_hidden(t[1]) {
@@ -2319,12 +2566,12 @@ fn collect_pass2_indexed(
                 (t[1] == rdf_type || critical.contains(&t[2])).then_some(t[2]),
             ];
             if !emit(a) {
-                return Ok(Pass2Outcome::Aborted);
+                return Ok(PassOutcome::Aborted);
             }
         }
     }
 
-    Ok(Pass2Outcome::Complete)
+    Ok(PassOutcome::Complete)
 }
 
 /// The finite abstraction keeps every schema/program constant, every predicate and
@@ -2387,28 +2634,47 @@ pub(crate) fn refine_schema(
             return Ok(());
         }
     }
-    if !collect_pass1_indexed(
-        graph,
-        vocab,
-        &full,
-        terms,
-        rdf_type,
-        FACTS,
-        cancel,
-        &mut critical,
-        &mut schema_seen,
-    )? {
-        return Ok(());
-    }
-    let mut facts: Vec<AbstractFact> = Vec::new();
-    let mut seen = FxHashSet::default();
     let prefer_full_scan = graph.base().is_some_and(|base| {
         base.one_graph()
             && base.len() <= 4096
-            && base.snap.len() > (base.len() as u64).saturating_mul(16)
+            && base.snap.len() > (base.len() as u64).saturating_mul(2)
     });
+    let pass1 = if prefer_full_scan {
+        PassOutcome::FallbackScan
+    } else {
+        collect_pass1_indexed(
+            graph,
+            vocab,
+            &full,
+            terms,
+            rdf_type,
+            FACTS,
+            cancel,
+            &mut critical,
+            &mut schema_seen,
+        )?
+    };
+    match pass1 {
+        PassOutcome::Complete => {}
+        PassOutcome::Aborted => return Ok(()),
+        PassOutcome::FallbackScan => {
+            if !collect_pass1_full_scan(
+                graph,
+                &full,
+                terms,
+                FACTS,
+                cancel,
+                &mut critical,
+                &mut schema_seen,
+            )? {
+                return Ok(());
+            }
+        }
+    }
+    let mut facts: Vec<AbstractFact> = Vec::new();
+    let mut seen = FxHashSet::default();
     let pass2 = if prefer_full_scan {
-        Pass2Outcome::FallbackScan
+        PassOutcome::FallbackScan
     } else {
         collect_pass2_indexed(
             graph,
@@ -2424,9 +2690,9 @@ pub(crate) fn refine_schema(
         )?
     };
     match pass2 {
-        Pass2Outcome::Complete => {}
-        Pass2Outcome::Aborted => return Ok(()),
-        Pass2Outcome::FallbackScan => {
+        PassOutcome::Complete => {}
+        PassOutcome::Aborted => return Ok(()),
+        PassOutcome::FallbackScan => {
             facts.clear();
             seen.clear();
             if !collect_pass2_full_scan(
