@@ -11715,11 +11715,14 @@ impl WriteTxn<'_> {
         // charged on top, at least a loaded quad's size each.
         let generation = &self.base.generation;
         let generation_quads = generation.meta.quads;
-        let overlay = kept.saturating_sub(generation_quads);
-        let written =
+        let written = if kept == 0 {
+            0
+        } else {
+            let overlay = kept.saturating_sub(generation_quads);
             compaction::rebuild_disk_need(generation.disk_bytes(), generation_quads, kept)
                 .saturating_add(overlay.saturating_mul(load_plan::BYTES_PER_QUAD))
-                .saturating_add(generation.dvocab.with(|v| v.bytes()) as u64);
+                .saturating_add(generation.dvocab.with(|v| v.bytes()) as u64)
+        };
         if self.store.check_disk(written).is_err() {
             return Ok(None);
         }
@@ -11782,11 +11785,12 @@ impl WriteTxn<'_> {
                 }
             }
         }
-        // A graph without committed quads is empty before and after the commit, so its
-        // canceled insertions and deletions leave the log. The commit then marks the
-        // default graph changed (C08) only when it changes.
-        if !canceled.is_empty() {
-            self.log.retain(|(_, q)| !canceled.contains(&q[3]));
+        // If the default graph had no committed quads, it is empty before and after the
+        // commit, so strip its canceled entries so the commit marks the default graph
+        // changed (C08) only when it changes. Keep named-graph entries intact so
+        // managed-write admission (C25) still sees edits to empty managed graphs.
+        if canceled.contains(&Id::DEFAULT_GRAPH) {
+            self.log.retain(|(_, q)| q[3] != Id::DEFAULT_GRAPH);
         }
         Ok(Some(visible))
     }
