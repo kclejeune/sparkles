@@ -2787,6 +2787,7 @@ fn materialize_admitted(
             fallback: fallback_reason.as_ref().map(ToString::to_string),
             changes: None,
         };
+        drop(d);
         let finished = finish(
             exec, store, txn, &snap, profile, extras, digest, &resolved, inc, opts, controls, t0,
             done, laps, None, prepare,
@@ -3121,6 +3122,8 @@ enum ClosureState {
     Ready(incremental::Closure),
     /// a full run's derived facts over the input graphs
     Derived(Derivation),
+    /// terms only, after releasing a full derivation's graph that will not be cached
+    TermsOnly(Terms),
 }
 
 impl ClosureState {
@@ -3128,6 +3131,7 @@ impl ClosureState {
         match self {
             ClosureState::Ready(c) => &c.terms,
             ClosureState::Derived(d) => &d.terms,
+            ClosureState::TermsOnly(t) => t,
         }
     }
 
@@ -3146,9 +3150,45 @@ impl ClosureState {
                 .map_err(|e| tracing::warn!("keeping the closure for incremental runs: {e:#}"))
                 .ok()
                 .flatten(),
-            ClosureState::Derived(_) => None,
+            ClosureState::Derived(_) | ClosureState::TermsOnly(_) => None,
         }
     }
+}
+
+/// Release a full derivation's in-memory graph before commit when post-commit closure
+/// retention is proven ineligible, keeping `Terms` for metadata persistence (`maintain::save`).
+fn maybe_release_derived_graph(
+    closure: &mut Option<ClosureState>,
+    cache: Option<&Cache>,
+    written_total: u64,
+) -> bool {
+    let ineligible = matches!(
+        closure.as_ref(),
+        Some(ClosureState::Derived(d))
+            if cache.is_none_or(|c| {
+                written_total > c.limit() as u64 || d.closure_len() > c.limit()
+            })
+    );
+    if !ineligible {
+        return false;
+    }
+    if let Some(ClosureState::Derived(d)) = closure.take() {
+        let Derivation {
+            graph,
+            terms,
+            defaults,
+            warnings,
+            budget,
+            ..
+        } = d;
+        drop(graph);
+        drop(defaults);
+        drop(warnings);
+        drop(budget);
+        *closure = Some(ClosureState::TermsOnly(terms));
+        return true;
+    }
+    false
 }
 
 /// The bound of witnesses a run keeps, checked: none for an entailment analysis.
@@ -3392,7 +3432,7 @@ fn finish(
     opts: &ReasonOptions,
     controls: &contract::ContractControls,
     t0: Instant,
-    done: Done,
+    mut done: Done,
     mut laps: Laps,
     cache_guard: Option<&mut CacheRestoreGuard<'_>>,
     prepare: impl FnOnce(&Resolved, &[String], &mut PreparationMemory<'_>) -> anyhow::Result<()>,
@@ -3489,6 +3529,23 @@ fn finish(
         }
     };
     laps.lap("checks");
+    // Release the in-memory derivation graph before commit (which may rebuild the
+    // storage index generation) when witnesses, analysis, pre-commit parity, and
+    // post-commit closure retention are all inactive or ineligible.
+    if done.witnesses.is_none()
+        && opts.analysis.is_none()
+        && parity.is_none()
+        && controls
+            .parity
+            .as_ref()
+            .is_none_or(|p| p.mode != contract::ParityMode::CompareAgainstBoundedFull)
+    {
+        let written_total = done
+            .written
+            .inferred
+            .saturating_add(done.written.generalized);
+        maybe_release_derived_graph(&mut done.closure, inc.cache, written_total);
+    }
     // Capture the exact published snapshot atomically before the writer lock is released.
     let (receipt, committed_snap) = txn.commit_with_snapshot()?;
     if let Some(guard) = cache_guard {
@@ -3735,8 +3792,82 @@ fn write_full(
     opts: &ReasonOptions,
 ) -> anyhow::Result<Written> {
     let mut w = Written::default();
-    let fact = size_of::<[Id; 3]>();
     let compressed_non_empty = d.graph.equiv().is_some_and(|e| !e.is_empty());
+    // existing inferred graph
+    let old_graph = snap.lookup_iri(INFERRED_GRAPH);
+    let old_count = match old_graph {
+        Some(g) => snap.count(Perm::Gspo, &[g.0])? as usize,
+        None => 0,
+    };
+
+    // Fast path when the existing inferred graph is empty: `stream_derived` yields
+    // duplicate-free triples (both for ordinary derivations and compressed `owl:sameAs`
+    // expansion) and `store_ids` is injective across local/store IDs, so valid derived
+    // triples stream directly into `added` without reserving or building `new_set`.
+    if old_count == 0 {
+        let quad = size_of::<[Id; 4]>();
+        let n = if compressed_non_empty {
+            0
+        } else {
+            d.closure_len()
+        };
+        let mut held = Held::try_new(&d.budget, n * quad)
+            .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+        let mut added: Vec<[Id; 4]> = Vec::with_capacity(n);
+        let mut graph_id = old_graph;
+        let mut streamed = 0usize;
+        d.stream_derived(opts.cancel.as_deref(), |t| {
+            streamed += 1;
+            if streamed > opts.max_inferred {
+                return Err(InferredLimitExceeded {
+                    limit: opts.max_inferred,
+                    context: " (expanding owl:sameAs equivalence classes)".into(),
+                }
+                .into());
+            }
+            if !d.valid(&t) {
+                w.generalized += 1;
+                return Ok(true);
+            }
+            let ids = store_ids(txn, &d.terms, &mut w.stored, &t)?;
+            let g = match graph_id {
+                Some(g) => g,
+                None => {
+                    let g =
+                        txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?;
+                    graph_id = Some(g);
+                    g
+                }
+            };
+            if compressed_non_empty && added.len() == added.capacity() {
+                let old_cap = added.capacity();
+                let next = (old_cap * 2).max(64);
+                held.try_grow(next * quad)
+                    .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+                added.reserve_exact(next - added.len());
+                held.shrink(old_cap * quad);
+            }
+            added.push([ids[0], ids[1], ids[2], g]);
+            Ok(true)
+        })?;
+        if !added.is_empty() {
+            w.added = added.len() as u64;
+            w.inferred = w.added;
+            if opts
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                anyhow::bail!("reasoning cancelled");
+            }
+            // large batches are merged into a rebuilt index generation on commit
+            txn.insert_bulk(added)?;
+        }
+        drop(held);
+        return Ok(w);
+    }
+
+    let fact = size_of::<[Id; 3]>();
     let n = if compressed_non_empty {
         0
     } else {
@@ -3748,27 +3879,21 @@ fn write_full(
         n * fact + budget::table_bytes(budget::table_capacity(n), fact),
     )
     .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-    // existing inferred graph
-    let old_graph = snap.lookup_iri(INFERRED_GRAPH);
-    let old: Vec<[Id; 3]> = match old_graph {
-        Some(g) => {
-            let m = snap.count(Perm::Gspo, &[g.0])? as usize;
-            held.try_grow(m * fact + budget::table_bytes(budget::table_capacity(m.min(n)), fact))
-                .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-            let mut old = Vec::with_capacity(m);
-            snap.scan(Perm::Gspo, &[g.0], |c| {
-                match c {
-                    Chunk::Block(b, s, e) => old.extend(
-                        (s..e).map(|i| [Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])]),
-                    ),
-                    Chunk::Row(k) => old.push([Id(k[1]), Id(k[2]), Id(k[3])]),
-                }
-                Ok(true)
-            })?;
-            old
+    let g = old_graph.expect("old_count > 0 implies inferred graph exists");
+    held.try_grow(
+        old_count * fact + budget::table_bytes(budget::table_capacity(old_count.min(n)), fact),
+    )
+    .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+    let mut old = Vec::with_capacity(old_count);
+    snap.scan(Perm::Gspo, &[g.0], |c| {
+        match c {
+            Chunk::Block(b, s, e) => {
+                old.extend((s..e).map(|i| [Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])]))
+            }
+            Chunk::Row(k) => old.push([Id(k[1]), Id(k[2]), Id(k[3])]),
         }
-        None => Vec::new(),
-    };
+        Ok(true)
+    })?;
 
     // map local ids to store ids and collect the new graph content
     let mut new_triples: Vec<[Id; 3]> = Vec::with_capacity(n);
@@ -3812,7 +3937,6 @@ fn write_full(
         FxHashSet::with_capacity_and_hasher(overlap_bound, Default::default());
     for t in old {
         if !new_set.contains(&t) {
-            let g = old_graph.expect("present");
             txn.delete([t[0], t[1], t[2], g])?;
             w.removed += 1;
         } else {
@@ -3820,10 +3944,6 @@ fn write_full(
         }
     }
     if !new_triples.is_empty() {
-        let g = match old_graph {
-            Some(g) => g,
-            None => txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?,
-        };
         held.try_grow(new_triples.len() * size_of::<[Id; 4]>())
             .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
         let added: Vec<[Id; 4]> = new_triples
@@ -8229,3 +8349,6 @@ mod default_geometry_changes_tests {
 
 #[cfg(test)]
 mod finish_warning_tests;
+
+#[cfg(test)]
+mod write_full_tests;
