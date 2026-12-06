@@ -5,6 +5,7 @@ import nimbus, {
 } from "@cloudflare/nimbus-docs";
 import { tableScroll } from "@cloudflare/nimbus-docs/markdown";
 import { docsAssets, docsPages } from "./src/lib/docs-markdown.ts";
+import { mermaidFence } from "./src/lib/mermaid-fence.ts";
 import { sidebarItems } from "./src/lib/docs-manifest.ts";
 
 const nimbusConfig = defineNimbusConfig({
@@ -47,6 +48,12 @@ export default defineConfig({
   },
   // Hover-prefetch link targets so full-page navigations feel instant without
   // a client-side router.
+  // Leave ```mermaid fences unhighlighted, so the mermaidFence() plugin below
+  // receives them as plain code blocks. Astro's highlighter replaces each block
+  // it highlights before user plugins see it.
+  markdown: {
+    syntaxHighlight: { type: "shiki", excludeLangs: ["mermaid"] },
+  },
   prefetch: {
     prefetchAll: true,
     defaultStrategy: "hover",
@@ -81,7 +88,10 @@ export default defineConfig({
         // (styled by `.nb-table-scroll` in src/styles/prose.css).
         // Drop the leading `# Title` of docs/ pages, which the layout renders
         // instead. Their links are rewritten by the loader.
-        hastPlugins: [docsPages(), tableScroll()],
+        // Turn ```mermaid fences into `<pre class="mermaid">` elements, which
+        // src/scripts/mermaid.ts renders as diagrams in the browser. The
+        // Markdown versions keep the fences as written.
+        hastPlugins: [docsPages(), mermaidFence(), tableScroll()],
         // `## Install {#install}` gives a heading a fixed id.
         features: { headingAttributes: true },
       },

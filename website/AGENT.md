@@ -21,7 +21,8 @@ src/
 │   ├── docs-manifest.ts     # the public docs/ pages: ids, sidebar labels, sources, image dirs
 │   ├── docs-source.ts       # publication boundary, AST link and image rewriting, joined pages
 │   ├── docs-loader.ts       # reads and renders exactly the manifest's pages
-│   └── docs-markdown.ts     # HTML plugin that drops the duplicate H1; image copy for exports
+│   ├── docs-markdown.ts     # HTML plugin that drops the duplicate H1; image copy for exports
+│   └── mermaid-fence.ts     # HTML plugin that turns ```mermaid fences into diagram elements
 ├── pages/
 │   ├── [...slug].astro
 │   ├── [...slug]/index.md.ts   # Markdown version of every page, all collections
@@ -37,11 +38,12 @@ src/
 │   │   ├── _fonts/              # the card's fonts
 │   │   └── [...slug].ts         # per-page OG cards
 │   └── robots.txt.ts
-└── styles/                  # globals.css, prose.css
+├── scripts/mermaid.ts       # renders diagrams in the browser (Nimbus `mermaid` feature)
+└── styles/                  # globals.css, prose.css, mermaid.css
 ```
 
 Cloudflare deploys also have `wrangler.jsonc` at the project root. `tests/` holds the
-publication-boundary and link-rewriting tests (`pnpm run test`), and
+publication-boundary, link-rewriting and Mermaid fence tests (`pnpm run test`), and
 `scripts/check-dist.ts` checks a finished build (`pnpm run check:dist`). `pnpm run deploy`
 runs the type check, the tests, a build and this check before `wrangler deploy`, so a build
 with a broken link or anchor never ships.
@@ -66,6 +68,7 @@ Rules:
 
 - **Title comes from the `# Heading`.** The loader copies it into the entry's `title`, and the layout renders it, so the site drops the body's own H1. A `title:` in frontmatter overrides it.
 - **Links are ordinary relative links** such as `[Usage](USAGE.md#python)` or `[source](../crates/sparkles/src/lib.rs)`. A link to a public page becomes its site route, and a link to any other file becomes its GitHub URL, in the HTML, the Markdown versions and `llms-full.txt` alike. The loader finds link destinations with a Markdown parser, so link examples in code spans and code blocks are left as written. Same-page `#anchor` links become absolute in the Markdown versions, so they keep pointing at their own page inside `llms-full.txt`. Reference-style links and images (`[text][label]`, `![alt][label]`) become inline ones with their own source's definition, and the definitions are dropped, so a label that two joined sources or two pages define never points at the other's target.
+- **Diagrams are ```mermaid fences.** GitHub renders them, and the site turns each one into a `<pre class="mermaid">` element that `src/scripts/mermaid.ts` draws as an SVG in the light or dark palette, with an expand button for a full-screen view. The Mermaid bundle loads only on pages with a diagram, and the Markdown versions keep the fences as written. Quote a node label that contains parentheses or brackets, and keep HTML tags out of labels, since GitHub and the site both reject them.
 - **Routes come from the manifest.** Each entry id is its route: `getting-started` is `/getting-started/` and `querying/index` is `/querying/`. `BENCHMARKS.md` takes `/benchmarks/`, and the workload index `benchmarks/README.md` is `/benchmarks/workloads/`.
 - **A benchmark workload is one page.** The loader joins `benchmarks/<workload>/README.md` and `RESULTS.md` at `/benchmarks/<workload>/`, with the results under a `## Results` heading and their own headings one level down. Both files stay as they are on disk. A link to `RESULTS.md` goes to `#results`, and a link to one of its headings goes to that heading's id on the joined page.
 - **Images** are relative Markdown images (`![Alt](images/x.png)`) from a directory in `PUBLIC_ASSET_DIRS` (`docs/images/` and the synthetic suite's generated figures). An asset directory must be a real directory at its declared place in `docs/`, not a symbolic link or under one. Any other local image, such as one under `docs/plans/` or a benchmark `runs/` folder, fails the build before Astro imports it. Astro optimizes and serves the HTML's copy, and the build copies the original to `/docs-assets/` for the Markdown versions.

@@ -14,6 +14,8 @@
  * - the built documentation pages differ from the manifest in
  *   src/lib/docs-manifest.ts, a page has no Markdown version, or
  *   `llms-full.txt` lacks a page,
+ * - a page's HTML does not render each ```mermaid fence of its Markdown
+ *   version as a `<pre class="mermaid">` diagram, or keeps one as a code block,
  * - any built file mentions `docs/plans/`, or a copied image comes from
  *   outside the public asset directories.
  */
@@ -201,9 +203,29 @@ for (const p of DOC_PAGES) {
     fail(route, "has no Markdown version");
     continue;
   }
-  const title = /^title:\s*"?(.*?)"?\s*$/m.exec(fs.readFileSync(md, "utf8"))?.[1];
+  const markdown = fs.readFileSync(md, "utf8");
+  const title = /^title:\s*"?(.*?)"?\s*$/m.exec(markdown)?.[1];
   if (!title) fail(`${route}index.md`, "has no title");
   else if (!llmsFull.includes(`# ${title}\n`)) fail("/llms-full.txt", `lacks the page ${route} (${title})`);
+  checkDiagrams(route, markdown);
+}
+
+/** The Markdown version keeps each ```mermaid fence, and the page renders it. */
+function checkDiagrams(route: string, markdown: string): void {
+  const htmlFile = path.join(dist, route, "index.html");
+  if (!fs.existsSync(htmlFile)) return;
+  let fences = 0;
+  visit(fromMarkdown(markdown), "code", (node) => {
+    if (node.lang === "mermaid") fences += 1;
+  });
+  const html = fs.readFileSync(htmlFile, "utf8");
+  const diagrams = html.match(/<pre class="mermaid"/g)?.length ?? 0;
+  if (/language-mermaid|data-language="mermaid"/.test(html)) {
+    fail(route, "renders a ```mermaid fence as a code block instead of a diagram");
+  }
+  if (diagrams !== fences) {
+    fail(route, `has ${diagrams} Mermaid diagram(s) in HTML but ${fences} \`\`\`mermaid fence(s) in index.md`);
+  }
 }
 
 for (const file of files) {
