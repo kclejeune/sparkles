@@ -979,7 +979,16 @@ fn whole_inner(
         out.len = 1;
         return Ok((out, false));
     }
-    if !keys.is_empty() && table.sorted.starts_with(keys) && hashable(ctx, aggs) {
+    let has_observable_agg_expr = aggs.iter().any(|(_, a)| {
+        a.expr
+            .as_ref()
+            .is_some_and(|expr| crate::sparql::exprcache::observable(ctx, expr).is_some())
+    });
+    if !keys.is_empty()
+        && table.sorted.starts_with(keys)
+        && hashable(ctx, aggs)
+        && !has_observable_agg_expr
+    {
         return whole_sorted_runs(ctx, table, keys, aggs, charged, eager, report)
             .map(|out| (out, false));
     }
@@ -1527,16 +1536,7 @@ fn whole_sorted_runs(
         .collect::<Result<Vec<Option<Vec<Id>>>>>()?;
     let mut computed_state = Some((computed, expr_scratch));
 
-    let has_observable_expr = sources.iter().any(|source| match source {
-        Source::Expr(expr) => crate::sparql::exprcache::observable(ctx, expr).is_some(),
-        _ => false,
-    });
-
-    if eager
-        && !has_observable_expr
-        && table.len >= super::par::PAR_GROUP_THRESHOLD
-        && rayon::current_num_threads() > 1
-    {
+    if eager && table.len >= super::par::PAR_GROUP_THRESHOLD && rayon::current_num_threads() > 1 {
         let workers = rayon::current_num_threads()
             .min(table.len / crate::sparql::exec::PAR_MIN_LEN)
             .max(1);
@@ -2130,8 +2130,11 @@ mod tests {
         assert_eq!(comp_out.cols[2][0], Id::from_i64(1).unwrap());
         assert_eq!(comp_ctx.live_bytes(), comp_baseline);
 
-        // Observable scalar callback in a computed aggregate argument must run strictly
-        // once per row (skipping the parallel-plus-retry path) even under a tight budget.
+        // Observable scalar callback in a computed aggregate argument must skip the
+        // sorted-run path (which evaluates `compute_column` before output admission) so
+        // an eager budget refusal under a 1,200 KiB cap with spill enabled never invokes
+        // the callback before spill retry (0 calls on refusal), and a fitting budget
+        // evaluates the callback strictly once per row (20,000 calls).
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         let mut desc = crate::sparql::extensions::ScalarDescriptor::new(
@@ -2152,15 +2155,6 @@ mod tests {
         desc.volatility = crate::sparql::extensions::Volatility::Volatile;
         let desc = Arc::new(desc);
 
-        let mut obs_ctx = Ctx::new(snap.clone());
-        let ok_var = obs_ctx.var("k");
-        let ov_var = obs_ctx.var("v");
-        debug_assert_eq!((ok_var, ov_var), (0, 1));
-        obs_ctx.calls_extensions = true;
-        obs_ctx.extension_failure = Some(Default::default());
-        obs_ctx.mem_limit = 1_200 * 1024;
-        let obs_ctx = Arc::new(obs_ctx);
-        obs_ctx.attach_owner();
         let obs_aggs = vec![
             (10, make_agg(AggregateFunction::Count, None, false)),
             (
@@ -2175,11 +2169,86 @@ mod tests {
                 ),
             ),
         ];
-        let obs_out = pool4
-            .install(|| whole(&obs_ctx, &comp_t, &[0], &obs_aggs, true, true, &mut report))
+
+        // 1. Tight 1,200 KiB cap + spill enabled on 20,000 singleton groups:
+        //    - On 1 thread, skipping `whole_sorted_runs` routes to baseline `Grouping::add`,
+        //      which admits groups before `compute_column` and refuses with 0 callback calls.
+        //    - On 4 threads, baseline `par.rs` evaluates `compute_column` at most once
+        //      (never double-evaluating on sequential fallback) before refusing.
+        let spill_dir = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: spill_dir.path().to_path_buf(),
+            max_bytes: 64 << 20,
+            query_bytes: 64 << 20,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
             .unwrap();
-        assert_eq!(obs_out.len, 16_385);
-        assert_eq!(calls.load(Ordering::Relaxed), 16_385);
+        let mut obs_seq_ctx = Ctx::new(snap.clone());
+        let ok_var = obs_seq_ctx.var("k");
+        let ov_var = obs_seq_ctx.var("v");
+        debug_assert_eq!((ok_var, ov_var), (0, 1));
+        obs_seq_ctx.calls_extensions = true;
+        obs_seq_ctx.extension_failure = Some(Default::default());
+        obs_seq_ctx.mem_limit = 1_200 * 1024;
+        obs_seq_ctx.spill = Some(Arc::new(spill.query(None)));
+        let obs_seq_ctx = Arc::new(obs_seq_ctx);
+        obs_seq_ctx.attach_owner();
+        let obs_seq_err = pool1
+            .install(|| whole(&obs_seq_ctx, &t, &[0], &obs_aggs, true, true, &mut report))
+            .unwrap_err();
+        assert!(
+            memory_refused(&obs_seq_err),
+            "expected memory refusal, got {obs_seq_err:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "sequential baseline must refuse before invoking volatile callback when spill is enabled"
+        );
+
+        let mut obs_par_ctx = Ctx::new(snap.clone());
+        let ok_var_p = obs_par_ctx.var("k");
+        let ov_var_p = obs_par_ctx.var("v");
+        debug_assert_eq!((ok_var_p, ov_var_p), (0, 1));
+        obs_par_ctx.calls_extensions = true;
+        obs_par_ctx.extension_failure = Some(Default::default());
+        obs_par_ctx.mem_limit = 1_200 * 1024;
+        obs_par_ctx.spill = Some(Arc::new(spill.query(None)));
+        let obs_par_ctx = Arc::new(obs_par_ctx);
+        obs_par_ctx.attach_owner();
+        let obs_par_err = pool4
+            .install(|| whole(&obs_par_ctx, &t, &[0], &obs_aggs, true, true, &mut report))
+            .unwrap_err();
+        assert!(
+            memory_refused(&obs_par_err),
+            "expected memory refusal, got {obs_par_err:?}"
+        );
+        assert!(
+            calls.load(Ordering::Relaxed) <= 20_000,
+            "volatile callback must never be evaluated more than once per row"
+        );
+
+        // 2. Fitting budget on 20,000 singleton groups: callback runs strictly once per row.
+        calls.store(0, Ordering::Relaxed);
+        let mut obs_ok_ctx = Ctx::new(snap.clone());
+        let ok_var2 = obs_ok_ctx.var("k");
+        let ov_var2 = obs_ok_ctx.var("v");
+        debug_assert_eq!((ok_var2, ov_var2), (0, 1));
+        obs_ok_ctx.calls_extensions = true;
+        obs_ok_ctx.extension_failure = Some(Default::default());
+        obs_ok_ctx.mem_limit = 16 << 20;
+        let obs_ok_ctx = Arc::new(obs_ok_ctx);
+        obs_ok_ctx.attach_owner();
+        let obs_out = pool4
+            .install(|| whole(&obs_ok_ctx, &t, &[0], &obs_aggs, true, true, &mut report))
+            .unwrap();
+        assert_eq!(obs_out.len, 20_000);
+        assert_eq!(calls.load(Ordering::Relaxed), 20_000);
 
         // NaN canonicalization in sorted-run fast path: [INF, -INF] must produce the exact
         // same canonical NaN Id as the generic hash path.
