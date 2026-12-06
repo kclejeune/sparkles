@@ -8,6 +8,7 @@ use oxrdf::{Quad, Term, Triple};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles::QuadIter;
 use sparkles::id::Id;
 use sparkles::sparql::QueryResult;
@@ -230,17 +231,155 @@ fn refill(st: &mut QuadState, limit: usize) {
 
 // --------------------------------------------------------------------- solutions ----
 
+/// Variables at most this many are found by comparing names, which is faster than
+/// hashing for so few.
+const LINEAR_VARS: usize = 4;
+
+/// The projected variables of a result, in column order, with each name's column.
+pub(crate) struct Vars {
+    names: Arc<[String]>,
+    /// the column of each name, built only for more than [`LINEAR_VARS`] variables
+    index: FxHashMap<String, usize>,
+}
+
+impl Vars {
+    pub(crate) fn new(names: &[String]) -> Arc<Vars> {
+        let index = if names.len() > LINEAR_VARS {
+            let mut index = FxHashMap::with_capacity_and_hasher(names.len(), Default::default());
+            for (i, name) in names.iter().enumerate() {
+                // the first column of a repeated name wins, as in a scan
+                index.entry(name.clone()).or_insert(i);
+            }
+            index
+        } else {
+            FxHashMap::default()
+        };
+        Arc::new(Vars {
+            names: names.into(),
+            index,
+        })
+    }
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        if self.names.len() > LINEAR_VARS {
+            self.index.get(name).copied()
+        } else {
+            self.names.iter().position(|v| v == name)
+        }
+    }
+}
+
+/// The Python terms of one result handed out so far, by id, so that a term repeated
+/// across rows becomes one Python object. Only code holding the GIL uses it, and
+/// nothing holds its lock while it runs Python code. It is cleared once it holds
+/// [`TERM_CACHE_MAX`] terms, which bounds what a long result keeps alive.
+struct TermCache(Mutex<FxHashMap<Id, Py<PyAny>>>);
+
+const TERM_CACHE_MAX: usize = 1 << 16;
+
+impl TermCache {
+    fn get<'py>(&self, py: Python<'py>, id: Id, term: &Term) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(ob) = self.0.lock().unwrap().get(&id) {
+            return Ok(ob.bind(py).clone());
+        }
+        let ob = term_to_py(py, term)?;
+        let evicted = {
+            let mut map = self.0.lock().unwrap();
+            let evicted = if map.len() >= TERM_CACHE_MAX {
+                std::mem::take(&mut *map)
+            } else {
+                FxHashMap::default()
+            };
+            map.insert(id, ob.clone().unbind());
+            evicted
+        };
+        // the evicted objects are released with the lock free
+        drop(evicted);
+        Ok(ob)
+    }
+}
+
+/// One batch of SELECT rows as engine ids, with each distinct bound id decoded once.
+struct SolBatch {
+    rows: usize,
+    width: usize,
+    /// `rows * width` ids, row by row
+    ids: Vec<Id>,
+    /// the term of each distinct bound id of `ids`; an id missing here is unbound
+    terms: FxHashMap<Id, Term>,
+    cache: Arc<TermCache>,
+}
+
+impl SolBatch {
+    fn id(&self, row: usize, column: usize) -> Id {
+        self.ids[row * self.width + column]
+    }
+
+    fn term(&self, row: usize, column: usize) -> Option<&Term> {
+        self.terms.get(&self.id(row, column))
+    }
+
+    fn value<'py>(
+        &self,
+        py: Python<'py>,
+        row: usize,
+        column: usize,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let id = self.id(row, column);
+        self.terms
+            .get(&id)
+            .map(|t| self.cache.get(py, id, t))
+            .transpose()
+    }
+}
+
 struct SolState {
     /// `None` once `serialize` has written the solutions
     result: Option<QueryResult>,
+    /// the next row of the result to read into a batch
     row: usize,
-    buf: VecDeque<Vec<Option<Term>>>,
+    /// the batch being handed out, and its next row
+    batch: Option<Arc<SolBatch>>,
+    next: usize,
+    cache: Arc<TermCache>,
+}
+
+impl SolState {
+    /// The next row of the current batch.
+    fn pop(&mut self) -> Option<(Arc<SolBatch>, usize)> {
+        let batch = self.batch.as_ref()?;
+        if self.next == batch.rows {
+            return None;
+        }
+        self.next += 1;
+        Some((batch.clone(), self.next - 1))
+    }
+
+    /// The rows of the current batch not yet handed out, as terms.
+    fn drain(&mut self) -> Vec<Vec<Option<Term>>> {
+        let Some(batch) = self.batch.take() else {
+            return Vec::new();
+        };
+        let rows = (self.next..batch.rows)
+            .map(|r| {
+                (0..batch.width)
+                    .map(|c| batch.term(r, c).cloned())
+                    .collect()
+            })
+            .collect();
+        self.next = 0;
+        rows
+    }
 }
 
 /// The solutions of a SELECT query: an iterator of `QuerySolution`.
 #[pyclass(module = "sparkles", name = "QuerySolutions")]
 pub struct PyQuerySolutions {
-    vars: Arc<[String]>,
+    vars: Arc<Vars>,
     state: Mutex<SolState>,
 }
 
@@ -250,26 +389,36 @@ impl PyQuerySolutions {
     pub(crate) fn take_batch(&self, py: Python<'_>) -> PyResult<Vec<Vec<Option<Term>>>> {
         {
             let mut st = self.state.lock().unwrap();
-            if !st.buf.is_empty() {
-                return Ok(st.buf.drain(..).collect());
+            let rows = st.drain();
+            if !rows.is_empty() {
+                return Ok(rows);
             }
         }
         py.detach(|| {
             let mut st = self.state.lock().unwrap();
             fill_solutions(&mut st)?;
-            Ok(st.buf.drain(..).collect())
+            Ok(st.drain())
         })
         .py(py)
     }
 
     pub fn new(result: QueryResult) -> PyQuerySolutions {
         PyQuerySolutions {
-            vars: result.variables().to_vec().into(),
+            vars: Vars::new(result.variables()),
             state: Mutex::new(SolState {
                 result: Some(result),
                 row: 0,
-                buf: VecDeque::new(),
+                batch: None,
+                next: 0,
+                cache: Arc::new(TermCache(Mutex::new(FxHashMap::default()))),
             }),
+        }
+    }
+
+    fn solution(&self, (batch, row): (Arc<SolBatch>, usize)) -> PyQuerySolution {
+        PyQuerySolution {
+            vars: self.vars.clone(),
+            values: Values::Ids { batch, row },
         }
     }
 }
@@ -280,6 +429,7 @@ impl PyQuerySolutions {
     #[getter]
     fn variables(&self) -> Vec<PyVariable> {
         self.vars
+            .names()
             .iter()
             .map(|v| PyVariable { name: v.clone() })
             .collect()
@@ -291,24 +441,18 @@ impl PyQuerySolutions {
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyQuerySolution>> {
         // as for quads, only a refill gives up the GIL
-        let ready = self.state.lock().unwrap().buf.pop_front();
-        if let Some(values) = ready {
-            return Ok(Some(PyQuerySolution {
-                vars: self.vars.clone(),
-                values,
-            }));
+        let ready = self.state.lock().unwrap().pop();
+        if let Some(next) = ready {
+            return Ok(Some(self.solution(next)));
         }
-        let values = py
+        let next = py
             .detach(|| {
                 let mut st = self.state.lock().unwrap();
                 fill_solutions(&mut st)?;
-                Ok(st.buf.pop_front())
+                Ok(st.pop())
             })
             .py(py)?;
-        Ok(values.map(|values| PyQuerySolution {
-            vars: self.vars.clone(),
-            values,
-        }))
+        Ok(next.map(|next| self.solution(next)))
     }
 
     /// Write the solutions as SPARQL results in `format` (`json`, `xml`, `csv` or `tsv`,
@@ -344,49 +488,104 @@ impl PyQuerySolutions {
     }
 
     fn __repr__(&self) -> String {
-        format!("<QuerySolutions variables={:?}>", self.vars)
+        format!("<QuerySolutions variables={:?}>", self.vars.names())
     }
 }
 
-/// Decode the next batch of rows into an empty buffer.
-/// The rows are decoded under the result's own memory budget, which can refuse.
+/// Read the next batch of rows as ids once the current batch is handed out, and decode
+/// each distinct bound id of it once. The ids are decoded under the result's own memory
+/// budget, which can refuse, and the decode checks the query's controls first.
 fn fill_solutions(st: &mut SolState) -> sparkles::Result<()> {
-    if st.buf.is_empty()
-        && let Some(r) = &st.result
-    {
-        let end = (st.row + BATCH).min(r.table().len());
-        // An exhausted iterator stays exhausted, even after cancellation.
-        if st.row == end {
-            return Ok(());
-        }
-        let rows = r.rows_range(st.row..end)?;
-        for i in 0..rows.len() {
-            st.buf.push_back(rows.row(i)?.values().to_vec());
-        }
-        st.row = end;
+    if st.batch.as_ref().is_some_and(|b| st.next < b.rows) {
+        return Ok(());
     }
+    st.batch = None;
+    st.next = 0;
+    let Some(r) = &st.result else {
+        return Ok(());
+    };
+    let table = r.table();
+    let end = (st.row + BATCH).min(table.len());
+    // An exhausted iterator stays exhausted, even after cancellation.
+    if st.row == end {
+        return Ok(());
+    }
+    let width = table.width();
+    let rows = end - st.row;
+    let columns: Vec<&[Id]> = table.columns().collect();
+    let mut ids = Vec::with_capacity(rows * width);
+    let mut distinct = Vec::new();
+    let mut seen = FxHashSet::default();
+    for row in st.row..end {
+        for column in &columns {
+            let id = column[row];
+            ids.push(id);
+            if !id.is_undef() && seen.insert(id) {
+                distinct.push(id);
+            }
+        }
+    }
+    let decoded = r.decode_ids(&distinct)?;
+    let mut terms = FxHashMap::with_capacity_and_hasher(distinct.len(), Default::default());
+    for (i, id) in distinct.into_iter().enumerate() {
+        if let Some(t) = &decoded.row(i)?.values()[0] {
+            terms.insert(id, t.clone());
+        }
+    }
+    drop(decoded);
+    st.batch = Some(Arc::new(SolBatch {
+        rows,
+        width,
+        ids,
+        terms,
+        cache: st.cache.clone(),
+    }));
+    st.row = end;
     Ok(())
+}
+
+/// The terms of one solution: decoded terms, or a row of a batch of ids.
+enum Values {
+    Terms(Vec<Option<Term>>),
+    Ids { batch: Arc<SolBatch>, row: usize },
 }
 
 /// One solution: a tuple of terms (`None` for unbound variables) that also maps
 /// variable names to terms.
 #[pyclass(frozen, module = "sparkles", name = "QuerySolution")]
 pub struct PyQuerySolution {
-    vars: Arc<[String]>,
-    values: Vec<Option<Term>>,
+    vars: Arc<Vars>,
+    values: Values,
 }
 
 impl PyQuerySolution {
-    pub(crate) fn new(vars: Arc<[String]>, values: Vec<Option<Term>>) -> Self {
-        Self { vars, values }
+    pub(crate) fn new(vars: Arc<Vars>, values: Vec<Option<Term>>) -> Self {
+        Self {
+            vars,
+            values: Values::Terms(values),
+        }
     }
+
+    fn width(&self) -> usize {
+        match &self.values {
+            Values::Terms(v) => v.len(),
+            Values::Ids { batch, .. } => batch.width,
+        }
+    }
+
+    fn is_bound(&self, i: usize) -> bool {
+        match &self.values {
+            Values::Terms(v) => v[i].is_some(),
+            Values::Ids { batch, row } => batch.term(*row, i).is_some(),
+        }
+    }
+
     fn index(&self, key: &Bound<'_, PyAny>) -> PyResult<usize> {
         // A name is the common key. It is tried first, because a failed integer
         // conversion makes and discards a Python exception.
         let position = |name: &str| {
             self.vars
-                .iter()
-                .position(|v| v == name)
+                .position(name)
                 .ok_or_else(|| PyKeyError::new_err(name.to_string()))
         };
         if let Ok(s) = key.cast::<PyString>() {
@@ -396,7 +595,7 @@ impl PyQuerySolution {
             return position(&v.get().name);
         }
         if let Ok(i) = key.extract::<isize>() {
-            let n = self.values.len() as isize;
+            let n = self.width() as isize;
             let j = if i < 0 { i + n } else { i };
             if !(0..n).contains(&j) {
                 return Err(PyIndexError::new_err("solution index out of range"));
@@ -409,10 +608,10 @@ impl PyQuerySolution {
     }
 
     fn value<'py>(&self, py: Python<'py>, i: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
-        self.values[i]
-            .as_ref()
-            .map(|t| term_to_py(py, t))
-            .transpose()
+        match &self.values {
+            Values::Terms(v) => v[i].as_ref().map(|t| term_to_py(py, t)).transpose(),
+            Values::Ids { batch, row } => batch.value(py, *row, i),
+        }
     }
 }
 
@@ -443,7 +642,7 @@ impl PyQuerySolution {
     }
 
     fn __len__(&self) -> usize {
-        self.values.len()
+        self.width()
     }
 
     fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -452,15 +651,15 @@ impl PyQuerySolution {
 
     fn __contains__(&self, name: &Bound<'_, PyAny>) -> bool {
         self.index(name)
-            .is_ok_and(|i| name.extract::<isize>().is_err() && self.values[i].is_some())
+            .is_ok_and(|i| name.extract::<isize>().is_err() && self.is_bound(i))
     }
 
     /// The bound variables and their terms.
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        for (v, t) in self.vars.iter().zip(&self.values) {
-            if let Some(t) = t {
-                d.set_item(v, term_to_py(py, t)?)?;
+        for (i, v) in self.vars.names().iter().enumerate() {
+            if let Some(t) = self.value(py, i)? {
+                d.set_item(v, t)?;
             }
         }
         Ok(d)
@@ -468,14 +667,14 @@ impl PyQuerySolution {
 
     /// The projected variable names.
     fn keys(&self) -> Vec<String> {
-        self.vars.to_vec()
+        self.vars.names().to_vec()
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let mut parts = Vec::new();
-        for (v, t) in self.vars.iter().zip(&self.values) {
-            if let Some(t) = t {
-                parts.push(format!("{v}={}", term_to_py(py, t)?.repr()?));
+        for (i, v) in self.vars.names().iter().enumerate() {
+            if let Some(t) = self.value(py, i)? {
+                parts.push(format!("{v}={}", t.repr()?));
             }
         }
         Ok(format!("<QuerySolution {}>", parts.join(" ")))
@@ -484,7 +683,7 @@ impl PyQuerySolution {
 
 impl PyQuerySolution {
     fn tuple<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items = (0..self.values.len())
+        let items = (0..self.width())
             .map(|i| self.value(py, i))
             .collect::<PyResult<Vec<_>>>()?;
         PyTuple::new(py, items)

@@ -9,6 +9,8 @@ use crate::errors::EngineResult;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use sparkles::embed::{WORKER_SPIN, recv_spin};
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -190,20 +192,56 @@ fn submit(job: Job) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Python's main thread id, and `_thread.get_ident`.
-static MAIN: PyOnceLock<(u64, Py<PyAny>)> = PyOnceLock::new();
+thread_local! {
+    /// Whether this thread is Python's main thread, once a request has asked. A thread
+    /// stays the main thread or not for its whole life, so the answer is kept and later
+    /// requests compare nothing.
+    static ON_MAIN: Cell<Option<bool>> = const { Cell::new(None) };
+    /// The channel on which the helper thread answers this thread's requests, kept
+    /// between requests. A request takes it for its duration, so a signal handler that
+    /// runs a query while one waits makes a channel of its own.
+    static REPLIES: RefCell<Option<(Sender<Reply>, Receiver<Reply>)>> =
+        const { RefCell::new(None) };
+}
 
 /// Whether this is Python's main thread, the only one that runs signal handlers.
 fn on_main_thread(py: Python<'_>) -> PyResult<bool> {
-    let (main, get_ident) = MAIN.get_or_try_init(py, || -> PyResult<_> {
-        let threading = py.import("threading")?;
-        let main: u64 = threading
-            .call_method0("main_thread")?
-            .getattr("ident")?
-            .extract()?;
-        Ok((main, py.import("_thread")?.getattr("get_ident")?.unbind()))
-    })?;
-    Ok(get_ident.bind(py).call0()?.extract::<u64>()? == *main)
+    if let Some(main) = ON_MAIN.get() {
+        return Ok(main);
+    }
+    let threading = py.import("threading")?;
+    let main: u64 = threading
+        .call_method0("main_thread")?
+        .getattr("ident")?
+        .extract()?;
+    let this: u64 = py.import("_thread")?.call_method0("get_ident")?.extract()?;
+    ON_MAIN.set(Some(this == main));
+    Ok(this == main)
+}
+
+/// The answer of a request run on the helper thread, or `None` when the request ended
+/// without one, as when it panicked.
+type Reply = Option<Box<dyn Any + Send>>;
+
+/// Where a request on the helper thread answers. Dropped unanswered, as when the request
+/// panics, it answers `None`, so that the waiting thread does not wait forever on its
+/// channel, which outlives the request.
+struct Answer(Option<Sender<Reply>>);
+
+impl Answer {
+    fn send(mut self, reply: Box<dyn Any + Send>) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(Some(reply));
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(None);
+        }
+    }
 }
 
 /// Run a request without the GIL. On Python's main thread it runs on a helper thread
@@ -218,13 +256,30 @@ pub fn run<T: Send + 'static>(
     if !on_main_thread(py)? {
         return py.detach(f).py(py);
     }
-    let (tx, rx) = channel();
+    let (tx, rx) = REPLIES
+        .with_borrow_mut(Option::take)
+        .unwrap_or_else(channel);
+    let answer = Answer(Some(tx.clone()));
+    // When the request cannot be submitted, the channel is dropped with it, since the
+    // unsent request answers `None` on it.
     submit(Box::new(move || {
-        let _ = tx.send(f());
+        let r: sparkles::Result<T> = f();
+        answer.send(Box::new(r));
     }))?;
-    match wait(py, cancel, rx).1? {
-        Some(r) => r.py(py),
-        None => Err(crate::errors::new_err(
+    // `wait` returns once the request has answered, whether or not a signal handler
+    // raised, so the channel is empty again and is kept for the next request.
+    let (rx, reply) = wait(py, cancel, rx);
+    REPLIES.with_borrow_mut(|slot| *slot = Some((tx, rx)));
+    match reply? {
+        Some(Some(r)) => match r.downcast::<sparkles::Result<T>>() {
+            Ok(r) => (*r).py(py),
+            Err(_) => Err(crate::errors::new_err(
+                py,
+                "SparklesError",
+                "the request's thread answered with the wrong type",
+            )),
+        },
+        _ => Err(crate::errors::new_err(
             py,
             "SparklesError",
             "the request's thread ended without an answer",

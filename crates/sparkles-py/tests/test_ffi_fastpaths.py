@@ -1,0 +1,307 @@
+"""The binding's conversion fast paths: solutions read from engine ids with a shared term
+cache, the variable index, the shared `DefaultGraph`, the rdflib type cache, borrowed
+quads in `Dataset.extend`, and transaction writes interleaved with reads."""
+
+from __future__ import annotations
+
+import threading
+
+import pytest
+from conftest import EX, ex, optional_dependency
+from sparkles import (
+    BlankNode,
+    Dataset,
+    DefaultGraph,
+    InvalidInputError,
+    Literal,
+    NamedNode,
+    Quad,
+    Triple,
+    Variable,
+)
+
+
+def wide_dataset(rows: int, graph: NamedNode | DefaultGraph | None = None) -> Dataset:
+    d = Dataset()
+    d.extend(
+        Quad(ex(f"s{i}"), ex("p"), Literal(i % 3), graph or DefaultGraph())
+        for i in range(rows)
+    )
+    return d
+
+
+# ------------------------------------------------------------------- solutions ----
+
+
+def test_solution_repeated_access_and_shared_terms() -> None:
+    d = wide_dataset(3000)
+    sols = list(d.query("SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }"))
+    assert len(sols) == 3000
+    for sol in sols:
+        first = sol["o"]
+        # repeated access returns an equal term, from the result's cache
+        assert sol["o"] == first
+        assert sol["o"] is first
+        assert sol[1] == first
+        assert sol[Variable("o")] == first
+        assert sol["?o"] == first
+        assert sol.get("$o") == first
+    # one object per distinct term across rows and batches of the same result
+    objects = {id(s["o"]) for s in sols[:1500]}
+    assert len({s["o"] for s in sols[:1500]}) == 3
+    assert len(objects) == 3
+    values = sorted(int(s["o"].value) for s in sols)
+    assert values == sorted(i % 3 for i in range(3000))
+
+
+def test_solution_missing_and_unbound() -> None:
+    d = Dataset()
+    d.load(
+        '<http://ex.org/a> <http://ex.org/p> "x" .\n<http://ex.org/b> <http://ex.org/q> "y" .',
+        "ntriples",
+    )
+    sols = list(
+        d.query(
+            "SELECT ?s ?o ?v WHERE { ?s ?any ?x OPTIONAL { ?s <http://ex.org/p> ?o } }"
+            " ORDER BY ?s"
+        )
+    )
+    assert [s["s"] for s in sols] == [ex("a"), ex("b")]
+    a, b = sols
+    assert a["o"] == Literal("x")
+    assert b["o"] is None
+    assert b["v"] is None
+    assert "o" in a and "o" not in b and "v" not in a
+    assert b.get("o", "dflt") == "dflt"
+    assert a.get("nope", 1) == 1
+    with pytest.raises(KeyError):
+        a["nope"]
+    with pytest.raises(IndexError):
+        a[3]
+    assert a[-3] == ex("a")
+    with pytest.raises(TypeError):
+        a[1.5]
+    assert len(a) == 3
+    assert list(b) == [ex("b"), None, None]
+    assert a.as_dict() == {"s": ex("a"), "o": Literal("x")}
+    assert b.as_dict() == {"s": ex("b")}
+    assert a.keys() == ["s", "o", "v"]
+    assert repr(b) == "<QuerySolution s=NamedNode('http://ex.org/b')>"
+
+
+def test_solution_many_variables_use_index() -> None:
+    d = Dataset()
+    names = [f"v{i}" for i in range(12)]
+    binds = " ".join(f"BIND({i} AS ?{n})" for i, n in enumerate(names))
+    (sol,) = d.query(f"SELECT {' '.join('?' + n for n in names)} WHERE {{ {binds} }}")
+    for i, n in enumerate(names):
+        assert sol[n] == Literal(i)
+        assert sol[i] == Literal(i)
+        assert n in sol
+    assert "v12" not in sol
+    with pytest.raises(KeyError):
+        sol["v12"]
+    assert list(sol) == [Literal(i) for i in range(12)]
+
+
+def test_solutions_outlive_iteration_and_other_results() -> None:
+    d = wide_dataset(2500)
+    it = d.query("SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?s")
+    first = next(it)
+    rest = list(it)
+    other = list(d.query("SELECT ?o WHERE { ?s ?p ?o } LIMIT 5"))
+    del it
+    assert first["s"] == ex("s0")
+    assert len(rest) == 2499
+    assert all(s["o"] in {Literal(0), Literal(1), Literal(2)} for s in rest + other)
+
+
+def test_solutions_zero_width_and_empty() -> None:
+    d = Dataset()
+    sols = list(d.query("SELECT * WHERE { }"))
+    assert len(sols) == 1
+    assert len(sols[0]) == 0
+    assert list(sols[0]) == []
+    assert list(d.query("SELECT ?s WHERE { ?s ?p ?o }")) == []
+
+
+def test_solutions_threads_share_cache() -> None:
+    d = wide_dataset(4000)
+    sols = d.query("SELECT ?s ?o WHERE { ?s ?p ?o }")
+    seen: list[tuple[NamedNode, Literal]] = []
+    lock = threading.Lock()
+
+    def work() -> None:
+        for s in sols:
+            pair = (s["s"], s["o"])
+            with lock:
+                seen.append(pair)
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(seen) == 4000
+    assert len({s for s, _ in seen}) == 4000
+
+
+def test_cursor_solutions_index() -> None:
+    d = wide_dataset(10)
+    names = [f"v{i}" for i in range(6)]
+    binds = " ".join(f"BIND({i} AS ?{n})" for i, n in enumerate(names))
+    with d.select_cursor(
+        f"SELECT ?s {' '.join('?' + n for n in names)} WHERE {{ ?s ?p ?o {binds} }}"
+    ) as cur:
+        rows = list(cur)
+    assert len(rows) == 10
+    for row in rows:
+        assert row["v5"] == Literal(5)
+        assert row[Variable("v0")] == Literal(0)
+        with pytest.raises(KeyError):
+            row["missing"]
+
+
+# ---------------------------------------------------------------- default graph ----
+
+
+def test_default_graph_shared() -> None:
+    d = wide_dataset(10)
+    d.add(Quad(ex("n"), ex("p"), ex("o"), ex("g")))
+    graphs = [q.graph_name for q in d.quads_for_pattern(graph_name=DefaultGraph())]
+    assert len(graphs) == 10
+    assert all(g == DefaultGraph() for g in graphs)
+    assert all(g is graphs[0] for g in graphs)
+    assert str(graphs[0]) == "DEFAULT"
+    # a fresh one is still equal
+    assert DefaultGraph() == graphs[0]
+    assert Quad(ex("a"), ex("p"), ex("o")).graph_name == DefaultGraph()
+
+
+# ------------------------------------------------------------------ rdflib terms ----
+
+
+def test_rdflib_term_conversion() -> None:
+    rdflib = optional_dependency("rdflib")
+
+    class MyURIRef(rdflib.URIRef):
+        pass
+
+    class MyStr(str):
+        pass
+
+    d = Dataset()
+    for _ in range(3):
+        # the cached type lookups give the same answers as the first
+        q = Quad(
+            rdflib.URIRef(EX + "s"),
+            rdflib.URIRef(EX + "p"),
+            rdflib.Literal("v", lang="en"),
+            rdflib.URIRef(EX + "g"),
+        )
+        assert q == Quad(ex("s"), ex("p"), Literal("v", language="en"), ex("g"))
+        assert Quad(rdflib.BNode("b"), ex("p"), rdflib.Literal(3)).subject == BlankNode(
+            "b"
+        )
+        assert Quad(MyURIRef(EX + "s"), ex("p"), ex("o")).subject == ex("s")
+        d.add(Quad(ex("s"), ex("p"), ex("o"), rdflib.URIRef(EX + "g")))
+        assert list(d.quads_for_pattern(rdflib.URIRef(EX + "s"), graph_name=EX + "g"))
+        # a str subclass that is not an rdflib term is a str IRI
+        assert list(d.quads_for_pattern(graph_name=MyStr(EX + "g")))
+        # a plain str is an IRI where one is allowed, and not a predicate
+        assert list(d.quads_for_pattern(graph_name=EX + "g"))
+        with pytest.raises(TypeError):
+            Quad(ex("s"), EX + "p", ex("o"))  # type: ignore[arg-type]
+        # an rdflib Variable is not an IRI or term
+        with pytest.raises(TypeError):
+            Quad(rdflib.Variable("x"), ex("p"), ex("o"))  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            Quad(ex("s"), ex("p"), object())  # type: ignore[arg-type]
+
+
+# ----------------------------------------------------------------------- extend ----
+
+
+def test_dataset_extend_borrowed_and_converted() -> None:
+    d = Dataset()
+    quads = [Quad(ex(f"s{i}"), ex("p"), Literal(i), ex("g")) for i in range(5000)]
+    triples = [Triple(ex(f"t{i}"), ex("p"), Literal(i)) for i in range(5000)]
+    assert d.extend(quads) == 5000
+    assert d.extend(iter(triples)) == 5000
+    assert d.extend(quads[:10] + triples[:10]) == 0
+    assert len(d) == 10000
+    assert Quad(ex("t7"), ex("p"), Literal(7)) in d
+    # with controls, the other write path
+    assert d.extend([Quad(ex("x"), ex("p"), ex("o"))], timeout=60.0) == 1
+    with pytest.raises(TypeError):
+        d.extend([Quad(ex("y"), ex("p"), ex("o")), "not a quad"])
+    assert Quad(ex("y"), ex("p"), ex("o")) not in d
+
+
+def test_construct_triples_moved_out() -> None:
+    d = wide_dataset(20)
+    got = list(d.query("CONSTRUCT { ?s <http://ex.org/q> ?o } WHERE { ?s ?p ?o }"))
+    assert len(got) == 20
+    assert all(t.predicate == ex("q") for t in got)
+
+
+# ------------------------------------------------------------------ transactions ----
+
+
+def test_transaction_writes_interleaved_with_reads() -> None:
+    d = Dataset()
+    tx = d.transaction()
+    qs = [Quad(ex(f"s{i}"), ex("p"), Literal(i)) for i in range(100)]
+    for i, q in enumerate(qs):
+        assert tx.add(q) is True
+        if i % 10 == 0:
+            assert q in tx
+            assert len(tx.quads_for_pattern(None, ex("p"))) == i + 1
+            assert tx.query("SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }").__next__()[
+                "n"
+            ] == Literal(i + 1)
+    assert tx.add(qs[0]) is False
+    assert tx.remove(qs[0]) is True
+    assert tx.remove(qs[0]) is False
+    assert qs[0] not in tx
+    stats = tx.update("INSERT DATA { <http://ex.org/u> <http://ex.org/p> 1 }")
+    assert stats.inserted == 1
+    assert tx.add(Quad(ex("u"), ex("p"), Literal(1))) is False
+    tx.commit()
+    assert len(d) == 100
+    assert qs[0] not in d
+
+
+def test_transaction_rollback_discards_writes() -> None:
+    d = Dataset()
+    with pytest.raises(RuntimeError), d.transaction() as tx:
+        for i in range(50):
+            tx.add(Quad(ex(f"s{i}"), ex("p"), Literal(i)))
+        raise RuntimeError("boom")
+    assert len(d) == 0
+    tx = d.transaction()
+    tx.add(Quad(ex("a"), ex("p"), ex("b")))
+    tx.rollback()
+    assert len(d) == 0
+    with pytest.raises(InvalidInputError):
+        tx.add(Quad(ex("a"), ex("p"), ex("b")))
+    with d.transaction() as tx:
+        tx.add(Quad(ex("a"), ex("p"), ex("b")))
+    assert len(d) == 1
+
+
+def test_main_thread_and_worker_thread_queries() -> None:
+    d = wide_dataset(30)
+    results: list[int] = []
+
+    def work() -> None:
+        for _ in range(20):
+            results.append(len(list(d.query("SELECT ?s WHERE { ?s ?p ?o }"))))
+
+    t = threading.Thread(target=work)
+    t.start()
+    for _ in range(20):
+        assert len(list(d.query("SELECT ?s WHERE { ?s ?p ?o }"))) == 30
+        assert d.ask("ASK { ?s ?p ?o }")
+    t.join()
+    assert results == [30] * 20

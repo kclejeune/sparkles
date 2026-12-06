@@ -10,7 +10,7 @@ use crate::results::{
     PyPatchStats, PyQuadIterator, PyQuerySolutions, PyQueryTriples, PyUpdateStats,
 };
 use crate::terms::{
-    PyQuad, PyVariable, graph_from_py, graph_to_py, iri_from_py, named_node_from_py, opt,
+    PyQuad, PyTriple, PyVariable, graph_from_py, graph_to_py, iri_from_py, named_node_from_py, opt,
     quad_from_py, subject_from_py, term_from_py,
 };
 use crate::txn::{PyTransaction, WriterSlot};
@@ -246,13 +246,47 @@ pub fn result_to_py<'py>(
         QueryKind::Ask => pyo3::types::PyBool::new(py, r.boolean)
             .to_owned()
             .into_any(),
-        // The binding keeps application copies of the result's graph.
+        // The binding takes the result's graph, copying it only when the result is
+        // shared.
         QueryKind::Construct | QueryKind::Describe => {
-            { PyQueryTriples::new(r.triples().to_vec(), r.quads().to_vec()) }
+            let (triples, quads) = r.into_graph();
+            PyQueryTriples::new(triples, quads)
                 .into_pyobject(py)?
                 .into_any()
         }
     })
+}
+
+/// A quad that `Dataset.extend` writes: a `Quad` or `Triple` object read where it is, or
+/// a quad converted from another object.
+enum WriteItem {
+    Quad(Py<PyQuad>),
+    Triple(Py<PyTriple>),
+    Owned(Quad),
+}
+
+impl WriteItem {
+    fn from_py(ob: Bound<'_, PyAny>) -> PyResult<WriteItem> {
+        if let Ok(q) = ob.cast::<PyQuad>() {
+            return Ok(WriteItem::Quad(q.clone().unbind()));
+        }
+        if let Ok(t) = ob.cast::<PyTriple>() {
+            return Ok(WriteItem::Triple(t.clone().unbind()));
+        }
+        quad_from_py(&ob).map(WriteItem::Owned)
+    }
+
+    fn quad(&self) -> oxrdf::QuadRef<'_> {
+        match self {
+            WriteItem::Quad(q) => q.get().inner.as_ref(),
+            WriteItem::Triple(t) => t
+                .get()
+                .inner
+                .as_ref()
+                .in_graph(oxrdf::GraphNameRef::DefaultGraph),
+            WriteItem::Owned(q) => q.as_ref(),
+        }
+    }
 }
 
 impl PyDataset {
@@ -1127,12 +1161,14 @@ impl PyDataset {
             }
             Ok(())
         };
+        // A `Quad` or `Triple` is read where it is, and anything else is converted
+        // first. The references are released with the GIL held.
         let mut items = Vec::new();
         for (idx, item) in quads.try_iter()?.enumerate() {
             if idx % 64 == 0 {
                 check_controls()?;
             }
-            items.push(quad_from_py(&item?)?);
+            items.push(WriteItem::from_py(item?)?);
         }
         check_controls()?;
         let ds = self.ds_for_write(py)?;
@@ -1142,7 +1178,7 @@ impl PyDataset {
                     ds.transaction(|tx| {
                         items
                             .iter()
-                            .try_fold(0, |n, q| Ok(n + tx.insert_linked(q.as_ref())? as u64))
+                            .try_fold(0, |n, q| Ok(n + tx.insert_linked(q.quad())? as u64))
                     })
                 })
                 .py(py);
@@ -1164,7 +1200,7 @@ impl PyDataset {
                             extra.check()?;
                         }
                     }
-                    n += tx.insert_linked(q.as_ref())? as u64;
+                    n += tx.insert_linked(q.quad())? as u64;
                 }
                 ctl.check()?;
                 if let Some(extra) = &write_extra {
@@ -1172,8 +1208,10 @@ impl PyDataset {
                 }
                 Ok(n)
             })?;
-            Ok(inserted)
+            // the items come back to be released here, with the GIL
+            Ok((inserted, items))
         })
+        .map(|(inserted, _items)| inserted)
     }
 
     /// The quads matching a pattern; `None` matches anything, and `graph_name=None`
