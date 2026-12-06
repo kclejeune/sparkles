@@ -831,7 +831,7 @@ fn read_inner(
     }
     let mut p = Parser::new(&triples, &graph_of, opts, scope, admit);
     p.run(primary);
-    if p.refused.get() {
+    if p.refused.get() || (!p.axioms.is_empty() && !p.admit(0)) {
         return None;
     }
     let Parser {

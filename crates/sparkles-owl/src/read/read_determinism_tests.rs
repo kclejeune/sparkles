@@ -478,3 +478,27 @@ fn finalization_polls_admission_and_stops_on_cancellation() {
     assert!(res.is_none(), "expected cancellation during finalization");
     assert_eq!(zero_polls.get(), 2);
 }
+
+#[test]
+fn single_axiom_read_polls_completion_admission() {
+    let subj = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked("http://example.org/Only"));
+    let rdf_type = NamedNode::new_unchecked(crate::vocab::RDF_TYPE);
+    let owl_class = Term::NamedNode(NamedNode::new_unchecked(crate::vocab::OWL_CLASS));
+    let triples = vec![Triple::new(subj, rdf_type, owl_class)];
+    let graph_of = vec![0u32];
+
+    let zero_polls = Cell::new(0usize);
+    let res = read_admitted(triples, graph_of, &[0], ReadOptions::default(), &|bytes| {
+        if bytes == 0 {
+            let n = zero_polls.get() + 1;
+            zero_polls.set(n);
+            return n < 2;
+        }
+        true
+    });
+    assert!(
+        res.is_none(),
+        "expected completion poll to refuse single-axiom read"
+    );
+    assert_eq!(zero_polls.get(), 2);
+}
