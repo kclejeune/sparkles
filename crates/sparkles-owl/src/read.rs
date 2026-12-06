@@ -834,8 +834,8 @@ fn read_inner(
     if p.refused.get() {
         return None;
     }
-    let axioms = p.finalize_axioms()?;
     let Parser {
+        axioms,
         used,
         diags,
         dropped,
@@ -994,11 +994,6 @@ fn cmp_key_display(a: KeyRef<'_>, b: KeyRef<'_>) -> std::cmp::Ordering {
     }
 }
 
-/// Maximum staged `(Axiom, Origin)` entries before sorting and deduplicating into a run.
-const AXIOM_CHUNK_LEN: usize = 16_384;
-/// Maximum estimated payload bytes in staged axioms before sorting and deduplicating.
-const AXIOM_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-
 /// Immutable borrowed posting indexes over the input triples.
 struct Index<'a> {
     t: &'a [Triple],
@@ -1127,10 +1122,8 @@ struct Parser<'a> {
     frames: Vec<usize>,
     depth_failures: usize,
     shared_warned: FxHashSet<BlankNodeRef<'a>>,
-    axioms_pending: Vec<(Axiom, Origin)>,
-    axioms_pending_bytes: usize,
-    /// Strictly sorted, deduplicated runs of `(Axiom, Vec<Origin>)`, ordered oldest-to-newest.
-    axioms_runs: Vec<Vec<(Axiom, Vec<Origin>)>>,
+    axioms: BTreeMap<Axiom, Vec<Origin>>,
+    commits: usize,
     diags: Vec<Diagnostic>,
     dropped: usize,
     errors: usize,
@@ -1179,9 +1172,8 @@ impl<'a> Parser<'a> {
             frames: Vec::new(),
             depth_failures: 0,
             shared_warned: FxHashSet::default(),
-            axioms_pending: Vec::new(),
-            axioms_pending_bytes: 0,
-            axioms_runs: Vec::new(),
+            axioms: BTreeMap::new(),
+            commits: 0,
             diags: Vec::new(),
             dropped: 0,
             errors: 0,
@@ -1588,14 +1580,13 @@ impl<'a> Parser<'a> {
                     let ax =
                         Axiom::declaration(Entity::of_kind(EntityKind::ObjectProperty, s.clone()));
                     let g = self.idx.g[i];
-                    self.push_axiom(
+                    self.insert_axiom(
                         ax,
                         Origin {
                             graph: g,
                             triples: Vec::new(),
                             main: None,
                         },
-                        s.as_str().len(),
                     );
                     None
                 }
@@ -1629,7 +1620,7 @@ impl<'a> Parser<'a> {
         }
         // remove implied declarations that an explicit declaration repeats
         let idx = &self.idx;
-        let keep = |ax: &Axiom| {
+        self.axioms.retain(|ax, _| {
             !matches!(
                 &ax.kind,
                 AxiomKind::Declaration(e)
@@ -1637,12 +1628,7 @@ impl<'a> Parser<'a> {
                         .has_type(KeyRef::NamedNode(e.iri().as_ref()), v::OWL_OBJECT_PROPERTY)
                         .is_some()
             )
-        };
-        self.axioms_pending.retain(|(ax, _)| keep(ax));
-        for run in &mut self.axioms_runs {
-            run.retain(|(ax, _)| keep(ax));
-        }
-        self.axioms_runs.retain(|run| !run.is_empty());
+        });
     }
 
     /// Lenient typing of undeclared IRIs from their use.
@@ -2763,132 +2749,12 @@ impl<'a> Parser<'a> {
 
     // ------------------------------------------------------------------ axioms ------
 
-    fn push_axiom(&mut self, ax: Axiom, origin: Origin, payload_bytes: usize) {
-        self.axioms_pending.push((ax, origin));
-        self.axioms_pending_bytes = self
-            .axioms_pending_bytes
-            .saturating_add(size_of::<(Axiom, Origin)>() + payload_bytes);
-        if self.axioms_pending.len() >= AXIOM_CHUNK_LEN
-            || self.axioms_pending_bytes >= AXIOM_CHUNK_BYTES
-        {
-            self.flush_axioms(false);
+    fn insert_axiom(&mut self, ax: Axiom, origin: Origin) {
+        if self.commits & 255 == 0 && !self.admit(0) {
+            return;
         }
-    }
-
-    fn flush_axioms(&mut self, merge_all: bool) {
-        if !self.axioms_pending.is_empty() {
-            if !self.admit(0) {
-                return;
-            }
-            let mut pending = std::mem::take(&mut self.axioms_pending);
-            self.axioms_pending_bytes = 0;
-            pending.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut run: Vec<(Axiom, Vec<Origin>)> = Vec::new();
-            for (idx, (ax, origin)) in pending.into_iter().enumerate() {
-                if idx & 255 == 0 && !self.admit(0) {
-                    return;
-                }
-                if let Some((last_ax, origins)) = run.last_mut()
-                    && (*last_ax).cmp(&ax) == std::cmp::Ordering::Equal
-                {
-                    origins.push(origin);
-                } else {
-                    run.push((ax, vec![origin]));
-                }
-            }
-            if !run.is_empty() {
-                self.axioms_runs.push(run);
-            }
-        }
-        while self.axioms_runs.len() >= 2 {
-            let len = self.axioms_runs.len();
-            if !merge_all
-                && self.axioms_runs[len - 2].len()
-                    > self.axioms_runs[len - 1].len().saturating_mul(2)
-            {
-                break;
-            }
-            let right = self.axioms_runs.pop().expect("right run");
-            let left = self.axioms_runs.pop().expect("left run");
-            let Some(merged) = self.merge_two_runs(left, right) else {
-                return;
-            };
-            self.axioms_runs.push(merged);
-        }
-    }
-
-    fn merge_two_runs(
-        &self,
-        left: Vec<(Axiom, Vec<Origin>)>,
-        right: Vec<(Axiom, Vec<Origin>)>,
-    ) -> Option<Vec<(Axiom, Vec<Origin>)>> {
-        let mut out = Vec::with_capacity(left.len().max(right.len()));
-        let mut l = left.into_iter().peekable();
-        let mut r = right.into_iter().peekable();
-        let mut steps = 0usize;
-        loop {
-            if steps & 255 == 0 && !self.admit(0) {
-                return None;
-            }
-            steps += 1;
-            match (l.peek(), r.peek()) {
-                (Some((la, _)), Some((ra, _))) => match la.cmp(ra) {
-                    std::cmp::Ordering::Less => out.push(l.next().expect("left")),
-                    std::cmp::Ordering::Greater => out.push(r.next().expect("right")),
-                    std::cmp::Ordering::Equal => {
-                        let (ax, mut origins) = l.next().expect("left");
-                        let (_, r_origins) = r.next().expect("right");
-                        origins.extend(r_origins);
-                        out.push((ax, origins));
-                    }
-                },
-                (Some(_), None) => {
-                    for (j, item) in l.enumerate() {
-                        if j & 255 == 0 && !self.admit(0) {
-                            return None;
-                        }
-                        out.push(item);
-                    }
-                    break;
-                }
-                (None, Some(_)) => {
-                    for (j, item) in r.enumerate() {
-                        if j & 255 == 0 && !self.admit(0) {
-                            return None;
-                        }
-                        out.push(item);
-                    }
-                    break;
-                }
-                (None, None) => break,
-            }
-        }
-        Some(out)
-    }
-
-    fn finalize_axioms(&mut self) -> Option<BTreeMap<Axiom, Vec<Origin>>> {
-        self.flush_axioms(true);
-        if self.refused.get() {
-            return None;
-        }
-        let sorted = self.axioms_runs.pop().unwrap_or_default();
-        if sorted.is_empty() {
-            return Some(BTreeMap::new());
-        }
-        if self.admission.is_none() {
-            return Some(sorted.into_iter().collect());
-        }
-        let mut map = BTreeMap::new();
-        for (i, (ax, origins)) in sorted.into_iter().enumerate() {
-            if i % 256 == 0 && !self.admit(0) {
-                return None;
-            }
-            map.insert(ax, origins);
-        }
-        if !self.admit(0) {
-            return None;
-        }
-        Some(map)
+        self.commits += 1;
+        self.axioms.entry(ax).or_default().push(origin);
     }
 
     fn commit(
@@ -2901,10 +2767,8 @@ impl<'a> Parser<'a> {
         if let Some(m) = main {
             self.account(m, &kind);
         }
-        let mut payload_bytes = 0usize;
         for &i in &triples {
             self.used[i] = true;
-            payload_bytes = payload_bytes.saturating_add(triple_payload(&self.idx.t[i]));
         }
         let graph = self.idx.graph_of_triples(&triples);
         let mut triples = triples;
@@ -2912,14 +2776,13 @@ impl<'a> Parser<'a> {
             triples.sort_unstable();
             triples.dedup();
         }
-        self.push_axiom(
+        self.insert_axiom(
             Axiom { kind, annotations },
             Origin {
                 graph,
                 triples,
                 main,
             },
-            payload_bytes,
         );
     }
 
