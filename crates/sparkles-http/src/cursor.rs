@@ -17,7 +17,7 @@ use futures_util::Stream;
 use sparkles::sparql::results::{
     CursorWriteOptions, CursorWriter, LimitedWriter, OwnedNativeJsonMetadata, WriteStep,
 };
-use sparkles::sparql::{CursorStats, CursorStatus, ExecutionMode, QueryExecution, query_execution};
+use sparkles::sparql::{CursorStats, CursorStatus, ExecutionMode, QueryExecution};
 use sparkles_runtime::obs::DeferredReport;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -464,7 +464,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
             let quick_began = Instant::now();
             let (snapshot, resolved) = history::snapshot_for(&open_ds, at.as_ref(), &options)?;
             let seq = snapshot.commit;
-            let cursor = query_execution(
+            let cursor = super::sparql::parse_cache::query_execution_cached(
                 snapshot,
                 &query,
                 &options,
@@ -627,7 +627,7 @@ pub(super) async fn run_auto_pool(
             let (snap, resolved) = history::snapshot_for(&open_ds, at.as_ref(), &options)?;
             let seq = snap.commit;
             let automatic = |snap, opts: &QueryOptions| {
-                sparkles::sparql::query_execution_with_plan(
+                super::sparql::parse_cache::query_execution_with_plan_cached(
                     snap,
                     &query,
                     opts,
@@ -643,7 +643,11 @@ pub(super) async fn run_auto_pool(
                 automatic(snap, &options)
             } else if trial {
                 let shared = one_request(&options);
-                match sparkles::sparql::query_with_plan(snap.clone(), &query, &shared) {
+                match super::sparql::parse_cache::query_with_plan_cached(
+                    snap.clone(),
+                    &query,
+                    &shared,
+                ) {
                     Err(f) if outgrew_memory(&f.error) => {
                         QUICK.record_eager_failure(quick_key);
                         automatic(snap, &shared)
@@ -896,7 +900,7 @@ async fn run_in_place_mode(
             Err(e) => return InPlaceWork::OpenErr(e.into()),
         };
         let seq = snap.commit;
-        let execution = match sparkles::sparql::query_execution_with_plan(
+        let execution = match super::sparql::parse_cache::query_execution_with_plan_cached(
             snap,
             &query,
             &options,
