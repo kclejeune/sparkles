@@ -164,7 +164,7 @@ class ChangedCrates(unittest.TestCase):
 
     def test_files_no_rust_test_reads(self):
         self.assertEqual(self.choose("docs/ROADMAP.md", "scripts/bench.sh", "js/client/x.ts"), "none")
-        self.assertEqual(self.choose("website/src/content/docs/guides/sparql.mdx", "website/package.json"), "none")
+        self.assertEqual(self.choose("website/src/lib/docs-source.ts", "website/package.json"), "none")
 
     def test_files_read_from_outside_the_crates(self):
         self.assertEqual(self.choose("docs/openapi.json"), ["sparkles", "sparkles-client", "sparkles-server"])

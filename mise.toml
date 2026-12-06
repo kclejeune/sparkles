@@ -202,6 +202,20 @@ jvm = [
 ]
 # The documents that tests and the doc-path check read. docs/plans is left out.
 docs = ["README.md", "docs/*.md", "docs/*.json", "docs/specs/**", "docs/internals/**"]
+# The website builds its documentation pages from docs/, so its checks read the public
+# Markdown pages and the images and charts they embed as well as website/ itself.
+website = [
+  "website/package.json",
+  "website/pnpm-lock.yaml",
+  "website/*.ts",
+  "website/*.json",
+  "website/*.jsonc",
+  "website/src/**",
+  "website/public/**",
+  "docs/**/*.md",
+  "docs/images/**",
+  "docs/benchmarks/**/figures/**",
+]
 
 # ---------------------------------------------------------------------- build caches ----
 
@@ -344,6 +358,7 @@ run = "pnpm format:check"
 # ------------------------------------------------------------------------- website ----
 # The product and documentation site in website/ (Nimbus on Astro), deployed to
 # https://sparkles.kclj.io as Cloudflare Workers static assets with `pnpm run deploy`.
+# Its documentation pages are the Markdown files in docs/, read in place.
 
 [tasks."website:install"]
 description = "Install website dependencies"
@@ -369,9 +384,9 @@ run = "pnpm build"
 cache = { enabled = false }
 
 [tasks."website:check"]
-sources = ["src/**/*", "public/**/*", "astro.config.ts", "tsconfig.json", "nimbus.json", "package.json", "pnpm-lock.yaml"]
+sources = ["@group:website"]
 outputs = []
-description = "Type-check the website and run the Nimbus preflight and content lint"
+description = "Type-check the website and its docs/ pages, and run the Nimbus preflight and content lint"
 depends = ["website:install"]
 dir = "website"
 run = ["pnpm exec astro check", "pnpm exec nimbus-docs check", "pnpm exec nimbus-docs lint"]

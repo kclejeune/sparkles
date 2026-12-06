@@ -231,7 +231,8 @@ are not published to package registries.
 | [Roadmap](docs/ROADMAP.md) | Planned work in priority order with design spec links. |
 | [Design specs](docs/specs/README.md) | Design rationale, scope, and outcome of each major feature. |
 
-Browse [the documentation index](docs/README.md) for every guide and reference.
+Browse [the documentation index](docs/README.md) for every guide and reference. The same
+public pages are published at <https://sparkles.kclj.io>, built from the files in `docs/`.
 
 ## Acknowledgments and dependencies
 

@@ -4,6 +4,7 @@ import nimbus, {
   defineConfig as defineNimbusConfig,
 } from "@cloudflare/nimbus-docs";
 import { tableScroll } from "@cloudflare/nimbus-docs/markdown";
+import { docsPages } from "./src/lib/docs-markdown";
 
 const nimbusConfig = defineNimbusConfig({
   // The canonical origin. It drives canonical URLs, absolute social-card URLs,
@@ -15,18 +16,60 @@ const nimbusConfig = defineNimbusConfig({
   locale: "en",
   github: "https://github.com/kclejeune/sparkles",
   socialImageAlt: "Sparkles: a Rust RDF database with QLever-style indexes and Fuseki compatibility",
+  // Pages are read from the repository's docs/ folder, so `{path}` is
+  // `../docs/<file>.md`; src/pages/[...slug].astro resolves the `..` to give
+  // an edit link to the file in docs/.
   editPattern: "https://github.com/kclejeune/sparkles/edit/main/website/{path}",
-  // The sidebar follows the content tree. Each folder's index.mdx names its
-  // group, icon and place (sidebar.group, sidebar.order), and becomes the
-  // group's first leaf ("Overview", or its own sidebar.label).
+  // The sidebar groups the docs/ pages, named by entry id: `getting-started`
+  // is docs/GETTING-STARTED.md and `querying/index` is docs/querying/README.md
+  // (src/lib/docs-source.ts maps files to ids). A folder's README.md is its
+  // group's first leaf ("Overview"). The header's primary links are these
+  // groups too (src/components/Header.astro).
   sidebar: {
     indexDisplay: "overview-leaf",
-    items: [{ autogenerate: { collection: "docs" } }],
+    items: [
+      {
+        label: "Getting Started",
+        icon: "ph:rocket-launch",
+        items: ["getting-started", "concepts", "features", "comparison"],
+      },
+      {
+        label: "Guides",
+        icon: "ph:book-open-text",
+        items: [
+          "querying/index",
+          "storage/index",
+          "search/index",
+          "reasoning/index",
+          "server/index",
+          "ai/index",
+          "visualization/index",
+          "integrations/index",
+          "operations/index",
+        ],
+      },
+      {
+        label: "Reference",
+        icon: "ph:code",
+        items: ["usage", "api", "environment", "editors"],
+      },
+      {
+        label: "Benchmarks",
+        icon: "ph:chart-bar",
+        autogenerate: { directory: "benchmarks" },
+      },
+      {
+        label: "Architecture",
+        icon: "ph:cpu",
+        items: ["architecture", "internals/optimizations"],
+      },
+    ],
   },
 });
 
 // `/` is src/pages/index.astro, the product landing page. The docs collection
-// has no root index.mdx, so the catch-all docs route never claims `/`.
+// publishes no root page (docs/README.md is GitHub's index of the folder), so
+// the catch-all docs route never claims `/`.
 export default defineConfig({
   // nimbus:adapter
   // Static output: Cloudflare Workers serves dist/ as static assets
@@ -69,7 +112,9 @@ export default defineConfig({
       markdown: {
         // Wrap wide tables so they scroll instead of overflowing the page
         // (styled by `.nb-table-scroll` in src/styles/prose.css).
-        hastPlugins: [tableScroll()],
+        // Rewrite the GitHub-relative links of docs/ pages to site routes and
+        // drop their leading `# Title`, which the layout renders instead.
+        hastPlugins: [docsPages(), tableScroll()],
         // `## Install {#install}` gives a heading a fixed id.
         features: { headingAttributes: true },
       },

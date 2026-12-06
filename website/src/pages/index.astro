@@ -8,6 +8,7 @@
  */
 import BaseLayout from "../layouts/BaseLayout.astro";
 import Header from "../components/Header.astro";
+import Render from "../components/Render.astro";
 import Logo from "../components/Logo.astro";
 import { LinkButton } from "../components/ui/link-button";
 import { Tabs, TabItem } from "../components/ui/tabs";
@@ -63,25 +64,25 @@ const results = [
     value: "3.67 s",
     label: "Bulk load, 10.5M triples",
     detail: "QLever 9.35 s, Oxigraph 18.22 s, TDB2 45.70 s",
-    report: "/benchmarks/results/#loading-and-durable-writes",
+    report: "/benchmarks/#loading-and-durable-writes",
   },
   {
     value: "4.63 ms",
     label: "WatDiv geometric mean, 20 templates",
     detail: "Fluree 6.97 ms, Fuseki 13.6 ms, QLever 17.9 ms",
-    report: "/benchmarks/results/#sparql-queries",
+    report: "/benchmarks/#sparql-queries",
   },
   {
     value: "239 q/s",
     label: "star-join throughput, 16 clients",
     detail: "QLever 90, Fluree 22, Fuseki 12, Oxigraph 1.7",
-    report: "/benchmarks/results/#sparql-queries",
+    report: "/benchmarks/#sparql-queries",
   },
   {
     value: "480 s",
     label: "English DBpedia load, 1.24B triples",
     detail: "QLever 1,674 s, Fluree 2,919 s",
-    report: "/benchmarks/results/#loading-and-durable-writes",
+    report: "/benchmarks/#loading-and-durable-writes",
   },
 ];
 
@@ -90,37 +91,37 @@ const pillars = [
     icon: "ph:lightning",
     title: "SPARQL 1.2 on QLever-style indexes",
     body: "Seven compressed, sorted quad permutations, 64-bit inline term IDs and a cost-based planner run columnar joins, with streaming execution and disk spill for large results.",
-    href: "/guides/sparql/",
+    href: "/querying/",
   },
   {
     icon: "ph:plugs-connected",
     title: "Fuseki protocols and Jena APIs",
     body: "The server speaks the SPARQL Protocol, the Graph Store Protocol and Fuseki's /$/ admin API, and the JVM binding is a Jena DatasetGraph for Model, RIOT and Txn code.",
-    href: "/guides/server/",
+    href: "/server/",
   },
   {
     icon: "ph:tree-structure",
     title: "Reasoning and validation",
     body: "Incremental RDFS, OWL 2 RL, Jena rules and Datalog, a concurrent OWL 2 EL classifier, and SHACL 1.2 and ShEx 2.2 as on-demand checks or write-time guards.",
-    href: "/guides/reasoning/",
+    href: "/reasoning/",
   },
   {
     icon: "ph:magnifying-glass",
     title: "Full-text, vector and GeoSPARQL search",
     body: "BM25 text:query, HNSW vector indexes with embeddings on write, hybrid rank fusion and indexed GeoSPARQL 1.1 joins all run inside ordinary SPARQL patterns.",
-    href: "/guides/search/",
+    href: "/search/",
   },
   {
     icon: "ph:git-branch",
     title: "Incremental views, time travel and branches",
     body: "Every write is a numbered, durable commit. Read any retained state, stream change feeds, maintain live query results and merge branches with conflict checks.",
-    href: "/guides/time-travel/",
+    href: "/storage/#versioning-and-history",
   },
   {
     icon: "ph:code",
     title: "Embedded in Rust, Python, JVM and Node.js",
     body: "The engine is a synchronous Rust library. The same planner and storage run in process from Python, Java or Kotlin through Jena, and Node.js or TypeScript.",
-    href: "/bindings/",
+    href: "/integrations/",
   },
 ];
 
@@ -134,12 +135,12 @@ const conformance = [
 ];
 
 const surfaces = [
-  { icon: "ph:terminal-window", label: "CLI", href: "/bindings/cli/" },
-  { icon: "ph:hard-drives", label: "Fuseki server", href: "/guides/server/" },
-  { icon: "ph:gear-six", label: "Rust", href: "/bindings/rust/" },
-  { icon: "ph:file-py", label: "Python", href: "/bindings/python/" },
-  { icon: "ph:coffee", label: "JVM / Jena", href: "/bindings/jvm/" },
-  { icon: "ph:file-ts", label: "Node.js", href: "/bindings/nodejs/" },
+  { icon: "ph:terminal-window", label: "CLI", href: "/usage/#command-line-tools" },
+  { icon: "ph:hard-drives", label: "Fuseki server", href: "/server/" },
+  { icon: "ph:gear-six", label: "Rust", href: "/usage/#embedding-the-library" },
+  { icon: "ph:file-py", label: "Python", href: "/usage/#python" },
+  { icon: "ph:coffee", label: "JVM / Jena", href: "/usage/#jvm-apache-jena" },
+  { icon: "ph:file-ts", label: "Node.js", href: "/usage/#javascript-and-typescript" },
 ];
 ---
 
@@ -173,7 +174,7 @@ const surfaces = [
               a library in Rust, Python, the JVM and Node.js.
             </p>
             <div class="mt-8 flex flex-wrap items-center gap-3">
-              <LinkButton href={href("/getting-started/quickstart/")} variant="primary" size="lg" icon>
+              <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>
                 Get started
               </LinkButton>
               <LinkButton href={href("/benchmarks/")} variant="secondary" size="lg">
@@ -212,7 +213,7 @@ const surfaces = [
               <p class="sp-eyebrow">Measured, not claimed</p>
               <h2 id="results-heading" class="sp-h2 mt-2">Published results against Jena, QLever, Fluree and Oxigraph</h2>
             </div>
-            <a href={href("/benchmarks/results/#where-sparkles-loses")} class="sp-link text-sm">
+            <a href={href("/benchmarks/#where-sparkles-loses")} class="sp-link text-sm">
               Where Sparkles loses →
             </a>
           </div>
@@ -277,7 +278,7 @@ const surfaces = [
                 </div>
               ))}
             </dl>
-            <a href={href("/guides/sparql/#standards-conformance")} class="sp-link mt-4 inline-block text-sm">
+            <a href={href("/querying/#standards-conformance")} class="sp-link mt-4 inline-block text-sm">
               Conformance details →
             </a>
           </div>
@@ -311,15 +312,14 @@ const surfaces = [
         <div class="flex flex-col gap-6 rounded-2xl border border-border bg-card p-8 sm:p-10 lg:flex-row lg:items-center lg:justify-between">
           <div class="max-w-2xl">
             <h2 class="sp-h2">Start with a Turtle file and one query</h2>
-            <p class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground">
-              Sparkles has no releases. Its on-disk format, HTTP API, CLI and library APIs can change in any
-              commit, so keep the source data it loads. The quickstart builds the server from source and runs a
-              query locally and over HTTP.
-            </p>
+            {/* MDX partial (src/content/partials/status.mdx), so `nimbus-docs lint` checks its links into docs/. */}
+            <div class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground sp-status">
+              <Render file="status" />
+            </div>
           </div>
           <div class="flex shrink-0 flex-wrap gap-3">
-            <LinkButton href={href("/getting-started/quickstart/")} variant="primary" size="lg" icon>Quickstart</LinkButton>
-            <LinkButton href={href("/benchmarks/comparison/")} variant="secondary" size="lg">Compare engines</LinkButton>
+            <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>Quickstart</LinkButton>
+            <LinkButton href={href("/comparison/")} variant="secondary" size="lg">Compare engines</LinkButton>
           </div>
         </div>
       </section>
@@ -334,9 +334,9 @@ const surfaces = [
         </div>
         <nav aria-label="Footer" class="flex flex-wrap gap-x-5 gap-y-2">
           <a class="sp-footer-link" href={href("/getting-started/")}>Docs</a>
-          <a class="sp-footer-link" href={href("/guides/")}>Guides</a>
+          <a class="sp-footer-link" href={href("/querying/")}>Guides</a>
           <a class="sp-footer-link" href={href("/benchmarks/")}>Benchmarks</a>
-          <a class="sp-footer-link" href={href("/internals/")}>Internals</a>
+          <a class="sp-footer-link" href={href("/architecture/")}>Architecture</a>
           <a class="sp-footer-link" href={href("/llms.txt")}>llms.txt</a>
           <a class="sp-footer-link" href={repo} target="_blank" rel="noopener">GitHub</a>
         </nav>
@@ -397,6 +397,15 @@ const surfaces = [
     text-decoration: none;
   }
   .sp-link:hover {
+    color: var(--nb-brand);
+  }
+  /* The status partial renders as MDX, so its links are styled from here. */
+  .sp-status :global(a) {
+    font-weight: 500;
+    color: var(--nb-foreground);
+    text-decoration: none;
+  }
+  .sp-status :global(a:hover) {
     color: var(--nb-brand);
   }
   .sp-footer-link {

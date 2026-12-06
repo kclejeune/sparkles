@@ -34,7 +34,11 @@ const prevNext = await getPrevNext(currentSlug, {
 // Pass `collection` so versioned pages (docs-<v>) get version-prefixed
 // breadcrumb hrefs — parity with the getSidebar call above.
 const breadcrumbs = await getBreadcrumbs(currentSlug, { collection: entry.collection });
-const editUrl = await getEditUrl(entry);
+// Pages come from the repository's docs/ folder, so the entry's path is
+// `../docs/...` from the website root; URL parsing resolves the `..` in the
+// edit pattern to the file's path in the repository.
+const rawEditUrl = await getEditUrl(entry);
+const editUrl = rawEditUrl && new URL(rawEditUrl).href;
 // Frontmatter wins; git is the fallback.
 const lastUpdated = entry.data.lastUpdated ??
   await getLastUpdated(entry);

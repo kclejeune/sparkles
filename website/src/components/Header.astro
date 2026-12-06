@@ -59,14 +59,26 @@ const showSections = sections.length >= 2;
 const homeHref = withBase("/", import.meta.env.BASE_URL);
 const resolveSectionHref = (href: string): string =>
   withBase(href, import.meta.env.BASE_URL);
-// The landing page's three destinations; each marks itself active when the
-// current page sits under its folder.
-const primaryLinks = [
-  { label: "Docs", href: "/getting-started/", prefix: "/getting-started" },
-  { label: "Guides", href: "/guides/", prefix: "/guides" },
-  { label: "Bindings", href: "/bindings/", prefix: "/bindings" },
-  { label: "Benchmarks", href: "/benchmarks/", prefix: "/benchmarks" },
-].map((link) => ({ ...link, isActive: currentSlug === link.prefix || currentSlug.startsWith(`${link.prefix}/`) }));
+// The primary links are the sidebar's top-level groups (astro.config.ts). Each
+// points at its group's first page and marks itself active when the current
+// page is in the group.
+type ConfigItem = NonNullable<NonNullable<typeof config.sidebar>["items"]>[number];
+const routeOf = (id: string) => `/${id.replace(/(^|\/)index$/, "")}`;
+const groupPrefixes = (item: ConfigItem): string[] => {
+  if (typeof item === "string" || "link" in item) return [];
+  if ("items" in item) return item.items.filter((child): child is string => typeof child === "string").map(routeOf);
+  return "directory" in item.autogenerate ? [`/${item.autogenerate.directory}`] : [];
+};
+const primaryLinks = (config.sidebar?.items ?? []).flatMap((item) => {
+  const prefixes = groupPrefixes(item);
+  const first = prefixes[0];
+  if (typeof item === "string" || !item.label || first === undefined) return [];
+  return [{
+    label: item.label,
+    href: `${first}/`,
+    isActive: prefixes.some((prefix) => currentSlug === prefix || currentSlug.startsWith(`${prefix}/`)),
+  }];
+});
 ---
 
 <header class="sticky top-0 z-30 border-b border-border bg-card/80 backdrop-blur-lg">

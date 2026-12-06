@@ -2,6 +2,8 @@
 
 This index organizes the Sparkles documentation by task. Start with the
 [README](../README.md) for a high-level overview, headline benchmarks, and a quick start.
+The same pages are published at <https://sparkles.kclj.io>, which reads them from this
+folder.
 
 ## Evaluating Sparkles
 
@@ -17,6 +19,7 @@ This index organizes the Sparkles documentation by task. Start with the
 | Document | What it covers |
 |---|---|
 | [Getting started and operations](GETTING-STARTED.md) | Install and try Sparkles, evaluate compatibility, secure a server, and plan backups and recovery. |
+| [Core concepts](CONCEPTS.md) | Datasets, terms, commits, generations, snapshots, branches, derived indexes and query budgets. |
 | [Usage](USAGE.md) | Run the server, operate datasets, and use the [CLI tools](USAGE.md#command-line-tools), [Docker](USAGE.md#docker), and [NixOS](USAGE.md#deploying-on-nixos). |
 | [HTTP API](API.md) | Exact request and response contracts for Fuseki endpoints and Sparkles extensions. |
 | [OpenAPI specification](openapi.json) | Machine-readable HTTP contract verified against the server's route table. |
@@ -91,6 +94,15 @@ gaps, and roadmap items for its area.
 * Design specs preserve their original design. Update a spec's status and Outcome section
   alongside user-facing guides when phases ship; a specified phase is not a shipped
   feature.
+* This folder is the single source of the documentation website at
+  <https://sparkles.kclj.io>. The site in `website/` reads the public pages straight from
+  here, and [`docs-source.ts`](../website/src/lib/docs-source.ts) lists the files it leaves out,
+  such as this index, the contributor guides, the roadmap, design specs and raw benchmark
+  records. Each public page starts with a `description` line of YAML frontmatter and its
+  `# Title` heading, and links to other files with ordinary relative Markdown links, which
+  the site turns into its own routes or GitHub URLs. Pages use plain Markdown with no MDX
+  or site components, so they read the same on GitHub. `mise run website:build` checks that
+  every page still builds.
 * Preserve heading anchors when editing or moving sections, or update every link that
   targets them. Run `mise run lint:doc-paths` to check cited source paths and links on
   public entry pages, and `mise run test:quickstart` to test the README quick start
