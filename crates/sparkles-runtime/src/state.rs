@@ -2107,7 +2107,9 @@ impl AppState {
     }
 
     /// Capture only scalar identity inside the existing leave boundary. An audit
-    /// handle must neither keep the dataset in use nor sample racy deletion counts.
+    /// handle must neither keep the dataset in use nor sample racy deletion counts. The
+    /// identity is the one the catalog's delete transaction removed, so it holds for a
+    /// dataset that failed to open and is not sampled before the catalog's gate.
     pub fn delete_with_audit_identity(&self, name: &str) -> Result<(bool, Option<uuid::Uuid>)> {
         let _role_guard = self.replication.try_lock_role(name)?;
         if self.replication.follower(name).is_some() {
@@ -2135,10 +2137,6 @@ impl AppState {
         let offline = cached
             .as_ref()
             .is_some_and(|ds| ds.offline.load(Ordering::Relaxed));
-        let mut identity = cached
-            .as_ref()
-            .map(|ds| ds.store.dataset_id())
-            .or_else(|| self.catalog.info(name).map(|info| info.id));
         if let Some(ds) = cached.as_ref() {
             self.metrics.refresh_leaving(
                 name,
@@ -2167,11 +2165,12 @@ impl AppState {
         self.lifecycle_hooks
             .run(tests::HookPoint::BeforeMutation, name);
         let deleted = self.catalog.delete_observed(name, |id, store| {
-            identity = Some(store.dataset_id());
             leaving.observe_close(id, store);
         });
         match deleted {
             Ok(deleted) => {
+                let identity = deleted.and_then(|d| d.id);
+                let deleted = deleted.is_some();
                 if deleted {
                     self.replication.metrics.commit_delete_with(name, || {
                         self.metrics.commit_delete(name, leaving.open_id);

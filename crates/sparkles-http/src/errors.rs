@@ -84,8 +84,16 @@ pub(crate) async fn restoring_guard(
         || route == Some("/$/replication/{ds}/reseed")
         || (route == Some("/$/datasets/{ds}") && req.method() == axum::http::Method::DELETE)
     {
-        // a dataset that is opening or failed to open cannot be renamed or deleted
-        if let sparkles_runtime::state::Lookup::Unavailable(u) = st.lookup(&ds) {
+        // A dataset that is opening cannot be renamed or deleted, and one that failed to
+        // open cannot be renamed. Once startup has run its steps, which name datasets,
+        // deleting one that failed to open frees its name. Only a server that finished
+        // startup allows it, since one that drains from `Starting` never ran them. The
+        // catalog refuses that delete while the dataset is closed for recovery.
+        let deleting = req.method() == axum::http::Method::DELETE
+            && st.phase() == sparkles_runtime::obs::Phase::Ready;
+        if let sparkles_runtime::state::Lookup::Unavailable(u) = st.lookup(&ds)
+            && !(deleting && matches!(u, sparkles_runtime::state::Unavailable::Failed(_)))
+        {
             return unavailable_error(&ds, &u).into_response();
         }
         return next.run(req).await;

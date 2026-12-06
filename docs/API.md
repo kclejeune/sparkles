@@ -183,7 +183,9 @@ finished, the server reports `"status": "degraded"` and is not ready while any d
 is failed. `--ready-ignore-failed` keeps such a server ready, still reporting
 `degraded`. `--require-all-datasets` stops the server with an error instead. A startup
 step for a failed dataset is skipped and logged. A `--mem` or `--loc` dataset that fails
-to attach, or another startup step that fails, still stops the server.
+to attach, or another startup step that fails, still stops the server. Once startup has
+finished, `DELETE /$/datasets/{ds}` deletes a failed dataset and frees its name, as
+[USAGE.md](USAGE.md#upgrading-databases) describes.
 
 `/$/ready` lists only the datasets the caller may read, or all of them with the
 `metrics` permission. Only a server administrator reads a failure's full message, which

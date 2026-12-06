@@ -142,11 +142,18 @@ fn run_inner(cmd: DatasetCmd, opts: StoreOptions, actor: &crate::audit::Actor) -
                 info(catalog.info(name).context("created dataset")?)
             }
             DatasetCmd::Delete { name, .. } => {
-                let id = catalog.info(name).map(|info| info.id);
-                if !catalog.delete(name)? {
+                // the identity comes from the delete itself, which also covers a dataset
+                // that failed to open and is not listed
+                let Some(deleted) = catalog.delete_identified(name)? else {
                     bail!("no dataset /{name}");
-                }
-                crate::audit::dataset("dataset_deleted", Some(name), id, actor, Default::default());
+                };
+                crate::audit::dataset(
+                    "dataset_deleted",
+                    Some(name),
+                    deleted.id,
+                    actor,
+                    Default::default(),
+                );
                 json!({"deleted": name})
             }
             DatasetCmd::Rename { name, new_name, .. } => {
