@@ -3853,10 +3853,21 @@ fn write_full(
                     budget::table_capacity(gen_out.len() + 1),
                     size_of::<[u64; 3]>(),
                 );
-                gen_held
-                    .try_set(next_bytes)
-                    .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-                gen_out.insert(t);
+                let old_bytes = gen_held.bytes();
+                if next_bytes > old_bytes {
+                    // Pre-admit old + new table bytes transiently so hashbrown rehash peak
+                    // is admitted before allocation, then settle back to `next_bytes`.
+                    let peak_bytes = old_bytes.saturating_add(next_bytes);
+                    gen_held
+                        .try_set(peak_bytes)
+                        .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+                    gen_out.insert(t);
+                    gen_held
+                        .set(next_bytes)
+                        .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+                } else {
+                    gen_out.insert(t);
+                }
             }
             return Ok(true);
         }
@@ -4000,7 +4011,11 @@ fn write_full(
         // Wholesale graph replacement in the generation rebuild: drops `g` from the base
         // scan and transfers ownership of `new_quads` directly into the bulk staging buffer.
         txn.replace_graph_bulk(g, new_quads)?;
-        w.staging_held = Some(held);
+        if txn.staged_bulk_drop_graphs().contains(&g) {
+            w.staging_held = Some(held);
+        } else {
+            drop(held);
+        }
         return Ok(w);
     }
 

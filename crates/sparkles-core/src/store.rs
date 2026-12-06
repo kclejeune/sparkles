@@ -3186,8 +3186,6 @@ struct BuiltGeneration {
     meta: IndexMeta,
     /// the quads the sources gave, when the change tap collected them all
     sourced: Option<Vec<QuadKey>>,
-    /// the quads of the dropped graphs, unless there were more than the change cap
-    dropped: Option<Vec<[Id; 4]>>,
     /// `extra_quads` retained when `keep_extra_after_write` was true, otherwise empty
     retained_extra: Vec<[Id; 4]>,
     /// the quads the sources gave, duplicates included
@@ -9322,13 +9320,41 @@ impl Store {
             drop_graphs.is_empty() && self.guard().is_some() && !o.bypass_validation;
         let keep_extra_after_write =
             dry.is_some() || needs_guard_bulk || (change_cap.is_some() && !extra_over_cap);
+        // When the bounded changelog is active and graphs are dropped wholesale, collect
+        // the dropped rows from `prior` (the committed pre-transaction snapshot) rather
+        // than `snap` (`view`), so committed rows deleted earlier in the transaction before
+        // `replace_graph_bulk` reverted `self.log` still appear in bounded changelog candidates.
+        let mut prior_dropped: Option<Vec<[Id; 4]>> = None;
+        if let Some(cap) = change_cap
+            && !drop_graphs.is_empty()
+        {
+            let mut v = Vec::new();
+            let mut over = false;
+            for &g in drop_graphs {
+                if over {
+                    break;
+                }
+                prior
+                    .for_each_quad_in(&[g.0], |q| {
+                        if (v.len() as u64) < cap {
+                            v.push(*q);
+                        } else {
+                            over = true;
+                        }
+                        Ok(())
+                    })
+                    .map_err(SparqlLoadError::Store)?;
+            }
+            if !over {
+                prior_dropped = Some(v);
+            }
+        }
         let BuiltGeneration {
             dir,
             name,
             tmp,
             meta,
             sourced,
-            dropped,
             retained_extra,
             parsed,
         } = self.build_generation_classified(
@@ -9344,6 +9370,11 @@ impl Store {
                 opts: o,
             },
         )?;
+        let dropped = if drop_graphs.is_empty() {
+            Some(Vec::new())
+        } else {
+            prior_dropped
+        };
         let changes = match txn_log {
             Some(log) if drop_graphs.is_empty() => crate::guard::Changes::Rebuilt {
                 log,
@@ -9906,8 +9937,6 @@ impl Store {
         bopts.first_bnode = w.next_bnode;
         let interrupt = self.build_interrupt(Some(o.clone()), &dir);
         let mut sourced: Option<Vec<QuadKey>> = None;
-        let mut dropped: Vec<[Id; 4]> = Vec::new();
-        let mut dropped_over = false;
         let mut retained_extra: Vec<[Id; 4]> = Vec::new();
         let mut parsed = 0;
         self.failpoint("bulk-before-build-dir");
@@ -9944,19 +9973,7 @@ impl Store {
                 &builder,
                 snap,
                 None,
-                |q| {
-                    if !drop_graphs.contains(&q[3]) {
-                        return Ok(true);
-                    }
-                    if let Some(cap) = change_cap {
-                        if (dropped.len() as u64) < cap {
-                            dropped.push(*q);
-                        } else {
-                            dropped_over = true;
-                        }
-                    }
-                    Ok(false)
-                },
+                |q| Ok(!drop_graphs.contains(&q[3])),
                 &extra_quads,
             )
             .map_err(SparqlLoadError::Store)?;
@@ -9993,7 +10010,6 @@ impl Store {
                 tmp,
                 meta,
                 sourced,
-                dropped: (!dropped_over).then_some(dropped),
                 retained_extra,
                 parsed,
             }),
@@ -11501,7 +11517,7 @@ impl WriteTxn<'_> {
     pub fn will_bulk_replace(&self, old_count: usize, new_count: usize) -> bool {
         self.bulk_plan(
             load_plan::Entry::InsertBulk,
-            old_count.max(new_count),
+            old_count.saturating_add(new_count),
             false,
         ) == LoadPlan::Bulk
     }
@@ -17204,5 +17220,95 @@ mod ordinary_sync_tests {
             assert_eq!(other_change.deleted, 1);
             assert_eq!(other_change.inserted, 0);
         }
+    }
+
+    #[test]
+    fn replace_graph_bulk_after_delete_records_deleted_row_in_bounded_changelog() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: 1,
+                change_log: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g_iri = "urn:g:changelog";
+
+        // Commit 1: seed two rows in `G`.
+        let r1 = {
+            let mut txn = store.write();
+            let g = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(g_iri)))
+                .unwrap();
+            let p = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:p")))
+                .unwrap();
+            let s1 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s1")))
+                .unwrap();
+            let s2 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s2")))
+                .unwrap();
+            let o = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:o")))
+                .unwrap();
+            txn.insert([s1, p, o, g]).unwrap();
+            txn.insert([s2, p, o, g]).unwrap();
+            txn.commit().unwrap()
+        };
+
+        // Commit 2: delete committed row `s1` in `G`, then call `replace_graph_bulk(G, [s3, s4])`.
+        let r2 = {
+            let mut txn = store.write();
+            let g = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(g_iri)))
+                .unwrap();
+            let p = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:p")))
+                .unwrap();
+            let s1 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s1")))
+                .unwrap();
+            let s3 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s3")))
+                .unwrap();
+            let s4 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s4")))
+                .unwrap();
+            let o = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:o")))
+                .unwrap();
+            assert!(txn.delete([s1, p, o, g]).unwrap());
+            txn.replace_graph_bulk(g, vec![[s3, p, o, g], [s4, p, o, g]])
+                .unwrap();
+            txn.commit().unwrap()
+        };
+
+        // Bounded changelog must record exact history including the `s1` deletion that
+        // occurred before `replace_graph_bulk` reverted `self.log`.
+        let page = store
+            .changes(r1.commit.seq, &crate::store::ChangesOptions::default())
+            .unwrap();
+        assert_eq!(page.commits.len(), 1);
+        let entry = &page.commits[0];
+        assert_eq!(entry.commit.seq, r2.commit.seq);
+        assert!(entry.complete(), "bounded changelog entry must be complete");
+        let removed: Vec<String> = entry
+            .iter()
+            .filter(|(op, _)| *op == crate::store::DiffOp::Remove)
+            .map(|(_, q)| q.subject.to_string())
+            .collect();
+        let added: Vec<String> = entry
+            .iter()
+            .filter(|(op, _)| *op == crate::store::DiffOp::Add)
+            .map(|(_, q)| q.subject.to_string())
+            .collect();
+        assert_eq!(
+            removed,
+            vec!["<urn:s1>".to_string(), "<urn:s2>".to_string()]
+        );
+        assert_eq!(added, vec!["<urn:s3>".to_string(), "<urn:s4>".to_string()]);
     }
 }
