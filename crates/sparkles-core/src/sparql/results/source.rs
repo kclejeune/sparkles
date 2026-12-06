@@ -9,12 +9,13 @@
 //! that each writes the bytes it wrote before the writers were shared.
 
 use super::cache::{CachedSpan, FormatCache};
+use super::encode::{WireFormat, is_inline_direct_id};
 use super::{
-    ChunkCachedRow, ChunkFailure, ChunkRow, DECODE_ROWS, Decoded, NativeJsonMetadata, NativeMemory,
-    NativeMeta, RowCharge, RowOut, json, output, prefetch_answer,
+    Cells, ChunkFailure, ChunkWireRow, DECODE_ROWS, NativeJsonMetadata, NativeMemory, NativeMeta,
+    RowCharge, RowOut, WireDecoded, json, output, prefetch_answer,
 };
 use crate::error::{Error, Result};
-use crate::id::Id;
+use crate::id::{Id, Tag};
 use crate::sparql::ctx::Ctx;
 use crate::sparql::{CursorStats, QueryKind, QueryResult};
 use oxrdf::Term;
@@ -24,19 +25,60 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// One bound cell of a row resolved against a per-format cache: either a pre-escaped
-/// slice already in the cache or a decoded term alongside its internal [`Id`].
+/// One bound cell of a row resolved against a per-format cache: a pre-escaped slice
+/// already in the cache, pre-formatted wire bytes from a chunk wire arena, a checked raw
+/// vocabulary key slice, an inline literal/blank-node ID, or a decoded `Term` fallback.
 pub(super) enum CellView<'r> {
     Cached(CachedSpan),
+    Wire { id: Id, bytes: &'r [u8] },
+    RawKey { id: Id, key: &'r [u8] },
+    Inline(Id),
     Term { id: Id, term: Cow<'r, Term> },
 }
 
+/// One bound cell stored inside a reusable row buffer (`ScratchRow` or `CursorRows`),
+/// referencing raw vocabulary keys by offset into the row's flat `raw_keys` byte buffer.
+pub(super) enum ScratchCell<'r> {
+    Cached(CachedSpan),
+    RawKey { id: Id, start: u32, len: u32 },
+    Inline(Id),
+    Term { id: Id, term: Cow<'r, Term> },
+}
+
+impl<'r> ScratchCell<'r> {
+    #[inline]
+    pub(super) fn as_cell_view<'a>(&'a self, raw_keys: &'a [u8]) -> CellView<'a> {
+        match self {
+            ScratchCell::Cached(span) => CellView::Cached(*span),
+            ScratchCell::RawKey { id, start, len } => {
+                let s = *start as usize;
+                let e = s + *len as usize;
+                CellView::RawKey {
+                    id: *id,
+                    key: &raw_keys[s..e],
+                }
+            }
+            ScratchCell::Inline(id) => CellView::Inline(*id),
+            ScratchCell::Term { id, term } => CellView::Term {
+                id: *id,
+                term: Cow::Borrowed(term.as_ref()),
+            },
+        }
+    }
+}
+
 /// One decoded row: every cell of the row in column order, only its bound cells with
-/// their columns, or bound cells resolved against a per-format cache.
+/// their columns, bound cells resolved against a per-format cache, or scratch cells
+/// backed by a reusable raw-key byte buffer.
 pub(super) enum RowView<'r> {
     Dense(&'r [Option<Term>]),
+    #[cfg(test)]
     Sparse(&'r [(usize, Cow<'r, Term>)]),
     Cells(&'r [(usize, CellView<'r>)]),
+    ScratchCells {
+        cells: &'r [(usize, ScratchCell<'r>)],
+        raw_keys: &'r [u8],
+    },
 }
 
 /// A batch of rows, decoded one at a time into the batch's buffer. A row's view lives
@@ -106,8 +148,9 @@ pub(super) struct EagerSolutions<'r> {
 pub(super) enum EagerMode {
     /// The SPARQL formats. An answer of one chunk is decoded row by row into one
     /// scratch row after a vocabulary prefetch, and a larger answer a chunk of rows at
-    /// a time, the next chunk on a scoped thread.
-    Chunks,
+    /// a time, the next chunk on a scoped thread, formatting base-vocabulary keys
+    /// directly into a flat wire arena for the active format.
+    Chunks(WireFormat),
     /// Native JSON. Every row is decoded into one scratch row after the prefetch.
     Scratch,
     /// SPARQL Results Thrift. Every row is decoded into one scratch row with no
@@ -151,39 +194,43 @@ impl<const CONTROLS: bool> RowBatch for ScratchRows<'_, CONTROLS> {
         if CONTROLS {
             ctx.check()?;
         }
-        let cells = self.row.load_cached(i, cache)?;
+        let view = self.row.load_cached(i, cache)?;
         if CONTROLS {
             ctx.check()?;
         }
-        Ok(RowView::Cells(cells))
+        Ok(view)
     }
 }
 
-/// One chunk of a large eager answer. A row's error is kept as the chunk's failure, and
-/// the scoped prefetch thread's failure stops the chunk at its next row.
-struct ChunkRows<'a> {
+/// One chunk of a large eager answer backed by a flat [`WireDecoded`] arena. A row's
+/// error is kept as the chunk's failure, and the scoped prefetch thread's failure stops
+/// the chunk at its next row.
+struct ChunkWireRows<'a> {
     r: &'a QueryResult,
-    d: &'a Decoded,
+    d: &'a WireDecoded,
     failure: &'a ChunkFailure,
     start: usize,
     end: usize,
     /// the row last handed out, dropped before the next is decoded
-    current: Option<ChunkRow<'a>>,
-    current_cached: Option<ChunkCachedRow<'a>>,
+    current: Option<ChunkWireRow<'a>>,
     /// the index of the row last asked for
     at: usize,
     /// the error came from decoding a row or from the prefetch thread, not the writer
     row_failed: bool,
 }
 
-impl RowBatch for ChunkRows<'_> {
+impl RowBatch for ChunkWireRows<'_> {
     fn len(&self) -> usize {
         self.end - self.start
     }
 
     fn row(&mut self, i: usize) -> Result<RowView<'_>> {
+        let disabled = FormatCache::disabled();
+        self.row_cached(i, &disabled)
+    }
+
+    fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>> {
         self.current = None;
-        self.current_cached = None;
         let index = self.start + i;
         self.at = index;
         if self.failure.failed() {
@@ -191,31 +238,10 @@ impl RowBatch for ChunkRows<'_> {
             // the prefetch thread's error is the one recorded, and this one is dropped
             return Err(Error::invalid("query output prefetch failed"));
         }
-        match ChunkRow::decode(self.r, self.d, index) {
-            Ok(row) => {
-                let row = self.current.insert(row);
-                Ok(RowView::Sparse(&row.terms))
-            }
-            Err(error) => {
-                self.row_failed = true;
-                Err(error)
-            }
-        }
-    }
-
-    fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>> {
-        self.current = None;
-        self.current_cached = None;
-        let index = self.start + i;
-        self.at = index;
-        if self.failure.failed() {
-            self.row_failed = true;
-            return Err(Error::invalid("query output prefetch failed"));
-        }
-        match ChunkCachedRow::decode(self.r, self.d, index, cache) {
+        match ChunkWireRow::decode(self.r, self.d, index, cache) {
             Ok(row) => {
                 self.row_failed = false;
-                let row = self.current_cached.insert(row);
+                let row = self.current.insert(row);
                 Ok(RowView::Cells(&row.cells))
             }
             Err(error) => {
@@ -274,7 +300,7 @@ impl SolutionSource for EagerSolutions<'_> {
             if ahead >= 2 && crate::index::io_hints() {
                 prefetch_answer(r, ahead)?;
             }
-            let row = if self.mode == EagerMode::Chunks {
+            let row = if matches!(self.mode, EagerMode::Chunks(_)) {
                 output::ScratchRow::new_cached(r)?
             } else {
                 output::ScratchRow::new(r)?
@@ -284,6 +310,9 @@ impl SolutionSource for EagerSolutions<'_> {
             drop(rows);
             return r.inner.ctx.check_memory_failure();
         }
+        let EagerMode::Chunks(wire_fmt) = self.mode else {
+            unreachable!("non-chunk eager modes returned above");
+        };
         let chunk = |start: usize| start..n.min(start + DECODE_ROWS);
         // Scope and one live prefetch packet have fixed runtime headers. Stacks are
         // process runtime memory, as documented by depth::with_stack, not heap DTOs.
@@ -295,11 +324,11 @@ impl SolutionSource for EagerSolutions<'_> {
         std::thread::scope(|sc| -> Result<()> {
             #[cfg(test)]
             let _unwind_observer = super::ChunkCallerUnwindTrace(&r.inner.ctx);
-            let mut cells = Some(Decoded::try_cells(r, chunk(0), true)?);
+            let mut cells = Some(Cells::try_new(r, chunk(0), true)?);
             let mut start = 0;
             while start < n {
                 let end = n.min(start + DECODE_ROWS);
-                let d = Decoded::try_new(r, cells.take().expect("owned next chunk"))?;
+                let d = WireDecoded::try_new(r, cells.take().expect("owned next chunk"), wire_fmt)?;
                 packet = if end < n {
                     Some(r.inner.ctx.charge(4096)?)
                 } else {
@@ -324,7 +353,7 @@ impl SolutionSource for EagerSolutions<'_> {
                                 panic!("injected chunk prefetch worker panic");
                             }
                         }
-                        match Decoded::try_cells(r, chunk(end), true) {
+                        match Cells::try_new(r, chunk(end), true) {
                             Ok(cells) => Some(cells),
                             Err(error) => {
                                 failure_ref.record(error);
@@ -333,14 +362,13 @@ impl SolutionSource for EagerSolutions<'_> {
                         }
                     })
                 });
-                let mut rows = ChunkRows {
+                let mut rows = ChunkWireRows {
                     r,
                     d: &d,
                     failure: &failure,
                     start,
                     end,
                     current: None,
-                    current_cached: None,
                     at: start,
                     row_failed: false,
                 };
@@ -456,9 +484,13 @@ pub(super) struct CursorSolutions<'c> {
 }
 
 pub(super) struct CursorRows<'b> {
-    // Rust drops fields in declaration order: the row's owned fallbacks go before the
-    // reservation of their slots.
-    cells: Vec<(usize, CellView<'b>)>,
+    // Rust drops fields in declaration order: the row's owned fallbacks and key buffers
+    // go before the reservation of their slots.
+    cells: Vec<(usize, ScratchCell<'b>)>,
+    raw_keys: Vec<u8>,
+    key: Vec<u8>,
+    key_reserved: u64,
+    vocab_ctx: Option<Arc<Ctx>>,
     _row_storage: crate::sparql::ctx::OwnedCharge,
     cursor: &'b crate::sparql::QueryCursor,
     batch: &'b crate::sparql::QueryBatch,
@@ -476,10 +508,15 @@ impl<'b> CursorRows<'b> {
         len: usize,
     ) -> Result<Self> {
         let row_storage = cursor.charge(
-            batch.width() as u64 * std::mem::size_of::<(usize, CellView<'_>)>() as u64 + 128,
+            batch.width() as u64 * std::mem::size_of::<(usize, ScratchCell<'_>)>() as u64 + 128,
         )?;
+        let vocab_ctx = decoded.is_none().then(|| cursor.output_ctx());
         Ok(Self {
             cells: Vec::with_capacity(batch.width()),
+            raw_keys: Vec::new(),
+            key: Vec::new(),
+            key_reserved: 0,
+            vocab_ctx,
             _row_storage: row_storage,
             cursor,
             batch,
@@ -501,6 +538,7 @@ impl RowBatch for CursorRows<'_> {
         }
         // release the last row's owned fallbacks, keeping the slots' capacity
         self.cells.clear();
+        self.raw_keys.clear();
         self.charge.start_row();
         if let Some(d) = self.decoded {
             self.charge.cover(self.cursor, d.row_bytes(i)?)?;
@@ -514,10 +552,13 @@ impl RowBatch for CursorRows<'_> {
                 .charge
                 .term(self.cursor, self.batch, self.decoded, i, col)?
             {
-                self.cells.push((col, CellView::Term { id, term }));
+                self.cells.push((col, ScratchCell::Term { id, term }));
             }
         }
-        Ok(RowView::Cells(&self.cells))
+        Ok(RowView::ScratchCells {
+            cells: &self.cells,
+            raw_keys: &self.raw_keys,
+        })
     }
 
     fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>> {
@@ -526,15 +567,84 @@ impl RowBatch for CursorRows<'_> {
         }
         // release the last row's owned fallbacks, keeping the slots' capacity
         self.cells.clear();
+        self.raw_keys.clear();
         self.charge.start_row();
+        let retained_keys = self
+            .key_reserved
+            .saturating_add(self.raw_keys.capacity() as u64);
+        if retained_keys > 0 {
+            self.charge.cover(self.cursor, retained_keys)?;
+        }
         for col in 0..self.batch.width() {
             let id = self.batch.id(i, col);
             if id.is_undef() {
                 continue;
             }
             if let Some(span) = cache.get_span(id) {
-                self.cells.push((col, CellView::Cached(span)));
+                self.cells.push((col, ScratchCell::Cached(span)));
                 continue;
+            }
+            if is_inline_direct_id(id) {
+                self.cells.push((col, ScratchCell::Inline(id)));
+                continue;
+            }
+            if self.decoded.is_none()
+                && id.tag() == Tag::Vocab
+                && let Some(ctx) = self.vocab_ctx.as_ref()
+            {
+                let mut pushed_raw = false;
+                let mut missing = false;
+                loop {
+                    let mut key_need = self.key_reserved;
+                    let mut grow_needed: Option<usize> = None;
+                    let found = ctx.snap.generation.vocab.get_with_checked_in(
+                        id.payload(),
+                        &mut self.key,
+                        |need| -> Result<()> {
+                            let k = (need as u64).saturating_mul(2);
+                            if k > key_need {
+                                self.charge.cover(self.cursor, k - key_need)?;
+                                key_need = k;
+                            }
+                            Ok(())
+                        },
+                        |key_bytes| {
+                            if crate::id::TextKey::parse(key_bytes).is_some()
+                                && let Ok(start) = u32::try_from(self.raw_keys.len())
+                                && let Ok(len) = u32::try_from(key_bytes.len())
+                            {
+                                let needed = self.raw_keys.len().saturating_add(key_bytes.len());
+                                if needed > self.raw_keys.capacity() {
+                                    grow_needed = Some(needed);
+                                } else {
+                                    self.raw_keys.extend_from_slice(key_bytes);
+                                    self.cells
+                                        .push((col, ScratchCell::RawKey { id, start, len }));
+                                    pushed_raw = true;
+                                }
+                            }
+                        },
+                    )?;
+                    self.key_reserved = key_need;
+                    if found.is_none() {
+                        missing = true;
+                        break;
+                    }
+                    if let Some(needed) = grow_needed {
+                        let next_cap = needed
+                            .max(self.raw_keys.capacity().saturating_mul(2))
+                            .max(256);
+                        self.charge.cover(self.cursor, next_cap as u64)?;
+                        self.raw_keys
+                            .try_reserve_exact(next_cap - self.raw_keys.len())
+                            .map_err(|_| Error::invalid("cursor key buffer allocation failed"))?;
+                        continue;
+                    }
+                    break;
+                }
+                if pushed_raw || missing {
+                    continue;
+                }
             }
             let term = match self.decoded {
                 Some(d) => match d.cached(i, col) {
@@ -551,10 +661,13 @@ impl RowBatch for CursorRows<'_> {
                     .map(Cow::Owned),
             };
             if let Some(term) = term {
-                self.cells.push((col, CellView::Term { id, term }));
+                self.cells.push((col, ScratchCell::Term { id, term }));
             }
         }
-        Ok(RowView::Cells(&self.cells))
+        Ok(RowView::ScratchCells {
+            cells: &self.cells,
+            raw_keys: &self.raw_keys,
+        })
     }
 }
 

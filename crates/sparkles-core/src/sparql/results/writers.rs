@@ -2,11 +2,12 @@
 //! entry that every caller writes a result through.
 
 use super::cache::FormatCache;
-use super::encode::{Csv, Json, Tsv, Xml};
+use super::encode::{Csv, Json, Tsv, WireFormat, Xml};
 use super::rowout::Explicit;
 use super::source::{
     BatchVisitor, CellView, CursorGraph, CursorSolutions, EagerGraph, EagerMode, EagerSolutions,
-    GraphSource, NativeGraphLayout, RowBatch, RowView, SolutionSource, Statement, StatementVisitor,
+    GraphSource, NativeGraphLayout, RowBatch, RowView, ScratchCell, SolutionSource, Statement,
+    StatementVisitor,
 };
 use super::{
     NativeJsonMetadata, NativeTerm, RowCount, RowOut, Shared, SolutionsFormat, io, json,
@@ -173,9 +174,11 @@ fn write_output(
             })
         }
         (Source::Result(r), Format::Solutions(fmt)) => {
+            let wire =
+                WireFormat::from_solutions(fmt).expect("Sparkles is handled in the arm above");
             let mut source = EagerSolutions {
                 r,
-                mode: EagerMode::Chunks,
+                mode: EagerMode::Chunks(wire),
             };
             solutions(&mut source, writer, rows, |s, out, _| {
                 select(s, fmt, out, send)
@@ -545,6 +548,7 @@ impl BatchVisitor for ThriftRows<'_, '_> {
             self.out.get_mut().begin_row()?;
             match row {
                 RowView::Dense(terms) => self.out.row(terms),
+                #[cfg(test)]
                 RowView::Sparse(terms) => {
                     let mut bound = terms.iter().peekable();
                     self.out.row_cells(
@@ -562,7 +566,28 @@ impl BatchVisitor for ThriftRows<'_, '_> {
                                 .next_if(|(col, _)| *col == c)
                                 .map(|(_, cell)| match cell {
                                     CellView::Term { term, .. } => term.as_ref(),
-                                    CellView::Cached(_) => {
+                                    CellView::Cached(_)
+                                    | CellView::Wire { .. }
+                                    | CellView::RawKey { .. }
+                                    | CellView::Inline(_) => {
+                                        unreachable!("Thrift does not use FormatCache")
+                                    }
+                                })
+                        }),
+                    )
+                }
+                RowView::ScratchCells { cells, .. } => {
+                    let mut bound = cells.iter().peekable();
+                    self.out.row_cells(
+                        self.width,
+                        (0..self.width).map(|c| {
+                            bound
+                                .next_if(|(col, _)| *col == c)
+                                .map(|(_, cell)| match cell {
+                                    ScratchCell::Term { term, .. } => term.as_ref(),
+                                    ScratchCell::Cached(_)
+                                    | ScratchCell::RawKey { .. }
+                                    | ScratchCell::Inline(_) => {
                                         unreachable!("Thrift does not use FormatCache")
                                     }
                                 })
@@ -643,6 +668,7 @@ impl BatchVisitor for NativeRows<'_, '_> {
                         json(&mut *out, &term.as_ref().map(|t| NativeTerm(t.as_ref())))?;
                     }
                 }
+                #[cfg(test)]
                 RowView::Sparse(terms) => {
                     let mut bound = terms.iter().peekable();
                     for c in 0..self.width {
@@ -668,7 +694,32 @@ impl BatchVisitor for NativeRows<'_, '_> {
                                     CellView::Term { term, .. } => {
                                         NativeTerm(term.as_ref().as_ref())
                                     }
-                                    CellView::Cached(_) => {
+                                    CellView::Cached(_)
+                                    | CellView::Wire { .. }
+                                    | CellView::RawKey { .. }
+                                    | CellView::Inline(_) => {
+                                        unreachable!("Native JSON does not use FormatCache")
+                                    }
+                                });
+                        json(&mut *out, &term)?;
+                    }
+                }
+                RowView::ScratchCells { cells, .. } => {
+                    let mut bound = cells.iter().peekable();
+                    for c in 0..self.width {
+                        if c > 0 {
+                            out.write_all(b",")?;
+                        }
+                        let term =
+                            bound
+                                .next_if(|(col, _)| *col == c)
+                                .map(|(_, cell)| match cell {
+                                    ScratchCell::Term { term, .. } => {
+                                        NativeTerm(term.as_ref().as_ref())
+                                    }
+                                    ScratchCell::Cached(_)
+                                    | ScratchCell::RawKey { .. }
+                                    | ScratchCell::Inline(_) => {
                                         unreachable!("Native JSON does not use FormatCache")
                                     }
                                 });
@@ -1090,9 +1141,10 @@ pub(super) fn write_select_with_limits(
     let mut result_info = None;
     match source {
         Source::Result(r) => {
+            let wire = WireFormat::from_solutions(fmt).expect("native JSON uses its own writer");
             let mut src = EagerSolutions {
                 r,
-                mode: EagerMode::Chunks,
+                mode: EagerMode::Chunks(wire),
             };
             let ctx = src.ctx();
             write_buffered(writer, &rows, Some(ctx), &mut |out, _| {

@@ -2,13 +2,15 @@
 //! move across threads to a streaming producer if the body grows past it (item 534).
 
 use super::cache::FormatCache;
-use super::encode::{Csv, Json, SizeLimit, Tsv, Xml, json_escape_len};
+use super::encode::{
+    Csv, Json, SizeLimit, Tsv, Xml, json_escape_len, text_key_as_term_ref, with_inline_term_ref,
+};
 use super::rowout::{
     Explicit, FIRST_MARKS, LEDGER_MARK_BYTES, MARK_BYTES, OUTPUT_BUFFER, write_buffered_counted,
 };
 use super::source::{
-    CellView, CursorCharge, CursorRows, RowBatch, RowView, write_graph_cursor_native_trailer,
-    write_select_cursor_native_trailer,
+    CellView, CursorCharge, CursorRows, RowBatch, RowView, ScratchCell,
+    write_graph_cursor_native_trailer, write_select_cursor_native_trailer,
 };
 use super::{
     Format, NativeJsonMetadata, NativeTerm, RowCharge, RowCount, RowLedger, RowOut,
@@ -821,6 +823,7 @@ fn select_row_size_bounds(state: &SelectState, row: &RowView<'_>, width: usize) 
                 }
             }
         }
+        #[cfg(test)]
         RowView::Sparse(terms) => {
             for (c, t) in *terms {
                 let (t_min, t_max) =
@@ -833,6 +836,32 @@ fn select_row_size_bounds(state: &SelectState, row: &RowView<'_>, width: usize) 
             for (c, cell) in *cells {
                 let (t_min, t_max) = match cell {
                     CellView::Cached(span) => (span.len as u64, span.len as u64),
+                    CellView::Wire { bytes, .. } => (bytes.len() as u64, bytes.len() as u64),
+                    CellView::RawKey { key, .. } => text_key_as_term_ref(key)
+                        .map_or((0, 0), |t| term_ref_size_bounds(t, meta, escape_factor, 0)),
+                    CellView::Inline(id) => with_inline_term_ref(*id, |t| {
+                        term_ref_size_bounds(t, meta, escape_factor, 0)
+                    })
+                    .unwrap_or((0, 0)),
+                    CellView::Term { term, .. } => {
+                        term_ref_size_bounds(term.as_ref().as_ref(), meta, escape_factor, 0)
+                    }
+                };
+                min = min.saturating_add(t_min);
+                max = max.saturating_add(t_max).saturating_add(cell_overhead(*c));
+            }
+        }
+        RowView::ScratchCells { cells, raw_keys } => {
+            for (c, cell) in *cells {
+                let (t_min, t_max) = match cell.as_cell_view(raw_keys) {
+                    CellView::Cached(span) => (span.len as u64, span.len as u64),
+                    CellView::Wire { bytes, .. } => (bytes.len() as u64, bytes.len() as u64),
+                    CellView::RawKey { key, .. } => text_key_as_term_ref(key)
+                        .map_or((0, 0), |t| term_ref_size_bounds(t, meta, escape_factor, 0)),
+                    CellView::Inline(id) => with_inline_term_ref(id, |t| {
+                        term_ref_size_bounds(t, meta, escape_factor, 0)
+                    })
+                    .unwrap_or((0, 0)),
                     CellView::Term { term, .. } => {
                         term_ref_size_bounds(term.as_ref().as_ref(), meta, escape_factor, 0)
                     }
@@ -886,6 +915,7 @@ fn write_thrift_row(out: &mut impl Write, row: &RowView<'_>, width: usize) -> st
     let mut thrift = ThriftResults::resume(out);
     match row {
         RowView::Dense(terms) => thrift.row(terms),
+        #[cfg(test)]
         RowView::Sparse(terms) => {
             let mut bound = terms.iter().peekable();
             thrift.row_cells(
@@ -902,7 +932,30 @@ fn write_thrift_row(out: &mut impl Write, row: &RowView<'_>, width: usize) -> st
                         .next_if(|(col, _)| *col == c)
                         .map(|(_, cell)| match cell {
                             CellView::Term { term, .. } => term.as_ref(),
-                            CellView::Cached(_) => unreachable!("Thrift does not use FormatCache"),
+                            CellView::Cached(_)
+                            | CellView::Wire { .. }
+                            | CellView::RawKey { .. }
+                            | CellView::Inline(_) => {
+                                unreachable!("Thrift does not use FormatCache")
+                            }
+                        })
+                }),
+            )
+        }
+        RowView::ScratchCells { cells, .. } => {
+            let mut bound = cells.iter().peekable();
+            thrift.row_cells(
+                width,
+                (0..width).map(|c| {
+                    bound
+                        .next_if(|(col, _)| *col == c)
+                        .map(|(_, cell)| match cell {
+                            ScratchCell::Term { term, .. } => term.as_ref(),
+                            ScratchCell::Cached(_)
+                            | ScratchCell::RawKey { .. }
+                            | ScratchCell::Inline(_) => {
+                                unreachable!("Thrift does not use FormatCache")
+                            }
                         })
                 }),
             )
@@ -929,6 +982,7 @@ fn write_native_select_row(
                 json(&mut *out, &term.as_ref().map(|t| NativeTerm(t.as_ref())))?;
             }
         }
+        #[cfg(test)]
         RowView::Sparse(terms) => {
             let mut bound = terms.iter().peekable();
             for c in 0..width {
@@ -951,7 +1005,31 @@ fn write_native_select_row(
                     .next_if(|(col, _)| *col == c)
                     .map(|(_, cell)| match cell {
                         CellView::Term { term, .. } => NativeTerm(term.as_ref().as_ref()),
-                        CellView::Cached(_) => unreachable!("Native JSON does not use FormatCache"),
+                        CellView::Cached(_)
+                        | CellView::Wire { .. }
+                        | CellView::RawKey { .. }
+                        | CellView::Inline(_) => {
+                            unreachable!("Native JSON does not use FormatCache")
+                        }
+                    });
+                json(&mut *out, &term)?;
+            }
+        }
+        RowView::ScratchCells { cells, .. } => {
+            let mut bound = cells.iter().peekable();
+            for c in 0..width {
+                if c > 0 {
+                    out.write_all(b",")?;
+                }
+                let term = bound
+                    .next_if(|(col, _)| *col == c)
+                    .map(|(_, cell)| match cell {
+                        ScratchCell::Term { term, .. } => NativeTerm(term.as_ref().as_ref()),
+                        ScratchCell::Cached(_)
+                        | ScratchCell::RawKey { .. }
+                        | ScratchCell::Inline(_) => {
+                            unreachable!("Native JSON does not use FormatCache")
+                        }
                     });
                 json(&mut *out, &term)?;
             }

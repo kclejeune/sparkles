@@ -3,14 +3,264 @@
 //! row costs its bytes and one mark and no per-write check. Their bytes equal those of
 //! sparesults, which stays the oracle of the tests.
 
+use super::SolutionsFormat;
 use super::cache::{FormatCache, TermFormatter};
 use super::rowout::Explicit;
 use super::source::{CellView, RowView};
+use crate::id::{Id, Tag};
 use crate::sparql::ctx::{Charge, Ctx, OwnedCharge};
 use oxrdf::vocab::xsd;
-use oxrdf::{BaseDirection, TermRef};
+use oxrdf::{BaseDirection, BlankNodeRef, LiteralRef, NamedNodeRef, TermRef};
+use std::fmt::Write as _;
 use std::io::{self, Result, Write};
 use std::sync::Arc;
+
+/// The four SPARQL result wire formats that support direct key-to-formatter encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WireFormat {
+    Tsv,
+    Csv,
+    Json,
+    Xml,
+}
+
+impl WireFormat {
+    #[inline]
+    pub(super) fn from_solutions(fmt: SolutionsFormat) -> Option<Self> {
+        Some(match fmt {
+            SolutionsFormat::Tsv => Self::Tsv,
+            SolutionsFormat::Csv => Self::Csv,
+            SolutionsFormat::Json => Self::Json,
+            SolutionsFormat::Xml => Self::Xml,
+            SolutionsFormat::Sparkles => return None,
+        })
+    }
+
+    #[inline]
+    pub(super) fn write_term(self, out: &mut impl Write, term: TermRef<'_>) -> Result<()> {
+        match self {
+            Self::Tsv => tsv_term(out, term),
+            Self::Csv => csv_term(out, term),
+            Self::Json => json_term(out, term),
+            Self::Xml => xml_term(out, term),
+        }
+    }
+}
+
+/// Convert a valid UTF-8, non-blank-node, non-triple vocabulary key directly into a
+/// borrowed [`TermRef`] with zero heap allocations. Returns `None` for blank-node keys,
+/// triple-term keys, or keys requiring lossy UTF-8 decoding (callers fall back to owned
+/// `Term` decoding).
+#[inline]
+pub(super) fn text_key_as_term_ref(key: &[u8]) -> Option<TermRef<'_>> {
+    Some(match crate::id::TextKey::parse(key)? {
+        crate::id::TextKey::Iri(iri) => TermRef::NamedNode(NamedNodeRef::new_unchecked(iri)),
+        crate::id::TextKey::Simple(lex) => TermRef::Literal(LiteralRef::new_simple_literal(lex)),
+        crate::id::TextKey::Lang(lex, tag) => {
+            let lit = match tag.rsplit_once("--") {
+                Some((lang, "ltr")) => {
+                    LiteralRef::new_directional_language_tagged_literal_unchecked(
+                        lex,
+                        lang,
+                        BaseDirection::Ltr,
+                    )
+                }
+                Some((lang, "rtl")) => {
+                    LiteralRef::new_directional_language_tagged_literal_unchecked(
+                        lex,
+                        lang,
+                        BaseDirection::Rtl,
+                    )
+                }
+                _ => LiteralRef::new_language_tagged_literal_unchecked(lex, tag),
+            };
+            TermRef::Literal(lit)
+        }
+        crate::id::TextKey::Typed(lex, iri) => TermRef::Literal(LiteralRef::new_typed_literal(
+            lex,
+            NamedNodeRef::new_unchecked(iri),
+        )),
+    })
+}
+
+/// Whether `id` can be formatted directly from its inline payload into a stack buffer
+/// without allocating an owned `Term`.
+#[inline]
+pub(super) fn is_inline_direct_id(id: Id) -> bool {
+    matches!(
+        id.tag(),
+        Tag::Bool | Tag::Int | Tag::Double | Tag::Decimal | Tag::DateTime | Tag::Date | Tag::BNode
+    )
+}
+
+/// Fixed-capacity stack buffer for formatting inline literals and blank node labels
+/// without heap allocation.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // Only valid UTF-8 strings are written through `std::fmt::Write`.
+        std::str::from_utf8(&self.buf[..self.len]).expect("stack buffer holds valid UTF-8")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len.checked_add(bytes.len()).ok_or(std::fmt::Error)?;
+        if end > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+#[inline]
+fn fmt_packed_date_time(buf: &mut StackBuf<96>, p: u64, date_only: bool) -> std::fmt::Result {
+    let year = ((p >> 43) & 0x3FFF) as i64 - 8192;
+    let month = (p >> 39) & 0xF;
+    let day = (p >> 34) & 0x1F;
+    let hour = (p >> 29) & 0x1F;
+    let minute = (p >> 23) & 0x3F;
+    let ms = (p >> 7) & 0xFFFF;
+    let tz = (p & 0x7F) as i64;
+    if year < 0 {
+        write!(buf, "-{:04}", -year)?;
+    } else {
+        write!(buf, "{year:04}")?;
+    }
+    write!(buf, "-{month:02}-{day:02}")?;
+    if !date_only {
+        write!(buf, "T{hour:02}:{minute:02}:{:02}", ms / 1000)?;
+        let frac = ms % 1000;
+        if frac != 0 {
+            let mut f = [b'0'; 3];
+            f[0] = b'0' + (frac / 100) as u8;
+            f[1] = b'0' + ((frac / 10) % 10) as u8;
+            f[2] = b'0' + (frac % 10) as u8;
+            let mut end = 3;
+            while end > 0 && f[end - 1] == b'0' {
+                end -= 1;
+            }
+            buf.write_str(".")?;
+            buf.write_str(std::str::from_utf8(&f[..end]).expect("ASCII digits"))?;
+        }
+    }
+    if tz != 0 {
+        let off = (tz - 64) * 15;
+        if off == 0 {
+            buf.write_str("Z")?;
+        } else {
+            let a = off.abs();
+            write!(
+                buf,
+                "{}{:02}:{:02}",
+                if off < 0 { '-' } else { '+' },
+                a / 60,
+                a % 60
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Invoke `f` with a stack-borrowed [`TermRef`] for an inline literal or blank-node [`Id`]
+/// without heap allocation. Returns `None` for non-inline tags.
+#[inline]
+pub(super) fn with_inline_term_ref<R>(id: Id, f: impl FnOnce(TermRef<'_>) -> R) -> Option<R> {
+    let mut buf = StackBuf::<96>::new();
+    let term = match id.tag() {
+        Tag::Bool => TermRef::Literal(LiteralRef::new_typed_literal(
+            if id.as_bool() { "true" } else { "false" },
+            xsd::BOOLEAN,
+        )),
+        Tag::Int => {
+            write!(buf, "{}", id.as_i64()).ok()?;
+            TermRef::Literal(LiteralRef::new_typed_literal(buf.as_str(), xsd::INTEGER))
+        }
+        Tag::Double => {
+            write!(buf, "{}", oxsdatatypes::Double::from(id.as_f64())).ok()?;
+            TermRef::Literal(LiteralRef::new_typed_literal(buf.as_str(), xsd::DOUBLE))
+        }
+        Tag::Decimal => {
+            write!(buf, "{}", crate::id::unpack_decimal(id.payload())).ok()?;
+            TermRef::Literal(LiteralRef::new_typed_literal(buf.as_str(), xsd::DECIMAL))
+        }
+        Tag::DateTime => {
+            fmt_packed_date_time(&mut buf, id.payload(), false).ok()?;
+            TermRef::Literal(LiteralRef::new_typed_literal(buf.as_str(), xsd::DATE_TIME))
+        }
+        Tag::Date => {
+            fmt_packed_date_time(&mut buf, id.payload(), true).ok()?;
+            TermRef::Literal(LiteralRef::new_typed_literal(buf.as_str(), xsd::DATE))
+        }
+        Tag::BNode => {
+            let p = id.payload();
+            if p & Id::LOCAL_BNODE_BIT != 0 {
+                write!(buf, "q{:x}", p & !Id::LOCAL_BNODE_BIT).ok()?;
+            } else {
+                write!(buf, "b{p:x}").ok()?;
+            }
+            TermRef::BlankNode(BlankNodeRef::new_unchecked(buf.as_str()))
+        }
+        _ => return None,
+    };
+    Some(f(term))
+}
+
+#[inline]
+fn write_cell<F: TermFormatter>(
+    cache: &mut FormatCache<'_>,
+    out: &mut impl Write,
+    cell: &CellView<'_>,
+) -> Result<()> {
+    match cell {
+        CellView::Cached(span) => out.write_all(cache.slice(*span)),
+        CellView::Wire { id, bytes } => cache.write_preformatted(out, *id, bytes),
+        CellView::RawKey { id, key } => cache.write_raw_key::<F>(out, *id, key),
+        CellView::Inline(id) => cache.write_inline::<F>(out, *id),
+        CellView::Term { id, term } => cache.write_term::<F>(out, *id, term.as_ref().as_ref()),
+    }
+}
+
+#[inline]
+fn write_cell_readonly<F: TermFormatter>(
+    cache: &FormatCache<'_>,
+    out: &mut impl Write,
+    cell: &CellView<'_>,
+) -> Result<()> {
+    match cell {
+        CellView::Cached(span) => out.write_all(cache.slice(*span)),
+        CellView::Wire { bytes, .. } => out.write_all(bytes),
+        CellView::RawKey { key, .. } => {
+            if let Some(term) = text_key_as_term_ref(key) {
+                F::write_term(out, term)
+            } else {
+                Ok(())
+            }
+        }
+        CellView::Inline(id) => match with_inline_term_ref(*id, |term| F::write_term(out, term)) {
+            Some(res) => res,
+            None => Ok(()),
+        },
+        CellView::Term { term, .. } => F::write_term(out, term.as_ref().as_ref()),
+    }
+}
 
 struct TsvFmt;
 impl TermFormatter for TsvFmt {
@@ -132,6 +382,7 @@ impl<'a> Tsv<'a> {
                     }
                 }
             }
+            #[cfg(test)]
             RowView::Sparse(terms) => {
                 // the entries ascend by column, so the tabs before a cell are its column
                 // less the tabs already written
@@ -146,13 +397,16 @@ impl<'a> Tsv<'a> {
                 let mut tabs = 0;
                 for (c, cell) in *cells {
                     separators_to(out, TABS, &mut tabs, *c)?;
-                    match cell {
-                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
-                        CellView::Term { id, term } => {
-                            self.cache
-                                .write_term::<TsvFmt>(out, *id, term.as_ref().as_ref())?;
-                        }
-                    }
+                    write_cell::<TsvFmt>(&mut self.cache, out, cell)?;
+                }
+                separators_to(out, TABS, &mut tabs, width.saturating_sub(1))?;
+            }
+            RowView::ScratchCells { cells, raw_keys } => {
+                let mut tabs = 0;
+                for (c, cell) in *cells {
+                    separators_to(out, TABS, &mut tabs, *c)?;
+                    let view = cell.as_cell_view(raw_keys);
+                    write_cell::<TsvFmt>(&mut self.cache, out, &view)?;
                 }
                 separators_to(out, TABS, &mut tabs, width.saturating_sub(1))?;
             }
@@ -177,6 +431,7 @@ impl<'a> Tsv<'a> {
                     }
                 }
             }
+            #[cfg(test)]
             RowView::Sparse(terms) => {
                 let mut tabs = 0;
                 for (c, term) in *terms {
@@ -189,10 +444,16 @@ impl<'a> Tsv<'a> {
                 let mut tabs = 0;
                 for (c, cell) in *cells {
                     separators_to(out, TABS, &mut tabs, *c)?;
-                    match cell {
-                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
-                        CellView::Term { term, .. } => tsv_term(out, term.as_ref().as_ref())?,
-                    }
+                    write_cell_readonly::<TsvFmt>(&self.cache, out, cell)?;
+                }
+                separators_to(out, TABS, &mut tabs, width.saturating_sub(1))?;
+            }
+            RowView::ScratchCells { cells, raw_keys } => {
+                let mut tabs = 0;
+                for (c, cell) in *cells {
+                    separators_to(out, TABS, &mut tabs, *c)?;
+                    let view = cell.as_cell_view(raw_keys);
+                    write_cell_readonly::<TsvFmt>(&self.cache, out, &view)?;
                 }
                 separators_to(out, TABS, &mut tabs, width.saturating_sub(1))?;
             }
@@ -277,6 +538,7 @@ impl<'a> Csv<'a> {
                     }
                 }
             }
+            #[cfg(test)]
             RowView::Sparse(terms) => {
                 let mut commas = 0;
                 for (c, term) in *terms {
@@ -289,13 +551,16 @@ impl<'a> Csv<'a> {
                 let mut commas = 0;
                 for (c, cell) in *cells {
                     separators_to(out, COMMAS, &mut commas, *c)?;
-                    match cell {
-                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
-                        CellView::Term { id, term } => {
-                            self.cache
-                                .write_term::<CsvFmt>(out, *id, term.as_ref().as_ref())?;
-                        }
-                    }
+                    write_cell::<CsvFmt>(&mut self.cache, out, cell)?;
+                }
+                separators_to(out, COMMAS, &mut commas, width.saturating_sub(1))?;
+            }
+            RowView::ScratchCells { cells, raw_keys } => {
+                let mut commas = 0;
+                for (c, cell) in *cells {
+                    separators_to(out, COMMAS, &mut commas, *c)?;
+                    let view = cell.as_cell_view(raw_keys);
+                    write_cell::<CsvFmt>(&mut self.cache, out, &view)?;
                 }
                 separators_to(out, COMMAS, &mut commas, width.saturating_sub(1))?;
             }
@@ -320,6 +585,7 @@ impl<'a> Csv<'a> {
                     }
                 }
             }
+            #[cfg(test)]
             RowView::Sparse(terms) => {
                 let mut commas = 0;
                 for (c, term) in *terms {
@@ -332,10 +598,16 @@ impl<'a> Csv<'a> {
                 let mut commas = 0;
                 for (c, cell) in *cells {
                     separators_to(out, COMMAS, &mut commas, *c)?;
-                    match cell {
-                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
-                        CellView::Term { term, .. } => csv_term(out, term.as_ref().as_ref())?,
-                    }
+                    write_cell_readonly::<CsvFmt>(&self.cache, out, cell)?;
+                }
+                separators_to(out, COMMAS, &mut commas, width.saturating_sub(1))?;
+            }
+            RowView::ScratchCells { cells, raw_keys } => {
+                let mut commas = 0;
+                for (c, cell) in *cells {
+                    separators_to(out, COMMAS, &mut commas, *c)?;
+                    let view = cell.as_cell_view(raw_keys);
+                    write_cell_readonly::<CsvFmt>(&self.cache, out, &view)?;
                 }
                 separators_to(out, COMMAS, &mut commas, width.saturating_sub(1))?;
             }
@@ -488,6 +760,7 @@ impl<'a> Json<'a> {
                     }
                 }
             }
+            #[cfg(test)]
             RowView::Sparse(terms) => {
                 for (c, term) in *terms {
                     self.cell(out, &mut comma, *c, term.as_ref().as_ref())?;
@@ -499,13 +772,17 @@ impl<'a> Json<'a> {
                         out.write_all(b",")?;
                     }
                     out.write_all(&self.keys[*c])?;
-                    match cell {
-                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
-                        CellView::Term { id, term } => {
-                            self.cache
-                                .write_term::<JsonFmt>(out, *id, term.as_ref().as_ref())?;
-                        }
+                    write_cell::<JsonFmt>(&mut self.cache, out, cell)?;
+                }
+            }
+            RowView::ScratchCells { cells, raw_keys } => {
+                for (c, cell) in *cells {
+                    if std::mem::replace(&mut comma, true) {
+                        out.write_all(b",")?;
                     }
+                    out.write_all(&self.keys[*c])?;
+                    let view = cell.as_cell_view(raw_keys);
+                    write_cell::<JsonFmt>(&mut self.cache, out, &view)?;
                 }
             }
         }
@@ -528,6 +805,7 @@ impl<'a> Json<'a> {
                     }
                 }
             }
+            #[cfg(test)]
             RowView::Sparse(terms) => {
                 for (c, term) in *terms {
                     self.cell(out, &mut comma, *c, term.as_ref().as_ref())?;
@@ -539,10 +817,17 @@ impl<'a> Json<'a> {
                         out.write_all(b",")?;
                     }
                     out.write_all(&self.keys[*c])?;
-                    match cell {
-                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
-                        CellView::Term { term, .. } => json_term(out, term.as_ref().as_ref())?,
+                    write_cell_readonly::<JsonFmt>(&self.cache, out, cell)?;
+                }
+            }
+            RowView::ScratchCells { cells, raw_keys } => {
+                for (c, cell) in *cells {
+                    if std::mem::replace(&mut comma, true) {
+                        out.write_all(b",")?;
                     }
+                    out.write_all(&self.keys[*c])?;
+                    let view = cell.as_cell_view(raw_keys);
+                    write_cell_readonly::<JsonFmt>(&self.cache, out, &view)?;
                 }
             }
         }
@@ -1000,6 +1285,7 @@ impl<'a> Xml<'a> {
                     }
                 }
             }
+            #[cfg(test)]
             RowView::Sparse(terms) => {
                 for (c, term) in *terms {
                     self.cell(out, *c, term.as_ref().as_ref())?;
@@ -1008,13 +1294,15 @@ impl<'a> Xml<'a> {
             RowView::Cells(cells) => {
                 for (c, cell) in *cells {
                     out.write_all(&self.tags[*c])?;
-                    match cell {
-                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
-                        CellView::Term { id, term } => {
-                            self.cache
-                                .write_term::<XmlFmt>(out, *id, term.as_ref().as_ref())?;
-                        }
-                    }
+                    write_cell::<XmlFmt>(&mut self.cache, out, cell)?;
+                    out.write_all(b"</binding>")?;
+                }
+            }
+            RowView::ScratchCells { cells, raw_keys } => {
+                for (c, cell) in *cells {
+                    out.write_all(&self.tags[*c])?;
+                    let view = cell.as_cell_view(raw_keys);
+                    write_cell::<XmlFmt>(&mut self.cache, out, &view)?;
                     out.write_all(b"</binding>")?;
                 }
             }
@@ -1032,6 +1320,7 @@ impl<'a> Xml<'a> {
                     }
                 }
             }
+            #[cfg(test)]
             RowView::Sparse(terms) => {
                 for (c, term) in *terms {
                     self.cell(out, *c, term.as_ref().as_ref())?;
@@ -1040,10 +1329,15 @@ impl<'a> Xml<'a> {
             RowView::Cells(cells) => {
                 for (c, cell) in *cells {
                     out.write_all(&self.tags[*c])?;
-                    match cell {
-                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
-                        CellView::Term { term, .. } => xml_term(out, term.as_ref().as_ref())?,
-                    }
+                    write_cell_readonly::<XmlFmt>(&self.cache, out, cell)?;
+                    out.write_all(b"</binding>")?;
+                }
+            }
+            RowView::ScratchCells { cells, raw_keys } => {
+                for (c, cell) in *cells {
+                    out.write_all(&self.tags[*c])?;
+                    let view = cell.as_cell_view(raw_keys);
+                    write_cell_readonly::<XmlFmt>(&self.cache, out, &view)?;
                     out.write_all(b"</binding>")?;
                 }
             }

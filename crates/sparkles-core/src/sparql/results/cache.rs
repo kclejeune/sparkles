@@ -382,6 +382,61 @@ impl<'a> FormatCache<'a> {
         }
     }
 
+    /// Write already-formatted, bnode-free wire bytes for `id` to `out`, populating the
+    /// cache if eligible and within budget without re-encoding.
+    #[inline]
+    pub(super) fn write_preformatted(
+        &mut self,
+        out: &mut impl Write,
+        id: Id,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        if !is_cacheable_id(id) {
+            return out.write_all(bytes);
+        }
+        if let Some(&span) = self.map.get(&id) {
+            #[cfg(test)]
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return out.write_all(self.slice(span));
+        }
+        #[cfg(test)]
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        if self.map_sealed || bytes.len() > self.limits.max_entry_bytes {
+            return out.write_all(bytes);
+        }
+        self.insert_preformatted(id, bytes);
+        out.write_all(bytes)
+    }
+
+    /// Format a checked [`crate::id::TextKey`] vocabulary byte slice directly into `out`
+    /// (and the cache when eligible) without allocating an owned `Term`.
+    #[inline]
+    pub(super) fn write_raw_key<F: TermFormatter>(
+        &mut self,
+        out: &mut impl Write,
+        id: Id,
+        key: &[u8],
+    ) -> io::Result<()> {
+        let Some(term) = super::encode::text_key_as_term_ref(key) else {
+            return Ok(());
+        };
+        self.write_term::<F>(out, id, term)
+    }
+
+    /// Format an inline literal or blank-node [`Id`] directly into `out` (and the cache
+    /// when eligible) using a stack buffer without allocating an owned `Term`.
+    #[inline]
+    pub(super) fn write_inline<F: TermFormatter>(
+        &mut self,
+        out: &mut impl Write,
+        id: Id,
+    ) -> io::Result<()> {
+        match super::encode::with_inline_term_ref(id, |term| self.write_term::<F>(out, id, term)) {
+            Some(res) => res,
+            None => Ok(()),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn stats(&self) -> CacheStats {
         CacheStats {
@@ -638,6 +693,27 @@ impl<'a> FormatCache<'a> {
         };
         self.map.insert(id, span);
         Some(span)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_preformatted(&mut self, id: Id, bytes: &[u8]) {
+        if !self.ensure_map_room() {
+            return;
+        }
+        if self.arena.capacity() - self.arena.len() < bytes.len() {
+            self.grow_arena(bytes.len());
+        }
+        let start = self.arena.len();
+        if self.arena.capacity() - start < bytes.len() {
+            return;
+        }
+        self.arena.extend_from_slice(bytes);
+        let span = CachedSpan {
+            start: start as u32,
+            len: bytes.len() as u32,
+        };
+        self.map.insert(id, span);
     }
 }
 

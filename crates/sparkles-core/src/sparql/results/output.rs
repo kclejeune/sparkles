@@ -2,8 +2,10 @@
 //! ownership and large parallel chunks are separate, still-gated migrations.
 use super::QueryResult;
 use super::cache::FormatCache;
-use super::source::CellView;
-use crate::error::Result;
+use super::encode::is_inline_direct_id;
+use super::source::{RowView, ScratchCell};
+use crate::error::{Error, Result};
+use crate::id::Tag;
 use crate::sparql::ctx::RowCredit;
 use oxrdf::Term;
 use std::borrow::Cow;
@@ -11,12 +13,14 @@ use std::borrow::Cow;
 /// One writer's reused row. Each decode first drops the previous row's terms, so the
 /// credit's high-water mark bounds what the writer holds at any time.
 pub(super) struct ScratchRow<'a> {
-    // Rust destroys fields in declaration order: free all strings and nested terms
-    // before their actual query/parent credit can notify a returning owner.
+    // Rust destroys fields in declaration order: free all strings, key buffers and
+    // nested terms before their actual query/parent credit can notify a returning owner.
     pub(super) terms: Vec<Option<Term>>,
-    pub(super) cells: Vec<(usize, CellView<'static>)>,
-    // The reused reconstruction buffer is freed before the credit that admitted it.
+    pub(super) cells: Vec<(usize, ScratchCell<'static>)>,
+    // Reused reconstruction and flat raw-key buffers freed before `keys` credit.
     key: Vec<u8>,
+    raw_keys: Vec<u8>,
+    key_reserved: u64,
     credit: RowCredit<'a>,
     keys: RowCredit<'a>,
     r: &'a QueryResult,
@@ -33,6 +37,8 @@ impl<'a> ScratchRow<'a> {
             terms: Vec::with_capacity(width),
             cells: Vec::new(),
             key: Vec::new(),
+            raw_keys: Vec::new(),
+            key_reserved: 0,
             credit,
             keys: RowCredit::new(&r.inner.ctx),
             r,
@@ -49,6 +55,8 @@ impl<'a> ScratchRow<'a> {
             terms: Vec::new(),
             cells: Vec::with_capacity(width),
             key: Vec::new(),
+            raw_keys: Vec::new(),
+            key_reserved: 0,
             credit,
             keys: RowCredit::new(&r.inner.ctx),
             r,
@@ -64,7 +72,7 @@ impl<'a> ScratchRow<'a> {
 
     fn cell_slots(r: &QueryResult, width: usize) -> Result<u64> {
         width
-            .checked_mul(std::mem::size_of::<(usize, CellView<'static>)>())
+            .checked_mul(std::mem::size_of::<(usize, ScratchCell<'static>)>())
             .and_then(|n| u64::try_from(n).ok())
             .ok_or_else(|| r.inner.ctx.memory_exceeded(u64::MAX))
     }
@@ -95,16 +103,18 @@ impl<'a> ScratchRow<'a> {
         Ok(&self.terms)
     }
 
-    /// Resolve row `index` against `cache`, skipping decoding for cache hits and decoding
-    /// misses and non-cacheable IDs under the row's credit before any byte is written.
+    /// Resolve row `index` against `cache`, skipping decoding for cache hits, keeping
+    /// eligible base-vocabulary keys and inline IDs without allocating owned `Term`s,
+    /// and falling back to owned `Term` decoding for complex/delta/local/invalid keys.
     pub(super) fn load_cached(
         &mut self,
         index: usize,
         cache: &FormatCache<'_>,
-    ) -> Result<&[(usize, CellView<'static>)]> {
+    ) -> Result<RowView<'_>> {
         let r = self.r;
         r.inner.ctx.check_memory_failure()?;
         self.cells.clear();
+        self.raw_keys.clear();
         self.credit.reset();
         let width = r.inner.table.width();
         self.credit.add(Self::cell_slots(r, width)?)?;
@@ -117,8 +127,65 @@ impl<'a> ScratchRow<'a> {
                 continue;
             }
             if let Some(span) = cache.get_span(id) {
-                self.cells.push((c, CellView::Cached(span)));
+                self.cells.push((c, ScratchCell::Cached(span)));
                 continue;
+            }
+            if is_inline_direct_id(id) {
+                self.cells.push((c, ScratchCell::Inline(id)));
+                continue;
+            }
+            if id.tag() == Tag::Vocab {
+                let key_need = std::cell::Cell::new(self.key_reserved);
+                let raw_cap = std::cell::Cell::new(self.raw_keys.capacity() as u64);
+                let mut pushed_raw = false;
+                let mut missing = false;
+                let found = r.inner.ctx.snap.generation.vocab.get_with_checked_in(
+                    id.payload(),
+                    &mut self.key,
+                    |need| {
+                        let k = (need as u64).saturating_mul(2);
+                        let next_key = key_need.get().max(k);
+                        key_need.set(next_key);
+                        self.keys.reserve(next_key.saturating_add(raw_cap.get()))
+                    },
+                    |key_bytes| -> Result<()> {
+                        if crate::id::TextKey::parse(key_bytes).is_some()
+                            && let Ok(start) = u32::try_from(self.raw_keys.len())
+                            && let Ok(len) = u32::try_from(key_bytes.len())
+                        {
+                            let needed = self.raw_keys.len().saturating_add(key_bytes.len());
+                            if needed > self.raw_keys.capacity() {
+                                let next_cap = needed
+                                    .max(self.raw_keys.capacity().saturating_mul(2))
+                                    .max(256);
+                                // Admit old + new capacity overlap during reallocation.
+                                let peak = key_need
+                                    .get()
+                                    .saturating_add(raw_cap.get())
+                                    .saturating_add(next_cap as u64);
+                                self.keys.reserve(peak)?;
+                                self.raw_keys
+                                    .try_reserve_exact(next_cap - self.raw_keys.len())
+                                    .map_err(|_| {
+                                        Error::invalid("scratch key buffer allocation failed")
+                                    })?;
+                                raw_cap.set(self.raw_keys.capacity() as u64);
+                            }
+                            self.raw_keys.extend_from_slice(key_bytes);
+                            self.cells.push((c, ScratchCell::RawKey { id, start, len }));
+                            pushed_raw = true;
+                        }
+                        Ok(())
+                    },
+                )?;
+                self.key_reserved = key_need.get();
+                match found {
+                    Some(res) => res?,
+                    None => missing = true,
+                }
+                if pushed_raw || missing {
+                    continue;
+                }
             }
             r.inner
                 .ctx
@@ -126,7 +193,7 @@ impl<'a> ScratchRow<'a> {
                     if let Some(term) = term {
                         self.cells.push((
                             c,
-                            CellView::Term {
+                            ScratchCell::Term {
                                 id,
                                 term: Cow::Owned(term),
                             },
@@ -140,7 +207,10 @@ impl<'a> ScratchRow<'a> {
             index,
         ));
         r.inner.ctx.check_memory_failure()?;
-        Ok(&self.cells)
+        Ok(RowView::ScratchCells {
+            cells: &self.cells,
+            raw_keys: &self.raw_keys,
+        })
     }
 
     /// Decode one row into its own scratch.
