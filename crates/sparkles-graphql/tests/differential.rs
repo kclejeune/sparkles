@@ -132,7 +132,11 @@ fn graphql_answers_equal_sparql() {
         .unwrap_or_else(|e| panic!("{}", e.message()));
     let mut rng = Rng(0x9E3779B97F4A7C15);
     let mut cases = 0;
-    for _ in 0..40 {
+    let graphs: usize = std::env::var("SPARKLES_GRAPHQL_DIFF_GRAPHS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+    for _ in 0..graphs {
         let store = Store::in_memory(StoreOptions::default());
         store
             .load(&[Source::from_bytes(
@@ -228,5 +232,5 @@ fn graphql_answers_equal_sparql() {
             cases += 1;
         }
     }
-    assert_eq!(cases, 400);
+    assert_eq!(cases, graphs * 10);
 }

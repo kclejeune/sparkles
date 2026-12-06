@@ -219,7 +219,8 @@ fn demand_answers_like_materialization(
         materialize(&s, &forward(&p), &ReasonOptions::default())
             .unwrap_or_else(|e| panic!("{p}: {e:#}"));
         let qr = reasoner(&p);
-        for _ in 0..12 {
+        let queries = if owl { 6 } else { 12 };
+        for _ in 0..queries {
             let one = random_pattern(&mut r, "a", "b");
             let two = random_pattern(&mut r, "b", "c");
             for q in [

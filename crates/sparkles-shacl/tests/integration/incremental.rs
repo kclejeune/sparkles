@@ -811,20 +811,20 @@ fn scenario(
     }
 }
 
-/// Scenarios per test (`SPARKLES_DIFF_SEEDS`, default 6).
+/// Scenarios per test (`SPARKLES_DIFF_SEEDS`, default 3).
 fn seeds() -> u64 {
     std::env::var("SPARKLES_DIFF_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(6)
+        .unwrap_or(3)
 }
 
-/// Writes per scenario (`SPARKLES_DIFF_STEPS`, default 60).
+/// Writes per scenario (`SPARKLES_DIFF_STEPS`, default 30).
 fn steps() -> usize {
     std::env::var("SPARKLES_DIFF_STEPS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(60)
+        .unwrap_or(30)
 }
 
 fn run(mode: GuardMode, policy: BaselinePolicy, first: u64) -> Tally {

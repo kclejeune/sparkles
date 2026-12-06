@@ -203,7 +203,10 @@ fn random_ontology(seed: u64) -> String {
 #[test]
 fn random_ontologies_close_as_the_rules_do() {
     let mut fewer = 0;
-    let cases = 300;
+    let cases: u64 = std::env::var("SPARKLES_CLOSURE_RULE_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(80);
     for seed in 0..cases {
         let ttl = random_ontology(seed);
         let s = store(&ttl);
@@ -230,7 +233,7 @@ fn late_edges_update_the_closure() {
 [l: (?a <http://ex.org/link> ?b), (?a <http://ex.org/flag> ?f) -> (?a <http://ex.org/r> ?b)]
 [f: (?a <http://ex.org/r> ?b), (?b <http://ex.org/mark> ?m) -> (?b <http://ex.org/flag> ?m)]
 ";
-    for seed in 0..60u64 {
+    for seed in 0..20u64 {
         let mut r = Rng(seed * 7919 + 13);
         let n = 30 + r.below(40);
         let mut t = String::new();

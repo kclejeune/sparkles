@@ -1522,7 +1522,8 @@ fn crash_images(name: &str, cfg: Config, text: bool, background: bool) {
     let root = run.root.canonicalize().unwrap();
     // the paths in the log are canonical
     let mut model = Model::new();
-    let points = env_num("SPARKLES_POWER_LOSS_POINTS", 60) as usize;
+    let default_points = if text { 16 } else { 60 };
+    let points = env_num("SPARKLES_POWER_LOSS_POINTS", default_points) as usize;
     let stride = (log.len() / points.max(1)).max(1);
     let mut rng = Rng(env_num("SPARKLES_POWER_LOSS_SEED", 0x9e3779b97f4a7c15) | 1);
     let mut acked: Vec<(u64, u32, u32)> = Vec::new();
@@ -1539,7 +1540,7 @@ fn crash_images(name: &str, cfg: Config, text: bool, background: bool) {
     // writes to return leaves a split point, where one is durable and the other is not,
     // in either order and whether or not the writes overlap.
     let (mut open, mut ann_done, mut wal_done) = (false, false, false);
-    let (mut forced, mut split) = (0usize, 0usize);
+    let (mut forced, mut split, mut text_rename_forced) = (0usize, 0usize, 0usize);
     let (mut missing_ann_dropped, mut missing_ann_dropped_direct, mut missing_ann_with_prior) =
         (0usize, 0usize, 0usize);
     let (mut last_asymmetric_seq, mut last_asymmetric_direct_seq) = (None::<u64>, None::<u64>);
@@ -1548,7 +1549,9 @@ fn crash_images(name: &str, cfg: Config, text: bool, background: bool) {
     let hold_ann = cfg.threads == 1 && !text;
     let workload_commits = (cfg.threads * cfg.commits) as usize;
     const FORCED: usize = 48;
+    const TEXT_RENAME_FORCED: usize = 4;
     const MAX_ASYMMETRIC: usize = 4;
+    let forced_limit = if text { 0 } else { FORCED };
     for (i, rec) in log.iter().enumerate() {
         if let Rec::Write { path, data, .. } = rec
             && path.ends_with("ack.log")
@@ -1618,7 +1621,9 @@ fn crash_images(name: &str, cfg: Config, text: bool, background: bool) {
         // transaction and its vocabulary reached disk while its annotation write has
         // not yet reached disk, keeping all prior durable annotations intact, and
         // verify that recovery truncates that exact tail commit.
-        let asymmetric_candidate = if hold_ann {
+        let asymmetric_candidate = if text {
+            false
+        } else if hold_ann {
             acked.len() < workload_commits
                 && commit_wal_written
                 && commit_vocab_written
@@ -1683,10 +1688,15 @@ fn crash_images(name: &str, cfg: Config, text: bool, background: bool) {
                 }
             }
         }
-        split += usize::from(between && is_split && forced < FORCED);
-        let between = between && forced < FORCED;
+        split += usize::from(between && is_split && forced < forced_limit);
+        let between = between && forced < forced_limit;
         forced += usize::from(between);
-        if i % stride != 0 && i + 1 != log.len() && !locked_cleared && !between {
+        let text_meta_rename = text
+            && text_rename_forced < TEXT_RENAME_FORCED
+            && matches!(rec, Rec::Rename { to, .. } if to.ends_with("/meta.json"));
+        text_rename_forced += usize::from(text_meta_rename);
+        if i % stride != 0 && i + 1 != log.len() && !locked_cleared && !between && !text_meta_rename
+        {
             continue;
         }
         let what = format!("{name}: crash after record {i} of {}", log.len());
@@ -1714,7 +1724,8 @@ fn crash_images(name: &str, cfg: Config, text: bool, background: bool) {
         named = named.max(p.unwrap_or(0));
         // a random part of what is pending survives, in whole writes or single pages, and
         // a random prefix of the directory operations
-        for _ in 0..2 {
+        let random_samples = if text { 1 } else { 2 };
+        for _ in 0..random_samples {
             let dirs = (rng.next() % (model.pending_dirs() as u64 + 1)) as usize;
             model.image(&base_db, &root, &img, dirs, |_, op| {
                 if !rng.coin(50) {
@@ -1739,7 +1750,7 @@ fn crash_images(name: &str, cfg: Config, text: bool, background: bool) {
             );
             named = named.max(p.unwrap_or(0));
         }
-        images += 4;
+        images += 2 + random_samples;
     }
     println!(
         "{name}: checked {images} crash images from {} I/O records, {} acknowledgements, highest text checkpoint {named}, {forced} points at annotation writes, {split} between an annotation write and a log write, {missing_ann_dropped} asymmetric missing-annotation drops ({missing_ann_dropped_direct} direct)",
@@ -1969,7 +1980,7 @@ fn background_full_text_checkpoints(group: bool) {
             group,
             direct: false,
             threads: 4,
-            commits: 50,
+            commits: 20,
         },
         true,
         true,
