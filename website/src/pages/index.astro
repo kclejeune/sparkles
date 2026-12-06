@@ -74,7 +74,7 @@ const results = [
   },
   {
     value: "239 q/s",
-    label: "star-join throughput, 16 clients",
+    label: "Star-join throughput, 16 clients",
     detail: "QLever 90, Fluree 22, Fuseki 12, Oxigraph 1.7",
     report: "/benchmarks/#sparql-queries",
   },
@@ -96,31 +96,31 @@ const pillars = [
   {
     icon: "ph:plugs-connected",
     title: "Fuseki protocols and Jena APIs",
-    body: "The server speaks the SPARQL Protocol, the Graph Store Protocol and Fuseki's /$/ admin API, and the JVM binding is a Jena DatasetGraph for Model, RIOT and Txn code.",
+    body: "The server implements the SPARQL Protocol, the Graph Store Protocol and Fuseki's /$/ admin API. The JVM binding exposes a Jena DatasetGraph for Model, RIOT and Txn code.",
     href: "/server/",
   },
   {
     icon: "ph:tree-structure",
     title: "Reasoning and validation",
-    body: "Incremental RDFS, OWL 2 RL, Jena rules and Datalog, a concurrent OWL 2 EL classifier, and SHACL 1.2 and ShEx 2.2 as on-demand checks or write-time guards.",
+    body: "Incremental materialization covers RDFS, OWL 2 RL, Jena rules and Datalog beside a concurrent OWL 2 EL classifier. SHACL 1.2 and ShEx 2.2 run on demand or as write-time guards.",
     href: "/reasoning/",
   },
   {
     icon: "ph:magnifying-glass",
     title: "Full-text, vector and GeoSPARQL search",
-    body: "BM25 text:query, HNSW vector indexes with embeddings on write, hybrid rank fusion and indexed GeoSPARQL 1.1 joins all run inside ordinary SPARQL patterns.",
+    body: "BM25 text:query, HNSW vector indexes with embeddings on write, hybrid rank fusion and indexed GeoSPARQL 1.1 joins all run inside SPARQL queries.",
     href: "/search/",
   },
   {
     icon: "ph:git-branch",
     title: "Incremental views, time travel and branches",
-    body: "Every write is a numbered, durable commit. Read any retained state, stream change feeds, maintain live query results and merge branches with conflict checks.",
+    body: "Every write creates a numbered, durable commit. Queries read any retained revision, change feeds stream commit diffs, incremental views stay current and branches merge with conflict checks.",
     href: "/storage/#versioning-and-history",
   },
   {
     icon: "ph:code",
     title: "Embedded in Rust, Python, JVM and Node.js",
-    body: "The engine is a synchronous Rust library. The same planner and storage run in process from Python, Java or Kotlin through Jena, and Node.js or TypeScript.",
+    body: "The core engine is a synchronous Rust library. Python, JVM (Java and Kotlin through Jena) and Node.js bindings run the same planner and storage in process.",
     href: "/integrations/",
   },
 ];
@@ -166,12 +166,12 @@ const surfaces = [
               Experimental · built from source · Apache-2.0
             </a>
             <h1 class="sp-title mt-6 text-foreground">
-              The RDF database with <span class="sp-gradient"><span class="whitespace-nowrap">QLever-style</span> speed</span> and Fuseki's protocols
+              A Rust RDF database with <span class="sp-gradient"><span class="whitespace-nowrap">QLever-style</span> indexes</span> and Fuseki's protocols
             </h1>
             <p class="mt-6 max-w-xl text-[1.0625rem] leading-relaxed text-muted-foreground">
-              Sparkles is a Rust RDF 1.2 and SPARQL 1.2 store. It answers queries from compressed columnar
-              indexes, keeps Apache Jena and Fuseki compatibility, and runs the same engine as a server, a CLI or
-              a library in Rust, Python, the JVM and Node.js.
+              Sparkles implements RDF 1.2 and SPARQL 1.2 on compressed columnar indexes, keeps Apache Jena and
+              Fuseki compatibility, and runs as a server, a CLI or an embedded library in Rust, Python, the JVM and
+              Node.js.
             </p>
             <div class="mt-8 flex flex-wrap items-center gap-3">
               <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>
@@ -210,7 +210,7 @@ const surfaces = [
         <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
           <div class="flex flex-wrap items-end justify-between gap-4">
             <div>
-              <p class="sp-eyebrow">Measured, not claimed</p>
+              <p class="sp-eyebrow">Benchmarks</p>
               <h2 id="results-heading" class="sp-h2 mt-2">Published results against Jena, QLever, Fluree and Oxigraph</h2>
             </div>
             <a href={href("/benchmarks/#where-sparkles-loses")} class="sp-link text-sm">
@@ -228,8 +228,8 @@ const surfaces = [
           </dl>
           <p class="mt-4 max-w-3xl text-[0.8125rem] leading-relaxed text-muted-foreground">
             Reference runs use an Intel Core i5-13500 with 16 GiB of RAM and an NVMe SSD. Each engine runs alone
-            with result caches disabled, and answers are checked before timing. Each figure belongs to its linked
-            report's dataset, build and timing contract.
+            with result caches disabled, and answers are checked before timing. Each linked report documents the
+            dataset, build configuration and timing rules for its numbers.
           </p>
         </div>
       </section>
@@ -237,8 +237,8 @@ const surfaces = [
       {/* ---- Capability cards ---- */}
       <section aria-labelledby="capabilities-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
-          <p class="sp-eyebrow">One engine</p>
-          <h2 id="capabilities-heading" class="sp-h2 mt-2 max-w-2xl">Standards, speed and versioned data in a single store</h2>
+          <p class="sp-eyebrow">Capabilities</p>
+          <h2 id="capabilities-heading" class="sp-h2 mt-2 max-w-2xl">Querying, reasoning, search and versioned storage in one engine</h2>
           <div class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {pillars.map((p) => (
               <a
@@ -263,7 +263,7 @@ const surfaces = [
       <section aria-labelledby="conformance-heading" class="border-b border-border bg-muted">
         <div class="mx-auto grid max-w-6xl gap-12 px-4 py-16 sm:px-6 lg:grid-cols-2">
           <div>
-            <p class="sp-eyebrow">Standards first</p>
+            <p class="sp-eyebrow">Conformance</p>
             <h2 id="conformance-heading" class="sp-h2 mt-2">Every W3C SPARQL and SHACL test passes</h2>
             <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
               Sparkles runs the W3C suites in its own harness under both eager and streaming execution, and a
@@ -283,11 +283,11 @@ const surfaces = [
             </a>
           </div>
           <div>
-            <p class="sp-eyebrow">Every deployment shape</p>
-            <h2 class="sp-h2 mt-2">Same planner, same storage, same answers</h2>
+            <p class="sp-eyebrow">Interfaces</p>
+            <h2 class="sp-h2 mt-2">One core engine across server, CLI and bindings</h2>
             <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
               The core engine has no HTTP dependency. The Fuseki-compatible server, the CLI, the embedded web UI
-              and every language binding call the same public API, so a query plans and answers the same way
+              and every language binding call the same public API, so a query plans and evaluates identically
               everywhere it runs.
             </p>
             <ul class="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
