@@ -173,12 +173,7 @@ unsafe fn read_prefix(env: Env, array: jbyteArray, len: jint) -> FfiResult<Input
             ));
         }
         let n = len as usize;
-        let failed = || {
-            FfiError::new(
-                ErrorKind::Malformed,
-                "a byte array could not be read",
-            )
-        };
+        let failed = || FfiError::new(ErrorKind::Malformed, "a byte array could not be read");
         if n <= STACK_INPUT {
             let mut b = [0u8; STACK_INPUT];
             (f.GetByteArrayRegion)(env, array, 0, len, b.as_mut_ptr() as *mut jbyte);
@@ -561,7 +556,6 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     })
 }
 
-
 // SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsRead(
@@ -581,7 +575,6 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         t.contains_bytes(&pattern)
     })
 }
-
 
 /// The number of quads that match a pattern, the first `len` bytes of `pattern`.
 // SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
@@ -718,7 +711,6 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     })
 }
 
-
 // SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_findRead(
@@ -744,7 +736,6 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         unsafe { find_result(env, r, out) }
     })
 }
-
 
 fn cursor_next_with_limit(
     env: Env,
@@ -2113,8 +2104,7 @@ mod tests {
                     panic!("no row count fits the batch")
                 };
                 u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize == r
-                    && u16::from_le_bytes(b[at + 4..at + 6].try_into().unwrap()) as usize
-                        == cols
+                    && u16::from_le_bytes(b[at + 4..at + 6].try_into().unwrap()) as usize == cols
             })
             .unwrap()
     }
@@ -2141,7 +2131,9 @@ mod tests {
     fn execute_timed_and_query_batches_through_jni() {
         let ds = loaded(20);
         let text = "SELECT ?s ?o WHERE { ?s <http://e/p> ?o } ORDER BY ?s";
-        let reference = ds.prepare_query(text.into(), query_opts_for_test()).unwrap();
+        let reference = ds
+            .prepare_query(text.into(), query_opts_for_test())
+            .unwrap();
         let expected = reference.execute_with_timed(2, false).unwrap();
         let mut expected_batches = vec![expected.execution.batch.clone()];
         loop {
@@ -2153,7 +2145,9 @@ mod tests {
         }
 
         let mut h = mock_jni::Harness::new();
-        let q = ds.prepare_query(text.into(), query_opts_for_test()).unwrap();
+        let q = ds
+            .prepare_query(text.into(), query_opts_for_test())
+            .unwrap();
         let qh = handle(q);
         let out = h.set_long_array(8, false);
         let vars = h.object_array();
@@ -2181,13 +2175,14 @@ mod tests {
 
         let out2 = h.set_long_array(2, false);
         loop {
-            let b = Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_queryNextBatchTimed(
-                h.env(),
-                null_mut(),
-                qh,
-                3,
-                out2,
-            );
+            let b =
+                Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_queryNextBatchTimed(
+                    h.env(),
+                    null_mut(),
+                    qh,
+                    3,
+                    out2,
+                );
             assert!(!b.is_null(), "{:?}", h.take_thrown_error());
             batches.push(h.bytes_of(b));
             let o = h.long_out();
@@ -2197,10 +2192,7 @@ mod tests {
             }
         }
         assert_eq!(batches, expected_batches);
-        assert_eq!(
-            batches.iter().map(|b| batch_rows(b, 2)).sum::<usize>(),
-            20
-        );
+        assert_eq!(batches.iter().map(|b| batch_rows(b, 2)).sum::<usize>(), 20);
 
         // an ASK has no variables and leaves `vars` alone
         let ask = handle(
@@ -2299,7 +2291,11 @@ mod tests {
         for i in 0..64 {
             batch.push(OP_ADD);
             batch.push(DEFAULT_GRAPH);
-            for t in [iri(&format!("s{}", i % 8)), iri("p"), Literal::from(i).into()] {
+            for t in [
+                iri(&format!("s{}", i % 8)),
+                iri("p"),
+                Literal::from(i).into(),
+            ] {
                 write_term(&mut batch, &t, &|_| None);
             }
         }

@@ -251,25 +251,48 @@ internal fun encodePattern(g: Node?, s: Node?, p: Node?, o: Node?): ByteArray {
     return w.buf.toByteArray()
 }
 
-/** Each thread's writer of the pattern of a `contains`, `count` or `find`. */
-private val PATTERN: ThreadLocal<TermWriter> = ThreadLocal.withInitial { TermWriter(ByteBuf(128), repeats = false) }
+/** Each thread's cached writer for the pattern of a `contains`, `count` or `find`. */
+private val PATTERN: ThreadLocal<TermWriter?> = ThreadLocal()
+
+private const val MAX_RETAINED_PATTERN_BYTES = 64 * 1024
 
 /**
- * Encode one quad pattern as [encodePattern] does into this thread's pattern buffer, and
- * pass its array and length to `call`, which must be done with them before it returns.
- * The calls through JNI then read the pattern without a copy on the Kotlin side.
+ * Encode one quad pattern as [encodePattern] does into a leased thread-local pattern
+ * buffer, and pass its array and length to `call`, which must be done with them before
+ * it returns. Reentrant calls receive a fresh writer so nested probes cannot clobber an
+ * outer pattern, and oversized buffers are released when the call ends.
  */
 internal inline fun <R> withPattern(g: Node?, s: Node?, p: Node?, o: Node?, call: (ByteArray, Int) -> R): R {
-    val w = patternWriter()
-    w.graph(g)
-    w.slot(s)
-    w.slot(p)
-    w.slot(o)
-    return call(w.buf.array, w.buf.size)
+    val leased = borrowPatternWriter()
+    val w = leased ?: TermWriter(ByteBuf(128), repeats = false)
+    try {
+        w.graph(g)
+        w.slot(s)
+        w.slot(p)
+        w.slot(o)
+        return call(w.buf.array, w.buf.size)
+    } finally {
+        if (leased != null || w.buf.array.size <= MAX_RETAINED_PATTERN_BYTES) {
+            returnPatternWriter(w)
+        }
+    }
 }
 
 @PublishedApi
-internal fun patternWriter(): TermWriter = PATTERN.get().also { it.reset() }
+internal fun borrowPatternWriter(): TermWriter? {
+    val w = PATTERN.get() ?: return null
+    PATTERN.set(null)
+    w.reset()
+    return w
+}
+
+@PublishedApi
+internal fun returnPatternWriter(w: TermWriter) {
+    if (w.buf.array.size <= MAX_RETAINED_PATTERN_BYTES && PATTERN.get() == null) {
+        w.reset()
+        PATTERN.set(w)
+    }
+}
 
 /**
  * Writes the patterns of a batch of probes one after another, each as [encodePattern]

@@ -86,7 +86,12 @@ public object SparklesJni {
     private val VARS: ThreadLocal<Array<Any?>> = ThreadLocal.withInitial { arrayOfNulls(1) }
 
     /** The first `len` bytes of `bytes`, for the UniFFI calls, which take a whole array. */
-    private fun exact(bytes: ByteArray, len: Int): ByteArray = if (len == bytes.size) bytes else bytes.copyOf(len)
+    private fun exact(bytes: ByteArray, len: Int): ByteArray {
+        if (len < 0 || len > bytes.size) {
+            throw FfiException.InvalidInput("prefix length $len out of bounds for array of size ${bytes.size}")
+        }
+        return if (len == bytes.size) bytes else bytes.copyOf(len)
+    }
 
     private fun load(): Boolean {
         // the library UniFFI loaded, which NativeLoader names before the first call
