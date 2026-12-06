@@ -6889,7 +6889,13 @@ fn count_half_join(
 /// The rows of `l` that `keep` marks, in order, with its sort order.
 fn kept_rows(ctx: &Ctx, l: &Table, keep: &[bool]) -> Result<Table> {
     let n = keep.iter().filter(|k| **k).count();
+    if n == 0 {
+        return Ok(Table::empty(l.vars.clone()));
+    }
     ctx.check_output(n, l.width())?;
+    if n == l.len() {
+        return Ok(l.clone());
+    }
     let mut t = Table::new(l.vars.clone());
     for (column, source) in t.cols.iter_mut().zip(&l.cols) {
         column.reserve_exact(n);

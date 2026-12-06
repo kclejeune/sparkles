@@ -354,6 +354,28 @@ fn q4_distinct_semi_join_pushdown() {
         &snap,
         "SELECT DISTINCT ?s WHERE { { ?s ex:p ?o . ?s ex:q ?w } UNION { ?s ex:r ?z . ?s ex:p ?o2 } }",
     );
+
+    // When both join inputs cover the projected variable (?s), SemiJoin drives from the
+    // smaller estimated-row side (ex:r has 10 rows vs ex:p's 60 rows) even when the
+    // larger side appears first in the query.
+    let r = check_diff(
+        &snap,
+        "SELECT (COUNT(*) AS ?n) WHERE { { SELECT DISTINCT ?s WHERE { ?s ex:p ?k . ?s ex:r ?v } } }",
+    );
+    fn find_op<'a>(p: &'a PlanInfo, op: &str) -> Option<&'a PlanInfo> {
+        if p.operator == op {
+            return Some(p);
+        }
+        p.children.iter().find_map(|c| find_op(c, op))
+    }
+    let semi = find_op(r.plan(), "SemiJoin").expect("expected SemiJoin under DISTINCT");
+    assert!(
+        semi.children[0].estimated_rows <= semi.children[1].estimated_rows,
+        "SemiJoin should drive from the smaller side: left={} right={}\n{:#?}",
+        semi.children[0].estimated_rows,
+        semi.children[1].estimated_rows,
+        semi
+    );
 }
 
 #[test]

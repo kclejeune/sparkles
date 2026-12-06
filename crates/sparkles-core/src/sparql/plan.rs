@@ -9354,10 +9354,16 @@ fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) 
             node.sorted = node.children[0].sorted.clone();
         }
         Kind::Join { .. } if node.children.len() == 2 => {
+            let live_sorted: Vec<VarId> = node
+                .sorted
+                .iter()
+                .take_while(|v| live.contains(v))
+                .copied()
+                .collect();
             let right_ok = {
                 let (l, r) = (&node.children[0], &node.children[1]);
                 !super::join::inequality::node_observable(ctx, r)
-                    && (node.sorted.is_empty() || l.sorted.starts_with(&node.sorted))
+                    && l.sorted.starts_with(&live_sorted)
                     && live
                         .iter()
                         .filter(|v| node.vars.contains(v))
@@ -9367,10 +9373,10 @@ fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) 
                         .filter(|v| r.vars.contains(v))
                         .all(|v| l.certain.contains(v))
             };
-            let left_ok = !right_ok && {
+            let left_ok = {
                 let (l, r) = (&node.children[0], &node.children[1]);
                 !super::join::inequality::node_observable(ctx, l)
-                    && (node.sorted.is_empty() || r.sorted.starts_with(&node.sorted))
+                    && r.sorted.starts_with(&live_sorted)
                     && live
                         .iter()
                         .filter(|v| node.vars.contains(v))
@@ -9381,7 +9387,8 @@ fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) 
                         .all(|v| r.certain.contains(v))
             };
             if right_ok || left_ok {
-                if left_ok {
+                let swap = left_ok && (!right_ok || node.children[1].est < node.children[0].est);
+                if swap {
                     node.children.swap(0, 1);
                 }
                 let shared: Vec<VarId> = node.children[0]
