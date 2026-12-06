@@ -68,13 +68,19 @@ covers these in detail.
 
 Full-text, vector and spatial indexes, materialized inferences and incremental views are
 derived from the quads and maintained after commits. They are configured per dataset, and
-each facility has its own freshness rule. A query reads one snapshot of the quads, and the
-full-text, vector and spatial indexes answer for that snapshot. Materialized inferences
+each facility has its own freshness rule. A query reads one snapshot of the quads, and
+when the full-text, vector and spatial indexes can answer it, they answer for that
+snapshot. Full-text search is not available at every readable commit. A retained commit in
+the live generation is searchable within the adjustment budget, and a commit in an older
+generation only through a named snapshot created with `text: true`, as
+[full-text search](search/README.md#full-text-search) describes. Materialized inferences
 are stored results of the last reasoning run instead. After a supporting triple is deleted,
 a query can still read the old entailment until reasoning runs again, either by hand or
 through automatic reasoning. Sparkles reports this rather than hiding it. A query or
 validation that reads stale inferences carries a `Sparkles-Inferences` header such as
-`stale; commits-since=3`, and `GET /$/reason/{ds}` reports the same status.
+`stale; commits-since=3`, computed for the commit the query reads.
+`GET /$/reason/{ds}` reports the status of the live dataset at its head, so a query at an
+older commit can carry a stale header while the endpoint reports the head as fresh.
 [Derived data](ARCHITECTURE.md#derived-data-search-schema-and-inference) explains how each
 one follows the commits.
 

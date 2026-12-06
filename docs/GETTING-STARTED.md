@@ -141,7 +141,7 @@ Without authentication configured, any reachable caller can read, write, and adm
 datasets. Sparkles refuses to listen on a non-loopback address without authentication
 unless configured to allow an open network.
 
-Before exposing a server beyond loopback:
+Complete these steps before exposing a server beyond loopback.
 
 1. **Configure authentication and grants.** Choose Basic credentials, Bearer tokens, OIDC,
    or trusted proxy assertions, and scope grants by dataset, named graph, or endpoint. A
