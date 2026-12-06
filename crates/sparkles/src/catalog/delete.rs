@@ -6277,4 +6277,240 @@ mod tests {
         assert!(!dir.path().join(INTENT_FILE).exists());
         assert!(kept_entries(dir.path()).is_empty());
     }
+
+    /// The databases entries other than the live roots `live`: kept, trash and other
+    /// leftovers of a delete.
+    fn leftovers(dir: &Path, live: &[&str]) -> Vec<String> {
+        let mut out: Vec<_> = std::fs::read_dir(dir.join("databases"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| !live.contains(&n.as_str()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// A deleted persistent dataset's name can be created again at once, with or
+    /// without full-text search on either side, and the new dataset is empty and opens
+    /// again after the catalog reopens.
+    #[test]
+    fn deleted_name_is_created_again_with_fresh_state() {
+        let texts: &[(bool, bool)] = if cfg!(feature = "text") {
+            &[(false, false), (true, true), (true, false), (false, true)]
+        } else {
+            &[(false, false)]
+        };
+        for &(before, after) in texts {
+            let dir = tempfile::tempdir().unwrap();
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            let old = cat.create("ds", &Default::default()).unwrap();
+            #[cfg(feature = "text")]
+            if before {
+                old.indexes().text().enable(Default::default()).unwrap();
+            }
+            old.update(
+                "INSERT DATA { <urn:old> <http://www.w3.org/2000/01/rdf-schema#label> \"fox\" }",
+            )
+            .unwrap();
+            let old_id = old.dataset_id();
+            drop(old);
+            assert!(cat.delete("ds").unwrap());
+            assert!(cat.closed().is_empty());
+
+            let new = cat.create("ds", &Default::default()).unwrap();
+            assert_ne!(new.dataset_id(), old_id);
+            assert_eq!(new.len(), 0);
+            assert!(!new.indexes().text().enabled());
+            #[cfg(feature = "text")]
+            if after {
+                new.indexes().text().enable(Default::default()).unwrap();
+            }
+            let new_id = new.dataset_id();
+            drop(new);
+            drop(cat);
+            assert_eq!(leftovers(dir.path(), &["ds"]), Vec::<String>::new());
+
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            assert!(cat.refused().is_empty());
+            let ds = cat.get("ds").unwrap();
+            assert_eq!(ds.dataset_id(), new_id);
+            assert_eq!(ds.len(), 0);
+            assert_eq!(ds.indexes().text().enabled(), after, "{before} {after}");
+        }
+    }
+
+    /// A dataset that stays registered and closed because it does not open can be
+    /// deleted, which frees its name for a new dataset. Before the fix, the delete found
+    /// no open dataset and the create was refused as "registered but closed".
+    #[test]
+    fn refused_dataset_is_deleted_and_its_name_created_again() {
+        for lose_dir in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            let old = cat.create("ds", &Default::default()).unwrap();
+            old.update("INSERT DATA { <urn:old> <urn:p> 1 }").unwrap();
+            drop(old);
+            drop(cat);
+            let root = dir.path().join("databases/ds");
+            if lose_dir {
+                std::fs::remove_dir_all(&root).unwrap();
+            } else {
+                std::fs::remove_file(root.join("CURRENT")).unwrap();
+            }
+
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            assert_eq!(cat.refusal("ds").unwrap().kind, "missing");
+            let refused = cat
+                .create("ds", &Default::default())
+                .err()
+                .expect("refused");
+            assert!(
+                refused.to_string().contains("registered but closed"),
+                "{refused}"
+            );
+            assert!(cat.delete("ds").unwrap(), "lose_dir={lose_dir}");
+            assert!(cat.refusal("ds").is_none());
+            assert!(cat.closed().is_empty());
+            assert!(!root.exists());
+            assert!(read_registry(dir.path()).unwrap().datasets.is_empty());
+            assert!(!dir.path().join(INTENT_FILE).exists());
+            // the name is free, and a second delete finds nothing
+            assert!(!cat.delete("ds").unwrap());
+            let new = cat.create("ds", &Default::default()).unwrap();
+            assert_eq!(new.len(), 0);
+            let new_id = new.dataset_id();
+            drop(new);
+            drop(cat);
+            assert_eq!(leftovers(dir.path(), &["ds"]), Vec::<String>::new());
+
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            assert!(cat.refused().is_empty());
+            assert_eq!(cat.get("ds").unwrap().dataset_id(), new_id);
+        }
+    }
+
+    /// A refused dataset whose `dataset.json` does not verify its registered identity is
+    /// not deleted, and nothing on disk changes.
+    #[test]
+    fn refused_dataset_with_unverifiable_root_is_not_deleted() {
+        for replacement in [
+            &b"not json"[..],
+            br#"{"id":"00000000-0000-0000-0000-000000000001"}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            drop(cat.create("ds", &Default::default()).unwrap());
+            drop(cat);
+            let root = dir.path().join("databases/ds");
+            std::fs::remove_file(root.join("CURRENT")).unwrap();
+            std::fs::write(root.join("dataset.json"), replacement).unwrap();
+            let config = std::fs::read(dir.path().join(super::super::CONFIG_FILE)).unwrap();
+
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            let refusal = cat.refusal("ds").unwrap();
+            let error = cat.delete("ds").unwrap_err();
+            assert!(matches!(error, Error::Conflict(_)), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot be deleted while it is closed"),
+                "{error}"
+            );
+            assert_eq!(cat.refusal("ds"), Some(refusal));
+            assert_eq!(
+                std::fs::read(root.join("dataset.json")).unwrap(),
+                replacement
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join(super::super::CONFIG_FILE)).unwrap(),
+                config
+            );
+            assert!(!dir.path().join(INTENT_FILE).exists());
+            assert_eq!(leftovers(dir.path(), &["ds"]), Vec::<String>::new());
+        }
+    }
+
+    /// A delete of a refused dataset that fails before its registry commit leaves the
+    /// dataset registered, closed and refused as before, with its root in place.
+    #[test]
+    fn failed_delete_of_refused_dataset_keeps_it_refused() {
+        use super::super::{DELETE_BEFORE_MOVE, DELETE_FAIL, DELETE_SAVE_BEFORE_REPLACE};
+        for failure in [1 << DELETE_BEFORE_MOVE, 1 << DELETE_SAVE_BEFORE_REPLACE] {
+            let dir = tempfile::tempdir().unwrap();
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            let old = cat.create("ds", &Default::default()).unwrap();
+            let id = old.dataset_id();
+            drop(old);
+            drop(cat);
+            let root = dir.path().join("databases/ds");
+            std::fs::remove_file(root.join("CURRENT")).unwrap();
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            let refusal = cat.refusal("ds").unwrap();
+
+            DELETE_FAIL.set(failure);
+            let result = cat.delete("ds");
+            DELETE_FAIL.set(0);
+            assert!(result.is_err(), "failure={failure}");
+            assert_eq!(cat.refusal("ds"), Some(refusal));
+            assert_eq!(cat.closed(), vec!["ds".to_string()]);
+            assert_eq!(cat.closed_id("ds"), Some(id));
+            assert!(root.join("dataset.json").exists());
+            assert!(kept_entries(dir.path()).is_empty());
+            assert!(!dir.path().join(INTENT_FILE).exists());
+            assert_eq!(read_registry(dir.path()).unwrap().datasets[0].id, Some(id));
+            assert!(cat.create("ds", &Default::default()).is_err());
+            // it can be deleted once the failure is gone
+            assert!(cat.delete("ds").unwrap());
+            assert!(!root.exists());
+            cat.create("ds", &Default::default()).unwrap();
+        }
+    }
+
+    /// A dataset that a failed delete leaves closed for recovery is not deleted again
+    /// or recreated until the catalog reopens and recovers it.
+    #[test]
+    fn dataset_closed_for_recovery_still_requires_reopen() {
+        use super::super::{DELETE_FAIL, DELETE_ROLLBACK_MOVE, DELETE_STAGE_SYNC};
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let old = cat.create("ds", &Default::default()).unwrap();
+        old.update("INSERT DATA { <urn:old> <urn:p> 1 }").unwrap();
+        let id = old.dataset_id();
+        drop(old);
+        DELETE_FAIL.set((1 << DELETE_STAGE_SYNC) | (1 << DELETE_ROLLBACK_MOVE));
+        let result = cat.delete("ds");
+        DELETE_FAIL.set(0);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("requires recovery"),
+            "a failed rollback keeps the dataset closed"
+        );
+        assert_eq!(cat.refusal("ds").unwrap().kind, "recovery");
+        for error in [
+            cat.create("ds", &Default::default())
+                .err()
+                .expect("refused"),
+            cat.delete("ds").unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("is registered but closed; reopen the catalog to recover it"),
+                "{error}"
+            );
+        }
+        drop(cat);
+
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let ds = cat
+            .get("ds")
+            .expect("recovery reopens the original dataset");
+        assert_eq!(ds.dataset_id(), id);
+        assert_eq!(ds.len(), 1);
+        drop(ds);
+        assert!(cat.delete("ds").unwrap());
+        assert_eq!(cat.create("ds", &Default::default()).unwrap().len(), 0);
+    }
 }

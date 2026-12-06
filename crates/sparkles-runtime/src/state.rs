@@ -2138,7 +2138,8 @@ impl AppState {
         let mut identity = cached
             .as_ref()
             .map(|ds| ds.store.dataset_id())
-            .or_else(|| self.catalog.info(name).map(|info| info.id));
+            .or_else(|| self.catalog.info(name).map(|info| info.id))
+            .or_else(|| self.catalog.closed_id(name));
         if let Some(ds) = cached.as_ref() {
             self.metrics.refresh_leaving(
                 name,

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Deleting a dataset that failed to open
+
+`DELETE /$/datasets/{ds}` and `Catalog::delete` now delete a persistent dataset that the
+catalog keeps registered and closed because it failed to open, through the same staged,
+journaled delete as an open dataset. Before, the delete answered `404` and a create
+under the same name failed with "is registered but closed; reopen the catalog to recover
+it" after every restart. A delete that fails before its registry commit leaves the dataset
+refused as before, and a dataset closed for recovery still needs a restart.
+
 ### Asynchronous read replicas (F10 Phase 2a)
 
 Sparkles adds single-dataset asynchronous read replicas on `main` under

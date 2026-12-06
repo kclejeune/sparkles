@@ -183,6 +183,20 @@ async fn the_listener_answers_while_a_slow_dataset_opens_and_a_bad_one_degrades_
     });
     let (s, _, r) = fetch(&c, ask("slow")).await;
     assert_eq!(s, StatusCode::OK, "{r}");
+    // once startup is over, a failed dataset may be deleted, but not one whose root
+    // cannot be verified against its registration
+    let r = c
+        .delete(format!("{base}/$/datasets/bad"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains("cannot be deleted while it is closed"),
+        "{text}"
+    );
+    assert!(st.catalog.refusal("bad").is_some());
     // a dataset that failed leaves the server degraded and not ready
     let (s, _, r) = fetch(&c, format!("{base}/$/ready")).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{r}");
