@@ -909,7 +909,7 @@ impl Runtime {
             let pool = self.opts.read().views_memory;
             // the names of each cell's views in catalog order, grouped by a second walk
             // only when some cell has a view to suspend
-            let mut groups: Option<FxHashMap<u64, Vec<String>>> = None;
+            let mut groups: Option<FxHashMap<u64, Vec<(String, u64)>>> = None;
             for (cell, bytes) in cells {
                 let total = state.saturating_add(self.published_views.load(Ordering::Relaxed));
                 let pooled_over = pool.is_some_and(|p| total > p);
@@ -922,10 +922,13 @@ impl Runtime {
                 let groups = groups.get_or_insert_with(|| {
                     #[cfg(test)]
                     self.budget_scans.fetch_add(1, Ordering::Relaxed);
-                    let mut groups: FxHashMap<u64, Vec<String>> = FxHashMap::default();
+                    let mut groups: FxHashMap<u64, Vec<(String, u64)>> = FxHashMap::default();
                     for (name, entry) in &reg.views {
                         if let Some(c) = entry.cell.as_ref() {
-                            groups.entry(c.key).or_default().push(name.clone());
+                            groups
+                                .entry(c.key)
+                                .or_default()
+                                .push((name.clone(), entry.def.memory_bytes));
                         }
                     }
                     groups
@@ -935,15 +938,12 @@ impl Runtime {
                 };
                 // Decide every view of the cell before suspending any, in catalog order,
                 // and keep the others for a later entry of the same cell.
-                let (names, keep): (Vec<String>, Vec<String>) =
-                    std::mem::take(group).into_iter().partition(|n| {
-                        reg.views.get(n).is_some_and(|e| {
-                            e.cell.as_ref().is_some_and(|c| c.key == cell.key)
-                                && (*bytes > e.def.memory_bytes || pooled_over)
-                        })
-                    });
+                let (names, keep): (Vec<(String, u64)>, Vec<(String, u64)>) =
+                    std::mem::take(group)
+                        .into_iter()
+                        .partition(|(_, limit)| *bytes > *limit || pooled_over);
                 *group = keep;
-                for n in names {
+                for (n, _) in names {
                     let e = reg.views.get_mut(&n).expect("listed");
                     let why = if *bytes > e.def.memory_bytes {
                         format!(
