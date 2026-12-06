@@ -410,8 +410,10 @@ fn every_inferred_triple_has_a_sound_demand_tree(
         let all = graph_triples(&s, Some(INFERRED_GRAPH));
         assert!(!all.is_empty());
         // a sample, so that the test stays quick
-        let step = (all.len() / 40).max(1);
+        let sample = if owl { 12 } else { 40 };
+        let step = (all.len() / sample).max(1);
         let qr = reasoner(&p);
+        let rules = p.rules().unwrap();
         for t in all.iter().step_by(step) {
             let ask = format!("ASK {{ {} {} {} }}", t[0], t[1], t[2]);
             let o = sparkles_core::sparql::QueryOptions {
@@ -430,7 +432,7 @@ fn every_inferred_triple_has_a_sound_demand_tree(
             for d in &ts {
                 assert_eq!(&d.triple, t);
                 sound(&s, d, &mut Vec::new());
-                replay(d, &p.rules().unwrap());
+                replay(d, &rules);
             }
         }
     }

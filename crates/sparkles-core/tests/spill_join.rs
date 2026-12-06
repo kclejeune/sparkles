@@ -395,7 +395,12 @@ const HEAVY_MEMORY: u64 = 320 << 10;
 /// OPTIONAL. Each part is its own test, with its own store and spill directory, so that
 /// the three run in parallel.
 fn heavy_key_part(part: usize) {
-    let s = store(3_000, true);
+    let (n, heavy_count, budget) = if part == 0 {
+        (1_500, 1_350, 224 << 10)
+    } else {
+        (3_000, 2_700, HEAVY_MEMORY)
+    };
+    let s = store(n, true);
     let properties: &[&str] = if part == 0 { &["p", "q"] } else { &[] };
     for property in properties {
         let all = format!("SELECT ?s {{ ?s <urn:{property}> ?k }}");
@@ -404,13 +409,13 @@ fn heavy_key_part(part: usize) {
             query(s.snapshot(), &all, &Default::default())
                 .unwrap()
                 .len(),
-            3_000
+            n
         );
         assert_eq!(
             query(s.snapshot(), &heavy, &Default::default())
                 .unwrap()
                 .len(),
-            2_700
+            heavy_count
         );
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -420,15 +425,55 @@ fn heavy_key_part(part: usize) {
                  ?b <urn:x2> ?x2 . ?b <urn:x3> ?x3";
     if part == 0 {
         let q = format!("SELECT ?a ?b {{ ?a <urn:v> ?v . ?a <urn:p> ?k . {right} }}");
-        let expected = eager(&s, &q);
-        assert!(expected.len() > 4_000_000);
-        let spilled = run(&s, &q, HEAVY_MEMORY, Some(spill.clone()), 100).unwrap();
-        assert!(spilled.peak <= HEAVY_MEMORY, "peak {}", spilled.peak);
-        assert_eq!(sorted(spilled.rows), expected);
+        let parse_pair = |row: &[Option<oxrdf::Term>]| -> (u32, u32) {
+            let id = |t: &Option<oxrdf::Term>, prefix: &str| -> u32 {
+                let Some(oxrdf::Term::NamedNode(n)) = t else {
+                    panic!("expected IRI with prefix {prefix}, got {t:?}");
+                };
+                n.as_str()
+                    .strip_prefix(prefix)
+                    .unwrap_or_else(|| panic!("unexpected IRI {}", n.as_str()))
+                    .parse()
+                    .unwrap()
+            };
+            (id(&row[0], "urn:a:"), id(&row[1], "urn:b:"))
+        };
+        let mut expected: Vec<(u32, u32)> = query(s.snapshot(), &q, &Default::default())
+            .unwrap()
+            .rows()
+            .unwrap()
+            .into_iter()
+            .map(|r| parse_pair(r.values()))
+            .collect();
+        expected.sort_unstable();
+        assert!(expected.len() > 1_500_000, "got {}", expected.len());
+        let opts = QueryOptions {
+            max_memory_bytes: Some(budget),
+            spill: Some(spill.clone()),
+            ..Default::default()
+        };
+        let cursor = CursorOptions {
+            batch_rows: 100,
+            fallback: FallbackPolicy::RejectMaterialization,
+            ..Default::default()
+        };
+        let mut c = select_cursor(s.snapshot(), &q, &opts, &cursor).unwrap();
+        let mut got = Vec::with_capacity(expected.len());
+        while let Some(b) = c.next_batch().unwrap() {
+            assert!(b.len() <= 100);
+            for i in 0..b.len() {
+                got.push(parse_pair(b.row(i).unwrap().values()));
+            }
+        }
+        assert_eq!(c.status(), CursorStatus::Complete);
+        let peak = c.stats().mem_peak_bytes;
+        let plan = c.plan_json().unwrap();
+        assert!(peak <= budget, "peak {peak}");
+        got.sort_unstable();
+        assert_eq!(got, expected);
         assert!(
-            counter(&spilled.plan, "spillChunks").is_some_and(|c| c > 1),
-            "{}",
-            spilled.plan
+            counter(&plan, "spillChunks").is_some_and(|c| c > 1),
+            "{plan}"
         );
     }
     for (i, q) in [

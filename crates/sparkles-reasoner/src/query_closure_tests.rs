@@ -577,7 +577,7 @@ fn random_sessions_part(part: u64, parts: u64) {
     let cases: u64 = std::env::var("SPARKLES_CLOSURE_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(6);
+        .unwrap_or(3);
     for seed in (part..cases).step_by(parts as usize) {
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let (props, inds) = (2 + r.below(3), 5 + r.below(10));

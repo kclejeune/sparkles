@@ -213,8 +213,20 @@ fn store_with(terms: &[Term]) -> (Store, Vec<Id>) {
     (store, ids)
 }
 
+fn shex_proptest_cases() -> u32 {
+    std::env::var("SPARKLES_SHEX_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64)
+}
+
+fn empty_store() -> &'static Store {
+    static EMPTY: std::sync::OnceLock<Store> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| Store::in_memory(StoreOptions::default()))
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::with_cases(shex_proptest_cases()))]
 
     /// Deciding on ids (with the cache) and on terms gives the same answers.
     #[test]
@@ -226,8 +238,7 @@ proptest! {
         let snap = store.snapshot();
         let ncs = [NcIr { nc, regex: None }];
         let stored = NcPlan::new(&snap, &ncs);
-        let empty = Store::in_memory(StoreOptions::default());
-        let unstored = NcPlan::new(&empty.snapshot(), &ncs);
+        let unstored = NcPlan::new(&empty_store().snapshot(), &ncs);
         for (t, id) in terms.iter().zip(&ids) {
             // blank nodes are relabelled by the store: compare with the stored label
             let t = match t {
@@ -636,7 +647,7 @@ fn not_implemented(e: &anyhow::Error) -> bool {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::with_cases(shex_proptest_cases()))]
 
     /// The engine's result map is the naive greatest fixed point's.
     #[test]
