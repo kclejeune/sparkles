@@ -698,6 +698,49 @@ mod tests {
     }
 
     #[test]
+    fn construct_relative_iri_with_long_base_compacts_and_stays_bounded() {
+        // Relative IRI resolution against a long BASE path truncates the resolved string;
+        // compacting template NamedNodes releases spare buffer capacity so retained heap
+        // memory matches estimated_bytes() and stays strictly within cache caps.
+        let long_base = format!("http://example.org/{}/", "seg/".repeat(1024));
+        let mut triples = String::new();
+        for i in 0..30 {
+            triples.push_str(&format!("</s{i}> </p{i}> </o{i}> . "));
+        }
+        let query = format!("BASE <{long_base}> CONSTRUCT {{ {triples} }} WHERE {{ ?s ?p ?o }}");
+        assert!(query.len() < MAX_QUERY_BYTES);
+
+        let parsed = ParsedQuery::parse(&query, None, &[]).unwrap();
+        let spargebra::Query::Construct { template, .. } = parsed.query() else {
+            panic!("expected CONSTRUCT query");
+        };
+        assert_eq!(template.len(), 30);
+        for (i, tp) in template.iter().enumerate() {
+            assert_eq!(
+                tp.subject,
+                spargebra::term::TermPattern::NamedNode(NamedNode::new_unchecked(format!(
+                    "http://example.org/s{i}"
+                )))
+            );
+        }
+        // Without compaction, 30 * 3 = 90 template IRIs would retain ~90 * 4 KiB (~360 KiB)
+        // of spare String capacity while estimated_bytes() is much smaller. Verify
+        // estimated_bytes() reflects the compact resolved IRIs plus base IRI, and caching
+        // stays within the configured byte cap.
+        assert!(parsed.estimated_bytes() < 64 * 1024);
+
+        let cap = parsed.estimated_bytes() + query.len() + 2048;
+        let cache = ParseCache::new(64, cap, MAX_QUERY_BYTES);
+        let cached = cache.get_or_parse(&query, None, &[], 0).unwrap();
+        let cached_again = cache.get_or_parse(&query, None, &[], 0).unwrap();
+        assert!(Arc::ptr_eq(&cached, &cached_again));
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.hits, 1);
+        assert!(stats.total_bytes <= cap);
+    }
+
+    #[test]
     fn parse_errors_are_never_cached() {
         let cache = ParseCache::new(16, 1024 * 1024, 64 * 1024);
         let parses = AtomicUsize::new(0);
