@@ -1,0 +1,486 @@
+---
+/**
+ * The product landing page at `/`. The docs collection has no root index.mdx,
+ * so this route owns `/`; it shares BaseLayout (head, theme, search, agent
+ * directive) and Header with the docs pages. Every figure on this page comes
+ * from the published benchmark reports in the repository's docs/BENCHMARKS.md
+ * and docs/benchmarks/, and each one links to its report.
+ */
+import BaseLayout from "../layouts/BaseLayout.astro";
+import Header from "../components/Header.astro";
+import Render from "../components/Render.astro";
+import Logo from "../components/Logo.astro";
+import { LinkButton } from "../components/ui/link-button";
+import { Tabs, TabItem } from "../components/ui/tabs";
+import Code from "../components/ui/code/Code.astro";
+import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
+import { config } from "virtual:nimbus/config";
+import { withBase } from "@cloudflare/nimbus-docs/runtime";
+
+export const prerender = true;
+
+const href = (path: string) => withBase(path, import.meta.env.BASE_URL);
+const repo = config.github ?? "https://github.com/kclejeune/sparkles";
+
+const quickstart = {
+  cli: `# Build the server and CLI from source
+cargo build --release -p sparkles-server
+export PATH="$PWD/target/release:$PATH"
+
+# Load a Turtle file and query it
+sparkles load --loc ./books books.ttl
+sparkles query --loc ./books --results csv \\
+  'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'`,
+  server: `# Serve it with Fuseki's protocols on :3030
+sparkles serve --data ./data --loc books=./books
+
+# Any SPARQL 1.1 client works
+curl -fsS localhost:3030/books/sparql \\
+  -H 'Accept: text/csv' \\
+  --data-urlencode 'query=ASK { ?s ?p ?o }'`,
+  rust: `use sparkles::Dataset;
+
+let ds = Dataset::open("mydb")?;  // or ::memory()
+ds.load_file("data.ttl.gz")?;     // bulk load
+
+let q = "SELECT ?s ?o { ?s ?p ?o } LIMIT 10";
+for row in &ds.select(q)? {
+    println!("{}", row.get("o").unwrap());
+}`,
+  python: `from sparkles import Dataset
+
+ds = Dataset("mydb")      # Dataset() is in memory
+ds.load(path="data.ttl.gz")
+
+rows = ds.query("SELECT * { ?s ?p ?o } LIMIT 10")
+for row in rows:
+    print(row["s"], row["o"])`,
+};
+
+// Representative published results. Each figure keeps its report's dataset,
+// build and timing contract; the reports record the full method.
+const results = [
+  {
+    label: "Bulk load · 10.5M triples",
+    direction: "Lower is better",
+    headline: "3.67 s",
+    report: "/benchmarks/#loading-and-durable-writes",
+    bars: [
+      { engine: "Sparkles", value: 3.67, display: "3.67 s", highlight: true },
+      { engine: "QLever", value: 9.35, display: "9.35 s" },
+      { engine: "Oxigraph", value: 18.22, display: "18.22 s" },
+      { engine: "TDB2", value: 45.7, display: "45.70 s" },
+    ],
+  },
+  {
+    label: "WatDiv geomean · 20 templates",
+    direction: "Lower is better",
+    headline: "4.63 ms",
+    report: "/benchmarks/#sparql-queries",
+    bars: [
+      { engine: "Sparkles", value: 4.63, display: "4.63 ms", highlight: true },
+      { engine: "Fluree", value: 6.97, display: "6.97 ms" },
+      { engine: "Fuseki", value: 13.6, display: "13.6 ms" },
+      { engine: "QLever", value: 17.9, display: "17.9 ms" },
+    ],
+  },
+  {
+    label: "Star-join throughput · 16 clients, 10.5M",
+    direction: "Higher is better",
+    headline: "239 q/s",
+    report: "/benchmarks/synthetic/#synthetic-suite",
+    bars: [
+      { engine: "Sparkles", value: 239, display: "239 q/s", highlight: true },
+      { engine: "QLever", value: 90, display: "90 q/s" },
+      { engine: "Fluree", value: 22, display: "22 q/s" },
+      { engine: "Fuseki", value: 12, display: "12 q/s" },
+      { engine: "Oxigraph", value: 1.7, display: "1.7 q/s" },
+    ],
+  },
+  {
+    label: "English DBpedia load · 1.24B triples",
+    direction: "Lower is better",
+    headline: "480 s",
+    report: "/benchmarks/#loading-and-durable-writes",
+    bars: [
+      { engine: "Sparkles", value: 480, display: "480 s", highlight: true },
+      { engine: "QLever", value: 1674, display: "1,674 s" },
+      { engine: "Fluree", value: 2919, display: "2,919 s" },
+    ],
+  },
+];
+
+const pillars = [
+  {
+    icon: "ph:lightning",
+    title: "Columnar SPARQL 1.2",
+    body: "Compressed quad indexes, 64-bit inline term IDs, and streaming execution with disk spill.",
+    href: "/querying/",
+  },
+  {
+    icon: "ph:plugs-connected",
+    title: "Fuseki & Jena compatible",
+    body: "Drop-in SPARQL and Graph Store protocols, Fuseki's /$/ admin API, and a Jena DatasetGraph.",
+    href: "/server/",
+  },
+  {
+    icon: "ph:tree-structure",
+    title: "Reasoning & validation",
+    body: "Native OWL 2 EL and RL reasoning, Datalog rules, and write-time SHACL 1.2 and ShEx 2.2 guards.",
+    href: "/reasoning/",
+  },
+  {
+    icon: "ph:magnifying-glass",
+    title: "Hybrid search & geo",
+    body: "BM25 full-text, HNSW vectors with embeddings on write, rank fusion, and GeoSPARQL inside SPARQL.",
+    href: "/search/",
+  },
+  {
+    icon: "ph:git-branch",
+    title: "Time travel & branching",
+    body: "Durable commits, point-in-time queries, change feeds, incremental views, and Git-style branch merges.",
+    href: "/storage/#versioning-and-history",
+  },
+  {
+    icon: "ph:code",
+    title: "Embedded everywhere",
+    body: "Run the same Rust engine in process from Rust, Python, JVM, and Node.js, or over HTTP.",
+    href: "/integrations/",
+  },
+];
+
+const conformance = [
+  "SPARQL 1.0 (482)",
+  "SPARQL 1.1 Query (328)",
+  "SPARQL 1.1 Update (157)",
+  "SPARQL 1.2 (269)",
+  "SHACL Core (98)",
+  "SHACL-SPARQL (20)",
+];
+
+const surfaces = [
+  { icon: "ph:terminal-window", label: "CLI", href: "/usage/#command-line-tools" },
+  { icon: "ph:hard-drives", label: "Fuseki server", href: "/server/" },
+  { icon: "ph:gear-six", label: "Rust", href: "/usage/#embedding-the-library" },
+  { icon: "ph:file-py", label: "Python", href: "/usage/#python" },
+  { icon: "ph:coffee", label: "JVM / Jena", href: "/usage/#jvm-apache-jena" },
+  { icon: "ph:file-ts", label: "Node.js", href: "/usage/#javascript-and-typescript" },
+];
+---
+
+<BaseLayout
+  title="Sparkles: a Rust RDF database with QLever-style indexes"
+  description={config.description}
+  markdownUrl="/index.md"
+>
+  <div class="flex min-h-screen flex-col">
+    <Header showSidebar={false} />
+
+    <main id="main-content" tabindex="-1" class="flex-1">
+      {/* ---- Hero ---- */}
+      <section class="sp-hero relative overflow-hidden border-b border-border">
+        <div class="sp-grid pointer-events-none absolute inset-0" aria-hidden="true"></div>
+        <div class="relative mx-auto grid max-w-6xl gap-12 px-4 pt-16 pb-16 sm:px-6 lg:grid-cols-[1.05fr_1fr] lg:items-center lg:pt-24 lg:pb-24">
+          <div>
+            <a
+              href={href("/getting-started/")}
+              class="inline-flex items-center gap-2 rounded-full border border-border bg-card/70 px-3 py-1 text-xs font-medium text-muted-foreground no-underline transition-colors hover:border-border-strong hover:text-foreground"
+            >
+              <span class="size-1.5 rounded-full bg-brand" aria-hidden="true"></span>
+              Experimental · built from source · Apache-2.0
+            </a>
+            <h1 class="sp-title mt-6 text-foreground">
+              Semantic Web, <span class="sp-gradient">made fabulous</span> ✨
+            </h1>
+            <p class="mt-6 max-w-xl text-[1.0625rem] leading-relaxed text-muted-foreground">
+              Sparkles is a Rust graph database where real ontologies, formal OWL reasoning, SHACL write guards,
+              hybrid search and Git-style branching run in one fast engine, built for knowledge graphs and grounded AI
+              agents.
+            </p>
+            <div class="mt-8 flex flex-wrap items-center gap-3">
+              <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>
+                Get started
+              </LinkButton>
+              <LinkButton href={href("/features/")} variant="secondary" size="lg">
+                Features
+              </LinkButton>
+              <LinkButton href={href("/benchmarks/")} variant="secondary" size="lg">
+                Benchmarks
+              </LinkButton>
+              <LinkButton href={repo} variant="minimal" size="lg" target="_blank" rel="noopener">
+                <Icon name="ph:github-logo" class="h-4 w-4" />
+                GitHub
+              </LinkButton>
+            </div>
+          </div>
+
+          <div class="sp-terminal min-w-0 rounded-xl border border-border bg-card shadow-lg">
+            <div class="flex items-center gap-1.5 border-b border-border px-4 py-2.5" aria-hidden="true">
+              <span class="size-2.5 rounded-full bg-border-strong"></span>
+              <span class="size-2.5 rounded-full bg-border-strong"></span>
+              <span class="size-2.5 rounded-full bg-border-strong"></span>
+            </div>
+            <div class="sp-snippets p-3 sm:p-4">
+              <Tabs syncKey="sparkles-quickstart">
+                <TabItem label="CLI"><Code code={quickstart.cli} lang="sh" /></TabItem>
+                <TabItem label="Server"><Code code={quickstart.server} lang="sh" /></TabItem>
+                <TabItem label="Rust"><Code code={quickstart.rust} lang="rust" /></TabItem>
+                <TabItem label="Python"><Code code={quickstart.python} lang="python" /></TabItem>
+              </Tabs>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* ---- Benchmark strip ---- */}
+      <section aria-labelledby="results-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
+          <div class="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <p class="sp-eyebrow">Benchmarks</p>
+              <h2 id="results-heading" class="sp-h2 mt-2">Published results against Jena, QLever, Fluree and Oxigraph</h2>
+            </div>
+            <a href={href("/benchmarks/#known-tradeoffs")} class="sp-link text-sm">
+              Known tradeoffs →
+            </a>
+          </div>
+          <div class="mt-8 grid gap-4 sm:grid-cols-2">
+            {results.map((r) => {
+              const max = Math.max(...r.bars.map((b) => b.value));
+              return (
+                <a
+                  href={href(r.report)}
+                  class="group flex flex-col rounded-xl border border-border bg-card p-6 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
+                >
+                  <div class="flex items-baseline justify-between gap-3">
+                    <div>
+                      <h3 class="text-sm font-semibold text-foreground">{r.label}</h3>
+                      <p class="mt-0.5 text-xs text-muted-foreground">{r.direction}</p>
+                    </div>
+                    <span class="font-mono text-2xl font-semibold tracking-tight text-foreground tabular-nums">
+                      {r.headline}
+                    </span>
+                  </div>
+                  <ul class="mt-5 space-y-2.5" aria-label={r.label}>
+                    {r.bars.map((b) => {
+                      const pct = Math.max(3, Math.round((b.value / max) * 100));
+                      return (
+                        <li class="grid grid-cols-[5.25rem_1fr_4.5rem] items-center gap-3 text-xs">
+                          <span class:list={["truncate", b.highlight ? "font-semibold text-foreground" : "text-muted-foreground"]}>
+                            {b.engine}
+                          </span>
+                          <div class="h-2 overflow-hidden rounded-full bg-muted">
+                            <div
+                              class:list={["h-full rounded-full", b.highlight ? "bg-brand" : "bg-border-strong"]}
+                              style={`width: ${pct}%`}
+                            />
+                          </div>
+                          <span class:list={["text-right font-mono tabular-nums", b.highlight ? "font-semibold text-foreground" : "text-muted-foreground"]}>
+                            {b.display}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </a>
+              );
+            })}
+          </div>
+          <p class="mt-4 max-w-3xl text-[0.8125rem] leading-relaxed text-muted-foreground">
+            Reference runs use an Intel Core i5-13500 with 16 GiB of RAM and an NVMe SSD. Each engine runs alone
+            with result caches disabled, and answers are checked before timing. Each linked report documents the
+            dataset, build configuration and timing rules for its numbers.
+          </p>
+        </div>
+      </section>
+
+      {/* ---- Capability cards ---- */}
+      <section aria-labelledby="capabilities-heading" class="border-b border-border">
+        <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
+          <p class="sp-eyebrow">Capabilities</p>
+          <h2 id="capabilities-heading" class="sp-h2 mt-2 max-w-2xl">Querying, reasoning, search and versioned storage in one engine</h2>
+          <div class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {pillars.map((p) => (
+              <a
+                href={href(p.href)}
+                class="group flex flex-col rounded-xl border border-border bg-card p-6 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
+              >
+                <span class="flex size-9 items-center justify-center rounded-lg bg-brand/10 text-brand">
+                  <Icon name={p.icon} class="size-5" />
+                </span>
+                <h3 class="mt-4 text-base font-semibold leading-snug text-foreground">{p.title}</h3>
+                <p class="mt-2 text-sm leading-relaxed text-muted-foreground">{p.body}</p>
+                <span class="mt-auto pt-4 text-sm font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
+                  Read the guide →
+                </span>
+              </a>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* ---- Conformance + surfaces ---- */}
+      <section aria-labelledby="conformance-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto grid max-w-6xl gap-12 px-4 py-16 sm:px-6 lg:grid-cols-2">
+          <div>
+            <p class="sp-eyebrow">Conformance</p>
+            <h2 id="conformance-heading" class="sp-h2 mt-2">Full conformance with W3C SPARQL and SHACL standards</h2>
+            <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
+              Sparkles runs the W3C suites in its own harness under both eager and streaming execution, and a
+              reference algebra evaluator checks optimized plans. ShEx 2.2, GeoSPARQL 1.1 and Jena's contract tests
+              run beside them.
+            </p>
+            <ul class="mt-5 flex flex-wrap gap-2">
+              {conformance.map((c) => (
+                <li class="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-foreground">
+                  <Icon name="ph:check-circle" class="size-3.5 text-brand" />
+                  {c}
+                </li>
+              ))}
+            </ul>
+            <a href={href("/querying/#standards-conformance")} class="sp-link mt-4 inline-block text-sm">
+              Conformance details →
+            </a>
+          </div>
+          <div>
+            <p class="sp-eyebrow">Interfaces</p>
+            <h2 class="sp-h2 mt-2">Run as a server, CLI, or embedded library</h2>
+            <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
+              Sparkles core has no HTTP dependency. The server, CLI, web UI, and language-specific bindings call the
+              same public API, so all queries plan and evaluate identically across supported platforms.
+            </p>
+            <ul class="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
+              {surfaces.map((s) => (
+                <li>
+                  <a
+                    href={href(s.href)}
+                    class="flex items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5 text-sm font-medium text-foreground no-underline transition-colors hover:border-border-strong"
+                  >
+                    <Icon name={s.icon} class="size-4 text-brand" />
+                    {s.label}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      {/* ---- Status + closing CTA ---- */}
+      <section class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
+        <div class="flex flex-col gap-6 rounded-2xl border border-border bg-card p-8 sm:p-10 lg:flex-row lg:items-center lg:justify-between">
+          <div class="max-w-2xl">
+            <h2 class="sp-h2">Start with a Turtle file and one query</h2>
+            {/* MDX partial (src/content/partials/status.mdx), so `nimbus-docs lint` checks its links into docs/. */}
+            <div class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground sp-status">
+              <Render file="status" />
+            </div>
+          </div>
+          <div class="flex shrink-0 flex-wrap gap-3">
+            <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>Quickstart</LinkButton>
+            <LinkButton href={href("/comparison/")} variant="secondary" size="lg">Compare engines</LinkButton>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="border-t border-border">
+      <div class="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-10 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:px-6">
+        <div class="flex items-center gap-2">
+          <Logo class="h-4 w-5 text-brand" />
+          <span class="font-medium text-foreground">Sparkles</span>
+          <span>· Apache License 2.0</span>
+        </div>
+        <nav aria-label="Footer" class="flex flex-wrap gap-x-5 gap-y-2">
+          <a class="sp-footer-link" href={href("/getting-started/")}>Docs</a>
+          <a class="sp-footer-link" href={href("/querying/")}>Guides</a>
+          <a class="sp-footer-link" href={href("/benchmarks/")}>Benchmarks</a>
+          <a class="sp-footer-link" href={href("/architecture/")}>Architecture</a>
+          <a class="sp-footer-link" href={href("/llms.txt")}>llms.txt</a>
+          <a class="sp-footer-link" href={repo} target="_blank" rel="noopener">GitHub</a>
+        </nav>
+      </div>
+    </footer>
+  </div>
+</BaseLayout>
+
+<style>
+  .sp-title {
+    font-size: clamp(2.25rem, 1.4rem + 3.4vw, 3.75rem);
+    line-height: 1.05;
+    font-weight: 600;
+    letter-spacing: -0.035em;
+    text-wrap: balance;
+  }
+  .sp-h2 {
+    font-size: 1.5rem;
+    line-height: 2rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--nb-foreground);
+    text-wrap: balance;
+  }
+  .sp-eyebrow {
+    font-family: var(--nb-font-mono);
+    font-size: 0.75rem;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--nb-brand);
+  }
+  .sp-gradient {
+    background: linear-gradient(100deg, var(--nb-brand) 10%, oklch(0.68 0.17 45) 90%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  :global([data-mode="dark"]) .sp-gradient {
+    background-image: linear-gradient(100deg, oklch(0.9 0.12 92) 10%, oklch(0.78 0.15 60) 90%);
+  }
+  .sp-hero {
+    background:
+      radial-gradient(60rem 28rem at 85% -10%, color-mix(in oklch, var(--nb-brand) 14%, transparent), transparent 70%),
+      var(--nb-background);
+  }
+  .sp-grid {
+    background-image:
+      linear-gradient(to right, var(--nb-border) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--nb-border) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse 70% 60% at 50% 0%, black 30%, transparent 75%);
+    opacity: 0.55;
+  }
+  .sp-link {
+    font-weight: 500;
+    color: var(--nb-foreground);
+    text-decoration: none;
+  }
+  .sp-link:hover {
+    color: var(--nb-brand);
+  }
+  /* The status partial renders as MDX, so its links are styled from here. */
+  .sp-status :global(a) {
+    font-weight: 500;
+    color: var(--nb-foreground);
+    text-decoration: none;
+  }
+  .sp-status :global(a:hover) {
+    color: var(--nb-brand);
+  }
+  .sp-footer-link {
+    color: inherit;
+    text-decoration: none;
+  }
+  .sp-footer-link:hover {
+    color: var(--nb-foreground);
+  }
+  /* The snippet card: code blocks sit flush inside it. */
+  .sp-snippets :global(pre) {
+    margin: 0.75rem 0 0;
+    font-size: 0.8125rem;
+    line-height: 1.6;
+  }
+  .sp-snippets :global([data-nb-tabs-content]) {
+    min-width: 0;
+  }
+</style>

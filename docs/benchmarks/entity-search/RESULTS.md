@@ -1,3 +1,7 @@
+---
+description: Published ontology entity search results for typeahead latency, index builds and memory on ChEBI lite and the Gene Ontology.
+---
+
 # Ontology entity search results
 
 This report is a manual import of the retained run record. Read the

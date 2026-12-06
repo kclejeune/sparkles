@@ -1,10 +1,14 @@
+---
+description: Tour of the embedded web UI, covering the query builder, graph explorer, maps, forms and ontology, SKOS and SHACL editors.
+---
+
 # Visualization and editing capabilities
 
-Sparkles embeds a SvelteKit web UI at `/ui/`. This guide starts with a visual
-[Web UI tour](#web-ui-tour), followed by [Web UI](#web-ui) capability notes,
-[known gaps](#known-gaps), [configuration and usage](#configuration-and-usage), and
-[roadmap](#roadmap) links. The [capability matrix](../FEATURES.md#capability-status)
-records delivery status for each area.
+Sparkles embeds a SvelteKit web UI at `/ui/`. The sections below cover the
+[Web UI tour](#web-ui-tour), [capability notes](#web-ui), [known gaps](#known-gaps),
+[configuration and usage](#configuration-and-usage), and [roadmap](#roadmap) links. The
+[capability matrix](../FEATURES.md#capability-status) records delivery status for each
+area.
 
 ## Web UI tour
 

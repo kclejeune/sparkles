@@ -1,8 +1,12 @@
+---
+description: Packaging, layered configuration, notifications, memory pools and quotas, observability, encrypted backups, integrity checks and format migrations.
+---
+
 # Deployment and operations
 
 Sparkles runs as a single binary packaged for NixOS, Home Manager, Docker, and Kubernetes (Helm), with layered configuration, outbound notifications, shared memory pools and quotas, Prometheus and OpenTelemetry observability, incremental encrypted backups, and degraded-safe startup and migration. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
 
-| Section | What it covers |
+| Section | Topics |
 |---|---|
 | [Deployment](#deployment) | NixOS, Home Manager, Docker/OCI images, Helm chart, and server artifact candidates. |
 | [Settings and notifications](#settings-and-notifications) | Layered dataset/server settings, sealed secrets, declared prefixes, and outbound notifications. |
@@ -82,6 +86,31 @@ in [F10](../specs/F10-replication.md), [API.md](../API.md#replication), and
 [USAGE.md](../USAGE.md#replication). Replicas preserve primary commit numbers, timestamps,
 blank-node identities, annotations and optional change digests while refusing local data
 writes and followed-settings mutations with `403`.
+
+A replica bootstraps once, then follows the primary's commit stream under the
+primary's own commit numbers. A reader that needs its own write passes `minCommit`, and
+promotion starts a new lineage that followers at or before the fork adopt.
+
+```mermaid
+sequenceDiagram
+    participant P as Primary
+    participant R as Replica
+    participant C as Reader
+    R->>P: Bootstrap from a digest-checked capture
+    P-->>R: Generation, history and identity
+    loop Continuous follow
+        R->>P: Long-poll commits after its head
+        P-->>R: Commits with original numbers
+        R->>R: Apply, or adopt a new generation
+    end
+    C->>R: Read with minCommit=N
+    alt Replica has commit N
+        R-->>C: Answer at or after N
+    else Wait times out
+        R-->>C: 503 commit-not-visible
+    end
+    Note over P,R: Promotion mints a new UUID and lineage
+```
 
 Empty replicas bootstrap from a consistent primary capture checked piece by piece with RFC
 9530 digests, or from an identity-verified F05 backup repository with preserved dataset

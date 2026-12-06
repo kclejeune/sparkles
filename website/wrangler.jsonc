@@ -1,0 +1,25 @@
+// The Sparkles website on Cloudflare Workers as static assets: `pnpm run build`
+// writes dist/, and `pnpm run deploy` uploads it. No Worker code runs; the
+// assets platform serves HTML, the Markdown versions, llms.txt and Pagefind.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "sparkles-docs",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    // Unknown URLs get dist/404.html with a 404 status.
+    "not_found_handling": "404-page",
+    // Pages are directories (`/guides/sparql/index.html`), served at
+    // `/guides/sparql/` with a redirect from the slash-less form.
+    "html_handling": "auto-trailing-slash",
+  },
+  // The site lives on its custom domain. Wrangler creates the DNS record and
+  // certificate for it on deploy; the kclj.io zone must be on the same account.
+  "routes": [{ "pattern": "sparkles.kclj.io", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+  },
+}

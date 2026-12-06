@@ -1,3 +1,7 @@
+---
+description: Representative query, load, write, memory and reasoning results for Sparkles against Jena, QLever, Fluree, Oxigraph and reasoners, including known tradeoffs.
+---
+
 # Benchmarks
 
 Sparkles is benchmarked against Apache Jena/Fuseki, QLever, Fluree and Oxigraph across
@@ -42,7 +46,7 @@ contract.
 | Native DL classification | Coverage and exact taxonomy agreement by split and fragment. | Checked against HermiT and Konclude; includes incremental edits and kept reload. | [DL parity](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8) |
 | End-to-end ontology file CLI | Classifies ChEBI lite from functional syntax in 1.13 s. | `ontology classify` is 5.1× faster than `robot reason` on GO; `ontology reason` is 4.1× faster. | [ROBOT workflows](benchmarks/el-classification/RESULTS.md#robot) |
 
-## Where Sparkles loses
+## Known tradeoffs
 
 This table lists every recorded comparison where another engine leads by about 10% or
 more, including paired passes where only one pass clears that threshold. Fluree's warm

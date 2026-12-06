@@ -1,3 +1,7 @@
+---
+description: Environment variables read by Sparkles binaries, libraries, language bindings, web UI and test harnesses, mapped to CLI flags.
+---
+
 # Environment variables
 
 This reference documents the active environment variables read by Sparkles binaries,

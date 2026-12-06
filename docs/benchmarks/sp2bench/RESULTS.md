@@ -1,3 +1,7 @@
+---
+description: Published Sparkles results on SP²Bench queries over generated bibliographic data.
+---
+
 # SP²Bench results
 
 This report gives complete-response query measurements over the SP²Bench publication

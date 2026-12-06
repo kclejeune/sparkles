@@ -1,8 +1,12 @@
+---
+description: The MCP server, grounded plain-language questions, cited agent memory, document ingestion, GraphRAG community reports and evidence profiles.
+---
+
 # AI and agents
 
 Sparkles exposes RDF datasets to AI agents through a grant-checked MCP server, grounded plain-language Ask queries, cited agent memory, document ingestion, Leiden GraphRAG community reports, and versioned evidence, entity, valid-time, and durable-job primitives. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
 
-| Section | What it covers |
+| Section | Topics |
 |---|---|
 | [MCP server](#mcp-server) | Stdio and Streamable HTTP transports, tool profiles, OAuth 2.1, scratch branches, and prompts. |
 | [Questions in plain language](#questions-in-plain-language) | Grounded Ask pipeline, provider caching, repair options, [Ask thread](#the-ask-thread), and [stage diagnostics](#ask-stage-diagnostics). |
@@ -31,6 +35,24 @@ Sparkles exposes RDF datasets to AI agents through a grant-checked MCP server, g
 
 `sparkles ask`, `POST /{ds}/ask`, the MCP `ask` tool, and the web UI [Ask thread](#the-ask-thread) translate natural-language questions into schema-checked SPARQL queries ([C18](../specs/C18-natural-language-questions-and-ingest/README.md), [USAGE.md](../USAGE.md#asking-questions-with-a-model), [API.md](../API.md#natural-language-questions)). On DBpedia's billion-quad graph, an Ask finishes in roughly two seconds using under 512 MiB of anonymous memory.
 
+Each question is grounded in the dataset's schema and entities before a model drafts a
+query. Sparkles checks the draft, runs it, and repairs an empty or failed draft before it
+escalates to a stronger model role.
+
+```mermaid
+flowchart TB
+    question["Question and page context"] --> ground["Ground schema, predicates, entities"]
+    ground --> draft["Model drafts SPARQL"]
+    draft --> check["check_query · schema and prefixes"]
+    check -->|"accepted"| run["Run the query"]
+    check -->|"rejected"| repair["Repair · why_empty, explore"]
+    run -->|"rows"| answer["Answer citing result rows"]
+    run -->|"empty or failed"| repair
+    repair -->|"re-draft"| draft
+    repair -->|"verified signal"| escalate["Stronger model role"]
+    escalate --> draft
+```
+
 * **Model providers and prompt caching.** The server supports Ollama, OpenAI-compatible, and Anthropic providers configured with named secrets and ordered role lists via `--model-config`, `GET /$/models`, and `POST /$/models/{name}/test`, falling back cleanly from structured output to JSON mode and plain text. Anthropic providers enable prompt caching by default on system text, shared dataset grounding, per-question repair prefixes, and ingestion vocabularies (configurable via `promptCaching`), pricing cache writes and reads separately in budgets and logs. OpenAI providers with `promptCaching.enabled: true` send Ask repairs as follow-up user messages so the cached question prefix hits automatically ([API.md](../API.md#model-providers)).
 * **Schema, predicate, and entity grounding.** Ask allocates half its schema budget to common vocabulary and half to question-matched classes and predicates, links mentions with popularity ordering and bounded rich type/label evidence (falling back to ordinary linking if rich evidence exceeds the byte cap), and samples predicates used by linked entities and 200 instances of the two best-matching classes (adding ~8% to the first prompt and 2–3 bounded queries per entity). Recognized kind hints (film, movie, book, novel, song, album, city, town, country, river, person) guide disambiguation over DBpedia, schema.org, and FOAF types while keeping clarification prompts for ambiguous mentions. Before checking a draft, Ask supplies standard declarations for undeclared common prefixes (`dbo`, `dbr`, `dbp`, `dbc`, `yago`, `dct`, `geo`, `wd`, `wdt`, `wikibase`) without overriding dataset bindings, flags class/predicate combinations with no matching instances, and suggests sampled predicates.
 * **Repairs, escalation, and diagnostics.** Four configurable repair switches live under `repairs` in `assistant.json`, request flags (`explore`, `shapeCheck`, `drafts`, `typeHints`), and `sparkles ask` CLI flags (`--explore`, `--shape-check`, `--drafts N`, `--type-hints`, each with a `--no-` form): `explore` is on by default and re-drafts once with extra link candidates and predicates after empty or failed drafts, while `shapeCheck`, `drafts` (multi-draft voting), and `typeHints` are off by default ([repair measurements](../benchmarks/natural-language/RESULTS.md#ask-repair-options)). Draft rules request only answer columns to reduce spurious projections. Roles escalate to a stronger model only on verified signals (failed repairs, `why_empty` blaming the query, provider error, high complexity, or user **Try harder**). `why_empty` and `POST /{ds}/sparql/diagnose` pinpoint the first empty pattern, join, or filter with a verdict of `query`, `data`, or `unknown`. `POST /{ds}/check` and `POST /{ds}/recall` expose `check_query` and `recall` over HTTP, and `share_query` hands an agent-authored query to the web UI without running it.
@@ -40,7 +62,7 @@ Sparkles exposes RDF datasets to AI agents through a grant-checked MCP server, g
 
 The web UI provides one Ask thread component available as a standalone page at `/ui/ask` and as a docked drawer beside any page ([C18 §6.1](../specs/C18-natural-language-questions-and-ingest/SPEC.md#61-where-it-lives)).
 
-* **Entry and page context.** Open the drawer with `Shift+A`, the command palette, or the Ask rail item when a dataset has an assistant (**Open as page** moves it to `/ui/ask`). Browse, Ontology, Thesaurus, and Explore pass the active resource—and Query passes the active query—as a removable context chip sent via `about` so history preserves the user's exact phrasing.
+* **Entry and page context.** Open the drawer with `Shift+A`, the command palette, or the Ask rail item when a dataset has an assistant (**Open as page** moves it to `/ui/ask`). Browse, Ontology, Thesaurus, and Explore pass the active resource (and Query passes the active query) as a removable context chip sent via `about` so history preserves the user's exact phrasing.
 * **Answers, sources, and follow-ups.** Each turn displays the cited answer with expandable query, result table or mini-graph, sources (cited rows, memory facts with quotes/documents, and GraphRAG reports), and step diagnostics, plus **Open in Query**, **Open in Explore**, **Save as query**, and feedback actions (**Right**, **Edited**, **Wrong**). Running turns display live step progress and **Stop**. Follow-ups continue the thread, and **History** reopens stored threads by day (**Show rows** reruns the stored query read-only at its commit without calling a model, withholding answers if the caller's grants no longer cover every read graph; [API.md](../API.md#ask-history)).
 
 ![The Ask drawer docked beside the Query page while it works, showing Summarizing after the query results have arrived, with Stop beside the field](../images/ask-steps.png)
@@ -57,6 +79,8 @@ Setting `RUST_LOG=warn,sparkles::ask::profile=debug` records bounded JSON stage 
 * **Agent-memory and ontology evolution fixture pack.** The [agent-memory and ontology evolution fixture pack](../../testsuite/memory/agent-memory/README.md) provides versioned OWL 2 and SHACL assets, a protected ontology-migration and rollback scenario, multi-graph C25 and C27 claim fixtures, six frozen competency queries with expected manifests, live cross-surface HTTP and MCP integration tests, and a CLI, Python, and TypeScript walkthrough harness supporting both `--dry-run` contract checks and `--live` server runs. Item 462 remains open for shape templates, composite tools, framework adapters, in-process memory APIs, and A2A skills.
 * **Scratch-branch governance.** Idle scratch branches expire per `memory.scratchBranches.ttl` on servers and `sparkles mcp --loc --allow-update` sessions unless marked `keep: true` or promoted with `PATCH /$/branches/{ds}/{name}` (`{"scratch": false}`). `maxPerPrincipal` caps scratch branches per principal, and `notifyBefore` surfaces expiring branches in `list_branches`, `sparkles://{ds}/branches`, briefs, and server `memory.review.pending` notifications.
 
+![The resource explorer's Memory tab for Ana Lima, with a card for each predicate showing the values agents recorded with their review status, confidence, agent, source and quote, and under them a timeline whose entry pairs the superseded team res:platform, struck through, with the res:payments that replaced it](../images/memory-facts.png)
+
 ### Document ingestion
 
 * **Agent-driven registration and review inbox.** Agents register document text with `register_source`, read passages with `read_chunks`, and assert span-verified facts via `assert_facts` (new renditions support `retractStale`; [USAGE.md](../USAGE.md#ingesting-documents-and-reviewing-memory), [API.md](../API.md#review-inbox)). `GET /$/memory/{ds}/inbox` lists unreviewed facts with span, link, guard, and corroboration signals alongside open review branches, supporting `promote`, `reject`, `relink`, and `edit`.
@@ -66,6 +90,22 @@ Setting `RUST_LOG=warn,sparkles::ask::profile=debug` records bounded JSON stage 
 ### Evidence profile
 
 The version 1 [evidence resources](../../crates/sparkles/resources/evidence/v1/README.md) (`sparkles::evidence::profile(1)`) ship the RDF vocabulary, SHACL shapes, competency queries, and read-only views over memory records.
+
+A claim moves from an authenticated source revision through a proposal and a review
+decision under a named policy. An accepted claim is projected into the policy's output
+graph only while at least one live acceptance support holds, and a withdrawal ends its
+support.
+
+```mermaid
+flowchart TB
+    source["Source revision and passages"] --> propose["Claim proposal · authenticated"]
+    propose --> review["Review decision under a policy"]
+    review -->|"accepted"| support["Live acceptance support"]
+    review -->|"rejected or needs evidence"| state["Claim state recorded"]
+    support --> projected["Projected triple in output graph"]
+    withdraw["Withdrawal"] -->|"ends"| support
+    support -->|"no live support left"| removed["Projection removed"]
+```
 
 * **Managed evidence graphs and holds.** Administrators configure six protected graph roles (sources, proposals, review decisions, acceptance supports, identity records, projections) plus review and matching policies via `PUT /$/evidence/{ds}/settings` or `sparkles::evidence::configure` ([API.md](../API.md#evidence-settings)). Enabled graphs become profile-managed (`managed.json`, dataset reader 6, preserved across backups and clones), rejecting direct SPARQL updates, Graph Store writes, `LOAD`, RDF Patch, and merges with `409 profile-managed-graph` until detached via `/$/evidence/{ds}/detach` (`Store::detach_managed`), and stamping each protection epoch with a nonce so detached writes never authenticate. After a detach and re-protection, administrators can verify earlier records against their recorded digests and retained content and vouch for them under the new protection via `POST /$/evidence/{ds}/reauthenticate` (`sparkles::evidence::reauthenticate`). Claims proposals use durable holds to keep referenced commits readable across catalog datasets. Administrators manage them through `/$/evidence/{ds}/holds` or the Rust `sparkles::evidence` helpers `acquire_hold`, `holds`, `release_hold` and `reconcile_holds`. The `reconcile_holds` callback handles local holds. Embedders use `reconcile_operation_holds_in` to check foreign holds against the originating datasets. Proposals share a bounded cleanup pass across the datasets they hold, and an uncertain or incomplete check keeps the hold. The [evidence holds API](../API.md#evidence-holds) describes the grants and retention behavior.
 * **Declared evidence settings.** Operators can declare graph roles and policies in `serve --settings` and lock selected fields. Administrators compare effective and recorded settings at `GET /$/settings/{ds}/evidence`. Typed evidence operations return `409 evidence-settings-drift` until an administrator reconciles a mismatch, and the recorded graph protections stay in force. See [Evidence settings](../API.md#evidence-settings).
@@ -87,7 +127,7 @@ The version 1 [evidence resources](../../crates/sparkles/resources/evidence/v1/R
 
 [A01](../specs/A01-shared-entity-representation/README.md) (`sparkles::shared_entity::profile(1)`) provides versioned RDF vocabularies, SHACL shapes, matching policies, digest manifests, and eight competency queries separating source revisions, world changes, identity decisions, and mapping migrations while reusing C25 claims and C27 temporal records. The [resource package](../../crates/sparkles/resources/entity-representation/v1/README.md) and [fixed corpus](../../testsuite/entity-representation/v1/README.md) supply verified examples across software, organizations, places, events, and aggregate observations.
 
-A private [offline replay example](../../crates/sparkles/examples/shared_entity_replay.rs) (tested in [shared_entity_replay.rs](../../crates/sparkles/tests/integration/shared_entity_replay.rs)) resolves entities from local Turtle, N-Triples, TriG, or N-Quads deliveries without network access or database writes, verifying digests and mandatory selectors (`--reference` adds an explicit selector check) under bounded defaults (10,000 entities, 20,000 descriptions, 50,000 claims, 20,000 decisions, 50,000 relations, 64 MiB decoded cap, 16 MiB per source, 256 MiB operation memory—which caps raw deliveries near 36 MiB due to ~7× accounting; lower caps can be set with `--limit-entities`, `--limit-descriptions`, `--limit-claims`, `--limit-decisions`, `--limit-relations`, `--limit-decoded`, `--limit-source`, and `--limit-memory`):
+A private [offline replay example](../../crates/sparkles/examples/shared_entity_replay.rs) (tested in [shared_entity_replay.rs](../../crates/sparkles/tests/integration/shared_entity_replay.rs)) resolves entities from local Turtle, N-Triples, TriG, or N-Quads deliveries without network access or database writes, verifying digests and mandatory selectors (`--reference` adds an explicit selector check) under bounded defaults (10,000 entities, 20,000 descriptions, 50,000 claims, 20,000 decisions, 50,000 relations, 64 MiB decoded cap, 16 MiB per source, 256 MiB operation memory, capping raw deliveries near 36 MiB due to ~7× accounting; lower caps can be set with `--limit-entities`, `--limit-descriptions`, `--limit-claims`, `--limit-decisions`, `--limit-relations`, `--limit-decoded`, `--limit-source`, and `--limit-memory`):
 
 ```sh
 mbx run --locked -p sparkles --example shared_entity_replay -- \
@@ -106,6 +146,8 @@ All review, availability, and scope declarations in this offline tool are simula
 * **Leiden hierarchies and cited summaries.** GraphRAG builds partition a projection into Leiden communities and invoke the `community` model role to generate cited per-community reports. Access to the reports graph requires coverage of the full build footprint. Reports built under a review policy or from a support-gated projection require unrestricted read access. [C22](../specs/C22-graph-rag-community-summaries.md), [USAGE.md](../USAGE.md#community-reports-graphrag), [API.md](../API.md#graphrag)
 * **Budgets, incremental refresh, and accepted evidence.** Builds run within server query/spill budgets, report an upper-bound token estimate for confirmation, enforce per-build and daily budgets, and refresh only changed communities (`refresh.mode: auto`) using an internal F13 accumulator circuit that maintains per-community change counts incrementally on commits with checkpoint recovery across restarts. When configured with `reviewPolicy`, reports read the policy's accepted projection, record `prov:used` links to claims, decisions, and child reports, and trigger refresh checks when reviewed evidence or access policies change ([C25](../specs/C25-evidence-and-assessments.md#reports-on-accepted-evidence)).
 * **Surfaces.** Global Ask runs map-reduce over reports (falling back to SPARQL for callers without report access). Reports are also accessible via MCP `community_reports`, `recall` with `communities`, memory briefs, `sparkles graphrag`, and the web UI Communities tab.
+
+![The Explore overview drawing seven GraphRAG communities of a freight network as circles sized by their members and coloured by report status, with the head office selected and its report, findings, sub-communities and members beside the picture](../images/explore-communities.png)
 
 ### Valid-time profile
 

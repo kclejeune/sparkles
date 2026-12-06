@@ -1,9 +1,13 @@
+---
+description: Index of Sparkles benchmark workloads, linking each suite's methodology, published results, generated charts and raw run catalogs.
+---
+
 # Benchmarks
 
 This directory holds the methodology pages, result reports, charts and immutable run
 catalogs for Sparkles. Start with the [benchmark summary](../BENCHMARKS.md) for headline
 results, measurement coverage and the full list of
-[where Sparkles loses](../BENCHMARKS.md#where-sparkles-loses). The
+[known tradeoffs](../BENCHMARKS.md#known-tradeoffs). The
 [reference setup](reference/README.md) defines the shared hardware, engine versions,
 timing rules and answer checks.
 
@@ -34,7 +38,7 @@ timing rules and answer checks.
 | Ontology entity search | Typeahead prefix and typo-tolerant search over GO and ChEBI lite. | [Methodology](entity-search/README.md) | [Results](entity-search/RESULTS.md) |
 | Vector search | Exact and HNSW approximate recall and latency. | [Methodology](vector/README.md) | [Results](vector/RESULTS.md) |
 | Spatial queries | Indexed GeoSPARQL queries and GeoSPARQL compliance coverage. | [Methodology](spatial/README.md) | [Results](spatial/RESULTS.md) |
-| Paths and graph algorithms | Shortest-path, weighted-pair and graph algorithm timings. | [Methodology](graph/README.md) | [Results](graph/README.md) |
+| Paths and graph algorithms | Shortest-path, weighted-pair and graph algorithm timings. | [Methodology](graph/README.md) | [Results](graph/RESULTS.md) |
 
 ### Storage, writes, bindings and UI
 

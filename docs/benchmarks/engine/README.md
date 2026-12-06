@@ -1,3 +1,7 @@
+---
+description: Methodology for engine feature and overhead benchmarks across query execution, planning, serialization and index features.
+---
+
 # Engine features and overheads
 
 These focused measurements isolate query execution, planning, serialization and index features. Internal A/B results describe the measured feature and configuration rather than a general comparison between engines.

@@ -21,3 +21,10 @@ __pycache__/
 # Personal agent instructions (see AGENTS.md)
 /AGENTS.local.md
 /CLAUDE.local.md
+
+# Website (website/) dependencies and build outputs; website/.gitignore lists them too.
+/website/node_modules/
+/website/dist/
+/website/.astro/
+/website/.wrangler/
+/website/.nimbus/

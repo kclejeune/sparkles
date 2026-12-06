@@ -1,3 +1,7 @@
+---
+description: Methodology for natural-language question answering benchmarks, including datasets, models, budgets and scoring rules.
+---
+
 # Natural-language questions
 
 These evaluations measure question answering with the datasets, models, prompts, budgets and scoring rules stated in the report. Offline validation and paid model measurements have different scopes.

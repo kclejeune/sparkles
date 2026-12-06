@@ -341,6 +341,64 @@ depends = ["ui:install"]
 dir = "ui"
 run = "pnpm format:check"
 
+# ------------------------------------------------------------------------- website ----
+# The product and documentation site in website/ (Nimbus on Astro), deployed to
+# https://sparkles.kclj.io as Cloudflare Workers static assets with `pnpm run deploy`.
+# Its documentation pages are the Markdown files in docs/, read in place.
+
+[tasks."website:install"]
+description = "Install website dependencies"
+dir = "website"
+run = "pnpm install --frozen-lockfile"
+sources = ["package.json", "pnpm-lock.yaml"]
+outputs = ["node_modules/.modules.yaml"]
+# The output above marks a finished run; the task writes more than it, so the task
+# cache, which restores only declared outputs, stays off.
+cache = { enabled = false }
+
+[tasks."website:dev"]
+description = "Website dev server with live reload (http://localhost:4321)"
+depends = ["website:install"]
+dir = "website"
+run = "pnpm dev"
+
+[tasks."website:build"]
+description = "Build the website into website/dist (HTML, Markdown versions, llms.txt, search index)"
+depends = ["website:install"]
+dir = "website"
+run = "pnpm build"
+cache = { enabled = false }
+
+[tasks."website:check"]
+# The site builds its documentation pages from docs/, so the check reads the public
+# Markdown pages and the images and charts they embed as well as website/ itself.
+sources = [
+  "website/package.json",
+  "website/pnpm-lock.yaml",
+  "website/*.ts",
+  "website/*.json",
+  "website/*.jsonc",
+  "website/src/**",
+  "website/scripts/**",
+  "website/tests/**",
+  "website/public/**",
+  "docs/**/*.md",
+  "docs/images/**",
+  "docs/benchmarks/**/figures/**",
+]
+outputs = []
+description = "Type-check the website, run the Nimbus preflight, content lint and publication-boundary tests, then build it and check dist/ for broken links and anchors, export problems and private-note leaks"
+depends = ["website:install"]
+dir = "website"
+run = [
+  "pnpm exec astro check",
+  "pnpm exec nimbus-docs check",
+  "pnpm exec nimbus-docs lint",
+  "pnpm run test",
+  "pnpm run build",
+  "pnpm run check:dist",
+]
+
 # ------------------------------------------------------------------------- git hooks ----
 
 [tasks."hooks:install"]

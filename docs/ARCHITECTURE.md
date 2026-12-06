@@ -1,3 +1,7 @@
+---
+description: Sparkles crate boundaries, QLever-style columnar storage, MVCC commit layer, query planner, execution modes and architectural tradeoffs.
+---
+
 # Sparkles architecture
 
 Sparkles is a single-node, embeddable RDF database with a Rust storage and query engine, a
@@ -6,11 +10,11 @@ Jena's observable semantics and operational model with QLever-style sorted index
 columnar execution, adding durable commits, point-in-time history, branches and derived
 indexes on top.
 
-This guide explains the current architecture and connects the design decisions across the
-[design specs](specs/README.md) (each spec's **Outcome** section records what shipped).
-See [FEATURES.md](FEATURES.md) for current capabilities, [API.md](API.md) for the HTTP
-contract, [internals/OPTIMIZATIONS.md](internals/OPTIMIZATIONS.md) for operator fast paths,
-and [BENCHMARKS.md](BENCHMARKS.md) for performance evidence.
+Each section links design decisions to their [design specs](specs/README.md), where the
+**Outcome** section records what shipped. See [FEATURES.md](FEATURES.md) for current
+capabilities, [API.md](API.md) for the HTTP contract,
+[internals/OPTIMIZATIONS.md](internals/OPTIMIZATIONS.md) for operator fast paths, and
+[BENCHMARKS.md](BENCHMARKS.md) for performance evidence.
 
 | Layer | Primary crates | Owns |
 |---|---|---|
@@ -35,7 +39,7 @@ and [BENCHMARKS.md](BENCHMARKS.md) for performance evidence.
 dependency. The Rust engine does not embed Jena, Fuseki or QLever. Only the JVM binding
 depends on Apache Jena, to expose Jena's Java APIs and optional ARQ fallback.
 
-| Influence | What Sparkles takes from it | Where Sparkles makes its own choices |
+| Influence | Adopted | Sparkles differences |
 |---|---|---|
 | Jena and ARQ | RDF and dataset semantics, SPARQL and ARQ extensions, functions, reasoning profiles, validation and tool behavior | A Rust planner and executor, term IDs, materialized reasoning with incremental maintenance, and native APIs |
 | Fuseki / TDB2 | HTTP protocols and endpoint conventions, the `/$/` administration model, multiple readers and one writer, bulk loading, generation compaction and backups | Axum HTTP handling, authentication and engine-enforced views, durable commit identity, retained history and branches |
@@ -54,22 +58,34 @@ commands. It is not a Java assembler runtime. See [AUDIT](AUDIT.md),
 
 ```mermaid
 flowchart TB
-    rust["Rust application"] --> lib
-    py["Python / rdflib"] --> pyo["sparkles-py · PyO3"]
-    java["Java / Kotlin / Jena"] --> ffi["sparkles-jena + sparkles-ffi · UniFFI"]
-    node["Node.js / RDF-JS"] --> napi["sparkles-node · napi-rs"]
+    subgraph embedded["Embedded callers"]
+        rust["Rust application"]
+        py["Python · rdflib"]
+        java["Java · Kotlin · Jena"]
+        node["Node.js · RDF-JS"]
+    end
+    subgraph served["Server callers"]
+        ui["Web UI · SvelteKit"]
+        remote["SPARQL, GSP and admin clients"]
+        agents["Agents · MCP stdio or HTTP"]
+    end
+    py --> pyo["sparkles-py · PyO3"]
+    java --> ffi["sparkles-jena + sparkles-ffi"]
+    node --> napi["sparkles-node · napi-rs"]
+    ui --> server
+    remote --> server
+    agents --> server
+    server["sparkles-server · HTTP, CLI, MCP"]
+    rust --> lib
     pyo --> lib
     ffi --> lib
     napi --> lib
-    ui["Web UI · SvelteKit"] --> server
-    remote["Remote clients · SPARQL / GSP / admin"] --> server
-    agents["Agents · MCP over stdio or HTTP"] --> server
-    server["sparkles-server · HTTP, CLI, MCP, process services"] --> lib
-    lib["sparkles · Dataset, Catalog, handles, query builders"] --> core
+    server --> lib
+    lib["sparkles · Dataset, Catalog"] --> core
     lib --> satellites
-    satellites["Optional crates · reasoner, SHACL, ShEx, GraphQL, backup, formatter"] --> core
-    core["sparkles-core · storage, snapshots, planning, execution, RDF I/O"] --> parsing
-    parsing["Oxigraph crates · RDF terms, parsers, algebra, result formats"]
+    satellites["Optional crates · reasoner, SHACL"] --> core
+    core["sparkles-core · storage, execution"] --> parsing
+    parsing["Oxigraph crates · terms, parsers"]
 ```
 
 Arrows show calls and integration boundaries, not an exhaustive Cargo dependency
@@ -123,19 +139,26 @@ Sources: [facade](../crates/sparkles/src/lib.rs),
 ## Storage: immutable indexes with transactional overlays
 
 ```mermaid
-flowchart LR
-    source["RDF inputs"] --> build["Parallel parse and encode"]
-    build --> partial["Partial vocabularies + compressed quad batches"]
-    partial --> merge["Merge vocabulary, remap IDs, sort runs"]
-    merge --> gen["Immutable generation · gen-NNNN"]
-    gen --> vocab["Sorted, front-coded vocabulary + numeric column"]
-    gen --> perms["SPO, SOP, PSO, POS, OSP, OPS, GSPO"]
-    gen --> stats["Planner statistics + block metadata"]
-    updates["Committed updates"] --> delta["Persistent insert / delete sets + delta vocabulary"]
-    updates --> wal["Checksummed WAL + commit records"]
-    gen --> snap["Snapshot · base plus inserts minus deletes"]
-    delta --> snap
-    snap --> readers["Concurrent readers / snapshot-owning cursors"]
+flowchart TB
+    subgraph bulk["Bulk build"]
+        direction TB
+        source["RDF inputs"] --> build["Parallel parse and encode"]
+        build --> partial["Partial vocabularies + batches"]
+        partial --> merge["Merge vocabulary, sort runs"]
+        merge --> gen["Immutable generation · gen-NNNN"]
+        gen --> vocab["Front-coded vocabulary"]
+        gen --> perms["Seven permutations · SPO … GSPO"]
+        gen --> stats["Statistics + block metadata"]
+    end
+    subgraph live["Live writes and snapshots"]
+        direction TB
+        updates["Committed updates"] --> delta["Insert and delete sets"]
+        updates --> wal["Checksummed WAL"]
+        snap["Snapshot · base + inserts − deletes"]
+        delta --> snap
+        snap --> readers["Concurrent readers and cursors"]
+    end
+    gen --> snap
 ```
 
 ### Terms stay compact without losing RDF identity
@@ -198,18 +221,18 @@ Sources: [IDs](../crates/sparkles-core/src/id.rs),
 
 ```mermaid
 flowchart TB
-    request["SPARQL + query options / typed initial bindings"] --> algebra["spargebra parser and algebra"]
-    state["Head, historical or branch snapshot"] --> view["Graph restrictions + triple mask + inference view"]
-    view --> context["Query context · vocabularies, budgets, cancellation"]
-    algebra --> planner["Sparkles planner · rewrites, estimates, join ordering"]
+    request["SPARQL + query options"] --> algebra["spargebra parser and algebra"]
+    state["Head, historical or branch"] --> view["Graph and triple masks, inference"]
+    view --> context["Vocabularies, budgets, cancel"]
+    algebra --> planner["Planner · rewrites, join order"]
     context --> planner
-    stats["Index counts, multiplicities, characteristic sets, samples"] --> planner
-    planner --> plan["Physical plan · scans, joins, filters, groups, search"]
-    plan --> eager["Default execution · materialized columnar tables"]
-    plan --> cursor["Explicit / eligible auto execution · resumable batches"]
+    stats["Counts, characteristic sets"] --> planner
+    planner --> plan["Physical plan"]
+    plan --> eager["Eager · columnar tables"]
+    plan --> cursor["Cursor · resumable batches"]
     indexes["Snapshot scans + derived indexes"] --> eager
     indexes --> cursor
-    eager --> output["Resolve terms and serialize / return results"]
+    eager --> output["Resolve terms and serialize"]
     cursor --> output
 ```
 
@@ -290,7 +313,7 @@ This separation explains a deliberate tradeoff: decoded caching and eager tables
 buy throughput at a memory cost. Performance is workload-dependent, and removing
 one cache does not remove the others. Consult
 [memory measurements](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys) and
-[where Sparkles loses](BENCHMARKS.md#where-sparkles-loses), rather than assuming
+[known tradeoffs](BENCHMARKS.md#known-tradeoffs), rather than assuming
 every optimization beats every Jena or QLever query.
 
 Sources: [cursor execution](../crates/sparkles-core/src/sparql/cursor.rs),
@@ -302,28 +325,28 @@ Sources: [cursor execution](../crates/sparkles-core/src/sparql/cursor.rs),
 
 ## The commit boundary: durability, validation and previews
 
-All write surfaces ultimately meet the store's transaction boundary: SPARQL Update,
+Every write path meets the store's transaction boundary: SPARQL Update,
 graph writes, imports, RDF Patch, reasoning output, embedding output and merges.
 For an ordinary incremental persistent write, the path is:
 
 ```mermaid
 sequenceDiagram
-    participant A as Application / adapter
-    participant W as Store writer
-    participant G as Access checks and write guard
-    participant D as Delta vocabulary and WAL
-    participant R as Published snapshot
-    A->>W: Begin and apply changes to private transaction state
-    W->>G: Check requested writes and candidate post-state
-    G-->>W: Permit or reject with validation summary
+    participant A as App
+    participant W as Writer
+    participant G as Guard
+    participant D as WAL
+    participant R as Snapshot
+    A->>W: Begin and apply changes
+    W->>G: Check writes and post-state
+    G-->>W: Permit or reject, with summary
     alt Preview requested
-        W-->>A: Changes, checks and validation, then roll back
-    else Accepted ordinary commit with net changes
-        W->>D: Write new terms, annotations and checksummed commit records
-        W->>D: Synchronize durability-critical files
+        W-->>A: Changes and checks, then roll back
+    else Accepted commit with net changes
+        W->>D: Write new terms and commit records
+        W->>D: Sync durability-critical files
         D-->>W: Durable commit
-        W->>R: Publish new snapshot and commit identity
-        W-->>A: Receipt with dataset ID, sequence and net changes
+        W->>R: Publish snapshot and commit ID
+        W-->>A: Receipt · dataset ID, sequence
     end
 ```
 
@@ -377,16 +400,16 @@ sequenceDiagram
     participant W as Store writer
     participant B as Bulk builder
     participant R as Readers
-    C->>W: Capture snapshot and start recording concurrent commits
-    C->>B: Build replacement base without writer lock
-    W->>W: Continue commits and retain changes for catch-up
-    R->>R: Continue reading retained snapshots
+    C->>W: Capture snapshot, record new commits
+    C->>B: Build replacement base, no writer lock
+    W->>W: Keep committing for catch-up
+    R->>R: Keep reading retained snapshots
     B-->>C: New immutable generation
-    C->>C: Translate IDs and replay concurrent changes
+    C->>C: Translate IDs, replay commits
     C->>W: Lock briefly for final catch-up
-    C->>W: Switch CURRENT and publish replacement
+    C->>W: Switch CURRENT and publish
     C-->>W: Release writer lock
-    C->>C: Collect generations no reader or hold needs
+    C->>C: Collect unneeded generations
 ```
 
 Compaction translates IDs into the new vocabulary and carries later commits into
@@ -397,18 +420,25 @@ catch-up and switch. Old snapshots and history holds govern reclamation.
 
 ```mermaid
 flowchart TB
-    identity["Dataset / branch identity + durable commits"] --> historical["Retained generations + WAL replay / undo"]
-    historical --> pins["Point-in-time reads, named snapshots, retention"]
-    identity --> changes["Diffs, change feed and history queries"]
-    base["Immutable upstream generation at fork"] --> main["Main · later commits"]
-    base --> branch["Branch · independent delta, WAL and history"]
-    main --> merge["Three-way / replay merge · preview and conflict resolution"]
-    branch --> merge
-    merge --> commit["Target transaction + write guard + merge record"]
-    pins --> holds["Generation holds prevent collection"]
+    subgraph history["History"]
+        identity["Dataset identity + commits"] --> historical["Generations + WAL replay"]
+        historical --> pins["Point-in-time reads, snapshots"]
+        identity --> changes["Diffs, change feed, history"]
+    end
+    subgraph branching["Branches and merges"]
+        base["Upstream generation at fork"] --> main["Main · later commits"]
+        base --> branch["Branch · own delta and WAL"]
+        main --> merge["Three-way or replay merge"]
+        branch --> merge
+        merge --> commit["Guarded merge transaction"]
+    end
+    subgraph backups["Backups"]
+        capture["Capture at commit boundary"] --> repo["Deduplicated repository"]
+    end
+    holds["Generation holds"]
+    pins --> holds
     branch --> holds
-    capture["Backup capture · commit and file boundaries"] --> holds
-    capture --> repo["Repository · deduplicated blobs + immutable manifest"]
+    capture --> holds
 ```
 
 **History reconstructs readable states.** Point-in-time selectors resolve to commits
@@ -466,9 +496,8 @@ share one maintenance strategy.
 | Schema | Exact observed class and predicate counts, graph scope, declarations and SHACL constraints | Reports update from changes and compare across commits. Draft shapes describe observed data until installed as an enforced write guard. |
 | Inference | RDFS, OWL 2 RL and Jena rules materialized through semi-naive forward chaining. RDFS also available on read | Materialized runs record source state, publish via guarded writes, and report staleness rather than hiding it. Incremental maintenance falls back to full runs for unsupported rules or missing history. |
 
-Several details follow from making auxiliary data recoverable. Text documents use
-term keys rather than generation-local IDs, so compaction can preserve the text
-index. Vector and spatial structures instead depend on a generation and validate
+Text documents use term keys rather than generation-local IDs, so compaction can preserve
+the text index. Vector and spatial structures instead depend on a generation and validate
 their persisted files against their build and configuration identity. A text index undergoing
 startup recovery can refuse text search while ordinary RDF reads continue. Spatial
 and vector paths have scan and exact alternatives. These are different promises.
@@ -519,19 +548,21 @@ triple.
 
 ```mermaid
 flowchart TB
-    caller["Authenticated caller"] --> grants["Dataset / branch / endpoint grants"]
-    grants --> tools["MCP tools and shared HTTP adapters"]
-    tools --> view["Engine view + request budgets"]
-    question["Question"] --> ask["Ask · ground, draft, check, run, cite rows"]
-    model["Configured model providers"] <--> ask
+    caller["Authenticated caller"] --> grants["Dataset, branch, endpoint grants"]
+    grants --> tools["MCP tools and HTTP adapters"]
+    tools --> view["Engine view + budgets"]
+    question["Question"] --> ask["Ask · ground, draft, check, cite"]
+    model["Model providers"] --> ask
+    ask --> model
     ask --> tools
-    docs["Documents / agent transcripts"] --> ingest["Convert, extract and preserve source spans"]
-    model <--> ingest
-    ingest --> review["Review branch + provenance + inbox"]
-    review --> guarded["Explicit promotion / guarded merge"]
-    guarded --> engine["Dataset transactions and RDF storage"]
+    docs["Documents and transcripts"] --> ingest["Extract with source spans"]
+    model --> ingest
+    ingest --> model
+    ingest --> review["Review branch + provenance"]
+    review --> guarded["Promotion or guarded merge"]
+    guarded --> engine["Transactions and RDF storage"]
     view --> engine
-    settings["Built-in defaults + declared defaults + dataset declaration + runtime overrides"] --> effective["Effective settings · operator locks + field sources"]
+    settings["Layered settings sources"] --> effective["Effective settings + locks"]
     effective --> ask
     effective --> ingest
 ```
@@ -593,8 +624,7 @@ Sources: [graph access](../crates/sparkles-core/src/access.rs),
 
 ## Implemented boundaries and evidence
 
-The diagrams above describe a single-node engine on local disk. The following limits
-matter when building on it:
+The single-node local-disk design sets these current boundaries:
 
 | Area | Current boundary |
 |---|---|
@@ -607,7 +637,7 @@ matter when building on it:
 | Agents and settings | Model clients are tested against mock endpoints, with no evaluation matrix against live models. End-to-end live-model evaluation remains open ([C18](specs/C18-natural-language-questions-and-ingest/README.md)). |
 | Packaging and scale | Bindings remain unpublished to package registries and the engine has no browser WASM build. Published measurements reach 1.24 billion triples on one machine without establishing larger or distributed scale. |
 
-Architecture is checked through several complementary contracts. W3C query and update
+Automated test suites enforce these architectural boundaries. W3C query and update
 and RDF suites cover standards semantics. Jena contract and differential suites
 cover dataset behavior, extensions, functions and geometry. Access-control tests
 compare restricted execution with a store containing exactly the visible data.
@@ -616,8 +646,8 @@ cancellation and backpressure. WAL, compaction, history and branch tests exercis
 durable state transitions. Parity maps for the API, the library and the bindings check surface
 coverage, while benchmark answer checks precede timing.
 
-These are existing safeguards, not a claim that every spec phase or deployment
-condition has been tested. Use the [spec status index](specs/README.md),
+These safeguards verify the implemented paths without claiming coverage of every spec
+phase or deployment condition. Use the [spec status index](specs/README.md),
 individual Outcomes and [development guide](DEVELOPMENT.md) when assessing a
 particular feature. For changes, follow the invariant to its owner: data visibility
 and commit safety in the core, dataset lifecycle in the facade, and caller identity

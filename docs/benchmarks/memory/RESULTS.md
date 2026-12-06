@@ -1,3 +1,7 @@
+---
+description: Published memory and disk measurements for Sparkles across index, cache and execution settings.
+---
+
 # Memory and disk results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

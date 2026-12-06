@@ -1,3 +1,7 @@
+---
+description: Methodology for ontology entity search benchmarks measuring typeahead latency, index builds and memory on ChEBI lite and the Gene Ontology.
+---
+
 # Ontology entity search
 
 These measurements cover the entity search of `GET /$/ontology/{ds}/search` on two large

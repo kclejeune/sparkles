@@ -1,3 +1,7 @@
+---
+description: Methodology for bulk index builds, compressed RDF input, validation and compaction benchmarks.
+---
+
 # Loading and index builds
 
 Loading measurements include bulk builds, compressed input, validation and compaction. Conversion and table mapping measurements have distinct process and input contracts.

@@ -1,3 +1,7 @@
+---
+description: Published Sparkles results on WatDiv query templates and instances over HTTP.
+---
+
 # WatDiv results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

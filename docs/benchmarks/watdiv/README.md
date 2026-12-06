@@ -1,3 +1,7 @@
+---
+description: Methodology for WatDiv query template and instance benchmarks over HTTP.
+---
+
 # WatDiv
 
 `scripts/bench-watdiv.sh` runs WatDiv query templates and instances against the HTTP engines. Template means, instance rankings and carried-over engine measurements retain their original qualifications.

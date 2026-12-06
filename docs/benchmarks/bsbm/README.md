@@ -1,3 +1,7 @@
+---
+description: Methodology for the BSBM Explore and Business Intelligence SPARQL workloads.
+---
+
 # BSBM
 
 The BSBM workloads separate Explore from Business Intelligence and fixed query instances from the official driver mixes. Answer validation, driver format support and pooled-instance calculations determine which comparisons are qualified.

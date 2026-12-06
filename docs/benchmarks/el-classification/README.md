@@ -1,3 +1,7 @@
+---
+description: Methodology for OWL 2 EL and DL classification benchmarks measuring taxonomy agreement, coverage, runtime and memory against ELK and peer reasoners.
+---
+
 # OWL 2 EL and native DL classification
 
 The [results](RESULTS.md) report taxonomy agreement, coverage, time and memory.

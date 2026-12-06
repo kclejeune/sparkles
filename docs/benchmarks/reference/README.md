@@ -1,3 +1,7 @@
+---
+description: Shared reference hardware, engine versions, timing rules and answer verification applied across Sparkles benchmark reports.
+---
+
 # Reference setup and methodology
 
 This page defines the shared hardware, engine versions, timing contract and answer-checking

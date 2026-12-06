@@ -1,3 +1,7 @@
+---
+description: Operator fast paths, their eligibility rules and cost-model parameters, and the local measurements behind each query optimization.
+---
+
 # Query optimization reference
 
 [ARCHITECTURE.md](../ARCHITECTURE.md#query-execution-and-where-optimizations-live)
@@ -443,6 +447,20 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
 Read hints and read-ahead overlap reads on a server whose index and vocabulary files
 are outside the page cache, such as on the first queries after a restart.
 [X07](../specs/X07-cold-sparse-reads.md) has the design and the measurements.
+
+```mermaid
+flowchart TB
+    query["Cold query"] --> constants["Prefetch vocabulary groups"]
+    constants --> hints["Read hints for small scans"]
+    hints --> cached{"Block decoded in cache?"}
+    cached -->|"yes"| rows["Rows to the operator"]
+    cached -->|"no"| window["Read-ahead window · 1 to 4 MiB"]
+    window --> dense{"Join spans over 25% of segments?"}
+    dense -->|"yes"| whole["Decode the whole block once"]
+    dense -->|"no"| segment["Decode 2,048-row segments"]
+    whole --> rows
+    segment --> rows
+```
 
 * **Constants requested together.** Before the planner looks up
   the constants of a query one by one, it collects the IRIs and literals of the patterns,

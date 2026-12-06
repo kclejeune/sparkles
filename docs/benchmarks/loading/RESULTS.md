@@ -1,3 +1,7 @@
+---
+description: Published bulk loading, compressed input, validation and compaction results for Sparkles.
+---
+
 # Loading and index builds results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

@@ -1,3 +1,7 @@
+---
+description: Published Sparkles results on the 50M-triple slice and full English DBpedia datasets.
+---
+
 # DBpedia results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

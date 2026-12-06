@@ -498,7 +498,7 @@ Phase 1 breakdown attributes the remainder to block reads or decoding.
 - The RocksDB documentation on block-based tables and block size, for the small read
   unit of an LSM store such as Oxigraph's.
 - The PostgreSQL documentation of `pg_prewarm` and its auto-prewarm worker.
-- [BENCHMARKS.md](../BENCHMARKS.md), sections "Cold starts" and "Where Sparkles loses".
+- [BENCHMARKS.md](../BENCHMARKS.md), sections "Cold starts" and "Known tradeoffs".
 - The Sparkles code named in §2 and §8, and the specs X01, X05, X06 and C13.
 
 ## Provenance

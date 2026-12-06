@@ -1,3 +1,7 @@
+---
+description: Methodology for benchmarking the Sparkles JVM, Python and Node.js language bindings.
+---
+
 # Language bindings
 
 The JVM, Python and Node.js comparisons use each language library API. Per-call controls and focused validation checks remain separate from the full query suite and use their stated dependency versions.

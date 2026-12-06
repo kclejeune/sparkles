@@ -1,3 +1,7 @@
+---
+description: Published full-text SPARQL query and text index cost results for Sparkles.
+---
+
 # Full-text search results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

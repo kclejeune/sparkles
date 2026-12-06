@@ -1,7 +1,11 @@
+---
+description: Operational reference for the Sparkles server, CLI tools, embedded libraries, MCP agent workflows and Docker, NixOS and Helm deployments.
+---
+
 # Usage
 
-This is the operational reference for running Sparkles as a server, using its CLI tools,
-embedding its libraries, connecting AI agents, and deploying to production. Start with
+This reference covers running the Sparkles server, using the CLI tools, embedding the
+libraries, connecting AI agents, and deploying with Docker, Helm or NixOS. Start with
 [GETTING-STARTED.md](GETTING-STARTED.md) for a five-minute quick start, evaluation and
 security checklist. See [API.md](API.md) for exact HTTP contracts,
 [ARCHITECTURE.md](ARCHITECTURE.md) for engine internals, and
@@ -2972,7 +2976,7 @@ CONFLICT  <http://ex.org/a> <http://ex.org/age>  (default graph)
 1 conflict, nothing merged. Resolve with --on-conflict or --resolve FILE.
 ```
 
-A conflict is a cell — a subject and predicate in a graph — that both sides changed
+A conflict is a cell (a subject and predicate in a graph) that both sides changed
 differently. `--on-conflict ours`, `theirs` or `union` resolves every conflict uniformly,
 while `--resolve FILE.json` supplies per-graph, per-subject or per-cell resolutions (such
 as `[{"graph": null, "subject": "<http://ex.org/a>", "predicate": "<http://ex.org/age>",
@@ -3562,7 +3566,7 @@ becomes a list of its 12 most frequent values, with how many entities have other
 none. Dragging across a histogram brushes a range, and so does moving one of the two
 handles under it. A click on a value of a list adds it to the brush or takes it out. Every
 other facet then counts only the entities in the brush, while the brushed facet keeps its
-own counts, so you can see what a wider brush would add. Faint bars behind a histogram show
+own counts, showing what a wider brush would add. Faint bars behind a histogram show
 its counts before any other facet was brushed. The line at the bottom says how many of the
 set every brush keeps, and the drawn entities outside the brushes are dimmed through the
 selection, which then reads "selected by the facets". **Apply to query** opens a new query
@@ -4027,8 +4031,8 @@ with the values, and opens the form of the new resource.
 The browser validates values live as you type (XSD lexical forms, patterns, lengths,
 numeric and date ranges, allowed values, counts, `sh:languageIn` and `sh:uniqueLang`),
 reporting issues inline and totaling problems and changes in the footer bar. **Preview**
-runs a server dry run covering all constraints — including `sh:class`, `sh:node` and
-SHACL-SPARQL — following shapes beyond a fixed radius and refusing if full discovery
+runs a server dry run covering all constraints, including `sh:class`, `sh:node` and
+SHACL-SPARQL, following shapes beyond a fixed radius and refusing if full discovery
 exceeds its allowance (invalidating any earlier approval).
 
 **Save** writes one commit with the entered message. Under a `reject` guard, Save checks

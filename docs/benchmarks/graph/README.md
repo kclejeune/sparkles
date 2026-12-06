@@ -1,3 +1,7 @@
+---
+description: Methodology for path search, weighted pair search and graph algorithm benchmarks.
+---
+
 # Paths and graph algorithms
 
 Path searches, weighted pair searches and graph algorithms use the graph sizes, memory settings and answer controls stated with each table. Different algorithm APIs and outputs are not interchangeable timing contracts.

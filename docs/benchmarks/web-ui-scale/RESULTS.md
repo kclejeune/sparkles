@@ -1,3 +1,7 @@
+---
+description: Published browser measurements for Workbench trees and the Explore graph on large inputs.
+---
+
 # Web UI at scale results
 
 This report compares the web UI before and after the work of ROADMAP item 725. The older

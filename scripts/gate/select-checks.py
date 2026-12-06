@@ -144,10 +144,11 @@ RULES = [
         "scripts/ci.sh", "scripts/gate/*", "scripts/cargo-sparkles-task", "scripts/mbx-policy-key.py",
         "scripts/changed-crates.py", "scripts/nextest-slow.py",
     ], ["all"]),
-    # Files that only the cheap checks read: documentation, other scripts and their tests,
-    # the GitHub workflows (which test:bench-scripts reads), deployment and Nix files.
+    # Files that only the cheap checks read: documentation, the website, other scripts and
+    # their tests, the GitHub workflows (which test:bench-scripts reads), deployment and Nix
+    # files. The website's own checks run through `mise run website:check`.
     ([
-        "*.md", "LICENSE", "docs/*", "scripts/*", ".github/*", ".githooks/*", "deploy/*", "nix/*",
+        "*.md", "LICENSE", "docs/*", "website/*", "scripts/*", ".github/*", ".githooks/*", "deploy/*", "nix/*",
         "flake.nix", "flake.lock", "Dockerfile", "compose.yaml", ".gitignore", ".dockerignore",
         ".pre-commit-config.yaml", ".shellcheckrc", ".gitattributes",
     ], ["base"]),
@@ -316,7 +317,7 @@ SCREEN_RUN = [
 SCREEN_SKIP = [
     "*.md", "LICENSE", "docs/*", ".github/*", ".githooks/*", "deploy/*", "nix/*", "flake.nix",
     "flake.lock", "Dockerfile", "compose.yaml", ".gitignore", ".dockerignore", ".pre-commit-config.yaml",
-    ".shellcheckrc", ".gitattributes", "testsuite/*", "js/*", "jvm/*",
+    ".shellcheckrc", ".gitattributes", "testsuite/*", "js/*", "jvm/*", "website/*",
     # The CI, gate, binding, licence, documentation and release scripts and the script
     # tests. Other scripts run the screen, since many of them build or time the server.
     "scripts/gate/*", "scripts/bench-tests/*", "scripts/ci.sh", "scripts/ci-*", "scripts/premerge.sh",

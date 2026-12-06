@@ -1,3 +1,7 @@
+---
+description: Published LUBM query and closure materialization results for Sparkles.
+---
+
 # LUBM and reasoning results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

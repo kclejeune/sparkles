@@ -1,3 +1,7 @@
+---
+description: Published spatial query and GeoSPARQL compliance results for Sparkles.
+---
+
 # Spatial queries results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

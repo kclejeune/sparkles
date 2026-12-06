@@ -1,3 +1,7 @@
+---
+description: Methodology for SP²Bench SPARQL benchmarks over generated bibliographic data.
+---
+
 # SP²Bench
 
 `scripts/bench-sp2b.sh` runs the SP²Bench queries over generated bibliographic data. Result size, independent answer checks and incomplete queries determine which engines can be ranked.

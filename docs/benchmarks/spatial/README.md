@@ -1,3 +1,7 @@
+---
+description: Methodology for spatial SPARQL query and GeoSPARQL compliance benchmarks.
+---
+
 # Spatial queries
 
 The spatial measurements and GeoSPARQL compliance workload report their own data and query contracts. Conformance coverage does not establish comparative speed against other engines.

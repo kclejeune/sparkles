@@ -1,0 +1,35 @@
+/**
+ * Tests of the ```mermaid fence plugin in src/lib/mermaid-fence.ts, run
+ * through Sätteri, the Markdown processor Nimbus builds pages with.
+ */
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { markdownToHtml } from "satteri";
+import { mermaidFence } from "../src/lib/mermaid-fence.ts";
+
+const render = (source: string): string => {
+  const result: unknown = markdownToHtml(source, { hastPlugins: [mermaidFence()] });
+  return typeof result === "string" ? result : (result as { html: string }).html;
+};
+
+describe("mermaid fences", () => {
+  test("a ```mermaid fence renders as the diagram element, not a code block", () => {
+    const html = render('# Page\n\n```mermaid\nflowchart TB\n  A["Query (SPARQL)"] --> B\n```\n');
+    assert.match(html, /<pre class="mermaid" data-pagefind-ignore="">flowchart TB\n {2}A\["Query \(SPARQL\)"\] --&gt; B<\/pre>/);
+    assert.doesNotMatch(html, /language-mermaid/);
+    assert.doesNotMatch(html, /<code/);
+  });
+
+  test("other fences stay code blocks", () => {
+    const html = render("```rust\nfn main() {}\n```\n\n```text\nmermaid\n```\n");
+    assert.match(html, /<pre><code class="language-rust">/);
+    assert.match(html, /<pre><code class="language-text">mermaid/);
+    assert.doesNotMatch(html, /class="mermaid"/);
+  });
+
+  test("diagram source keeps characters Mermaid needs, escaped for HTML", () => {
+    const html = render('```mermaid\nsequenceDiagram\n  A->>B: x < y & "z"\n```\n');
+    assert.match(html, /A-&gt;&gt;B: x &lt; y &amp; "z"<\/pre>/);
+  });
+});
+

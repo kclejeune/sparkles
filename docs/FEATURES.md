@@ -1,3 +1,7 @@
+---
+description: The Sparkles capability matrix, compatibility boundaries and known gaps, with links to the guide for each feature category.
+---
+
 # Features
 
 Sparkles provides an RDF store, query engine, server and embedded libraries. The
@@ -26,25 +30,23 @@ contracts and decisions.
 
 ### Querying
 
-Use [SPARQL Query and Update](querying/README.md#sparql-queries-and-updates),
-including supported ARQ extensions, federation, query plans and incremental views.
-[Standards conformance](querying/README.md#standards-conformance) describes the reference
-evaluator and its differential comparisons. The guide also covers the
+Sparkles evaluates [SPARQL Query and Update](querying/README.md#sparql-queries-and-updates)
+with supported ARQ extensions, federation, query plans and incremental views.
+[Standards conformance](querying/README.md#standards-conformance) covers the reference
+evaluator and differential checks, and the querying guide also documents the
 [command line](querying/README.md#command-line) and
 [formatting and editor support](querying/README.md#formatter-and-editor-support).
-The CLI can [preview SPARQL updates](USAGE.md#previewing-a-write) on existing local
+The CLI can [preview SPARQL updates](USAGE.md#previewing-a-write) against local
 databases and branches.
-How MIN, MAX, AVG and GROUP_CONCAT treat errors is a setting with Jena's answers as its
-default, described under [aggregate errors](querying/README.md#aggregate-errors).
-AVG of integer and decimal inputs follows ARQ's division precision in queries and
-maintained views.
-Eager and streaming query operators apply memory limits to vocabulary decoding and
-preserve a refused decode's original error.
-
+Error handling for MIN, MAX, AVG and GROUP_CONCAT defaults to Jena's behaviour under the
+[aggregate errors](querying/README.md#aggregate-errors) setting, and AVG over integer and
+decimal inputs matches ARQ's division precision in queries and maintained views.
+Eager and streaming operators apply memory limits to vocabulary decoding and preserve
+the original error when a decode is refused.
 
 ### Storage and history
 
-Load RDF into [compressed indexes](storage/README.md#storage-and-indexes) with durable
+Sparkles loads RDF into [compressed indexes](storage/README.md#storage-and-indexes) with durable
 transactions, compaction, clones and integrity checks.
 [Dataset storage quotas](storage/README.md#dataset-storage-quotas) cover all branches
 and exclude unused space in their write-ahead logs, delta vocabularies, annotations
@@ -60,30 +62,30 @@ write transaction, leaving that transaction usable.
 
 ### Search and graph analysis
 
-Combine [full-text, vector and hybrid search](search/README.md#search) with SPARQL
+Sparkles combines [full-text, vector and hybrid search](search/README.md#search) with SPARQL
 patterns, path search and graph algorithms. [GeoSPARQL](search/README.md#geosparql)
 adds geometry functions, spatial indexes, joins and nearest-neighbour ordering within
 the documented geometry and query limits.
 
 ### Reasoning, validation and schema
 
-Derive facts with [RDFS, OWL 2 RL, OWL 2 QL, Jena rules and Datalog clauses](reasoning/README.md#reasoning)
-or [SHACL and SPIN rules](reasoning/README.md#shacl-rules), inspect explanations, and
-read, check, edit and classify [OWL 2 ontologies](reasoning/README.md#owl-2-ontologies)
+Sparkles derives facts with [RDFS, OWL 2 RL, OWL 2 QL, Jena rules and Datalog clauses](reasoning/README.md#reasoning)
+or [SHACL and SPIN rules](reasoning/README.md#shacl-rules), produces explanations, and
+reads, checks, edits and classifies [OWL 2 ontologies](reasoning/README.md#owl-2-ontologies)
 (including the OWL form of [OML models](reasoning/README.md#oml-and-opencaesar-models)).
 Classification reads assertions by default and selects rooted and counting attempts
 from the input. Explicit EL-only mode preserves ELK taxonomy compatibility.
 `sparkles infer run` materializes rule inferences and can check for inconsistencies afterward.
-Validate data with [SHACL](reasoning/README.md#shacl),
-[ShEx](reasoning/README.md#shex) and write guards, or
-[discover schema and draft shapes](reasoning/README.md#schema-discovery-and-drafted-shapes)
+Validation covers [SHACL](reasoning/README.md#shacl),
+[ShEx](reasoning/README.md#shex) and write guards alongside
+[schema discovery and drafted shapes](reasoning/README.md#schema-discovery-and-drafted-shapes)
 from existing data. ShEx write guards verify copied schemas before installation or reuse,
 and legacy configurations without a copy digest validate the head in full at install.
 `sparkles shacl validate` checks a database or data files against a shapes file.
 
 ### Server and security
 
-Serve [SPARQL and Graph Store protocols](server/README.md#server-and-protocols),
+The server implements [SPARQL and Graph Store protocols](server/README.md#server-and-protocols),
 GraphQL and stored queries, with supported Fuseki administration and configuration.
 [Access controls](server/README.md#access-control-and-security) cover datasets,
 graphs and triples, with OIDC and API-token authentication.
@@ -110,8 +112,8 @@ and saved thread history.
 
 ### Visualization and editing
 
-Use the [web UI](visualization/README.md#web-ui) to write queries, inspect result tables,
-graphs and plans, and explore connected data with [Explore](visualization/README.md#explore),
+The embedded [web UI](visualization/README.md#web-ui) edits queries, inspects result tables,
+graphs and plans, and navigates connected data through [Explore](visualization/README.md#explore),
 [maps](visualization/README.md#maps), history views and validation overlays. Every page
 shares one [app shell](visualization/README.md#app-shell) with WCAG AA light and dark
 tokens, a responsive navigation rail and a `Ctrl+K` / `Cmd+K` command palette
@@ -136,18 +138,18 @@ walkthroughs of each view.
 
 ### Libraries and integrations
 
-Embed the same engine through [Rust, Python, JVM and Node.js APIs](integrations/README.md#libraries-and-bindings),
-or connect through the Rust HTTP client. Python branch updates clear notes on explicit
+Applications embed the same engine through [Rust, Python, JVM and Node.js APIs](integrations/README.md#libraries-and-bindings),
+or connect over HTTP through the Rust client. Python branch updates clear notes on explicit
 `note=None` while preserving them when `note` is omitted, and the guide describes Jena
 integration and the administration, callback and platform coverage that differs between
 bindings.
 
 ### Deployment and operations
 
-Deploy through [NixOS, Docker or the server binary](operations/README.md#deployment).
-Manage settings, resource limits and notifications. The [metrics parity contract](specs/C01-observability-and-budgets.md#metrics-parity) covers JSON, Prometheus and OTLP. Use
-[backups](operations/README.md#backups), integrity checks and format migration to
-operate datasets. The server listens before its datasets open, reports each dataset as
+Sparkles deploys through [NixOS, Docker or the server binary](operations/README.md#deployment),
+with layered settings, resource limits and outbound notifications. The [metrics parity contract](specs/C01-observability-and-budgets.md#metrics-parity) covers JSON, Prometheus and OTLP, alongside
+[backups](operations/README.md#backups), integrity checks and format migration.
+The server listens before its datasets open, reports each dataset as
 opening, open or failed in its readiness check, and serves the others when one fails to
 open.
 
@@ -283,7 +285,7 @@ roadmap item as unfinished or promise another implementation.
 
 These are implementation limits, missing controls, and features that other RDF stores
 have and Sparkles does not. [COMPARISON.md](COMPARISON.md) covers each engine, and
-[BENCHMARKS.md](BENCHMARKS.md#where-sparkles-loses) covers performance. The summaries below link to the full limits in each category guide. Those guides name
+[BENCHMARKS.md](BENCHMARKS.md#known-tradeoffs) covers performance. The summaries below link to the full limits in each category guide. Those guides name
 the [roadmap](ROADMAP.md) items that address each gap, and the roadmap orders the work
 and links each item to its design spec.
 

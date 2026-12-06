@@ -1,3 +1,7 @@
+---
+description: Published Sparkles measurements for query execution, planning, serialization and index feature overhead.
+---
+
 # Engine features and overheads results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

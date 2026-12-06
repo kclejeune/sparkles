@@ -1,3 +1,7 @@
+---
+description: Published exact and approximate vector search results for Sparkles.
+---
+
 # Vector search results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

@@ -1,3 +1,7 @@
+---
+description: Published Sparkles results on the 28-query synthetic SPARQL suite over generated people, organisations and documents.
+---
+
 # Synthetic suite results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

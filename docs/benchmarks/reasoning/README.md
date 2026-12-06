@@ -1,3 +1,7 @@
+---
+description: Methodology for LUBM query benchmarks over materialized closures and the cost of computing closures.
+---
+
 # LUBM and reasoning
 
 The LUBM measurements cover query timing over a materialized closure and the cost of producing it. The report also covers larger materializations and incremental reasoning under their separate contracts.

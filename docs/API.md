@@ -1,3 +1,7 @@
+---
+description: HTTP request and response contracts for Fuseki-compatible SPARQL and Graph Store endpoints and Sparkles extensions.
+---
+
 # Sparkles HTTP API
 
 This document is the reference for the Sparkles HTTP API. The server speaks the Fuseki
