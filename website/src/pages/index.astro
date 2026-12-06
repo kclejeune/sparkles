@@ -61,77 +61,101 @@ for row in rows:
 // build and timing contract; the reports record the full method.
 const results = [
   {
-    value: "3.67 s",
-    label: "Bulk load, 10.5M triples",
-    detail: "QLever 9.35 s, Oxigraph 18.22 s, TDB2 45.70 s",
+    label: "Bulk load · 10.5M triples",
+    direction: "Lower is better",
+    headline: "3.67 s",
     report: "/benchmarks/#loading-and-durable-writes",
+    bars: [
+      { engine: "Sparkles", value: 3.67, display: "3.67 s", highlight: true },
+      { engine: "QLever", value: 9.35, display: "9.35 s" },
+      { engine: "Oxigraph", value: 18.22, display: "18.22 s" },
+      { engine: "TDB2", value: 45.7, display: "45.70 s" },
+    ],
   },
   {
-    value: "4.63 ms",
-    label: "WatDiv geometric mean, 20 templates",
-    detail: "Fluree 6.97 ms, Fuseki 13.6 ms, QLever 17.9 ms",
+    label: "WatDiv geomean · 20 templates",
+    direction: "Lower is better",
+    headline: "4.63 ms",
     report: "/benchmarks/#sparql-queries",
+    bars: [
+      { engine: "Sparkles", value: 4.63, display: "4.63 ms", highlight: true },
+      { engine: "Fluree", value: 6.97, display: "6.97 ms" },
+      { engine: "Fuseki", value: 13.6, display: "13.6 ms" },
+      { engine: "QLever", value: 17.9, display: "17.9 ms" },
+    ],
   },
   {
-    value: "239 q/s",
-    label: "Star-join throughput, 16 clients, 10.5M triples",
-    detail: "QLever 90, Fluree 22, Fuseki 12, Oxigraph 1.7",
+    label: "Star-join throughput · 16 clients, 10.5M",
+    direction: "Higher is better",
+    headline: "239 q/s",
     report: "/benchmarks/synthetic/#synthetic-suite",
+    bars: [
+      { engine: "Sparkles", value: 239, display: "239 q/s", highlight: true },
+      { engine: "QLever", value: 90, display: "90 q/s" },
+      { engine: "Fluree", value: 22, display: "22 q/s" },
+      { engine: "Fuseki", value: 12, display: "12 q/s" },
+      { engine: "Oxigraph", value: 1.7, display: "1.7 q/s" },
+    ],
   },
   {
-    value: "480 s",
-    label: "English DBpedia load, 1.24B triples",
-    detail: "QLever 1,674 s, Fluree 2,919 s",
+    label: "English DBpedia load · 1.24B triples",
+    direction: "Lower is better",
+    headline: "480 s",
     report: "/benchmarks/#loading-and-durable-writes",
+    bars: [
+      { engine: "Sparkles", value: 480, display: "480 s", highlight: true },
+      { engine: "QLever", value: 1674, display: "1,674 s" },
+      { engine: "Fluree", value: 2919, display: "2,919 s" },
+    ],
   },
 ];
 
 const pillars = [
   {
     icon: "ph:lightning",
-    title: "SPARQL 1.2 on QLever-style indexes",
-    body: "Seven compressed, sorted quad permutations, 64-bit inline term IDs and a cost-based planner run columnar joins, with streaming execution and disk spill for large results.",
+    title: "Columnar SPARQL 1.2",
+    body: "Compressed quad indexes, 64-bit inline term IDs, and streaming execution with disk spill.",
     href: "/querying/",
   },
   {
     icon: "ph:plugs-connected",
-    title: "Fuseki protocols and Jena APIs",
-    body: "The server implements the SPARQL Protocol, the Graph Store Protocol and Fuseki's /$/ admin API. The JVM binding exposes a Jena DatasetGraph for Model, RIOT and Txn code.",
+    title: "Fuseki & Jena compatible",
+    body: "Drop-in SPARQL and Graph Store protocols, Fuseki's /$/ admin API, and a Jena DatasetGraph.",
     href: "/server/",
   },
   {
     icon: "ph:tree-structure",
-    title: "Reasoning and validation",
-    body: "Incremental materialization covers RDFS, OWL 2 RL, Jena rules and Datalog beside a concurrent OWL 2 EL classifier. SHACL 1.2 and ShEx 2.2 run on demand or as write-time guards.",
+    title: "Reasoning & validation",
+    body: "Native OWL 2 EL and RL reasoning, Datalog rules, and write-time SHACL 1.2 and ShEx 2.2 guards.",
     href: "/reasoning/",
   },
   {
     icon: "ph:magnifying-glass",
-    title: "Full-text, vector and GeoSPARQL search",
-    body: "BM25 text:query, HNSW vector indexes with embeddings on write, hybrid rank fusion and indexed GeoSPARQL 1.1 joins all run inside SPARQL queries.",
+    title: "Hybrid search & geo",
+    body: "BM25 full-text, HNSW vectors with embeddings on write, rank fusion, and GeoSPARQL inside SPARQL.",
     href: "/search/",
   },
   {
     icon: "ph:git-branch",
-    title: "Incremental views, time travel and branches",
-    body: "Each write that changes data creates a numbered, durable commit. Queries read any retained revision, change feeds stream commit diffs, incremental views update after each commit and branches merge with conflict checks.",
+    title: "Time travel & branching",
+    body: "Durable commits, point-in-time queries, change feeds, incremental views, and Git-style branch merges.",
     href: "/storage/#versioning-and-history",
   },
   {
     icon: "ph:code",
-    title: "Embedded in Rust, Python, JVM and Node.js",
-    body: "The core engine is a synchronous Rust library. Python, JVM (Java and Kotlin through Jena) and Node.js bindings run the same planner and storage in process.",
+    title: "Embedded everywhere",
+    body: "Run the same Rust engine in process from Rust, Python, JVM, and Node.js, or over HTTP.",
     href: "/integrations/",
   },
 ];
 
 const conformance = [
-  { suite: "SPARQL 1.0", result: "482 / 482" },
-  { suite: "SPARQL 1.1 Query", result: "328 / 328" },
-  { suite: "SPARQL 1.1 Update", result: "157 / 157" },
-  { suite: "SPARQL 1.2", result: "269 / 269" },
-  { suite: "SHACL Core", result: "98 / 98" },
-  { suite: "SHACL-SPARQL", result: "20 / 20" },
+  "SPARQL 1.0 (482)",
+  "SPARQL 1.1 Query (328)",
+  "SPARQL 1.1 Update (157)",
+  "SPARQL 1.2 (269)",
+  "SHACL Core (98)",
+  "SHACL-SPARQL (20)",
 ];
 
 const surfaces = [
@@ -220,15 +244,48 @@ const surfaces = [
               Known tradeoffs →
             </a>
           </div>
-          <dl class="mt-8 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-2 lg:grid-cols-4">
-            {results.map((r) => (
-              <a href={href(r.report)} class="group flex flex-col bg-card p-6 text-inherit no-underline transition-colors hover:bg-accent/50">
-                <dt class="order-2 mt-2 text-sm font-medium text-foreground">{r.label}</dt>
-                <dd class="order-1 font-mono text-3xl font-semibold tracking-tight text-foreground tabular-nums">{r.value}</dd>
-                <dd class="order-3 mt-1 text-[0.8125rem] leading-snug text-muted-foreground">{r.detail}</dd>
-              </a>
-            ))}
-          </dl>
+          <div class="mt-8 grid gap-4 sm:grid-cols-2">
+            {results.map((r) => {
+              const max = Math.max(...r.bars.map((b) => b.value));
+              return (
+                <a
+                  href={href(r.report)}
+                  class="group flex flex-col rounded-xl border border-border bg-card p-6 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
+                >
+                  <div class="flex items-baseline justify-between gap-3">
+                    <div>
+                      <h3 class="text-sm font-semibold text-foreground">{r.label}</h3>
+                      <p class="mt-0.5 text-xs text-muted-foreground">{r.direction}</p>
+                    </div>
+                    <span class="font-mono text-2xl font-semibold tracking-tight text-foreground tabular-nums">
+                      {r.headline}
+                    </span>
+                  </div>
+                  <ul class="mt-5 space-y-2.5" aria-label={r.label}>
+                    {r.bars.map((b) => {
+                      const pct = Math.max(3, Math.round((b.value / max) * 100));
+                      return (
+                        <li class="grid grid-cols-[5.25rem_1fr_4.5rem] items-center gap-3 text-xs">
+                          <span class:list={["truncate", b.highlight ? "font-semibold text-foreground" : "text-muted-foreground"]}>
+                            {b.engine}
+                          </span>
+                          <div class="h-2 overflow-hidden rounded-full bg-muted">
+                            <div
+                              class:list={["h-full rounded-full", b.highlight ? "bg-brand" : "bg-border-strong"]}
+                              style={`width: ${pct}%`}
+                            />
+                          </div>
+                          <span class:list={["text-right font-mono tabular-nums", b.highlight ? "font-semibold text-foreground" : "text-muted-foreground"]}>
+                            {b.display}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </a>
+              );
+            })}
+          </div>
           <p class="mt-4 max-w-3xl text-[0.8125rem] leading-relaxed text-muted-foreground">
             Reference runs use an Intel Core i5-13500 with 16 GiB of RAM and an NVMe SSD. Each engine runs alone
             with result caches disabled, and answers are checked before timing. Each linked report documents the
@@ -273,14 +330,14 @@ const surfaces = [
               reference algebra evaluator checks optimized plans. ShEx 2.2, GeoSPARQL 1.1 and Jena's contract tests
               run beside them.
             </p>
-            <dl class="mt-6 grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-3">
+            <ul class="mt-5 flex flex-wrap gap-2">
               {conformance.map((c) => (
-                <div class="bg-card px-4 py-3">
-                  <dt class="text-xs text-muted-foreground">{c.suite}</dt>
-                  <dd class="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">{c.result}</dd>
-                </div>
+                <li class="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-foreground">
+                  <Icon name="ph:check-circle" class="size-3.5 text-brand" />
+                  {c}
+                </li>
               ))}
-            </dl>
+            </ul>
             <a href={href("/querying/#standards-conformance")} class="sp-link mt-4 inline-block text-sm">
               Conformance details →
             </a>
