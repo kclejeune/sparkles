@@ -1,3 +1,7 @@
+---
+description: Incremental RDFS, OWL 2 RL, Jena rules and Datalog, query-time reasoning, OWL 2 classification, and SHACL and ShEx validation.
+---
+
 # Reasoning and validation
 
 Sparkles derives inferred facts through incremental RDFS, OWL 2 RL, Jena, Datalog, and SHACL/SPIN rules alongside query-time RDFS rewriting, OWL 2 QL rewriting, and demand derivation. It also ships an OWL 2 axiom model, concurrent OWL 2 classifier, SHACL 1.2 and ShEx 2.2 validators with incremental write guards, schema discovery, shape drafting, and openCAESAR/OML support. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.

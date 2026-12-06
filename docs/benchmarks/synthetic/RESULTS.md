@@ -1,3 +1,7 @@
+---
+description: Published synthetic suite benchmark results for Sparkles, covering 28 SPARQL queries over generated people, organisations and documents.
+---
+
 # Synthetic suite results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

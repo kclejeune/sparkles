@@ -1,3 +1,7 @@
+---
+description: Methodology of the DBpedia benchmarks, covering 50M-triple slice and full English DBpedia.
+---
+
 # DBpedia
 
 The DBpedia workload measures a 50M slice and the full English dataset. Cold-cache, warm-cache and complete HTTP response measurements remain separate contracts, and unresolved answer differences are excluded from rankings.

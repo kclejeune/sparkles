@@ -1,3 +1,7 @@
+---
+description: A tour of the embedded web UI with the query builder, graph explorer, maps, forms and ontology, SKOS and SHACL editors, plus its known gaps.
+---
+
 # Visualization and editing capabilities
 
 Sparkles embeds a SvelteKit web UI at `/ui/`. This guide starts with a visual

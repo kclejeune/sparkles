@@ -1,3 +1,7 @@
+---
+description: How Sparkles divides Jena-compatible semantics, QLever-style storage and one Rust engine shared by the server and every binding, and the tradeoffs behind each layer.
+---
+
 # Sparkles architecture
 
 Sparkles is a single-node, embeddable RDF database with a Rust storage and query engine, a

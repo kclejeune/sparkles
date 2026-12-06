@@ -1,3 +1,7 @@
+---
+description: Representative query, load, write, memory and reasoning results for Sparkles against Jena, QLever, Fluree, Oxigraph and reasoners, including where Sparkles loses.
+---
+
 # Benchmarks
 
 Sparkles is benchmarked against Apache Jena/Fuseki, QLever, Fluree and Oxigraph across

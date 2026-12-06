@@ -1,3 +1,7 @@
+---
+description: The Sparkles capability matrix, compatibility boundaries and known gaps, with links to the guide for each feature category.
+---
+
 # Features
 
 Sparkles provides an RDF store, query engine, server and embedded libraries. The

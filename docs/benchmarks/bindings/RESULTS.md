@@ -1,3 +1,7 @@
+---
+description: Published language bindings benchmark results for Sparkles, covering JVM, Python and Node.js library APIs.
+---
+
 # Language bindings results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

@@ -1,3 +1,7 @@
+---
+description: The MCP server, grounded plain-language questions, cited agent memory, document ingestion, GraphRAG community reports and evidence profiles.
+---
+
 # AI and agents
 
 Sparkles exposes RDF datasets to AI agents through a grant-checked MCP server, grounded plain-language Ask queries, cited agent memory, document ingestion, Leiden GraphRAG community reports, and versioned evidence, entity, valid-time, and durable-job primitives. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.

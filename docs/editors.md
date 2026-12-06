@@ -1,3 +1,7 @@
+---
+description: Format and lint SPARQL, RDF and SHACL Compact Syntax in an editor through the sparkles language server or the sparkles fmt command.
+---
+
 # Editor integration
 
 Sparkles formats and lints SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACL Compact Syntax inside text editors in two ways: through `sparkles lsp` (a Language Server Protocol server over stdio) or by piping buffers through `sparkles fmt --stdin-filepath`. Both modes require the `sparkles` binary on `PATH`, built with the default `fmt` feature, and both read the nearest `.sparklesfmt.toml` so editor formatting always matches the CLI and CI.

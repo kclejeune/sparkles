@@ -1,3 +1,7 @@
+---
+description: Published LUBM and reasoning benchmark results for Sparkles, covering LUBM queries over a materialized closure and the cost of producing it.
+---
+
 # LUBM and reasoning results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

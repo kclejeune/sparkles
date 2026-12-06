@@ -1,3 +1,7 @@
+---
+description: Published web UI at scale benchmark results for Sparkles, covering Workbench trees and the Explore graph on large inputs in a browser.
+---
+
 # Web UI at scale results
 
 This report compares the web UI before and after the work of ROADMAP item 725. The older

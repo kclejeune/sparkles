@@ -1,3 +1,7 @@
+---
+description: The benchmark workloads, how their methodology pages, manual reports, generated charts and raw run catalogs fit together, and where to start reading.
+---
+
 # Benchmarks
 
 This directory holds the methodology pages, result reports, charts and immutable run

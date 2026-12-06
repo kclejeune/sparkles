@@ -1,3 +1,7 @@
+---
+description: Published loading and index build benchmark results for Sparkles, covering bulk builds, compressed input, validation and compaction.
+---
+
 # Loading and index builds results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

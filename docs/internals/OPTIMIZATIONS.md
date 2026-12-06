@@ -1,3 +1,7 @@
+---
+description: Operator fast paths, their eligibility rules and cost-model parameters, and the local measurements behind each query optimization.
+---
+
 # Query optimization reference
 
 [ARCHITECTURE.md](../ARCHITECTURE.md#query-execution-and-where-optimizations-live)

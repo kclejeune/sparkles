@@ -1,3 +1,7 @@
+---
+description: Published DBpedia benchmark results for Sparkles, covering 50M-triple slice and full English DBpedia.
+---
+
 # DBpedia results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

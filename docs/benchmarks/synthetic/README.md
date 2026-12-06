@@ -1,3 +1,7 @@
+---
+description: Methodology of the synthetic suite benchmarks, covering 28 SPARQL queries over generated people, organisations and documents.
+---
+
 # Synthetic suite
 
 The synthetic workload generates people, organisations, documents and typed literals with `scripts/gen-data.py`. `scripts/bench.sh` compares the same 28 SPARQL queries over HTTP across separate warm, cold, changed-store and mixed-load modes.

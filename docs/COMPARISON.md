@@ -1,3 +1,7 @@
+---
+description: What Apache Jena and Fuseki, QLever, Fluree and Oxigraph offer that Sparkles lacks, what Sparkles adds, and where it departs from Jena and QLever on purpose.
+---
+
 # Sparkles compared
 
 This page compares Sparkles with Apache Jena/Fuseki, QLever, Fluree and Oxigraph. It lists

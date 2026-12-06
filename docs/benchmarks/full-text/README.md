@@ -1,3 +1,7 @@
+---
+description: Methodology of the full-text search benchmarks, covering full-text queries and text index costs.
+---
+
 # Full-text search
 
 `scripts/bench-text.sh` compares full-text queries on the same generated data. Engine-specific text indexes and checkpointing costs are recorded separately from ordinary SPARQL timings.

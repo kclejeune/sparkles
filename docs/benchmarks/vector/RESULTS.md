@@ -1,3 +1,7 @@
+---
+description: Published vector search benchmark results for Sparkles, covering exact and approximate vector search.
+---
+
 # Vector search results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

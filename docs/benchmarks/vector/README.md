@@ -1,3 +1,7 @@
+---
+description: Methodology of the vector search benchmarks, covering exact and approximate vector search.
+---
+
 # Vector search
 
 The vector measurements cover exact and approximate search under the dimensions and index settings stated in the report. These internal measurements do not establish an engine-wide peer ranking.

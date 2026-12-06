@@ -1,3 +1,7 @@
+---
+description: Published BSBM benchmark results for Sparkles, covering BSBM Explore and Business Intelligence workloads.
+---
+
 # BSBM results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

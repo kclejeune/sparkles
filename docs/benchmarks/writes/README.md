@@ -1,3 +1,7 @@
+---
+description: Methodology of the writes and updates benchmarks, covering serial latency, group commit, concurrent readers and writers and maintenance work.
+---
+
 # Writes and updates
 
 Write measurements separate serial latency, group commit, concurrent readers and writers, changed-store queries and maintenance work. Synchronization before acknowledgement, writes to the operating system cache and memory-only writes remain distinct durability classes.

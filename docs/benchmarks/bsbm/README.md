@@ -1,3 +1,7 @@
+---
+description: Methodology of the BSBM benchmarks, covering BSBM Explore and Business Intelligence workloads.
+---
+
 # BSBM
 
 The BSBM workloads separate Explore from Business Intelligence and fixed query instances from the official driver mixes. Answer validation, driver format support and pooled-instance calculations determine which comparisons are qualified.

@@ -1,3 +1,7 @@
+---
+description: Methodology of the memory and disk benchmarks, covering memory and disk use under stated index, cache and execution settings.
+---
+
 # Memory and disk
 
 Memory measurements state the index, cache and execution settings that produced them. Internal tradeoff measurements do not imply that every configuration was compared against every peer.

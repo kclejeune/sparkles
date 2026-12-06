@@ -1,3 +1,7 @@
+---
+description: The operational reference for running the Sparkles server, its CLI tools, the embedded libraries, agent integrations and production deployments.
+---
+
 # Usage
 
 This is the operational reference for running Sparkles as a server, using its CLI tools,

@@ -1,3 +1,7 @@
+---
+description: Published memory and disk benchmark results for Sparkles, covering memory and disk use under stated index, cache and execution settings.
+---
+
 # Memory and disk results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

@@ -1,3 +1,7 @@
+---
+description: Published natural-language question benchmark results for Sparkles, covering question answering with stated datasets, models, budgets and scoring rules.
+---
+
 # Natural-language questions results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

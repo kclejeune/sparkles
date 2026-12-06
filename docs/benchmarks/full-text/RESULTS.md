@@ -1,3 +1,7 @@
+---
+description: Published full-text search benchmark results for Sparkles, covering full-text queries and text index costs.
+---
+
 # Full-text search results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

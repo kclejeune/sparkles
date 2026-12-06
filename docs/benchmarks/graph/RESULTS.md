@@ -1,3 +1,7 @@
+---
+description: Published path and graph algorithm benchmark results for Sparkles, covering path searches, weighted pair searches and graph algorithms.
+---
+
 # Paths and graph algorithms results
 
 This is a [manual report](../README.md#evidence-and-generated-reports). Read the

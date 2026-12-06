@@ -1,3 +1,7 @@
+---
+description: Methodology of the web UI at scale benchmarks, covering Workbench trees and the Explore graph on large inputs in a browser.
+---
+
 # Web UI at scale
 
 These measurements cover the Workbench ontology and thesaurus trees and the Explore graph on
