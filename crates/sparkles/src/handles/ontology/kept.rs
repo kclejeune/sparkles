@@ -390,13 +390,26 @@ impl KeptClassification {
         pool: Option<&Arc<sparkles_core::sparql::pool::QueryPool>>,
     ) -> Result<()> {
         if let Some(pool) = pool {
-            admit_cached_memory_result(
-                opts,
-                pool,
-                self.memory.as_mut().expect("unpublished memory"),
-            )?;
-            if let Some(tax_mem) = self.taxonomy_memory.as_mut() {
-                admit_cached_memory_result(opts, pool, tax_mem)?;
+            let needs_transfer = !(opts.grant.is_none()
+                && opts.pool.as_ref().is_some_and(|p| Arc::ptr_eq(p, pool))
+                && pool.domain_stats().retained_capacity == 0);
+            if needs_transfer {
+                let aux_bytes = self.memory.as_ref().expect("unpublished memory").bytes();
+                let mut new_aux =
+                    crate::reasoning::memory::Memory::new(None, Some(cache_parent(pool)));
+                new_aux.grow(aux_bytes)?;
+                let new_tax = if let Some(tax_mem) = self.taxonomy_memory.as_ref() {
+                    let mut m =
+                        crate::reasoning::memory::Memory::new(None, Some(cache_parent(pool)));
+                    m.grow(tax_mem.bytes())?;
+                    Some(m)
+                } else {
+                    None
+                };
+                self.memory = Some(new_aux);
+                if let Some(m) = new_tax {
+                    self.taxonomy_memory = Some(m);
+                }
             }
         }
         Ok(())
@@ -441,6 +454,7 @@ impl KeptClassification {
         if let Some(lease) = tax_lease {
             taxonomy.keep_shared_memory(lease);
         }
+        taxonomy.keep_memory(aux_lease.clone());
         Arc::get_mut(&mut self.excluded)
             .expect("unpublished exclusions")
             .memory = aux_lease.clone();
@@ -1145,7 +1159,8 @@ impl Ontologies {
                     Ok(())
                 }
                 Ok(LoadOutcome::MismatchedScope) => Ok(()),
-                Ok(LoadOutcome::Loaded(mut p)) => {
+                Ok(LoadOutcome::Loaded(p)) => {
+                    let mut p = *p;
                     check(opts)?;
                     let mut entry = CacheEntry::new(
                         p.source.input.clone(),

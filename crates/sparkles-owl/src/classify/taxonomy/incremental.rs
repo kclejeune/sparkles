@@ -265,6 +265,17 @@ impl RetainedTaxonomy {
         self.bytes
     }
 
+    /// Retained bytes not already backed by an independent shared `storage_lease` on
+    /// `TaxonomyData` (i.e. `table_bytes()` when `cached` carries a shared pool lease,
+    /// or `bytes()` otherwise).
+    pub(in crate::classify) fn unleased_bytes(&self) -> usize {
+        if self.cached.as_ref().is_some_and(|c| c.has_shared_memory()) {
+            self.table_bytes()
+        } else {
+            self.bytes()
+        }
+    }
+
     /// Physical heap bytes of the compact integer tables alone, excluding any cached
     /// immutable [`Taxonomy`] snapshot shared with the returned [`Taxonomy`].
     pub(in crate::classify) fn table_bytes(&self) -> usize {
@@ -497,7 +508,7 @@ impl RetainedTaxonomy {
         if stop() {
             return Err(Halt::Stopped);
         }
-        let meter = PatchMeter::new(self.bytes, budget)?;
+        let meter = PatchMeter::new(self.unleased_bytes(), budget)?;
         let exprs = k.interner.len();
 
         // Check TOP stability: if TOP itself was modified, or any TOP-equivalent or
@@ -624,10 +635,12 @@ impl RetainedTaxonomy {
         // Release our handle to the previous immutable snapshot before patching tables so
         // callers holding an older `Taxonomy` stay unmutated and peak memory never overlaps
         // two materialized snapshots inside `RetainedTaxonomy`.
-        if self.cached.take().is_some() {
+        if let Some(old_arc) = self.cached.take() {
             let old_cached = std::mem::take(&mut self.cached_bytes);
             self.bytes = self.bytes.saturating_sub(old_cached);
-            meter.free(old_cached);
+            if !old_arc.has_shared_memory() {
+                meter.free(old_cached);
+            }
         }
         if self.node_of_ex.len() < exprs {
             meter.resize_vec(&mut self.node_of_ex, exprs, NONE)?;

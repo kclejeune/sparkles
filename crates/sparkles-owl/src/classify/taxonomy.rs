@@ -107,6 +107,14 @@ impl TaxonomyData {
         Self::new(nodes, at, estimated_bytes)
     }
 
+    pub(super) fn has_shared_memory(&self) -> bool {
+        self.storage_lease.get().is_some()
+    }
+
+    pub(super) fn shared_memory_bytes(&self) -> u64 {
+        self.storage_lease.get().map_or(0, |l| l.bytes())
+    }
+
     pub(super) fn estimated_bytes(&self) -> usize {
         self.estimated_bytes
     }
@@ -159,7 +167,14 @@ impl Taxonomy {
     /// pool [`sparkles_budget::MemoryLease`].
     #[doc(hidden)]
     pub fn has_shared_memory(&self) -> bool {
-        self.inner.storage_lease.get().is_some()
+        self.inner.has_shared_memory()
+    }
+
+    /// Bytes reserved by the shared pool [`sparkles_budget::MemoryLease`] attached to the
+    /// underlying immutable `TaxonomyData` storage, or `0` when unleased.
+    #[doc(hidden)]
+    pub fn shared_memory_bytes(&self) -> u64 {
+        self.inner.shared_memory_bytes()
     }
 
     /// Attaches a shared pool [`sparkles_budget::MemoryLease`] to the underlying
@@ -472,6 +487,7 @@ impl Taxonomy {
             }
         }
 
+        admit_scratch(std::mem::size_of::<Taxonomy>().saturating_add(TAXONOMY_ARC_OVERHEAD))?;
         Ok(Ok(Self::from_parts_unchecked(nodes, at)))
     }
 
@@ -738,13 +754,25 @@ pub(super) fn build_with_retained(
     });
     let classes: Vec<(&Class, Ex)> = sort_by_iri(joined(found), threads);
     if !consistent {
-        // every class in the bottom node and the lookup, plus the Arc<TaxonomyData> wrapper
-        let bytes =
-            TAXONOMY_ARC_OVERHEAD
-                .saturating_add(classes.len().saturating_mul(
-                    std::mem::size_of::<Class>() + std::mem::size_of::<(u32, u32)>(),
-                ))
-                .saturating_add(classes.iter().map(|(c, _)| c.as_str().len()).sum::<usize>());
+        // two node records, owl:Nothing + owl:Thing + every class in the bottom node,
+        // the lookup table, and the Arc<TaxonomyData> wrapper
+        let bytes = std::mem::size_of::<Taxonomy>()
+            .saturating_add(TAXONOMY_ARC_OVERHEAD)
+            .saturating_add(2 * std::mem::size_of::<Node>())
+            .saturating_add(
+                classes
+                    .len()
+                    .saturating_add(2)
+                    .saturating_mul(std::mem::size_of::<Class>()),
+            )
+            .saturating_add(
+                classes
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            )
+            .saturating_add(vocab::OWL_NOTHING.len())
+            .saturating_add(vocab::OWL_THING.len())
+            .saturating_add(classes.iter().map(|(c, _)| c.as_str().len()).sum::<usize>());
         if !budget(bytes) {
             return Err(Halt::Memory(bytes));
         }

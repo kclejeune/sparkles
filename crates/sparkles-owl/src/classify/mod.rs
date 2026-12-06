@@ -9852,7 +9852,9 @@ impl Saturation {
             self.partial_over = false;
             // Restore `call_peak` to the highest *accepted* memory estimate observed so
             // far (never a refused pre-allocation request or `max_memory`).
-            call_peak = pre_attempt_peak.max(self.accepted_peak);
+            call_peak = pre_attempt_peak
+                .max(self.accepted_peak)
+                .max(self.el_track_memory_stop.unwrap_or(0));
             if limits.charge.is_some() {
                 call_peak = call_peak.max(admitted.load(Ordering::Relaxed));
             }
@@ -13547,7 +13549,7 @@ impl Saturation {
         let tax_dirty_reserved = tax_dirty_cap.saturating_mul(std::mem::size_of::<Ex>());
         let mut prev_tax_bytes = prev_taxonomy
             .as_ref()
-            .map_or(0, |t| t.bytes().saturating_add(tax_dirty_reserved));
+            .map_or(0, |t| t.unleased_bytes().saturating_add(tax_dirty_reserved));
         // Allocated only AFTER `build_with` admits `prev_tax_bytes` (which includes
         // `tax_dirty_reserved`) against `limits.max_memory` and `limits.charge`.
         let mut tax_dirty = TaxDirty::empty();
@@ -19318,7 +19320,12 @@ impl Saturation {
             );
         }
         let (taxonomy, tax_bytes, maybe_ret) = built.map_err(|h| {
-            self.accepted_peak = self.accepted_peak.max(tax_peak.get()).max(paid.get());
+            self.accepted_peak = self
+                .accepted_peak
+                .max(totals.peak)
+                .max(totals.admitted_peak)
+                .max(tax_peak.get())
+                .max(paid.get());
             match h {
                 taxonomy::Halt::Stopped => poll(limits).err().unwrap_or(Error::Cancelled),
                 taxonomy::Halt::Memory(bytes) => {
