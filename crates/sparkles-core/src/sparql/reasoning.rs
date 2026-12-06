@@ -99,12 +99,31 @@ pub enum LocalTerm {
     BNode,
 }
 
+/// A shared, store-stable cached demand overlay with an opaque hold handle that keeps
+/// the cache entry pinned while any query snapshot references its shared B+ tree nodes.
+#[derive(Clone)]
+pub struct SharedTable {
+    pub overlay: Arc<crate::store::SharedOverlay>,
+    pub hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for SharedTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedTable")
+            .field("overlay", &self.overlay)
+            .field("has_hold", &self.hold.is_some())
+            .finish()
+    }
+}
+
 /// The facts one call of [`ReasoningSession::derive`] added.
 #[derive(Clone, Debug, Default)]
 pub struct Derived {
     /// subject, predicate and object; an id tagged [`Tag::Local`] names a term of
     /// `locals` (here or in an earlier call of the same session)
     pub facts: Vec<[u64; 3]>,
+    /// store-stable cached demand overlays shared read-only with the table cache
+    pub shared: Vec<SharedTable>,
     /// the local terms first used by these facts
     pub locals: Vec<(u64, LocalTerm)>,
     /// none of the facts is in the snapshot's default graph, so the view needs no probe
@@ -1500,6 +1519,8 @@ struct Overlay {
     to_session: FxHashMap<Id, u64>,
     /// the memory charged for the overlay's facts, held while the query runs
     leases: Vec<super::query_memory::QueryMemoryLease>,
+    /// pointer identities of `SharedOverlay`s already attached to `snap`
+    attached_overlays: Vec<usize>,
 }
 
 /// The bytes one derived quad holds in the overlay: a 32-byte key in each of the seven
@@ -1513,10 +1534,11 @@ impl Overlay {
             to_query: FxHashMap::default(),
             to_session: FxHashMap::default(),
             leases: Vec::new(),
+            attached_overlays: Vec::new(),
         }
     }
 
-    fn add(&mut self, ctx: &Ctx, d: Derived) -> Result<()> {
+    fn add(&mut self, ctx: &Ctx, mut d: Derived) -> Result<()> {
         for (id, t) in &d.locals {
             let q = match t {
                 LocalTerm::Key(k) => ctx.intern_key(k),
@@ -1524,6 +1546,72 @@ impl Overlay {
             };
             self.to_query.insert(*id, q);
             self.to_session.insert(q, *id);
+        }
+        if !d.shared.is_empty() {
+            // Attach the largest shared overlay first so an empty snapshot delta takes it
+            // in O(1) and only smaller overlays need to be merged.
+            if d.shared.len() > 1 {
+                d.shared
+                    .sort_unstable_by_key(|a| std::cmp::Reverse(a.overlay.len()));
+            }
+            let bytes = |n: usize| (n as u64).saturating_mul(OVERLAY_QUAD_BYTES);
+            for st in d.shared {
+                if st.overlay.is_empty() {
+                    continue;
+                }
+                let ptr = Arc::as_ptr(&st.overlay) as usize;
+                if self.attached_overlays.contains(&ptr) {
+                    continue;
+                }
+                let (pinned, upper) = if d.absent_from_default && self.snap.delta.is_empty() {
+                    (st.overlay.delta_bytes(), 0)
+                } else if d.absent_from_default
+                    && self
+                        .snap
+                        .delta
+                        .inserts()
+                        .saturating_add(self.snap.delta.deletes())
+                        < st.overlay.len()
+                {
+                    (
+                        st.overlay.delta_bytes(),
+                        self.snap
+                            .delta
+                            .inserts()
+                            .saturating_add(self.snap.delta.deletes()),
+                    )
+                } else {
+                    (0, st.overlay.len())
+                };
+                let reserve = pinned.saturating_add(bytes(upper));
+                let mut lease = if reserve > 0 {
+                    Some(ctx.output_lease(reserve)?)
+                } else {
+                    ctx.check()?;
+                    None
+                };
+                let mut check = || ctx.check();
+                let (snap, mutated) = self.snap.with_shared_overlay(
+                    &st.overlay,
+                    d.absent_from_default,
+                    st.hold,
+                    &mut check,
+                )?;
+                let actual = pinned.saturating_add(bytes(mutated));
+                if actual < reserve {
+                    drop(lease);
+                    lease = if actual > 0 {
+                        Some(ctx.output_lease(actual)?)
+                    } else {
+                        None
+                    };
+                }
+                if let Some(lease) = lease {
+                    self.leases.push(lease);
+                }
+                self.attached_overlays.push(ptr);
+                self.snap = Arc::new(snap);
+            }
         }
         if d.facts.is_empty() {
             return Ok(());

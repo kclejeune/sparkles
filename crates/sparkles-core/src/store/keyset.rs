@@ -373,6 +373,69 @@ impl KeySet {
         KeySet::default()
     }
 
+    /// Build a packed, immutable-friendly `KeySet` bottom-up from strictly ascending keys,
+    /// returning the set and its estimated retained heap bytes (including allocator metadata).
+    pub(crate) fn from_sorted_dedup(keys: &[Key]) -> (KeySet, u64) {
+        const ALLOC_META: u64 = 16;
+        if keys.is_empty() {
+            return (KeySet::new(), 0);
+        }
+        debug_assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        let mut bytes = 0u64;
+        let mut level: Vec<(Arc<Node>, Key, usize)> =
+            Vec::with_capacity(keys.len().div_ceil(LEAF_CAP));
+        for chunk in keys.chunks(LEAF_CAP) {
+            let v = chunk.to_vec();
+            let last = *v.last().expect("non-empty chunk");
+            let count = v.len();
+            let node = Node::Leaf(v);
+            bytes = bytes
+                .saturating_add(owned_bytes(&node))
+                .saturating_add(2 * ALLOC_META);
+            level.push((Arc::new(node), last, count));
+        }
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(BRANCH_CAP));
+            let mut iter = level.into_iter();
+            loop {
+                let mut children = Vec::new();
+                let mut lasts = Vec::new();
+                let mut counts = Vec::new();
+                for (child, last, count) in iter.by_ref().take(BRANCH_CAP) {
+                    children.push(child);
+                    lasts.push(last);
+                    counts.push(count);
+                }
+                if children.is_empty() {
+                    break;
+                }
+                children.shrink_to_fit();
+                lasts.shrink_to_fit();
+                counts.shrink_to_fit();
+                let last = *lasts.last().expect("non-empty branch");
+                let total: usize = counts.iter().sum();
+                let node = Node::Branch(Branch {
+                    children,
+                    lasts,
+                    counts,
+                });
+                bytes = bytes
+                    .saturating_add(owned_bytes(&node))
+                    .saturating_add(4 * ALLOC_META);
+                next.push((Arc::new(node), last, total));
+            }
+            level = next;
+        }
+        let (root, _, len) = level.pop().expect("non-empty level");
+        (
+            KeySet {
+                root: Some(root),
+                len,
+            },
+            bytes,
+        )
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.len

@@ -28,9 +28,9 @@ use sparkles_core::id::{Id, Tag};
 use sparkles_core::index::Perm;
 use sparkles_core::sparql::reasoning::{
     Demand, DemandInfo, DemandReport, DemandTerm, Derived, LocalTerm as OutTerm, ReasoningProvider,
-    ReasoningSession, Report, SessionRequest,
+    ReasoningSession, Report, SessionRequest, SharedTable,
 };
-use sparkles_core::store::Snapshot;
+use sparkles_core::store::{SharedOverlay, Snapshot};
 use sparkles_core::{Error, Result};
 use sparkles_incremental::footprint::Resolved as FootprintResolved;
 use std::sync::Arc;
@@ -769,12 +769,8 @@ pub(crate) struct Session {
     /// derived rows already returned, from the start of the derived tier
     exported: usize,
     locals_sent: FxHashSet<u64>,
-    /// the facts returned, and whether any holds a term the store does not have
+    /// the facts returned
     chunks: Vec<Chunk>,
-    /// the local terms with keys of the exported facts, which tables carry
-    local_keys: Vec<(u64, Vec<u8>)>,
-    /// whether an exported fact holds a blank node a rule made, which no table may hold
-    made_bnodes: bool,
     /// whether the lower stages were evaluated
     lower_done: bool,
     /// the schema pass's program, when it ran in this session
@@ -816,6 +812,10 @@ pub(crate) struct Session {
     cached: Vec<Arc<Table>>,
     reports: Vec<DemandReport>,
     seeds: Vec<FxHashSet<u64>>,
+    /// number of `derive` calls for each prepared demand in this session
+    demand_calls: Vec<u32>,
+    /// exact distinct match count for each demand when known without re-scanning chunks
+    demand_counts: Vec<Option<u64>>,
     /// whether the session's demand programs may use closure operators (spec F23 Phase
     /// 2): the reasoner allows them, the session is not an explanation's, and the source
     /// rules admit them. `None` until the first run decides it, so that a session whose
@@ -942,8 +942,6 @@ impl Session {
             exported: 0,
             locals_sent: FxHashSet::default(),
             chunks: Vec::new(),
-            local_keys: Vec::new(),
-            made_bnodes: false,
             lower_done: false,
             pre: None,
             specialized: false,
@@ -964,6 +962,8 @@ impl Session {
             cached: Vec::new(),
             reports: Vec::new(),
             seeds: Vec::new(),
+            demand_calls: Vec::new(),
+            demand_counts: Vec::new(),
             closures,
             closures_off: false,
             magic: None,
@@ -1409,6 +1409,8 @@ impl Session {
             Table {
                 chunks: vec![Arc::new(facts)],
                 keys,
+                overlay: None,
+                exact_count: None,
             },
             held,
         ))
@@ -2089,6 +2091,8 @@ impl Session {
             Arc::new(Table {
                 chunks: vec![Arc::new(facts)],
                 keys,
+                overlay: None,
+                exact_count: None,
             }),
         );
     }
@@ -2149,14 +2153,8 @@ impl Session {
             for &x in t {
                 if Id(x).tag() == Tag::Local && self.locals_sent.insert(x) {
                     let lt = match self.terms.local(x) {
-                        Some(LocalTerm::Key(k)) => {
-                            self.local_keys.push((x, k.clone()));
-                            OutTerm::Key(k)
-                        }
-                        _ => {
-                            self.made_bnodes = true;
-                            OutTerm::BNode
-                        }
+                        Some(LocalTerm::Key(k)) => OutTerm::Key(k),
+                        _ => OutTerm::BNode,
                     };
                     out.locals.push((x, lt));
                 }
@@ -2195,9 +2193,12 @@ impl Session {
             .facts()
             .map(|f| f.map(|x| map.get(&x).copied().unwrap_or(x)))
             .collect();
+        let exact_count = t.exact_count;
         Ok(Arc::new(Table {
             chunks: vec![Arc::new(facts)],
             keys: Vec::new(),
+            overlay: None,
+            exact_count,
         }))
     }
 
@@ -2278,6 +2279,107 @@ impl Session {
             }
         };
         pos(0, k.s) && pos(1, matches!(k.p, KeyP::Const(_))) && pos(2, k.o)
+    }
+
+    fn matches_with_seeds(&self, d: usize, seeds: &[u64], t: &[u64; 3]) -> bool {
+        let c = &self.consts[d];
+        let k = &self.keys[d];
+        let pos = |i: usize, bound: bool| -> bool {
+            if !bound {
+                return true;
+            }
+            let seeded = match self.seeded[d] {
+                Seeded::Subject => i == 0,
+                Seeded::Object => i == 2,
+                Seeded::None => false,
+            };
+            if seeded {
+                seeds.binary_search(&t[i]).is_ok()
+            } else {
+                t[i] == c[i]
+            }
+        };
+        pos(0, k.s) && pos(1, matches!(k.p, KeyP::Const(_))) && pos(2, k.o)
+    }
+
+    /// Filter the session's exported facts to those matching demand `d` with exact sorted
+    /// `seeds`, returning `(exact_count, optional_cached_table)`.
+    ///
+    /// A table is built only when `can_cache` is true, caching is enabled, no filtered
+    /// fact holds a session-local blank node, and no filtered fact violates `publish_limit`.
+    /// When all IDs in the filtered facts are store-stable and the pre-indexed overlay fits
+    /// within the cache capacity, a [`SharedOverlay`] is attached for zero-copy cache hits.
+    fn build_demand_table(
+        &self,
+        d: usize,
+        seeds: &[u64],
+        can_cache: bool,
+    ) -> Result<(u64, Option<Arc<Table>>)> {
+        let mut filtered: Vec<[u64; 3]> = Vec::new();
+        let mut checked = 0usize;
+        for chunk in &self.chunks {
+            for t in chunk.iter() {
+                checked += 1;
+                if checked.is_multiple_of(4096) {
+                    (self.stop)()?;
+                }
+                if self.matches_with_seeds(d, seeds, t) {
+                    filtered.push(*t);
+                }
+            }
+        }
+        filtered.sort_unstable_by_key(|t| (t[1], t[2], t[0]));
+        filtered.dedup();
+        let exact_count = filtered.len() as u64;
+        let cap = tables::capacity();
+        if !can_cache || cap == 0 {
+            return Ok((exact_count, None));
+        }
+        let mut keys: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut seen_locals: FxHashSet<u64> = FxHashSet::default();
+        for t in &filtered {
+            for &x in t {
+                let id = Id(x);
+                if let Some(known) = self.publish_limit
+                    && id.tag() == Tag::Delta
+                    && id.payload() >= known
+                {
+                    return Ok((exact_count, None));
+                }
+                if id.tag() == Tag::Local && seen_locals.insert(x) {
+                    match self.terms.local(x) {
+                        Some(LocalTerm::Key(k)) => keys.push((x, k)),
+                        _ => return Ok((exact_count, None)),
+                    }
+                }
+            }
+        }
+        let (chunks, overlay) = if filtered.is_empty() {
+            (Vec::new(), None)
+        } else {
+            let chunk = Arc::new(filtered);
+            let overlay_upper = (chunk.len() as u64).saturating_mul(260);
+            let overlay = if keys.is_empty() && overlay_upper < cap {
+                let mut check = || (self.stop)();
+                Some(Arc::new(SharedOverlay::from_sorted_pos_triples(
+                    &self.snap.generation,
+                    chunk.clone(),
+                    &mut check,
+                )?))
+            } else {
+                None
+            };
+            (vec![chunk], overlay)
+        };
+        Ok((
+            exact_count,
+            Some(Arc::new(Table {
+                chunks,
+                keys,
+                overlay,
+                exact_count: Some(exact_count),
+            })),
+        ))
     }
 }
 
@@ -2399,6 +2501,8 @@ impl Session {
         }
         self.reports = vec![DemandReport::default(); pats.len()];
         self.seeds = vec![FxHashSet::default(); pats.len()];
+        self.demand_calls = vec![0; pats.len()];
+        self.demand_counts = vec![None; pats.len()];
         self.program = None;
         self.specialized = false;
         Ok(())
@@ -2508,6 +2612,8 @@ impl Session {
             .collect();
         self.reports = vec![DemandReport::default(); demands.len()];
         self.seeds = vec![FxHashSet::default(); demands.len()];
+        self.demand_calls = vec![0; demands.len()];
+        self.demand_counts = vec![None; demands.len()];
         self.program = None;
         self.specialized = false;
         Ok(infos)
@@ -2541,6 +2647,10 @@ impl ReasoningSession for Session {
         for (d, mut s) in seeds {
             s.sort_unstable();
             s.dedup();
+            self.demand_calls[d] = self.demand_calls[d].saturating_add(1);
+            if self.demand_calls[d] > 1 || self.added_facts {
+                self.demand_counts[d] = None;
+            }
             let rep = &mut self.reports[d];
             rep.used = true;
             rep.seeds += s.len() as u64;
@@ -2548,6 +2658,9 @@ impl ReasoningSession for Session {
             let key = self.table_key(d, &s);
             if let Some(t) = key.as_ref().and_then(tables::get) {
                 self.reports[d].cached = true;
+                if self.demand_calls[d] == 1 && !self.added_facts {
+                    self.demand_counts[d] = t.exact_count;
+                }
                 hits.push(t);
                 continue;
             }
@@ -2623,26 +2736,48 @@ impl ReasoningSession for Session {
                 tracing::debug!(target: "sparkles_reasoner::demand", "derived {what} in {:?}", t0.elapsed());
             }
             self.export(&mut out);
-            if !self.made_bnodes {
-                let mut table = Some(Arc::new(Table {
-                    chunks: self.chunks.clone(),
-                    keys: self.local_keys.clone(),
-                }));
-                let mut cache_keys = misses.into_iter().filter_map(|(_, _, key)| key).peekable();
-                while let Some(k) = cache_keys.next() {
-                    let t = if cache_keys.peek().is_some() {
-                        table.as_ref().expect("table present").clone()
-                    } else {
-                        table.take().expect("table present")
-                    };
-                    self.publish(k, t);
+            let single_miss = misses.len() == 1;
+            for (d, s, key) in misses {
+                let can_cache = key.is_some();
+                if can_cache || (self.demand_calls[d] == 1 && !self.added_facts) {
+                    let (exact_count, maybe_table) = self.build_demand_table(d, &s, can_cache)?;
+                    if self.demand_calls[d] == 1 && !self.added_facts {
+                        self.demand_counts[d] = Some(exact_count);
+                    }
+                    if let (Some(k), Some(t)) = (key, maybe_table) {
+                        if single_miss
+                            && self.chunks.len() == 1
+                            && out.locals.is_empty()
+                            && t.exact_count == Some(out.facts.len() as u64)
+                            && let Some(overlay) = &t.overlay
+                        {
+                            out.facts.clear();
+                            out.shared.push(SharedTable {
+                                overlay: overlay.clone(),
+                                hold: Some(t.clone()),
+                            });
+                        }
+                        self.publish(k, t);
+                    }
                 }
             }
         }
         for t in hits {
-            let t = self.adopt(t, &mut out)?;
-            out.facts.extend(t.facts().copied());
-            self.cached.push(t);
+            if t.keys.is_empty() {
+                if let Some(overlay) = &t.overlay {
+                    out.shared.push(SharedTable {
+                        overlay: overlay.clone(),
+                        hold: Some(t.clone()),
+                    });
+                } else {
+                    out.facts.extend(t.facts().copied());
+                }
+                self.cached.push(t);
+            } else {
+                let t = self.adopt(t, &mut out)?;
+                out.facts.extend(t.facts().copied());
+                self.cached.push(t);
+            }
         }
         Ok(out)
     }
@@ -2650,23 +2785,33 @@ impl ReasoningSession for Session {
     fn report(&self) -> Report {
         let mut demands = self.reports.clone();
         let derived: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
-        let facts = self
-            .chunks
-            .iter()
-            .chain(self.cached.iter().flat_map(|t| t.chunks.iter()));
         let used: Vec<usize> = (0..demands.len()).filter(|&d| demands[d].used).collect();
-        let mut seen: FxHashMap<usize, FxHashSet<[u64; 3]>> = FxHashMap::default();
-        for c in facts {
-            for t in c.iter() {
-                for &d in &used {
-                    if self.matches(d, t) {
-                        seen.entry(d).or_default().insert(*t);
+        let mut need_scan: Vec<usize> = Vec::new();
+        for &d in &used {
+            if let Some(n) = self.demand_counts[d] {
+                demands[d].derived = n;
+            } else {
+                need_scan.push(d);
+            }
+        }
+        if !need_scan.is_empty() {
+            let facts = self
+                .chunks
+                .iter()
+                .chain(self.cached.iter().flat_map(|t| t.chunks.iter()));
+            let mut seen: FxHashMap<usize, FxHashSet<[u64; 3]>> = FxHashMap::default();
+            for c in facts {
+                for t in c.iter() {
+                    for &d in &need_scan {
+                        if self.matches(d, t) {
+                            seen.entry(d).or_default().insert(*t);
+                        }
                     }
                 }
             }
-        }
-        for (d, s) in seen {
-            demands[d].derived = s.len() as u64;
+            for (d, s) in seen {
+                demands[d].derived = s.len() as u64;
+            }
         }
         Report {
             derived,
@@ -3095,6 +3240,8 @@ mod proof_cache_tests {
         Arc::new(Table {
             chunks: vec![Arc::new(vec![[1, 2, 3]])],
             keys: Vec::new(),
+            overlay: None,
+            exact_count: None,
         })
     }
 
@@ -3215,3 +3362,138 @@ mod program_identity_tests {
 #[cfg(test)]
 #[path = "query_closure_tests.rs"]
 mod closure_tests;
+
+#[cfg(test)]
+mod shared_overlay_tests {
+    use super::*;
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+
+    fn make_store() -> Store {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> .
+                  @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                  ex:Sub rdfs:subClassOf ex:Base .
+                  ex:p1 rdfs:subPropertyOf ex:p .
+                  ex:a1 a ex:Sub ; ex:p1 ex:b1 .
+                  ex:a2 a ex:Sub ; ex:p1 ex:b2 .
+                  ex:a3 a ex:Sub ; ex:p1 ex:b3 ."
+                    .to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        store
+    }
+
+    fn make_session(reasoner: &QueryReasoner, store: &Store, no_cache: bool) -> Session {
+        Session::new(
+            reasoner.shared.clone(),
+            SessionRequest {
+                snap: store.snapshot(),
+                readable: None,
+                stop: Arc::new(|| Ok(())),
+                max_memory: None,
+                memory_parent: None,
+                no_cache,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn joint_misses_publish_filtered_per_demand_tables_and_hits_are_zero_copy() {
+        let store = make_store();
+        let reasoner =
+            QueryReasoner::new(Profile::Rdfs, &Extras::default(), Inputs::default()).unwrap();
+        let d_type = Demand {
+            s: DemandTerm::Var,
+            p: DemandTerm::Const(Term::NamedNode(oxrdf::vocab::rdf::TYPE.into_owned())),
+            o: DemandTerm::Const(Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                "http://ex.org/Base",
+            ))),
+        };
+        let d_prop = Demand {
+            s: DemandTerm::Var,
+            p: DemandTerm::Const(Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                "http://ex.org/p",
+            ))),
+            o: DemandTerm::Var,
+        };
+        let demands = [d_type, d_prop];
+
+        // Baseline without cache.
+        let mut base = make_session(&reasoner, &store, true);
+        base.prepare(&demands, false).unwrap();
+        base.derive(vec![(0, Vec::new()), (1, Vec::new())]).unwrap();
+        let base_report = base.report();
+
+        // Joint miss populates per-demand filtered tables with SharedOverlay.
+        let mut s1 = make_session(&reasoner, &store, false);
+        s1.prepare(&demands, false).unwrap();
+        s1.derive(vec![(0, Vec::new()), (1, Vec::new())]).unwrap();
+        let k0 = s1.table_key(0, &[]).expect("cacheable key 0");
+        let k1 = s1.table_key(1, &[]).expect("cacheable key 1");
+        let t0 = tables::get(&k0).expect("d0 cached");
+        let t1 = tables::get(&k1).expect("d1 cached");
+        assert_eq!(
+            t0.exact_count,
+            Some(3),
+            "d0 table holds only its 3 type facts"
+        );
+        assert_eq!(t0.facts().count(), 3, "d0 table must not contain d1 facts");
+        assert!(
+            t0.overlay.is_some(),
+            "store-stable d0 table has SharedOverlay"
+        );
+        assert_eq!(
+            t1.exact_count,
+            Some(3),
+            "d1 table holds only its 3 prop facts"
+        );
+        assert_eq!(t1.facts().count(), 3, "d1 table must not contain d0 facts");
+        assert!(
+            t1.overlay.is_some(),
+            "store-stable d1 table has SharedOverlay"
+        );
+        assert_eq!(
+            s1.report()
+                .demands
+                .iter()
+                .map(|d| d.derived)
+                .collect::<Vec<_>>(),
+            base_report
+                .demands
+                .iter()
+                .map(|d| d.derived)
+                .collect::<Vec<_>>()
+        );
+
+        // Cache hit delivers zero-copy SharedTables with empty `out.facts` and exact O(1) report.
+        let mut s2 = make_session(&reasoner, &store, false);
+        s2.prepare(&demands, false).unwrap();
+        let out = s2.derive(vec![(0, Vec::new()), (1, Vec::new())]).unwrap();
+        assert!(
+            out.facts.is_empty(),
+            "store-stable cache hits must not copy facts into out.facts"
+        );
+        assert_eq!(
+            out.shared.len(),
+            2,
+            "both hits must return SharedTable overlays"
+        );
+        let rep2 = s2.report();
+        assert_eq!(rep2.cached, 2);
+        assert_eq!(rep2.derived, 0);
+        assert_eq!(
+            rep2.demands.iter().map(|d| d.derived).collect::<Vec<_>>(),
+            base_report
+                .demands
+                .iter()
+                .map(|d| d.derived)
+                .collect::<Vec<_>>()
+        );
+    }
+}

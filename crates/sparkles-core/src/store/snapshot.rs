@@ -64,6 +64,7 @@ impl SnapshotBuilder {
             pinned_evidence: None,
             pinned_managed_generation: None,
             history_origin: shared.history_origin,
+            overlay_holds: None,
         })
     }
 
@@ -99,6 +100,7 @@ impl SnapshotBuilder {
             pinned_evidence: None,
             pinned_managed_generation: None,
             history_origin: base.history_origin.clone(),
+            overlay_holds: None,
         })
     }
 

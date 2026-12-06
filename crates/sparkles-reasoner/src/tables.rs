@@ -85,6 +85,10 @@ pub(crate) struct Table {
     pub chunks: Vec<Chunk>,
     /// the session's local ids of the facts' terms the store does not have, with keys
     pub keys: Vec<(u64, Vec<u8>)>,
+    /// Optional pre-indexed shared overlay for store-stable default-graph facts.
+    pub overlay: Option<Arc<sparkles_core::store::SharedOverlay>>,
+    /// Exact count of distinct facts matching the cached demand key, when known.
+    pub exact_count: Option<u64>,
 }
 
 impl Table {
@@ -100,10 +104,14 @@ impl Table {
             .iter()
             .map(|(_, k)| vec_bytes::<u8>(k.capacity()))
             .fold(0u64, u64::saturating_add);
+        let overlay_bytes = self.overlay.as_ref().map_or(0, |o| {
+            arc_box_bytes::<sparkles_core::store::SharedOverlay>().saturating_add(o.delta_bytes())
+        });
         arc_box_bytes::<Table>()
             .saturating_add(vec_bytes::<Chunk>(self.chunks.capacity()))
             .saturating_add(vec_bytes::<(u64, Vec<u8>)>(self.keys.capacity()))
             .saturating_add(key_bufs)
+            .saturating_add(overlay_bytes)
     }
 }
 

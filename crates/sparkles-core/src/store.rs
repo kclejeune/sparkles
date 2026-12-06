@@ -998,6 +998,223 @@ pub struct Snapshot {
     /// Non-owning handle to the originating branch's retained history for exact
     /// same-branch `ev:StoredFact` verification without retaining `Family`.
     pub(crate) history_origin: Option<evidence_view::HistoryOriginHandle>,
+    /// Opaque ownership handles pinning cached shared overlays attached to this snapshot
+    /// so cache accounting observes live readers until the snapshot drops.
+    pub(crate) overlay_holds: Option<Arc<Vec<Arc<dyn std::any::Any + Send + Sync>>>>,
+}
+
+/// An immutable, store-stable overlay of derived default-graph triples, pre-indexed as a
+/// persistent [`Delta`] so queries hitting the derived-table cache can attach it without
+/// copying every fact or rebuilding all seven permutation trees per query.
+#[derive(Clone)]
+pub struct SharedOverlay {
+    /// Sorted, deduplicated `[s, p, o]` triples in POS order `(p, o, s)`.
+    pub facts: Arc<Vec<[u64; 3]>>,
+    /// Pre-built persistent `Delta` containing `facts` in `Id::DEFAULT_GRAPH`.
+    pub(crate) delta: Delta,
+    /// Estimated retained heap bytes of `delta` (excluding `facts`).
+    pub delta_bytes: u64,
+}
+
+impl std::fmt::Debug for SharedOverlay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedOverlay")
+            .field("facts_len", &self.facts.len())
+            .field("delta_bytes", &self.delta_bytes)
+            .finish()
+    }
+}
+
+impl SharedOverlay {
+    /// Build a [`SharedOverlay`] from strictly ascending, deduplicated POS-ordered
+    /// `[s, p, o]` triples (ordered by `(t[1], t[2], t[0])`) whose IDs are store-stable.
+    pub fn from_sorted_pos_triples(
+        generation: &Generation,
+        facts: Arc<Vec<[u64; 3]>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<SharedOverlay> {
+        check()?;
+        if facts.is_empty() {
+            return Ok(SharedOverlay {
+                facts,
+                delta: Delta::default(),
+                delta_bytes: 0,
+            });
+        }
+        debug_assert!(
+            facts
+                .windows(2)
+                .all(|w| (w[0][1], w[0][2], w[0][0]) < (w[1][1], w[1][2], w[1][0]))
+        );
+        let g = Id::DEFAULT_GRAPH.0;
+        let mut buf: Vec<Key> = Vec::with_capacity(facts.len());
+        let mut ins: [KeySet; 7] = std::array::from_fn(|_| KeySet::new());
+        let mut delta_bytes = 0u64;
+
+        // 1. POS: `facts` is already sorted by (p, o, s); collect distinct_objects per p.
+        let mut preds: Vec<(u64, DeltaPredicate)> = Vec::new();
+        let mut prev_po: Option<(u64, u64)> = None;
+        for (i, t) in facts.iter().enumerate() {
+            if i % 4096 == 0 {
+                check()?;
+            }
+            buf.push([t[1], t[2], t[0], g]);
+            let po = (t[1], t[2]);
+            if prev_po.is_none_or(|prev| prev.0 != po.0) {
+                preds.push((
+                    po.0,
+                    DeltaPredicate {
+                        count: 1,
+                        distinct_subjects: 0,
+                        distinct_objects: 1,
+                    },
+                ));
+            } else {
+                let last = preds.last_mut().expect("predicate pushed");
+                last.1.count += 1;
+                if prev_po.is_none_or(|prev| prev != po) {
+                    last.1.distinct_objects += 1;
+                }
+            }
+            prev_po = Some(po);
+        }
+        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        ins[Perm::Pos.index()] = ks;
+        delta_bytes = delta_bytes.saturating_add(b);
+
+        // 2. PSO: sort by (p, s, o) and count distinct_subjects per p.
+        check()?;
+        buf.clear();
+        for t in facts.iter() {
+            buf.push([t[1], t[0], t[2], g]);
+        }
+        buf.sort_unstable();
+        let mut pi = 0usize;
+        let mut prev_ps: Option<(u64, u64)> = None;
+        for k in &buf {
+            let ps = (k[0], k[1]);
+            while pi < preds.len() && preds[pi].0 < ps.0 {
+                pi += 1;
+            }
+            if prev_ps.is_none_or(|prev| prev != ps) && pi < preds.len() && preds[pi].0 == ps.0 {
+                preds[pi].1.distinct_subjects += 1;
+            }
+            prev_ps = Some(ps);
+        }
+        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        ins[Perm::Pso.index()] = ks;
+        delta_bytes = delta_bytes.saturating_add(b);
+
+        // 3. SPO, then 4. GSPO (same order since graph is constant Id::DEFAULT_GRAPH).
+        check()?;
+        buf.clear();
+        for t in facts.iter() {
+            buf.push([t[0], t[1], t[2], g]);
+        }
+        buf.sort_unstable();
+        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        ins[Perm::Spo.index()] = ks;
+        delta_bytes = delta_bytes.saturating_add(b);
+
+        check()?;
+        for k in &mut buf {
+            *k = [g, k[0], k[1], k[2]];
+        }
+        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        ins[Perm::Gspo.index()] = ks;
+        delta_bytes = delta_bytes.saturating_add(b);
+
+        // 5. SOP
+        check()?;
+        buf.clear();
+        for t in facts.iter() {
+            buf.push([t[0], t[2], t[1], g]);
+        }
+        buf.sort_unstable();
+        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        ins[Perm::Sop.index()] = ks;
+        delta_bytes = delta_bytes.saturating_add(b);
+
+        // 6. OSP
+        check()?;
+        buf.clear();
+        for t in facts.iter() {
+            buf.push([t[2], t[0], t[1], g]);
+        }
+        buf.sort_unstable();
+        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        ins[Perm::Osp.index()] = ks;
+        delta_bytes = delta_bytes.saturating_add(b);
+
+        // 7. OPS
+        check()?;
+        buf.clear();
+        for t in facts.iter() {
+            buf.push([t[2], t[1], t[0], g]);
+        }
+        buf.sort_unstable();
+        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        ins[Perm::Ops.index()] = ks;
+        delta_bytes = delta_bytes.saturating_add(b);
+
+        let mut predicates = pmap::PMap::default();
+        for (p, dp) in &preds {
+            *predicates.get_or_insert_with(*p, Default::default) = *dp;
+        }
+        if !preds.is_empty() {
+            delta_bytes = delta_bytes
+                .saturating_add((preds.len() as u64).saturating_mul(64).saturating_add(128));
+        }
+
+        // Maintain `reifiers_ins` for any derived `rdf:reifies` triple-term quads.
+        let mut reifier_keys: Vec<Key> = Vec::new();
+        for (i, t) in facts.iter().enumerate() {
+            if i % 4096 == 0 {
+                check()?;
+            }
+            if let Some((hs, ho)) = generation.is_rdf_reifies_triple_with(
+                Id(t[1]),
+                Id(t[2]),
+                &crate::budgeted::Unlimited,
+                0,
+            )? {
+                for h in [hs, ho].into_iter().flatten() {
+                    reifier_keys.push([g, h, t[0], t[2]]);
+                }
+            }
+        }
+        let (reifiers_ins, rb) = if reifier_keys.is_empty() {
+            (KeySet::new(), 0)
+        } else {
+            reifier_keys.sort_unstable();
+            reifier_keys.dedup();
+            KeySet::from_sorted_dedup(&reifier_keys)
+        };
+        delta_bytes = delta_bytes.saturating_add(rb);
+
+        Ok(SharedOverlay {
+            facts,
+            delta: Delta {
+                ins,
+                del: Default::default(),
+                reifiers_ins,
+                predicates,
+            },
+            delta_bytes,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.facts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.facts.is_empty()
+    }
+
+    pub fn delta_bytes(&self) -> u64 {
+        self.delta_bytes
+    }
 }
 
 /// The kind of term an id stands for (see [`Snapshot::term_kind`]).
@@ -2037,6 +2254,138 @@ impl Snapshot {
             cacheable: false,
             ..self.clone()
         })
+    }
+
+    /// Attach a shared, store-stable default-graph overlay to this snapshot, avoiding
+    /// per-query fact copies and B+ tree rebuilds when possible.
+    ///
+    /// Returns `(new_snapshot, mutated_quads)` where `mutated_quads` is the number of
+    /// quads newly inserted into or removed from the delta (0 on an O(1) zero-copy attach).
+    pub fn with_shared_overlay(
+        &self,
+        overlay: &SharedOverlay,
+        absent: bool,
+        hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(Snapshot, usize)> {
+        check()?;
+        let attach_hold = |existing: &Option<Arc<Vec<Arc<dyn std::any::Any + Send + Sync>>>>,
+                           hold: Option<Arc<dyn std::any::Any + Send + Sync>>|
+         -> Option<Arc<Vec<Arc<dyn std::any::Any + Send + Sync>>>> {
+            match hold {
+                None => existing.clone(),
+                Some(h) => {
+                    let mut v = existing.as_deref().cloned().unwrap_or_default();
+                    v.push(h);
+                    Some(Arc::new(v))
+                }
+            }
+        };
+        if overlay.facts.is_empty() {
+            return Ok((
+                Snapshot {
+                    counts: Default::default(),
+                    cacheable: false,
+                    ..self.clone()
+                },
+                0,
+            ));
+        }
+        let spo = Perm::Spo.index();
+        if absent && self.delta.is_empty() {
+            // O(1) zero-copy attach: share the pre-built persistent Delta directly.
+            let delta = overlay.delta.clone();
+            let overlay_holds = attach_hold(&self.overlay_holds, hold);
+            return Ok((
+                Snapshot {
+                    delta,
+                    counts: Default::default(),
+                    cacheable: false,
+                    overlay_holds,
+                    ..self.clone()
+                },
+                0,
+            ));
+        }
+        if absent && self.delta.inserts().saturating_add(self.delta.deletes()) < overlay.facts.len()
+        {
+            // Smaller-into-larger merge: start from the shared overlay's persistent Delta
+            // and apply this snapshot's smaller delta on top of it.
+            let mut delta = overlay.delta.clone();
+            delta.del = self.delta.del.clone();
+            for k in self.delta.reifiers_ins.iter() {
+                delta.reifiers_ins.insert(*k);
+            }
+            let mut mutated = 0usize;
+            for (i, k) in self.delta.ins[spo].iter().enumerate() {
+                if i % 1024 == 0 {
+                    check()?;
+                }
+                if !delta.ins[spo].contains(k) {
+                    let q = Perm::Spo.to_quad(k);
+                    apply(&self.generation, &mut delta, &q, true, false);
+                    mutated += 1;
+                }
+            }
+            for (i, k) in self.delta.del[spo].iter().enumerate() {
+                if i % 1024 == 0 {
+                    check()?;
+                }
+                if delta.ins[spo].contains(k) {
+                    // Derived quad was deleted from base in `self.delta.del`:
+                    // remove it from both `delta.ins` and `delta.del` so the base row
+                    // is visible once.
+                    let q = Perm::Spo.to_quad(k);
+                    apply(&self.generation, &mut delta, &q, false, false);
+                    apply(&self.generation, &mut delta, &q, true, true);
+                    mutated += 1;
+                }
+            }
+            let overlay_holds = attach_hold(&self.overlay_holds, hold);
+            return Ok((
+                Snapshot {
+                    delta,
+                    counts: Default::default(),
+                    cacheable: false,
+                    overlay_holds,
+                    ..self.clone()
+                },
+                mutated,
+            ));
+        }
+        // Fallback: merge the shared overlay's facts into `self.delta.clone()`,
+        // probing the base index when `!absent`.
+        let mut delta = self.delta.clone();
+        let mut mutated = 0usize;
+        for (i, t) in overlay.facts.iter().enumerate() {
+            if i % 1024 == 0 {
+                check()?;
+            }
+            let q = [Id(t[0]), Id(t[1]), Id(t[2]), Id::DEFAULT_GRAPH];
+            let k = Perm::Spo.to_key(&q);
+            if delta.ins[spo].contains(&k) {
+                continue;
+            }
+            if delta.del[spo].contains(&k) {
+                apply(&self.generation, &mut delta, &q, true, true);
+                mutated += 1;
+                continue;
+            }
+            if !absent && self.perm(Perm::Spo).contains(&self.cache, &k)? {
+                continue;
+            }
+            apply(&self.generation, &mut delta, &q, true, false);
+            mutated += 1;
+        }
+        Ok((
+            Snapshot {
+                delta,
+                counts: Default::default(),
+                cacheable: false,
+                ..self.clone()
+            },
+            mutated,
+        ))
     }
 
     /// Distinct values of the first key column (e.g. graph names from GSPO), by skipping.
