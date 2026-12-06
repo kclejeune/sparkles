@@ -9295,7 +9295,8 @@ impl Store {
         // generation. Under `skip_if_unchanged`, keep the tap alive until the candidate
         // passes the no-change, branch-protection, fit, guard, dry-run and publish
         // checks, so duplicate-only loads and refusals leave an active compaction alone.
-        if !bulk.skip_if_unchanged {
+        // A dry run replaces nothing, so it leaves the tap alone too.
+        if !bulk.skip_if_unchanged && o.dry_run.is_none() {
             w.tap = None;
         }
         self.compaction.rebuilding.store(true, Ordering::Relaxed);
@@ -9990,10 +9991,11 @@ impl Store {
             if let Some(cap) = change_cap {
                 builder = builder.with_change_tap(cap);
             }
-            // A whole-dataset drop reads no old row: no graph of `snap` is walked. Many
-            // dropped graphs are looked up by hash rather than by a scan per row.
-            let dropped: Option<rustc_hash::FxHashSet<Id>> =
-                (drop_graphs.len() > 16).then(|| drop_graphs.iter().copied().collect());
+            // A whole-dataset drop reads no old row: no graph of `snap` is walked, and no
+            // set of the dropped graphs is built. Many dropped graphs are looked up by
+            // hash rather than by a scan per row.
+            let dropped: Option<rustc_hash::FxHashSet<Id>> = (!drop_all && drop_graphs.len() > 16)
+                .then(|| drop_graphs.iter().copied().collect());
             write_snapshot(
                 &builder,
                 snap,
@@ -10007,6 +10009,8 @@ impl Store {
                 &extra_quads,
             )
             .map_err(SparqlLoadError::Store)?;
+            // the set is not needed past the scan of the old rows
+            drop(dropped);
             // Release bulk staging memory before `Builder::finish` allocates sort and
             // permutation buffers whenever no post-build consumer needs the raw slice.
             if keep_extra_after_write {
@@ -11599,26 +11603,56 @@ impl WriteTxn<'_> {
     }
 
     /// Clear `graphs` by dropping them from the commit's rebuild instead of deleting
-    /// their quads one at a time, when the transaction may take the bulk path: it is
-    /// unrestricted, has no triple protections, managed graphs or control records, and
-    /// the quads to remove exceed the store's bulk threshold. Returns the quads the
-    /// clear removes as the transaction sees them, or `None` when it did nothing and the
-    /// caller deletes quad by quad.
+    /// their quads one at a time, when the transaction may take the bulk path and the
+    /// rebuild is a good fit. Returns the quads the clear removes as the transaction sees
+    /// them, or `None` when it did nothing and the caller deletes quad by quad.
     ///
-    /// A graph staged this way still shows its old quads through [`view`](Self::view)
-    /// until the commit, so the caller must not read the dropped graphs in this
-    /// transaction afterwards. SPARQL Update takes this path only for a clear that is the
-    /// last operation of a request that commits right after it.
+    /// The bulk path needs an unrestricted transaction with no triple protections,
+    /// managed graphs or control records, more quads to remove than the store's bulk
+    /// threshold, and four more conditions. No write guard may validate the commit,
+    /// since a rebuild that drops graphs reports its changes as unknown and the guard
+    /// would then validate graphs the clear does not touch. The clear removes at least
+    /// half of the quads the transaction sees, so the rebuild writes no more quads than
+    /// the clear removes. The disk keeps its reserve with an estimate of the kept quads'
+    /// indexes written beside the old ones. With the change log on, the states before
+    /// and after the commit are small enough for the log, and for its recovery after a
+    /// crash, to compare quad by quad, so the clear loses none of its quad history.
+    ///
+    /// A graph with no committed quads is not dropped. The quads this transaction added
+    /// to it are deleted one at a time, which cancels their insertions, so a request
+    /// that fills an empty graph and clears it again makes no commit.
+    ///
+    /// A graph staged for dropping still shows its old quads through
+    /// [`view`](Self::view) until the commit, so the caller must not read the dropped
+    /// graphs in this transaction afterwards. SPARQL Update takes this path only for a
+    /// clear that is the last operation of a request that commits right after it.
     pub(crate) fn clear_graphs_bulk(&mut self, graphs: &[Id]) -> Result<Option<u64>> {
         if self.opts.graphs.is_some() || graphs.is_empty() {
             return Ok(None);
         }
-        let mut base_counts = Vec::with_capacity(graphs.len());
+        // the write guard's relevance rule (C10) needs the graphs a commit changes
+        if !self.opts.bypass_validation && self.store.guard().is_some() {
+            return Ok(None);
+        }
+        /// What the clear does with one of its graphs.
+        enum Clear {
+            /// already dropped by this transaction, or named twice
+            Staged,
+            /// dropped from the rebuild, with its committed quads
+            Drop(u64),
+            /// no committed quads: the transaction's own insertions are deleted
+            Local,
+        }
+        // The quads the transaction sees. Staged batches count whole, so this can be
+        // high, which only keeps more clears on the quad-by-quad path.
+        let total = (self.base.len() + self.net_ins + self.bulk.len() as u64)
+            .saturating_sub(self.net_del + self.bulk_drop_net_del);
+        let mut plan = Vec::with_capacity(graphs.len());
         let mut visible = 0u64;
         let mut seen = rustc_hash::FxHashSet::default();
         for &g in graphs {
             if !seen.insert(g) {
-                base_counts.push(None);
+                plan.push(Clear::Staged);
                 continue;
             }
             self.check_graph(g)?;
@@ -11626,7 +11660,7 @@ impl WriteTxn<'_> {
                 let staged: rustc_hash::FxHashSet<&[Id; 4]> =
                     self.bulk.iter().filter(|q| q[3] == g).collect();
                 visible += staged.len() as u64;
-                base_counts.push(None);
+                plan.push(Clear::Staged);
             } else {
                 let base = self.base.count(Perm::Gspo, &[g.0])?;
                 let pi = Perm::Gspo.index();
@@ -11646,20 +11680,57 @@ impl WriteTxn<'_> {
                     }
                 }
                 visible += (physical + ins).saturating_sub(del) + staged.len() as u64;
-                base_counts.push(Some(base));
+                plan.push(if base > 0 {
+                    Clear::Drop(base)
+                } else {
+                    Clear::Local
+                });
             }
         }
         let size = usize::try_from(visible).unwrap_or(usize::MAX);
         if self.bulk_plan(load_plan::Entry::InsertBulk, size, false) != LoadPlan::Bulk {
             return Ok(None);
         }
-        let dropping: rustc_hash::FxHashSet<Id> = graphs.iter().copied().collect();
-        // staged batches of the dropped graphs go with them
-        self.bulk.retain(|q| !dropping.contains(&q[3]));
+        // the rebuild writes every quad the commit keeps
+        let kept = total.saturating_sub(visible);
+        if visible.saturating_mul(2) < total {
+            return Ok(None);
+        }
+        // the kept quads' share of the generation's files, which the rebuild writes again
+        // while the old generation stays on disk
+        let base_len = self.base.len();
+        let written = if base_len == 0 {
+            0
+        } else {
+            let bytes = u128::from(self.base.generation.disk_bytes());
+            u64::try_from(bytes * u128::from(kept.min(base_len)) / u128::from(base_len))
+                .unwrap_or(u64::MAX)
+        };
+        if self.store.check_disk(written).is_err() {
+            return Ok(None);
+        }
+        // A bulk commit's change log record, and its recovery after a crash before the
+        // log is flushed, list its quads only when the states before and after it fit
+        // the log's limit together.
+        if let Some(cap) = self.store.bulk_change_cap()
+            && base_len.saturating_add(kept) > cap
+        {
+            return Ok(None);
+        }
+        let dropping: rustc_hash::FxHashSet<Id> = graphs
+            .iter()
+            .zip(&plan)
+            .filter(|(_, c)| matches!(c, Clear::Drop(_)))
+            .map(|(&g, _)| g)
+            .collect();
+        // staged batches of the cleared graphs go with them
+        let clearing: rustc_hash::FxHashSet<Id> = graphs.iter().copied().collect();
+        self.bulk.retain(|q| !clearing.contains(&q[3]));
+        drop(clearing);
         self.bulk_index = None;
         // Revert the per-quad changes to the dropped graphs, as `replace_graph_bulk`
         // does, so the commit counts only the committed quads it drops.
-        if !self.log.is_empty() {
+        if !self.log.is_empty() && !dropping.is_empty() {
             let mut net: rustc_hash::FxHashMap<[Id; 4], u8> = Default::default();
             for &(op, q) in &self.log {
                 if dropping.contains(&q[3]) {
@@ -11678,9 +11749,21 @@ impl WriteTxn<'_> {
                 self.log.retain(|(_, q)| !dropping.contains(&q[3]));
             }
         }
-        for (&g, base) in graphs.iter().zip(base_counts) {
-            if let Some(base) = base {
-                self.stage_graph_drop(g, base);
+        for (&g, clear) in graphs.iter().zip(plan) {
+            match clear {
+                Clear::Staged => {}
+                Clear::Drop(base) => self.stage_graph_drop(g, base),
+                Clear::Local => {
+                    // with no committed quads, the graph holds only this transaction's
+                    // insertions, and deleting them cancels them
+                    let added: Vec<[Id; 4]> =
+                        Delta::range(&self.delta.ins[Perm::Gspo.index()], &[g.0])
+                            .map(|k| Perm::Gspo.to_quad(k))
+                            .collect();
+                    for q in added {
+                        self.delete(q)?;
+                    }
+                }
             }
         }
         Ok(Some(visible))
@@ -14357,6 +14440,336 @@ mod tests {
         .unwrap();
         assert_eq!(stats.deleted, 5);
         assert!(!stats.commit.unwrap().commit.bulk);
+    }
+
+    /// 200 quads in `<g>`, 5 in `<h>`, 5 in the default graph, and `more`.
+    fn clear_fixture(store: &Store, more: &str) {
+        let mut data = String::new();
+        for i in 0..200 {
+            data.push_str(&format!(
+                "<http://ex.org/s{i}> <http://ex.org/p> \"{i}\" <http://ex.org/g> .\n"
+            ));
+        }
+        for i in 0..5 {
+            data.push_str(&format!(
+                "<http://ex.org/t{i}> <http://ex.org/p> \"{i}\" <http://ex.org/h> .\n\
+                 <http://ex.org/d{i}> <http://ex.org/p> \"{i}\" .\n"
+            ));
+        }
+        data.push_str(more);
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+    }
+
+    /// Run `request` as the whole of an update request and return its commit.
+    fn clear_commit(store: &Store, request: &str) -> (u64, Receipt) {
+        let stats = crate::sparql::update::update_as(
+            store,
+            request,
+            &Default::default(),
+            CommitKind::GspDelete,
+        )
+        .unwrap();
+        (stats.deleted, stats.commit.unwrap())
+    }
+
+    /// A guard that rejects a commit whose changed graphs it is not told, and records
+    /// the graphs of each commit it checks.
+    struct ChangedGraphsGuard {
+        seen: std::sync::Mutex<Vec<Option<Vec<u64>>>>,
+    }
+
+    impl crate::guard::CommitGuard for ChangedGraphsGuard {
+        fn check(
+            &self,
+            c: &crate::guard::Candidate<'_>,
+        ) -> Result<crate::guard::ValidationSummary> {
+            use crate::guard::{GuardMode, GuardStatus, Severity, ValidationSummary};
+            let graphs = c.changes.graphs();
+            let status = if graphs.is_some() {
+                GuardStatus::Passed
+            } else {
+                GuardStatus::Rejected
+            };
+            self.seen.lock().unwrap().push(graphs);
+            Ok(ValidationSummary::empty(
+                status,
+                GuardMode::Reject,
+                Severity::Violation,
+            ))
+        }
+
+        fn describe(&self) -> String {
+            "changed-graphs".into()
+        }
+    }
+
+    /// A large clear under a write guard stays on the WAL path, so the guard is told the
+    /// graphs it changes and does not validate graphs the clear leaves alone.
+    #[test]
+    fn a_guarded_large_clear_reports_the_graphs_it_changes() {
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 10,
+            ..Default::default()
+        });
+        clear_fixture(&store, "");
+        let guard = Arc::new(ChangedGraphsGuard {
+            seen: Default::default(),
+        });
+        store.set_guard(Some(guard.clone()));
+        let (deleted, r) = clear_commit(&store, "CLEAR GRAPH <http://ex.org/g>");
+        assert_eq!(deleted, 200);
+        assert!(r.committed && !r.commit.bulk);
+        let g = store.snapshot().lookup_iri("http://ex.org/g").unwrap();
+        assert_eq!(*guard.seen.lock().unwrap(), vec![Some(vec![g.0])]);
+        assert_eq!(store.snapshot().len(), 10);
+
+        // without a guard, the same clear drops its graph from the rebuild
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 10,
+            ..Default::default()
+        });
+        clear_fixture(&store, "");
+        let (deleted, r) = clear_commit(&store, "CLEAR GRAPH <http://ex.org/g>");
+        assert_eq!(deleted, 200);
+        assert!(r.committed && r.commit.bulk);
+    }
+
+    /// A clear rebuilds the dataset only when it removes at least half of it, so a
+    /// small graph of a large store is cleared quad by quad.
+    #[test]
+    fn a_large_clear_of_a_small_part_of_the_store_stays_quad_by_quad() {
+        let mut more = String::new();
+        for i in 0..1000 {
+            more.push_str(&format!(
+                "<http://ex.org/m{i}> <http://ex.org/p> \"{i}\" .\n"
+            ));
+        }
+        let populated = || {
+            let store = Store::in_memory(StoreOptions {
+                bulk_threshold: 10,
+                ..Default::default()
+            });
+            clear_fixture(&store, &more);
+            assert_eq!(store.snapshot().len(), 1210);
+            store
+        };
+        // 200 of 1210 quads
+        let store = populated();
+        let (deleted, r) = clear_commit(&store, "CLEAR GRAPH <http://ex.org/g>");
+        assert_eq!(deleted, 200);
+        assert!(r.committed && !r.commit.bulk);
+        assert_eq!(store.snapshot().len(), 1010);
+        // 1005 of 1210 quads
+        let store = populated();
+        let (deleted, r) = clear_commit(&store, "CLEAR DEFAULT");
+        assert_eq!(deleted, 1005);
+        assert!(r.committed && r.commit.bulk);
+        assert_eq!(store.snapshot().len(), 205);
+        // the whole dataset
+        let store = populated();
+        let (deleted, r) = clear_commit(&store, "CLEAR ALL");
+        assert_eq!(deleted, 1210);
+        assert!(r.committed && r.commit.bulk);
+        assert!(store.snapshot().is_empty());
+    }
+
+    /// With the change log on, a clear takes the bulk path only when the states before
+    /// and after it fit the log's bulk limit together, so the log, and its recovery
+    /// after a crash, can list each quad the clear removes.
+    #[test]
+    fn a_large_clear_keeps_its_quad_history_in_the_change_log() {
+        let run = |cap: u64, change_log: bool| {
+            let store = Store::in_memory(StoreOptions {
+                bulk_threshold: 10,
+                change_log,
+                change_log_bulk_max_quads: cap,
+                ..Default::default()
+            });
+            clear_fixture(&store, "");
+            let (deleted, r) = clear_commit(&store, "CLEAR GRAPH <http://ex.org/g>");
+            assert_eq!(deleted, 200);
+            assert!(r.committed);
+            r.commit.bulk
+        };
+        // 210 quads before and 10 after
+        assert!(run(220, true));
+        assert!(!run(219, true));
+        assert!(!run(0, true));
+    }
+
+    /// A clear stages no drop for a graph without committed quads: the quads the
+    /// request added to it are deleted, which cancels them, and the default graph is
+    /// marked changed only when it had quads.
+    #[test]
+    fn a_large_clear_drops_only_graphs_with_committed_quads() {
+        use crate::sparql::QueryOptions;
+        use crate::sparql::update::update_as;
+        let mut insert = String::from("INSERT DATA { GRAPH <http://ex.org/e> {");
+        for i in 0..20 {
+            insert.push_str(&format!(" <http://ex.org/e{i}> <http://ex.org/p> {i} ."));
+        }
+        insert.push_str(" } }");
+        let dry = QueryOptions {
+            write: crate::guard::WriteOptions {
+                dry_run: Some(crate::preview::DryRun::default()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let small = |threshold: u64| {
+            let store = Store::in_memory(StoreOptions {
+                bulk_threshold: threshold,
+                ..Default::default()
+            });
+            store
+                .load(&[Source::from_bytes(
+                    b"<http://ex.org/d> <http://ex.org/p> \"d\" .\n".to_vec(),
+                    RdfFormat::NQuads,
+                    None,
+                )])
+                .unwrap();
+            store
+        };
+        // fill an empty graph past the threshold and clear it again: no net change
+        for request in [
+            format!("{insert} ; CLEAR GRAPH <http://ex.org/e>"),
+            format!("{insert} ; DROP GRAPH <http://ex.org/e>"),
+        ] {
+            for threshold in [10, u64::MAX] {
+                let store = small(threshold);
+                let head = store.snapshot().commit;
+                let preview = match update_as(&store, &request, &dry, CommitKind::Update) {
+                    Err(Error::DryRun(p)) => p,
+                    other => panic!("not a dry run: {:?}", other.map(|s| s.deleted)),
+                };
+                assert!(preview.commit.is_none(), "{request} at {threshold}");
+                let stats =
+                    update_as(&store, &request, &Default::default(), CommitKind::Update).unwrap();
+                assert_eq!((stats.inserted, stats.deleted), (20, 20));
+                let r = stats.commit.unwrap();
+                assert!(!r.committed, "{request} at {threshold}");
+                assert_eq!(store.snapshot().commit, head);
+                assert_eq!(store.snapshot().len(), 1);
+            }
+        }
+
+        // a graph filled by the request is cleared with the graphs that had quads
+        let mixed = |threshold: u64| {
+            let store = Store::in_memory(StoreOptions {
+                bulk_threshold: threshold,
+                ..Default::default()
+            });
+            clear_fixture(&store, "");
+            let (deleted, r) = clear_commit(&store, &format!("{insert} ; CLEAR NAMED"));
+            assert_eq!(deleted, 225);
+            (store, r.commit)
+        };
+        let (tx, tx_commit) = mixed(u64::MAX);
+        let (bulk, bulk_commit) = mixed(10);
+        assert!(!tx_commit.bulk && bulk_commit.bulk);
+        assert_eq!(
+            (bulk_commit.inserted, bulk_commit.deleted, bulk_commit.quads),
+            (tx_commit.inserted, tx_commit.deleted, tx_commit.quads)
+        );
+        assert_eq!(bulk_commit.quads, 5);
+        assert_eq!(normalized_quads(&bulk), normalized_quads(&tx));
+
+        // `CLEAR ALL` of a dataset whose default graph is empty leaves it unchanged
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 10,
+            ..Default::default()
+        });
+        let mut named = String::new();
+        for i in 0..50 {
+            named.push_str(&format!(
+                "<http://ex.org/s{i}> <http://ex.org/p> \"{i}\" <http://ex.org/g> .\n"
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                named.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let (deleted, r) = clear_commit(&store, "CLEAR ALL");
+        assert_eq!(deleted, 50);
+        assert!(r.committed && r.commit.bulk);
+        assert!(!r.commit.default_graph);
+        // and a default graph with quads is marked changed
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 10,
+            ..Default::default()
+        });
+        clear_fixture(&store, "");
+        let (_, r) = clear_commit(&store, "CLEAR ALL");
+        assert!(r.committed && r.commit.bulk && r.commit.default_graph);
+    }
+
+    /// A preview of a large clear leaves a running compaction alone.
+    #[test]
+    fn a_large_clear_preview_leaves_an_active_compaction_alone() {
+        use crate::sparql::QueryOptions;
+        use crate::sparql::update::update_as;
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("ds"),
+            StoreOptions {
+                bulk_threshold: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        clear_fixture(&store, "");
+        // a committed delta, so that the compaction has work
+        clear_commit(
+            &store,
+            "INSERT DATA { <http://ex.org/x> <http://ex.org/p> 1 }",
+        );
+        let head = store.snapshot().commit;
+        let ran = Arc::new(AtomicBool::new(false));
+        store.set_failpoint(
+            "compact-built",
+            Some(Arc::new({
+                let ran = Arc::clone(&ran);
+                move |st: &Store| {
+                    let dry = QueryOptions {
+                        write: crate::guard::WriteOptions {
+                            dry_run: Some(crate::preview::DryRun::default()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    match update_as(
+                        st,
+                        "CLEAR GRAPH <http://ex.org/g>",
+                        &dry,
+                        CommitKind::Update,
+                    ) {
+                        Err(Error::DryRun(p)) => {
+                            let c = p.commit.expect("a clear that changes quads");
+                            assert!(c.bulk);
+                            assert_eq!(c.deleted, 200);
+                        }
+                        other => panic!("not a dry run: {:?}", other.map(|s| s.deleted)),
+                    }
+                    ran.store(true, Ordering::Release);
+                }
+            })),
+        );
+        let report = store.compact_with(&Default::default()).unwrap();
+        store.set_failpoint("compact-built", None);
+        assert!(ran.load(Ordering::Acquire));
+        assert_eq!(report.abandoned, None, "{report:?}");
+        assert_eq!(store.snapshot().commit, head);
+        assert_eq!(store.snapshot().len(), 211);
     }
 
     /// Per-quad edits of a graph staged for bulk replacement cost a lookup each, and
