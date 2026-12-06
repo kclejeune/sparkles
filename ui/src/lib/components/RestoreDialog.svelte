@@ -168,6 +168,7 @@
   open={backup != null}
   title="Restore {cur?.dataset.name ?? ''}"
   width={600}
+  closeDisabled={busy}
   onclose={() => (backup = null)}
 >
   {#if cur}
@@ -378,7 +379,7 @@
     {#if task}
       <button class="btn primary" onclick={() => (backup = null)}>Close</button>
     {:else}
-      <button class="btn" onclick={() => (backup = null)}>Cancel</button>
+      <button class="btn" disabled={busy} onclick={() => (backup = null)}>Cancel</button>
       <button
         class="btn primary"
         class:danger={mode === 'replace'}

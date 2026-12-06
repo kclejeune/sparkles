@@ -41,6 +41,7 @@
 <dialog
   bind:this={dialog}
   style:width="{width}px"
+  closedby={closeDisabled ? 'none' : 'closerequest'}
   onclose={() => {
     if (!open) return;
     // The browser may close the dialog despite a cancelled Escape; reopen it while closing

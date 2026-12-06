@@ -184,8 +184,8 @@
       {/if}
       <p class="faint">
         In Reject mode, Strict refuses a write that leaves blocking results, so a transaction that
-        repairs every violation passes. Grandfather refuses only new violations. Warn mode commits
-        either way and reports the results.
+        leaves no blocking results passes. Grandfather refuses only new blocking results. Warn mode
+        commits either way and reports the results.
       </p>
     </div>
   </details>
