@@ -3156,6 +3156,9 @@ struct BulkCommit<'a> {
     /// prefixes staged by a bulk [`WriteTxn`] for crash-atomic publication with this commit
     staged_prefixes: BTreeMap<String, String>,
     required_prefixes: BTreeSet<String>,
+    /// `drop_graphs` names every graph of the snapshot, so the build reads none of its
+    /// rows (an unrestricted replace of the whole dataset)
+    drop_all: bool,
 }
 
 /// Transaction log slice and write options passed into a bulk generation rebuild.
@@ -3170,6 +3173,8 @@ struct GenerationInput<'a> {
     /// before `Builder::finish` so bulk staging memory does not overlap generation rebuild.
     keep_extra_after_write: bool,
     drop_graphs: &'a [Id],
+    /// every row of the snapshot is dropped, so none is read ([`BulkCommit::drop_all`])
+    drop_all: bool,
     /// the managed graphs the sources may not write
     fence: Option<crate::managed::GraphFence>,
     /// the most changed quads the build collects for the change log
@@ -8580,6 +8585,8 @@ impl Store {
             log: Vec::new(),
             bulk: Vec::new(),
             bulk_drop_graphs: Vec::new(),
+            bulk_drop_set: Default::default(),
+            bulk_index: None,
             bulk_drop_net_del: 0,
             kind,
             net_ins: 0,
@@ -8826,6 +8833,7 @@ impl Store {
                 skip_if_unchanged: entry == load_plan::Entry::SparqlLoad,
                 staged_prefixes: BTreeMap::new(),
                 required_prefixes: BTreeSet::new(),
+                drop_all: false,
             };
             let check = (None, o);
             Ok(self
@@ -9177,11 +9185,21 @@ impl Store {
                 })
                 .collect(),
         };
-        let mut dropped = 0;
-        for g in &graphs {
-            dropped += snap.count(Perm::Gspo, &[g.0])?;
-        }
         let start_len = snap.len();
+        // An unrestricted replace of the whole dataset drops every graph of `snap`: its
+        // deletions are the snapshot's size, and the build feeds none of the old rows.
+        // A restricted caller never reaches here with `All` (the plan keeps it in a
+        // transaction), and the check keeps that true if the plan changes.
+        let drop_all = matches!(target, ReplaceTarget::All) && o.graphs.is_none();
+        let dropped = if drop_all {
+            start_len
+        } else {
+            let mut dropped = 0;
+            for g in &graphs {
+                dropped += snap.count(Perm::Gspo, &[g.0])?;
+            }
+            dropped
+        };
         let required_prefixes = declared_prefixes.keys().cloned().collect();
         let bulk = BulkCommit {
             hook,
@@ -9194,6 +9212,7 @@ impl Store {
             skip_if_unchanged: false,
             staged_prefixes: declared_prefixes,
             required_prefixes,
+            drop_all,
         };
         let check = (None, o);
         // the quads parsed, as a transactional replace counts them
@@ -9365,6 +9384,7 @@ impl Store {
                 extra_quads,
                 keep_extra_after_write,
                 drop_graphs,
+                drop_all: bulk.drop_all,
                 fence,
                 change_cap,
                 opts: o,
@@ -9906,6 +9926,7 @@ impl Store {
             extra_quads,
             keep_extra_after_write,
             drop_graphs,
+            drop_all,
             fence,
             change_cap,
             opts: o,
@@ -9969,11 +9990,20 @@ impl Store {
             if let Some(cap) = change_cap {
                 builder = builder.with_change_tap(cap);
             }
+            // A whole-dataset drop reads no old row: no graph of `snap` is walked. Many
+            // dropped graphs are looked up by hash rather than by a scan per row.
+            let dropped: Option<rustc_hash::FxHashSet<Id>> =
+                (drop_graphs.len() > 16).then(|| drop_graphs.iter().copied().collect());
             write_snapshot(
                 &builder,
                 snap,
-                None,
-                |q| Ok(!drop_graphs.contains(&q[3])),
+                drop_all.then_some(&[][..]),
+                |q| {
+                    Ok(match &dropped {
+                        Some(set) => !set.contains(&q[3]),
+                        None => !drop_graphs.contains(&q[3]),
+                    })
+                },
                 &extra_quads,
             )
             .map_err(SparqlLoadError::Store)?;
@@ -10324,7 +10354,11 @@ fn write_snapshot(
         };
         enc.push_slots([slot(0), slot(1), slot(2), slot(3)])
     };
-    let mut each = |q: &[Id; 4]| if keep(q)? { push(q) } else { Ok(()) };
+    let mut each = |q: &[Id; 4]| {
+        #[cfg(test)]
+        tests::SNAPSHOT_ROWS_READ.with(|n| n.set(n.get() + 1));
+        if keep(q)? { push(q) } else { Ok(()) }
+    };
     match graphs {
         None => snap.for_each_quad(&mut each)?,
         Some(gs) => {
@@ -10786,6 +10820,13 @@ pub struct WriteTxn<'s> {
     bulk: Vec<[Id; 4]>,
     /// graphs dropped wholesale during a bulk rebuild on commit
     bulk_drop_graphs: Vec<Id>,
+    /// `bulk_drop_graphs` as a set, for the per-quad edits of a dropped graph
+    bulk_drop_set: rustc_hash::FxHashSet<Id>,
+    /// The position in `bulk` of each quad of a dropped graph, with no quad there twice.
+    /// The first per-quad edit of a dropped graph builds it, so that later edits of a
+    /// graph staged for bulk replacement cost one lookup each instead of a scan of
+    /// `bulk`. Every other change to `bulk` or to the dropped graphs clears it.
+    bulk_index: Option<rustc_hash::FxHashMap<[Id; 4], usize>>,
     /// net deleted quads accounted for by `bulk_drop_graphs`
     bulk_drop_net_del: u64,
     kind: CommitKind,
@@ -11381,7 +11422,21 @@ impl WriteTxn<'_> {
         Ok([s, p, o, g])
     }
 
+    /// Physical-base membership of a quad that neither transaction delta set holds.
+    ///
+    /// A generation's permutations hold vocabulary ids and inline values only. Every
+    /// build turns a delta-vocabulary id into its key (`write_snapshot`), a partial
+    /// compaction refuses a delta that adds terms, a streaming compaction remaps them, and
+    /// a linked branch reads its upstream's built files, so `sparkles check` reports a
+    /// delta-vocabulary id in a base index as corruption. A quad that names a
+    /// `Tag::Delta` term therefore cannot be in the physical base, and the probe is
+    /// skipped. Blank-node ids carry no such invariant: a merge or a starting commit
+    /// brings in nodes numbered in another branch's range (see `bnode_allocated`), so no
+    /// blank-node cutoff may stand in for the probe.
     fn in_base(&self, q: &[Id; 4]) -> Result<bool> {
+        if q.iter().any(|id| id.tag() == Tag::Delta) {
+            return Ok(false);
+        }
         #[cfg(test)]
         tests::WRITE_BASE_PROBES.with(|n| n.set(n.get() + 1));
         self.base
@@ -11390,8 +11445,11 @@ impl WriteTxn<'_> {
     }
 
     pub fn contains(&self, q: &[Id; 4]) -> Result<bool> {
-        if self.bulk_drop_graphs.contains(&q[3]) {
-            return Ok(self.bulk.contains(q));
+        if self.bulk_drop_set.contains(&q[3]) {
+            return Ok(match &self.bulk_index {
+                Some(index) => index.contains_key(q),
+                None => self.bulk.contains(q),
+            });
         }
         let k = Perm::Spo.to_key(q);
         let i = Perm::Spo.index();
@@ -11440,11 +11498,14 @@ impl WriteTxn<'_> {
         if let Some(r) = self.requested.as_mut() {
             r.push(q);
         }
-        if self.bulk_drop_graphs.contains(&q[3]) {
-            if self.bulk.contains(&q) {
+        if self.bulk_drop_set.contains(&q[3]) {
+            // building the index may remove repeats, so the position is read after it
+            if self.bulk_index().contains_key(&q) {
                 return Ok(false);
             }
+            let at = self.bulk.len();
             self.bulk.push(q);
+            self.bulk_index().insert(q, at);
             return Ok(true);
         }
         let Some(ib) = self.change_base(&q, true)? else {
@@ -11476,10 +11537,18 @@ impl WriteTxn<'_> {
         if let Some(r) = self.requested.as_mut() {
             r.push(q);
         }
-        if self.bulk_drop_graphs.contains(&q[3]) {
-            let before = self.bulk.len();
-            self.bulk.retain(|x| x != &q);
-            return Ok(self.bulk.len() < before);
+        if self.bulk_drop_set.contains(&q[3]) {
+            let Some(at) = self.bulk_index().remove(&q) else {
+                return Ok(false);
+            };
+            // the order of the staged quads does not matter: the rebuild sorts them
+            self.bulk.swap_remove(at);
+            if let Some(&moved) = self.bulk.get(at)
+                && let Some(pos) = self.bulk_index.as_mut().and_then(|i| i.get_mut(&moved))
+            {
+                *pos = at;
+            }
+            return Ok(true);
         }
         let Some(ib) = self.change_base(&q, false)? else {
             return Ok(false);
@@ -11497,6 +11566,124 @@ impl WriteTxn<'_> {
 
     pub fn is_dirty(&self) -> bool {
         !self.log.is_empty() || !self.bulk.is_empty() || !self.bulk_drop_graphs.is_empty()
+    }
+
+    /// The index of the staged quads of dropped graphs ([`Self::bulk_index`]), built on
+    /// first use by one pass over `bulk` that also removes repeats of those quads.
+    fn bulk_index(&mut self) -> &mut rustc_hash::FxHashMap<[Id; 4], usize> {
+        if self.bulk_index.is_none() {
+            let dropped = &self.bulk_drop_set;
+            let mut seen = rustc_hash::FxHashSet::default();
+            self.bulk
+                .retain(|q| !dropped.contains(&q[3]) || seen.insert(*q));
+            drop(seen);
+            let index = self
+                .bulk
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| dropped.contains(&q[3]))
+                .map(|(i, q)| (*q, i))
+                .collect();
+            self.bulk_index = Some(index);
+        }
+        self.bulk_index.as_mut().expect("built above")
+    }
+
+    /// Mark `graph` as dropped wholesale by the commit's rebuild.
+    fn stage_graph_drop(&mut self, graph: Id, base_count: u64) {
+        if self.bulk_drop_set.insert(graph) {
+            self.bulk_drop_graphs.push(graph);
+            self.bulk_drop_net_del += base_count;
+            self.bulk_index = None;
+        }
+    }
+
+    /// Clear `graphs` by dropping them from the commit's rebuild instead of deleting
+    /// their quads one at a time, when the transaction may take the bulk path: it is
+    /// unrestricted, has no triple protections, managed graphs or control records, and
+    /// the quads to remove exceed the store's bulk threshold. Returns the quads the
+    /// clear removes as the transaction sees them, or `None` when it did nothing and the
+    /// caller deletes quad by quad.
+    ///
+    /// A graph staged this way still shows its old quads through [`view`](Self::view)
+    /// until the commit, so the caller must not read the dropped graphs in this
+    /// transaction afterwards. SPARQL Update takes this path only for a clear that is the
+    /// last operation of a request that commits right after it.
+    pub(crate) fn clear_graphs_bulk(&mut self, graphs: &[Id]) -> Result<Option<u64>> {
+        if self.opts.graphs.is_some() || graphs.is_empty() {
+            return Ok(None);
+        }
+        let mut base_counts = Vec::with_capacity(graphs.len());
+        let mut visible = 0u64;
+        let mut seen = rustc_hash::FxHashSet::default();
+        for &g in graphs {
+            if !seen.insert(g) {
+                base_counts.push(None);
+                continue;
+            }
+            self.check_graph(g)?;
+            if self.bulk_drop_set.contains(&g) {
+                let staged: rustc_hash::FxHashSet<&[Id; 4]> =
+                    self.bulk.iter().filter(|q| q[3] == g).collect();
+                visible += staged.len() as u64;
+                base_counts.push(None);
+            } else {
+                let base = self.base.count(Perm::Gspo, &[g.0])?;
+                let pi = Perm::Gspo.index();
+                let prefix = [g.0];
+                let physical = self
+                    .base
+                    .perm(Perm::Gspo)
+                    .count(&self.base.cache, &prefix)?;
+                let ins = Delta::count_prefix(&self.delta.ins[pi], &prefix);
+                let del = Delta::count_prefix(&self.delta.del[pi], &prefix);
+                // the quads the transaction sees in `g`, and the quads of a staged batch
+                // that are not among them
+                let mut staged = rustc_hash::FxHashSet::default();
+                for q in self.bulk.iter().filter(|q| q[3] == g) {
+                    if !staged.contains(q) && !self.contains(q)? {
+                        staged.insert(*q);
+                    }
+                }
+                visible += (physical + ins).saturating_sub(del) + staged.len() as u64;
+                base_counts.push(Some(base));
+            }
+        }
+        let size = usize::try_from(visible).unwrap_or(usize::MAX);
+        if self.bulk_plan(load_plan::Entry::InsertBulk, size, false) != LoadPlan::Bulk {
+            return Ok(None);
+        }
+        let dropping: rustc_hash::FxHashSet<Id> = graphs.iter().copied().collect();
+        // staged batches of the dropped graphs go with them
+        self.bulk.retain(|q| !dropping.contains(&q[3]));
+        self.bulk_index = None;
+        // Revert the per-quad changes to the dropped graphs, as `replace_graph_bulk`
+        // does, so the commit counts only the committed quads it drops.
+        if !self.log.is_empty() {
+            let mut net: rustc_hash::FxHashMap<[Id; 4], u8> = Default::default();
+            for &(op, q) in &self.log {
+                if dropping.contains(&q[3]) {
+                    net.insert(q, op);
+                }
+            }
+            if !net.is_empty() {
+                for (q, op) in net {
+                    let was_present = self.base.contains(&q)?;
+                    if op == WAL_INSERT && !was_present {
+                        self.net_ins -= 1;
+                    } else if op == WAL_DELETE && was_present {
+                        self.net_del -= 1;
+                    }
+                }
+                self.log.retain(|(_, q)| !dropping.contains(&q[3]));
+            }
+        }
+        for (&g, base) in graphs.iter().zip(base_counts) {
+            if let Some(base) = base {
+                self.stage_graph_drop(g, base);
+            }
+        }
+        Ok(Some(visible))
     }
 
     /// Read-only view of quads buffered via [`insert_bulk`](Self::insert_bulk) or
@@ -11542,11 +11729,12 @@ impl WriteTxn<'_> {
         }) {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
-        let already_dropped = self.bulk_drop_graphs.contains(&graph);
+        let already_dropped = self.bulk_drop_set.contains(&graph);
         let base_count = self.base.count(Perm::Gspo, &[graph.0])? as usize;
         if !already_dropped && !self.will_bulk_replace(base_count, quads.len()) {
             // Drop any prior `insert_bulk` entries for `graph` before transactional replacement.
             self.bulk.retain(|q| q[3] != graph);
+            self.bulk_index = None;
             let mut existing = Vec::with_capacity(base_count);
             if self.log.is_empty() {
                 self.base.for_each_quad_in(&[graph.0], |q| {
@@ -11571,6 +11759,7 @@ impl WriteTxn<'_> {
         // Always clear any prior bulk entries for `graph` (including earlier `insert_bulk`
         // calls or an earlier `replace_graph_bulk` on the same graph).
         self.bulk.retain(|q| q[3] != graph);
+        self.bulk_index = None;
         // Revert any earlier per-quad log entries for `graph` so commit counts and preview
         // tallies reflect only the committed `base` rows dropped and the final replacement.
         if !self.log.is_empty() {
@@ -11593,8 +11782,7 @@ impl WriteTxn<'_> {
             }
         }
         if !already_dropped {
-            self.bulk_drop_graphs.push(graph);
-            self.bulk_drop_net_del += base_count as u64;
+            self.stage_graph_drop(graph, base_count as u64);
         }
         if !quads.is_empty() {
             if self.bulk.is_empty() {
@@ -11602,6 +11790,7 @@ impl WriteTxn<'_> {
             } else {
                 self.bulk.extend(quads);
             }
+            self.bulk_index = None;
         }
         Ok(())
     }
@@ -11636,6 +11825,7 @@ impl WriteTxn<'_> {
         } else {
             self.bulk.extend(quads);
         }
+        self.bulk_index = None;
         Ok(())
     }
 
@@ -11927,6 +12117,8 @@ impl WriteTxn<'_> {
         let dirty = self.is_dirty();
         let bulk = std::mem::take(&mut self.bulk);
         let drop_graphs = std::mem::take(&mut self.bulk_drop_graphs);
+        self.bulk_drop_set.clear();
+        self.bulk_index = None;
         let drop_net_del = std::mem::take(&mut self.bulk_drop_net_del);
         let log = std::mem::take(&mut self.log);
         let default_graph = log.iter().any(|(_, q)| q[3] == Id::DEFAULT_GRAPH)
@@ -11949,6 +12141,7 @@ impl WriteTxn<'_> {
             skip_if_unchanged: false,
             staged_prefixes: std::mem::take(&mut self.staged_prefixes),
             required_prefixes,
+            drop_all: false,
         };
         let check = (Some(log.as_slice()), &self.opts);
         let (_, receipt, published_snap) = self.store.rebuild_locked(
@@ -13776,6 +13969,471 @@ mod tests {
 
     std::thread_local! {
         pub(super) static WRITE_BASE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// rows of an old snapshot that `write_snapshot` read on this thread
+        pub(super) static SNAPSHOT_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The quads of a store as N-Quads lines, with every blank-node label made the same
+    /// so that two stores that numbered their nodes apart compare.
+    fn normalized_quads(store: &Store) -> Vec<String> {
+        let mut out: Vec<String> = super::branch_tests::dump(store)
+            .into_iter()
+            .map(|l| {
+                l.split(' ')
+                    .map(|t| if t.starts_with("_:") { "_:b" } else { t })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_whole_dataset_bulk_replace_reads_none_of_the_old_rows() {
+        let mut old = String::new();
+        for i in 0..400 {
+            old.push_str(&format!(
+                "<http://ex.org/s{i}> <http://ex.org/p> \"{i}\" .\n"
+            ));
+            old.push_str(&format!(
+                "<http://ex.org/s{i}> <http://ex.org/p> _:b{i} <http://ex.org/g{}> .\n",
+                i % 7
+            ));
+        }
+        let new = "<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> .\n\
+                   <http://ex.org/a> <http://ex.org/q> _:x <http://ex.org/g1> .\n\
+                   <http://ex.org/c> <http://ex.org/p> \"new\" <http://ex.org/h> .\n";
+        let source = || Source::from_bytes(new.as_bytes().to_vec(), RdfFormat::NQuads, None);
+        let populated = |threshold: u64| {
+            let store = Store::in_memory(StoreOptions {
+                bulk_threshold: threshold,
+                ..Default::default()
+            });
+            store
+                .load(&[Source::from_bytes(
+                    old.as_bytes().to_vec(),
+                    RdfFormat::NQuads,
+                    None,
+                )])
+                .unwrap();
+            // a committed delta on top of the generation, which the replace drops too
+            let mut w = store.write();
+            let q = w
+                .encode_quad(&quad("delta", "p", "o"), &mut Default::default())
+                .unwrap();
+            assert!(w.insert(q).unwrap());
+            w.commit().unwrap();
+            assert_eq!(store.snapshot().len(), 801);
+            store
+        };
+        let replace = |store: &Store, o: &crate::guard::WriteOptions| {
+            store.replace_with(ReplaceTarget::All, &[source()], CommitKind::GspPut, o)
+        };
+        let dry = crate::guard::WriteOptions {
+            dry_run: Some(crate::preview::DryRun::default()),
+            ..Default::default()
+        };
+        let preview_of = |r: Result<(u64, Receipt)>| match r {
+            Err(Error::DryRun(p)) => (p.commit.map(|c| (c.inserted, c.deleted, c.quads)), {
+                let mut g = p.graphs.clone();
+                g.sort_by_key(|c| c.graph.to_string());
+                g
+            }),
+            other => panic!("not a dry run: {:?}", other.map(|(n, _)| n)),
+        };
+
+        // the reference: a transactional replace
+        let tx = populated(u64::MAX);
+        let tx_preview = preview_of(replace(&tx, &dry));
+        let (tx_parsed, tx_receipt) = replace(&tx, &Default::default()).unwrap();
+        assert!(!tx_receipt.commit.bulk);
+
+        let bulk = populated(0);
+        let bulk_preview = preview_of(replace(&bulk, &dry));
+        let head = bulk.snapshot().commit;
+        let next_bnode = bulk.writer.lock().next_bnode;
+        SNAPSHOT_ROWS_READ.with(|n| n.set(0));
+        let (parsed, receipt) = replace(&bulk, &Default::default()).unwrap();
+        assert_eq!(
+            SNAPSHOT_ROWS_READ.with(|n| n.get()),
+            0,
+            "the builder read rows of the dataset it replaces"
+        );
+        assert!(receipt.committed && receipt.commit.bulk);
+        assert_eq!(receipt.commit.seq, head + 1);
+        assert_eq!(parsed, tx_parsed);
+        assert_eq!(
+            (
+                receipt.commit.inserted,
+                receipt.commit.deleted,
+                receipt.commit.quads
+            ),
+            (
+                tx_receipt.commit.inserted,
+                tx_receipt.commit.deleted,
+                tx_receipt.commit.quads
+            )
+        );
+        assert_eq!((receipt.commit.inserted, receipt.commit.deleted), (3, 801));
+        assert_eq!(bulk_preview, tx_preview);
+        assert_eq!(normalized_quads(&bulk), normalized_quads(&tx));
+        // the replacement's blank node is numbered past every node handed out before
+        let snap = bulk.snapshot();
+        let mut nodes = Vec::new();
+        snap.for_each_quad(|q| {
+            nodes.extend(q.iter().filter(|id| id.tag() == Tag::BNode).copied());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].payload() >= next_bnode);
+        assert!(bulk.writer.lock().next_bnode > nodes[0].payload());
+
+        // a replace of some graphs still reads the rows it keeps
+        let bulk = populated(0);
+        SNAPSHOT_ROWS_READ.with(|n| n.set(0));
+        bulk.replace_with(
+            ReplaceTarget::Named(NamedNode::new_unchecked("http://ex.org/g1")),
+            &[Source::from_bytes(
+                b"<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> .\n".to_vec(),
+                RdfFormat::NTriples,
+                Some(NamedNode::new_unchecked("http://ex.org/g1")),
+            )],
+            CommitKind::GspPut,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(SNAPSHOT_ROWS_READ.with(|n| n.get()) > 0);
+    }
+
+    /// A quad that names a delta-vocabulary term is never looked up in the physical
+    /// base, and every answer stays the same whether the quad repeats, is rolled back,
+    /// moves into the base vocabulary by a compaction, is read through a linked branch,
+    /// or comes with blank nodes merged in from another branch's range.
+    #[test]
+    fn delta_vocabulary_quads_skip_the_base_probe() {
+        use crate::branch::BranchOptions;
+        let probes = || WRITE_BASE_PROBES.with(|n| n.replace(0));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
+        store
+            .load(&[Source::from_bytes(
+                b"<http://ex.org/base> <http://ex.org/p> <http://ex.org/o> .\n\
+                  <http://ex.org/base> <http://ex.org/p> _:n .\n"
+                    .to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let encode = |w: &mut WriteTxn<'_>, s: &str| {
+            w.encode_quad(&quad(s, "p", "o"), &mut Default::default())
+                .unwrap()
+        };
+
+        let mut w = store.write();
+        let base = encode(&mut w, "base");
+        assert!(base.iter().all(|id| id.tag() != Tag::Delta));
+        let new = encode(&mut w, "new");
+        assert_eq!(new[0].tag(), Tag::Delta);
+        probes();
+        // a quad of base terms is probed, a quad of a new term is not
+        assert!(!w.insert(base).unwrap());
+        assert_eq!(probes(), 1);
+        assert!(!w.contains(&new).unwrap());
+        assert!(!w.delete(new).unwrap());
+        assert!(w.insert(new).unwrap());
+        assert!(!w.insert(new).unwrap(), "a repeat is found in the delta");
+        assert!(w.contains(&new).unwrap());
+        assert!(w.delete(new).unwrap());
+        assert!(!w.delete(new).unwrap());
+        assert!(w.insert(new).unwrap());
+        assert_eq!(probes(), 0);
+        // a rolled back term and quad leave nothing behind
+        w.discard_terms().unwrap();
+        drop(w);
+        let mut w = store.write();
+        let again = encode(&mut w, "new");
+        assert_eq!(again[0].tag(), Tag::Delta);
+        assert!(!w.contains(&again).unwrap());
+        assert!(w.insert(again).unwrap());
+        assert_eq!(probes(), 0);
+        w.commit().unwrap();
+        // committed, the quad is in the base snapshot's delta
+        let mut w = store.write();
+        assert!(!w.insert(again).unwrap());
+        assert!(w.contains(&again).unwrap());
+        assert_eq!(probes(), 0);
+        drop(w);
+        // a compaction moves the term into the base vocabulary and the quad into the
+        // physical base, where it is probed and found
+        store.compact().unwrap();
+        let mut w = store.write();
+        let compacted = encode(&mut w, "new");
+        assert_eq!(compacted[0].tag(), Tag::Vocab);
+        assert!(!w.insert(compacted).unwrap());
+        assert_eq!(probes(), 1);
+        assert!(w.delete(compacted).unwrap());
+        assert_eq!(probes(), 1);
+        drop(w);
+
+        // a linked branch reads its upstream's built files
+        store
+            .create_branch("dev", &BranchOptions::default())
+            .unwrap();
+        let dev = store.branch("dev").unwrap();
+        assert!(dev.snapshot().generation.linked().is_some());
+        let mut w = dev.write();
+        let inherited = encode(&mut w, "new");
+        assert_eq!(inherited[0].tag(), Tag::Vocab);
+        assert!(!w.insert(inherited).unwrap());
+        assert_eq!(probes(), 1);
+        let own = encode(&mut w, "devonly");
+        assert_eq!(own[0].tag(), Tag::Delta);
+        assert!(w.insert(own).unwrap());
+        assert!(!w.insert(own).unwrap());
+        assert_eq!(probes(), 0);
+        w.commit().unwrap();
+        // a blank node of the branch's range, merged into main
+        super::branch_tests::apply(&dev, "+<http://ex.org/m> <http://ex.org/p> _:fresh .");
+        drop(dev);
+        store
+            .merge("dev", crate::branch::MAIN, &Default::default())
+            .unwrap();
+        let find = |snap: &Snapshot, s: &str| {
+            let s = snap.lookup_iri(&format!("http://ex.org/{s}")).unwrap();
+            let mut found = Vec::new();
+            snap.for_each_quad(|q| {
+                if q[0] == s {
+                    found.push(*q);
+                }
+                Ok(())
+            })
+            .unwrap();
+            found
+        };
+        let check = |store: &Store, merged: [Id; 4], devonly: [Id; 4]| {
+            let mut w = store.write();
+            assert!(w.bnode_allocated(merged[2]));
+            assert!(!w.insert(merged).unwrap());
+            assert!(!w.insert(devonly).unwrap());
+            assert!(w.contains(&merged).unwrap() && w.contains(&devonly).unwrap());
+            assert!(w.delete(merged).unwrap());
+            assert!(!w.contains(&merged).unwrap());
+            assert!(w.insert(merged).unwrap());
+            assert!(w.delete(devonly).unwrap());
+            assert!(w.insert(devonly).unwrap());
+            assert!(!w.commit().unwrap().committed, "all changes cancel");
+        };
+        let snap = store.snapshot();
+        let [merged] = find(&snap, "m")[..] else {
+            panic!("one merged quad")
+        };
+        let [devonly] = find(&snap, "devonly")[..] else {
+            panic!("one merged quad")
+        };
+        assert_eq!(merged[2].tag(), Tag::BNode);
+        check(&store, merged, devonly);
+        // and once the merged quads are in the physical base
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let [merged] = find(&snap, "m")[..] else {
+            panic!("one merged quad")
+        };
+        let [devonly] = find(&snap, "devonly")[..] else {
+            panic!("one merged quad")
+        };
+        assert!(
+            merged
+                .iter()
+                .chain(&devonly)
+                .all(|id| id.tag() != Tag::Delta)
+        );
+        check(&store, merged, devonly);
+    }
+
+    /// A large `CLEAR` as the last operation of a request drops its graphs from the
+    /// commit's rebuild, with the counts, preview and data of the quad-by-quad clear.
+    #[test]
+    fn a_large_trailing_clear_drops_its_graphs_from_the_rebuild() {
+        use crate::sparql::QueryOptions;
+        use crate::sparql::update::update_as;
+        let mut data = String::new();
+        for i in 0..200 {
+            data.push_str(&format!(
+                "<http://ex.org/s{i}> <http://ex.org/p> \"{i}\" <http://ex.org/g> .\n"
+            ));
+        }
+        for i in 0..5 {
+            data.push_str(&format!(
+                "<http://ex.org/t{i}> <http://ex.org/p> \"{i}\" <http://ex.org/h> .\n\
+                 <http://ex.org/d{i}> <http://ex.org/p> \"{i}\" .\n"
+            ));
+        }
+        let populated = |threshold: u64| {
+            let store = Store::in_memory(StoreOptions {
+                bulk_threshold: threshold,
+                ..Default::default()
+            });
+            store
+                .load(&[Source::from_bytes(
+                    data.as_bytes().to_vec(),
+                    RdfFormat::NQuads,
+                    None,
+                )])
+                .unwrap();
+            store
+        };
+        let dry = QueryOptions {
+            write: crate::guard::WriteOptions {
+                dry_run: Some(crate::preview::DryRun::default()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (request, deleted) in [
+            ("CLEAR GRAPH <http://ex.org/g>", 200),
+            (
+                "INSERT DATA { GRAPH <http://ex.org/g> { <http://ex.org/x> <http://ex.org/p> 1 } } ;\
+                 DELETE DATA { GRAPH <http://ex.org/g> { <http://ex.org/s0> <http://ex.org/p> \"0\" } } ;\
+                 DROP GRAPH <http://ex.org/g>",
+                // the deleted quad, then the 199 quads and the inserted one the drop takes
+                201,
+            ),
+            ("CLEAR ALL", 210),
+            ("DROP NAMED", 205),
+        ] {
+            let run = |threshold: u64| {
+                let store = populated(threshold);
+                let preview = match update_as(&store, request, &dry, CommitKind::GspDelete) {
+                    Err(Error::DryRun(p)) => {
+                        let mut g = p.graphs.clone();
+                        g.sort_by_key(|c| c.graph.to_string());
+                        (p.commit.map(|c| (c.inserted, c.deleted, c.quads)), g)
+                    }
+                    other => panic!("not a dry run: {:?}", other.map(|s| s.deleted)),
+                };
+                let stats =
+                    update_as(&store, request, &Default::default(), CommitKind::GspDelete).unwrap();
+                let c = stats.commit.as_ref().unwrap().commit;
+                (store, preview, stats.deleted, c)
+            };
+            let (tx, tx_preview, tx_deleted, tx_commit) = run(u64::MAX);
+            let (bulk, bulk_preview, bulk_deleted, bulk_commit) = run(10);
+            assert!(!tx_commit.bulk, "{request}");
+            assert!(bulk_commit.bulk, "{request}");
+            assert_eq!(bulk_deleted, tx_deleted, "{request}");
+            assert_eq!(tx_deleted, deleted, "{request}");
+            assert_eq!(
+                (bulk_commit.inserted, bulk_commit.deleted, bulk_commit.quads),
+                (tx_commit.inserted, tx_commit.deleted, tx_commit.quads),
+                "{request}"
+            );
+            assert_eq!(bulk_preview, tx_preview, "{request}");
+            assert_eq!(normalized_quads(&bulk), normalized_quads(&tx), "{request}");
+        }
+        // a clear that a later operation reads stays quad by quad, so the read sees it
+        let store = populated(10);
+        let stats = update_as(
+            &store,
+            "CLEAR GRAPH <http://ex.org/g> ;\
+             INSERT { <http://ex.org/copy> <http://ex.org/p> ?o } \
+             WHERE { GRAPH <http://ex.org/g> { ?s ?p ?o } }",
+            &Default::default(),
+            CommitKind::Update,
+        )
+        .unwrap();
+        assert_eq!((stats.deleted, stats.inserted), (200, 0));
+        assert!(!stats.commit.unwrap().commit.bulk);
+        // a small clear stays quad by quad
+        let store = populated(10);
+        let stats = update_as(
+            &store,
+            "CLEAR GRAPH <http://ex.org/h>",
+            &Default::default(),
+            CommitKind::Update,
+        )
+        .unwrap();
+        assert_eq!(stats.deleted, 5);
+        assert!(!stats.commit.unwrap().commit.bulk);
+    }
+
+    /// Per-quad edits of a graph staged for bulk replacement cost a lookup each, and
+    /// give the answers of a scan of the staged quads, repeats included.
+    #[test]
+    fn edits_of_a_graph_staged_for_bulk_replacement_use_an_index() {
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 10,
+            ..Default::default()
+        });
+        let mut w = store.write();
+        let g = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/g",
+            )))
+            .unwrap();
+        let p = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/p",
+            )))
+            .unwrap();
+        let s = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/s",
+            )))
+            .unwrap();
+        let q = |i: i64| [s, p, Id::from_i64(i).unwrap(), g];
+        let other = [s, p, Id::from_i64(0).unwrap(), Id::DEFAULT_GRAPH];
+        // a staged batch elsewhere, which the edits of `g` leave alone
+        w.insert_bulk((0..20).map(|_| other).collect()).unwrap();
+        // the replacement holds a repeat
+        let mut staged: Vec<_> = (0..20).map(q).collect();
+        staged.push(q(3));
+        w.replace_graph_bulk(g, staged).unwrap();
+        assert_eq!(w.staged_bulk_drop_graphs(), &[g]);
+        assert!(w.contains(&q(3)).unwrap());
+        assert!(w.delete(q(3)).unwrap(), "a repeat goes with its quad");
+        assert!(!w.contains(&q(3)).unwrap());
+        assert!(!w.delete(q(3)).unwrap());
+        const N: i64 = 50_000;
+        for i in 20..N {
+            assert!(w.insert(q(i)).unwrap());
+        }
+        assert!(!w.insert(q(7)).unwrap());
+        for i in (0..N).filter(|i| i % 3 == 0 && *i != 3) {
+            assert!(w.delete(q(i)).unwrap(), "{i}");
+        }
+        assert!(w.insert(q(3)).unwrap());
+        for i in 0..N {
+            assert_eq!(w.contains(&q(i)).unwrap(), i % 3 != 0 || i == 3, "{i}");
+        }
+        let in_g: std::collections::BTreeSet<_> = w
+            .staged_bulk_quads()
+            .iter()
+            .filter(|x| x[3] == g)
+            .copied()
+            .collect();
+        assert_eq!(
+            in_g.len(),
+            w.staged_bulk_quads().iter().filter(|x| x[3] == g).count()
+        );
+        assert_eq!(in_g.len() as i64, N - (N + 2) / 3 + 1);
+        // a later batch for the dropped graph joins the index on the next edit
+        w.insert_bulk(vec![q(N), q(N)]).unwrap();
+        assert!(w.contains(&q(N)).unwrap());
+        assert!(w.delete(q(N)).unwrap());
+        assert!(!w.contains(&q(N)).unwrap());
+        let r = w.commit().unwrap();
+        assert!(r.commit.bulk);
+        // the rebuild gave the graph's new term a base-vocabulary id
+        let snap = store.snapshot();
+        let g = snap.lookup_iri("http://ex.org/g").unwrap();
+        assert_eq!(
+            snap.count(Perm::Gspo, &[g.0]).unwrap() as i64,
+            N - (N + 2) / 3 + 1
+        );
+        assert_eq!(snap.count(Perm::Gspo, &[Id::DEFAULT_GRAPH.0]).unwrap(), 1);
     }
 
     #[test]
@@ -13791,11 +14449,16 @@ mod tests {
                 None,
             )])
             .unwrap();
+        // the base quad's terms move into the base vocabulary and the quad into the
+        // physical base
+        store.compact().unwrap();
         let mut w = store.write();
         let base = w.encode_quad(&base_quad, &mut Default::default()).unwrap();
         let added = w
             .encode_quad(&quad("added", "p", "object"), &mut Default::default())
             .unwrap();
+        assert!(base.iter().all(|id| id.tag() != Tag::Delta));
+        assert_eq!(added[0].tag(), Tag::Delta);
         assert!(w.delete(base).unwrap());
         assert!(w.insert(added).unwrap());
         w.commit().unwrap();
@@ -13809,10 +14472,11 @@ mod tests {
             (base, true, true, 0),
             (base, true, false, 1),
             (base, false, true, 1),
+            // a quad of a delta-vocabulary term is never in the physical base
             (added, true, false, 0),
             (added, false, true, 0),
-            (added, false, false, 1),
-            (added, true, true, 1),
+            (added, false, false, 0),
+            (added, true, true, 0),
         ];
         let mut expected = std::collections::BTreeSet::from([added]);
         for (q, insert, changed, probes) in sequence {

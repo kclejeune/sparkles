@@ -126,7 +126,8 @@ pub fn update_in(txn: &mut WriteTxn<'_>, u: &str, opts: &QueryOptions) -> Result
         let run = (|| -> Result<()> {
             for op in &parsed.operations {
                 req.check()?;
-                run_op(txn, op, &req, &mut stats)?;
+                // the transaction stays open for its caller's reads: never a tail
+                run_op(txn, op, &req, &mut stats, false)?;
             }
             req.check()?;
             Ok(())
@@ -341,9 +342,10 @@ fn run_update(
     let after = store.groups_commits().then(|| wopts.clone());
     let mut txn = store.try_write_with(kind, wopts)?;
     let run = (|| -> Result<()> {
-        for op in &parsed.operations {
+        let last = parsed.operations.len().saturating_sub(1);
+        for (i, op) in parsed.operations.iter().enumerate() {
             req.check()?;
-            run_op(&mut txn, op, &req, &mut stats)?;
+            run_op(&mut txn, op, &req, &mut stats, i == last)?;
         }
         // a request cancelled or timed out before this point publishes nothing
         req.check()?;
@@ -457,11 +459,16 @@ impl Request<'_> {
     }
 }
 
+/// Run one operation of an update request in `txn`. `tail` is set for the last
+/// operation of a request whose transaction commits right after it, so nothing reads the
+/// transaction's view after the operation: a large `CLEAR` or `DROP` may then drop its
+/// graphs from the commit's rebuild instead of deleting their quads one at a time.
 fn run_op(
     txn: &mut WriteTxn<'_>,
     op: &GraphUpdateOperation,
     req: &Request<'_>,
     stats: &mut UpdateStats,
+    tail: bool,
 ) -> Result<()> {
     match op {
         GraphUpdateOperation::InsertData { data } => {
@@ -579,6 +586,18 @@ fn run_op(
                 }
             };
             if graphs.is_empty() {
+                return Ok(());
+            }
+            // A large clear of an unrestricted transaction drops its graphs from the
+            // commit's rebuild. The rebuild keeps the write guards, the dry run, the
+            // change log and history, and the commit counts the quads it drops. A
+            // dropped graph still shows its old quads through the transaction's view, so
+            // this is only for the request's last operation.
+            if tail
+                && req.opts.graphs.is_none()
+                && let Some(n) = txn.clear_graphs_bulk(&graphs)?
+            {
+                stats.deleted += n;
                 return Ok(());
             }
             // Stream deletions from a frozen read snapshot: protected quads stay hidden
@@ -3556,7 +3575,7 @@ mod hoist_stream_differential_tests {
             GraphUpdateOperation::InsertData { .. }
             | GraphUpdateOperation::DeleteData { .. }
             | GraphUpdateOperation::Load { .. }
-            | GraphUpdateOperation::Create { .. } => run_op(txn, op, req, stats),
+            | GraphUpdateOperation::Create { .. } => run_op(txn, op, req, stats, false),
             GraphUpdateOperation::Clear { graph, .. }
             | GraphUpdateOperation::Drop { graph, .. } => {
                 let view = txn.view();
