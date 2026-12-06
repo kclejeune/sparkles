@@ -6,9 +6,11 @@
 //! multisets, together with how many held axioms name each class, which is what makes
 //! a class part of the run's signature. An edit normalizes its added and removed
 //! axioms, patches the counts, and gives back the [`Axioms`] that a normalization of
-//! every axiom would give, up to the order of the inclusions. The state is built only
-//! by a run that came with an edit and normalized every axiom, and it is checked once
-//! against that run's own signature before it is kept.
+//! every axiom would give, up to the order of the inclusions. The state is built by a
+//! kept run that came with an edit and normalized every axiom, or optionally during the
+//! initial cold run of an incremental-intent [`super::Classifier`] when it fits the
+//! memory budget, and it is checked once against that run's own signature before it is
+//! kept.
 
 use super::dl_clause::{hash_table_bytes, next_vec_cap};
 use super::index::{Axioms, Ex, Interner, MAX_DEPTH};
@@ -78,6 +80,10 @@ thread_local! {
         const { std::cell::Cell::new(false) };
     /// The kept runs on this thread that patched their retained taxonomy incrementally.
     pub(super) static TAXONOMY_PATCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The kept runs on this thread that reused the cached immutable `Taxonomy` in O(1)
+    /// on the zero-change incremental path without rematerializing nodes.
+    pub(super) static TAXONOMY_ZERO_CHANGE_REUSES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     /// The kept runs on this thread that patched their retained coverage incrementally.
     pub(super) static COVERAGE_PATCHES: std::cell::Cell<usize> =
@@ -728,6 +734,7 @@ impl RetainedNorm {
         it: &Interner,
         limits: &Limits,
     ) -> Result<Option<RetainedNorm>, Error> {
+        poll(limits)?;
         let mut seen: FxHashSet<&AxiomKind> = if repeats {
             FxHashSet::with_capacity_and_hasher(axioms.len(), Default::default())
         } else {
@@ -743,7 +750,7 @@ impl RetainedNorm {
         let mut individuals = vec![0u32; it.individuals.len()];
         let mut exact = true;
         for (i, &k) in axioms.iter().enumerate() {
-            if i.is_multiple_of(POLL_STEP) {
+            if i > 0 && i.is_multiple_of(POLL_STEP) {
                 poll(limits)?;
             }
             if !super::logical(k) {
@@ -785,7 +792,7 @@ impl RetainedNorm {
         // state keeps the met flags and refuses edits that name an individual; an
         // anonymous individual, which the walk does not name, keeps its flag
         for (id, c) in individuals.iter_mut().enumerate() {
-            if id.is_multiple_of(POLL_STEP) {
+            if id > 0 && id.is_multiple_of(POLL_STEP) {
                 poll(limits)?;
             }
             let met = it.met_individuals.get(id).copied().unwrap_or(false);
@@ -801,7 +808,7 @@ impl RetainedNorm {
         }
         if !exact {
             for (id, c) in individuals.iter_mut().enumerate() {
-                if id.is_multiple_of(POLL_STEP) {
+                if id > 0 && id.is_multiple_of(POLL_STEP) {
                     poll(limits)?;
                 }
                 *c = u32::from(it.met_individuals.get(id).copied().unwrap_or(false));
@@ -810,7 +817,7 @@ impl RetainedNorm {
         // the classes the counts name are exactly those the normalization met
         let n = it.met.len().max(mentions.len());
         for id in 0..n {
-            if id.is_multiple_of(POLL_STEP) {
+            if id > 0 && id.is_multiple_of(POLL_STEP) {
                 poll(limits)?;
             }
             let met = it.met.get(id).copied().unwrap_or(false);
@@ -826,7 +833,7 @@ impl RetainedNorm {
             });
         }
         for (i, &pair) in ax.subs.iter().enumerate() {
-            if i.is_multiple_of(POLL_STEP) {
+            if i > 0 && i.is_multiple_of(POLL_STEP) {
                 poll(limits)?;
             }
             match subs.get_mut(&pair) {
@@ -843,7 +850,9 @@ impl RetainedNorm {
             disjoint_elems += d.len();
             copied.push(copy_set(d, &mut work, limits)?);
         }
-        poll(limits)?;
+        if !disjoint.is_empty() {
+            poll(limits)?;
+        }
         let rest = Axioms {
             role_subs: ax.role_subs.clone(),
             chains: ax.chains.clone(),
@@ -857,8 +866,10 @@ impl RetainedNorm {
             individuals: ax.individuals.clone(),
             ..Axioms::default()
         };
-        poll(limits)?;
         let rest_bytes = rest.bytes();
+        if rest_bytes > 0 {
+            poll(limits)?;
+        }
         Ok(Some(RetainedNorm {
             subs,
             sub_count: ax.subs.len(),

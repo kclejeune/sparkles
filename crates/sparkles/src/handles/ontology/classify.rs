@@ -474,6 +474,7 @@ impl CacheEntry {
     /// Lets both flight finalization and the next classification know it has gone.
     pub(super) fn drop_taxonomy(&mut self) {
         self.result = None;
+        self.saturation.drop_cached_taxonomy();
     }
 
     /// Keep immutable taxonomy credit with the publication and mutable saturation
@@ -2048,7 +2049,12 @@ impl Ontologies {
                 });
                 let target_entry_bytes =
                     saturation_bytes.saturating_add(super::kept::entry_aux_bytes(e) as u64);
-                let live_work = (out.stats.taxonomy_memory
+                let tax_work = if out.taxonomy.has_shared_memory() {
+                    0
+                } else {
+                    out.stats.taxonomy_memory
+                };
+                let live_work = (tax_work
                     + out.incomplete_bytes()
                     + witness_bytes
                     + unmapped_bytes(&out.unmapped)) as u64
@@ -2088,6 +2094,9 @@ impl Ontologies {
                 };
                 let p = p.seal();
                 let persisted = keep && publish;
+                if !persisted {
+                    e.saturation.drop_cached_taxonomy();
+                }
                 e.result = persisted.then(|| p.clone());
                 if persisted && self.ds.store().root().is_some() {
                     let slot = super::kept::SlotKey::new(p.source.assertions, p.source.el_only);

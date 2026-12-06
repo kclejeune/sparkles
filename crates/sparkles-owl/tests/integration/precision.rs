@@ -210,7 +210,7 @@ fn memory_and_pool_refusal_are_errors_and_the_same_classifier_is_reusable() {
     let limits = Limits {
         charge: Some(Arc::new(move |bytes| {
             let total = g.fetch_add(bytes, Ordering::Relaxed) + bytes;
-            total < 1_000_000
+            total < 1024
         })),
         ..Limits::default()
     };

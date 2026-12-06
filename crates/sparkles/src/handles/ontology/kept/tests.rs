@@ -440,6 +440,7 @@ fn retention_counts_auxiliary_bytes_once_and_taxonomy_eviction_releases_owners()
                 content_fingerprint: p.content_fingerprint.clone(),
                 auxiliary_bytes: CACHE_MAX_BYTES - base,
                 memory: None,
+                taxonomy_memory: None,
                 _lease: None,
             };
             assert_eq!(classification_retained_bytes(e, &fake), CACHE_MAX_BYTES);
@@ -4191,7 +4192,10 @@ fn signature_wide_incomplete_list_is_owned_by_oneshot_and_evicted_publications()
             + p.content_fingerprint.capacity()
             + classification.stats.taxonomy_memory;
         let minimum = (noncoverage + classification.incomplete_bytes()) as u64;
-        assert!(p._lease.as_ref().unwrap().bytes() >= minimum);
+        assert!(
+            p._lease.as_ref().unwrap().bytes() + classification.taxonomy.shared_memory_bytes()
+                >= minimum
+        );
         drop(answer);
         if keep {
             let retired = {

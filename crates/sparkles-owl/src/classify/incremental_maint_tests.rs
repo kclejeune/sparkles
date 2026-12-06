@@ -493,7 +493,19 @@ fn incremental_caches_shed_cleanly_under_memory_cap_and_pool() {
     tight_charged.store(0, Ordering::SeqCst);
     let out3 = k.classify(&tight_limits).unwrap();
     assert_exact_classification(&out3, &fresh_edited, "mem3 tight");
-    assert!(out3.stats.peak_memory <= tight_cap);
+    assert!(
+        out3.stats.peak_memory <= tight_cap,
+        "peak={} tight_cap={} mem={} tax={} cov={} charged={} has_norm={} has_tax={} has_cov={}",
+        out3.stats.peak_memory,
+        tight_cap,
+        out3.stats.memory,
+        out3.stats.taxonomy_memory,
+        out3.stats.coverage_memory,
+        tight_charged.load(Ordering::SeqCst),
+        k.sat.retained_norm.is_some(),
+        k.sat.retained_taxonomy.is_some(),
+        k.sat.retained_coverage.is_some(),
+    );
 }
 
 #[test]
@@ -810,7 +822,7 @@ fn taxonomy_patch_and_capture_memory_refusal_at_growth_sites() {
         .retained_taxonomy
         .as_ref()
         .expect("captured retained taxonomy on Edit #1")
-        .bytes();
+        .table_bytes();
     // 401 singleton nodes * 4 bytes (not 16 bytes) + compact tables stays tight.
     assert!(ret_bytes > 0);
     // Verify capture refuses cleanly when cap sits strictly below `warm1.stats.memory`
@@ -1652,4 +1664,463 @@ fn coverage_base_signature_trigger_edge_growth_matches_cold() {
     let direct_out = direct.classify(&final_input, None, &limits).unwrap();
     assert_eq!(direct_out.stats.coverage_over, cold.stats.coverage_over);
     assert_exact_classification(&direct_out, &cold, "r3 direct build");
+}
+
+fn tax_zero_change_reuses() -> usize {
+    retained_norm::TAXONOMY_ZERO_CHANGE_REUSES.with(|c| c.get())
+}
+
+#[test]
+fn zero_change_immutable_taxonomy_reuse_and_snapshot_isolation() {
+    let limits = Limits {
+        threads: 1,
+        el_only: true,
+        ..Limits::default()
+    };
+    let mut held = vec![
+        ax(AxiomKind::InverseObjectProperties(prop("p"), prop("q"))),
+        ax(AxiomKind::SubClassOf(ce("A1"), ce("Root"))),
+        ax(AxiomKind::SubClassOf(ce("B1"), ce("A1"))),
+        ax(AxiomKind::SubClassOf(ce("C1"), ce("B1"))),
+        ax(AxiomKind::SubClassOf(ce("A2"), ce("Root"))),
+        ax(AxiomKind::SubClassOf(ce("B2"), ce("A2"))),
+        ax(AxiomKind::SubClassOf(
+            ce("A2"),
+            ClassExpression::some(prop("p"), ce("B2")),
+        )),
+    ];
+
+    let mut k = Classifier::of(&held);
+    let out0 = k.classify(&limits).unwrap();
+    assert_exact_classification(&out0, &fresh_classify(&held, &limits), "o1 step0 cold");
+
+    // Warm RetainedTaxonomy (and its cached immutable Arc snapshot) on Edit #1.
+    let warm_edit = ax(AxiomKind::SubClassOf(ce("C1"), ce("A2")));
+    add_one(&mut k, &mut held, &warm_edit);
+    let mut out1 = k.classify(&limits).unwrap();
+    assert_exact_classification(&out1, &fresh_classify(&held, &limits), "o1 step1 warm");
+    {
+        let ret = k
+            .sat
+            .retained_taxonomy
+            .as_ref()
+            .expect("RetainedTaxonomy captured on Edit #1");
+        assert!(ret.cached_bytes() > 0);
+        assert_eq!(ret.bytes(), ret.table_bytes() + ret.cached_bytes());
+        assert!(ret.caches(&out1.taxonomy));
+        assert!(out1.stats.memory <= out1.stats.peak_memory);
+    }
+    let out1_nodes_before = out1.taxonomy.nodes().to_vec();
+
+    // Zero-change edit: adding a Declaration for an already-met class is a real
+    // incremental edit that leaves all EL contexts and the class signature untouched
+    // (zero dirty named classes, zero added/removed classes) and must reuse the cached
+    // immutable Taxonomy in O(1).
+    let redundant = ax(AxiomKind::Declaration(Entity::Class(cls("Root"))));
+    add_one(&mut k, &mut held, &redundant);
+    let reuses_before = tax_zero_change_reuses();
+    let patches_before = tax_patches();
+    let out_zero = k.classify(&limits).unwrap();
+    assert_eq!(
+        tax_zero_change_reuses(),
+        reuses_before + 1,
+        "zero-change edit must reuse cached immutable Taxonomy in O(1)"
+    );
+    assert_eq!(tax_patches(), patches_before + 1);
+    assert!(
+        out_zero.taxonomy.shares_storage(&out1.taxonomy),
+        "zero-change edit must share the same immutable Arc storage"
+    );
+    assert_eq!(out_zero.taxonomy.nodes(), out1_nodes_before.as_slice());
+    assert_exact_classification(&out_zero, &fresh_classify(&held, &limits), "o1 zero-change");
+
+    // Hold `out1` and `out_zero` alive across a structural edit that merges A1 and B1.
+    let merge_edit = ax(AxiomKind::SubClassOf(ce("A1"), ce("B1")));
+    add_one(&mut k, &mut held, &merge_edit);
+    remove_one(&mut k, &mut held, &redundant);
+    let out_edit = k.classify(&limits).unwrap();
+    assert_exact_classification(&out_edit, &fresh_classify(&held, &limits), "o1 merge");
+    assert!(
+        !out_edit.taxonomy.shares_storage(&out1.taxonomy),
+        "structural edit must publish a fresh immutable snapshot"
+    );
+    assert_eq!(
+        out1.taxonomy.nodes(),
+        out1_nodes_before.as_slice(),
+        "caller holding old Taxonomy across edit must see unmutated nodes()"
+    );
+    assert_eq!(
+        out_zero.taxonomy.nodes(),
+        out1_nodes_before.as_slice(),
+        "shared zero-change Taxonomy must remain unmutated across later edit"
+    );
+    assert_eq!(out1.taxonomy.equivalents(&cls("A1")).len(), 1);
+    assert_eq!(out_edit.taxonomy.equivalents(&cls("A1")).len(), 2);
+
+    // Still holding `out1`, `out_zero`, and `out_edit`, restore back to the `out1` state.
+    remove_one(&mut k, &mut held, &merge_edit);
+    let out_restored = k.classify(&limits).unwrap();
+    assert_exact_classification(
+        &out_restored,
+        &fresh_classify(&held, &limits),
+        "o1 restored",
+    );
+    assert_exact_classification(&out_restored, &out1, "o1 restored matches out1");
+    assert_eq!(out_restored.taxonomy.nodes(), out1_nodes_before.as_slice());
+    // Both old snapshots (`out1` and `out_edit`) remain intact after the restore.
+    assert_eq!(out1.taxonomy.equivalents(&cls("A1")).len(), 1);
+    assert_eq!(out_edit.taxonomy.equivalents(&cls("A1")).len(), 2);
+    assert_eq!(out_restored.taxonomy.equivalents(&cls("A1")).len(), 1);
+    assert_eq!(
+        out1.taxonomy.estimated_bytes(),
+        out_restored.taxonomy.estimated_bytes()
+    );
+    // Independent lease attachment on one handle does not affect sibling handles.
+    out1.taxonomy.keep_memory(None);
+    assert_eq!(out_zero.taxonomy.nodes(), out1_nodes_before.as_slice());
+
+    // Another zero-change edit after restore reuses the newly cached snapshot in O(1).
+    let reuses_after_restore = tax_zero_change_reuses();
+    let out_zero2 = k.classify(&limits).unwrap();
+    assert_eq!(tax_zero_change_reuses(), reuses_after_restore + 1);
+    assert!(out_zero2.taxonomy.shares_storage(&out_restored.taxonomy));
+    assert_exact_classification(
+        &out_zero2,
+        &fresh_classify(&held, &limits),
+        "o1 zero-change after restore",
+    );
+}
+
+#[test]
+fn cold_retained_norm_capture_and_edit1_patching() {
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut held = Vec::new();
+    for i in 0..80 {
+        held.push(ax(AxiomKind::SubClassOf(
+            ce(&format!("C{i:03}")),
+            ce("Root"),
+        )));
+    }
+
+    // One-shot `Saturation::classify(..., None, ...)` does NOT capture RetainedNorm or counts.
+    let refs: Vec<&AxiomKind> = held.iter().map(|a| &a.kind).collect();
+    let mut oneshot = Saturation::new();
+    let _ = oneshot.classify(&refs, None, &limits).unwrap();
+    assert!(
+        oneshot.retained_norm.is_none(),
+        "one-shot classify() must not capture RetainedNorm"
+    );
+    assert!(
+        oneshot
+            .index
+            .as_ref()
+            .and_then(|ix| ix.counts.as_ref())
+            .is_none(),
+        "one-shot classify() must not capture patch::Counts"
+    );
+
+    // Incremental-intent `Classifier::classify` captures RetainedNorm + patch::Counts cold.
+    let mut k = Classifier::of(&held);
+    let cold = k.classify(&limits).unwrap();
+    assert_exact_classification(&cold, &fresh_classify(&held, &limits), "cold capture");
+    assert!(
+        k.sat.retained_norm.is_some(),
+        "cold Classifier run must capture RetainedNorm when budget admits"
+    );
+    assert!(
+        k.sat
+            .index
+            .as_ref()
+            .and_then(|ix| ix.counts.as_ref())
+            .is_some(),
+        "cold Classifier run must capture patch::Counts when budget admits"
+    );
+
+    // Edit #1 immediately patches RetainedNorm and Index in place instead of rebuilding.
+    let edit1 = ax(AxiomKind::SubClassOf(ce("C000"), ce("C001")));
+    add_one(&mut k, &mut held, &edit1);
+    let norm_patches_before = retained_norm::PATCHES.with(|c| c.get());
+    let ix_patches_before = idx_patches();
+    let out1 = k.classify(&limits).unwrap();
+    assert_exact_classification(&out1, &fresh_classify(&held, &limits), "edit1 patched");
+    assert_eq!(
+        retained_norm::PATCHES.with(|c| c.get()),
+        norm_patches_before + 1,
+        "Edit #1 must patch cold RetainedNorm instead of re-normalizing all axioms"
+    );
+    assert_eq!(
+        idx_patches(),
+        ix_patches_before + 1,
+        "Edit #1 must patch Index in place using cold patch::Counts"
+    );
+}
+
+#[test]
+fn cold_retained_norm_sheds_cleanly_under_tight_budget() {
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut held = Vec::new();
+    for i in 0..400 {
+        held.push(ax(AxiomKind::SubClassOf(
+            ce(&format!("N{i:04}")),
+            ce("Root"),
+        )));
+    }
+
+    // Calibrate bare cold peak with RetainedNorm disabled.
+    let bare = {
+        let _off = retained_norm::Scoped::set(&retained_norm::OFF, true);
+        let mut k_bare = Classifier::of(&held);
+        let out = k_bare.classify(&limits).unwrap();
+        assert!(k_bare.sat.retained_norm.is_none());
+        out
+    };
+    let bare_peak = bare.stats.peak_memory;
+
+    // Unconstrained cold Classifier captures RetainedNorm + patch::Counts and uses more memory.
+    let mut k_warm = Classifier::of(&held);
+    let warm = k_warm.classify(&limits).unwrap();
+    assert!(k_warm.sat.retained_norm.is_some());
+    assert!(
+        k_warm
+            .sat
+            .index
+            .as_ref()
+            .and_then(|ix| ix.counts.as_ref())
+            .is_some()
+    );
+    assert!(warm.stats.memory > bare.stats.memory);
+
+    // Under a tight cap & shared pool at `bare_peak`, cold RetainedNorm + patch::Counts
+    // must shed cleanly without failing classification.
+    let charged = Arc::new(AtomicUsize::new(0));
+    let charged_c = charged.clone();
+    let tight_limits = Limits {
+        threads: 1,
+        max_memory: Some(bare_peak),
+        charge: Some(Arc::new(move |n| {
+            charged_c
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                    let next = cur.checked_add(n)?;
+                    (next <= bare_peak).then_some(next)
+                })
+                .is_ok()
+        })),
+        ..Limits::default()
+    };
+    let mut k_capped = Classifier::of(&held);
+    let capped = k_capped
+        .classify(&tight_limits)
+        .expect("cold Classifier must shed RetainedNorm cleanly under tight cap");
+    assert_exact_classification(&capped, &bare, "cold tight cap shed");
+    assert!(
+        capped.stats.peak_memory <= bare_peak,
+        "peak={} must stay within bare_peak={bare_peak}",
+        capped.stats.peak_memory
+    );
+    assert!(charged.load(Ordering::SeqCst) <= bare_peak);
+    assert!(
+        k_capped.sat.retained_norm.is_none(),
+        "tight cap must shed cold RetainedNorm"
+    );
+    assert!(
+        k_capped
+            .sat
+            .index
+            .as_ref()
+            .and_then(|ix| ix.counts.as_ref())
+            .is_none(),
+        "shedding cold RetainedNorm must also drop patch::Counts"
+    );
+
+    // Refusing only `keep_norm` via EXTRA_ESTIMATE drops `ix.counts` cleanly too.
+    let _extra = retained_norm::Scoped::set(&retained_norm::EXTRA_ESTIMATE, usize::MAX / 4);
+    let mut k_keep_refused = Classifier::of(&held);
+    let out_ref = k_keep_refused
+        .classify(&Limits {
+            threads: 1,
+            max_memory: Some(warm.stats.peak_memory.saturating_mul(2)),
+            ..Limits::default()
+        })
+        .expect("keep_norm refusal must not fail classification");
+    assert_exact_classification(&out_ref, &bare, "keep_norm refusal");
+    assert!(k_keep_refused.sat.retained_norm.is_none());
+    assert!(
+        k_keep_refused
+            .sat
+            .index
+            .as_ref()
+            .and_then(|ix| ix.counts.as_ref())
+            .is_none()
+    );
+}
+
+#[test]
+fn taxonomy_shared_lease_lifetime_and_drop_cached() {
+    use std::sync::atomic::AtomicU64;
+
+    let domain = sparkles_budget::MemoryDomain::new();
+    let live = Arc::new(AtomicU64::new(0));
+    let l_res = live.clone();
+    let l_rel = live.clone();
+    let parent = domain.parent(
+        move |bytes| {
+            l_res.fetch_add(bytes, Ordering::SeqCst);
+            Ok(())
+        },
+        move |bytes| {
+            l_rel.fetch_sub(bytes, Ordering::SeqCst);
+        },
+    );
+    let make_lease = |bytes: usize| -> Arc<sparkles_budget::MemoryLease> {
+        Arc::new(parent.reserve(bytes as u64).expect("lease reserve"))
+    };
+
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut held = vec![
+        ax(AxiomKind::SubClassOf(ce("A"), ce("Root"))),
+        ax(AxiomKind::SubClassOf(ce("B"), ce("A"))),
+        ax(AxiomKind::SubClassOf(ce("C"), ce("B"))),
+    ];
+    let mut k = Classifier::of(&held);
+    let _ = k.classify(&limits).unwrap();
+
+    // 1. Coverage-stopped / unpersisted drop: dropping cached taxonomy on Saturation
+    //    ensures `RetainedTaxonomy` does not keep `Arc<TaxonomyData>` (or its lease) alive
+    //    after the transient `Taxonomy` handle is dropped, while keeping integer tables.
+    let edit1 = ax(AxiomKind::SubClassOf(ce("C"), ce("Root")));
+    add_one(&mut k, &mut held, &edit1);
+    let out1 = k.classify(&limits).unwrap();
+    assert!(!out1.taxonomy.has_shared_memory());
+    let tax_bytes = out1.taxonomy.estimated_bytes();
+    out1.taxonomy.keep_shared_memory(make_lease(tax_bytes));
+    assert!(out1.taxonomy.has_shared_memory());
+    assert_eq!(live.load(Ordering::SeqCst), tax_bytes as u64);
+
+    let table_before = k
+        .sat
+        .retained_taxonomy
+        .as_ref()
+        .expect("retained taxonomy")
+        .table_bytes();
+    k.sat.drop_cached_taxonomy();
+    {
+        let ret = k.sat.retained_taxonomy.as_ref().expect("tables kept");
+        assert_eq!(ret.cached_bytes(), 0);
+        assert_eq!(ret.bytes(), table_before);
+    }
+    drop(out1);
+    assert_eq!(
+        live.load(Ordering::SeqCst),
+        0,
+        "dropping transient Taxonomy after drop_cached_taxonomy must release storage lease"
+    );
+
+    // 2. Zero-change republication: a zero-change edit reuses the same `Arc<TaxonomyData>`
+    //    which already carries its storage lease (`has_shared_memory() == true`), so the
+    //    republication does not double-charge the pool and the lease stays live exactly
+    //    until all handles (old publication, new publication, and RetainedTaxonomy) drop.
+    let edit2 = ax(AxiomKind::SubClassOf(ce("B"), ce("Root")));
+    add_one(&mut k, &mut held, &edit2);
+    let out2 = k.classify(&limits).unwrap();
+    assert!(!out2.taxonomy.has_shared_memory());
+    let tax_bytes2 = out2.taxonomy.estimated_bytes();
+    out2.taxonomy.keep_shared_memory(make_lease(tax_bytes2));
+    assert_eq!(live.load(Ordering::SeqCst), tax_bytes2 as u64);
+
+    let decl = ax(AxiomKind::Declaration(Entity::Class(cls("Root"))));
+    add_one(&mut k, &mut held, &decl);
+    let out_zero = k.classify(&limits).unwrap();
+    assert!(out_zero.taxonomy.shares_storage(&out2.taxonomy));
+    assert!(
+        out_zero.taxonomy.has_shared_memory(),
+        "zero-change reused Taxonomy must report existing shared storage lease"
+    );
+    // No duplicate lease was charged for `out_zero`.
+    assert_eq!(live.load(Ordering::SeqCst), tax_bytes2 as u64);
+
+    // Dropping old publication `out2` keeps the single lease alive for `out_zero` + cache.
+    drop(out2);
+    assert_eq!(live.load(Ordering::SeqCst), tax_bytes2 as u64);
+
+    // Dropping `out_zero` keeps the single lease alive while `RetainedTaxonomy` caches it.
+    drop(out_zero);
+    assert_eq!(live.load(Ordering::SeqCst), tax_bytes2 as u64);
+
+    // Dropping the cached snapshot releases the last `Arc<TaxonomyData>` and its lease.
+    k.sat.drop_cached_taxonomy();
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn cold_retained_norm_sheds_for_immediate_coverage_under_tight_budget() {
+    let mut held = vec![ax(AxiomKind::InverseObjectProperties(prop("p"), prop("q")))];
+    for i in 0..250 {
+        held.push(ax(AxiomKind::SubClassOf(
+            ce(&format!("C{i:03}")),
+            ce(&format!("G{}", i % 25)),
+        )));
+    }
+    held.push(ax(AxiomKind::SubClassOf(
+        ce("G0"),
+        ClassExpression::some(prop("p"), ce("G1")),
+    )));
+    let base_limits = Limits {
+        threads: 1,
+        el_only: true,
+        ..Limits::default()
+    };
+
+    // Calibrate bare cold peak (including immediate coverage) with RetainedNorm disabled.
+    let bare = {
+        let _off = retained_norm::Scoped::set(&retained_norm::OFF, true);
+        let mut k_bare = Classifier::of(&held);
+        let out = k_bare.classify(&base_limits).unwrap();
+        assert!(k_bare.sat.retained_norm.is_none());
+        out
+    };
+    let bare_peak = bare.stats.peak_memory;
+
+    // Unconstrained cold Classifier captures RetainedNorm + patch::Counts + coverage.
+    let mut k_warm = Classifier::of(&held);
+    let warm = k_warm.classify(&base_limits).unwrap();
+    assert!(k_warm.sat.retained_norm.is_some());
+    assert!(warm.stats.peak_memory > bare_peak);
+
+    // Under a tight cap right at `bare_peak` (which allows saturation + taxonomy with cold
+    // RetainedNorm, or sheds it during immediate coverage), cold RetainedNorm + patch::Counts
+    // must shed cleanly so immediate coverage succeeds without Error::Memory.
+    let mut k_tight = Classifier::of(&held);
+    let tight = k_tight
+        .classify(&Limits {
+            threads: 1,
+            el_only: true,
+            max_memory: Some(bare_peak),
+            ..Limits::default()
+        })
+        .expect("cold Classifier must shed RetainedNorm so immediate coverage succeeds");
+    assert_exact_classification(&tight, &bare, "cold coverage shed");
+    assert!(!tight.stats.coverage_stopped);
+    assert!(
+        tight.stats.peak_memory <= bare_peak,
+        "peak={} exceeded bare_peak={bare_peak}",
+        tight.stats.peak_memory
+    );
+    assert!(k_tight.sat.retained_norm.is_none());
+    assert!(
+        k_tight
+            .sat
+            .index
+            .as_ref()
+            .and_then(|ix| ix.counts.as_ref())
+            .is_none()
+    );
 }

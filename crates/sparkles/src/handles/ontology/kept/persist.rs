@@ -168,7 +168,7 @@ pub(crate) enum LoadOutcome {
     /// heavy sections; retryable for a later matching request).
     MismatchedScope,
     /// Successfully decoded, verified and memory-admitted publication.
-    Loaded(KeptClassification),
+    Loaded(Box<KeptClassification>),
 }
 
 // ----------------------------------------------------------------------- writing -------
@@ -2061,9 +2061,10 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
     let publication_bytes = taxonomy_memory.saturating_add(auxiliary_bytes) as u64;
     mem.cover(publication_bytes)?;
     mem.shrink_to(publication_bytes);
+    let tax_mem = mem.split(taxonomy_memory as u64)?;
     check(opts)?;
 
-    Ok(LoadOutcome::Loaded(KeptClassification {
+    Ok(LoadOutcome::Loaded(Box::new(KeptClassification {
         id: result_id,
         source,
         pin,
@@ -2072,8 +2073,9 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
         content_fingerprint,
         auxiliary_bytes,
         memory: Some(mem),
+        taxonomy_memory: Some(tax_mem),
         _lease: None,
-    }))
+    })))
 }
 
 /// Open `path` without blocking on FIFOs/devices and verify it is a regular file.

@@ -1297,7 +1297,11 @@ struct IncompleteAdmission {
     /// shared live-memory ledger coordinated with the originating [`Saturation`]'s query cache
     query_ledger: std::sync::Arc<query::SharedQueryLedger>,
     /// baseline `stats.memory` captured when this admission handle was established
+    /// (excluding any already-leased shared taxonomy snapshot)
     initial_base_memory: usize,
+    /// bytes of an already-leased shared taxonomy snapshot included in `stats.memory`
+    /// that must not be re-charged against the work budget
+    shared_taxonomy_memory: usize,
 }
 
 impl IncompleteAdmission {
@@ -1312,6 +1316,7 @@ impl IncompleteAdmission {
     ) -> Result<usize, Error> {
         let used = stats
             .memory
+            .saturating_sub(self.shared_taxonomy_memory)
             .saturating_sub(self.incomplete_memory)
             .saturating_add(bytes);
         let peak = used.saturating_add(beside);
@@ -1345,18 +1350,25 @@ impl IncompleteAdmission {
 
     fn record_beside(&mut self, stats: &mut Stats, bytes: usize, used: usize, beside: usize) {
         self.incomplete_memory = bytes;
-        stats.memory = used;
+        stats.memory = used.saturating_add(self.shared_taxonomy_memory);
         let cache_live = self.query_ledger.cache_live();
-        stats.peak_memory = stats
-            .peak_memory
-            .max(used.saturating_add(beside).saturating_add(cache_live));
+        stats.peak_memory = stats.peak_memory.max(
+            stats
+                .memory
+                .saturating_add(beside)
+                .saturating_add(cache_live),
+        );
         self.query_ledger
             .set_admitted_extra(used.saturating_sub(self.initial_base_memory));
     }
 
     fn rollback_extra(&self, stats: &Stats) {
-        self.query_ledger
-            .set_admitted_extra(stats.memory.saturating_sub(self.initial_base_memory));
+        self.query_ledger.set_admitted_extra(
+            stats
+                .memory
+                .saturating_sub(self.shared_taxonomy_memory)
+                .saturating_sub(self.initial_base_memory),
+        );
     }
 }
 
@@ -1368,7 +1380,11 @@ impl AdmittedClassification {
         query_ledger: std::sync::Arc<query::SharedQueryLedger>,
     ) -> Self {
         let incomplete_memory = Classification::incomplete_vec_bytes(&classification.incomplete);
-        let initial_base_memory = classification.stats.memory;
+        let shared_taxonomy_memory = classification.shared_taxonomy_bytes();
+        let initial_base_memory = classification
+            .stats
+            .memory
+            .saturating_sub(shared_taxonomy_memory);
         Self {
             classification,
             limits,
@@ -1377,6 +1393,7 @@ impl AdmittedClassification {
                 incomplete_memory,
                 query_ledger,
                 initial_base_memory,
+                shared_taxonomy_memory,
             },
         }
     }
@@ -1558,6 +1575,14 @@ impl Classification {
             .expect("unbounded coverage cannot fail memory admission")
     }
 
+    fn shared_taxonomy_bytes(&self) -> usize {
+        if self.taxonomy.has_shared_memory() {
+            self.stats.taxonomy_memory
+        } else {
+            0
+        }
+    }
+
     fn cover_with_admission(
         &mut self,
         axioms: &[&AxiomKind],
@@ -1613,7 +1638,11 @@ impl Classification {
         // holds (including any live query cache on the originating `Saturation`), against
         // the run's limit and the pool's grant, before each growth. They raise the run's
         // peak and leave its held estimate as it was.
-        let held = self.stats.memory;
+        let shared_tax = admission.as_ref().map_or_else(
+            || self.shared_taxonomy_bytes(),
+            |a| a.shared_taxonomy_memory,
+        );
+        let held = self.stats.memory.saturating_sub(shared_tax);
         let initial_base = admission.as_ref().map_or(held, |a| a.initial_base_memory);
         let ledger = admission.as_ref().map(|a| a.query_ledger.clone());
         let prev_extra = held.saturating_sub(initial_base);
@@ -1714,7 +1743,9 @@ impl Classification {
         if let Some(a) = admission.as_deref_mut() {
             a.paid_memory = paid.get();
             self.stats.peak_memory = self.stats.peak_memory.max(
-                held.saturating_add(meter.peak())
+                self.stats
+                    .memory
+                    .saturating_add(meter.peak())
                     .saturating_add(max_cache_seen.get()),
             );
         }
@@ -2494,12 +2525,28 @@ pub struct Saturation {
     /// the last index, untouched, when such a run's build did not patch it, which the
     /// run then compares with the new one
     patch_back: Option<Index>,
-    /// set by a build with an edit that normalized every axiom of a pure OWL 2 EL run,
-    /// whose normalized axioms the run keeps at its end when they fit (item 1254)
+    /// set by a build that normalized every axiom of an eligible pure OWL 2 EL run
+    /// (either a kept run with an edit, or an initial cold incremental-intent
+    /// [`Classifier`] run), whose normalized axioms the run keeps at its end when they
+    /// fit (item 1254)
     norm_retainable: bool,
     /// set while a [`Classifier`] runs this saturation over its held axioms, which hold
     /// no axiom twice, so that keeping the normalized axioms need not check for repeats
     distinct_axioms: bool,
+    /// set while a [`Classifier`] runs this saturation, indicating incremental intent so
+    /// an eligible cold pure-EL run may optionally capture `RetainedNorm` and
+    /// `patch::Counts` when they fit the memory budget
+    incremental_intent: bool,
+    /// set when a cold incremental-intent run built `patch::Counts` for optional cold
+    /// `RetainedNorm` capture, so a saturation memory stop can retry cleanly without them
+    cold_norm_attempted: bool,
+    /// set during a memory-refusal retry of a cold incremental-intent run to suppress
+    /// optional cold `RetainedNorm` + `patch::Counts` capture
+    cold_norm_disabled: bool,
+    /// highest *accepted* memory estimate observed in the current `run_with_all` call
+    /// (never including refused pre-allocation requests), so cap-only retries report the
+    /// genuine accepted peak rather than `max_memory`
+    accepted_peak: usize,
 }
 
 /// Payload transferred from a winning `Stop::Merge` out of `run_once` into `run_merging`.
@@ -5423,7 +5470,9 @@ impl Classifier {
         };
         // the held axioms are distinct, as the table of their counts keeps them
         self.sat.distinct_axioms = true;
+        self.sat.incremental_intent = true;
         let r = run(&mut self.sat, &held, changes, held_bytes);
+        self.sat.incremental_intent = false;
         self.sat.distinct_axioms = false;
         drop((added, removed, held));
         // the changes are applied whether the run ends or not
@@ -5678,6 +5727,10 @@ impl Saturation {
             patch_back: None,
             norm_retainable: false,
             distinct_axioms: false,
+            incremental_intent: false,
+            cold_norm_attempted: false,
+            cold_norm_disabled: false,
+            accepted_peak: 0,
         }
     }
 
@@ -5735,6 +5788,15 @@ impl Saturation {
         self.classify_with_credit(axioms, changes, limits, 0)
     }
 
+    /// Drops any cached immutable [`Taxonomy`] snapshot held inside `retained_taxonomy`
+    /// while preserving the compact integer tables for incremental patching.
+    #[doc(hidden)]
+    pub fn drop_cached_taxonomy(&mut self) {
+        if let Some(ret) = &mut self.retained_taxonomy {
+            ret.drop_cached();
+        }
+    }
+
     /// Tell the saturation that the caller guarantees every logical axiom passed to
     /// subsequent runs is distinct (no repeated [`AxiomKind`]), so incremental EL
     /// normalization patching does not need to re-hash the full input slice to check for
@@ -5788,14 +5850,44 @@ impl Saturation {
         // Coverage describes the selected taxonomy. Its memory refusal propagates
         // directly to the caller after any retries and tier fallbacks have completed.
         if !limits.cover_later && !self.excluded.is_empty() {
-            if let Err(e) = self.cover_incremental(
+            let mut cov_res = self.cover_incremental(
                 &mut admitted,
                 axioms,
                 changes,
                 prev_cov,
                 prev_cov_bytes,
                 limits,
-            ) {
+            );
+            if matches!(cov_res, Err(Error::Memory { .. }))
+                && !self.reused
+                && (self.retained_norm.is_some()
+                    || self.index.as_ref().is_some_and(|ix| ix.counts.is_some()))
+            {
+                let freed_norm = self
+                    .retained_norm
+                    .take()
+                    .map_or(0, |r| r.bytes())
+                    .saturating_add(
+                        self.index
+                            .as_mut()
+                            .and_then(|ix| ix.counts.take())
+                            .map_or(0, |c| c.bytes()),
+                    );
+                admitted.classification.stats.memory = admitted
+                    .classification
+                    .stats
+                    .memory
+                    .saturating_sub(freed_norm);
+                let work_base = admitted
+                    .classification
+                    .stats
+                    .memory
+                    .saturating_sub(admitted.admission.shared_taxonomy_memory);
+                self.query_budget.update_base_memory(work_base);
+                admitted.admission.initial_base_memory = work_base;
+                cov_res = self.cover_incremental(&mut admitted, axioms, changes, None, 0, limits);
+            }
+            if let Err(e) = cov_res {
                 self.clear_query_cache();
                 self.query_budget = query::QueryBudget::disabled();
                 return Err(e);
@@ -5808,7 +5900,11 @@ impl Saturation {
                 .memory
                 .saturating_sub(prev_cov_bytes);
         }
-        let final_base = admitted.classification.stats.memory;
+        let final_base = admitted
+            .classification
+            .stats
+            .memory
+            .saturating_sub(admitted.admission.shared_taxonomy_memory);
         self.query_budget.update_base_memory(final_base);
         admitted.admission.initial_base_memory = final_base;
         ledger.set_admitted_extra(0);
@@ -5883,10 +5979,12 @@ impl Saturation {
                     .stats
                     .memory
                     .saturating_sub(prev_cov_bytes);
+                let work_base_held =
+                    base_held.saturating_sub(admitted.admission.shared_taxonomy_memory);
                 let paid = std::cell::Cell::new(admitted.admission.paid_memory);
                 let refused = std::cell::Cell::new(None);
                 let admit = |ledger_live: usize| {
-                    let used = base_held.saturating_add(ledger_live);
+                    let used = work_base_held.saturating_add(ledger_live);
                     let charge = limits
                         .charge
                         .as_deref()
@@ -5999,10 +6097,11 @@ impl Saturation {
                 drop(prev);
                 drop_prev(admitted);
                 let held = admitted.classification.stats.memory;
+                let work_held = held.saturating_sub(admitted.admission.shared_taxonomy_memory);
                 let paid = std::cell::Cell::new(admitted.admission.paid_memory);
                 let refused = std::cell::Cell::new(None);
                 let admit = |scratch: usize| {
-                    let used = held.saturating_add(scratch);
+                    let used = work_held.saturating_add(scratch);
                     let charge = limits
                         .charge
                         .as_deref()
@@ -9726,6 +9825,9 @@ impl Saturation {
         // later run charges only what it needs beyond that
         let admitted = std::sync::Arc::new(AtomicUsize::new(reused_credit));
         self.reused = false;
+        self.cold_norm_attempted = false;
+        self.cold_norm_disabled = false;
+        self.accepted_peak = 0;
         #[cfg(test)]
         let force_no_track = el_test_hooks::force_no_track();
         #[cfg(not(test))]
@@ -9752,6 +9854,7 @@ impl Saturation {
         } else {
             AttemptProvenance::OriginalDefault
         };
+        let pre_attempt_peak = call_peak;
         let mut r = self.run_attempt(
             axioms,
             changes,
@@ -9763,12 +9866,14 @@ impl Saturation {
             attempt,
         );
         if let Err(Error::Memory { .. }) = r
-            && self.reused
+            && (self.reused || self.cold_norm_attempted)
         {
             #[cfg(test)]
-            admission_test::hit(admission_test::Point::KeptRetry {
-                dl_worked: self.dl_worked.load(Ordering::Relaxed),
-            });
+            if self.reused {
+                admission_test::hit(admission_test::Point::KeptRetry {
+                    dl_worked: self.dl_worked.load(Ordering::Relaxed),
+                });
+            }
             // A run that kept contexts passed its budget, which a run that starts again
             // may not: what it keeps of the contexts that nothing reaches any more, and
             // for a run with the Horn rules or Tier D the last index, which it holds
@@ -9776,12 +9881,25 @@ impl Saturation {
             // a run kept by the EL rules alone as well (roadmap item 1263). The run starts
             // again in full with the same rules before a lower tier takes over, so that
             // its answer is that of a run without the kept contexts (roadmap item 753).
+            // The same retry sheds optional cold `RetainedNorm` + `patch::Counts` when
+            // they pushed a cold `Classifier` run past a tight memory cap.
             // That holds for a stop on the budget of exact numeric values too, which
             // counts the kept state as well, and for the work bounds of unrooted Tier D,
             // which include work from the runs that derived the kept contexts.
             // Its charges draw first on what the pool admitted. Whether it passed a bound
             // on derived conclusions, or withdrew a rooted answer, is the new run's to say.
             self.reset_empty();
+            self.cold_norm_attempted = false;
+            self.cold_norm_disabled = true;
+            self.partial_over = false;
+            // Restore `call_peak` to the highest *accepted* memory estimate observed so
+            // far (never a refused pre-allocation request or `max_memory`).
+            call_peak = pre_attempt_peak
+                .max(self.accepted_peak)
+                .max(self.el_track_memory_stop.unwrap_or(0));
+            if limits.charge.is_some() {
+                call_peak = call_peak.max(admitted.load(Ordering::Relaxed));
+            }
             #[cfg(test)]
             {
                 self.merge.clear();
@@ -10953,6 +11071,7 @@ impl Saturation {
         self.interner.dt_run = None;
         self.numeric_halt |= self.interner.ranges.check().is_err();
         self.interner.ranges.end();
+        self.accepted_peak = self.accepted_peak.max(budget.peak());
         result.map(
             |((ax, ix, peak, outside, visible_named_classes), premises)| {
                 (
@@ -12191,9 +12310,15 @@ impl Saturation {
         // only a kept run keeps the state, since a kept run that the state's bytes
         // push past its memory budget starts again as a fresh run, which keeps none
         let el_only_kept = taken.is_empty() && ax.horn.is_none() && ax.dl.is_none();
-        let retainable = delta.is_some_and(|d| {
+        let cold_retain = self.incremental_intent
+            && delta.is_none()
+            && !axioms.is_empty()
+            && !self.cold_norm_disabled
+            && !limits.partial;
+        let retainable = (delta.is_some_and(|d| {
             d.patch && (!d.changes.added.is_empty() || !d.changes.removed.is_empty())
-        }) && dt_free
+        }) || cold_retain)
+            && dt_free
             && !superseded
             && partial.is_empty()
             && el_only_kept
@@ -12382,6 +12507,9 @@ impl Saturation {
             _grown = p.grown;
         } else {
             self.norm_retainable = retainable;
+            if !self.reused && retainable && ix.counts.is_some() {
+                self.cold_norm_attempted = true;
+            }
         }
         if plan_named_domains && ax.horn.is_none() && ax.dl.is_none() {
             let budget = self.interner.ranges.budget.as_ref().expect("build budget");
@@ -13322,7 +13450,12 @@ impl Saturation {
         self.rewritten_excluded = false;
         poll(limits)?;
         self.reused = false;
+        self.cold_norm_attempted = false;
+        let had_changes = changes.is_some();
         let changes = changes.filter(|_| !again);
+        if !had_changes {
+            self.cold_norm_disabled = true;
+        }
         let key = RuleKey {
             el_only: limits.el_only,
             #[cfg(test)]
@@ -13458,7 +13591,7 @@ impl Saturation {
         let tax_dirty_reserved = tax_dirty_cap.saturating_mul(std::mem::size_of::<Ex>());
         let mut prev_tax_bytes = prev_taxonomy
             .as_ref()
-            .map_or(0, |t| t.bytes().saturating_add(tax_dirty_reserved));
+            .map_or(0, |t| t.unleased_bytes().saturating_add(tax_dirty_reserved));
         // Allocated only AFTER `build_with` admits `prev_tax_bytes` (which includes
         // `tax_dirty_reserved`) against `limits.max_memory` and `limits.charge`.
         let mut tax_dirty = TaxDirty::empty();
@@ -13602,6 +13735,7 @@ impl Saturation {
                 })?
             }
         };
+        self.accepted_peak = self.accepted_peak.max(outside_peak);
         let pass_limits = Limits {
             charge: Self::charge_drawing_on(limits, admitted),
             ..limits.clone()
@@ -14752,6 +14886,7 @@ impl Saturation {
         } else {
             normalized_peak
         };
+        self.accepted_peak = self.accepted_peak.max(peak_after_pre).max(pre_sat);
         // Record whether the prior completed run ran Phase 2 BEFORE any optional
         // tracking teardown so `!entangled` runs always clear stale `st.real` marks.
         let prev_phase2_ran = self.el_deps.phase2_ran;
@@ -14931,8 +15066,12 @@ impl Saturation {
                 || kept_worlds_in_totals > 0
                 || kept_el_aux_in_totals > 0
                 || reseed_real_bytes > 0);
-        let phase1_track_admitted =
-            phase1_has_sheddable_el && (max_memory.is_some() || charge_fn.is_some());
+        let phase1_has_sheddable_cache = self.retained_norm.is_some()
+            || self.cold_norm_attempted
+            || prev_taxonomy.is_some()
+            || self.retained_coverage.is_some();
+        let phase1_track_admitted = (phase1_has_sheddable_el || phase1_has_sheddable_cache)
+            && (max_memory.is_some() || charge_fn.is_some());
         let phase1_mod_slice = if !modified_atomics.is_empty() {
             Some(modified_atomics.as_slice())
         } else if !tax_modified.is_empty() {
@@ -15092,6 +15231,13 @@ impl Saturation {
                     self.el_track_memory_stop =
                         Some(peak_after_pre.max(t.admitted_peak).max(t.paid));
                     return Err(stopped(s));
+                }
+                if phase1_has_sheddable_cache && matches!(s, Stop::Memory { .. }) {
+                    self.accepted_peak = self
+                        .accepted_peak
+                        .max(peak_after_pre)
+                        .max(t.admitted_peak)
+                        .max(t.paid);
                 }
                 #[cfg(test)]
                 if let Some(d) = &dl_run {
@@ -16071,8 +16217,8 @@ impl Saturation {
                         || kept_el_deps_in_totals > 0
                         || kept_worlds_in_totals > 0
                         || kept_el_aux_in_totals > 0);
-                let phase2_track_admitted =
-                    phase2_has_sheddable_el && (max_memory.is_some() || charge_fn.is_some());
+                let phase2_track_admitted = (phase2_has_sheddable_el || phase1_has_sheddable_cache)
+                    && (max_memory.is_some() || charge_fn.is_some());
                 let phase2_mod_slice = if !modified_atomics.is_empty() {
                     Some(modified_atomics.as_slice())
                 } else if !tax_modified.is_empty() {
@@ -16119,6 +16265,13 @@ impl Saturation {
                         self.el_track_memory_stop =
                             Some(pre_round_peak.max(more.admitted_peak).max(more.paid));
                         return Err(stopped(s));
+                    }
+                    if phase1_has_sheddable_cache && matches!(s, Stop::Memory { .. }) {
+                        self.accepted_peak = self
+                            .accepted_peak
+                            .max(pre_round_peak)
+                            .max(more.admitted_peak)
+                            .max(more.paid);
                     }
                     if partial && !disj {
                         halted = Some(stopped(s));
@@ -18102,10 +18255,15 @@ impl Saturation {
         // again does not, so its memory stop goes back as the error that the kept run's
         // fresh retry takes instead of a partial answer (roadmap item 1254).
         if (self.retained_norm.is_some()
+            || self.cold_norm_attempted
             || prev_taxonomy.is_some()
             || self.retained_coverage.is_some())
             && matches!(halted, Some(Error::Memory { .. }))
         {
+            self.accepted_peak = self
+                .accepted_peak
+                .max(totals.admitted_peak)
+                .max(totals.paid);
             #[cfg(test)]
             retained_norm::PARTIAL_RETRIES.with(|c| c.set(c.get() + 1));
             return Err(halted.take().expect("a memory stop"));
@@ -18723,8 +18881,12 @@ impl Saturation {
         if self.split_cfg.is_some() && !with_taxonomy {
             self.leaf_individuals = std::mem::take(&mut ax.individuals);
         }
-        // the normalized axioms that the run keeps at its end, if they fit (item 1254)
-        let retain_norm = std::mem::take(&mut self.norm_retainable) && open.is_none();
+        // the normalized axioms that the run keeps at its end, if they fit (item 1254).
+        // Cold incremental-intent capture is skipped for inconsistent ontologies.
+        let retain_norm = std::mem::take(&mut self.norm_retainable)
+            && open.is_none()
+            && kept_now.is_some_and(|k| k.tier == KeptTier::El)
+            && (self.reused || consistent);
         #[cfg(test)]
         let retain_norm = retain_norm && self.split_cfg.is_none();
         let mut norm_src = retain_norm.then(|| (std::mem::take(&mut ax), visible_named_classes));
@@ -19171,33 +19333,34 @@ impl Saturation {
                 built = Err(taxonomy::Halt::Memory(0));
             }
         }
+        let has_norm_or_counts = self.retained_norm.is_some()
+            || self.index.as_ref().is_some_and(|ix| ix.counts.is_some());
         if matches!(built, Err(taxonomy::Halt::Memory(_)))
             && !is_partial
-            && (!self.el_deps.is_empty() || self.retained_coverage.is_some())
+            && (!self.el_deps.is_empty() || self.retained_coverage.is_some() || has_norm_or_counts)
         {
-            // Optional incremental EL dependency metadata and coverage caches must never
-            // prevent taxonomy construction from finishing under a tight memory cap or
-            // shared pool.
+            // Optional incremental EL dependency metadata, coverage caches, and retained
+            // normalization/index-patch counts must never prevent taxonomy construction
+            // from finishing under a tight memory cap or shared pool.
             let freed_cov = self.retained_coverage.take().map_or(0, |c| c.bytes());
             let mut freed_deps = 0usize;
-            let mut freed_norm = 0usize;
             if !self.el_deps.is_empty() {
                 #[cfg(test)]
                 el_test_hooks::hit_taxonomy_shed();
                 freed_deps = self.el_deps.bytes();
                 self.el_deps.clear();
                 self.entangled = true;
-                // a run without its tracked EL dependencies starts again next time, so the
-                // normalized axioms it kept go too (roadmap item 1254), whose bytes the
-                // retained size counts with the index
-                let kept = self.retained_norm.take();
-                let counts = self.index.as_mut().and_then(|ix| ix.counts.take());
-                #[cfg(test)]
-                let kept = kept.filter(|_| self.split_answer.is_none());
-                freed_norm = kept
-                    .map_or(0, |r| r.bytes())
-                    .saturating_add(counts.map_or(0, |c| c.bytes()));
             }
+            // a run without its tracked EL dependencies starts again next time, and
+            // optional retained normalization/index-patch counts are sheddable under
+            // tight memory caps (roadmap item 1254)
+            let kept = self.retained_norm.take();
+            let counts = self.index.as_mut().and_then(|ix| ix.counts.take());
+            #[cfg(test)]
+            let kept = kept.filter(|_| self.split_answer.is_none());
+            let freed_norm = kept
+                .map_or(0, |r| r.bytes())
+                .saturating_add(counts.map_or(0, |c| c.bytes()));
             post_drop_held = post_drop_held
                 .saturating_sub(freed_cov)
                 .saturating_sub(freed_deps)
@@ -19219,22 +19382,34 @@ impl Saturation {
                 &retry_budget,
             );
         }
-        let (taxonomy, tax_bytes, maybe_ret) = built.map_err(|h| match h {
-            taxonomy::Halt::Stopped => poll(limits).err().unwrap_or(Error::Cancelled),
-            taxonomy::Halt::Memory(bytes) => {
-                // The requested partial contract also applies after saturation completed.
-                if partial {
-                    self.partial_over = true;
-                    self.dirty = true;
-                }
-                Error::Memory {
-                    limit: limits.max_memory.unwrap_or(usize::MAX),
-                    used: post_drop_held.saturating_add(bytes),
+        let (taxonomy, tax_bytes, maybe_ret) = built.map_err(|h| {
+            self.accepted_peak = self
+                .accepted_peak
+                .max(totals.admitted_peak)
+                .max(tax_peak.get())
+                .max(paid.get());
+            match h {
+                taxonomy::Halt::Stopped => poll(limits).err().unwrap_or(Error::Cancelled),
+                taxonomy::Halt::Memory(bytes) => {
+                    // The requested partial contract also applies after saturation completed.
+                    if partial {
+                        self.partial_over = true;
+                        self.dirty = true;
+                    }
+                    Error::Memory {
+                        limit: limits.max_memory.unwrap_or(usize::MAX),
+                        used: post_drop_held.saturating_add(bytes),
+                    }
                 }
             }
         })?;
         if let Some(ret) = maybe_ret {
-            post_drop_held = post_drop_held.saturating_add(ret.bytes());
+            let extra_ret = if ret.caches(&taxonomy) {
+                ret.table_bytes()
+            } else {
+                ret.bytes()
+            };
+            post_drop_held = post_drop_held.saturating_add(extra_ret);
             self.retained_taxonomy = Some(ret);
         }
         stats.memory = post_drop_held.saturating_add(tax_bytes);
