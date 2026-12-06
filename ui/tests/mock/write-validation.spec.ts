@@ -14,10 +14,12 @@ test('configure, edit and disable a write guard', async ({ page, request }) => {
   const panel = writeValidationPanel(page);
   await panel.getByRole('button', { name: 'Configure validation', exact: true }).click();
   await panel.getByRole('textbox', { name: 'Shapes', exact: true }).fill(shapes);
+  await panel.getByText('Baseline, limits and inferences').click();
   await panel.getByRole('spinbutton', { name: 'Report limit' }).fill('12');
   await panel.getByRole('button', { name: 'Save validation' }).click();
   await expect(panel).toContainText('warn');
   await panel.getByRole('button', { name: 'Configure', exact: true }).click();
+  // a guard that changes a default opens the disclosure by itself
   await expect(panel.getByRole('spinbutton', { name: 'Report limit' })).toHaveValue('12');
   await panel.getByRole('combobox', { name: 'Shapes or schema source' }).selectOption('keep');
   await panel.getByRole('combobox', { name: 'Mode', exact: true }).selectOption('reject');

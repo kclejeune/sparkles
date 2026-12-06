@@ -482,6 +482,30 @@ label.field {
   font-weight: 500;
 }
 
+/* A collapsed group of settings that most people leave at their defaults. The summary is a
+   quiet line of text and the open group keeps the form's spacing. */
+details.disclosure {
+  border-top: 1px solid var(--border);
+  padding-top: var(--sp-2);
+}
+details.disclosure > summary {
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  font-weight: 500;
+  width: fit-content;
+}
+details.disclosure > summary:hover {
+  color: var(--text);
+}
+details.disclosure[open] > summary {
+  margin-bottom: var(--sp-3);
+}
+details.disclosure > .disclosure-body {
+  display: grid;
+  gap: var(--sp-3);
+}
+
 /* A label beside its control, the form of every page's context row: "Graph [default ▾]".
    The label wraps onto its own line only when the row has no room. */
 .form-row {

@@ -38,6 +38,7 @@ for (const dbType of ['mem', 'persistent'] as const) {
         await expect(panel.getByRole('button', { name: 'Configure', exact: true })).toBeVisible();
         await panel.getByRole('button', { name: 'Configure', exact: true }).click();
         await panel.getByRole('combobox', { name: 'Shapes or schema source' }).selectOption('keep');
+        await panel.getByText('Baseline, limits and inferences').click();
         await panel.getByRole('spinbutton', { name: 'Report limit' }).fill('7');
         await panel.getByRole('combobox', { name: 'Mode', exact: true }).selectOption('reject');
         // Reject/strict must leave the installed warn guard intact on a bad head.

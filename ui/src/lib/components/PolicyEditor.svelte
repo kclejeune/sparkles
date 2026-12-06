@@ -70,6 +70,8 @@
   let gcAfterRetention = $state(false);
   let catchUp = $state<'one' | 'none'>('one');
   let enabled = $state(true);
+  /** The name template and the run options; open when the policy changes one of them. */
+  let more = $state(false);
 
   let next = $state<string[]>([]);
   let scheduleOk = $state(false);
@@ -108,6 +110,12 @@
     gcAfterRetention = p?.gcAfterRetention ?? false;
     catchUp = p?.catchUp ?? 'one';
     enabled = p?.enabled ?? true;
+    more =
+      nameTemplate !== DEFAULT_NAME_TEMPLATE ||
+      skipUnchanged ||
+      gcAfterRetention ||
+      catchUp !== 'one' ||
+      !enabled;
   }
 
   const isEdit = $derived(editing != null);
@@ -357,20 +365,6 @@
         <SchedulePreview {schedule} {timezone} bind:next bind:valid={scheduleOk} />
       </fieldset>
 
-      <label class="field">
-        Backup names
-        <input class="input mono" bind:value={nameTemplate} spellcheck="false" />
-        <span class="hint" class:bad={!!sample.error} aria-live="polite">
-          {#if sample.error}{sample.error}{:else}Next: <span class="mono sample">{sample.name}</span
-            >{/if}
-        </span>
-        <span class="hint"
-          ><span class="mono">{'{policy} {dataset} {seq} {run} {time}'}</span> and
-          <span class="mono">{'{date:%Y%m%d}'}</span> (%Y %m %d %H %M %S %j %V, in the policy's time zone).
-          If a name is taken, -2, -3, … is appended.</span
-        >
-      </label>
-
       <fieldset class="group">
         <legend
           >Retention <span class="faint">(per dataset, this policy's backups only)</span></legend
@@ -408,27 +402,53 @@
         </p>
       </fieldset>
 
-      <fieldset class="group">
-        <legend>Options</legend>
-        <label class="check">
-          <input type="checkbox" bind:checked={skipUnchanged} /> Skip datasets that did not change
-          <span class="faint">since this policy's last backup of them</span>
-        </label>
-        <label class="check">
-          <input type="checkbox" bind:checked={gcAfterRetention} /> Collect garbage after retention
-          <span class="faint">(at most once a day per repository)</span>
-        </label>
-        <label class="check">
-          After downtime
-          <select class="select" bind:value={catchUp}>
-            <option value="one">run once to catch up</option>
-            <option value="none">skip missed runs</option>
-          </select>
-        </label>
-        <label class="check">
-          <input type="checkbox" bind:checked={enabled} /> Enabled
-        </label>
-      </fieldset>
+      <details class="disclosure" bind:open={more}>
+        <summary
+          >Backup names and run options{#if !enabled}<span class="faint">
+              · disabled</span
+            >{/if}</summary
+        >
+        <div class="disclosure-body">
+          <label class="field">
+            Backup names
+            <input class="input mono" bind:value={nameTemplate} spellcheck="false" />
+            <span class="hint" class:bad={!!sample.error} aria-live="polite">
+              {#if sample.error}{sample.error}{:else}Next: <span class="mono sample"
+                  >{sample.name}</span
+                >{/if}
+            </span>
+            <span class="hint"
+              ><span class="mono">{'{policy} {dataset} {seq} {run} {time}'}</span> and
+              <span class="mono">{'{date:%Y%m%d}'}</span> (%Y %m %d %H %M %S %j %V, in the policy's time
+              zone). If a name is taken, -2, -3, … is appended.</span
+            >
+          </label>
+
+          <fieldset class="group">
+            <legend>Options</legend>
+            <label class="check">
+              <input type="checkbox" bind:checked={skipUnchanged} /> Skip datasets that did not
+              change
+              <span class="faint">since this policy's last backup of them</span>
+            </label>
+            <label class="check">
+              <input type="checkbox" bind:checked={gcAfterRetention} /> Collect garbage after
+              retention
+              <span class="faint">(at most once a day per repository)</span>
+            </label>
+            <label class="check">
+              After downtime
+              <select class="select" bind:value={catchUp}>
+                <option value="one">run once to catch up</option>
+                <option value="none">skip missed runs</option>
+              </select>
+            </label>
+            <label class="check">
+              <input type="checkbox" bind:checked={enabled} /> Enabled
+            </label>
+          </fieldset>
+        </div>
+      </details>
       {#if error}<div class="error-box">{error}</div>{/if}
     </fieldset>
   </form>

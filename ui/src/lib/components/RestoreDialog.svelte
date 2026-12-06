@@ -26,9 +26,6 @@
     onfinished?: (t: api.Task) => void;
   } = $props();
 
-  const STEPS = ['Backup', 'Target', 'Options', 'Restore'];
-
-  let step = $state(0);
   let chosen = $state<b.BackupSummary | null>(null);
   let mode = $state<'new' | 'replace'>('new');
   let target = $state('');
@@ -49,7 +46,6 @@
   /** A fresh dialog for `bk` (not rerun when the dataset list refreshes). */
   function reset(bk: b.BackupSummary) {
     chosen = bk;
-    step = 0;
     mode = 'new';
     // disaster recovery: a backup of a dataset this server lacks restores under its name
     const names = app.datasets.map((d) => d.name);
@@ -113,7 +109,16 @@
     if (keepWhy && identity === 'keep') identity = 'auto';
   });
 
-  const canNext = $derived(step === 0 ? !!cur : step === 1 ? targetOk : true);
+  const identityText = $derived(
+    identity === 'auto'
+      ? `automatic, ${autoKeeps ? 'keeps the id' : 'a new id'}`
+      : identity === 'new'
+        ? 'a new id'
+        : 'keeps the id',
+  );
+  const checkText = $derived(
+    check === 'full' ? 'full check' : check === 'quick' ? 'quick check' : 'no check',
+  );
 
   async function submit() {
     if (!cur) return;
@@ -127,7 +132,6 @@
         check,
         ...(mode === 'replace' ? { keepReplaced } : {}),
       });
-      step = 3;
     } catch (e) {
       error = api.errorMessage(e);
     } finally {
@@ -155,16 +159,8 @@
   width={600}
   onclose={() => (backup = null)}
 >
-  <ol class="stepper" aria-label="Restore steps">
-    {#each STEPS as s, i (s)}
-      <li class:done={i < step} aria-current={i === step ? 'step' : undefined}>
-        <span class="n">{i < step ? '✓' : i + 1}</span><span class="step">{s}</span>
-      </li>
-    {/each}
-  </ol>
-
   {#if cur}
-    {#if step === 0}
+    {#if !task}
       {#if options.length > 1}
         <label class="field">
           Backup
@@ -190,16 +186,17 @@
           {#if live && !sameLineage}<span
               class="badge warn"
               title="The backup's dataset id differs from the live dataset's">other lineage</span
-            >{:else if !live}<span class="badge">not on this server</span>{/if}
+            >{:else if !live}<span class="faint">· not on this server</span>{/if}
         </dd>
         <dt>Commit</dt>
         <dd>
-          {fmtCommitAge(cur.commit)} <span class="faint">· {fmtInt(cur.commit.quads)} quads</span>
+          {fmtCommitAge(cur.commit)}
+          <span class="faint"
+            >· {fmtInt(cur.commit.quads)} quads · {fmtBytes(cur.logicalBytes)} · completed {fmtTime(
+              cur.completed,
+            )}</span
+          >
         </dd>
-        <dt>Size</dt>
-        <dd>{fmtBytes(cur.logicalBytes)} <span class="faint">to download</span></dd>
-        <dt>Completed</dt>
-        <dd>{fmtTime(cur.completed)}</dd>
         {#if cur.note}
           <dt>Note</dt>
           <dd>{cur.note}</dd>
@@ -211,28 +208,23 @@
           The restore checks every blob and stops if one is damaged.
         </p>
       {/if}
-    {:else if step === 1}
-      <fieldset class="modes">
+
+      <fieldset>
         <legend>Restore into</legend>
-        <label class="opt" class:sel={mode === 'new'}>
-          <input type="radio" bind:group={mode} value="new" />
-          <span
-            ><strong>A new dataset</strong><span class="muted"
-              >Existing datasets are not touched. You can also use this to clone from a backup.</span
-            ></span
+        <div class="segmented" role="radiogroup" aria-label="Restore into">
+          <label><input type="radio" bind:group={mode} value="new" />A new dataset</label>
+          <label title={replaceWhy || undefined}
+            ><input type="radio" bind:group={mode} value="replace" disabled={!canReplace} />Replace
+            <span class="mono">{cur.dataset.name}</span></label
           >
-        </label>
-        <label class="opt" class:sel={mode === 'replace'} class:off={!canReplace}>
-          <input type="radio" bind:group={mode} value="replace" disabled={!canReplace} />
-          <span
-            ><strong>Replace <span class="mono">{cur.dataset.name}</span></strong><span
-              class="muted"
-              >{canReplace
-                ? 'Replaces the dataset with the restored copy. Requests to it pause for a few seconds.'
-                : replaceWhy}</span
-            ></span
-          >
-        </label>
+        </div>
+        <span class="hint"
+          >{mode === 'replace'
+            ? 'Requests to the dataset pause for a few seconds while it is replaced.'
+            : canReplace
+              ? 'Existing datasets are not touched.'
+              : `Existing datasets are not touched. ${replaceWhy}`}</span
+        >
       </fieldset>
       {#if mode === 'new'}
         <label class="field">
@@ -280,72 +272,65 @@
             spellcheck="false"
           />
         </label>
-      {/if}
-    {:else if step === 2}
-      <fieldset class="modes">
-        <legend>Dataset id</legend>
-        <label class="opt" class:sel={identity === 'auto'}>
-          <input type="radio" bind:group={identity} value="auto" />
-          <span
-            ><strong>Automatic</strong><span class="muted"
-              >Keeps the backup's id, unless another dataset on this server already has it, such as
-              the dataset it was taken from. Then it gets a new id. This restore: <strong
-                >{autoKeeps ? 'keeps the id' : 'a new id'}</strong
-              >.</span
-            ></span
-          >
-        </label>
-        <label class="opt" class:sel={identity === 'new'}>
-          <input type="radio" bind:group={identity} value="new" />
-          <span
-            ><strong>New id</strong><span class="muted"
-              >Starts a new lineage that records the backup as its fork point. Commit numbers
-              continue after {cur.commit.seq}.</span
-            ></span
-          >
-        </label>
-        <label class="opt" class:sel={identity === 'keep'} class:off={!!keepWhy}>
-          <input type="radio" bind:group={identity} value="keep" disabled={!!keepWhy} />
-          <span
-            ><strong>Keep the id</strong><span class="muted"
-              >{keepWhy ||
-                'For disaster recovery. The restored dataset continues the same lineage.'}</span
-            ></span
-          >
-        </label>
-      </fieldset>
-      <fieldset class="inline">
-        <legend>Check after restoring</legend>
-        <div class="segmented" role="radiogroup" aria-label="Check after restoring">
-          {#each [['quick', 'Quick'], ['full', 'Full'], ['none', 'Skip']] as [v, label] (v)}
-            <label><input type="radio" bind:group={check} value={v} />{label}</label>
-          {/each}
-        </div>
-        <span class="hint"
-          >{check === 'full'
-            ? 'Reads every index file. Slower, for storage you suspect is damaged.'
-            : check === 'quick'
-              ? 'Checks the structure and the commit catalog. Every blob is hashed either way.'
-              : 'Only the blob hashes and the head commit are checked.'}</span
-        >
-      </fieldset>
-      {#if mode === 'replace'}
         <label class="check">
           <input type="checkbox" bind:checked={keepReplaced} /> Keep the replaced copy
           <span class="faint"
-            >(as <span class="mono">.replaced-{live?.name}-…</span> in the data directory)</span
+            >(as <span class="mono">.replaced-{live.name}-…</span> in the data directory)</span
           >
         </label>
       {/if}
-      <p class="summary">
-        Restore <span class="mono">{cur.name}</span> (commit {cur.commit.seq}) {mode === 'replace'
-          ? 'in place of'
-          : 'into a new dataset'}
-        <span class="mono">/{finalTarget}</span>.
-      </p>
+
+      <details class="disclosure">
+        <summary
+          >Dataset id and check <span class="faint">· {identityText} · {checkText}</span></summary
+        >
+        <div class="disclosure-body">
+          <fieldset>
+            <legend>Dataset id</legend>
+            <div class="segmented" role="radiogroup" aria-label="Dataset id">
+              <label><input type="radio" bind:group={identity} value="auto" />Automatic</label>
+              <label><input type="radio" bind:group={identity} value="new" />New id</label>
+              <label title={keepWhy || undefined}
+                ><input type="radio" bind:group={identity} value="keep" disabled={!!keepWhy} />Keep
+                the id</label
+              >
+            </div>
+            <span class="hint"
+              >{#if identity === 'auto'}Keeps the backup's id unless another dataset on this server
+                has it, such as the dataset it was taken from. This restore: <strong
+                  >{autoKeeps ? 'keeps the id' : 'a new id'}</strong
+                >.{:else if identity === 'new'}Starts a new lineage that records the backup as its
+                fork point. Commit numbers continue after {cur.commit.seq}.{:else}For disaster
+                recovery. The restored dataset continues the same lineage.{/if}{#if keepWhy}
+                {keepWhy}{/if}</span
+            >
+          </fieldset>
+          <fieldset>
+            <legend>Check after restoring</legend>
+            <div class="segmented" role="radiogroup" aria-label="Check after restoring">
+              {#each [['quick', 'Quick'], ['full', 'Full'], ['none', 'Skip']] as [v, label] (v)}
+                <label><input type="radio" bind:group={check} value={v} />{label}</label>
+              {/each}
+            </div>
+            <span class="hint"
+              >{check === 'full'
+                ? 'Reads every index file. Slower, for storage you suspect is damaged.'
+                : check === 'quick'
+                  ? 'Checks the structure and the commit catalog. Every blob is hashed either way.'
+                  : 'Only the blob hashes and the head commit are checked.'}</span
+            >
+          </fieldset>
+        </div>
+      </details>
       {#if readOnly}<p class="note bad">The server is read-only, so it cannot restore.</p>{/if}
       {#if error}<div class="error-box">{error}</div>{/if}
-    {:else if task}
+    {:else}
+      <p class="summary">
+        Restoring <span class="mono">{cur.name}</span> (commit {cur.commit.seq}) {mode === 'replace'
+          ? 'in place of'
+          : 'into'}
+        <span class="mono">/{finalTarget}</span>.
+      </p>
       {#key task.id}
         <TaskProgress {task} onfinish={finished} />
       {/key}
@@ -364,75 +349,25 @@
   {/if}
 
   {#snippet actions()}
-    {#if step === 3}
+    {#if task}
       <button class="btn primary" onclick={() => (backup = null)}>Close</button>
     {:else}
-      <button class="btn" onclick={() => (step > 0 ? step-- : (backup = null))}
-        >{step > 0 ? 'Back' : 'Cancel'}</button
+      <button class="btn" onclick={() => (backup = null)}>Cancel</button>
+      <button
+        class="btn primary"
+        class:danger={mode === 'replace'}
+        class:solid={mode === 'replace'}
+        onclick={submit}
+        disabled={busy || readOnly || !targetOk}
       >
-      {#if step < 2}
-        <button class="btn primary" onclick={() => step++} disabled={!canNext}>Next</button>
-      {:else}
-        <button
-          class="btn primary"
-          class:danger={mode === 'replace'}
-          class:solid={mode === 'replace'}
-          onclick={submit}
-          disabled={busy || readOnly || !targetOk}
-        >
-          {#if busy}<span class="spinner"></span>{/if}
-          {mode === 'replace' ? `Replace ${live?.name}` : 'Restore'}
-        </button>
-      {/if}
+        {#if busy}<span class="spinner"></span>{/if}
+        {mode === 'replace' ? `Replace ${live?.name}` : 'Restore'}
+      </button>
     {/if}
   {/snippet}
 </Modal>
 
 <style>
-  .stepper {
-    list-style: none;
-    display: flex;
-    gap: 4px;
-    margin: 0;
-    padding: 0 0 4px;
-    font-size: var(--fs-sm);
-    color: var(--text-3);
-  }
-  .stepper li {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex: 1;
-    padding-bottom: 6px;
-    border-bottom: 2px solid var(--border);
-  }
-  .stepper li[aria-current='step'] {
-    color: var(--text);
-    border-bottom-color: var(--spark);
-    font-weight: 600;
-  }
-  .stepper li.done {
-    color: var(--text-2);
-  }
-  /* a phone: only the current step is named, the others are numbered */
-  @media (max-width: 480px) {
-    .stepper li:not([aria-current='step']) .step {
-      display: none;
-    }
-  }
-  .n {
-    display: inline-grid;
-    place-items: center;
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: var(--surface-3);
-    font-size: var(--fs-xs);
-  }
-  [aria-current='step'] .n {
-    background: var(--spark);
-    color: var(--on-spark);
-  }
   .kv {
     display: grid;
     grid-template-columns: 100px 1fr;
@@ -457,6 +392,10 @@
     margin: 0;
     display: grid;
     gap: 6px;
+    min-width: 0;
+  }
+  details summary .faint {
+    font-weight: 400;
   }
   legend {
     font-size: var(--fs-sm);
@@ -465,29 +404,6 @@
     margin-bottom: 4px;
     padding: 0;
   }
-  .opt {
-    display: flex;
-    gap: 8px;
-    align-items: flex-start;
-    padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--r);
-    cursor: pointer;
-  }
-  .opt.sel {
-    border-color: var(--iri);
-    background: color-mix(in srgb, var(--iri) 6%, transparent);
-  }
-  .opt.off {
-    cursor: not-allowed;
-    opacity: 0.7;
-  }
-  .opt > span {
-    display: grid;
-    gap: 2px;
-    font-size: var(--fs-sm);
-  }
-  .opt input,
   .check input {
     margin: 2px 0 0;
     accent-color: var(--iri);

@@ -35,6 +35,8 @@ test('the dataset page lists the index, measures recall and manages indexes', as
   await dialog.getByLabel(/^Predicate/).fill('ex:bioEmbedding');
   await expect(dialog.getByLabel('Dimension')).toHaveValue('4');
   await dialog.getByLabel('Metric').selectOption('euclidean');
+  // the tuning, model and embedding fields are behind a disclosure
+  await dialog.getByText('HNSW tuning, model and embeddings').click();
   await dialog.getByLabel(/^Model/).fill('bio-4');
   await dialog.getByRole('button', { name: 'Create' }).click();
   await expect(dialog).toBeHidden();
@@ -52,7 +54,8 @@ test('the dataset page lists the index, measures recall and manages indexes', as
   await expect(dialog).toContainText('already indexed by vector index bio');
   await dialog.getByRole('button', { name: 'Cancel' }).click();
 
-  // a new efSearch keeps the build; a new M builds again
+  // a new efSearch keeps the build; a new M builds again. The index sets a model, so the
+  // disclosure opens by itself
   await bio.getByRole('button', { name: 'Edit…' }).click();
   await dialog.getByLabel('efSearch').fill('256');
   await expect(dialog).toContainText('The build is kept');

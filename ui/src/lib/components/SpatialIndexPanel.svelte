@@ -143,6 +143,8 @@
   let wgs84 = $state(false);
   let queryRewrite = $state(false);
   let distance = $state<'geodesic' | 'haversine'>('geodesic');
+  /** The predicates and options; open when the saved configuration changes a default. */
+  let customize = $state(false);
   let saving = $state(false);
   let configError = $state<string | null>(null);
 
@@ -155,8 +157,21 @@
     wgs84 = c?.wgs84 ?? false;
     queryRewrite = c?.queryRewrite ?? false;
     distance = c?.distance ?? 'geodesic';
+    customize =
+      !!c &&
+      (!sameIris(c.predicates, DEFAULT_PREDICATES) ||
+        !sameIris(c.featureLinks, DEFAULT_LINKS) ||
+        !!c.wgs84 ||
+        !!c.queryRewrite ||
+        (c.distance ?? 'geodesic') !== 'geodesic');
     configError = null;
     configOpen = true;
+  }
+
+  /** An unset list is the default one. */
+  function sameIris(a: string[] | undefined, defaults: string[]): boolean {
+    const list = a ?? defaults;
+    return list.length === defaults.length && list.every((x, i) => x === defaults[i]);
   }
 
   const preds = $derived(parsePredicateList(predText, prefixes));
@@ -435,52 +450,65 @@
   width={520}
 >
   <form id="geo-config" class="form" onsubmit={saveConfig}>
-    <label class="field">
-      Serialization predicates <span class="faint">(one per line)</span>
-      <textarea
-        class="textarea mono"
-        rows="3"
-        bind:value={predText}
-        spellcheck="false"
-        aria-invalid={preds.bad.length > 0}></textarea>
-    </label>
-    <label class="field">
-      Feature links <span class="faint">(feature → geometry)</span>
-      <textarea
-        class="textarea mono"
-        rows="2"
-        bind:value={linkText}
-        spellcheck="false"
-        aria-invalid={links.bad.length > 0}></textarea>
-    </label>
-    {#if preds.bad.length || links.bad.length}
-      <p class="bad">
-        Not an IRI or known prefixed name: {[...preds.bad, ...links.bad].join(', ')}
-      </p>
-    {/if}
-    <label class="check">
-      <input type="checkbox" bind:checked={wgs84} />
-      <span
-        >Index W3C Basic Geo points <span class="faint"
-          >(<span class="mono">wgs84_pos:lat</span>/<span class="mono">long</span> on one subject)</span
-        ></span
-      >
-    </label>
-    <label class="check">
-      <input type="checkbox" bind:checked={queryRewrite} />
-      <span
-        >Query rewrite <span class="faint"
-          >(topological properties such as <span class="mono">geo:sfWithin</span> between features)</span
-        ></span
-      >
-    </label>
-    <label class="field inline">
-      Distances
-      <select class="select" bind:value={distance}>
-        <option value="geodesic">geodesic (WGS 84 ellipsoid)</option>
-        <option value="haversine">haversine (sphere)</option>
-      </select>
-    </label>
+    <p class="intro">
+      {#if status}
+        Saving rebuilds the spatial index of <span class="mono">{name}</span>.
+      {:else}
+        Indexes the GeoSPARQL geometries of <span class="mono">{name}</span> with the standard predicates
+        and geodesic distances.
+      {/if}
+    </p>
+    <details class="disclosure" bind:open={customize}>
+      <summary>Predicates and options</summary>
+      <div class="disclosure-body">
+        <label class="field">
+          Serialization predicates <span class="faint">(one per line)</span>
+          <textarea
+            class="textarea mono"
+            rows="3"
+            bind:value={predText}
+            spellcheck="false"
+            aria-invalid={preds.bad.length > 0}></textarea>
+        </label>
+        <label class="field">
+          Feature links <span class="faint">(feature → geometry)</span>
+          <textarea
+            class="textarea mono"
+            rows="2"
+            bind:value={linkText}
+            spellcheck="false"
+            aria-invalid={links.bad.length > 0}></textarea>
+        </label>
+        {#if preds.bad.length || links.bad.length}
+          <p class="bad">
+            Not an IRI or known prefixed name: {[...preds.bad, ...links.bad].join(', ')}
+          </p>
+        {/if}
+        <label class="check">
+          <input type="checkbox" bind:checked={wgs84} />
+          <span
+            >Index W3C Basic Geo points <span class="faint"
+              >(<span class="mono">wgs84_pos:lat</span>/<span class="mono">long</span> on one subject)</span
+            ></span
+          >
+        </label>
+        <label class="check">
+          <input type="checkbox" bind:checked={queryRewrite} />
+          <span
+            >Query rewrite <span class="faint"
+              >(topological properties such as <span class="mono">geo:sfWithin</span> between features)</span
+            ></span
+          >
+        </label>
+        <label class="field inline">
+          Distances
+          <select class="select" bind:value={distance}>
+            <option value="geodesic">geodesic (WGS 84 ellipsoid)</option>
+            <option value="haversine">haversine (sphere)</option>
+          </select>
+        </label>
+      </div>
+    </details>
     <p class="faint small">
       The index builds in the background. Until it is ready, queries scan the data.
     </p>
@@ -577,6 +605,10 @@
   }
   .form p {
     margin: 0;
+  }
+  .intro {
+    font-size: var(--fs-sm);
+    color: var(--text-2);
   }
   .field.inline {
     display: flex;

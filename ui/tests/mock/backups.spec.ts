@@ -89,10 +89,9 @@ test('a backup made on the dataset page restores into a new dataset', async ({ p
 
   const restore = page.getByRole('dialog', { name: 'Restore foaf' });
   await expect(restore).toContainText('e2e-backup-1');
-  await restore.getByRole('button', { name: 'Next' }).click();
   await restore.getByRole('textbox', { name: 'Name' }).fill('foaf-e2e-copy');
-  await restore.getByRole('button', { name: 'Next' }).click();
-  await expect(restore).toContainText('This restore: a new id');
+  // the collapsed id and check settings name what this restore does
+  await expect(restore.locator('summary')).toContainText('automatic, a new id');
   await restore.getByRole('button', { name: 'Restore', exact: true }).click();
   await expect(restore).toContainText('/foaf-e2e-copy is ready', { timeout: 15_000 });
   await restore.getByRole('link', { name: 'Open' }).click();
@@ -110,18 +109,17 @@ test('replacing a dataset shows the lost commits and needs its name typed', asyn
     .click();
 
   const restore = page.getByRole('dialog', { name: 'Restore foaf' });
-  await restore.getByRole('button', { name: 'Next' }).click();
   await restore.getByRole('radio', { name: /Replace/ }).check();
   await expect(restore).toContainText(/Commits? \d+(–\d+)? will be lost/);
-  const next = restore.getByRole('button', { name: 'Next' });
-  await expect(next).toBeDisabled();
+  const replace = restore.getByRole('button', { name: 'Replace foaf' });
+  await expect(replace).toBeDisabled();
   await restore.getByRole('textbox', { name: 'Type foaf to confirm' }).fill('fo');
-  await expect(next).toBeDisabled();
+  await expect(replace).toBeDisabled();
   await restore.getByRole('textbox', { name: 'Type foaf to confirm' }).fill('foaf');
-  await next.click();
   // keeping the id would issue the lost commit numbers again
+  await restore.getByText('Dataset id and check').click();
   await expect(restore.getByRole('radio', { name: /Keep the id/ })).toBeDisabled();
-  await restore.getByRole('button', { name: 'Replace foaf' }).click();
+  await replace.click();
   await expect(restore).toContainText('/foaf is ready', { timeout: 15_000 });
 });
 
@@ -140,6 +138,7 @@ test('the policy editor previews runs, the name template and retention', async (
   await expect(runs).toHaveCount(5);
   await expect(dialog).toContainText(/Next: e2e-weekly-foaf-\d{8}t023000z/);
 
+  await dialog.getByText('Backup names and run options').click();
   await dialog.getByRole('textbox', { name: /^Backup names/ }).fill('{dataset}-{nope}');
   await expect(dialog).toContainText('unknown placeholder {nope}');
   await dialog.getByRole('textbox', { name: /^Backup names/ }).fill('{dataset}-w{date:%V}');

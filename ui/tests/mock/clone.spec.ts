@@ -18,7 +18,11 @@ test('a full clone shares the index files by hard links', async ({ page }) => {
   const dialog = await openClone(page, 'foaf');
   await dialog.getByLabel('New name').fill('foaf-linked');
   await expect(dialog.getByLabel('Persistent')).toBeChecked();
+  // the graphs and the index files are behind a disclosure, at their defaults
+  await expect(dialog.getByLabel('All graphs')).toBeHidden();
+  await dialog.getByText('Graphs and index files').click();
   await expect(dialog.getByLabel('All graphs')).toBeChecked();
+  await expect(dialog.getByLabel('Index files')).toHaveValue('auto');
   await dialog.getByLabel('Index files').selectOption('link');
   await dialog.getByRole('button', { name: 'Clone', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -39,6 +43,7 @@ test('a partial in-memory clone copies the chosen graph and rebuilds', async ({ 
   const dialog = await openClone(page, 'foaf');
   await dialog.getByLabel('New name').fill('foaf-provenance');
   await dialog.getByLabel('In memory').check();
+  await dialog.getByText('Graphs and index files').click();
   // an in-memory clone has no index files to share
   await expect(dialog.getByLabel('Index files')).toBeHidden();
   await dialog.getByLabel('Only some').check();

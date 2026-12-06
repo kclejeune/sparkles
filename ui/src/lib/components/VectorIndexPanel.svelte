@@ -18,6 +18,8 @@
   import { LatestRun } from '$lib/supersede';
   import {
     EMBEDDING_EXAMPLE,
+    EXACT_THRESHOLD_DEFAULT,
+    HNSW_DEFAULTS,
     embeddingProgress,
     embeddingStateClass,
     fmtRecall,
@@ -237,6 +239,8 @@
   let formError = $state<string | null>(null);
   let detecting = $state(false);
   let detectNote = $state<string | null>(null);
+  /** The tuning, model and embedding fields; open when an edited index sets any of them. */
+  let advanced = $state(false);
 
   function openCreate(predicate?: string, dimension?: number) {
     editing = null;
@@ -249,6 +253,7 @@
     touched = false;
     formError = null;
     detectNote = null;
+    advanced = false;
     formOpen = true;
   }
 
@@ -258,7 +263,21 @@
     touched = false;
     formError = null;
     detectNote = null;
+    advanced = customized(form);
     formOpen = true;
+  }
+
+  /** Whether the form sets a field of the disclosure away from its default. */
+  function customized(f: IndexForm): boolean {
+    return (
+      !!f.model.trim() ||
+      !!f.embedding.trim() ||
+      !f.hnsw ||
+      f.m !== String(HNSW_DEFAULTS.m) ||
+      f.efConstruction !== String(HNSW_DEFAULTS.efConstruction) ||
+      f.efSearch !== String(HNSW_DEFAULTS.efSearch) ||
+      f.exactThreshold !== String(EXACT_THRESHOLD_DEFAULT)
+    );
   }
 
   /** `ex:embedding` → `embedding`, unless an index already has that name. */
@@ -320,7 +339,13 @@
   async function save(e: Event) {
     e.preventDefault();
     touched = true;
-    if (!checked.config) return;
+    if (!checked.config) {
+      // a field the disclosure hides is wrong: show it
+      const e = checked.errors ?? {};
+      if (e.model || e.m || e.efConstruction || e.efSearch || e.exactThreshold || e.embedding)
+        advanced = true;
+      return;
+    }
     saving = true;
     formError = null;
     try {
@@ -414,17 +439,13 @@
           <div class="pred t-iri mono" title={ix.predicate}>
             {displayIri(ix.predicate, prefixes)}
           </div>
-          <div class="chips">
-            <span class="chip">{fmtInt(ix.dimension)} dimensions</span>
-            <span
-              class="chip"
-              title="{metricInfo(ix.metric).label}: {metricInfo(ix.metric).better} is closer"
+          <div class="meta">
+            <span>{fmtInt(ix.dimension)} dimensions</span>
+            <span title="{metricInfo(ix.metric).label}: {metricInfo(ix.metric).better} is closer"
               >{ix.metric}</span
             >
-            {#if ix.model}<span class="chip model" title="Embedding model">{ix.model}</span>{/if}
-            {#if ix.embedding}<span
-                class="chip model"
-                title="The vectors are computed by {ix.embedding.endpoint}"
+            {#if ix.model}<span title="Embedding model">{ix.model}</span>{/if}
+            {#if ix.embedding}<span title="The vectors are computed by {ix.embedding.endpoint}"
                 >embeds with {ix.embedding.model}</span
               >{/if}
           </div>
@@ -747,91 +768,103 @@
       </label>
     </div>
     {#if detectNote}<p class="faint small">{detectNote}</p>{/if}
-    <label class="field">
-      Model <span class="faint">(a label, optional)</span>
-      <input
-        class="input"
-        bind:value={form.model}
-        placeholder="all-MiniLM-L6-v2"
-        autocomplete="off"
-        aria-invalid={!!errors.model}
-      />
-      {#if errors.model}<span class="bad">{errors.model}</span>{/if}
-    </label>
-    <label class="check">
-      <input type="checkbox" bind:checked={form.hnsw} />
-      <span
-        >Build an HNSW graph <span class="faint"
-          >(approximate search; without it the index keeps the packed vectors and searches exactly)</span
-        ></span
-      >
-    </label>
-    {#if form.hnsw}
-      <div class="grid3">
-        <label
-          class="field"
-          title="Links per node. More links raise recall, memory and build time."
-        >
-          M
-          <input class="input" inputmode="numeric" bind:value={form.m} aria-invalid={!!errors.m} />
-          {#if errors.m}<span class="bad">{errors.m}</span>{/if}
+    <details class="disclosure" bind:open={advanced}>
+      <summary>HNSW tuning, model and embeddings</summary>
+      <div class="disclosure-body">
+        <label class="field">
+          Model <span class="faint">(a label, optional)</span>
+          <input
+            class="input"
+            bind:value={form.model}
+            placeholder="all-MiniLM-L6-v2"
+            autocomplete="off"
+            aria-invalid={!!errors.model}
+          />
+          {#if errors.model}<span class="bad">{errors.model}</span>{/if}
         </label>
-        <label
-          class="field"
-          title="Candidates kept while a node is inserted. More raise recall and build time."
-        >
-          efConstruction
+        <label class="check">
+          <input type="checkbox" bind:checked={form.hnsw} />
+          <span
+            >Build an HNSW graph <span class="faint"
+              >(approximate search; without it the index keeps the packed vectors and searches
+              exactly)</span
+            ></span
+          >
+        </label>
+        {#if form.hnsw}
+          <div class="grid3">
+            <label
+              class="field"
+              title="Links per node. More links raise recall, memory and build time."
+            >
+              M
+              <input
+                class="input"
+                inputmode="numeric"
+                bind:value={form.m}
+                aria-invalid={!!errors.m}
+              />
+              {#if errors.m}<span class="bad">{errors.m}</span>{/if}
+            </label>
+            <label
+              class="field"
+              title="Candidates kept while a node is inserted. More raise recall and build time."
+            >
+              efConstruction
+              <input
+                class="input"
+                inputmode="numeric"
+                bind:value={form.efConstruction}
+                aria-invalid={!!errors.efConstruction}
+              />
+              {#if errors.efConstruction}<span class="bad">{errors.efConstruction}</span>{/if}
+            </label>
+            <label
+              class="field"
+              title="Candidates kept by a search. A query can set its own with ef:N."
+            >
+              efSearch
+              <input
+                class="input"
+                inputmode="numeric"
+                bind:value={form.efSearch}
+                aria-invalid={!!errors.efSearch}
+              />
+              {#if errors.efSearch}<span class="bad">{errors.efSearch}</span>{/if}
+            </label>
+          </div>
+        {/if}
+        <label class="field">
+          Exact threshold <span class="faint">(searches over at most this many rows are exact)</span
+          >
           <input
             class="input"
             inputmode="numeric"
-            bind:value={form.efConstruction}
-            aria-invalid={!!errors.efConstruction}
+            bind:value={form.exactThreshold}
+            aria-invalid={!!errors.exactThreshold}
           />
-          {#if errors.efConstruction}<span class="bad">{errors.efConstruction}</span>{/if}
+          {#if errors.exactThreshold}<span class="bad">{errors.exactThreshold}</span>{/if}
         </label>
-        <label
-          class="field"
-          title="Candidates kept by a search. A query can set its own with ef:N."
-        >
-          efSearch
-          <input
-            class="input"
-            inputmode="numeric"
-            bind:value={form.efSearch}
-            aria-invalid={!!errors.efSearch}
-          />
-          {#if errors.efSearch}<span class="bad">{errors.efSearch}</span>{/if}
+        <label class="field">
+          Embedding <span class="faint"
+            >(optional JSON: compute the vectors from the dataset's text with an OpenAI-compatible
+            endpoint, or name a provider of the model configuration)</span
+          >
+          <textarea
+            class="input mono embedding-json"
+            rows="6"
+            bind:value={form.embedding}
+            placeholder={EMBEDDING_EXAMPLE}
+            spellcheck="false"
+            aria-invalid={!!errors.embedding}></textarea>
+          {#if errors.embedding}<span class="bad">{errors.embedding}</span>{/if}
+          <span class="faint small"
+            >The text of the selected literals is sent to this endpoint, or embedded by the local
+            model, after each commit. Leave it empty when you load the vectors yourself.</span
+          >
         </label>
       </div>
-    {/if}
-    <label class="field">
-      Exact threshold <span class="faint">(searches over at most this many rows are exact)</span>
-      <input
-        class="input"
-        inputmode="numeric"
-        bind:value={form.exactThreshold}
-        aria-invalid={!!errors.exactThreshold}
-      />
-      {#if errors.exactThreshold}<span class="bad">{errors.exactThreshold}</span>{/if}
-    </label>
-    <label class="field">
-      Embedding <span class="faint"
-        >(optional JSON: compute the vectors from the dataset's text with an OpenAI-compatible
-        endpoint, or name a provider of the model configuration)</span
-      >
-      <textarea
-        class="input mono embedding-json"
-        rows="6"
-        bind:value={form.embedding}
-        placeholder={EMBEDDING_EXAMPLE}
-        spellcheck="false"
-        aria-invalid={!!errors.embedding}></textarea>
-      {#if errors.embedding}<span class="bad">{errors.embedding}</span>{/if}
-      <span class="faint small"
-        >The text of the selected literals is sent to this endpoint, or embedded by the local model,
-        after each commit. Leave it empty when you load the vectors yourself.</span
-      >
-    </label>
+    </details>
     <p class="faint small">
       {#if !editing}
         The index builds in the background. Searches scan exactly until the graph is ready.
@@ -932,10 +965,22 @@
     white-space: nowrap;
     min-width: 0;
   }
-  .chips {
+  .meta {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px;
+    min-width: 0;
+    font-size: var(--fs-sm);
+    color: var(--text-2);
+  }
+  .meta > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .meta > span + span::before {
+    content: ' · ';
+    white-space: pre;
+    color: var(--text-3);
   }
   .chip {
     display: inline-block;
@@ -948,12 +993,6 @@
     border-radius: 10px;
     font-size: 11px;
     background: color-mix(in srgb, var(--iri) 10%, transparent);
-  }
-  .chips .chip {
-    margin: 0;
-  }
-  .chip.model {
-    background: color-mix(in srgb, var(--literal) 12%, transparent);
   }
   .chip.warn {
     background: color-mix(in srgb, var(--warn) 14%, transparent);

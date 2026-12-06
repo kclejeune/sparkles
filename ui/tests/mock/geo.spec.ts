@@ -116,6 +116,9 @@ test('the Spatial index panel shows the index and starts its tasks', async ({ pa
 
   await panel.getByRole('button', { name: 'Enable…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Enable the spatial index' });
+  // enabling takes one click; the predicates and options are behind a disclosure
+  await expect(dialog.getByRole('textbox')).toHaveCount(0);
+  await dialog.getByText('Predicates and options').click();
   await expect(dialog.getByRole('textbox').first()).toHaveValue(/geo:asWKT/);
   await dialog.getByRole('checkbox', { name: /Basic Geo/ }).check();
   await dialog.getByRole('button', { name: 'Enable' }).click();
