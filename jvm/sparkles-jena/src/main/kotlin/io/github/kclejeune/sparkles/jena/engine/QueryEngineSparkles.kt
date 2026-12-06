@@ -266,8 +266,23 @@ internal class QueryIterSparkles(
     @Volatile private var delegate: QueryIterator? = null
     private val decoder = RowDecoder()
     private var batch: RowBatch? = null
+    /** The decoder's terms when [batch] was decoded, which the batch's bindings resolve their cells with. */
+    private var nodes: Array<Node?> = NO_NODES
     private var row = 0
     private var vars: Array<Var> = emptyArray()
+    /** The column of each variable, shared by every row, when a row has more than a few. */
+    private var varIndex: Map<Var, Int>? = null
+
+    private fun setVars(names: List<String>) {
+        vars = names.map { Var.alloc(it) }.toTypedArray()
+        varIndex = BindingSparkles.indexOf(vars)
+    }
+
+    private fun setBatch(bytes: ByteArray) {
+        batch = decoder.decode(bytes)
+        nodes = decoder.nodes()
+        row = 0
+    }
 
     private fun drainQueryNanos(q: FfiQuery?) {
         if (q != null) dsg.handle.queryTimeNanos.addAndGet(q.takeNativeNanos().toLong())
@@ -310,7 +325,7 @@ internal class QueryIterSparkles(
         }
         dsg.handle.queryTimeNanos.addAndGet(timed.nativeNanos.toLong())
         val e = timed.execution
-        vars = e.variables.map { Var.alloc(it) }.toTypedArray()
+        setVars(e.variables)
         if (e.kind == FfiQueryKind.ASK) {
             done = true
             drained = true
@@ -319,8 +334,7 @@ internal class QueryIterSparkles(
             if (e.boolean) batch = RowBatch(1, 0, IntArray(0))
             return
         }
-        batch = decoder.decode(e.batch)
-        row = 0
+        setBatch(e.batch)
         if (e.done) {
             done = true
             drained = true
@@ -338,8 +352,8 @@ internal class QueryIterSparkles(
             cursor = c
             // the rows are the cursor's, so the prepared query holds none to release
             drained = true
-            vars = c.variables().map { Var.alloc(it) }.toTypedArray()
-            c.nextBatch(FIRST_ROWS.toUInt()).also { drainCursorNanos(c) }
+            setVars(c.variables())
+            SparklesJni.nextBatchTimed(c, FIRST_ROWS)
         } catch (e: FfiException.Engine) {
             drainCursorNanos(cursor)
             drainQueryNanos(q)
@@ -359,8 +373,8 @@ internal class QueryIterSparkles(
         } finally {
             CancelWatcher.unwatch(q)
         }
-        batch = decoder.decode(first.batch)
-        row = 0
+        dsg.handle.queryTimeNanos.addAndGet(first.nativeNanos)
+        setBatch(first.batch)
         if (first.done) {
             done = true
             release()
@@ -391,10 +405,11 @@ internal class QueryIterSparkles(
         val watch = cancelSignal != null
         if (watch) CancelWatcher.watch(q, cancelSignal)
         val b = try {
+            // one native call reads the batch and takes its native time
             if (c != null) {
-                c.nextBatch(LATER_ROWS.toUInt()).also { drainCursorNanos(c) }
+                SparklesJni.nextBatchTimed(c, LATER_ROWS)
             } else {
-                q.nextBatch(LATER_ROWS.toUInt()).also { drainQueryNanos(q) }
+                SparklesJni.nextBatchTimed(q, LATER_ROWS)
             }
         } catch (e: FfiException.Engine) {
             drainCursorNanos(c)
@@ -411,8 +426,8 @@ internal class QueryIterSparkles(
         } finally {
             if (watch) CancelWatcher.unwatch(q)
         }
-        batch = decoder.decode(b.batch)
-        row = 0
+        dsg.handle.queryTimeNanos.addAndGet(b.nativeNanos)
+        setBatch(b.batch)
         if (b.done) {
             done = true
             drained = true
@@ -436,12 +451,9 @@ internal class QueryIterSparkles(
     override fun moveToNextBinding(): Binding {
         delegate?.let { return it.nextBinding() }
         val b = batch!!
-        val n = vars.size
-        val values = arrayOfNulls<Node>(n)
         val base = row * b.columns
-        for (i in 0 until n) values[i] = decoder.node(b.cells[base + i])
         row++
-        return BindingSparkles(parent, vars, values)
+        return BindingSparkles(parent, vars, varIndex, nodes, b.cells, base)
     }
 
     private fun release() {
@@ -492,38 +504,97 @@ internal class QueryIterSparkles(
         val LOG = LoggerFactory.getLogger(QueryIterSparkles::class.java)
         const val FIRST_ROWS = 256
         const val LATER_ROWS = 8192
+        val NO_NODES: Array<Node?> = arrayOfNulls(0)
     }
 }
 
-/** A solution from Sparkles: the result's variables and an array of nodes (null is unbound). */
+/**
+ * A solution from Sparkles: the result's variables and the row's cells in its batch,
+ * which name terms of the decoder's table as `nodes` held it when the batch was decoded
+ * (0 is unbound). The row's nodes are looked up when they are read, so a row makes no
+ * array of its own. A result with more than [LINEAR_VARS] variables finds a variable's
+ * column in `index`, which its rows share. A binding keeps its whole batch's cells and
+ * the table reachable while it lives, which costs memory only when an application keeps
+ * bindings after reading past their batch.
+ */
 internal class BindingSparkles(
     parent: Binding?,
     private val vars: Array<Var>,
-    private val values: Array<Node?>,
+    private val index: Map<Var, Int>?,
+    private val nodes: Array<Node?>,
+    private val cells: IntArray,
+    private val base: Int,
 ) : BindingBase(parent) {
+    private fun node(i: Int): Node? {
+        val c = cells[base + i]
+        return if (c == 0) null else nodes[c - 1]
+    }
+
     private fun index(v: Var): Int {
+        val index = index
+        if (index != null) return index[v] ?: -1
         for (i in vars.indices) if (vars[i] == v) return i
         return -1
     }
 
-    override fun vars1(): MutableIterator<Var> =
-        vars.indices.filter { values[it] != null }.map { vars[it] }.toMutableList().iterator()
+    override fun vars1(): MutableIterator<Var> = object : MutableIterator<Var> {
+        private var i = advance(0)
 
-    override fun size1(): Int = values.count { it != null }
+        private fun advance(from: Int): Int {
+            var j = from
+            while (j < vars.size && cells[base + j] == 0) j++
+            return j
+        }
 
-    override fun isEmpty1(): Boolean = values.all { it == null }
+        override fun hasNext(): Boolean = i < vars.size
+
+        override fun next(): Var {
+            if (i >= vars.size) throw NoSuchElementException()
+            val v = vars[i]
+            i = advance(i + 1)
+            return v
+        }
+
+        override fun remove() = throw UnsupportedOperationException()
+    }
+
+    override fun size1(): Int {
+        var n = 0
+        for (i in vars.indices) if (cells[base + i] != 0) n++
+        return n
+    }
+
+    override fun isEmpty1(): Boolean {
+        for (i in vars.indices) if (cells[base + i] != 0) return false
+        return true
+    }
 
     override fun contains1(v: Var): Boolean {
         val i = index(v)
-        return i >= 0 && values[i] != null
+        return i >= 0 && cells[base + i] != 0
     }
 
     override fun get1(v: Var): Node? {
         val i = index(v)
-        return if (i >= 0) values[i] else null
+        return if (i >= 0) node(i) else null
     }
 
-    override fun detachWithNewParent(newParent: Binding?): Binding = BindingSparkles(newParent, vars, values)
+    override fun detachWithNewParent(newParent: Binding?): Binding =
+        BindingSparkles(newParent, vars, index, nodes, cells, base)
+
+    internal companion object {
+        /** The variables a row looks for by a linear scan, which beats a map lookup. */
+        const val LINEAR_VARS = 4
+
+        /** The shared column index of a result's variables, or `null` when a scan suffices. */
+        fun indexOf(vars: Array<Var>): Map<Var, Int>? {
+            if (vars.size <= LINEAR_VARS) return null
+            val m = HashMap<Var, Int>(vars.size * 2)
+            // the first column of a repeated name wins, as the scan's does
+            for (i in vars.indices.reversed()) m[vars[i]] = i
+            return m
+        }
+    }
 }
 
 /** Releases a historical request view on completion, failure or cancellation. */

@@ -845,7 +845,11 @@ borrows an object's handle to every generated class, and it sends the frees of r
 transactions, queries and cursors through JNI. The task fails the build when the
 generated code does not have the shape it expects, as after a UniFFI upgrade. The system
 property `sparkles.jni=false` keeps every call on UniFFI, and a list of `read`,
-`contains`, `find` and `query` turns on only those groups. `mise run jvm:test` runs the
+`contains`, `count`, `find`, `query` and `write` turns on only those groups. A pattern
+and a write batch cross as the Kotlin writer's own array and its length, and a query's
+later batches return their native time in the same call. A query's bindings resolve their
+cells from the batch when they are read, so a binding that an application keeps holds its
+whole batch and the term table of that time in memory. `mise run jvm:test` runs the
 suite twice, as `test` with the JNI calls and as `testUniffi` without them, and
 `mise run bench:bindings --jvm-opts=-Dsparkles.jni=false` measures the UniFFI calls alone.
 

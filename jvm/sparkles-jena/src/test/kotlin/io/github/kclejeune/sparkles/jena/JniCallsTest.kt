@@ -2,6 +2,7 @@ package io.github.kclejeune.sparkles.jena
 
 import io.github.kclejeune.sparkles.jena.internal.NativeLoader
 import io.github.kclejeune.sparkles.jena.internal.PatternBatch
+import io.github.kclejeune.sparkles.jena.internal.RowDecoder
 import io.github.kclejeune.sparkles.jena.internal.encodePattern
 import io.github.kclejeune.sparkles.jena.internal.ffi.BlankNodeMode
 import io.github.kclejeune.sparkles.jena.internal.ffi.DatasetOptions
@@ -170,12 +171,21 @@ class JniCallsTest {
         val dsg = filled(1)
         assumeTrue(SparklesJni.CONTAINS)
         val jni = Class.forName("io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni")
-        for (name in listOf("containsAllHead", "containsHead")) {
-            val method = jni.getDeclaredMethod(name, Long::class.javaPrimitiveType, ByteArray::class.java)
+        val long = Long::class.javaPrimitiveType
+        val int = Int::class.javaPrimitiveType
+        val calls = listOf(
+            "containsAllHead" to { jni.getDeclaredMethod("containsAllHead", long, ByteArray::class.java) } to arrayOf<Any?>(0L, null),
+            "containsHead" to { jni.getDeclaredMethod("containsHead", long, ByteArray::class.java, int) } to arrayOf<Any?>(0L, null, 0),
+            "countHead" to { jni.getDeclaredMethod("countHead", long, ByteArray::class.java, int) } to arrayOf<Any?>(0L, null, 0),
+            "writeApply" to { jni.getDeclaredMethod("writeApply", long, ByteArray::class.java, int, LongArray::class.java) } to arrayOf<Any?>(0L, null, 0, LongArray(2)),
+        )
+        for ((call, args) in calls) {
+            val (name, lookup) = call
+            val method = lookup()
             method.isAccessible = true
             // the array is read before the handle, so no handle is needed to be refused
             val thrown = assertThrows(java.lang.reflect.InvocationTargetException::class.java) {
-                method.invoke(null, 0L, null)
+                method.invoke(null, *args)
             }
             val failure = thrown.targetException
             assertEquals("SparklesJniFailure", failure.javaClass.simpleName, name)
@@ -583,6 +593,161 @@ class JniCallsTest {
             assertTrue(SparklesJni.contains(reopened!!, hitPattern))
         } finally {
             reopened?.close()
+        }
+    }
+
+    /** The rows of every batch of a prepared query, read with `executeTimed` and `nextBatchTimed`. */
+    private fun rowsOf(q: io.github.kclejeune.sparkles.jena.internal.ffi.FfiQuery, first: Int, later: Int): Pair<Int, Int> {
+        val decoder = RowDecoder()
+        val e = SparklesJni.executeTimed(q, first)
+        var rows = decoder.decode(e.execution.batch).rows
+        var batches = 1
+        var done = e.execution.done
+        while (!done) {
+            val b = SparklesJni.nextBatchTimed(q, later)
+            assertTrue(b.nativeNanos >= 0)
+            rows += decoder.decode(b.batch).rows
+            done = b.done
+            batches++
+        }
+        return rows to batches
+    }
+
+    /**
+     * A query's later batches and a SELECT cursor's batches arrive with their native time
+     * in one call, and `executeTimed` gives the kind, the variables, the ASK answer and
+     * the first batch as the UniFFI record does.
+     */
+    @Test
+    fun query_and_cursor_batches_read_with_their_native_time() {
+        val dsg = filled(100)
+        val opts = defaultQueryOpts()
+        val select = "SELECT ?s ?p ?o { ?s ?p ?o }"
+        val e = SparklesJni.executeTimed(dsg.handle.ffi.prepareQuery(select, opts), 3)
+        assertEquals(io.github.kclejeune.sparkles.jena.internal.ffi.FfiQueryKind.SELECT, e.execution.kind)
+        assertEquals(listOf("s", "p", "o"), e.execution.variables)
+        assertFalse(e.execution.done)
+        val reference = dsg.handle.ffi.prepareQuery(select, opts).executeWithTimed(3u, false).execution
+        assertTrue(reference.batch.contentEquals(e.execution.batch))
+        assertEquals(reference.variables, e.execution.variables)
+
+        val ask = SparklesJni.executeTimed(dsg.handle.ffi.prepareQuery("ASK { ?s ?p ?o }", opts), 3)
+        assertEquals(io.github.kclejeune.sparkles.jena.internal.ffi.FfiQueryKind.ASK, ask.execution.kind)
+        assertTrue(ask.execution.boolean)
+        assertTrue(ask.execution.done)
+        assertEquals(emptyList<String>(), ask.execution.variables)
+
+        val (rows, batches) = rowsOf(dsg.handle.ffi.prepareQuery("SELECT ?s ?p ?o { GRAPH ?g { ?s ?p ?o } }", opts), 4, 7)
+        assertEquals(100, rows)
+        assertTrue(batches > 2)
+
+        val q = dsg.handle.ffi.prepareQuery(select, opts)
+        val cursor = q.openCursor(8u, 1048576uL, true)
+        val decoder = RowDecoder()
+        var cursorRows = 0
+        var cursorBatches = 0
+        while (true) {
+            val b = SparklesJni.nextBatchTimed(cursor, 9)
+            cursorRows += decoder.decode(b.batch).rows
+            cursorBatches++
+            if (b.done) break
+        }
+        assertEquals(100, cursorRows)
+        assertTrue(cursorBatches > 2)
+        cursor.close()
+        q.close()
+    }
+
+    /**
+     * Write batches pass as the writer's own buffer: a batch longer than its length is
+     * read only to its length, and the bulk sink and a transaction's batches write what
+     * they were given, with repeated terms and blank nodes that keep their node across
+     * the batch.
+     */
+    @Test
+    fun write_batches_apply_from_the_writers_buffer() {
+        val dsg = filled(0)
+        val w = checkNotNull(dsg.handle.ffi.beginWrite(null, true))
+        val writer = io.github.kclejeune.sparkles.jena.internal.TermWriter()
+        for (i in 0 until 50) {
+            writer.buf.put(io.github.kclejeune.sparkles.jena.internal.Tag.OP_ADD)
+            writer.graph(Quad.defaultGraphIRI)
+            writer.term(iri("s${i % 5}"))
+            writer.term(iri("p"))
+            writer.term(NodeFactory.createLiteralString("v$i"))
+        }
+        // the array is larger than the batch
+        assertTrue(writer.buf.array.size > writer.buf.size)
+        val stats = SparklesJni.apply(w, writer.buf.array, writer.buf.size)
+        assertEquals(50uL, stats.inserted)
+        assertEquals(0uL, stats.deleted)
+        w.commit()
+        w.close()
+        assertEquals(50L, dsg.countQuads(null, null, iri("p"), null))
+        assertEquals(10L, dsg.countQuads(null, iri("s3"), iri("p"), null))
+
+        // more operations than one batch holds, with a blank node in each of them
+        val b = NodeFactory.createBlankNode("shared")
+        Txn.executeWrite(dsg) {
+            for (i in 0 until 25_000) dsg.add(Quad.defaultGraphIRI, b, iri("q"), NodeFactory.createLiteralString("w${i % 1000}"))
+            dsg.delete(Quad.defaultGraphIRI, b, iri("q"), NodeFactory.createLiteralString("w7"))
+        }
+        Txn.executeRead(dsg) {
+            assertEquals(999L, dsg.countQuads(null, null, iri("q"), null))
+            val subjects = HashSet<Node>()
+            dsg.find(null, null, iri("q"), null).forEach { subjects.add(it.subject) }
+            assertEquals(1, subjects.size)
+        }
+    }
+
+    /**
+     * A row with more variables than a scan suits finds each one through the result's
+     * shared index, iterates only its bound variables, and keeps its nodes after the
+     * term table restarts in later batches.
+     */
+    @Test
+    fun wide_bindings_read_their_cells_after_later_batches() {
+        val dsg = SparklesDatasets.memory(SparklesOptions.builder().termCacheSize(16).build()).also { open.add(it) }
+        Txn.executeWrite(dsg) {
+            for (i in 0 until 600) {
+                dsg.add(Quad.defaultGraphIRI, iri("s$i"), iri("a"), NodeFactory.createLiteralString("a$i"))
+                dsg.add(Quad.defaultGraphIRI, iri("s$i"), iri("b"), NodeFactory.createLiteralString("b$i"))
+                if (i % 2 == 0) dsg.add(Quad.defaultGraphIRI, iri("s$i"), iri("c"), NodeFactory.createLiteralString("c$i"))
+            }
+        }
+        val names = listOf("s", "a", "b", "c", "k", "x")
+        val text = "SELECT ?s ?a ?b ?c ?k ?x { ?s <${ex}a> ?a . ?s <${ex}b> ?b OPTIONAL { ?s <${ex}c> ?c } BIND(STR(?a) AS ?k) }"
+        val bindings = Txn.calculateRead(dsg) {
+            QueryExec.dataset(dsg).query(text).build().use { exec ->
+                val out = ArrayList<org.apache.jena.sparql.engine.binding.Binding>()
+                val it = exec.select()
+                while (it.hasNext()) out.add(it.next())
+                out
+            }
+        }
+        assertEquals(600, bindings.size)
+        val vars = names.map { org.apache.jena.sparql.core.Var.alloc(it) }
+        for (row in bindings) {
+            val s = row.get(vars[0])!!.uri
+            val i = s.removePrefix("${ex}s").toInt()
+            assertEquals("a$i", row.get(vars[1])!!.literalLexicalForm)
+            assertEquals("b$i", row.get(vars[2])!!.literalLexicalForm)
+            assertEquals("a$i", row.get(vars[4])!!.literalLexicalForm)
+            assertNull(row.get(vars[5]))
+            assertFalse(row.contains(vars[5]))
+            val bound = ArrayList<org.apache.jena.sparql.core.Var>()
+            row.vars().forEachRemaining { bound.add(it) }
+            if (i % 2 == 0) {
+                assertEquals("c$i", row.get(vars[2 + 1])!!.literalLexicalForm)
+                assertEquals(listOf(vars[0], vars[1], vars[2], vars[3], vars[4]), bound)
+                assertEquals(5, row.size())
+            } else {
+                assertNull(row.get(vars[3]))
+                assertEquals(listOf(vars[0], vars[1], vars[2], vars[4]), bound)
+                assertEquals(4, row.size())
+            }
+            assertFalse(row.isEmpty)
+            assertNull(row.get(org.apache.jena.sparql.core.Var.alloc("missing")))
         }
     }
 }

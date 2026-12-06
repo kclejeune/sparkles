@@ -31,6 +31,8 @@ uniffi = "=0.32.2"
 sparkles = { path = "../sparkles", features = ["zstd", "brotli"] }
 oxrdf = { version = "0.3", features = ["rdfc-10", "rdf-12"] }
 rustc-hash = "2"
+# the term tables of graph results, probed by a borrowed term
+hashbrown = { version = "0.16", default-features = false }
 # the hand-written JNI entry points of jni_calls.rs
 jni-sys = "0.4"
 oxrdfio = { version = "0.2", features = ["rdf-12"] }

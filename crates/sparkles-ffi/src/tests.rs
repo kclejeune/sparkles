@@ -1,5 +1,5 @@
 use super::*;
-use crate::encode::{DEFAULT_GRAPH, NONE, OP_ADD, OP_DELETE, UNION_GRAPH, write_term};
+use crate::encode::{DEFAULT_GRAPH, Item, NONE, OP_ADD, OP_DELETE, UNION_GRAPH, write_term};
 use oxrdf::{BlankNode, Literal};
 
 fn opts(mode: BlankNodeMode) -> DatasetOptions {
@@ -1266,4 +1266,275 @@ fn native_nanos_measures_query_and_cursor_execution() {
     let _ = cursor.next_batch(4).unwrap();
     assert!(cursor.take_native_nanos() > 0);
     assert_eq!(cursor.take_native_nanos(), 0);
+}
+
+/// Writes the operations of a write batch as the Kotlin `TermWriter` does: a term written
+/// in full before at the top level of the batch is sent as a repeat of its position.
+#[derive(Default)]
+struct RepeatWriter {
+    buf: Vec<u8>,
+    seen: std::collections::HashMap<Term, usize>,
+}
+
+impl RepeatWriter {
+    fn term(&mut self, t: &Term) {
+        if let Some(&i) = self.seen.get(t) {
+            self.buf.push(encode::REPEAT);
+            let mut n = i as u64;
+            loop {
+                let b = (n & 0x7f) as u8;
+                n >>= 7;
+                if n == 0 {
+                    self.buf.push(b);
+                    break;
+                }
+                self.buf.push(b | 0x80);
+            }
+            return;
+        }
+        write_term(&mut self.buf, t, &|_| None);
+        let next = self.seen.len();
+        self.seen.insert(t.clone(), next);
+    }
+
+    fn op(&mut self, add: bool, g: Option<&Term>, s: &Term, p: &Term, o: &Term) {
+        self.buf.push(if add { OP_ADD } else { OP_DELETE });
+        match g {
+            None => self.buf.push(DEFAULT_GRAPH),
+            Some(g) => self.term(g),
+        }
+        for t in [s, p, o] {
+            self.term(t);
+        }
+    }
+}
+
+type Op = (bool, Option<Term>, Term, Term, Term);
+
+/// Apply the operations as one batch, written in full or with repeats.
+fn apply_ops_batch(w: &FfiWriteTxn, ops: &[Op], repeats: bool) -> ApplyStats {
+    let bytes = if repeats {
+        let mut rw = RepeatWriter::default();
+        for (add, g, s, p, o) in ops {
+            rw.op(*add, g.as_ref(), s, p, o);
+        }
+        rw.buf
+    } else {
+        let mut b = Vec::new();
+        for (add, g, s, p, o) in ops {
+            op(&mut b, *add, g.as_ref(), s, p, o);
+        }
+        b
+    };
+    w.apply(bytes).unwrap()
+}
+
+/// Every quad of the dataset, with each blank node renamed by the order it first appears
+/// in, so that two datasets that made their nodes in the same order compare equal.
+fn canonical_quads(ds: &FfiDataset) -> Vec<Vec<Option<Term>>> {
+    let mut all = find_all(ds, &pattern(G::Any, None, None, None));
+    all.sort_by_key(|q| format!("{q:?}"));
+    let mut names: std::collections::HashMap<String, String> = Default::default();
+    fn rename(t: &Term, names: &mut std::collections::HashMap<String, String>) -> Term {
+        match t {
+            Term::BlankNode(b) => {
+                let n = names.len();
+                let name = names
+                    .entry(b.as_str().to_string())
+                    .or_insert_with(|| format!("n{n}"))
+                    .clone();
+                bnode(&name)
+            }
+            Term::Triple(tr) => {
+                let s = match rename(&tr.subject.clone().into(), names) {
+                    Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
+                    Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
+                    _ => unreachable!(),
+                };
+                oxrdf::Triple::new(s, tr.predicate.clone(), rename(&tr.object, names)).into()
+            }
+            t => t.clone(),
+        }
+    }
+    for q in &mut all {
+        for v in q.iter_mut().flatten() {
+            *v = rename(v, &mut names);
+        }
+    }
+    all
+}
+
+/// A batch whose terms repeat (tag 11) writes the same quads as the batch with every term
+/// in full: each term is interned once, a blank node label names one node throughout the
+/// batch, in a graph name and inside a triple term too, and a removal finds what an
+/// earlier insert of the batch made.
+#[test]
+fn apply_with_repeats_writes_what_apply_in_full_writes() {
+    let x = bnode("x");
+    let y = bnode("y");
+    let lit = |v: &str| -> Term { Literal::new_simple_literal(v).into() };
+    let n = |i: i64| -> Term { Literal::from(i).into() };
+    let tt: Term = oxrdf::Triple::new(
+        BlankNode::new_unchecked("x"),
+        NamedNode::new_unchecked("http://ex.org/says"),
+        lit("hi"),
+    )
+    .into();
+    let g = iri("g");
+    let mut ops: Vec<Op> = Vec::new();
+    for i in 0..40 {
+        ops.push((true, None, iri(&format!("s{}", i % 7)), iri("p"), n(i % 5)));
+        ops.push((true, Some(g.clone()), x.clone(), iri("q"), lit(&format!("v{}", i % 3))));
+    }
+    ops.push((true, None, y.clone(), iri("knows"), x.clone()));
+    ops.push((true, Some(x.clone()), iri("s0"), iri("p"), tt.clone()));
+    // removals of what the batch inserted, of a quad never written, and of a pattern
+    // whose subject is a literal, which is skipped
+    ops.push((false, None, iri("s1"), iri("p"), n(1)));
+    ops.push((false, Some(g.clone()), x.clone(), iri("q"), lit("v0")));
+    ops.push((false, None, iri("nobody"), iri("p"), n(1)));
+    ops.push((false, None, bnode("never"), iri("p"), n(1)));
+    ops.push((false, None, lit("not a subject"), iri("p"), n(1)));
+    // and an insert again of a quad removed earlier in the batch
+    ops.push((true, None, iri("s1"), iri("p"), n(1)));
+
+    let mut results = Vec::new();
+    for repeats in [false, true] {
+        let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+        let w = ds.begin_write(None, true).unwrap().unwrap();
+        let st = apply_ops_batch(&w, &ops, repeats);
+        w.commit().unwrap();
+        results.push((st.inserted, st.deleted, canonical_quads(&ds), ds.label_count()));
+    }
+    assert_eq!(results[0], results[1]);
+    let (inserted, deleted, quads, labels) = &results[0];
+    // 7 × 5 distinct (s, p, o) give 35 candidates, of which i ↦ (i % 7, i % 5) hits 35
+    // over 40 steps; three x-quads; y knows x; the quad in graph x
+    assert_eq!(*inserted, 35 + 3 + 1 + 1 + 1);
+    assert_eq!(*deleted, 2);
+    assert_eq!(quads.len(), 35 + 2 + 1 + 1);
+    // x and y are the two labels the dataset keeps
+    assert_eq!(*labels, 2);
+    // x is one node: the subject in graph g, the object of y, the graph name of the
+    // triple-term quad and the subject inside the triple term
+    let xs: std::collections::HashSet<_> = quads
+        .iter()
+        .flat_map(|q| {
+            let mut v = Vec::new();
+            if q[2] == Some(iri("q")) {
+                v.push(q[1].clone());
+            }
+            if q[2] == Some(iri("knows")) {
+                v.push(q[3].clone());
+            }
+            if let Some(Term::Triple(t)) = &q[3] {
+                v.push(q[0].clone());
+                v.push(Some(Term::from(t.subject.clone())));
+            }
+            v
+        })
+        .collect();
+    assert_eq!(xs.len(), 1, "{xs:?}");
+}
+
+/// The blank nodes of a quad are linked before any of its terms is interned, as
+/// `insert_linked` links a quad's: a `b…` label that names no stored node when the quad
+/// arrives is a new node of its own, even when interning an earlier term of the same quad
+/// makes the node that the label would name.
+#[test]
+fn apply_links_a_quads_labels_before_interning_its_terms() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Transaction));
+    let w = ds.begin_write(None, false).unwrap().unwrap();
+    let mut b = Vec::new();
+    op(&mut b, true, None, &bnode("a"), &iri("p"), &iri("o"));
+    w.apply(b).unwrap();
+    w.commit().unwrap();
+    let stored = find_all(&ds, &pattern(G::Any, None, Some(&iri("p")), None));
+    let Some(Term::BlankNode(a)) = &stored[0][1] else {
+        panic!("{stored:?}")
+    };
+    let a_id = sparkles::store::parse_bnode_label(a.as_str()).unwrap();
+    // the label of the node the next fresh blank node becomes
+    let next = sparkles::id::bnode_label(a_id.payload() + 1);
+
+    for repeats in [false, true] {
+        let w = ds.begin_write(None, false).unwrap().unwrap();
+        let ops: Vec<Op> = vec![
+            // a stored node's label is that node
+            (true, None, Term::from(a.clone()), iri("r"), iri("o2")),
+            (true, None, bnode("fresh"), iri("link"), bnode(&next)),
+            (true, None, bnode("fresh"), iri("link2"), bnode(&next)),
+        ];
+        let st = apply_ops_batch(&w, &ops, repeats);
+        assert_eq!(st.inserted, 3);
+        let r = rows(
+            &w.find(pattern(G::Any, None, Some(&iri("r")), None), 10).unwrap().batch,
+            &mut Vec::new(),
+        );
+        assert_eq!(r[0][1], Some(Term::from(a.clone())));
+        let links = rows(
+            &w.find(pattern(G::Any, None, None, None), 100).unwrap().batch,
+            &mut Vec::new(),
+        );
+        let link = links
+            .iter()
+            .find(|q| q[2] == Some(iri("link")))
+            .unwrap()
+            .clone();
+        let link2 = links
+            .iter()
+            .find(|q| q[2] == Some(iri("link2")))
+            .unwrap()
+            .clone();
+        // the subject and the object are two nodes, and each label keeps its node
+        assert_ne!(link[1], link[3], "{link:?}");
+        assert_eq!(link[1], link2[1]);
+        assert_eq!(link[3], link2[3]);
+        w.abort();
+    }
+}
+
+/// A CONSTRUCT result read in small batches, whose term table restarts, gives the quads
+/// that one batch gives.
+#[test]
+fn construct_batches_read_the_result_in_place() {
+    let mut nt = String::new();
+    for i in 0..50 {
+        nt.push_str(&format!(
+            "<http://ex.org/s{}> <http://ex.org/p> \"v{}\" <http://ex.org/g{}> .\n",
+            i % 9,
+            i % 4,
+            i % 2
+        ));
+    }
+    let text = "CONSTRUCT { ?s ?p ?o . GRAPH ?g { ?s <http://ex.org/in> ?g } } WHERE { GRAPH ?g { ?s ?p ?o } }";
+    // a small term cache restarts the table between batches
+    let read = |first: u32, later: u32, cache: u32| {
+        let mut o = opts(BlankNodeMode::Dataset);
+        o.term_cache_size = cache;
+        let ds = FfiDataset::memory(o);
+        ds.load_bytes(nt.clone().into_bytes(), "nq".into(), None, None)
+            .unwrap();
+        let q = ds.prepare_query(text.into(), qopts()).unwrap();
+        let e = q.execute(first).unwrap();
+        let mut table = Vec::new();
+        let mut out = rows(&e.batch, &mut table);
+        let mut done = e.done;
+        let mut batches = 1;
+        while !done {
+            let b = q.next_batch(later).unwrap();
+            out.extend(rows(&b.batch, &mut table));
+            done = b.done;
+            batches += 1;
+        }
+        out.sort_by_key(|q| format!("{q:?}"));
+        (out, batches)
+    };
+    let (all, one) = read(10_000, 10_000, 1000);
+    assert_eq!(one, 1);
+    assert!(all.iter().any(|q| q[0].is_none()));
+    assert!(all.iter().any(|q| q[0] == Some(iri("g1"))));
+    let (small, many) = read(3, 4, 5);
+    assert!(many > 3);
+    assert_eq!(small, all);
 }

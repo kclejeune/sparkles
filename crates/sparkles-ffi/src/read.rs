@@ -73,8 +73,8 @@ fn pattern_of(g: Item, s: Item, p: Item, o: Item) -> Option<QuadPattern> {
 
 /// One position of a pattern in a batch of probes, with a term as its index among the
 /// terms the batch has given so far.
-#[derive(Clone, Copy)]
-enum Slot {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Slot {
     None,
     DefaultGraph,
     UnionGraph,

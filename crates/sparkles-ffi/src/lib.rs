@@ -65,11 +65,11 @@ pub use error::{ErrorKind, FfiError, FfiResult};
 pub use query::{Execution, FfiPlan, FfiQuery, FfiQueryKind, QueryOpts, TimedExecution, Timing};
 pub use read::{Batch, FfiCursor, FindResult};
 
-use encode::{Item, Reader};
+use encode::{Indexed, Reader};
 use labels::{LabelTable, Labels};
-use oxrdf::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
+use oxrdf::{NamedNode, NamedOrBlankNode, Term};
 use parking_lot::{Mutex, RwLock};
-use read::SnapReader;
+use read::{SnapReader, Slot};
 use sparkles::Dataset;
 use sparkles::embed::TxnWorker;
 use sparkles::id::Id;
@@ -346,9 +346,7 @@ impl FfiDataset {
 
     /// `find` on the head snapshot, outside a transaction. The cursor pins the snapshot.
     pub fn find(&self, pattern: Vec<u8>, first_rows: u32) -> FfiResult<FindResult> {
-        let snap = self.head();
-        let labels = self.inner.labels();
-        self.reader(&snap, &labels).find(&pattern, first_rows)
+        self.find_bytes(&pattern, first_rows)
     }
 
     /// Every quad of a pattern on the head snapshot, in one batch.
@@ -359,15 +357,11 @@ impl FfiDataset {
     }
 
     pub fn count(&self, pattern: Vec<u8>) -> FfiResult<u64> {
-        let snap = self.head();
-        let labels = self.inner.labels();
-        self.reader(&snap, &labels).count(&pattern)
+        self.count_bytes(&pattern)
     }
 
     pub fn contains(&self, quad: Vec<u8>) -> FfiResult<bool> {
-        let snap = self.head();
-        let labels = self.inner.labels();
-        self.reader(&snap, &labels).contains(&quad)
+        self.contains_bytes(&quad)
     }
 
     /// Whether each pattern of a batch matches a quad on the head snapshot, one byte
@@ -552,8 +546,7 @@ impl FfiReadTxn {
     }
 
     pub fn find(&self, pattern: Vec<u8>, first_rows: u32) -> FfiResult<FindResult> {
-        let labels = self.ds.labels();
-        self.reader(&labels).find(&pattern, first_rows)
+        self.find_bytes(&pattern, first_rows)
     }
 
     /// Every quad of a pattern in the transaction's snapshot, in one batch.
@@ -563,13 +556,11 @@ impl FfiReadTxn {
     }
 
     pub fn count(&self, pattern: Vec<u8>) -> FfiResult<u64> {
-        let labels = self.ds.labels();
-        self.reader(&labels).count(&pattern)
+        self.count_bytes(&pattern)
     }
 
     pub fn contains(&self, quad: Vec<u8>) -> FfiResult<bool> {
-        let labels = self.ds.labels();
-        self.reader(&labels).contains(&quad)
+        self.contains_bytes(&quad)
     }
 
     /// Whether each pattern of a batch matches a quad on the transaction's snapshot,
@@ -619,9 +610,10 @@ fn ended() -> FfiError {
     )
 }
 
-/// `(insert, quad)` operations, and the blank node labels they use that name no stored
-/// node yet.
-type Ops = Vec<(bool, Quad)>;
+/// The operations of a write batch: the terms the batch writes in full, each once, and
+/// `(insert, [subject, predicate, object, graph])` per operation, whose slots index those
+/// terms. A graph slot is [`Slot::DefaultGraph`] or a term, and the others are terms.
+type Ops = (Vec<Term>, Vec<(bool, [Slot; 4])>);
 
 impl FfiWriteTxn {
     pub(crate) fn labels(&self) -> Labels {
@@ -675,124 +667,13 @@ impl FfiWriteTxn {
         })
     }
 
-    fn decode_ops(&self, batch: &[u8]) -> FfiResult<Ops> {
-        self.labels().with(|resolve, _| {
-            let mut r = Reader::new(batch, resolve);
-            let mut ops = Vec::new();
-            while !r.at_end() {
-                let insert = match r.byte()? {
-                    encode::OP_ADD => true,
-                    encode::OP_DELETE => false,
-                    op => {
-                        return Err(FfiError::new(
-                            ErrorKind::Malformed,
-                            format!("operation {op}"),
-                        ));
-                    }
-                };
-                let g = r.item()?;
-                let s = r.item()?;
-                let p = r.item()?;
-                let o = r.item()?;
-                let graph = match g {
-                    Item::None | Item::DefaultGraph => GraphName::DefaultGraph,
-                    Item::Term(Term::NamedNode(n)) if n.as_str() == encode::DEFAULT_GRAPH_IRI => {
-                        GraphName::DefaultGraph
-                    }
-                    Item::UnionGraph => return Err(read::not_writable("cannot change")),
-                    Item::Term(Term::NamedNode(n)) if n.as_str() == encode::UNION_GRAPH_IRI => {
-                        return Err(read::not_writable("cannot change"));
-                    }
-                    Item::Term(Term::NamedNode(n)) => GraphName::NamedNode(n),
-                    Item::Term(Term::BlankNode(b)) => GraphName::BlankNode(b),
-                    Item::Term(_) => return Err(invalid("a graph name is an IRI or a blank node")),
-                };
-                let subject = match s {
-                    Item::Term(Term::NamedNode(n)) => NamedOrBlankNode::NamedNode(n),
-                    Item::Term(Term::BlankNode(b)) => NamedOrBlankNode::BlankNode(b),
-                    Item::Term(Term::Triple(_)) | Item::Term(Term::Literal(_)) if !insert => {
-                        continue;
-                    }
-                    _ => return Err(invalid("a subject is an IRI or a blank node")),
-                };
-                let predicate = match p {
-                    Item::Term(Term::NamedNode(n)) => n,
-                    Item::Term(_) if !insert => continue,
-                    _ => return Err(invalid("a predicate is an IRI")),
-                };
-                let Item::Term(object) = o else {
-                    return Err(invalid("a quad to write has an object"));
-                };
-                ops.push((insert, Quad::new(subject, predicate, object, graph)));
-            }
-            Ok(ops)
-        })
-    }
-}
-
-fn invalid(m: &str) -> FfiError {
-    FfiError::new(ErrorKind::Invalid, m)
-}
-
-/// Each blank node label of a quad, inside triple terms too.
-fn for_each_label(q: &Quad, f: &mut impl FnMut(&str)) {
-    fn term(t: &Term, f: &mut impl FnMut(&str)) {
-        match t {
-            Term::BlankNode(b) => f(b.as_str()),
-            Term::Triple(tr) => {
-                if let NamedOrBlankNode::BlankNode(b) = &tr.subject {
-                    f(b.as_str());
-                }
-                term(&tr.object, f);
-            }
-            _ => {}
-        }
-    }
-    if let NamedOrBlankNode::BlankNode(b) = &q.subject {
-        f(b.as_str());
-    }
-    term(&q.object, f);
-    if let GraphName::BlankNode(b) = &q.graph_name {
-        f(b.as_str());
-    }
-}
-
-#[uniffi::export]
-impl FfiWriteTxn {
-    /// The commit the transaction started from.
-    pub fn base_seq(&self) -> u64 {
-        self.base
-    }
-
-    /// Apply a batch of operations in order: a byte (1 add, 2 delete) and four terms
-    /// (graph, subject, predicate, object) each. A failure aborts the transaction.
-    pub fn apply(&self, batch: Vec<u8>) -> FfiResult<ApplyStats> {
-        let ops = self.decode_ops(&batch)?;
+    /// [`apply`](Self::apply) on a borrowed batch, which the JNI entry point reads
+    /// from the Java array without a second copy.
+    pub(crate) fn apply_bytes(&self, batch: &[u8]) -> FfiResult<ApplyStats> {
+        let (terms, ops) = self.decode_ops(batch)?;
         // a bulk load's labels stay in the worker's transaction, which maps them
         let record = self.record_labels;
-        let r = self.run(true, move |tx| {
-            let (mut ins, mut del) = (0u64, 0u64);
-            let mut made: Vec<(String, Id)> = Vec::new();
-            for (insert, q) in &ops {
-                if *insert {
-                    ins += tx.insert_linked(q.as_ref())? as u64;
-                    if !record {
-                        continue;
-                    }
-                    for_each_label(q, &mut |l| {
-                        if let Some(b) = tx.blank_node(l)
-                            && b.as_str() != l
-                            && let Some(id) = sparkles::store::parse_bnode_label(b.as_str())
-                        {
-                            made.push((l.to_string(), id));
-                        }
-                    });
-                } else {
-                    del += tx.remove(q.as_ref())? as u64;
-                }
-            }
-            Ok((ins, del, made))
-        });
+        let r = self.run(true, move |tx| apply_ops(tx, &terms, &ops, record));
         match r {
             Ok((inserted, deleted, made)) => {
                 if !made.is_empty() {
@@ -810,6 +691,200 @@ impl FfiWriteTxn {
                 Err(e)
             }
         }
+    }
+
+    /// Decode a write batch, keeping each term the batch writes in full once, so that
+    /// a repeat (tag 11) of a shared IRI or literal is neither decoded nor interned again.
+    /// The checks and the operations skipped are those of decoding every term in full.
+    fn decode_ops(&self, batch: &[u8]) -> FfiResult<Ops> {
+        self.labels().with(|resolve, _| {
+            let mut r = Reader::new(batch, resolve);
+            let mut terms: Vec<Term> = Vec::new();
+            let mut ops = Vec::new();
+            fn item(r: &mut Reader<'_>, terms: &mut Vec<Term>) -> FfiResult<Slot> {
+                Ok(match r.indexed()? {
+                    Indexed::None => Slot::None,
+                    Indexed::DefaultGraph => Slot::DefaultGraph,
+                    Indexed::UnionGraph => Slot::UnionGraph,
+                    Indexed::First(t) => {
+                        terms.push(t);
+                        Slot::Term(terms.len() - 1)
+                    }
+                    Indexed::Repeat(i) => Slot::Term(i),
+                })
+            }
+            while !r.at_end() {
+                let insert = match r.byte()? {
+                    encode::OP_ADD => true,
+                    encode::OP_DELETE => false,
+                    op => {
+                        return Err(FfiError::new(
+                            ErrorKind::Malformed,
+                            format!("operation {op}"),
+                        ));
+                    }
+                };
+                let g = item(&mut r, &mut terms)?;
+                let s = item(&mut r, &mut terms)?;
+                let p = item(&mut r, &mut terms)?;
+                let o = item(&mut r, &mut terms)?;
+                let term = |slot: Slot| match slot {
+                    Slot::Term(i) => Some(&terms[i]),
+                    _ => None,
+                };
+                let graph = match (g, term(g)) {
+                    (Slot::None | Slot::DefaultGraph, _) => Slot::DefaultGraph,
+                    (_, Some(Term::NamedNode(n))) if n.as_str() == encode::DEFAULT_GRAPH_IRI => {
+                        Slot::DefaultGraph
+                    }
+                    (Slot::UnionGraph, _) => return Err(read::not_writable("cannot change")),
+                    (_, Some(Term::NamedNode(n))) if n.as_str() == encode::UNION_GRAPH_IRI => {
+                        return Err(read::not_writable("cannot change"));
+                    }
+                    (_, Some(Term::NamedNode(_) | Term::BlankNode(_))) => g,
+                    _ => return Err(invalid("a graph name is an IRI or a blank node")),
+                };
+                match term(s) {
+                    Some(Term::NamedNode(_) | Term::BlankNode(_)) => {}
+                    Some(Term::Triple(_) | Term::Literal(_)) if !insert => continue,
+                    _ => return Err(invalid("a subject is an IRI or a blank node")),
+                }
+                match term(p) {
+                    Some(Term::NamedNode(_)) => {}
+                    Some(_) if !insert => continue,
+                    _ => return Err(invalid("a predicate is an IRI")),
+                }
+                if term(o).is_none() {
+                    return Err(invalid("a quad to write has an object"));
+                }
+                ops.push((insert, [s, p, o, graph]));
+            }
+            Ok((terms, ops))
+        })
+    }
+}
+
+/// The numbers inserted and deleted, and the labels whose nodes the inserts made or linked.
+type Applied = (u64, u64, Vec<(String, Id)>);
+
+/// Apply decoded write operations in a transaction: the number inserted and deleted, and
+/// with `record`, the labels of the batch that name the nodes the inserts made or linked.
+///
+/// Each term is interned once, the first time an insert uses it, and its id serves every
+/// later operation of the batch. Before the terms of an insert are interned, every term
+/// of it not interned yet has its labels linked, as
+/// [`insert_linked`](sparkles::Transaction::insert_linked) links those of a whole quad
+/// before it interns any, so a label that names a stored node is linked to it exactly as
+/// before. A term interned already is linked already, since interning entered its labels.
+/// A removal looks its terms up without interning them, as
+/// [`remove`](sparkles::Transaction::remove) does. A blank node takes the id an earlier
+/// insert gave it, or its current lookup, which depends on the labels the inserts have
+/// entered so far, and another term keeps the first id that a lookup finds, which a later
+/// insert cannot change.
+fn apply_ops(
+    tx: &mut sparkles::Transaction<'_>,
+    terms: &[Term],
+    ops: &[(bool, [Slot; 4])],
+    record: bool,
+) -> sparkles::Result<Applied> {
+    let (mut ins, mut del) = (0u64, 0u64);
+    let mut made: Vec<(String, Id)> = Vec::new();
+    // the id an insert interned for each term
+    let mut interned: Vec<Option<Id>> = vec![None; terms.len()];
+    // the id a removal found for each term other than a blank node
+    let mut found: Vec<Option<Id>> = vec![None; terms.len()];
+    for (insert, slots) in ops {
+        let mut q = [Id::DEFAULT_GRAPH; 4];
+        if *insert {
+            for slot in slots {
+                if let Slot::Term(i) = *slot
+                    && interned[i].is_none()
+                {
+                    tx.link_term(terms[i].as_ref());
+                }
+            }
+            for (k, slot) in slots.iter().enumerate() {
+                let Slot::Term(i) = *slot else { continue };
+                q[k] = match interned[i] {
+                    Some(id) => id,
+                    None => {
+                        let id = tx.intern_term(&terms[i])?;
+                        interned[i] = Some(id);
+                        if record {
+                            for_each_term_label(&terms[i], &mut |l| {
+                                if let Some(b) = tx.blank_node(l)
+                                    && b.as_str() != l
+                                    && let Some(id) =
+                                        sparkles::store::parse_bnode_label(b.as_str())
+                                {
+                                    made.push((l.to_string(), id));
+                                }
+                            });
+                        }
+                        id
+                    }
+                };
+            }
+            ins += tx.insert_ids(q)? as u64;
+        } else {
+            let mut present = true;
+            for (k, slot) in slots.iter().enumerate() {
+                let Slot::Term(i) = *slot else { continue };
+                let id = match &terms[i] {
+                    Term::BlankNode(_) => {
+                        interned[i].or_else(|| tx.removal_id(terms[i].as_ref()))
+                    }
+                    t => found[i].or_else(|| {
+                        let id = tx.removal_id(t.as_ref());
+                        found[i] = id;
+                        id
+                    }),
+                };
+                match id {
+                    Some(id) => q[k] = id,
+                    None => {
+                        present = false;
+                        break;
+                    }
+                }
+            }
+            if present {
+                del += tx.remove_ids(q)? as u64;
+            }
+        }
+    }
+    Ok((ins, del, made))
+}
+
+fn invalid(m: &str) -> FfiError {
+    FfiError::new(ErrorKind::Invalid, m)
+}
+
+/// Each blank node label of a term, inside triple terms too.
+fn for_each_term_label(t: &Term, f: &mut impl FnMut(&str)) {
+    match t {
+        Term::BlankNode(b) => f(b.as_str()),
+        Term::Triple(tr) => {
+            if let NamedOrBlankNode::BlankNode(b) = &tr.subject {
+                f(b.as_str());
+            }
+            for_each_term_label(&tr.object, f);
+        }
+        _ => {}
+    }
+}
+
+#[uniffi::export]
+impl FfiWriteTxn {
+    /// The commit the transaction started from.
+    pub fn base_seq(&self) -> u64 {
+        self.base
+    }
+
+    /// Apply a batch of operations in order: a byte (1 add, 2 delete) and four terms
+    /// (graph, subject, predicate, object) each. A failure aborts the transaction.
+    pub fn apply(&self, batch: Vec<u8>) -> FfiResult<ApplyStats> {
+        self.apply_bytes(&batch)
     }
 
     /// Remove every quad of a pattern without sending the matches back.
@@ -929,3 +1004,43 @@ impl FfiWriteTxn {
 
 #[cfg(test)]
 mod tests;
+
+// The reads of a borrowed pattern, which the JNI entry points read from a Java array
+// without a heap copy when the pattern is small.
+
+impl FfiDataset {
+    pub(crate) fn find_bytes(&self, pattern: &[u8], first_rows: u32) -> FfiResult<FindResult> {
+        let snap = self.head();
+        let labels = self.inner.labels();
+        self.reader(&snap, &labels).find(pattern, first_rows)
+    }
+
+    pub(crate) fn count_bytes(&self, pattern: &[u8]) -> FfiResult<u64> {
+        let snap = self.head();
+        let labels = self.inner.labels();
+        self.reader(&snap, &labels).count(pattern)
+    }
+
+    pub(crate) fn contains_bytes(&self, quad: &[u8]) -> FfiResult<bool> {
+        let snap = self.head();
+        let labels = self.inner.labels();
+        self.reader(&snap, &labels).contains(quad)
+    }
+}
+
+impl FfiReadTxn {
+    pub(crate) fn find_bytes(&self, pattern: &[u8], first_rows: u32) -> FfiResult<FindResult> {
+        let labels = self.ds.labels();
+        self.reader(&labels).find(pattern, first_rows)
+    }
+
+    pub(crate) fn count_bytes(&self, pattern: &[u8]) -> FfiResult<u64> {
+        let labels = self.ds.labels();
+        self.reader(&labels).count(pattern)
+    }
+
+    pub(crate) fn contains_bytes(&self, quad: &[u8]) -> FfiResult<bool> {
+        let labels = self.ds.labels();
+        self.reader(&labels).contains(quad)
+    }
+}

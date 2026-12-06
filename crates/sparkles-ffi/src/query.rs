@@ -1,10 +1,10 @@
 //! Prepared queries and their results (`FfiQuery`).
 
-use crate::encode::{self, Item, Reader, RowWriter, TermTable};
+use crate::encode::{self, GraphKey, Item, Reader, RowWriter, TermTable};
 use crate::error::{ErrorKind, FfiError, FfiResult};
 use crate::labels::Labels;
 use crate::read::Batch;
-use oxrdf::Term;
+use oxrdf::GraphNameRef;
 use parking_lot::Mutex;
 use sparkles::prepared::{inspect_sse, promote_graph_bindings};
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
@@ -170,8 +170,8 @@ enum Rows {
     Select(Box<QueryResult>, TermTable<u64>),
     /// the solutions of a SELECT that automatic execution streams
     Cursor(Box<crate::FfiSelectCursor>, TermTable<u64>),
-    /// CONSTRUCT and DESCRIBE quads; `None` keys the default graph
-    Quads(Vec<(Option<Term>, [Term; 3])>, TermTable<Option<Term>>),
+    /// CONSTRUCT and DESCRIBE quads: the result's triples, then its quads, read in place
+    Quads(Box<QueryResult>, TermTable<GraphKey>),
 }
 
 struct State {
@@ -295,23 +295,10 @@ impl FfiQuery {
                 });
             }
             QueryKind::Select => Rows::Select(Box::new(r), TermTable::new(self.term_cache)),
+            // the batches read the result's graph in place, and copy a term only the
+            // first time the term table meets it
             QueryKind::Construct | QueryKind::Describe => {
-                // The binding keeps application copies of the result's graph.
-                let mut q: Vec<(Option<Term>, [Term; 3])> = r
-                    .triples()
-                    .iter()
-                    .cloned()
-                    .map(|t| (None, [t.subject.into(), t.predicate.into(), t.object]))
-                    .collect();
-                q.extend(r.quads().iter().cloned().map(|q| {
-                    let g: Option<Term> = match q.graph_name {
-                        oxrdf::GraphName::DefaultGraph => None,
-                        oxrdf::GraphName::NamedNode(n) => Some(n.into()),
-                        oxrdf::GraphName::BlankNode(b) => Some(b.into()),
-                    };
-                    (g, [q.subject.into(), q.predicate.into(), q.object])
-                }));
-                Rows::Quads(q, TermTable::new(self.term_cache))
+                Rows::Quads(Box::new(r), TermTable::new(self.term_cache))
             }
         };
         let mut st = State { rows, pos: 0 };
@@ -370,20 +357,36 @@ impl FfiQuery {
                 }
                 Ok(w.finish())
             }
-            Rows::Quads(quads, table) => {
+            Rows::Quads(r, table) => {
+                let (triples, quads) = (r.triples(), r.quads());
+                let n = triples.len() + quads.len();
                 let mut w = RowWriter::new(table, 4);
-                while st.pos < quads.len()
-                    && (w.rows() as usize) < max
-                    && w.bytes() < MAX_BATCH_BYTES
-                {
-                    let (g, [s, p, o]) = &quads[st.pos];
-                    let gc = match g {
-                        None => w.default_graph(None),
-                        Some(g) => w.cell(Some(g.clone()), || Some(g.clone()), label),
+                while st.pos < n && (w.rows() as usize) < max && w.bytes() < MAX_BATCH_BYTES {
+                    let (g, s, p, o) = match triples.get(st.pos) {
+                        Some(t) => (
+                            GraphNameRef::DefaultGraph,
+                            t.subject.as_ref(),
+                            t.predicate.as_ref(),
+                            t.object.as_ref(),
+                        ),
+                        None => {
+                            let q = &quads[st.pos - triples.len()];
+                            (
+                                q.graph_name.as_ref(),
+                                q.subject.as_ref(),
+                                q.predicate.as_ref(),
+                                q.object.as_ref(),
+                            )
+                        }
                     };
-                    let sc = w.cell(Some(s.clone()), || Some(s.clone()), label);
-                    let pc = w.cell(Some(p.clone()), || Some(p.clone()), label);
-                    let oc = w.cell(Some(o.clone()), || Some(o.clone()), label);
+                    let gc = match g {
+                        GraphNameRef::DefaultGraph => w.default_graph(GraphKey(None)),
+                        GraphNameRef::NamedNode(n) => w.term_ref_cell(n.into(), label),
+                        GraphNameRef::BlankNode(b) => w.term_ref_cell(b.into(), label),
+                    };
+                    let sc = w.term_ref_cell(s.into(), label);
+                    let pc = w.term_ref_cell(p.into(), label);
+                    let oc = w.term_ref_cell(o, label);
                     w.push_row(&[gc, sc, pc, oc]);
                     st.pos += 1;
                 }
@@ -397,7 +400,7 @@ impl FfiQuery {
     fn remaining(st: &State) -> bool {
         match &st.rows {
             Rows::Select(r, _) => st.pos < r.table().len(),
-            Rows::Quads(q, _) => st.pos < q.len(),
+            Rows::Quads(r, _) => st.pos < r.triples().len() + r.quads().len(),
             Rows::Cursor(..) => true,
         }
     }
