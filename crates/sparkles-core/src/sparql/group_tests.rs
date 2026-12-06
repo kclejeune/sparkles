@@ -4491,11 +4491,11 @@ fn integer_subtotal_i64_promotion_admits_before_allocating_in_fold_and_merge() {
     assert_eq!(c.term(par_out.cols[0][0]), Some(expected_term.clone()));
 
     // 64 groups (within `RANGE_SPLIT_SAMPLE_DISTINCT`) x 80 `SUM` aggregates: each
-    // `(group, agg)` promotes from inline i64 to `Box<Int128Sum>` during merge
-    // (64 * 80 * 48 = 245,760 B). Both workers complete with full `RETAIN_STEP` slack
-    // and slot charges under ~2,057 KiB, while the merge needs ~2,126 KiB after slot
-    // charges drop, so a 2,090,000 B budget refuses specifically inside `acc.merge`
-    // and routes through `RangeOutcome::MemoryFallback` to sequential execution.
+    // `(group, agg)` promotes from compact `IntSum` to `Generic` + `Box<Int128Sum>`
+    // during merge (64 * 80 * (96 + 48) = 737,280 B). Both workers complete with full
+    // `RETAIN_STEP` slack and slot charges well under 1.55 MB, while the merge needs
+    // ~1.71 MB, so a 1,550,000 B budget refuses specifically inside `acc.merge` and
+    // routes through `RangeOutcome::MemoryFallback` to sequential execution.
     let groups = 64usize;
     let num_aggs = 80usize;
     let sum_agg_v1 = Agg {
@@ -4509,7 +4509,7 @@ fn integer_subtotal_i64_promotion_admits_before_allocating_in_fold_and_merge() {
         .map(|a| (10 + a as VarId, sum_agg_v1.clone()))
         .collect();
     let mut tight = ctx();
-    tight.mem_limit = 2_090_000;
+    tight.mem_limit = 1_550_000;
     let tight = tight.into_shared();
     let mut tight_table = Table::new(vec![0, 1]);
     for i in 0..n {

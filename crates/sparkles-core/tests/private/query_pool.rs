@@ -2,7 +2,7 @@
 //! remain in query_pool.rs. Raw contexts are observed only inside this unit module.
 use crate::sparql::pool::QueryPool;
 use crate::sparql::update::update;
-use crate::sparql::{QueryOptions, query};
+use crate::sparql::{Optimizations, QueryOptions, query};
 use crate::store::{Store, StoreOptions};
 use crate::{BudgetKind, Error};
 const MB: u64 = 1 << 20;
@@ -653,6 +653,10 @@ fn a_finished_eager_result_retains_only_what_it_holds() {
     let opts = QueryOptions {
         pool: Some(pool.clone()),
         no_cache: true,
+        optimizations: Some(Optimizations {
+            distinct_semi_join: false,
+            ..Optimizations::ALL
+        }),
         ..Default::default()
     };
     // a million-row product reduced to a thousand distinct values
@@ -739,6 +743,10 @@ fn a_finished_result_gives_back_its_exists_state() {
     let opts = QueryOptions {
         pool: Some(pool.clone()),
         no_cache: true,
+        optimizations: Some(Optimizations {
+            half_join_lower: false,
+            ..Optimizations::ALL
+        }),
         ..Default::default()
     };
     let q = "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v FILTER EXISTS { ?s <urn:p> ?w } }";

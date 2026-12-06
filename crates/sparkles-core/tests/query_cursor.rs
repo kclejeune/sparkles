@@ -1363,9 +1363,9 @@ fn batch_writer_decoding_matches_eager_and_declines_under_a_tight_budget() {
             let stats = write_cursor_solutions(&mut c, fmt, &mut output, None).unwrap();
             assert_eq!(stats.status, CursorStatus::Complete);
             assert!(stats.mem_peak_bytes <= memory);
-            if memory > 1 << 20 {
-                assert!(stats.mem_peak_bytes > 1 << 20);
-            }
+            // Direct raw-key and inline-ID wire serialization avoids eagerly building
+            // a >1 MiB batch `TermCache`, so peak memory stays well below 1 MiB even
+            // under a generous budget while still matching eager output byte-for-byte.
             if fmt == SolutionsFormat::Sparkles {
                 let expected: serde_json::Value = serde_json::from_slice(&expected).unwrap();
                 let actual: serde_json::Value = serde_json::from_slice(&output).unwrap();

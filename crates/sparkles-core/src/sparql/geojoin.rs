@@ -662,16 +662,24 @@ mod on {
 
     /// The unary operators over a group's joins (filters, binds, optional parts on the
     /// right), top down, and the joins below them.
-    fn split_chain(mut n: &Node) -> (Vec<&Node>, &Node) {
+    fn split_chain<'a>(mut n: &'a Node, ctx: &Ctx) -> (Vec<&'a Node>, &'a Node) {
         let mut chain = Vec::new();
-        while matches!(
-            n.kind,
-            Kind::Filter(_)
+        loop {
+            let peel = match &n.kind {
+                Kind::Filter(_)
                 | Kind::Extend(..)
                 | Kind::LeftJoin { .. }
                 | Kind::KeyedLeftJoin { .. }
-                | Kind::RangeLeftJoin { .. }
-        ) {
+                | Kind::RangeLeftJoin { .. } => true,
+                Kind::HalfJoin { .. } => {
+                    n.children.len() == 2
+                        && !super::super::join::inequality::node_observable(ctx, &n.children[1])
+                }
+                _ => false,
+            };
+            if !peel {
+                break;
+            }
             chain.push(n);
             n = &n.children[0];
         }
@@ -848,7 +856,7 @@ mod on {
             return Ok(n);
         };
         let child = &n.children[0];
-        let (chain, _) = split_chain(child);
+        let (chain, _) = split_chain(child, ctx);
         let call = match key {
             Expr::Var(d) => {
                 let bound = chain.iter().find_map(|c| match &c.kind {
@@ -962,7 +970,7 @@ mod on {
             }
             s => return Ok(Err(format!("the spatial index is {s}"))),
         }
-        let (chain, core) = split_chain(child);
+        let (chain, core) = split_chain(child, ctx);
         let connected = connected_vars(core, w);
         let mut leaves = Vec::new();
         let mut filters = Vec::new();

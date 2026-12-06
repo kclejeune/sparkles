@@ -394,6 +394,15 @@ pub(crate) fn vec_growth<T>(v: &Vec<T>, add: usize) -> u64 {
 }
 
 #[inline]
+pub(crate) fn vec_overlap<T>(v: &Vec<T>, add: usize) -> u64 {
+    if add == 0 || v.capacity() == 0 || v.len().saturating_add(add) <= v.capacity() {
+        0
+    } else {
+        (v.capacity() as u64).saturating_mul(size_of::<T>() as u64)
+    }
+}
+
+#[inline]
 pub fn vec_insert_growth<T>(v: &Vec<T>) -> u64 {
     vec_growth(v, 1)
 }
@@ -625,6 +634,13 @@ pub trait Accumulator: Send {
     /// Backing-vector growth in bytes that [`Accumulator::init`] will allocate for
     /// `groups` new slots, used to pre-admit checkpoint loads before pushing groups.
     fn init_growth(&self, _groups: usize) -> u64 {
+        0
+    }
+
+    /// Transient old-buffer overlap in bytes held concurrently with a newly grown
+    /// backing vector if [`Accumulator::init`] triggers a reallocation for `groups`
+    /// new slots.
+    fn init_overlap(&self, _groups: usize) -> u64 {
         0
     }
 
@@ -951,10 +967,94 @@ impl Running {
         }
     }
 
+    /// Bytes charged per group for `Generic(Vec<AggState>)`.
+    const GENERIC_GROUP_BYTES: u64 = size_of::<AggState>() as u64 * 2 + 8;
+
+    fn compact_backing_bytes(&self) -> u64 {
+        match &self.storage {
+            RunningStorage::IntSum(v) => {
+                (v.capacity() as u64).saturating_mul(size_of::<CompactIntSum>() as u64)
+            }
+            RunningStorage::DoubleSum(v) => {
+                (v.capacity() as u64).saturating_mul(size_of::<CompactDoubleSum>() as u64)
+            }
+            RunningStorage::Count(_) | RunningStorage::Generic(_) => 0,
+        }
+    }
+
+    fn promotion_retained_delta(&self) -> u64 {
+        let old = self.group_bytes();
+        (self.len() as u64).saturating_mul(Self::GENERIC_GROUP_BYTES.saturating_sub(old))
+    }
+
+    /// Promote compact `IntSum` / `DoubleSum` storage to `Generic(Vec<AggState>)`,
+    /// admitting both the retained per-group delta and transient old-buffer overlap
+    /// through `budget` when tracked.
+    fn promote_to_generic_budget(&mut self, ctx: &Ctx, budget: &mut BatchBudget<'_>) -> Result<()> {
+        if matches!(
+            self.storage,
+            RunningStorage::Generic(_) | RunningStorage::Count(_)
+        ) {
+            return Ok(());
+        }
+        let overlap_bytes = if self.track {
+            self.compact_backing_bytes()
+        } else {
+            0
+        };
+        let retained_delta = if self.track {
+            self.promotion_retained_delta()
+        } else {
+            0
+        };
+        let _overlap = if overlap_bytes > 0 {
+            Some(budget.charge_scratch(ctx, overlap_bytes)?)
+        } else {
+            None
+        };
+        if retained_delta > 0 {
+            budget.retain(retained_delta)?;
+        }
+        self.promote_to_generic(Some(ctx))
+    }
+
+    /// Promote compact `IntSum` / `DoubleSum` storage to `Generic(Vec<AggState>)`,
+    /// admitting the retained per-group delta through `retain` and transient old-buffer
+    /// overlap on `ctx` when tracked.
+    fn promote_to_generic_retain(
+        &mut self,
+        ctx: &Ctx,
+        retain: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        if matches!(
+            self.storage,
+            RunningStorage::Generic(_) | RunningStorage::Count(_)
+        ) {
+            return Ok(());
+        }
+        let overlap_bytes = if self.track {
+            self.compact_backing_bytes()
+        } else {
+            0
+        };
+        let retained_delta = if self.track {
+            self.promotion_retained_delta()
+        } else {
+            0
+        };
+        let _overlap = if overlap_bytes > 0 {
+            Some(ctx.charge(overlap_bytes)?)
+        } else {
+            None
+        };
+        if retained_delta > 0 {
+            retain(retained_delta)?;
+        }
+        self.promote_to_generic(Some(ctx))
+    }
+
     /// Promote compact `IntSum` / `DoubleSum` storage to `Generic(Vec<AggState>)`.
-    /// `group_bytes()` already pre-admits the `AggState` backing ceiling for `SUM`/`AVG`,
-    /// so promotion requires no additional retained-budget admission. Polls `ctx.check()`
-    /// every 4,096 groups when `ctx` is provided.
+    /// Polls `ctx.check()` every 4,096 groups when `ctx` is provided.
     fn promote_to_generic(&mut self, ctx: Option<&Ctx>) -> Result<()> {
         if matches!(
             self.storage,
@@ -992,12 +1092,19 @@ impl Running {
         Ok(())
     }
 
-    fn promote_to_double(&mut self) {
+    fn promote_to_double(&mut self, ctx: &Ctx, budget: &mut BatchBudget<'_>) -> Result<()> {
         debug_assert!(!self.any_nonempty);
         let n = self.len();
+        let _overlap = if self.track && n > 0 {
+            let new_bytes = (n as u64).saturating_mul(size_of::<CompactDoubleSum>() as u64);
+            Some(budget.charge_scratch(ctx, new_bytes)?)
+        } else {
+            None
+        };
         let mut v = Vec::with_capacity(n);
         v.resize(n, CompactDoubleSum::default());
         self.storage = RunningStorage::DoubleSum(v);
+        Ok(())
     }
 
     fn state_at_as_agg(&self, idx: usize) -> AggStateRef<'_> {
@@ -1061,7 +1168,12 @@ impl Running {
     /// Fold `undef_counts[g]` `Id::UNDEF` arguments into each `SUM`/`AVG` group `g` in O(1).
     /// Errors are never deduplicated by `DISTINCT`, and an `Id::UNDEF` argument always
     /// transitions `SUM`/`AVG` to `HardError` while adding to both `rows` and `errs`.
-    pub(super) fn add_undef_counts(&mut self, ctx: &Ctx, undef_counts: &[u64]) -> Result<()> {
+    pub(super) fn add_undef_counts(
+        &mut self,
+        ctx: &Ctx,
+        undef_counts: &[u64],
+        retain: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
         debug_assert_eq!(self.len(), undef_counts.len());
         let mut any_nonzero = false;
         for (i, &c) in undef_counts.iter().enumerate() {
@@ -1080,7 +1192,7 @@ impl Running {
             self.storage,
             RunningStorage::IntSum(_) | RunningStorage::DoubleSum(_)
         ) {
-            self.promote_to_generic(Some(ctx))?;
+            self.promote_to_generic_retain(ctx, retain)?;
         }
         if let RunningStorage::Generic(states) = &mut self.storage {
             for (i, (state, &count)) in states.iter_mut().zip(undef_counts).enumerate() {
@@ -1524,7 +1636,7 @@ impl Accumulator for Running {
             }
             RunningStorage::IntSum(sums) => {
                 if budget.sum_budget().is_some() {
-                    self.promote_to_generic(Some(ctx))?;
+                    self.promote_to_generic_budget(ctx, budget)?;
                     return self.add_batch_generic(ctx, batch, slots, 0, budget);
                 }
                 let mut promoted_at = None;
@@ -1610,15 +1722,15 @@ impl Accumulator for Running {
                     && let Arg::Column(values) = batch.arg
                     && values[row].tag() == Tag::Double
                 {
-                    self.promote_to_double();
+                    self.promote_to_double(ctx, budget)?;
                     return self.add_batch_double_from(ctx, batch, slots, row, budget);
                 }
-                self.promote_to_generic(Some(ctx))?;
+                self.promote_to_generic_budget(ctx, budget)?;
                 return self.add_batch_generic(ctx, batch, slots, row, budget);
             }
             RunningStorage::DoubleSum(_) => {
                 if budget.sum_budget().is_some() || batch.weights.is_some() {
-                    self.promote_to_generic(Some(ctx))?;
+                    self.promote_to_generic_budget(ctx, budget)?;
                     return self.add_batch_generic(ctx, batch, slots, 0, budget);
                 }
                 return self.add_batch_double_from(ctx, batch, slots, 0, budget);
@@ -1728,6 +1840,7 @@ impl Accumulator for Running {
         }
 
         // Validate exact mergeability BEFORE promoting or mutating either accumulator.
+        let mut _other_promo = None;
         if matches!(self.storage, RunningStorage::Generic(_))
             && matches!(other.storage, RunningStorage::Generic(_))
         {
@@ -1759,8 +1872,26 @@ impl Accumulator for Running {
                     return Err(Error::unsupported("this aggregate cannot be merged"));
                 }
             }
-            self.promote_to_generic(Some(ctx))?;
+            self.promote_to_generic_retain(ctx, retain)?;
+            let other_promo_delta = if other.track {
+                other.promotion_retained_delta()
+            } else {
+                0
+            };
+            let other_promo_peak = if other.track {
+                other_promo_delta.saturating_add(other.compact_backing_bytes())
+            } else {
+                0
+            };
+            if other_promo_peak > 0 {
+                _other_promo = Some(ctx.charge(other_promo_peak)?);
+            }
             other.promote_to_generic(Some(ctx))?;
+            if let Some(charge) = &_other_promo {
+                // Old compact buffer has been dropped; retain only the promoted delta
+                // until `std::mem::take(rs)` consumes and drops `other`'s `Generic` vec.
+                let _ = charge.resize(other_promo_delta);
+            }
         }
 
         let is_best = self.is_best();
@@ -1832,6 +1963,7 @@ impl Accumulator for Running {
                 );
             }
         }
+        drop(_other_promo);
         Ok(())
     }
 
@@ -2145,6 +2277,22 @@ impl Accumulator for Running {
         }
     }
 
+    fn init_overlap(&self, groups: usize) -> u64 {
+        match &self.storage {
+            RunningStorage::Count(v) => vec_overlap(v, groups),
+            RunningStorage::IntSum(v) => vec_overlap(v, groups),
+            RunningStorage::DoubleSum(v) => vec_overlap(v, groups),
+            RunningStorage::Generic(v) => {
+                let payload = if self.track && self.is_best() {
+                    vec_overlap(&self.payload, groups)
+                } else {
+                    0
+                };
+                vec_overlap(v, groups).max(payload)
+            }
+        }
+    }
+
     fn save_group(&self, group: usize, w: &mut Writer) -> Result<()> {
         match &self.storage {
             RunningStorage::Count(counts) => {
@@ -2194,11 +2342,9 @@ impl Accumulator for Running {
     fn group_bytes(&self) -> u64 {
         match &self.storage {
             RunningStorage::Count(_) => size_of::<u64>() as u64 * 2 + 8,
-            // Pre-admit the `AggState` backing ceiling for `SUM`/`AVG` so lazy promotion
-            // from compact `IntSum`/`DoubleSum` never needs extra backing admission.
-            RunningStorage::IntSum(_)
-            | RunningStorage::DoubleSum(_)
-            | RunningStorage::Generic(_) => size_of::<AggState>() as u64 * 2 + 8,
+            RunningStorage::IntSum(_) => size_of::<CompactIntSum>() as u64 * 2 + 8,
+            RunningStorage::DoubleSum(_) => size_of::<CompactDoubleSum>() as u64 * 2 + 8,
+            RunningStorage::Generic(_) => Self::GENERIC_GROUP_BYTES,
         }
     }
 
@@ -2254,7 +2400,7 @@ impl Running {
             }
         }
         let row = promoted_at.unwrap_or(start);
-        self.promote_to_generic(Some(ctx))?;
+        self.promote_to_generic_budget(ctx, budget)?;
         self.add_batch_generic(ctx, batch, slots, row, budget)
     }
 }
@@ -3757,6 +3903,10 @@ impl Accumulator for RetractableDistinct {
         vec_growth(&self.groups, groups).saturating_add(self.inner.init_growth(groups))
     }
 
+    fn init_overlap(&self, groups: usize) -> u64 {
+        vec_overlap(&self.groups, groups).max(self.inner.init_overlap(groups))
+    }
+
     fn save_group(&self, group: usize, w: &mut Writer) -> Result<()> {
         match &self.groups[group] {
             DistinctGroup::Rows(m) => {
@@ -4070,6 +4220,10 @@ impl Accumulator for Concat {
         self.growth = 0;
     }
 
+    fn init_overlap(&self, groups: usize) -> u64 {
+        vec_overlap(&self.groups, groups)
+    }
+
     fn group_bytes(&self) -> u64 {
         size_of::<ConcatState>() as u64 * 2 + 8
     }
@@ -4221,6 +4375,10 @@ impl Accumulator for Distinct {
         self.growth = 0;
     }
 
+    fn init_overlap(&self, groups: usize) -> u64 {
+        self.inner.init_overlap(groups)
+    }
+
     fn take_growth(&mut self) -> u64 {
         std::mem::take(&mut self.growth) + self.inner.take_growth()
     }
@@ -4311,6 +4469,10 @@ impl Accumulator for Rows {
 
     fn finish(&mut self, _ctx: &Ctx, group: usize) -> Result<Id> {
         Ok(self.results[group])
+    }
+
+    fn init_overlap(&self, groups: usize) -> u64 {
+        vec_overlap(&self.results, groups)
     }
 
     fn group_bytes(&self) -> u64 {

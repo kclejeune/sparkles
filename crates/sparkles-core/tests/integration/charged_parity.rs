@@ -119,7 +119,7 @@ const FIXTURES: &[Fixture] = &[
         spill: false,
         range: (16 * K, 512 * K, 4 * K),
         before: &[(57344, 57344), (65536, 520192)],
-        gained: &[],
+        gained: &[(45056, 53248), (61440, 61440)],
         answer: (20000, 10692260916293497201),
         ordered: false,
         numbered: false,

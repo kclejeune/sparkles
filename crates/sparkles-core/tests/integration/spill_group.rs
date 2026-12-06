@@ -94,23 +94,32 @@ fn spilled_groupings_match_eager_aggregates() {
     let s = store(20_000);
     let tmp = tempfile::tempdir().unwrap();
     let spill = spill(tmp.path());
-    for q in [
-        "SELECT ?s (COUNT(*) AS ?n) (SUM(?v) AS ?sum) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) \
-         (AVG(?v * 2) AS ?avg) (SAMPLE(?v) AS ?any) { ?s <urn:p> ?v } GROUP BY ?s",
-        "SELECT ?s (GROUP_CONCAT(STR(?v); separator=\",\") AS ?all) \
-         (COUNT(DISTINCT ?v) AS ?d) (COUNT(DISTINCT *) AS ?rows) { ?s <urn:p> ?v } GROUP BY ?s",
-        "SELECT ?s ?t (COUNT(?v) AS ?n) { ?s <urn:p> ?v OPTIONAL { ?s <urn:t> ?t } } \
-         GROUP BY ?s ?t",
+    for (q, memory) in [
+        (
+            "SELECT ?s (COUNT(*) AS ?n) (SUM(?v) AS ?sum) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) \
+             (AVG(?v * 2) AS ?avg) (SAMPLE(?v) AS ?any) { ?s <urn:p> ?v } GROUP BY ?s",
+            MEMORY,
+        ),
+        (
+            "SELECT ?s (GROUP_CONCAT(STR(?v); separator=\",\") AS ?all) \
+             (COUNT(DISTINCT ?v) AS ?d) (COUNT(DISTINCT *) AS ?rows) { ?s <urn:p> ?v } GROUP BY ?s",
+            MEMORY,
+        ),
+        (
+            "SELECT ?s ?t (COUNT(?v) AS ?n) { ?s <urn:p> ?v OPTIONAL { ?s <urn:t> ?t } } \
+             GROUP BY ?s ?t",
+            2 << 20,
+        ),
     ] {
         let expected = eager(&s, q);
-        match run(&s, q, MEMORY, None) {
+        match run(&s, q, memory, None) {
             Err(Error::BudgetExceeded(b)) => assert_eq!(b.kind, BudgetKind::Memory, "{q}"),
             other => panic!(
                 "{q}: expected a memory budget error, got {:?}",
                 other.map(|r| r.0.len())
             ),
         }
-        let (rows, plan) = run(&s, q, MEMORY, Some(spill.clone())).unwrap();
+        let (rows, plan) = run(&s, q, memory, Some(spill.clone())).unwrap();
         assert_eq!(rows.len(), expected.len(), "{q}");
         assert_eq!(rows, expected, "{q}");
         assert!(plan.contains("\"spillPasses\""), "{q}: {plan}");
@@ -136,11 +145,13 @@ fn an_eager_grouping_whose_groups_do_not_fit_spills_in_partitions() {
     let tmp = tempfile::tempdir().unwrap();
     let spill = spill(tmp.path());
     // The outer aggregates sum up the groups, so that the answer is small.
+    // Bind `?k` so the grouping key is unsorted and exercises hash-table spill rather than
+    // the O(1)-state sorted-run grouping fast path.
     let q = "SELECT (COUNT(*) AS ?groups) (SUM(?n) AS ?rows) (SUM(?sum) AS ?total) \
              (SUM(?hi) AS ?his) (SUM(STRLEN(?all)) AS ?text) (SUM(?any) AS ?samples) { \
-             SELECT ?s (COUNT(*) AS ?n) (SUM(?v) AS ?sum) (MAX(?v) AS ?hi) \
+             SELECT ?k (COUNT(*) AS ?n) (SUM(?v) AS ?sum) (MAX(?v) AS ?hi) \
              (GROUP_CONCAT(STR(?v); separator=\",\") AS ?all) (SAMPLE(?v) AS ?any) \
-             { ?s <urn:p> ?v } GROUP BY ?s }";
+             { ?s <urn:p> ?v BIND(?s AS ?k) } GROUP BY ?k }";
     let opts = QueryOptions {
         max_memory_bytes: Some(MEMORY),
         spill: Some(spill.clone()),
@@ -559,11 +570,12 @@ fn parallel_eager_grouping_hands_off_cleanly_to_spill() {
         .unwrap();
 
     // 1. High-cardinality eager grouping (60,000 rows, 20,000 groups) on 4 threads.
+    // Bind `?k` so the input is unsorted on the group key and enters `par::whole`.
     let s = store(20_000);
     let tmp = tempfile::tempdir().unwrap();
     let sp = spill(tmp.path());
     let q = "SELECT (COUNT(*) AS ?groups) (SUM(?n) AS ?rows) (SUM(?sum) AS ?total) { \
-             SELECT ?s (COUNT(*) AS ?n) (SUM(?v) AS ?sum) { ?s <urn:p> ?v } GROUP BY ?s }";
+             SELECT ?k (COUNT(*) AS ?n) (SUM(?v) AS ?sum) { ?s <urn:p> ?v BIND(?s AS ?k) } GROUP BY ?k }";
     let expected = eager(&s, q);
     let opts = QueryOptions {
         max_memory_bytes: Some(MEMORY),
@@ -614,7 +626,7 @@ fn parallel_eager_grouping_hands_off_cleanly_to_spill() {
     )])
     .unwrap();
     let q_avg = "SELECT (COUNT(*) AS ?groups) { \
-                 SELECT ?s (AVG(?v) AS ?avg) { ?s <urn:v> ?v } GROUP BY ?s }";
+                 SELECT ?k (AVG(?v) AS ?avg) { ?s <urn:v> ?v BIND(?s AS ?k) } GROUP BY ?k }";
     let expected_avg = eager(&ds, q_avg);
     let opts_avg = QueryOptions {
         max_memory_bytes: Some(5 << 20),

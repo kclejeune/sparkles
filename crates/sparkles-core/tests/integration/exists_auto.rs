@@ -159,8 +159,15 @@ fn keyed_bind_and_optional_exists_stream_and_match_eager() {
 #[test]
 fn large_groupings_with_exists_stream_and_match_eager() {
     let s = store();
+    let opts = QueryOptions {
+        optimizations: Some(sparkles_core::sparql::Optimizations {
+            half_join_lower: false,
+            ..sparkles_core::sparql::Optimizations::ALL
+        }),
+        ..Default::default()
+    };
     for q in STREAMED {
-        let expected = query(s.snapshot(), q, &Default::default())
+        let expected = query(s.snapshot(), q, &opts)
             .unwrap_or_else(|e| panic!("{q}: {e}"))
             .rows()
             .unwrap();
@@ -169,8 +176,8 @@ fn large_groupings_with_exists_stream_and_match_eager() {
                 batch_rows: rows,
                 ..Default::default()
             };
-            let (got, streamed) = automatic(&s, q, &Default::default(), &cursor)
-                .unwrap_or_else(|e| panic!("{q}: {e}"));
+            let (got, streamed) =
+                automatic(&s, q, &opts, &cursor).unwrap_or_else(|e| panic!("{q}: {e}"));
             assert!(streamed, "{q}: automatic execution kept the plan eager");
             if q.contains("ORDER BY") {
                 assert_eq!(ordered(got), ordered(expected.clone()), "{q}; {rows}");
@@ -328,6 +335,10 @@ fn streamed_exists_honors_cancellation() {
     let cancel = Arc::new(AtomicBool::new(false));
     let opts = QueryOptions {
         cancel: Some(cancel.clone()),
+        optimizations: Some(sparkles_core::sparql::Optimizations {
+            half_join_lower: false,
+            ..sparkles_core::sparql::Optimizations::ALL
+        }),
         ..Default::default()
     };
     let execution = query_execution(

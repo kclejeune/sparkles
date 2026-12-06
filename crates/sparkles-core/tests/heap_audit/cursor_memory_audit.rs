@@ -15,7 +15,7 @@ use oxrdfio::RdfFormat;
 use sparkles_core::io::Source;
 use sparkles_core::sparql::pool::QueryPool;
 use sparkles_core::sparql::update::update;
-use sparkles_core::sparql::{CursorOptions, QueryOptions, select_cursor};
+use sparkles_core::sparql::{CursorOptions, Optimizations, QueryOptions, select_cursor};
 use sparkles_core::spill::{Spill, SpillOptions};
 use sparkles_core::store::{Store, StoreOptions};
 use std::alloc::Layout;
@@ -415,7 +415,17 @@ fn exact_realloc() -> bool {
 }
 
 fn run(s: &Store, q: &str, granted: bool, batch: usize) -> Audit {
-    run_under(s, q, granted, batch, 256 << 20, None)
+    run_under_with_opt(s, q, granted, batch, 256 << 20, None, None)
+}
+
+fn run_with_opt(
+    s: &Store,
+    q: &str,
+    granted: bool,
+    batch: usize,
+    optimizations: Option<Optimizations>,
+) -> Audit {
+    run_under_with_opt(s, q, granted, batch, 256 << 20, None, optimizations)
 }
 
 /// [`run`] under a budget of `budget` bytes, spilling to `spill` when it is given.
@@ -427,6 +437,18 @@ fn run_under(
     budget: u64,
     spill: Option<Arc<Spill>>,
 ) -> Audit {
+    run_under_with_opt(s, q, granted, batch, budget, spill, None)
+}
+
+fn run_under_with_opt(
+    s: &Store,
+    q: &str,
+    granted: bool,
+    batch: usize,
+    budget: u64,
+    spill: Option<Arc<Spill>>,
+    optimizations: Option<Optimizations>,
+) -> Audit {
     heap::audit(|| {
         let pool = QueryPool::new(1 << 40);
         let opts = QueryOptions {
@@ -434,6 +456,7 @@ fn run_under(
             max_memory_bytes: Some(budget),
             grant: granted.then(|| Arc::new(pool.try_grant(0).unwrap())),
             spill,
+            optimizations,
             ..Default::default()
         };
         let cursor = CursorOptions {
@@ -464,12 +487,16 @@ fn every_cursor_operator_holds_its_ledger_and_no_more() {
     let s = store(20_000);
     let mut found = Vec::new();
     for &(name, q, operator, native) in FIXTURES {
+        let opt = (name == "exists").then_some(Optimizations {
+            half_join_lower: false,
+            ..Optimizations::ALL
+        });
         for (granted, mode) in [(false, "local"), (true, "granted")] {
             for batch in [256, 4096] {
                 // Two runs warm what the store keeps between queries.
-                let mut a = run(&s, q, granted, batch);
+                let mut a = run_with_opt(&s, q, granted, batch, opt);
                 for _ in 0..2 {
-                    a = run(&s, q, granted, batch);
+                    a = run_with_opt(&s, q, granted, batch, opt);
                 }
                 print(name, &format!("{mode}/{batch}"), &a);
                 assert!(a.rows > 0, "{name}: no rows");

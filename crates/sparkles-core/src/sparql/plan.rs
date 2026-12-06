@@ -8910,21 +8910,18 @@ pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, 
             };
         }
     }
-    // Factorized aggregation: pre-aggregate dead-variable inner-join branches into per-key
-    // multiplicities (or semi-joins for multiplicity-insensitive aggregates) to avoid
-    // materializing Cartesian join fan-outs before grouping.
-    if ctx.opt.factorized_agg
-        && let Some(weight_vars) =
-            super::factorize::try_factorize_group(&mut child, &keys, &aggs, ctx)
-    {
-        return super::factorize::weighted_group_node(child, keys, aggs, weight_vars, ctx);
-    }
-    // COUNT(*) over a plain join: count pairs
+    // COUNT(*) over a plain join: count pairs directly without materializing them,
+    // unless a child contains a nested branching join that factorized aggregation
+    // can pre-aggregate to avoid a Cartesian intermediate blow-up.
+    let nested_branching = ctx.opt.factorized_agg
+        && matches!(&child.kind, Kind::Join { algo, .. } if *algo != JoinAlgo::Cross)
+        && child.children.iter().any(has_nested_branching_join);
     if keys.is_empty()
         && aggs.len() == 1
         && matches!(aggs[0].1.func, AggregateFunction::Count)
         && aggs[0].1.expr.is_none()
         && !aggs[0].1.distinct
+        && !nested_branching
         && let Kind::Join {
             algo,
             keys: join_keys,
@@ -8947,6 +8944,15 @@ pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, 
             desc: child.desc.clone(),
             children: child.children,
         };
+    }
+    // Factorized aggregation: pre-aggregate dead-variable inner-join branches into per-key
+    // multiplicities (or semi-joins for multiplicity-insensitive aggregates) to avoid
+    // materializing Cartesian join fan-outs before grouping.
+    if ctx.opt.factorized_agg
+        && let Some(weight_vars) =
+            super::factorize::try_factorize_group(&mut child, &keys, &aggs, ctx)
+    {
+        return super::factorize::weighted_group_node(child, keys, aggs, weight_vars, ctx);
     }
     // GROUP BY ?k with only COUNT(*) / COUNT(?v) over a single scan
     if keys.len() == 1
@@ -9071,6 +9077,28 @@ pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, 
 // ------------------------------------------------------------------------------
 // helpers
 // ------------------------------------------------------------------------------
+
+/// Whether a child of a top-level `COUNT(*)` join contains a nested join whose
+/// fan-out expands rows (so factorizing the nested join avoids materializing a
+/// Cartesian blow-up before `CountJoin` sees it). Plain 2-way joins and 1-to-1
+/// chains keep streaming `CountJoin`.
+fn has_nested_branching_join(node: &Node) -> bool {
+    match &node.kind {
+        Kind::Join { algo, keys } if *algo != JoinAlgo::Cross && node.children.len() == 2 => {
+            let (l, r) = (&node.children[0], &node.children[1]);
+            let expands = |branch: &Node| {
+                if keys.is_empty() {
+                    return false;
+                }
+                let distinct: f64 = keys.iter().map(|k| branch.d(*k).max(1.0)).product();
+                branch.est > distinct.max(1.0) * 1.25
+            };
+            expands(l) || expands(r) || has_nested_branching_join(l) || has_nested_branching_join(r)
+        }
+        Kind::IndexJoin(_) => node.est > node.children[0].est.max(1.0) * 1.25,
+        _ => node.children.iter().any(has_nested_branching_join),
+    }
+}
 
 /// The two children of a join, as scans sorted on the join variable `k`, when both are
 /// plain scans sharing only `k` (so the count needs nothing but each side's run lengths).
