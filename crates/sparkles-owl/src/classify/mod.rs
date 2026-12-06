@@ -78,6 +78,7 @@ mod copy;
 #[cfg(test)]
 mod coverage_memory_tests;
 mod data;
+mod diff_el;
 mod dl;
 mod dl_card;
 mod dl_clause;
@@ -115,6 +116,8 @@ mod numeric;
 /// The test allocator's thread-local measurement, shared with the Manchester parser tests.
 #[cfg(test)]
 pub(crate) use numeric::tests::measure as measure_allocations;
+#[cfg(test)]
+mod diff_el_tests;
 #[cfg(test)]
 mod incremental_maint_tests;
 mod partial;
@@ -4137,6 +4140,9 @@ struct Delta<'a> {
     /// compares the last index with the new one when the build does not patch it
     /// (roadmap item 1365)
     index_diff: bool,
+    /// whether the edit is a purely additive EL+ edit eligible for differential additive
+    /// saturation without clearing existing contexts
+    additive_el: bool,
 }
 
 /// The most axioms that an edit of a run over `axioms` axioms may add and remove for
@@ -4174,6 +4180,8 @@ struct Mentions {
     anonymous: bool,
     /// a key, or a top or bottom property
     key_or_top: bool,
+    /// a top or bottom object/data property
+    top_or_bottom_prop: bool,
     /// a data property or a datatype
     data: bool,
 }
@@ -4205,6 +4213,7 @@ impl Mentions {
                     {
                         m.individual_or_key = true;
                         m.key_or_top = true;
+                        m.top_or_bottom_prop = true;
                     }
                 }
                 R::ObjectProperty(p)
@@ -4213,6 +4222,7 @@ impl Mentions {
                 {
                     m.individual_or_key = true;
                     m.key_or_top = true;
+                    m.top_or_bottom_prop = true;
                 }
                 R::Datatype(_) => m.data = true,
                 _ => {}
@@ -4249,6 +4259,34 @@ fn needs_full_run(ax: &AxiomKind) -> bool {
     role_axiom(ax)
         || matches!(ax, AxiomKind::DatatypeDefinition(..))
         || Mentions::of(ax).self_restriction
+}
+
+/// Whether `ax` is an OWL 2 EL+ object role axiom supported by differential additive
+/// EL+ saturation without discarding converged contexts.
+fn additive_el_role_axiom(ax: &AxiomKind) -> bool {
+    matches!(
+        ax,
+        AxiomKind::SubObjectPropertyOf(..)
+            | AxiomKind::EquivalentObjectProperties(_)
+            | AxiomKind::TransitiveObjectProperty(_)
+            | AxiomKind::ReflexiveObjectProperty(_)
+            | AxiomKind::ObjectPropertyRange(..)
+    )
+}
+
+/// Whether `ax` is eligible for purely additive differential EL+ saturation.
+fn additive_el_ok(ax: &AxiomKind) -> bool {
+    if !logical(ax) && !matches!(ax, AxiomKind::Declaration(_)) {
+        return true;
+    }
+    let m = Mentions::of(ax);
+    !m.self_restriction
+        && !m.anonymous
+        && !m.top_or_bottom_prop
+        && !m.data(ax)
+        && !matches!(ax, AxiomKind::DatatypeDefinition(..))
+        && (!role_axiom(ax) || additive_el_role_axiom(ax))
+        && el_break(ax).is_none()
 }
 
 /// Whether `ax` mentions an individual (named or anonymous), a key, or a top/bottom
@@ -5861,12 +5899,21 @@ impl Saturation {
             if matches!(cov_res, Err(Error::Memory { .. }))
                 && !self.reused
                 && (self.retained_norm.is_some()
+                    || self.retained_taxonomy.is_some()
                     || self.index.as_ref().is_some_and(|ix| ix.counts.is_some()))
             {
+                let freed_tax = self.retained_taxonomy.take().map_or(0, |t| {
+                    if t.caches(&admitted.classification.taxonomy) {
+                        t.table_bytes()
+                    } else {
+                        t.bytes()
+                    }
+                });
                 let freed_norm = self
                     .retained_norm
                     .take()
                     .map_or(0, |r| r.bytes())
+                    .saturating_add(freed_tax)
                     .saturating_add(
                         self.index
                             .as_mut()
@@ -10716,16 +10763,18 @@ impl Saturation {
         c: Changes<'_>,
         limits: &Limits,
     ) -> Result<Option<PatchedNorm>, Error> {
-        self.patch_norm_with(r, axioms, c, false, limits)
+        self.patch_norm_with(r, axioms, None, c, false, false, limits)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn patch_norm_with(
         &mut self,
         mut r: retained_norm::RetainedNorm,
         axioms: &[&AxiomKind],
+        is_outside: Option<&[bool]>,
         c: Changes<'_>,
         light_flatten: bool,
+        additive_el: bool,
         limits: &Limits,
     ) -> Result<Option<PatchedNorm>, Error> {
         let budget = self.interner.ranges.budget.clone();
@@ -10765,33 +10814,113 @@ impl Saturation {
         };
         let mut new = Normalized::default();
         normalize_delta(c.added, &mut self.interner, &mut new, limits)?;
-        if !gone.partial.is_empty()
-            || !gone.chains.is_empty()
-            || !new.partial.is_empty()
-            || !new.chains.is_empty()
-            || !retained_norm::class_only(&gone.ax)
-            || !retained_norm::class_only(&new.ax)
-        {
+        let pure_class_patch = gone.partial.is_empty()
+            && gone.chains.is_empty()
+            && new.partial.is_empty()
+            && new.chains.is_empty()
+            && retained_norm::class_only(&gone.ax)
+            && retained_norm::class_only(&new.ax);
+        let additive_extended = !pure_class_patch
+            && additive_el
+            && c.removed.is_empty()
+            && gone.partial.is_empty()
+            && gone.chains.is_empty()
+            && new.partial.is_empty()
+            && retained_norm::additive_el_only(&new.ax);
+        if !pure_class_patch && !additive_extended {
             return Ok(None);
         }
+        if additive_extended {
+            // Check OWL 2 EL Profiles §2.2.6 chain-range restriction whenever both chains
+            // and object property ranges are present in the updated ontology.
+            let any_chains = !new.chains.is_empty() || r.has_chains();
+            let any_ranges = !new.ax.ranges.is_empty() || r.has_ranges();
+            if any_chains && any_ranges {
+                // The chain list is admitted as it grows and stays reserved through the
+                // check, so its growth, including the overlap of its old and new buffers,
+                // is counted before it is allocated.
+                let holds = if let Some(b) = &budget {
+                    let live = self
+                        .interner
+                        .bytes()
+                        .checked_add(new.ax.bytes())
+                        .ok_or_else(overflow)?;
+                    b.refresh_base(live)?;
+                    let mut scratch = BuildScratch {
+                        guard: b.scratch_guard(),
+                        limits,
+                    };
+                    chain_ranges_hold(axioms, is_outside, &mut scratch)?
+                } else {
+                    struct NoBudget<'a>(&'a Limits);
+                    impl ScratchBudget for NoBudget<'_> {
+                        fn poll(&self) -> Result<(), Error> {
+                            poll(self.0)
+                        }
+                        fn grow(&mut self, _delta: usize) -> Result<(), Error> {
+                            Ok(())
+                        }
+                        fn release(&mut self, _less: usize) {}
+                        fn overflow(&self) -> Error {
+                            Error::Memory {
+                                limit: self.0.max_memory.unwrap_or(usize::MAX),
+                                used: usize::MAX,
+                            }
+                        }
+                    }
+                    chain_ranges_hold(axioms, is_outside, &mut NoBudget(limits))?
+                };
+                if !holds {
+                    return Ok(None);
+                }
+            }
+            if !new.chains.is_empty() {
+                let mut sets: usize = new
+                    .ax
+                    .disjoint
+                    .iter()
+                    .map(|d| d.capacity() * std::mem::size_of::<Ex>())
+                    .sum();
+                for &k in &new.chains {
+                    if normalize_admitted(k, &mut self.interner, &mut new.ax, &mut sets, limits)?
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                    self.interner.check_dt_stop(limits)?;
+                }
+            }
+        }
+        let light_flatten = light_flatten && pure_class_patch;
         // Both normalizations, and what the patch allocates, are admitted before it
         // runs. The state is in the build's floor at its size before the edit.
         let before = r.bytes();
-        let bound = r.apply_bound(
-            &gone.ax,
-            &new.ax,
-            self.interner.classes.len(),
-            self.interner.individuals.len(),
-        );
+        let bound = if additive_extended {
+            r.apply_additive_bound(
+                &new.ax,
+                self.interner.classes.len(),
+                self.interner.individuals.len(),
+            )
+        } else {
+            r.apply_bound(
+                &gone.ax,
+                &new.ax,
+                self.interner.classes.len(),
+                self.interner.individuals.len(),
+            )
+        };
         // the edit's inclusions with whether each is held before the edit, updated in
         // place to those whose presence the edit changes, which the index patch reads
         // (item 1365)
-        let pairs = gone
-            .ax
-            .subs
-            .len()
-            .checked_add(new.ax.subs.len())
-            .ok_or_else(overflow)?;
+        let pairs = if additive_extended {
+            0
+        } else {
+            gone.ax
+                .subs
+                .len()
+                .checked_add(new.ax.subs.len())
+                .ok_or_else(overflow)?
+        };
         let toggle_bytes = pairs
             .checked_mul(std::mem::size_of::<((Ex, Ex), bool)>())
             .ok_or_else(overflow)?;
@@ -10811,40 +10940,47 @@ impl Saturation {
         // whether each inclusion of the edit is held before it, for the index's told
         // subsumers (roadmap item 1365)
         let mut toggles: Vec<((Ex, Ex), bool)> = Vec::with_capacity(pairs);
-        for (i, &pair) in gone.ax.subs.iter().chain(&new.ax.subs).enumerate() {
-            if i.is_multiple_of(retained_norm::POLL_STEP) {
-                poll(limits)?;
+        if !additive_extended {
+            for (i, &pair) in gone.ax.subs.iter().chain(&new.ax.subs).enumerate() {
+                if i.is_multiple_of(retained_norm::POLL_STEP) {
+                    poll(limits)?;
+                }
+                if pair.0 != pair.1 {
+                    toggles.push((pair, r.has_sub(pair)));
+                }
             }
-            if pair.0 != pair.1 {
-                toggles.push((pair, r.has_sub(pair)));
-            }
+            toggles.sort_unstable();
+            toggles.dedup();
         }
-        toggles.sort_unstable();
-        toggles.dedup();
-        let Some(names_individual) = r.apply(
-            &gone.ax,
-            c.removed,
-            &new.ax,
-            c.added,
-            &self.interner,
-            limits,
-        )?
-        else {
+        let Some(names_individual) = (if additive_extended {
+            r.apply_additive(&new.ax, c.added, &self.interner, limits)?
+        } else {
+            r.apply(
+                &gone.ax,
+                c.removed,
+                &new.ax,
+                c.added,
+                &self.interner,
+                limits,
+            )?
+        }) else {
             return Ok(None);
         };
-        let mut write = 0usize;
-        for read in 0..toggles.len() {
-            if read.is_multiple_of(retained_norm::POLL_STEP) {
-                poll(limits)?;
+        if !additive_extended {
+            let mut write = 0usize;
+            for read in 0..toggles.len() {
+                if read.is_multiple_of(retained_norm::POLL_STEP) {
+                    poll(limits)?;
+                }
+                let (pair, was) = toggles[read];
+                let now = r.has_sub(pair);
+                if was != now {
+                    toggles[write] = (pair, now);
+                    write += 1;
+                }
             }
-            let (pair, was) = toggles[read];
-            let now = r.has_sub(pair);
-            if was != now {
-                toggles[write] = (pair, now);
-                write += 1;
-            }
+            toggles.truncate(write);
         }
-        toggles.truncate(write);
         #[cfg(test)]
         retained_norm::GROWTH.with(|g| g.set((bound, r.bytes().saturating_sub(before))));
         // the growth of the state, which the edit's reservation covered, stays reserved
@@ -11321,14 +11457,33 @@ impl Saturation {
             && !self.hide_internal
             && r.filtered == self.source_len.is_some()
             && d.changes.added.len() + d.changes.removed.len() <= patch_bound(axioms.len())
-            && d.changes
+            && (d
+                .changes
                 .added
                 .iter()
                 .chain(d.changes.removed)
                 .all(|k| patchable(k))
+                || (d.additive_el
+                    && d.changes.removed.is_empty()
+                    && d.changes.added.iter().all(|k| additive_el_ok(k))))
         {
-            light_flatten = (outside.is_empty() || limits.el_only) && old_ix.is_some();
-            patched = self.patch_norm_with(r, axioms, d.changes, light_flatten, limits)?;
+            let all_patchable = d
+                .changes
+                .added
+                .iter()
+                .chain(d.changes.removed)
+                .all(|k| patchable(k));
+            light_flatten =
+                all_patchable && (outside.is_empty() || limits.el_only) && old_ix.is_some();
+            patched = self.patch_norm_with(
+                r,
+                axioms,
+                Some(&is_outside),
+                d.changes,
+                light_flatten,
+                d.additive_el,
+                limits,
+            )?;
             if patched.is_none() {
                 light_flatten = false;
                 // the edit's normalization met classes that a run over every axiom
@@ -12331,7 +12486,11 @@ impl Saturation {
         // index as any run does. A cancellation or deadline during preflight propagates
         // without entering the patch.
         let can_patch = match (&patched, &old_ix) {
-            (Some(p), Some(old)) if el_only_kept => {
+            (Some(p), Some(old))
+                if el_only_kept
+                    && retained_norm::class_only(&p.gone)
+                    && retained_norm::class_only(&p.new) =>
+            {
                 old.patch_covers(&self.interner, &|| poll(limits))?
                     && old.patch_admits(
                         &p.gone.subs,
@@ -12349,6 +12508,9 @@ impl Saturation {
                 // only a run that reads the changes from the patch has it give them, and
                 // tests that check the list against a comparison of the indexes
                 let read = delta.is_some_and(|d| d.index_diff);
+                let emit_additive = delta.is_some_and(|d| d.additive_el)
+                    && p.gone.subs.is_empty()
+                    && p.gone.disjoint.is_empty();
                 #[cfg(test)]
                 let emit = read || index::CHECK_CHANGED.with(|c| c.get());
                 #[cfg(not(test))]
@@ -12361,6 +12523,7 @@ impl Saturation {
                     toggles: &p.toggles,
                     sets: sets_changed.then_some(ax.disjoint.as_slice()),
                     emit,
+                    emit_additive,
                     nominals: p.names_individual,
                 };
                 let state = &p.state;
@@ -13492,10 +13655,26 @@ impl Saturation {
                         .any(|k| !tier_neutral(k) && el_break(k).is_some())
             });
         let had_top_chain = self.index.as_ref().is_some_and(|ix| ix.top_chain.is_some());
+        let additive_el_candidate = kept.as_ref().is_some_and(|k| k.tier == KeptTier::El)
+            && !self.entangled
+            && !had_top_chain
+            && reduction.is_none()
+            && !self.hide_internal
+            && !limits.partial
+            && self
+                .index
+                .as_ref()
+                .is_some_and(|ix| ix.additive_el_compatible())
+            && changes.is_some_and(|c| {
+                c.removed.is_empty()
+                    && !c.added.is_empty()
+                    && c.added.iter().any(|k| logical(k))
+                    && c.added.iter().all(|k| additive_el_ok(k))
+            });
         let full = if self.entangled || had_top_chain {
             true
         } else if let (Some(k), Some(c)) = (&kept, changes) {
-            if self.must_restart(k, c) {
+            if self.must_restart_with(k, c, additive_el_candidate) {
                 true
             } else if k.tier == KeptTier::El && stale && !limits.el_only {
                 // a run kept by the EL rules follows only the premises of the
@@ -13525,6 +13704,7 @@ impl Saturation {
         };
         self.stale_tier = stale && !full;
         let kept = kept.filter(|_| !full);
+        let additive_el = additive_el_candidate && !full;
         // an attempt without a probe that cannot keep the last attempt's contexts runs as
         // a fresh run does, with the probe first (roadmap item 1387)
         if self.dl_data_direct && kept.is_none() {
@@ -13562,11 +13742,24 @@ impl Saturation {
                     && n <= patch_bound(axioms.len())
                     && c.added.iter().chain(c.removed).all(|k| patchable(k))
             });
+        let additive_patch_candidate = additive_el
+            && self
+                .retained_norm
+                .as_ref()
+                .is_some_and(|r| r.filtered == self.source_len.is_some())
+            && self
+                .index
+                .as_ref()
+                .is_some_and(|ix| ix.patch_tables_covered())
+            && changes.is_some_and(|c| {
+                let n = c.added.len();
+                n > 0 && n <= patch_bound(axioms.len()) && c.added.iter().all(|k| patchable(k))
+            });
         // A kept tracked-EL run may patch its last index in place even when stable
         // excluded axioms exist outside EL; if Horn or Tier D takes an excluded axiom
         // during `build_inner`, `build_inner` hands the untouched index back via
         // `patch_back` and the run falls back seamlessly to index comparison.
-        let patch_diff = patch_candidate;
+        let patch_diff = patch_candidate || additive_patch_candidate;
         if !with_taxonomy {
             self.retained_taxonomy = None;
             self.retained_coverage = None;
@@ -13582,16 +13775,42 @@ impl Saturation {
             self.worlds = PhysHashMap::default();
             self.el_deps.clear();
         }
-        let tax_dirty_cap = prev_taxonomy.as_ref().map_or(0, |t| {
+        let mut tax_dirty_cap = prev_taxonomy.as_ref().map_or(0, |t| {
             (t.class_count() / 8)
                 .max(taxonomy::PATCH_FLOOR)
                 .min(self.interner.classes.len().saturating_add(64))
                 .saturating_add(1)
         });
-        let tax_dirty_reserved = tax_dirty_cap.saturating_mul(std::mem::size_of::<Ex>());
+        let mut tax_dirty_reserved = tax_dirty_cap.saturating_mul(std::mem::size_of::<Ex>());
         let mut prev_tax_bytes = prev_taxonomy
             .as_ref()
             .map_or(0, |t| t.unleased_bytes().saturating_add(tax_dirty_reserved));
+        // If an optional cached immutable `Taxonomy` snapshot or retained taxonomy table
+        // inside `prev_taxonomy` already exceeds `limits.max_memory` alongside the live
+        // kept state, shed the cached snapshot first (preserving incremental patching) and
+        // then shed `prev_taxonomy` before `build_with` so a tight cap never forces a full
+        // context reset.
+        if let Some(cap) = limits.max_memory
+            && let Some(ret) = prev_taxonomy.as_mut()
+        {
+            let floor = held_bytes
+                .saturating_add(self.interner.bytes())
+                .saturating_add(self.context_bytes())
+                .saturating_add(self.retained_norm.as_ref().map_or(0, |r| r.bytes()))
+                .saturating_add(self.retained_coverage.as_ref().map_or(0, |c| c.bytes()))
+                .saturating_add(self.index.as_ref().map_or(0, |ix| ix.bytes()));
+            if floor.saturating_add(prev_tax_bytes) > cap {
+                ret.drop_cached();
+                prev_tax_bytes = ret.unleased_bytes().saturating_add(tax_dirty_reserved);
+                if floor.saturating_add(prev_tax_bytes) > cap {
+                    prev_taxonomy = None;
+                    tax_dirty_cap = 0;
+                    tax_dirty_reserved = 0;
+                    prev_tax_bytes = 0;
+                }
+            }
+        }
+        let _ = tax_dirty_reserved;
         // Allocated only AFTER `build_with` admits `prev_tax_bytes` (which includes
         // `tax_dirty_reserved`) against `limits.max_memory` and `limits.charge`.
         let mut tax_dirty = TaxDirty::empty();
@@ -13618,7 +13837,7 @@ impl Saturation {
         // the budget until then, as do the contexts above the index's, Tier D's clause
         // table, and any retained EL worlds and dependency tables
         let old_ix = match &kept {
-            Some(k) if (k.tier != KeptTier::El || el_index_diff) && !patch_diff => {
+            Some(k) if (k.tier != KeptTier::El || el_index_diff || additive_el) && !patch_diff => {
                 self.index.take()
             }
             _ => None,
@@ -13749,6 +13968,7 @@ impl Saturation {
             patch: kept.as_ref().is_some_and(|k| k.tier == KeptTier::El),
             premises: want_premises,
             index_diff: patch_diff,
+            additive_el,
         });
         let built = self
             .build_with(
@@ -13814,6 +14034,9 @@ impl Saturation {
         // last run's, by which the contexts it leaves number the sets they meet; the run
         // reads them only in the build, so they move from the axioms, which the budget
         // counted, and the last run's are freed
+        let old_disjoint_len = self.disjoint.len();
+        let additive_disjoint_prefix_ok = ax.disjoint.len() >= old_disjoint_len
+            && self.disjoint[..] == ax.disjoint[..old_disjoint_len];
         let renumbered = self.disjoint != ax.disjoint;
         self.disjoint = std::mem::take(&mut ax.disjoint);
         stats.outside_el = outside_el;
@@ -13896,6 +14119,19 @@ impl Saturation {
         }
         let el_indiv_reuse = (el_index_diff || horn_indiv_diff) && !disj;
         let reuse = match &old_ix {
+            Some(old) if additive_el => {
+                if old.additive_el_compatible()
+                    && ix.additive_el_compatible()
+                    && old.nominal_selfs == ix.nominal_selfs
+                    && additive_disjoint_prefix_ok
+                {
+                    true
+                } else {
+                    return Ok(ControlFlow::Break(LateRestart::Incompatible {
+                        normalized_peak: normalized_peak.max(outside_peak),
+                    }));
+                }
+            }
             Some(old) => {
                 let stopped = std::cell::RefCell::new(None);
                 let stop_tbl = || {
@@ -14184,7 +14420,224 @@ impl Saturation {
         let mut pre_dirty_keys: Vec<bool> = Vec::new();
         let mut modified_atomics: Vec<std::sync::atomic::AtomicU64> = Vec::new();
         let mut el_old_diff = ElOldDiff::default();
-        let compared = if let Some(old) = old_ix.filter(|_| reuse) {
+        let mut diff_seeds: Vec<Ex> = Vec::new();
+        let mut diff_seed_count: usize = 0;
+        let mut diff_new_roots: Vec<Ex> = Vec::new();
+        let use_additive_diff =
+            additive_el && reuse && additive_disjoint_prefix_ok && ix.additive_el_compatible();
+        if additive_el && !use_additive_diff {
+            return Ok(ControlFlow::Break(LateRestart::Incompatible {
+                normalized_peak: normalized_peak.max(outside_peak),
+            }));
+        }
+        let compared = if use_additive_diff {
+            #[cfg(test)]
+            retained_norm::DIFF_ADDITIVE_ENTERED.with(|c| c.set(c.get() + 1));
+            stats.incremental = true;
+            self.last_roots = Vec::new();
+            let live_base = rebuilt_ix_bytes
+                + held_bytes
+                + rebuilt_ax_bytes
+                + roots.capacity() * 4
+                + self.context_bytes()
+                + dynamic.as_ref().map_or(0, |d| d.retained_bytes())
+                + dl_run.as_ref().map_or(0, |d| d.bytes())
+                + prev_tax_bytes
+                + self.retained_coverage.as_ref().map_or(0, |c| c.bytes())
+                + if el_indiv_reuse {
+                    self.worlds_bytes().saturating_add(self.el_deps.bytes())
+                } else {
+                    0
+                };
+            let (mut diff, mut budget) = if let Some(old) = old_ix {
+                let held = live_base.saturating_add(old_ix_bytes);
+                #[cfg(test)]
+                admission_test::hit(admission_test::Point::CompareAdmit {
+                    live_base,
+                    old_ix_bytes,
+                    changed_scratch: 0,
+                    inv_peak: held,
+                    held,
+                });
+                let mut budget = diff_el::DiffBudget::new(limits, held, normalized_peak);
+                budget.check_peak(0)?;
+                if el_indiv_reuse && !ix.keys.is_empty() {
+                    let old_key_map_bound = dl_clause::hash_table_grow_bound(
+                        0,
+                        0,
+                        old.keys.len(),
+                        std::mem::size_of::<(&index::Key, bool)>(),
+                    )
+                    .unwrap_or(usize::MAX);
+                    budget.check_peak(old_key_map_bound.saturating_add(ix.keys.len()))?;
+                    let mut old_key_map: FxHashMap<&index::Key, bool> = FxHashMap::default();
+                    for (ki, k) in old.keys.iter().enumerate() {
+                        if ki.is_multiple_of(POLL_INVALIDATE) {
+                            poll(limits)?;
+                        }
+                        old_key_map.insert(k, true);
+                    }
+                    el_old_diff.added_key_mask = vec![false; ix.keys.len()];
+                    for (ki, k) in ix.keys.iter().enumerate() {
+                        if ki.is_multiple_of(POLL_INVALIDATE) {
+                            poll(limits)?;
+                        }
+                        if !old_key_map.contains_key(k) {
+                            el_old_diff.added_key_mask[ki] = true;
+                            el_old_diff.any_key_added = true;
+                        }
+                    }
+                    budget.add_scratch(el_old_diff.bytes())?;
+                }
+                let Some(diff) = diff_el::diff_indices(
+                    &old,
+                    &ix,
+                    old_disjoint_len,
+                    self.disjoint.len(),
+                    !self.worlds.is_empty(),
+                    limits,
+                    &mut budget,
+                )?
+                else {
+                    drop(old);
+                    return Ok(ControlFlow::Break(LateRestart::Incompatible {
+                        normalized_peak: normalized_peak.max(outside_peak),
+                    }));
+                };
+                drop(old);
+                budget.release_base(old_ix_bytes);
+                (diff, budget)
+            } else if let Some(patched) = patch_changed {
+                let index::Patched {
+                    heads,
+                    changed: list,
+                    dead_nominals,
+                    additive,
+                } = patched;
+                let Some(delta) = additive else {
+                    return Ok(ControlFlow::Break(LateRestart::Incompatible {
+                        normalized_peak: normalized_peak.max(outside_peak),
+                    }));
+                };
+                let delta_bytes = delta.bytes();
+                let list_bytes = list
+                    .capacity()
+                    .saturating_add(dead_nominals.capacity())
+                    .saturating_mul(std::mem::size_of::<Ex>());
+                let held = live_base
+                    .saturating_add(list_bytes)
+                    .saturating_add(delta_bytes);
+                #[cfg(test)]
+                admission_test::hit(admission_test::Point::PatchedAdmit { live_base, held });
+                poll(limits)?;
+                let mut budget = diff_el::DiffBudget::new(limits, held, normalized_peak);
+                budget.check_peak(0)?;
+                #[cfg(test)]
+                if el_index_diff {
+                    retained_norm::PATCHED_INVALIDATIONS.with(|c| c.set(c.get() + 1));
+                }
+                if el_indiv_reuse && !ix.keys.is_empty() {
+                    el_old_diff.added_key_mask = vec![false; ix.keys.len()];
+                }
+                if el_indiv_reuse {
+                    el_old_diff.dead_nominals = dead_nominals;
+                }
+                let diff = diff_el::MonotoneDiff::from_additive_delta(heads, delta, list);
+                (diff, budget)
+            } else {
+                return Ok(ControlFlow::Break(LateRestart::Incompatible {
+                    normalized_peak: normalized_peak.max(outside_peak),
+                }));
+            };
+            if !self.worlds.is_empty() {
+                if diff.roles_changed || !diff.new_selfs.is_empty() {
+                    self.worlds = PhysHashMap::default();
+                    self.el_deps.world_deps = PhysHashMap::default();
+                } else if !diff.changed_exprs.is_empty() {
+                    diff.changed_exprs.sort_unstable();
+                    let world_deps = &mut self.el_deps.world_deps;
+                    self.worlds.retain(|&d, _| {
+                        let Some(dep) = world_deps.get(&d) else {
+                            return false;
+                        };
+                        if dep
+                            .used_exprs
+                            .iter()
+                            .any(|s| diff.changed_exprs.binary_search(s).is_ok())
+                        {
+                            world_deps.remove(&d);
+                            return false;
+                        }
+                        true
+                    });
+                    if self.worlds.is_empty() {
+                        self.worlds = PhysHashMap::default();
+                        *world_deps = PhysHashMap::default();
+                    } else {
+                        world_deps.retain(|d, _| self.worlds.contains_key(d));
+                    }
+                }
+            }
+            if el_indiv_reuse {
+                kept_universal = self.el_deps.universals.iter().map(|u| u.fact).collect();
+                kept_merged = self.el_deps.phase2_ran;
+                pre_dirty_keys = vec![false; ix.keys.len()];
+                if !self.worlds.is_empty() {
+                    let words = self.ctx.len().div_ceil(64);
+                    let mod_bytes =
+                        words.saturating_mul(std::mem::size_of::<std::sync::atomic::AtomicU64>());
+                    budget.add_scratch(mod_bytes)?;
+                    modified_atomics = (0..words)
+                        .map(|_| std::sync::atomic::AtomicU64::new(0))
+                        .collect();
+                }
+            }
+            // The roots whose contexts never started, such as the classes the edit
+            // introduces, are listed before the seeds commit: seeding starts no context,
+            // and the list is admitted on the budget, where it overlaps the seed plan.
+            let not_started = |r: Ex| {
+                !self
+                    .ctx
+                    .get(r as usize)
+                    .and_then(|c| c.get())
+                    .is_some_and(|c| c.started.load(Ordering::Relaxed))
+            };
+            let mut new_root_count = 0usize;
+            for (i, &r) in roots.iter().enumerate() {
+                if i.is_multiple_of(POLL_INVALIDATE) {
+                    poll(limits)?;
+                }
+                if not_started(r) {
+                    new_root_count += 1;
+                }
+            }
+            budget.reserve_vec(&mut diff_new_roots, new_root_count)?;
+            for (i, &r) in roots.iter().enumerate() {
+                if i.is_multiple_of(POLL_INVALIDATE) {
+                    poll(limits)?;
+                }
+                if not_started(r) {
+                    diff_new_roots.push(r);
+                }
+            }
+            let outcome = diff_el::seed_monotone_diff(
+                &mut self.ctx,
+                &ix,
+                &self.disjoint,
+                &diff,
+                &mut modified_atomics,
+                limits,
+                &mut budget,
+            )?;
+            diff_seeds = outcome.seeds;
+            diff_seed_count = outcome.seed_count;
+            normalized_peak = normalized_peak.max(budget.peak());
+            drop(diff);
+            #[cfg(test)]
+            retained_norm::DIFF_ADDITIVE_RUNS.with(|c| c.set(c.get() + 1));
+            poll(limits)?;
+            None
+        } else if let Some(old) = old_ix.filter(|_| reuse) {
             stats.incremental = true;
             let d_len = dynamic.as_ref().map_or(0, |d| d.len());
             let d_retained = dynamic.as_ref().map_or(0, |d| d.retained_bytes());
@@ -14379,6 +14832,7 @@ impl Saturation {
                 heads,
                 changed: list,
                 dead_nominals,
+                additive: _,
             } = patched;
             stats.incremental = true;
             let slots = self.ctx.len() + dynamic.as_ref().map_or(0, |d| d.len());
@@ -14556,6 +15010,10 @@ impl Saturation {
         } else {
             0
         };
+        let diff_seeds_bytes = diff_seeds
+            .capacity()
+            .saturating_add(diff_new_roots.capacity())
+            .saturating_mul(std::mem::size_of::<Ex>());
         let mut base = rebuilt_ix_bytes
             + held_bytes
             + excluded_copy_bytes(&self.excluded)
@@ -14564,6 +15022,7 @@ impl Saturation {
             + self.retained_coverage.as_ref().map_or(0, |c| c.bytes())
             + rebuilt_ax_bytes
             + roots.capacity() * 4
+            + diff_seeds_bytes
             + self.context_bytes()
             + kept_worlds_in_totals
             + if el_indiv_reuse {
@@ -15024,7 +15483,7 @@ impl Saturation {
             cancelled: cancel_fn,
             charge: charge_fn,
             base_memory: base,
-            base_queued: 0,
+            base_queued: diff_seed_count,
             peak_memory: peak_after_pre,
             paid_memory: paid_after_pre,
             dynamic: dynamic.as_ref(),
@@ -15079,11 +15538,16 @@ impl Saturation {
         } else {
             None
         };
+        let phase1_roots: &[Ex] = if use_additive_diff {
+            &diff_new_roots
+        } else {
+            &roots
+        };
         let (sat_totals, sat_stop) = saturate::saturate_counted_tracked(
             &ix,
             &self.ctx,
-            &roots,
-            &[],
+            phase1_roots,
+            &diff_seeds,
             &kept_universal,
             &bounds,
             if track_el || phase1_mod_slice.is_some() || phase1_track_admitted {
@@ -15099,6 +15563,8 @@ impl Saturation {
                 None
             },
         );
+        drop(diff_seeds);
+        drop(diff_new_roots);
         #[cfg(test)]
         if stats.incremental {
             admission_test::hit(admission_test::Point::KeptSaturationEnd {
@@ -15113,7 +15579,10 @@ impl Saturation {
             d.stop_adaptive_sampling();
         }
         let mut totals = match (sat_totals, sat_stop) {
-            (t, None) => t,
+            (mut t, None) => {
+                t.memory = t.memory.saturating_sub(diff_seeds_bytes);
+                t
+            }
             #[cfg(test)]
             (_, Some(Stop::Merge { used })) => {
                 // Disable merge and split discovery outside the main round and inspect the
@@ -19310,11 +19779,11 @@ impl Saturation {
         }
         drop(tax_dirty);
         if !patched_tax {
-            let retain_tax = !is_partial
+            let retain_tax = !full
+                && !is_partial
                 && consistent
                 && kept_now.is_some()
                 && !self.hide_internal
-                && !full
                 && changes.is_some_and(|c| !c.added.is_empty() || !c.removed.is_empty());
             #[cfg(test)]
             let retain_tax = retain_tax && !retained_norm::OFF.with(|c| c.get());
@@ -20379,9 +20848,14 @@ impl Saturation {
     /// when an axiom that needs case analysis is in play, which Tier D may then take or
     /// leave. A run with the Horn rules also starts again once it keeps more than twice
     /// the expressions and conjunctions of the last run that did.
+    #[cfg(test)]
     fn must_restart(&self, k: &Kept, c: Changes<'_>) -> bool {
+        self.must_restart_with(k, c, false)
+    }
+
+    fn must_restart_with(&self, k: &Kept, c: Changes<'_>, additive_el: bool) -> bool {
         let changed = || c.added.iter().chain(c.removed).copied();
-        if changed().any(needs_full_run) {
+        if changed().any(|ax| needs_full_run(ax) && !(additive_el && additive_el_role_axiom(ax))) {
             return true;
         }
         let outside: Vec<&AxiomKind> = changed()
@@ -23141,6 +23615,43 @@ fn push_direct_range<'a>(
 }
 
 type MissingRange<'a> = (&'a ClassExpression, &'a str, &'a str);
+
+/// Whether every held role chain of `axioms` satisfies OWL 2 Profiles §2.2.6 for an
+/// additive EL+ edit ([`check_chain_ranges`]). The list of chains grows on `budget`
+/// with [`vec_reserve`] and stays charged to it through the check.
+fn chain_ranges_hold(
+    axioms: &[&AxiomKind],
+    is_outside: Option<&[bool]>,
+    budget: &mut impl ScratchBudget,
+) -> Result<bool, Error> {
+    let mut all_chains: Vec<&AxiomKind> = Vec::new();
+    for (i, &k) in axioms.iter().enumerate() {
+        if i.is_multiple_of(retained_norm::POLL_STEP) {
+            budget.poll()?;
+        }
+        if !is_outside.and_then(|o| o.get(i).copied()).unwrap_or(false)
+            && matches!(
+                k,
+                AxiomKind::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(_), _)
+            )
+            && !index::top_inclusion(k)
+        {
+            vec_reserve(&mut all_chains, 1, budget)?;
+            all_chains.push(k);
+        }
+    }
+    if all_chains.is_empty() {
+        return Ok(true);
+    }
+    let missing = check_chain_ranges(
+        axioms,
+        |i, _| is_outside.and_then(|o| o.get(i).copied()).unwrap_or(false),
+        &all_chains,
+        false,
+        budget,
+    )?;
+    Ok(!missing.iter().any(Option::is_some))
+}
 
 /// Checks OWL 2 Profiles §2.2.6 for each candidate chain in `chains`, resolving
 /// inherited ranges only for properties reachable from candidate chains' superproperties

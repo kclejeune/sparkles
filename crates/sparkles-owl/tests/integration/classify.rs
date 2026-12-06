@@ -544,7 +544,7 @@ fn a_kept_filler_gives_its_restrictions_to_a_new_predecessor() {
     k.classify(&Limits::default()).unwrap();
     let out = edit_agrees(&mut k, &mut held, &[sub(c("C"), some("r", c("B")))], &[]);
     assert!(out.taxonomy.is_subclass(&c("C"), &c("G")));
-    assert_eq!(out.stats.cleared, 1, "{:?}", out.stats);
+    assert_eq!(out.stats.cleared, 0, "{:?}", out.stats);
 }
 
 /// An edit that adds or removes a negative existential restriction clears the
@@ -1498,12 +1498,18 @@ fn a_change_with_a_self_restriction_runs_everything_again() {
     let plain = sub(c("A"), c("B"));
     k.add([&plain]);
     assert!(k.classify(&Limits::default()).unwrap().stats.incremental);
-    // a role edge that a self restriction reaches changes the role table
+    // an additive role edge updates kept loops incrementally without clearing contexts,
+    // while removing it restarts cleanly
     let edge = subrole("r", "s");
     k.add([&edge]);
     let out = k.classify(&Limits::default()).unwrap();
-    assert!(!out.stats.incremental);
+    assert!(out.stats.incremental);
+    assert_eq!(out.stats.cleared, 0);
     assert!(out.taxonomy.is_subclass(&c("A"), &c("C")));
+    k.remove([&edge]);
+    let out = k.classify(&Limits::default()).unwrap();
+    assert!(!out.stats.incremental);
+    assert!(!out.taxonomy.is_subclass(&c("A"), &c("C")));
 }
 
 #[test]

@@ -160,6 +160,7 @@ fn oracle(sat: &mut Saturation, now: &[AxiomKind]) {
                 patch: true,
                 premises: false,
                 index_diff: false,
+                additive_el: false,
             }),
         )
         .expect("patched build");
@@ -478,7 +479,8 @@ fn edits_the_patch_does_not_cover_normalize_every_axiom() {
         0
     );
     assert!(sat.retained_norm.is_some());
-    // a role axiom starts the run again
+    // an additive EL+ role axiom patches the retained normalization, while removing it
+    // starts the run again
     assert_eq!(
         step(
             &mut sat,
@@ -488,6 +490,14 @@ fn edits_the_patch_does_not_cover_normalize_every_axiom() {
                 "ClassAssertion(:A :a)",
                 "SubObjectPropertyOf(:s :t)"
             ])
+        ),
+        1
+    );
+    assert_eq!(
+        step(
+            &mut sat,
+            &mut held,
+            with(&["SubClassOf(:H :A)", "ClassAssertion(:A :a)"])
         ),
         0
     );
@@ -1630,7 +1640,10 @@ fn a_wide_premise_edit_is_refused_before_it_allocates() {
     let edit = kinds(&format!("DisjointClasses({ops})"));
     let run = |limits: &Limits| {
         let (mut sat, warm) = kept(&held);
-        let mut now: Vec<&AxiomKind> = warm.iter().collect();
+        // Remove one held axiom alongside the wide addition so the edit runs the
+        // non-additive premise-invalidation path rather than additive EL+ diffing.
+        let removed = &warm[warm.len() - 1];
+        let mut now: Vec<&AxiomKind> = warm[..warm.len() - 1].iter().collect();
         now.push(&edit[0]);
         let _armed = retained_norm::Scoped::set(&retained_norm::PREMISE, Some(Default::default()));
         let (out, _) = numeric::tests::measure(|| {
@@ -1638,7 +1651,7 @@ fn a_wide_premise_edit_is_refused_before_it_allocates() {
                 &now,
                 Some(Changes {
                     added: &[&edit[0]],
-                    removed: &[],
+                    removed: &[removed],
                 }),
                 limits,
             )
@@ -2977,9 +2990,17 @@ fn a_stop_inside_the_tracked_invalidation_starts_again() {
     }
     body.push_str("\nSubClassOf(:A :Z240)\nClassAssertion(:Z0 :g)");
     let (mut sat, warm) = kept(&body);
-    // the edit changes a class that no chained context holds, so the invalidation
-    // reads every subsumer of every context
+    // the edit removes the warm-up's `SubClassOf(:H :A)`, so it is not additive and
+    // takes the tracked invalidation rather than differential additive EL+ saturation,
+    // and it adds an axiom over a class that no chained context holds, so the
+    // invalidation reads every subsumer of every context
     let now = kinds(&format!("{body}\nSubClassOf(:L :Q)"));
+    let gone = kinds("SubClassOf(:H :A)");
+    assert!(
+        warm.contains(&gone[0]) && !now.contains(&gone[0]),
+        "the edit removes an axiom"
+    );
+    let entered = retained_norm::DIFF_ADDITIVE_ENTERED.with(|c| c.get());
     let polls = retained_norm::EL_INVALIDATE_POLLS.with(|c| c.get());
     let read = patched_invalidations();
     let limits = Limits {
@@ -2999,6 +3020,11 @@ fn a_stop_inside_the_tracked_invalidation_starts_again() {
         "the invalidation polled"
     );
     assert!(matches!(out, Err(Error::Cancelled)), "{:?}", out.err());
+    assert_eq!(
+        retained_norm::DIFF_ADDITIVE_ENTERED.with(|c| c.get()),
+        entered,
+        "the stopped run took the tracked invalidation, not differential saturation"
+    );
     edit(&mut sat, &warm, &now, 1);
     let next = kinds(&format!("{body}\nSubClassOf(:L :Q)\nSubClassOf(:Q :H)"));
     edit(&mut sat, &now, &next, 1);

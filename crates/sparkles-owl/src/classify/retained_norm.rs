@@ -91,6 +91,17 @@ thread_local! {
     /// The runs on this thread that built a fresh retained coverage cache.
     pub(super) static COVERAGE_BUILDS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// The kept runs on this thread that executed differential additive EL+ saturation
+    /// without clearing existing contexts.
+    pub(super) static DIFF_ADDITIVE_RUNS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Total existing contexts seeded by differential additive EL+ saturation on this thread.
+    pub(super) static DIFF_ADDITIVE_SEEDED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The kept runs on this thread that entered differential additive EL+ saturation,
+    /// counted before its first poll, so that a test sees which path a stopped run took.
+    pub(super) static DIFF_ADDITIVE_ENTERED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// What [`PREMISE`] records of a normalization of premises.
@@ -263,6 +274,19 @@ pub(super) fn class_only(ax: &Axioms) -> bool {
         && ax.dt_ranges.is_empty()
         && ax.dt_disjoint.is_empty()
         && ax.keys.is_empty()
+        && ax.horn.is_none()
+        && ax.dl.is_none()
+}
+
+/// Whether the normalized additive delta holds only EL+ constructs supported by
+/// differential additive saturation (class axioms, named-individual assertions, object
+/// role inclusions/chains/reflexivity/ranges, and object-only `HasKey` axioms).
+pub(super) fn additive_el_only(ax: &Axioms) -> bool {
+    ax.data_ranges.is_empty()
+        && ax.functional.is_empty()
+        && ax.dt_ranges.is_empty()
+        && ax.dt_disjoint.is_empty()
+        && ax.keys.iter().all(|k| k.data.is_empty())
         && ax.horn.is_none()
         && ax.dl.is_none()
 }
@@ -1068,6 +1092,182 @@ impl RetainedNorm {
             .rest_bytes
             .saturating_sub(asserted_cap.saturating_mul(4))
             .saturating_add(self.rest.individuals.capacity().saturating_mul(4));
+        for &k in added {
+            poll(limits)?;
+            if !super::logical(k) {
+                continue;
+            }
+            let Some(next) = ordinal.checked_add(1) else {
+                return Ok(None);
+            };
+            ordinal = next;
+            let (mut held, mut ind_held) = (true, true);
+            let exact = self.individuals_exact;
+            let counts = &mut self.individuals;
+            let found = each_entity(
+                k,
+                it,
+                limits,
+                &mut |id| {
+                    let id = id as usize;
+                    if stamps[id] == ordinal {
+                        return;
+                    }
+                    stamps[id] = ordinal;
+                    match self.mentions.get_mut(id) {
+                        Some(c) => *c += 1,
+                        None => held = false,
+                    }
+                },
+                Some(&mut |id| {
+                    named = true;
+                    match counts
+                        .get_mut(id as usize)
+                        .filter(|_| exact)
+                        .and_then(|c| c.checked_add(1).map(|n| (c, n)))
+                    {
+                        Some((c, n)) => *c = n,
+                        None => ind_held = false,
+                    }
+                }),
+            )?;
+            if !found || !held || !ind_held {
+                return Ok(None);
+            }
+        }
+        Ok(Some(named))
+    }
+
+    /// Whether the retained state currently holds any role chain axioms.
+    pub fn has_chains(&self) -> bool {
+        !self.rest.chains.is_empty()
+    }
+
+    /// Whether the retained state currently holds any object property range axioms.
+    pub fn has_ranges(&self) -> bool {
+        !self.rest.ranges.is_empty()
+    }
+
+    /// An upper bound of the bytes that [`RetainedNorm::apply_additive`] allocates for a
+    /// purely additive EL+ edit whose added axioms normalize to `new` (which may include
+    /// role inclusions, role chains, reflexive roles, object property ranges, and keys).
+    pub fn apply_additive_bound(&self, new: &Axioms, classes: usize, individuals: usize) -> usize {
+        use super::index::{Key, Role};
+        let empty = Axioms::default();
+        let base = self.apply_bound(&empty, new, classes, individuals);
+        let role_subs = vec_growth(
+            self.rest.role_subs.len(),
+            self.rest.role_subs.capacity(),
+            new.role_subs.len(),
+            std::mem::size_of::<(Role, Role)>(),
+        );
+        let chains = vec_growth(
+            self.rest.chains.len(),
+            self.rest.chains.capacity(),
+            new.chains.len(),
+            std::mem::size_of::<(Vec<Role>, Role)>(),
+        )
+        .saturating_add(
+            new.chains
+                .iter()
+                .map(|(c, _)| c.len().saturating_mul(std::mem::size_of::<Role>()))
+                .fold(0usize, usize::saturating_add),
+        );
+        let reflexive = vec_growth(
+            self.rest.reflexive.len(),
+            self.rest.reflexive.capacity(),
+            new.reflexive.len(),
+            std::mem::size_of::<Role>(),
+        );
+        let ranges = vec_growth(
+            self.rest.ranges.len(),
+            self.rest.ranges.capacity(),
+            new.ranges.len(),
+            std::mem::size_of::<(Role, Ex)>(),
+        );
+        let keys = vec_growth(
+            self.rest.keys.len(),
+            self.rest.keys.capacity(),
+            new.keys.len(),
+            std::mem::size_of::<Key>(),
+        )
+        .saturating_add(
+            new.keys
+                .iter()
+                .map(|k| {
+                    k.objects
+                        .len()
+                        .saturating_add(k.data.len())
+                        .saturating_mul(std::mem::size_of::<Role>())
+                })
+                .fold(0usize, usize::saturating_add),
+        );
+        base.saturating_add(role_subs)
+            .saturating_add(chains)
+            .saturating_add(reflexive)
+            .saturating_add(ranges)
+            .saturating_add(keys)
+    }
+
+    /// Applies a purely additive EL+ edit (including role inclusions, role chains,
+    /// reflexive roles, object property ranges, and keys) onto this retained state.
+    /// Returns `Ok(Some(named_individual))` on success or `Ok(None)` if the state cannot
+    /// absorb the edit cleanly.
+    pub fn apply_additive(
+        &mut self,
+        new: &Axioms,
+        added: &[&AxiomKind],
+        it: &Interner,
+        limits: &Limits,
+    ) -> Result<Option<bool>, Error> {
+        debug_assert!(additive_el_only(new));
+        let mut named = false;
+        let mut stamps = vec![0u32; it.classes.len()];
+        let mut ordinal = 0u32;
+        for (i, &pair) in new.subs.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            match self.subs.get_mut(&pair) {
+                Some(c) => *c += 1,
+                None => {
+                    self.subs.insert(pair, 1);
+                }
+            }
+            self.sub_count += 1;
+        }
+        self.disjoint.reserve(new.disjoint.len());
+        let mut work = 0usize;
+        for d in &new.disjoint {
+            self.disjoint_elems += d.len();
+            self.disjoint.push(copy_set(d, &mut work, limits)?);
+        }
+        self.declared.extend(new.classes.iter().copied());
+        if self.mentions.len() < it.classes.len() {
+            self.mentions.resize(it.classes.len(), 0);
+        }
+        if self.individuals.len() < it.individuals.len() {
+            self.individuals.resize(it.individuals.len(), 0);
+        }
+        self.rest.individuals.extend_from_slice(&new.individuals);
+        self.rest.role_subs.extend_from_slice(&new.role_subs);
+        self.rest.chains.reserve(new.chains.len());
+        for (i, (chain, sup)) in new.chains.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            self.rest.chains.push((chain.clone(), *sup));
+        }
+        self.rest.reflexive.extend_from_slice(&new.reflexive);
+        self.rest.ranges.extend_from_slice(&new.ranges);
+        self.rest.keys.reserve(new.keys.len());
+        for (i, k) in new.keys.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            self.rest.keys.push(k.clone());
+        }
+        self.rest_bytes = self.rest.bytes();
         for &k in added {
             poll(limits)?;
             if !super::logical(k) {
