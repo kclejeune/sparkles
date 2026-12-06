@@ -1,7 +1,8 @@
-use super::{Mode, ReadOptions, cmp_key_display, read, read_graph};
+use super::{Mode, ReadOptions, cmp_key_display, read, read_admitted, read_graph};
 use crate::model::*;
-use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Triple};
+use oxrdf::{BaseDirection, BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
 use oxrdfio::{RdfFormat, RdfParser};
+use std::cell::Cell;
 
 fn parse_rdfxml(xml: &str) -> Vec<Triple> {
     RdfParser::from_format(RdfFormat::RdfXml)
@@ -377,4 +378,103 @@ fn lenient_multi_pass_typing_order_and_diagnostics() {
     assert!(undeclared[2].contains("http://example.org/op"));
     assert!(undeclared[3].contains("http://example.org/p1"));
     assert!(undeclared[4].contains("http://example.org/p2"));
+}
+
+#[test]
+fn directional_literals_merge_origins_under_ord_equality() {
+    let subj = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked("http://example.org/A"));
+    let rdf_type = NamedNode::new_unchecked(crate::vocab::RDF_TYPE);
+    let owl_class = Term::NamedNode(NamedNode::new_unchecked(crate::vocab::OWL_CLASS));
+    let label = NamedNode::new_unchecked(crate::vocab::RDFS_LABEL);
+    let ltr = Term::Literal(
+        oxrdf::Literal::new_directional_language_tagged_literal("text", "en", BaseDirection::Ltr)
+            .unwrap(),
+    );
+    let rtl = Term::Literal(
+        oxrdf::Literal::new_directional_language_tagged_literal("text", "en", BaseDirection::Rtl)
+            .unwrap(),
+    );
+
+    let triples = vec![
+        Triple::new(subj.clone(), rdf_type, owl_class),
+        Triple::new(subj.clone(), label.clone(), ltr.clone()),
+        Triple::new(subj.clone(), label.clone(), rtl),
+        Triple::new(subj, label, ltr),
+    ];
+    let graph_of = vec![0, 0, 1, 2];
+
+    let ont = read(triples, graph_of, &[0], ReadOptions::default());
+    assert_eq!(ont.error_count, 0);
+
+    let label_entries: Vec<_> = ont
+        .axioms
+        .iter()
+        .filter(|(ax, _)| matches!(ax.kind, AxiomKind::AnnotationAssertion(..)))
+        .collect();
+    assert_eq!(label_entries.len(), 1, "expected a single merged map entry");
+    let origins = label_entries[0].1;
+    let graphs: Vec<u32> = origins.iter().map(|o| o.graph).collect();
+    let mains: Vec<Option<usize>> = origins.iter().map(|o| o.main).collect();
+    assert_eq!(graphs, vec![0, 1, 2]);
+    assert_eq!(mains, vec![Some(1), Some(2), Some(3)]);
+}
+
+#[test]
+fn duplicate_large_axioms_compact_across_chunk_boundary() {
+    let subj = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked("http://example.org/Big"));
+    let rdf_type = NamedNode::new_unchecked(crate::vocab::RDF_TYPE);
+    let owl_class = Term::NamedNode(NamedNode::new_unchecked(crate::vocab::OWL_CLASS));
+    let comment = NamedNode::new_unchecked(crate::vocab::RDFS_COMMENT);
+    let big_lit = Term::Literal(oxrdf::Literal::new_simple_literal("x".repeat(512 * 1024)));
+
+    let mut triples = vec![Triple::new(subj.clone(), rdf_type, owl_class)];
+    let mut graph_of = vec![0u32];
+    for g in 0..40u32 {
+        triples.push(Triple::new(subj.clone(), comment.clone(), big_lit.clone()));
+        graph_of.push(g);
+    }
+
+    let ont = read(triples, graph_of, &[0], ReadOptions::default());
+    assert_eq!(ont.error_count, 0);
+
+    let comment_entries: Vec<_> = ont
+        .axioms
+        .iter()
+        .filter(|(ax, _)| matches!(ax.kind, AxiomKind::AnnotationAssertion(..)))
+        .collect();
+    assert_eq!(comment_entries.len(), 1);
+    let graphs: Vec<u32> = comment_entries[0].1.iter().map(|o| o.graph).collect();
+    let expected: Vec<u32> = (0..40).collect();
+    assert_eq!(graphs, expected);
+}
+
+#[test]
+fn finalization_polls_admission_and_stops_on_cancellation() {
+    let rdf_type = NamedNode::new_unchecked(crate::vocab::RDF_TYPE);
+    let owl_class = Term::NamedNode(NamedNode::new_unchecked(crate::vocab::OWL_CLASS));
+    let label = NamedNode::new_unchecked(crate::vocab::RDFS_LABEL);
+
+    let mut triples = Vec::with_capacity(601);
+    let subj0 = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked("http://example.org/C0"));
+    triples.push(Triple::new(subj0, rdf_type, owl_class));
+    for i in 0..600usize {
+        let subj = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(format!(
+            "http://example.org/C{i}"
+        )));
+        let lit = Term::Literal(oxrdf::Literal::new_simple_literal(format!("label-{i}")));
+        triples.push(Triple::new(subj, label.clone(), lit));
+    }
+    let graph_of = vec![0u32; triples.len()];
+
+    let zero_polls = Cell::new(0usize);
+    let res = read_admitted(triples, graph_of, &[0], ReadOptions::default(), &|bytes| {
+        if bytes == 0 {
+            let n = zero_polls.get() + 1;
+            zero_polls.set(n);
+            return n < 2;
+        }
+        true
+    });
+    assert!(res.is_none(), "expected cancellation during finalization");
+    assert_eq!(zero_polls.get(), 2);
 }
