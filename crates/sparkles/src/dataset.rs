@@ -2118,6 +2118,21 @@ impl Transaction<'_> {
     /// `insert`, and a `b…` label that names no stored node is such a label. The labels
     /// inside a composite literal (`cdt:List`, `cdt:Map`) are linked the same way.
     pub fn insert_linked(&mut self, quad: QuadRef<'_>) -> Result<bool> {
+        self.link_term(quad.subject.into());
+        self.link_term(quad.object);
+        if let GraphNameRef::BlankNode(b) = quad.graph_name {
+            self.link_term(b.into());
+        }
+        self.insert(quad)
+    }
+
+    /// Link the blank node labels of one term as [`insert_linked`](Self::insert_linked)
+    /// links those of a quad: a `b…` label that names a stored node and that this
+    /// transaction has not used yet names that node from now on. The labels of a blank
+    /// node, of a triple term and of a composite literal are linked. A caller that
+    /// interns a quad's terms one at a time with [`intern_term`](Self::intern_term)
+    /// links every term of the quad first, as `insert_linked` does.
+    pub fn link_term(&mut self, t: oxrdf::TermRef<'_>) {
         let mut link = |b: &str| {
             if self.labels.contains_key(b) {
                 return;
@@ -2128,11 +2143,8 @@ impl Transaction<'_> {
                 self.labels.insert(b.to_string(), id);
             }
         };
-        if let oxrdf::NamedOrBlankNodeRef::BlankNode(b) = quad.subject {
-            link(b.as_str());
-        }
-        each_blank_node(quad.object, &mut |b| link(b.as_str()));
-        if let oxrdf::TermRef::Literal(l) = quad.object
+        each_blank_node(t, &mut |b| link(b.as_str()));
+        if let oxrdf::TermRef::Literal(l) = t
             && crate::sparql::cdt::is_cdt(l.datatype().as_str())
         {
             crate::sparql::cdt::relabel_literal(&l.into_owned(), &mut |b| {
@@ -2140,10 +2152,33 @@ impl Transaction<'_> {
                 b.to_string()
             });
         }
-        if let GraphNameRef::BlankNode(b) = quad.graph_name {
-            link(b.as_str());
+    }
+
+    /// The id that [`remove`](Self::remove) gives a term of a quad, or `None` when the
+    /// store has no such term, so that no quad with it can be removed. A blank node is
+    /// the node that this transaction's inserts made or linked for its label, or the
+    /// stored node its label names. Unlike [`intern_term`](Self::intern_term), nothing
+    /// is added to the vocabulary.
+    pub fn removal_id(&self, t: oxrdf::TermRef<'_>) -> Option<Id> {
+        match t {
+            oxrdf::TermRef::BlankNode(b) => self
+                .labels
+                .get(b.as_str())
+                .copied()
+                .or_else(|| crate::store::parse_bnode_label(b.as_str())),
+            oxrdf::TermRef::NamedNode(n) => self.txn.lookup_key(&crate::id::iri_key(n.as_str())),
+            t => {
+                let t = t.into_owned();
+                crate::id::inline_id(&t).or_else(|| self.txn.lookup_key(&crate::id::term_key(&t)))
+            }
         }
-        self.insert(quad)
+    }
+
+    /// Remove the quad of ids (subject, predicate, object, graph) that
+    /// [`removal_id`](Self::removal_id) or [`intern_term`](Self::intern_term) gave, or
+    /// [`Id::DEFAULT_GRAPH`]; true if it was present.
+    pub fn remove_ids(&mut self, q: [Id; 4]) -> Result<bool> {
+        self.txn.delete(q)
     }
 
     /// The stored blank node that `label` names in this transaction: the node an

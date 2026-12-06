@@ -23,9 +23,14 @@ internal const val MAX_FIND_ROWS = 4096
 
 /** What reads run on: the head snapshot, a read transaction, or a write transaction's view. */
 internal sealed interface Source {
-    fun find(pattern: ByteArray, firstRows: Int): FindResult
-    fun count(pattern: ByteArray): Long
-    fun contains(pattern: ByteArray): Boolean
+    /** `find` of the pattern in the first `len` bytes of `pattern`. */
+    fun find(pattern: ByteArray, len: Int, firstRows: Int): FindResult
+    fun count(pattern: ByteArray, len: Int): Long
+    fun contains(pattern: ByteArray, len: Int): Boolean
+
+    fun find(pattern: ByteArray, firstRows: Int): FindResult = find(pattern, pattern.size, firstRows)
+    fun count(pattern: ByteArray): Long = count(pattern, pattern.size)
+    fun contains(pattern: ByteArray): Boolean = contains(pattern, pattern.size)
 
     /** Whether each pattern of a batch matches a quad: one byte per pattern, one native call. */
     fun containsAll(patterns: ByteArray): ByteArray
@@ -42,9 +47,9 @@ internal sealed interface Source {
 
     // The head and read transactions make their small, frequent calls through JNI (SparklesJni).
     class Head(private val ds: FfiDataset) : Source {
-        override fun find(pattern: ByteArray, firstRows: Int) = ffi { SparklesJni.find(ds, pattern, firstRows) }
-        override fun count(pattern: ByteArray) = ffi { ds.count(pattern).toLong() }
-        override fun contains(pattern: ByteArray) = ffi { SparklesJni.contains(ds, pattern) }
+        override fun find(pattern: ByteArray, len: Int, firstRows: Int) = ffi { SparklesJni.find(ds, pattern, len, firstRows) }
+        override fun count(pattern: ByteArray, len: Int) = ffi { SparklesJni.count(ds, pattern, len) }
+        override fun contains(pattern: ByteArray, len: Int) = ffi { SparklesJni.contains(ds, pattern, len) }
         override fun containsAll(patterns: ByteArray) = ffi { SparklesJni.containsAll(ds, patterns) }
         override fun graphNames() = ffi { ds.graphNames() }
         override fun findAll(pattern: ByteArray) = ffi { ds.findAll(pattern) }
@@ -54,9 +59,9 @@ internal sealed interface Source {
     }
 
     class Read(private val t: FfiReadTxn) : Source {
-        override fun find(pattern: ByteArray, firstRows: Int) = ffi { SparklesJni.find(t, pattern, firstRows) }
-        override fun count(pattern: ByteArray) = ffi { t.count(pattern).toLong() }
-        override fun contains(pattern: ByteArray) = ffi { SparklesJni.contains(t, pattern) }
+        override fun find(pattern: ByteArray, len: Int, firstRows: Int) = ffi { SparklesJni.find(t, pattern, len, firstRows) }
+        override fun count(pattern: ByteArray, len: Int) = ffi { SparklesJni.count(t, pattern, len) }
+        override fun contains(pattern: ByteArray, len: Int) = ffi { SparklesJni.contains(t, pattern, len) }
         override fun containsAll(patterns: ByteArray) = ffi { SparklesJni.containsAll(t, patterns) }
         override fun graphNames() = ffi { t.graphNames() }
         override fun findAll(pattern: ByteArray) = ffi { t.findAll(pattern) }
@@ -66,9 +71,9 @@ internal sealed interface Source {
     }
 
     class Write(private val t: FfiWriteTxn) : Source {
-        override fun find(pattern: ByteArray, firstRows: Int) = ffi { t.find(pattern, firstRows.toUInt()) }
-        override fun count(pattern: ByteArray) = ffi { t.count(pattern).toLong() }
-        override fun contains(pattern: ByteArray) = ffi { t.contains(pattern) }
+        override fun find(pattern: ByteArray, len: Int, firstRows: Int) = ffi { t.find(pattern.copyOf(len), firstRows.toUInt()) }
+        override fun count(pattern: ByteArray, len: Int) = ffi { t.count(pattern.copyOf(len)).toLong() }
+        override fun contains(pattern: ByteArray, len: Int) = ffi { t.contains(pattern.copyOf(len)) }
         override fun containsAll(patterns: ByteArray) = ffi { t.containsAll(patterns) }
         override fun graphNames() = ffi { t.graphNames() }
         override fun findAll(pattern: ByteArray) = ffi { t.findAll(pattern) }

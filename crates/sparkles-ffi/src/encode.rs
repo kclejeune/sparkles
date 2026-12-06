@@ -25,9 +25,12 @@
 //! appear for the first time, then the rows as 32-bit cells that index the result's term
 //! table (0 is unbound).
 
-use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
-use rustc_hash::FxHashMap;
-use std::hash::Hash;
+use oxrdf::{
+    BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef, Term,
+    TermRef, Triple,
+};
+use rustc_hash::FxBuildHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// The version of the encoding, which the Kotlin side checks when it loads the library.
@@ -207,16 +210,85 @@ pub enum Cell<'a> {
 /// batch sends it, keyed by `K` (the term's id, or the term itself for results that have
 /// no ids). When it holds `limit` terms, the next batch restarts it.
 pub struct TermTable<K> {
-    index: FxHashMap<K, u32>,
+    index: hashbrown::HashMap<K, u32, FxBuildHasher>,
     limit: usize,
 }
 
 impl<K: Hash + Eq> TermTable<K> {
     pub fn new(limit: usize) -> TermTable<K> {
         TermTable {
-            index: FxHashMap::default(),
+            index: hashbrown::HashMap::default(),
             limit: limit.max(1),
         }
+    }
+}
+
+/// The key of a term of a graph result, `None` for the default graph. It hashes as its
+/// borrowed form [`GraphProbe`] does, so a table is probed without a copy of the term.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphKey(pub Option<Term>);
+
+/// A borrowed [`GraphKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphProbe<'a>(pub Option<TermRef<'a>>);
+
+fn hash_named_or_blank<H: Hasher>(n: NamedOrBlankNodeRef<'_>, h: &mut H) {
+    match n {
+        NamedOrBlankNodeRef::NamedNode(n) => {
+            h.write_u8(0);
+            n.as_str().hash(h);
+        }
+        NamedOrBlankNodeRef::BlankNode(b) => {
+            h.write_u8(1);
+            b.as_str().hash(h);
+        }
+    }
+}
+
+/// A hash of a term that depends only on what the term is, the same for a term and its
+/// borrowed form.
+fn hash_term_ref<H: Hasher>(t: TermRef<'_>, h: &mut H) {
+    match t {
+        TermRef::NamedNode(n) => hash_named_or_blank(n.into(), h),
+        TermRef::BlankNode(b) => hash_named_or_blank(b.into(), h),
+        TermRef::Literal(l) => {
+            h.write_u8(2);
+            l.value().hash(h);
+            l.datatype().as_str().hash(h);
+            l.language().hash(h);
+            h.write_u8(match l.direction() {
+                None => 0,
+                Some(BaseDirection::Ltr) => 1,
+                Some(BaseDirection::Rtl) => 2,
+            });
+        }
+        TermRef::Triple(tr) => {
+            h.write_u8(3);
+            hash_named_or_blank(tr.subject.as_ref(), h);
+            tr.predicate.as_str().hash(h);
+            hash_term_ref(tr.object.as_ref(), h);
+        }
+    }
+}
+
+impl Hash for GraphProbe<'_> {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        match self.0 {
+            None => h.write_u8(0xff),
+            Some(t) => hash_term_ref(t, h),
+        }
+    }
+}
+
+impl Hash for GraphKey {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        GraphProbe(self.0.as_ref().map(Term::as_ref)).hash(h)
+    }
+}
+
+impl hashbrown::Equivalent<GraphKey> for GraphProbe<'_> {
+    fn equivalent(&self, key: &GraphKey) -> bool {
+        self.0 == key.0.as_ref().map(Term::as_ref)
     }
 }
 
@@ -318,6 +390,23 @@ impl<'t, K: Hash + Eq> RowWriter<'t, K> {
             out.extend_from_slice(&c.to_le_bytes());
         }
         out
+    }
+}
+
+impl RowWriter<'_, GraphKey> {
+    /// The cell of a borrowed term of a graph result. The table is probed with the
+    /// borrowed term, and the term is copied only the first time the table meets it.
+    pub fn term_ref_cell(
+        &mut self,
+        t: TermRef<'_>,
+        label: &dyn Fn(&str) -> Option<Arc<str>>,
+    ) -> u32 {
+        if let Some(i) = self.table.index.get(&GraphProbe(Some(t))) {
+            return i + 1;
+        }
+        let term = t.into_owned();
+        write_term(&mut self.terms, &term, label);
+        self.add(GraphKey(Some(term)))
     }
 }
 

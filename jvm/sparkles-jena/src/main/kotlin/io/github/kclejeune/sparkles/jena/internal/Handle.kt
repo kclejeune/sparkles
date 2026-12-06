@@ -11,6 +11,7 @@ import io.github.kclejeune.sparkles.jena.internal.ffi.FfiDataset
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiReadTxn
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiWriteTxn
 import io.github.kclejeune.sparkles.jena.internal.ffi.Receipt
+import io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni
 import org.apache.jena.query.ReadWrite
 import org.apache.jena.query.TxnType
 import java.time.Instant
@@ -165,11 +166,14 @@ internal class TxnState(val handle: Handle, val type: TxnType) {
     fun flush() {
         if (ops == 0) return
         val writer = checkNotNull(this.writer)
-        val bytes = writer.buf.toByteArray()
-        writer.reset()
-        ops = 0
-        val w = writeOrThrow()
-        ffi { w.apply(bytes) }
+        try {
+            val w = writeOrThrow()
+            // the batch passes as the writer's own array, which is reused once the call returns
+            ffi { SparklesJni.apply(w, writer.buf.array, writer.buf.size) }
+        } finally {
+            writer.reset()
+            ops = 0
+        }
     }
 
     /** Free the native objects. */

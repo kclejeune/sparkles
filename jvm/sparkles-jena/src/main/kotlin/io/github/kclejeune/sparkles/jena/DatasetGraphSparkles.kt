@@ -12,6 +12,7 @@ import io.github.kclejeune.sparkles.jena.internal.TxnState
 import io.github.kclejeune.sparkles.jena.internal.FIRST_FIND_ROWS
 import io.github.kclejeune.sparkles.jena.internal.decodeColumn
 import io.github.kclejeune.sparkles.jena.internal.encodePattern
+import io.github.kclejeune.sparkles.jena.internal.withPattern
 import io.github.kclejeune.sparkles.jena.internal.ffi
 import io.github.kclejeune.sparkles.jena.internal.ffi.QueryOpts
 import io.github.kclejeune.sparkles.jena.internal.toInfo
@@ -92,11 +93,14 @@ public class DatasetGraphSparkles internal constructor(
 
     internal fun findQuads(g: Node?, s: Node?, p: Node?, o: Node?, namedOnly: Boolean): QuadIter {
         val src = source()
-        val first = src.find(encodePattern(g, s, p, o), FIRST_FIND_ROWS)
+        val first = withPattern(g, s, p, o) { b, n -> src.find(b, n, FIRST_FIND_ROWS) }
         return QuadIter(first, txn(), g != null && Quad.isUnionGraph(g), namedOnly)
     }
 
-    internal fun countQuads(g: Node?, s: Node?, p: Node?, o: Node?): Long = source().count(encodePattern(g, s, p, o))
+    internal fun countQuads(g: Node?, s: Node?, p: Node?, o: Node?): Long {
+        val src = source()
+        return withPattern(g, s, p, o) { b, n -> src.count(b, n) }
+    }
 
     override fun find(g: Node?, s: Node?, p: Node?, o: Node?): MutableIterator<Quad> =
         findQuads(g, s, p, o, namedOnly = false)
@@ -109,7 +113,7 @@ public class DatasetGraphSparkles internal constructor(
     override fun findInAnyNamedGraphs(s: Node?, p: Node?, o: Node?): MutableIterator<Quad> = findQuads(null, s, p, o, namedOnly = true)
 
     override fun contains(g: Node?, s: Node?, p: Node?, o: Node?): Boolean =
-        source().contains(encodePattern(g, s, p, o))
+        source().let { src -> withPattern(g, s, p, o) { b, n -> src.contains(b, n) } }
 
     override fun contains(quad: Quad): Boolean = contains(quad.graph, quad.subject, quad.predicate, quad.`object`)
 

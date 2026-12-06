@@ -175,17 +175,14 @@ public class SparklesPreparedQuery internal constructor(
         try {
             val exec = executeInitial(query, FIRST_ROWS.toUInt())
             val vars = exec.variables.map { Var.alloc(it) }.toTypedArray()
+            val index = BindingSparkles.indexOf(vars)
             val decoder = RowDecoder()
             val out = ArrayList<Binding>()
             fun append(raw: ByteArray) {
                 val batch = decoder.decode(raw)
+                val nodes = decoder.nodes()
                 for (r in 0 until batch.rows) {
-                    val base = r * batch.columns
-                    val rowValues = arrayOfNulls<Node>(vars.size)
-                    for (c in vars.indices) {
-                        rowValues[c] = decoder.node(batch.cells[base + c])
-                    }
-                    out.add(BindingSparkles(null, vars, rowValues))
+                    out.add(BindingSparkles(null, vars, index, nodes, batch.cells, r * batch.columns))
                 }
             }
             append(exec.batch)

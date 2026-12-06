@@ -127,6 +127,9 @@ internal class ByteBuf(initial: Int = 256) {
 
     fun toByteArray(): ByteArray = buf.copyOf(size)
 
+    /** The backing array, whose first [size] bytes are the buffer's, for the calls that take an array and a length. */
+    val array: ByteArray get() = buf
+
     fun clear() {
         size = 0
         if (buf.size > (4 shl 20)) buf = ByteArray(256)
@@ -248,6 +251,26 @@ internal fun encodePattern(g: Node?, s: Node?, p: Node?, o: Node?): ByteArray {
     return w.buf.toByteArray()
 }
 
+/** Each thread's writer of the pattern of a `contains`, `count` or `find`. */
+private val PATTERN: ThreadLocal<TermWriter> = ThreadLocal.withInitial { TermWriter(ByteBuf(128), repeats = false) }
+
+/**
+ * Encode one quad pattern as [encodePattern] does into this thread's pattern buffer, and
+ * pass its array and length to `call`, which must be done with them before it returns.
+ * The calls through JNI then read the pattern without a copy on the Kotlin side.
+ */
+internal inline fun <R> withPattern(g: Node?, s: Node?, p: Node?, o: Node?, call: (ByteArray, Int) -> R): R {
+    val w = patternWriter()
+    w.graph(g)
+    w.slot(s)
+    w.slot(p)
+    w.slot(o)
+    return call(w.buf.array, w.buf.size)
+}
+
+@PublishedApi
+internal fun patternWriter(): TermWriter = PATTERN.get().also { it.reset() }
+
 /**
  * Writes the patterns of a batch of probes one after another, each as [encodePattern]
  * writes it. A term that an earlier pattern of the batch wrote is sent as a repeat.
@@ -359,17 +382,28 @@ internal class RowBatch(val rows: Int, val columns: Int, val cells: IntArray)
  * a term is decoded and allocated once per result.
  */
 internal class RowDecoder {
-    private val table = ArrayList<Node>()
+    /**
+     * The terms of the table in its first [size] slots. A slot is never written again once
+     * it holds a term: the table grows into a new array and restarts in a new array, so an
+     * array that [nodes] returned keeps the terms of every batch decoded until then.
+     */
+    private var table: Array<Node?> = EMPTY
+    private var size = 0
 
     fun decode(bytes: ByteArray): RowBatch {
         val r = ByteReader(bytes)
         val version = r.u8()
         check(version == ENCODING_VERSION) { "batch encoding $version, expected $ENCODING_VERSION" }
         val flags = r.u8()
-        if (flags and Tag.FLAG_RESTART != 0) table.clear()
         val n = r.u32()
-        table.ensureCapacity(table.size + n)
-        repeat(n) { table.add(r.term() ?: Node.ANY) }
+        if (flags and Tag.FLAG_RESTART != 0) {
+            table = if (n == 0) EMPTY else arrayOfNulls(n)
+            size = 0
+        } else if (size + n > table.size) {
+            table = table.copyOf(maxOf(size + n, table.size * 2))
+        }
+        val t = table
+        repeat(n) { t[size++] = r.term() ?: Node.ANY }
         val rows = r.u32()
         val cols = r.u16()
         val cells = IntArray(rows * cols)
@@ -377,6 +411,16 @@ internal class RowDecoder {
         return RowBatch(rows, cols, cells)
     }
 
+    /**
+     * The terms that the cells of the batches decoded so far name, by cell minus one. The
+     * array keeps them after later batches, so a row can resolve its cells when it is read.
+     */
+    fun nodes(): Array<Node?> = table
+
     /** The node of a cell, or `null` for an unbound one. */
     fun node(cell: Int): Node? = if (cell == 0) null else table[cell - 1]
+
+    private companion object {
+        val EMPTY: Array<Node?> = arrayOfNulls(0)
+    }
 }

@@ -3,6 +3,7 @@ package io.github.kclejeune.sparkles.jena
 import io.github.kclejeune.sparkles.jena.internal.Tag
 import io.github.kclejeune.sparkles.jena.internal.TermWriter
 import io.github.kclejeune.sparkles.jena.internal.ffi
+import io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiWriteTxn
 import io.github.kclejeune.sparkles.jena.internal.toReceipt
 import org.apache.jena.graph.Node
@@ -78,11 +79,14 @@ public class SparklesBulkSink internal constructor(internal val dsg: DatasetGrap
 
     private fun flushPending() {
         if (ops == 0) return
-        val bytes = writer.buf.toByteArray()
-        writer.reset()
-        ops = 0
-        val w = txn()
-        ffi { w.apply(bytes) }
+        try {
+            val w = txn()
+            // the batch passes as the writer's own array, which is reused once the call returns
+            ffi { SparklesJni.apply(w, writer.buf.array, writer.buf.size) }
+        } finally {
+            writer.reset()
+            ops = 0
+        }
     }
 
     override fun base(base: String?) {}

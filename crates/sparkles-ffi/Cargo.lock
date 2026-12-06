@@ -3269,6 +3269,7 @@ dependencies = [
 name = "sparkles-ffi"
 version = "0.1.0"
 dependencies = [
+ "hashbrown 0.16.1",
  "jni-sys",
  "nix",
  "oxrdf",
