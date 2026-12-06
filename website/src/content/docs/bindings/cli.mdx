@@ -1,0 +1,55 @@
+---
+title: CLI
+description: The sparkles binary bundles the server, TDB2-style database commands and Jena-compatible file and protocol tools.
+sidebar:
+  order: 5
+---
+
+The single `sparkles` binary ships the HTTP server, TDB2-style database commands and Jena-compatible file tools. `sparkles --help` groups commands by task, and `sparkles help COMMAND` prints a command's arguments.
+
+## Database commands
+
+Database commands work on a local directory with `--loc`. A running server locks the databases it holds, so those commands go through HTTP or take `--server URL --dataset NAME` where they support it.
+
+```sh
+sparkles load    --loc db data/*.ttl.gz          # parallel bulk load (tdb2.tdbloader)
+sparkles query   --loc db 'SELECT ...'           # --results text|json|xml|csv|tsv, --explain, --time
+sparkles query   --data file.ttl --query q.rq    # query files in memory (arq --data)
+sparkles update  --loc db 'INSERT DATA {...}'
+sparkles patch   --loc db changes.rdfp           # apply RDF Patch files, one commit per file
+sparkles compact --loc db                        # merge updates into a new generation
+sparkles dump    --loc db --out dump.nq.zst      # compression and syntax from the extension
+sparkles check   --loc db                        # read-only integrity audit
+```
+
+Other database commands cover `stats`, `log`, `diff`, `snapshot`, `branch`, `merge`, `clone`, `backup`, `repo`, `infer`, `shacl`, `shex`, `schema`, `queries`, `views`, `graphql`, `index`, `quota` and `ontology`.
+
+## Jena tool equivalents
+
+| Jena tool | Sparkles command |
+|---|---|
+| `tdb2.tdbloader`, `tdb2.tdbquery`, `tdb2.tdbdump` | `sparkles load`, `query`, `dump` |
+| `riot` | `sparkles convert` streams, validates, counts and converts RDF with exact error positions. |
+| `qparse`, `uparse` | `sparkles qparse` and `uparse` format queries and print algebra or physical plans. |
+| `rdfdiff` | `sparkles compare` tests graph isomorphism with RDFC-1.0. |
+| `rsparql`, `rupdate`, `rset` | Talk to any SPARQL 1.1 endpoint and convert result formats. |
+| `infer`, `shacl`, `shex` | `sparkles infer`, `shacl validate` and `shex validate`. |
+| `rdfpatch`, `iri`, `langtag` | Inspect RDF Patch files, IRIs and language tags. |
+
+## Formatting, linting and editors
+
+```sh
+sparkles fmt query.rq                 # format SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, SHACLC
+sparkles lint --fix queries/          # nineteen rules, applying the safe fixes
+sparkles lsp                          # the language server over stdio
+```
+
+The formatter preserves comments and verifies that its output parses to the same algebra or dataset. The language server provides formatting, live diagnostics, prefix completion and quick fixes in Neovim, Helix, Emacs and VS Code.
+
+## Talking to a server
+
+`sparkles auth login` saves credentials for a server, and commands such as `update`, `views`, `branch` and `settings` then accept `--server URL --dataset NAME`. The `SPARKLES_SERVER` environment variable supplies a default server URL.
+
+## Shell completions and manual pages
+
+`sparkles completions` generates completions for bash, zsh, fish, elvish and PowerShell, and `sparkles man` generates a manual page for every subcommand. Exit statuses are stable for scripts, and `query`, `update`, `check` and `map` have a compatibility suite for their machine output.

@@ -1,0 +1,34 @@
+---
+title: Bindings and clients
+description: The Sparkles engine in process from Rust, Python, the JVM and Node.js, plus HTTP clients for Rust and TypeScript and the sparkles CLI.
+sidebar:
+  order: 3
+  group:
+    label: Bindings & Clients
+    icon: ph:code
+---
+
+All four embedded bindings run the same Rust storage and query engine in process, with the planner, budgets, write guards, history and reasoning that the server uses. A query plans and answers the same way whether it arrives over HTTP or through a library call. None of the packages is published to a registry, and each builds from the repository.
+
+| Surface | Package | Highlights |
+|---|---|---|
+| [Rust](/bindings/rust/) | `sparkles` crate | `Dataset` and `Catalog` handles, a Jena-style query builder, registered functions and full administration. |
+| [Python](/bindings/python/) | `sparkles` wheel | abi3 wheels for CPython 3.10 and later, an `rdflib` store plugin, async cursors and released GIL. |
+| [JVM and Jena](/bindings/jvm/) | `sparkles-jena` | A Jena `DatasetGraph` that runs Jena's `Model`, RIOT, `Txn` and `QueryExecution` code. |
+| [Node.js and TypeScript](/bindings/nodejs/) | `@sparkles-rdf/engine`, `@sparkles-rdf/client` | RDF/JS terms, async iterators, transactions and a Comunica source. |
+| [CLI](/bindings/cli/) | `sparkles` binary | TDB2-style database commands and Jena-compatible file tools. |
+
+## Shared capabilities
+
+- **Batched membership.** Every binding tests many quads against one snapshot in a single call, returning answers in input order.
+- **Snapshot-owning cursors.** Rust, Python and Node.js stream `SELECT` and graph results from a snapshot that stays consistent while the cursor lives, and the JVM pulls `SELECT` batches.
+- **Ontology handles.** Python, Node.js and the JVM expose OWL 2 summaries, axiom listings, profile checks, edits and commit diffs.
+- **Mappings.** Stored R2RML, RML and YARRRML mappings run from the Rust, JVM and Node.js libraries with the same write options as the server.
+
+## Process locking
+
+A persistent database directory holds `sparkles.lock` while any handle to it is open, as TDB2 holds `tdb.lock`. A running server therefore locks the datasets it serves. Release every handle, including branch handles, before reopening a directory from another process.
+
+## HTTP clients
+
+The Rust client (`crates/sparkles-client`) and the TypeScript client (`@sparkles-rdf/client`) speak the SPARQL 1.1 and Graph Store protocols to Sparkles, Fuseki, QLever, Oxigraph or Wikidata. Against a Sparkles server they add point-in-time reads, stored queries, commits, branches and typed administration.

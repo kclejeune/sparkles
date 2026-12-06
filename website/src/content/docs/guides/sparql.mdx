@@ -1,0 +1,88 @@
+---
+title: SPARQL and querying
+description: SPARQL 1.2 queries and updates in Sparkles, including Jena ARQ extensions, federation, aggregate error modes, streaming execution and query plans.
+sidebar:
+  order: 1
+  label: SPARQL & querying
+---
+
+Sparkles evaluates SPARQL 1.1 and 1.2 queries and updates over its compressed quad indexes. It adds selected Apache Jena ARQ extensions, federated `SERVICE` calls, automatic streaming with disk spill, and query plans that show where time went.
+
+## Standards conformance
+
+Sparkles runs the W3C and community suites in its own harness, and the query evaluation tests also pass under streaming execution. A test-only reference evaluator that interprets the parsed algebra directly answers every SPARQL evaluation test, and seeded differential queries compare optimized plans against it.
+
+| Standard | Coverage |
+|---|---|
+| SPARQL 1.0 | All 482 W3C tests pass. |
+| SPARQL 1.1 Query | All 328 W3C tests pass. |
+| SPARQL 1.1 Update | All 157 W3C tests pass. |
+| SPARQL 1.2 | All 269 tests pass. |
+| Jena SPARQL-CDTs | All 655 tests of Jena's composite datatype suite pass. |
+| SHACL Core and SHACL-SPARQL | All 98 Core tests and all 20 SPARQL tests pass. |
+| ShEx 2.2 | All syntax, structure and representation tests pass, along with 99.9% of validation tests. |
+| GeoSPARQL 1.1 | 37 of Oxigraph's 44 tests pass, and the remaining 7 are documented with reasons. |
+| Apache Jena | Jena's contract tests pass on `sparkles-jena`, and Jena's HTTP clients run against the server. |
+
+## The query language
+
+Query evaluation covers basic graph patterns, `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, `BIND`, `VALUES`, subqueries, `GROUP BY` with aggregates, `ORDER BY`, `DISTINCT`, `LIMIT`, `OFFSET`, `EXISTS` and property paths. Updates cover `INSERT DATA`, `DELETE DATA`, `DELETE/INSERT WHERE`, `LOAD`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `COPY` and `MOVE`.
+
+RDF 1.2 and SPARQL 1.2 work across every syntax. Triple terms, reifiers, annotations, base-direction literals such as `"x"@en--rtl`, and the functions `TRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `hasLANG`, `hasLANGDIR` and `STRLANGDIR` are all supported.
+
+```sparql
+PREFIX ex: <http://example.org/>
+SELECT ?who ?source WHERE {
+  ?who ex:worksFor ex:acme {| ex:source ?source |} .
+}
+```
+
+Solutions serialize as JSON, XML, CSV, TSV and SPARQL Results Thrift. Graphs serialize as Turtle, N-Triples, N-Quads, TriG, JSON-LD, RDF/XML, TriX, RDF Thrift, RDF Protobuf and RDF/JSON.
+
+## Jena ARQ extensions
+
+ARQ's syntax extensions are enabled by default. `LATERAL`, `LET`, path ranges such as `p{n,m}`, and `CONSTRUCT` templates with `GRAPH` blocks behave as in ARQ. The function library includes the SPARQL 1.1 built-ins, XSD casts and ARQ's `fn:`, `afn:` and `math:` libraries, and the statistical aggregates `MEDIAN`, `MODE`, `STDEV` and `VARIANCE` match ARQ's results and errors. Composite datatypes `cdt:List` and `cdt:Map` follow Jena 5 and 6, including `FOLD` and `UNFOLD`, and the RDF collection and container property functions such as `list:member` and `apf:strSplit` are available.
+
+`DESCRIBE` defaults to a W3C concise bounded description extended with the reifiers of described triples, and the `scbd` and `outgoing` modes are selectable per dataset or per query.
+
+## Aggregate error modes
+
+SPARQL allows different answers when an argument to `MIN`, `MAX`, `AVG` or `GROUP_CONCAT` evaluates to an error, such as a variable left unbound by `OPTIONAL`. Every query runs under one of three modes, and `jena` is the default.
+
+| Mode | Behaviour |
+|---|---|
+| `jena` | Matches Apache Jena ARQ on unbound values, type errors and empty groups. |
+| `sparkles` | Bound values decide `MIN` and `MAX`, so unbound inputs are skipped. |
+| `spec` | Follows the literal SPARQL algebra, where errors order before values. |
+
+The HTTP parameter `aggregate-errors`, the CLI flag `--aggregate-errors` and an option in every binding select the mode per request, and a dataset setting supplies the default.
+
+## Federated queries
+
+`SERVICE` and `SERVICE SILENT` run through the server's outbound network policy, which enforces host allowlists, DNS pinning, validated redirects, timeouts and response size ceilings. By default the server permits only public destinations. Jena's service enhancer options are supported, including `loop:` for one request per input solution, `bulk+n:` for batched requests, `cache:` for a caller-isolated result cache, and `urn:x-arq:self` for the local dataset.
+
+## Planning and execution
+
+The planner uses index counts, characteristic sets and sampled filter selectivity to order joins with dynamic programming, then picks merge, hash or index joins over columns of IDs. A query compiles to one plan shape whatever its execution mode.
+
+- **Automatic execution** is the default over HTTP, in the CLI, in Node.js and on the JVM. It streams scans estimated at 1,000 rows or more, large groupings and memory-heavy plans through cursors, and runs smaller plans eagerly.
+- **Early stops** let `ASK` and `LIMIT` without `ORDER BY` pull batches and stop once enough rows exist.
+- **Disk spill**, on by default in the server, lets sorts, groupings, `DISTINCT` and hash joins that outgrow their memory share write the excess to disk. `--spill encrypted` seals every spill frame with AES-256-GCM.
+
+[Query planner and execution](/internals/query-engine/) describes the engine in more depth.
+
+## Explaining queries
+
+Every plan node carries an ID and a path, with the same shape in estimated, eager and streamed plans. `POST /{ds}/sparql/explain` inspects an estimated plan or a read-only run and reports the slowest operator, cardinality misestimates, join blowups, late filters, large sorts and budget pressure without calling a language model.
+
+```sh
+sparkles query --loc db --explain 'SELECT ?s WHERE { ?s a <http://example.org/Book> }'
+```
+
+## Formatting, linting and editors
+
+`sparkles fmt` formats SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD and SHACL Compact Syntax and checks that the output parses to the same algebra or dataset. `sparkles lint` applies nineteen rules, such as unused prefixes, unbound variables and cartesian products, with safe fixes. `sparkles lsp` speaks the Language Server Protocol for Neovim, Helix, Emacs and VS Code.
+
+## Known gaps
+
+JavaScript functions, Java plugins and some ARQ extensions are unsupported, and there is no general server plugin interface. The [querying guide](https://github.com/kclejeune/sparkles/blob/main/docs/querying/README.md#known-gaps) lists the remaining limits.

@@ -1,0 +1,62 @@
+---
+title: Loading and updating data
+description: Bulk loads, SPARQL Update, Graph Store writes, CSV and CSVW imports, R2RML and RML mappings, RDF Patch and write previews.
+sidebar:
+  order: 2
+  label: Loading & updating data
+---
+
+Every write in Sparkles meets one transaction boundary, whether it arrives as a bulk load, a SPARQL Update, a Graph Store request, an upload, an RDF Patch or a mapping run. Each successful write is a durable, numbered commit.
+
+## Bulk loading
+
+The parallel bulk loader reads Turtle, N-Triples, N-Quads, TriG, RDF/XML and JSON-LD, raw or compressed with gzip, xz, bzip2, zstd, brotli or LZ4. `sparkles load` and the library loaders also read Jena's TriX, RDF Thrift, RDF Protobuf and RDF/JSON. The loader streams or buffers automatically and falls back to external sorting when the input exceeds its memory budget.
+
+```sh
+sparkles load --loc db data/*.ttl.gz          # parallel bulk load, like tdb2.tdbloader
+sparkles load --loc db data.trix data.rt      # TriX and Jena's binary syntaxes
+```
+
+Loads, graph replacements, single-operation SPARQL `LOAD` requests, bulk inserts and RDF Patches share one threshold of 250,000 quads by default. Writes above it rebuild a generation and switch to it atomically, and smaller writes go through the write-ahead log. On a server, `POST /{ds}/upload` and the Graph Store Protocol accept the same formats.
+
+## SPARQL Update and Graph Store writes
+
+SPARQL Update runs locally with `sparkles update --loc DIR`, remotely with `--server URL --dataset NAME`, and over HTTP at `/{ds}/update`. Graph Store `PUT`, `POST` and `DELETE` write whole graphs, and a transactional `PUT` records only the net changed quads.
+
+Graph Store `GET` and `HEAD` return commit-based ETags. `If-Match` on a write checks the head under the writer lock and answers `412` on a mismatch, so clients can update optimistically.
+
+## Previewing a write
+
+`dryRun=true`, the `Sparkles-Dry-Run: true` header or `sparkles update --dry-run` runs an update, a Graph Store write or an upload up to the commit and rolls it back. The report lists the projected commit number, per-graph net counts, the changed quads, validation results and quota impact, without consuming a commit number.
+
+```sh
+sparkles update --loc db --dry-run 'DELETE WHERE { ?s <http://example.org/status> "draft" }'
+```
+
+## CSV, TSV and CSVW
+
+`sparkles load`, `sparkles csv`, `POST /{ds}/upload` and the web UI's upload form import CSV and TSV streams. Three mapping styles are available: default row-key mappings, W3C CSVW metadata with datatypes, formats, nulls and key checks, or Tarql-style `CONSTRUCT` templates.
+
+```sh
+sparkles load --loc db people.csv --base http://example.org/p/ --key id
+sparkles csv mapping people.csv --base http://example.org/p/ --key id > people.csv-metadata.json
+sparkles load --loc db people.csv --mapping people.csv-metadata.json
+```
+
+## R2RML, RML and YARRRML
+
+`sparkles map` runs R2RML, RML and YARRRML mappings over CSV, TSV, JSON, JSON Lines, Parquet and SQLite sources. `sparkles map render` writes RDF without opening a store, and `sparkles map apply` runs a stored mapping against a local store or a server dataset. Joins within one SQLite database run as a single SQL statement, and cross-source joins use budgeted hash tables. Stored mappings are versioned per dataset and can rerun in replace mode to commit only net changes.
+
+All W3C R2RML test cases pass on SQLite except three, and all CSV and JSON RML-Core cases pass except one.
+
+## RDF Patch
+
+Text and binary RDF Patches apply atomically as one commit through `POST /{ds}/patch`, `sparkles patch` and the library's `apply_patch`. `TA` aborts the whole patch, and a `prev` header enforces optimistic concurrency against the current head. Commit diffs and the change feed export the same formats, so one dataset's changes can be replayed against another.
+
+## Transactions and durability
+
+Readers see consistent MVCC snapshots while one writer serializes commits into a checksummed write-ahead log. A commit is acknowledged only after its fence makes the log records durable. Concurrent writers share a fence through group commit by default, which raises throughput without acknowledging unsynchronized writes. [Durability and replication](/internals/durability/) covers the commit path in detail.
+
+## Quotas
+
+`--max-dataset-mb` sets a default disk quota for persistent datasets, and `/$/quota/{ds}` or `sparkles quota` overrides it per dataset. A dataset and its branches share one quota. Writes that would exceed it fail with `507` before committing, while reads and deletes stay allowed.

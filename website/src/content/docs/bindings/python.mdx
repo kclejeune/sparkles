@@ -1,0 +1,59 @@
+---
+title: Python
+description: The sparkles Python package embeds the engine with a pyoxigraph-style API plus transactions, history, reasoning, validation, async cursors and an rdflib store plugin.
+sidebar:
+  order: 2
+---
+
+The `sparkles` Python package embeds the same engine through PyO3. It builds into an abi3 wheel that works on CPython 3.10 and later, on Linux and macOS. Calls release the GIL and honour `Ctrl-C`.
+
+```sh
+mise run py:build                      # target/wheels/sparkles_rdf-*.whl
+pip install target/wheels/sparkles_rdf-*.whl
+pip install ./crates/sparkles-py       # or build from source with pip, which needs Rust
+```
+
+The type stubs in `crates/sparkles-py/python/sparkles/_sparkles.pyi` are the API reference, and editors and type checkers read them.
+
+## Datasets, loading and queries
+
+```python
+from sparkles import Dataset, NamedNode
+
+ds = Dataset()                                     # in memory
+ds = Dataset("mydb")                               # a database directory, locked while open
+ds.load(path="data.ttl.gz")                        # format and compression from the name
+ds.load(path="people.csv", base_iri="http://ex.org/p/", key="id")
+
+rows = ds.query("""
+    PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+    SELECT ?person ?name WHERE { ?person foaf:name ?name } ORDER BY ?name""")
+for row in rows:
+    print(row["name"], row.as_dict())
+
+ds.ask("ASK { ?s ?p ?o }")                         # True or False
+ds.update("INSERT DATA { <http://ex.org/a> <http://ex.org/p> 1 }").inserted   # 1
+ds.select(query).serialize("results.srj")          # json, xml, csv or tsv results
+```
+
+Query methods take `bindings` for pre-bound variables, `default_graph` and `named_graphs`, `include_inferred`, a `timeout` in seconds, the budgets `max_rows`, `max_memory_bytes` and `max_rows_produced`, a `cancel` token and `at` for a past state. A query past a budget raises `BudgetExceededError`.
+
+## Transactions and history
+
+Transactions group reads and writes into one commit, and the history handles read past states, pin snapshots and clone datasets. `apply_patch` applies an RDF Patch in one commit and reports the counts that took effect.
+
+## Async API
+
+`sparkles.aio` provides async queries, bounded cursors and transactions for `asyncio` applications, with cursors that own their snapshot.
+
+## rdflib
+
+The package registers an `rdflib` store plugin, so `rdflib.Dataset` and `rdflib.Graph` code reads and writes a Sparkles database, and terms convert to and from `rdflib` terms.
+
+## Search, reasoning and validation
+
+Handles on `Dataset` manage full-text, vector and spatial indexes, materialized reasoning, write-time validation, ontology operations and graph algorithms, with the same options as the server's admin API.
+
+## Known differences
+
+Python has no remote HTTP client, so code that talks to a server uses the SPARQL protocol through another library or the TypeScript or Rust clients. Small value lookups cross the native boundary per call, which [Benchmarks](/benchmarks/results/#where-sparkles-loses) records as a measured cost against `pyoxigraph`.

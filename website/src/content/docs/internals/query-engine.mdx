@@ -1,0 +1,54 @@
+---
+title: Query planner and execution
+description: How Sparkles parses SPARQL, plans joins with statistics and dynamic programming, and executes plans eagerly over columnar ID tables or through streaming cursors with disk spill.
+sidebar:
+  order: 2
+  label: Query planner & execution
+---
+
+A query passes through the `spargebra` parser into SPARQL algebra, and Sparkles then chooses physical operators with its own statistics and cost model. The plan runs either eagerly over materialized columnar tables or through resumable cursors, against one snapshot filtered by the caller's access view.
+
+```text
+SPARQL + options ─► spargebra algebra ─┐
+head / historical / branch snapshot ─► graph restrictions + triple mask + inference view
+                                       └─► planner: rewrites, estimates, join ordering
+                                            ◄─ index counts, characteristic sets, samples
+physical plan ─► eager columnar tables ─┐
+             └─► streaming cursors ─────┴─► resolve terms, serialize results
+```
+
+## Planning
+
+Dynamic programming searches connected join groups while retaining useful sort orders. A greedy plan bounds the search, and larger groups use bounded rounds or the greedy fallback, so planning work stays bounded for arbitrary join graphs. Estimates combine distinct-value counts, predicate multiplicities, characteristic sets for star, object and chain joins, and sampled filter selectivity.
+
+Algebraic rewrites push filters and `VALUES` into `UNION` branches, push `LIMIT` through projections into `SERVICE` and text search, turn equality-linked `OPTIONAL` and `FILTER` groups into keyed joins instead of cross products, and decorrelate `EXISTS` when a per-query key set is cheaper than probing per row.
+
+## Execution over IDs
+
+Execution moves columns of 64-bit IDs rather than RDF objects per row. Sorted inputs use merge and galloping joins, and other shapes use hash or index joins. Operators still preserve SPARQL duplicates, unbound-variable compatibility, graph semantics and expression errors, and every fast path has an applicability check and a generic fallback.
+
+| Where | Mechanism | Work it avoids |
+|---|---|---|
+| Storage scans | Bound-prefix scans, selective column decoding, block metadata and decoded-block caching. | Reading irrelevant blocks or decoding unused columns. |
+| Filters | Numeric and lexical ID ranges, prefix pushdown and evaluation once per distinct value. | Scanning rejected ranges and decoding the same term repeatedly. |
+| Selective joins | Batched distinct keys, clustered index seeks and galloping within blocks. | Scanning a whole predicate for a small input. |
+| Subject stars | Fused constant-predicate index joins with a sweep or probe chosen by block cost. | Repeated subject reads and intermediate join tables. |
+| Counts and groups | Metadata counts corrected for the delta, per-key run counts and incremental aggregate state. | Materializing rows only to count them. |
+| `ORDER BY` with `LIMIT` | Bounded top-k heaps and first-key screening. | Full sorts. |
+| Federation | `SERVICE` loop and bulk batching with caller-scoped caching. | Repeated network round trips. |
+
+These optimizations live in `sparkles-core`, so embedded applications get them too. Each has a switch for comparison against generic execution through `QueryOptions` or `SPARKLES_DISABLE_OPTIMIZATIONS`.
+
+## Eager tables and cursors
+
+Eager execution materializes each operator's result within the query's budgets. Cursors pull bounded batches from snapshot-owning readers, share read-only decoded columns for plain scans, and avoid materializing complete join outputs. Hash joins still retain a build side, `DISTINCT` retains seen values, and a full sort remains a barrier.
+
+Automatic execution, the default over HTTP, in the CLI, in Node.js and on the JVM, streams scans estimated at 1,000 rows or more, groupings over 20,000 input rows, memory-heavy plans and every `ASK`, and runs smaller plans eagerly. It is not a universal switch to lazy execution. With spill enabled, a cursor sort, grouping, `DISTINCT` or hash join that outgrows its memory share writes the excess to versioned, checksummed spill files, and an eager operator that outgrows memory falls back to the spilling cursor.
+
+## Caches
+
+The decoded-block cache avoids decompressing storage repeatedly, 1 GiB per dataset by default. A separate subtree-result cache reuses deterministic operator results keyed by plan, generation, commit, dataset scope and access mask, and excludes results with query-local terms, nondeterministic functions or `SERVICE`. `SERVICE` has its own cache, scoped by caller and endpoint so visible data never leaks between callers. Decoded caching and eager tables buy throughput at a memory cost, which [Benchmarks](/benchmarks/results/#memory-and-speed) quantifies.
+
+## Budgets and cancellation
+
+Every query carries memory, response-size, returned-row and produced-row budgets, a deadline and a cancellation token, and operators check them continuously. A server-wide query memory pool admits requests in arrival order. Closing an HTTP connection cancels the query, and an over-budget query fails cleanly with `507` instead of exhausting the process.

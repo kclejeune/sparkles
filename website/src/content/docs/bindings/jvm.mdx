@@ -1,0 +1,60 @@
+---
+title: JVM and Apache Jena
+description: sparkles-jena implements Jena's DatasetGraph so Java and Kotlin code written for TDB2 runs on Sparkles' planner and storage through Model, RIOT, Txn and QueryExecution.
+sidebar:
+  order: 3
+  label: JVM / Apache Jena
+---
+
+The `sparkles-jena` library embeds the engine in a JVM process behind Apache Jena's own interfaces. `SparklesDatasets.open` returns a `DatasetGraph`, and code written for TDB2 runs on it after a change to the line that opens the dataset. Queries and updates run in Sparkles' planner and executor, and a query that uses a function registered only in Java runs in ARQ instead.
+
+The library needs Java 17 or later, and its compatibility workflow tests Jena 5.6 on Java 17 and Jena 6.2 on Java 21.
+
+```sh
+mise run jvm:build            # jvm/sparkles-jena/build/libs/sparkles-jena-0.1.0.jar
+nix build .#sparkles-jena     # or the flake's package, in result/share/java
+```
+
+## Opening a dataset
+
+```java
+import io.github.kclejeune.sparkles.jena.*;
+
+try (DatasetGraphSparkles dsg = SparklesDatasets.open(Path.of("DB"))) {
+    Dataset ds = DatasetFactory.wrap(dsg);
+    dsg.loadFiles(List.of(Path.of("data.ttl.gz")));         // one bulk commit
+    Txn.executeWrite(ds, () -> ds.getDefaultModel().add(s, p, o));
+    Txn.executeRead(ds, () -> {
+        try (QueryExecution qe = QueryExecution.dataset(ds)
+                .query("SELECT ?s WHERE { ?s a <http://ex.org/T> }").build()) {
+            ResultSetFormatter.out(qe.execSelect());
+        }
+    });
+    CommitReceipt r = dsg.lastReceipt();                     // the last commit of this thread
+}
+```
+
+`SparklesDatasets.memory()` makes an in-memory dataset. Two opens of one directory in a JVM share the native dataset, and another process holding the directory makes `open` throw `SparklesDatasetLockedException`.
+
+## Transactions
+
+A dataset has many readers and one writer, as TDB2 does, and Jena's `begin`, `commit`, `abort`, `end` and `promote` keep their meaning. A read transaction reads one commit for its whole length. A write transaction runs on a worker thread that holds the writer lock, so it can move between threads as a virtual thread does.
+
+## Queries, updates and ARQ fallback
+
+A query through `QueryExecution` runs in Sparkles when the dataset is a `DatasetGraphSparkles`, and its solutions return to Jena in batches. A query falls back to ARQ when it uses a function, property function or aggregate that only Jena knows, or a `java:` function. Functions that both know, such as `afn:localname` and the `geof:` functions, run in Sparkles. Each fallback is logged with its reason, and `dsg.stats()` counts queries by where they ran.
+
+| Option | Default | Effect |
+|---|---|---|
+| `unionDefaultGraph` | false | The default graph is the union of the named graphs, with TDB2's scope. |
+| `fallback` | `AUTO` | `NEVER` makes a query that needs ARQ fail, and `ALWAYS` runs every query in ARQ. |
+| `autocommit` | false | A write outside a transaction commits on its own instead of throwing. |
+| `readOnly` | false | Every write fails. |
+
+Context symbols such as `Sparkles.AT`, `Sparkles.INCLUDE_INFERRED` and `Sparkles.MAX_MEMORY_BYTES` select historical reads, inferences and budgets per execution.
+
+## Fuseki and TDB2
+
+`sparkles-jena-all` bundles the SDK and the native libraries for Fuseki, and a Fuseki assembler type serves a Sparkles dataset from Fuseki itself. A TDB2 import moves an existing TDB2 database into Sparkles in process. `SparklesOnt.model` bridges to a supplied `jena-ontapi` `OntModel`.
+
+The library passes Jena's contract tests for datasets, graphs, transactions, updates and prefixes. Short lookups carry a fixed per-query overhead through Jena, which [Benchmarks](/benchmarks/results/#where-sparkles-loses) records.

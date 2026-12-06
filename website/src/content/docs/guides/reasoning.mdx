@@ -1,0 +1,74 @@
+---
+title: Reasoning and ontologies
+description: Incremental RDFS, OWL 2 RL, Jena rule and Datalog materialization, query-time reasoning, explanations, and OWL 2 axioms and classification.
+sidebar:
+  order: 4
+  label: Reasoning & ontologies
+---
+
+Sparkles derives facts in two ways. Materialization writes inferred triples into a graph and maintains them incrementally after commits, so queries over them run at index speed. Query-time reasoning derives what a query needs when it runs, without storing anything. An OWL 2 axiom model and a concurrent classifier sit beside both.
+
+## Materialized reasoning
+
+`sparkles infer run`, `POST /$/reason/{ds}` and the library's reasoner materialize RDFS, OWL 2 RL, Jena rule programs and Datalog clauses directly from the compressed indexes, so memory scales with the derived facts rather than the whole store. Inferences land in `urn:x-sparkles:inferred`, and queries include them when they ask for inferences.
+
+```sh
+sparkles infer run --loc db --profile owl-rl           # materialize, updating the last run when it can
+sparkles infer run --loc db --profile owl-rl --check   # materialize, then check for inconsistencies
+sparkles infer run --loc db --ontology-graph http://ex.org/onto --imports fetch
+```
+
+- **Incremental maintenance.** Later runs, and servers started with `--auto-reason`, update the closure from each commit's net changes instead of recomputing it.
+- **Closure operators.** Transitive properties, `rdfs:subClassOf`, `rdfs:subPropertyOf` and `owl:sameAs` run through condensation and union-find operators rather than repeated joins.
+- **Limits.** Runs stop cleanly past a configurable number of derived triples, enforce a memory budget, and run on a dedicated pool whose size `--reason-threads` sets.
+- **Imports and freshness.** Materialization follows `owl:imports` through Jena-style location maps and records the commit it read, so responses report whether inferences are fresh.
+
+SHACL Advanced Features rules (`sh:TripleRule`, `sh:SPARQLRule`) and SPIN rules materialize under the `shacl-af` profile.
+
+## Query-time reasoning
+
+| Mode | Behaviour |
+|---|---|
+| RDFS on read | Rewrites queries to match Fuseki's `--rdfs` and Jena's `ja:DatasetRDFS`, enabled per dataset or per query. |
+| Demand derivation | `reasoning=demand` derives only the facts a query needs for RDFS, OWL 2 RL or Jena rules, including backward rules. |
+| OWL 2 QL | Rewrites queries over the ontology's QL axioms. |
+| `reasoning=auto` | Chooses between materialized and demand reasoning per query. |
+
+Demand tables are cached per snapshot under a process-wide budget, and they survive commits that touch no rule-relevant quads.
+
+```sh
+sparkles query --loc db --reasoning demand --profile owl-rl 'SELECT ?x WHERE { ?x a <http://example.org/Person> }'
+```
+
+## Explanations
+
+`POST /$/reason/{ds}/explain`, the CLI, the bindings and the web UI return derivation trees with variable bindings for why a fact holds, and bounded hypotheses for why one does not. Entailment diffs compare two commits or branches under one rule program, and minimal justifications return the asserted support for a derived fact.
+
+## OWL 2 ontologies
+
+The `sparkles-owl` crate implements the OWL 2 structural model with RDF mappings, functional-style and Manchester syntax, OWL 2 EL, QL and RL profile checks, edits and commit-level axiom diffs. The same operations are available in Rust, over HTTP at `/$/ontology/{ds}`, in the CLI, through MCP and in the Python, Node.js and JVM bindings.
+
+```sh
+sparkles ontology summary  --loc db --inferences
+sparkles ontology check    --loc db --profile el,rl
+sparkles ontology classify --loc db --format text
+sparkles ontology dl-query "partOf some Cell" --loc db
+```
+
+## OWL 2 classification
+
+The classifier computes named-class taxonomies, equivalences, unsatisfiable classes and consistency with a consequence-based calculus that runs concurrently. It selects rules from the input across three tiers.
+
+| Tier | Coverage |
+|---|---|
+| OWL 2 EL | Intersections, existentials, property hierarchies and chains, domains, ranges and disjointness. `--el-only` reproduces ELK's taxonomy exactly. |
+| Horn-SHIQ | Inverses, universal restrictions, bounded number restrictions and OWL 2 DL datatypes, under a work budget. |
+| Disjunctive | Unions, complements and further restrictions, reporting partial results when a budget runs out. |
+
+On eight threads the classifier handles GO in 77 ms and ChEBI lite in 393 ms, against 579 ms and 2,591 ms for ELK 0.6.0 with identical taxonomies, as [Benchmarks](/benchmarks/results/#reasoning-and-ontology-classification) reports. Long classifications run as durable jobs on the server, and `/$/ontology/{ds}/auto` reclassifies after commits.
+
+ROBOT-compatible pipelines (`ontology reason`, `reduce`, `relax` and `materialize`) run in one process and write OFN, OWL/XML, Manchester, OBO, OBO Graphs JSON and RDF syntaxes.
+
+## Known gaps
+
+A separate derived-fact layer, canonical equality, per-pattern `auto` selection and complete OWL 2 DL classification remain planned. The [reasoning guide](https://github.com/kclejeune/sparkles/blob/main/docs/reasoning/README.md#known-gaps) lists the details.

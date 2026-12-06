@@ -1,0 +1,52 @@
+---
+title: Durability and replication
+description: The commit boundary in Sparkles, from write guards and previews to the checksummed write-ahead log and group commit, plus backups, integrity checks and asynchronous read replicas.
+sidebar:
+  order: 3
+  label: Durability & replication
+---
+
+Every write surface in Sparkles meets one transaction boundary: SPARQL Update, Graph Store writes, imports, RDF Patch, reasoning output, embedding output and merges. Validation, previews, durability and commit identity all live at that boundary, inside the engine, so no adapter can bypass them.
+
+## The commit path
+
+```text
+application ─► begin; apply changes to private transaction state
+writer      ─► access checks + write guard on the candidate post-state
+            ├─ preview requested: report changes, checks and validation, then roll back
+            └─ accepted with net changes:
+                 write new terms, annotations and checksummed commit records
+                 ─► sync durability-critical files ─► publish snapshot + commit identity
+                 ─► receipt: dataset UUID, sequence number, net counts
+```
+
+Readers see the old snapshot until publication. A transaction with no net change returns the unchanged head without allocating a commit. Checksummed replay distinguishes committed records from torn tails, which are trimmed on open, while damage in the middle of the log is refused as corruption. An uncertain write or sync failure poisons the writer, so later writes can never reuse a sequence number.
+
+## Group commit
+
+Group commit, on by default for persistent stores, lets concurrent writers share one durability fence and publishes only the durable prefix. It raises write throughput without acknowledging unsynchronized writes. Bulk commits and forced commits take the ordinary path, and `--no-group-commit` turns grouping off. In-memory stores share the commit and snapshot model without disk durability.
+
+## Validation and previews
+
+The engine invokes the configured write guard on the candidate state before every commit, with incremental affected-node validation and full-validation fallbacks. Missing guard support fails closed. A dry run executes the write through the same transaction machinery, reports changes, validation, quota and preconditions, and rolls back without reserving the head.
+
+## Integrity checks
+
+`sparkles check` performs a read-only integrity audit that is safe beside a live server. It verifies the directory layout, all seven permutations, write-ahead log checksums and commit continuity.
+
+## Backups
+
+Backups capture a consistent dataset at a commit, then transfer it to a filesystem or S3-compatible repository such as AWS S3, MinIO, Cloudflare R2 or Ceph.
+
+- **Deduplication.** Data is stored in content-addressed 32 MiB chunks, and later backups upload only appended log and catalog bytes.
+- **Encryption.** Repositories can be encrypted with a local key or a passphrase.
+- **Restores.** A restore creates a new dataset or swaps one in place, and verifies integrity before publishing.
+- **Policies.** Schedules, retention, two-phase garbage collection and lease locks let several servers share one repository.
+
+## Read replicas
+
+A single dataset can follow a primary as an asynchronous read replica on its `main` branch. Replicas preserve the primary's commit numbers, timestamps, blank-node identities and change digests, and refuse local writes with `403`. An empty replica bootstraps from a consistent, digest-checked primary capture or from a backup repository. Readers can require a minimum commit with `minCommit`, and health routes and Prometheus metrics report replication lag. Promotion is manual and mints a new dataset identity with recorded lineage.
+
+## Known limits
+
+Sparkles runs as a single node. Branch replication, continuous archiving, synchronous quorum, automated failover, whole-server disaster recovery and a release compatibility contract remain planned.
