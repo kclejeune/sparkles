@@ -2018,7 +2018,7 @@ fn run_value_distinct_agg(
                 };
             // Every discovered group has at least one row, and every row is `Id::UNDEF`.
             let ones = vec![1u64; groups];
-            acc.add_undef_counts(&ones);
+            acc.add_undef_counts(ctx, &ones)?;
             drop(ones);
             drop(ones_charge);
         }
@@ -2499,7 +2499,7 @@ fn run_value_distinct_agg(
     let mut iter = part_states.into_iter();
     let mut base = iter.next().expect("at least one partition");
     let mut base_acc = base.acc.take().expect("SUM/AVG accumulator");
-    base_acc.add_undef_counts(&undef_counts);
+    base_acc.add_undef_counts(ctx, &undef_counts)?;
     drop(undef_counts);
     drop(undef_charge);
 

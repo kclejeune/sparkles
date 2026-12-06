@@ -22,20 +22,29 @@
 //! the keys. The operator then indexes the rows of each slot once for the aggregates
 //! that read them.
 
-use super::acc::{Accumulator, Arg, Batch, Concat, Distinct, RowIndex, Rows, Running};
+use super::acc::{
+    Accumulator, Arg, Batch, Concat, Distinct, RowIndex, Rows, Running,
+    finish_compact_double_sum_raw, finish_compact_int_sum_raw,
+};
 use super::deferred::{Deferred, subtotal};
 use crate::error::{Error, Result};
-use crate::id::Id;
+use crate::id::{Id, Tag};
 use crate::sparql::ctx::{Charge, Ctx, RetainedCharge};
-use crate::sparql::exec::{ScratchAdmit, SumAdmit, compute_column, stat_aggregate};
+use crate::sparql::exec::{
+    AggState, DirectScratch, ScratchAdmit, SumAcc, SumAdmit, compute_column, stat_aggregate,
+};
 use crate::sparql::expr::Expr;
 use crate::sparql::exprcache::Report as ExprReport;
 use crate::sparql::plan::Agg;
 use crate::sparql::table::{Table, VarId};
 use crate::spill::{QuerySpill, SpillKind, SpillReader, SpillRun, SpillWriter};
+use oxsdatatypes::Double;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use spargebra::algebra::AggregateFunction;
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Whether an aggregate keeps running state: COUNT(*), COUNT(DISTINCT *), or COUNT,
 /// SUM, AVG, MIN, MAX, SAMPLE, GROUP_CONCAT or an ARQ statistics aggregate of an
@@ -372,7 +381,8 @@ pub(super) fn accumulator(
     }
     let inner: Box<dyn Accumulator> = match agg.func {
         AggregateFunction::GroupConcat { .. } => Box::new(Concat::new(agg)),
-        _ => Box::new(Running::new(agg, charged && !(spilling && sum_or_avg(agg)))),
+        _ if spilling && sum_or_avg(agg) => Box::new(Running::new_generic(agg, false)),
+        _ => Box::new(Running::new(agg, charged)),
     };
     if agg.distinct {
         Box::new(Distinct::new(inner, agg.expr.is_none()))
@@ -969,8 +979,25 @@ fn whole_inner(
         out.len = 1;
         return Ok((out, false));
     }
+    let has_observable_agg_expr = aggs.iter().any(|(_, a)| {
+        a.fold.is_none()
+            && a.registered.is_none()
+            && a.expr.as_ref().is_some_and(|expr| {
+                !matches!(expr, Expr::Var(_))
+                    && crate::sparql::exprcache::observable(ctx, expr).is_some()
+            })
+    });
+    if !keys.is_empty()
+        && table.sorted.starts_with(keys)
+        && hashable(ctx, aggs)
+        && !has_observable_agg_expr
+    {
+        return whole_sorted_runs(ctx, table, keys, aggs, charged, eager, report)
+            .map(|out| (out, false));
+    }
     if eager
         && !only_counts
+        && !has_observable_agg_expr
         && table.len >= super::par::PAR_GROUP_THRESHOLD
         && table.len <= u32::MAX as usize
         && rayon::current_num_threads() > 1
@@ -1032,4 +1059,1245 @@ pub(crate) fn whole_observing_range_merge_fallback(
     report: &mut ExprReport,
 ) -> Result<(Table, bool)> {
     whole_inner(ctx, table, keys, aggs, charged, eager, report)
+}
+
+/// Chunk size for feeding a single sorted run to a general running accumulator.
+const SORTED_ZERO_CHUNK: usize = 4_096;
+static SORTED_ZERO_SLOTS: [u32; SORTED_ZERO_CHUNK] = [0; SORTED_ZERO_CHUNK];
+
+#[inline]
+fn same_sorted_key(table: &Table, key_cols: &[Option<usize>], a: usize, b: usize) -> bool {
+    match key_cols {
+        [Some(c)] => table.cols[*c][a] == table.cols[*c][b],
+        [Some(c0), Some(c1)] => {
+            table.cols[*c0][a] == table.cols[*c0][b] && table.cols[*c1][a] == table.cols[*c1][b]
+        }
+        _ => key_cols.iter().all(|c| match c {
+            Some(col) => table.cols[*col][a] == table.cols[*col][b],
+            None => true,
+        }),
+    }
+}
+
+enum SortedAgg {
+    CountStar,
+    CountCol,
+    SumAvg { is_avg: bool, agg: Agg },
+    General(Box<dyn Accumulator>),
+}
+
+impl SortedAgg {
+    fn new(ctx: &Ctx, agg: &Agg, charged: bool) -> Self {
+        if !agg.distinct {
+            match agg.func {
+                AggregateFunction::Count if agg.expr.is_none() => return Self::CountStar,
+                AggregateFunction::Count => return Self::CountCol,
+                AggregateFunction::Sum => {
+                    return Self::SumAvg {
+                        is_avg: false,
+                        agg: agg.clone(),
+                    };
+                }
+                AggregateFunction::Avg => {
+                    return Self::SumAvg {
+                        is_avg: true,
+                        agg: agg.clone(),
+                    };
+                }
+                _ => {}
+            }
+        }
+        Self::General(accumulator(ctx, agg, charged, false))
+    }
+}
+
+struct RunPayloadAdmit<'a> {
+    memory: &'a mut GroupMemory,
+    held: u64,
+}
+
+impl ScratchAdmit for RunPayloadAdmit<'_> {
+    fn charge_scratch<'c>(&mut self, ctx: &'c Ctx, bytes: u64) -> Result<Charge<'c>> {
+        self.memory.charge_scratch(ctx, bytes)
+    }
+}
+
+impl SumAdmit for RunPayloadAdmit<'_> {
+    fn admit(&mut self, _old: u64, new_bytes: u64) -> Result<bool> {
+        if new_bytes > self.held {
+            self.memory.retain(new_bytes - self.held)?;
+            self.held = new_bytes;
+        }
+        Ok(true)
+    }
+}
+
+/// Distinguishes a cooperative peer-abort from a real worker error so a peer's
+/// early exit never masks another worker's `Error::BudgetExceeded(Memory)`.
+enum RunErr {
+    PeerAborted,
+    Real(Error),
+}
+
+impl From<Error> for RunErr {
+    fn from(e: Error) -> Self {
+        Self::Real(e)
+    }
+}
+
+fn fold_sum_avg_run(
+    ctx: &Ctx,
+    is_avg: bool,
+    agg: &Agg,
+    slice: &[Id],
+    run_memory: &mut GroupMemory,
+    abort: Option<&AtomicBool>,
+) -> std::result::Result<Id, RunErr> {
+    debug_assert!(!slice.is_empty());
+    match slice[0].tag() {
+        Tag::Int => {
+            let mut sum: i64 = 0;
+            let mut fallback_at = None;
+            for (i, &id) in slice.iter().enumerate() {
+                if i.is_multiple_of(4_096) {
+                    if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                        return Err(RunErr::PeerAborted);
+                    }
+                    ctx.check()?;
+                }
+                if id.tag() == Tag::Int
+                    && let Some(s) = sum.checked_add(id.as_i64())
+                {
+                    sum = s;
+                    continue;
+                }
+                fallback_at = Some(i);
+                break;
+            }
+            if let Some(idx) = fallback_at {
+                let state = AggState::Sum {
+                    acc: if idx == 0 {
+                        SumAcc::Int {
+                            sum: 0,
+                            min: 0,
+                            max: 0,
+                        }
+                    } else if idx == 1 {
+                        SumAcc::Int {
+                            sum,
+                            min: sum.min(0),
+                            max: sum.max(0),
+                        }
+                    } else {
+                        SumAcc::IntRetracted(i128::from(sum))
+                    },
+                    rows: idx as u64,
+                    errs: 0,
+                    deferred: false,
+                };
+                return finish_sum_avg_slow_tail(ctx, agg, &slice[idx..], state, run_memory, abort);
+            }
+            let mut scratch = DirectScratch;
+            Ok(finish_compact_int_sum_raw(
+                ctx,
+                is_avg,
+                sum,
+                slice.len() as u64,
+                &mut scratch,
+            )?)
+        }
+        Tag::Double => {
+            let mut sum: f64 = 0.0;
+            let mut fallback_at = None;
+            for (i, &id) in slice.iter().enumerate() {
+                if i.is_multiple_of(4_096) {
+                    if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                        return Err(RunErr::PeerAborted);
+                    }
+                    ctx.check()?;
+                }
+                match id.tag() {
+                    Tag::Double => sum += id.as_f64(),
+                    Tag::Int => sum += id.as_i64() as f64,
+                    _ => {
+                        fallback_at = Some(i);
+                        break;
+                    }
+                }
+            }
+            if let Some(idx) = fallback_at {
+                let state = AggState::Sum {
+                    acc: SumAcc::Double(Double::from(sum)),
+                    rows: idx as u64,
+                    errs: 0,
+                    deferred: false,
+                };
+                return finish_sum_avg_slow_tail(ctx, agg, &slice[idx..], state, run_memory, abort);
+            }
+            Ok(finish_compact_double_sum_raw(
+                ctx,
+                is_avg,
+                sum,
+                slice.len() as u64,
+            )?)
+        }
+        _ => {
+            let state = AggState::new(agg);
+            finish_sum_avg_slow_tail(ctx, agg, slice, state, run_memory, abort)
+        }
+    }
+}
+
+fn finish_sum_avg_slow_tail(
+    ctx: &Ctx,
+    agg: &Agg,
+    tail: &[Id],
+    mut state: AggState,
+    run_memory: &mut GroupMemory,
+    abort: Option<&AtomicBool>,
+) -> std::result::Result<Id, RunErr> {
+    let mut admit = RunPayloadAdmit {
+        memory: run_memory,
+        held: 0,
+    };
+    for (i, &id) in tail.iter().enumerate() {
+        if i.is_multiple_of(1_024) {
+            if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                return Err(RunErr::PeerAborted);
+            }
+            ctx.check()?;
+        }
+        let _ = state.add_admitted(ctx, agg, Some(id), &mut admit)?;
+    }
+    let id = state.finish_with(ctx, agg, &mut admit)?;
+    let _ = admit;
+    run_memory.reset()?;
+    ctx.check()?;
+    Ok(id)
+}
+
+type SortedChunk = (Vec<Vec<Id>>, usize, GroupMemory);
+
+#[allow(clippy::too_many_arguments)]
+fn fold_sorted_range(
+    ctx: &Ctx,
+    table: &Table,
+    range: Range<usize>,
+    key_cols: &[Option<usize>],
+    sources: &[Source],
+    agg_list: &[Agg],
+    computed: &[Option<Vec<Id>>],
+    charged: bool,
+    eager: bool,
+    shared_groups: Option<&AtomicUsize>,
+    abort: Option<&AtomicBool>,
+) -> std::result::Result<SortedChunk, RunErr> {
+    let nk = key_cols.len();
+    let width = nk + agg_list.len();
+    // Declare `out_memory` before `cols` so on early error return Rust drops `cols`
+    // before releasing `out_memory`'s retained budget credit.
+    let mut out_memory = GroupMemory {
+        charge: if charged {
+            ctx.retained_charge(0)?
+        } else {
+            None
+        },
+        bytes: 0,
+        reserved: 0,
+        base: 0,
+    };
+    let mut cols: Vec<Vec<Id>> = (0..width).map(|_| Vec::new()).collect();
+    let mut run_memory = GroupMemory {
+        charge: if charged {
+            ctx.retained_charge(0)?
+        } else {
+            None
+        },
+        bytes: 0,
+        reserved: 0,
+        base: 0,
+    };
+    let mut sorted_aggs: Vec<SortedAgg> = agg_list
+        .iter()
+        .map(|agg| SortedAgg::new(ctx, agg, charged))
+        .collect();
+    let mut groups = 0usize;
+    let mut unflushed = 0usize;
+    let mut row = range.start;
+    let end = range.end;
+    let mut scratch = DirectScratch;
+
+    while row < end {
+        if groups.is_multiple_of(1_024) {
+            if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                return Err(RunErr::PeerAborted);
+            }
+            ctx.check()?;
+        }
+        let run_start = row;
+        row += 1;
+        let mut scan_steps = 0usize;
+        while row < end && same_sorted_key(table, key_cols, run_start, row) {
+            row += 1;
+            scan_steps += 1;
+            if scan_steps.is_multiple_of(4_096) {
+                if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                    return Err(RunErr::PeerAborted);
+                }
+                ctx.check()?;
+            }
+        }
+        let run_end = row;
+        let run_len = run_end - run_start;
+
+        groups += 1;
+        unflushed += 1;
+        if let Some(shared) = shared_groups {
+            if unflushed >= 64 {
+                let total = shared.fetch_add(unflushed, Ordering::Relaxed) + unflushed;
+                unflushed = 0;
+                ctx.check_output_rows(total)?;
+            }
+        } else if eager {
+            ctx.check_output_rows(groups)?;
+        } else {
+            ctx.check_rows(groups)?;
+        }
+
+        // Admit actual backing capacity growth and per-column reallocation overlap
+        // before growing output columns.
+        if width > 0 && cols[0].len() == cols[0].capacity() {
+            let old_cap = cols[0].capacity();
+            let next_cap =
+                sparkles_budget::sizes::vec_grown(old_cap, cols[0].len(), 1, size_of::<Id>());
+            let grow = next_cap.saturating_sub(old_cap);
+            let cap_delta = (width as u64)
+                .saturating_mul(grow as u64)
+                .saturating_mul(size_of::<Id>() as u64);
+            let overlap_bytes = (old_cap as u64).saturating_mul(size_of::<Id>() as u64);
+            let _overlap = if charged && overlap_bytes > 0 {
+                Some(out_memory.charge_scratch(ctx, overlap_bytes)?)
+            } else {
+                None
+            };
+            out_memory.retain(cap_delta)?;
+            for col in &mut cols {
+                col.reserve_exact(grow);
+            }
+            drop(_overlap);
+        }
+
+        for (k, col_idx) in key_cols.iter().enumerate() {
+            let id = col_idx.map_or(Id::UNDEF, |c| table.cols[c][run_start]);
+            cols[k].push(id);
+        }
+
+        for (a, agg_runner) in sorted_aggs.iter_mut().enumerate() {
+            let id = match agg_runner {
+                SortedAgg::CountStar => Id::from_i64(run_len as i64).unwrap_or(Id::UNDEF),
+                SortedAgg::CountCol => {
+                    let values = match (&sources[a], &computed[a]) {
+                        (_, Some(vals)) => Some(vals.as_slice()),
+                        (Source::Column(Some(c)), _) => Some(table.cols[*c].as_slice()),
+                        (Source::Column(None), _) => None,
+                        (Source::Star | Source::Rows, _) => None,
+                        (Source::Expr(_), None) => unreachable!("a computed argument"),
+                    };
+                    if let Some(vals) = values {
+                        let mut n = 0u64;
+                        for (i, v) in vals[run_start..run_end].iter().enumerate() {
+                            if i.is_multiple_of(4_096) {
+                                if abort.is_some_and(|ab| ab.load(Ordering::Relaxed)) {
+                                    return Err(RunErr::PeerAborted);
+                                }
+                                ctx.check()?;
+                            }
+                            n += u64::from(!v.is_undef());
+                        }
+                        Id::from_i64(n as i64).unwrap_or(Id::UNDEF)
+                    } else {
+                        Id::from_i64(0).expect("0 fits inline")
+                    }
+                }
+                SortedAgg::SumAvg { is_avg, agg } => {
+                    let values = match (&sources[a], &computed[a]) {
+                        (_, Some(vals)) => Some(vals.as_slice()),
+                        (Source::Column(Some(c)), _) => Some(table.cols[*c].as_slice()),
+                        (Source::Column(None), _) => None,
+                        (Source::Star | Source::Rows, _) => None,
+                        (Source::Expr(_), None) => unreachable!("a computed argument"),
+                    };
+                    if let Some(vals) = values {
+                        fold_sum_avg_run(
+                            ctx,
+                            *is_avg,
+                            agg,
+                            &vals[run_start..run_end],
+                            &mut run_memory,
+                            abort,
+                        )?
+                    } else if *is_avg && ctx.aggregate_errors.avg_of_errors_zero() {
+                        Id::from_i64(0).expect("0 fits inline")
+                    } else {
+                        Id::UNDEF
+                    }
+                }
+                SortedAgg::General(acc) => {
+                    acc.clear();
+                    acc.init(1);
+                    let arg = match (&sources[a], &computed[a]) {
+                        (_, Some(vals)) => Arg::Column(vals.as_slice()),
+                        (Source::Star | Source::Rows, _) => Arg::Star,
+                        (Source::Column(Some(c)), _) => Arg::Column(table.cols[*c].as_slice()),
+                        (Source::Column(None), _) => Arg::Unbound,
+                        (Source::Expr(_), None) => unreachable!("a computed argument"),
+                    };
+                    let mut pos = run_start;
+                    while pos < run_end {
+                        if abort.is_some_and(|ab| ab.load(Ordering::Relaxed)) {
+                            return Err(RunErr::PeerAborted);
+                        }
+                        let chunk_end = run_end.min(pos + SORTED_ZERO_CHUNK);
+                        let chunk_len = chunk_end - pos;
+                        let batch = Batch {
+                            table,
+                            arg: match arg {
+                                Arg::Column(vals) => Arg::Column(&vals[pos..chunk_end]),
+                                other => other,
+                            },
+                            rows: None,
+                            weights: None,
+                            base: pos,
+                        };
+                        let mut budget = BatchBudget::Memory(&mut run_memory);
+                        acc.add_batch(ctx, &batch, &SORTED_ZERO_SLOTS[..chunk_len], &mut budget)?;
+                        ctx.check()?;
+                        let _ = acc.take_growth();
+                        pos = chunk_end;
+                    }
+                    let res = acc.finish_with(ctx, 0, &mut scratch)?;
+                    acc.clear();
+                    run_memory.reset()?;
+                    res
+                }
+            };
+            cols[nk + a].push(id);
+        }
+    }
+
+    if let Some(shared) = shared_groups
+        && unflushed > 0
+    {
+        let total = shared.fetch_add(unflushed, Ordering::Relaxed) + unflushed;
+        ctx.check_output_rows(total)?;
+    }
+    out_memory.trim()?;
+    run_memory.reset()?;
+    Ok((cols, groups, out_memory))
+}
+
+/// Eager sorted-run GROUP BY fast path for inputs already ordered on `keys` in raw `Id`
+/// order (`table.sorted.starts_with(keys)`). Processes one run at a time with zero hash
+/// table, zero scatter, and O(1) accumulator state; splits large inputs at run boundaries
+/// across Rayon workers.
+fn whole_sorted_runs(
+    ctx: &Ctx,
+    table: &Table,
+    keys: &[VarId],
+    aggs: &[(VarId, Agg)],
+    charged: bool,
+    eager: bool,
+    report: &mut ExprReport,
+) -> Result<Table> {
+    ctx.check()?;
+    let mut vars = keys.to_vec();
+    vars.extend(aggs.iter().map(|(v, _)| *v));
+    if table.len == 0 {
+        if eager {
+            ctx.check_output_rows(0)?;
+        }
+        let mut out = Table::new(vars);
+        out.sorted = keys.to_vec();
+        return Ok(out);
+    }
+
+    let key_cols: Vec<Option<usize>> = keys.iter().map(|k| table.col_of(*k)).collect();
+    let agg_list: Vec<Agg> = aggs.iter().map(|(_, a)| a.clone()).collect();
+    let sources = sources_of(&agg_list, &table.vars);
+
+    let expr_charge_bytes = sources
+        .iter()
+        .filter(|source| matches!(source, Source::Expr(_)))
+        .count() as u64
+        * (table.len as u64 * 8 + 64);
+    let expr_scratch = ctx.charge(expr_charge_bytes)?;
+    let computed = sources
+        .iter()
+        .map(|source| match source {
+            Source::Expr(expr) => compute_column(ctx, table, expr, report).map(Some),
+            _ => Ok(None),
+        })
+        .collect::<Result<Vec<Option<Vec<Id>>>>>()?;
+    let mut computed_state = Some((computed, expr_scratch));
+
+    if eager && table.len >= super::par::PAR_GROUP_THRESHOLD && rayon::current_num_threads() > 1 {
+        let workers = rayon::current_num_threads()
+            .min(table.len / crate::sparql::exec::PAR_MIN_LEN)
+            .max(1);
+        if workers > 1 {
+            let mut ranges = Vec::with_capacity(workers);
+            let mut prev = 0usize;
+            for i in 1..workers {
+                let mut pos = (i * table.len) / workers;
+                if pos <= prev {
+                    continue;
+                }
+                let mut steps = 0usize;
+                while pos < table.len && same_sorted_key(table, &key_cols, pos - 1, pos) {
+                    pos += 1;
+                    steps += 1;
+                    if steps.is_multiple_of(1_024) {
+                        ctx.check()?;
+                    }
+                }
+                if pos > prev {
+                    ranges.push(prev..pos);
+                    prev = pos;
+                }
+            }
+            if prev < table.len {
+                ranges.push(prev..table.len);
+            }
+
+            if ranges.len() >= 2 {
+                let shared_groups = AtomicUsize::new(0);
+                let abort = AtomicBool::new(false);
+                let computed_ref = &computed_state.as_ref().expect("computed live").0;
+                let results: Vec<std::result::Result<SortedChunk, RunErr>> = ranges
+                    .par_iter()
+                    .map(|range| {
+                        let res = fold_sorted_range(
+                            ctx,
+                            table,
+                            range.clone(),
+                            &key_cols,
+                            &sources,
+                            &agg_list,
+                            computed_ref,
+                            charged,
+                            eager,
+                            Some(&shared_groups),
+                            Some(&abort),
+                        );
+                        if matches!(res, Err(RunErr::Real(_))) {
+                            abort.store(true, Ordering::Relaxed);
+                        }
+                        res
+                    })
+                    .collect();
+
+                let mut memory_fallback = false;
+                let mut first_err: Option<Error> = None;
+                let mut chunks: Vec<SortedChunk> = Vec::with_capacity(results.len());
+                for r in results {
+                    match r {
+                        Ok(chunk) => chunks.push(chunk),
+                        Err(RunErr::PeerAborted) => {}
+                        Err(RunErr::Real(e)) if memory_refused(&e) => {
+                            memory_fallback = true;
+                        }
+                        Err(RunErr::Real(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                if !memory_fallback {
+                    // Workers are finished: release computed argument columns and their
+                    // scratch BEFORE admitting the concatenated output table so tight
+                    // budgets do not suffer avoidable refusals.
+                    drop(computed_state.take());
+                    let total_groups: usize = chunks.iter().map(|(_, g, _)| *g).sum();
+                    let width = vars.len();
+                    ctx.check_output_rows(total_groups)?;
+                    let concat_bytes = (total_groups as u64)
+                        .saturating_mul(width as u64)
+                        .saturating_mul(size_of::<Id>() as u64);
+                    let concat_charge = if charged {
+                        match ctx.charge(concat_bytes) {
+                            Ok(c) => Some(c),
+                            Err(e) if memory_refused(&e) => {
+                                memory_fallback = true;
+                                None
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    };
+                    if !memory_fallback {
+                        let mut out = Table::new(vars.clone());
+                        for col in &mut out.cols {
+                            col.reserve_exact(total_groups);
+                        }
+                        for (chunk_cols, _, chunk_mem) in chunks {
+                            for (dst, src) in out.cols.iter_mut().zip(chunk_cols) {
+                                for slice in src.chunks(4_096) {
+                                    ctx.check()?;
+                                    dst.extend_from_slice(slice);
+                                }
+                            }
+                            drop(chunk_mem);
+                        }
+                        drop(concat_charge);
+                        ctx.check_output(total_groups, width)?;
+                        out.len = total_groups;
+                        out.sorted = keys.to_vec();
+                        return Ok(out);
+                    }
+                }
+                // Parallel hit a memory limit during worker fold or assembly: drop worker
+                // buffers and fall back to sequential sorted-run execution.
+                drop(chunks);
+            }
+        }
+    }
+
+    let (computed, expr_scratch) = match computed_state.take() {
+        Some(pair) => pair,
+        None => {
+            let scratch = ctx.charge(expr_charge_bytes)?;
+            let mut scratch_report = ExprReport::default();
+            let cols = sources
+                .iter()
+                .map(|source| match source {
+                    Source::Expr(expr) => {
+                        compute_column(ctx, table, expr, &mut scratch_report).map(Some)
+                    }
+                    _ => Ok(None),
+                })
+                .collect::<Result<Vec<Option<Vec<Id>>>>>()?;
+            (cols, scratch)
+        }
+    };
+
+    let (cols, groups, out_memory) = fold_sorted_range(
+        ctx,
+        table,
+        0..table.len,
+        &key_cols,
+        &sources,
+        &agg_list,
+        &computed,
+        charged,
+        eager,
+        None,
+        None,
+    )
+    .map_err(|e| match e {
+        RunErr::Real(err) => err,
+        RunErr::PeerAborted => Error::Cancelled,
+    })?;
+    drop(computed);
+    drop(expr_scratch);
+    drop(out_memory);
+    if eager {
+        ctx.check_output(groups, vars.len())?;
+    }
+    Ok(Table {
+        vars,
+        cols,
+        len: groups,
+        sorted: keys.to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sparql::value::Value;
+    use crate::store::Store;
+    use oxrdf::{Literal, NamedNode, Term};
+    use oxsdatatypes::{Decimal, Double, Float};
+    use std::sync::atomic::AtomicBool;
+
+    fn test_ctx() -> Ctx {
+        let store = Store::in_memory(Default::default());
+        Ctx::new(store.snapshot())
+    }
+
+    fn make_agg(func: AggregateFunction, expr: Option<Expr>, distinct: bool) -> Agg {
+        Agg {
+            func,
+            expr,
+            distinct,
+            fold: None,
+            registered: None,
+        }
+    }
+
+    fn assert_sorted_matches_hash(
+        ctx: &Ctx,
+        table: &Table,
+        keys: &[VarId],
+        aggs: &[(VarId, Agg)],
+        charged: bool,
+    ) -> Table {
+        assert!(table.sorted.starts_with(keys));
+        let mut unsorted = table.clone();
+        unsorted.sorted.clear();
+
+        let mut r_sorted = ExprReport::default();
+        let out_sorted = whole(ctx, table, keys, aggs, charged, true, &mut r_sorted).unwrap();
+        let mut r_hash = ExprReport::default();
+        let out_hash = whole(ctx, &unsorted, keys, aggs, charged, true, &mut r_hash).unwrap();
+
+        assert_eq!(out_sorted.vars, out_hash.vars);
+        assert_eq!(out_sorted.len, out_hash.len);
+        assert_eq!(out_sorted.cols, out_hash.cols);
+        assert_eq!(out_sorted.sorted, keys);
+        out_sorted
+    }
+
+    #[test]
+    fn sorted_run_empty_input_and_undef_keys() {
+        let ctx = test_ctx();
+        let aggs = vec![
+            (10, make_agg(AggregateFunction::Count, None, false)),
+            (
+                11,
+                make_agg(AggregateFunction::Count, Some(Expr::Var(2)), false),
+            ),
+            (
+                12,
+                make_agg(AggregateFunction::Sum, Some(Expr::Var(2)), false),
+            ),
+            (
+                13,
+                make_agg(AggregateFunction::Avg, Some(Expr::Var(2)), false),
+            ),
+        ];
+
+        // Empty input with 1 key and 2 keys -> 0 output rows.
+        for keys in [vec![0u32], vec![0u32, 1u32]] {
+            let mut empty = Table::new(vec![0, 1, 2]);
+            empty.sorted = keys.clone();
+            let out = assert_sorted_matches_hash(&ctx, &empty, &keys, &aggs, true);
+            assert_eq!(out.len, 0);
+        }
+
+        // UNDEF keys (all UNDEF, mixed UNDEF + bound, multi-key with UNDEF, unbound key var).
+        let i1 = ctx.intern_value(&Value::Integer(1.into()));
+        let i2 = ctx.intern_value(&Value::Integer(2.into()));
+        let i10 = ctx.intern_value(&Value::Integer(10.into()));
+        let mut t = Table::new(vec![0, 1, 2]);
+        t.push_row(&[Id::UNDEF, Id::UNDEF, i1]);
+        t.push_row(&[Id::UNDEF, Id::UNDEF, i2]);
+        t.push_row(&[Id::UNDEF, i1, i10]);
+        t.push_row(&[i1, Id::UNDEF, i10]);
+        t.push_row(&[i1, i1, i2]);
+        t.push_row(&[i1, i1, Id::UNDEF]);
+        t.sort_by_vars(&[0, 1]);
+
+        let out_1 = assert_sorted_matches_hash(&ctx, &t, &[0], &aggs, true);
+        assert_eq!(out_1.len, 2);
+        let out_2 = assert_sorted_matches_hash(&ctx, &t, &[0, 1], &aggs, true);
+        assert_eq!(out_2.len, 4);
+
+        // Unbound key variable (var 99 not in table.vars).
+        let mut t_unbound = t.clone();
+        t_unbound.sorted = vec![0, 99];
+        assert_sorted_matches_hash(&ctx, &t_unbound, &[0, 99], &aggs, true);
+    }
+
+    #[test]
+    fn sorted_run_mixed_numeric_types_overflow_and_type_errors() {
+        let ctx = test_ctx();
+        let k_int = ctx.intern_value(&Value::Integer(1.into()));
+        let k_dec = ctx.intern_value(&Value::Decimal("1.0".parse::<Decimal>().unwrap()));
+        let k_dbl = ctx.intern_value(&Value::Double(Double::from(1.0f64)));
+        let k_noncanon = ctx
+            .try_intern_term(&Term::Literal(Literal::new_typed_literal(
+                "01",
+                oxrdf::vocab::xsd::INTEGER,
+            )))
+            .unwrap();
+        let k_iri = ctx
+            .try_intern_term(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://example.org/k",
+            )))
+            .unwrap();
+        let k_str = ctx.intern_value(&Value::Str("alpha".into()));
+
+        let i1 = ctx.intern_value(&Value::Integer(1.into()));
+        let i_neg = ctx.intern_value(&Value::Integer((-5).into()));
+        let i_max = ctx.intern_value(&Value::Integer(i64::MAX.into()));
+        let i_min = ctx.intern_value(&Value::Integer(i64::MIN.into()));
+        let d_half = ctx.intern_value(&Value::Decimal("0.5".parse::<Decimal>().unwrap()));
+        let dbl_2 = ctx.intern_value(&Value::Double(Double::from(2.5f64)));
+        let dbl_neg0 = ctx.intern_value(&Value::Double(Double::from(-0.0f64)));
+        let flt = ctx.intern_value(&Value::Float(Float::from(1.25f32)));
+        let err_str = ctx.intern_value(&Value::Str("oops".into()));
+
+        let mut t = Table::new(vec![0, 1]);
+        // Group k_int: integer overflow (i64::MAX + 1)
+        t.push_row(&[k_int, i_max]);
+        t.push_row(&[k_int, i1]);
+        // Group k_dec: mixed numeric types (int + decimal + double + float)
+        t.push_row(&[k_dec, i1]);
+        t.push_row(&[k_dec, d_half]);
+        t.push_row(&[k_dec, dbl_2]);
+        t.push_row(&[k_dec, flt]);
+        // Group k_dbl: pure doubles including -0.0
+        t.push_row(&[k_dbl, dbl_neg0]);
+        t.push_row(&[k_dbl, dbl_2]);
+        // Group k_noncanon: negative overflow (i64::MIN + -5)
+        t.push_row(&[k_noncanon, i_min]);
+        t.push_row(&[k_noncanon, i_neg]);
+        // Group k_iri: type error (non-numeric string in SUM/AVG)
+        t.push_row(&[k_iri, i1]);
+        t.push_row(&[k_iri, err_str]);
+        // Group k_str: UNDEF values in SUM/AVG
+        t.push_row(&[k_str, Id::UNDEF]);
+        t.push_row(&[k_str, Id::UNDEF]);
+        // Group UNDEF: normal integers
+        t.push_row(&[Id::UNDEF, i1]);
+        t.push_row(&[Id::UNDEF, i_neg]);
+        t.sort_by_vars(&[0]);
+
+        let aggs = vec![
+            (10, make_agg(AggregateFunction::Count, None, false)),
+            (
+                11,
+                make_agg(AggregateFunction::Count, Some(Expr::Var(1)), false),
+            ),
+            (
+                12,
+                make_agg(AggregateFunction::Sum, Some(Expr::Var(1)), false),
+            ),
+            (
+                13,
+                make_agg(AggregateFunction::Avg, Some(Expr::Var(1)), false),
+            ),
+            (
+                14,
+                make_agg(AggregateFunction::Min, Some(Expr::Var(1)), false),
+            ),
+            (
+                15,
+                make_agg(AggregateFunction::Max, Some(Expr::Var(1)), false),
+            ),
+            (
+                16,
+                make_agg(AggregateFunction::Sample, Some(Expr::Var(1)), false),
+            ),
+            (
+                17,
+                make_agg(
+                    AggregateFunction::GroupConcat {
+                        separator: Some("|".into()),
+                    },
+                    Some(Expr::Var(1)),
+                    false,
+                ),
+            ),
+            (
+                18,
+                make_agg(AggregateFunction::Count, Some(Expr::Var(1)), true),
+            ),
+            (
+                19,
+                make_agg(AggregateFunction::Sum, Some(Expr::Var(1)), true),
+            ),
+            // Unbound aggregate column (var 77 not in table.vars)
+            (
+                20,
+                make_agg(AggregateFunction::Sum, Some(Expr::Var(77)), false),
+            ),
+            (
+                21,
+                make_agg(AggregateFunction::Avg, Some(Expr::Var(77)), false),
+            ),
+        ];
+
+        // Distinct RDF terms (1, 1.0, 1.0e0, "01"^^xsd:integer, IRI, str, UNDEF) = 7 groups.
+        let out = assert_sorted_matches_hash(&ctx, &t, &[0], &aggs, true);
+        assert_eq!(out.len, 7);
+    }
+
+    #[test]
+    fn sorted_run_high_cardinality_and_parallel_runs() {
+        let ctx = test_ctx();
+        let aggs = vec![
+            (10, make_agg(AggregateFunction::Count, None, false)),
+            (
+                11,
+                make_agg(AggregateFunction::Count, Some(Expr::Var(1)), false),
+            ),
+            (
+                12,
+                make_agg(AggregateFunction::Sum, Some(Expr::Var(1)), false),
+            ),
+            (
+                13,
+                make_agg(AggregateFunction::Avg, Some(Expr::Var(1)), false),
+            ),
+            (
+                14,
+                make_agg(AggregateFunction::Sum, Some(Expr::Var(2)), false),
+            ),
+            (
+                15,
+                make_agg(AggregateFunction::Avg, Some(Expr::Var(2)), false),
+            ),
+        ];
+
+        // 24,000 rows (> PAR_GROUP_THRESHOLD), 12,000 high-cardinality sorted groups.
+        let mut t = Table::new(vec![0, 1, 2]);
+        for g in 0..12_000i64 {
+            let k = Id::from_i64(g).unwrap();
+            let v1 = Id::from_i64((g % 97) - 40).unwrap();
+            let v2 = if g % 11 == 0 {
+                Id::UNDEF
+            } else {
+                Id::from_i64(g % 13).unwrap()
+            };
+            let d1 = ctx.intern_value(&Value::Double(Double::from((g % 100) as f64 + 0.5)));
+            let d2 = ctx.intern_value(&Value::Double(Double::from(1.25f64)));
+            t.push_row(&[k, v1, d1]);
+            t.push_row(&[k, v2, d2]);
+        }
+        t.sort_by_vars(&[0]);
+
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+
+        let out_par = pool4.install(|| assert_sorted_matches_hash(&ctx, &t, &[0], &aggs, true));
+        let out_seq = pool1.install(|| assert_sorted_matches_hash(&ctx, &t, &[0], &aggs, true));
+        assert_eq!(out_par.len, 12_000);
+        assert_eq!(out_par.cols, out_seq.cols);
+
+        // Skewed run crossing worker split boundary (5,000-row run in the middle).
+        let mut skewed = Table::new(vec![0, 1, 2]);
+        for i in 0..10_000i64 {
+            let k = Id::from_i64(i).unwrap();
+            let v = Id::from_i64(i % 19).unwrap();
+            let d = ctx.intern_value(&Value::Double(Double::from(0.5f64)));
+            skewed.push_row(&[k, v, d]);
+        }
+        let mid_key = Id::from_i64(10_000).unwrap();
+        let d_mid = ctx.intern_value(&Value::Double(Double::from(0.25f64)));
+        for i in 0..5_000i64 {
+            skewed.push_row(&[mid_key, Id::from_i64(i % 7).unwrap(), d_mid]);
+        }
+        for i in 10_001..20_000i64 {
+            let k = Id::from_i64(i).unwrap();
+            let v = Id::from_i64(i % 23).unwrap();
+            skewed.push_row(&[k, v, d_mid]);
+        }
+        skewed.sort_by_vars(&[0]);
+        let out_skewed =
+            pool4.install(|| assert_sorted_matches_hash(&ctx, &skewed, &[0], &aggs, true));
+        assert_eq!(out_skewed.len, 20_000);
+
+        // Single giant run (all 20,000 rows share one key -> ranges.len() == 1 path).
+        let mut single = Table::new(vec![0, 1, 2]);
+        let one_key = Id::from_i64(42).unwrap();
+        for i in 0..20_000i64 {
+            single.push_row(&[one_key, Id::from_i64(i % 11).unwrap(), d_mid]);
+        }
+        single.sorted = vec![0];
+        let out_single =
+            pool4.install(|| assert_sorted_matches_hash(&ctx, &single, &[0], &aggs, true));
+        assert_eq!(out_single.len, 1);
+    }
+
+    #[test]
+    fn sorted_run_cancellation_and_tight_memory_budgets() {
+        let store = Store::in_memory(Default::default());
+        let snap = store.snapshot();
+        let aggs = vec![
+            (10, make_agg(AggregateFunction::Count, None, false)),
+            (
+                11,
+                make_agg(AggregateFunction::Sum, Some(Expr::Var(1)), false),
+            ),
+        ];
+
+        let mut t = Table::new(vec![0, 1]);
+        for g in 0..20_000i64 {
+            t.push_row(&[Id::from_i64(g).unwrap(), Id::from_i64(g % 7).unwrap()]);
+        }
+        t.sort_by_vars(&[0]);
+
+        // Cancellation returns Error::Cancelled cleanly.
+        let mut cancelled_ctx = Ctx::new(snap.clone());
+        cancelled_ctx.cancel = Arc::new(AtomicBool::new(true));
+        let mut report = ExprReport::default();
+        let err = whole(&cancelled_ctx, &t, &[0], &aggs, true, true, &mut report).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+
+        // Tight memory budget (attached owner!) that cannot hold even 1 output refuses
+        // with BudgetExceeded(Memory) — never masked by a peer returning Cancelled.
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for _ in 0..4 {
+            let mut tiny_ctx = Ctx::new(snap.clone());
+            tiny_ctx.mem_limit = 256 * 1024;
+            let tiny_ctx = Arc::new(tiny_ctx);
+            tiny_ctx.attach_owner();
+            let baseline = tiny_ctx.live_bytes();
+            let err = pool4
+                .install(|| whole(&tiny_ctx, &t, &[0], &aggs, true, true, &mut report))
+                .unwrap_err();
+            assert!(
+                memory_refused(&err),
+                "expected memory refusal (never Cancelled from peer abort), got {err:?}"
+            );
+            assert_eq!(tiny_ctx.live_bytes(), baseline);
+        }
+
+        // Attached Ctx with a tight budget that fits 1 sequential output (~914 KiB peak
+        // with Vec capacity doubling) but cannot hold 4 worker chunks + concatenated output
+        // simultaneously (~1,266 KiB) falls back cleanly to sequential and succeeds.
+        let mut fit_ctx = Ctx::new(snap.clone());
+        fit_ctx.mem_limit = 1_100 * 1024;
+        let fit_ctx = Arc::new(fit_ctx);
+        fit_ctx.attach_owner();
+        let fit_baseline = fit_ctx.live_bytes();
+        let out = pool4
+            .install(|| whole(&fit_ctx, &t, &[0], &aggs, true, true, &mut report))
+            .unwrap();
+        assert_eq!(out.len, 20_000);
+        assert_eq!(out.sorted, vec![0]);
+        assert_eq!(fit_ctx.live_bytes(), fit_baseline);
+
+        // Attached Ctx with a computed aggregate argument (`SUM(?v + 1)`): 16,385 one-row
+        // groups across 4 workers with a 960 KiB budget fits once `computed`/`expr_scratch`
+        // are released before `concat_charge` (~885 KiB) but would refuse if `computed`
+        // stayed live (~1,016 KiB) or if sequential retry ran (~1,049 KiB).
+        let mut comp_t = Table::new(vec![0, 1]);
+        for g in 0..16_385i64 {
+            comp_t.push_row(&[Id::from_i64(g).unwrap(), Id::from_i64(g % 7).unwrap()]);
+        }
+        comp_t.sort_by_vars(&[0]);
+        let comp_aggs = vec![
+            (10, make_agg(AggregateFunction::Count, None, false)),
+            (
+                11,
+                make_agg(
+                    AggregateFunction::Sum,
+                    Some(Expr::Arith(
+                        Box::new(Expr::Var(1)),
+                        Box::new(Expr::Const(Id::from_i64(1).unwrap())),
+                        crate::sparql::expr::ArithOp::Add,
+                    )),
+                    false,
+                ),
+            ),
+        ];
+        let mut comp_ctx = Ctx::new(snap.clone());
+        let k_var = comp_ctx.var("k");
+        let v_var = comp_ctx.var("v");
+        debug_assert_eq!((k_var, v_var), (0, 1));
+        comp_ctx.mem_limit = 960 * 1024;
+        let comp_ctx = Arc::new(comp_ctx);
+        comp_ctx.attach_owner();
+        let comp_baseline = comp_ctx.live_bytes();
+        let comp_out = pool4
+            .install(|| {
+                whole(
+                    &comp_ctx,
+                    &comp_t,
+                    &[0],
+                    &comp_aggs,
+                    true,
+                    true,
+                    &mut report,
+                )
+            })
+            .unwrap();
+        assert_eq!(comp_out.len, 16_385);
+        assert_eq!(comp_out.sorted, vec![0]);
+        assert_eq!(comp_out.cols[2][0], Id::from_i64(1).unwrap());
+        assert_eq!(comp_ctx.live_bytes(), comp_baseline);
+
+        // Observable scalar callback in a computed aggregate argument must skip the
+        // sorted-run path (which evaluates `compute_column` before output admission) so
+        // an eager budget refusal under a 1,200 KiB cap with spill enabled never invokes
+        // the callback before spill retry (0 calls on refusal), and a fitting budget
+        // evaluates the callback strictly once per row (20,000 calls).
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut desc = crate::sparql::extensions::ScalarDescriptor::new(
+            "urn:test:obs_inc",
+            1..=1,
+            move |_: &crate::sparql::extensions::ScalarContext<'_>,
+                  args: &[oxrdf::Term]|
+                  -> crate::sparql::extensions::ScalarResult {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let Term::Literal(lit) = &args[0] else {
+                    return Ok(Term::Literal(Literal::from(0i64)));
+                };
+                let n: i64 = lit.value().parse().unwrap_or(0);
+                Ok(Term::Literal(Literal::from(n + 1)))
+            },
+        )
+        .unwrap();
+        desc.volatility = crate::sparql::extensions::Volatility::Volatile;
+        let desc = Arc::new(desc);
+
+        let obs_aggs = vec![
+            (10, make_agg(AggregateFunction::Count, None, false)),
+            (
+                11,
+                make_agg(
+                    AggregateFunction::Sum,
+                    Some(Expr::Call(
+                        crate::sparql::expr::Func::Registered(desc),
+                        vec![Expr::Var(1)],
+                    )),
+                    false,
+                ),
+            ),
+        ];
+
+        // 1. Tight 1,200 KiB cap + spill enabled on 20,000 singleton groups:
+        //    Both 1-thread and 4-thread skip `whole_sorted_runs` and `par::whole` for
+        //    observable `Source::Expr` arguments, routing to sequential `Grouping::add`
+        //    which refuses on memory BEFORE calling `compute_column` (0 callback calls).
+        let spill_dir = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: spill_dir.path().to_path_buf(),
+            max_bytes: 64 << 20,
+            query_bytes: 64 << 20,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for (threads, pool) in [(1usize, &pool1), (4usize, &pool4)] {
+            let mut obs_spill_ctx = Ctx::new(snap.clone());
+            let ok_var = obs_spill_ctx.var("k");
+            let ov_var = obs_spill_ctx.var("v");
+            debug_assert_eq!((ok_var, ov_var), (0, 1));
+            obs_spill_ctx.calls_extensions = true;
+            obs_spill_ctx.extension_failure = Some(Default::default());
+            obs_spill_ctx.mem_limit = 1_200 * 1024;
+            obs_spill_ctx.spill = Some(Arc::new(spill.query(None)));
+            let obs_spill_ctx = Arc::new(obs_spill_ctx);
+            obs_spill_ctx.attach_owner();
+            let obs_err = pool
+                .install(|| whole(&obs_spill_ctx, &t, &[0], &obs_aggs, true, true, &mut report))
+                .unwrap_err();
+            assert!(
+                memory_refused(&obs_err),
+                "expected memory refusal on {threads} threads, got {obs_err:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                0,
+                "volatile callback must not run before eager memory refusal on {threads} threads"
+            );
+        }
+
+        // 2. Full spilling Grouping retry after eager refusal evaluates the volatile
+        //    callback strictly once per input row (20,000 calls across all passes).
+        let mut obs_retry_ctx = Ctx::new(snap.clone());
+        let ok_var_r = obs_retry_ctx.var("k");
+        let ov_var_r = obs_retry_ctx.var("v");
+        debug_assert_eq!((ok_var_r, ov_var_r), (0, 1));
+        obs_retry_ctx.calls_extensions = true;
+        obs_retry_ctx.extension_failure = Some(Default::default());
+        obs_retry_ctx.mem_limit = 2 << 20;
+        obs_retry_ctx.spill = Some(Arc::new(spill.query(None)));
+        let obs_retry_ctx = Arc::new(obs_retry_ctx);
+        obs_retry_ctx.attach_owner();
+        let out_vars = [0u32, 10, 11];
+        let mut spilling =
+            Grouping::new(&obs_retry_ctx, &[0], &obs_aggs, &t.vars, true, true).unwrap();
+        spilling.start_pass(&obs_retry_ctx);
+        spilling.add(&obs_retry_ctx, &t, &mut report).unwrap();
+        spilling.end_input().unwrap();
+        let mut total_emitted = 0usize;
+        loop {
+            while let Some(batch) = spilling.output(&obs_retry_ctx, &out_vars, 4_096).unwrap() {
+                total_emitted += batch.len;
+            }
+            let Some(mut reader) = spilling.next_pass(&obs_retry_ctx).unwrap() else {
+                break;
+            };
+            spilling.start_pass(&obs_retry_ctx);
+            while let Some((cols, len)) = reader.next_frame().unwrap() {
+                let chunk = Table {
+                    vars: t.vars.clone(),
+                    cols,
+                    len,
+                    sorted: Vec::new(),
+                };
+                spilling.add(&obs_retry_ctx, &chunk, &mut report).unwrap();
+            }
+            spilling.end_input().unwrap();
+        }
+        assert_eq!(total_emitted, 20_000);
+        assert!(spilling.spilled > 0, "expected spilling passes");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            20_000,
+            "spilling retry must evaluate volatile callback strictly once per input row"
+        );
+
+        // 3. Fitting budget on 20,000 singleton groups: callback runs strictly once per row.
+        calls.store(0, Ordering::Relaxed);
+        let mut obs_ok_ctx = Ctx::new(snap.clone());
+        let ok_var2 = obs_ok_ctx.var("k");
+        let ov_var2 = obs_ok_ctx.var("v");
+        debug_assert_eq!((ok_var2, ov_var2), (0, 1));
+        obs_ok_ctx.calls_extensions = true;
+        obs_ok_ctx.extension_failure = Some(Default::default());
+        obs_ok_ctx.mem_limit = 16 << 20;
+        let obs_ok_ctx = Arc::new(obs_ok_ctx);
+        obs_ok_ctx.attach_owner();
+        let obs_out = pool4
+            .install(|| whole(&obs_ok_ctx, &t, &[0], &obs_aggs, true, true, &mut report))
+            .unwrap();
+        assert_eq!(obs_out.len, 20_000);
+        assert_eq!(calls.load(Ordering::Relaxed), 20_000);
+
+        // NaN canonicalization in sorted-run fast path: [INF, -INF] must produce the exact
+        // same canonical NaN Id as the generic hash path.
+        let nan_ctx = Ctx::new(snap);
+        let pos_inf = nan_ctx.intern_value(&Value::Double(Double::from(f64::INFINITY)));
+        let neg_inf = nan_ctx.intern_value(&Value::Double(Double::from(f64::NEG_INFINITY)));
+        let mut nan_t = Table::new(vec![0, 1]);
+        nan_t.push_row(&[Id::from_i64(1).unwrap(), pos_inf]);
+        nan_t.push_row(&[Id::from_i64(1).unwrap(), neg_inf]);
+        nan_t.sort_by_vars(&[0]);
+        let nan_aggs = vec![
+            (
+                10,
+                make_agg(AggregateFunction::Sum, Some(Expr::Var(1)), false),
+            ),
+            (
+                11,
+                make_agg(AggregateFunction::Avg, Some(Expr::Var(1)), false),
+            ),
+        ];
+        assert_sorted_matches_hash(&nan_ctx, &nan_t, &[0], &nan_aggs, true);
+    }
 }

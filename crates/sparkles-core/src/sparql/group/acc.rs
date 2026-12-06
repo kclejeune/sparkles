@@ -18,7 +18,9 @@ use crate::id::{Id, Tag};
 use crate::incr::persist::{Reader, Writer};
 use crate::sparql::bignum::{AGG_SUM_SCRATCH_BYTES, BigDec, BigInt, FIXED_AVG_SCRATCH_BYTES};
 use crate::sparql::ctx::{Charge, Ctx};
-use crate::sparql::exec::{AggState, ScratchAdmit, SumAcc, SumAdmit};
+use crate::sparql::exec::{
+    AggState, ScratchAdmit, SumAcc, SumAdmit, double_intern_bytes, stat_aggregate,
+};
 use crate::sparql::expr::Expr;
 use crate::sparql::plan::Agg;
 use crate::sparql::table::Table;
@@ -660,14 +662,14 @@ pub fn retractable(agg: &Agg, row_width: usize) -> Result<Box<dyn Accumulator>> 
             if agg.distinct {
                 let mut inner_agg = agg.clone();
                 inner_agg.distinct = false;
-                let inner: Box<dyn Accumulator> = Box::new(Running::new(&inner_agg, false));
+                let inner: Box<dyn Accumulator> = Box::new(Running::new_generic(&inner_agg, false));
                 Ok(Box::new(RetractableDistinct::new(
                     inner,
                     agg.expr.is_none(),
                     row_width,
                 )))
             } else {
-                Ok(Box::new(Running::new(agg, false)))
+                Ok(Box::new(Running::new_generic(agg, false)))
             }
         }
         AggregateFunction::Sum | AggregateFunction::Avg => {
@@ -691,41 +693,202 @@ pub fn retractable(agg: &Agg, row_width: usize) -> Result<Box<dyn Accumulator>> 
 }
 
 /// Whether `into` contains an out-of-bounds (`>= limit`) or repeated destination.
-fn has_invalid_or_duplicate_dest(into: &[u32], limit: usize) -> bool {
+/// Polls `ctx.check()` every 4,096 entries on large inputs.
+fn has_invalid_or_duplicate_dest(ctx: &Ctx, into: &[u32], limit: usize) -> Result<bool> {
     if into.len() <= 1 {
-        return into.first().is_some_and(|&to| to as usize >= limit);
+        return Ok(into.first().is_some_and(|&to| to as usize >= limit));
     }
     if limit <= 4_096 {
         let mut seen = [0u64; 64];
         for &to in into {
             let idx = to as usize;
             if idx >= limit {
-                return true;
+                return Ok(true);
             }
             let bit = 1u64 << (idx & 63);
             let word = &mut seen[idx >> 6];
             if (*word & bit) != 0 {
-                return true;
+                return Ok(true);
             }
             *word |= bit;
         }
-        false
+        Ok(false)
     } else {
         let mut seen = FxHashSet::with_capacity_and_hasher(into.len(), Default::default());
-        into.iter()
-            .any(|&to| to as usize >= limit || !seen.insert(to))
+        for (i, &to) in into.iter().enumerate() {
+            if i.is_multiple_of(4_096) {
+                ctx.check()?;
+            }
+            if to as usize >= limit || !seen.insert(to) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
-/// The aggregates whose state is [`AggState`]: COUNT, SUM, AVG, MIN, MAX, SAMPLE and
-/// ARQ's variance and deviation aggregates.
+/// Compact per-group state for inline-integer `SUM`/`AVG`: 32 bytes instead of
+/// [`AggState`]'s 80 bytes (2 groups per 64-byte cache line), preserving exact `min`/`max`
+/// prefix bounds for [`AggState::can_merge`] against `Decimal` and `Int128` partitions.
+/// Promotes lazily to [`CompactDoubleSum`] or [`AggState`] on overflow, non-inline values,
+/// decimals, errors, or spilling.
+#[derive(Clone, Copy, Default)]
+struct CompactIntSum {
+    sum: i64,
+    rows: u64,
+    min: i64,
+    max: i64,
+}
+
+/// Compact per-group state for inline-double `SUM`/`AVG`: 16 bytes instead of
+/// [`AggState`]'s 80 bytes. Empty groups (`rows == 0`) still finalize as `xsd:integer` 0.
+#[derive(Clone, Copy, Default)]
+struct CompactDoubleSum {
+    sum: f64,
+    rows: u64,
+}
+
+const _: () = assert!(size_of::<CompactIntSum>() == 32);
+const _: () = assert!(size_of::<CompactDoubleSum>() == 16);
+
+#[derive(Clone)]
+enum RunningStorage {
+    Count(Vec<u64>),
+    IntSum(Vec<CompactIntSum>),
+    DoubleSum(Vec<CompactDoubleSum>),
+    Generic(Vec<AggState>),
+}
+
+#[inline]
+fn compact_int_to_agg(entry: CompactIntSum) -> AggState {
+    AggState::Sum {
+        acc: SumAcc::Int {
+            sum: entry.sum,
+            min: entry.min,
+            max: entry.max,
+        },
+        rows: entry.rows,
+        errs: 0,
+        deferred: false,
+    }
+}
+
+#[inline]
+fn compact_double_to_agg(entry: CompactDoubleSum) -> AggState {
+    let acc = if entry.rows == 0 {
+        SumAcc::Int {
+            sum: 0,
+            min: 0,
+            max: 0,
+        }
+    } else {
+        SumAcc::Double(Double::from(entry.sum))
+    };
+    AggState::Sum {
+        acc,
+        rows: entry.rows,
+        errs: 0,
+        deferred: false,
+    }
+}
+
+#[inline]
+pub(super) fn finish_compact_int_sum_raw(
+    ctx: &Ctx,
+    is_avg: bool,
+    sum: i64,
+    rows: u64,
+    scratch_admit: &mut dyn ScratchAdmit,
+) -> Result<Id> {
+    if is_avg && rows == 0 {
+        return Ok(Id::from_i64(0).expect("0 fits inline"));
+    }
+    if !is_avg {
+        if let Some(id) = Id::from_i64(sum) {
+            return Ok(id);
+        }
+        return ctx.try_intern_value(&Value::Integer(sum.into()));
+    }
+    let sum = i128::from(sum);
+    if let Some(avg) = avg_fixed_integer(sum, rows) {
+        return ctx.try_intern_value(&Value::Decimal(avg));
+    }
+    let scratch = scratch_admit.charge_scratch(ctx, FIXED_AVG_SCRATCH_BYTES)?;
+    let big = BigDec::from_bigint(BigInt::from_i128(sum));
+    let v = avg_big_decimal(&big, rows);
+    let id = match v.as_ref() {
+        Some(v) => ctx.try_intern_value(v)?,
+        None => Id::UNDEF,
+    };
+    drop(v);
+    drop(scratch);
+    Ok(id)
+}
+
+#[inline]
+fn finish_compact_int_sum(
+    ctx: &Ctx,
+    is_avg: bool,
+    entry: CompactIntSum,
+    scratch_admit: &mut dyn ScratchAdmit,
+) -> Result<Id> {
+    finish_compact_int_sum_raw(ctx, is_avg, entry.sum, entry.rows, scratch_admit)
+}
+
+#[inline]
+pub(super) fn finish_compact_double_sum_raw(
+    ctx: &Ctx,
+    is_avg: bool,
+    sum: f64,
+    rows: u64,
+) -> Result<Id> {
+    if rows == 0 {
+        return Ok(Id::from_i64(0).expect("0 fits inline"));
+    }
+    let x = if is_avg { sum / (rows as f64) } else { sum };
+    // Canonicalize NaN (e.g. `INF + -INF` yields negative NaN on x86-64) so inline
+    // packing matches `AggState` / `try_intern_value` and never splits `"NaN"^^xsd:double`
+    // across distinct `Id`s under `sameTerm`.
+    let x = if x.is_nan() { f64::NAN } else { x };
+    if let Some(id) = Id::from_f64(x) {
+        return Ok(id);
+    }
+    ctx.try_intern_value(&Value::Double(Double::from(x)))
+}
+
+enum AggStateRef<'a> {
+    Borrowed(&'a AggState),
+    Owned(AggState),
+}
+
+impl AggStateRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &AggState {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
+}
+
+#[inline]
+fn finish_compact_double_sum(ctx: &Ctx, is_avg: bool, entry: CompactDoubleSum) -> Result<Id> {
+    finish_compact_double_sum_raw(ctx, is_avg, entry.sum, entry.rows)
+}
+
+/// The aggregates whose state is [`AggState`] (or a compact typed columnar representation
+/// for `COUNT`, `SUM`, and `AVG`): COUNT, SUM, AVG, MIN, MAX, SAMPLE and ARQ's variance
+/// and deviation aggregates.
 #[derive(Clone)]
 pub(crate) struct Running {
     agg: Agg,
-    /// Whether heap-owned state (decoded best values, `Box<DecimalSum>`) is tracked, for
-    /// a charged grouping
+    /// Whether heap-owned state (decoded best values, `Box<DecimalSum>`, or compact-to-
+    /// generic promotion) is tracked, for a charged grouping.
     track: bool,
-    states: Vec<AggState>,
+    storage: RunningStorage,
+    /// True once at least one group in `IntSum` has folded a row (so `IntSum` cannot
+    /// switch cleanly to `DoubleSum` without changing existing integer groups' types).
+    any_nonempty: bool,
     /// The decoded bytes of the best value of each group of a MIN or MAX, which the
     /// state keeps alive.
     payload: Vec<u64>,
@@ -734,66 +897,221 @@ pub(crate) struct Running {
 
 impl Running {
     pub(crate) fn new(agg: &Agg, track: bool) -> Self {
+        let storage = if stat_aggregate(&agg.func).is_some() {
+            RunningStorage::Generic(Vec::new())
+        } else {
+            match agg.func {
+                AggregateFunction::Count => RunningStorage::Count(Vec::new()),
+                AggregateFunction::Sum | AggregateFunction::Avg => {
+                    RunningStorage::IntSum(Vec::new())
+                }
+                _ => RunningStorage::Generic(Vec::new()),
+            }
+        };
         Self {
             agg: agg.clone(),
             track,
-            states: Vec::new(),
+            storage,
+            any_nonempty: false,
             payload: Vec::new(),
             growth: 0,
         }
     }
 
+    /// Construct a `Running` accumulator backed directly by [`AggState`] (used for
+    /// spilling `SUM`/`AVG` subtotals and differential testing against the compact path).
+    pub(crate) fn new_generic(agg: &Agg, track: bool) -> Self {
+        Self {
+            agg: agg.clone(),
+            track,
+            storage: RunningStorage::Generic(Vec::new()),
+            any_nonempty: false,
+            payload: Vec::new(),
+            growth: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match &self.storage {
+            RunningStorage::Count(v) => v.len(),
+            RunningStorage::IntSum(v) => v.len(),
+            RunningStorage::DoubleSum(v) => v.len(),
+            RunningStorage::Generic(v) => v.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match &self.storage {
+            RunningStorage::Count(v) => v.capacity(),
+            RunningStorage::IntSum(v) => v.capacity(),
+            RunningStorage::DoubleSum(v) => v.capacity(),
+            RunningStorage::Generic(v) => v.capacity(),
+        }
+    }
+
+    /// Promote compact `IntSum` / `DoubleSum` storage to `Generic(Vec<AggState>)`.
+    /// `group_bytes()` already pre-admits the `AggState` backing ceiling for `SUM`/`AVG`,
+    /// so promotion requires no additional retained-budget admission. Polls `ctx.check()`
+    /// every 4,096 groups when `ctx` is provided.
+    fn promote_to_generic(&mut self, ctx: Option<&Ctx>) -> Result<()> {
+        if matches!(
+            self.storage,
+            RunningStorage::Generic(_) | RunningStorage::Count(_)
+        ) {
+            return Ok(());
+        }
+        let n = self.len();
+        let prev = std::mem::replace(&mut self.storage, RunningStorage::Generic(Vec::new()));
+        let mut states = Vec::with_capacity(n);
+        match prev {
+            RunningStorage::IntSum(v) => {
+                for (i, entry) in v.into_iter().enumerate() {
+                    if i.is_multiple_of(4_096)
+                        && let Some(ctx) = ctx
+                    {
+                        ctx.check()?;
+                    }
+                    states.push(compact_int_to_agg(entry));
+                }
+            }
+            RunningStorage::DoubleSum(v) => {
+                for (i, entry) in v.into_iter().enumerate() {
+                    if i.is_multiple_of(4_096)
+                        && let Some(ctx) = ctx
+                    {
+                        ctx.check()?;
+                    }
+                    states.push(compact_double_to_agg(entry));
+                }
+            }
+            RunningStorage::Count(_) | RunningStorage::Generic(_) => unreachable!(),
+        }
+        self.storage = RunningStorage::Generic(states);
+        Ok(())
+    }
+
+    fn promote_to_double(&mut self) {
+        debug_assert!(!self.any_nonempty);
+        let n = self.len();
+        let mut v = Vec::with_capacity(n);
+        v.resize(n, CompactDoubleSum::default());
+        self.storage = RunningStorage::DoubleSum(v);
+    }
+
+    fn state_at_as_agg(&self, idx: usize) -> AggStateRef<'_> {
+        match &self.storage {
+            RunningStorage::Count(v) => AggStateRef::Owned(AggState::Count(v[idx])),
+            RunningStorage::IntSum(v) => AggStateRef::Owned(compact_int_to_agg(v[idx])),
+            RunningStorage::DoubleSum(v) => AggStateRef::Owned(compact_double_to_agg(v[idx])),
+            RunningStorage::Generic(v) => AggStateRef::Borrowed(&v[idx]),
+        }
+    }
+
     /// Count `rows` more rows in a `COUNT(*)` of an ungrouped grouping.
     pub(crate) fn add_rows(&mut self, rows: u64) {
-        for state in &mut self.states {
-            if let AggState::Count(n) = state {
-                *n += rows;
+        match &mut self.storage {
+            RunningStorage::Count(counts) => {
+                for n in counts {
+                    *n += rows;
+                }
             }
+            RunningStorage::Generic(states) => {
+                for state in states {
+                    if let AggState::Count(n) = state {
+                        *n += rows;
+                    }
+                }
+            }
+            RunningStorage::IntSum(_) | RunningStorage::DoubleSum(_) => {}
         }
     }
 
     /// Set per-group `COUNT` totals directly (used by parallel hash-partitioned DISTINCT).
     pub(super) fn set_counts(&mut self, counts: &[u64]) {
-        debug_assert_eq!(self.states.len(), counts.len());
-        for (state, &count) in self.states.iter_mut().zip(counts) {
-            if let AggState::Count(n) = state {
-                *n = count;
+        debug_assert_eq!(self.len(), counts.len());
+        match &mut self.storage {
+            RunningStorage::Count(dst) => {
+                dst.copy_from_slice(counts);
             }
+            RunningStorage::Generic(states) => {
+                for (state, &count) in states.iter_mut().zip(counts) {
+                    if let AggState::Count(n) = state {
+                        *n = count;
+                    }
+                }
+            }
+            RunningStorage::IntSum(_) | RunningStorage::DoubleSum(_) => {}
         }
     }
 
     /// Whether any `MIN`/`MAX` group observed a non-transitive ordering hazard
     /// (incomparable values or mixed exact + floating-point numerics).
     pub(super) fn has_best_hazard(&self) -> bool {
-        self.is_best() && self.states.iter().any(|state| !state.can_merge(state))
+        self.is_best()
+            && match &self.storage {
+                RunningStorage::Generic(states) => {
+                    states.iter().any(|state| !state.can_merge(state))
+                }
+                _ => false,
+            }
     }
 
     /// Fold `undef_counts[g]` `Id::UNDEF` arguments into each `SUM`/`AVG` group `g` in O(1).
     /// Errors are never deduplicated by `DISTINCT`, and an `Id::UNDEF` argument always
     /// transitions `SUM`/`AVG` to `HardError` while adding to both `rows` and `errs`.
-    pub(super) fn add_undef_counts(&mut self, undef_counts: &[u64]) {
-        debug_assert_eq!(self.states.len(), undef_counts.len());
-        for (state, &count) in self.states.iter_mut().zip(undef_counts) {
-            if count == 0 {
-                continue;
+    pub(super) fn add_undef_counts(&mut self, ctx: &Ctx, undef_counts: &[u64]) -> Result<()> {
+        debug_assert_eq!(self.len(), undef_counts.len());
+        let mut any_nonzero = false;
+        for (i, &c) in undef_counts.iter().enumerate() {
+            if i.is_multiple_of(4_096) {
+                ctx.check()?;
             }
-            if let AggState::Sum {
-                acc, rows, errs, ..
-            } = state
-            {
-                *rows += count;
-                *errs += count;
-                *acc = SumAcc::HardError;
+            if c != 0 {
+                any_nonzero = true;
+                break;
             }
         }
+        if !any_nonzero {
+            return Ok(());
+        }
+        if matches!(
+            self.storage,
+            RunningStorage::IntSum(_) | RunningStorage::DoubleSum(_)
+        ) {
+            self.promote_to_generic(Some(ctx))?;
+        }
+        if let RunningStorage::Generic(states) = &mut self.storage {
+            for (i, (state, &count)) in states.iter_mut().zip(undef_counts).enumerate() {
+                if i.is_multiple_of(4_096) {
+                    ctx.check()?;
+                }
+                if count == 0 {
+                    continue;
+                }
+                if let AggState::Sum {
+                    acc, rows, errs, ..
+                } = state
+                {
+                    *rows += count;
+                    *errs += count;
+                    *acc = SumAcc::HardError;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Owned heap bytes currently held across all `SUM`/`AVG` group states.
     pub(super) fn sum_payload_bytes(&self) -> u64 {
-        self.states
-            .iter()
-            .map(AggState::sum_heap_bytes)
-            .fold(0u64, u64::saturating_add)
+        match &self.storage {
+            RunningStorage::Generic(states) => states
+                .iter()
+                .map(AggState::sum_heap_bytes)
+                .fold(0u64, u64::saturating_add),
+            _ => 0,
+        }
     }
 
     /// Merge a disjoint value-hash partition `other` of the same `SUM`/`AVG` aggregate
@@ -808,13 +1126,79 @@ impl Running {
         into: &[u32],
         retain: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<()> {
-        if !self.is_sum()
-            || self.states.len() != other.states.len()
-            || into.len() != other.states.len()
-        {
+        if !self.is_sum() || self.len() != other.len() || into.len() != other.len() {
             return Err(Error::unsupported("this aggregate cannot be merged"));
         }
-        for (l, r) in self.states.iter().zip(&other.states) {
+        match (&mut self.storage, &mut other.storage) {
+            (RunningStorage::IntSum(a), RunningStorage::IntSum(b)) => {
+                if has_invalid_or_duplicate_dest(ctx, into, a.len())? {
+                    return Err(Error::unsupported("this aggregate cannot be merged"));
+                }
+                let mut all_fit_i64 = true;
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
+                    let l = &a[to as usize];
+                    if l.sum.checked_add(r.sum).is_none()
+                        || l.sum.checked_add(r.min).is_none()
+                        || l.sum.checked_add(r.max).is_none()
+                    {
+                        all_fit_i64 = false;
+                        break;
+                    }
+                }
+                if all_fit_i64 {
+                    for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                        if i.is_multiple_of(4_096) {
+                            ctx.check()?;
+                        }
+                        let l = &mut a[to as usize];
+                        let base = l.sum;
+                        l.sum = base + r.sum;
+                        l.min = l.min.min(base + r.min);
+                        l.max = l.max.max(base + r.max);
+                        l.rows += r.rows;
+                    }
+                    self.any_nonempty |= other.any_nonempty;
+                    return Ok(());
+                }
+                // At least one group overflows i64 (still fits in i128): promote and merge.
+            }
+            (RunningStorage::DoubleSum(a), RunningStorage::DoubleSum(b)) => {
+                if has_invalid_or_duplicate_dest(ctx, into, a.len())? {
+                    return Err(Error::unsupported("this aggregate cannot be merged"));
+                }
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
+                    if a[to as usize].rows > 0 && r.rows > 0 {
+                        return Err(Error::unsupported("this aggregate cannot be merged"));
+                    }
+                }
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
+                    if r.rows > 0 {
+                        a[to as usize] = *r;
+                    }
+                }
+                self.any_nonempty |= other.any_nonempty;
+                return Ok(());
+            }
+            _ => {}
+        }
+        // Validate exact unordered mergeability before mutating either accumulator.
+        for j in 0..other.len() {
+            if j.is_multiple_of(4_096) {
+                ctx.check()?;
+            }
+            let l_ref = self.state_at_as_agg(j);
+            let r_ref = other.state_at_as_agg(j);
+            let l = l_ref.as_ref();
+            let r = r_ref.as_ref();
             let (
                 AggState::Sum {
                     acc: la,
@@ -855,14 +1239,33 @@ impl Running {
     /// allocation, avoiding `Vec::push`'s 4-element minimum growth when `groups < 4` so
     /// pre-admitted `groups * group_bytes()` always covers the physical backing.
     pub(super) fn init_exact(&mut self, groups: usize) {
-        debug_assert!(self.states.is_empty());
-        self.states = Vec::with_capacity(groups);
-        for _ in 0..groups {
-            self.states.push(AggState::new(&self.agg));
-        }
-        debug_assert_eq!(self.states.capacity(), groups);
-        if self.track && self.is_best() {
-            self.payload = vec![0; groups];
+        debug_assert_eq!(self.len(), 0);
+        match &mut self.storage {
+            RunningStorage::Count(v) => {
+                *v = Vec::with_capacity(groups);
+                v.resize(groups, 0);
+                debug_assert_eq!(v.capacity(), groups);
+            }
+            RunningStorage::IntSum(v) => {
+                *v = Vec::with_capacity(groups);
+                v.resize(groups, CompactIntSum::default());
+                debug_assert_eq!(v.capacity(), groups);
+            }
+            RunningStorage::DoubleSum(v) => {
+                *v = Vec::with_capacity(groups);
+                v.resize(groups, CompactDoubleSum::default());
+                debug_assert_eq!(v.capacity(), groups);
+            }
+            RunningStorage::Generic(v) => {
+                *v = Vec::with_capacity(groups);
+                for _ in 0..groups {
+                    v.push(AggState::new(&self.agg));
+                }
+                debug_assert_eq!(v.capacity(), groups);
+                if self.track && self.is_best() {
+                    self.payload = vec![0; groups];
+                }
+            }
         }
     }
 
@@ -923,21 +1326,13 @@ fn is_ambiguous_singleton_float_zero(left: &AggState, right: &AggState) -> bool 
     }
 }
 
-impl Accumulator for Running {
-    fn init(&mut self, groups: usize) {
-        for _ in 0..groups {
-            self.states.push(AggState::new(&self.agg));
-        }
-        if self.track && self.is_best() {
-            self.payload.resize(self.states.len(), 0);
-        }
-    }
-
-    fn add_batch(
+impl Running {
+    fn add_batch_generic(
         &mut self,
         ctx: &Ctx,
         batch: &Batch<'_>,
         slots: &[u32],
+        start: usize,
         budget: &mut BatchBudget<'_>,
     ) -> Result<()> {
         struct TrackAdmit<'a, 'b> {
@@ -971,78 +1366,55 @@ impl Accumulator for Running {
             }
         }
 
+        let RunningStorage::Generic(states) = &mut self.storage else {
+            unreachable!("add_batch_generic requires Generic storage");
+        };
         let agg = &self.agg;
+        let track_payload = self.track
+            && matches!(
+                agg.func,
+                AggregateFunction::Min
+                    | AggregateFunction::Max
+                    | AggregateFunction::Sum
+                    | AggregateFunction::Avg
+            );
+        let n_states = states.len();
+        let payload = &mut self.payload;
+        let growth = &mut self.growth;
+
         if let Some(weights) = batch.weights {
-            match (&agg.func, batch.arg) {
-                (AggregateFunction::Count, Arg::Star) => {
-                    for (row, (&slot, &w)) in slots.iter().zip(weights).enumerate() {
-                        if row.is_multiple_of(1024) {
-                            ctx.check()?;
-                        }
-                        if w > 0
-                            && let AggState::Count(n) = &mut self.states[slot as usize]
-                        {
-                            *n += w as u64;
-                        }
-                    }
-                }
-                (AggregateFunction::Count, Arg::Column(values)) => {
-                    for (row, ((&slot, id), &w)) in
-                        slots.iter().zip(values).zip(weights).enumerate()
-                    {
-                        if row.is_multiple_of(1024) {
-                            ctx.check()?;
-                        }
-                        if w > 0
-                            && !id.is_undef()
-                            && let AggState::Count(n) = &mut self.states[slot as usize]
-                        {
-                            *n += w as u64;
-                        }
-                    }
-                }
-                (AggregateFunction::Count, Arg::Unbound) => {
+            for row in start..slots.len() {
+                if (row - start).is_multiple_of(1024) {
                     ctx.check()?;
                 }
-                _ => {
-                    let track_payload = self.track && (self.is_best() || self.is_sum());
-                    let states = &mut self.states;
-                    let n_states = states.len();
-                    let payload = &mut self.payload;
-                    let growth = &mut self.growth;
-                    for (row, &slot) in slots.iter().enumerate() {
-                        if row.is_multiple_of(1024) {
-                            ctx.check()?;
-                        }
-                        let w = batch.add_weight(row);
-                        if w == 0 {
-                            continue;
-                        }
-                        let id = batch.value(row);
-                        let slot_idx = slot as usize;
-                        let mut admit = TrackAdmit {
-                            budget,
-                            track_payload,
-                            n_states,
-                            slot_idx,
-                            payload,
-                            growth,
-                        };
-                        states[slot_idx].add_weighted(ctx, agg, id, w, &mut admit)?;
-                    }
+                let w = u64::try_from(weights[row]).unwrap_or(0);
+                if w == 0 {
+                    continue;
                 }
+                let id = batch.value(row);
+                let slot_idx = slots[row] as usize;
+                let mut admit = TrackAdmit {
+                    budget,
+                    track_payload,
+                    n_states,
+                    slot_idx,
+                    payload,
+                    growth,
+                };
+                states[slot_idx].add_weighted(ctx, agg, id, w, &mut admit)?;
             }
             return Ok(());
         }
-        if self.is_sum()
+
+        if matches!(agg.func, AggregateFunction::Sum | AggregateFunction::Avg)
             && let Some(sum_budget) = budget.sum_budget()
         {
-            for (row, &slot) in slots.iter().enumerate() {
-                if row.is_multiple_of(1024) {
+            for (row, &slot) in slots.iter().enumerate().skip(start) {
+                if (row - start).is_multiple_of(1024) {
                     ctx.check()?;
                 }
                 let id = batch.value(row);
-                let state = &mut self.states[slot as usize];
+                let state = &mut states[slot as usize];
                 if state.sum_deferred() || !state.add_admitted(ctx, agg, id, sum_budget)? {
                     sum_budget.defer(ctx, slot, id)?;
                     state.defer_sum();
@@ -1050,48 +1422,210 @@ impl Accumulator for Running {
             }
             return Ok(());
         }
-        match (&agg.func, batch.arg) {
-            // running counts need no per-row dispatch
-            (AggregateFunction::Count, Arg::Star) => {
-                for &slot in slots {
-                    if let AggState::Count(n) = &mut self.states[slot as usize] {
-                        *n += 1;
-                    }
-                }
-            }
-            (AggregateFunction::Count, Arg::Column(values)) => {
-                for (&slot, id) in slots.iter().zip(values) {
-                    if let AggState::Count(n) = &mut self.states[slot as usize] {
-                        *n += u64::from(!id.is_undef());
-                    }
-                }
-            }
-            _ => {
-                let track_payload = self.track && (self.is_best() || self.is_sum());
-                let states = &mut self.states;
-                let n_states = states.len();
-                let payload = &mut self.payload;
-                let growth = &mut self.growth;
-                for (row, &slot) in slots.iter().enumerate() {
-                    if row.is_multiple_of(1024) {
-                        ctx.check()?;
-                    }
-                    let id = batch.value(row);
-                    let slot_idx = slot as usize;
-                    let mut admit = TrackAdmit {
-                        budget,
-                        track_payload,
-                        n_states,
-                        slot_idx,
-                        payload,
-                        growth,
-                    };
-                    states[slot_idx].add_admitted(ctx, agg, id, &mut admit)?;
-                }
+
+        for (row, &slot) in slots.iter().enumerate().skip(start) {
+            if (row - start).is_multiple_of(1024) {
                 ctx.check()?;
             }
+            let id = batch.value(row);
+            let slot_idx = slot as usize;
+            let mut admit = TrackAdmit {
+                budget,
+                track_payload,
+                n_states,
+                slot_idx,
+                payload,
+                growth,
+            };
+            states[slot_idx].add_admitted(ctx, agg, id, &mut admit)?;
         }
+        ctx.check()?;
         Ok(())
+    }
+}
+
+impl Accumulator for Running {
+    fn init(&mut self, groups: usize) {
+        let is_best = self.is_best();
+        match &mut self.storage {
+            RunningStorage::Count(v) => v.resize(v.len() + groups, 0),
+            RunningStorage::IntSum(v) => v.resize(v.len() + groups, CompactIntSum::default()),
+            RunningStorage::DoubleSum(v) => v.resize(v.len() + groups, CompactDoubleSum::default()),
+            RunningStorage::Generic(v) => {
+                for _ in 0..groups {
+                    v.push(AggState::new(&self.agg));
+                }
+                if self.track && is_best {
+                    self.payload.resize(v.len(), 0);
+                }
+            }
+        }
+    }
+
+    fn add_batch(
+        &mut self,
+        ctx: &Ctx,
+        batch: &Batch<'_>,
+        slots: &[u32],
+        budget: &mut BatchBudget<'_>,
+    ) -> Result<()> {
+        if slots.is_empty() {
+            ctx.check()?;
+            return Ok(());
+        }
+        match &mut self.storage {
+            RunningStorage::Count(counts) => {
+                if let Some(weights) = batch.weights {
+                    match batch.arg {
+                        Arg::Star => {
+                            for (row, (&slot, &w)) in slots.iter().zip(weights).enumerate() {
+                                if row.is_multiple_of(1024) {
+                                    ctx.check()?;
+                                }
+                                if w > 0 {
+                                    counts[slot as usize] += w as u64;
+                                }
+                            }
+                        }
+                        Arg::Column(values) => {
+                            for (row, ((&slot, id), &w)) in
+                                slots.iter().zip(values).zip(weights).enumerate()
+                            {
+                                if row.is_multiple_of(1024) {
+                                    ctx.check()?;
+                                }
+                                if w > 0 && !id.is_undef() {
+                                    counts[slot as usize] += w as u64;
+                                }
+                            }
+                        }
+                        Arg::Unbound => {
+                            ctx.check()?;
+                        }
+                    }
+                } else {
+                    match batch.arg {
+                        Arg::Star => {
+                            for &slot in slots {
+                                counts[slot as usize] += 1;
+                            }
+                        }
+                        Arg::Column(values) => {
+                            for (&slot, id) in slots.iter().zip(values) {
+                                counts[slot as usize] += u64::from(!id.is_undef());
+                            }
+                        }
+                        Arg::Unbound => {
+                            ctx.check()?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            RunningStorage::IntSum(sums) => {
+                if budget.sum_budget().is_some() {
+                    self.promote_to_generic(Some(ctx))?;
+                    return self.add_batch_generic(ctx, batch, slots, 0, budget);
+                }
+                let mut promoted_at = None;
+                if let Some(weights) = batch.weights {
+                    if let Arg::Column(values) = batch.arg {
+                        for (row, ((&slot, &id), &w)) in
+                            slots.iter().zip(values).zip(weights).enumerate()
+                        {
+                            if row.is_multiple_of(1024) {
+                                ctx.check()?;
+                            }
+                            if w <= 0 {
+                                continue;
+                            }
+                            let wu = w as u64;
+                            if id.tag() == Tag::Int {
+                                let x = id.as_i64();
+                                let entry = &mut sums[slot as usize];
+                                if let Some(delta) = x.checked_mul(w)
+                                    && let Some(s) = entry.sum.checked_add(delta)
+                                {
+                                    entry.sum = s;
+                                    if x >= 0 {
+                                        if s > entry.max {
+                                            entry.max = s;
+                                        }
+                                    } else if s < entry.min {
+                                        entry.min = s;
+                                    }
+                                    entry.rows += wu;
+                                    self.any_nonempty = true;
+                                    continue;
+                                }
+                            }
+                            promoted_at = Some(row);
+                            break;
+                        }
+                    } else {
+                        promoted_at = Some(0);
+                    }
+                } else if let Arg::Column(values) = batch.arg {
+                    for (row, (&slot, &id)) in slots.iter().zip(values).enumerate() {
+                        if row.is_multiple_of(1024) {
+                            ctx.check()?;
+                        }
+                        if id.tag() == Tag::Int {
+                            let x = id.as_i64();
+                            let entry = &mut sums[slot as usize];
+                            if let Some(s) = entry.sum.checked_add(x) {
+                                entry.sum = s;
+                                if x >= 0 {
+                                    if s > entry.max {
+                                        entry.max = s;
+                                    }
+                                } else if s < entry.min {
+                                    entry.min = s;
+                                }
+                                entry.rows += 1;
+                                continue;
+                            }
+                        }
+                        if row > 0 {
+                            self.any_nonempty = true;
+                        }
+                        promoted_at = Some(row);
+                        break;
+                    }
+                    if promoted_at.is_none() {
+                        self.any_nonempty = true;
+                        ctx.check()?;
+                        return Ok(());
+                    }
+                } else {
+                    promoted_at = Some(0);
+                }
+
+                let Some(row) = promoted_at else {
+                    ctx.check()?;
+                    return Ok(());
+                };
+                if batch.weights.is_none()
+                    && !self.any_nonempty
+                    && let Arg::Column(values) = batch.arg
+                    && values[row].tag() == Tag::Double
+                {
+                    self.promote_to_double();
+                    return self.add_batch_double_from(ctx, batch, slots, row, budget);
+                }
+                self.promote_to_generic(Some(ctx))?;
+                return self.add_batch_generic(ctx, batch, slots, row, budget);
+            }
+            RunningStorage::DoubleSum(_) => {
+                if budget.sum_budget().is_some() || batch.weights.is_some() {
+                    self.promote_to_generic(Some(ctx))?;
+                    return self.add_batch_generic(ctx, batch, slots, 0, budget);
+                }
+                return self.add_batch_double_from(ctx, batch, slots, 0, budget);
+            }
+            RunningStorage::Generic(_) => {}
+        }
+        self.add_batch_generic(ctx, batch, slots, 0, budget)
     }
 
     /// `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `SAMPLE` support merging; `SUM`, `AVG`,
@@ -1112,17 +1646,135 @@ impl Accumulator for Running {
             .as_any()
             .downcast_mut::<Running>()
             .expect("an accumulator of the same kind");
-        if other.states.len() != into.len()
-            || has_invalid_or_duplicate_dest(into, self.states.len())
-            || other.states.iter().zip(into).any(|(state, &to)| {
-                !self.states[to as usize].can_merge(state)
-                    || is_ambiguous_singleton_float_zero(&self.states[to as usize], state)
-            })
-        {
+        if other.len() != into.len() || has_invalid_or_duplicate_dest(ctx, into, self.len())? {
             return Err(Error::unsupported("this aggregate cannot be merged"));
         }
-        if self.is_best() {
-            for (from, &to) in other.payload.iter().zip(into) {
+        match (&mut self.storage, &mut other.storage) {
+            (RunningStorage::Count(a), RunningStorage::Count(b)) => {
+                for (i, (&c, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
+                    a[to as usize] += c;
+                }
+                return Ok(());
+            }
+            (RunningStorage::IntSum(a), RunningStorage::IntSum(b)) => {
+                let mut all_fit_i64 = true;
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
+                    let l = &a[to as usize];
+                    if l.sum.checked_add(r.sum).is_none()
+                        || l.sum.checked_add(r.min).is_none()
+                        || l.sum.checked_add(r.max).is_none()
+                    {
+                        all_fit_i64 = false;
+                        break;
+                    }
+                }
+                if all_fit_i64 {
+                    for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                        if i.is_multiple_of(4_096) {
+                            ctx.check()?;
+                        }
+                        let l = &mut a[to as usize];
+                        let base = l.sum;
+                        l.sum = base + r.sum;
+                        l.min = l.min.min(base + r.min);
+                        l.max = l.max.max(base + r.max);
+                        l.rows += r.rows;
+                    }
+                    self.any_nonempty |= other.any_nonempty;
+                    return Ok(());
+                }
+                // Overflowed i64: fall through to validated Generic merge.
+            }
+            (RunningStorage::DoubleSum(a), RunningStorage::DoubleSum(b)) => {
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
+                    let l = &a[to as usize];
+                    if l.rows == 0 || r.rows == 0 {
+                        continue;
+                    }
+                    let ambiguous_neg_zero =
+                        l.sum == 0.0 && l.sum.is_sign_negative() && r.sum == 0.0;
+                    if r.rows != 1 || ambiguous_neg_zero {
+                        return Err(Error::unsupported("this aggregate cannot be merged"));
+                    }
+                }
+                for (i, (r, &to)) in b.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
+                    if r.rows == 0 {
+                        continue;
+                    }
+                    let l = &mut a[to as usize];
+                    if l.rows == 0 {
+                        *l = *r;
+                    } else {
+                        l.sum += r.sum;
+                        l.rows += r.rows;
+                    }
+                }
+                self.any_nonempty |= other.any_nonempty;
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        // Validate exact mergeability BEFORE promoting or mutating either accumulator.
+        if matches!(self.storage, RunningStorage::Generic(_))
+            && matches!(other.storage, RunningStorage::Generic(_))
+        {
+            let (RunningStorage::Generic(ls), RunningStorage::Generic(rs)) =
+                (&self.storage, &other.storage)
+            else {
+                unreachable!()
+            };
+            for (i, (state, &to)) in rs.iter().zip(into).enumerate() {
+                if i.is_multiple_of(4_096) {
+                    ctx.check()?;
+                }
+                if !ls[to as usize].can_merge(state)
+                    || is_ambiguous_singleton_float_zero(&ls[to as usize], state)
+                {
+                    return Err(Error::unsupported("this aggregate cannot be merged"));
+                }
+            }
+        } else {
+            for (j, &to) in into.iter().enumerate() {
+                if j.is_multiple_of(4_096) {
+                    ctx.check()?;
+                }
+                let l_ref = self.state_at_as_agg(to as usize);
+                let r_ref = other.state_at_as_agg(j);
+                let l = l_ref.as_ref();
+                let r = r_ref.as_ref();
+                if !l.can_merge(r) || is_ambiguous_singleton_float_zero(l, r) {
+                    return Err(Error::unsupported("this aggregate cannot be merged"));
+                }
+            }
+            self.promote_to_generic(Some(ctx))?;
+            other.promote_to_generic(Some(ctx))?;
+        }
+
+        let is_best = self.is_best();
+        let is_sum = self.is_sum();
+        let (RunningStorage::Generic(ls), RunningStorage::Generic(rs)) =
+            (&mut self.storage, &mut other.storage)
+        else {
+            unreachable!("promoted to Generic")
+        };
+        if is_best {
+            for (i, (from, &to)) in other.payload.iter().zip(into).enumerate() {
+                if i.is_multiple_of(4_096) {
+                    ctx.check()?;
+                }
                 let held = &mut self.payload[to as usize];
                 if *from > *held {
                     let delta = *from - *held;
@@ -1135,10 +1787,13 @@ impl Accumulator for Running {
             }
             other.payload.clear();
         }
-        if self.track && self.is_sum() {
+        if self.track && is_sum {
             let mut need_total = 0u64;
-            for (state, &to) in other.states.iter().zip(into) {
-                let held_now = self.states[to as usize].merged_sum_heap_bytes(state);
+            for (i, (state, &to)) in rs.iter().zip(into).enumerate() {
+                if i.is_multiple_of(4_096) {
+                    ctx.check()?;
+                }
+                let held_now = ls[to as usize].merged_sum_heap_bytes(state);
                 let held = self.payload.get(to as usize).copied().unwrap_or(0);
                 if held_now > held {
                     need_total = need_total.saturating_add(held_now - held);
@@ -1146,11 +1801,14 @@ impl Accumulator for Running {
             }
             if need_total > 0 {
                 retain(need_total)?;
-                if self.payload.len() < self.states.len() {
-                    self.payload.resize(self.states.len(), 0);
+                if self.payload.len() < ls.len() {
+                    self.payload.resize(ls.len(), 0);
                 }
-                for (state, &to) in other.states.iter().zip(into) {
-                    let held_now = self.states[to as usize].merged_sum_heap_bytes(state);
+                for (i, (state, &to)) in rs.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
+                    let held_now = ls[to as usize].merged_sum_heap_bytes(state);
                     let held = &mut self.payload[to as usize];
                     if held_now > *held {
                         *held = held_now;
@@ -1159,11 +1817,14 @@ impl Accumulator for Running {
                 self.growth = self.growth.saturating_add(need_total);
             }
         }
-        for (state, &to) in std::mem::take(&mut other.states).into_iter().zip(into) {
-            let merged = self.states[to as usize].merge(ctx, &self.agg, state);
+        for (i, (state, &to)) in std::mem::take(rs).into_iter().zip(into).enumerate() {
+            if i.is_multiple_of(4_096) {
+                ctx.check()?;
+            }
+            let merged = ls[to as usize].merge(ctx, &self.agg, state);
             debug_assert!(merged, "validated by can_merge");
-            if self.track && self.is_sum() {
-                let held_now = self.states[to as usize].sum_heap_bytes();
+            if self.track && is_sum {
+                let held_now = ls[to as usize].sum_heap_bytes();
                 let held = self.payload.get(to as usize).copied().unwrap_or(0);
                 debug_assert!(
                     held_now <= held,
@@ -1175,10 +1836,8 @@ impl Accumulator for Running {
     }
 
     fn finish(&mut self, ctx: &Ctx, group: usize) -> Result<Id> {
-        let state = std::mem::replace(&mut self.states[group], AggState::Count(0));
-        let id = state.finish(ctx, &self.agg)?;
-        ctx.check()?;
-        Ok(id)
+        let mut scratch = crate::sparql::exec::DirectScratch;
+        self.finish_with(ctx, group, &mut scratch)
     }
 
     fn finish_with(
@@ -1187,8 +1846,25 @@ impl Accumulator for Running {
         group: usize,
         scratch: &mut dyn ScratchAdmit,
     ) -> Result<Id> {
-        let state = std::mem::replace(&mut self.states[group], AggState::Count(0));
-        let id = state.finish_with(ctx, &self.agg, scratch)?;
+        let is_avg = matches!(self.agg.func, AggregateFunction::Avg);
+        let id = match &mut self.storage {
+            RunningStorage::Count(counts) => {
+                let n = std::mem::take(&mut counts[group]);
+                Id::from_i64(n as i64).unwrap_or(Id::UNDEF)
+            }
+            RunningStorage::IntSum(sums) => {
+                let entry = std::mem::take(&mut sums[group]);
+                finish_compact_int_sum(ctx, is_avg, entry, scratch)?
+            }
+            RunningStorage::DoubleSum(sums) => {
+                let entry = std::mem::take(&mut sums[group]);
+                finish_compact_double_sum(ctx, is_avg, entry)?
+            }
+            RunningStorage::Generic(states) => {
+                let state = std::mem::replace(&mut states[group], AggState::Count(0));
+                state.finish_with(ctx, &self.agg, scratch)?
+            }
+        };
         ctx.check()?;
         Ok(id)
     }
@@ -1201,13 +1877,17 @@ impl Accumulator for Running {
         deferred: &mut Deferred,
         scratch: &mut dyn ScratchAdmit,
     ) -> Result<Id> {
-        let state = &mut self.states[group];
-        let _subtotal = if state.sum_deferred() {
-            let charge = ctx.charge(crate::sparql::bignum::AGG_SUM_PAYLOAD_BYTES)?;
-            deferred.replay(ctx, subtotal(group, aggregate), |id| {
-                state.add(ctx, &self.agg, Some(id), &mut |_| Ok(()))
-            })?;
-            Some(charge)
+        let _subtotal = if let RunningStorage::Generic(states) = &mut self.storage {
+            let state = &mut states[group];
+            if state.sum_deferred() {
+                let charge = ctx.charge(crate::sparql::bignum::AGG_SUM_PAYLOAD_BYTES)?;
+                deferred.replay(ctx, subtotal(group, aggregate), |id| {
+                    state.add(ctx, &self.agg, Some(id), &mut |_| Ok(()))
+                })?;
+                Some(charge)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1215,7 +1895,18 @@ impl Accumulator for Running {
     }
 
     fn read(&mut self, ctx: &Ctx, group: usize) -> Result<Id> {
-        self.states[group].read(ctx, &self.agg)
+        let is_avg = matches!(self.agg.func, AggregateFunction::Avg);
+        match &self.storage {
+            RunningStorage::Count(counts) => {
+                Ok(Id::from_i64(counts[group] as i64).unwrap_or(Id::UNDEF))
+            }
+            RunningStorage::IntSum(sums) => {
+                let mut scratch = crate::sparql::exec::DirectScratch;
+                finish_compact_int_sum(ctx, is_avg, sums[group], &mut scratch)
+            }
+            RunningStorage::DoubleSum(sums) => finish_compact_double_sum(ctx, is_avg, sums[group]),
+            RunningStorage::Generic(states) => states[group].read(ctx, &self.agg),
+        }
     }
 
     fn finish_memory(&self, ctx: &Ctx) -> Result<FinishMemory> {
@@ -1228,12 +1919,70 @@ impl Accumulator for Running {
         ) {
             return Ok(FinishMemory::default());
         }
+        let is_avg = matches!(self.agg.func, AggregateFunction::Avg);
         let mut total = FinishMemory::default();
-        for (i, state) in self.states.iter().enumerate() {
-            if i.is_multiple_of(1024) {
-                ctx.check()?;
+        match &self.storage {
+            RunningStorage::Count(_) => {}
+            RunningStorage::IntSum(sums) => {
+                for (i, entry) in sums.iter().enumerate() {
+                    if i.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    if is_avg && entry.rows == 0 {
+                        continue;
+                    }
+                    let fm = if is_avg {
+                        let scratch =
+                            if avg_fixed_integer(i128::from(entry.sum), entry.rows).is_none() {
+                                FIXED_AVG_SCRATCH_BYTES
+                            } else {
+                                0
+                            };
+                        FinishMemory {
+                            retained: 256,
+                            scratch,
+                        }
+                    } else {
+                        let retained = if Id::from_i64(entry.sum).is_some() {
+                            0
+                        } else {
+                            256
+                        };
+                        FinishMemory {
+                            retained,
+                            scratch: 0,
+                        }
+                    };
+                    total.add_serial(fm);
+                }
             }
-            total.add_serial(state.finish_memory(&self.agg));
+            RunningStorage::DoubleSum(sums) => {
+                for (i, entry) in sums.iter().enumerate() {
+                    if i.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    if entry.rows == 0 {
+                        continue;
+                    }
+                    let x = if is_avg {
+                        entry.sum / (entry.rows as f64)
+                    } else {
+                        entry.sum
+                    };
+                    total.add_serial(FinishMemory {
+                        retained: double_intern_bytes(x),
+                        scratch: 0,
+                    });
+                }
+            }
+            RunningStorage::Generic(states) => {
+                for (i, state) in states.iter().enumerate() {
+                    if i.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    total.add_serial(state.finish_memory(&self.agg));
+                }
+            }
         }
         Ok(total)
     }
@@ -1249,76 +1998,190 @@ impl Accumulator for Running {
         if !self.retractable() {
             return Ok(false);
         }
-        for (row, &slot) in slots.iter().enumerate() {
-            if row.is_multiple_of(1024) {
-                ctx.check()?;
+        match &mut self.storage {
+            RunningStorage::Count(counts) => {
+                for (row, &slot) in slots.iter().enumerate() {
+                    if row.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    let w = batch.retract_weight(row);
+                    if w == 0 {
+                        continue;
+                    }
+                    if batch.value(row).is_none_or(|id| !id.is_undef()) {
+                        counts[slot as usize] = counts[slot as usize].saturating_sub(w);
+                    }
+                }
+                Ok(true)
             }
-            let w = batch.retract_weight(row);
-            if w == 0 {
-                continue;
+            RunningStorage::IntSum(_) => {
+                self.promote_to_generic(Some(ctx))?;
+                let RunningStorage::Generic(states) = &mut self.storage else {
+                    unreachable!()
+                };
+                for (row, &slot) in slots.iter().enumerate() {
+                    if row.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    let w = batch.retract_weight(row);
+                    if w == 0 {
+                        continue;
+                    }
+                    if !states[slot as usize].retract(batch.value(row), w) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
-            if !self.states[slot as usize].retract(batch.value(row), w) {
-                return Ok(false);
+            RunningStorage::DoubleSum(_) => Ok(false),
+            RunningStorage::Generic(states) => {
+                for (row, &slot) in slots.iter().enumerate() {
+                    if row.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    let w = batch.retract_weight(row);
+                    if w == 0 {
+                        continue;
+                    }
+                    if !states[slot as usize].retract(batch.value(row), w) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
         }
-        Ok(true)
     }
 
     fn clear(&mut self) {
-        self.states = Vec::new();
+        match &mut self.storage {
+            RunningStorage::Count(v) => *v = Vec::new(),
+            RunningStorage::IntSum(v) => *v = Vec::new(),
+            RunningStorage::DoubleSum(v) => *v = Vec::new(),
+            RunningStorage::Generic(v) => *v = Vec::new(),
+        }
+        self.any_nonempty = false;
         self.payload = Vec::new();
         self.growth = 0;
     }
 
     fn swap_remove(&mut self, group: usize) {
-        self.states.swap_remove(group);
-        if self.is_best() {
-            self.payload.swap_remove(group);
-        }
-        if self.states.is_empty() {
-            self.states = Vec::new();
-            self.payload = Vec::new();
+        let is_best = self.is_best();
+        let empty = match &mut self.storage {
+            RunningStorage::Count(v) => {
+                v.swap_remove(group);
+                if v.is_empty() {
+                    *v = Vec::new();
+                }
+                v.is_empty()
+            }
+            RunningStorage::IntSum(v) => {
+                v.swap_remove(group);
+                if v.is_empty() {
+                    *v = Vec::new();
+                }
+                v.is_empty()
+            }
+            RunningStorage::DoubleSum(v) => {
+                v.swap_remove(group);
+                if v.is_empty() {
+                    *v = Vec::new();
+                }
+                v.is_empty()
+            }
+            RunningStorage::Generic(v) => {
+                v.swap_remove(group);
+                if is_best {
+                    self.payload.swap_remove(group);
+                }
+                if v.is_empty() {
+                    *v = Vec::new();
+                    self.payload = Vec::new();
+                }
+                v.is_empty()
+            }
+        };
+        if empty {
+            self.any_nonempty = false;
         }
     }
 
     fn shrink_unused(&mut self) {
-        shrink_vec(&mut self.states);
+        match &mut self.storage {
+            RunningStorage::Count(v) => shrink_vec(v),
+            RunningStorage::IntSum(v) => shrink_vec(v),
+            RunningStorage::DoubleSum(v) => shrink_vec(v),
+            RunningStorage::Generic(v) => shrink_vec(v),
+        }
         shrink_vec(&mut self.payload);
     }
 
     fn retained_bytes(&self) -> u64 {
-        self.states.capacity() as u64 * size_of::<AggState>() as u64
-            + self.payload.capacity() as u64 * size_of::<u64>() as u64
+        match &self.storage {
+            RunningStorage::Count(v) => v.capacity() as u64 * size_of::<u64>() as u64,
+            RunningStorage::IntSum(v) => v.capacity() as u64 * size_of::<CompactIntSum>() as u64,
+            RunningStorage::DoubleSum(v) => {
+                v.capacity() as u64 * size_of::<CompactDoubleSum>() as u64
+            }
+            RunningStorage::Generic(v) => {
+                v.capacity() as u64 * size_of::<AggState>() as u64
+                    + self.payload.capacity() as u64 * size_of::<u64>() as u64
+            }
+        }
     }
 
     fn init_growth(&self, groups: usize) -> u64 {
-        let payload = if self.is_best() {
-            vec_growth(&self.payload, groups)
-        } else {
-            0
-        };
-        vec_growth(&self.states, groups).saturating_add(payload)
+        match &self.storage {
+            RunningStorage::Count(v) => vec_growth(v, groups),
+            RunningStorage::IntSum(v) => vec_growth(v, groups),
+            RunningStorage::DoubleSum(v) => vec_growth(v, groups),
+            RunningStorage::Generic(v) => {
+                let payload = if self.is_best() {
+                    vec_growth(&self.payload, groups)
+                } else {
+                    0
+                };
+                vec_growth(v, groups).saturating_add(payload)
+            }
+        }
     }
 
     fn save_group(&self, group: usize, w: &mut Writer) -> Result<()> {
-        match &self.states[group] {
-            AggState::Count(n) => {
-                w.u64(*n);
+        match &self.storage {
+            RunningStorage::Count(counts) => {
+                w.u64(counts[group]);
                 Ok(())
             }
-            _ => Err(Error::unsupported(
+            RunningStorage::Generic(states) => match &states[group] {
+                AggState::Count(n) => {
+                    w.u64(*n);
+                    Ok(())
+                }
+                _ => Err(Error::unsupported(
+                    "only COUNT Running accumulators can be checkpointed",
+                )),
+            },
+            RunningStorage::IntSum(_) | RunningStorage::DoubleSum(_) => Err(Error::unsupported(
                 "only COUNT Running accumulators can be checkpointed",
             )),
         }
     }
 
     fn load_group(&mut self, group: usize, r: &mut Reader) -> Result<()> {
-        match &mut self.states[group] {
-            AggState::Count(n) => {
-                *n = r.u64()?;
+        match &mut self.storage {
+            RunningStorage::Count(counts) => {
+                counts[group] = r.u64()?;
                 Ok(())
             }
-            _ => Err(Error::unsupported(
+            RunningStorage::Generic(states) => match &mut states[group] {
+                AggState::Count(n) => {
+                    *n = r.u64()?;
+                    Ok(())
+                }
+                _ => Err(Error::unsupported(
+                    "only COUNT Running accumulators can be checkpointed",
+                )),
+            },
+            RunningStorage::IntSum(_) | RunningStorage::DoubleSum(_) => Err(Error::unsupported(
                 "only COUNT Running accumulators can be checkpointed",
             )),
         }
@@ -1329,7 +2192,14 @@ impl Accumulator for Running {
     }
 
     fn group_bytes(&self) -> u64 {
-        size_of::<AggState>() as u64 * 2 + 8
+        match &self.storage {
+            RunningStorage::Count(_) => size_of::<u64>() as u64 * 2 + 8,
+            // Pre-admit the `AggState` backing ceiling for `SUM`/`AVG` so lazy promotion
+            // from compact `IntSum`/`DoubleSum` never needs extra backing admission.
+            RunningStorage::IntSum(_)
+            | RunningStorage::DoubleSum(_)
+            | RunningStorage::Generic(_) => size_of::<AggState>() as u64 * 2 + 8,
+        }
     }
 
     fn take_growth(&mut self) -> u64 {
@@ -1338,6 +2208,54 @@ impl Accumulator for Running {
 
     fn as_any(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+impl Running {
+    fn add_batch_double_from(
+        &mut self,
+        ctx: &Ctx,
+        batch: &Batch<'_>,
+        slots: &[u32],
+        start: usize,
+        budget: &mut BatchBudget<'_>,
+    ) -> Result<()> {
+        let mut promoted_at = None;
+        if let RunningStorage::DoubleSum(sums) = &mut self.storage {
+            if let Arg::Column(values) = batch.arg {
+                for row in start..slots.len() {
+                    if (row - start).is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    let id = values[row];
+                    let entry = &mut sums[slots[row] as usize];
+                    match id.tag() {
+                        Tag::Double => {
+                            entry.sum += id.as_f64();
+                            entry.rows += 1;
+                        }
+                        Tag::Int if entry.rows > 0 => {
+                            entry.sum += id.as_i64() as f64;
+                            entry.rows += 1;
+                        }
+                        _ => {
+                            promoted_at = Some(row);
+                            break;
+                        }
+                    }
+                }
+                if promoted_at.is_none() {
+                    self.any_nonempty = true;
+                    ctx.check()?;
+                    return Ok(());
+                }
+            } else {
+                promoted_at = Some(start);
+            }
+        }
+        let row = promoted_at.unwrap_or(start);
+        self.promote_to_generic(Some(ctx))?;
+        self.add_batch_generic(ctx, batch, slots, row, budget)
     }
 }
 
@@ -3056,7 +3974,7 @@ impl Accumulator for Concat {
             .downcast_mut::<Concat>()
             .expect("an accumulator of the same kind");
         if other.groups.len() != into.len()
-            || has_invalid_or_duplicate_dest(into, self.groups.len())
+            || has_invalid_or_duplicate_dest(ctx, into, self.groups.len())?
         {
             return Err(Error::unsupported("this aggregate cannot be merged"));
         }
@@ -3145,6 +4063,11 @@ impl Accumulator for Concat {
             }
         }
         Ok(total)
+    }
+
+    fn clear(&mut self) {
+        self.groups = Vec::new();
+        self.growth = 0;
     }
 
     fn group_bytes(&self) -> u64 {
@@ -3289,6 +4212,13 @@ impl Accumulator for Distinct {
 
     fn finish_memory(&self, ctx: &Ctx) -> Result<FinishMemory> {
         self.inner.finish_memory(ctx)
+    }
+
+    fn clear(&mut self) {
+        self.inner.clear();
+        self.values = FxHashSet::default();
+        self.rows = FxHashSet::default();
+        self.growth = 0;
     }
 
     fn take_growth(&mut self) -> u64 {
@@ -4409,17 +5339,287 @@ mod tests {
             for groups in [0usize, 1, 2, 3, 4, 8] {
                 let mut r = Running::new(&agg, true);
                 r.init_exact(groups);
-                assert_eq!(r.states.len(), groups);
+                assert_eq!(r.len(), groups);
                 assert_eq!(
-                    r.states.capacity(),
+                    r.capacity(),
                     groups,
                     "init_exact({groups}) must not over-allocate RawVec min capacity"
                 );
-                let physical = (r.states.capacity() as u64) * (size_of::<AggState>() as u64);
+                let physical = r.retained_bytes();
                 let admitted = (groups as u64) * r.group_bytes();
                 assert!(
                     physical <= admitted,
                     "physical {physical} must not exceed admitted {admitted} for groups={groups}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_running_matches_generic_agg_state_differential() {
+        use crate::sparql::expr::Expr;
+        use crate::sparql::table::Table;
+        use crate::sparql::value::Value;
+        use crate::store::Store;
+        use oxsdatatypes::{Decimal, Double, Float};
+
+        let store = Store::in_memory(Default::default());
+        let snap = store.snapshot();
+        let ctx = Ctx::new(snap);
+
+        let i1 = ctx.intern_value(&Value::Integer(1.into()));
+        let i_neg = ctx.intern_value(&Value::Integer((-7).into()));
+        let i_max = ctx.intern_value(&Value::Integer(i64::MAX.into()));
+        let i_min = ctx.intern_value(&Value::Integer(i64::MIN.into()));
+        let d_half = ctx.intern_value(&Value::Decimal("0.5".parse::<Decimal>().unwrap()));
+        let dbl_a = ctx.intern_value(&Value::Double(Double::from(2.5f64)));
+        let dbl_neg_zero = ctx.intern_value(&Value::Double(Double::from(-0.0f64)));
+        let flt = ctx.intern_value(&Value::Float(Float::from(1.25f32)));
+        let bad_str = ctx.intern_value(&Value::Str("not-a-number".into()));
+
+        // Verify compact storage is significantly smaller than 80-byte AggState.
+        let count_agg = Agg {
+            func: AggregateFunction::Count,
+            expr: Some(Expr::Var(0)),
+            distinct: false,
+            fold: None,
+            registered: None,
+        };
+        let sum_agg = Agg {
+            func: AggregateFunction::Sum,
+            expr: Some(Expr::Var(0)),
+            distinct: false,
+            fold: None,
+            registered: None,
+        };
+        let avg_agg = Agg {
+            func: AggregateFunction::Avg,
+            expr: Some(Expr::Var(0)),
+            distinct: false,
+            fold: None,
+            registered: None,
+        };
+        let mut c_check = Running::new(&count_agg, true);
+        c_check.init_exact(64);
+        assert_eq!(c_check.retained_bytes(), 64 * 8);
+        let mut s_check = Running::new(&sum_agg, true);
+        s_check.init_exact(64);
+        assert_eq!(s_check.retained_bytes(), 64 * 32);
+        assert!(s_check.retained_bytes() < 64 * size_of::<AggState>() as u64);
+
+        // Scenarios: (groups, values, slots)
+        let scenarios: Vec<(usize, Vec<Id>, Vec<u32>)> = vec![
+            // Pure inline integers (including empty group 0)
+            (4, vec![i1, i_neg, i1, i1, i_neg], vec![1, 1, 2, 3, 3]),
+            // Pure inline doubles (including empty group 0 and -0.0)
+            (3, vec![dbl_a, dbl_neg_zero, dbl_a], vec![1, 1, 2]),
+            // Double then int in same group, plus int in fresh group (forces Generic promotion)
+            (3, vec![dbl_a, i1, i_neg], vec![0, 0, 1]),
+            // Integer overflow (i64::MAX + 1, i64::MIN + (-7))
+            (3, vec![i_max, i1, i_min, i_neg, i1], vec![0, 0, 1, 1, 2]),
+            // Mixed numeric types (int + decimal, int + double, int + float)
+            (
+                3,
+                vec![i1, d_half, i1, dbl_a, i1, flt],
+                vec![0, 0, 1, 1, 2, 2],
+            ),
+            // Type errors and UNDEF
+            (
+                4,
+                vec![i1, bad_str, Id::UNDEF, Id::UNDEF, i_neg],
+                vec![0, 0, 1, 2, 3],
+            ),
+        ];
+
+        let aggs = [
+            Agg {
+                func: AggregateFunction::Count,
+                expr: None,
+                distinct: false,
+                fold: None,
+                registered: None,
+            },
+            count_agg.clone(),
+            sum_agg.clone(),
+            avg_agg.clone(),
+        ];
+
+        let dummy_table = Table::new(vec![0]);
+        for agg in &aggs {
+            for (groups, vals, slots) in &scenarios {
+                let mut compact = Running::new(agg, true);
+                let mut generic = Running::new_generic(agg, true);
+                compact.init(*groups);
+                generic.init(*groups);
+
+                let arg = if agg.expr.is_none() {
+                    Arg::Star
+                } else {
+                    Arg::Column(vals.as_slice())
+                };
+                let batch = Batch {
+                    table: &dummy_table,
+                    arg,
+                    rows: None,
+                    weights: None,
+                    base: 0,
+                };
+                let mut noop = |_: u64| Ok(());
+                compact
+                    .add_batch(&ctx, &batch, slots, &mut BatchBudget::Retain(&mut noop))
+                    .unwrap();
+                generic
+                    .add_batch(&ctx, &batch, slots, &mut BatchBudget::Retain(&mut noop))
+                    .unwrap();
+
+                for g in 0..*groups {
+                    let rc = compact.read(&ctx, g).unwrap();
+                    let rg = generic.read(&ctx, g).unwrap();
+                    assert_eq!(rc, rg, "read mismatch for {:?} group {g}", agg.func);
+                    let fc = compact.finish(&ctx, g).unwrap();
+                    let fg = generic.finish(&ctx, g).unwrap();
+                    assert_eq!(fc, fg, "finish mismatch for {:?} group {g}", agg.func);
+                }
+
+                // Also verify split + merge equivalence.
+                let mid = vals.len() / 2;
+                let (mut cl, mut cr) = (Running::new(agg, true), Running::new(agg, true));
+                let (mut gl, mut gr) = (
+                    Running::new_generic(agg, true),
+                    Running::new_generic(agg, true),
+                );
+                cl.init(*groups);
+                cr.init(*groups);
+                gl.init(*groups);
+                gr.init(*groups);
+                let arg_l = if agg.expr.is_none() {
+                    Arg::Star
+                } else {
+                    Arg::Column(&vals[..mid])
+                };
+                let arg_r = if agg.expr.is_none() {
+                    Arg::Star
+                } else {
+                    Arg::Column(&vals[mid..])
+                };
+                let bl = Batch {
+                    table: &dummy_table,
+                    arg: arg_l,
+                    rows: None,
+                    weights: None,
+                    base: 0,
+                };
+                let br = Batch {
+                    table: &dummy_table,
+                    arg: arg_r,
+                    rows: None,
+                    weights: None,
+                    base: mid,
+                };
+                cl.add_batch(
+                    &ctx,
+                    &bl,
+                    &slots[..mid],
+                    &mut BatchBudget::Retain(&mut noop),
+                )
+                .unwrap();
+                cr.add_batch(
+                    &ctx,
+                    &br,
+                    &slots[mid..],
+                    &mut BatchBudget::Retain(&mut noop),
+                )
+                .unwrap();
+                gl.add_batch(
+                    &ctx,
+                    &bl,
+                    &slots[..mid],
+                    &mut BatchBudget::Retain(&mut noop),
+                )
+                .unwrap();
+                gr.add_batch(
+                    &ctx,
+                    &br,
+                    &slots[mid..],
+                    &mut BatchBudget::Retain(&mut noop),
+                )
+                .unwrap();
+                let into: Vec<u32> = (0..*groups as u32).collect();
+                let cm = cl.merge(&ctx, &mut cr, &into, &mut noop);
+                let gm = gl.merge(&ctx, &mut gr, &into, &mut noop);
+                assert_eq!(
+                    cm.is_ok(),
+                    gm.is_ok(),
+                    "merge acceptance mismatch for {:?}",
+                    agg.func
+                );
+                if cm.is_ok() {
+                    for g in 0..*groups {
+                        assert_eq!(
+                            cl.finish(&ctx, g).unwrap(),
+                            gl.finish(&ctx, g).unwrap(),
+                            "merged finish mismatch for {:?} group {g}",
+                            agg.func
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_double_nan_canonicalization_matches_generic_agg_state() {
+        use crate::sparql::expr::Expr;
+        use crate::sparql::table::Table;
+        use crate::sparql::value::Value;
+        use crate::store::Store;
+        use oxsdatatypes::Double;
+
+        let store = Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+
+        let pos_inf = ctx.intern_value(&Value::Double(Double::from(f64::INFINITY)));
+        let neg_inf = ctx.intern_value(&Value::Double(Double::from(f64::NEG_INFINITY)));
+        let one_dbl = ctx.intern_value(&Value::Double(Double::from(1.0f64)));
+        let dummy_table = Table::new(vec![0]);
+
+        for func in [AggregateFunction::Sum, AggregateFunction::Avg] {
+            let agg = Agg {
+                func,
+                expr: Some(Expr::Var(0)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            };
+            let vals = [pos_inf, neg_inf, neg_inf, pos_inf, one_dbl];
+            let slots = [0u32, 0, 1, 1, 1];
+            let batch = Batch {
+                table: &dummy_table,
+                arg: Arg::Column(&vals),
+                rows: None,
+                weights: None,
+                base: 0,
+            };
+
+            let mut compact = Running::new(&agg, true);
+            let mut generic = Running::new_generic(&agg, true);
+            compact.init(2);
+            generic.init(2);
+            let mut noop = |_: u64| Ok(());
+            compact
+                .add_batch(&ctx, &batch, &slots, &mut BatchBudget::Retain(&mut noop))
+                .unwrap();
+            generic
+                .add_batch(&ctx, &batch, &slots, &mut BatchBudget::Retain(&mut noop))
+                .unwrap();
+
+            for g in 0..2 {
+                let c_id = compact.finish(&ctx, g).unwrap();
+                let g_id = generic.finish(&ctx, g).unwrap();
+                assert_eq!(
+                    c_id, g_id,
+                    "NaN Id mismatch for {:?} group {g}: compact={:#x} generic={:#x}",
+                    agg.func, c_id.0, g_id.0
                 );
             }
         }
