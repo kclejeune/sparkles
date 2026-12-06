@@ -30,6 +30,7 @@ mod exists;
 pub mod expr;
 mod exprcache;
 pub mod extensions;
+mod factorize;
 mod fnformat;
 mod fnlib;
 pub mod geojoin;

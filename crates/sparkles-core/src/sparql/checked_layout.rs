@@ -637,6 +637,19 @@ impl<'a> Layout<'a> {
                 }
                 Ok(())
             }
+            Kind::WeightedGroup {
+                keys,
+                aggs,
+                weight_vars,
+            } => {
+                self.vector(keys)?;
+                self.vector(aggs)?;
+                self.vector(weight_vars)?;
+                for (_, agg) in aggs {
+                    self.agg(agg)?;
+                }
+                Ok(())
+            }
             Kind::GroupCountScan { spec, counts, .. } => {
                 self.scan(spec)?;
                 self.vector(counts)
