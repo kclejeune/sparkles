@@ -2644,7 +2644,10 @@ fn materialize_admitted(
                 tracing::info!(reason = %reason, code = reason.code(), "materializing in full");
                 fallback_reason = Some(reason);
                 attempted_telemetry.peak_bytes = peak as u64;
-                let txn = store.write_as(sparkles_core::commit::CommitKind::Reason);
+                let txn = store.write_with(
+                    sparkles_core::commit::CommitKind::Reason,
+                    reason_write_options(opts),
+                );
                 let resolved = inputs::resolve(txn.base(), &opts.inputs);
                 laps.lap("lock");
                 (txn, None, resolved, None)
@@ -2779,6 +2782,7 @@ fn materialize_admitted(
             closure: None,
             witnesses: None,
             generalized: FxHashSet::default(),
+            generalized_held: None,
             generalized_saved: None,
             written: w,
             warnings,
@@ -2939,7 +2943,14 @@ fn materialize_admitted(
     let mut warnings = WorkingWarnings::try_clone_from(d.warnings.as_slice(), &d.budget)?;
     warnings.extend_borrowed(&inspected)?;
     let mut generalized: FxHashSet<[u64; 3]> = FxHashSet::default();
-    let w = write_full(&mut txn, &snap, &d, opts, Some(&mut generalized))?;
+    let mut generalized_held = Held::new(&d.budget);
+    let w = write_full(
+        &mut txn,
+        &snap,
+        &d,
+        opts,
+        Some((&mut generalized, &mut generalized_held)),
+    )?;
     laps.lap("write");
     if w.generalized > 0 {
         warnings.push_fmt(format_args!(
@@ -2973,6 +2984,7 @@ fn materialize_admitted(
         closure: Some(closure),
         witnesses,
         generalized,
+        generalized_held: Some(generalized_held),
         generalized_saved: None,
         written: w,
         warnings,
@@ -3037,6 +3049,13 @@ type LockedChanges<'s> = (
 /// read again, up to three times. The changes are those of the input graphs that the
 /// state before the lock resolves; when the locked state resolves others, the run is a
 /// full one.
+fn reason_write_options(opts: &ReasonOptions) -> sparkles_core::guard::WriteOptions {
+    sparkles_core::guard::WriteOptions {
+        cancel: opts.cancel.clone(),
+        ..Default::default()
+    }
+}
+
 fn lock_with_changes<'s>(
     store: &'s Store,
     inc: Incremental<'_>,
@@ -3051,7 +3070,10 @@ fn lock_with_changes<'s>(
         (txn, r)
     };
     let Some(since) = inc.since else {
-        let (txn, r) = locked(store.write_as(sparkles_core::commit::CommitKind::Reason));
+        let (txn, r) = locked(store.write_with(
+            sparkles_core::commit::CommitKind::Reason,
+            reason_write_options(opts),
+        ));
         laps.lap("lock");
         return Ok((txn, None, r, None));
     };
@@ -3070,7 +3092,10 @@ fn lock_with_changes<'s>(
         let touches = prior_state
             .and_then(|prev| contract::evaluate_footprint_intersection(store, prev, &live));
         laps.lap("changes");
-        let (txn, r) = locked(store.write_as(sparkles_core::commit::CommitKind::Reason));
+        let (txn, r) = locked(store.write_with(
+            sparkles_core::commit::CommitKind::Reason,
+            reason_write_options(opts),
+        ));
         laps.lap("lock");
         let (raw, touches) = if r.graph_set() != graphs {
             (
@@ -3096,7 +3121,10 @@ fn lock_with_changes<'s>(
         };
         return Ok((txn, Some(raw), r, touches));
     }
-    let (txn, r) = locked(store.write_as(sparkles_core::commit::CommitKind::Reason));
+    let (txn, r) = locked(store.write_with(
+        sparkles_core::commit::CommitKind::Reason,
+        reason_write_options(opts),
+    ));
     laps.lap("lock");
     Ok((
         txn,
@@ -3254,6 +3282,8 @@ struct Done {
     base_scans: u64,
     threads: usize,
     generalized: FxHashSet<[u64; 3]>,
+    /// budget guard for `generalized`
+    generalized_held: Option<Held>,
     /// the saved generalized facts the run started from, and its changes to them
     generalized_saved: Option<(maintain::SavedMeta, maintain::GeneralizedChanges)>,
     written: Written,
@@ -3285,6 +3315,8 @@ pub(crate) struct Written {
     /// decoded signed triple deltas for an incremental write, captured for pre-commit
     /// parity and post-commit generation-change Z-set translation, with its charge
     change_triples: Option<(Vec<(Triple, i64)>, Held)>,
+    /// budget guard keeping bulk-staged quads charged until `txn.commit_with_snapshot()` finishes
+    staging_held: Option<Held>,
 }
 
 /// Fault modes for post-translation published Z-set ID validation tests.
@@ -3535,6 +3567,7 @@ fn finish(
     laps.lap("checks");
     // Capture the exact published snapshot atomically before the writer lock is released.
     let (receipt, committed_snap) = txn.commit_with_snapshot()?;
+    drop(done.written.staging_held.take());
     if let Some(guard) = cache_guard {
         guard.disarm();
     }
@@ -3683,6 +3716,7 @@ fn finish(
     if !kept && let Some(c) = inc.cache {
         c.clear();
     }
+    drop(done.generalized_held.take());
     laps.lap("keep");
     let report = ReasonReport {
         profile: profile.name().to_string(),
@@ -3777,7 +3811,7 @@ fn write_full(
     snap: &Snapshot,
     d: &Derivation,
     opts: &ReasonOptions,
-    mut generalized_out: Option<&mut FxHashSet<[u64; 3]>>,
+    mut generalized_out: Option<(&mut FxHashSet<[u64; 3]>, &mut Held)>,
 ) -> anyhow::Result<Written> {
     let mut w = Written::default();
     let compressed_non_empty = d.graph.equiv().is_some_and(|e| !e.is_empty());
@@ -3812,7 +3846,16 @@ fn write_full(
         }
         if !d.valid(&t) {
             w.generalized += 1;
-            if let Some(gen_out) = generalized_out.as_deref_mut() {
+            if let Some((gen_out, gen_held)) = generalized_out.as_mut()
+                && !gen_out.contains(&t)
+            {
+                let next_bytes = budget::table_bytes(
+                    budget::table_capacity(gen_out.len() + 1),
+                    size_of::<[u64; 3]>(),
+                );
+                gen_held
+                    .try_set(next_bytes)
+                    .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
                 gen_out.insert(t);
             }
             return Ok(true);
@@ -3830,11 +3873,12 @@ fn write_full(
         Ok(true)
     })?;
 
-    if opts
-        .cancel
-        .as_ref()
-        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-    {
+    let is_cancelled = || {
+        opts.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    if is_cancelled() {
         anyhow::bail!("reasoning cancelled");
     }
 
@@ -3858,33 +3902,51 @@ fn write_full(
             w.added = new_quads.len() as u64;
             w.inferred = w.added;
             // large batches transfer ownership directly into the bulk rebuild buffer
+            let staged_before = txn.staged_bulk_quads().len();
             txn.insert_bulk(new_quads)?;
+            if txn.staged_bulk_quads().len() > staged_before {
+                w.staging_held = Some(held);
+                return Ok(w);
+            }
         }
         drop(held);
         return Ok(w);
     }
 
     // Non-empty existing inferred graph: `Perm::Gspo` streams existing triples in strictly
-    // ascending `(s, p, o)` order, so a single linear merge-scan computes exact overlap
-    // without allocating `old`, `new_set`, or `old_set`.
+    // ascending `(s, p, o)` order. First run a zero-allocation count-only merge-scan so we
+    // choose bulk replacement vs exact WAL delta from the actual diff size (`added + removed`).
     let g = old_graph.expect("old_count > 0 implies inferred graph exists");
-    let use_bulk = txn.will_bulk_replace(old_count, new_quads.len());
     let mut new_idx = 0usize;
     let mut overlap = 0usize;
     let mut scanned = 0usize;
+    let mut since_check = 0usize;
     let mut cancelled = false;
-    let mut scan_old = |old_t: [Id; 3]| -> sparkles_core::Result<()> {
+    let mut count_old = |old_t: [Id; 3]| -> bool {
         let old_k = [old_t[0].0, old_t[1].0, old_t[2].0];
         while new_idx < new_quads.len() {
+            since_check += 1;
+            if since_check >= 16_384 {
+                since_check = 0;
+                if is_cancelled() {
+                    cancelled = true;
+                    return false;
+                }
+            }
             let nq = new_quads[new_idx];
             let new_k = [nq[0].0, nq[1].0, nq[2].0];
             if new_k < old_k {
-                if !use_bulk {
-                    txn.insert([nq[0], nq[1], nq[2], g])?;
-                }
                 new_idx += 1;
             } else {
                 break;
+            }
+        }
+        since_check += 1;
+        if since_check >= 16_384 {
+            since_check = 0;
+            if is_cancelled() {
+                cancelled = true;
+                return false;
             }
         }
         if new_idx < new_quads.len() {
@@ -3893,34 +3955,111 @@ fn write_full(
             if new_k == old_k {
                 overlap += 1;
                 new_idx += 1;
-                return Ok(());
             }
         }
-        if !use_bulk {
-            txn.delete([old_t[0], old_t[1], old_t[2], g])?;
-        }
-        Ok(())
+        true
     };
     snap.scan(Perm::Gspo, &[g.0], |c| {
-        if scanned & 0x3fff == 0
-            && opts
-                .cancel
-                .as_ref()
-                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            cancelled = true;
-            return Ok(false);
-        }
         match c {
             Chunk::Block(b, s, e) => {
                 for i in s..e {
                     scanned += 1;
-                    scan_old([Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])])?;
+                    if !count_old([Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])]) {
+                        return Ok(false);
+                    }
                 }
             }
             Chunk::Row(k) => {
                 scanned += 1;
-                scan_old([Id(k[1]), Id(k[2]), Id(k[3])])?;
+                if !count_old([Id(k[1]), Id(k[2]), Id(k[3])]) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    if cancelled || is_cancelled() {
+        anyhow::bail!("reasoning cancelled");
+    }
+
+    w.removed = (scanned - overlap) as u64;
+    w.added = (new_quads.len() - overlap) as u64;
+    w.inferred = new_quads.len() as u64;
+    let diff_count = (w.added + w.removed) as usize;
+    if diff_count == 0 {
+        drop(held);
+        return Ok(w);
+    }
+
+    // Only rebuild the generation when the actual diff exceeds `bulk_threshold`; small
+    // deltas on a large inferred graph take the exact WAL path and preserve detailed changes.
+    if txn.will_bulk_replace(diff_count, 0) {
+        for q in &mut new_quads {
+            q[3] = g;
+        }
+        // Wholesale graph replacement in the generation rebuild: drops `g` from the base
+        // scan and transfers ownership of `new_quads` directly into the bulk staging buffer.
+        txn.replace_graph_bulk(g, new_quads)?;
+        w.staging_held = Some(held);
+        return Ok(w);
+    }
+
+    // Exact WAL delta path: stream `txn.delete` and `txn.insert` for only the differing quads.
+    let mut new_idx = 0usize;
+    let mut since_check = 0usize;
+    let mut cancelled = false;
+    let mut apply_old = |old_t: [Id; 3]| -> sparkles_core::Result<bool> {
+        let old_k = [old_t[0].0, old_t[1].0, old_t[2].0];
+        while new_idx < new_quads.len() {
+            since_check += 1;
+            if since_check >= 16_384 {
+                since_check = 0;
+                if is_cancelled() {
+                    cancelled = true;
+                    return Ok(false);
+                }
+            }
+            let nq = new_quads[new_idx];
+            let new_k = [nq[0].0, nq[1].0, nq[2].0];
+            if new_k < old_k {
+                txn.insert([nq[0], nq[1], nq[2], g])?;
+                new_idx += 1;
+            } else {
+                break;
+            }
+        }
+        since_check += 1;
+        if since_check >= 16_384 {
+            since_check = 0;
+            if is_cancelled() {
+                cancelled = true;
+                return Ok(false);
+            }
+        }
+        if new_idx < new_quads.len() {
+            let nq = new_quads[new_idx];
+            let new_k = [nq[0].0, nq[1].0, nq[2].0];
+            if new_k == old_k {
+                new_idx += 1;
+                return Ok(true);
+            }
+        }
+        txn.delete([old_t[0], old_t[1], old_t[2], g])?;
+        Ok(true)
+    };
+    snap.scan(Perm::Gspo, &[g.0], |c| {
+        match c {
+            Chunk::Block(b, s, e) => {
+                for i in s..e {
+                    if !apply_old([Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])])? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Chunk::Row(k) => {
+                if !apply_old([Id(k[1]), Id(k[2]), Id(k[3])])? {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -3928,38 +4067,15 @@ fn write_full(
     if cancelled {
         anyhow::bail!("reasoning cancelled");
     }
-    if !use_bulk {
-        for (i, nq) in new_quads[new_idx..].iter().enumerate() {
-            if i & 0x3fff == 0
-                && opts
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-            {
+    for nq in &new_quads[new_idx..] {
+        since_check += 1;
+        if since_check >= 16_384 {
+            since_check = 0;
+            if is_cancelled() {
                 anyhow::bail!("reasoning cancelled");
             }
-            txn.insert([nq[0], nq[1], nq[2], g])?;
         }
-    }
-
-    w.removed = (scanned - overlap) as u64;
-    w.added = (new_quads.len() - overlap) as u64;
-    w.inferred = new_quads.len() as u64;
-
-    if use_bulk && (w.added > 0 || w.removed > 0) {
-        if opts
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            anyhow::bail!("reasoning cancelled");
-        }
-        for q in &mut new_quads {
-            q[3] = g;
-        }
-        // Wholesale graph replacement in the generation rebuild: drops `g` from the base
-        // scan and transfers ownership of `new_quads` directly into the bulk staging buffer.
-        txn.replace_graph_bulk(g, new_quads)?;
+        txn.insert([nq[0], nq[1], nq[2], g])?;
     }
     drop(held);
     Ok(w)
@@ -4280,6 +4396,7 @@ fn update_closure(
                 witnesses,
                 generalized_saved: prev.saved.map(|m| (m, gen_changes)),
                 generalized,
+                generalized_held: None,
                 written,
                 rules: compiled.len(),
                 iterations: up.iterations,

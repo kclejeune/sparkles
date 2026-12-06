@@ -9384,6 +9384,7 @@ impl Store {
                     commit: None,
                     kind: bulk.kind,
                     changes,
+                    txn_log: txn_log.unwrap_or(&[]),
                     drop_graphs,
                     opts: o,
                     dr,
@@ -9479,8 +9480,9 @@ impl Store {
         if dry.is_none() {
             w.next_bnode = w.next_bnode.max(meta.next_bnode);
         }
-        // the bulk commit is validated on the built generation, before anything is published
-        let validation = match self.run_guard(snap, candidate, bulk.kind, changes, o, head_seq) {
+        // the bulk commit is validated on the built generation against the committed
+        // pre-transaction snapshot (`prior`), before anything is published
+        let validation = match self.run_guard(&prior, candidate, bulk.kind, changes, o, head_seq) {
             Ok(v) => v,
             Err(Error::Rejected(r)) if dry.is_some() => Some(Arc::new(r.summary)),
             Err(e) => {
@@ -9515,6 +9517,7 @@ impl Store {
                 commit: Some(head),
                 kind: head.kind,
                 changes,
+                txn_log: txn_log.unwrap_or(&[]),
                 drop_graphs,
                 opts: o,
                 dr,
@@ -10019,9 +10022,10 @@ impl Store {
         name: &str,
     ) -> std::result::Result<(), SwitchFailed> {
         // In a store with a control keyspace the checkpoint comes first, since the old
-        // log's frames go with its generation, and the writer stays poisoned from the
-        // switch until its publication, which [`Store::disarm_switch`] ends (spec C26
-        // §7.1). A failed checkpoint poisons the writer as well.
+        // log's frames go with its generation. On every persistent store, the writer stays
+        // poisoned from the `CURRENT` switch until `self.current` is updated in
+        // [`Store::disarm_switch`] so a caught panic during publication callbacks cannot
+        // leave subsequent writers appending old-generation IDs to the new generation's WAL.
         let armed = self.control_enabled();
         if armed {
             if let Err(error) = self.checkpoint_control(w) {
@@ -10033,17 +10037,15 @@ impl Store {
             }
             w.poisoned = true;
             self.failpoint("control-switch-armed");
+        } else {
+            w.poisoned = true;
         }
         let Err(error) = write_atomic(&root.join("CURRENT"), name.as_bytes()) else {
             return Ok(());
         };
         let maybe_switched =
             std::fs::read_to_string(root.join("CURRENT")).map_or(true, |c| c.trim() == name);
-        if maybe_switched {
-            w.poisoned = true;
-        } else if armed {
-            w.poisoned = false;
-        }
+        w.poisoned = maybe_switched;
         Err(SwitchFailed {
             error,
             maybe_switched,
@@ -10054,8 +10056,8 @@ impl Store {
     fn disarm_switch(&self, w: &mut WriterState) {
         if self.control_enabled() {
             self.failpoint("control-switch-published");
-            w.poisoned = false;
         }
+        w.poisoned = false;
     }
 
     /// Move the writer onto the log of the generation `gen_` that `CURRENT` now names.
@@ -11372,6 +11374,9 @@ impl WriteTxn<'_> {
     }
 
     pub fn contains(&self, q: &[Id; 4]) -> Result<bool> {
+        if self.bulk_drop_graphs.contains(&q[3]) {
+            return Ok(self.bulk.contains(q));
+        }
         let k = Perm::Spo.to_key(q);
         let i = Perm::Spo.index();
         if self.delta.ins[i].contains(&k) {
@@ -11419,6 +11424,13 @@ impl WriteTxn<'_> {
         if let Some(r) = self.requested.as_mut() {
             r.push(q);
         }
+        if self.bulk_drop_graphs.contains(&q[3]) {
+            if self.bulk.contains(&q) {
+                return Ok(false);
+            }
+            self.bulk.push(q);
+            return Ok(true);
+        }
         let Some(ib) = self.change_base(&q, true)? else {
             return Ok(false);
         };
@@ -11447,6 +11459,11 @@ impl WriteTxn<'_> {
         self.check_graph(q[3])?;
         if let Some(r) = self.requested.as_mut() {
             r.push(q);
+        }
+        if self.bulk_drop_graphs.contains(&q[3]) {
+            let before = self.bulk.len();
+            self.bulk.retain(|x| x != &q);
+            return Ok(self.bulk.len() < before);
         }
         let Some(ib) = self.change_base(&q, false)? else {
             return Ok(false);
@@ -11509,13 +11526,12 @@ impl WriteTxn<'_> {
         }) {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
-        let old_count = if self.log.is_empty() {
-            self.base.count(Perm::Gspo, &[graph.0])? as usize
-        } else {
-            self.view().count(Perm::Gspo, &[graph.0])? as usize
-        };
-        if !self.will_bulk_replace(old_count, quads.len()) {
-            let mut existing = Vec::with_capacity(old_count);
+        let already_dropped = self.bulk_drop_graphs.contains(&graph);
+        let base_count = self.base.count(Perm::Gspo, &[graph.0])? as usize;
+        if !already_dropped && !self.will_bulk_replace(base_count, quads.len()) {
+            // Drop any prior `insert_bulk` entries for `graph` before transactional replacement.
+            self.bulk.retain(|q| q[3] != graph);
+            let mut existing = Vec::with_capacity(base_count);
             if self.log.is_empty() {
                 self.base.for_each_quad_in(&[graph.0], |q| {
                     existing.push(*q);
@@ -11536,11 +11552,33 @@ impl WriteTxn<'_> {
             }
             return Ok(());
         }
-        if !self.bulk_drop_graphs.contains(&graph) {
+        // Always clear any prior bulk entries for `graph` (including earlier `insert_bulk`
+        // calls or an earlier `replace_graph_bulk` on the same graph).
+        self.bulk.retain(|q| q[3] != graph);
+        // Revert any earlier per-quad log entries for `graph` so commit counts and preview
+        // tallies reflect only the committed `base` rows dropped and the final replacement.
+        if !self.log.is_empty() {
+            let mut net_for_graph: rustc_hash::FxHashMap<[Id; 4], u8> = Default::default();
+            for &(op, q) in &self.log {
+                if q[3] == graph {
+                    net_for_graph.insert(q, op);
+                }
+            }
+            if !net_for_graph.is_empty() {
+                for (q, op) in net_for_graph {
+                    let was_present = self.base.contains(&q)?;
+                    if op == WAL_INSERT && !was_present {
+                        self.net_ins -= 1;
+                    } else if op == WAL_DELETE && was_present {
+                        self.net_del -= 1;
+                    }
+                }
+                self.log.retain(|(_, q)| q[3] != graph);
+            }
+        }
+        if !already_dropped {
             self.bulk_drop_graphs.push(graph);
-            self.bulk_drop_net_del += old_count as u64;
-        } else {
-            self.bulk.retain(|q| q[3] != graph);
+            self.bulk_drop_net_del += base_count as u64;
         }
         if !quads.is_empty() {
             if self.bulk.is_empty() {
@@ -16939,5 +16977,232 @@ mod ordinary_sync_tests {
         );
         let other_id = snap_empty.lookup_iri(other_iri).unwrap();
         assert_eq!(snap_empty.count(Perm::Gspo, &[other_id.0]).unwrap(), 1);
+    }
+
+    #[test]
+    fn replace_graph_bulk_intra_txn_ordering_and_mixed_counts() {
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 1,
+            ..Default::default()
+        });
+        let g_iri = "urn:g:target";
+        let other_iri = "urn:g:other";
+
+        // Seed 2 committed quads in `g` and 1 in `other`.
+        {
+            let mut txn = store.write();
+            let g = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(g_iri)))
+                .unwrap();
+            let other = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(other_iri)))
+                .unwrap();
+            let p = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:p")))
+                .unwrap();
+            let s1 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s1")))
+                .unwrap();
+            let s2 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s2")))
+                .unwrap();
+            let o = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:o")))
+                .unwrap();
+            txn.insert([s1, p, o, g]).unwrap();
+            txn.insert([s2, p, o, g]).unwrap();
+            txn.insert([s1, p, o, other]).unwrap();
+            txn.commit().unwrap();
+        }
+
+        // Case 1: `insert` + `insert_bulk` in `g`, then `replace_graph_bulk(g, [C1, C2])`,
+        // then smaller `replace_graph_bulk(g, [C1])` (below threshold, stays on bulk path),
+        // then `insert(D in g)` and `delete(C1 in g)`.
+        let receipt = {
+            let mut txn = store.write();
+            let g = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(g_iri)))
+                .unwrap();
+            let other = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(other_iri)))
+                .unwrap();
+            let p = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:p")))
+                .unwrap();
+            let o = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:o")))
+                .unwrap();
+            let staged_x = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:stagedX")))
+                .unwrap();
+            let bulk_old = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:bulkOld")))
+                .unwrap();
+            let bulk_other = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:bulkOther")))
+                .unwrap();
+            let c1 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:c1")))
+                .unwrap();
+            let c2 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:c2")))
+                .unwrap();
+            let d = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:d")))
+                .unwrap();
+
+            // Staged delta insert + bulk inserts before `replace_graph_bulk`.
+            txn.insert([staged_x, p, o, g]).unwrap();
+            txn.insert_bulk(vec![[bulk_old, p, o, g], [bulk_other, p, o, other]])
+                .unwrap();
+
+            // Replace `g` with [C1, C2], then replace again with [C1] (size <= bulk_threshold).
+            txn.replace_graph_bulk(g, vec![[c1, p, o, g], [c2, p, o, g]])
+                .unwrap();
+            txn.replace_graph_bulk(g, vec![[c1, p, o, g]]).unwrap();
+
+            // Subsequent per-quad insert and delete on `g`.
+            assert!(txn.insert([d, p, o, g]).unwrap());
+            assert!(!txn.insert([d, p, o, g]).unwrap());
+            assert!(txn.delete([c1, p, o, g]).unwrap());
+            assert!(!txn.delete([c1, p, o, g]).unwrap());
+            assert!(txn.contains(&[d, p, o, g]).unwrap());
+            assert!(!txn.contains(&[c1, p, o, g]).unwrap());
+
+            txn.commit().unwrap()
+        };
+
+        // Commit counts: 2 committed quads dropped from `g` (not 3 including `staged_x`),
+        // 2 quads added (`d` in `g`, `bulk_other` in `other`), final total = 3.
+        assert_eq!(receipt.commit.deleted, 2);
+        assert_eq!(receipt.commit.inserted, 2);
+        assert_eq!(receipt.commit.quads, 3);
+
+        let snap = store.snapshot();
+        let g = snap.lookup_iri(g_iri).unwrap();
+        let other = snap.lookup_iri(other_iri).unwrap();
+        let p = snap.lookup_iri("urn:p").unwrap();
+        let o = snap.lookup_iri("urn:o").unwrap();
+        let d = snap.lookup_iri("urn:d").unwrap();
+        let bulk_other = snap.lookup_iri("urn:bulkOther").unwrap();
+        assert_eq!(snap.count(Perm::Gspo, &[g.0]).unwrap(), 1);
+        assert!(snap.contains(&[d, p, o, g]).unwrap());
+        assert_eq!(snap.count(Perm::Gspo, &[other.0]).unwrap(), 2);
+        assert!(snap.contains(&[bulk_other, p, o, other]).unwrap());
+    }
+
+    #[test]
+    fn replace_graph_bulk_guard_sees_pre_txn_base_and_preview_keeps_unrelated_deletes() {
+        use crate::guard::{CommitGuard, GuardMode, GuardStatus, Severity, ValidationSummary};
+        use std::sync::atomic::AtomicU64;
+
+        struct BaseCheckingGuard {
+            seen_base_len: AtomicU64,
+            seen_candidate_len: AtomicU64,
+        }
+
+        impl CommitGuard for BaseCheckingGuard {
+            fn check(&self, c: &crate::guard::Candidate<'_>) -> Result<ValidationSummary> {
+                self.seen_base_len.store(c.base.len(), Ordering::Relaxed);
+                self.seen_candidate_len
+                    .store(c.view.len(), Ordering::Relaxed);
+                Ok(ValidationSummary::empty(
+                    GuardStatus::Passed,
+                    GuardMode::Reject,
+                    Severity::Violation,
+                ))
+            }
+
+            fn describe(&self) -> String {
+                "base-checking-guard".into()
+            }
+        }
+
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 1,
+            ..Default::default()
+        });
+        let g_iri = "urn:g:bulk";
+        let other_iri = "urn:g:other";
+        {
+            let mut txn = store.write();
+            let g = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(g_iri)))
+                .unwrap();
+            let other = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(other_iri)))
+                .unwrap();
+            let p = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:p")))
+                .unwrap();
+            let s1 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s1")))
+                .unwrap();
+            let s2 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s2")))
+                .unwrap();
+            let o = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:o")))
+                .unwrap();
+            txn.insert([s1, p, o, g]).unwrap();
+            txn.insert([s2, p, o, g]).unwrap();
+            txn.insert([s1, p, o, other]).unwrap();
+            txn.commit().unwrap();
+        }
+        assert_eq!(store.snapshot().len(), 3);
+
+        let guard = Arc::new(BaseCheckingGuard {
+            seen_base_len: AtomicU64::new(u64::MAX),
+            seen_candidate_len: AtomicU64::new(u64::MAX),
+        });
+        store.set_guard(Some(guard.clone()));
+
+        // Dry-run mixing a per-quad delete in `other` with `replace_graph_bulk` on `g`.
+        {
+            let opts = crate::guard::WriteOptions {
+                dry_run: Some(crate::preview::DryRun::default()),
+                ..Default::default()
+            };
+            let mut txn = store.write_with(CommitKind::Transaction, opts);
+            let g = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(g_iri)))
+                .unwrap();
+            let other = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(other_iri)))
+                .unwrap();
+            let p = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:p")))
+                .unwrap();
+            let s1 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s1")))
+                .unwrap();
+            let s3 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s3")))
+                .unwrap();
+            let s4 = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:s4")))
+                .unwrap();
+            let o = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:o")))
+                .unwrap();
+            txn.delete([s1, p, o, other]).unwrap();
+            txn.replace_graph_bulk(g, vec![[s3, p, o, g], [s4, p, o, g]])
+                .unwrap();
+            let err = txn.commit().expect_err("dry run returns Error::DryRun");
+            let Error::DryRun(preview) = err else {
+                panic!("expected DryRun, got {err:?}");
+            };
+            // Guard saw committed pre-transaction `base` (len == 3), NOT delta-bearing `view` (len == 2).
+            assert_eq!(guard.seen_base_len.load(Ordering::Relaxed), 3);
+            assert_eq!(guard.seen_candidate_len.load(Ordering::Relaxed), 2);
+            // Preview preserves the delete tally on unrelated graph `other`.
+            let other_change = preview
+                .graphs
+                .iter()
+                .find(|gc| gc.graph == GraphName::NamedNode(NamedNode::new_unchecked(other_iri)))
+                .expect("unrelated graph delete must appear in dry-run preview");
+            assert_eq!(other_change.deleted, 1);
+            assert_eq!(other_change.inserted, 0);
+        }
     }
 }

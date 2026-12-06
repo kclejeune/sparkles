@@ -872,3 +872,146 @@ fn write_full_bulk_replace_local_bnode_and_reifiers_persist() {
         s == "<urn:r2>" && p == "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>"
     }));
 }
+
+#[test]
+fn write_full_small_delta_on_large_inferred_graph_uses_exact_wal_path() {
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 4,
+        ..Default::default()
+    });
+    let rules = Profile::Rules("[r: (?s <urn:p> ?o) -> (?s <urn:derived> ?o)]".into());
+    let opts = ReasonOptions {
+        threads: Some(1),
+        ..Default::default()
+    };
+
+    // Seed 6 base triples -> 6 derived triples (> bulk_threshold = 4) -> initial bulk rebuild.
+    let mut ttl = String::new();
+    for i in 0..6 {
+        ttl.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> .\n"));
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let r1 = materialize(&store, &rules, &opts).unwrap();
+    assert_eq!(r1.inferred, 6);
+    assert_eq!(r1.inferred_added, 6);
+    assert_eq!(r1.inferred_removed, 0);
+    let gen_after_initial = store.snapshot().generation.uid;
+
+    // Add 1 base triple -> 1 derived triple added (`diff_count = 1 <= bulk_threshold = 4`).
+    // Must take the exact WAL delta path (no generation rebuild!).
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:s6> <urn:p> <urn:o6> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let r2 = materialize(&store, &rules, &opts).unwrap();
+    assert_eq!(r2.inferred, 7);
+    assert_eq!(r2.inferred_added, 1);
+    assert_eq!(r2.inferred_removed, 0);
+    assert!(r2.receipt.as_ref().unwrap().committed);
+    assert_eq!(
+        store.snapshot().generation.uid,
+        gen_after_initial,
+        "1-quad delta on a large inferred graph must use exact WAL path instead of bulk rebuild"
+    );
+    assert_eq!(inferred_count_raw(&store), 7);
+}
+
+#[test]
+fn write_full_cancellation_propagates_to_commit_rebuild() {
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    });
+    let rules = Profile::Rules(
+        "[r: (?s <urn:p> ?o) -> (?s <urn:q1> ?o), (?s <urn:q2> ?o), (?s <urn:q3> ?o)]".into(),
+    );
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:a> <urn:p> <urn:b> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+
+    // 1. Flip `cancel` inside `prepare` (right before `finish` commits the bulk rebuild).
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_in_hook = cancel.clone();
+    let opts = ReasonOptions {
+        threads: Some(1),
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let err = materialize_incremental_prepared(
+        &store,
+        &rules,
+        &Extras::default(),
+        Incremental::default(),
+        &opts,
+        move |_, _| {
+            cancel_in_hook.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        },
+    )
+    .expect_err("cancellation before commit must abort");
+    assert!(
+        err.to_string().contains("cancelled"),
+        "expected cancellation error, got {err:#}"
+    );
+    assert_eq!(
+        inferred_count_raw(&store),
+        0,
+        "aborted commit must leave inferred graph empty"
+    );
+
+    // 2. Directly exercise `reason_write_options` propagating `cancel` into `WriteTxn`
+    //    so a bulk rebuild aborts with `Error::Cancelled` before publishing.
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    let opts2 = ReasonOptions {
+        threads: Some(1),
+        cancel: Some(cancel2.clone()),
+        ..Default::default()
+    };
+    let mut txn = store.write_with(
+        sparkles_core::commit::CommitKind::Reason,
+        reason_write_options(&opts2),
+    );
+    let g = txn
+        .intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))
+        .unwrap();
+    let s = txn
+        .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:a")))
+        .unwrap();
+    let p1 = txn
+        .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:q1")))
+        .unwrap();
+    let p2 = txn
+        .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:q2")))
+        .unwrap();
+    let o = txn
+        .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:b")))
+        .unwrap();
+    txn.replace_graph_bulk(g, vec![[s, p1, o, g], [s, p2, o, g]])
+        .unwrap();
+    cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = txn
+        .commit()
+        .expect_err("cancelled bulk rebuild must abort before publish");
+    assert!(
+        matches!(err, sparkles_core::Error::Cancelled),
+        "expected Error::Cancelled, got {err:?}"
+    );
+    assert_eq!(
+        inferred_count_raw(&store),
+        0,
+        "cancelled bulk rebuild must not publish quads"
+    );
+}
