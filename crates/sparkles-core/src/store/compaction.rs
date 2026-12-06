@@ -32,6 +32,15 @@ const LAST_ROUND: usize = 64;
 const MAX_ROUNDS: usize = 16;
 /// Builder temporary files per quad, for the free-space estimate.
 const TEMP_BYTES_PER_QUAD: u64 = 32;
+
+/// The disk a rebuild that writes `quads` quads needs at its peak, estimated from a
+/// generation of `bytes` bytes that holds `generation_quads` quads: that generation scaled
+/// to the quads written, plus the builder's temporary files (spec C13 §4.7).
+pub(super) fn rebuild_disk_need(bytes: u64, generation_quads: u64, quads: u64) -> u64 {
+    let base = generation_quads.max(1);
+    let scaled = (bytes as f64 * quads as f64 / base as f64) as u64;
+    scaled.saturating_add(quads.saturating_mul(TEMP_BYTES_PER_QUAD))
+}
 /// No timestamp yet.
 const NONE: i64 = i64::MIN;
 
@@ -1046,10 +1055,11 @@ impl Store {
     /// The disk a compaction of `snap` needs at its peak, estimated: the current base
     /// scaled to the quads it will hold, plus the builder's temporary files.
     fn compaction_disk_need(&self, snap: &Snapshot) -> u64 {
-        let quads = snap.len();
-        let base = snap.generation.meta.quads.max(1);
-        let scaled = (snap.generation.disk_bytes() as f64 * quads as f64 / base as f64) as u64;
-        scaled + quads * TEMP_BYTES_PER_QUAD
+        rebuild_disk_need(
+            snap.generation.disk_bytes(),
+            snap.generation.meta.quads,
+            snap.len(),
+        )
     }
 
     /// A generation that the retention window keeps now but would drop if the current

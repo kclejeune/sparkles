@@ -11613,10 +11613,12 @@ impl WriteTxn<'_> {
     /// since a rebuild that drops graphs reports its changes as unknown and the guard
     /// would then validate graphs the clear does not touch. The clear removes at least
     /// half of the quads the transaction sees, so the rebuild writes no more quads than
-    /// the clear removes. The disk keeps its reserve with an estimate of the kept quads'
-    /// indexes written beside the old ones. With the change log on, the states before
-    /// and after the commit are small enough for the log, and for its recovery after a
-    /// crash, to compare quad by quad, so the clear loses none of its quad history.
+    /// the clear removes. The disk keeps its reserve with compaction's estimate of the
+    /// rebuild's peak need for the kept quads, including the transaction's overlay and
+    /// vocabulary. A persistent store with the change log on never takes the bulk path,
+    /// since the commit's WAL records keep its quad history across a crash. In memory,
+    /// with the change log on, the states before and after the commit are small enough
+    /// for the log to compare quad by quad, so the clear loses none of its quad history.
     ///
     /// A graph with no committed quads is not dropped. The quads this transaction added
     /// to it are deleted one at a time, which cancels their insertions, so a request
@@ -11628,6 +11630,13 @@ impl WriteTxn<'_> {
     /// clear that is the last operation of a request that commits right after it.
     pub(crate) fn clear_graphs_bulk(&mut self, graphs: &[Id]) -> Result<Option<u64>> {
         if self.opts.graphs.is_some() || graphs.is_empty() {
+            return Ok(None);
+        }
+        // A persistent store with the change log on clears through the WAL. Its change
+        // record then lists each removed quad in the commit's own WAL records, while a
+        // rebuild's record could only be rebuilt from the old generation after a crash,
+        // and reopening collects history before it recovers the log (F06).
+        if self.store.is_persistent() && self.store.bulk_change_cap().is_some() {
             return Ok(None);
         }
         // the write guard's relevance rule (C10) needs the graphs a commit changes
@@ -11696,22 +11705,25 @@ impl WriteTxn<'_> {
         if visible.saturating_mul(2) < total {
             return Ok(None);
         }
-        // the kept quads' share of the generation's files, which the rebuild writes again
-        // while the old generation stays on disk
-        let base_len = self.base.len();
-        let written = if base_len == 0 {
-            0
-        } else {
-            let bytes = u128::from(self.base.generation.disk_bytes());
-            u64::try_from(bytes * u128::from(kept.min(base_len)) / u128::from(base_len))
-                .unwrap_or(u64::MAX)
-        };
+        // The rebuild writes the kept quads beside the old generation, which stays on
+        // disk until the switch. Its peak need is estimated as compaction's is (C13): the
+        // generation scaled to the kept quads, plus the builder's temporary files. Kept
+        // quads beyond the generation's own come from the overlay or a staged batch, and
+        // the terms the transaction's vocabulary added are written with them, so both are
+        // charged on top, at least a loaded quad's size each.
+        let generation = &self.base.generation;
+        let generation_quads = generation.meta.quads;
+        let overlay = kept.saturating_sub(generation_quads);
+        let written =
+            compaction::rebuild_disk_need(generation.disk_bytes(), generation_quads, kept)
+                .saturating_add(overlay.saturating_mul(load_plan::BYTES_PER_QUAD))
+                .saturating_add(generation.dvocab.with(|v| v.bytes()) as u64);
         if self.store.check_disk(written).is_err() {
             return Ok(None);
         }
-        // A bulk commit's change log record, and its recovery after a crash before the
-        // log is flushed, list its quads only when the states before and after it fit
-        // the log's limit together.
+        // A bulk commit's change log record lists its quads only when the states before
+        // and after it fit the log's limit together.
+        let base_len = self.base.len();
         if let Some(cap) = self.store.bulk_change_cap()
             && base_len.saturating_add(kept) > cap
         {
@@ -11749,6 +11761,7 @@ impl WriteTxn<'_> {
                 self.log.retain(|(_, q)| !dropping.contains(&q[3]));
             }
         }
+        let mut canceled = rustc_hash::FxHashSet::default();
         for (&g, clear) in graphs.iter().zip(plan) {
             match clear {
                 Clear::Staged => {}
@@ -11763,8 +11776,15 @@ impl WriteTxn<'_> {
                     for q in added {
                         self.delete(q)?;
                     }
+                    canceled.insert(g);
                 }
             }
+        }
+        // A graph without committed quads is empty before and after the commit, so its
+        // canceled insertions and deletions leave the log. The commit then marks the
+        // default graph changed (C08) only when it changes.
+        if !canceled.is_empty() {
+            self.log.retain(|(_, q)| !canceled.contains(&q[3]));
         }
         Ok(Some(visible))
     }
@@ -14601,6 +14621,59 @@ mod tests {
         assert!(run(220, true));
         assert!(!run(219, true));
         assert!(!run(0, true));
+
+        // A persistent store with the change log on clears through the WAL, so the
+        // change record lists each removed quad and survives a reopen. With the log off
+        // the same clear takes the bulk path.
+        let persistent = |change_log: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let options = StoreOptions {
+                bulk_threshold: 10,
+                change_log,
+                ..Default::default()
+            };
+            let (before, r) = {
+                let store = Store::open(dir.path(), options.clone()).unwrap();
+                clear_fixture(&store, "");
+                let before = store.snapshot().commit;
+                let (deleted, r) = clear_commit(&store, "CLEAR GRAPH <http://ex.org/g>");
+                assert_eq!(deleted, 200);
+                assert!(r.committed);
+                (before, r)
+            };
+            (dir, options, before, r)
+        };
+        let (_dir, _, _, r) = persistent(false);
+        assert!(
+            r.commit.bulk,
+            "a clear without the change log takes the bulk path"
+        );
+        let (dir, options, before, r) = persistent(true);
+        assert!(
+            !r.commit.bulk,
+            "a clear with the change log stays on the WAL"
+        );
+        let store = Store::open(dir.path(), options).unwrap();
+        assert_eq!(store.snapshot().len(), 10);
+        let page = store
+            .changes(before, &crate::store::ChangesOptions::default())
+            .unwrap();
+        assert_eq!(page.commits.len(), 1);
+        let entry = &page.commits[0];
+        assert_eq!(entry.commit.seq, r.commit.seq);
+        assert!(entry.complete(), "the clear's change record is exact");
+        let mut removed: Vec<String> = entry
+            .iter()
+            .map(|(op, q)| {
+                assert_eq!(op, crate::store::DiffOp::Remove);
+                assert_eq!(q.graph_name.to_string(), "<http://ex.org/g>");
+                q.subject.to_string()
+            })
+            .collect();
+        removed.sort();
+        let mut expected: Vec<String> = (0..200).map(|i| format!("<http://ex.org/s{i}>")).collect();
+        expected.sort();
+        assert_eq!(removed, expected);
     }
 
     /// A clear stages no drop for a graph without committed quads: the quads the
@@ -14693,7 +14766,7 @@ mod tests {
         }
         store
             .load(&[Source::from_bytes(
-                named.into_bytes(),
+                named.clone().into_bytes(),
                 RdfFormat::NQuads,
                 None,
             )])
@@ -14702,6 +14775,28 @@ mod tests {
         assert_eq!(deleted, 50);
         assert!(r.committed && r.commit.bulk);
         assert!(!r.commit.default_graph);
+        // and so does one whose empty default graph the request fills before clearing
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 10,
+            ..Default::default()
+        });
+        store
+            .load(&[Source::from_bytes(
+                named.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let mut fill = String::from("INSERT DATA {");
+        for i in 0..20 {
+            fill.push_str(&format!(" <http://ex.org/d{i}> <http://ex.org/p> {i} ."));
+        }
+        fill.push_str(" }");
+        let (deleted, r) = clear_commit(&store, &format!("{fill} ; CLEAR ALL"));
+        assert_eq!(deleted, 70);
+        assert!(r.committed && r.commit.bulk);
+        assert!(!r.commit.default_graph);
+        assert_eq!(store.snapshot().len(), 0);
         // and a default graph with quads is marked changed
         let store = Store::in_memory(StoreOptions {
             bulk_threshold: 10,
@@ -14719,10 +14814,12 @@ mod tests {
         use crate::sparql::update::update_as;
         use std::sync::atomic::AtomicBool;
         let dir = tempfile::tempdir().unwrap();
+        // without the change log, a persistent store's large clear takes the bulk path
         let store = Store::open(
             &dir.path().join("ds"),
             StoreOptions {
                 bulk_threshold: 10,
+                change_log: false,
                 ..Default::default()
             },
         )
