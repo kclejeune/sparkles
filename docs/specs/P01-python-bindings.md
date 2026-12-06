@@ -495,19 +495,24 @@ passed to a term constructor raises `ValueError`, and a wrong argument type rais
   instead of one Python object per value.
 * **SELECT batches and the term cache.** `QuerySolutions` reads 1,024 rows at a time as
   ids and decodes each distinct bound id of the batch once, without the GIL. The query's
-  controls are checked before a batch is read and every 64 rows while it is read, and
-  the batch's id tables are admitted by the result's memory budget before they are
-  allocated. Each `QuerySolution` that the iterator hands out holds the Python objects
-  of its own cells and nothing else of its batch, so a kept row keeps only its own
-  terms. The objects come from a cache of the iterator by id, so a term repeated across
-  rows is one object. The cache holds at most 65,536 terms and 8 MiB of estimated term
-  text, counting 128 bytes for each term's object, and is cleared when either would be
-  passed. A term over 64 KiB is never cached and becomes a new object in each row. Only
-  the iterator holds the cache, so the cache is freed with the iterator even while rows
-  are kept. A live iterator can therefore hold up to about 8 MiB of Python objects
-  beyond the rows the program keeps, which is the memory that the shared objects cost.
-  A row converts all of its cells when it is handed out, including cells the program
-  never reads.
+  controls are checked before a batch is read and every 64 rows while it is read. The
+  result's memory budget admits the batch's ids before they are allocated, and admits
+  its distinct ids and their index each time they grow, counting the old and new
+  allocations of a growth together. A row's cells are converted from the batch's
+  decoded terms without copying them. Each `QuerySolution` that the iterator hands out
+  holds the Python objects of its own cells and nothing else of its batch, so a kept
+  row keeps only its own terms. The objects come from a cache of the iterator by id, so
+  rows that repeat a small term share one Python object while the term stays cached.
+  The cache holds at most 65,536 terms and 8 MiB of estimated term text, counting 128
+  bytes for each term's object, and is cleared when either would be passed, after which
+  a later row gets a new, equal object. Only the iterator holds the cache, so the cache
+  is freed with the iterator even while rows are kept. A live iterator can therefore
+  hold up to about 8 MiB of Python objects beyond the rows the program keeps, which is
+  the memory that the shared objects cost. A term over 64 KiB is never cached. The batch
+  copies it once under the result's memory budget, the rows that bind it share that
+  copy, and each row converts it to a Python object on the first read of its cell, so
+  a large cell that the program never reads is never converted. A kept row with an
+  unread large cell keeps that copy, and a read replaces it with the row's object.
 * **CONSTRUCT and DESCRIBE.** The engine returns the triples as a vector of terms.
   `QueryTriples` creates the Python objects one at a time.
 * **Quad patterns.** `quads_for_pattern` picks the index permutation with the longest

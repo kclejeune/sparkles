@@ -17,8 +17,8 @@ publish = false
 [lib]
 name = "_sparkles"
 crate-type = ["cdylib"]
-# the tests are the pytest suite; a Rust test binary would have to link libpython
-test = false
+# Most tests are the pytest suite. The unit tests cover code that runs without Python,
+# and their binary links libpython.
 doctest = false
 
 [dependencies]

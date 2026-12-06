@@ -92,7 +92,6 @@ fn _sparkles(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<dataset::PyDataset>()?;
     m.add_class::<txn::PyTransaction>()?;
     m.add_class::<interrupt::PyCancelToken>()?;
-    m.add_function(wrap_pyfunction!(interrupt::run_probe, m)?)?;
     m.add("INFERRED_GRAPH", dataset::INFERRED_GRAPH)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     let features: Vec<&str> = FEATURES

@@ -259,59 +259,39 @@ pub fn run<T: Send + 'static>(
     let (tx, rx) = REPLIES
         .with_borrow_mut(Option::take)
         .unwrap_or_else(channel);
-    let answer = Answer(Some(tx.clone()));
     // When the request cannot be submitted, the channel is dropped with it, since the
     // unsent request answers `None` on it.
-    submit(Box::new(move || {
-        let r: sparkles::Result<T> = f();
-        answer.send(Box::new(r));
-    }))?;
+    post(&tx, f)?;
     // `wait` returns once the request has answered, whether or not a signal handler
     // raised, so the channel is empty again and is kept for the next request.
     let (rx, reply) = wait(py, cancel, rx);
     REPLIES.with_borrow_mut(|slot| *slot = Some((tx, rx)));
-    match reply? {
-        Some(Some(r)) => match r.downcast::<sparkles::Result<T>>() {
-            Ok(r) => (*r).py(py),
-            Err(_) => Err(crate::errors::new_err(
-                py,
-                "SparklesError",
-                "the request's thread answered with the wrong type",
-            )),
-        },
-        _ => Err(crate::errors::new_err(
-            py,
-            "SparklesError",
-            "the request's thread ended without an answer",
-        )),
+    match answer::<T>(reply?) {
+        Ok(r) => r.py(py),
+        Err(message) => Err(crate::errors::new_err(py, "SparklesError", message)),
     }
 }
 
-/// A request through [`run`] for the tests of its reply channel: `"panic"` panics on the
-/// request's thread, `"int"` answers `42` and `"str"` answers `"ok"`, so that consecutive
-/// requests answer with different types.
-#[pyfunction]
-#[pyo3(name = "_run_probe")]
-pub fn run_probe(py: Python<'_>, kind: &str) -> PyResult<Py<PyAny>> {
-    let cancel = AtomicBool::new(false);
-    match kind {
-        "panic" => {
-            run(py, &cancel, || -> sparkles::Result<()> {
-                panic!("a probe request panicked on purpose")
-            })?;
-            Ok(py.None())
-        }
-        "int" => Ok(run(py, &cancel, || Ok(42u64))?
-            .into_pyobject(py)?
-            .into_any()
-            .unbind()),
-        "str" => Ok(run(py, &cancel, || Ok(String::from("ok")))?
-            .into_pyobject(py)?
-            .into_any()
-            .unbind()),
-        _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown probe {kind:?}"
-        ))),
+/// Submit `f` to the helper thread, which answers on `tx`, with `None` when `f` panics.
+fn post<T: Send + 'static>(
+    tx: &Sender<Reply>,
+    f: impl FnOnce() -> sparkles::Result<T> + Send + 'static,
+) -> std::io::Result<()> {
+    let answer = Answer(Some(tx.clone()));
+    submit(Box::new(move || {
+        let r: sparkles::Result<T> = f();
+        answer.send(Box::new(r));
+    }))
+}
+
+/// The result a request answered, or why it has none. `None` means the channel closed.
+fn answer<T: 'static>(reply: Option<Reply>) -> Result<sparkles::Result<T>, &'static str> {
+    match reply {
+        Some(Some(r)) => match r.downcast::<sparkles::Result<T>>() {
+            Ok(r) => Ok(*r),
+            Err(_) => Err("the request's thread answered with the wrong type"),
+        },
+        _ => Err("the request's thread ended without an answer"),
     }
 }
 
@@ -822,5 +802,41 @@ fn controlled_inner<T: Send + 'static>(
     match error {
         Some(e) => Err(e),
         None => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request that panics on the helper thread still answers, with no result, and the
+    /// next requests, which answer other types on the same kept channel, succeed on a
+    /// helper thread started in place of the one that panicked.
+    #[test]
+    fn a_panicking_request_answers_and_the_channel_is_reused() {
+        let (tx, rx) = channel::<Reply>();
+        let reply = || {
+            rx.recv_timeout(Duration::from_secs(60))
+                .expect("the request answered")
+        };
+        post(&tx, || Ok(42u64)).unwrap();
+        assert_eq!(answer::<u64>(Some(reply())).unwrap().unwrap(), 42);
+        post(&tx, || -> sparkles::Result<()> {
+            panic!("a test request panicked on purpose")
+        })
+        .unwrap();
+        assert_eq!(
+            answer::<()>(Some(reply())).unwrap_err(),
+            "the request's thread ended without an answer"
+        );
+        post(&tx, || Ok(String::from("ok"))).unwrap();
+        assert_eq!(answer::<String>(Some(reply())).unwrap().unwrap(), "ok");
+        post(&tx, || Ok(7u64)).unwrap();
+        assert_eq!(
+            answer::<String>(Some(reply())).unwrap_err(),
+            "the request's thread answered with the wrong type"
+        );
+        post(&tx, || Ok(42u64)).unwrap();
+        assert_eq!(answer::<u64>(Some(reply())).unwrap().unwrap(), 42);
     }
 }

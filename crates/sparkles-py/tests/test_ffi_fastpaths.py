@@ -6,17 +6,12 @@ interleaved with reads."""
 from __future__ import annotations
 
 import gc
-import os
-import subprocess
 import sys
-import textwrap
 import threading
 import time
 import weakref
-from pathlib import Path
 
 import pytest
-import sparkles
 from conftest import EX, ex, optional_dependency
 from sparkles import (
     BlankNode,
@@ -203,6 +198,43 @@ def test_solution_cache_skips_large_terms() -> None:
     assert a["large"] is not b["large"]
     assert a["large"] is a["large"]
     assert a["small"] is b["small"]
+
+
+def test_solution_large_cells_convert_on_first_read() -> None:
+    d = Dataset()
+    large = Literal("z" * 200_000)
+    for i in range(1500):
+        d.add(Quad(ex(f"s{i:04}"), ex("p"), large))
+    it = d.query("SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o } ORDER BY ?s")
+    # only the subjects are read while iterating, and every row is kept
+    rows = [sol for sol in it if sol["s"] is not None]
+    del it
+    gc.collect()
+    assert len(rows) == 1500
+    # a large cell read after the iterator is gone still converts, once per row
+    first = rows[0]["o"]
+    assert first == large
+    assert rows[0]["o"] is first
+    assert rows[0].get("o") is first
+    assert rows[-1]["o"] == large
+    assert rows[-1]["o"] is not first
+    assert "o" in rows[1]
+    assert rows[1].as_dict()["o"] == large
+    assert tuple(rows[2])[1] == large
+
+
+def test_wide_repeated_page_fits_a_small_budget() -> None:
+    d = Dataset()
+    for i in range(1024):
+        d.add(Quad(ex(f"s{i}"), ex("p"), Literal("same")))
+    binds = " ".join(f"BIND(?o AS ?v{i})" for i in range(100))
+    names = " ".join(f"?v{i}" for i in range(100))
+    q = f"SELECT {names} WHERE {{ ?s <http://ex.org/p> ?o {binds} }}"
+    # a page of 102,400 cells repeating one term reserves room for its ids and a small
+    # table of distinct ids, not for a distinct id in every cell
+    rows = list(d.query(q, max_memory_bytes=3 << 20))
+    assert len(rows) == 1024
+    assert rows[0]["v0"] is rows[-1]["v99"]
 
 
 def test_kept_solutions_keep_only_their_own_terms() -> None:
@@ -475,44 +507,3 @@ def test_main_thread_and_worker_thread_queries() -> None:
         assert d.ask("ASK { ?s ?p ?o }")
     t.join()
     assert results == [30] * 20
-
-
-# ----------------------------------------------------------------- reply channel ----
-
-
-def test_request_thread_panic_answers_and_the_channel_is_reused() -> None:
-    """A request that panics on the helper thread still answers, and the next requests,
-    which answer other types on the same kept channel, succeed. It runs in a child
-    process, on its main thread, with a time limit, so a request that never answers
-    fails the test instead of hanging it."""
-    script = textwrap.dedent(
-        """
-        import sparkles
-        from sparkles import _sparkles
-
-        assert _sparkles._run_probe("int") == 42
-        try:
-            _sparkles._run_probe("panic")
-        except sparkles.SparklesError as e:
-            assert "without an answer" in str(e), e
-        else:
-            raise AssertionError("the panicking request answered")
-        assert _sparkles._run_probe("str") == "ok"
-        assert _sparkles._run_probe("int") == 42
-        print("done")
-        """
-    )
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(Path(sparkles.__file__).parent.parent), env.get("PYTHONPATH", "")]
-    )
-    r = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=120,
-        check=False,
-    )
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip() == "done"
