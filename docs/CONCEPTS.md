@@ -21,11 +21,14 @@ default graph, and `urn:x-arq:UnionGraph` names the union of the named graphs.
 
 ## Terms and exact identity
 
-Every RDF term maps to a 64-bit ID. Canonical lexical forms of integers, decimals, doubles,
-booleans and dates are stored inline in the ID, and every other term lives in a sorted
-vocabulary. Sparkles keeps RDF term identity exact, so `"01"^^xsd:integer` and
-`"1"^^xsd:integer` remain different terms while still comparing equal as numbers. This
-matches Jena and departs from QLever's lossy inlining.
+Every RDF term maps to a 64-bit ID. Sparkles stores an integer, decimal, double, boolean
+or date inline in the ID only when its lexical form is canonical and both that spelling and
+its value fit the ID's 60-bit payload without loss. An integer inlines only within the
+signed 60-bit range, so the canonical `"1152921504606846976"^^xsd:integer` (2^60) goes to
+the vocabulary. Every other term lives in a sorted vocabulary. Sparkles keeps RDF term
+identity exact, so `"01"^^xsd:integer` and `"1"^^xsd:integer` remain different terms while
+still comparing equal as numbers. This matches Jena and departs from QLever's lossy
+inlining.
 
 ## Commits and receipts
 
@@ -49,9 +52,14 @@ describes the permutations and the vocabulary.
 
 ## History, snapshots and branches
 
-Every commit since the last compaction is readable through the `at` selector, as
-`commit:42`, `time:2026-09-30T14:03:11Z` or `snapshot:NAME`. Named snapshots and retention
-windows keep older generations readable. Branches fork from any readable commit, share
+The `at` selector reads an earlier commit, as `commit:42`, `time:2026-09-30T14:03:11Z` or
+`snapshot:NAME`. A commit is readable while a retained generation can reconstruct it from
+its base index and write-ahead log. With no named snapshots and retention off, only the
+current generation is retained, so the readable commits are those since the last
+compaction or bulk commit. Either one starts a new generation and moves that boundary,
+and a commit before it returns `410 History Gone`. Named snapshots and retention windows
+keep older generations, and the commits they hold, readable. Branches fork from any
+readable commit, share
 index files with their parent until they compact, and merge back through conflict-checked
 three-way merges. [Versioning and history](storage/README.md#versioning-and-history)
 covers these in detail.
@@ -59,8 +67,14 @@ covers these in detail.
 ## Derived indexes
 
 Full-text, vector and spatial indexes, materialized inferences and incremental views are
-derived from the quads and maintained after commits. They are configured per dataset and
-stay consistent with the snapshot a query reads.
+derived from the quads and maintained after commits. They are configured per dataset, and
+each facility has its own freshness rule. A query reads one snapshot of the quads, and the
+full-text, vector and spatial indexes answer for that snapshot. Materialized inferences
+are stored results of the last reasoning run instead. After a supporting triple is deleted,
+a query can still read the old entailment until reasoning runs again, either by hand or
+through automatic reasoning. Sparkles reports this rather than hiding it. A query or
+validation that reads stale inferences carries a `Sparkles-Inferences` header such as
+`stale; commits-since=3`, and `GET /$/reason/{ds}` reports the same status.
 [Derived data](ARCHITECTURE.md#derived-data-search-schema-and-inference) explains how each
 one follows the commits.
 
