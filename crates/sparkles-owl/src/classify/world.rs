@@ -657,6 +657,7 @@ fn key_aliases<'s>(ix: &'s Index, e: Ex, st: &'s State) -> impl Iterator<Item = 
 }
 
 /// No callback enters another View: Global holds a context mutex during with().
+/// `members` must be sorted ascending.
 fn key_sources(
     ix: &Index,
     view: &dyn View,
@@ -676,7 +677,7 @@ fn key_sources(
                 if status.is_err() {
                     break;
                 }
-                if members.contains(&alias) {
+                if members.binary_search(&alias).is_ok() {
                     status = emit((e, alias));
                     if status.is_err() {
                         break;
@@ -917,9 +918,31 @@ pub fn key_merges<'a>(
     key_merges_reported(ix, view, Reporter::Callback(bound))
 }
 
+/// Like [`key_merges`], passing `budget` so selective HasKey postings can be admitted
+/// non-fatally via [`super::WorldBudget::try_admit_posting`] instead of falling back to
+/// dense matching.
+pub(super) fn key_merges_with_budget<'a>(
+    ix: &Index,
+    view: &dyn View,
+    bound: &'a (dyn Fn(isize) -> bool + Sync),
+    budget: &super::WorldBudget<'a>,
+) -> Result<KeyMerges<'a>, Halt> {
+    key_merges_reported_with_budget(ix, view, Reporter::Callback(bound), Some(budget), false)
+}
+
 /// Return payload for [`key_merges_with_deps`]: mandatory key merges paired with
 /// optional pre-admitted dependency witnesses and their tracked byte cost.
 pub(super) type KeyMergesTracked<'a> = (KeyMerges<'a>, Option<(Vec<KeyMergeDep>, usize)>);
+
+/// Control signal returned by `key_matches_with_deps` callbacks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmitControl {
+    Continue,
+    /// `KeyMergeDep` admission hit the budget while an optional posting index was live;
+    /// drop the posting index and retry this key on the dense member-pair path before
+    /// ever clearing `KeyMergeDep` tracking.
+    RetryWithoutPosting,
+}
 
 /// Like [`key_merges`], also returning one grounded [`KeyMergeDep`] for each distinct
 /// merged pair `(a, b)` when `budget` admits the optional dependency storage.
@@ -937,7 +960,9 @@ pub(super) fn key_merges_with_deps<'a>(
     let reporter = Reporter::Callback(bound);
     let mut found = 0;
     for key in &ix.keys {
-        key_matches(ix, view, key, 0, reporter, |_| key_add(&mut found, 1))?;
+        key_matches(ix, view, key, 0, reporter, Some(budget), false, |_| {
+            key_add(&mut found, 1)
+        })?;
     }
     let mut pairs = KeyStorage::new(found, reporter)?;
     let live = pairs._scratch.bytes;
@@ -964,7 +989,9 @@ pub(super) fn key_merges_with_deps<'a>(
     }
     for key in &ix.keys {
         if !tracking {
-            key_matches(ix, view, key, live, reporter, |pair| pairs.push(pair))?;
+            key_matches(ix, view, key, live, reporter, Some(budget), false, |pair| {
+                pairs.push(pair)
+            })?;
             continue;
         }
         let scratch_real_cap = 2usize
@@ -985,7 +1012,9 @@ pub(super) fn key_merges_with_deps<'a>(
                 seen_pairs = FxHashSet::default();
                 seen_debit.retire_now();
                 tracking = false;
-                key_matches(ix, view, key, live, reporter, |pair| pairs.push(pair))?;
+                key_matches(ix, view, key, live, reporter, Some(budget), false, |pair| {
+                    pairs.push(pair)
+                })?;
                 continue;
             }
             super::OptionalAdmit::Stopped => return Err(Halt::Stopped),
@@ -1003,123 +1032,176 @@ pub(super) fn key_merges_with_deps<'a>(
             seen_pairs = FxHashSet::default();
             seen_debit.retire_now();
             tracking = false;
-            key_matches(ix, view, key, live, reporter, |pair| pairs.push(pair))?;
+            key_matches(ix, view, key, live, reporter, Some(budget), false, |pair| {
+                pairs.push(pair)
+            })?;
             continue;
         }
-        key_matches_with_deps(
-            ix,
-            view,
-            key,
-            live,
-            reporter,
-            &mut scratch_real,
-            &mut scratch_ctx,
-            |a, b, real_slice, ctx_slice| {
-                pairs.push((a, b))?;
-                if !tracking || !seen_pairs.insert((a, b)) {
-                    return Ok(());
-                }
-                let old_cap = deps.capacity();
-                let vec_grow = if deps.len() == old_cap {
-                    old_cap.max(4).min(found.saturating_sub(deps.len()).max(1))
-                } else {
-                    0
-                };
-                let elem = std::mem::size_of::<KeyMergeDep>();
-                let key_payload = key
-                    .objects
-                    .len()
-                    .saturating_add(key.data.len())
-                    .saturating_mul(std::mem::size_of::<Role>());
-                let dep_payload = real_slice
-                    .len()
-                    .saturating_add(ctx_slice.len())
-                    .saturating_mul(std::mem::size_of::<Ex>());
-                let retained_delta = vec_grow
-                    .saturating_mul(elem)
-                    .saturating_add(key_payload)
-                    .saturating_add(dep_payload);
-                // When reallocating `deps`, both old and new buffers are live simultaneously.
-                let overlap_old = if vec_grow > 0 {
-                    old_cap.saturating_mul(elem)
-                } else {
-                    0
-                };
-                let peak_delta = retained_delta.saturating_add(overlap_old);
-                let mut step_debit = super::OptionalDebit::new(budget, 0);
-                match budget.try_admit_optional(peak_delta) {
-                    super::OptionalAdmit::Accepted => {
-                        step_debit.add(peak_delta);
+        let pairs_mark = pairs.rows.len();
+        let deps_mark = deps.len();
+        let mut allow_posting = true;
+        loop {
+            let posting_budget = if allow_posting { Some(budget) } else { None };
+            let completed = key_matches_with_deps(
+                ix,
+                view,
+                key,
+                live,
+                reporter,
+                posting_budget,
+                false,
+                &mut scratch_real,
+                &mut scratch_ctx,
+                |a, b, real_slice, ctx_slice, posting_live| {
+                    if !tracking || seen_pairs.contains(&(a, b)) {
+                        pairs.push((a, b))?;
+                        return Ok(EmitControl::Continue);
                     }
-                    super::OptionalAdmit::Refused => {
+                    let old_cap = deps.capacity();
+                    let vec_grow = if deps.len() == old_cap {
+                        old_cap.max(4).min(found.saturating_sub(deps.len()).max(1))
+                    } else {
+                        0
+                    };
+                    let elem = std::mem::size_of::<KeyMergeDep>();
+                    let key_payload = key
+                        .objects
+                        .len()
+                        .saturating_add(key.data.len())
+                        .saturating_mul(std::mem::size_of::<Role>());
+                    let dep_payload = real_slice
+                        .len()
+                        .saturating_add(ctx_slice.len())
+                        .saturating_mul(std::mem::size_of::<Ex>());
+                    let retained_delta = vec_grow
+                        .saturating_mul(elem)
+                        .saturating_add(key_payload)
+                        .saturating_add(dep_payload);
+                    // When reallocating `deps`, both old and new buffers are live simultaneously.
+                    let overlap_old = if vec_grow > 0 {
+                        old_cap.saturating_mul(elem)
+                    } else {
+                        0
+                    };
+                    let peak_delta = retained_delta.saturating_add(overlap_old);
+                    let mut step_debit = super::OptionalDebit::new(budget, 0);
+                    match budget.try_admit_optional(peak_delta) {
+                        super::OptionalAdmit::Accepted => {
+                            step_debit.add(peak_delta);
+                        }
+                        super::OptionalAdmit::Refused => {
+                            if posting_live {
+                                #[cfg(test)]
+                                key_match_test_hooks::record_dep_retry_without_posting();
+                                return Ok(EmitControl::RetryWithoutPosting);
+                            }
+                            pairs.push((a, b))?;
+                            deps = Vec::new();
+                            deps_debit.retire_now();
+                            seen_pairs = FxHashSet::default();
+                            seen_debit.retire_now();
+                            tracking = false;
+                            return Ok(EmitControl::Continue);
+                        }
+                        super::OptionalAdmit::Stopped => return Err(Halt::Stopped),
+                    }
+                    if vec_grow > 0 && deps.try_reserve_exact(vec_grow).is_err() {
+                        step_debit.retire_now();
+                        if posting_live {
+                            #[cfg(test)]
+                            key_match_test_hooks::record_dep_retry_without_posting();
+                            return Ok(EmitControl::RetryWithoutPosting);
+                        }
+                        pairs.push((a, b))?;
                         deps = Vec::new();
                         deps_debit.retire_now();
                         seen_pairs = FxHashSet::default();
                         seen_debit.retire_now();
                         tracking = false;
-                        return Ok(());
+                        return Ok(EmitControl::Continue);
                     }
-                    super::OptionalAdmit::Stopped => return Err(Halt::Stopped),
-                }
-                if vec_grow > 0 && deps.try_reserve_exact(vec_grow).is_err() {
-                    deps = Vec::new();
-                    step_debit.retire_now();
-                    deps_debit.retire_now();
-                    seen_pairs = FxHashSet::default();
-                    seen_debit.retire_now();
-                    tracking = false;
-                    return Ok(());
-                }
-                // Reallocation succeeded and freed the old `deps` backing buffer; retire
-                // the transient overlap while transferring the retained charge.
-                if overlap_old > 0 {
-                    let total = step_debit.disarm();
-                    let ret = total.saturating_sub(overlap_old);
-                    if let Ok(ov) = isize::try_from(overlap_old) {
-                        budget.retire(ov);
+                    // Reallocation succeeded and freed the old `deps` backing buffer; retire
+                    // the transient overlap and commit the retained vector-capacity charge
+                    // into `deps_debit` immediately so a later per-record allocation failure
+                    // cannot retire the charge for `deps`'s live retained capacity.
+                    let vec_retained = vec_grow.saturating_mul(elem);
+                    if overlap_old > 0 || vec_retained > 0 {
+                        let total = step_debit.disarm();
+                        if overlap_old > 0
+                            && let Ok(ov) = isize::try_from(overlap_old)
+                        {
+                            budget.retire(ov);
+                        }
+                        if vec_retained > 0 {
+                            deps_debit.add(vec_retained);
+                        }
+                        let rem = total
+                            .saturating_sub(overlap_old)
+                            .saturating_sub(vec_retained);
+                        step_debit.add(rem);
                     }
-                    step_debit.add(ret);
-                }
-                let mut objects = Vec::new();
-                let mut data = Vec::new();
-                let mut real_deps = Vec::new();
-                let mut ctx_deps = Vec::new();
-                if objects.try_reserve_exact(key.objects.len()).is_err()
-                    || data.try_reserve_exact(key.data.len()).is_err()
-                    || real_deps.try_reserve_exact(real_slice.len()).is_err()
-                    || ctx_deps.try_reserve_exact(ctx_slice.len()).is_err()
-                {
-                    drop(objects);
-                    drop(data);
-                    drop(real_deps);
-                    drop(ctx_deps);
-                    deps = Vec::new();
-                    step_debit.retire_now();
-                    deps_debit.retire_now();
-                    seen_pairs = FxHashSet::default();
-                    seen_debit.retire_now();
-                    tracking = false;
-                    return Ok(());
-                }
-                objects.extend_from_slice(&key.objects);
-                data.extend_from_slice(&key.data);
-                real_deps.extend_from_slice(real_slice);
-                ctx_deps.extend_from_slice(ctx_slice);
-                deps.push(KeyMergeDep {
-                    key: super::index::Key {
-                        class: key.class,
-                        objects,
-                        data,
-                    },
-                    a,
-                    b,
-                    real_deps,
-                    ctx_deps,
-                });
-                deps_debit.add(step_debit.disarm());
-                Ok(())
-            },
-        )?;
+                    let mut objects = Vec::new();
+                    let mut data = Vec::new();
+                    let mut real_deps = Vec::new();
+                    let mut ctx_deps = Vec::new();
+                    if objects.try_reserve_exact(key.objects.len()).is_err()
+                        || data.try_reserve_exact(key.data.len()).is_err()
+                        || real_deps.try_reserve_exact(real_slice.len()).is_err()
+                        || ctx_deps.try_reserve_exact(ctx_slice.len()).is_err()
+                    {
+                        drop(objects);
+                        drop(data);
+                        drop(real_deps);
+                        drop(ctx_deps);
+                        step_debit.retire_now();
+                        if posting_live {
+                            #[cfg(test)]
+                            key_match_test_hooks::record_dep_retry_without_posting();
+                            return Ok(EmitControl::RetryWithoutPosting);
+                        }
+                        pairs.push((a, b))?;
+                        deps = Vec::new();
+                        deps_debit.retire_now();
+                        seen_pairs = FxHashSet::default();
+                        seen_debit.retire_now();
+                        tracking = false;
+                        return Ok(EmitControl::Continue);
+                    }
+                    pairs.push((a, b))?;
+                    seen_pairs.insert((a, b));
+                    objects.extend_from_slice(&key.objects);
+                    data.extend_from_slice(&key.data);
+                    real_deps.extend_from_slice(real_slice);
+                    ctx_deps.extend_from_slice(ctx_slice);
+                    deps.push(KeyMergeDep {
+                        key: super::index::Key {
+                            class: key.class,
+                            objects,
+                            data,
+                        },
+                        a,
+                        b,
+                        real_deps,
+                        ctx_deps,
+                    });
+                    deps_debit.add(step_debit.disarm());
+                    Ok(EmitControl::Continue)
+                },
+            )?;
+            if completed {
+                break;
+            }
+            // Optional posting was dropped; roll back this key's partial pair/dep
+            // additions and retry without posting so `KeyMergeDep` gets full headroom.
+            pairs.rows.truncate(pairs_mark);
+            for d in deps.drain(deps_mark..) {
+                seen_pairs.remove(&(d.a, d.b));
+                let freed_payload = d.bytes().saturating_sub(std::mem::size_of::<KeyMergeDep>());
+                drop(d);
+                deps_debit.retire_partial(freed_payload);
+            }
+            allow_posting = false;
+        }
         drop(scratch_real);
         drop(scratch_ctx);
         scratch_debit.retire_now();
@@ -1221,17 +1303,712 @@ fn key_records_with_ctx(
     Ok(())
 }
 
+/// Minimum key-class membership before building a selective posting index.
+/// Below this threshold the direct member-pair loop checks at most 496 pairs with
+/// zero extra allocation.
+const POSTING_MIN_MEMBERS: usize = 32;
+
+/// Maximum individuals sharing a single value on the chosen posting property before
+/// probing another selective property or falling back to the dense member-pair loop.
+const DENSE_BUCKET_THRESHOLD: usize = 128;
+
+/// Maximum number of non-universal key properties probed when searching for a
+/// non-dense posting index.
+const MAX_POSTING_PROBES: usize = 4;
+
+/// Cancellation polling stride inside posting density scans.
+const POSTING_POLL_STRIDE: usize = 4_096;
+
+#[cfg(test)]
+mod key_match_test_hooks {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct KeyMatchStats {
+        pub pair_checks: usize,
+        pub posting_used: usize,
+        pub dense_fallback: usize,
+        pub budget_fallback: usize,
+        pub dep_retry_without_posting: usize,
+    }
+
+    thread_local! {
+        static STATS: Cell<Option<KeyMatchStats>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn with_stats<R>(f: impl FnOnce() -> R) -> (R, KeyMatchStats) {
+        let prev = STATS.with(|cell| cell.replace(Some(KeyMatchStats::default())));
+        let out = f();
+        let captured = STATS.with(|cell| cell.replace(prev)).unwrap_or_default();
+        (out, captured)
+    }
+
+    pub(super) fn record_pair_check() {
+        STATS.with(|cell| {
+            if let Some(mut s) = cell.get() {
+                s.pair_checks = s.pair_checks.saturating_add(1);
+                cell.set(Some(s));
+            }
+        });
+    }
+
+    pub(super) fn record_posting_used() {
+        STATS.with(|cell| {
+            if let Some(mut s) = cell.get() {
+                s.posting_used = s.posting_used.saturating_add(1);
+                cell.set(Some(s));
+            }
+        });
+    }
+
+    pub(super) fn record_dense_fallback() {
+        STATS.with(|cell| {
+            if let Some(mut s) = cell.get() {
+                s.dense_fallback = s.dense_fallback.saturating_add(1);
+                cell.set(Some(s));
+            }
+        });
+    }
+
+    pub(super) fn record_budget_fallback() {
+        STATS.with(|cell| {
+            if let Some(mut s) = cell.get() {
+                s.budget_fallback = s.budget_fallback.saturating_add(1);
+                cell.set(Some(s));
+            }
+        });
+    }
+
+    pub(super) fn record_dep_retry_without_posting() {
+        STATS.with(|cell| {
+            if let Some(mut s) = cell.get() {
+                s.dep_retry_without_posting = s.dep_retry_without_posting.saturating_add(1);
+                cell.set(Some(s));
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KeyProp {
+    Object(Role),
+    Data(Role),
+}
+
+/// Exact-capacity optional posting index of row indices (`u32`) into `objects` or `data`.
+/// Always admitted non-fatally via [`super::WorldBudget::try_admit_posting`] (never via
+/// mandatory admission). `rows` is declared before `_debit` so its buffer is freed before
+/// its budget charge is retired.
+struct PostingStorage<'b, 'a> {
+    rows: Vec<u32>,
+    _debit: super::OptionalDebit<'b, 'a>,
+}
+
+impl<'b, 'a> PostingStorage<'b, 'a> {
+    fn try_new(
+        count: usize,
+        live: usize,
+        budget: Option<&'b super::WorldBudget<'a>>,
+        parallel: bool,
+    ) -> Result<Option<Self>, Halt> {
+        let Some(budget) = budget else {
+            return Ok(None);
+        };
+        let Some(bytes) = count
+            .checked_mul(std::mem::size_of::<u32>())
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+        else {
+            return Ok(None);
+        };
+        if live
+            .checked_add(bytes)
+            .is_none_or(|total| total > isize::MAX as usize)
+        {
+            return Ok(None);
+        }
+        let mut debit = super::OptionalDebit::new(budget, 0);
+        match budget.try_admit_posting(bytes, parallel) {
+            super::OptionalAdmit::Accepted => {
+                debit.add(bytes);
+            }
+            super::OptionalAdmit::Refused => {
+                #[cfg(test)]
+                key_match_test_hooks::record_budget_fallback();
+                return Ok(None);
+            }
+            super::OptionalAdmit::Stopped => return Err(Halt::Stopped),
+        }
+        let mut rows = Vec::new();
+        if rows.try_reserve_exact(count).is_err() || rows.capacity() != count {
+            drop(rows);
+            debit.retire_now();
+            #[cfg(test)]
+            key_match_test_hooks::record_budget_fallback();
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            rows,
+            _debit: debit,
+        }))
+    }
+
+    fn push(&mut self, idx: u32) -> Result<(), Halt> {
+        if self.rows.len() == self.rows.capacity() {
+            return Err(Halt::Memory(usize::MAX));
+        }
+        self.rows.push(idx);
+        Ok(())
+    }
+}
+
+/// In-place, zero-allocation heapsort that polls `bound` every `POSTING_POLL_STRIDE`
+/// sift steps and returns `Err(Halt::Stopped)` immediately upon cancellation without
+/// ever violating a comparator's total-order contract.
+fn fallible_heapsort_by<T>(
+    slice: &mut [T],
+    mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+    bound: &(dyn Fn(isize) -> bool + Sync),
+) -> Result<(), Halt> {
+    let len = slice.len();
+    if len <= 1 {
+        return Ok(());
+    }
+    let mut steps = 0usize;
+    let mut sift_down = |slice: &mut [T], mut root: usize, end: usize| -> Result<(), Halt> {
+        loop {
+            steps += 1;
+            if steps.is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+            let left = 2 * root + 1;
+            if left >= end {
+                break;
+            }
+            let mut largest = root;
+            if cmp(&slice[left], &slice[largest]) == std::cmp::Ordering::Greater {
+                largest = left;
+            }
+            let right = left + 1;
+            if right < end && cmp(&slice[right], &slice[largest]) == std::cmp::Ordering::Greater {
+                largest = right;
+            }
+            if largest == root {
+                break;
+            }
+            slice.swap(root, largest);
+            root = largest;
+        }
+        Ok(())
+    };
+    for start in (0..len / 2).rev() {
+        sift_down(slice, start, len)?;
+    }
+    for end in (1..len).rev() {
+        slice.swap(0, end);
+        sift_down(slice, 0, end)?;
+    }
+    key_poll(bound)
+}
+
+/// Sorts `slice` in place using `sort_unstable_by` for small slices (`<= POSTING_POLL_STRIDE`)
+/// and [`fallible_heapsort_by`] for larger slices so cancellation is polled every
+/// `POSTING_POLL_STRIDE` steps without violating comparator totality.
+fn sort_posting_by<T>(
+    slice: &mut [T],
+    cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+    bound: &(dyn Fn(isize) -> bool + Sync),
+) -> Result<(), Halt> {
+    key_poll(bound)?;
+    if slice.len() <= POSTING_POLL_STRIDE {
+        slice.sort_unstable_by(cmp);
+        key_poll(bound)
+    } else {
+        fallible_heapsort_by(slice, cmp, bound)
+    }
+}
+
+/// Returns whether `a_rows` and `b_rows` (each sorted ascending by value) share any
+/// value strictly less than `bucket_val` on property `prop`. Used to emit each
+/// multi-valued candidate pair `(a, b)` once, at its minimum shared value on `prop`,
+/// without allocating a candidate deduplication set.
+fn has_earlier_shared_value<Row, V: Ord + ?Sized>(
+    ix: &Index,
+    prop: Role,
+    bucket_val: &V,
+    a_rows: &[Row],
+    b_rows: &[Row],
+    role_and_value: impl Fn(&Row) -> (Role, &V),
+    bound: &(dyn Fn(isize) -> bool + Sync),
+) -> Result<bool, Halt> {
+    let (mut ai, mut bi) = (0usize, 0usize);
+    while ai < a_rows.len() && bi < b_rows.len() {
+        key_poll(bound)?;
+        let (ra, va) = role_and_value(&a_rows[ai]);
+        if va >= bucket_val {
+            break;
+        }
+        if !ix.roles.sub(ra, prop) {
+            ai += 1;
+            continue;
+        }
+        let (rb, vb) = role_and_value(&b_rows[bi]);
+        if vb >= bucket_val {
+            break;
+        }
+        if !ix.roles.sub(rb, prop) {
+            bi += 1;
+            continue;
+        }
+        match va.cmp(vb) {
+            std::cmp::Ordering::Less => ai += 1,
+            std::cmp::Ordering::Greater => bi += 1,
+            std::cmp::Ordering::Equal => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// Generates candidate member pairs `(a, b)` (with `a < b`, not yet merged) that may
+/// satisfy `key`, feeding each pair into `visit` for full `HasKey` verification.
+///
+/// Builds a sorted optional posting index over one selective non-universal key property
+/// (probing up to `MAX_POSTING_PROBES` properties in ascending record-count order) so
+/// sparse keys avoid O(N^2) enumeration. Falls back cleanly to the dense member-pair loop
+/// when membership is small, all key properties are universal, every probed property has a
+/// bucket exceeding `DENSE_BUCKET_THRESHOLD` or total bucket-pair work reaching
+/// `dense_pairs / 2`, or optional posting admission is unavailable/refused under budget.
+///
+/// Returns `Ok(true)` when the key completed, or `Ok(false)` when `visit` returned
+/// [`EmitControl::RetryWithoutPosting`] (after dropping the live posting index).
 #[allow(clippy::too_many_arguments)]
-fn key_matches_with_deps(
+fn for_each_key_candidate_pair<'b, 'a, ObjRow, DataRow>(
+    ix: &Index,
+    view: &dyn View,
+    key: &super::index::Key,
+    members: &[Ex],
+    objects: &[ObjRow],
+    data: &[DataRow],
+    obj_fields: impl Fn(&ObjRow) -> (Ex, Role, &Ex) + Copy,
+    data_fields: impl Fn(&DataRow) -> (Ex, Role, &Value) + Copy,
+    held: usize,
+    budget: Option<&'b super::WorldBudget<'a>>,
+    parallel: bool,
+    bound: &(dyn Fn(isize) -> bool + Sync),
+    mut visit: impl FnMut(
+        Ex,
+        Ex,
+        &[ObjRow],
+        &[DataRow],
+        &[ObjRow],
+        &[DataRow],
+        bool,
+    ) -> Result<EmitControl, Halt>,
+) -> Result<bool, Halt> {
+    let mut has_non_universal = false;
+    for &p in &key.objects {
+        key_poll(bound)?;
+        if ix.is_universal(p) {
+            continue;
+        }
+        has_non_universal = true;
+        let mut count = 0usize;
+        for row in objects {
+            key_poll(bound)?;
+            if ix.roles.sub(obj_fields(row).1, p) {
+                count = count.saturating_add(1);
+                if count >= 2 {
+                    break;
+                }
+            }
+        }
+        if count < 2 {
+            return Ok(true);
+        }
+    }
+    for &p in &key.data {
+        key_poll(bound)?;
+        if ix.is_universal(p) {
+            continue;
+        }
+        has_non_universal = true;
+        let mut count = 0usize;
+        for row in data {
+            key_poll(bound)?;
+            if ix.roles.sub(data_fields(row).1, p) {
+                count = count.saturating_add(1);
+                if count >= 2 {
+                    break;
+                }
+            }
+        }
+        if count < 2 {
+            return Ok(true);
+        }
+    }
+
+    if has_non_universal && budget.is_some() && members.len() >= POSTING_MIN_MEMBERS {
+        let dense_pairs = members
+            .len()
+            .saturating_mul(members.len().saturating_sub(1))
+            / 2;
+        let max_total_bucket_pairs = dense_pairs / 2;
+        let mut tried_mask = 0u64;
+        for _ in 0..MAX_POSTING_PROBES {
+            key_poll(bound)?;
+            let mut best: Option<(usize, KeyProp, usize)> = None;
+            let mut slot = 0usize;
+            for &p in &key.objects {
+                if slot >= 64 {
+                    break;
+                }
+                let bit = 1u64 << slot;
+                slot += 1;
+                if ix.is_universal(p) || (tried_mask & bit) != 0 {
+                    continue;
+                }
+                let mut count = 0usize;
+                for row in objects {
+                    key_poll(bound)?;
+                    if ix.roles.sub(obj_fields(row).1, p) {
+                        count = count.saturating_add(1);
+                    }
+                }
+                if best.is_none_or(|(_, _, best_count)| count < best_count) {
+                    best = Some((slot - 1, KeyProp::Object(p), count));
+                }
+            }
+            for &p in &key.data {
+                if slot >= 64 {
+                    break;
+                }
+                let bit = 1u64 << slot;
+                slot += 1;
+                if ix.is_universal(p) || (tried_mask & bit) != 0 {
+                    continue;
+                }
+                let mut count = 0usize;
+                for row in data {
+                    key_poll(bound)?;
+                    if ix.roles.sub(data_fields(row).1, p) {
+                        count = count.saturating_add(1);
+                    }
+                }
+                if best.is_none_or(|(_, _, best_count)| count < best_count) {
+                    best = Some((slot - 1, KeyProp::Data(p), count));
+                }
+            }
+            let Some((best_slot, prop, prop_count)) = best else {
+                break;
+            };
+            tried_mask |= 1u64 << best_slot;
+            let max_rows = match prop {
+                KeyProp::Object(_) => objects.len(),
+                KeyProp::Data(_) => data.len(),
+            };
+            if max_rows > u32::MAX as usize {
+                break;
+            }
+            let Some(mut posting) = PostingStorage::try_new(prop_count, held, budget, parallel)?
+            else {
+                break;
+            };
+            match prop {
+                KeyProp::Object(p) => {
+                    for (idx, row) in objects.iter().enumerate() {
+                        key_poll(bound)?;
+                        if ix.roles.sub(obj_fields(row).1, p) {
+                            posting.push(idx as u32)?;
+                        }
+                    }
+                    sort_posting_by(
+                        &mut posting.rows,
+                        |&a, &b| {
+                            let (oa, _, va) = obj_fields(&objects[a as usize]);
+                            let (ob, _, vb) = obj_fields(&objects[b as usize]);
+                            va.cmp(vb).then_with(|| oa.cmp(&ob))
+                        },
+                        bound,
+                    )?;
+                    if !posting.rows.is_empty() {
+                        let mut write = 1usize;
+                        for read in 1..posting.rows.len() {
+                            if read.is_multiple_of(POSTING_POLL_STRIDE) {
+                                key_poll(bound)?;
+                            }
+                            let (op, _, vp) =
+                                obj_fields(&objects[posting.rows[write - 1] as usize]);
+                            let (oc, _, vc) = obj_fields(&objects[posting.rows[read] as usize]);
+                            if vp != vc || op != oc {
+                                posting.rows[write] = posting.rows[read];
+                                write += 1;
+                            }
+                        }
+                        posting.rows.truncate(write);
+                    }
+                    let mut dense = false;
+                    let mut total_bucket_pairs = 0usize;
+                    let mut scanned = 0usize;
+                    let mut run_start = 0usize;
+                    while run_start < posting.rows.len() {
+                        key_poll(bound)?;
+                        let v = obj_fields(&objects[posting.rows[run_start] as usize]).2;
+                        let mut run_end = run_start + 1;
+                        while run_end < posting.rows.len()
+                            && obj_fields(&objects[posting.rows[run_end] as usize]).2 == v
+                        {
+                            run_end += 1;
+                            scanned += 1;
+                            if scanned.is_multiple_of(POSTING_POLL_STRIDE) {
+                                key_poll(bound)?;
+                            }
+                            if run_end - run_start > DENSE_BUCKET_THRESHOLD {
+                                dense = true;
+                                break;
+                            }
+                        }
+                        if dense {
+                            break;
+                        }
+                        let run_len = run_end - run_start;
+                        let bucket_pairs = run_len.saturating_mul(run_len.saturating_sub(1)) / 2;
+                        total_bucket_pairs = total_bucket_pairs.saturating_add(bucket_pairs);
+                        if total_bucket_pairs >= max_total_bucket_pairs {
+                            dense = true;
+                            break;
+                        }
+                        run_start = run_end;
+                    }
+                    if dense {
+                        drop(posting);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    key_match_test_hooks::record_posting_used();
+                    let mut run_start = 0usize;
+                    while run_start < posting.rows.len() {
+                        key_poll(bound)?;
+                        let bucket_val = obj_fields(&objects[posting.rows[run_start] as usize]).2;
+                        let mut run_end = run_start + 1;
+                        while run_end < posting.rows.len()
+                            && obj_fields(&objects[posting.rows[run_end] as usize]).2 == bucket_val
+                        {
+                            run_end += 1;
+                        }
+                        if run_end - run_start >= 2 {
+                            for i in run_start..run_end {
+                                let a = obj_fields(&objects[posting.rows[i] as usize]).0;
+                                let a_objects = owned(objects, a, |r| obj_fields(r).0);
+                                let a_data = owned(data, a, |r| data_fields(r).0);
+                                for j in (i + 1)..run_end {
+                                    key_poll(bound)?;
+                                    let b = obj_fields(&objects[posting.rows[j] as usize]).0;
+                                    let mut already_merged = false;
+                                    view.with(a, &mut |st, _| {
+                                        already_merged = st.subs.contains(&b)
+                                    });
+                                    if already_merged {
+                                        continue;
+                                    }
+                                    let b_objects = owned(objects, b, |r| obj_fields(r).0);
+                                    let b_data = owned(data, b, |r| data_fields(r).0);
+                                    if has_earlier_shared_value(
+                                        ix,
+                                        p,
+                                        bucket_val,
+                                        a_objects,
+                                        b_objects,
+                                        |r| {
+                                            let (_, role, val) = obj_fields(r);
+                                            (role, val)
+                                        },
+                                        bound,
+                                    )? {
+                                        continue;
+                                    }
+                                    #[cfg(test)]
+                                    key_match_test_hooks::record_pair_check();
+                                    if visit(a, b, a_objects, a_data, b_objects, b_data, true)?
+                                        == EmitControl::RetryWithoutPosting
+                                    {
+                                        drop(posting);
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                        run_start = run_end;
+                    }
+                    return Ok(true);
+                }
+                KeyProp::Data(p) => {
+                    for (idx, row) in data.iter().enumerate() {
+                        key_poll(bound)?;
+                        if ix.roles.sub(data_fields(row).1, p) {
+                            posting.push(idx as u32)?;
+                        }
+                    }
+                    sort_posting_by(
+                        &mut posting.rows,
+                        |&a, &b| {
+                            let (oa, _, va) = data_fields(&data[a as usize]);
+                            let (ob, _, vb) = data_fields(&data[b as usize]);
+                            va.cmp(vb).then_with(|| oa.cmp(&ob))
+                        },
+                        bound,
+                    )?;
+                    if !posting.rows.is_empty() {
+                        let mut write = 1usize;
+                        for read in 1..posting.rows.len() {
+                            if read.is_multiple_of(POSTING_POLL_STRIDE) {
+                                key_poll(bound)?;
+                            }
+                            let (op, _, vp) = data_fields(&data[posting.rows[write - 1] as usize]);
+                            let (oc, _, vc) = data_fields(&data[posting.rows[read] as usize]);
+                            if vp != vc || op != oc {
+                                posting.rows[write] = posting.rows[read];
+                                write += 1;
+                            }
+                        }
+                        posting.rows.truncate(write);
+                    }
+                    let mut dense = false;
+                    let mut total_bucket_pairs = 0usize;
+                    let mut scanned = 0usize;
+                    let mut run_start = 0usize;
+                    while run_start < posting.rows.len() {
+                        key_poll(bound)?;
+                        let v = data_fields(&data[posting.rows[run_start] as usize]).2;
+                        let mut run_end = run_start + 1;
+                        while run_end < posting.rows.len()
+                            && data_fields(&data[posting.rows[run_end] as usize]).2 == v
+                        {
+                            run_end += 1;
+                            scanned += 1;
+                            if scanned.is_multiple_of(POSTING_POLL_STRIDE) {
+                                key_poll(bound)?;
+                            }
+                            if run_end - run_start > DENSE_BUCKET_THRESHOLD {
+                                dense = true;
+                                break;
+                            }
+                        }
+                        if dense {
+                            break;
+                        }
+                        let run_len = run_end - run_start;
+                        let bucket_pairs = run_len.saturating_mul(run_len.saturating_sub(1)) / 2;
+                        total_bucket_pairs = total_bucket_pairs.saturating_add(bucket_pairs);
+                        if total_bucket_pairs >= max_total_bucket_pairs {
+                            dense = true;
+                            break;
+                        }
+                        run_start = run_end;
+                    }
+                    if dense {
+                        drop(posting);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    key_match_test_hooks::record_posting_used();
+                    let mut run_start = 0usize;
+                    while run_start < posting.rows.len() {
+                        key_poll(bound)?;
+                        let bucket_val = data_fields(&data[posting.rows[run_start] as usize]).2;
+                        let mut run_end = run_start + 1;
+                        while run_end < posting.rows.len()
+                            && data_fields(&data[posting.rows[run_end] as usize]).2 == bucket_val
+                        {
+                            run_end += 1;
+                        }
+                        if run_end - run_start >= 2 {
+                            for i in run_start..run_end {
+                                let a = data_fields(&data[posting.rows[i] as usize]).0;
+                                let a_objects = owned(objects, a, |r| obj_fields(r).0);
+                                let a_data = owned(data, a, |r| data_fields(r).0);
+                                for j in (i + 1)..run_end {
+                                    key_poll(bound)?;
+                                    let b = data_fields(&data[posting.rows[j] as usize]).0;
+                                    let mut already_merged = false;
+                                    view.with(a, &mut |st, _| {
+                                        already_merged = st.subs.contains(&b)
+                                    });
+                                    if already_merged {
+                                        continue;
+                                    }
+                                    let b_objects = owned(objects, b, |r| obj_fields(r).0);
+                                    let b_data = owned(data, b, |r| data_fields(r).0);
+                                    if has_earlier_shared_value(
+                                        ix,
+                                        p,
+                                        bucket_val,
+                                        a_data,
+                                        b_data,
+                                        |r| {
+                                            let (_, role, val) = data_fields(r);
+                                            (role, val)
+                                        },
+                                        bound,
+                                    )? {
+                                        continue;
+                                    }
+                                    #[cfg(test)]
+                                    key_match_test_hooks::record_pair_check();
+                                    if visit(a, b, a_objects, a_data, b_objects, b_data, true)?
+                                        == EmitControl::RetryWithoutPosting
+                                    {
+                                        drop(posting);
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                        run_start = run_end;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    key_match_test_hooks::record_dense_fallback();
+    for (position, &a) in members.iter().enumerate() {
+        let (a_objects, a_data) = (
+            owned(objects, a, |r| obj_fields(r).0),
+            owned(data, a, |r| data_fields(r).0),
+        );
+        for &b in &members[position + 1..] {
+            key_poll(bound)?;
+            let mut already_merged = false;
+            view.with(a, &mut |st, _| already_merged = st.subs.contains(&b));
+            if already_merged {
+                continue;
+            }
+            let (b_objects, b_data) = (
+                owned(objects, b, |r| obj_fields(r).0),
+                owned(data, b, |r| data_fields(r).0),
+            );
+            #[cfg(test)]
+            key_match_test_hooks::record_pair_check();
+            let _ = visit(a, b, a_objects, a_data, b_objects, b_data, false)?;
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn key_matches_with_deps<'r, 'b, 'a>(
     ix: &Index,
     view: &dyn View,
     key: &super::index::Key,
     live: usize,
-    reporter: Reporter<'_>,
+    reporter: Reporter<'r>,
+    budget: Option<&'b super::WorldBudget<'a>>,
+    parallel: bool,
     real_deps: &mut Vec<Ex>,
     ctx_deps: &mut Vec<Ex>,
-    mut emit: impl FnMut(Ex, Ex, &[Ex], &[Ex]) -> Result<(), Halt>,
-) -> Result<(), Halt> {
+    mut emit: impl FnMut(Ex, Ex, &[Ex], &[Ex], bool) -> Result<EmitControl, Halt>,
+) -> Result<bool, Halt> {
     let report = |delta| reporter.tell(delta);
     let bound: &(dyn Fn(isize) -> bool + Sync) = match reporter {
         Reporter::Callback(bound) => bound,
@@ -1239,7 +2016,7 @@ fn key_matches_with_deps(
     };
     let count = key_member_count(ix, view, key.class, bound)?;
     if count < 2 {
-        return Ok(());
+        return Ok(true);
     }
     let mut members = KeyStorage::with_live(count, 0, live, reporter)?;
     for &individual in &ix.nominals {
@@ -1248,6 +2025,7 @@ fn key_matches_with_deps(
             members.push(individual)?;
         }
     }
+    members.rows.sort_unstable();
     let mut count = 0;
     key_sources(ix, view, &members.rows, bound, |_| key_add(&mut count, 1))?;
     let mut sources = KeyStorage::with_live(
@@ -1288,24 +2066,26 @@ fn key_matches_with_deps(
         |row| objects.push(row),
         |individual, role, value, src| data.push((individual, role, value.clone(), src)),
     )?;
-    objects.rows.sort_unstable_by_key(|row| row.0);
-    data.rows.sort_unstable_by_key(|row| row.0);
-    for (position, &a) in members.rows.iter().enumerate() {
-        let (a_objects, a_data) = (
-            owned(&objects.rows, a, |row| row.0),
-            owned(&data.rows, a, |row| row.0),
-        );
-        for &b in &members.rows[position + 1..] {
-            key_poll(bound)?;
-            let mut already_merged = false;
-            view.with(a, &mut |st, _| already_merged = st.subs.contains(&b));
-            if already_merged {
-                continue;
-            }
-            let (b_objects, b_data) = (
-                owned(&objects.rows, b, |row| row.0),
-                owned(&data.rows, b, |row| row.0),
-            );
+    objects
+        .rows
+        .sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.2.cmp(&y.2)));
+    data.rows
+        .sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.2.cmp(&y.2)));
+    let held_all = key_live(&[held, objects._scratch.bytes, data._scratch.bytes])?;
+    for_each_key_candidate_pair(
+        ix,
+        view,
+        key,
+        &members.rows,
+        &objects.rows,
+        &data.rows,
+        |row| (row.0, row.1, &row.2),
+        |row| (row.0, row.1, &row.2),
+        held_all,
+        budget,
+        parallel,
+        bound,
+        |a, b, a_objects, a_data, b_objects, b_data, posting_live| {
             let mut matches = true;
             real_deps.clear();
             real_deps.push(a);
@@ -1344,7 +2124,7 @@ fn key_matches_with_deps(
                 }
             }
             if !matches {
-                continue;
+                return Ok(EmitControl::Continue);
             }
             for &role in &key.data {
                 key_poll(bound)?;
@@ -1381,17 +2161,37 @@ fn key_matches_with_deps(
                 real_deps.dedup();
                 ctx_deps.sort_unstable();
                 ctx_deps.dedup();
-                emit(a, b, real_deps.as_slice(), ctx_deps.as_slice())?;
+                return emit(
+                    a,
+                    b,
+                    real_deps.as_slice(),
+                    ctx_deps.as_slice(),
+                    posting_live,
+                );
             }
-        }
-    }
-    Ok(())
+            Ok(EmitControl::Continue)
+        },
+    )
 }
 
 fn key_merges_reported<'a>(
     ix: &Index,
     view: &dyn View,
     reporter: Reporter<'a>,
+) -> Result<KeyMerges<'a>, Halt> {
+    let (budget, parallel) = match reporter {
+        Reporter::Callback(_) => (None, false),
+        Reporter::NamedDomain(budget) => (Some(budget), budget.limits.threads != 1),
+    };
+    key_merges_reported_with_budget(ix, view, reporter, budget, parallel)
+}
+
+fn key_merges_reported_with_budget<'a>(
+    ix: &Index,
+    view: &dyn View,
+    reporter: Reporter<'a>,
+    budget: Option<&super::WorldBudget<'a>>,
+    parallel: bool,
 ) -> Result<KeyMerges<'a>, Halt> {
     // The global fixpoint and each conditional world are stable while this routine
     // reads them. The first pass counts the pairs each key actually merges, so that the
@@ -1400,12 +2200,16 @@ fn key_merges_reported<'a>(
     // the key work in exchange for storage that grows with the merges found.
     let mut found = 0;
     for key in &ix.keys {
-        key_matches(ix, view, key, 0, reporter, |_| key_add(&mut found, 1))?;
+        key_matches(ix, view, key, 0, reporter, budget, parallel, |_| {
+            key_add(&mut found, 1)
+        })?;
     }
     let mut pairs = KeyStorage::new(found, reporter)?;
     let live = pairs._scratch.bytes;
     for key in &ix.keys {
-        key_matches(ix, view, key, live, reporter, |pair| pairs.push(pair))?;
+        key_matches(ix, view, key, live, reporter, budget, parallel, |pair| {
+            pairs.push(pair)
+        })?;
     }
     pairs.rows.sort_unstable();
     pairs.rows.dedup();
@@ -1421,12 +2225,15 @@ fn owned<T>(rows: &[T], owner: Ex, of: impl Fn(&T) -> Ex) -> &[T] {
 
 /// Emits each pair of members of `key` that the key merges. `live` is the storage the
 /// caller already holds, so that each admission here counts it.
-fn key_matches(
+#[allow(clippy::too_many_arguments)]
+fn key_matches<'r, 'b, 'a>(
     ix: &Index,
     view: &dyn View,
     key: &super::index::Key,
     live: usize,
-    reporter: Reporter<'_>,
+    reporter: Reporter<'r>,
+    budget: Option<&'b super::WorldBudget<'a>>,
+    parallel: bool,
     mut emit: impl FnMut((Ex, Ex)) -> Result<(), Halt>,
 ) -> Result<(), Halt> {
     let report = |delta| reporter.tell(delta);
@@ -1445,6 +2252,7 @@ fn key_matches(
             members.push(individual)?;
         }
     }
+    members.rows.sort_unstable();
     let mut count = 0;
     key_sources(ix, view, &members.rows, bound, |_| key_add(&mut count, 1))?;
     let mut sources = KeyStorage::with_live(
@@ -1485,26 +2293,28 @@ fn key_matches(
         |row| objects.push(row),
         |individual, role, value| data.push((individual, role, value.clone())),
     )?;
-    // Grouped by owner, a pair reads only the records of its two members. The sorts
-    // are in place and allocate nothing.
-    objects.rows.sort_unstable_by_key(|row| row.0);
-    data.rows.sort_unstable_by_key(|row| row.0);
-    for (position, &a) in members.rows.iter().enumerate() {
-        let (a_objects, a_data) = (
-            owned(&objects.rows, a, |row| row.0),
-            owned(&data.rows, a, |row| row.0),
-        );
-        for &b in &members.rows[position + 1..] {
-            key_poll(bound)?;
-            let mut already_merged = false;
-            view.with(a, &mut |st, _| already_merged = st.subs.contains(&b));
-            if already_merged {
-                continue;
-            }
-            let (b_objects, b_data) = (
-                owned(&objects.rows, b, |row| row.0),
-                owned(&data.rows, b, |row| row.0),
-            );
+    // Grouped by (owner, value), a pair reads only the records of its two members. The
+    // sorts are in place and allocate nothing.
+    objects
+        .rows
+        .sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.2.cmp(&y.2)));
+    data.rows
+        .sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.2.cmp(&y.2)));
+    let held_all = key_live(&[held, objects._scratch.bytes, data._scratch.bytes])?;
+    let _ = for_each_key_candidate_pair(
+        ix,
+        view,
+        key,
+        &members.rows,
+        &objects.rows,
+        &data.rows,
+        |row| (row.0, row.1, &row.2),
+        |row| (row.0, row.1, &row.2),
+        held_all,
+        budget,
+        parallel,
+        bound,
+        |a, b, a_objects, a_data, b_objects, b_data, _posting_live| {
             let mut matches = true;
             for &role in &key.objects {
                 key_poll(bound)?;
@@ -1534,7 +2344,7 @@ fn key_matches(
                 }
             }
             if !matches {
-                continue;
+                return Ok(EmitControl::Continue);
             }
             for &role in &key.data {
                 key_poll(bound)?;
@@ -1566,8 +2376,9 @@ fn key_matches(
             if matches {
                 emit((a, b))?;
             }
-        }
-    }
+            Ok(EmitControl::Continue)
+        },
+    )?;
     Ok(())
 }
 
@@ -5089,6 +5900,906 @@ mod numeric_resource_tests {
                 assert!(halted.get());
                 assert!(overflow.get());
             }
+        }
+    }
+
+    /// Like `before_keys`, but allows arbitrary key-class membership size (not fixed to 2).
+    fn before_keys_many(body: &str) -> Saturation {
+        let original = owner_axioms(body);
+        let empty = crate::model::Class::new("urn:key-owner:empty");
+        let empty_axiom = crate::model::AxiomKind::SubClassOf(
+            empty.clone().into(),
+            crate::model::Class::nothing().into(),
+        );
+        let mut shadow = original.clone();
+        for a in &mut shadow {
+            if let crate::model::AxiomKind::HasKey(class, _, _) = &mut a.kind {
+                *class = empty.clone().into();
+            }
+        }
+        shadow.push(empty_axiom.clone().into());
+        let refs = shadow.iter().map(|a| &a.kind).collect::<Vec<_>>();
+        let mut sat = Saturation::new();
+        let result = sat.classify(&refs, None, &Limits::default()).unwrap();
+        assert!(result.complete && result.consistent && sat.excluded().is_empty());
+        let mut normalized = crate::classify::index::Axioms::default();
+        for ax in original
+            .iter()
+            .map(|a| &a.kind)
+            .chain(std::iter::once(&empty_axiom))
+        {
+            assert!(
+                crate::classify::index::normalize(ax, &mut sat.interner, &mut normalized).is_none()
+            );
+        }
+        sat.index.as_mut().unwrap().keys = normalized.keys;
+        sat
+    }
+
+    #[test]
+    fn key_posting_sparse_data_and_object_avoids_quadratic_pair_checks() {
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        // 2,000 individuals with unique data keys: posting produces 0 candidate pair checks
+        // instead of 2,000 * 1,999 / 2 = 1,999,000.
+        let n = 2_000usize;
+        let mut unique_body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..n {
+            unique_body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d :i{i} \"{i}\"^^xsd:integer) "
+            ));
+        }
+        let sat = before_keys_many(&unique_body);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert!(merges.is_empty());
+        assert_eq!(stats.posting_used, 2, "Pass 1 and Pass 2 both use posting");
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(
+            stats.pair_checks, 0,
+            "unique sparse keys must check 0 pairs, not O(N^2)"
+        );
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // 2,000 individuals in 500 buckets of 2 + 1,000 unique (data property):
+        // O(N) pair checks (500 per pass = 1,000 total) instead of ~4,000,000.
+        let mut bucket_body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..1_000 {
+            let bucket = i / 2;
+            bucket_body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d :i{i} \"{bucket}\"^^xsd:integer) "
+            ));
+        }
+        for i in 1_000..n {
+            bucket_body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d :i{i} \"{i}\"^^xsd:integer) "
+            ));
+        }
+        let sat = before_keys_many(&bucket_body);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), 500);
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(stats.pair_checks, 1_000);
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // 2,000 individuals with sparse object-property keys (400 pairs + 1,200 unique):
+        let mut obj_body = String::from("HasKey(:K (:r) ()) ");
+        for i in 0..800 {
+            let target = i / 2;
+            obj_body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) ObjectPropertyAssertion(:r :i{i} :t{target}) "
+            ));
+        }
+        for i in 800..n {
+            obj_body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) ObjectPropertyAssertion(:r :i{i} :t{i}) "
+            ));
+        }
+        let sat = before_keys_many(&obj_body);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), 400);
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(stats.pair_checks, 800);
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_posting_multi_property_skips_dense_property_and_deduplicates_multi_valued() {
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        // Property `:d1` is completely dense (160 individuals share "common"), while `:d2`
+        // is selective (unique except for 3 pairs). Probing must skip `:d1` and index `:d2`.
+        let n = DENSE_BUCKET_THRESHOLD + 32;
+        let mut body = String::from("HasKey(:K () (:d1 :d2)) ");
+        for i in 0..n {
+            let d2 = if i < 6 { i / 2 } else { i };
+            body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d1 :i{i} \"common\"^^xsd:string) DataPropertyAssertion(:d2 :i{i} \"{d2}\"^^xsd:integer) "
+            ));
+        }
+        let sat = before_keys_many(&body);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), 3);
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(stats.pair_checks, 6, "3 pairs across Pass 1 and Pass 2");
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // Multi-valued posting property: `:i0` and `:i1` share 3 distinct values on `:d`,
+        // among 36 members. `has_earlier_shared_value` must verify and emit `(:i0, :i1)`
+        // exactly once per pass, not 3 times.
+        let mut mv_body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..36 {
+            mv_body.push_str(&format!("ClassAssertion(:K :i{i}) "));
+            if i < 2 {
+                for v in 0..3 {
+                    mv_body.push_str(&format!(
+                        "DataPropertyAssertion(:d :i{i} \"shared-{v}\"^^xsd:string) "
+                    ));
+                }
+            } else {
+                mv_body.push_str(&format!(
+                    "DataPropertyAssertion(:d :i{i} \"uniq-{i}\"^^xsd:string) "
+                ));
+            }
+        }
+        let sat = before_keys_many(&mv_body);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), 1);
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(
+            stats.pair_checks, 2,
+            "pair sharing 3 values must be verified once per pass"
+        );
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_posting_object_and_data_combined_with_subproperties_and_deps() {
+        // Combined object + data HasKey with subproperties and canonical numeric values,
+        // tested through `key_merges_with_deps`.
+        let mut body = String::from(
+            "SubObjectPropertyOf(:rSub :r) SubDataPropertyOf(:dSub :d) HasKey(:K (:r) (:d)) ",
+        );
+        // Pair (:i0, :i1) matches on both :r (via :rSub) and :d (via 7 == 7.0 and :dSub).
+        body.push_str(
+            "ClassAssertion(:K :i0) ClassAssertion(:K :i1) \
+             ObjectPropertyAssertion(:rSub :i0 :t01) ObjectPropertyAssertion(:r :i1 :t01) \
+             DataPropertyAssertion(:dSub :i0 \"7\"^^xsd:integer) DataPropertyAssertion(:d :i1 \"7.0\"^^xsd:decimal) ",
+        );
+        // (:i2, :i3) share :r only (different :d) -> must NOT merge.
+        body.push_str(
+            "ClassAssertion(:K :i2) ClassAssertion(:K :i3) \
+             ObjectPropertyAssertion(:r :i2 :t23) ObjectPropertyAssertion(:r :i3 :t23) \
+             DataPropertyAssertion(:d :i2 \"10\"^^xsd:integer) DataPropertyAssertion(:d :i3 \"11\"^^xsd:integer) ",
+        );
+        // (:i4, :i5) share :d only (different :r) -> must NOT merge.
+        body.push_str(
+            "ClassAssertion(:K :i4) ClassAssertion(:K :i5) \
+             ObjectPropertyAssertion(:r :i4 :t4) ObjectPropertyAssertion(:r :i5 :t5) \
+             DataPropertyAssertion(:d :i4 \"20\"^^xsd:integer) DataPropertyAssertion(:d :i5 \"20\"^^xsd:integer) ",
+        );
+        // Additional distinct individuals so posting index is active (>= POSTING_MIN_MEMBERS).
+        for i in 6..36 {
+            body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) ObjectPropertyAssertion(:r :i{i} :t{i}) DataPropertyAssertion(:d :i{i} \"{i}\"^^xsd:integer) "
+            ));
+        }
+        let mut sat = before_keys_many(&body);
+        let i0 = sat
+            .interner
+            .nominal(&crate::model::NamedIndividual::new("urn:key-owner:i0"));
+        let i1 = sat
+            .interner
+            .nominal(&crate::model::NamedIndividual::new("urn:key-owner:i1"));
+        let ix = sat.index.as_ref().unwrap();
+        let limits = Limits::default();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let bound = |delta: isize| budget.tell(delta);
+        let ((merges, opt_deps), stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_with_deps(ix, &Global(&sat.ctx), &bound, &budget).unwrap()
+        });
+        assert_eq!(merges.len(), 1);
+        assert!(merges[0] == (i0, i1) || merges[0] == (i1, i0));
+        let (deps, _) = opt_deps.expect("optional deps must be tracked");
+        assert_eq!(deps.len(), 1);
+        assert!(deps[0].real_deps.contains(&i0) && deps[0].real_deps.contains(&i1));
+        assert!(!deps[0].ctx_deps.is_empty());
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        drop(merges);
+        drop(deps);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_posting_dense_bucket_and_tight_budget_fallback() {
+        // Part A: Single key value shared by > DENSE_BUCKET_THRESHOLD individuals falls
+        // back cleanly to the dense member-pair loop and merges all pairs.
+        let n_dense = DENSE_BUCKET_THRESHOLD + 12;
+        let mut dense_body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..n_dense {
+            dense_body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d :i{i} \"same\"^^xsd:string) "
+            ));
+        }
+        let sat = before_keys_many(&dense_body);
+        let ix = sat.index.as_ref().unwrap();
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        let expected_pairs = n_dense * (n_dense - 1) / 2;
+        assert_eq!(merges.len(), expected_pairs);
+        assert_eq!(stats.posting_used, 0);
+        assert_eq!(stats.dense_fallback, 2);
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // Part B: Tight WorldBudget refuses optional posting allocation and falls back
+        // cleanly to the dense loop without failing or leaking memory.
+        let n_tight = 36usize;
+        let pad = "p".repeat(256);
+        let mut tight_body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..n_tight {
+            let v = if i < 2 {
+                format!("{pad}-pair")
+            } else {
+                format!("{pad}-{i:03}")
+            };
+            tight_body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d :i{i} \"{v}\"^^xsd:string) "
+            ));
+        }
+        let sat = before_keys_many(&tight_body);
+        let ix = sat.index.as_ref().unwrap();
+        let unrestricted = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let mut cal_totals = Totals::default();
+        let cal_budget = WorldBudget::start(&unrestricted, None, 0, &mut cal_totals).unwrap();
+        let (cal_merges, cal_stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&cal_budget)).unwrap()
+        });
+        assert_eq!(cal_merges.len(), 1);
+        assert_eq!(cal_stats.posting_used, 2);
+        assert_eq!(cal_stats.budget_fallback, 0);
+        drop(cal_merges);
+        cal_budget.finish(&mut cal_totals);
+        assert_eq!(cal_budget.held.load(Ordering::Relaxed), 0);
+
+        // Cap below `cal_totals.peak` by half the posting size: mandatory KeyStorage
+        // fits, optional posting is refused, and dense fallback completes cleanly.
+        let tight_cap = cal_totals
+            .peak
+            .saturating_sub(n_tight * std::mem::size_of::<u32>() / 2);
+        let tight_limits = Limits {
+            threads: 1,
+            max_memory: Some(tight_cap),
+            ..Limits::default()
+        };
+        let mut tight_totals = Totals::default();
+        let tight_budget = WorldBudget::start(&tight_limits, None, 0, &mut tight_totals).unwrap();
+        let (tight_merges, tight_stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&tight_budget))
+                .unwrap()
+        });
+        assert_eq!(tight_merges.len(), 1);
+        assert!(
+            tight_stats.budget_fallback >= 1,
+            "tight budget must trigger posting budget fallback: {tight_stats:?}"
+        );
+        assert!(
+            tight_stats.dense_fallback >= 1,
+            "budget fallback must run dense member-pair loop: {tight_stats:?}"
+        );
+        drop(tight_merges);
+        tight_budget.finish(&mut tight_totals);
+        assert_eq!(tight_budget.held.load(Ordering::Relaxed), 0);
+        assert!(tight_totals.peak <= tight_cap);
+    }
+
+    #[test]
+    fn key_posting_equality_propagation_across_keys() {
+        // Key 1 merges :a and :b via shared data key :d1 (among 36 members of :K1).
+        // That equality makes :r(:c, :a) and :r(:d, :b) share a target, triggering Key 2
+        // to merge :c and :d (among 36 members of :K2), propagating :TagD to :c.
+        let mut body = String::from(
+            "HasKey(:K1 () (:d1)) HasKey(:K2 (:r) ()) \
+             ClassAssertion(:K1 :a) ClassAssertion(:K1 :b) \
+             DataPropertyAssertion(:d1 :a \"k1-shared\"^^xsd:string) \
+             DataPropertyAssertion(:d1 :b \"k1-shared\"^^xsd:string) \
+             ClassAssertion(:K2 :c) ClassAssertion(:K2 :d) \
+             ObjectPropertyAssertion(:r :c :a) ObjectPropertyAssertion(:r :d :b) \
+             ClassAssertion(:TagD :d) ",
+        );
+        for i in 0..34 {
+            body.push_str(&format!(
+                "ClassAssertion(:K1 :u{i}) DataPropertyAssertion(:d1 :u{i} \"u-{i}\"^^xsd:string) \
+                 ClassAssertion(:K2 :v{i}) ObjectPropertyAssertion(:r :v{i} :u{i}) "
+            ));
+        }
+        let (mut sat, stats) = key_match_test_hooks::with_stats(|| classified_keys(&body));
+        assert!(stats.posting_used >= 2);
+        assert_eq!(stats.dense_fallback, 0);
+        let a = sat
+            .interner
+            .nominal(&crate::model::NamedIndividual::new("urn:key-owner:a"));
+        let b = sat
+            .interner
+            .nominal(&crate::model::NamedIndividual::new("urn:key-owner:b"));
+        let c = sat
+            .interner
+            .nominal(&crate::model::NamedIndividual::new("urn:key-owner:c"));
+        let d = sat
+            .interner
+            .nominal(&crate::model::NamedIndividual::new("urn:key-owner:d"));
+        let tag_d = sat
+            .interner
+            .class(&crate::model::Class::new("urn:key-owner:TagD"));
+        let mut a_eq_b = false;
+        let mut c_eq_d = false;
+        let mut c_has_tag = false;
+        Global(&sat.ctx).with(a, &mut |st, _| a_eq_b = st.subs.contains(&b));
+        Global(&sat.ctx).with(c, &mut |st, _| {
+            c_eq_d = st.subs.contains(&d);
+            c_has_tag = st.subs.contains(&tag_d);
+        });
+        assert!(a_eq_b, ":a and :b must merge via Key 1");
+        assert!(c_eq_d, ":c and :d must merge via Key 2 after propagation");
+        assert!(c_has_tag, ":c must inherit :TagD from :d");
+    }
+
+    #[test]
+    fn key_posting_support_retraction_invalidates_affected_equality_only() {
+        // Build an ontology with 36 members of :K so posting is active in
+        // `key_merges_with_deps`: pair (:a, :b) merges via (:r, :d) and pair (:c, :d_ind)
+        // merges independently via (:r, :d). Retracting any single supporting axiom for
+        // (:a, :b) (data assertion, object assertion, or class assertion) must invalidate
+        // (:a, :b) cleanly while keeping (:c, :d_ind) merged.
+        let mut base = String::from("HasKey(:K (:r) (:d)) ");
+        for i in 0..32 {
+            base.push_str(&format!(
+                "ClassAssertion(:K :bg{i}) ObjectPropertyAssertion(:r :bg{i} :tbg{i}) DataPropertyAssertion(:d :bg{i} \"bg-{i}\"^^xsd:string) "
+            ));
+        }
+        let pair_cd = "ClassAssertion(:K :c) ClassAssertion(:K :d_ind) \
+                       ObjectPropertyAssertion(:r :c :tcd) ObjectPropertyAssertion(:r :d_ind :tcd) \
+                       DataPropertyAssertion(:d :c \"cd\"^^xsd:string) DataPropertyAssertion(:d :d_ind \"cd\"^^xsd:string) \
+                       ClassAssertion(:TagCD :d_ind) ";
+        let a_cls = "ClassAssertion(:K :a) ";
+        let a_obj = "ObjectPropertyAssertion(:r :a :tab) ";
+        let a_data = "DataPropertyAssertion(:d :a \"ab\"^^xsd:string) ";
+        let b_all = "ClassAssertion(:K :b) ObjectPropertyAssertion(:r :b :tab) \
+                     DataPropertyAssertion(:d :b \"ab\"^^xsd:string) ClassAssertion(:TagAB :b) ";
+
+        let full_body = format!("{base}{pair_cd}{a_cls}{a_obj}{a_data}{b_all}");
+        let limits = Limits {
+            threads: 1,
+            el_only: true,
+            ..Limits::default()
+        };
+
+        for (label, retracted_body) in [
+            (
+                "retract data support",
+                format!("{base}{pair_cd}{a_cls}{a_obj}{b_all}"),
+            ),
+            (
+                "retract object support",
+                format!("{base}{pair_cd}{a_cls}{a_data}{b_all}"),
+            ),
+            (
+                "retract class support",
+                format!("{base}{pair_cd}{a_obj}{a_data}{b_all}"),
+            ),
+        ] {
+            let full_axioms = owner_axioms(&full_body);
+            let full_refs: Vec<_> = full_axioms.iter().map(|a| &a.kind).collect();
+            let mut sat = Saturation::new();
+            let (out1, stats1) = key_match_test_hooks::with_stats(|| {
+                sat.classify(&full_refs, None, &limits).unwrap()
+            });
+            assert!(
+                out1.complete && out1.consistent,
+                "{label}: initial classify"
+            );
+            assert!(
+                stats1.posting_used >= 2 && stats1.dense_fallback == 0,
+                "{label}: initial classify must use posting: {stats1:?}"
+            );
+            assert!(
+                sat.el_deps.key_merges.len() >= 2,
+                "{label}: both key merges must be tracked in el_deps"
+            );
+
+            let a = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new("urn:key-owner:a"));
+            let b = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new("urn:key-owner:b"));
+            let c = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new("urn:key-owner:c"));
+            let d_ind = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new("urn:key-owner:d_ind"));
+            let tag_ab = sat
+                .interner
+                .class(&crate::model::Class::new("urn:key-owner:TagAB"));
+            let tag_cd = sat
+                .interner
+                .class(&crate::model::Class::new("urn:key-owner:TagCD"));
+
+            let mut ab_before = false;
+            let mut cd_before = false;
+            Global(&sat.ctx).with(a, &mut |st, _| {
+                ab_before = st.subs.contains(&b) && st.subs.contains(&tag_ab);
+            });
+            Global(&sat.ctx).with(c, &mut |st, _| {
+                cd_before = st.subs.contains(&d_ind) && st.subs.contains(&tag_cd);
+            });
+            assert!(
+                ab_before && cd_before,
+                "{label}: both pairs must merge initially"
+            );
+
+            // Incrementally reclassify with one supporting assertion retracted.
+            let next_axioms = owner_axioms(&retracted_body);
+            let next_refs: Vec<_> = next_axioms.iter().map(|a| &a.kind).collect();
+            let out2 = sat.classify(&next_refs, None, &limits).unwrap();
+            assert!(
+                out2.complete && out2.consistent,
+                "{label}: retracted classify"
+            );
+
+            let a = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new("urn:key-owner:a"));
+            let b = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new("urn:key-owner:b"));
+            let c = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new("urn:key-owner:c"));
+            let d_ind = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new("urn:key-owner:d_ind"));
+            let tag_ab = sat
+                .interner
+                .class(&crate::model::Class::new("urn:key-owner:TagAB"));
+            let tag_cd = sat
+                .interner
+                .class(&crate::model::Class::new("urn:key-owner:TagCD"));
+
+            let mut ab_after = false;
+            let mut a_tag_after = false;
+            let mut cd_after = false;
+            Global(&sat.ctx).with(a, &mut |st, _| {
+                ab_after = st.subs.contains(&b);
+                a_tag_after = st.subs.contains(&tag_ab);
+            });
+            Global(&sat.ctx).with(c, &mut |st, _| {
+                cd_after = st.subs.contains(&d_ind) && st.subs.contains(&tag_cd);
+            });
+            assert!(
+                !ab_after && !a_tag_after,
+                "{label}: retracted support must invalidate (:a, :b) equality"
+            );
+            assert!(
+                cd_after,
+                "{label}: unaffected (:c, :d_ind) equality must remain intact"
+            );
+        }
+    }
+
+    #[test]
+    fn key_posting_callback_path_never_uses_mandatory_admission() {
+        // P1 #1 regression: `key_merges` (Reporter::Callback, budget = None) must never
+        // charge optional posting scratch through mandatory `KeyStorage`; under an exact
+        // mandatory-only cap it falls back cleanly to dense matching without halting.
+        let n = 64usize;
+        let mut body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..n {
+            let v = if i < 2 { 0 } else { i };
+            body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d :i{i} \"{v}\"^^xsd:integer) "
+            ));
+        }
+        let sat = before_keys_many(&body);
+        let ix = sat.index.as_ref().unwrap();
+        let held = AtomicIsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let measure_bound = |delta: isize| {
+            let now = held.fetch_add(delta, Ordering::Relaxed) + delta;
+            peak.fetch_max(now.max(0) as usize, Ordering::Relaxed);
+            true
+        };
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges(ix, &Global(&sat.ctx), &measure_bound).unwrap()
+        });
+        assert_eq!(merges.len(), 1);
+        assert_eq!(
+            stats.posting_used, 0,
+            "callback path without WorldBudget must not allocate mandatory posting"
+        );
+        assert_eq!(stats.dense_fallback, 2);
+        drop(merges);
+        assert_eq!(held.load(Ordering::Relaxed), 0);
+
+        // Exact mandatory peak must succeed on the callback path.
+        let exact_cap = peak.load(Ordering::Relaxed);
+        let capped = |delta: isize| {
+            let now = held.fetch_add(delta, Ordering::Relaxed) + delta;
+            delta <= 0 || (now.max(0) as usize) <= exact_cap
+        };
+        let merges = key_merges(ix, &Global(&sat.ctx), &capped).unwrap();
+        assert_eq!(merges.len(), 1);
+        drop(merges);
+        assert_eq!(held.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_posting_parallel_headroom_gate_prevents_sibling_starvation() {
+        // P1 #2 regression: under a parallel WorldBudget (`threads: 4`) with ANY finite
+        // cap, optional postings must be refused so a concurrent sibling world can use
+        // the full remaining mandatory budget without hitting `WORLD_MEMORY`.
+        let n = 64usize;
+        let mut body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..n {
+            let v = if i < 2 { 0 } else { i };
+            body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d :i{i} \"{v}\"^^xsd:integer) "
+            ));
+        }
+        let sat = before_keys_many(&body);
+        let ix = sat.index.as_ref().unwrap();
+        // Measure mandatory-only peak via callback path.
+        let held = AtomicIsize::new(0);
+        let mandatory_peak = AtomicUsize::new(0);
+        let measure_bound = |delta: isize| {
+            let now = held.fetch_add(delta, Ordering::Relaxed) + delta;
+            mandatory_peak.fetch_max(now.max(0) as usize, Ordering::Relaxed);
+            true
+        };
+        drop(key_merges(ix, &Global(&sat.ctx), &measure_bound).unwrap());
+        let sibling_mandatory = 1usize << 20; // 1 MiB sibling mandatory allocation
+        let cap = mandatory_peak
+            .load(Ordering::Relaxed)
+            .saturating_add(sibling_mandatory);
+        let limits = Limits {
+            threads: 4,
+            max_memory: Some(cap),
+            ..Limits::default()
+        };
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        // (1) Large headroom (> 16x posting size; 1 MiB = 4,096x the 256 B posting):
+        //     must still refuse optional posting on a finite-cap parallel budget.
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), 1);
+        assert_eq!(
+            stats.posting_used, 0,
+            "parallel finite-cap budget must refuse optional posting even with >16x headroom"
+        );
+        assert!(stats.budget_fallback >= 1);
+        assert_eq!(stats.dense_fallback, 2);
+        drop(merges);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // (2) Hold the full remaining sibling mandatory allocation concurrently across
+        //     `key_merges_reported`: mandatory key storage + sibling allocation exactly
+        //     reaches `cap`, and refusing optional posting ensures zero `WORLD_MEMORY` halt.
+        assert!(budget.tell(sibling_mandatory as isize));
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        budget.retire(sibling_mandatory as isize);
+        assert_eq!(merges.len(), 1);
+        assert_eq!(
+            stats.posting_used, 0,
+            "parallel finite-cap budget must refuse optional posting so siblings never starve"
+        );
+        assert!(stats.budget_fallback >= 1);
+        assert_eq!(stats.dense_fallback, 2);
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+        assert!(totals.peak <= cap);
+
+        // (3) Charge-only parallel budget (`max_memory: None, charge: Some(...)`):
+        //     must also refuse optional posting so siblings' mandatory pool draws are safe.
+        let charge_limits = Limits {
+            threads: 4,
+            max_memory: None,
+            charge: Some(Arc::new(|_| true)),
+            ..Limits::default()
+        };
+        let charge_fn = charge_limits
+            .charge
+            .as_deref()
+            .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+        let mut charge_totals = Totals::default();
+        let charge_budget =
+            WorldBudget::start(&charge_limits, charge_fn, 0, &mut charge_totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&charge_budget))
+                .unwrap()
+        });
+        assert_eq!(merges.len(), 1);
+        assert_eq!(
+            stats.posting_used, 0,
+            "parallel charge-only budget must refuse optional posting"
+        );
+        assert!(stats.budget_fallback >= 1);
+        assert_eq!(stats.dense_fallback, 2);
+        drop(merges);
+        charge_budget.finish(&mut charge_totals);
+        assert_eq!(charge_budget.held.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_posting_never_evicts_key_merge_dep_tracking() {
+        // P2 #3 regression: when `posting` is admitted while `KeyMergeDep` records are
+        // being built and a `KeyMergeDep` step hits `max_memory`, `key_merges_with_deps`
+        // must drop the optional posting and retry dense BEFORE clearing `KeyMergeDep`
+        // tracking, returning `Some(deps)` intact.
+        let n = 64usize;
+        let mut body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..n {
+            // 16 distinct merging pairs (32 individuals) + 32 unique individuals.
+            let v = if i < 32 { i / 2 } else { i };
+            body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d :i{i} \"{v}\"^^xsd:integer) "
+            ));
+        }
+        let sat = before_keys_many(&body);
+        let ix = sat.index.as_ref().unwrap();
+        let unrestricted = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        // Calibrate peak with posting active.
+        let mut cal_totals = Totals::default();
+        let cal_budget = WorldBudget::start(&unrestricted, None, 0, &mut cal_totals).unwrap();
+        let cal_bound = |delta: isize| cal_budget.tell(delta);
+        let ((cal_merges, cal_deps), cal_stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_with_deps(ix, &Global(&sat.ctx), &cal_bound, &cal_budget).unwrap()
+        });
+        assert_eq!(cal_merges.len(), 16);
+        assert_eq!(cal_deps.as_ref().unwrap().0.len(), 16);
+        assert_eq!(cal_stats.posting_used, 2);
+        drop(cal_merges);
+        drop(cal_deps);
+        cal_budget.finish(&mut cal_totals);
+
+        // Sweep caps just below `cal_totals.peak` down by `posting_bytes`: at least one
+        // cap must admit posting initially, hit memory on `KeyMergeDep`, retry without
+        // posting, and STILL return `Some(deps)` with all 16 `KeyMergeDep` records!
+        let posting_bytes = n * std::mem::size_of::<u32>();
+        let mut saw_preserved = false;
+        let mut cap = cal_totals.peak.saturating_sub(16);
+        let floor = cal_totals.peak.saturating_sub(posting_bytes * 2);
+        while cap >= floor {
+            let lim = Limits {
+                threads: 1,
+                max_memory: Some(cap),
+                ..Limits::default()
+            };
+            let mut totals = Totals::default();
+            let budget = WorldBudget::start(&lim, None, 0, &mut totals).unwrap();
+            let bound = |delta: isize| budget.tell(delta);
+            let ((merges, opt_deps), stats) = key_match_test_hooks::with_stats(|| {
+                key_merges_with_deps(ix, &Global(&sat.ctx), &bound, &budget).unwrap()
+            });
+            assert_eq!(merges.len(), 16);
+            if stats.dep_retry_without_posting >= 1 {
+                let (deps, _) = opt_deps
+                    .as_ref()
+                    .expect("retrying without posting must preserve KeyMergeDep tracking");
+                assert_eq!(deps.len(), 16);
+                saw_preserved = true;
+            }
+            drop(merges);
+            drop(opt_deps);
+            budget.finish(&mut totals);
+            assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+            assert!(totals.peak <= cap);
+            if saw_preserved {
+                break;
+            }
+            if cap < 32 {
+                break;
+            }
+            cap -= 32;
+        }
+        assert!(
+            saw_preserved,
+            "expected a tight cap to trigger dep_retry_without_posting while preserving KeyMergeDep"
+        );
+    }
+
+    #[test]
+    fn key_posting_multi_valued_total_bucket_pair_cap_falls_back_to_dense() {
+        // P2 #4 / P3 regression: 40 members (`dense_pairs = 780`, `dense_pairs / 2 = 390`).
+        // Members 0..20 share 4 distinct values on `:d` while members 20..40 have unique
+        // values. Each individual bucket has `run_len = 20 <= DENSE_BUCKET_THRESHOLD (128)`
+        // and `bucket_pairs = 190 < 390`, so no single bucket trips the cap; the cumulative
+        // sum across buckets (`4 * 190 = 760 >= 390`) triggers dense fallback on bucket 3.
+        let n = 40usize;
+        let shared_members = 20usize;
+        let values = 4usize;
+        let mut body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..n {
+            body.push_str(&format!("ClassAssertion(:K :i{i}) "));
+            if i < shared_members {
+                for v in 0..values {
+                    body.push_str(&format!(
+                        "DataPropertyAssertion(:d :i{i} \"mv-{v}\"^^xsd:string) "
+                    ));
+                }
+            } else {
+                body.push_str(&format!(
+                    "DataPropertyAssertion(:d :i{i} \"uniq-{i}\"^^xsd:string) "
+                ));
+            }
+        }
+        let sat = before_keys_many(&body);
+        let ix = sat.index.as_ref().unwrap();
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        let expected_merges = shared_members * (shared_members - 1) / 2;
+        let dense_pairs = n * (n - 1) / 2;
+        assert_eq!(merges.len(), expected_merges);
+        assert_eq!(
+            stats.posting_used, 0,
+            "cross-bucket total pair cap must reject multi-valued blowup"
+        );
+        assert_eq!(stats.dense_fallback, 2);
+        assert_eq!(stats.pair_checks, dense_pairs * 2);
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_posting_sort_cancellation_stops_cleanly_for_object_and_data() {
+        // Direct check of `fallible_heapsort_by`: sorts correctly when uncancelled and
+        // halts mid-sort with `Halt::Stopped` on cancellation without panicking.
+        let mut xs: Vec<u32> = (0..5_000u32).rev().collect();
+        fallible_heapsort_by(&mut xs, |a, b| a.cmp(b), &|_| true).unwrap();
+        assert!(xs.windows(2).all(|w| w[0] <= w[1]));
+
+        let mut ys: Vec<u32> = (0..5_000u32).rev().collect();
+        let polls = AtomicUsize::new(0);
+        let stop_after_one = |_: isize| polls.fetch_add(1, Ordering::Relaxed) < 1;
+        assert!(matches!(
+            fallible_heapsort_by(&mut ys, |a, b| a.cmp(b), &stop_after_one),
+            Err(Halt::Stopped)
+        ));
+        assert!(polls.load(Ordering::Relaxed) >= 1);
+
+        // End-to-end cancellation during `sort_posting_by` (> POSTING_POLL_STRIDE rows)
+        // for both object-property and data-property postings.
+        let members = 40usize;
+        let vals_per_member = 110usize; // 4,400 posting rows > 4,096
+        let mut obj_body = String::from("HasKey(:K (:r) ()) ");
+        let mut data_body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..members {
+            obj_body.push_str(&format!("ClassAssertion(:K :i{i}) "));
+            data_body.push_str(&format!("ClassAssertion(:K :i{i}) "));
+            for v in 0..vals_per_member {
+                let id = i * vals_per_member + v;
+                obj_body.push_str(&format!("ObjectPropertyAssertion(:r :i{i} :t{id}) "));
+                data_body.push_str(&format!(
+                    "DataPropertyAssertion(:d :i{i} \"{id}\"^^xsd:integer) "
+                ));
+            }
+        }
+        for (label, body) in [("object posting", obj_body), ("data posting", data_body)] {
+            let sat = before_keys_many(&body);
+            let ix = sat.index.as_ref().unwrap();
+            let count_polls = Arc::new(AtomicUsize::new(0));
+            let cp = count_polls.clone();
+            let probe_limits = Limits {
+                threads: 1,
+                cancelled: Some(Arc::new(move || {
+                    cp.fetch_add(1, Ordering::Relaxed);
+                    false
+                })),
+                ..Limits::default()
+            };
+            let mut totals = Totals::default();
+            let budget = WorldBudget::start(&probe_limits, None, 0, &mut totals).unwrap();
+            let (merges, stats) = key_match_test_hooks::with_stats(|| {
+                key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+            });
+            assert!(merges.is_empty(), "{label}: unique values merge nothing");
+            assert_eq!(stats.posting_used, 2, "{label}: posting must be used");
+            drop(merges);
+            budget.finish(&mut totals);
+            assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+            // Cancel mid-way through Pass 1 (inside `fallible_heapsort_by` / posting loop).
+            let half_polls = (count_polls.load(Ordering::Relaxed) / 2).max(1);
+            let seen = Arc::new(AtomicUsize::new(0));
+            let sc = seen.clone();
+            let cancel_limits = Limits {
+                threads: 1,
+                cancelled: Some(Arc::new(move || {
+                    sc.fetch_add(1, Ordering::Relaxed) >= half_polls
+                })),
+                ..Limits::default()
+            };
+            let mut c_totals = Totals::default();
+            let c_budget = WorldBudget::start(&cancel_limits, None, 0, &mut c_totals).unwrap();
+            let res = key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&c_budget));
+            assert!(
+                matches!(res, Err(Halt::Stopped)),
+                "{label}: mid-sort cancellation must halt cleanly"
+            );
+            c_budget.finish(&mut c_totals);
+            assert_eq!(c_budget.held.load(Ordering::Relaxed), 0);
         }
     }
 }

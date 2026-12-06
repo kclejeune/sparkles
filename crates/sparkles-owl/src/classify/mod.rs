@@ -16506,6 +16506,9 @@ impl Saturation {
                     let key_bound = |delta: isize| key_budget.tell(delta);
                     let res = if track_el && !key_retry_plain {
                         world::key_merges_with_deps(&ix, &view, &key_bound, &key_budget)
+                    } else if !key_retry_plain {
+                        world::key_merges_with_budget(&ix, &view, &key_bound, &key_budget)
+                            .map(|m| (m, None))
                     } else {
                         world::key_merges(&ix, &view, &key_bound).map(|m| (m, None))
                     };
@@ -23353,6 +23356,16 @@ impl<'r, 'a> OptionalDebit<'r, 'a> {
         }
     }
 
+    fn retire_partial(&mut self, bytes: usize) {
+        if let Ok(delta) = isize::try_from(bytes) {
+            let take = delta.min(self.bytes.max(0));
+            if take > 0 {
+                self.bytes -= take;
+                self.budget.retire(take);
+            }
+        }
+    }
+
     fn disarm(&mut self) -> usize {
         let b = self.bytes.max(0) as usize;
         self.bytes = 0;
@@ -24021,6 +24034,130 @@ impl<'a> WorldBudget<'a> {
                 if !cover_memory(used, max, Some(charge), &mut paid) {
                     #[cfg(test)]
                     el_test_hooks::hit_opt_dep_refusal();
+                    return OptionalAdmit::Refused;
+                }
+                if paid > before {
+                    self.paid.store(paid, Ordering::Release);
+                }
+            }
+            if self
+                .held
+                .compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.peak.fetch_max(used, Ordering::Relaxed);
+                self.admitted_peak.fetch_max(used, Ordering::Relaxed);
+                return OptionalAdmit::Accepted;
+            }
+        }
+    }
+
+    /// Non-fatally attempts to admit `bytes` of optional HasKey posting scratch onto this
+    /// budget without risking starving mandatory allocations (including parallel sibling
+    /// worlds sharing this budget).
+    ///
+    /// When `parallel` is true, optional postings are admitted only when the budget is
+    /// completely unbounded (`max_memory.is_none() && charge.is_none()`), because any
+    /// finite shared cap or pool could cause a concurrent sibling's mandatory allocation
+    /// to hit `WORLD_MEMORY`. On single-threaded runs (`!parallel`), requires `bytes` to
+    /// fit within 1/4 of remaining `max_memory` headroom.
+    fn try_admit_posting(&self, bytes: usize, parallel: bool) -> OptionalAdmit {
+        if self.halt.load(Ordering::Relaxed) != 0 {
+            return OptionalAdmit::Stopped;
+        }
+        if bytes == 0 {
+            return OptionalAdmit::Accepted;
+        }
+        let max = self.limits.max_memory;
+        if parallel && (max.is_some() || self.charge.is_some()) {
+            return OptionalAdmit::Refused;
+        }
+        let Ok(delta) = isize::try_from(bytes) else {
+            return OptionalAdmit::Refused;
+        };
+        let fits_headroom = |current_used: usize, cap: usize| -> bool {
+            let remaining = cap.saturating_sub(current_used);
+            bytes.saturating_mul(4) <= remaining
+        };
+        if self.charge.is_none() {
+            loop {
+                if self.halt.load(Ordering::Relaxed) != 0 {
+                    return OptionalAdmit::Stopped;
+                }
+                let prev = self.held.load(Ordering::Relaxed);
+                let Some(next) = prev.checked_add(delta) else {
+                    return OptionalAdmit::Refused;
+                };
+                let current_used = self.base.saturating_add(prev.max(0) as usize);
+                let used = self.base.saturating_add(next.max(0) as usize);
+                if let Some(m) = max
+                    && (used > m || !fits_headroom(current_used, m))
+                {
+                    return OptionalAdmit::Refused;
+                }
+                if self
+                    .held
+                    .compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    self.peak.fetch_max(used, Ordering::Relaxed);
+                    self.admitted_peak.fetch_max(used, Ordering::Relaxed);
+                    return OptionalAdmit::Accepted;
+                }
+            }
+        }
+        let charge = self.charge.expect("checked Some");
+        loop {
+            if self.halt.load(Ordering::Relaxed) != 0 {
+                return OptionalAdmit::Stopped;
+            }
+            let prev = self.held.load(Ordering::Acquire);
+            let Some(next) = prev.checked_add(delta) else {
+                return OptionalAdmit::Refused;
+            };
+            let current_used = self.base.saturating_add(prev.max(0) as usize);
+            let used = self.base.saturating_add(next.max(0) as usize);
+            if let Some(m) = max
+                && (used > m || !fits_headroom(current_used, m))
+            {
+                return OptionalAdmit::Refused;
+            }
+            let paid = self.paid.load(Ordering::Acquire);
+            if used > paid {
+                break;
+            }
+            if self
+                .held
+                .compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.peak.fetch_max(used, Ordering::Relaxed);
+                self.admitted_peak.fetch_max(used, Ordering::Relaxed);
+                return OptionalAdmit::Accepted;
+            }
+        }
+        let already_panicking = std::thread::panicking();
+        let _gate = lock_admission(&self.growth);
+        loop {
+            if self.halt.load(Ordering::Relaxed) != 0 {
+                return OptionalAdmit::Stopped;
+            }
+            let prev = self.held.load(Ordering::Acquire);
+            let Some(next) = prev.checked_add(delta) else {
+                return OptionalAdmit::Refused;
+            };
+            let current_used = self.base.saturating_add(prev.max(0) as usize);
+            let used = self.base.saturating_add(next.max(0) as usize);
+            if let Some(m) = max
+                && (used > m || !fits_headroom(current_used, m))
+            {
+                return OptionalAdmit::Refused;
+            }
+            let before = self.paid.load(Ordering::Relaxed);
+            if used > before {
+                let _panic = WorldChargePanic(self, already_panicking);
+                let mut paid = before;
+                if !cover_memory(used, max, Some(charge), &mut paid) {
                     return OptionalAdmit::Refused;
                 }
                 if paid > before {
