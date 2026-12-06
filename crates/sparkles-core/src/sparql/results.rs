@@ -487,6 +487,7 @@ const PAR_DECODE_MIN: usize = 4 * DECODE_TASK;
 /// decoding, the next chunk's while a chunk is written. A cold vocabulary is then read by
 /// many requests at once, mostly in ascending runs of pages, rather than one random page
 /// fault at a time.
+#[cfg(test)]
 struct Decoded {
     start: usize,
     rows: usize,
@@ -512,6 +513,7 @@ impl Drop for ChunkTerms {
         super::depth::with_stack(self.depth, || self.values.clear());
     }
 }
+#[cfg(test)]
 struct ChunkPart<'a> {
     terms: ChunkTerms,
     credit: Option<super::ctx::Charge<'a>>,
@@ -609,17 +611,21 @@ impl ChunkFailure {
     }
 }
 
+#[cfg(test)]
 impl Decoded {
-    #[cfg(test)]
     fn cells(r: &QueryResult, rows: std::ops::Range<usize>, ahead: bool) -> Cells {
         Self::try_cells(r, rows, ahead).expect("positive bulk cell fixture admission")
     }
-    #[cfg(test)]
     fn new(r: &QueryResult, cells: Cells) -> Decoded {
         Self::try_new(r, cells).expect("positive bulk decode fixture admission")
     }
-
     fn try_cells(r: &QueryResult, rows: std::ops::Range<usize>, ahead: bool) -> Result<Cells> {
+        Cells::try_new(r, rows, ahead)
+    }
+}
+
+impl Cells {
+    fn try_new(r: &QueryResult, rows: std::ops::Range<usize>, ahead: bool) -> Result<Cells> {
         use rayon::prelude::*;
         let ctx = &r.inner.ctx;
         ctx.check()?;
@@ -707,7 +713,10 @@ impl Decoded {
             _credit: held,
         })
     }
+}
 
+#[cfg(test)]
+impl Decoded {
     fn decode_part<'a>(
         r: &'a QueryResult,
         part: &[u64],
@@ -763,6 +772,7 @@ impl Decoded {
         })
     }
 
+    #[cfg(test)]
     fn try_new(r: &QueryResult, cells: Cells) -> Result<Decoded> {
         use rayon::prelude::*;
         let ctx = &r.inner.ctx;
@@ -901,6 +911,7 @@ impl Decoded {
         })
     }
 
+    #[cfg(test)]
     fn term<'a>(
         &'a self,
         r: &QueryResult,
@@ -931,11 +942,13 @@ impl Decoded {
     }
 }
 
+#[cfg(test)]
 struct ChunkRow<'a> {
     terms: Vec<(usize, Cow<'a, Term>)>,
     depth: usize,
     _credit: super::ctx::Charge<'a>,
 }
+#[cfg(test)]
 impl<'a> ChunkRow<'a> {
     fn decode(r: &'a QueryResult, decoded: &'a Decoded, index: usize) -> Result<Self> {
         let ctx = &r.inner.ctx;
@@ -945,7 +958,6 @@ impl<'a> ChunkRow<'a> {
         ctx.check()?;
         let width = r.inner.table.width();
         let credit = ctx.charge(chunk_bytes::<(usize, Cow<'a, Term>)>(ctx, width)?)?;
-        #[cfg(test)]
         {
             use crate::algo::memory::probe;
             probe::at(probe::Point::Allocation("chunk-row", width));
@@ -977,21 +989,476 @@ impl<'a> ChunkRow<'a> {
         Ok(row)
     }
 }
+#[cfg(test)]
 impl Drop for ChunkRow<'_> {
     fn drop(&mut self) {
         super::depth::with_stack(self.depth, || self.terms.clear());
     }
 }
 
-struct ChunkCachedRow<'a> {
+/// One distinct base-vocabulary ID in a [`WireDecoded`] chunk: either a pre-formatted
+/// wire slice in `arenas[arena][start..start + len]`, or an index into `fallback` when
+/// `arena == Self::FALLBACK_ARENA` (blank nodes, triple terms, invalid UTF-8 keys, or
+/// oversized arenas).
+#[derive(Clone, Copy)]
+struct WireEntry {
+    arena: u16,
+    start: u32,
+    len: u32,
+}
+
+impl WireEntry {
+    const FALLBACK_ARENA: u16 = u16::MAX;
+
+    #[inline]
+    fn wire(arena: u16, start: u32, len: u32) -> Self {
+        Self { arena, start, len }
+    }
+
+    #[inline]
+    fn fallback(index: u32) -> Self {
+        Self {
+            arena: Self::FALLBACK_ARENA,
+            start: index,
+            len: 0,
+        }
+    }
+}
+
+// Every buffer and nested fallback payload drops before its query credit.
+struct WirePart<'a> {
+    arena: Vec<u8>,
+    entries: Vec<WireEntry>,
+    fallback: ChunkTerms,
+    credit: Option<super::ctx::Charge<'a>>,
+}
+
+/// Flat wire-formatted representation of the distinct base-vocabulary IDs in a chunk of
+/// a large eager `SELECT` result (`n > DECODE_ROWS`) for TSV, CSV, JSON, or XML.
+/// Eligible IRIs and literals are formatted directly from front-coded vocabulary byte
+/// slices into flat per-task wire arenas with zero `oxrdf::Term` or `String` heap
+/// allocations; blank nodes, triple terms, and invalid UTF-8 keys fall back cleanly to
+/// owned `Term` decoding.
+struct WireDecoded {
+    start: usize,
+    rows: usize,
+    arenas: Vec<Vec<u8>>,
+    entries: Vec<WireEntry>,
+    fallback: ChunkTerms,
+    slot: Vec<u32>,
+    _credit: super::ctx::OutputCredit,
+}
+
+struct WireArenaWriter<'a, 'c> {
+    arena: &'a mut Vec<u8>,
+    payload: &'a super::ctx::Charge<'c>,
+    ctx: &'c super::Ctx,
+    error: Option<Error>,
+    overflow: bool,
+}
+
+impl WireArenaWriter<'_, '_> {
+    fn grow(&mut self, add: usize) -> std::io::Result<()> {
+        let old_cap = self.arena.capacity();
+        let Some(needed) = self.arena.len().checked_add(add) else {
+            self.error = Some(self.ctx.memory_exceeded(u64::MAX));
+            return Err(std::io::Error::other("wire arena length overflow"));
+        };
+        if needed > u32::MAX as usize {
+            self.overflow = true;
+            return Err(std::io::Error::other("wire arena u32 overflow"));
+        }
+        let new_cap = needed
+            .max(old_cap.saturating_mul(2))
+            .max(4096)
+            .min(u32::MAX as usize);
+        if let Err(err) = self.payload.add(new_cap as u64) {
+            self.error = Some(err);
+            return Err(std::io::Error::other("wire arena budget exceeded"));
+        }
+        let mut next = Vec::new();
+        if next.try_reserve_exact(new_cap).is_err() {
+            let _ = self
+                .payload
+                .resize(self.payload.bytes().saturating_sub(new_cap as u64));
+            self.error = Some(Error::invalid("chunk wire arena allocation failed"));
+            return Err(std::io::Error::other("wire arena allocation failed"));
+        }
+        next.extend_from_slice(self.arena);
+        *self.arena = next;
+        if let Err(err) = self
+            .payload
+            .resize(self.payload.bytes().saturating_sub(old_cap as u64))
+        {
+            self.error = Some(err);
+            return Err(std::io::Error::other("wire arena credit settle failed"));
+        }
+        Ok(())
+    }
+}
+
+impl Write for WireArenaWriter<'_, '_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        if self.arena.capacity() - self.arena.len() < buf.len() {
+            self.grow(buf.len())?;
+        }
+        self.arena.extend_from_slice(buf);
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl WireDecoded {
+    fn decode_part<'a>(
+        r: &'a QueryResult,
+        part: &[u64],
+        fmt: encode::WireFormat,
+        container: &super::ctx::OutputCredit,
+        ahead: bool,
+    ) -> Result<WirePart<'a>> {
+        let ctx = &r.inner.ctx;
+        #[cfg(test)]
+        let _trace = ChunkWorkerTrace {
+            ctx,
+            stage: "decode-end",
+            count: part.len(),
+        };
+        #[cfg(test)]
+        ctx.chunk_event("decode-start", part.len());
+        let vocab = &ctx.snap.generation.vocab;
+        let payload = ctx.charge(0)?;
+        let mut entries = chunk_storage(ctx, part.len(), container, "chunk-term-container")?;
+        let mut arena = Vec::new();
+        let mut fallback = ChunkTerms::default();
+        let reconstruction = ctx.charge(0)?;
+        vocab.get_sorted_owned_with_ahead(
+            part,
+            |need| {
+                ctx.check()?;
+                let bytes = u64::try_from(need)
+                    .ok()
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+                reconstruction.resize(reconstruction.bytes().max(bytes))
+            },
+            |_, key| {
+                ctx.check()?;
+                if entries.len() == entries.capacity() {
+                    return Err(Error::invalid("chunk decoded count exceeds admission"));
+                }
+                if let Some(term_ref) = encode::text_key_as_term_ref(key) {
+                    let start = arena.len();
+                    let mut writer = WireArenaWriter {
+                        arena: &mut arena,
+                        payload: &payload,
+                        ctx,
+                        error: None,
+                        overflow: false,
+                    };
+                    let res = fmt.write_term(&mut writer, term_ref);
+                    if let Some(err) = writer.error {
+                        return Err(err);
+                    }
+                    if res.is_ok()
+                        && let Ok(start_u32) = u32::try_from(start)
+                        && let Ok(len_u32) = u32::try_from(arena.len() - start)
+                    {
+                        entries.push(WireEntry::wire(0, start_u32, len_u32));
+                        return ctx.check();
+                    }
+                    // Exceeded u32 arena range: rewind and fall back to owned Term.
+                    arena.truncate(start);
+                }
+                if fallback.values.len() == fallback.values.capacity() {
+                    let old_cap = fallback.values.capacity();
+                    let new_cap = old_cap.saturating_mul(2).max(16);
+                    let new_bytes = chunk_bytes::<Term>(ctx, new_cap)?;
+                    let old_bytes = chunk_bytes::<Term>(ctx, old_cap)?;
+                    payload.add(new_bytes)?;
+                    let mut next = Vec::new();
+                    if next.try_reserve_exact(new_cap).is_err() {
+                        let _ = payload.resize(payload.bytes().saturating_sub(new_bytes));
+                        return Err(Error::invalid("chunk fallback storage allocation failed"));
+                    }
+                    next.append(&mut fallback.values);
+                    fallback.values = next;
+                    payload.resize(payload.bytes().saturating_sub(old_bytes))?;
+                }
+                let term = ctx.output_key(key, &payload)?;
+                fallback.depth = fallback.depth.max(crate::sparql::output::term_depth(&term));
+                let fb_idx = u32::try_from(fallback.values.len())
+                    .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+                fallback.values.push(term);
+                entries.push(WireEntry::fallback(fb_idx));
+                ctx.check()
+            },
+            ahead,
+        )?;
+        if entries.len() != part.len() {
+            return Err(Error::Corrupt(
+                "missing vocabulary id in output chunk".into(),
+            ));
+        }
+        ctx.check()?;
+        Ok(WirePart {
+            arena,
+            entries,
+            fallback,
+            credit: Some(payload),
+        })
+    }
+
+    fn try_new(r: &QueryResult, cells: Cells, fmt: encode::WireFormat) -> Result<Self> {
+        use rayon::prelude::*;
+        let ctx = &r.inner.ctx;
+        if !cells._credit.belongs_to(ctx) {
+            return Err(Error::invalid("bulk cells belong to another query account"));
+        }
+        ctx.check()?;
+        let slots = r
+            .inner
+            .table
+            .width()
+            .checked_mul(cells.rows)
+            .filter(|&n| n <= u32::MAX as usize)
+            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+        let distinct = cells
+            .pairs
+            .iter()
+            .map(|p| p.0)
+            .try_fold((0usize, None), |(n, old), id| {
+                n.checked_add(usize::from(old != Some(id)))
+                    .map(|n| (n, Some(id)))
+            })
+            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?
+            .0;
+        let ids_held = ctx
+            .charge(chunk_bytes::<u64>(ctx, distinct)?)?
+            .into_output(ctx);
+        let mut ids = chunk_storage(ctx, distinct, &ids_held, "chunk-distinct-ids")?;
+        let tasks = if distinct < PAR_DECODE_MIN {
+            1
+        } else {
+            distinct.div_ceil(DECODE_TASK)
+        };
+        if tasks >= WireEntry::FALLBACK_ARENA as usize {
+            return Err(ctx.memory_exceeded(u64::MAX));
+        }
+        let containers = chunk_bytes::<u32>(ctx, slots)?
+            .checked_add(
+                chunk_bytes::<WireEntry>(ctx, distinct)?
+                    .checked_mul(2)
+                    .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?,
+            )
+            .and_then(|n| n.checked_add(chunk_bytes::<Vec<u8>>(ctx, tasks).ok()?))
+            .and_then(|n| {
+                n.checked_add(if distinct < PAR_DECODE_MIN {
+                    0
+                } else {
+                    (tasks as u64).checked_mul(4096)?
+                })
+            })
+            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+        let mut final_credit = ctx.charge(containers)?.into_output(ctx);
+        let mut slot = chunk_storage(ctx, slots, &final_credit, "chunk-slots")?;
+        slot.resize(slots, u32::MAX);
+        for &(id, cell) in &cells.pairs {
+            if ids.last() != Some(&id) {
+                ids.push(id);
+            }
+            *slot
+                .get_mut(cell as usize)
+                .ok_or_else(|| Error::invalid("chunk slot exceeds admission"))? =
+                (ids.len() - 1) as u32;
+        }
+        let ahead = !cells.prefetched;
+        let mut entries = chunk_storage(ctx, distinct, &final_credit, "chunk-final-terms")?;
+        let mut arenas = chunk_storage(ctx, tasks, &final_credit, "chunk-wire-arenas")?;
+        let mut fallback = ChunkTerms::default();
+        let mut freed_worker_fallback = 0u64;
+        if distinct < PAR_DECODE_MIN {
+            let mut part = Self::decode_part(r, &ids, fmt, &final_credit, ahead)?;
+            final_credit.absorb_charge(&mut part.credit)?;
+            arenas.push(std::mem::take(&mut part.arena));
+            fallback = std::mem::take(&mut part.fallback);
+            entries.append(&mut part.entries);
+        } else {
+            let failure = ChunkFailure::default();
+            let task_held = ctx
+                .charge(chunk_bytes::<Option<WirePart<'_>>>(ctx, tasks)?)?
+                .into_output(ctx);
+            let mut parts = chunk_storage(ctx, tasks, &task_held, "chunk-task-index")?;
+            parts.resize_with(tasks, || None);
+            let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ids.par_chunks(DECODE_TASK)
+                    .zip(parts.par_iter_mut())
+                    .for_each(|(ids, out)| {
+                        if failure.failed() {
+                            return;
+                        }
+                        match Self::decode_part(r, ids, fmt, &final_credit, ahead) {
+                            Ok(part) => *out = Some(part),
+                            Err(error) => failure.record(error),
+                        }
+                    });
+            }));
+            if let Err(panic) = joined {
+                tracing::warn!(target: "sparkles::sparql::results", "query output decode worker panicked");
+                failure.record(Error::invalid("query output decode worker panicked"));
+                drop(panic);
+            }
+            if let Some(error) = failure.take() {
+                return Err(error);
+            }
+            let total_fallback: usize = parts
+                .iter()
+                .map(|p| p.as_ref().map_or(0, |p| p.fallback.values.len()))
+                .sum();
+            if total_fallback > 0 {
+                let fb_bytes = chunk_bytes::<Term>(ctx, total_fallback)?;
+                final_credit.resize(
+                    final_credit
+                        .bytes()
+                        .checked_add(fb_bytes)
+                        .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?,
+                )?;
+                fallback
+                    .values
+                    .try_reserve_exact(total_fallback)
+                    .map_err(|_| Error::invalid("chunk fallback merge allocation failed"))?;
+            }
+            for part in &mut parts {
+                let part = part
+                    .as_mut()
+                    .ok_or_else(|| Error::invalid("missing completed chunk task"))?;
+                final_credit.absorb_charge(&mut part.credit)?;
+                let arena_idx = arenas.len() as u16;
+                arenas.push(std::mem::take(&mut part.arena));
+                let fb_base = fallback.values.len() as u32;
+                let worker_fb_cap = part.fallback.values.capacity();
+                if !part.fallback.values.is_empty() {
+                    fallback.depth = fallback.depth.max(part.fallback.depth);
+                    fallback.values.append(&mut part.fallback.values);
+                }
+                if worker_fb_cap > 0 {
+                    freed_worker_fallback = freed_worker_fallback
+                        .checked_add(chunk_bytes::<Term>(ctx, worker_fb_cap)?)
+                        .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+                }
+                for entry in &mut part.entries {
+                    if entry.arena == WireEntry::FALLBACK_ARENA {
+                        entry.start += fb_base;
+                    } else {
+                        entry.arena = arena_idx;
+                    }
+                }
+                entries.append(&mut part.entries);
+            }
+        }
+        let start = cells.start;
+        let rows = cells.rows;
+        drop(cells);
+        drop(ids);
+        drop(ids_held);
+        let retained = chunk_bytes::<WireEntry>(ctx, entries.capacity())?
+            .checked_add(chunk_bytes::<u32>(ctx, slot.capacity())?)
+            .and_then(|n| n.checked_add(chunk_bytes::<Vec<u8>>(ctx, arenas.capacity()).ok()?))
+            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+        let workspace = containers
+            .checked_sub(retained)
+            .and_then(|w| w.checked_add(freed_worker_fallback))
+            .ok_or_else(|| Error::invalid("chunk workspace accounting mismatch"))?;
+        final_credit.resize(
+            final_credit
+                .bytes()
+                .checked_sub(workspace)
+                .ok_or_else(|| Error::invalid("chunk retained accounting mismatch"))?,
+        )?;
+        ctx.check()?;
+        Ok(Self {
+            start,
+            rows,
+            arenas,
+            entries,
+            fallback,
+            slot,
+            _credit: final_credit,
+        })
+    }
+
+    fn cell<'a>(
+        &'a self,
+        r: &QueryResult,
+        c: usize,
+        i: usize,
+        id: Id,
+        row: &super::ctx::Charge<'_>,
+    ) -> Result<Option<source::CellView<'a>>> {
+        if !self._credit.belongs_to(&r.inner.ctx) || !row.belongs_to(&r.inner.ctx) {
+            return Err(Error::invalid(
+                "bulk decoded row belongs to another query account",
+            ));
+        }
+        if encode::is_inline_direct_id(id) {
+            return Ok(Some(source::CellView::Inline(id)));
+        }
+        let at = c
+            .checked_mul(self.rows)
+            .and_then(|n| n.checked_add(i.checked_sub(self.start)?))
+            .ok_or_else(|| Error::invalid("chunk row index overflow"))?;
+        match *self
+            .slot
+            .get(at)
+            .ok_or_else(|| Error::invalid("chunk row exceeds admission"))?
+        {
+            s if (s as usize) < self.entries.len() => {
+                let entry = self.entries[s as usize];
+                if entry.arena == WireEntry::FALLBACK_ARENA {
+                    Ok(Some(source::CellView::Term {
+                        id,
+                        term: Cow::Borrowed(&self.fallback[entry.start as usize]),
+                    }))
+                } else {
+                    let arena = &self.arenas[entry.arena as usize];
+                    let start = entry.start as usize;
+                    let end = start + entry.len as usize;
+                    Ok(Some(source::CellView::Wire {
+                        id,
+                        bytes: &arena[start..end],
+                    }))
+                }
+            }
+            _ => r.inner.ctx.output_term(id, row).map(|t| {
+                t.map(|term| source::CellView::Term {
+                    id,
+                    term: Cow::Owned(term),
+                })
+            }),
+        }
+    }
+}
+
+struct ChunkWireRow<'a> {
     cells: Vec<(usize, source::CellView<'a>)>,
     depth: usize,
     _credit: super::ctx::Charge<'a>,
 }
-impl<'a> ChunkCachedRow<'a> {
+
+impl<'a> ChunkWireRow<'a> {
     fn decode(
         r: &'a QueryResult,
-        decoded: &'a Decoded,
+        decoded: &'a WireDecoded,
         index: usize,
         cache: &cache::FormatCache<'_>,
     ) -> Result<Self> {
@@ -1029,18 +1496,21 @@ impl<'a> ChunkCachedRow<'a> {
             }
             if let Some(span) = cache.get_span(id) {
                 row.cells.push((c, source::CellView::Cached(span)));
-            } else if let Some(term) = decoded.term(r, c, index, id, &row._credit)? {
-                row.depth = row
-                    .depth
-                    .max(crate::sparql::output::term_depth(term.as_ref()));
-                row.cells.push((c, source::CellView::Term { id, term }));
+            } else if let Some(cell) = decoded.cell(r, c, index, id, &row._credit)? {
+                if let source::CellView::Term { ref term, .. } = cell {
+                    row.depth = row
+                        .depth
+                        .max(crate::sparql::output::term_depth(term.as_ref()));
+                }
+                row.cells.push((c, cell));
             }
         }
         ctx.check()?;
         Ok(row)
     }
 }
-impl Drop for ChunkCachedRow<'_> {
+
+impl Drop for ChunkWireRow<'_> {
     fn drop(&mut self) {
         super::depth::with_stack(self.depth, || self.cells.clear());
     }
@@ -1884,3 +2354,6 @@ mod chunk_ownership_tests;
 
 #[cfg(test)]
 mod cache_tests;
+
+#[cfg(test)]
+mod direct_wire_tests;
