@@ -2396,7 +2396,7 @@ fn run_delete_insert(
     if let Some(r) = &req.opts.rdfs {
         ctx.rdfs = Some(r.schema_in_ctx(&ctx)?);
     }
-    let pattern = super::rdfs::apply(&ctx, pattern);
+    let pattern = super::rdfs::apply(&ctx, pattern, &req.opts.initial_bindings);
     // list bindings were joined by the parser (see `parse_update`)
     let mut planner = Planner::new(&ctx);
     // initial bindings: substitute variables in the WHERE clause
@@ -3622,7 +3622,7 @@ mod hoist_stream_differential_tests {
                 if let Some(r) = &req.opts.rdfs {
                     ctx.rdfs = Some(r.schema_in_ctx(&ctx)?);
                 }
-                let pattern = crate::sparql::rdfs::apply(&ctx, pattern);
+                let pattern = crate::sparql::rdfs::apply(&ctx, pattern, &req.opts.initial_bindings);
                 let mut planner = Planner::new(&ctx);
                 for (name, term) in &req.opts.initial_bindings {
                     planner.bind_initial(name, term);

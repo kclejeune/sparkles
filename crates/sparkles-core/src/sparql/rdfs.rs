@@ -666,24 +666,38 @@ fn schema_of_graph_with(
 }
 
 /// The query pattern with RDFS on read applied, when the context has a schema.
-pub(crate) fn apply<'a>(ctx: &Ctx, gp: &'a GraphPattern) -> Cow<'a, GraphPattern> {
+/// `initial_bindings` names are reserved so freshly generated variables never collide with
+/// externally bound variables.
+pub(crate) fn apply<'a>(
+    ctx: &Ctx,
+    gp: &'a GraphPattern,
+    initial_bindings: &[(String, Term)],
+) -> Cow<'a, GraphPattern> {
     match ctx.rdfs.as_deref() {
-        Some(s) if !s.is_empty() => Cow::Owned(rewrite_calls(gp, s, ctx.extensions.as_deref())),
+        Some(s) if !s.is_empty() => Cow::Owned(rewrite_calls(
+            gp,
+            s,
+            ctx.extensions.as_deref(),
+            initial_bindings
+                .iter()
+                .map(|(name, _)| name.trim_start_matches(['?', '$'])),
+        )),
         _ => Cow::Borrowed(gp),
     }
 }
 
 /// `gp` over stored triples, answering as RDFS on read with `schema` answers.
 pub fn rewrite(gp: &GraphPattern, schema: &RdfsSchema) -> GraphPattern {
-    rewrite_calls(gp, schema, None)
+    rewrite_calls(gp, schema, None, std::iter::empty())
 }
 
 /// [`rewrite`], leaving the properties that `calls` registers out of every pattern the
-/// rewrite adds and their own patterns as written.
-fn rewrite_calls(
+/// rewrite adds and their own patterns as written, and reserving `reserved` variable names.
+fn rewrite_calls<'b>(
     gp: &GraphPattern,
     schema: &RdfsSchema,
     calls: Option<&super::extensions::ExtensionRegistry>,
+    reserved: impl IntoIterator<Item = &'b str>,
 ) -> GraphPattern {
     let mut g = gp.clone();
     if schema.is_empty() {
@@ -693,7 +707,7 @@ fn rewrite_calls(
     // into still share them. Labels are scoped to one basic graph pattern, and the
     // projection of the query was fixed when it was parsed, so none becomes visible.
     blank_to_var(&mut g);
-    let mut used_vars = HashSet::new();
+    let mut used_vars: HashSet<String> = reserved.into_iter().map(str::to_owned).collect();
     collect_all_var_names(&g, &mut used_vars);
     let rw = Rewriter {
         s: schema,
@@ -1662,13 +1676,17 @@ fn collect_triple_vars(t: &TriplePattern, out: &mut Vec<Variable>) {
 }
 
 /// Whether `iri` names a built-in property function whose evaluation depends on bound
-/// inputs rather than plain triple matching (such as ARQ's `list:`/`apf:` library).
+/// inputs rather than plain triple matching (ARQ's `list:`/`apf:` library, `rdfs:member`,
+/// text/vector/hybrid/cache search, and spatial property functions).
 fn is_builtin_pf(iri: &str) -> bool {
     super::arqpf::PfKind::of(iri).is_some()
+        || iri == super::arqpf::RDFS_MEMBER
         || iri == super::textpf::TEXT_QUERY
         || iri == crate::vector::VECTOR_SEARCH
         || iri == super::hybrid::HYBRID_SEARCH
         || iri == super::svcfn::CACHE_LS
+        || iri == super::georewrite::SPATIAL_EQUALS
+        || crate::geo::SpatialPfKind::from_iri(iri).is_some()
 }
 
 /// Whether `gp` mentions any built-in property function predicate (directly in a BGP or
@@ -3127,6 +3145,26 @@ mod bgp_rewrite_tests {
             assert_eq!(got, expected_a, "{name}: expected <{EX}a>, got {got:?}");
             assert_eq!(got, want, "{name}: mismatch vs materialized closure");
         }
+
+        // `QueryOptions::initial_bindings` binding `__rdfs0` (even when absent from the
+        // query pattern) must also be reserved so `fresh()` does not collide with it in
+        // merged `VALUES` tables.
+        for bound_name in ["__rdfs0", "?__rdfs0", "$__rdfs0"] {
+            let opts_with_init = QueryOptions {
+                rdfs: on_read.rdfs.clone(),
+                initial_bindings: vec![(
+                    bound_name.to_string(),
+                    Term::NamedNode(iri(EX, "unrelated")),
+                )],
+                ..Default::default()
+            };
+            let sparql = format!("{pfx}SELECT ?s WHERE {{ ?s ex:rootP ex:o . }}");
+            let got = eval_bag(&base_store, &sparql, &opts_with_init);
+            assert_eq!(
+                got, expected_a,
+                "initial_bindings({bound_name}) collided with fresh() in many-subproperty VALUES"
+            );
+        }
     }
 
     #[test]
@@ -3208,6 +3246,29 @@ mod bgp_rewrite_tests {
         let got = eval_bag(&store, &sparql, &on_read);
         let expected = vec![vec![Some(format!("<{EX}a>"))]];
         assert_eq!(got, expected);
+
+        // `rdfs:member` and spatial property functions must also stay off `FILTER EXISTS`.
+        for pf_iri in [
+            crate::sparql::arqpf::RDFS_MEMBER,
+            "http://jena.apache.org/spatial#nearby",
+        ] {
+            let pf_schema = RdfsSchema::from_triples(&[Triple::new(
+                NamedNode::new(pf_iri).unwrap(),
+                rdfs::SUB_PROPERTY_OF.into_owned(),
+                Term::NamedNode(iri(EX, "size")),
+            )]);
+            let rw = rewrite(&parse_where(&sparql), &pf_schema);
+            assert_eq!(
+                count_exists_filters(&rw),
+                0,
+                "built-in PF {pf_iri} must not become FILTER EXISTS: {rw:?}"
+            );
+            assert_eq!(
+                count_distinct(&rw),
+                1,
+                "built-in PF {pf_iri} must stay on Distinct branch: {rw:?}"
+            );
+        }
     }
 
     #[test]
