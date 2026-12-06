@@ -17,7 +17,10 @@
 
 use crate::model::*;
 use crate::vocab as v;
-use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
+use oxrdf::{
+    BlankNode, BlankNodeRef, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef, Term, TermRef,
+    Triple,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -639,7 +642,7 @@ impl Ontology {
                 )
             }
             v::OWL_SAME_AS | v::OWL_DIFFERENT_FROM => {
-                let o = term_individual(&t.object)?;
+                let o = term_individual(t.object.as_ref())?;
                 let s = subject_individual();
                 if p == v::OWL_SAME_AS {
                     AxiomKind::SameIndividual([s, o].into_iter().collect())
@@ -663,7 +666,7 @@ impl Ontology {
                     AxiomKind::AnnotationAssertion(
                         AnnotationProperty(iri(p)),
                         s,
-                        annotation_value(&t.object)?,
+                        annotation_value(t.object.as_ref())?,
                     )
                 } else if matches!(&t.object, Term::Literal(_))
                     && (kinds.has(EntityKind::DataProperty) || lenient && kinds.is_empty())
@@ -682,7 +685,7 @@ impl Ontology {
                     AxiomKind::ObjectPropertyAssertion(
                         ObjectPropertyExpression::Property(ObjectProperty(iri(p))),
                         subject_individual(),
-                        term_individual(&t.object)?,
+                        term_individual(t.object.as_ref())?,
                     )
                 } else {
                     return None;
@@ -718,21 +721,21 @@ fn individual_of(s: &NamedOrBlankNode) -> Individual {
     }
 }
 
-fn term_individual(t: &Term) -> Option<Individual> {
+fn term_individual(t: TermRef<'_>) -> Option<Individual> {
     match t {
-        Term::NamedNode(n) => Some(Individual::Named(NamedIndividual(n.clone()))),
-        Term::BlankNode(b) => Some(Individual::Anonymous(AnonymousIndividual::new(b.as_str()))),
+        TermRef::NamedNode(n) => Some(Individual::Named(NamedIndividual(n.into_owned()))),
+        TermRef::BlankNode(b) => Some(Individual::Anonymous(AnonymousIndividual::new(b.as_str()))),
         _ => None,
     }
 }
 
-fn annotation_value(t: &Term) -> Option<AnnotationValue> {
+fn annotation_value(t: TermRef<'_>) -> Option<AnnotationValue> {
     match t {
-        Term::NamedNode(n) => Some(AnnotationValue::Iri(n.clone())),
-        Term::BlankNode(b) => Some(AnnotationValue::Anonymous(AnonymousIndividual::new(
+        TermRef::NamedNode(n) => Some(AnnotationValue::Iri(n.into_owned())),
+        TermRef::BlankNode(b) => Some(AnnotationValue::Anonymous(AnonymousIndividual::new(
             b.as_str(),
         ))),
-        Term::Literal(l) => Some(AnnotationValue::Literal(Literal(l.clone()))),
+        TermRef::Literal(l) => Some(AnnotationValue::Literal(Literal(l.into_owned()))),
         #[allow(unreachable_patterns)]
         _ => None,
     }
@@ -832,7 +835,7 @@ fn read_inner(
         return None;
     }
     let Parser {
-        axioms,
+        mut axioms,
         used,
         diags,
         dropped,
@@ -852,6 +855,16 @@ fn read_inner(
             others.push((g, h));
         }
     }
+    let rind: FxHashSet<BlankNode> = rind.into_iter().map(BlankNodeRef::into_owned).collect();
+    let onodes: FxHashSet<NamedOrBlankNode> = onodes
+        .into_iter()
+        .map(NamedOrBlankNodeRef::into_owned)
+        .collect();
+    axioms.sort_by(|a, b| a.0.cmp(&b.0));
+    let axioms: BTreeMap<Axiom, Vec<Origin>> = GroupOrigins {
+        iter: axioms.into_iter().peekable(),
+    }
+    .collect();
     let unmapped = (0..triples.len()).filter(|i| !used[*i]).collect();
     let (header_graph, header) = match header {
         Some((g, h)) => (Some(g), h),
@@ -940,64 +953,219 @@ pub fn triple_payload(triple: &Triple) -> usize {
 }
 
 type Key = NamedOrBlankNode;
+type KeyRef<'a> = NamedOrBlankNodeRef<'a>;
 
-fn key_of(t: &Term) -> Option<Key> {
+fn key_ref_of(t: TermRef<'_>) -> Option<KeyRef<'_>> {
     match t {
-        Term::NamedNode(n) => Some(n.clone().into()),
-        Term::BlankNode(b) => Some(b.clone().into()),
+        TermRef::NamedNode(n) => Some(NamedOrBlankNodeRef::NamedNode(n)),
+        TermRef::BlankNode(b) => Some(NamedOrBlankNodeRef::BlankNode(b)),
         _ => None,
     }
 }
 
-fn term_of(k: &Key) -> Term {
+fn term_ref_of(k: KeyRef<'_>) -> TermRef<'_> {
     match k {
-        NamedOrBlankNode::NamedNode(n) => n.clone().into(),
-        NamedOrBlankNode::BlankNode(b) => b.clone().into(),
+        NamedOrBlankNodeRef::NamedNode(n) => TermRef::NamedNode(n),
+        NamedOrBlankNodeRef::BlankNode(b) => TermRef::BlankNode(b),
+    }
+}
+
+/// Compare two subject keys in the exact order of their `Display` strings (`<{iri}>` / `_:{id}`)
+/// without allocating.
+fn cmp_key_display(a: KeyRef<'_>, b: KeyRef<'_>) -> std::cmp::Ordering {
+    match (a, b) {
+        (NamedOrBlankNodeRef::NamedNode(a), NamedOrBlankNodeRef::NamedNode(b)) => {
+            let ab = a.as_str().as_bytes();
+            let bb = b.as_str().as_bytes();
+            let min = ab.len().min(bb.len());
+            ab[..min]
+                .cmp(&bb[..min])
+                .then_with(|| {
+                    let a_next = ab.get(min).copied().unwrap_or(b'>');
+                    let b_next = bb.get(min).copied().unwrap_or(b'>');
+                    a_next.cmp(&b_next)
+                })
+                .then_with(|| ab.len().cmp(&bb.len()))
+        }
+        (NamedOrBlankNodeRef::BlankNode(a), NamedOrBlankNodeRef::BlankNode(b)) => {
+            a.as_str().cmp(b.as_str())
+        }
+        (NamedOrBlankNodeRef::NamedNode(_), NamedOrBlankNodeRef::BlankNode(_)) => {
+            std::cmp::Ordering::Less
+        }
+        (NamedOrBlankNodeRef::BlankNode(_), NamedOrBlankNodeRef::NamedNode(_)) => {
+            std::cmp::Ordering::Greater
+        }
+    }
+}
+
+/// Groups consecutive equal axioms from a stably sorted `(Axiom, Origin)` iterator
+/// into `(Axiom, Vec<Origin>)` pairs for bulk `BTreeMap` construction.
+struct GroupOrigins<I: Iterator<Item = (Axiom, Origin)>> {
+    iter: std::iter::Peekable<I>,
+}
+
+impl<I: Iterator<Item = (Axiom, Origin)>> Iterator for GroupOrigins<I> {
+    type Item = (Axiom, Vec<Origin>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (ax, first) = self.iter.next()?;
+        let mut origins = vec![first];
+        while let Some((next_ax, _)) = self.iter.peek() {
+            if *next_ax == ax {
+                let (_, orig) = self.iter.next().expect("peeked item");
+                origins.push(orig);
+            } else {
+                break;
+            }
+        }
+        Some((ax, origins))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
+}
+
+/// Immutable borrowed posting indexes over the input triples.
+struct Index<'a> {
+    t: &'a [Triple],
+    g: &'a [u32],
+    by_s: FxHashMap<KeyRef<'a>, Vec<usize>>,
+    by_p: FxHashMap<&'a str, Vec<usize>>,
+    /// triples whose object is a blank node, by that node; references through
+    /// `owl:annotatedSource` and `owl:annotatedTarget` are not counted
+    refs: FxHashMap<BlankNodeRef<'a>, Vec<usize>>,
+}
+
+impl<'a> Index<'a> {
+    fn new(t: &'a [Triple], g: &'a [u32]) -> Self {
+        let mut by_s: FxHashMap<KeyRef<'a>, Vec<usize>> =
+            FxHashMap::with_capacity_and_hasher(t.len() / 8, Default::default());
+        let mut by_p: FxHashMap<&'a str, Vec<usize>> =
+            FxHashMap::with_capacity_and_hasher(t.len().min(64), Default::default());
+        let mut refs: FxHashMap<BlankNodeRef<'a>, Vec<usize>> = FxHashMap::default();
+        for (i, tr) in t.iter().enumerate() {
+            by_s.entry(tr.subject.as_ref()).or_default().push(i);
+            by_p.entry(tr.predicate.as_str()).or_default().push(i);
+            if let Term::BlankNode(b) = &tr.object
+                && !matches!(
+                    tr.predicate.as_str(),
+                    v::OWL_ANNOTATED_SOURCE | v::OWL_ANNOTATED_TARGET
+                )
+            {
+                refs.entry(b.as_ref()).or_default().push(i);
+            }
+        }
+        Index {
+            t,
+            g,
+            by_s,
+            by_p,
+            refs,
+        }
+    }
+
+    fn pred(&self, p: &str) -> &[usize] {
+        self.by_p.get(p).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn about<'b>(&'b self, s: KeyRef<'b>) -> &'b [usize] {
+        self.by_s.get(&s).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The triples `s p ?o`.
+    fn sp<'b>(&'b self, s: KeyRef<'b>, p: &'b str) -> impl Iterator<Item = usize> + 'b {
+        self.about(s)
+            .iter()
+            .copied()
+            .filter(move |i| self.t[*i].predicate.as_str() == p)
+    }
+
+    fn has_sp(&self, s: KeyRef<'_>, p: &str) -> bool {
+        self.sp(s, p).next().is_some()
+    }
+
+    /// The single predicate from `candidates` present on `s`; `None` if zero or more than one.
+    fn unique_pred<'p>(&self, s: KeyRef<'_>, candidates: &[&'p str]) -> Option<&'p str> {
+        let mut found = None;
+        for &p in candidates {
+            if self.has_sp(s, p) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(p);
+            }
+        }
+        found
+    }
+
+    /// The single object of `s p ?o`; `None` when there is none or several.
+    fn one(&self, s: KeyRef<'_>, p: &str) -> Option<(usize, &'a Term)> {
+        let mut it = self.sp(s, p);
+        let i = it.next()?;
+        if it.next().is_some() {
+            return None;
+        }
+        Some((i, &self.t[i].object))
+    }
+
+    fn has_type(&self, s: KeyRef<'_>, ty: &str) -> Option<usize> {
+        self.about(s).iter().copied().find(|i| {
+            let tr = &self.t[*i];
+            tr.predicate.as_str() == v::RDF_TYPE
+                && matches!(&tr.object, Term::NamedNode(o) if o.as_str() == ty)
+        })
+    }
+
+    /// The number of triples that use blank node `b` as their object.
+    fn ref_count(&self, b: BlankNodeRef<'_>) -> usize {
+        self.refs.get(&b).map_or(0, Vec::len)
+    }
+
+    fn ref_triples<'b>(&'b self, b: BlankNodeRef<'b>) -> &'b [usize] {
+        self.refs.get(&b).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn graph_of_triples(&self, ts: &[usize]) -> u32 {
+        ts.first().map_or(0, |i| self.g[*i])
     }
 }
 
 struct Parser<'a> {
-    t: &'a [Triple],
+    idx: Index<'a>,
     admission: Option<&'a dyn Fn(usize) -> bool>,
     refused: std::cell::Cell<bool>,
-    g: &'a [u32],
     opts: ReadOptions,
     strict: bool,
-    by_s: FxHashMap<Key, Vec<usize>>,
-    by_p: FxHashMap<&'a str, Vec<usize>>,
-    /// triples whose object is a blank node, by that node; references through
-    /// `owl:annotatedSource` and `owl:annotatedTarget` are not counted
-    refs: FxHashMap<BlankNode, Vec<usize>>,
     used: Vec<bool>,
     /// main triples consumed by an annotated axiom, which another `owl:Axiom` node may
     /// annotate again
     annotated_main: FxHashSet<usize>,
     typing: Typing,
-    ce_memo: FxHashMap<BlankNode, Option<Parsed<ClassExpression>>>,
-    dr_memo: FxHashMap<BlankNode, Option<Parsed<DataRange>>>,
+    ce_memo: FxHashMap<BlankNodeRef<'a>, Option<Parsed<ClassExpression>>>,
+    dr_memo: FxHashMap<BlankNodeRef<'a>, Option<Parsed<DataRange>>>,
     /// parsing in progress, to stop on cycles
-    active: FxHashSet<BlankNode>,
+    active: FxHashSet<BlankNodeRef<'a>>,
     nesting_reported: bool,
     /// the depth of each class expression and each data range read, to bound
     /// expressions built from memoized ones
-    depth: [FxHashMap<BlankNode, usize>; 2],
+    depth: [FxHashMap<BlankNodeRef<'a>, usize>; 2],
     /// the deepest child of each expression being read
     frames: Vec<usize>,
     depth_failures: usize,
-    shared_warned: FxHashSet<BlankNode>,
-    axioms: BTreeMap<Axiom, Vec<Origin>>,
+    shared_warned: FxHashSet<BlankNodeRef<'a>>,
+    axioms: Vec<(Axiom, Origin)>,
     diags: Vec<Diagnostic>,
     dropped: usize,
     errors: usize,
-    headers: Vec<(u32, Key, Header, bool)>,
-    rind: FxHashSet<BlankNode>,
-    onodes: FxHashSet<NamedOrBlankNode>,
+    headers: Vec<(u32, KeyRef<'a>, Header, bool)>,
+    rind: FxHashSet<BlankNodeRef<'a>>,
+    onodes: FxHashSet<KeyRef<'a>>,
     /// the annotation triples by subject (Table 10), and the `owl:Annotation` nodes by
     /// (source, property, target)
-    ann_triples: FxHashMap<Key, Vec<usize>>,
-    ann_nodes: FxHashMap<(Key, String, Term), Vec<BlankNode>>,
-    /// annotation subjects whose annotations an axiom or a header took
-    ann_taken: FxHashSet<Key>,
+    ann_triples: FxHashMap<KeyRef<'a>, Vec<usize>>,
+    ann_nodes: FxHashMap<(KeyRef<'a>, &'a str, TermRef<'a>), Vec<BlankNodeRef<'a>>>,
     /// a read of the terminology ([`Scope::Terminology`])
     terms: bool,
     /// in a read of the terminology: the roots, the triples they reach through blank
@@ -1015,31 +1183,13 @@ impl<'a> Parser<'a> {
         scope: Scope,
         admission: Option<&'a dyn Fn(usize) -> bool>,
     ) -> Parser<'a> {
-        let mut by_s: FxHashMap<Key, Vec<usize>> = FxHashMap::default();
-        let mut by_p: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
-        let mut refs: FxHashMap<BlankNode, Vec<usize>> = FxHashMap::default();
-        for (i, tr) in t.iter().enumerate() {
-            by_s.entry(tr.subject.clone()).or_default().push(i);
-            by_p.entry(tr.predicate.as_str()).or_default().push(i);
-            if let Term::BlankNode(b) = &tr.object
-                && !matches!(
-                    tr.predicate.as_str(),
-                    v::OWL_ANNOTATED_SOURCE | v::OWL_ANNOTATED_TARGET
-                )
-            {
-                refs.entry(b.clone()).or_default().push(i);
-            }
-        }
+        let idx = Index::new(t, g);
         Parser {
-            t,
+            idx,
             admission,
             refused: std::cell::Cell::new(false),
-            g,
             opts,
             strict: opts.mode == Mode::Strict,
-            by_s,
-            by_p,
-            refs,
             used: vec![false; t.len()],
             annotated_main: FxHashSet::default(),
             typing: Typing {
@@ -1054,7 +1204,7 @@ impl<'a> Parser<'a> {
             frames: Vec::new(),
             depth_failures: 0,
             shared_warned: FxHashSet::default(),
-            axioms: BTreeMap::new(),
+            axioms: Vec::new(),
             diags: Vec::new(),
             dropped: 0,
             errors: 0,
@@ -1063,7 +1213,6 @@ impl<'a> Parser<'a> {
             onodes: FxHashSet::default(),
             ann_triples: FxHashMap::default(),
             ann_nodes: FxHashMap::default(),
-            ann_taken: FxHashSet::default(),
             terms: scope == Scope::Terminology,
             roots: Vec::new(),
             reach: Vec::new(),
@@ -1113,8 +1262,8 @@ impl<'a> Parser<'a> {
 
     /// A memoized expression at `b`, unless using it here would nest the expression
     /// being read deeper than [`MAX_NESTING`].
-    fn reuse<T>(&mut self, b: &BlankNode, g: Grammar, m: Option<T>) -> Option<T> {
-        let d = self.depth[g as usize].get(b).copied().unwrap_or(1);
+    fn reuse<T>(&mut self, b: BlankNodeRef<'a>, g: Grammar, m: Option<T>) -> Option<T> {
+        let d = self.depth[g as usize].get(&b).copied().unwrap_or(1);
         if self.active.len() + d > MAX_NESTING {
             self.too_deep(b);
             return None;
@@ -1125,12 +1274,12 @@ impl<'a> Parser<'a> {
 
     /// Start reading the expression at `b`: the count of depth failures so far, or
     /// `None` when `b` is already being read or the expression is too deep.
-    fn enter(&mut self, b: &BlankNode) -> Option<usize> {
+    fn enter(&mut self, b: BlankNodeRef<'a>) -> Option<usize> {
         if self.active.len() >= MAX_NESTING {
             self.too_deep(b);
             return None;
         }
-        if !self.active.insert(b.clone()) {
+        if !self.active.insert(b) {
             return None;
         }
         self.frames.push(0);
@@ -1140,14 +1289,14 @@ impl<'a> Parser<'a> {
     /// Finish reading the expression at `b`, recording its depth. Whether its result
     /// may be memoized: a failure that only the depth limit caused depends on where the
     /// expression was reached from, so it is not.
-    fn leave(&mut self, b: &BlankNode, g: Grammar, failures: usize, ok: bool) -> bool {
+    fn leave(&mut self, b: BlankNodeRef<'a>, g: Grammar, failures: usize, ok: bool) -> bool {
         let inner = self.frames.pop().unwrap_or(0);
-        self.active.remove(b);
+        self.active.remove(&b);
         if !ok && self.depth_failures != failures {
             return false;
         }
         let d = inner + 1;
-        self.depth[g as usize].insert(b.clone(), d);
+        self.depth[g as usize].insert(b, d);
         self.note_depth(d);
         true
     }
@@ -1160,7 +1309,7 @@ impl<'a> Parser<'a> {
 
     /// An expression nested deeper than [`MAX_NESTING`]: it stays unmapped, once
     /// reported, so that a long chain of blank nodes cannot exhaust the stack.
-    fn too_deep(&mut self, b: &BlankNode) {
+    fn too_deep(&mut self, b: BlankNodeRef<'_>) {
         self.depth_failures += 1;
         if !self.nesting_reported {
             self.nesting_reported = true;
@@ -1174,51 +1323,6 @@ impl<'a> Parser<'a> {
                 Vec::new(),
             );
         }
-    }
-
-    // ---------------------------------------------------------------- lookups ------
-
-    fn pred(&self, p: &str) -> Vec<usize> {
-        self.by_p.get(p).cloned().unwrap_or_default()
-    }
-
-    fn about(&self, s: &Key) -> &[usize] {
-        self.by_s.get(s).map(Vec::as_slice).unwrap_or(&[])
-    }
-
-    /// The triples `s p ?o`.
-    fn sp(&self, s: &Key, p: &str) -> Vec<usize> {
-        self.about(s)
-            .iter()
-            .copied()
-            .filter(|i| self.t[*i].predicate.as_str() == p)
-            .collect()
-    }
-
-    /// The single object of `s p ?o`; `None` when there is none or several.
-    fn one(&self, s: &Key, p: &str) -> Option<(usize, &'a Term)> {
-        let v = self.sp(s, p);
-        match v.as_slice() {
-            [i] => Some((*i, &self.t[*i].object)),
-            _ => None,
-        }
-    }
-
-    fn has_type(&self, s: &Key, ty: &str) -> Option<usize> {
-        self.about(s).iter().copied().find(|i| {
-            let tr = &self.t[*i];
-            tr.predicate.as_str() == v::RDF_TYPE
-                && matches!(&tr.object, Term::NamedNode(o) if o.as_str() == ty)
-        })
-    }
-
-    /// The number of triples that use blank node `b` as their object.
-    fn ref_count(&self, b: &BlankNode) -> usize {
-        self.refs.get(b).map_or(0, Vec::len)
-    }
-
-    fn graph_of_triples(&self, ts: &[usize]) -> u32 {
-        ts.first().map_or(0, |i| self.g[*i])
     }
 
     // ---------------------------------------------------------------- the run ------
@@ -1259,13 +1363,13 @@ impl<'a> Parser<'a> {
             return;
         }
         if self.terms {
-            let lost: Vec<usize> = (0..self.t.len())
+            let lost: Vec<usize> = (0..self.idx.t.len())
                 .filter(|i| self.roots[*i] && !self.accounted[*i])
                 .collect();
             for i in lost {
                 let msg = format!(
                     "the triple {} of the terminology maps to no axiom, so an axiom would be left out",
-                    self.t[i]
+                    self.idx.t[i]
                 );
                 self.diag(Severity::Error, "unmapped", msg, vec![i]);
             }
@@ -1274,14 +1378,14 @@ impl<'a> Parser<'a> {
             // a structure a root reaches but no axiom read whole, such as a restriction
             // with an `owl:intersectionOf` beside its property: an axiom read from part of
             // it would not be the axiom the graph states
-            let partial: Vec<usize> = (0..self.t.len())
+            let partial: Vec<usize> = (0..self.idx.t.len())
                 .filter(|i| self.reach[*i] && !self.roots[*i] && !self.used[*i])
                 // a declaration or a type such as `owl:Class` on a structure says nothing
                 // the axiom needs, which a lenient read repairs
                 .filter(|i| {
                     self.strict
                         || matches!(
-                            role_of(&self.t[*i]),
+                            role_of(&self.idx.t[*i]),
                             Some(Role::RootIfNamed | Role::Assertion)
                         )
                 })
@@ -1289,14 +1393,14 @@ impl<'a> Parser<'a> {
             for i in partial {
                 let msg = format!(
                     "the triple {} of a terminology structure is not part of the axiom read from it",
-                    self.t[i]
+                    self.idx.t[i]
                 );
                 self.diag(Severity::Error, "unmapped", msg, vec![i]);
             }
         } else if self.strict {
-            let unmapped: Vec<usize> = (0..self.t.len()).filter(|i| !self.used[*i]).collect();
+            let unmapped: Vec<usize> = (0..self.idx.t.len()).filter(|i| !self.used[*i]).collect();
             for i in unmapped {
-                let msg = format!("the triple {} maps to no axiom", self.t[i]);
+                let msg = format!("the triple {} maps to no axiom", self.idx.t[i]);
                 self.diag(Severity::Error, "unmapped", msg, vec![i]);
             }
         }
@@ -1306,33 +1410,34 @@ impl<'a> Parser<'a> {
     /// the triples about its blank subject and, through blank objects, the triples about
     /// each blank node it reaches. A structure that no root reaches is orphan support.
     fn find_roots(&mut self) {
-        let n = self.t.len();
-        self.roots = (0..n).map(|i| is_terminology_root(&self.t[i])).collect();
+        let n = self.idx.t.len();
+        self.roots = (0..n)
+            .map(|i| is_terminology_root(&self.idx.t[i]))
+            .collect();
         self.reach = self.roots.clone();
         self.accounted = vec![false; n];
-        let mut seen: FxHashSet<BlankNode> = FxHashSet::default();
-        let mut queue: Vec<BlankNode> = Vec::new();
+        let mut seen: FxHashSet<BlankNodeRef<'a>> = FxHashSet::default();
+        let mut queue: Vec<BlankNodeRef<'a>> = Vec::new();
         for i in (0..n).filter(|i| self.roots[*i]) {
-            let tr = &self.t[i];
+            let tr = &self.idx.t[i];
             if let NamedOrBlankNode::BlankNode(b) = &tr.subject {
-                queue.push(b.clone());
+                queue.push(b.as_ref());
             }
             if let Term::BlankNode(b) = &tr.object {
-                queue.push(b.clone());
+                queue.push(b.as_ref());
             }
         }
         while let Some(b) = queue.pop() {
-            if !seen.insert(b.clone()) {
+            if !seen.insert(b) {
                 continue;
             }
-            let k: Key = b.into();
-            let about = self.by_s.get(&k).cloned().unwrap_or_default();
-            for j in about {
+            let k = KeyRef::BlankNode(b);
+            for &j in self.idx.about(k) {
                 self.reach[j] = true;
-                if let Term::BlankNode(o) = &self.t[j].object
-                    && !seen.contains(o)
+                if let Term::BlankNode(o) = &self.idx.t[j].object
+                    && !seen.contains(&o.as_ref())
                 {
-                    queue.push(o.clone());
+                    queue.push(o.as_ref());
                 }
             }
         }
@@ -1350,7 +1455,7 @@ impl<'a> Parser<'a> {
         } else {
             let msg = format!(
                 "the triple {} maps to an axiom of the terminology but is not classified as its root",
-                self.t[root]
+                self.idx.t[root]
             );
             self.diag(Severity::Error, "unclassified", msg, vec![root]);
         }
@@ -1358,14 +1463,15 @@ impl<'a> Parser<'a> {
 
     /// Table 4: the ontology headers.
     fn header(&mut self, primary: &[u32]) {
-        let mut nodes: Vec<(bool, Key, usize)> = Vec::new();
-        for i in self.pred(v::RDF_TYPE) {
-            if matches!(&self.t[i].object, Term::NamedNode(o) if o.as_str() == v::OWL_ONTOLOGY) {
-                let s = self.t[i].subject.clone();
+        let mut nodes: Vec<(bool, KeyRef<'a>, usize)> = Vec::new();
+        for &i in self.idx.pred(v::RDF_TYPE) {
+            if matches!(&self.idx.t[i].object, Term::NamedNode(o) if o.as_str() == v::OWL_ONTOLOGY)
+            {
+                let s = self.idx.t[i].subject.as_ref();
                 // the same node can be typed in several graphs
                 self.used[i] = true;
                 if !nodes.iter().any(|(_, k, _)| *k == s) {
-                    nodes.push((!primary.contains(&self.g[i]), s, i));
+                    nodes.push((!primary.contains(&self.idx.g[i]), s, i));
                 }
             }
         }
@@ -1375,26 +1481,22 @@ impl<'a> Parser<'a> {
         let pointed: Vec<bool> = nodes
             .iter()
             .map(|(_, k, _)| {
-                let o: Term = k.clone().into();
+                let o = term_ref_of(*k);
                 nodes.iter().any(|(_, other, _)| {
-                    other != k
-                        && self
-                            .about(other)
-                            .iter()
-                            .any(|i| self.t[*i].object == o && primary.contains(&self.g[*i]))
+                    *other != *k
+                        && self.idx.about(*other).iter().any(|i| {
+                            self.idx.t[*i].object.as_ref() == o && primary.contains(&self.idx.g[*i])
+                        })
                 })
             })
             .collect();
-        let mut nodes: Vec<(bool, Key, usize)> = nodes
+        let mut nodes: Vec<(bool, KeyRef<'a>, usize)> = nodes
             .into_iter()
             .zip(pointed)
             .map(|((other, k, i), p)| (other || p, k, i))
             .collect();
         // candidates first, then by term order
-        nodes.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.to_string().cmp(&b.1.to_string()))
-        });
+        nodes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| cmp_key_display(a.1, b.1)));
         let primaries = nodes.iter().filter(|n| !n.0).count();
         if primaries > 1 {
             let extra: Vec<usize> = nodes.iter().filter(|n| !n.0).map(|n| n.2).collect();
@@ -1410,14 +1512,14 @@ impl<'a> Parser<'a> {
         for (other, node, ti) in nodes {
             self.used[ti] = true;
             let mut h = Header {
-                iri: match &node {
-                    NamedOrBlankNode::NamedNode(n) => Some(n.clone()),
-                    NamedOrBlankNode::BlankNode(_) => None,
+                iri: match node {
+                    NamedOrBlankNodeRef::NamedNode(n) => Some(n.into_owned()),
+                    NamedOrBlankNodeRef::BlankNode(_) => None,
                 },
                 ..Default::default()
             };
-            for i in self.sp(&node, v::OWL_VERSION_IRI) {
-                if let Term::NamedNode(n) = &self.t[i].object
+            for i in self.idx.sp(node, v::OWL_VERSION_IRI) {
+                if let Term::NamedNode(n) = &self.idx.t[i].object
                     && h.iri.is_some()
                     && h.version_iri.is_none()
                 {
@@ -1425,25 +1527,25 @@ impl<'a> Parser<'a> {
                     self.used[i] = true;
                 }
             }
-            for i in self.sp(&node, v::OWL_IMPORTS) {
-                if let Term::NamedNode(n) = &self.t[i].object {
+            for i in self.idx.sp(node, v::OWL_IMPORTS) {
+                if let Term::NamedNode(n) = &self.idx.t[i].object {
                     h.imports.insert(n.clone());
                     self.used[i] = true;
                 }
             }
-            self.onodes.insert(node.clone());
-            self.headers.push((self.g[ti], node, h, !other));
+            self.onodes.insert(node);
+            self.headers.push((self.idx.g[ti], node, h, !other));
         }
     }
 
     /// Tables 5 and 6: the triples removed and the declarations added for OWL 1.
     fn compat(&mut self) {
-        for i in self.pred(v::RDF_TYPE) {
-            let tr = &self.t[i];
+        for &i in self.idx.pred(v::RDF_TYPE) {
+            let tr = &self.idx.t[i];
             let Term::NamedNode(o) = &tr.object else {
                 continue;
             };
-            let s = tr.subject.clone();
+            let s = tr.subject.as_ref();
             let remove = match o.as_str() {
                 v::RDFS_CLASS => [
                     v::OWL_CLASS,
@@ -1452,8 +1554,8 @@ impl<'a> Parser<'a> {
                     v::OWL_RESTRICTION,
                 ]
                 .iter()
-                .any(|t| self.has_type(&s, t).is_some()),
-                v::OWL_CLASS => self.has_type(&s, v::OWL_RESTRICTION).is_some(),
+                .any(|t| self.idx.has_type(s, t).is_some()),
+                v::OWL_CLASS => self.idx.has_type(s, v::OWL_RESTRICTION).is_some(),
                 v::RDF_PROPERTY => [
                     v::OWL_OBJECT_PROPERTY,
                     v::OWL_FUNCTIONAL_PROPERTY,
@@ -1464,10 +1566,8 @@ impl<'a> Parser<'a> {
                     v::OWL_ONTOLOGY_PROPERTY,
                 ]
                 .iter()
-                .any(|t| self.has_type(&s, t).is_some()),
-                v::RDF_LIST => {
-                    !self.sp(&s, v::RDF_FIRST).is_empty() && !self.sp(&s, v::RDF_REST).is_empty()
-                }
+                .any(|t| self.idx.has_type(s, t).is_some()),
+                v::RDF_LIST => self.idx.has_sp(s, v::RDF_FIRST) && self.idx.has_sp(s, v::RDF_REST),
                 _ => false,
             };
             if remove {
@@ -1479,8 +1579,8 @@ impl<'a> Parser<'a> {
     /// Table 7 with Table 6's additions: the declared kinds of IRIs, and the
     /// declarations Table 6 implies.
     fn declarations(&mut self) {
-        for i in self.pred(v::RDF_TYPE) {
-            let tr = &self.t[i];
+        for &i in self.idx.pred(v::RDF_TYPE) {
+            let tr = &self.idx.t[i];
             let (NamedOrBlankNode::NamedNode(s), Term::NamedNode(o)) = (&tr.subject, &tr.object)
             else {
                 continue;
@@ -1498,12 +1598,15 @@ impl<'a> Parser<'a> {
                         .add(EntityKind::ObjectProperty);
                     let ax =
                         Axiom::declaration(Entity::of_kind(EntityKind::ObjectProperty, s.clone()));
-                    let g = self.g[i];
-                    self.axioms.entry(ax).or_default().push(Origin {
-                        graph: g,
-                        triples: Vec::new(),
-                        main: None,
-                    });
+                    let g = self.idx.g[i];
+                    self.axioms.push((
+                        ax,
+                        Origin {
+                            graph: g,
+                            triples: Vec::new(),
+                            main: None,
+                        },
+                    ));
                     None
                 }
                 o => EntityKind::of_rdf_type(o),
@@ -1517,14 +1620,14 @@ impl<'a> Parser<'a> {
             }
         }
         // declarations that only an owl:Axiom node states
-        for i in self.pred(v::OWL_ANNOTATED_PROPERTY) {
-            if !matches!(&self.t[i].object, Term::NamedNode(p) if p.as_str() == v::RDF_TYPE) {
+        for &i in self.idx.pred(v::OWL_ANNOTATED_PROPERTY) {
+            if !matches!(&self.idx.t[i].object, Term::NamedNode(p) if p.as_str() == v::RDF_TYPE) {
                 continue;
             }
-            let x = self.t[i].subject.clone();
+            let x = self.idx.t[i].subject.as_ref();
             if let (Some((_, Term::NamedNode(s))), Some((_, Term::NamedNode(o)))) = (
-                self.one(&x, v::OWL_ANNOTATED_SOURCE),
-                self.one(&x, v::OWL_ANNOTATED_TARGET),
+                self.idx.one(x, v::OWL_ANNOTATED_SOURCE),
+                self.idx.one(x, v::OWL_ANNOTATED_TARGET),
             ) && let Some(k) = EntityKind::of_rdf_type(o.as_str())
             {
                 self.typing
@@ -1535,27 +1638,26 @@ impl<'a> Parser<'a> {
             }
         }
         // remove implied declarations that an explicit declaration repeats
-        let implied: Vec<Axiom> = self.axioms.keys().cloned().collect();
-        for ax in implied {
-            if let AxiomKind::Declaration(e) = &ax.kind
-                && self
-                    .has_type(&e.iri().clone().into(), v::OWL_OBJECT_PROPERTY)
-                    .is_some()
-            {
-                self.axioms.remove(&ax);
-            }
-        }
+        let idx = &self.idx;
+        self.axioms.retain(|(ax, _)| {
+            !matches!(
+                &ax.kind,
+                AxiomKind::Declaration(e)
+                    if idx
+                        .has_type(KeyRef::NamedNode(e.iri().as_ref()), v::OWL_OBJECT_PROPERTY)
+                        .is_some()
+            )
+        });
     }
 
     /// Lenient typing of undeclared IRIs from their use.
     fn infer(&mut self) {
         let mut changed = true;
         let mut rounds = 0;
-        let before: FxHashSet<String> = self.typing.declared.keys().cloned().collect();
         while changed && rounds < 8 {
             changed = false;
             rounds += 1;
-            for i in 0..self.t.len() {
+            for i in 0..self.idx.t.len() {
                 if self.terms && !self.reach[i] {
                     continue;
                 }
@@ -1563,18 +1665,18 @@ impl<'a> Parser<'a> {
             }
         }
         // undeclared predicates of the remaining triples
-        let mut stats: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
-        for i in 0..self.t.len() {
+        let mut stats: BTreeMap<&'a str, (usize, usize, usize)> = BTreeMap::new();
+        for i in 0..self.idx.t.len() {
             if self.terms && !self.reach[i] {
                 continue;
             }
-            let tr = &self.t[i];
+            let tr = &self.idx.t[i];
             let p = tr.predicate.as_str();
             if v::is_reserved(p) || !self.typing.kinds(p).is_empty() {
                 continue;
             }
-            let e = stats.entry(p.to_string()).or_default();
-            if self.annotation_subject(&tr.subject) {
+            let e = stats.entry(p).or_default();
+            if self.annotation_subject(tr.subject.as_ref()) {
                 e.0 += 1;
             } else if matches!(tr.object, Term::Literal(_)) {
                 e.1 += 1;
@@ -1592,20 +1694,20 @@ impl<'a> Parser<'a> {
             } else {
                 EntityKind::AnnotationProperty
             };
-            self.typing.infer(&p, k);
+            self.typing.infer(p, k);
         }
-        let inferred: Vec<(String, Kinds)> = self
+        let mut inferred: Vec<(String, Kinds)> = self
             .typing
             .inferred
             .iter()
-            .filter(|(k, _)| !before.contains(*k))
+            .filter(|(k, _)| !self.typing.declared.contains_key(*k))
             .map(|(k, v)| (k.clone(), *v))
             .collect();
-        let mut inferred = inferred;
         inferred.sort_by(|a, b| a.0.cmp(&b.0));
         for (iri, kinds) in inferred {
             let names: Vec<&str> = kinds.kinds().map(EntityKind::name).collect();
             let triples: Vec<usize> = self
+                .idx
                 .t
                 .iter()
                 .enumerate()
@@ -1624,16 +1726,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn annotation_subject(&self, s: &Key) -> bool {
+    fn annotation_subject(&self, s: KeyRef<'_>) -> bool {
         match s {
-            NamedOrBlankNode::NamedNode(n) => {
+            NamedOrBlankNodeRef::NamedNode(n) => {
                 let k = self.typing.kinds(n.as_str());
                 k.has(EntityKind::Class)
                     || k.has(EntityKind::Datatype)
                     || k.property().is_some()
-                    || self.has_type(s, v::OWL_ONTOLOGY).is_some()
+                    || self.idx.has_type(s, v::OWL_ONTOLOGY).is_some()
             }
-            NamedOrBlankNode::BlankNode(_) => [
+            NamedOrBlankNodeRef::BlankNode(_) => [
                 v::OWL_AXIOM,
                 v::OWL_ANNOTATION,
                 v::OWL_ONTOLOGY,
@@ -1643,13 +1745,13 @@ impl<'a> Parser<'a> {
                 v::OWL_NEGATIVE_PROPERTY_ASSERTION,
             ]
             .iter()
-            .any(|t| self.has_type(s, t).is_some()),
+            .any(|t| self.idx.has_type(s, t).is_some()),
         }
     }
 
-    fn infer_iri(&mut self, t: &Term, k: EntityKind) -> bool {
+    fn infer_iri(&mut self, t: TermRef<'_>, k: EntityKind) -> bool {
         match t {
-            Term::NamedNode(n)
+            TermRef::NamedNode(n)
                 if self.typing.kinds(n.as_str()).is_empty() || k == EntityKind::Class =>
             {
                 self.typing.infer(n.as_str(), k)
@@ -1659,25 +1761,25 @@ impl<'a> Parser<'a> {
     }
 
     /// The items of a list, without checks, for inference.
-    fn list_items_loose(&self, head: &Term) -> Vec<Term> {
+    fn list_items_loose(&self, head: TermRef<'a>) -> Vec<TermRef<'a>> {
         let mut out = Vec::new();
-        let mut cur = head.clone();
-        let mut seen = FxHashSet::default();
-        while let Term::BlankNode(b) = &cur {
+        let mut cur = head;
+        let mut seen: FxHashSet<BlankNodeRef<'a>> = FxHashSet::default();
+        while let TermRef::BlankNode(b) = cur {
             if !self.admit(128 + b.as_str().len() * 4) {
                 break;
             }
-            if !seen.insert(b.clone()) {
+            if !seen.insert(b) {
                 break;
             }
-            let k: Key = b.clone().into();
-            match (self.one(&k, v::RDF_FIRST), self.one(&k, v::RDF_REST)) {
+            let k = KeyRef::BlankNode(b);
+            match (self.idx.one(k, v::RDF_FIRST), self.idx.one(k, v::RDF_REST)) {
                 (Some((_, f)), Some((_, r))) => {
                     if !self.admit(term_payload(f) + term_payload(r)) {
                         break;
                     }
-                    out.push(f.clone());
-                    cur = r.clone();
+                    out.push(f.as_ref());
+                    cur = r.as_ref();
                 }
                 _ => break,
             }
@@ -1685,106 +1787,105 @@ impl<'a> Parser<'a> {
         out
     }
 
-    fn is_datatype_term(&self, t: &Term) -> bool {
+    fn is_datatype_term(&self, t: TermRef<'_>) -> bool {
         match t {
-            Term::NamedNode(n) => self.typing.is(n.as_str(), EntityKind::Datatype),
-            Term::BlankNode(b) => {
-                let k: Key = b.clone().into();
-                self.has_type(&k, v::RDFS_DATATYPE).is_some()
-                    || self.has_type(&k, v::OWL_DATA_RANGE).is_some()
-                    || !self.sp(&k, v::OWL_ON_DATATYPE).is_empty()
-                    || !self.sp(&k, v::OWL_DATATYPE_COMPLEMENT_OF).is_empty()
+            TermRef::NamedNode(n) => self.typing.is(n.as_str(), EntityKind::Datatype),
+            TermRef::BlankNode(b) => {
+                let k = KeyRef::BlankNode(b);
+                self.idx.has_type(k, v::RDFS_DATATYPE).is_some()
+                    || self.idx.has_type(k, v::OWL_DATA_RANGE).is_some()
+                    || self.idx.has_sp(k, v::OWL_ON_DATATYPE)
+                    || self.idx.has_sp(k, v::OWL_DATATYPE_COMPLEMENT_OF)
             }
             _ => false,
         }
     }
 
-    fn is_property_kind(&self, t: &Term, k: EntityKind) -> bool {
+    fn is_property_kind(&self, t: TermRef<'_>, k: EntityKind) -> bool {
         match t {
-            Term::NamedNode(n) => self.typing.is(n.as_str(), k),
-            Term::BlankNode(b) => {
+            TermRef::NamedNode(n) => self.typing.is(n.as_str(), k),
+            TermRef::BlankNode(b) => {
                 k == EntityKind::ObjectProperty
-                    && !self.sp(&b.clone().into(), v::OWL_INVERSE_OF).is_empty()
+                    && self.idx.has_sp(KeyRef::BlankNode(b), v::OWL_INVERSE_OF)
             }
             _ => false,
         }
     }
 
     fn infer_from(&mut self, i: usize) -> bool {
-        let tr = &self.t[i];
-        let s = term_of(&tr.subject);
-        let o = tr.object.clone();
+        let tr = &self.idx.t[i];
+        let s = term_ref_of(tr.subject.as_ref());
+        let o = tr.object.as_ref();
         let mut c = false;
         match tr.predicate.as_str() {
             v::RDFS_SUB_CLASS_OF | v::OWL_DISJOINT_WITH => {
-                c |= self.infer_iri(&s, EntityKind::Class);
-                c |= self.infer_iri(&o, EntityKind::Class);
+                c |= self.infer_iri(s, EntityKind::Class);
+                c |= self.infer_iri(o, EntityKind::Class);
             }
             v::OWL_EQUIVALENT_CLASS => {
-                if self.is_datatype_term(&s) || self.is_datatype_term(&o) {
-                    c |= self.infer_iri(&s, EntityKind::Datatype);
-                    c |= self.infer_iri(&o, EntityKind::Datatype);
+                if self.is_datatype_term(s) || self.is_datatype_term(o) {
+                    c |= self.infer_iri(s, EntityKind::Datatype);
+                    c |= self.infer_iri(o, EntityKind::Datatype);
                 } else {
-                    c |= self.infer_iri(&s, EntityKind::Class);
-                    c |= self.infer_iri(&o, EntityKind::Class);
+                    c |= self.infer_iri(s, EntityKind::Class);
+                    c |= self.infer_iri(o, EntityKind::Class);
                 }
             }
             v::OWL_DISJOINT_UNION_OF => {
-                c |= self.infer_iri(&s, EntityKind::Class);
-                for item in self.list_items_loose(&o) {
-                    c |= self.infer_iri(&item, EntityKind::Class);
+                c |= self.infer_iri(s, EntityKind::Class);
+                for item in self.list_items_loose(o) {
+                    c |= self.infer_iri(item, EntityKind::Class);
                 }
             }
             v::RDF_TYPE => {
-                if let Term::NamedNode(n) = &o
+                if let TermRef::NamedNode(n) = o
                     && !v::is_reserved(n.as_str())
                 {
-                    c |= self.infer_iri(&o, EntityKind::Class);
+                    c |= self.infer_iri(o, EntityKind::Class);
                 }
             }
             v::OWL_INTERSECTION_OF | v::OWL_UNION_OF => {
-                let k: Key = tr.subject.clone();
-                let data = self.has_type(&k, v::RDFS_DATATYPE).is_some()
-                    || self.has_type(&k, v::OWL_DATA_RANGE).is_some();
+                let k = tr.subject.as_ref();
+                let data = self.idx.has_type(k, v::RDFS_DATATYPE).is_some()
+                    || self.idx.has_type(k, v::OWL_DATA_RANGE).is_some();
                 let kind = if data {
                     EntityKind::Datatype
                 } else {
                     EntityKind::Class
                 };
                 if let NamedOrBlankNode::NamedNode(_) = tr.subject {
-                    c |= self.infer_iri(&s, kind);
+                    c |= self.infer_iri(s, kind);
                 }
-                for item in self.list_items_loose(&o) {
-                    c |= self.infer_iri(&item, kind);
+                for item in self.list_items_loose(o) {
+                    c |= self.infer_iri(item, kind);
                 }
             }
             v::OWL_COMPLEMENT_OF => {
-                c |= self.infer_iri(&o, EntityKind::Class);
+                c |= self.infer_iri(o, EntityKind::Class);
                 if let NamedOrBlankNode::NamedNode(_) = tr.subject {
-                    c |= self.infer_iri(&s, EntityKind::Class);
+                    c |= self.infer_iri(s, EntityKind::Class);
                 }
             }
             v::OWL_DATATYPE_COMPLEMENT_OF | v::OWL_ON_DATA_RANGE => {
-                c |= self.infer_iri(&o, EntityKind::Datatype);
+                c |= self.infer_iri(o, EntityKind::Datatype);
             }
             v::OWL_ON_CLASS => {
-                c |= self.infer_iri(&o, EntityKind::Class);
+                c |= self.infer_iri(o, EntityKind::Class);
             }
             v::OWL_ON_PROPERTY => {
-                let r: Key = tr.subject.clone();
-                if let Term::NamedNode(p) = &o
+                let r = tr.subject.as_ref();
+                if let TermRef::NamedNode(p) = o
                     && self.typing.kinds(p.as_str()).property().is_none()
                 {
-                    let k = self.restriction_kind(&r);
+                    let k = self.restriction_kind(r);
                     c |= self.typing.infer(p.as_str(), k);
                 }
                 // the filler's kind follows the property's
-                let data = self.is_property_kind(&o, EntityKind::DataProperty);
+                let data = self.is_property_kind(o, EntityKind::DataProperty);
                 for f in [v::OWL_SOME_VALUES_FROM, v::OWL_ALL_VALUES_FROM] {
-                    if let Some((_, fv)) = self.one(&r, f) {
-                        let fv = fv.clone();
+                    if let Some((_, fv)) = self.idx.one(r, f) {
                         c |= self.infer_iri(
-                            &fv,
+                            fv.as_ref(),
                             if data {
                                 EntityKind::Datatype
                             } else {
@@ -1795,25 +1896,25 @@ impl<'a> Parser<'a> {
                 }
             }
             v::OWL_ON_PROPERTIES => {
-                for item in self.list_items_loose(&o) {
-                    c |= self.infer_iri(&item, EntityKind::DataProperty);
+                for item in self.list_items_loose(o) {
+                    c |= self.infer_iri(item, EntityKind::DataProperty);
                 }
             }
             v::OWL_INVERSE_OF => {
-                c |= self.infer_iri(&s, EntityKind::ObjectProperty);
-                c |= self.infer_iri(&o, EntityKind::ObjectProperty);
+                c |= self.infer_iri(s, EntityKind::ObjectProperty);
+                c |= self.infer_iri(o, EntityKind::ObjectProperty);
             }
             v::OWL_PROPERTY_CHAIN_AXIOM => {
-                c |= self.infer_iri(&s, EntityKind::ObjectProperty);
-                for item in self.list_items_loose(&o) {
-                    c |= self.infer_iri(&item, EntityKind::ObjectProperty);
+                c |= self.infer_iri(s, EntityKind::ObjectProperty);
+                for item in self.list_items_loose(o) {
+                    c |= self.infer_iri(item, EntityKind::ObjectProperty);
                 }
             }
             v::RDFS_SUB_PROPERTY_OF
             | v::OWL_EQUIVALENT_PROPERTY
             | v::OWL_PROPERTY_DISJOINT_WITH => {
-                for (a, b) in [(&s, &o), (&o, &s)] {
-                    if let (Term::NamedNode(an), Term::NamedNode(_)) = (a, b)
+                for (a, b) in [(s, o), (o, s)] {
+                    if let (TermRef::NamedNode(an), TermRef::NamedNode(_)) = (a, b)
                         && let Some(k) = self.typing.kinds(an.as_str()).property()
                     {
                         c |= self.infer_iri(b, k);
@@ -1821,32 +1922,32 @@ impl<'a> Parser<'a> {
                 }
             }
             v::RDFS_DOMAIN => {
-                if !self.is_property_kind(&s, EntityKind::AnnotationProperty) {
-                    c |= self.infer_iri(&o, EntityKind::Class);
+                if !self.is_property_kind(s, EntityKind::AnnotationProperty) {
+                    c |= self.infer_iri(o, EntityKind::Class);
                 }
             }
             v::RDFS_RANGE => {
-                if self.is_property_kind(&s, EntityKind::AnnotationProperty) {
-                } else if self.is_datatype_term(&o) {
-                    c |= self.infer_iri(&s, EntityKind::DataProperty);
-                } else if self.is_property_kind(&s, EntityKind::ObjectProperty) {
-                    c |= self.infer_iri(&o, EntityKind::Class);
-                } else if self.is_property_kind(&s, EntityKind::DataProperty) {
-                    c |= self.infer_iri(&o, EntityKind::Datatype);
-                } else if let Term::NamedNode(n) = &o
+                if self.is_property_kind(s, EntityKind::AnnotationProperty) {
+                } else if self.is_datatype_term(o) {
+                    c |= self.infer_iri(s, EntityKind::DataProperty);
+                } else if self.is_property_kind(s, EntityKind::ObjectProperty) {
+                    c |= self.infer_iri(o, EntityKind::Class);
+                } else if self.is_property_kind(s, EntityKind::DataProperty) {
+                    c |= self.infer_iri(o, EntityKind::Datatype);
+                } else if let TermRef::NamedNode(n) = o
                     && self.typing.is(n.as_str(), EntityKind::Class)
                 {
-                    c |= self.infer_iri(&s, EntityKind::ObjectProperty);
+                    c |= self.infer_iri(s, EntityKind::ObjectProperty);
                 }
             }
             v::OWL_HAS_VALUE | v::OWL_SOME_VALUES_FROM | v::OWL_ALL_VALUES_FROM => {}
             v::OWL_SOURCE_INDIVIDUAL => {}
             v::OWL_ASSERTION_PROPERTY => {
-                let x: Key = tr.subject.clone();
-                if self.one(&x, v::OWL_TARGET_VALUE).is_some() {
-                    c |= self.infer_iri(&o, EntityKind::DataProperty);
-                } else if self.one(&x, v::OWL_TARGET_INDIVIDUAL).is_some() {
-                    c |= self.infer_iri(&o, EntityKind::ObjectProperty);
+                let x = tr.subject.as_ref();
+                if self.idx.one(x, v::OWL_TARGET_VALUE).is_some() {
+                    c |= self.infer_iri(o, EntityKind::DataProperty);
+                } else if self.idx.one(x, v::OWL_TARGET_INDIVIDUAL).is_some() {
+                    c |= self.infer_iri(o, EntityKind::ObjectProperty);
                 }
             }
             _ => {}
@@ -1855,16 +1956,16 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether a restriction node is on a data property, from its filler.
-    fn restriction_kind(&self, r: &Key) -> EntityKind {
-        if self.one(r, v::OWL_ON_DATA_RANGE).is_some() {
+    fn restriction_kind(&self, r: KeyRef<'_>) -> EntityKind {
+        if self.idx.one(r, v::OWL_ON_DATA_RANGE).is_some() {
             return EntityKind::DataProperty;
         }
-        if let Some((_, Term::Literal(_))) = self.one(r, v::OWL_HAS_VALUE) {
+        if let Some((_, Term::Literal(_))) = self.idx.one(r, v::OWL_HAS_VALUE) {
             return EntityKind::DataProperty;
         }
         for f in [v::OWL_SOME_VALUES_FROM, v::OWL_ALL_VALUES_FROM] {
-            if let Some((_, fv)) = self.one(r, f)
-                && self.is_datatype_term(fv)
+            if let Some((_, fv)) = self.idx.one(r, f)
+                && self.is_datatype_term(fv.as_ref())
             {
                 return EntityKind::DataProperty;
             }
@@ -1874,8 +1975,8 @@ impl<'a> Parser<'a> {
 
     /// Table 8: the reification blank nodes.
     fn reification_nodes(&mut self) {
-        for i in self.pred(v::RDF_TYPE) {
-            let tr = &self.t[i];
+        for &i in self.idx.pred(v::RDF_TYPE) {
+            let tr = &self.idx.t[i];
             if let (NamedOrBlankNode::BlankNode(b), Term::NamedNode(o)) = (&tr.subject, &tr.object)
                 && matches!(
                     o.as_str(),
@@ -1887,7 +1988,7 @@ impl<'a> Parser<'a> {
                         | v::OWL_NEGATIVE_PROPERTY_ASSERTION
                 )
             {
-                self.rind.insert(b.clone());
+                self.rind.insert(b.as_ref());
             }
         }
     }
@@ -1898,20 +1999,20 @@ impl<'a> Parser<'a> {
 
     /// Table 10: index the annotation triples and the `owl:Annotation` nodes.
     fn annotations(&mut self) {
-        for i in 0..self.t.len() {
+        for i in 0..self.idx.t.len() {
             if self.used[i] {
                 continue;
             }
-            let tr = &self.t[i];
+            let tr = &self.idx.t[i];
             if self.is_ap(tr.predicate.as_str()) {
                 self.ann_triples
-                    .entry(tr.subject.clone())
+                    .entry(tr.subject.as_ref())
                     .or_default()
                     .push(i);
             }
         }
-        for i in self.pred(v::RDF_TYPE) {
-            let tr = &self.t[i];
+        for &i in self.idx.pred(v::RDF_TYPE) {
+            let tr = &self.idx.t[i];
             let (NamedOrBlankNode::BlankNode(w), Term::NamedNode(o)) = (&tr.subject, &tr.object)
             else {
                 continue;
@@ -1919,72 +2020,72 @@ impl<'a> Parser<'a> {
             if o.as_str() != v::OWL_ANNOTATION {
                 continue;
             }
-            let wk: Key = w.clone().into();
+            let wk = KeyRef::BlankNode(w.as_ref());
             if let (Some((_, s)), Some((_, Term::NamedNode(p))), Some((_, t))) = (
-                self.one(&wk, v::OWL_ANNOTATED_SOURCE),
-                self.one(&wk, v::OWL_ANNOTATED_PROPERTY),
-                self.one(&wk, v::OWL_ANNOTATED_TARGET),
-            ) && let Some(sk) = key_of(s)
+                self.idx.one(wk, v::OWL_ANNOTATED_SOURCE),
+                self.idx.one(wk, v::OWL_ANNOTATED_PROPERTY),
+                self.idx.one(wk, v::OWL_ANNOTATED_TARGET),
+            ) && let Some(sk) = key_ref_of(s.as_ref())
             {
                 self.ann_nodes
-                    .entry((sk, p.as_str().to_string(), t.clone()))
+                    .entry((sk, p.as_str(), t.as_ref()))
                     .or_default()
-                    .push(w.clone());
+                    .push(w.as_ref());
             }
         }
     }
 
-    /// ANN(x): the annotations of a node, with the triples they consume.
-    fn annotations_of(&self, x: &Key, depth: usize) -> Vec<Parsed<Annotation>> {
-        let mut out = Vec::new();
+    /// ANN(x): append the annotations of a node, with the triples they consume, into `out`.
+    fn annotations_of_into(&self, x: KeyRef<'a>, depth: usize, out: &mut Vec<Parsed<Annotation>>) {
         if depth > 32 {
-            return out;
+            return;
         }
-        for &i in self.ann_triples.get(x).map(Vec::as_slice).unwrap_or(&[]) {
+        let has_ann_nodes = !self.ann_nodes.is_empty();
+        for &i in self.ann_triples.get(&x).map(Vec::as_slice).unwrap_or(&[]) {
             if self.used[i] {
                 continue;
             }
-            let tr = &self.t[i];
+            let tr = &self.idx.t[i];
             if !self.admit(512 + triple_payload(tr).saturating_mul(4)) {
                 break;
             }
-            let Some(value) = annotation_value(&tr.object) else {
+            let Some(value) = annotation_value(tr.object.as_ref()) else {
                 continue;
             };
             let property = AnnotationProperty(tr.predicate.clone());
-            let key = (
-                x.clone(),
-                tr.predicate.as_str().to_string(),
-                tr.object.clone(),
-            );
-            let ws = self
-                .ann_nodes
-                .get(&key)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
+            let ws = if has_ann_nodes {
+                self.ann_nodes
+                    .get(&(x, tr.predicate.as_str(), tr.object.as_ref()))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            } else {
+                &[]
+            };
             if ws.is_empty() {
                 out.push(Parsed {
-                    value: Annotation::new(property.clone(), value.clone()),
+                    value: Annotation::new(property, value),
                     triples: vec![i],
                 });
+                continue;
             }
-            for w in ws {
+            for &w in ws {
                 if !self.admit(512 + triple_payload(tr).saturating_mul(2)) {
                     break;
                 }
-                let wk: Key = w.clone().into();
+                let wk = KeyRef::BlankNode(w);
                 let mut triples = vec![i];
                 for p in [
                     v::OWL_ANNOTATED_SOURCE,
                     v::OWL_ANNOTATED_PROPERTY,
                     v::OWL_ANNOTATED_TARGET,
                 ] {
-                    triples.extend(self.sp(&wk, p));
+                    triples.extend(self.idx.sp(wk, p));
                 }
-                if let Some(t) = self.has_type(&wk, v::OWL_ANNOTATION) {
+                if let Some(t) = self.idx.has_type(wk, v::OWL_ANNOTATION) {
                     triples.push(t);
                 }
-                let nested = self.annotations_of(&wk, depth + 1);
+                let mut nested = Vec::new();
+                self.annotations_of_into(wk, depth + 1, &mut nested);
                 let mut a = Annotation::new(property.clone(), value.clone());
                 for n in nested {
                     a.annotations.insert(n.value);
@@ -1993,12 +2094,11 @@ impl<'a> Parser<'a> {
                 out.push(Parsed { value: a, triples });
             }
         }
-        out
     }
 
-    fn take_annotations(&mut self, x: &Key) -> (BTreeSet<Annotation>, Vec<usize>) {
-        let anns = self.annotations_of(x, 0);
-        self.ann_taken.insert(x.clone());
+    fn take_annotations(&mut self, x: KeyRef<'a>) -> (BTreeSet<Annotation>, Vec<usize>) {
+        let mut anns = Vec::new();
+        self.annotations_of_into(x, 0, &mut anns);
         let mut set = BTreeSet::new();
         let mut triples = Vec::new();
         for a in anns {
@@ -2012,16 +2112,16 @@ impl<'a> Parser<'a> {
 
     /// Whether blank node `b` may be parsed as a structure: used once, or shared in
     /// with a warning.
-    fn check_shared(&mut self, b: &BlankNode) -> bool {
-        if self.ref_count(b) <= 1 {
+    fn check_shared(&mut self, b: BlankNodeRef<'a>) -> bool {
+        if self.idx.ref_count(b) <= 1 {
             return true;
         }
         // The reverse mapping assigns CE(_:x) once and lets any number of axioms refer
         // to it, so a shared expression node is valid OWL 2 DL (the W3C test case
         // Restriction-002 is in OWL 2 DL). Both modes read it once; the warning lets an
         // edit know that removing one of its users keeps the structure.
-        if self.shared_warned.insert(b.clone()) {
-            let triples = self.refs.get(b).cloned().unwrap_or_default();
+        if self.shared_warned.insert(b) {
+            let triples = self.idx.ref_triples(b).to_vec();
             self.warn(
                 "shared",
                 format!(
@@ -2036,27 +2136,27 @@ impl<'a> Parser<'a> {
     }
 
     /// T(SEQ y1 … yn): a well-formed list and the triples of its cells.
-    fn list(&mut self, head: &Term) -> Option<Parsed<Vec<Term>>> {
+    fn list(&mut self, head: TermRef<'a>) -> Option<Parsed<Vec<TermRef<'a>>>> {
         let mut items = Vec::new();
         let mut triples = Vec::new();
-        let mut cur = head.clone();
-        let mut seen = FxHashSet::default();
+        let mut cur = head;
+        let mut seen: FxHashSet<BlankNodeRef<'a>> = FxHashSet::default();
         loop {
-            match &cur {
-                Term::NamedNode(n) if n.as_str() == v::RDF_NIL => break,
-                Term::BlankNode(b) => {
+            match cur {
+                TermRef::NamedNode(n) if n.as_str() == v::RDF_NIL => break,
+                TermRef::BlankNode(b) => {
                     if !self.admit(256 + b.as_str().len().saturating_mul(4)) {
                         return None;
                     }
-                    if !seen.insert(b.clone()) {
+                    if !seen.insert(b) {
                         return None;
                     }
-                    if self.ref_count(b) > 1 {
+                    if self.idx.ref_count(b) > 1 {
                         if self.strict {
                             return None;
                         }
-                        if self.shared_warned.insert(b.clone()) {
-                            let r = self.refs.get(b).cloned().unwrap_or_default();
+                        if self.shared_warned.insert(b) {
+                            let r = self.idx.ref_triples(b).to_vec();
                             self.warn(
                                 "shared",
                                 format!(
@@ -2067,16 +2167,16 @@ impl<'a> Parser<'a> {
                             );
                         }
                     }
-                    let k: Key = b.clone().into();
-                    let (fi, f) = self.one(&k, v::RDF_FIRST)?;
-                    let (ri, r) = self.one(&k, v::RDF_REST)?;
+                    let k = KeyRef::BlankNode(b);
+                    let (fi, f) = self.idx.one(k, v::RDF_FIRST)?;
+                    let (ri, r) = self.idx.one(k, v::RDF_REST)?;
                     if !self.admit(term_payload(f).saturating_mul(4) + term_payload(r)) {
                         return None;
                     }
                     triples.push(fi);
                     triples.push(ri);
-                    items.push(f.clone());
-                    cur = r.clone();
+                    items.push(f.as_ref());
+                    cur = r.as_ref();
                 }
                 _ => return None,
             }
@@ -2087,17 +2187,17 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn ope(&mut self, t: &Term) -> Option<Parsed<ObjectPropertyExpression>> {
+    fn ope(&mut self, t: TermRef<'a>) -> Option<Parsed<ObjectPropertyExpression>> {
         match t {
-            Term::NamedNode(n) if self.typing.is(n.as_str(), EntityKind::ObjectProperty) => {
+            TermRef::NamedNode(n) if self.typing.is(n.as_str(), EntityKind::ObjectProperty) => {
                 Some(Parsed {
-                    value: ObjectPropertyExpression::Property(ObjectProperty(n.clone())),
+                    value: ObjectPropertyExpression::Property(ObjectProperty(n.into_owned())),
                     triples: Vec::new(),
                 })
             }
-            Term::BlankNode(b) => {
-                let k: Key = b.clone().into();
-                let (i, y) = self.one(&k, v::OWL_INVERSE_OF)?;
+            TermRef::BlankNode(b) => {
+                let k = KeyRef::BlankNode(b);
+                let (i, y) = self.idx.one(k, v::OWL_INVERSE_OF)?;
                 let Term::NamedNode(y) = y else {
                     return None;
                 };
@@ -2116,21 +2216,21 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn dpe(&self, t: &Term) -> Option<DataProperty> {
+    fn dpe(&self, t: TermRef<'_>) -> Option<DataProperty> {
         match t {
-            Term::NamedNode(n) if self.typing.is(n.as_str(), EntityKind::DataProperty) => {
-                Some(DataProperty(n.clone()))
+            TermRef::NamedNode(n) if self.typing.is(n.as_str(), EntityKind::DataProperty) => {
+                Some(DataProperty(n.into_owned()))
             }
             _ => None,
         }
     }
 
-    fn individual(&self, t: &Term) -> Option<Individual> {
+    fn individual(&self, t: TermRef<'_>) -> Option<Individual> {
         term_individual(t)
     }
 
-    fn nn_int(&self, t: &Term) -> Option<u32> {
-        let Term::Literal(l) = t else { return None };
+    fn nn_int(&self, t: TermRef<'_>) -> Option<u32> {
+        let TermRef::Literal(l) = t else { return None };
         let dt = l.datatype().as_str();
         let integer_types = [
             v::XSD_NON_NEGATIVE_INTEGER,
@@ -2156,19 +2256,19 @@ impl<'a> Parser<'a> {
         l.value().trim().trim_start_matches('+').parse::<u32>().ok()
     }
 
-    fn data_range(&mut self, t: &Term) -> Option<Parsed<DataRange>> {
+    fn data_range(&mut self, t: TermRef<'a>) -> Option<Parsed<DataRange>> {
         if self.refused.get() {
             return None;
         }
         match t {
-            Term::NamedNode(n) if self.typing.is(n.as_str(), EntityKind::Datatype) => {
+            TermRef::NamedNode(n) if self.typing.is(n.as_str(), EntityKind::Datatype) => {
                 Some(Parsed {
-                    value: DataRange::Datatype(Datatype(n.clone())),
+                    value: DataRange::Datatype(Datatype(n.into_owned())),
                     triples: Vec::new(),
                 })
             }
-            Term::BlankNode(b) => {
-                if let Some(m) = self.dr_memo.get(b) {
+            TermRef::BlankNode(b) => {
+                if let Some(m) = self.dr_memo.get(&b) {
                     if let Some(parsed) = m
                         && self.admission.is_some()
                         && !self.admit(
@@ -2199,7 +2299,7 @@ impl<'a> Parser<'a> {
                     {
                         return None;
                     }
-                    self.dr_memo.insert(b.clone(), r.clone());
+                    self.dr_memo.insert(b, r.clone());
                 }
                 r
             }
@@ -2207,64 +2307,66 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn data_range_node(&mut self, b: &BlankNode) -> Option<Parsed<DataRange>> {
-        let k: Key = b.clone().into();
-        let typed = self.has_type(&k, v::RDFS_DATATYPE);
-        let owl1 = self.has_type(&k, v::OWL_DATA_RANGE);
+    fn data_range_node(&mut self, b: BlankNodeRef<'a>) -> Option<Parsed<DataRange>> {
+        let k = KeyRef::BlankNode(b);
+        let typed = self.idx.has_type(k, v::RDFS_DATATYPE);
+        let owl1 = self.idx.has_type(k, v::OWL_DATA_RANGE);
         if typed.is_none() && owl1.is_none() && self.strict {
             return None;
         }
         let mut triples: Vec<usize> = typed.into_iter().chain(owl1).collect();
-        let preds: Vec<&str> = [
-            v::OWL_INTERSECTION_OF,
-            v::OWL_UNION_OF,
-            v::OWL_DATATYPE_COMPLEMENT_OF,
-            v::OWL_ONE_OF,
-            v::OWL_ON_DATATYPE,
-        ]
-        .into_iter()
-        .filter(|p| !self.sp(&k, p).is_empty())
-        .collect();
-        let value = match preds.as_slice() {
-            [p @ (v::OWL_INTERSECTION_OF | v::OWL_UNION_OF)] => {
+        let pred = self.idx.unique_pred(
+            k,
+            &[
+                v::OWL_INTERSECTION_OF,
+                v::OWL_UNION_OF,
+                v::OWL_DATATYPE_COMPLEMENT_OF,
+                v::OWL_ONE_OF,
+                v::OWL_ON_DATATYPE,
+            ],
+        )?;
+        let value = match pred {
+            p @ (v::OWL_INTERSECTION_OF | v::OWL_UNION_OF) => {
                 if owl1.is_some() && typed.is_none() {
                     return None;
                 }
-                let (i, l) = self.one(&k, p)?;
-                let list = self.list(&l.clone())?;
+                let (i, l) = self.idx.one(k, p)?;
+                let list = self.list(l.as_ref())?;
                 if list.value.len() < 2 {
                     return None;
                 }
                 triples.push(i);
                 triples.extend(list.triples);
                 let mut set = BTreeSet::new();
-                for item in &list.value {
+                for item in list.value {
                     let r = self.data_range(item)?;
                     triples.extend(r.triples);
                     set.insert(r.value);
                 }
-                if *p == v::OWL_INTERSECTION_OF {
+                if p == v::OWL_INTERSECTION_OF {
                     DataRange::IntersectionOf(set)
                 } else {
                     DataRange::UnionOf(set)
                 }
             }
-            [v::OWL_DATATYPE_COMPLEMENT_OF] => {
-                let (i, y) = self.one(&k, v::OWL_DATATYPE_COMPLEMENT_OF)?;
-                let r = self.data_range(&y.clone())?;
+            v::OWL_DATATYPE_COMPLEMENT_OF => {
+                let (i, y) = self.idx.one(k, v::OWL_DATATYPE_COMPLEMENT_OF)?;
+                let r = self.data_range(y.as_ref())?;
                 triples.push(i);
                 triples.extend(r.triples);
                 DataRange::ComplementOf(Box::new(r.value))
             }
-            [v::OWL_ONE_OF] => {
-                let (i, l) = self.one(&k, v::OWL_ONE_OF)?;
-                let list = self.list(&l.clone())?;
+            v::OWL_ONE_OF => {
+                let (i, l) = self.idx.one(k, v::OWL_ONE_OF)?;
+                let list = self.list(l.as_ref())?;
                 triples.push(i);
                 triples.extend(list.triples);
                 let mut set = BTreeSet::new();
-                for item in &list.value {
-                    let Term::Literal(l) = item else { return None };
-                    set.insert(Literal(l.clone()));
+                for item in list.value {
+                    let TermRef::Literal(l) = item else {
+                        return None;
+                    };
+                    set.insert(Literal(l.into_owned()));
                 }
                 if set.is_empty() {
                     if owl1.is_some() {
@@ -2276,28 +2378,29 @@ impl<'a> Parser<'a> {
                     DataRange::OneOf(set)
                 }
             }
-            [v::OWL_ON_DATATYPE] => {
-                let (i, d) = self.one(&k, v::OWL_ON_DATATYPE)?;
+            v::OWL_ON_DATATYPE => {
+                let (i, d) = self.idx.one(k, v::OWL_ON_DATATYPE)?;
                 let Term::NamedNode(d) = d else { return None };
                 if !self.typing.is(d.as_str(), EntityKind::Datatype)
                     || !self.admit(d.as_str().len())
                 {
                     return None;
                 }
-                let d = d.clone();
-                let (wi, l) = self.one(&k, v::OWL_WITH_RESTRICTIONS)?;
-                let list = self.list(&l.clone())?;
+                let (wi, l) = self.idx.one(k, v::OWL_WITH_RESTRICTIONS)?;
+                let list = self.list(l.as_ref())?;
                 triples.push(i);
                 triples.push(wi);
                 triples.extend(list.triples);
                 let mut facets = BTreeSet::new();
-                for item in &list.value {
-                    let Term::BlankNode(z) = item else {
+                for item in list.value {
+                    let TermRef::BlankNode(z) = item else {
                         return None;
                     };
-                    let zk: Key = z.clone().into();
-                    let [zi] = self.about(&zk) else { return None };
-                    let zt = &self.t[*zi];
+                    let zk = KeyRef::BlankNode(z);
+                    let [zi] = self.idx.about(zk) else {
+                        return None;
+                    };
+                    let zt = &self.idx.t[*zi];
                     let Term::Literal(lit) = &zt.object else {
                         return None;
                     };
@@ -2313,7 +2416,7 @@ impl<'a> Parser<'a> {
                 if facets.is_empty() {
                     return None;
                 }
-                DataRange::DatatypeRestriction(Datatype(d), facets)
+                DataRange::DatatypeRestriction(Datatype(d.clone()), facets)
             }
             _ => return None,
         };
@@ -2330,17 +2433,19 @@ impl<'a> Parser<'a> {
         Some(Parsed { value, triples })
     }
 
-    fn class_expression(&mut self, t: &Term) -> Option<Parsed<ClassExpression>> {
+    fn class_expression(&mut self, t: TermRef<'a>) -> Option<Parsed<ClassExpression>> {
         if self.refused.get() {
             return None;
         }
         match t {
-            Term::NamedNode(n) if self.typing.is(n.as_str(), EntityKind::Class) => Some(Parsed {
-                value: ClassExpression::Class(Class(n.clone())),
-                triples: Vec::new(),
-            }),
-            Term::BlankNode(b) => {
-                if let Some(m) = self.ce_memo.get(b) {
+            TermRef::NamedNode(n) if self.typing.is(n.as_str(), EntityKind::Class) => {
+                Some(Parsed {
+                    value: ClassExpression::Class(Class(n.into_owned())),
+                    triples: Vec::new(),
+                })
+            }
+            TermRef::BlankNode(b) => {
+                if let Some(m) = self.ce_memo.get(&b) {
                     if let Some(parsed) = m
                         && self.admission.is_some()
                         && !self.admit(
@@ -2371,7 +2476,7 @@ impl<'a> Parser<'a> {
                     {
                         return None;
                     }
-                    self.ce_memo.insert(b.clone(), r.clone());
+                    self.ce_memo.insert(b, r.clone());
                 }
                 r
             }
@@ -2379,68 +2484,67 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn class_expression_node(&mut self, b: &BlankNode) -> Option<Parsed<ClassExpression>> {
-        let k: Key = b.clone().into();
-        if !self.sp(&k, v::OWL_ON_PROPERTY).is_empty()
-            || !self.sp(&k, v::OWL_ON_PROPERTIES).is_empty()
-        {
+    fn class_expression_node(&mut self, b: BlankNodeRef<'a>) -> Option<Parsed<ClassExpression>> {
+        let k = KeyRef::BlankNode(b);
+        if self.idx.has_sp(k, v::OWL_ON_PROPERTY) || self.idx.has_sp(k, v::OWL_ON_PROPERTIES) {
             return self.restriction(b);
         }
-        if self.has_type(&k, v::RDFS_DATATYPE).is_some()
-            || self.has_type(&k, v::OWL_DATA_RANGE).is_some()
+        if self.idx.has_type(k, v::RDFS_DATATYPE).is_some()
+            || self.idx.has_type(k, v::OWL_DATA_RANGE).is_some()
         {
             return None;
         }
-        let typed = self.has_type(&k, v::OWL_CLASS);
+        let typed = self.idx.has_type(k, v::OWL_CLASS);
         if typed.is_none() && self.strict {
             return None;
         }
         let mut triples: Vec<usize> = typed.into_iter().collect();
-        let preds: Vec<&str> = [
-            v::OWL_INTERSECTION_OF,
-            v::OWL_UNION_OF,
-            v::OWL_COMPLEMENT_OF,
-            v::OWL_ONE_OF,
-        ]
-        .into_iter()
-        .filter(|p| !self.sp(&k, p).is_empty())
-        .collect();
-        let value = match preds.as_slice() {
-            [p @ (v::OWL_INTERSECTION_OF | v::OWL_UNION_OF)] => {
-                let (i, l) = self.one(&k, p)?;
-                let list = self.list(&l.clone())?;
+        let pred = self.idx.unique_pred(
+            k,
+            &[
+                v::OWL_INTERSECTION_OF,
+                v::OWL_UNION_OF,
+                v::OWL_COMPLEMENT_OF,
+                v::OWL_ONE_OF,
+            ],
+        )?;
+        let value = match pred {
+            p @ (v::OWL_INTERSECTION_OF | v::OWL_UNION_OF) => {
+                let (i, l) = self.idx.one(k, p)?;
+                let list = self.list(l.as_ref())?;
                 triples.push(i);
                 triples.extend(list.triples);
+                let len = list.value.len();
                 let mut set = BTreeSet::new();
-                for item in &list.value {
+                for item in list.value {
                     let c = self.class_expression(item)?;
                     triples.extend(c.triples);
                     set.insert(c.value);
                 }
-                let intersection = *p == v::OWL_INTERSECTION_OF;
+                let intersection = p == v::OWL_INTERSECTION_OF;
                 match set.len() {
                     // Table 15: OWL 1 lists of zero or one member
                     0 if intersection => ClassExpression::Class(Class::thing()),
                     0 => ClassExpression::Class(Class::nothing()),
-                    1 if list.value.len() == 1 => set.into_iter().next().unwrap(),
+                    1 if len == 1 => set.into_iter().next().unwrap(),
                     _ if intersection => ClassExpression::ObjectIntersectionOf(set),
                     _ => ClassExpression::ObjectUnionOf(set),
                 }
             }
-            [v::OWL_COMPLEMENT_OF] => {
-                let (i, y) = self.one(&k, v::OWL_COMPLEMENT_OF)?;
-                let c = self.class_expression(&y.clone())?;
+            v::OWL_COMPLEMENT_OF => {
+                let (i, y) = self.idx.one(k, v::OWL_COMPLEMENT_OF)?;
+                let c = self.class_expression(y.as_ref())?;
                 triples.push(i);
                 triples.extend(c.triples);
                 ClassExpression::ObjectComplementOf(Box::new(c.value))
             }
-            [v::OWL_ONE_OF] => {
-                let (i, l) = self.one(&k, v::OWL_ONE_OF)?;
-                let list = self.list(&l.clone())?;
+            v::OWL_ONE_OF => {
+                let (i, l) = self.idx.one(k, v::OWL_ONE_OF)?;
+                let list = self.list(l.as_ref())?;
                 triples.push(i);
                 triples.extend(list.triples);
                 let mut set = BTreeSet::new();
-                for item in &list.value {
+                for item in list.value {
                     let ind = self.individual(item)?;
                     if matches!(ind, Individual::Anonymous(_)) && self.strict {
                         return None;
@@ -2468,9 +2572,9 @@ impl<'a> Parser<'a> {
         Some(Parsed { value, triples })
     }
 
-    fn restriction(&mut self, b: &BlankNode) -> Option<Parsed<ClassExpression>> {
-        let k: Key = b.clone().into();
-        let typed = self.has_type(&k, v::OWL_RESTRICTION);
+    fn restriction(&mut self, b: BlankNodeRef<'a>) -> Option<Parsed<ClassExpression>> {
+        let k = KeyRef::BlankNode(b);
+        let typed = self.idx.has_type(k, v::OWL_RESTRICTION);
         if typed.is_none() && self.strict {
             return None;
         }
@@ -2487,34 +2591,27 @@ impl<'a> Parser<'a> {
             v::OWL_MAX_QUALIFIED_CARDINALITY,
             v::OWL_QUALIFIED_CARDINALITY,
         ];
-        let present: Vec<&str> = fillers
-            .into_iter()
-            .filter(|p| !self.sp(&k, p).is_empty())
-            .collect();
-        let [filler] = present.as_slice() else {
-            return None;
-        };
-        let filler = *filler;
-        let (fi, fv) = self.one(&k, filler)?;
-        let fv = fv.clone();
+        let filler = self.idx.unique_pred(k, &fillers)?;
+        let (fi, fv) = self.idx.one(k, filler)?;
+        let fv = fv.as_ref();
         triples.push(fi);
 
         // n-ary data restrictions
-        if let Some((pi, l)) = self.one(&k, v::OWL_ON_PROPERTIES) {
-            if self.one(&k, v::OWL_ON_PROPERTY).is_some() {
+        if let Some((pi, l)) = self.idx.one(k, v::OWL_ON_PROPERTIES) {
+            if self.idx.one(k, v::OWL_ON_PROPERTY).is_some() {
                 return None;
             }
-            let list = self.list(&l.clone())?;
+            let list = self.list(l.as_ref())?;
             triples.push(pi);
             triples.extend(list.triples);
             let mut props = Vec::new();
-            for item in &list.value {
+            for item in list.value {
                 props.push(self.dpe(item)?);
             }
             if props.is_empty() {
                 return None;
             }
-            let r = self.data_range(&fv)?;
+            let r = self.data_range(fv)?;
             triples.extend(r.triples);
             let value = match filler {
                 v::OWL_SOME_VALUES_FROM => ClassExpression::DataSomeValuesFrom(props, r.value),
@@ -2524,8 +2621,8 @@ impl<'a> Parser<'a> {
             return Some(self.finish_restriction(b, typed, value, triples));
         }
 
-        let (pi, p) = self.one(&k, v::OWL_ON_PROPERTY)?;
-        let p = p.clone();
+        let (pi, p) = self.idx.one(k, v::OWL_ON_PROPERTY)?;
+        let p = p.as_ref();
         triples.push(pi);
         let qualified = matches!(
             filler,
@@ -2533,18 +2630,18 @@ impl<'a> Parser<'a> {
                 | v::OWL_MAX_QUALIFIED_CARDINALITY
                 | v::OWL_QUALIFIED_CARDINALITY
         );
-        let on_class = self.one(&k, v::OWL_ON_CLASS);
-        let on_range = self.one(&k, v::OWL_ON_DATA_RANGE);
+        let on_class = self.idx.one(k, v::OWL_ON_CLASS);
+        let on_range = self.idx.one(k, v::OWL_ON_DATA_RANGE);
         if !qualified && (on_class.is_some() || on_range.is_some()) {
             return None;
         }
 
-        if let Some(ope) = self.ope(&p) {
+        if let Some(ope) = self.ope(p) {
             triples.extend(ope.triples);
             let ope = ope.value;
             let value = match filler {
                 v::OWL_SOME_VALUES_FROM | v::OWL_ALL_VALUES_FROM => {
-                    let c = self.class_expression(&fv)?;
+                    let c = self.class_expression(fv)?;
                     triples.extend(c.triples);
                     if filler == v::OWL_SOME_VALUES_FROM {
                         ClassExpression::ObjectSomeValuesFrom(ope, Box::new(c.value))
@@ -2552,9 +2649,11 @@ impl<'a> Parser<'a> {
                         ClassExpression::ObjectAllValuesFrom(ope, Box::new(c.value))
                     }
                 }
-                v::OWL_HAS_VALUE => ClassExpression::ObjectHasValue(ope, self.individual(&fv)?),
+                v::OWL_HAS_VALUE => ClassExpression::ObjectHasValue(ope, self.individual(fv)?),
                 v::OWL_HAS_SELF => {
-                    let Term::Literal(l) = &fv else { return None };
+                    let TermRef::Literal(l) = fv else {
+                        return None;
+                    };
                     let ok = l.value() == "true"
                         && (l.datatype().as_str() == v::XSD_BOOLEAN || !self.strict)
                         || !self.strict && l.value() == "1";
@@ -2564,11 +2663,10 @@ impl<'a> Parser<'a> {
                     ClassExpression::ObjectHasSelf(ope)
                 }
                 _ => {
-                    let n = self.nn_int(&fv)?;
+                    let n = self.nn_int(fv)?;
                     let q = if qualified {
                         let (ci, c) = on_class?;
-                        let c = c.clone();
-                        let ce = self.class_expression(&c)?;
+                        let ce = self.class_expression(c.as_ref())?;
                         triples.push(ci);
                         triples.extend(ce.triples);
                         Some(Box::new(ce.value))
@@ -2589,10 +2687,10 @@ impl<'a> Parser<'a> {
             return Some(self.finish_restriction(b, typed, value, triples));
         }
 
-        let dp = self.dpe(&p)?;
+        let dp = self.dpe(p)?;
         let value = match filler {
             v::OWL_SOME_VALUES_FROM | v::OWL_ALL_VALUES_FROM => {
-                let r = self.data_range(&fv)?;
+                let r = self.data_range(fv)?;
                 triples.extend(r.triples);
                 if filler == v::OWL_SOME_VALUES_FROM {
                     ClassExpression::DataSomeValuesFrom(vec![dp], r.value)
@@ -2601,16 +2699,17 @@ impl<'a> Parser<'a> {
                 }
             }
             v::OWL_HAS_VALUE => {
-                let Term::Literal(l) = &fv else { return None };
-                ClassExpression::DataHasValue(dp, Literal(l.clone()))
+                let TermRef::Literal(l) = fv else {
+                    return None;
+                };
+                ClassExpression::DataHasValue(dp, Literal(l.into_owned()))
             }
             v::OWL_HAS_SELF => return None,
             _ => {
-                let n = self.nn_int(&fv)?;
+                let n = self.nn_int(fv)?;
                 let q = if qualified {
                     let (ri, r) = on_range?;
-                    let r = r.clone();
-                    let dr = self.data_range(&r)?;
+                    let dr = self.data_range(r.as_ref())?;
                     triples.push(ri);
                     triples.extend(dr.triples);
                     Some(dr.value)
@@ -2633,7 +2732,7 @@ impl<'a> Parser<'a> {
 
     fn finish_restriction(
         &mut self,
-        b: &BlankNode,
+        b: BlankNodeRef<'_>,
         typed: Option<usize>,
         value: ClassExpression,
         triples: Vec<usize>,
@@ -2666,18 +2765,20 @@ impl<'a> Parser<'a> {
         for i in &triples {
             self.used[*i] = true;
         }
-        let graph = self.graph_of_triples(&triples);
+        let graph = self.idx.graph_of_triples(&triples);
         let mut triples = triples;
-        triples.sort_unstable();
-        triples.dedup();
-        self.axioms
-            .entry(Axiom { kind, annotations })
-            .or_default()
-            .push(Origin {
+        if triples.len() > 1 {
+            triples.sort_unstable();
+            triples.dedup();
+        }
+        self.axioms.push((
+            Axiom { kind, annotations },
+            Origin {
                 graph,
                 triples,
                 main,
-            });
+            },
+        ));
     }
 
     /// The axiom whose main triple is `i` (Tables 16 and 18), with the triples of its
@@ -2686,15 +2787,15 @@ impl<'a> Parser<'a> {
         if self.refused.get() {
             return None;
         }
-        let tr = &self.t[i];
-        let s = term_of(&tr.subject);
-        let o = tr.object.clone();
+        let tr = &self.idx.t[i];
+        let s = term_ref_of(tr.subject.as_ref());
+        let o = tr.object.as_ref();
         let p = tr.predicate.as_str();
         let mut ts = vec![i];
         let ce2 =
             |this: &mut Self, ts: &mut Vec<usize>| -> Option<(ClassExpression, ClassExpression)> {
-                let a = this.class_expression(&s)?;
-                let b = this.class_expression(&o)?;
+                let a = this.class_expression(s)?;
+                let b = this.class_expression(o)?;
                 ts.extend(a.triples);
                 ts.extend(b.triples);
                 Some((a.value, b.value))
@@ -2706,12 +2807,12 @@ impl<'a> Parser<'a> {
                 AxiomKind::SubClassOf(a, b)
             }
             v::OWL_EQUIVALENT_CLASS => {
-                if let Term::NamedNode(sn) = &s
+                if let TermRef::NamedNode(sn) = s
                     && self.typing.is(sn.as_str(), EntityKind::Datatype)
                 {
-                    let r = self.data_range(&o)?;
+                    let r = self.data_range(o)?;
                     ts.extend(r.triples);
-                    AxiomKind::DatatypeDefinition(Datatype(sn.clone()), r.value)
+                    AxiomKind::DatatypeDefinition(Datatype(sn.into_owned()), r.value)
                 } else {
                     // `x owl:equivalentClass x` is EquivalentClasses(x x), whose
                     // operand set has one member
@@ -2724,14 +2825,16 @@ impl<'a> Parser<'a> {
                 AxiomKind::DisjointClasses([a, b].into())
             }
             v::OWL_DISJOINT_UNION_OF => {
-                let Term::NamedNode(c) = &s else { return None };
+                let TermRef::NamedNode(c) = s else {
+                    return None;
+                };
                 if !self.typing.is(c.as_str(), EntityKind::Class) {
                     return None;
                 }
-                let list = self.list(&o)?;
+                let list = self.list(o)?;
                 ts.extend(list.triples);
                 let mut items = Vec::with_capacity(list.value.len());
-                for item in &list.value {
+                for item in list.value {
                     let ce = self.class_expression(item)?;
                     ts.extend(ce.triples);
                     items.push(ce.value);
@@ -2739,37 +2842,37 @@ impl<'a> Parser<'a> {
                 if items.len() < 2 {
                     return None;
                 }
-                AxiomKind::DisjointUnion(Class(c.clone()), items.into())
+                AxiomKind::DisjointUnion(Class(c.into_owned()), items.into())
             }
             v::RDFS_SUB_PROPERTY_OF => {
-                if let (Some(a), Some(b)) = (self.ope(&s), self.ope(&o)) {
+                if let (Some(a), Some(b)) = (self.ope(s), self.ope(o)) {
                     ts.extend(a.triples);
                     ts.extend(b.triples);
                     AxiomKind::SubObjectPropertyOf(
                         SubObjectPropertyExpression::Expression(a.value),
                         b.value,
                     )
-                } else if let (Some(a), Some(b)) = (self.dpe(&s), self.dpe(&o)) {
+                } else if let (Some(a), Some(b)) = (self.dpe(s), self.dpe(o)) {
                     AxiomKind::SubDataPropertyOf(a, b)
-                } else if let (Term::NamedNode(a), Term::NamedNode(b)) = (&s, &o)
+                } else if let (TermRef::NamedNode(a), TermRef::NamedNode(b)) = (s, o)
                     && self.is_ap(a.as_str())
                     && self.is_ap(b.as_str())
                 {
                     AxiomKind::SubAnnotationPropertyOf(
-                        AnnotationProperty(a.clone()),
-                        AnnotationProperty(b.clone()),
+                        AnnotationProperty(a.into_owned()),
+                        AnnotationProperty(b.into_owned()),
                     )
                 } else {
                     return None;
                 }
             }
             v::OWL_PROPERTY_CHAIN_AXIOM => {
-                let sup = self.ope(&s)?;
+                let sup = self.ope(s)?;
                 ts.extend(sup.triples);
-                let list = self.list(&o)?;
+                let list = self.list(o)?;
                 ts.extend(list.triples);
                 let mut chain = Vec::new();
-                for item in &list.value {
+                for item in list.value {
                     let e = self.ope(item)?;
                     ts.extend(e.triples);
                     chain.push(e.value);
@@ -2781,7 +2884,7 @@ impl<'a> Parser<'a> {
             }
             v::OWL_EQUIVALENT_PROPERTY | v::OWL_PROPERTY_DISJOINT_WITH => {
                 let eq = p == v::OWL_EQUIVALENT_PROPERTY;
-                if let (Some(a), Some(b)) = (self.ope(&s), self.ope(&o)) {
+                if let (Some(a), Some(b)) = (self.ope(s), self.ope(o)) {
                     ts.extend(a.triples);
                     ts.extend(b.triples);
                     if eq {
@@ -2791,7 +2894,7 @@ impl<'a> Parser<'a> {
                     } else {
                         AxiomKind::DisjointObjectProperties([a.value, b.value].into())
                     }
-                } else if let (Some(a), Some(b)) = (self.dpe(&s), self.dpe(&o)) {
+                } else if let (Some(a), Some(b)) = (self.dpe(s), self.dpe(o)) {
                     if eq {
                         AxiomKind::EquivalentDataProperties([a, b].into_iter().collect())
                     } else {
@@ -2803,8 +2906,8 @@ impl<'a> Parser<'a> {
             }
             v::RDFS_DOMAIN | v::RDFS_RANGE => {
                 let domain = p == v::RDFS_DOMAIN;
-                if let Some(a) = self.ope(&s) {
-                    let c = self.class_expression(&o)?;
+                if let Some(a) = self.ope(s) {
+                    let c = self.class_expression(o)?;
                     ts.extend(a.triples);
                     ts.extend(c.triples);
                     if domain {
@@ -2812,24 +2915,24 @@ impl<'a> Parser<'a> {
                     } else {
                         AxiomKind::ObjectPropertyRange(a.value, c.value)
                     }
-                } else if let Some(a) = self.dpe(&s) {
+                } else if let Some(a) = self.dpe(s) {
                     if domain {
-                        let c = self.class_expression(&o)?;
+                        let c = self.class_expression(o)?;
                         ts.extend(c.triples);
                         AxiomKind::DataPropertyDomain(a, c.value)
                     } else {
-                        let r = self.data_range(&o)?;
+                        let r = self.data_range(o)?;
                         ts.extend(r.triples);
                         AxiomKind::DataPropertyRange(a, r.value)
                     }
-                } else if let (Term::NamedNode(a), Term::NamedNode(u)) = (&s, &o)
+                } else if let (TermRef::NamedNode(a), TermRef::NamedNode(u)) = (s, o)
                     && self.is_ap(a.as_str())
                 {
-                    let ap = AnnotationProperty(a.clone());
+                    let ap = AnnotationProperty(a.into_owned());
                     if domain {
-                        AxiomKind::AnnotationPropertyDomain(ap, u.clone())
+                        AxiomKind::AnnotationPropertyDomain(ap, u.into_owned())
                     } else {
-                        AxiomKind::AnnotationPropertyRange(ap, u.clone())
+                        AxiomKind::AnnotationPropertyRange(ap, u.into_owned())
                     }
                 } else {
                     return None;
@@ -2837,22 +2940,22 @@ impl<'a> Parser<'a> {
             }
             v::OWL_INVERSE_OF => {
                 // a blank subject is an inverse expression, read with its user
-                if matches!(s, Term::BlankNode(_)) {
+                if matches!(s, TermRef::BlankNode(_)) {
                     return None;
                 }
-                let a = self.ope(&s)?;
-                let b = self.ope(&o)?;
+                let a = self.ope(s)?;
+                let b = self.ope(o)?;
                 ts.extend(a.triples);
                 ts.extend(b.triples);
                 AxiomKind::InverseObjectProperties(a.value, b.value)
             }
             v::OWL_HAS_KEY => {
-                let c = self.class_expression(&s)?;
+                let c = self.class_expression(s)?;
                 ts.extend(c.triples);
-                let list = self.list(&o)?;
+                let list = self.list(o)?;
                 ts.extend(list.triples);
                 let (mut ops, mut dps) = (BTreeSet::new(), BTreeSet::new());
-                for item in &list.value {
+                for item in list.value {
                     if let Some(e) = self.ope(item) {
                         ts.extend(e.triples);
                         ops.insert(e.value);
@@ -2869,8 +2972,8 @@ impl<'a> Parser<'a> {
                 if self.terms {
                     return None;
                 }
-                let a = self.individual(&s)?;
-                let b = self.individual(&o)?;
+                let a = self.individual(s)?;
+                let b = self.individual(o)?;
                 if p == v::OWL_SAME_AS {
                     AxiomKind::SameIndividual([a, b].into_iter().collect())
                 } else {
@@ -2879,21 +2982,23 @@ impl<'a> Parser<'a> {
             }
             v::OWL_COMPLEMENT_OF | v::OWL_UNION_OF | v::OWL_INTERSECTION_OF | v::OWL_ONE_OF => {
                 // Table 18: OWL 1 class definitions on a named class
-                let Term::NamedNode(c) = &s else { return None };
+                let TermRef::NamedNode(c) = s else {
+                    return None;
+                };
                 if !self.typing.is(c.as_str(), EntityKind::Class) {
                     return None;
                 }
                 let e = match p {
                     v::OWL_COMPLEMENT_OF => {
-                        let ce = self.class_expression(&o)?;
+                        let ce = self.class_expression(o)?;
                         ts.extend(ce.triples);
                         ClassExpression::ObjectComplementOf(Box::new(ce.value))
                     }
                     v::OWL_ONE_OF => {
-                        let list = self.list(&o)?;
+                        let list = self.list(o)?;
                         ts.extend(list.triples);
                         let mut set = BTreeSet::new();
-                        for item in &list.value {
+                        for item in list.value {
                             set.insert(self.individual(item)?);
                         }
                         if set.is_empty() {
@@ -2903,10 +3008,10 @@ impl<'a> Parser<'a> {
                         }
                     }
                     _ => {
-                        let list = self.list(&o)?;
+                        let list = self.list(o)?;
                         ts.extend(list.triples);
                         let mut set = BTreeSet::new();
-                        for item in &list.value {
+                        for item in list.value {
                             let ce = self.class_expression(item)?;
                             ts.extend(ce.triples);
                             set.insert(ce.value);
@@ -2921,7 +3026,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                 };
-                let cls = ClassExpression::Class(Class(c.clone()));
+                let cls = ClassExpression::Class(Class(c.into_owned()));
                 if cls == e {
                     // `C owl:intersectionOf ( C )` says nothing, which loses nothing
                     if self.terms {
@@ -2941,9 +3046,9 @@ impl<'a> Parser<'a> {
                     if !annotated {
                         return None;
                     }
-                    let subject = match &s {
-                        Term::NamedNode(n) => AnnotationSubject::Iri(n.clone()),
-                        Term::BlankNode(b) => {
+                    let subject = match s {
+                        TermRef::NamedNode(n) => AnnotationSubject::Iri(n.into_owned()),
+                        TermRef::BlankNode(b) => {
                             AnnotationSubject::Anonymous(AnonymousIndividual::new(b.as_str()))
                         }
                         _ => return None,
@@ -2952,7 +3057,7 @@ impl<'a> Parser<'a> {
                         AxiomKind::AnnotationAssertion(
                             AnnotationProperty(iri(p)),
                             subject,
-                            annotation_value(&o)?,
+                            annotation_value(o)?,
                         ),
                         ts,
                     ));
@@ -2962,20 +3067,22 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 if self.typing.is(p, EntityKind::ObjectProperty) {
-                    if matches!(o, Term::Literal(_)) {
+                    if matches!(o, TermRef::Literal(_)) {
                         return None;
                     }
                     AxiomKind::ObjectPropertyAssertion(
                         ObjectPropertyExpression::Property(ObjectProperty(iri(p))),
-                        self.individual(&s)?,
-                        self.individual(&o)?,
+                        self.individual(s)?,
+                        self.individual(o)?,
                     )
                 } else if self.typing.is(p, EntityKind::DataProperty) {
-                    let Term::Literal(l) = &o else { return None };
+                    let TermRef::Literal(l) = o else {
+                        return None;
+                    };
                     AxiomKind::DataPropertyAssertion(
                         DataProperty(iri(p)),
-                        self.individual(&s)?,
-                        Literal(l.clone()),
+                        self.individual(s)?,
+                        Literal(l.into_owned()),
                     )
                 } else {
                     return None;
@@ -2987,13 +3094,16 @@ impl<'a> Parser<'a> {
 
     /// The axiom of an `rdf:type` triple.
     fn type_axiom(&mut self, i: usize) -> Option<(AxiomKind, Vec<usize>)> {
-        let tr = &self.t[i];
-        let s = term_of(&tr.subject);
-        let o = tr.object.clone();
+        let tr = &self.idx.t[i];
+        let s = term_ref_of(tr.subject.as_ref());
+        let o = tr.object.as_ref();
         let mut ts = vec![i];
-        if let Term::NamedNode(ty) = &o {
-            if let (Some(k), Term::NamedNode(sn)) = (EntityKind::of_rdf_type(ty.as_str()), &s) {
-                return Some((AxiomKind::Declaration(Entity::of_kind(k, sn.clone())), ts));
+        if let TermRef::NamedNode(ty) = o {
+            if let (Some(k), TermRef::NamedNode(sn)) = (EntityKind::of_rdf_type(ty.as_str()), s) {
+                return Some((
+                    AxiomKind::Declaration(Entity::of_kind(k, sn.into_owned())),
+                    ts,
+                ));
             }
             let ope_axiom = |e: ObjectPropertyExpression| -> Option<AxiomKind> {
                 Some(match ty.as_str() {
@@ -3011,10 +3121,12 @@ impl<'a> Parser<'a> {
             };
             match ty.as_str() {
                 v::OWL_ONTOLOGY_PROPERTY => {
-                    let Term::NamedNode(sn) = &s else { return None };
+                    let TermRef::NamedNode(sn) = s else {
+                        return None;
+                    };
                     return Some((
                         AxiomKind::Declaration(Entity::AnnotationProperty(AnnotationProperty(
-                            sn.clone(),
+                            sn.into_owned(),
                         ))),
                         ts,
                     ));
@@ -3026,17 +3138,17 @@ impl<'a> Parser<'a> {
                 | v::OWL_SYMMETRIC_PROPERTY
                 | v::OWL_ASYMMETRIC_PROPERTY
                 | v::OWL_TRANSITIVE_PROPERTY => {
-                    if let Some(e) = self.ope(&s) {
+                    if let Some(e) = self.ope(s) {
                         ts.extend(e.triples);
                         return ope_axiom(e.value).map(|k| (k, ts));
                     }
                     if ty.as_str() == v::OWL_FUNCTIONAL_PROPERTY
-                        && let Some(d) = self.dpe(&s)
+                        && let Some(d) = self.dpe(s)
                     {
                         return Some((AxiomKind::FunctionalDataProperty(d), ts));
                     }
                     // an undeclared property: lenient mode reads it as an object property
-                    if let Term::NamedNode(sn) = &s
+                    if let TermRef::NamedNode(sn) = s
                         && !self.strict
                         && self.typing.kinds(sn.as_str()).property().is_none()
                         && self.typing.infer(sn.as_str(), EntityKind::ObjectProperty)
@@ -3049,17 +3161,19 @@ impl<'a> Parser<'a> {
                             ),
                             vec![i],
                         );
-                        let e = ObjectPropertyExpression::Property(ObjectProperty(sn.clone()));
+                        let e = ObjectPropertyExpression::Property(ObjectProperty(sn.into_owned()));
                         return ope_axiom(e).map(|k| (k, ts));
                     }
                     return None;
                 }
                 v::OWL_DEPRECATED_CLASS | v::OWL_DEPRECATED_PROPERTY => {
-                    let Term::NamedNode(sn) = &s else { return None };
+                    let TermRef::NamedNode(sn) = s else {
+                        return None;
+                    };
                     return Some((
                         AxiomKind::AnnotationAssertion(
                             AnnotationProperty::new(v::OWL_DEPRECATED),
-                            AnnotationSubject::Iri(sn.clone()),
+                            AnnotationSubject::Iri(sn.into_owned()),
                             AnnotationValue::Literal(Literal::typed("true", v::XSD_BOOLEAN)),
                         ),
                         ts,
@@ -3067,7 +3181,9 @@ impl<'a> Parser<'a> {
                 }
                 v::RDFS_CLASS => {
                     // OWL 1 RDFS-style class declarations, read as classes in lenient mode
-                    let Term::NamedNode(sn) = &s else { return None };
+                    let TermRef::NamedNode(sn) = s else {
+                        return None;
+                    };
                     if self.strict {
                         return None;
                     }
@@ -3080,7 +3196,10 @@ impl<'a> Parser<'a> {
                         ),
                         vec![i],
                     );
-                    return Some((AxiomKind::Declaration(Entity::Class(Class(sn.clone()))), ts));
+                    return Some((
+                        AxiomKind::Declaration(Entity::Class(Class(sn.into_owned()))),
+                        ts,
+                    ));
                 }
                 t if v::STRUCTURAL_TYPES.contains(&t) => return None,
                 _ => {}
@@ -3091,45 +3210,48 @@ impl<'a> Parser<'a> {
             return None;
         }
         // a structure node is not an individual
-        if let Term::BlankNode(b) = &s
-            && (self.rind.contains(b) || !self.sp(&b.clone().into(), v::RDF_FIRST).is_empty())
+        if let TermRef::BlankNode(b) = s
+            && (self.rind.contains(&b) || self.idx.has_sp(KeyRef::BlankNode(b), v::RDF_FIRST))
         {
             return None;
         }
-        let c = self.class_expression(&o)?;
+        let c = self.class_expression(o)?;
         ts.extend(c.triples);
-        Some((AxiomKind::ClassAssertion(c.value, self.individual(&s)?), ts))
+        Some((AxiomKind::ClassAssertion(c.value, self.individual(s)?), ts))
     }
 
     /// Table 17: axioms reified with `owl:Axiom`.
     fn annotated_axioms(&mut self) {
-        let mut nodes: Vec<(usize, BlankNode)> = Vec::new();
-        for i in self.pred(v::RDF_TYPE) {
-            let tr = &self.t[i];
+        let mut nodes: Vec<(usize, BlankNodeRef<'a>)> = Vec::new();
+        for &i in self.idx.pred(v::RDF_TYPE) {
+            let tr = &self.idx.t[i];
             if let (NamedOrBlankNode::BlankNode(b), Term::NamedNode(o)) = (&tr.subject, &tr.object)
                 && o.as_str() == v::OWL_AXIOM
             {
-                nodes.push((i, b.clone()));
+                nodes.push((i, b.as_ref()));
             }
         }
         for (ti, x) in nodes {
             if self.refused.get() {
                 return;
             }
-            let xk: Key = x.clone().into();
+            let xk = KeyRef::BlankNode(x);
             let (Some((si, s)), Some((pi, Term::NamedNode(p))), Some((oi, o))) = (
-                self.one(&xk, v::OWL_ANNOTATED_SOURCE),
-                self.one(&xk, v::OWL_ANNOTATED_PROPERTY),
-                self.one(&xk, v::OWL_ANNOTATED_TARGET),
+                self.idx.one(xk, v::OWL_ANNOTATED_SOURCE),
+                self.idx.one(xk, v::OWL_ANNOTATED_PROPERTY),
+                self.idx.one(xk, v::OWL_ANNOTATED_TARGET),
             ) else {
                 continue;
             };
-            let Some(sk) = key_of(s) else { continue };
+            let Some(sk) = key_ref_of(s.as_ref()) else {
+                continue;
+            };
             let main = self
-                .about(&sk)
+                .idx
+                .about(sk)
                 .iter()
                 .copied()
-                .find(|j| self.t[*j].predicate == *p && self.t[*j].object == *o);
+                .find(|j| self.idx.t[*j].predicate == *p && self.idx.t[*j].object == *o);
             let Some(m) = main else {
                 self.warn(
                     "missing-main",
@@ -3147,7 +3269,7 @@ impl<'a> Parser<'a> {
             let Some((kind, mut ts)) = self.axiom_of_main(m, true) else {
                 continue;
             };
-            let (anns, ats) = self.take_annotations(&xk);
+            let (anns, ats) = self.take_annotations(xk);
             ts.extend([ti, si, pi, oi]);
             ts.extend(ats);
             self.annotated_main.insert(m);
@@ -3160,9 +3282,9 @@ impl<'a> Parser<'a> {
     /// `owl:AllDisjointProperties`, `owl:AllDifferent` and
     /// `owl:NegativePropertyAssertion`.
     fn blank_axioms(&mut self) {
-        let mut nodes: Vec<(usize, BlankNode, String)> = Vec::new();
-        for i in self.pred(v::RDF_TYPE) {
-            let tr = &self.t[i];
+        let mut nodes: Vec<(usize, BlankNodeRef<'a>, &'a str)> = Vec::new();
+        for &i in self.idx.pred(v::RDF_TYPE) {
+            let tr = &self.idx.t[i];
             if let (NamedOrBlankNode::BlankNode(b), Term::NamedNode(o)) = (&tr.subject, &tr.object)
                 && matches!(
                     o.as_str(),
@@ -3172,7 +3294,7 @@ impl<'a> Parser<'a> {
                         | v::OWL_NEGATIVE_PROPERTY_ASSERTION
                 )
             {
-                nodes.push((i, b.clone(), o.as_str().to_string()));
+                nodes.push((i, b.as_ref(), o.as_str()));
             }
         }
         for (ti, x, ty) in nodes {
@@ -3184,23 +3306,23 @@ impl<'a> Parser<'a> {
             }
             if self.terms
                 && matches!(
-                    ty.as_str(),
+                    ty,
                     v::OWL_ALL_DIFFERENT | v::OWL_NEGATIVE_PROPERTY_ASSERTION
                 )
             {
                 continue;
             }
-            let xk: Key = x.clone().into();
+            let xk = KeyRef::BlankNode(x);
             let parsed = if ty == v::OWL_NEGATIVE_PROPERTY_ASSERTION {
-                self.negative_assertion(&xk)
+                self.negative_assertion(xk)
             } else {
-                self.members_axiom(&xk, &ty)
+                self.members_axiom(xk, ty)
             };
             let Some((kind, mut ts)) = parsed else {
                 continue;
             };
             ts.push(ti);
-            let (anns, ats) = self.take_annotations(&xk);
+            let (anns, ats) = self.take_annotations(xk);
             ts.extend(ats);
             // the node's type triple is the root of the axiom, which has no main triple
             self.account(ti, &kind);
@@ -3208,13 +3330,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn members_axiom(&mut self, x: &Key, ty: &str) -> Option<(AxiomKind, Vec<usize>)> {
-        let (mi, l) = match self.one(x, v::OWL_MEMBERS) {
+    fn members_axiom(&mut self, x: KeyRef<'a>, ty: &str) -> Option<(AxiomKind, Vec<usize>)> {
+        let (mi, l) = match self.idx.one(x, v::OWL_MEMBERS) {
             Some(m) => m,
-            None if ty == v::OWL_ALL_DIFFERENT => self.one(x, v::OWL_DISTINCT_MEMBERS)?,
+            None if ty == v::OWL_ALL_DIFFERENT => self.idx.one(x, v::OWL_DISTINCT_MEMBERS)?,
             None => return None,
         };
-        let list = self.list(&l.clone())?;
+        let list = self.list(l.as_ref())?;
         if list.value.len() < 2 {
             return None;
         }
@@ -3223,7 +3345,7 @@ impl<'a> Parser<'a> {
         let kind = match ty {
             v::OWL_ALL_DISJOINT_CLASSES => {
                 let mut items = Vec::with_capacity(list.value.len());
-                for item in &list.value {
+                for item in list.value {
                     let c = self.class_expression(item)?;
                     ts.extend(c.triples);
                     items.push(c.value);
@@ -3233,7 +3355,7 @@ impl<'a> Parser<'a> {
             v::OWL_ALL_DISJOINT_PROPERTIES => {
                 let mut ops = Vec::with_capacity(list.value.len());
                 let mut opts = Vec::new();
-                for item in &list.value {
+                for &item in &list.value {
                     match self.ope(item) {
                         Some(e) => {
                             opts.extend(e.triples);
@@ -3247,7 +3369,7 @@ impl<'a> Parser<'a> {
                     AxiomKind::DisjointObjectProperties(ops.into())
                 } else {
                     let mut dps = Vec::with_capacity(list.value.len());
-                    for item in &list.value {
+                    for item in list.value {
                         dps.push(self.dpe(item)?);
                     }
                     AxiomKind::DisjointDataProperties(dps.into())
@@ -3255,7 +3377,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let mut items = Vec::with_capacity(list.value.len());
-                for item in &list.value {
+                for item in list.value {
                     items.push(self.individual(item)?);
                 }
                 AxiomKind::DifferentIndividuals(items.into())
@@ -3264,49 +3386,46 @@ impl<'a> Parser<'a> {
         Some((kind, ts))
     }
 
-    fn negative_assertion(&mut self, x: &Key) -> Option<(AxiomKind, Vec<usize>)> {
-        let (si, s) = self.one(x, v::OWL_SOURCE_INDIVIDUAL)?;
-        let (pi, p) = self.one(x, v::OWL_ASSERTION_PROPERTY)?;
-        let (s, p) = (s.clone(), p.clone());
-        let source = self.individual(&s)?;
+    fn negative_assertion(&mut self, x: KeyRef<'a>) -> Option<(AxiomKind, Vec<usize>)> {
+        let (si, s) = self.idx.one(x, v::OWL_SOURCE_INDIVIDUAL)?;
+        let (pi, p) = self.idx.one(x, v::OWL_ASSERTION_PROPERTY)?;
+        let source = self.individual(s.as_ref())?;
         let mut ts = vec![si, pi];
-        if let Some((oi, o)) = self.one(x, v::OWL_TARGET_INDIVIDUAL) {
-            if self.one(x, v::OWL_TARGET_VALUE).is_some() {
+        if let Some((oi, o)) = self.idx.one(x, v::OWL_TARGET_INDIVIDUAL) {
+            if self.idx.one(x, v::OWL_TARGET_VALUE).is_some() {
                 return None;
             }
-            let o = o.clone();
-            let e = self.ope(&p)?;
+            let e = self.ope(p.as_ref())?;
             ts.push(oi);
             ts.extend(e.triples);
-            let target = self.individual(&o)?;
+            let target = self.individual(o.as_ref())?;
             return Some((
                 AxiomKind::NegativeObjectPropertyAssertion(e.value, source, target),
                 ts,
             ));
         }
-        let (oi, o) = self.one(x, v::OWL_TARGET_VALUE)?;
+        let (oi, o) = self.idx.one(x, v::OWL_TARGET_VALUE)?;
         let Term::Literal(l) = o else { return None };
-        let l = l.clone();
-        let d = self.dpe(&p)?;
+        let d = self.dpe(p.as_ref())?;
         ts.push(oi);
         Some((
-            AxiomKind::NegativeDataPropertyAssertion(d, source, Literal(l)),
+            AxiomKind::NegativeDataPropertyAssertion(d, source, Literal(l.clone())),
             ts,
         ))
     }
 
     /// Table 16 for the triples left.
     fn plain_axioms(&mut self) {
-        for i in 0..self.t.len() {
+        for i in 0..self.idx.t.len() {
             if self.refused.get() {
                 return;
             }
             if self.used[i] {
                 continue;
             }
-            let tr = &self.t[i];
+            let tr = &self.idx.t[i];
             if let NamedOrBlankNode::BlankNode(b) = &tr.subject
-                && self.rind.contains(b)
+                && self.rind.contains(&b.as_ref())
             {
                 continue;
             }
@@ -3322,8 +3441,9 @@ impl<'a> Parser<'a> {
 
     /// The annotation assertions of the nodes outside RIND (Table 17's last step).
     fn annotation_assertions(&mut self) {
-        let mut subjects: Vec<Key> = self.ann_triples.keys().cloned().collect();
-        subjects.sort_by_cached_key(|k| k.to_string());
+        let mut subjects: Vec<KeyRef<'a>> = self.ann_triples.keys().copied().collect();
+        subjects.sort_unstable_by(|a, b| cmp_key_display(*a, *b));
+        let mut anns = Vec::new();
         for x in subjects {
             if self.refused.get() {
                 return;
@@ -3331,26 +3451,37 @@ impl<'a> Parser<'a> {
             if self.onodes.contains(&x) {
                 continue;
             }
-            if let NamedOrBlankNode::BlankNode(b) = &x
-                && self.rind.contains(b)
+            if let NamedOrBlankNodeRef::BlankNode(b) = x
+                && self.rind.contains(&b)
             {
                 continue;
             }
-            let subject = match &x {
-                NamedOrBlankNode::NamedNode(n) => AnnotationSubject::Iri(n.clone()),
-                NamedOrBlankNode::BlankNode(b) => {
+            anns.clear();
+            self.annotations_of_into(x, 0, &mut anns);
+            if anns.is_empty() {
+                continue;
+            }
+            let mut subject = Some(match x {
+                NamedOrBlankNodeRef::NamedNode(n) => AnnotationSubject::Iri(n.into_owned()),
+                NamedOrBlankNodeRef::BlankNode(b) => {
                     AnnotationSubject::Anonymous(AnonymousIndividual::new(b.as_str()))
                 }
-            };
-            for a in self.annotations_of(&x, 0) {
+            });
+            let mut iter = anns.drain(..).peekable();
+            while let Some(a) = iter.next() {
                 let Annotation {
                     property,
                     value,
                     annotations,
                 } = a.value;
                 let main = a.triples.first().copied();
+                let subj = if iter.peek().is_none() {
+                    subject.take().expect("subject")
+                } else {
+                    subject.as_ref().expect("subject").clone()
+                };
                 self.commit(
-                    AxiomKind::AnnotationAssertion(property, subject.clone(), value),
+                    AxiomKind::AnnotationAssertion(property, subj, value),
                     annotations,
                     a.triples,
                     main,
@@ -3361,8 +3492,8 @@ impl<'a> Parser<'a> {
 
     fn header_annotations(&mut self) {
         for n in 0..self.headers.len() {
-            let node = self.headers[n].1.clone();
-            let (anns, ts) = self.take_annotations(&node);
+            let node = self.headers[n].1;
+            let (anns, ts) = self.take_annotations(node);
             for i in ts {
                 self.used[i] = true;
             }
@@ -3378,5 +3509,7 @@ fn mentions(t: &Triple, iri: &str) -> bool {
         || matches!(&t.object, Term::NamedNode(o) if n(o))
 }
 
+#[cfg(test)]
+mod read_determinism_tests;
 #[cfg(test)]
 mod terminology_tests;
