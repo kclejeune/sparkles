@@ -21,8 +21,12 @@ use sparkles_core::sparql::pool::QueryPool;
 use sparkles_core::sparql::viewsvc::{PublishedBytes, ViewPatterns, ViewTable, ViewVersion};
 use sparkles_core::store::{ChangesOptions, Snapshot, Store};
 use sparkles_core::task::Control;
+use std::borrow::Cow;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
+
+/// Quads of a delta, borrowed from the shared delta or filtered into a copy.
+type Quads<'a> = Cow<'a, [[Id; 4]]>;
 
 /// The most net changes a pass applies; more are cheaper to evaluate from scratch.
 pub const MAX_PASS_CHANGES: usize = 1_000_000;
@@ -2164,20 +2168,26 @@ impl Circuit {
             self.managed_generation = new_gen;
             return Ok(out);
         }
-        let (added, removed): (Vec<[Id; 4]>, Vec<[Id; 4]>) = if vis.everything() {
-            (d.added.clone(), d.removed.clone())
+        // An unrestricted view reads the shared delta in place, so a view whose
+        // footprint the changes miss copies none of them.
+        let (added, removed): (Quads<'_>, Quads<'_>) = if vis.everything() {
+            (Cow::Borrowed(&d.added), Cow::Borrowed(&d.removed))
         } else {
             (
-                d.added
-                    .iter()
-                    .filter(|q| vis.visible(&eval_snap, q))
-                    .copied()
-                    .collect(),
-                d.removed
-                    .iter()
-                    .filter(|q| vis.visible(&eval_snap, q))
-                    .copied()
-                    .collect(),
+                Cow::Owned(
+                    d.added
+                        .iter()
+                        .filter(|q| vis.visible(&eval_snap, q))
+                        .copied()
+                        .collect(),
+                ),
+                Cow::Owned(
+                    d.removed
+                        .iter()
+                        .filter(|q| vis.visible(&eval_snap, q))
+                        .copied()
+                        .collect(),
+                ),
             )
         };
         if !self.resolved.as_ref().is_some_and(|r| r.current(&snap)) {
