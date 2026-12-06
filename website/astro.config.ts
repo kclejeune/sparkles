@@ -45,6 +45,10 @@ export default defineConfig({
   // Tailwind v4, which builds under Astro 7's Vite 8 bundler).
   vite: {
     plugins: [tailwindcss()],
+    // Mermaid's core and parser chunks are about 660 kB each. Pages load them
+    // through a dynamic import only when they contain a diagram, so they are
+    // allowed past Vite's 500 kB warning.
+    build: { chunkSizeWarningLimit: 700 },
   },
   // Hover-prefetch link targets so full-page navigations feel instant without
   // a client-side router.
