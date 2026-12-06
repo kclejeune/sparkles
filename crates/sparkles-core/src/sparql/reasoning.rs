@@ -99,12 +99,31 @@ pub enum LocalTerm {
     BNode,
 }
 
+/// A shared, store-stable cached demand overlay with an opaque hold handle that keeps
+/// the cache entry pinned while any query snapshot references its shared B+ tree nodes.
+#[derive(Clone)]
+pub struct SharedTable {
+    pub overlay: Arc<crate::store::SharedOverlay>,
+    pub hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for SharedTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedTable")
+            .field("overlay", &self.overlay)
+            .field("has_hold", &self.hold.is_some())
+            .finish()
+    }
+}
+
 /// The facts one call of [`ReasoningSession::derive`] added.
 #[derive(Clone, Debug, Default)]
 pub struct Derived {
     /// subject, predicate and object; an id tagged [`Tag::Local`] names a term of
     /// `locals` (here or in an earlier call of the same session)
     pub facts: Vec<[u64; 3]>,
+    /// store-stable cached demand overlays shared read-only with the table cache
+    pub shared: Vec<SharedTable>,
     /// the local terms first used by these facts
     pub locals: Vec<(u64, LocalTerm)>,
     /// none of the facts is in the snapshot's default graph, so the view needs no probe
@@ -555,7 +574,16 @@ impl Collect {
                     self.groups.push(patterns.clone());
                 }
             }
-            G::Path { path, .. } => self.path(path),
+            G::Path {
+                subject,
+                path,
+                object,
+            } => {
+                let both_const =
+                    matches!(subject, TermPattern::NamedNode(_) | TermPattern::Literal(_))
+                        && matches!(object, TermPattern::NamedNode(_) | TermPattern::Literal(_));
+                self.path(path, !both_const);
+            }
             G::Join { left, right }
             | G::Lateral { left, right }
             | G::Union { left, right }
@@ -626,14 +654,26 @@ impl Collect {
         }
     }
 
-    fn path(&mut self, p: &PropertyPathExpression) {
+    fn path(&mut self, p: &PropertyPathExpression, open_endpoints: bool) {
         use PropertyPathExpression as P;
         match p {
             P::NamedNode(n) => self.paths.push(Some(n.clone())),
-            P::Reverse(a) | P::ZeroOrMore(a) | P::OneOrMore(a) | P::ZeroOrOne(a) => self.path(a),
+            // A zero-length path (`*` or `?`) with an unbound endpoint enumerates every
+            // node in the active graph, so demand all intensional triples. Only a
+            // top-level `ZeroOrMore`/`ZeroOrOne` with constant subject and object avoids
+            // graph-node enumeration; nested combinators (`+`, `/`, `|`, `^`) evaluate
+            // inner sub-paths with fresh variables and therefore receive `true`.
+            P::ZeroOrMore(a) | P::ZeroOrOne(a) => {
+                if open_endpoints {
+                    self.paths.push(None);
+                } else {
+                    self.path(a, true);
+                }
+            }
+            P::Reverse(a) | P::OneOrMore(a) => self.path(a, true),
             P::Sequence(a, b) | P::Alternative(a, b) => {
-                self.path(a);
-                self.path(b);
+                self.path(a, true);
+                self.path(b, true);
             }
             P::NegatedPropertySet(_) => self.paths.push(None),
             #[allow(unreachable_patterns)]
@@ -1500,6 +1540,64 @@ struct Overlay {
     to_session: FxHashMap<Id, u64>,
     /// the memory charged for the overlay's facts, held while the query runs
     leases: Vec<super::query_memory::QueryMemoryLease>,
+    /// weak handles to `SharedOverlay`s already attached to `snap` (ABA-safe identity)
+    attached_overlays: Vec<std::sync::Weak<crate::store::SharedOverlay>>,
+}
+
+/// Query-ledger-backed [`crate::budgeted::Control`] for transient RDF-star vocabulary
+/// key decodes during overlay application. Keeps the live memory lease pinned across the
+/// decode until this guard drops and wires query cancellation/deadline into `read_limit`
+/// so contended delta-vocabulary lock waits stop promptly.
+struct OverlayLedgerControl<'a> {
+    ctx: &'a Ctx,
+    opts: crate::history::HistoryOptions,
+    held: std::cell::RefCell<Option<super::query_memory::QueryMemoryLease>>,
+}
+
+impl<'a> OverlayLedgerControl<'a> {
+    fn new(ctx: &'a Ctx) -> Self {
+        Self {
+            ctx,
+            opts: crate::history::HistoryOptions {
+                cancel: Some(ctx.cancel.clone()),
+                deadline: ctx.deadline,
+            },
+            held: std::cell::RefCell::new(None),
+        }
+    }
+}
+
+impl crate::budgeted::Control for OverlayLedgerControl<'_> {
+    const CHECKS: bool = true;
+    const ACCOUNTS: bool = true;
+
+    fn check(&self, bytes: u64) -> Result<()> {
+        self.ctx.check()?;
+        let mut slot = self.held.borrow_mut();
+        let current = slot.as_ref().map_or(0, |l| l.bytes);
+        if bytes > current {
+            let extra = self.ctx.output_lease(bytes - current)?;
+            if let Some(existing) = slot.as_mut() {
+                existing.merge(&mut Some(extra))?;
+            } else {
+                *slot = Some(extra);
+            }
+        }
+        Ok(())
+    }
+
+    fn remaining(&self) -> u64 {
+        self.ctx.memory_room()
+    }
+
+    fn read_limit(&self) -> crate::history::ReadLimit<'_> {
+        let room = self.ctx.memory_room();
+        crate::history::ReadLimit {
+            options: &self.opts,
+            memory: (room < u64::MAX / 2).then_some(room),
+            held: 0,
+        }
+    }
 }
 
 /// The bytes one derived quad holds in the overlay: a 32-byte key in each of the seven
@@ -1513,10 +1611,11 @@ impl Overlay {
             to_query: FxHashMap::default(),
             to_session: FxHashMap::default(),
             leases: Vec::new(),
+            attached_overlays: Vec::new(),
         }
     }
 
-    fn add(&mut self, ctx: &Ctx, d: Derived) -> Result<()> {
+    fn add(&mut self, ctx: &Ctx, mut d: Derived) -> Result<()> {
         for (id, t) in &d.locals {
             let q = match t {
                 LocalTerm::Key(k) => ctx.intern_key(k),
@@ -1524,6 +1623,72 @@ impl Overlay {
             };
             self.to_query.insert(*id, q);
             self.to_session.insert(q, *id);
+        }
+        if !d.shared.is_empty() {
+            // Attach the largest shared overlay first so an empty snapshot delta takes it
+            // in O(1) and only smaller overlays need to be merged.
+            if d.shared.len() > 1 {
+                d.shared
+                    .sort_unstable_by_key(|a| std::cmp::Reverse(a.overlay.len()));
+            }
+            for st in d.shared {
+                if st.overlay.is_empty() {
+                    continue;
+                }
+                if self.attached_overlays.iter().any(|w| {
+                    w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(&st.overlay))
+                }) {
+                    continue;
+                }
+                let effective_absent = d.absent_from_default && !self.snap.restored_base;
+                let pinned = if effective_absent
+                    && (self.snap.delta.is_empty()
+                        || self
+                            .snap
+                            .delta
+                            .inserts()
+                            .saturating_add(self.snap.delta.deletes())
+                            < st.overlay.len())
+                {
+                    st.overlay.delta_bytes()
+                } else {
+                    0
+                };
+                let mut lease = if pinned > 0 {
+                    Some(ctx.output_lease(pinned)?)
+                } else {
+                    ctx.check()?;
+                    None
+                };
+                let mut charged_cow = 0u64;
+                let mut charge = |cow_bytes: u64| -> Result<()> {
+                    if cow_bytes > charged_cow {
+                        let extra = ctx.output_lease(cow_bytes - charged_cow)?;
+                        if let Some(existing) = lease.as_mut() {
+                            existing.merge(&mut Some(extra))?;
+                        } else {
+                            lease = Some(extra);
+                        }
+                        charged_cow = cow_bytes;
+                    }
+                    Ok(())
+                };
+                let control = OverlayLedgerControl::new(ctx);
+                let mut check = || ctx.check();
+                let snap = self.snap.with_shared_overlay_with(
+                    &st.overlay,
+                    d.absent_from_default,
+                    st.hold,
+                    &control,
+                    &mut check,
+                    &mut charge,
+                )?;
+                if let Some(lease) = lease {
+                    self.leases.push(lease);
+                }
+                self.attached_overlays.push(Arc::downgrade(&st.overlay));
+                self.snap = Arc::new(snap);
+            }
         }
         if d.facts.is_empty() {
             return Ok(());
@@ -1560,8 +1725,11 @@ impl Overlay {
         drop(seen);
         let bytes = |n: usize| (n as u64).saturating_mul(OVERLAY_QUAD_BYTES);
         let mut lease = ctx.output_lease(bytes(upper))?;
+        let control = OverlayLedgerControl::new(ctx);
         let before = held.len();
-        let snap = self.snap.with_overlay(&quads, d.absent_from_default)?;
+        let snap = self
+            .snap
+            .with_overlay_with(&quads, d.absent_from_default, &control)?;
         let grown = snap.delta.ins[spo].len().saturating_sub(before);
         if grown < upper {
             drop(lease);

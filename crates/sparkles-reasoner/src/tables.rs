@@ -85,11 +85,26 @@ pub(crate) struct Table {
     pub chunks: Vec<Chunk>,
     /// the session's local ids of the facts' terms the store does not have, with keys
     pub keys: Vec<(u64, Vec<u8>)>,
+    /// Optional pre-indexed shared overlay for store-stable default-graph facts.
+    pub overlay: Option<Arc<sparkles_core::store::SharedOverlay>>,
+    /// Exact count of distinct facts matching the cached demand key, when known.
+    pub exact_count: Option<u64>,
 }
 
 impl Table {
     pub fn facts(&self) -> impl Iterator<Item = &[u64; 3]> {
         self.chunks.iter().flat_map(|c| c.iter())
+    }
+
+    /// Additional internal `Arc` reference to `chunk` held by `self.overlay.facts` when
+    /// it aliases `chunk`, so cache refcount accounting does not mistake the table's own
+    /// overlay handle for an external live reader.
+    fn overlay_chunk_ref(&self, chunk: &Chunk) -> usize {
+        usize::from(
+            self.overlay
+                .as_ref()
+                .is_some_and(|o| Arc::ptr_eq(&o.facts, chunk)),
+        )
     }
 
     /// Estimated retained heap directly owned by this `Arc<Table>`, excluding the payloads
@@ -100,10 +115,14 @@ impl Table {
             .iter()
             .map(|(_, k)| vec_bytes::<u8>(k.capacity()))
             .fold(0u64, u64::saturating_add);
+        let overlay_bytes = self.overlay.as_ref().map_or(0, |o| {
+            arc_box_bytes::<sparkles_core::store::SharedOverlay>().saturating_add(o.delta_bytes())
+        });
         arc_box_bytes::<Table>()
             .saturating_add(vec_bytes::<Chunk>(self.chunks.capacity()))
             .saturating_add(vec_bytes::<(u64, Vec<u8>)>(self.keys.capacity()))
             .saturating_add(key_bufs)
+            .saturating_add(overlay_bytes)
     }
 }
 
@@ -302,12 +321,13 @@ impl Inner {
         self.table_bytes = self.table_bytes.saturating_add(own);
         for chunk in &table.chunks {
             let cptr = Arc::as_ptr(chunk) as usize;
+            let refs = 1 + table.overlay_chunk_ref(chunk);
             if let Some(chold) = self.chunks.get_mut(&cptr) {
-                chold.refs += 1;
+                chold.refs += refs;
             } else {
                 self.evicted_chunks.forget(cptr);
                 let cb = chunk_bytes(chunk);
-                self.chunks.insert(cptr, SharedHold { refs: 1, bytes: cb });
+                self.chunks.insert(cptr, SharedHold { refs, bytes: cb });
                 self.chunk_bytes = self.chunk_bytes.saturating_add(cb);
             }
         }
@@ -330,12 +350,13 @@ impl Inner {
         for chunk in &table.chunks {
             let cptr = Arc::as_ptr(chunk) as usize;
             let hold = self.chunks.get_mut(&cptr).expect("retained chunk");
-            hold.refs -= 1;
+            let refs = 1 + table.overlay_chunk_ref(chunk);
+            hold.refs -= refs;
             if hold.refs == 0 {
                 let bytes = hold.bytes;
                 self.chunks.remove(&cptr);
                 self.chunk_bytes = self.chunk_bytes.saturating_sub(bytes);
-                if table_held || Arc::strong_count(chunk) > 1 {
+                if table_held || Arc::strong_count(chunk) > refs {
                     candidate_chunks.push((Arc::downgrade(chunk), bytes));
                 }
             }
@@ -412,7 +433,7 @@ impl Inner {
                 *footprint
                     .chunks
                     .get_mut(&(Arc::as_ptr(chunk) as usize))
-                    .expect("candidate chunk") += 1;
+                    .expect("candidate chunk") += 1 + table.overlay_chunk_ref(chunk);
             }
         }
         let mut victims = Vec::new();

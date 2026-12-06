@@ -421,6 +421,77 @@ impl<K, V> PMap<K, V> {
         self.len == 0
     }
 
+    /// Estimated retained heap bytes of every node and backing vector in this map
+    /// (including spare capacity and 16 bytes of allocator metadata per non-empty
+    /// heap allocation).
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        const ALLOC_META: u64 = 16;
+        let Some(root) = &self.root else {
+            return 0;
+        };
+        let mut total = 0u64;
+        let mut stack = vec![root.as_ref()];
+        while let Some(node) = stack.pop() {
+            total = total.saturating_add(node_header::<K, V>() as u64 + ALLOC_META);
+            match node {
+                Node::Leaf(v) => {
+                    if v.capacity() > 0 {
+                        total = total.saturating_add(
+                            (v.capacity() * size_of::<(K, V)>()) as u64 + ALLOC_META,
+                        );
+                    }
+                }
+                Node::Branch(b) => {
+                    if b.children.capacity() > 0 {
+                        total = total.saturating_add(
+                            (b.children.capacity() * size_of::<Arc<Node<K, V>>>()) as u64
+                                + ALLOC_META,
+                        );
+                    }
+                    if b.lasts.capacity() > 0 {
+                        total = total.saturating_add(
+                            (b.lasts.capacity() * size_of::<K>()) as u64 + ALLOC_META,
+                        );
+                    }
+                    for child in &b.children {
+                        stack.push(child.as_ref());
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// O(log P) upper bound on the bytes mutating `k` (insert or remove) can allocate
+    /// or copy (every node along the root-to-leaf path plus a split or rebalance sibling).
+    /// Returns 0 when `k` is already present, cannot be removed, and every node on its
+    /// path is exclusively owned (in-place update with no CoW copy, split, or rebalance).
+    pub(crate) fn mutation_cow_bound(&self, k: &K, may_remove: bool) -> u64
+    where
+        K: Ord,
+    {
+        let Some(mut node) = self.root.as_ref() else {
+            return node_bound::<K, V>() as u64;
+        };
+        let mut depth = 0u64;
+        let mut any_shared = false;
+        let present = loop {
+            depth += 1;
+            any_shared |= Arc::strong_count(node) != 1;
+            match node.as_ref() {
+                Node::Leaf(v) => break v.binary_search_by(|(x, _)| x.cmp(k)).is_ok(),
+                Node::Branch(b) => {
+                    let i = b.route(k);
+                    node = &b.children[i];
+                }
+            }
+        };
+        if present && !any_shared && !may_remove {
+            return 0;
+        }
+        (depth + 2).saturating_mul(node_bound::<K, V>() as u64)
+    }
+
     /// Whether `other` is this map or an unchanged clone of it: both are empty, or both
     /// share one root. A map changed after a clone has a copied root.
     pub fn same(&self, other: &Self) -> bool {

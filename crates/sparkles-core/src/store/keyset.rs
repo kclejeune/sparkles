@@ -373,6 +373,83 @@ impl KeySet {
         KeySet::default()
     }
 
+    /// Build a packed, immutable-friendly `KeySet` bottom-up from strictly ascending keys,
+    /// returning the set and its estimated retained heap bytes (including allocator metadata),
+    /// polling `check` every 4,096 keys for cancellation.
+    pub(crate) fn from_sorted_dedup_checked(
+        keys: &[Key],
+        check: &mut dyn FnMut() -> crate::error::Result<()>,
+    ) -> crate::error::Result<(KeySet, u64)> {
+        const ALLOC_META: u64 = 16;
+        check()?;
+        if keys.is_empty() {
+            return Ok((KeySet::new(), 0));
+        }
+        debug_assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        let mut bytes = 0u64;
+        let mut level: Vec<(Arc<Node>, Key, usize)> =
+            Vec::with_capacity(keys.len().div_ceil(LEAF_CAP));
+        for (ci, chunk) in keys.chunks(LEAF_CAP).enumerate() {
+            if ci.is_multiple_of(64) {
+                check()?;
+            }
+            let v = chunk.to_vec();
+            let last = *v.last().expect("non-empty chunk");
+            let count = v.len();
+            let node = Node::Leaf(v);
+            bytes = bytes
+                .saturating_add(owned_bytes(&node))
+                .saturating_add(2 * ALLOC_META);
+            level.push((Arc::new(node), last, count));
+        }
+        while level.len() > 1 {
+            check()?;
+            let mut next = Vec::with_capacity(level.len().div_ceil(BRANCH_CAP));
+            let mut iter = level.into_iter();
+            let mut bi = 0usize;
+            loop {
+                if bi.is_multiple_of(64) {
+                    check()?;
+                }
+                bi += 1;
+                let mut children = Vec::new();
+                let mut lasts = Vec::new();
+                let mut counts = Vec::new();
+                for (child, last, count) in iter.by_ref().take(BRANCH_CAP) {
+                    children.push(child);
+                    lasts.push(last);
+                    counts.push(count);
+                }
+                if children.is_empty() {
+                    break;
+                }
+                children.shrink_to_fit();
+                lasts.shrink_to_fit();
+                counts.shrink_to_fit();
+                let last = *lasts.last().expect("non-empty branch");
+                let total: usize = counts.iter().sum();
+                let node = Node::Branch(Branch {
+                    children,
+                    lasts,
+                    counts,
+                });
+                bytes = bytes
+                    .saturating_add(owned_bytes(&node))
+                    .saturating_add(4 * ALLOC_META);
+                next.push((Arc::new(node), last, total));
+            }
+            level = next;
+        }
+        let (root, _, len) = level.pop().expect("non-empty level");
+        Ok((
+            KeySet {
+                root: Some(root),
+                len,
+            },
+            bytes,
+        ))
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.len
@@ -518,6 +595,22 @@ impl KeySet {
             self.root = Some(Arc::new(root));
         }
         Some(())
+    }
+
+    /// [`insert_sharing`](Self::insert_sharing), adding to `meter` the bytes of every node
+    /// it copies or creates.
+    pub(crate) fn insert_sharing_metered(
+        &mut self,
+        k: Key,
+        n: usize,
+        meter: &mut u64,
+    ) -> Option<bool> {
+        let mut shares = None;
+        self.insert_at(k, n, &mut shares, meter)?;
+        Some(shares.unwrap_or_else(|| {
+            let prefix = &k[..n];
+            self.count_between(&pad(prefix, 0), &pad(prefix, u64::MAX)) > 1
+        }))
     }
 
     /// [`insert`](Self::insert), adding to `meter` the bytes of every node it copies or

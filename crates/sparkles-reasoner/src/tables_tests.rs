@@ -16,6 +16,8 @@ fn table(value: u64) -> Arc<Table> {
     Arc::new(Table {
         chunks: vec![Arc::new(vec![[value, 2, 3]])],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     })
 }
 
@@ -231,6 +233,8 @@ fn calibrated_estimator_matches_measured_heap_across_spare_capacity_keys_and_map
                 let t = Arc::new(Table {
                     chunks: Vec::new(),
                     keys: Vec::new(),
+                    overlay: None,
+                    exact_count: None,
                 });
                 let legacy = legacy_table_bytes(&t);
                 cache.put(
@@ -263,6 +267,8 @@ fn calibrated_estimator_matches_measured_heap_across_spare_capacity_keys_and_map
                 let t = Arc::new(Table {
                     chunks,
                     keys: local_keys,
+                    overlay: None,
+                    exact_count: None,
                 });
                 let legacy = legacy_table_bytes(&t);
                 cache.put(key("spare-vecs"), t);
@@ -290,14 +296,20 @@ fn calibrated_estimator_matches_measured_heap_across_spare_capacity_keys_and_map
                 let t1 = Arc::new(Table {
                     chunks: vec![c1.clone()],
                     keys: Vec::new(),
+                    overlay: None,
+                    exact_count: None,
                 });
                 let t2 = Arc::new(Table {
                     chunks: vec![c1.clone(), c2.clone()],
                     keys: Vec::new(),
+                    overlay: None,
+                    exact_count: None,
                 });
                 let t3 = Arc::new(Table {
                     chunks: vec![c1, c2, c3],
                     keys: Vec::new(),
+                    overlay: None,
+                    exact_count: None,
                 });
                 let legacy =
                     legacy_table_bytes(&t1) + legacy_table_bytes(&t2) + legacy_table_bytes(&t3);
@@ -313,6 +325,8 @@ fn calibrated_estimator_matches_measured_heap_across_spare_capacity_keys_and_map
                 let shared = Arc::new(Table {
                     chunks: vec![Arc::new(vec![[10, 20, 30]; 500])],
                     keys: vec![(1, b"http://example.org/local".to_vec())],
+                    overlay: None,
+                    exact_count: None,
                 });
                 let legacy = legacy_table_bytes(&shared) * 5;
                 for i in 0..5 {
@@ -362,6 +376,8 @@ fn tombstones_do_not_reduce_the_measured_map_allocation() {
     let shared = Arc::new(Table {
         chunks: Vec::new(),
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
     // Fill consecutive control slots, then evict interior entries. Hashbrown
     // leaves tombstones there because a full probe group spans each removal.
@@ -406,6 +422,8 @@ fn resize_shrinks_a_grown_caller_hold_map_before_evicting_again() {
         Arc::new(Table {
             chunks: Vec::new(),
             keys: Vec::new(),
+            overlay: None,
+            exact_count: None,
         })
     };
     let cache = Cache::new(1 << 20);
@@ -468,6 +486,8 @@ fn table_with_facts(facts: usize) -> Arc<Table> {
     Arc::new(Table {
         chunks: vec![Arc::new(vec![[1, 2, 3]; facts])],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     })
 }
 
@@ -491,6 +511,8 @@ fn rejected_reinsertion_preserves_evicted_table_and_shared_chunk_charges() {
     let shared = Arc::new(Table {
         chunks: vec![evicted.chunks[0].clone()],
         keys: vec![(1, vec![1; 512])],
+        overlay: None,
+        exact_count: None,
     });
     for (candidate_key, candidate) in [(padded_key, evicted.clone()), (key("shared-chunk"), shared)]
     {
@@ -567,6 +589,8 @@ fn admitting_a_shared_allocation_can_evict_the_previous_unborrowed_alias() {
             Arc::new(Table {
                 chunks,
                 keys: Vec::new(),
+                overlay: None,
+                exact_count: None,
             })
         };
         let cap = standalone_entry_bytes(&new_key, &candidate);
@@ -652,15 +676,21 @@ fn shared_chunks_deduplicate_and_retain_until_last_owner_evicts() {
     let t1 = Arc::new(Table {
         chunks: vec![big_chunk.clone()],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
     let t2 = Arc::new(Table {
         chunks: vec![big_chunk.clone(), small_chunk],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
     // Repeated chunk inside one table is also deduplicated.
     let t3 = Arc::new(Table {
         chunks: vec![big_chunk.clone(), big_chunk],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
 
     let cache = Cache::new(1 << 20);
@@ -728,14 +758,20 @@ fn eviction_prefers_unborrowed_entries_over_caller_held_tables() {
     let t_a = Arc::new(Table {
         chunks: vec![Arc::new(vec![[1, 2, 3]; 200])],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
     let t_b = Arc::new(Table {
         chunks: vec![Arc::new(vec![[4, 5, 6]; 200])],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
     let t_c = Arc::new(Table {
         chunks: vec![Arc::new(vec![[7, 8, 9]; 200])],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
 
     let cache = Cache::new(1 << 20);
@@ -766,10 +802,14 @@ fn caller_held_evicted_tables_reduce_eviction_allowance_until_dropped() {
     let large = Arc::new(Table {
         chunks: vec![Arc::new(vec![[1, 2, 3]; 500])], // ~12 KiB
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
     let medium = Arc::new(Table {
         chunks: vec![Arc::new(vec![[4, 5, 6]; 200])], // ~4.8 KiB
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
     let k_large = key("large");
     let k_med = key("medium");
@@ -811,6 +851,8 @@ fn caller_held_chunk_pin_and_key_replacement_stay_exact() {
     let t = Arc::new(Table {
         chunks: vec![shared_chunk.clone()],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
     let k_exact = key("rep");
     let cap = standalone_entry_bytes(&k_exact, &t);
@@ -858,10 +900,14 @@ fn reinserted_caller_held_table_is_not_double_counted_and_pinned_cache_is_not_th
     let t1 = Arc::new(Table {
         chunks: vec![Arc::new(vec![[1, 2, 3]; 300])],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
     let t2 = Arc::new(Table {
         chunks: vec![Arc::new(vec![[4, 5, 6]; 300])],
         keys: Vec::new(),
+        overlay: None,
+        exact_count: None,
     });
     let k1 = key("pinned-1");
     let k2 = key("pinned-2");
@@ -887,4 +933,66 @@ fn reinserted_caller_held_table_is_not_double_counted_and_pinned_cache_is_not_th
     assert_eq!(cache.snapshot().estimated_bytes, one_cap);
     assert_eq!(cache.inner.lock().caller_held_evicted_bytes(), 0);
     drop((t1, t2));
+}
+
+#[test]
+fn shared_overlay_tables_evict_normally_after_readers_drop() {
+    use sparkles_core::store::{SharedOverlay, Store, StoreOptions};
+
+    let store = Store::in_memory(StoreOptions::default());
+    let snap = store.snapshot();
+    let make_shared_table = |base: u64| {
+        let facts: Vec<[u64; 3]> = (0..128u64).map(|i| [base + i, 10, 20]).collect();
+        let chunk = Arc::new(facts);
+        let overlay = Arc::new(
+            SharedOverlay::from_sorted_pos_triples(&snap.generation, chunk.clone(), &mut || Ok(()))
+                .unwrap(),
+        );
+        // P2 #6: overlay delta_bytes must include the PMap leaf allocation (> 1 KiB)
+        // in addition to the 7 packed KeySets.
+        assert!(overlay.delta_bytes() > 7 * 128 * 32 + 512);
+        Arc::new(Table {
+            chunks: vec![chunk],
+            keys: Vec::new(),
+            overlay: Some(overlay),
+            exact_count: Some(128),
+        })
+    };
+
+    let t1 = make_shared_table(1_000);
+    let t2 = make_shared_table(2_000);
+    let t3 = make_shared_table(3_000);
+    let k1 = key("shared-1");
+    let k2 = key("shared-2");
+    let k3 = key("shared-3");
+    let one = standalone_entry_bytes(&k1, &t1);
+    let cache = Cache::new(one * 2 + 4096);
+
+    // Insert t1 and t2, then drop all external references so only the cache owns them.
+    cache.put(k1.clone(), t1);
+    cache.put(k2.clone(), t2);
+    assert_eq!(cache.snapshot().tables, 2);
+    {
+        let inner = cache.inner.lock();
+        assert!(
+            !inner.is_externally_held(&inner.map[&k1].table, None),
+            "unborrowed SharedOverlay table must not appear externally held"
+        );
+        assert!(
+            !inner.is_externally_held(&inner.map[&k2].table, None),
+            "unborrowed SharedOverlay table must not appear externally held"
+        );
+    }
+
+    // Inserting t3 must evict the LRU shared table (k1) and admit k3 normally.
+    cache.put(k3.clone(), t3);
+    assert!(
+        cache.get(&k1).is_none(),
+        "oldest unborrowed shared table should evict"
+    );
+    assert!(
+        cache.get(&k3).is_some(),
+        "new shared table should be admitted"
+    );
+    assert_eq!(cache.inner.lock().caller_held_evicted_bytes(), 0);
 }
