@@ -67,30 +67,99 @@ pub struct CacheFlags {
     pub service_cache_mb: Option<u64>,
     pub history_cache_mb: Option<u64>,
     #[cfg(feature = "reasoning")]
-    pub derived_table_cache_mb: u64,
+    pub derived_table_cache_mb: Option<u64>,
 }
 
-/// The cache sizes: each flag, else the profile's value.
-pub fn cache_sizes(cli: &CacheFlags) -> CacheSizes {
-    let p = cli.memory_profile.caches();
-    let mib = |flag: Option<u64>, profile: u64| flag.map_or(profile, |m| m << 20);
-    CacheSizes {
-        blocks: mib(cli.cache_mb, p.blocks),
-        results: mib(cli.result_cache_mb, p.results),
-        service: mib(cli.service_cache_mb, p.service),
-        history: mib(cli.history_cache_mb, p.history),
+/// The derived reasoning table cache of the `default` profile, in bytes.
+const DERIVED_TABLES_DEFAULT: u64 = 256 << 20;
+/// The derived reasoning table cache of the `small` profile, in bytes.
+const DERIVED_TABLES_SMALL: u64 = 64 << 20;
+
+/// The share of the process's memory that the `default` profile's caches may take
+/// together (one part in `CACHE_SHARE`). On a host or in a container with less memory
+/// than `CACHE_SHARE` times their built-in total (about 8.3 GiB), the caches that no
+/// flag sizes shrink in proportion, down to the `small` profile's sizes.
+const CACHE_SHARE: u64 = 4;
+
+/// The factor, as (numerator, denominator), that the `default` profile's caches are
+/// scaled by for a process with `available` bytes of memory: 1 when they fit in
+/// [`CACHE_SHARE`] of it, or when the memory is unknown.
+fn scale(profile: Profile, available: Option<u64>) -> (u64, u64) {
+    let Some(available) = available.filter(|_| profile == Profile::Default) else {
+        return (1, 1);
+    };
+    let c = CacheSizes::default();
+    let total = [
+        c.blocks,
+        c.results,
+        c.service,
+        c.history,
+        DERIVED_TABLES_DEFAULT,
+    ]
+    .into_iter()
+    .fold(0u64, u64::saturating_add);
+    let budget = available / CACHE_SHARE;
+    if budget >= total {
+        (1, 1)
+    } else {
+        (budget, total)
     }
 }
 
-/// The separate process-wide table cache, when query-time reasoning is built.
+/// `default` scaled by `factor`, rounded down to whole MiB, and no smaller than `floor`.
+fn scaled(default: u64, floor: u64, (num, den): (u64, u64)) -> u64 {
+    let v = (default as u128 * num as u128 / den.max(1) as u128) as u64;
+    ((v >> 20) << 20).max(floor)
+}
+
+/// The cache sizes: each flag, else the profile's value. The `default` profile's
+/// values shrink on a host with little memory (see [`CACHE_SHARE`]).
+pub fn cache_sizes(cli: &CacheFlags) -> CacheSizes {
+    cache_sizes_for(cli, available_memory())
+}
+
+/// [`cache_sizes`] for a process with `available` bytes of memory.
+pub fn cache_sizes_for(cli: &CacheFlags, available: Option<u64>) -> CacheSizes {
+    let p = cli.memory_profile.caches();
+    let small = CacheSizes::small();
+    let f = scale(cli.memory_profile, available);
+    let mib = |flag: Option<u64>, profile: u64, floor: u64| {
+        flag.map_or_else(|| scaled(profile, floor.min(profile), f), |m| m << 20)
+    };
+    CacheSizes {
+        blocks: mib(cli.cache_mb, p.blocks, small.blocks),
+        results: mib(cli.result_cache_mb, p.results, small.results),
+        service: mib(cli.service_cache_mb, p.service, small.service),
+        history: mib(cli.history_cache_mb, p.history, small.history),
+    }
+}
+
+/// The separate process-wide table cache, when query-time reasoning is built: the flag,
+/// else the profile's size (256 MiB, `small`: 64 MiB), which the `default` profile
+/// shrinks on a host with little memory as it does the other caches.
 pub fn derived_table_cache_bytes(cli: &CacheFlags) -> u64 {
+    derived_table_cache_bytes_for(cli, available_memory())
+}
+
+/// [`derived_table_cache_bytes`] for a process with `available` bytes of memory.
+pub fn derived_table_cache_bytes_for(cli: &CacheFlags, available: Option<u64>) -> u64 {
     #[cfg(feature = "reasoning")]
     {
-        cli.derived_table_cache_mb << 20
+        if let Some(mb) = cli.derived_table_cache_mb {
+            return mb << 20;
+        }
+        match cli.memory_profile {
+            Profile::Small => DERIVED_TABLES_SMALL,
+            Profile::Default => scaled(
+                DERIVED_TABLES_DEFAULT,
+                DERIVED_TABLES_SMALL,
+                scale(Profile::Default, available),
+            ),
+        }
     }
     #[cfg(not(feature = "reasoning"))]
     {
-        let _ = cli;
+        let _ = (cli, available, DERIVED_TABLES_DEFAULT, DERIVED_TABLES_SMALL);
         0
     }
 }
@@ -735,6 +804,67 @@ pub fn render_prometheus(st: &AppState, o: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_caches_shrink_on_small_hosts_only() {
+        let flags = CacheFlags::default();
+        // plenty of memory, or none known: the built-in sizes
+        assert_eq!(
+            cache_sizes_for(&flags, Some(64 << 30)),
+            CacheSizes::default()
+        );
+        assert_eq!(cache_sizes_for(&flags, None), CacheSizes::default());
+        // a 4 GiB container: a quarter of it for the caches, in proportion
+        let c = cache_sizes_for(&flags, Some(4 << 30));
+        let total = c.blocks + c.results + c.service + c.history;
+        assert!(total <= 1 << 30, "{c:?}");
+        assert_eq!(c.blocks, 496 << 20, "{c:?}");
+        assert!(c.blocks < CacheSizes::default().blocks && c.blocks > CacheSizes::small().blocks);
+        // a tiny one: never below the small profile
+        assert_eq!(
+            cache_sizes_for(&flags, Some(256 << 20)),
+            CacheSizes::small()
+        );
+        // a flag wins over the scaling, and the small profile is fixed
+        let flagged = CacheFlags {
+            cache_mb: Some(2048),
+            ..CacheFlags::default()
+        };
+        assert_eq!(cache_sizes_for(&flagged, Some(1 << 30)).blocks, 2048 << 20);
+        let small = CacheFlags {
+            memory_profile: Profile::Small,
+            ..CacheFlags::default()
+        };
+        assert_eq!(cache_sizes_for(&small, Some(64 << 30)), CacheSizes::small());
+    }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn derived_table_cache_follows_the_profile() {
+        let flags = CacheFlags::default();
+        assert_eq!(
+            derived_table_cache_bytes_for(&flags, Some(64 << 30)),
+            256 << 20
+        );
+        assert_eq!(
+            derived_table_cache_bytes_for(&flags, Some(256 << 20)),
+            64 << 20
+        );
+        let small = CacheFlags {
+            memory_profile: Profile::Small,
+            ..CacheFlags::default()
+        };
+        assert_eq!(
+            derived_table_cache_bytes_for(&small, Some(64 << 30)),
+            64 << 20
+        );
+        let flagged = CacheFlags {
+            memory_profile: Profile::Small,
+            derived_table_cache_mb: Some(0),
+            ..CacheFlags::default()
+        };
+        assert_eq!(derived_table_cache_bytes_for(&flagged, None), 0);
+    }
 
     fn pooled_call_fixture() -> AppState {
         let options = sparkles::store::StoreOptions::default();

@@ -7317,6 +7317,7 @@
       "CreateDataset": {
         "properties": {
           "dbName": {
+            "description": "The dataset name (Fuseki's field). One of `dbName` and `name` is needed.",
             "pattern": "^[A-Za-z0-9_.-]+$",
             "type": "string"
           },
@@ -7341,6 +7342,11 @@
               }
             ]
           },
+          "name": {
+            "description": "The dataset name, as `dbName`. Both may be given only with the same value.",
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
           "text": {
             "description": "`true` for full-text search with the defaults, or a `TextConfig`.",
             "oneOf": [
@@ -7351,11 +7357,19 @@
                 "type": "object"
               }
             ]
+          },
+          "type": {
+            "default": "persistent",
+            "description": "The kind of dataset, as `dbType`. Both may be given only with the same value.",
+            "enum": [
+              "persistent",
+              "mem",
+              "tdb2",
+              "tdb"
+            ],
+            "type": "string"
           }
         },
-        "required": [
-          "dbName"
-        ],
         "type": "object"
       },
       "CursorPlan": {
@@ -33304,7 +33318,7 @@
         "type": "object"
       },
       "VectorIndexConfig": {
-        "description": "A vector index's configuration.",
+        "description": "A vector index's configuration. Without a dimension, the index takes that of the loaded local embedding model it names, else that of the vectors its predicate already holds.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#vector-indexes"
         },
@@ -33453,8 +33467,7 @@
           }
         },
         "required": [
-          "predicate",
-          "dimension"
+          "predicate"
         ],
         "type": "object"
       },
@@ -39989,7 +40002,7 @@
         "x-sparkles-permission": "any caller"
       },
       "post": {
-        "description": "The form or JSON body has `dbName` and `dbType`, which may also be query parameters. A body in an RDF syntax is a Fuseki service description (an assembler).",
+        "description": "The form or JSON body has `dbName` and `dbType`, which may also be query parameters. `name` and `type` are accepted in their place. A body in an RDF syntax is a Fuseki service description (an assembler).",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
         },
@@ -40007,6 +40020,22 @@
             "description": "`persistent` (or `tdb2`, `tdb`) or `mem`.",
             "in": "query",
             "name": "dbType",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The dataset name, as `dbName`.",
+            "in": "query",
+            "name": "name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The kind of dataset, as `dbType`.",
+            "in": "query",
+            "name": "type",
             "schema": {
               "type": "string"
             }
@@ -40115,7 +40144,7 @@
     },
     "/$/datasets/{ds}": {
       "delete": {
-        "description": "Removes the dataset and its files.",
+        "description": "Removes the dataset and its files. A dataset that failed to open is unregistered instead, and its files are kept on the server for recovery, so that its name can be used again without a restart.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
         },

@@ -65,7 +65,7 @@ mod http {
 }
 
 use anyhow::{Result, bail};
-use clap::{CommandFactory, FromArgMatches};
+use clap::FromArgMatches;
 use cli::commands;
 use cli::common::{LogFormat, cache_flags, rejected_exit, store_opts};
 use sparkles::store::StoreOptions;
@@ -102,7 +102,7 @@ pub unsafe fn main() -> Result<ExitCode> {
 }
 
 fn run() -> Result<ExitCode> {
-    let mut command = Cli::command();
+    let mut command = cli::command();
     let mut matches = command.get_matches_mut();
     #[cfg(any(feature = "shacl", feature = "shex"))]
     let settings_server_explicit = {
@@ -271,8 +271,8 @@ fn run_command(
         #[cfg(feature = "fmt")]
         Cmd::Lsp(args) => lsp::run(args, sparkles::io::well_known_prefixes),
         Cmd::Openapi { format } => openapi::print(format),
-        Cmd::Completions(args) => cli_docs::completions(args, Cli::command()),
-        Cmd::Man(args) => cli_docs::man(args, Cli::command()),
+        Cmd::Completions(args) => cli_docs::completions(args, cli::command()),
+        Cmd::Man(args) => cli_docs::man(args, cli::man_command()),
         Cmd::Shex(args) => commands::shex::run(args, opts),
         Cmd::Tools(cmd) => tools::run(cmd, opts),
         Cmd::Config(args) => commands::config::run(args),

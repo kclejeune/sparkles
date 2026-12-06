@@ -16,8 +16,136 @@ use crate::{fmt, lsp};
 #[cfg(feature = "memory")]
 use crate::{graphrag, memory_cmd};
 use crate::{openapi, replication, server_memory, tools};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
+
+/// The store and engine flags of [`Cli`]. They are global, so that `sparkles --cache-mb
+/// 512 serve` and `sparkles serve --cache-mb 512` both work, but only the commands that
+/// open a database or run a server read them. [`command`] hides them everywhere else.
+const STORE_FLAGS: &[&str] = &[
+    "memory_profile",
+    "cache_mb",
+    "result_cache_mb",
+    "derived_table_cache_mb",
+    "service_cache_mb",
+    "service_cache_ttl",
+    "service_cache_disk_mb",
+    "service_cache_mgmt",
+    "union_default_graph",
+    "aggregate_errors",
+    "history_cache_mb",
+    "vector_memory_mb",
+    "algo_threads",
+    "algo_max_threads_per_call",
+    "algo_cache_mb",
+    "algo_exact_betweenness_max",
+    "history_max_generations",
+    "no_change_log",
+    "change_log_mb",
+    "max_snapshots",
+    "max_branches",
+    "max_branch_depth",
+    "max_prefixes",
+    "no_patterns",
+    "pattern_memory_mb",
+    "vocab_codec",
+    "no_validate",
+    "commit_digests",
+    "wal_prealloc_kb",
+    "no_group_commit",
+    "geo_crs",
+];
+
+/// The help heading of [`STORE_FLAGS`] on the commands that read them.
+const STORE_HEADING: &str = "Store and engine options";
+
+/// Top-level commands that open no database of their own and so ignore [`STORE_FLAGS`]
+/// and `--branch`. `log` takes `--branch`.
+const NO_STORE_COMMANDS: &[&str] = &[
+    "auth",
+    "check",
+    "completions",
+    "config",
+    "csv",
+    "fmt",
+    "lint",
+    "log",
+    "lsp",
+    "man",
+    "migrate",
+    "models",
+    "notify",
+    "openapi",
+    "ping",
+    "replication",
+    "repo",
+    "secrets",
+    "source",
+    "text-dict",
+];
+
+/// The command line definition as `sparkles` parses it and prints its help: [`Cli`]
+/// built, with the store and engine flags hidden from the root and from the commands
+/// that ignore them, and grouped under their own heading on the others. A hidden flag
+/// still parses, so no command line that passes one stops working.
+pub(crate) fn command() -> clap::Command {
+    scoped(Cli::command())
+}
+
+/// [`command`] without the `help` subcommand, for the man pages, which have no page for
+/// it.
+pub(crate) fn man_command() -> clap::Command {
+    scoped(Cli::command().disable_help_subcommand(true))
+}
+
+fn scoped(mut cmd: clap::Command) -> clap::Command {
+    // Global arguments reach the subcommands as the command is built, so the copies are
+    // changed afterwards. Building also runs the root's deferred help layout. The
+    // changes map in place (`mut_args`, `mut_subcommands`), which keeps the lookup
+    // tables that building made valid.
+    cmd.build();
+    cmd.mut_args(|a| {
+        if STORE_FLAGS.contains(&a.get_id().as_str()) {
+            a.hide(true)
+        } else {
+            a
+        }
+    })
+    .mut_subcommands(|c| {
+        let name = c.get_name().to_string();
+        let ignores = NO_STORE_COMMANDS.contains(&name.as_str());
+        let branch = name != "log";
+        // A server refuses private destinations already, so `--outbound-block-private`
+        // changes nothing on `serve` and `mcp`. It still parses there.
+        let c = if matches!(name.as_str(), "serve" | "mcp") {
+            c.mut_args(|a| {
+                if a.get_id() == "outbound_block_private" {
+                    a.hide(true)
+                } else {
+                    a
+                }
+            })
+        } else {
+            c
+        };
+        map_global_args(c, &|a| {
+            let id = a.get_id().as_str();
+            if ignores && (STORE_FLAGS.contains(&id) || (branch && id == "branch")) {
+                a.hide(true)
+            } else if STORE_FLAGS.contains(&id) {
+                a.help_heading(STORE_HEADING)
+            } else {
+                a
+            }
+        })
+    })
+}
+
+/// Apply `f` to the global arguments of `cmd` and of each of its subcommands.
+fn map_global_args(cmd: clap::Command, f: &dyn Fn(clap::Arg) -> clap::Arg) -> clap::Command {
+    cmd.mut_args(|a| if a.is_global_set() { f(a) } else { a })
+        .mut_subcommands(|c| map_global_args(c, f))
+}
 
 #[derive(Parser)]
 #[command(
@@ -29,9 +157,12 @@ use std::path::PathBuf;
 pub(crate) struct Cli {
     /// Defaults for the cache sizes (and, with `serve`, the query memory limits): `default`
     /// or `small` for constrained hosts. A flag given on the command line overrides it.
+    /// The `default` caches shrink, down to the `small` sizes, when they would take more
+    /// than a quarter of the memory of the host or container
     #[arg(long, global = true, value_enum, default_value_t = server_memory::Profile::Default)]
     pub(crate) memory_profile: server_memory::Profile,
-    /// Block cache size in MiB, for the whole server (default 1024, `small`: 256)
+    /// Block cache size in MiB, for the whole server (default 1024 on a host with 8.3
+    /// GiB or more, `small`: 256)
     #[arg(long, global = true)]
     pub(crate) cache_mb: Option<u64>,
     /// Query result cache size in MiB, for the whole server (0 disables it; default 256,
@@ -39,11 +170,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) result_cache_mb: Option<u64>,
     /// Derived reasoning table cache in MiB, shared by the process (0 disables it;
-    /// default 256 for either memory profile)
+    /// default 256, `small`: 64)
     #[cfg(feature = "reasoning")]
-    #[arg(long, global = true, default_value_t = 256,
+    #[arg(long, global = true,
         value_parser = clap::value_parser!(u64).range(..=(u64::MAX >> 20)))]
-    pub(crate) derived_table_cache_mb: u64,
+    pub(crate) derived_table_cache_mb: Option<u64>,
     /// Cache of remote SERVICE results (`SERVICE <cache:…>`) for the whole server, in MiB
     /// (0 disables it; default 64, `small`: 16)
     #[arg(long, global = true)]
@@ -141,12 +272,12 @@ pub(crate) struct Cli {
     /// bytes written and synced in advance (0: no preallocation; each commit appends).
     /// A commit that overwrites preallocated bytes syncs its data without a file-system
     /// journal commit, which on ext4 and XFS takes a fraction of the time
-    #[arg(long, global = true, default_value_t = sparkles::store::DEFAULT_WAL_PREALLOC_BYTES >> 10)]
+    #[arg(long, global = true, hide = true, default_value_t = sparkles::store::DEFAULT_WAL_PREALLOC_BYTES >> 10)]
     pub(crate) wal_prealloc_kb: u64,
     /// Commit each write with its own synchronization instead of letting concurrent
     /// commits share one (group commit, on by default). SPARKLES_GROUP_COMMIT=off does the
     /// same
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide = true)]
     pub(crate) no_group_commit: bool,
     /// Log format on stderr: text, or json (one object per line)
     #[arg(long, global = true, value_enum, default_value_t = common::LogFormat::Text)]
@@ -215,16 +346,21 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: commands::index::IndexCmd,
     },
-    /// Build, rebuild or inspect a database's full-text index
+    /// Build, rebuild or inspect a database's full-text index (`sparkles index text`)
+    #[command(hide = true)]
     TextIndex(commands::index::TextIndexArgs),
     /// The dictionaries of the ja-dict, zh-dict and ko-dict full-text analyzers: fetch
     /// a pinned source with a verified hash, install a local one, or list them
     #[cfg(feature = "text-cjk-dict")]
+    #[command(hide = true)]
     TextDict(commands::text_dict::TextDictArgs),
     /// Vector indexes for spk:vectorSearch: create, drop, rebuild, list, status (locally
-    /// with --loc, or with --server)
+    /// with --loc, or with --server; `sparkles index vector`)
+    #[command(hide = true)]
     Vector(commands::vector::VectorArgs),
-    /// Build, rebuild or inspect a database's spatial index (GeoSPARQL)
+    /// Build, rebuild or inspect a database's spatial index (GeoSPARQL; `sparkles index
+    /// geo`)
+    #[command(hide = true)]
     GeoIndex(commands::geo_index::IndexArgs),
     /// Bulk load RDF files, and CSV and TSV tables, into a database (creates it if
     /// needed)

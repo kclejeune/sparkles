@@ -125,7 +125,10 @@ pub(crate) fn group_root_help(cmd: Command) -> Command {
             .any(|(_, names)| names.contains(&command.get_name()))
     });
     write_group(&mut help, "Other commands", ungrouped);
-    help.push_str("Run 'sparkles help COMMAND' for command options.");
+    help.push_str(
+        "Run 'sparkles help COMMAND' for command options. The store and engine options\n\
+         are listed by the commands that open a database or run a server.",
+    );
 
     cmd.before_help(help).help_template(
         "{about-with-newline}\n{usage-heading} {usage}\n\n{before-help}Options:\n{options}\n",

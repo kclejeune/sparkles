@@ -49,10 +49,9 @@ pub struct TextIndexArgs {
     /// rebuild even if the index is current
     #[arg(long)]
     rebuild: bool,
-    /// print the status as JSON
+    /// print the status as JSON (a database that does not exist is an error)
     ///
-    /// Opening can create a missing database and recover index state, which can
-    /// promote pending text settings.
+    /// Opening recovers index state, which can promote pending text settings.
     #[arg(long)]
     status: bool,
     /// turn full-text search off and delete the index
@@ -114,8 +113,8 @@ pub enum TextCmd {
     Rebuild(TextBuildArgs),
     /// Open the database and print the full-text index status as JSON
     ///
-    /// Opening can create a missing database and recover index state, which can
-    /// promote pending text settings.
+    /// A database that does not exist is an error. Opening recovers index state, which
+    /// can promote pending text settings.
     Status(TextTarget),
     /// Remove the full-text index and its saved settings
     Disable(TextTarget),
@@ -173,6 +172,10 @@ pub fn run_text(args: TextIndexArgs, opts: StoreOptions) -> Result<()> {
     }
     #[cfg(not(feature = "text-cjk-dict"))]
     let _ = text_dicts;
+    // status and disable read or change an existing database, and never create one
+    if status || disable {
+        crate::cli::common::require_database(&loc)?;
+    }
     let store = sparkles::store::Store::open(&loc, opts)?;
     if disable {
         store.disable_text()?;

@@ -11,7 +11,7 @@
 //! name their API key by an operator-defined secret (`serve --embedding-secret`), never
 //! by an environment variable or file of the server.
 
-use crate::http::{AdminBody, ApiResult, blocking, dataset, err, task_start_check};
+use crate::http::{AdminBody, ApiResult, blocking, dataset, err, err_code, task_start_check};
 use anyhow::bail;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, Uri};
@@ -125,12 +125,23 @@ async fn create(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &ds_name)?;
-    let cfg: VectorIndexConfig = serde_json::from_slice(&body).map_err(|e| {
+    let invalid = |e: &dyn std::fmt::Display| {
         err(
             StatusCode::BAD_REQUEST,
             format!("invalid vector index configuration: {e}"),
         )
-    })?;
+    };
+    let mut raw: J = serde_json::from_slice(&body).map_err(|e| invalid(&e))?;
+    if let Some(obj) = raw.as_object_mut()
+        && obj.get("dimension").is_none_or(J::is_null)
+    {
+        let dimension = {
+            let (st, ds, raw) = (st.clone(), ds.clone(), J::Object(obj.clone()));
+            blocking(move || infer_dimension(&st, &ds, &raw)).await?
+        };
+        obj.insert("dimension".into(), dimension.into());
+    }
+    let cfg: VectorIndexConfig = serde_json::from_value(raw).map_err(|e| invalid(&e))?;
     cfg.validate().map_err(|e| {
         err(
             StatusCode::BAD_REQUEST,
@@ -165,6 +176,51 @@ async fn create(
         StatusCode::OK
     };
     Ok((code, Json(json!({ "index": index, "task": task }))).into_response())
+}
+
+/// The `dimension` of a configuration that gives none: the dimension of the local
+/// embedding model it names when the model is loaded, else that of the vectors its
+/// predicate already holds. The two must agree when both are known.
+fn infer_dimension(
+    st: &crate::state::AppState,
+    ds: &crate::state::Dataset,
+    cfg: &J,
+) -> ApiResult<usize> {
+    let bad = |m: String| {
+        err_code(
+            StatusCode::BAD_REQUEST,
+            "vector-dimension",
+            format!("invalid vector index configuration: {m}"),
+        )
+    };
+    let model = match (
+        cfg["embedding"]["provider"].as_str(),
+        cfg["embedding"]["model"].as_str(),
+        &st.local_models,
+        st.models(),
+    ) {
+        (Some(p), Some(model), Some(l), Some(m)) => l
+            .describe_one(&m.config, p, model)
+            .and_then(|j| j["dimension"].as_u64())
+            .map(|d| d as usize),
+        _ => None,
+    };
+    let data = match cfg["predicate"].as_str() {
+        Some(p) => ds.dataset.indexes().vector().dimension_of(p)?,
+        None => return Err(bad("predicate: missing".into())),
+    };
+    match (model, data) {
+        (Some(m), Some(d)) if m != d => Err(bad(format!(
+            "dimension: the embedding model makes {m}-dimensional vectors, but the predicate \
+             already holds {d}-dimensional ones; give the dimension"
+        ))),
+        (Some(d), _) | (None, Some(d)) => Ok(d),
+        (None, None) => Err(bad(
+            "dimension: missing, and it cannot be inferred: the predicate holds no vectors \
+             yet and no loaded local embedding model is named; give the dimension"
+                .into(),
+        )),
+    }
 }
 
 /// A task that follows the build of index `name` until it is over.

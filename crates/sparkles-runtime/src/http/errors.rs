@@ -277,9 +277,89 @@ pub fn err_body(status: StatusCode, body: J) -> ApiError {
     ApiError(status, body)
 }
 
+/// A catalog conflict as a `code` and a message for the client: what the catalog says
+/// about its own state ("registered but closed", "live handles", the directories under
+/// the server's data directory) in terms of what the client can do, and without the
+/// server's paths. `None` for any other conflict.
+pub fn catalog_conflict(msg: &str) -> Option<(&'static str, String)> {
+    let between = |prefix: &str, suffix: &str| {
+        msg.strip_prefix(prefix)
+            .and_then(|r| r.strip_suffix(suffix))
+            .filter(|n| !n.is_empty() && !n.contains(' '))
+            .map(str::to_string)
+    };
+    if let Some(n) = between(
+        "dataset /",
+        " is registered but closed; reopen the catalog to recover it",
+    ) {
+        return Some((
+            "dataset-closed",
+            format!(
+                "dataset /{n} exists but is closed while the server recovers it; a restart of the server reopens it"
+            ),
+        ));
+    }
+    if let Some(n) = [
+        "still has live handles",
+        "still has live requests",
+        "is still updating its views",
+    ]
+    .into_iter()
+    .find_map(|s| between("dataset /", &format!(" {s}")))
+    {
+        return Some((
+            "dataset-busy",
+            format!(
+                "dataset /{n} is in use by requests, branches or tasks that have not finished; retry once they finish"
+            ),
+        ));
+    }
+    if let Some(n) = between(
+        "directory databases/",
+        " exists but is not a registered dataset; remove it first",
+    ) {
+        return Some((
+            "dataset-files-exist",
+            format!(
+                "dataset /{n} cannot be created: the server already holds files under that name that belong to no dataset; a server administrator must move or remove them"
+            ),
+        ));
+    }
+    if let Some(n) = between(
+        "the registry commit for /",
+        " is indeterminate. Reopen the catalog to recover it",
+    ) {
+        return Some((
+            "dataset-recovering",
+            format!(
+                "dataset /{n} awaits recovery after an interrupted change; a restart of the server recovers it"
+            ),
+        ));
+    }
+    None
+}
+
+/// A `409` for a conflict message, with the code and client-facing message of
+/// [`catalog_conflict`] when the catalog wrote it.
+pub fn conflict(msg: impl Into<String>) -> ApiError {
+    let msg = msg.into();
+    match catalog_conflict(&msg) {
+        Some((code, message)) => err_code(StatusCode::CONFLICT, code, message),
+        None => err(StatusCode::CONFLICT, msg),
+    }
+}
+
 impl From<Error> for ApiError {
     fn from(e: Error) -> Self {
         let msg = e.to_string();
+        if let Error::Conflict(m) = &e
+            && let Some((code, message)) = catalog_conflict(m)
+        {
+            return ApiError(
+                StatusCode::CONFLICT,
+                json!({ "error": message, "code": code }),
+            );
+        }
         let status = match &e {
             Error::SparqlSyntax(_) | Error::Invalid(_) | Error::RdfParse(_) => {
                 StatusCode::BAD_REQUEST

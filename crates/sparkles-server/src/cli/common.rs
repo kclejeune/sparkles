@@ -381,13 +381,20 @@ pub(crate) fn remote_dataset_empty(
     }
 }
 
+/// Fail unless `loc` is an existing database directory, for the commands that read or
+/// change a database and must not create one where a path is mistyped.
+pub(crate) fn require_database(loc: &Path) -> Result<()> {
+    if !loc.join("CURRENT").exists() {
+        bail!("{} is not a database directory", loc.display());
+    }
+    Ok(())
+}
+
 /// The dataset of an existing database directory, set up as the server sets it up
 /// (`sparkles::Dataset::open_with`). A directory that is not a database is an error,
 /// and nothing is created.
 pub(crate) fn open_dataset(loc: &Path, opts: StoreOptions) -> Result<sparkles::Dataset> {
-    if !loc.join("CURRENT").exists() {
-        bail!("{} is not a database directory", loc.display());
-    }
+    require_database(loc)?;
     Ok(sparkles::Dataset::open_with(loc, opts)?)
 }
 
@@ -531,7 +538,11 @@ mod server_memory_cli_tests {
         let mut v = vec!["sparkles"];
         v.extend_from_slice(args);
         v.push("serve");
-        server_memory::cache_sizes(&cache_flags(&Cli::try_parse_from(v).unwrap()))
+        // a large host, where the default profile keeps its built-in sizes
+        server_memory::cache_sizes_for(
+            &cache_flags(&Cli::try_parse_from(v).unwrap()),
+            Some(64 << 30),
+        )
     }
 
     #[test]
@@ -554,17 +565,23 @@ mod server_memory_cli_tests {
 
     #[cfg(feature = "reasoning")]
     #[test]
-    fn derived_table_cache_flag_preserves_defaults_and_rejects_overflow() {
+    fn derived_table_cache_flag_follows_the_profile_and_rejects_overflow() {
         std::thread::Builder::new()
             .stack_size(THREAD_STACK)
             .spawn(|| {
-                for profile in ["default", "small"] {
+                for (profile, bytes) in [
+                    ("default", sparkles_reasoner::tables::DEFAULT_CAPACITY),
+                    ("small", 64 << 20),
+                ] {
                     let cli =
                         Cli::try_parse_from(["sparkles", "--memory-profile", profile, "serve"])
                             .unwrap();
                     assert_eq!(
-                        server_memory::derived_table_cache_bytes(&cache_flags(&cli)),
-                        sparkles_reasoner::tables::DEFAULT_CAPACITY
+                        server_memory::derived_table_cache_bytes_for(
+                            &cache_flags(&cli),
+                            Some(64 << 30)
+                        ),
+                        bytes
                     );
                 }
                 let cli =

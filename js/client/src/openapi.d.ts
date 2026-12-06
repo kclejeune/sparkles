@@ -754,7 +754,7 @@ export interface paths {
         put?: never;
         /**
          * Create a dataset
-         * @description The form or JSON body has `dbName` and `dbType`, which may also be query parameters. A body in an RDF syntax is a Fuseki service description (an assembler).
+         * @description The form or JSON body has `dbName` and `dbType`, which may also be query parameters. `name` and `type` are accepted in their place. A body in an RDF syntax is a Fuseki service description (an assembler).
          */
         post: operations["createDataset"];
         delete?: never;
@@ -775,7 +775,7 @@ export interface paths {
         post: operations["setDatasetState"];
         /**
          * Delete a dataset
-         * @description Removes the dataset and its files.
+         * @description Removes the dataset and its files. A dataset that failed to open is unregistered instead, and its files are kept on the server for recovery, so that its name can be used again without a restart.
          */
         delete: operations["deleteDataset"];
         options?: never;
@@ -6764,7 +6764,8 @@ export interface components {
             };
         };
         CreateDataset: {
-            dbName: string;
+            /** @description The dataset name (Fuseki's field). One of `dbName` and `name` is needed. */
+            dbName?: string;
             /**
              * @default persistent
              * @enum {string}
@@ -6772,8 +6773,16 @@ export interface components {
             dbType: "persistent" | "mem" | "tdb2" | "tdb";
             /** @description `true` for a spatial index with the defaults, or a `GeoConfig`. */
             geo?: boolean | Record<string, never>;
+            /** @description The dataset name, as `dbName`. Both may be given only with the same value. */
+            name?: string;
             /** @description `true` for full-text search with the defaults, or a `TextConfig`. */
             text?: boolean | Record<string, never>;
+            /**
+             * @description The kind of dataset, as `dbType`. Both may be given only with the same value.
+             * @default persistent
+             * @enum {string}
+             */
+            type: "persistent" | "mem" | "tdb2" | "tdb";
         };
         CursorPlan: {
             children: components["schemas"]["CursorPlan"][];
@@ -14646,9 +14655,9 @@ export interface components {
                 variant?: string;
             }[];
         };
-        /** @description A vector index's configuration. */
+        /** @description A vector index's configuration. Without a dimension, the index takes that of the loaded local embedding model it names, else that of the vectors its predicate already holds. */
         VectorIndexConfig: {
-            dimension: number;
+            dimension?: number;
             embedding?: {
                 /** @description `{secret: NAME}`, or `{env}` and `{file}` locally. */
                 apiKey?: {
@@ -17821,6 +17830,10 @@ export interface operations {
                 dbName?: string;
                 /** @description `persistent` (or `tdb2`, `tdb`) or `mem`. */
                 dbType?: string;
+                /** @description The dataset name, as `dbName`. */
+                name?: string;
+                /** @description The kind of dataset, as `dbType`. */
+                type?: string;
             };
             header?: never;
             path?: never;

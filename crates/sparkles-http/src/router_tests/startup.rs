@@ -221,6 +221,40 @@ async fn the_listener_answers_while_a_slow_dataset_opens_and_a_bad_one_degrades_
     let (_, _, srv) = fetch(&c, format!("{base}/$/server")).await;
     assert_eq!(srv["refusedDatasets"][0]["name"], "bad", "{srv}");
     assert_eq!(srv["refusedDatasets"][0]["kind"], "corrupt", "{srv}");
+
+    // once startup is over, a server administrator removes the failed dataset: it is
+    // unregistered, its files are kept aside, and its name can be used again
+    let r = c
+        .delete(format!("{base}/$/datasets/bad"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    assert!(st.catalog.refusal("bad").is_none());
+    let (s, _, r) = fetch(&c, format!("{base}/$/ready")).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let databases = dir.path().join("databases");
+    assert!(!databases.join("bad").exists());
+    assert!(std::fs::read_dir(&databases).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".kept-bad-")
+    }));
+    let r = c
+        .delete(format!("{base}/$/datasets/bad"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+    let r = c
+        .post(format!("{base}/$/datasets?name=bad&type=tdb2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201, "{}", r.text().await.unwrap());
+    let (s, _, r) = fetch(&c, ask("bad")).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
     opening.stop_and_join();
     let _ = stop.send(());
 }

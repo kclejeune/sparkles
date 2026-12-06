@@ -84,8 +84,8 @@ fn status_help(out: Output) {
     let help = String::from_utf8(out.stdout).unwrap();
     let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for detail in [
-        "can create a missing database",
-        "recover index state",
+        "database that does not exist is an error",
+        "recovers index state",
         "promote pending text settings",
     ] {
         assert!(words.contains(detail), "{detail}: {help}");
@@ -153,6 +153,35 @@ fn index_paths_are_discoverable() {
                 "sparkles__subcmd__index__subcmd__{family}__subcmd__{operation}"
             )));
         }
+    }
+}
+
+#[test]
+fn read_only_index_commands_leave_missing_db_uncreated() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("typo");
+    let loc = db.to_str().unwrap();
+    let mut routes: Vec<Vec<&str>> = vec![
+        vec!["index", "vector", "status", "--loc", loc],
+        vec!["index", "vector", "list", "--loc", loc],
+    ];
+    if cfg!(feature = "text") {
+        routes.push(vec!["index", "text", "status", "--loc", loc]);
+        routes.push(vec!["index", "text", "disable", "--loc", loc]);
+        routes.push(vec!["text-index", "--loc", loc, "--status"]);
+    }
+    if cfg!(feature = "geo") {
+        routes.push(vec!["index", "geo", "status", "--loc", loc]);
+        routes.push(vec!["index", "geo", "disable", "--loc", loc]);
+    }
+    for args in routes {
+        let out = expect(&args, 1);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("is not a database directory"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!db.exists(), "{args:?} created the database");
     }
 }
 

@@ -1474,6 +1474,87 @@ impl Catalog {
     /// restore does. If a close callback panics after the close commits, the unwind
     /// leaves this record, so later saves keep the dataset in `config.json` and the
     /// name stays unavailable until the next [`Catalog::open`] reopens it.
+    /// Unregister the registered dataset `name` that failed to open (one
+    /// [`refusal`](Self::refusal) names), so that its name can be used again without a
+    /// restart. Its files are not removed: the directory is renamed aside to
+    /// `databases/.kept-{name}-<token>` first, where a newer release or an operator can
+    /// still read it, and the registry row goes after. A crash between the two leaves
+    /// the row naming a missing directory, which opens refused again and can be
+    /// forgotten again. `Ok(false)` when `name` is not a refused dataset.
+    ///
+    /// A dataset refused because another process holds its lock, or one that a delete
+    /// or restore left in recovery, is not forgotten: the catalog's own recovery owns it.
+    pub fn forget_refused(&self, name: &str) -> Result<bool> {
+        let _g = self.manage()?;
+        self.require_determinate_registry(name)?;
+        let Some(refusal) = self.refusal(name) else {
+            return Ok(false);
+        };
+        if self.get(name).is_some() || self.is_opening(name) {
+            return Err(Error::Conflict(format!("dataset /{name} is opening")));
+        }
+        if let Some(holder) = self.reserved_by(name) {
+            return Err(Error::Conflict(format!(
+                "dataset /{name} is reserved by task {holder}"
+            )));
+        }
+        if matches!(refusal.kind, "locked" | "recovery")
+            || self.inner.startup_delete_refusals.contains_key(name)
+        {
+            return Err(Error::Conflict(format!(
+                "dataset /{name} is held by another process or awaits recovery, and cannot be removed while it does"
+            )));
+        }
+        // the files first, so that the registry never names a directory that was moved
+        let mut kept = None;
+        if let Some(databases) = self.inner.databases.as_ref() {
+            self.verify_delete_parent()?;
+            if let Some(mut dir) = delete::child_if_present(databases, OsStr::new(name))? {
+                let lock = delete::lock_dataset(&dir)?;
+                let to = format!("{KEPT_PREFIX}{name}-{}", Uuid::new_v4());
+                // On Windows a directory cannot be renamed with a child handle open.
+                #[cfg(not(unix))]
+                drop(lock);
+                databases.rename_child(&mut dir, OsStr::new(&to))?;
+                databases.sync()?;
+                #[cfg(unix)]
+                drop(lock);
+                kept = Some((dir, to));
+            }
+        }
+        let detached = self.inner.detached.lock().remove(name);
+        let refused = self.inner.refused.lock().remove(name);
+        if let Err(error) = self.save_locked() {
+            // put everything back, the directory first
+            if let Some(detached) = detached {
+                self.inner.detached.lock().insert(name.into(), detached);
+            }
+            if let Some(refused) = refused {
+                self.inner.refused.lock().insert(name.into(), refused);
+            }
+            if let (Some((mut dir, to)), Some(databases)) = (kept, self.inner.databases.as_ref()) {
+                let back = databases
+                    .rename_child(&mut dir, OsStr::new(name))
+                    .map_err(Error::from)
+                    .and_then(|()| databases.sync());
+                if let Err(e) = back {
+                    tracing::error!(
+                        target: "sparkles::catalog",
+                        "could not move databases/{to} back to databases/{name} after a failed registry save: {e}"
+                    );
+                }
+            }
+            return Err(error);
+        }
+        if let Some((_, to)) = kept {
+            tracing::info!(
+                target: "sparkles::catalog",
+                "dataset /{name}, which failed to open, is unregistered; its files are kept in databases/{to}"
+            );
+        }
+        Ok(true)
+    }
+
     fn hold_closing_locked(&self, name: &str, dataset: &Dataset, revision: Option<Uuid>) {
         self.inner.detached.lock().insert(
             name.into(),

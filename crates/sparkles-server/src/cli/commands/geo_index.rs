@@ -16,10 +16,9 @@ pub struct IndexArgs {
     /// rebuild even if the index is current
     #[arg(long, conflicts_with_all = ["status", "disable"])]
     rebuild: bool,
-    /// print the status as JSON
+    /// print the status as JSON (a database that does not exist is an error)
     ///
-    /// Opening can create a missing database and recover index state, which can
-    /// promote pending text settings.
+    /// Opening recovers index state, which can promote pending text settings.
     #[arg(long, conflicts_with = "disable")]
     status: bool,
     /// turn the spatial index off
@@ -44,9 +43,13 @@ struct GeoConfigArgs {
     /// distances on geographic coordinates: geodesic (default) or haversine
     #[arg(long)]
     distance: Option<String>,
-    /// also index W3C Basic Geo (wgs84_pos:lat / wgs84_pos:long) pairs as points
-    #[arg(long)]
+    /// also index W3C Basic Geo (wgs84_pos:lat / wgs84_pos:long) pairs as points (the
+    /// default of a new index)
+    #[arg(long, conflicts_with = "no_wgs84")]
     wgs84: bool,
+    /// do not index W3C Basic Geo pairs
+    #[arg(long)]
+    no_wgs84: bool,
 }
 
 #[derive(Args)]
@@ -69,8 +72,8 @@ pub enum GeoCmd {
     Rebuild(GeoBuildArgs),
     /// Open the database, wait for the spatial index, and print its status as JSON
     ///
-    /// Opening can create a missing database and recover index state, which can
-    /// promote pending text settings.
+    /// A database that does not exist is an error. Opening recovers index state, which
+    /// can promote pending text settings.
     Status {
         /// Database directory
         #[arg(long)]
@@ -121,6 +124,10 @@ pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
             })
             .transpose()?
     };
+    // status and disable read or change an existing database, and never create one
+    if a.status || a.disable {
+        crate::cli::common::require_database(&a.loc)?;
+    }
     let geo = sparkles::Dataset::open_with(&a.loc, opts)?.indexes().geo();
     if a.disable {
         geo.disable()?;
@@ -144,7 +151,8 @@ pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
         || !a.config.feature_link.is_empty()
         || !a.config.exclude_graph.is_empty()
         || distance.is_some()
-        || a.config.wgs84;
+        || a.config.wgs84
+        || a.config.no_wgs84;
     let s = match current {
         Some(_) if !configured && a.rebuild => geo.rebuild()?,
         Some(s) if !configured => s,
@@ -161,6 +169,9 @@ pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
             }
             if a.config.wgs84 {
                 cfg.wgs84 = true;
+            }
+            if a.config.no_wgs84 {
+                cfg.wgs84 = false;
             }
             if let Some(distance) = distance {
                 cfg.distance = distance;
