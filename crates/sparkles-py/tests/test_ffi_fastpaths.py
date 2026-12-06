@@ -1,21 +1,34 @@
 """The binding's conversion fast paths: solutions read from engine ids with a shared term
-cache, the variable index, the shared `DefaultGraph`, the rdflib type cache, borrowed
-quads in `Dataset.extend`, and transaction writes interleaved with reads."""
+cache, the variable index, the shared `DefaultGraph`, rdflib type classification, borrowed
+quads in `Dataset.extend`, the request thread's reply channel, and transaction writes
+interleaved with reads."""
 
 from __future__ import annotations
 
+import gc
+import os
+import subprocess
+import sys
+import textwrap
 import threading
+import time
+import weakref
+from pathlib import Path
 
 import pytest
+import sparkles
 from conftest import EX, ex, optional_dependency
 from sparkles import (
     BlankNode,
+    CancelledError,
+    CancelToken,
     Dataset,
     DefaultGraph,
     InvalidInputError,
     Literal,
     NamedNode,
     Quad,
+    QueryTimeoutError,
     Triple,
     Variable,
 )
@@ -146,6 +159,91 @@ def test_solutions_threads_share_cache() -> None:
     assert len({s for s, _ in seen}) == 4000
 
 
+def large_literals(rows: int, size: int) -> Dataset:
+    d = Dataset()
+    d.extend(
+        Quad(ex(f"s{i:05}"), ex("p"), Literal(f"{i:05}" + "x" * size))
+        for i in range(rows)
+    )
+    return d
+
+
+def first_and_last_predicate(d: Dataset) -> tuple[NamedNode, NamedNode]:
+    """The predicate of the first and of the last row, with every object read between."""
+    rows = list(d.query("SELECT ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s"))
+    first = rows[0]["p"]
+    for row in rows:
+        row["o"]
+    return first, rows[-1]["p"]
+
+
+def test_solution_cache_is_bounded_by_bytes() -> None:
+    # 40 objects of 60 KB stay under the cache's 8 MiB, and the predicate stays cached
+    first, last = first_and_last_predicate(large_literals(40, 60_000))
+    assert last is first
+    # 160 such objects pass it, and the cache is cleared on the way
+    first, last = first_and_last_predicate(large_literals(160, 60_000))
+    assert last == first
+    assert last is not first
+
+
+def test_solution_cache_skips_large_terms() -> None:
+    d = Dataset()
+    large = Literal("y" * 100_000)
+    small = Literal("small")
+    for s in ("a", "b"):
+        d.add(Quad(ex(s), ex("p"), large))
+        d.add(Quad(ex(s), ex("q"), small))
+    a, b = d.query(
+        "SELECT ?large ?small WHERE { ?s <http://ex.org/p> ?large ; <http://ex.org/q> ?small }"
+        " ORDER BY ?s"
+    )
+    # a term over 64 KiB is never cached, and each row has an object of its own
+    assert a["large"] == b["large"] == large
+    assert a["large"] is not b["large"]
+    assert a["large"] is a["large"]
+    assert a["small"] is b["small"]
+
+
+def test_kept_solutions_keep_only_their_own_terms() -> None:
+    d = wide_dataset(5000)
+    it = d.query("SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?s")
+    # the first solution of each batch is kept and every other one is dropped
+    kept = [sol for i, sol in enumerate(it) if i % 1024 == 0]
+    assert len(kept) == 5
+    o = kept[0]["o"]
+    assert kept[0]["o"] is o
+    held = sys.getrefcount(o)
+    del it
+    gc.collect()
+    # the iterator's cache was the only other owner of the object, and went with it
+    assert sys.getrefcount(o) == held - 1
+    # the kept solutions still hold their own objects
+    assert kept[0]["o"] is o
+    names = sorted(f"s{i}" for i in range(5000))[::1024]
+    assert [sol["s"] for sol in kept] == [ex(n) for n in names]
+    assert [sol["o"] for sol in kept] == [Literal(int(n[1:]) % 3) for n in names]
+
+
+def test_select_controls_are_checked_before_a_page_is_read() -> None:
+    d = wide_dataset(3000)
+    token = CancelToken()
+    it = d.query("SELECT ?s ?o WHERE { ?s ?p ?o }", cancel=token)
+    first = next(it)
+    token.cancel()
+    # the rest of the decoded page is handed out, and the next page refuses
+    rest = [next(it) for _ in range(1023)]
+    assert first["s"] is not None
+    assert all(sol["o"] is not None for sol in rest)
+    with pytest.raises(CancelledError):
+        next(it)
+    it = d.query("SELECT ?s ?o WHERE { ?s ?p ?o }", timeout=0.5)
+    rest = [next(it) for _ in range(1024)]
+    time.sleep(0.6)
+    with pytest.raises(QueryTimeoutError):
+        next(it)
+
+
 def test_cursor_solutions_index() -> None:
     d = wide_dataset(10)
     names = [f"v{i}" for i in range(6)]
@@ -219,6 +317,50 @@ def test_rdflib_term_conversion() -> None:
             Quad(ex("s"), ex("p"), object())  # type: ignore[arg-type]
 
 
+def test_rdflib_kind_follows_class_changes() -> None:
+    class Fake(str):
+        pass
+
+    # a str subclass is not a subject until its class takes an rdflib term's name
+    with pytest.raises(TypeError):
+        Quad(Fake(EX + "s"), ex("p"), ex("o"))  # type: ignore[arg-type]
+    Fake.__module__ = "rdflib.term"
+    Fake.__name__ = "URIRef"
+    assert Quad(Fake(EX + "s"), ex("p"), ex("o")).subject == ex("s")  # type: ignore[arg-type]
+    Fake.__name__ = "Fake"
+    with pytest.raises(TypeError):
+        Quad(Fake(EX + "s"), ex("p"), ex("o"))  # type: ignore[arg-type]
+
+    # a change of bases is seen too
+    uriref = type("URIRef", (str,), {"__module__": "rdflib.term"})
+
+    class Plain(str):
+        pass
+
+    class Sub(Plain):
+        pass
+
+    with pytest.raises(TypeError):
+        Quad(Sub(EX + "s"), ex("p"), ex("o"))  # type: ignore[arg-type]
+    Sub.__bases__ = (uriref,)
+    assert Quad(Sub(EX + "s"), ex("p"), ex("o")).subject == ex("s")  # type: ignore[arg-type]
+    Sub.__bases__ = (Plain,)
+    with pytest.raises(TypeError):
+        Quad(Sub(EX + "s"), ex("p"), ex("o"))  # type: ignore[arg-type]
+
+
+def test_rdflib_kind_keeps_no_class_alive() -> None:
+    refs = []
+    for i in range(100):
+        temp = type(f"Temp{i}", (str,), {"payload": bytearray(1 << 16)})
+        refs.append(weakref.ref(temp))
+        with pytest.raises(TypeError):
+            Quad(temp(EX + "s"), ex("p"), ex("o"))  # type: ignore[arg-type]
+        del temp
+    gc.collect()
+    assert all(r() is None for r in refs)
+
+
 # ----------------------------------------------------------------------- extend ----
 
 
@@ -236,6 +378,34 @@ def test_dataset_extend_borrowed_and_converted() -> None:
     with pytest.raises(TypeError):
         d.extend([Quad(ex("y"), ex("p"), ex("o")), "not a quad"])
     assert Quad(ex("y"), ex("p"), ex("o")) not in d
+
+
+def test_dataset_extend_timeout_releases_items() -> None:
+    d = Dataset()
+    quads = [Quad(ex(f"w{i}"), ex("p"), Literal(i)) for i in range(200)]
+    before = [sys.getrefcount(q) for q in quads]
+    started = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        with d.transaction() as tx:
+            tx.add(Quad(ex("held"), ex("p"), ex("o")))
+            started.set()
+            release.wait(60)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    try:
+        assert started.wait(60)
+        # the write waits for the other thread's transaction and times out on the
+        # request's thread, and the borrowed quads are still released
+        with pytest.raises(QueryTimeoutError):
+            d.extend(quads, timeout=0.3)
+    finally:
+        release.set()
+        t.join()
+    assert [sys.getrefcount(q) for q in quads] == before
+    assert d.extend(quads, timeout=60.0) == 200
 
 
 def test_construct_triples_moved_out() -> None:
@@ -305,3 +475,44 @@ def test_main_thread_and_worker_thread_queries() -> None:
         assert d.ask("ASK { ?s ?p ?o }")
     t.join()
     assert results == [30] * 20
+
+
+# ----------------------------------------------------------------- reply channel ----
+
+
+def test_request_thread_panic_answers_and_the_channel_is_reused() -> None:
+    """A request that panics on the helper thread still answers, and the next requests,
+    which answer other types on the same kept channel, succeed. It runs in a child
+    process, on its main thread, with a time limit, so a request that never answers
+    fails the test instead of hanging it."""
+    script = textwrap.dedent(
+        """
+        import sparkles
+        from sparkles import _sparkles
+
+        assert _sparkles._run_probe("int") == 42
+        try:
+            _sparkles._run_probe("panic")
+        except sparkles.SparklesError as e:
+            assert "without an answer" in str(e), e
+        else:
+            raise AssertionError("the panicking request answered")
+        assert _sparkles._run_probe("str") == "ok"
+        assert _sparkles._run_probe("int") == 42
+        print("done")
+        """
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(Path(sparkles.__file__).parent.parent), env.get("PYTHONPATH", "")]
+    )
+    r = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.strip() == "done"

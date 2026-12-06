@@ -1162,7 +1162,7 @@ impl PyDataset {
             Ok(())
         };
         // A `Quad` or `Triple` is read where it is, and anything else is converted
-        // first. The references are released with the GIL held.
+        // first. The references are released on this thread, with the GIL held.
         let mut items = Vec::new();
         for (idx, item) in quads.try_iter()?.enumerate() {
             if idx % 64 == 0 {
@@ -1183,35 +1183,48 @@ impl PyDataset {
                 })
                 .py(py);
         }
+        // The request shares the items, and this thread keeps them until the request has
+        // ended, however it ends: `controlled_write_with_deadline` returns only after the
+        // request has run or been dropped, so this thread, holding the GIL, releases the
+        // last reference even on an error, a timeout or a panic.
+        let items = Arc::new(items);
+        let shared = items.clone();
         let write_extra = extra.clone();
-        interrupt::controlled_write_with_deadline(py, flag, extra, None, deadline, move |ctl| {
-            let opts = sparkles::guard::WriteOptions {
-                cancel: Some(ctl.cancel.flag()),
-                cancellation: write_extra.clone(),
-                deadline: ctl.deadline,
-                ..Default::default()
-            };
-            let (inserted, _) = ds.transaction_receipt_with(opts, |tx| {
-                let mut n = 0u64;
-                for (idx, q) in items.iter().enumerate() {
-                    if idx % 64 == 0 {
-                        ctl.check()?;
-                        if let Some(extra) = &write_extra {
-                            extra.check()?;
+        let inserted = interrupt::controlled_write_with_deadline(
+            py,
+            flag,
+            extra,
+            None,
+            deadline,
+            move |ctl| {
+                let opts = sparkles::guard::WriteOptions {
+                    cancel: Some(ctl.cancel.flag()),
+                    cancellation: write_extra.clone(),
+                    deadline: ctl.deadline,
+                    ..Default::default()
+                };
+                let (inserted, _) = ds.transaction_receipt_with(opts, |tx| {
+                    let mut n = 0u64;
+                    for (idx, q) in shared.iter().enumerate() {
+                        if idx % 64 == 0 {
+                            ctl.check()?;
+                            if let Some(extra) = &write_extra {
+                                extra.check()?;
+                            }
                         }
+                        n += tx.insert_linked(q.quad())? as u64;
                     }
-                    n += tx.insert_linked(q.quad())? as u64;
-                }
-                ctl.check()?;
-                if let Some(extra) = &write_extra {
-                    extra.check()?;
-                }
-                Ok(n)
-            })?;
-            // the items come back to be released here, with the GIL
-            Ok((inserted, items))
-        })
-        .map(|(inserted, _items)| inserted)
+                    ctl.check()?;
+                    if let Some(extra) = &write_extra {
+                        extra.check()?;
+                    }
+                    Ok(n)
+                })?;
+                Ok(inserted)
+            },
+        );
+        drop(items);
+        inserted
     }
 
     /// The quads matching a pattern; `None` matches anything, and `graph_name=None`

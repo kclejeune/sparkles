@@ -17,10 +17,14 @@ optional_dependency("mypy")
 
 def test_stubtest(tmp_path: Path) -> None:
     env = dict(os.environ, MYPY_CACHE_DIR=str(tmp_path / "mypy-cache"))
-    # runtime names the stubs leave out on purpose: the unpickling helper, and the
-    # module's generated __all__
+    # runtime names the stubs leave out on purpose: the unpickling helper, the request
+    # probe of the tests, and the module's generated __all__
     allowlist = tmp_path / "allowlist.txt"
-    allowlist.write_text("sparkles._sparkles._literal\nsparkles._sparkles.__all__\n")
+    allowlist.write_text(
+        "sparkles._sparkles._literal\n"
+        "sparkles._sparkles._run_probe\n"
+        "sparkles._sparkles.__all__\n"
+    )
     # the package directory the tests import (the build in target/py or an installation)
     env["PYTHONPATH"] = os.pathsep.join(
         [str(Path(sparkles.__file__).parent.parent), env.get("PYTHONPATH", "")]

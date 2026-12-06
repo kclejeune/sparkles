@@ -287,6 +287,34 @@ pub fn run<T: Send + 'static>(
     }
 }
 
+/// A request through [`run`] for the tests of its reply channel: `"panic"` panics on the
+/// request's thread, `"int"` answers `42` and `"str"` answers `"ok"`, so that consecutive
+/// requests answer with different types.
+#[pyfunction]
+#[pyo3(name = "_run_probe")]
+pub fn run_probe(py: Python<'_>, kind: &str) -> PyResult<Py<PyAny>> {
+    let cancel = AtomicBool::new(false);
+    match kind {
+        "panic" => {
+            run(py, &cancel, || -> sparkles::Result<()> {
+                panic!("a probe request panicked on purpose")
+            })?;
+            Ok(py.None())
+        }
+        "int" => Ok(run(py, &cancel, || Ok(42u64))?
+            .into_pyobject(py)?
+            .into_any()
+            .unbind()),
+        "str" => Ok(run(py, &cancel, || Ok(String::from("ok")))?
+            .into_pyobject(py)?
+            .into_any()
+            .unbind()),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown probe {kind:?}"
+        ))),
+    }
+}
+
 /// The signal controls of a request that reads a Python stream, such as a load or a
 /// replacement from a file object, which [`run_stream`] runs. The stream's reader calls
 /// [`StreamSignals::checkpoint`] before a read when a signal is pending, and the store

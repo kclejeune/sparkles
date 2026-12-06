@@ -412,6 +412,9 @@ string or `"START"`), `conformant` and `reason`.
 Every parameter that takes a term also accepts the rdflib classes in the table by duck
 typing, without importing rdflib. The binding recognizes `rdflib.term.URIRef`, `BNode`
 and `Literal` by their class names and reads their `str` value, `datatype` and `language`.
+It reads the names from the class's current MRO on every call, since a class can change
+its `__module__`, `__name__` and `__bases__`, and it keeps no reference to the class. A
+plain `str` skips the lookup.
 A `str` is accepted where only an IRI makes sense, such as a graph name or `to_graph`.
 `sparkles.rdflib` has `to_rdflib(term)` and `from_rdflib(term)` for explicit conversion,
 and it imports rdflib only when called.
@@ -490,6 +493,21 @@ passed to a term constructor raises `ValueError`, and a wrong argument type rais
   evaluates queries. `QuerySolutions` keeps the table and turns one row at a time into
   terms and Python objects. A large result costs 8 bytes per cell until it is consumed,
   instead of one Python object per value.
+* **SELECT batches and the term cache.** `QuerySolutions` reads 1,024 rows at a time as
+  ids and decodes each distinct bound id of the batch once, without the GIL. The query's
+  controls are checked before a batch is read and every 64 rows while it is read, and
+  the batch's id tables are admitted by the result's memory budget before they are
+  allocated. Each `QuerySolution` that the iterator hands out holds the Python objects
+  of its own cells and nothing else of its batch, so a kept row keeps only its own
+  terms. The objects come from a cache of the iterator by id, so a term repeated across
+  rows is one object. The cache holds at most 65,536 terms and 8 MiB of estimated term
+  text, counting 128 bytes for each term's object, and is cleared when either would be
+  passed. A term over 64 KiB is never cached and becomes a new object in each row. Only
+  the iterator holds the cache, so the cache is freed with the iterator even while rows
+  are kept. A live iterator can therefore hold up to about 8 MiB of Python objects
+  beyond the rows the program keeps, which is the memory that the shared objects cost.
+  A row converts all of its cells when it is handed out, including cells the program
+  never reads.
 * **CONSTRUCT and DESCRIBE.** The engine returns the triples as a vector of terms.
   `QueryTriples` creates the Python objects one at a time.
 * **Quad patterns.** `quads_for_pattern` picks the index permutation with the longest

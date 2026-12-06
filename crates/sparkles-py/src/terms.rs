@@ -614,8 +614,8 @@ enum RdflibKind {
     Variable,
 }
 
-/// The rdflib term class of a type, found by name in its MRO so that rdflib need not be
-/// imported.
+/// The rdflib term class of a type, found by the names in its MRO so that rdflib need
+/// not be imported.
 fn rdflib_kind_of_type(ty: &Bound<'_, pyo3::types::PyType>) -> Option<RdflibKind> {
     for cls in ty.mro().iter() {
         let module = cls.getattr("__module__").ok()?;
@@ -634,35 +634,19 @@ fn rdflib_kind_of_type(ty: &Bound<'_, pyo3::types::PyType>) -> Option<RdflibKind
     None
 }
 
-/// The types `rdflib_kind` has classified, with their kinds. An entry holds a strong
-/// reference to its type, so a type's address is never reused while it is a key. A
-/// class's MRO cannot change once it is created, so neither can its kind. The table is
-/// small, since a program uses few term classes, and stops growing at
-/// [`KIND_CACHE_MAX`] entries, after which other types are classified each time.
-type KindCache = std::sync::Mutex<Vec<(usize, Py<pyo3::types::PyType>, Option<RdflibKind>)>>;
-const KIND_CACHE_MAX: usize = 64;
-
 /// The rdflib term class of `ob` (`URIRef`, `BNode`, `Literal` or `Variable`). A plain
-/// `str`, the common IRI, is answered without a lookup.
+/// `str`, the common IRI, is answered without a lookup, since `str` cannot be changed and
+/// is no rdflib class.
+///
+/// Other types are classified from their current MRO on every call. A class can change
+/// its `__module__`, `__name__` and `__bases__` after it is created, so no answer is kept
+/// by type, and no class is held beyond the call. For an rdflib term class itself, the
+/// common case, the first entry of the MRO answers.
 fn rdflib_kind(ob: &Bound<'_, PyAny>) -> Option<RdflibKind> {
-    static CACHE: PyOnceLock<KindCache> = PyOnceLock::new();
     if ob.is_exact_instance_of::<PyString>() {
         return None;
     }
-    let py = ob.py();
-    let ty = ob.get_type();
-    let key = ty.as_ptr() as usize;
-    let cache = CACHE.get_or_init(py, || std::sync::Mutex::new(Vec::new()));
-    if let Some(&(_, _, kind)) = cache.lock().unwrap().iter().find(|(k, _, _)| *k == key) {
-        return kind;
-    }
-    // The lookup runs Python code, so it runs with the table unlocked.
-    let kind = rdflib_kind_of_type(&ty);
-    let mut entries = cache.lock().unwrap();
-    if entries.len() < KIND_CACHE_MAX && !entries.iter().any(|(k, _, _)| *k == key) {
-        entries.push((key, ty.unbind(), kind));
-    }
-    kind
+    rdflib_kind_of_type(&ob.get_type())
 }
 
 fn type_error(ob: &Bound<'_, PyAny>, want: &str) -> PyErr {
