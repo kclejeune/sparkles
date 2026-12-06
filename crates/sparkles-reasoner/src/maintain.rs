@@ -1576,14 +1576,8 @@ fn delta_changes(
         }
         Ok(false)
     };
-    // the graphs whose changes count, with whether each is an input graph; an inferred
-    // graph that is also an input counts as an input, as its quads are base facts then
-    let mut graphs: Vec<(Id, bool)> = ids.iter().map(|g| (*g, true)).collect();
-    if let Some(g) = inferred
-        && ids.binary_search(&g).is_err()
-    {
-        graphs.push((g, false));
-    }
+    // An inferred graph that is also an input counts as an input, as its quads are base facts then.
+    let extra_inferred = inferred.filter(|g| ids.binary_search(g).is_err());
     let cancelled = || {
         stage
             .opts
@@ -1591,6 +1585,9 @@ fn delta_changes(
             .as_ref()
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     };
+    if cancelled() {
+        return Err(sparkles_core::Error::Cancelled.into());
+    }
     let mut c = Changes::default();
     let mut seen: FxHashSet<[u64; 4]> = FxHashSet::default();
     let mut seen_base: FxHashSet<Triple> = FxHashSet::default();
@@ -1632,21 +1629,37 @@ fn delta_changes(
         Ok(())
     };
     let mut failed: Option<anyhow::Error> = None;
-    for (g, base) in graphs {
-        let lo = [g.0, 0, 0, 0];
-        let hi = [g.0, u64::MAX, u64::MAX, u64::MAX];
+    let graph_count = ids.len() + usize::from(extra_inferred.is_some());
+    let delta_total = old.delta.ins[i]
+        .len()
+        .saturating_add(new.delta.ins[i].len())
+        .saturating_add(old.delta.del[i].len())
+        .saturating_add(new.delta.del[i].len());
+    if graph_count > delta_total {
+        // When many graphs are watched but the total delta is small, a single walk with
+        // binary-search graph filtering avoids seeking an empty range per watched graph.
+        let lo = [0u64; 4];
+        let hi = [u64::MAX; 4];
         for (a, b) in [
             (&old.delta.ins[i], &new.delta.ins[i]),
             (&old.delta.del[i], &new.delta.del[i]),
         ] {
             let done =
-                a.symmetric_difference_range_cancellable(b, &lo, &hi, &cancelled, |k| match visit(
-                    k, base,
-                ) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        failed = Some(e);
+                a.symmetric_difference_range_cancellable(b, &lo, &hi, &cancelled, |k| {
+                    let g = Id(k[0]);
+                    let base = if ids.binary_search(&g).is_ok() {
+                        true
+                    } else if extra_inferred == Some(g) {
                         false
+                    } else {
+                        return true;
+                    };
+                    match visit(k, base) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            failed = Some(e);
+                            false
+                        }
                     }
                 });
             if let Some(e) = failed.take() {
@@ -1656,6 +1669,42 @@ fn delta_changes(
                 return Err(sparkles_core::Error::Cancelled.into());
             }
         }
+    } else {
+        let graphs = ids
+            .iter()
+            .map(|g| (*g, true))
+            .chain(extra_inferred.map(|g| (g, false)));
+        for (g, base) in graphs {
+            let lo = [g.0, 0, 0, 0];
+            let hi = [g.0, u64::MAX, u64::MAX, u64::MAX];
+            for (a, b) in [
+                (&old.delta.ins[i], &new.delta.ins[i]),
+                (&old.delta.del[i], &new.delta.del[i]),
+            ] {
+                let done = a.symmetric_difference_range_cancellable(
+                    b,
+                    &lo,
+                    &hi,
+                    &cancelled,
+                    |k| match visit(k, base) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            failed = Some(e);
+                            false
+                        }
+                    },
+                );
+                if let Some(e) = failed.take() {
+                    return Err(e);
+                }
+                if !done {
+                    return Err(sparkles_core::Error::Cancelled.into());
+                }
+            }
+        }
+    }
+    if cancelled() {
+        return Err(sparkles_core::Error::Cancelled.into());
     }
     Ok(RawChangeData::Ids {
         changes: c,
