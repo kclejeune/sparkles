@@ -477,9 +477,6 @@ pub(super) enum Step {
 
 /// An atomic, pre-opened step of a change-feed or replay plan whose generation handles
 /// and WAL descriptors were acquired under the same `HistoryState` lock as the plan.
-// The log variant holds its cursor inline: a step is opened once per diff, so moving
-// it costs less than a box per step.
-#[allow(clippy::large_enum_variant)]
 pub(super) enum OpenedStep {
     Log {
         generation_no: u32,

@@ -10213,3 +10213,146 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// `/commits` from a nonzero resume position whose parent hash the primary has not cached
+/// reconstructs that hash and then emits the batch. Both read `next_bnode` counters with
+/// one forward walk of the log each, on the blocking worker, and the response matches the
+/// envelopes built from per-commit `commit_next_bnode` lookups byte for byte.
+#[tokio::test]
+async fn commits_resume_reconstructs_uncached_parent_hash_with_one_wal_walk_per_reader() {
+    use sparkles::history::At;
+    use sparkles::patch::PatchWriter;
+    use sparkles::replication::{ReplicatedCommit, ReplicationEnvelope, write_envelope};
+    use sparkles::store::{DiffOptions, next_bnode_stats};
+
+    let p_dir = TempDir::new().unwrap();
+    let client = http_client();
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    let sparkles_runtime::state::Lookup::Open(ds) = primary.st.lookup("ds") else {
+        panic!("dataset ds is open");
+    };
+    let store = &ds.store;
+    let head: u64 = 300;
+    for i in 0..head {
+        let mut w = store.write_with(
+            sparkles::commit::CommitKind::Update,
+            sparkles::guard::WriteOptions::default(),
+        );
+        let p = w
+            .intern(&oxrdf::NamedNode::new_unchecked("http://example.org/p").into())
+            .unwrap();
+        let o = w
+            .intern(&oxrdf::Literal::new_simple_literal(format!("v{i}")).into())
+            .unwrap();
+        let s = if i % 2 == 0 {
+            w.new_bnode()
+        } else {
+            w.intern(&oxrdf::NamedNode::new_unchecked(format!("http://example.org/s{i}")).into())
+                .unwrap()
+        };
+        w.insert([s, p, o, sparkles::id::Id::DEFAULT_GRAPH])
+            .unwrap();
+        w.commit().unwrap();
+    }
+    assert_eq!(store.head_commit().seq, head);
+
+    // The envelopes of every commit, chained from genesis with per-commit lookups.
+    let mut legacy_hashes = vec![[0u8; 32]];
+    let mut legacy_wire = vec![Vec::new()];
+    for seq in 1..=head {
+        let info = store.commit(seq).unwrap();
+        let ann = store.annotation(seq);
+        let diff = store
+            .diff(
+                &At::Commit(seq - 1),
+                &At::Commit(seq),
+                &DiffOptions::default(),
+            )
+            .unwrap();
+        let rc = ReplicatedCommit {
+            commit: info,
+            next_bnode: store.commit_next_bnode(seq).unwrap(),
+            message: ann.as_ref().and_then(|a| a.message.clone()),
+            digest: ann.as_ref().and_then(|a| a.digest),
+            changes: diff.iter().collect(),
+        };
+        let env = ReplicationEnvelope::data_commit(
+            store.origin_dataset_id(seq),
+            seq,
+            legacy_hashes[(seq - 1) as usize],
+            rc,
+        );
+        let mut wire = Vec::new();
+        {
+            let mut pw = PatchWriter::new(&mut wire, false);
+            write_envelope(&mut pw, &env).unwrap();
+        }
+        legacy_hashes.push(env.record_hash);
+        legacy_wire.push(wire);
+    }
+
+    let root = store.root().unwrap().to_path_buf();
+    let after: u64 = 120;
+    assert_eq!(
+        store.canonical_record_hash(after).unwrap(),
+        None,
+        "the resume position's hash is not cached"
+    );
+    next_bnode_stats::reset_root(&root);
+    let resp = client
+        .get(format!(
+            "{}/$/replication/ds/commits?after={after}",
+            primary.url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.bytes().await.unwrap();
+    let expected: Vec<u8> = legacy_wire[(after + 1) as usize..].concat();
+    assert!(
+        body.as_ref() == expected.as_slice(),
+        "response bytes differ from the per-commit envelopes"
+    );
+    // Hash reconstruction walked commits 1 to 120 and the batch walked 1 to 300, each in
+    // one pass, and nothing read a whole log per commit.
+    let stats = next_bnode_stats::for_root(&root);
+    assert_eq!(stats.whole_log_scans, 0, "{stats:?}");
+    assert_eq!(stats.walks_opened, 2, "{stats:?}");
+    assert_eq!(stats.walk_transactions, after + head, "{stats:?}");
+    assert_eq!(
+        store.canonical_record_hash(after).unwrap(),
+        Some(legacy_hashes[after as usize]),
+        "the reconstructed hash chains as the per-commit envelopes do"
+    );
+    assert_eq!(
+        store.canonical_record_hash(head).unwrap(),
+        Some(legacy_hashes[head as usize])
+    );
+
+    // Resuming again from a position whose hash the first response cached reads the log
+    // once, for the batch.
+    let again: u64 = 200;
+    next_bnode_stats::reset_root(&root);
+    let resp = client
+        .get(format!(
+            "{}/$/replication/ds/commits?after={again}",
+            primary.url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.bytes().await.unwrap();
+    assert!(body.as_ref() == legacy_wire[(again + 1) as usize..].concat().as_slice());
+    let stats = next_bnode_stats::for_root(&root);
+    assert_eq!(stats.whole_log_scans, 0, "{stats:?}");
+    assert_eq!(stats.walks_opened, 1, "{stats:?}");
+    assert_eq!(stats.walk_transactions, head, "{stats:?}");
+}

@@ -2007,8 +2007,8 @@ fn commit_next_bnodes_late_catchup_walks_the_log_once_with_identical_envelopes()
         "walk {walk_stats:?} vs whole-log reads {legacy_stats:?}"
     );
 
-    // A walk starting near the head seeks with the sparse WAL index instead of reading
-    // the log from its start.
+    // A walk starting near the head still reads the log once from its first
+    // transaction, so that every commit it answers for follows a verified prefix.
     next_bnode_stats::reset();
     let mut reader = primary.commit_next_bnodes();
     for s in 1101..=head {
@@ -2018,10 +2018,19 @@ fn commit_next_bnodes_late_catchup_walks_the_log_once_with_identical_envelopes()
     let tail_stats = next_bnode_stats::get();
     assert_eq!(tail_stats.whole_log_scans, 0, "{tail_stats:?}");
     assert_eq!(tail_stats.walks_opened, 1, "{tail_stats:?}");
-    assert!(
-        tail_stats.walk_transactions < head - 1000,
-        "the walk must start near commit 1100: {tail_stats:?}"
-    );
+    assert_eq!(tail_stats.walk_transactions, head, "{tail_stats:?}");
+
+    // A fresh walk asked first for commit 1024, where the sparse WAL index holds an
+    // entry, answers it from one pass over commits 1 to 1024.
+    next_bnode_stats::reset();
+    let mut reader = primary.commit_next_bnodes();
+    assert_eq!(reader.get(1024).unwrap(), legacy[1024 - 201]);
+    assert_eq!(reader.get(1025).unwrap(), legacy[1025 - 201]);
+    drop(reader);
+    let anchor_stats = next_bnode_stats::get();
+    assert_eq!(anchor_stats.whole_log_scans, 0, "{anchor_stats:?}");
+    assert_eq!(anchor_stats.walks_opened, 1, "{anchor_stats:?}");
+    assert_eq!(anchor_stats.walk_transactions, 1025, "{anchor_stats:?}");
 
     // Envelopes and record hashes match the per-commit lookup byte for byte, and a
     // follower applying them allocates blank nodes exactly as the primary did.
@@ -2180,4 +2189,69 @@ fn commit_next_bnodes_matches_per_commit_lookup_across_generations_pruning_and_d
     }
     let damaged = Store::open(&db, opts).unwrap();
     compare(&damaged, "after damage to a sealed log");
+}
+
+/// A reader whose walk is inside a sealed generation stops answering from that log once
+/// history collection removes the generation, and reports `HistoryGone` as the per-commit
+/// lookup does, although it still holds the removed log open.
+#[test]
+fn commit_next_bnodes_reports_history_gone_after_collection_removes_an_open_log() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("primary");
+    let primary = Store::open(&db, StoreOptions::default()).unwrap();
+    primary
+        .record_follower("keep-history", 0, 0, None, None, 3_600_000)
+        .unwrap();
+    commit_small_bnode_txns(&primary, 0, 6);
+    let sealed_end = primary.head_commit().seq;
+    let live_before = std::fs::read_to_string(db.join("CURRENT")).unwrap();
+    primary.compact().unwrap();
+    let sealed_dir = db.join(live_before.trim());
+    assert!(sealed_dir.join("wal.log").exists());
+    commit_small_bnode_txns(&primary, 6, 3);
+
+    // The walk opens on the sealed log and answers commit 2 from it.
+    primary.commit_next_bnode(3).unwrap();
+    let mut reader = primary.commit_next_bnodes();
+    assert_eq!(
+        reader.get(2).unwrap(),
+        primary.commit_next_bnode(2).unwrap()
+    );
+
+    // Release the follower's hold and collect: the sealed generation goes.
+    let head = primary.head_commit().seq;
+    primary
+        .record_follower("keep-history", head, head, None, None, 3_600_000)
+        .unwrap();
+    primary.history_tick().unwrap();
+    assert!(
+        !sealed_dir.exists(),
+        "history collection removed {}",
+        sealed_dir.display()
+    );
+    assert!(matches!(
+        primary.commit_next_bnode(3),
+        Err(Error::HistoryGone(_))
+    ));
+
+    // The same reader reports the next commit of the removed log gone instead of reading
+    // it from the descriptor it still holds.
+    assert!(
+        matches!(reader.get(3), Err(Error::HistoryGone(_))),
+        "commit 3 after collection"
+    );
+    for s in 4..sealed_end {
+        assert!(
+            matches!(reader.get(s), Err(Error::HistoryGone(_))),
+            "commit {s}"
+        );
+    }
+    // Commits of the live generation still come from its log.
+    for s in sealed_end + 1..=head {
+        assert_eq!(
+            reader.get(s).unwrap(),
+            primary.commit_next_bnode(s).unwrap(),
+            "commit {s}"
+        );
+    }
 }
