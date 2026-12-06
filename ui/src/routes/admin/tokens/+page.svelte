@@ -7,6 +7,7 @@
   import * as authApi from '$lib/auth-api';
   import { ALL_ACCESS, fmtExpires, scopeSummary, type Scope } from '$lib/auth';
   import { fmtRelative } from '$lib/format';
+  import ConfirmDangerModal from '$components/ConfirmDangerModal.svelte';
   import Icon from '$components/Icon.svelte';
   import Modal from '$components/Modal.svelte';
   import TokenScopeForm from '$components/TokenScopeForm.svelte';
@@ -57,15 +58,23 @@
     }
   }
 
-  async function revoke(t: authApi.TokenInfo) {
-    if (!confirm(`Revoke the token “${t.name}” (${t.id})? Programs using it will stop working.`))
-      return;
+  // the token whose revocation waits for confirmation
+  let revoking = $state<authApi.TokenInfo | null>(null);
+  let revokeBusy = $state(false);
+
+  async function revoke() {
+    const t = revoking;
+    if (!t) return;
+    revokeBusy = true;
     try {
       await authApi.revokeToken(t.id);
       toasts.push('success', `Token ${t.name} revoked`);
+      revoking = null;
       await refresh();
     } catch (e) {
       toasts.error('Could not revoke the token', e);
+    } finally {
+      revokeBusy = false;
     }
   }
 
@@ -156,7 +165,7 @@
               <td class="small">{t.lastUsed ? fmtRelative(t.lastUsed) : 'never'}</td>
               <td class="actions">
                 {#if !t.static}
-                  <button class="btn sm danger" onclick={() => revoke(t)}>Revoke</button>
+                  <button class="btn sm danger" onclick={() => (revoking = t)}>Revoke</button>
                 {/if}
               </td>
             </tr>
@@ -172,6 +181,22 @@
     </div>
   </section>
 </div>
+
+<ConfirmDangerModal
+  open={revoking != null}
+  title="Revoke token?"
+  confirmLabel="Revoke"
+  busy={revokeBusy}
+  onclose={() => (revoking = null)}
+  onconfirm={revoke}
+>
+  {#if revoking}
+    <p>
+      Revoke the token <strong>{revoking.name}</strong> (<span class="mono">{revoking.id}</span>)?
+      Programs using it will stop working.
+    </p>
+  {/if}
+</ConfirmDangerModal>
 
 <Modal bind:open={createOpen} title="New API token" width={480}>
   <TokenScopeForm who={auth.who} bind:name bind:expiresIn bind:scope />

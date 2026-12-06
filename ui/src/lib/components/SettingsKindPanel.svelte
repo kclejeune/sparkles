@@ -610,9 +610,8 @@
           <label class="field">
             Runtime layer
             <span class="faint small"
-              >Fields changed at runtime, including unsaved changes from the form. Edits here also
-              update the form, and members the form does not show are kept. Saving replaces the
-              runtime layer with this object, so removing a member resets that field.</span
+              >Saving replaces the runtime layer with this object, so removing a member resets that
+              field.</span
             >
             <textarea
               class="textarea"

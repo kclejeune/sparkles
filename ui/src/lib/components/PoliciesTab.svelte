@@ -4,6 +4,7 @@
   import * as b from '$lib/backups';
   import { retentionSentence } from '$lib/backups-format';
   import { fmtRelative, fmtTime } from '$lib/format';
+  import ConfirmDangerModal from './ConfirmDangerModal.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
   import PolicyEditor from './PolicyEditor.svelte';
@@ -90,25 +91,30 @@
     }
   }
 
-  async function remove(p: b.Policy) {
-    if (
-      !confirm(
-        `Delete the policy ${p.name}? Its backups are kept, but retention no longer applies to them.`,
-      )
-    )
-      return;
+  // the policy whose deletion waits for confirmation
+  let deleting = $state<b.Policy | null>(null);
+  let deleteBusy = $state(false);
+
+  async function remove() {
+    const p = deleting;
+    if (!p) return;
+    deleteBusy = true;
     try {
       await b.deletePolicy(p.name);
       toasts.push('success', `Deleted ${p.name}`);
+      deleting = null;
       await load();
     } catch (e) {
       toasts.error(`Could not delete ${p.name}`, e);
+    } finally {
+      deleteBusy = false;
     }
   }
 
   async function previewRetention(p: b.Policy) {
     retention = { policy: p, result: null };
     retentionError = null;
+    confirmApply = false;
     try {
       const result = await b.applyRetention(p.name, true);
       if (retention?.policy === p) retention.result = result;
@@ -117,11 +123,13 @@
     }
   }
 
+  // the retention run waits for confirmation of the deletions it makes
+  let confirmApply = $state(false);
+
   async function applyNow() {
     if (!retention?.result) return;
     const p = retention.policy;
-    const n = retention.result.delete.length;
-    if (!confirm(`Delete ${n} backup${n === 1 ? '' : 's'} of ${p.name} now?`)) return;
+    confirmApply = false;
     applying = true;
     try {
       const r = await b.applyRetention(p.name, false);
@@ -247,7 +255,7 @@
                 {#if p.source === 'api' && !readOnly}
                   <button
                     class="btn sm icon danger"
-                    onclick={() => remove(p)}
+                    onclick={() => (deleting = p)}
                     aria-label="Delete {p.name}"
                     title="Delete {p.name}"><Icon name="trash" size={12} /></button
                   >
@@ -326,13 +334,45 @@
     <button class="btn" onclick={() => (retention = null)}>Close</button>
     <button
       class="btn danger solid"
-      onclick={applyNow}
+      onclick={() => (confirmApply = true)}
       disabled={applying || !retention?.result?.delete.length || readOnly}
     >
       {#if applying}<span class="spinner"></span>{/if} Apply now
     </button>
   {/snippet}
 </Modal>
+
+<ConfirmDangerModal
+  open={confirmApply && retention?.result != null}
+  title="Delete backups?"
+  confirmLabel="Delete"
+  busy={applying}
+  onclose={() => (confirmApply = false)}
+  onconfirm={applyNow}
+>
+  {#if retention?.result}
+    {@const n = retention.result.delete.length}
+    <p>
+      Delete {n} backup{n === 1 ? '' : 's'} of <strong class="mono">{retention.policy.name}</strong> now?
+    </p>
+  {/if}
+</ConfirmDangerModal>
+
+<ConfirmDangerModal
+  open={deleting != null}
+  title="Delete policy?"
+  confirmLabel="Delete"
+  busy={deleteBusy}
+  onclose={() => (deleting = null)}
+  onconfirm={remove}
+>
+  {#if deleting}
+    <p>
+      Delete the policy <strong class="mono">{deleting.name}</strong>? Its backups are kept, but
+      retention no longer applies to them.
+    </p>
+  {/if}
+</ConfirmDangerModal>
 
 <style>
   .bar {

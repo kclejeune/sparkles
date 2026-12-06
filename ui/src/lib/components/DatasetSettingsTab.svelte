@@ -76,8 +76,7 @@
 <div class="settings-tab">
   <p class="intro faint">
     {#if canAdmin}
-      Each field shows where its value comes from. Changes here override the server's settings file
-      until you reset them. Fields locked by the operator cannot be changed.
+      Changes here override the server's settings file until reset.
     {:else}
       <Icon name="lock" size={12} /> You need admin access to this dataset to change these settings.
     {/if}

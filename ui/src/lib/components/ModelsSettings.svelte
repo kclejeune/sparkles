@@ -338,16 +338,14 @@
     </div>
     <div class="panel-body">
       <p class="faint intro">
-        Model providers, role lists and API keys. Changes apply to the next request without a
-        restart and override the server's model configuration until you reset them. Fields locked by
-        the operator cannot be changed.
+        Changes apply to the next request and override the server's model configuration until reset.
       </p>
       {#if addOpen}
         <SettingsAddForm
           label="Add a provider"
           {busy}
           error={addError}
-          note="Presets fill in the fields for well-known providers, and every field stays editable. For an OpenAI-compatible gateway, choose Custom with the openai protocol. The model you enter is added to the provider's models. After you add the provider, set its other fields, per-model options, TLS options and role lists below."
+          note="Presets fill in well-known providers. For an OpenAI-compatible gateway, choose Custom with the openai protocol."
           onsubmit={addProvider}
           oncancel={() => (addOpen = false)}
         >
@@ -473,7 +471,7 @@
     {#key fieldsKey}
       <SettingsKindPanel
         title="Model configuration"
-        text="Providers, per-model options, role lists and routing. Each field shows whether it comes from the server's model configuration or was changed here. Fields are checked as you edit them."
+        text="Providers, per-model options, role lists and routing."
         url={MODELS_URL}
         {fields}
         canEdit
@@ -512,8 +510,7 @@
     <div class="panel-head"><h2>API keys</h2></div>
     <div class="panel-body">
       <p class="faint intro">
-        Keys are write-only, and the server never sends them back. A key saved here is stored in the
-        data directory and overrides the server config's key until you remove it.
+        Keys are write-only and override the server config's key until removed.
       </p>
       {#if storage === 'sealed' && keySource === 'generated'}
         <p class="faint" data-testid="secrets-storage">
