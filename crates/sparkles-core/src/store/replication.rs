@@ -2608,7 +2608,6 @@ impl Store {
                 vocab_preallocated: 0,
             },
         );
-        self.disarm_switch(&mut w);
 
         w.head = adopted_head;
         w.next_bnode = w.next_bnode.max(replayed_next_bnode);
@@ -2720,6 +2719,7 @@ impl Store {
             // closed/poisoned until reopen.
             return Err(e);
         }
+        self.disarm_switch(&mut w);
 
         if let Some(guard) = same_head_guard.as_mut() {
             let mut rep = self.replication.lock();

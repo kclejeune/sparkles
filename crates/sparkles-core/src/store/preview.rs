@@ -112,6 +112,9 @@ pub(super) struct BulkPreview<'a> {
     pub commit: Option<CommitInfo>,
     pub kind: CommitKind,
     pub changes: Changes<'a>,
+    /// the transaction's own small-change log, preserved even when `changes` is `Unknown`
+    /// due to a wholesale graph drop
+    pub txn_log: &'a [(u8, [Id; 4])],
     /// graphs the rebuild left out (a replace)
     pub drop_graphs: &'a [Id],
     pub opts: &'a WriteOptions,
@@ -178,10 +181,15 @@ impl Store {
         };
         names.sort_by(|x, y| graph_order(x).cmp(&graph_order(y)));
         names.dedup();
-        // a transaction's own deletions, per graph
+        // a transaction's own deletions, per graph (kept even when a wholesale graph drop
+        // sets `b.changes` to `Unknown` for unrelated graphs)
         let mut log_deleted: FxHashMap<Id, u64> = FxHashMap::default();
-        if let Changes::Rebuilt { log, .. } = b.changes {
-            for (q, added) in net_log(log) {
+        let log_slice: &[(u8, [Id; 4])] = match b.changes {
+            Changes::Rebuilt { log, .. } => log,
+            _ => b.txn_log,
+        };
+        if !log_slice.is_empty() {
+            for (q, added) in net_log(log_slice) {
                 if !added {
                     *log_deleted.entry(q[3]).or_default() += 1;
                 }

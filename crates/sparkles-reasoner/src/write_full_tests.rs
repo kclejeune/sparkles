@@ -551,3 +551,467 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
         );
     }
 }
+
+#[test]
+fn write_full_bulk_replace_non_empty_noop_partial_and_emptied() {
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    });
+    let rules = Profile::Rules(
+        "[valid: (?s <urn:p> ?o) -> (?s <urn:derived> ?o), (?s <urn:freshPred> <urn:freshObj>)]"
+            .into(),
+    );
+    let opts = ReasonOptions {
+        threads: Some(1),
+        ..Default::default()
+    };
+
+    // 1. Empty-old bulk insert (`old_count == 0`, > bulk_threshold).
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:p> <urn:b2> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let r1 = materialize(&store, &rules, &opts).unwrap();
+    assert_eq!(r1.inferred, 3);
+    assert_eq!(r1.inferred_added, 3);
+    assert_eq!(r1.inferred_removed, 0);
+    assert!(r1.receipt.as_ref().unwrap().committed);
+    let gen1 = store.snapshot().generation.uid;
+
+    // 2. Unchanged non-empty re-materialization: streaming merge-scan sees 0 added & 0 removed,
+    //    skipping bulk rebuild completely (`committed == false`, same generation).
+    let r_noop = materialize(&store, &rules, &opts).unwrap();
+    assert_eq!(r_noop.inferred, 3);
+    assert_eq!(r_noop.inferred_added, 0);
+    assert_eq!(r_noop.inferred_removed, 0);
+    assert!(!r_noop.receipt.as_ref().unwrap().committed);
+    assert_eq!(store.snapshot().generation.uid, gen1);
+
+    // 3. Partial non-empty bulk replacement: replace `<urn:a> <urn:p> <urn:b>` with `<urn:a> <urn:p> <urn:c>`.
+    {
+        let mut txn = store.write();
+        let a = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:a")))
+            .unwrap();
+        let p = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:p")))
+            .unwrap();
+        let b = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:b")))
+            .unwrap();
+        let c = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:c")))
+            .unwrap();
+        txn.delete([a, p, b, Id::DEFAULT_GRAPH]).unwrap();
+        txn.insert([a, p, c, Id::DEFAULT_GRAPH]).unwrap();
+        txn.commit().unwrap();
+    }
+    let gen_before_r2 = store.snapshot().generation.uid;
+    let r2 = materialize(&store, &rules, &opts).unwrap();
+    assert_eq!(r2.inferred, 3);
+    assert_eq!(r2.inferred_added, 1);
+    assert_eq!(r2.inferred_removed, 1);
+    assert!(r2.receipt.as_ref().unwrap().committed);
+    assert_ne!(
+        store.snapshot().generation.uid,
+        gen_before_r2,
+        "non-empty replacement above bulk_threshold must rebuild generation via replace_graph_bulk"
+    );
+    let t2 = inferred_triples(&store);
+    assert_eq!(t2.len(), 3);
+    assert!(t2.contains(&("<urn:a>".into(), "<urn:derived>".into(), "<urn:c>".into())));
+    assert!(t2.contains(&("<urn:a>".into(), "<urn:derived>".into(), "<urn:b2>".into())));
+    assert!(t2.contains(&(
+        "<urn:a>".into(),
+        "<urn:freshPred>".into(),
+        "<urn:freshObj>".into()
+    )));
+    assert!(!t2.contains(&("<urn:a>".into(), "<urn:derived>".into(), "<urn:b>".into())));
+
+    // 4. Emptied inferred graph (`old_count > 0 -> 0`) via bulk graph drop.
+    {
+        let mut txn = store.write();
+        let a = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:a")))
+            .unwrap();
+        let p = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:p")))
+            .unwrap();
+        let c = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:c")))
+            .unwrap();
+        let b2 = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:b2")))
+            .unwrap();
+        txn.delete([a, p, c, Id::DEFAULT_GRAPH]).unwrap();
+        txn.delete([a, p, b2, Id::DEFAULT_GRAPH]).unwrap();
+        txn.commit().unwrap();
+    }
+    let r3 = materialize(&store, &rules, &opts).unwrap();
+    assert_eq!(r3.inferred, 0);
+    assert_eq!(r3.inferred_added, 0);
+    assert_eq!(r3.inferred_removed, 3);
+    assert_eq!(inferred_count_raw(&store), 0);
+}
+
+#[test]
+fn write_full_bulk_replace_rollback_and_work_pool_credit_returns_to_zero() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let live = Arc::new(AtomicU64::new(0));
+    let live_res = live.clone();
+    let live_rel = live.clone();
+    let domain = sparkles_budget::MemoryDomain::new();
+    let parent = domain.parent(
+        move |bytes| {
+            live_res.fetch_add(bytes, Ordering::AcqRel);
+            Ok(())
+        },
+        move |bytes| {
+            live_rel.fetch_sub(bytes, Ordering::AcqRel);
+        },
+    );
+
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    });
+    let rules = Profile::Rules(
+        "[r: (?s <urn:p> ?o) -> (?s <urn:q1> ?o), (?s <urn:q2> ?o), (?s <urn:q3> ?o)]".into(),
+    );
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:a> <urn:p> <urn:b> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+
+    // 1. Initial materialization succeeds and returns work-pool credit to 0.
+    let opts = ReasonOptions {
+        threads: Some(1),
+        memory_parent: Some(parent.clone()),
+        ..Default::default()
+    };
+    let r1 = materialize(&store, &rules, &opts).unwrap();
+    assert_eq!(r1.inferred, 3);
+    assert_eq!(
+        live.load(Ordering::Acquire),
+        0,
+        "work-pool credit must return to 0 after successful materialization"
+    );
+    let baseline = inferred_triples(&store);
+
+    // Modify base graph so subsequent runs would replace the non-empty inferred graph.
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:x> <urn:p> <urn:y> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+
+    // 2. Cancelled non-empty-old bulk replacement rolls back cleanly and returns credit to 0.
+    let cancel_opts = ReasonOptions {
+        threads: Some(1),
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        memory_parent: Some(parent.clone()),
+        ..Default::default()
+    };
+    let err = materialize(&store, &rules, &cancel_opts).expect_err("cancelled run must fail");
+    assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+    assert_eq!(
+        inferred_triples(&store),
+        baseline,
+        "cancelled non-empty replacement must leave inferred graph intact"
+    );
+    assert_eq!(
+        live.load(Ordering::Acquire),
+        0,
+        "work-pool credit must return to 0 after cancellation"
+    );
+
+    // 3. `max_inferred` limit exceeded rolls back cleanly and returns credit to 0.
+    let limit_opts = ReasonOptions {
+        threads: Some(1),
+        max_inferred: 2,
+        memory_parent: Some(parent.clone()),
+        ..Default::default()
+    };
+    let err =
+        materialize(&store, &rules, &limit_opts).expect_err("run exceeding max_inferred must fail");
+    assert!(
+        err.downcast_ref::<InferredLimitExceeded>().is_some(),
+        "{err:#}"
+    );
+    assert_eq!(
+        inferred_triples(&store),
+        baseline,
+        "max_inferred failure must leave inferred graph intact"
+    );
+    assert_eq!(
+        live.load(Ordering::Acquire),
+        0,
+        "work-pool credit must return to 0 after max_inferred refusal"
+    );
+
+    // 4. Tight `max_memory` budget refusal rolls back cleanly and returns credit to 0.
+    let mem_opts = ReasonOptions {
+        threads: Some(1),
+        max_memory: Some(1),
+        memory_parent: Some(parent.clone()),
+        ..Default::default()
+    };
+    let _err = materialize(&store, &rules, &mem_opts).expect_err("tiny memory budget must fail");
+    assert_eq!(
+        inferred_triples(&store),
+        baseline,
+        "budget refusal must leave inferred graph intact"
+    );
+    assert_eq!(
+        live.load(Ordering::Acquire),
+        0,
+        "work-pool credit must return to 0 after budget refusal"
+    );
+
+    // 5. Final non-empty replacement succeeds and returns credit to 0.
+    let r2 = materialize(&store, &rules, &opts).unwrap();
+    assert_eq!(r2.inferred, 6);
+    assert_eq!(r2.inferred_added, 3);
+    assert_eq!(r2.inferred_removed, 0);
+    assert_eq!(
+        live.load(Ordering::Acquire),
+        0,
+        "work-pool credit must return to 0 after non-empty replacement"
+    );
+}
+
+#[test]
+fn write_full_bulk_replace_local_bnode_and_reifiers_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts_store = StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    };
+    let rules = Profile::Rules(
+        "[reify: (?r <urn:reifiesSrc> ?t), makeSkolem(?b, ?r) -> (?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t), (?b <urn:tag> <urn:v1>), (_:b0 <urn:tag> <urn:v1>)]"
+            .into(),
+    );
+    let reason_opts = ReasonOptions {
+        threads: Some(1),
+        ..Default::default()
+    };
+
+    {
+        let store = Store::open(dir.path(), opts_store.clone()).unwrap();
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:r1> <urn:reifiesSrc> <<( <urn:s1> <urn:p1> <urn:o1> )>> .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let r1 = materialize(&store, &rules, &reason_opts).unwrap();
+        assert_eq!(r1.inferred, 2);
+        assert_eq!(inferred_count_raw(&store), 2);
+        assert!(
+            store.snapshot().generation.reifiers.is_indexed(),
+            "reifier index must be built for bulk-materialized rdf:reifies triples"
+        );
+
+        // Non-empty bulk replacement swapping `<urn:r1>` for `<urn:r2>`.
+        {
+            let mut txn = store.write();
+            let r1_id = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:r1")))
+                .unwrap();
+            let p_id = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:reifiesSrc")))
+                .unwrap();
+            let old_tt = Term::Triple(Box::new(oxrdf::Triple::new(
+                NamedNode::new_unchecked("urn:s1"),
+                NamedNode::new_unchecked("urn:p1"),
+                NamedNode::new_unchecked("urn:o1"),
+            )));
+            let old_tt_id = txn.intern(&old_tt).unwrap();
+            let r2_id = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:r2")))
+                .unwrap();
+            let new_tt = Term::Triple(Box::new(oxrdf::Triple::new(
+                NamedNode::new_unchecked("urn:s2"),
+                NamedNode::new_unchecked("urn:p2"),
+                NamedNode::new_unchecked("urn:o2"),
+            )));
+            let new_tt_id = txn.intern(&new_tt).unwrap();
+            txn.delete([r1_id, p_id, old_tt_id, Id::DEFAULT_GRAPH])
+                .unwrap();
+            txn.insert([r2_id, p_id, new_tt_id, Id::DEFAULT_GRAPH])
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let r2 = materialize(&store, &rules, &reason_opts).unwrap();
+        assert_eq!(r2.inferred, 3);
+        assert_eq!(inferred_count_raw(&store), 3);
+        let t2 = inferred_triples(&store);
+        assert!(t2.iter().any(|(s, p, _)| {
+            s == "<urn:r2>" && p == "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>"
+        }));
+        assert!(!t2.iter().any(|(s, _, _)| s == "<urn:r1>"));
+    }
+
+    // Reopen persistent store to verify WAL / generation durability and reifier index integrity.
+    let reopened = Store::open(dir.path(), opts_store).unwrap();
+    assert_eq!(inferred_count_raw(&reopened), 3);
+    assert!(reopened.snapshot().generation.reifiers.is_indexed());
+    let t_reopened = inferred_triples(&reopened);
+    assert!(t_reopened.iter().any(|(s, p, _)| {
+        s == "<urn:r2>" && p == "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>"
+    }));
+}
+
+#[test]
+fn write_full_small_delta_on_large_inferred_graph_uses_exact_wal_path() {
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 4,
+        ..Default::default()
+    });
+    let rules = Profile::Rules("[r: (?s <urn:p> ?o) -> (?s <urn:derived> ?o)]".into());
+    let opts = ReasonOptions {
+        threads: Some(1),
+        ..Default::default()
+    };
+
+    // Seed 6 base triples -> 6 derived triples (> bulk_threshold = 4) -> initial bulk rebuild.
+    let mut ttl = String::new();
+    for i in 0..6 {
+        ttl.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> .\n"));
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let r1 = materialize(&store, &rules, &opts).unwrap();
+    assert_eq!(r1.inferred, 6);
+    assert_eq!(r1.inferred_added, 6);
+    assert_eq!(r1.inferred_removed, 0);
+    let gen_after_initial = store.snapshot().generation.uid;
+
+    // Add 1 base triple -> 1 derived triple added (`diff_count = 1 <= bulk_threshold = 4`).
+    // Must take the exact WAL delta path (no generation rebuild!).
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:s6> <urn:p> <urn:o6> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let r2 = materialize(&store, &rules, &opts).unwrap();
+    assert_eq!(r2.inferred, 7);
+    assert_eq!(r2.inferred_added, 1);
+    assert_eq!(r2.inferred_removed, 0);
+    assert!(r2.receipt.as_ref().unwrap().committed);
+    assert_eq!(
+        store.snapshot().generation.uid,
+        gen_after_initial,
+        "1-quad delta on a large inferred graph must use exact WAL path instead of bulk rebuild"
+    );
+    assert_eq!(inferred_count_raw(&store), 7);
+}
+
+#[test]
+fn write_full_cancellation_propagates_to_commit_rebuild() {
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    });
+    let rules = Profile::Rules(
+        "[r: (?s <urn:p> ?o) -> (?s <urn:q1> ?o), (?s <urn:q2> ?o), (?s <urn:q3> ?o)]".into(),
+    );
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:a> <urn:p> <urn:b> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+
+    // 1. Flip `cancel` inside `prepare` (right before `finish` commits the bulk rebuild).
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_in_hook = cancel.clone();
+    let opts = ReasonOptions {
+        threads: Some(1),
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let err = materialize_incremental_prepared(
+        &store,
+        &rules,
+        &Extras::default(),
+        Incremental::default(),
+        &opts,
+        move |_, _| {
+            cancel_in_hook.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        },
+    )
+    .expect_err("cancellation before commit must abort");
+    assert!(
+        err.to_string().contains("cancelled"),
+        "expected cancellation error, got {err:#}"
+    );
+    assert_eq!(
+        inferred_count_raw(&store),
+        0,
+        "aborted commit must leave inferred graph empty"
+    );
+
+    // 2. Directly exercise `reason_write_options` propagating `cancel` into `WriteTxn`
+    //    so a bulk rebuild aborts with `Error::Cancelled` before publishing.
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    let opts2 = ReasonOptions {
+        threads: Some(1),
+        cancel: Some(cancel2.clone()),
+        ..Default::default()
+    };
+    let mut txn = store.write_with(
+        sparkles_core::commit::CommitKind::Reason,
+        reason_write_options(&opts2),
+    );
+    let g = txn
+        .intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))
+        .unwrap();
+    let s = txn
+        .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:a")))
+        .unwrap();
+    let p1 = txn
+        .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:q1")))
+        .unwrap();
+    let p2 = txn
+        .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:q2")))
+        .unwrap();
+    let o = txn
+        .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:b")))
+        .unwrap();
+    txn.replace_graph_bulk(g, vec![[s, p1, o, g], [s, p2, o, g]])
+        .unwrap();
+    cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = txn
+        .commit()
+        .expect_err("cancelled bulk rebuild must abort before publish");
+    assert!(
+        matches!(err, sparkles_core::Error::Cancelled),
+        "expected Error::Cancelled, got {err:?}"
+    );
+    assert_eq!(
+        inferred_count_raw(&store),
+        0,
+        "cancelled bulk rebuild must not publish quads"
+    );
+}
