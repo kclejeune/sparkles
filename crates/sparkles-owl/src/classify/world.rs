@@ -1121,14 +1121,24 @@ pub(super) fn key_merges_with_deps<'a>(
                         return Ok(EmitControl::Continue);
                     }
                     // Reallocation succeeded and freed the old `deps` backing buffer; retire
-                    // the transient overlap while transferring the retained charge.
-                    if overlap_old > 0 {
+                    // the transient overlap and commit the retained vector-capacity charge
+                    // into `deps_debit` immediately so a later per-record allocation failure
+                    // cannot retire the charge for `deps`'s live retained capacity.
+                    let vec_retained = vec_grow.saturating_mul(elem);
+                    if overlap_old > 0 || vec_retained > 0 {
                         let total = step_debit.disarm();
-                        let ret = total.saturating_sub(overlap_old);
-                        if let Ok(ov) = isize::try_from(overlap_old) {
+                        if overlap_old > 0
+                            && let Ok(ov) = isize::try_from(overlap_old)
+                        {
                             budget.retire(ov);
                         }
-                        step_debit.add(ret);
+                        if vec_retained > 0 {
+                            deps_debit.add(vec_retained);
+                        }
+                        let rem = total
+                            .saturating_sub(overlap_old)
+                            .saturating_sub(vec_retained);
+                        step_debit.add(rem);
                     }
                     let mut objects = Vec::new();
                     let mut data = Vec::new();
@@ -1645,16 +1655,42 @@ fn for_each_key_candidate_pair<'b, 'a, ObjRow, DataRow>(
                         }
                     }
                     key_poll(bound)?;
+                    let cmp_count = Cell::new(0usize);
+                    let cancelled = Cell::new(false);
                     posting.rows.sort_unstable_by(|&a, &b| {
+                        if cancelled.get() {
+                            return std::cmp::Ordering::Equal;
+                        }
+                        let n = cmp_count.get().wrapping_add(1);
+                        cmp_count.set(n);
+                        if n.is_multiple_of(POSTING_POLL_STRIDE) && !bound(0) {
+                            cancelled.set(true);
+                            return std::cmp::Ordering::Equal;
+                        }
                         let (oa, _, va) = obj_fields(&objects[a as usize]);
                         let (ob, _, vb) = obj_fields(&objects[b as usize]);
                         va.cmp(vb).then_with(|| oa.cmp(&ob))
                     });
-                    posting.rows.dedup_by(|a, b| {
-                        let (oa, _, va) = obj_fields(&objects[*a as usize]);
-                        let (ob, _, vb) = obj_fields(&objects[*b as usize]);
-                        va == vb && oa == ob
-                    });
+                    if cancelled.get() {
+                        return Err(Halt::Stopped);
+                    }
+                    key_poll(bound)?;
+                    if !posting.rows.is_empty() {
+                        let mut write = 1usize;
+                        for read in 1..posting.rows.len() {
+                            if read.is_multiple_of(POSTING_POLL_STRIDE) {
+                                key_poll(bound)?;
+                            }
+                            let (op, _, vp) =
+                                obj_fields(&objects[posting.rows[write - 1] as usize]);
+                            let (oc, _, vc) = obj_fields(&objects[posting.rows[read] as usize]);
+                            if vp != vc || op != oc {
+                                posting.rows[write] = posting.rows[read];
+                                write += 1;
+                            }
+                        }
+                        posting.rows.truncate(write);
+                    }
                     let mut dense = false;
                     let mut total_bucket_pairs = 0usize;
                     let mut scanned = 0usize;
@@ -1758,16 +1794,41 @@ fn for_each_key_candidate_pair<'b, 'a, ObjRow, DataRow>(
                         }
                     }
                     key_poll(bound)?;
+                    let cmp_count = Cell::new(0usize);
+                    let cancelled = Cell::new(false);
                     posting.rows.sort_unstable_by(|&a, &b| {
+                        if cancelled.get() {
+                            return std::cmp::Ordering::Equal;
+                        }
+                        let n = cmp_count.get().wrapping_add(1);
+                        cmp_count.set(n);
+                        if n.is_multiple_of(POSTING_POLL_STRIDE) && !bound(0) {
+                            cancelled.set(true);
+                            return std::cmp::Ordering::Equal;
+                        }
                         let (oa, _, va) = data_fields(&data[a as usize]);
                         let (ob, _, vb) = data_fields(&data[b as usize]);
                         va.cmp(vb).then_with(|| oa.cmp(&ob))
                     });
-                    posting.rows.dedup_by(|a, b| {
-                        let (oa, _, va) = data_fields(&data[*a as usize]);
-                        let (ob, _, vb) = data_fields(&data[*b as usize]);
-                        va == vb && oa == ob
-                    });
+                    if cancelled.get() {
+                        return Err(Halt::Stopped);
+                    }
+                    key_poll(bound)?;
+                    if !posting.rows.is_empty() {
+                        let mut write = 1usize;
+                        for read in 1..posting.rows.len() {
+                            if read.is_multiple_of(POSTING_POLL_STRIDE) {
+                                key_poll(bound)?;
+                            }
+                            let (op, _, vp) = data_fields(&data[posting.rows[write - 1] as usize]);
+                            let (oc, _, vc) = data_fields(&data[posting.rows[read] as usize]);
+                            if vp != vc || op != oc {
+                                posting.rows[write] = posting.rows[read];
+                                write += 1;
+                            }
+                        }
+                        posting.rows.truncate(write);
+                    }
                     let mut dense = false;
                     let mut total_bucket_pairs = 0usize;
                     let mut scanned = 0usize;
@@ -6389,9 +6450,9 @@ mod numeric_resource_tests {
 
     #[test]
     fn key_posting_parallel_headroom_gate_prevents_sibling_starvation() {
-        // P1 #2 regression: under a parallel WorldBudget (`threads: 4`), an optional
-        // posting whose size exceeds the conservative parallel headroom fraction is
-        // refused so sibling worlds' mandatory allocations still fit under `max_memory`.
+        // P1 #2 regression: under a parallel WorldBudget (`threads: 4`) with ANY finite
+        // cap, optional postings must be refused so a concurrent sibling world can use
+        // the full remaining mandatory budget without hitting `WORLD_MEMORY`.
         let n = 64usize;
         let mut body = String::from("HasKey(:K () (:d)) ");
         for i in 0..n {
@@ -6411,12 +6472,10 @@ mod numeric_resource_tests {
             true
         };
         drop(key_merges(ix, &Global(&sat.ctx), &measure_bound).unwrap());
-        let posting_bytes = n * std::mem::size_of::<u32>(); // 256 B
-        // Leave 2x posting_bytes of headroom above mandatory peak: enough for a sibling's
-        // mandatory allocation, but below the parallel 16x headroom requirement (4 * 4).
+        let sibling_mandatory = 1usize << 20; // 1 MiB sibling mandatory allocation
         let cap = mandatory_peak
             .load(Ordering::Relaxed)
-            .saturating_add(posting_bytes * 2);
+            .saturating_add(sibling_mandatory);
         let limits = Limits {
             threads: 4,
             max_memory: Some(cap),
@@ -6424,19 +6483,21 @@ mod numeric_resource_tests {
         };
         let mut totals = Totals::default();
         let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        // Hold the full remaining sibling mandatory allocation concurrently across
+        // `key_merges_reported`: mandatory key storage + sibling allocation exactly
+        // reaches `cap`, and refusing optional posting ensures zero `WORLD_MEMORY` halt.
+        assert!(budget.tell(sibling_mandatory as isize));
         let (merges, stats) = key_match_test_hooks::with_stats(|| {
             key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
         });
+        budget.retire(sibling_mandatory as isize);
         assert_eq!(merges.len(), 1);
         assert_eq!(
             stats.posting_used, 0,
-            "parallel headroom gate must refuse optional posting when headroom is tight"
+            "parallel finite-cap budget must refuse optional posting so siblings never starve"
         );
         assert!(stats.budget_fallback >= 1);
         assert_eq!(stats.dense_fallback, 2);
-        // Simulate a parallel sibling's mandatory allocation fitting inside the preserved headroom.
-        assert!(budget.tell((posting_bytes * 2) as isize));
-        budget.retire((posting_bytes * 2) as isize);
         drop(merges);
         budget.finish(&mut totals);
         assert_eq!(budget.held.load(Ordering::Relaxed), 0);
@@ -6526,19 +6587,26 @@ mod numeric_resource_tests {
 
     #[test]
     fn key_posting_multi_valued_total_bucket_pair_cap_falls_back_to_dense() {
-        // P2 #4 regression: 40 members all sharing 20 distinct values on `:d`.
-        // Each individual bucket has `run_len = 40 <= DENSE_BUCKET_THRESHOLD (128)`,
-        // yet `total_bucket_pairs = 20 * 780 = 15,600 >= dense_pairs / 2 (390)`.
-        // The density scan must bail out immediately to dense matching so pair checks
-        // stay at `2 * 780 = 1,560` instead of `2 * 15,600`.
+        // P2 #4 / P3 regression: 40 members (`dense_pairs = 780`, `dense_pairs / 2 = 390`).
+        // Members 0..20 share 4 distinct values on `:d` while members 20..40 have unique
+        // values. Each individual bucket has `run_len = 20 <= DENSE_BUCKET_THRESHOLD (128)`
+        // and `bucket_pairs = 190 < 390`, so no single bucket trips the cap; the cumulative
+        // sum across buckets (`4 * 190 = 760 >= 390`) triggers dense fallback on bucket 3.
         let n = 40usize;
-        let values = 20usize;
+        let shared_members = 20usize;
+        let values = 4usize;
         let mut body = String::from("HasKey(:K () (:d)) ");
         for i in 0..n {
             body.push_str(&format!("ClassAssertion(:K :i{i}) "));
-            for v in 0..values {
+            if i < shared_members {
+                for v in 0..values {
+                    body.push_str(&format!(
+                        "DataPropertyAssertion(:d :i{i} \"mv-{v}\"^^xsd:string) "
+                    ));
+                }
+            } else {
                 body.push_str(&format!(
-                    "DataPropertyAssertion(:d :i{i} \"mv-{v}\"^^xsd:string) "
+                    "DataPropertyAssertion(:d :i{i} \"uniq-{i}\"^^xsd:string) "
                 ));
             }
         }
@@ -6553,14 +6621,15 @@ mod numeric_resource_tests {
         let (merges, stats) = key_match_test_hooks::with_stats(|| {
             key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
         });
-        let expected_pairs = n * (n - 1) / 2;
-        assert_eq!(merges.len(), expected_pairs);
+        let expected_merges = shared_members * (shared_members - 1) / 2;
+        let dense_pairs = n * (n - 1) / 2;
+        assert_eq!(merges.len(), expected_merges);
         assert_eq!(
             stats.posting_used, 0,
-            "total bucket-pair cap must reject multi-valued blowup"
+            "cross-bucket total pair cap must reject multi-valued blowup"
         );
         assert_eq!(stats.dense_fallback, 2);
-        assert_eq!(stats.pair_checks, expected_pairs * 2);
+        assert_eq!(stats.pair_checks, dense_pairs * 2);
         drop(merges);
         budget.finish(&mut totals);
         assert_eq!(budget.held.load(Ordering::Relaxed), 0);

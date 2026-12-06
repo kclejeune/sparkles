@@ -24053,11 +24053,14 @@ impl<'a> WorldBudget<'a> {
     }
 
     /// Non-fatally attempts to admit `bytes` of optional HasKey posting scratch onto this
-    /// budget with a conservative headroom gate so optional postings never starve
-    /// mandatory allocations (including parallel sibling worlds sharing this budget).
+    /// budget without risking starving mandatory allocations (including parallel sibling
+    /// worlds sharing this budget).
     ///
-    /// When `parallel` is true, requires stricter headroom and never invokes an external
-    /// `charge` pool callback beyond already-paid credit.
+    /// When `parallel` is true, optional postings are admitted only when the budget is
+    /// completely unbounded (`max_memory.is_none() && charge.is_none()`), because any
+    /// finite shared cap or pool could cause a concurrent sibling's mandatory allocation
+    /// to hit `WORLD_MEMORY`. On single-threaded runs (`!parallel`), requires `bytes` to
+    /// fit within 1/4 of remaining `max_memory` headroom.
     fn try_admit_posting(&self, bytes: usize, parallel: bool) -> OptionalAdmit {
         if self.halt.load(Ordering::Relaxed) != 0 {
             return OptionalAdmit::Stopped;
@@ -24065,23 +24068,16 @@ impl<'a> WorldBudget<'a> {
         if bytes == 0 {
             return OptionalAdmit::Accepted;
         }
+        let max = self.limits.max_memory;
+        if parallel && (max.is_some() || self.charge.is_some()) {
+            return OptionalAdmit::Refused;
+        }
         let Ok(delta) = isize::try_from(bytes) else {
             return OptionalAdmit::Refused;
         };
-        let max = self.limits.max_memory;
-        let divisor = if parallel {
-            let workers = if self.limits.threads == 0 {
-                4
-            } else {
-                self.limits.threads.max(2)
-            };
-            workers.saturating_mul(4).max(8)
-        } else {
-            4
-        };
         let fits_headroom = |current_used: usize, cap: usize| -> bool {
             let remaining = cap.saturating_sub(current_used);
-            bytes.saturating_mul(divisor) <= remaining
+            bytes.saturating_mul(4) <= remaining
         };
         if self.charge.is_none() {
             loop {
@@ -24128,13 +24124,7 @@ impl<'a> WorldBudget<'a> {
             }
             let paid = self.paid.load(Ordering::Acquire);
             if used > paid {
-                if parallel {
-                    return OptionalAdmit::Refused;
-                }
                 break;
-            }
-            if parallel && !fits_headroom(current_used, paid) {
-                return OptionalAdmit::Refused;
             }
             if self
                 .held
