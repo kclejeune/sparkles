@@ -213,7 +213,11 @@ impl TopK {
             self.offer_batch(ctx, &batch.table, &mut report)?;
         }
         ctx.check()?;
-        let entries = self.heap.take().expect("an unloaded top-k").into_sorted();
+        let entries = self
+            .heap
+            .take()
+            .expect("an unloaded top-k")
+            .into_sorted_with_ctx(ctx)?;
         let slots = &mut self.slots;
         let mut out = Buffer::new(ctx, &slots.vars, entries.len())?;
         slots.rows.scatter_into(&entries, &mut out.table);
