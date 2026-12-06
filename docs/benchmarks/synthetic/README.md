@@ -1,5 +1,5 @@
 ---
-description: Methodology of the synthetic suite benchmarks, covering 28 SPARQL queries over generated people, organisations and documents.
+description: Methodology for the 28-query synthetic SPARQL suite over generated people, organisations and documents.
 ---
 
 # Synthetic suite

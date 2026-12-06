@@ -1,5 +1,5 @@
 ---
-description: Methodology of the LUBM and reasoning benchmarks, covering LUBM queries over a materialized closure and the cost of producing it.
+description: Methodology for LUBM query benchmarks over materialized closures and the cost of computing closures.
 ---
 
 # LUBM and reasoning

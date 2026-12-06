@@ -1,5 +1,5 @@
 ---
-description: Published OWL 2 EL and DL classification benchmark results for Sparkles, covering taxonomy agreement, coverage, time and memory against ELK and other reasoners.
+description: Published OWL 2 EL and DL classification results comparing Sparkles taxonomy agreement, coverage, runtime and memory against ELK and peer reasoners.
 ---
 
 # OWL 2 EL and native DL classification results

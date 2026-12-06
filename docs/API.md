@@ -1,5 +1,5 @@
 ---
-description: Request and response contracts for the Fuseki-compatible SPARQL and Graph Store endpoints and every Sparkles HTTP extension.
+description: HTTP request and response contracts for Fuseki-compatible SPARQL and Graph Store endpoints and Sparkles extensions.
 ---
 
 # Sparkles HTTP API

@@ -6,7 +6,7 @@ description: The MCP server, grounded plain-language questions, cited agent memo
 
 Sparkles exposes RDF datasets to AI agents through a grant-checked MCP server, grounded plain-language Ask queries, cited agent memory, document ingestion, Leiden GraphRAG community reports, and versioned evidence, entity, valid-time, and durable-job primitives. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
 
-| Section | What it covers |
+| Section | Topics |
 |---|---|
 | [MCP server](#mcp-server) | Stdio and Streamable HTTP transports, tool profiles, OAuth 2.1, scratch branches, and prompts. |
 | [Questions in plain language](#questions-in-plain-language) | Grounded Ask pipeline, provider caching, repair options, [Ask thread](#the-ask-thread), and [stage diagnostics](#ask-stage-diagnostics). |
@@ -44,7 +44,7 @@ Sparkles exposes RDF datasets to AI agents through a grant-checked MCP server, g
 
 The web UI provides one Ask thread component available as a standalone page at `/ui/ask` and as a docked drawer beside any page ([C18 §6.1](../specs/C18-natural-language-questions-and-ingest/SPEC.md#61-where-it-lives)).
 
-* **Entry and page context.** Open the drawer with `Shift+A`, the command palette, or the Ask rail item when a dataset has an assistant (**Open as page** moves it to `/ui/ask`). Browse, Ontology, Thesaurus, and Explore pass the active resource—and Query passes the active query—as a removable context chip sent via `about` so history preserves the user's exact phrasing.
+* **Entry and page context.** Open the drawer with `Shift+A`, the command palette, or the Ask rail item when a dataset has an assistant (**Open as page** moves it to `/ui/ask`). Browse, Ontology, Thesaurus, and Explore pass the active resource (and Query passes the active query) as a removable context chip sent via `about` so history preserves the user's exact phrasing.
 * **Answers, sources, and follow-ups.** Each turn displays the cited answer with expandable query, result table or mini-graph, sources (cited rows, memory facts with quotes/documents, and GraphRAG reports), and step diagnostics, plus **Open in Query**, **Open in Explore**, **Save as query**, and feedback actions (**Right**, **Edited**, **Wrong**). Running turns display live step progress and **Stop**. Follow-ups continue the thread, and **History** reopens stored threads by day (**Show rows** reruns the stored query read-only at its commit without calling a model, withholding answers if the caller's grants no longer cover every read graph; [API.md](../API.md#ask-history)).
 
 ![The Ask drawer docked beside the Query page while it works, showing Summarizing after the query results have arrived, with Stop beside the field](../images/ask-steps.png)
@@ -91,7 +91,7 @@ The version 1 [evidence resources](../../crates/sparkles/resources/evidence/v1/R
 
 [A01](../specs/A01-shared-entity-representation/README.md) (`sparkles::shared_entity::profile(1)`) provides versioned RDF vocabularies, SHACL shapes, matching policies, digest manifests, and eight competency queries separating source revisions, world changes, identity decisions, and mapping migrations while reusing C25 claims and C27 temporal records. The [resource package](../../crates/sparkles/resources/entity-representation/v1/README.md) and [fixed corpus](../../testsuite/entity-representation/v1/README.md) supply verified examples across software, organizations, places, events, and aggregate observations.
 
-A private [offline replay example](../../crates/sparkles/examples/shared_entity_replay.rs) (tested in [shared_entity_replay.rs](../../crates/sparkles/tests/integration/shared_entity_replay.rs)) resolves entities from local Turtle, N-Triples, TriG, or N-Quads deliveries without network access or database writes, verifying digests and mandatory selectors (`--reference` adds an explicit selector check) under bounded defaults (10,000 entities, 20,000 descriptions, 50,000 claims, 20,000 decisions, 50,000 relations, 64 MiB decoded cap, 16 MiB per source, 256 MiB operation memory—which caps raw deliveries near 36 MiB due to ~7× accounting; lower caps can be set with `--limit-entities`, `--limit-descriptions`, `--limit-claims`, `--limit-decisions`, `--limit-relations`, `--limit-decoded`, `--limit-source`, and `--limit-memory`):
+A private [offline replay example](../../crates/sparkles/examples/shared_entity_replay.rs) (tested in [shared_entity_replay.rs](../../crates/sparkles/tests/integration/shared_entity_replay.rs)) resolves entities from local Turtle, N-Triples, TriG, or N-Quads deliveries without network access or database writes, verifying digests and mandatory selectors (`--reference` adds an explicit selector check) under bounded defaults (10,000 entities, 20,000 descriptions, 50,000 claims, 20,000 decisions, 50,000 relations, 64 MiB decoded cap, 16 MiB per source, 256 MiB operation memory, capping raw deliveries near 36 MiB due to ~7× accounting; lower caps can be set with `--limit-entities`, `--limit-descriptions`, `--limit-claims`, `--limit-decisions`, `--limit-relations`, `--limit-decoded`, `--limit-source`, and `--limit-memory`):
 
 ```sh
 mbx run --locked -p sparkles --example shared_entity_replay -- \

@@ -1,5 +1,5 @@
 ---
-description: Published synthetic suite benchmark results for Sparkles, covering 28 SPARQL queries over generated people, organisations and documents.
+description: Published Sparkles results on the 28-query synthetic SPARQL suite over generated people, organisations and documents.
 ---
 
 # Synthetic suite results

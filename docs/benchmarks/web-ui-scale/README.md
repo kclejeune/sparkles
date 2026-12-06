@@ -1,5 +1,5 @@
 ---
-description: Methodology of the web UI at scale benchmarks, covering Workbench trees and the Explore graph on large inputs in a browser.
+description: Methodology for browser benchmarks of Workbench trees and the Explore graph on large inputs.
 ---
 
 # Web UI at scale

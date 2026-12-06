@@ -1,5 +1,5 @@
 ---
-description: Published ontology entity search benchmark results for Sparkles, covering typeahead latency, index builds and memory on ChEBI lite and the Gene Ontology.
+description: Published ontology entity search results for typeahead latency, index builds and memory on ChEBI lite and the Gene Ontology.
 ---
 
 # Ontology entity search results

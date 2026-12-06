@@ -1,5 +1,5 @@
 ---
-description: Published spatial query benchmark results for Sparkles, covering spatial queries and GeoSPARQL compliance.
+description: Published spatial query and GeoSPARQL compliance results for Sparkles.
 ---
 
 # Spatial queries results

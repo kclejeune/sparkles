@@ -6,7 +6,7 @@ description: BM25 full-text search, HNSW vector search, hybrid ranking, ontology
 
 Sparkles runs BM25 full-text search, HNSW vector search, hybrid reciprocal rank fusion, typo-tolerant ontology entity search, weighted path search, graph algorithms, and GeoSPARQL 1.1 queries inside SPARQL or dedicated HTTP endpoints. Every search and algorithm respects MVCC snapshots and caller access grants. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
 
-| Section | What it covers |
+| Section | Topics |
 |---|---|
 | [Search](#search) | Full-text BM25, ontology typeahead search, vector indexes, embeddings on write, path search, and graph algorithms. |
 | [GeoSPARQL](#geosparql) | WKT/GeoJSON/GML/KML literals, CRSs, topological and metric functions, R-tree indexes, spatial joins, and nearest-neighbour queries. |
@@ -15,7 +15,7 @@ Sparkles runs BM25 full-text search, HNSW vector search, hybrid reciprocal rank 
 
 ## Search
 
-Full-text, vector, hybrid, path, and graph-algorithm operators execute inside SPARQL queries and join with surrounding patterns. Entity search powers fast typeahead for ontology browsers and editors.
+Full-text, vector, hybrid, path, and graph-algorithm operators execute inside SPARQL queries and join with surrounding patterns. Entity search provides typeahead lookup for ontology browsers and editors.
 
 ### Full-text search
 

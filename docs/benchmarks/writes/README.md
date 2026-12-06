@@ -1,5 +1,5 @@
 ---
-description: Methodology of the writes and updates benchmarks, covering serial latency, group commit, concurrent readers and writers and maintenance work.
+description: Methodology for write and update benchmarks covering serial latency, group commit, concurrent readers and writers and maintenance work.
 ---
 
 # Writes and updates

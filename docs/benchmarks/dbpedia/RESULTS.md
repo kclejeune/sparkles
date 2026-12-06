@@ -1,5 +1,5 @@
 ---
-description: Published DBpedia benchmark results for Sparkles, covering 50M-triple slice and full English DBpedia.
+description: Published Sparkles results on the 50M-triple slice and full English DBpedia datasets.
 ---
 
 # DBpedia results

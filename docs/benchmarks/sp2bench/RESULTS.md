@@ -1,5 +1,5 @@
 ---
-description: Published SP²Bench benchmark results for Sparkles, covering SP²Bench queries over generated bibliographic data.
+description: Published Sparkles results on SP²Bench queries over generated bibliographic data.
 ---
 
 # SP²Bench results

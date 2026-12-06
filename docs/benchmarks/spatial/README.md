@@ -1,5 +1,5 @@
 ---
-description: Methodology of the spatial query benchmarks, covering spatial queries and GeoSPARQL compliance.
+description: Methodology for spatial SPARQL query and GeoSPARQL compliance benchmarks.
 ---
 
 # Spatial queries

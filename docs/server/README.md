@@ -6,7 +6,7 @@ description: Fuseki's HTTP protocols and admin API, GraphQL, stored queries, the
 
 Sparkles serves Apache Jena Fuseki's HTTP protocols and administration API alongside read-only GraphQL, versioned stored queries, a DCAT 3 resource catalog, and layered access control over datasets, graphs, and triples. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
 
-| Section | What it covers |
+| Section | Topics |
 |---|---|
 | [Server and protocols](#server-and-protocols) | SPARQL, Graph Store, Fuseki admin compatibility, OpenAPI, GraphQL, stored queries, and the resource catalog. |
 | [Access control and security](#access-control-and-security) | Authentication methods, OAuth for MCP, TLS, graph/triple protections, rate limiting, and bounded view preparation. |
@@ -15,7 +15,7 @@ Sparkles serves Apache Jena Fuseki's HTTP protocols and administration API along
 
 ## Server and protocols
 
-The server speaks Fuseki's SPARQL, Graph Store, and `/$/` administration protocols and adds GraphQL, stored queries, a resource catalog, and an OpenAPI 3.1 schema. The [MCP server for agents](../ai/README.md#mcp-server) is covered in the AI and agents guide.
+The server implements Fuseki's SPARQL, Graph Store, and `/$/` administration protocols and adds GraphQL, stored queries, a resource catalog, and an OpenAPI 3.1 schema. The [MCP server for agents](../ai/README.md#mcp-server) is covered in the AI and agents guide.
 
 ### SPARQL protocol and Fuseki compatibility
 
@@ -101,7 +101,7 @@ Authentication is disabled by default. When enabled via `serve --auth-config`, a
 
 * **Graph and endpoint grants.** Grants can restrict a caller to selected named graphs, selected endpoints, or both ([API.md](../API.md#graph-level-access-control), [C12](../specs/C12-graph-access-control.md)). Queries, search, schema reports, diffs, change feeds, and Graph Store requests operate on a filtered view where hidden graphs behave as absent, and writes outside permitted graphs fail before committing.
 * **View grants.** A grant's `endpoints` can name an incremental view as `view:{name}`, which declassifies the view for its grantee without opening an endpoint, adding a graph or granting a level. Other callers read a view only when their grants cover every quad or contain the grants of the view's principal, and each refusal or declassified read is audited ([API.md](../API.md#incremental-views), [F13](../specs/F13-incremental-views-and-provenance.md#view-access-by-grant-containment)).
-* **Triple protections.** Rules hide triples by predicate, subject class, graph, or a SPARQL pattern bound with the caller's username, roles, and groups, and grants lift protections by name ([API.md](../API.md#protections-of-triples), [C12b](../specs/C12b-triple-access-control.md)). Every read path—including statistics, path search, full-text and vector search, `DESCRIBE`, schema reports, diffs, stored queries, MCP tools, and RDFS on read—enforces visible triples, and writes of protected triples are refused. Callers with unrestricted access keep standard query plans and caches.
+* **Triple protections.** Rules hide triples by predicate, subject class, graph, or a SPARQL pattern bound with the caller's username, roles, and groups, and grants lift protections by name ([API.md](../API.md#protections-of-triples), [C12b](../specs/C12b-triple-access-control.md)). Every read path (including statistics, path search, full-text and vector search, `DESCRIBE`, schema reports, diffs, stored queries, MCP tools, and RDFS on read) enforces visible triples, and writes of protected triples are refused. Callers with unrestricted access keep standard query plans and caches.
 
 ### Read-view preparation limits
 

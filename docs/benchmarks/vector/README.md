@@ -1,5 +1,5 @@
 ---
-description: Methodology of the vector search benchmarks, covering exact and approximate vector search.
+description: Methodology for exact and approximate vector search benchmarks.
 ---
 
 # Vector search

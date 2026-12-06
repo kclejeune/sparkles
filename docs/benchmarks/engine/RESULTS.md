@@ -1,5 +1,5 @@
 ---
-description: Published engine feature and overhead benchmark results for Sparkles, covering query execution, planning, serialization and index features.
+description: Published Sparkles measurements for query execution, planning, serialization and index feature overhead.
 ---
 
 # Engine features and overheads results

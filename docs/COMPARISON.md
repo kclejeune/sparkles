@@ -1,5 +1,5 @@
 ---
-description: What Apache Jena and Fuseki, QLever, Fluree and Oxigraph offer that Sparkles lacks, what Sparkles adds, and where it departs from Jena and QLever on purpose.
+description: Feature gaps, additions and deliberate design divergences between Sparkles and Apache Jena/Fuseki, QLever, Fluree and Oxigraph.
 ---
 
 # Sparkles compared

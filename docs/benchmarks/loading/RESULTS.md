@@ -1,5 +1,5 @@
 ---
-description: Published loading and index build benchmark results for Sparkles, covering bulk builds, compressed input, validation and compaction.
+description: Published bulk loading, compressed input, validation and compaction results for Sparkles.
 ---
 
 # Loading and index builds results

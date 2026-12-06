@@ -1,5 +1,5 @@
 ---
-description: Methodology of the natural-language question benchmarks, covering question answering with stated datasets, models, budgets and scoring rules.
+description: Methodology for natural-language question answering benchmarks, including datasets, models, budgets and scoring rules.
 ---
 
 # Natural-language questions

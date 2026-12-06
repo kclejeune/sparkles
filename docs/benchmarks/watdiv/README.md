@@ -1,5 +1,5 @@
 ---
-description: Methodology of the WatDiv benchmarks, covering WatDiv query templates and instances over HTTP.
+description: Methodology for WatDiv query template and instance benchmarks over HTTP.
 ---
 
 # WatDiv

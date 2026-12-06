@@ -1,5 +1,5 @@
 ---
-description: Methodology of the loading and index build benchmarks, covering bulk builds, compressed input, validation and compaction.
+description: Methodology for bulk index builds, compressed RDF input, validation and compaction benchmarks.
 ---
 
 # Loading and index builds

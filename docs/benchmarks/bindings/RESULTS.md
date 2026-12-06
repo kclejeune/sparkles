@@ -1,5 +1,5 @@
 ---
-description: Published language bindings benchmark results for Sparkles, covering JVM, Python and Node.js library APIs.
+description: Published benchmark results for the Sparkles JVM, Python and Node.js language bindings.
 ---
 
 # Language bindings results

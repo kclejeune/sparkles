@@ -1,5 +1,5 @@
 ---
-description: Methodology of the SP²Bench benchmarks, covering SP²Bench queries over generated bibliographic data.
+description: Methodology for SP²Bench SPARQL benchmarks over generated bibliographic data.
 ---
 
 # SP²Bench

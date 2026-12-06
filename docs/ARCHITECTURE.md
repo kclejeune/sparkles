@@ -1,5 +1,5 @@
 ---
-description: How Sparkles divides Jena-compatible semantics, QLever-style storage and one Rust engine shared by the server and every binding, and the tradeoffs behind each layer.
+description: Sparkles crate boundaries, QLever-style columnar storage, MVCC commit layer, query planner, execution modes and architectural tradeoffs.
 ---
 
 # Sparkles architecture
@@ -10,11 +10,11 @@ Jena's observable semantics and operational model with QLever-style sorted index
 columnar execution, adding durable commits, point-in-time history, branches and derived
 indexes on top.
 
-This guide explains the current architecture and connects the design decisions across the
-[design specs](specs/README.md) (each spec's **Outcome** section records what shipped).
-See [FEATURES.md](FEATURES.md) for current capabilities, [API.md](API.md) for the HTTP
-contract, [internals/OPTIMIZATIONS.md](internals/OPTIMIZATIONS.md) for operator fast paths,
-and [BENCHMARKS.md](BENCHMARKS.md) for performance evidence.
+Each section links design decisions to their [design specs](specs/README.md), where the
+**Outcome** section records what shipped. See [FEATURES.md](FEATURES.md) for current
+capabilities, [API.md](API.md) for the HTTP contract,
+[internals/OPTIMIZATIONS.md](internals/OPTIMIZATIONS.md) for operator fast paths, and
+[BENCHMARKS.md](BENCHMARKS.md) for performance evidence.
 
 | Layer | Primary crates | Owns |
 |---|---|---|
@@ -39,7 +39,7 @@ and [BENCHMARKS.md](BENCHMARKS.md) for performance evidence.
 dependency. The Rust engine does not embed Jena, Fuseki or QLever. Only the JVM binding
 depends on Apache Jena, to expose Jena's Java APIs and optional ARQ fallback.
 
-| Influence | What Sparkles takes from it | Where Sparkles makes its own choices |
+| Influence | Adopted | Sparkles differences |
 |---|---|---|
 | Jena and ARQ | RDF and dataset semantics, SPARQL and ARQ extensions, functions, reasoning profiles, validation and tool behavior | A Rust planner and executor, term IDs, materialized reasoning with incremental maintenance, and native APIs |
 | Fuseki / TDB2 | HTTP protocols and endpoint conventions, the `/$/` administration model, multiple readers and one writer, bulk loading, generation compaction and backups | Axum HTTP handling, authentication and engine-enforced views, durable commit identity, retained history and branches |
@@ -306,7 +306,7 @@ Sources: [cursor execution](../crates/sparkles-core/src/sparql/cursor.rs),
 
 ## The commit boundary: durability, validation and previews
 
-All write surfaces ultimately meet the store's transaction boundary: SPARQL Update,
+Every write path meets the store's transaction boundary: SPARQL Update,
 graph writes, imports, RDF Patch, reasoning output, embedding output and merges.
 For an ordinary incremental persistent write, the path is:
 
@@ -470,9 +470,8 @@ share one maintenance strategy.
 | Schema | Exact observed class and predicate counts, graph scope, declarations and SHACL constraints | Reports update from changes and compare across commits. Draft shapes describe observed data until installed as an enforced write guard. |
 | Inference | RDFS, OWL 2 RL and Jena rules materialized through semi-naive forward chaining. RDFS also available on read | Materialized runs record source state, publish via guarded writes, and report staleness rather than hiding it. Incremental maintenance falls back to full runs for unsupported rules or missing history. |
 
-Several details follow from making auxiliary data recoverable. Text documents use
-term keys rather than generation-local IDs, so compaction can preserve the text
-index. Vector and spatial structures instead depend on a generation and validate
+Text documents use term keys rather than generation-local IDs, so compaction can preserve
+the text index. Vector and spatial structures instead depend on a generation and validate
 their persisted files against their build and configuration identity. A text index undergoing
 startup recovery can refuse text search while ordinary RDF reads continue. Spatial
 and vector paths have scan and exact alternatives. These are different promises.
@@ -597,8 +596,7 @@ Sources: [graph access](../crates/sparkles-core/src/access.rs),
 
 ## Implemented boundaries and evidence
 
-The diagrams above describe a single-node engine on local disk. The following limits
-matter when building on it:
+The single-node local-disk design sets these current boundaries:
 
 | Area | Current boundary |
 |---|---|
@@ -611,7 +609,7 @@ matter when building on it:
 | Agents and settings | Model clients are tested against mock endpoints, with no evaluation matrix against live models. End-to-end live-model evaluation remains open ([C18](specs/C18-natural-language-questions-and-ingest/README.md)). |
 | Packaging and scale | Bindings remain unpublished to package registries and the engine has no browser WASM build. Published measurements reach 1.24 billion triples on one machine without establishing larger or distributed scale. |
 
-Architecture is checked through several complementary contracts. W3C query and update
+Automated test suites enforce these architectural boundaries. W3C query and update
 and RDF suites cover standards semantics. Jena contract and differential suites
 cover dataset behavior, extensions, functions and geometry. Access-control tests
 compare restricted execution with a store containing exactly the visible data.
@@ -620,8 +618,8 @@ cancellation and backpressure. WAL, compaction, history and branch tests exercis
 durable state transitions. Parity maps for the API, the library and the bindings check surface
 coverage, while benchmark answer checks precede timing.
 
-These are existing safeguards, not a claim that every spec phase or deployment
-condition has been tested. Use the [spec status index](specs/README.md),
+These safeguards verify the implemented paths without claiming coverage of every spec
+phase or deployment condition. Use the [spec status index](specs/README.md),
 individual Outcomes and [development guide](DEVELOPMENT.md) when assessing a
 particular feature. For changes, follow the invariant to its owner: data visibility
 and commit safety in the core, dataset lifecycle in the facade, and caller identity

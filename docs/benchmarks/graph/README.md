@@ -1,5 +1,5 @@
 ---
-description: Methodology of the path and graph algorithm benchmarks, covering path searches, weighted pair searches and graph algorithms.
+description: Methodology for path search, weighted pair search and graph algorithm benchmarks.
 ---
 
 # Paths and graph algorithms

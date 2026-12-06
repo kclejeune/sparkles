@@ -1,5 +1,5 @@
 ---
-description: Published writes and updates benchmark results for Sparkles, covering serial latency, group commit, concurrent readers and writers and maintenance work.
+description: Published write and update results covering serial latency, group commit, concurrent readers and writers and maintenance work.
 ---
 
 # Writes and updates results

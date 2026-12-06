@@ -1,5 +1,5 @@
 ---
-description: Published web UI at scale benchmark results for Sparkles, covering Workbench trees and the Explore graph on large inputs in a browser.
+description: Published browser measurements for Workbench trees and the Explore graph on large inputs.
 ---
 
 # Web UI at scale results

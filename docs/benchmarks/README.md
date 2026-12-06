@@ -1,5 +1,5 @@
 ---
-description: The benchmark workloads, how their methodology pages, manual reports, generated charts and raw run catalogs fit together, and where to start reading.
+description: Index of Sparkles benchmark workloads, linking each suite's methodology, published results, generated charts and raw run catalogs.
 ---
 
 # Benchmarks

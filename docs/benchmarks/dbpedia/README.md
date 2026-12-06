@@ -1,5 +1,5 @@
 ---
-description: Methodology of the DBpedia benchmarks, covering 50M-triple slice and full English DBpedia.
+description: Methodology for benchmarking the 50M-triple slice and full English DBpedia datasets.
 ---
 
 # DBpedia

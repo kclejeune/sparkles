@@ -1,5 +1,5 @@
 ---
-description: Methodology of the memory and disk benchmarks, covering memory and disk use under stated index, cache and execution settings.
+description: Methodology for measuring memory and disk usage across index, cache and execution settings.
 ---
 
 # Memory and disk

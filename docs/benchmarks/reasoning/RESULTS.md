@@ -1,5 +1,5 @@
 ---
-description: Published LUBM and reasoning benchmark results for Sparkles, covering LUBM queries over a materialized closure and the cost of producing it.
+description: Published LUBM query and closure materialization results for Sparkles.
 ---
 
 # LUBM and reasoning results

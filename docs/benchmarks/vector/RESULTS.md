@@ -1,5 +1,5 @@
 ---
-description: Published vector search benchmark results for Sparkles, covering exact and approximate vector search.
+description: Published exact and approximate vector search results for Sparkles.
 ---
 
 # Vector search results

@@ -1,5 +1,5 @@
 ---
-description: Published memory and disk benchmark results for Sparkles, covering memory and disk use under stated index, cache and execution settings.
+description: Published memory and disk measurements for Sparkles across index, cache and execution settings.
 ---
 
 # Memory and disk results

@@ -1,5 +1,5 @@
 ---
-description: Methodology of the language bindings benchmarks, covering JVM, Python and Node.js library APIs.
+description: Methodology for benchmarking the Sparkles JVM, Python and Node.js language bindings.
 ---
 
 # Language bindings

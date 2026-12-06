@@ -2,8 +2,7 @@
 
 This index organizes the Sparkles documentation by task. Start with the
 [README](../README.md) for a high-level overview, headline benchmarks, and a quick start.
-The same pages are published at <https://sparkles.kclj.io>, which reads them from this
-folder.
+The public pages are published at <https://sparkles.kclj.io> directly from this folder.
 
 ## Evaluating Sparkles
 
@@ -94,15 +93,13 @@ gaps, and roadmap items for its area.
 * Design specs preserve their original design. Update a spec's status and Outcome section
   alongside user-facing guides when phases ship; a specified phase is not a shipped
   feature.
-* This folder is the single source of the documentation website at
-  <https://sparkles.kclj.io>. The site in `website/` reads the public pages straight from
-  here, and [`docs-source.ts`](../website/src/lib/docs-source.ts) lists the files it leaves out,
-  such as this index, the contributor guides, the roadmap, design specs and raw benchmark
-  records. Each public page starts with a `description` line of YAML frontmatter and its
-  `# Title` heading, and links to other files with ordinary relative Markdown links, which
-  the site turns into its own routes or GitHub URLs. Pages use plain Markdown with no MDX
-  or site components, so they read the same on GitHub. `mise run website:build` checks that
-  every page still builds.
+* The documentation website at <https://sparkles.kclj.io> builds directly from this
+  folder; [`docs-source.ts`](../website/src/lib/docs-source.ts) lists the excluded
+  contributor docs, roadmap, design specs and raw benchmark records. Every public page
+  begins with a YAML `description` frontmatter field and an `# H1` title, uses plain
+  Markdown without MDX or site components, and uses relative Markdown links that the site
+  rewrites to site routes or GitHub URLs. Run `mise run website:build` to verify the site
+  build.
 * Preserve heading anchors when editing or moving sections, or update every link that
   targets them. Run `mise run lint:doc-paths` to check cited source paths and links on
   public entry pages, and `mise run test:quickstart` to test the README quick start

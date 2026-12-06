@@ -1,5 +1,5 @@
 ---
-description: Methodology of the engine feature and overhead benchmarks, covering query execution, planning, serialization and index features.
+description: Methodology for engine feature and overhead benchmarks across query execution, planning, serialization and index features.
 ---
 
 # Engine features and overheads

@@ -1,5 +1,5 @@
 ---
-description: Methodology of the BSBM benchmarks, covering BSBM Explore and Business Intelligence workloads.
+description: Methodology for the BSBM Explore and Business Intelligence SPARQL workloads.
 ---
 
 # BSBM

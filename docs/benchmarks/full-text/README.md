@@ -1,5 +1,5 @@
 ---
-description: Methodology of the full-text search benchmarks, covering full-text queries and text index costs.
+description: Methodology for full-text SPARQL query and text index cost benchmarks.
 ---
 
 # Full-text search

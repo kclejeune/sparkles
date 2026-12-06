@@ -6,7 +6,7 @@ description: Packaging, layered configuration, notifications, memory pools and q
 
 Sparkles runs as a single binary packaged for NixOS, Home Manager, Docker, and Kubernetes (Helm), with layered configuration, outbound notifications, shared memory pools and quotas, Prometheus and OpenTelemetry observability, incremental encrypted backups, and degraded-safe startup and migration. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
 
-| Section | What it covers |
+| Section | Topics |
 |---|---|
 | [Deployment](#deployment) | NixOS, Home Manager, Docker/OCI images, Helm chart, and server artifact candidates. |
 | [Settings and notifications](#settings-and-notifications) | Layered dataset/server settings, sealed secrets, declared prefixes, and outbound notifications. |

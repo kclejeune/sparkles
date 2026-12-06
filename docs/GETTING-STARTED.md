@@ -1,5 +1,5 @@
 ---
-description: Build Sparkles from source or run it with Docker, Nix or Kubernetes, load and query a first dataset, then evaluate compatibility, secure a server and plan backups.
+description: Build or deploy Sparkles, load and query a first dataset, check engine compatibility, secure a server and configure backups.
 ---
 
 # Getting started and operations
@@ -17,9 +17,9 @@ file tools.
 
 ### Build from source
 
-The Rust toolchain that `rust-toolchain.toml` names builds the server, and Linux servers
-also need the system CA certificates. The embedded web UI at `/ui/` is optional, and
-building it needs Node.js and pnpm before the server compiles.
+Building the server requires the Rust toolchain pinned in `rust-toolchain.toml`; Linux
+deployments also require system CA certificates. The embedded web UI at `/ui/` is optional
+and requires Node.js and pnpm before compiling the server.
 
 ```sh
 git clone https://github.com/kclejeune/sparkles
@@ -114,15 +114,17 @@ Datasets open asynchronously after the server binds its socket. A request to a d
 is still opening returns `503` with `Retry-After`, and `/$/ready` reports each dataset as
 opening, open or failed. While running, the server holds an exclusive lock on its open
 datasets, so query running datasets over HTTP or stop the server before running local
-`--loc` commands. See [command-line tools](USAGE.md#command-line-tools) for offline
-loading, dumping, compaction, and inspection. When built, the web UI is served at
+`--loc` commands.
+
+See [command-line tools](USAGE.md#command-line-tools) for offline loading, dumping,
+compaction, and inspection. When built, the web UI is served at
 `http://localhost:3030/ui/`. [Core concepts](CONCEPTS.md) explains the datasets, commits
 and branches behind these commands.
 
 ## Evaluate compatibility
 
 Before migrating an existing RDF workload or Jena/Fuseki application, check scope and
-tradeoffs across three references:
+tradeoffs across these references:
 
 * **[Capability status](FEATURES.md#capability-status)** separates shipped features from
   partially complete and planned work, and links to each category's known gaps.
@@ -139,7 +141,7 @@ Without authentication configured, any reachable caller can read, write, and adm
 datasets. Sparkles refuses to listen on a non-loopback address without authentication
 unless configured to allow an open network.
 
-Complete three steps before exposing a server beyond loopback.
+Before exposing a server beyond loopback:
 
 1. **Configure authentication and grants.** Choose Basic credentials, Bearer tokens, OIDC,
    or trusted proxy assertions, and scope grants by dataset, named graph, or endpoint. A
@@ -148,8 +150,8 @@ Complete three steps before exposing a server beyond loopback.
    [authentication and access control](API.md#authentication-and-access-control).
 2. **Enable TLS.** Terminate HTTPS directly in Sparkles with rustls or behind a locked-down
    proxy. See [TLS](USAGE.md#tls).
-3. **Set explicit resource budgets.** Several query budgets and rate limits are disabled
-   or generous by default. Configure them for the workload and caller trust level as
+3. **Set explicit resource budgets.** Several query budgets and rate limits default to
+   disabled or high thresholds. Configure them for the workload and caller trust level as
    described in [limits that are off by default](USAGE.md#limits-that-are-off-by-default).
 
 ## Protect and recover data

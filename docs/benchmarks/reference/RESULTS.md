@@ -1,5 +1,5 @@
 ---
-description: The shared benchmark methodology produces no measurements of its own; this page points to each workload and its results.
+description: Index linking the shared reference methodology to each benchmark workload's published results.
 ---
 
 # Reference results

@@ -1,5 +1,5 @@
 ---
-description: Environment variables read by the Sparkles binaries, libraries, bindings, web UI and repository harnesses, and how they relate to command-line flags.
+description: Environment variables read by Sparkles binaries, libraries, language bindings, web UI and test harnesses, mapped to CLI flags.
 ---
 
 # Environment variables

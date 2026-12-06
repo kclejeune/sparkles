@@ -1,20 +1,20 @@
 ---
-description: Datasets, terms, commits, generations, snapshots, branches, derived indexes and query budgets, and how they fit together in Sparkles.
+description: Datasets, 64-bit term IDs, commits, index generations, snapshots, branches, derived indexes and query budgets in Sparkles.
 ---
 
 # Core concepts
 
-Sparkles follows Apache Jena's dataset model and Fuseki's operational model, and stores
-data in QLever-style immutable indexes with a transactional overlay. A handful of concepts
-explain most of its behaviour. [Architecture](ARCHITECTURE.md) describes each one in depth.
+Sparkles pairs Apache Jena's dataset model and Fuseki's HTTP interface with QLever-style
+immutable indexes and a transactional overlay. [Architecture](ARCHITECTURE.md) covers the
+implementation details behind each primitive below.
 
 ## Datasets and graphs
 
-A dataset is an RDF dataset in the SPARQL sense, with one default graph and any number of
-named graphs, stored as quads. A server hosts several named datasets, each at `/{name}`
-with Fuseki's endpoints beneath it. An embedded application opens one dataset with
-`Dataset::open` or several through a `Catalog`. Each persistent dataset has a durable UUID
-and lives in its own directory, which holds a process lock while it is open.
+Each dataset stores quads across one default graph and any number of named graphs,
+following the SPARQL dataset model. A server hosts one or more named datasets, each
+mounted at `/{name}` with Fuseki's endpoints beneath it. An embedded application opens one
+dataset with `Dataset::open` or several through a `Catalog`. Each persistent dataset has a
+durable UUID and lives in its own directory, which holds a process lock while it is open.
 
 Jena's special graph names keep their meaning. `urn:x-arq:DefaultGraph` names the stored
 default graph, and `urn:x-arq:UnionGraph` names the union of the named graphs.

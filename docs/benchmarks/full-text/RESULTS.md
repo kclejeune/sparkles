@@ -1,5 +1,5 @@
 ---
-description: Published full-text search benchmark results for Sparkles, covering full-text queries and text index costs.
+description: Published full-text SPARQL query and text index cost results for Sparkles.
 ---
 
 # Full-text search results
