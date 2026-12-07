@@ -15824,6 +15824,10 @@ build, follows main only, waits while another GraphRAG task of the dataset is qu
 running, and retries a run that left pending communities once a day without waiting for a
 commit. Commits that GraphRAG made itself start nothing. A check or a refresh that fails
 is tried again after a backoff that starts at two debounce periods and doubles up to 64.
+Between due checks the server keeps each dataset's community membership, about a hundred
+bytes per member, while the build's communities stay the same. Every dataset shares one
+budget of 128 MiB for it, the least recently used dataset's membership makes room for a
+new one, and a build too large for the budget is indexed again at each due check.
 
 ```json
 { "mode": "build", "sourceCommit": 41, "communities": 12, "written": 12, "kept": 0,
