@@ -630,8 +630,7 @@ impl Store {
         self.each_member(ids, |m| {
             if let Some(mem) = &m.mem_history {
                 mem.lock()
-                    .held
-                    .retain(|seq, _| index.holds(m.dataset_id(), *seq));
+                    .retain_held(|seq| index.holds(m.dataset_id(), seq));
             }
         });
     }

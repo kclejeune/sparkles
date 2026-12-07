@@ -7,6 +7,11 @@ use crate::history::{At, HistoryGone, NamedSnapshot, Pin, Retention};
 impl Store {
     /// Store the admitted pair before its data snapshot becomes visible. This is
     /// primary memory history, not certification from a current settings digest.
+    ///
+    /// When [`remember_past`](Self::remember_past) has already trimmed history to
+    /// `seq`, the configuration head is `seq` and the trim here does no work. When it
+    /// returned early, the trim releases the old head's binding unless a pin, branch
+    /// base or source hold keeps it.
     pub(super) fn note_configuration(
         &self,
         seq: u64,
@@ -81,9 +86,7 @@ impl Store {
         let has_fences = self.replay_fences.has_any();
         if !windowed && !has_fences {
             if !m.window.is_empty() || !m.replay_held.is_empty() {
-                m.window.clear();
-                m.replay_held.clear();
-                m.trim_configurations(head);
+                m.clear_past(head);
             }
             return;
         }
@@ -95,9 +98,7 @@ impl Store {
         };
         if !windowed && fence_floor.is_none() {
             if !m.window.is_empty() || !m.replay_held.is_empty() {
-                m.window.clear();
-                m.replay_held.clear();
-                m.trim_configurations(head);
+                m.clear_past(head);
             }
             return;
         }
@@ -228,7 +229,7 @@ impl Store {
     pub(super) fn mem_delete_snapshot(&self, name: &str) -> bool {
         self.mem_history
             .as_ref()
-            .is_some_and(|m| m.lock().pins.remove(name).is_some())
+            .is_some_and(|m| m.lock().remove_pin(name).is_some())
     }
 
     pub(super) fn mem_set_retention(&self, r: Retention) {
@@ -256,7 +257,7 @@ impl Store {
             .map(|(n, _)| n.clone())
             .collect();
         for n in &gone {
-            m.pins.remove(n);
+            m.remove_pin(n);
         }
         gone
     }

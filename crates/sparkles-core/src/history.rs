@@ -1351,29 +1351,123 @@ pub(crate) struct MemHistory {
     /// Primary in-memory publication bindings, kept only with live/retained data.
     /// Named pins carry their selected semantic binding separately: Head at a
     /// sequence can differ from that data commit's original admission.
+    ///
+    /// Every key is the configuration head or a commit that the window, a pin, a
+    /// branch base, a source hold or a replay fence keeps. The map is kept exact
+    /// incrementally: whatever drops one of those owners passes the commits it dropped
+    /// to [`release_configurations`](Self::release_configurations), and a moved head
+    /// releases the old one, so no publication sweeps the whole map.
     pub configurations: BTreeMap<u64, ConfigurationBinding>,
+    /// The head the configuration map was last trimmed against.
+    config_head: u64,
 }
 
 impl MemHistory {
+    /// Move the configuration head to `head`, releasing the binding of the old head
+    /// unless something else keeps it. This costs nothing when the head has not moved,
+    /// so the second call of a publication, after its retention trim, does no work.
     pub(crate) fn trim_configurations(&mut self, head: u64) {
-        let Self {
-            configurations,
-            branch_bases,
-            pins,
-            held,
-            replay_held,
-            window,
-            ..
-        } = self;
-        configurations.retain(|seq, _| {
-            *seq == head
-                || branch_bases.contains_key(seq)
-                || held.contains_key(seq)
-                || replay_held.contains_key(seq)
-                || window.binary_search_by_key(seq, |s| s.commit).is_ok()
-                || pins.values().any(|(pin, _)| pin.seq == *seq)
-        });
+        let old = std::mem::replace(&mut self.config_head, head);
+        if old != head {
+            self.release_configurations([old]);
+        }
     }
+
+    /// Drop the bindings of `released` commits that no owner keeps any more. Callers
+    /// pass every commit whose owner they removed, so the map stays exact without a
+    /// full sweep.
+    pub(crate) fn release_configurations(&mut self, released: impl IntoIterator<Item = u64>) {
+        if self.configurations.is_empty() {
+            return;
+        }
+        let mut released = released.into_iter().peekable();
+        if released.peek().is_none() {
+            return;
+        }
+        // A burst of releases (a retention shrink, a cleared window) looks up the pins
+        // once instead of once per commit.
+        let mut pinned: Option<std::collections::HashSet<u64>> = None;
+        let mut checked = 0usize;
+        for seq in released {
+            if !self.configurations.contains_key(&seq) {
+                continue;
+            }
+            checked += 1;
+            if checked == 8 {
+                pinned = Some(self.pins.values().map(|(pin, _)| pin.seq).collect());
+            }
+            let pinned_here = match &pinned {
+                Some(set) => set.contains(&seq),
+                None => self.pins.values().any(|(pin, _)| pin.seq == seq),
+            };
+            if !pinned_here && !self.owns_configuration(seq) {
+                self.configurations.remove(&seq);
+            }
+        }
+    }
+
+    /// Whether the head or a kept state other than a pin owns the binding of `seq`.
+    fn owns_configuration(&self, seq: u64) -> bool {
+        seq == self.config_head
+            || self.branch_bases.contains_key(&seq)
+            || self.held.contains_key(&seq)
+            || self.replay_held.contains_key(&seq)
+            || self.window.binary_search_by_key(&seq, |s| s.commit).is_ok()
+    }
+
+    /// Remove pin `name` and release its commit's binding when nothing else keeps it.
+    pub(crate) fn remove_pin(&mut self, name: &str) -> Option<(Pin, Arc<Snapshot>)> {
+        let removed = self.pins.remove(name)?;
+        self.release_configurations([removed.0.seq]);
+        Some(removed)
+    }
+
+    /// Keep only the source holds `keep` accepts, releasing the bindings they kept.
+    pub(crate) fn retain_held(&mut self, mut keep: impl FnMut(u64) -> bool) {
+        let mut released = Vec::new();
+        self.held.retain(|seq, _| {
+            let kept = keep(*seq);
+            if !kept {
+                released.push(*seq);
+            }
+            kept
+        });
+        self.release_configurations(released);
+    }
+
+    /// Replace the branch bases, releasing the bindings of the bases that are gone.
+    pub(crate) fn set_branch_bases(&mut self, bases: BTreeMap<u64, (CommitInfo, Arc<Snapshot>)>) {
+        let old = std::mem::replace(&mut self.branch_bases, bases);
+        let released: Vec<u64> = old
+            .into_keys()
+            .filter(|seq| !self.branch_bases.contains_key(seq))
+            .collect();
+        self.release_configurations(released);
+    }
+
+    /// Drop every window and replay-held state, as when retention and replay fences are
+    /// off, and move the configuration head to `head`.
+    pub(crate) fn clear_past(&mut self, head: u64) {
+        let window = std::mem::take(&mut self.window);
+        let replay = std::mem::take(&mut self.replay_held);
+        self.trim_configurations(head);
+        self.release_configurations(window.iter().map(|s| s.commit).chain(replay.into_keys()));
+    }
+
+    /// The bindings a full sweep would keep at the configuration head: what
+    /// [`release_configurations`](Self::release_configurations) maintains incrementally.
+    #[cfg(test)]
+    pub(crate) fn swept_configurations(&self) -> BTreeMap<u64, ConfigurationBinding> {
+        self.configurations
+            .iter()
+            .filter(|(seq, _)| {
+                self.owns_configuration(**seq)
+                    || self.pins.values().any(|(pin, _)| pin.seq == **seq)
+            })
+            .map(|(seq, binding)| (*seq, *binding))
+            .collect()
+    }
+
     /// The kept state of commit `seq`.
     pub fn get(&self, seq: u64) -> Option<Arc<Snapshot>> {
         self.get_with(seq, &crate::budgeted::Unlimited)
@@ -1466,26 +1560,67 @@ impl MemHistory {
 
     /// Drop the window's and replay-held states that retention and active replay fences
     /// no longer cover (`ts(s)` gives a commit's timestamp).
+    ///
+    /// Both are ordered by commit, so this retires only the states that leave them:
+    /// replay-held states below the fence floor, window states at or past `head`, and,
+    /// under count-only retention, the oldest window states. A count keeps a suffix of
+    /// the window, so the first state it keeps ends the eviction. Age retention reads
+    /// commit timestamps, which stamped commits and a clock that steps back can leave
+    /// out of order, so it still checks every window state. Only the commits that left
+    /// release their configuration bindings.
     pub fn trim(&mut self, head: u64, now_ms: i64, ts: &dyn Fn(u64) -> Option<i64>) {
         let r = self.retention;
         let fence_floor = self
             .replay_fences
             .as_ref()
             .and_then(|view| view.floor_at(now_ms));
+        let mut released = Vec::new();
         match fence_floor {
-            Some(floor) => self.replay_held.retain(|seq, _| *seq >= floor),
-            None => self.replay_held.clear(),
+            Some(floor) => {
+                while let Some(entry) = self.replay_held.first_entry() {
+                    if *entry.key() >= floor {
+                        break;
+                    }
+                    released.push(entry.remove_entry().0);
+                }
+            }
+            None => released.extend(std::mem::take(&mut self.replay_held).into_keys()),
         }
-        let keep = |s: u64| {
-            let by_count = r.keep_commits.is_some_and(|n| n > 0 && s + n > head);
-            // s was the head until ts(s + 1)
-            let by_age = r.keep_age_ms.is_some_and(|age| {
-                ts(s + 1).is_some_and(|t| t > now_ms.saturating_sub(age as i64))
-            });
-            by_count || by_age
+        // the window is ascending: the states at or past the head are its suffix
+        while let Some(s) = self.window.back()
+            && s.commit >= head
+        {
+            released.push(s.commit);
+            self.window.pop_back();
+        }
+        let by_count = |s: u64| {
+            r.keep_commits
+                .is_some_and(|n| n > 0 && s.saturating_add(n) > head)
         };
-        self.window.retain(|s| s.commit < head && keep(s.commit));
+        match r.keep_age_ms {
+            None => {
+                while let Some(s) = self.window.front()
+                    && !by_count(s.commit)
+                {
+                    released.push(s.commit);
+                    self.window.pop_front();
+                }
+            }
+            Some(age) => {
+                let cutoff = now_ms.saturating_sub(age as i64);
+                // s was the head until ts(s + 1)
+                let keep = |s: u64| by_count(s) || ts(s + 1).is_some_and(|t| t > cutoff);
+                self.window.retain(|s| {
+                    let kept = keep(s.commit);
+                    if !kept {
+                        released.push(s.commit);
+                    }
+                    kept
+                });
+            }
+        }
         self.trim_configurations(head);
+        self.release_configurations(released);
     }
 }
 

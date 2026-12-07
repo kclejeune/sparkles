@@ -2398,11 +2398,12 @@ impl Store {
                 .collect();
             let bases = set.memory_bases.lock();
             let mut mem = mem.lock();
-            mem.branch_bases = bases
+            let kept = bases
                 .iter()
                 .filter(|((id, seq), _)| *id == self.dataset_id() && needed.contains(seq))
                 .map(|((_, seq), b)| (*seq, b.clone()))
                 .collect();
+            mem.set_branch_bases(kept);
             return;
         }
         let Some(h) = &self.history else { return };
@@ -4805,7 +4806,7 @@ impl Store {
                 let _fence = store.branching.sidecar_fence.write();
             }
             if let Some(mem) = &store.mem_history {
-                mem.lock().branch_bases.clear();
+                mem.lock().set_branch_bases(Default::default());
             }
             store.request_writer_cleanup();
         }

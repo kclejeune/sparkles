@@ -93,6 +93,20 @@ impl Default for ReplayFenceView {
     }
 }
 
+#[cfg(test)]
+impl ReplayFenceView {
+    /// Publish `fences` as `(pinned_commit, expires_ms)` pairs, for history models.
+    pub(crate) fn set_for_test(&self, fences: &[(u64, Option<i64>)]) {
+        let entries = fences
+            .iter()
+            .enumerate()
+            .map(|(i, (seq, expires))| (*seq, format!("test:{i}"), *expires))
+            .collect();
+        self.snapshot
+            .store(Arc::new(ReplayFenceSnapshot { entries }));
+    }
+}
+
 impl ReplayFenceView {
     /// Active (unexpired at `now_ms`) `(pinned_commit, label)` pairs.
     pub(crate) fn active_at(&self, now_ms: i64) -> Vec<(u64, String)> {
