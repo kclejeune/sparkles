@@ -4,24 +4,50 @@ description: Sparkles crate boundaries, QLever-style columnar storage, MVCC comm
 
 # Sparkles architecture
 
-Sparkles is a single-node, embeddable RDF database with a Rust storage and query engine, a
-Fuseki-compatible HTTP server, and Python, JVM and Node.js bindings. It pairs Apache
-Jena's observable semantics and operational model with QLever-style sorted indexes and
-columnar execution, adding durable commits, point-in-time history, branches and derived
-indexes on top.
+Sparkles is a single-node, embeddable RDF database with a Rust storage and query engine, a Fuseki-compatible HTTP server, and Python, JVM and Node.js bindings. It pairs Apache Jena's observable semantics and operational model with QLever-style sorted indexes and columnar execution, adding durable commits, point-in-time history, branches and derived indexes on top.
 
-Each section links design decisions to their [design specs](specs/README.md), where the
-**Outcome** section records what shipped. See [FEATURES.md](FEATURES.md) for current
-capabilities, [API.md](API.md) for the HTTP contract,
-[internals/OPTIMIZATIONS.md](internals/OPTIMIZATIONS.md) for operator fast paths, and
-[BENCHMARKS.md](BENCHMARKS.md) for performance evidence.
+Each section links design decisions to their [design specs](specs/README.md), where the Outcome section records what shipped. See [FEATURES.md](FEATURES.md) for current capabilities, [API.md](API.md) for the HTTP contract, [internals/OPTIMIZATIONS.md](internals/OPTIMIZATIONS.md) for operator fast paths, and [BENCHMARKS.md](BENCHMARKS.md) for performance evidence.
 
-| Layer | Primary crates | Owns |
+```mermaid
+flowchart TD
+    subgraph interfaces["Interfaces and clients"]
+        http["HTTP and Fuseki · sparkles-server"]
+        mcp["MCP and Agents · stdio or HTTP"]
+        bindings["Bindings · Python, JVM, Node.js"]
+        rust["Rust Facade · sparkles"]
+    end
+    subgraph execution["Planning and execution"]
+        planner["Cost-Based Query Planner"]
+        executor["Unified Executor · Eager, Cursor, Spill"]
+        views["Access Views and Budgets"]
+    end
+    subgraph subsystems["Storage and derived subsystems"]
+        storage["Columnar Storage and MVCC · sparkles-core"]
+        aux["Auxiliary Indexes · Text, Vector, Spatial"]
+        reason["Reasoning and Validation · SHACL, ShEx, OWL"]
+        inc["Incremental Views, GraphQL and Backups"]
+    end
+    http --> rust
+    mcp --> rust
+    bindings --> rust
+    rust --> views
+    views --> planner
+    planner --> executor
+    executor --> storage
+    executor --> aux
+    executor --> reason
+    executor --> inc
+    aux --> storage
+    reason --> storage
+    inc --> storage
+```
+
+| Layer | Primary crates | Responsibility |
 |---|---|---|
-| Storage & query engine | `sparkles-core` | 64-bit term IDs, sorted vocabularies, 7 compressed permutations, MVCC deltas, WAL durability, access views, cost-based planner, eager/cursor executors and derived-index lifecycles |
-| Application facade & bindings | `sparkles`, `sparkles-py`, `sparkles-ffi`, `sparkles-node` | `Dataset` and `Catalog` handles, persisted dataset settings, write guards, admin handles and Python, JVM (Jena) and Node.js adapters |
-| Optional satellites | `sparkles-reasoner`, `sparkles-shacl`, `sparkles-shex`, `sparkles-owl`, `sparkles-graphql`, `sparkles-backup`, `sparkles-fmt` | Forward reasoning, SHACL/ShEx validation, OWL 2 axioms, GraphQL compilation, repository backups and syntax formatting/linting |
-| Server, CLI & tooling | `sparkles-server`, `sparkles-client`, `ui/` | HTTP/Fuseki endpoints, authentication, task queues, layered settings, MCP server, model orchestration, CLI tools and web UI |
+| Storage and query engine | `sparkles-core` | Owns 64-bit term IDs, sorted vocabularies, seven compressed permutations, MVCC deltas, WAL durability, access views, query planning, execution and derived-index lifecycles. |
+| Facade and bindings | `sparkles`, `sparkles-py`, `sparkles-ffi`, `sparkles-node` | Exposes `Dataset` and `Catalog` handles, persisted dataset settings, write guards, admin handles and Python, JVM and Node.js adapters. |
+| Optional satellites | `sparkles-reasoner`, `sparkles-shacl`, `sparkles-shex`, `sparkles-owl`, `sparkles-graphql`, `sparkles-backup`, `sparkles-fmt` | Provides forward reasoning, SHACL and ShEx validation, OWL 2 axioms, GraphQL compilation, repository backups and syntax formatting or linting. |
+| Server, CLI and tooling | `sparkles-server`, `sparkles-client`, `ui/` | Serves HTTP and Fuseki endpoints, authentication, task queues, layered settings, MCP tools, model orchestration, CLI tools and the web UI. |
 
 * [Compatibility, execution and reuse](#compatibility-execution-and-reuse)
 * [Library boundaries and entry points](#library-boundaries-and-entry-points)
@@ -35,24 +61,16 @@ capabilities, [API.md](API.md) for the HTTP contract,
 
 ## Compatibility, execution and reuse
 
-"Jena on QLever-style internals" describes a division of responsibilities, not a runtime
-dependency. The Rust engine does not embed Jena, Fuseki or QLever. Only the JVM binding
-depends on Apache Jena, to expose Jena's Java APIs and optional ARQ fallback.
+"Jena on QLever-style internals" describes a division of responsibilities rather than a runtime dependency. The Rust engine embeds neither Jena, Fuseki nor QLever. Only the JVM binding depends on Apache Jena to expose Java APIs and optional ARQ fallback.
 
 | Influence | Adopted | Sparkles differences |
 |---|---|---|
-| Jena and ARQ | RDF and dataset semantics, SPARQL and ARQ extensions, functions, reasoning profiles, validation and tool behavior | A Rust planner and executor, term IDs, materialized reasoning with incremental maintenance, and native APIs |
-| Fuseki / TDB2 | HTTP protocols and endpoint conventions, the `/$/` administration model, multiple readers and one writer, bulk loading, generation compaction and backups | Axum HTTP handling, authentication and engine-enforced views, durable commit identity, retained history and branches |
-| QLever | Tagged 64-bit IDs, sorted vocabularies, compressed permutation indexes, cost-based join planning, columnar tables and specialized operators | Exact RDF term identity, durable writes, persistent deltas, online compaction, historical reads and derived-index maintenance |
-| Oxigraph crates | `oxrdf` terms, RDF parsers and serializers, `sparesults`, `spargebra` algebra and parsing, and XSD value types | Sparkles replaces the database, optimizer and evaluator. It does not use RocksDB, `sparopt` or `spareval` |
+| Jena and ARQ | RDF and dataset semantics, SPARQL and ARQ extensions, functions, reasoning profiles, validation and tool behavior. | Runs a Rust planner and executor with term IDs, materialized reasoning with incremental maintenance, and native language APIs. |
+| Fuseki and TDB2 | HTTP protocols, endpoint conventions, `/$/` administration, multiple readers with one writer, bulk loading, compaction and backups. | Uses Axum HTTP handling, engine-enforced access views, durable commit identity, retained point-in-time history and linked branches. |
+| QLever | Tagged 64-bit IDs, sorted vocabularies, compressed permutation indexes, cost-based join planning, columnar tables and specialized operators. | Preserves exact RDF term identity, adds durable writes, persistent deltas, online compaction, historical reads and derived-index maintenance. |
+| Oxigraph crates | `oxrdf` terms, RDF parsers and serializers, `sparesults`, `spargebra` algebra and parsing, and XSD value types. | Replaces the storage database, optimizer and evaluator; does not use RocksDB, `sparopt` or `spareval`. |
 
-This boundary lets an application retain its RDF protocols while changing the
-execution and storage architecture. Compatibility is tested behavior, rather than
-binary compatibility with TDB2 files or Jena's Lucene indexes. Fuseki configuration
-import translates the supported configuration into Sparkles settings and migration
-commands. It is not a Java assembler runtime. See [AUDIT](AUDIT.md),
-[COMPARISON](COMPARISON.md), [G06](specs/G06-arq-query-extensions.md) and
-[G08](specs/G08-fuseki-configuration.md).
+This split lets applications keep standard RDF protocols while changing the storage and execution model. Compatibility is verified at the behavioral level rather than binary compatibility with TDB2 files or Lucene indexes. Fuseki configuration import translates supported assembler declarations into Sparkles settings and migration commands rather than running a Java assembler runtime. See [AUDIT](AUDIT.md), [COMPARISON](COMPARISON.md), [G06](specs/G06-arq-query-extensions.md) and [G08](specs/G08-fuseki-configuration.md).
 
 ## Library boundaries and entry points
 
@@ -70,7 +88,7 @@ flowchart TB
         agents["Agents · MCP stdio or HTTP"]
     end
     py --> pyo["sparkles-py · PyO3"]
-    java --> ffi["sparkles-jena + sparkles-ffi"]
+    java --> ffi["sparkles-jena and sparkles-ffi"]
     node --> napi["sparkles-node · napi-rs"]
     ui --> server
     remote --> server
@@ -88,246 +106,138 @@ flowchart TB
     parsing["Oxigraph crates · terms, parsers"]
 ```
 
-Arrows show calls and integration boundaries, not an exhaustive Cargo dependency
-graph. Some satellites operate directly on core snapshots. The formatter operates
-on syntax and does not need a live store. The server also calls satellite crates and
-lower-level APIs where its orchestration requires them.
+Arrows indicate integration boundaries rather than an exhaustive Cargo dependency graph. Some satellites operate directly on core snapshots, while the formatter operates on syntax alone without a live store. The server also invokes satellite crates and lower-level APIs where process orchestration requires them.
 
-**`sparkles-core` owns data and execution invariants.** Its public modules cover IDs,
-vocabularies, indexes, building, storage, access views, query execution, search,
-history, guards and RDF I/O. It knows about permissions expressed as engine views,
-but not HTTP credentials or response codes.
+### Core and application facade
 
-**`sparkles` is the application-facing facade.** `Dataset` is a cheap, shared handle
-around a `Store` and dataset state. Opening it installs persisted configuration such
-as validation guards, query defaults, reasoning records, stored queries and GraphQL
-mapping. Administration handles expose history, branches, schema, indexes, settings,
-reasoning, validation and backups. `Catalog` manages named datasets, directory
-locking and reservations for operations such as clone and restore. A dataset name
-is an alias. Durable UUIDs identify datasets independently of renaming.
+`sparkles-core` owns data and execution invariants across IDs, vocabularies, indexes, bulk building, storage, access views, query execution, search, history, guards and RDF I/O. It enforces permissions expressed as engine views without knowing about HTTP credentials or response codes.
 
-**Optional features keep embedding lightweight.** The Rust facade has no default
-features and needs no HTTP server or async runtime for ordinary database use. Cargo
-features add text, geometry, reasoning, validation, GraphQL, backups and formatting.
-The backup facade supplies a blocking bridge to its async repository implementation.
-The server enables a broader set of features.
+`sparkles` provides the application-facing facade. `Dataset` is a cheap, shared handle around a `Store` and its persisted state, installing validation guards, query defaults, reasoning records, stored queries and GraphQL mappings on open. Administration handles expose history, branches, schema, indexes, settings, reasoning, validation and backups. `Catalog` manages named datasets, directory locks and reservations for clone and restore operations. Dataset names act as aliases while durable UUIDs identify datasets across renames.
 
-**Adapters share database semantics, with different transport lifecycles.** Python
-uses PyO3, the JVM uses a UniFFI library behind Jena's `DatasetGraph`, and Node uses
-napi-rs with RDF/JS terms and work off the JavaScript thread. The JVM query and update
-engines can choose ARQ fallback when native execution cannot support a Java-side
-feature. `sparkles-client` and `js/client` instead talk to remote endpoints. They do
-not embed another store. The formatter has a separate browser WASM build. The
-database engine itself has no WASM build.
+### Feature flags and language bindings
 
-The library-first boundary keeps core invariants reusable, though the server adds process
-services beyond HTTP transport. Its dataset wrapper builds on the library's `Dataset` and
-exposes an internal `DatasetState` for server-only handlers. Authentication, task queues,
-schedulers, layered operator settings, model providers and agent workflows stay in the
-server process. The parity map between HTTP and the library records these intentional
-boundaries, so a new HTTP route does not automatically imply a method in every binding.
+The Rust facade enables no default Cargo features and requires neither an HTTP server nor an async runtime for ordinary database use. Optional features add text, geometry, reasoning, validation, GraphQL, backups and formatting; the backup facade provides a blocking bridge over its async repository engine, while the server enables a broader feature set.
 
-Sources: [facade](../crates/sparkles/src/lib.rs),
-[Dataset](../crates/sparkles/src/dataset.rs), [Catalog](../crates/sparkles/src/catalog/mod.rs),
-[server state](../crates/sparkles-server/src/state.rs),
-[HTTP and library parity](../crates/sparkles/tests/integration/parity.rs),
-[bindings matrix](../crates/sparkles/bindings.toml), and
-[P01](specs/P01-python-bindings.md), [P02](specs/P02-rust-client.md),
-[P03](specs/P03-query-extensions.md), [P04](specs/P04-jvm-bindings/README.md),
-[P05](specs/P05-node-bindings.md), [P06](specs/P06-library-admin-api.md).
+Language adapters share database semantics while using distinct transport lifecycles:
+
+* Python wraps the facade through PyO3.
+* The JVM binding exposes Jena's `DatasetGraph` over a UniFFI library and can fall back to ARQ when native execution does not cover a Java-side feature.
+* Node.js binds via napi-rs with RDF/JS terms and runs database work off the JavaScript thread.
+* `sparkles-client` and `js/client` communicate with remote HTTP endpoints rather than embedding a local store.
+* Only the syntax formatter ships a browser WASM build; the database engine has no WASM build.
+
+### Server-only services
+
+Keeping core invariants in the library makes them reusable everywhere, while `sparkles-server` owns process-level services beyond HTTP transport. Its dataset wrapper extends the library's `Dataset` with an internal `DatasetState` for server-only handlers. Authentication, task queues, schedulers, layered operator settings, model providers and agent workflows remain inside the server process. The HTTP and library parity map tracks these deliberate boundaries so a new HTTP route does not automatically imply a method in every binding.
+
+Primary implementations and specifications live in [facade](../crates/sparkles/src/lib.rs), [Dataset](../crates/sparkles/src/dataset.rs), [Catalog](../crates/sparkles/src/catalog/mod.rs), [server state](../crates/sparkles-runtime/src/state.rs), [HTTP and library parity](../crates/sparkles/tests/integration/parity.rs), [bindings matrix](../crates/sparkles/bindings.toml), [P01](specs/P01-python-bindings.md), [P02](specs/P02-rust-client.md), [P03](specs/P03-query-extensions.md), [P04](specs/P04-jvm-bindings/README.md), [P05](specs/P05-node-bindings.md) and [P06](specs/P06-library-admin-api.md).
 
 ## Storage: immutable indexes with transactional overlays
 
 ```mermaid
-flowchart TB
-    subgraph bulk["Bulk build"]
-        direction TB
-        source["RDF inputs"] --> build["Parallel parse and encode"]
-        build --> partial["Partial vocabularies + batches"]
-        partial --> merge["Merge vocabulary, sort runs"]
-        merge --> gen["Immutable generation · gen-NNNN"]
-        gen --> vocab["Front-coded vocabulary"]
-        gen --> perms["Seven permutations · SPO … GSPO"]
-        gen --> stats["Statistics + block metadata"]
+flowchart LR
+    subgraph writes["Transactional write path"]
+        write["Write"] --> wal["Checksummed WAL"]
+        wal --> gc["Group Commit"]
+        gc --> delta["Delta Overlay · Inserts and Deletes"]
     end
-    subgraph live["Live writes and snapshots"]
-        direction TB
-        updates["Committed updates"] --> delta["Insert and delete sets"]
-        updates --> wal["Checksummed WAL"]
-        snap["Snapshot · base + inserts − deletes"]
-        delta --> snap
-        snap --> readers["Concurrent readers and cursors"]
+    subgraph base["Immutable generation"]
+        bulk["Parallel Bulk Build"] --> gen["Segmented Permutations and Vocabulary"]
+        delta --> compact["Partial or Full Compaction"]
+        compact --> gen
     end
+    delta --> snap["MVCC Snapshot · ArcSwap"]
     gen --> snap
+    snap --> readers["Concurrent Readers and Cursors"]
 ```
 
 ### Terms stay compact without losing RDF identity
 
-Every stored term is represented by a 64-bit `Id`: a four-bit tag and a 60-bit
-payload. Canonical, representable integers, decimals, doubles, booleans and dates
-can be inline. Arithmetic and comparison can then avoid dictionary lookup.
+Every stored term maps to a 64-bit `Id` composed of a 4-bit tag and a 60-bit payload. Canonical, representable integers, decimals, doubles, booleans and dates store inline so arithmetic and comparison bypass dictionary lookups.
 
-Inlining preserves both value and lexical identity. For example,
-`"1"^^xsd:integer` can be inline, while `"01"^^xsd:integer` remains a vocabulary
-entry. They can compare equal numerically without becoming the same RDF term.
-Values that cannot fit losslessly remain dictionary terms too.
+Inlining preserves both value and lexical identity. `"1"^^xsd:integer` stores inline, whereas `"01"^^xsd:integer` remains in the vocabulary. Both compare equal numerically without collapsing into the same RDF term, and values that cannot fit losslessly remain in the dictionary.
 
-There are three vocabulary domains: the sorted immutable **base**, an append-only
-**delta** for newly stored terms, and a **local** vocabulary for query-created terms.
-Base vocabulary IDs follow key order and permit prefix and range lookups. That ordering
-does not extend to insertion-ordered delta IDs, and raw ID ordering is not general
-SPARQL value ordering. Execution resolves those distinctions. A persisted numeric
-column also avoids repeatedly decoding numeric literals whose exact lexical forms
-keep them in the vocabulary.
+| Vocabulary domain | Ordering and lifecycle | Role in execution |
+|---|---|---|
+| Base | Immutable, front-coded and key-ordered per generation. | Supports prefix and range lookups via raw ID ranges. |
+| Delta | Append-only and insertion-ordered for newly committed terms. | Captures live writes without rewriting base dictionary files. |
+| Local | Ephemeral per query for constructed or computed terms. | Holds query-created terms without mutating store state. |
+
+Because insertion-ordered delta IDs do not share base key order and raw ID order does not equal general SPARQL value order, the executor resolves ordering explicitly. A persisted numeric column also avoids repeatedly decoding numeric literals whose lexical spelling keeps them in the vocabulary.
 
 ### Sorted permutations make reads cheap and deltas make writes possible
 
-The six triple permutations each carry the graph column. GSPO adds a graph-leading
-order. Blocks contain up to 32,768 rows, with columns encoded separately using delta
-and zig-zag varints followed by LZ4 compression. Each column is a
-run of independent frames of 2,048 rows, and a `.seg` file next to the permutation holds
-each frame's first key and length. In-memory first and last keys and offsets
-let scans skip blocks and count ranges without reading every row. Scans can decode
-only the columns they need, a lookup of a few rows decodes only the frames that can hold
-them, and decoded columns and frames are cached.
+The store maintains seven sorted permutations: six triple orders each carrying the graph column, plus GSPO for graph-leading scans. Blocks hold up to 32,768 rows with each column encoded independently using delta and zig-zag varints followed by LZ4 compression. Each column splits into independent 2,048-row frames described by an adjacent `.seg` metadata file. In-memory block bounds and frame offsets allow range skips, exact range counts, selective column decoding and decoded-frame caching.
 
-The base vocabulary is front-coded and memory-mapped. A sparse in-memory vocabulary
-index narrows cold lookups to a group of blocks. Read hints suppress indiscriminate
-kernel read-ahead. A query asks for the vocabulary groups of its constants together and for
-the blocks of its small scans before it runs, and every longer scan keeps its own window of
-read requests ahead of it. A `profile=io` request reports what a query read.
-These mechanisms optimize disk reads independently of result caching.
+The base vocabulary is front-coded and memory-mapped behind a sparse in-memory index that narrows cold lookups to a small group of blocks. Read hints suppress indiscriminate kernel read-ahead. Queries prefetch vocabulary groups for constants and blocks for small scans before execution, while longer scans maintain a rolling read-ahead window. Passing `profile=io` reports the reads performed by a query independently of result caching.
 
-Updating all sorted files in place would discard their useful immutability. Instead,
-each permutation has structurally shared ordered sets for inserts and deletes.
-Transactions modify a private delta and publish a new immutable snapshot through
-`ArcSwap`. Existing readers retain their old snapshots. Writes are serialized through
-one writer per store. This is the TDB2 multiple-reader, single-writer model on a
-QLever-style base-plus-delta representation.
+Rather than mutating sorted files in place, each permutation overlays structurally shared ordered sets for inserts and deletes. Transactions mutate a private delta and publish a new immutable snapshot atomically through `ArcSwap`, leaving active readers on their prior snapshots while a single writer serializes commits per store.
 
-The bulk builder uses Rayon, partial vocabulary merges, bounded sort chunks and
-external runs. It constructs partner permutations from shared streams and collects
-statistics while writing them. This pays the indexing cost in batches rather than
-as a sequence of ordinary inserts. Bulk publication can replace a generation;
-ordinary incremental writes append to its WAL and overlay.
+The bulk builder uses Rayon, partial vocabulary merges, bounded sort chunks and external runs to build partner permutations from shared streams while gathering statistics. Bulk publication replaces a generation atomically, whereas incremental writes append to the active generation's WAL and delta overlay.
 
-Sources: [IDs](../crates/sparkles-core/src/id.rs),
-[vocabularies](../crates/sparkles-core/src/vocab.rs),
-[indexes and read hints](../crates/sparkles-core/src/index.rs),
-[builder](../crates/sparkles-core/src/builder.rs), and
-[store](../crates/sparkles-core/src/store.rs).
+Primary implementations live in [IDs](../crates/sparkles-core/src/id.rs), [vocabularies](../crates/sparkles-core/src/vocab.rs), [indexes and read hints](../crates/sparkles-core/src/index.rs), [builder](../crates/sparkles-core/src/builder.rs) and [store](../crates/sparkles-core/src/store.rs).
 
 ## Query execution and where optimizations live
 
 ```mermaid
-flowchart TB
-    request["SPARQL + query options"] --> algebra["spargebra parser and algebra"]
-    state["Head, historical or branch"] --> view["Graph and triple masks, inference"]
-    view --> context["Vocabularies, budgets, cancel"]
-    algebra --> planner["Planner · rewrites, join order"]
-    context --> planner
-    stats["Counts, characteristic sets"] --> planner
-    planner --> plan["Physical plan"]
-    plan --> eager["Eager · columnar tables"]
-    plan --> cursor["Cursor · resumable batches"]
-    indexes["Snapshot scans + derived indexes"] --> eager
-    indexes --> cursor
-    eager --> output["Resolve terms and serialize"]
-    cursor --> output
+flowchart LR
+    ast["SPARQL AST · spargebra"] --> planner["Cost Planner · Rewrites and Join Order"]
+    ctx["Access View, Stats and Budgets"] --> planner
+    planner --> router{"Execution Mode Router"}
+    router -->|"Small or selective plan"| eager["Eager · Columnar Tables"]
+    router -->|"Large scan or resumable join"| cursor["Streaming Cursor · Batches"]
+    router -->|"Exceeds memory budget"| spill["Disk-Spill Execution"]
+    eager --> out["Resolve Terms and Serialize"]
+    cursor --> out
+    spill --> out
 ```
 
-The parser supplies syntax and algebra. Sparkles then chooses physical operators
-using its own statistics and cost model. Dynamic programming searches connected
-join groups while retaining useful sort orders. A greedy plan bounds the search;
-larger groups use bounded rounds or the greedy fallback. Estimates include distinct
-values, predicate multiplicities, characteristic sets and sampled filter selectivity.
-Planning work is bounded instead of exhaustively enumerating arbitrary join graphs.
+The `spargebra` parser produces syntax and SPARQL algebra, after which Sparkles chooses physical operators using its own statistics and cost model. Pruned dynamic programming searches connected join groups while preserving useful sort orders, bounded by a greedy plan or bounded rounds on larger groups. Estimates combine distinct-value counts, predicate multiplicities, characteristic sets and sampled filter selectivity so planning cost stays bounded.
 
-Execution uses columns of IDs rather than RDF objects per intermediate row. Sorted
-inputs support merge and galloping joins. Other shapes use hash or index joins.
-Operators still preserve SPARQL duplicates, unbound-variable compatibility, graph
-semantics and expression errors. Fast paths have applicability checks and generic
-fallbacks.
+Operators exchange columns of 64-bit IDs rather than per-row RDF objects. Sorted inputs run merge and galloping joins, while other shapes use hash or index joins. Every operator preserves SPARQL duplicate counts, unbound-variable compatibility, graph scoping and expression error semantics, with applicability checks guarding every fast path and falling back to generic evaluation.
 
-| Optimization location | Implemented mechanism | Work it avoids |
+| Optimization area | Mechanism | Avoided work |
 |---|---|---|
-| Storage scans | Bound-prefix scans, selective column decoding, block metadata, prefetch and decoded-block caching | Reading irrelevant blocks or decoding unused columns |
-| Filters | Numeric and lexical ID ranges, prefix and key-range pushdown, ID-based tests, evaluation once per distinct value | Scanning rejected ranges and repeatedly decoding or evaluating the same term |
-| Join planning | Pruned dynamic programming, sampled selectivity and characteristic sets | Expensive join orders and excessive planning work |
-| Selective joins | Batch distinct input keys, cluster their index seeks, gallop within blocks | Scanning an entire predicate for a small input |
-| Subject stars | Fuse consecutive constant-predicate index joins. Choose a subject sweep or separate probes by estimated block cost | Repeated subject reads and intermediate join tables |
-| Counts and groups | Exact metadata counts corrected for delta and graph scope, per-key run counts, incremental aggregate state | Materializing rows that are needed only to count or aggregate |
-| ORDER BY with LIMIT | Bounded top-k heaps, first-key screening and eligible scans in value order | Full sorts and evaluating later keys for rows already excluded |
-| Paths and existence | Batched frontier expansion, eligible EXISTS decorrelation and specialized anti joins | One graph walk or correlated subquery execution per outer row |
-| Search planning | Text subject restriction, spatial range, join and nearest-neighbor rewrites, exact vector top-k rewrites | Producing large candidate sets before applying selective query structure |
-| Federation | SERVICE loop and bulk batching, `VALUES` or UNION requests, caller-scoped remote-result caching | Repeated network round trips for correlated bindings |
+| Storage scans | Bound-prefix scans, selective column decoding, block metadata, prefetch and decoded-block caching. | Skips irrelevant blocks and avoids decoding unused columns. |
+| Filters | Numeric and lexical ID ranges, prefix and key-range pushdown, ID tests and distinct-value evaluation. | Avoids scanning rejected ranges and re-evaluating identical terms. |
+| Join planning | Pruned dynamic programming with sampled selectivity and characteristic sets. | Prevents poor join orders while bounding planning overhead. |
+| Selective joins | Batched distinct input keys, clustered index seeks and in-block galloping. | Avoids full predicate scans for small left-hand inputs. |
+| Subject stars | Fuses consecutive constant-predicate index joins, choosing subject sweeps or probes by block cost. | Eliminates repeated subject seeks and intermediate join tables. |
+| Counts and groups | Metadata counts adjusted for deltas and graph scope, run counts and incremental aggregates. | Avoids materializing rows needed only for counting or aggregation. |
+| ORDER BY with LIMIT | Bounded top-k heaps, first-key screening and value-ordered index scans. | Eliminates full sorts and trailing key evaluation for excluded rows. |
+| Paths and existence | Batched frontier expansion, eligible EXISTS decorrelation and specialized anti-joins. | Avoids per-row graph traversals and correlated subquery re-execution. |
+| Search planning | Text subject restriction, spatial range, join and nearest-neighbor rewrites and exact vector top-k. | Shrinks candidate sets before evaluating broader query structure. |
+| Federation | SERVICE loop and bulk batching via `VALUES` or `UNION` with caller-scoped result caching. | Eliminates repeated remote round trips for correlated bindings. |
 
-These optimizations sit inside `sparkles-core`, so embedded applications can use
-them too. The authoritative switch list is
-[`Optimizations`](../crates/sparkles-core/src/sparql/ctx.rs). Switches support comparison
-against generic execution through `QueryOptions` and
-`SPARKLES_DISABLE_OPTIMIZATIONS`. The detailed implementations include
-[join ordering](../crates/sparkles-core/src/sparql/joinorder.rs),
-[index joins and star fusion](../crates/sparkles-core/src/sparql/indexjoin.rs),
-[eager execution](../crates/sparkles-core/src/sparql/exec.rs), and
-[SERVICE enhancement](../crates/sparkles-core/src/sparql/enhancer.rs).
-
-The [query optimization reference](internals/OPTIMIZATIONS.md) records the individual
-fast paths, their applicability and the measurements behind cost-model choices.
+All optimizations live inside `sparkles-core` so embedded callers share them. [`Optimizations`](../crates/sparkles-core/src/sparql/ctx.rs) lists every toggleable switch exposed via `QueryOptions` and `SPARKLES_DISABLE_OPTIMIZATIONS`. Implementations span [join ordering](../crates/sparkles-core/src/sparql/joinorder.rs), [index joins and star fusion](../crates/sparkles-core/src/sparql/indexjoin.rs), [eager execution](../crates/sparkles-core/src/sparql/exec.rs) and [SERVICE enhancement](../crates/sparkles-core/src/sparql/enhancer.rs), with detailed applicability rules and measurements documented in the [query optimization reference](internals/OPTIMIZATIONS.md).
 
 ### Eager execution and cursors have different memory costs
 
-Most queries run eagerly, and their operators materialize their results within
-budgets. [X05](specs/X05-streaming-query-execution.md) adds explicit SELECT,
-graph and ASK execution with snapshot-owning cursors. Automatic execution is the
-default over HTTP, in the CLI, in Node and in the JVM library. It selects plain
-immutable scans of an estimated thousand rows or more under the documented conditions,
-and runs every other plan eagerly. It is not a universal switch to lazy execution.
+| Mode | Selection and behavior | Memory and barrier rules |
+|---|---|---|
+| Eager | Default for small plans and non-streamable operators; materializes columnar intermediate tables. | Charges engine state against query memory budgets until completion. |
+| Streaming cursor | Explicit via [X05](specs/X05-streaming-query-execution.md) or chosen automatically for plain immutable scans of at least 1,000 estimated rows. | Pulls bounded batches and shares read-only decoded columns; hash builds, `DISTINCT`, aggregates, top-k heaps, full sorts and `DESCRIBE` retain required state. |
+| Disk spill | Enabled by default on the server ([X08](specs/X08-disk-spill-and-server-memory.md)); disables with `--spill off`. | Writes excess cursor sort, grouping, `DISTINCT`, hash join and merge join runs to disk when memory budgets fill. |
 
-Cursors pull bounded batches. Plain immutable scans can share read-only decoded
-columns, while resumable joins avoid materializing their complete output. Hash joins
-still retain a build side, DISTINCT retains seen values, and some groups retain
-aggregate state. ORDER BY with LIMIT retains a heap. A full sort and DESCRIBE remain
-barriers. Unsupported operators can materialize under the same limits, or be rejected
-when the caller selects `RejectMaterialization`. With spill on, the server's default, a
-cursor sort, grouping, DISTINCT, hash join or merge join run that outgrows its memory
-budget writes its excess to disk, as [X08](specs/X08-disk-spill-and-server-memory.md)
-describes.
+Automatic execution is the default over HTTP, in the CLI, in Node and in the JVM library. Unsupported operators materialize within the same budgets unless the caller sets `RejectMaterialization`.
 
-HTTP streaming adds a producer and bounded response queues, with cancellation and
-backpressure maintained through body completion. Streaming serialization of an
-eager result does not make its upstream execution incremental. Foreign bindings
-also have their own batching and term-copy costs. Query budgets account for engine
-state. Application-retained copies and shared process caches have separate costs.
+HTTP streaming pairs execution with a producer and bounded response queues, preserving cancellation and backpressure through body completion. Streaming serialization of an eager result does not make upstream execution incremental, and foreign bindings incur their own batching and term-copy overhead. Query budgets charge engine state rather than application-retained copies or shared process caches.
 
 ### Caches are separated by what they can safely reuse
 
-The decoded-block cache avoids decompressing storage repeatedly. The subtree-result
-cache instead reuses deterministic operator results keyed by canonical plan,
-generation instance, commit, dataset scope and triple mask. It excludes results with
-query-local terms, nondeterministic functions or SERVICE. Cache hits still respect
-the request's limits. SERVICE has its own cache, scoped by caller and endpoint so
-credentials and visible data do not leak between callers.
+| Cache | Key and scope | Safety boundary |
+|---|---|---|
+| Decoded-block cache | Storage block and frame identity across readers. | Shares read-only decompressed index columns without caching query results. |
+| Subtree-result cache | Canonical plan, generation instance, commit, dataset scope and triple mask. | Excludes query-local terms, nondeterministic functions and `SERVICE`; respects request limits. |
+| SERVICE cache | Caller identity and remote endpoint. | Isolates credentials and visible data across callers. |
 
-This separation explains a deliberate tradeoff: decoded caching and eager tables
-buy throughput at a memory cost. Performance is workload-dependent, and removing
-one cache does not remove the others. Consult
-[memory measurements](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys) and
-[known tradeoffs](BENCHMARKS.md#known-tradeoffs), rather than assuming
-every optimization beats every Jena or QLever query.
+Decoded caching and eager tables trade memory for throughput. Because performance depends on workload shape and removing one cache leaves the others intact, consult [memory measurements](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys) and [known tradeoffs](BENCHMARKS.md#known-tradeoffs) when evaluating specific queries.
 
-Sources: [cursor execution](../crates/sparkles-core/src/sparql/cursor.rs),
-[result cache](../crates/sparkles-core/src/sparql/cache.rs),
-[SERVICE cache](../crates/sparkles-core/src/sparql/svccache.rs),
-[C01](specs/C01-observability-and-budgets.md),
-[G10](specs/G10-service-enhancer.md), and
-[P03](specs/P03-query-extensions.md).
+Primary implementations and specifications live in [cursor execution](../crates/sparkles-core/src/sparql/cursor.rs), [result cache](../crates/sparkles-core/src/sparql/cache.rs), [SERVICE cache](../crates/sparkles-core/src/sparql/svccache.rs), [C01](specs/C01-observability-and-budgets.md), [G10](specs/G10-service-enhancer.md) and [P03](specs/P03-query-extensions.md).
 
 ## The commit boundary: durability, validation and previews
 
-Every write path meets the store's transaction boundary: SPARQL Update,
-graph writes, imports, RDF Patch, reasoning output, embedding output and merges.
-For an ordinary incremental persistent write, the path is:
+Every write path enters the same transaction boundary, covering SPARQL Update, graph writes, imports, RDF Patch, reasoning output, embedding output and merges.
 
 ```mermaid
 sequenceDiagram
@@ -350,49 +260,23 @@ sequenceDiagram
     end
 ```
 
-Readers see the old snapshot until publication. A durable dataset has a UUID and a
-monotonic commit sequence. A transaction with no net change normally returns the
-unchanged head without allocating a commit. Receipts attach identity, counts and
-validation to the write, and HTTP headers expose the same identity to clients.
-Checksummed replay distinguishes committed records from torn tails. An uncertain
-write or sync failure poisons the writer so later writes cannot reuse a sequence.
-The commit catalog can be repaired from durable storage.
+### Durability and group commit
 
-The bulk path builds and validates a replacement generation, then atomically
-switches `CURRENT`. It does not append one WAL operation for every bulk quad.
-Group commit, on by default for persistent stores, shares a durability fence across
-admitted writes and publishes only the durable prefix. It preserves durability rather
-than acknowledging unsynchronized writes, and ineligible writes, such as bulk and
-forced commits or writes while a full-text index rebuilds, use the ordinary path. A
-dataset's full-text changes reach its index only after their fence, and its spatial view
-travels in the speculative snapshot, so no index on disk names an unsynchronized commit.
-`--no-group-commit` turns it off. In-memory stores share the commit and snapshot model without
-disk durability.
+Readers continue reading the prior snapshot until publication completes. Each durable dataset pairs a UUID with a monotonic commit sequence, and transactions with no net change return the unchanged head without allocating a commit. Receipts carry identity, net counts and validation summaries, mirrored in HTTP response headers. Checksummed WAL replay separates committed records from torn tails, while an uncertain write or sync failure poisons the writer to prevent sequence reuse; the commit catalog repairs from durable storage.
 
-**Validation belongs at this boundary.** The engine invokes a configured write guard
-on the candidate post-state before commit. The facade supplies SHACL or ShEx guards,
-including incremental affected-node validation and full-validation fallbacks.
-Configuration determines warnings or rejection and how existing violations form a
-baseline. Missing required guard support fails closed. Keeping the hook in the store
-means another adapter cannot accidentally bypass validation by avoiding HTTP.
+Bulk loads bypass per-quad WAL logging by building and validating a replacement generation and atomically switching `CURRENT`. For ordinary persistent writes, group commit is enabled by default (`--no-group-commit` disables it) to share one durability fence across admitted writes and publish only the durable prefix. Ineligible writes such as bulk loads, forced commits and writes during full-text rebuilds use the direct commit path. Full-text changes enter the text index only after their durability fence and spatial views travel inside speculative snapshots, so no on-disk index references an unsynchronized commit. In-memory stores share the commit and snapshot model without disk persistence.
 
-**A preview runs the write's checks and rolls back.** Dry runs report proposed changes,
-validation, quota and preconditions through the transaction machinery. They are not
-an alternative write parser, and they do not reserve the head for a future write.
-Commit preconditions must still protect any later application of the preview.
+### Write guards and dry-run previews
 
-Sources: [transaction commit](../crates/sparkles-core/src/store.rs),
-[group commit](../crates/sparkles-core/src/store/group.rs),
-[guard contract](../crates/sparkles-core/src/guard.rs),
-[library guard](../crates/sparkles/src/write_guard.rs),
-[CI](specs/CI-commit-identity.md), [C10](specs/C10-write-time-validation.md),
-[C15](specs/C15-write-previews.md), and [F10](specs/F10-replication.md).
+The store runs any configured write guard on the candidate post-state before committing. The facade installs SHACL or ShEx guards supporting incremental affected-node validation with full-validation fallbacks, configurable warning or rejection modes, and baseline tracking for pre-existing violations. Missing required guard support fails closed. Keeping validation at the store boundary ensures no adapter can bypass it by avoiding HTTP.
+
+Dry-run previews execute the same transaction machinery, reporting proposed changes, validation results, quota checks and preconditions before rolling back. Previews do not reserve the dataset head, so subsequent writes must pass commit preconditions to avoid race conditions.
+
+Primary implementations and specifications live in [transaction commit](../crates/sparkles-core/src/store.rs), [group commit](../crates/sparkles-core/src/store/group.rs), [guard contract](../crates/sparkles-core/src/guard.rs), [library guard](../crates/sparkles/src/write_guard.rs), [CI](specs/CI-commit-identity.md), [C10](specs/C10-write-time-validation.md), [C15](specs/C15-write-previews.md) and [F10](specs/F10-replication.md).
 
 ## Compaction, history, branches and backups
 
-An immutable generation is both an execution asset and a unit of lifecycle
-management. Compaction keeps growing deltas from dominating query cost without
-requiring all writers to wait for an index rebuild.
+Immutable generations serve as both a read-performance asset and the unit of storage lifecycle management.
 
 ```mermaid
 sequenceDiagram
@@ -412,16 +296,14 @@ sequenceDiagram
     C->>C: Collect unneeded generations
 ```
 
-Compaction translates IDs into the new vocabulary and carries later commits into
-the replacement WAL under their original sequences. Physical layout changes do not
-create a logical data commit. Policies trigger the build from delta size, WAL size,
-age or idle time. The server supplies scheduling while the engine owns the build,
-catch-up and switch. Old snapshots and history holds govern reclamation.
+### Online compaction
+
+Compaction prevents growing deltas from dominating scan cost without blocking writers during the rebuild. The compactor translates IDs into the new generation's vocabulary and replays concurrent commits into the replacement WAL under their original sequence numbers, so physical compaction never mints a logical data commit. Automatic policies trigger from delta size, WAL size, age or idle time, with the server handling scheduling and the engine owning the build, catch-up, atomic switch and generation reclamation governed by active snapshots and history holds.
 
 ```mermaid
 flowchart TB
     subgraph history["History"]
-        identity["Dataset identity + commits"] --> historical["Generations + WAL replay"]
+        identity["Dataset identity and commits"] --> historical["Generations and WAL replay"]
         historical --> pins["Point-in-time reads, snapshots"]
         identity --> changes["Diffs, change feed, history"]
     end
@@ -441,116 +323,54 @@ flowchart TB
     capture --> holds
 ```
 
-**History reconstructs readable states.** Point-in-time selectors resolve to commits
-whose generations remain available. Replay can start at a known state, using a sparse
-WAL index and replaying forward or undoing changes backward. Named snapshots and a
-retention window keep needed generations. Warm snapshots can retain materialized
-states. A retained change log is not itself a guarantee that the original state is
-still reconstructable.
+### History, diffs and change feeds
 
-**Diffs and feeds reuse commit changes.** Within available logs, diffs read the changes
-between commits. Across rebuild boundaries they can compare sorted states. The
-change feed pages or streams commits, and history queries expose changes through
-SPARQL. Large bulk commits into non-empty datasets can be represented in the change
-log by counts only, so detailed changes are not guaranteed for every commit.
+Point-in-time selectors resolve to commits whose generations remain retained. Reconstruction uses a sparse WAL index to replay forward or undo backward from a known state. Named snapshots and retention windows hold needed generations, and warm snapshots can keep materialized states resident. A retained change log alone does not guarantee state reconstruction once its base generation is reclaimed.
 
-**Branches reuse storage rather than copying a dataset.** A branch is an ordinary
-store with its own writes and history, linked to an immutable upstream state. Linked
-generations share base files. Branch overlays and vocabulary boundaries keep later
-upstream writes from changing the fork. Three-way and replayed merges use recorded
-ancestry, explicit conflicts and resolutions, and normal guarded commits on the
-target. Recursive virtual bases and offline relinking are implemented. A clone is
-different: it creates an independent dataset with recorded origin.
+Diffs read logged commit changes when available and fall back to comparing sorted states across rebuild boundaries. Change feeds page or stream commits, and history queries expose changes in SPARQL. Large bulk commits into non-empty datasets may record counts only in the change log rather than individual quads.
 
-**Backups capture a consistent dataset, then transfer it.** A capture records a commit
-and the file boundaries needed to restore it, while a generation lease prevents
-collection. Repository manifests refer to content-addressed pieces and appended
-file ranges, avoiding repeated uploads of unchanged data. Restore stages files and
-verifies them before swapping the target. Filesystem and S3 repositories are the
-primary backends. GCS and Azure are optional features not tested in CI. Policies and
-GC share the repository engine. Optional encrypted repositories add authenticated
-objects, keyed IDs and key-management workflows.
+### Linked branches and clones
 
-Sources: [compaction](../crates/sparkles-core/src/store/compaction.rs),
-[linked generations](../crates/sparkles-core/src/store/link.rs),
-[backup capture](../crates/sparkles-core/src/store/backup.rs),
-[repository engine](../crates/sparkles-backup/src/lib.rs),
-[C06](specs/C06-clone-to-sandbox.md), [C13](specs/C13-automatic-compaction.md),
-[F05](specs/F05-snapshot-repositories/README.md),
-[F06](specs/F06-snapshots-and-point-in-time.md),
-[F09](specs/F09-branches-and-merges.md), and
-[F11](specs/F11-encryption-at-rest.md).
+A branch is a standard store with its own writes and history linked to an immutable upstream generation. Linked generations share base files while branch overlays and vocabulary boundaries isolate the fork from later upstream writes. Three-way and replayed merges use recorded ancestry, explicit conflict resolution and ordinary guarded commits on the target, with recursive virtual bases and offline relinking supported. A clone differs by creating an independent dataset copy that records its origin.
+
+### Deduplicated backup repositories
+
+Backup capture records a commit and its required file boundaries while holding a generation lease against reclamation. Repository manifests reference content-addressed chunks and appended file ranges to skip re-uploading unchanged data, and restore stages and verifies files before swapping the target. Filesystem and S3 repositories are the primary backends, while GCS and Azure remain optional features untested in CI. Policies, garbage collection and optional authenticated repository encryption with key-management workflows share the same repository engine.
+
+Primary implementations and specifications live in [compaction](../crates/sparkles-core/src/store/compaction.rs), [linked generations](../crates/sparkles-core/src/store/link.rs), [backup capture](../crates/sparkles-core/src/store/backup.rs), [repository engine](../crates/sparkles-backup/src/lib.rs), [C06](specs/C06-clone-to-sandbox.md), [C13](specs/C13-automatic-compaction.md), [F05](specs/F05-snapshot-repositories/README.md), [F06](specs/F06-snapshots-and-point-in-time.md), [F09](specs/F09-branches-and-merges.md) and [F11](specs/F11-encryption-at-rest.md).
 
 ## Derived data: search, schema and inference
 
-RDF plus durable commits remains the authority. Auxiliary indexes and reports have
-their own build identities, freshness rules and failure behavior. They do not all
-share one maintenance strategy.
+Stored RDF quads and durable commits remain the system of record. Each derived index or report maintains its own build identity, freshness model and failure semantics.
 
-| Derived facility | How it relates to storage and execution | Consistency and cost decision |
+| Facility | Storage and query integration | Freshness and cost tradeoff |
 |---|---|---|
-| Full-text | Tantivy documents keyed by quad term keys. Jena's `text:query`, BM25 and highlighting | Writes stage documents in the commit path with deferred segment commits and checkpoints, and searches reconcile candidates with their snapshot. WAL recovery catches up or rebuilds, and historical search is unsupported. |
-| Vectors | Packed vectors and optional HNSW per generation. Exact delta overlay and `spk:vectorSearch` | HNSW graphs build in the background and rebuild on compaction while exact search stays available. Explicit approximate search trades recall for speed, whereas eligible cosine and dot-product top-k rewrites stay exact. |
-| Embeddings | Workers prepare source inputs, call an external provider or a local model on its own thread pool ([F12](specs/F12-local-embeddings.md)), then apply vectors as ordinary commits | Provider latency stays outside the original write, while catch-up and freshness remain visible. Apply rechecks changed inputs, discards stale work, and never self-schedules embedding commits. |
-| Spatial | Parsed geometry column, packed R-tree base and snapshot overlays. GeoSPARQL and Jena spatial functions | Range, spatial-join, and nearest-neighbor plans use the index, falling back to unindexed evaluation on failure until rebuilt. Compaction prebuilds geometry state to shorten its final switch. |
-| Schema | Exact observed class and predicate counts, graph scope, declarations and SHACL constraints | Reports update from changes and compare across commits. Draft shapes describe observed data until installed as an enforced write guard. |
-| Inference | RDFS, OWL 2 RL and Jena rules materialized through semi-naive forward chaining. RDFS also available on read | Materialized runs record source state, publish via guarded writes, and report staleness rather than hiding it. Incremental maintenance falls back to full runs for unsupported rules or missing history. |
+| Full-text | Tantivy documents keyed by term keys serving `text:query`, BM25 and highlighting. | Stages documents in commit with deferred flushes and snapshot reconciliation; WAL recovery catches up or rebuilds, without general historical search. |
+| Vectors | Packed generation vectors, optional HNSW graphs, exact delta overlays and `spk:vectorSearch`. | Builds HNSW asynchronously while exact search stays available; approximate search trades recall for speed while cosine and dot-product top-k stay exact. |
+| Embeddings | Workers call external providers or local models on a dedicated pool ([F12](specs/F12-local-embeddings.md)) and commit vectors. | Keeps provider latency off writes, discards stale work on apply, tracks catch-up freshness and never self-schedules embedding commits. |
+| Spatial | Parsed geometry column, packed R-tree base and snapshot overlays for GeoSPARQL and Jena spatial functions. | Accelerates range, spatial-join and nearest-neighbor plans with unindexed fallback until rebuilt; compaction prebuilds geometry state before switching. |
+| Schema | Exact observed class and predicate counts, graph scope, declarations and SHACL constraints. | Updates incrementally from commit changes and diffs across commits; drafted shapes stay descriptive until installed as a write guard. |
+| Inference | Semi-naive forward chaining for RDFS, OWL 2 RL and Jena rules, plus RDFS on read. | Publishes via guarded writes, reports staleness explicitly and falls back to full runs when rules or history prevent incremental updates. |
 
-Text documents use term keys rather than generation-local IDs, so compaction can preserve
-the text index. Vector and spatial structures instead depend on a generation and validate
-their persisted files against their build and configuration identity. A text index undergoing
-startup recovery can refuse text search while ordinary RDF reads continue. Spatial
-and vector paths have scan and exact alternatives. These are different promises.
+### Recovery and generation binding
 
-Schema discovery, reasoning and validation are separate layers. Schema discovery
-reports observed data and declarations, reasoning derives consequences, and
-SHACL or ShEx validation checks a chosen contract. Read-only GraphQL compiles mapped fields into
-batched SPARQL algebra on one snapshot, sharing the caller's view, deadline and work
-budget across fetch groups. CSVW and CONSTRUCT-template tabular imports produce RDF
-for the same store rather than adding a separate table query engine. Registered Rust
-scalar, property and aggregate callbacks extend query evaluation per query, with
-budgeted and access-filtered reads.
+Because full-text documents key on term keys rather than generation-local IDs, compaction preserves the text index without rebuilding it. Vector and spatial indexes instead bind to a specific generation and verify persisted files against build and configuration identity. During startup recovery, full-text search can refuse queries while ordinary RDF reads proceed; spatial and vector queries instead retain unindexed scan and exact fallbacks.
 
-Path search is also an execution extension rather than a separate graph engine.
-SPARQL property paths answer connectivity patterns. `SERVICE path:search` returns
-paths as solutions, including one, all or k shortest paths and bounded-length
-enumeration. It reads the selected snapshot and graph view, can take endpoint
-bindings from the surrounding join, and can read weights from RDF reifiers.
+### Query extensions, GraphQL and tabular imports
 
-Sources: [text lifecycle](../crates/sparkles-core/src/text.rs),
-[vector lifecycle](../crates/sparkles-core/src/store/vector.rs),
-[spatial lifecycle](../crates/sparkles-core/src/store/geo.rs),
-[reasoning facade](../crates/sparkles/src/reasoning/mod.rs),
-[C02](specs/C02-schema-discovery.md), [C03](specs/C03-graphql/README.md),
-[C05](specs/C05-tabular-imports.md), [C08](specs/C08-inference-freshness.md),
-[F03](specs/F03-full-text-search/README.md), [F04](specs/F04-vector-search.md),
-[F07](specs/F07-path-search.md), [F08](specs/F08-embeddings-on-write.md),
-[F12](specs/F12-local-embeddings.md), [G01](specs/G01-geosparql/README.md),
-[G02](specs/G02-shex/README.md), and [G03](specs/G03-shaclc.md).
+Schema discovery, reasoning and validation remain decoupled: schema discovery describes observed data, reasoning derives entailments and SHACL or ShEx validates contracts. Read-only GraphQL compiles mapped fields into batched SPARQL algebra on a single snapshot, sharing the caller's access view, deadline and work budget across fetch groups. CSVW and CONSTRUCT-template tabular imports load RDF into the store rather than introducing a separate tabular query engine. Registered Rust scalar, property and aggregate callbacks extend per-query evaluation with budgeted, access-filtered reads.
+
+`SERVICE path:search` extends SPARQL property paths as an execution operator rather than a separate graph database. It returns one, all or k shortest paths and bounded-length enumerations from the active snapshot and graph view, accepting endpoint bindings from surrounding joins and edge weights from RDF reifiers.
+
+Primary implementations and specifications live in [text lifecycle](../crates/sparkles-core/src/text.rs), [vector lifecycle](../crates/sparkles-core/src/store/vector.rs), [spatial lifecycle](../crates/sparkles-core/src/store/geo.rs), [reasoning facade](../crates/sparkles/src/reasoning/mod.rs), [C02](specs/C02-schema-discovery.md), [C03](specs/C03-graphql/README.md), [C05](specs/C05-tabular-imports.md), [C08](specs/C08-inference-freshness.md), [F03](specs/F03-full-text-search/README.md), [F04](specs/F04-vector-search.md), [F07](specs/F07-path-search.md), [F08](specs/F08-embeddings-on-write.md), [F12](specs/F12-local-embeddings.md), [G01](specs/G01-geosparql/README.md), [G02](specs/G02-shex/README.md) and [G03](specs/G03-shaclc.md).
 
 ## Server policy, agents and tooling reuse the engine
-
-Authentication establishes a principal. Authorization produces dataset, branch and
-endpoint grants and engine views of graphs and triples. Queries, update WHERE clauses,
-schema reports, search candidates and diffs must see that view. Triple protections
-construct a masked snapshot with hidden quads represented as removals, and
-view-specific caches avoid reusing unrestricted counts or results. Writes check the
-requested quads against both start and end states, including requests that would
-otherwise be no-ops.
-
-This puts visibility below individual HTTP handlers. GraphQL and MCP can inherit
-the same view, and an optimized scan cannot bypass it. Some operations require a
-whole-dataset view and reject restricted callers instead: validation and
-data-dependent protected change feeds have explicit limits. The inferred graph is
-protected separately because unrestricted materialized consequences can reveal
-hidden asserted data. Visibility hides triples, not every IRI mentioned by a visible
-triple.
 
 ```mermaid
 flowchart TB
     caller["Authenticated caller"] --> grants["Dataset, branch, endpoint grants"]
     grants --> tools["MCP tools and HTTP adapters"]
-    tools --> view["Engine view + budgets"]
+    tools --> view["Engine view and budgets"]
     question["Question"] --> ask["Ask · ground, draft, check, cite"]
     model["Model providers"] --> ask
     ask --> model
@@ -558,97 +378,62 @@ flowchart TB
     docs["Documents and transcripts"] --> ingest["Extract with source spans"]
     model --> ingest
     ingest --> model
-    ingest --> review["Review branch + provenance"]
+    ingest --> review["Review branch and provenance"]
     review --> guarded["Promotion or guarded merge"]
     guarded --> engine["Transactions and RDF storage"]
     view --> engine
-    settings["Layered settings sources"] --> effective["Effective settings + locks"]
+    settings["Layered settings sources"] --> effective["Effective settings and locks"]
     effective --> ask
     effective --> ingest
 ```
 
-Agent memory is RDF with sources, review state, handling of duplicates and superseded facts and
-branch-based review. It does not require a model in the database. The MCP tools
-check queries against schema, resolve entities, recall cited facts and preview or
-perform authorized writes. Stored queries bind typed RDF terms instead of inserting
-parameter text into SPARQL, and can also become MCP tools.
+### Engine-enforced access control
 
-The Ask and ingestion services add model orchestration in the server. Ask grounds a
-question in the caller's schema and tools, checks a read-only draft, runs it under
-the caller's limits and checks summary citations against returned rows. Ingestion
-converts documents into facts with cited spans and puts document-derived proposals
-on review branches. Agent assertions can be immediately usable while marked
-unreviewed. Neither workflow bypasses normal access checks or write guards.
+Authentication establishes a principal, and authorization derives dataset, branch and endpoint grants alongside engine-level graph and triple views. Queries, update `WHERE` clauses, schema reports, search candidates and diffs all execute against that view. Triple protections build a masked snapshot representing hidden quads as removals, and view-scoped caches prevent reusing unrestricted counts or results. Writes validate requested quads against both pre-state and post-state, including requests that would otherwise be no-ops.
 
-Layered settings cover assistant, memory, ingestion and prefix
-configuration. Built-in defaults, operator-wide defaults, dataset declarations and
-runtime patches merge in order. Locks keep declared values authoritative. Responses
-explain sources, locks and overrides. Declared prefixes
-([C20](specs/C20-declared-prefixes.md)) start from the well-known prefixes, and the
-store's own bindings form their runtime layer, so prefixes of loaded data never
-replace a declared one. Server-wide model settings and write-only secrets extend this
-registry, with `sparkles settings --global`, `sparkles secrets` and the Models section
-of the server page as their CLI and UI. Outbound notifications
-([C21](specs/C21-outbound-notifications.md)) are a third server-wide kind. A single
-delivery worker posts signed webhooks and ntfy messages through the outbound policy
-when agent memory waits for review, a backup policy fails or a model budget runs out.
-Dataset administration handles also expose engine settings. The process's layered
-registry is a separate concern, not a universal wrapper around every stored setting.
+Enforcing visibility below HTTP ensures GraphQL, MCP and optimized scans cannot bypass grants. Operations requiring a whole-dataset view, including full validation and data-dependent protected change feeds, explicitly reject restricted callers. The inferred graph carries separate protection because unrestricted entailments can leak hidden asserted triples. Visibility hides triples rather than every IRI referenced inside a visible triple.
 
-Observability follows these boundaries: the server owns request IDs, access logs,
-Prometheus metrics and OpenTelemetry export, while the engine accepts budgets,
-cancellation and progress controls. Long-running library calls accept `Control`;
-the server adapts that to cancellable tasks rather than putting a task queue in the
-library. Query memory limits estimate and charge engine state and are not a hard cap on
-the process's allocator.
+### Agent memory, MCP and model workflows
 
-The CLI and editor tools follow the same reuse principle. Jena-style file tools use
-the common parsers and serializers. The formatter checks semantic preservation and
-idempotence. Lint fixes also check meaning. CLI, LSP, HTTP and the optional browser
-formatter share these implementations. The OpenAPI description is checked against
-the route table, and generated completions and man pages describe the CLI surface.
-Compression codecs apply at file and transport boundaries separately from LZ4's
-role inside permutation blocks.
+Agent memory stores cited RDF facts with provenance, review state, deduplication, supersession and branch-based review without requiring a model inside the database. MCP tools validate queries against schema, resolve entities, recall cited facts and preview or execute authorized writes. Stored queries bind typed RDF terms instead of interpolating strings into SPARQL and can be exposed as MCP tools.
 
-Sources: [graph access](../crates/sparkles-core/src/access.rs),
-[triple protections](../crates/sparkles-core/src/access/triples.rs),
-[layered settings](../crates/sparkles-server/src/settings/mod.rs),
-[C09](specs/C09-dataset-access-control.md), [C11](specs/C11-mcp-server.md),
-[C12](specs/C12-graph-access-control.md),
-[C12b](specs/C12b-triple-access-control.md), [C16](specs/C16-stored-queries.md),
-[C17](specs/C17-agent-memory.md),
-[C18](specs/C18-natural-language-questions-and-ingest/README.md),
-[C19](specs/C19-layered-settings.md), [G05](specs/G05-command-line-tools.md),
-[X01](specs/X01-compression-codecs.md), [X02](specs/X02-formatter/README.md),
-[X03](specs/X03-openapi-and-completions.md), and [X04](specs/X04-linter.md).
+The server's Ask and ingestion services layer model orchestration on top of these primitives. Ask grounds questions in the caller's schema and tools, validates a read-only query draft, runs it within caller budgets and checks summary citations against returned rows. Ingestion extracts facts with cited source spans onto review branches, while direct agent assertions can remain usable yet marked unreviewed. Both workflows pass through standard access controls and write guards.
+
+### Layered settings and notifications
+
+Layered settings merge built-in defaults, operator defaults, dataset declarations and runtime patches in order across assistant, memory, ingestion and prefix configuration, with locks preserving authoritative values and API responses explaining effective sources. Declared prefixes ([C20](specs/C20-declared-prefixes.md)) start from well-known defaults and treat loaded store bindings as the runtime layer so imported data never overwrites a declared prefix.
+
+Server-wide model configuration and write-only secrets extend the registry via `sparkles settings --global`, `sparkles secrets` and the server UI. Outbound notifications ([C21](specs/C21-outbound-notifications.md)) add a single delivery worker that sends signed webhooks and ntfy alerts when agent memory awaits review, a backup policy fails or a model budget expires. Dataset administration handles expose engine settings separately rather than wrapping every stored setting in the process registry.
+
+### Observability and shared tooling
+
+The server owns request IDs, access logs, Prometheus metrics and OpenTelemetry export, while the engine accepts budgets, cancellation tokens and progress callbacks through `Control`. Long-running library operations adapt to cancellable server tasks without placing a task queue inside the library. Query memory budgets estimate and charge engine state rather than imposing a hard allocator cap on the process.
+
+CLI and editor tools reuse the same core crates. Jena-style file commands share the core parsers and serializers, and the formatter and semantic linter verify semantic preservation and idempotence across CLI, LSP, HTTP and the optional browser WASM build. Automated tests check the OpenAPI specification against the route table, and generated shell completions and man pages mirror the CLI. File and transport compression codecs remain separate from LZ4 block compression inside permutation indexes.
+
+Primary implementations and specifications live in [graph access](../crates/sparkles-core/src/access.rs), [triple protections](../crates/sparkles-core/src/access/triples.rs), [layered settings](../crates/sparkles-runtime/src/settings/mod.rs), [C09](specs/C09-dataset-access-control.md), [C11](specs/C11-mcp-server.md), [C12](specs/C12-graph-access-control.md), [C12b](specs/C12b-triple-access-control.md), [C16](specs/C16-stored-queries.md), [C17](specs/C17-agent-memory.md), [C18](specs/C18-natural-language-questions-and-ingest/README.md), [C19](specs/C19-layered-settings.md), [G05](specs/G05-command-line-tools.md), [X01](specs/X01-compression-codecs.md), [X02](specs/X02-formatter/README.md), [X03](specs/X03-openapi-and-completions.md) and [X04](specs/X04-linter.md).
 
 ## Implemented boundaries and evidence
 
-The single-node local-disk design sets these current boundaries:
+The single-node, local-disk architecture defines these current operational boundaries:
 
 | Area | Current boundary |
 |---|---|
-| Distribution | F10 RDF Patch application is implemented, whereas pull replicas, promotion workflows, and clustering are not. A change feed is not live replication. |
-| History | Historical reads require retained generations, without historical full-text search or automatic pin rebasing. Branch backups run independently, and there is no whole-server backup. |
-| Encryption | F11 provides optional encrypted backup repositories and operator key workflows while live dataset files remain unencrypted. Content-defined chunking and KMS-backed dataset encryption are not implemented. |
-| Execution | Automatic execution streams eligible plans while remaining eager operators hold their full state within budgets. Server sorts, groupings, `DISTINCT`, and joins spill to disk by default (`--spill off` disables spill). |
-| Query languages | Read-only GraphQL ships with nested-query cost limits. Cypher remains [specified only](specs/F01-cypher.md) with no property-graph frontend. |
-| Reasoning and shapes | Materialization with full-run fallbacks and RDFS on read ship without a general backward engine or ontology object API. ShEx 2.2 and SHACL 1.2 node expressions follow the [compatibility boundaries](FEATURES.md#compatibility-boundaries). |
-| Agents and settings | Model clients are tested against mock endpoints, with no evaluation matrix against live models. End-to-end live-model evaluation remains open ([C18](specs/C18-natural-language-questions-and-ingest/README.md)). |
-| Packaging and scale | Bindings remain unpublished to package registries and the engine has no browser WASM build. Published measurements reach 1.24 billion triples on one machine without establishing larger or distributed scale. |
+| Distribution | F10 RDF Patch application ships without pull replicas, promotion workflows or clustering. A change feed is not live replication. |
+| History | Historical reads require retained generations and exclude general full-text search or automatic pin rebasing. Branch backups run per dataset, without whole-server backup. |
+| Encryption | F11 encrypts backup repositories with operator key workflows, while live dataset files remain unencrypted. Content-defined chunking and KMS-backed live encryption are absent. |
+| Execution | Automatic mode streams eligible scans while eager operators hold state within budgets. Server sorts, groupings, `DISTINCT` and joins spill to disk by default (`--spill off` disables spill). |
+| Query languages | Read-only GraphQL ships with nested-query cost limits. Cypher remains [specified only](specs/F01-cypher.md) without a property-graph frontend. |
+| Reasoning and shapes | Materialized reasoning with full-run fallbacks and RDFS on read ship without a general backward engine or native ontology object API. ShEx 2.2 and SHACL 1.2 follow [compatibility boundaries](FEATURES.md#compatibility-boundaries). |
+| Agents and models | Model clients are tested against mock endpoints without a live-model evaluation matrix; live-model evaluation remains open ([C18](specs/C18-natural-language-questions-and-ingest/README.md)). |
+| Packaging and scale | Bindings remain unpublished to package registries and the engine lacks a browser WASM build. Published measurements reach 1.24 billion triples on one host. |
 
-Automated test suites enforce these architectural boundaries. W3C query and update
-and RDF suites cover standards semantics. Jena contract and differential suites
-cover dataset behavior, extensions, functions and geometry. Access-control tests
-compare restricted execution with a store containing exactly the visible data.
-Cursor tests compare small batch sizes with expected results and exercise retention,
-cancellation and backpressure. WAL, compaction, history and branch tests exercise
-durable state transitions. Parity maps for the API, the library and the bindings check surface
-coverage, while benchmark answer checks precede timing.
+Automated test suites enforce these boundaries continuously:
 
-These safeguards verify the implemented paths without claiming coverage of every spec
-phase or deployment condition. Use the [spec status index](specs/README.md),
-individual Outcomes and [development guide](DEVELOPMENT.md) when assessing a
-particular feature. For changes, follow the invariant to its owner: data visibility
-and commit safety in the core, dataset lifecycle in the facade, and caller identity
-and process orchestration in the server.
+* W3C query, update and RDF suites verify standards conformance, while Jena contract and differential suites verify dataset behavior, extensions, functions and GeoSPARQL.
+* Access-control tests verify restricted query output against stores holding only the caller's visible triples.
+* Cursor tests verify small batch sizes, snapshot retention, cancellation and HTTP backpressure.
+* Durability tests exercise WAL replay, online compaction, history reconstruction and branch merges.
+* Parity maps verify API, library and binding coverage, and benchmark runners check answer correctness before recording timings.
+
+These suites verify implemented paths without claiming coverage of unshipped spec phases or arbitrary deployment conditions. Consult the [spec status index](specs/README.md), individual Outcomes and the [development guide](DEVELOPMENT.md) when evaluating specific features. For architectural changes, keep each invariant with its owner: visibility and commit safety in `sparkles-core`, dataset lifecycle in `sparkles`, and caller identity and process orchestration in `sparkles-server`.
