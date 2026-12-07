@@ -11,9 +11,14 @@ use sparkles::vector::VectorIndexConfig;
 /// What `sparkles vector` does.
 #[allow(clippy::large_enum_variant)]
 pub enum Action {
+    /// `config` holds the dimension `dim` gives, or a placeholder when `dim` is `None`:
+    /// a local create then takes the dimension of the vectors the predicate holds, and
+    /// a create on a server sends no dimension, so that the server infers it as
+    /// `PUT /$/vector/{ds}/{name}` does.
     Create {
         name: String,
         config: VectorIndexConfig,
+        dim: Option<usize>,
     },
     Drop {
         name: String,
@@ -120,15 +125,24 @@ impl EmbedRun {
 
 /// `sparkles vector …` on a local database (`--loc`).
 fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Result<()> {
-    // only create makes a database where there is none
-    let ds = if matches!(action, Action::Create { .. }) {
+    // only create with --dim makes a database where there is none; without it the
+    // dimension comes from the database's vectors
+    let ds = if matches!(action, Action::Create { dim: Some(_), .. }) {
         sparkles::Dataset::open_with(loc, opts)?
     } else {
         crate::cli::common::open_dataset(loc, opts)?
     };
     let vector = ds.indexes().vector();
     match action {
-        Action::Create { name, config } => {
+        Action::Create {
+            name,
+            mut config,
+            dim,
+        } => {
+            if dim.is_none() {
+                config.dimension = infer_local_dimension(&vector, &config.predicate)?;
+                config.validate()?;
+            }
             let t = std::time::Instant::now();
             let created = vector.put(&name, config)?;
             let s = vector.wait(&name).context("the index was dropped")?;
@@ -193,6 +207,18 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
         }
     }
     Ok(())
+}
+
+/// The dimension of a local create without `--dim`: that of the vectors its predicate
+/// already holds. A local run loads no embedding model, so the vectors are the only
+/// source.
+fn infer_local_dimension(vector: &VectorIndexes, predicate: &str) -> Result<usize> {
+    vector.dimension_of(predicate)?.with_context(|| {
+        format!(
+            "--dim is missing, and it cannot be inferred: {predicate} holds no vectors yet; \
+             give --dim"
+        )
+    })
 }
 
 /// A table of indexes (a JSON array of `VectorIndexStatus`).
@@ -261,9 +287,11 @@ struct CreateArgs {
     /// The embedding predicate (an IRI)
     #[arg(long)]
     predicate: String,
-    /// Vectors of other dimensions are not indexed
+    /// Vectors of other dimensions are not indexed. Without it, the dimension is that
+    /// of the vectors the predicate already holds; a server also takes it from a
+    /// loaded local embedding model the index names
     #[arg(long)]
-    dim: usize,
+    dim: Option<usize>,
     /// cosine (default), dot or euclidean
     #[arg(long)]
     metric: Option<String>,
@@ -375,9 +403,11 @@ impl CreateArgs {
         Ok(Some(e.clone()))
     }
 
-    /// The index configuration the flags describe.
+    /// The index configuration the flags describe. Without --dim it holds a placeholder
+    /// dimension of 1, which [`Action::Create`] replaces or leaves out; the flags have
+    /// no setting whose validity depends on the dimension.
     fn config(&self) -> Result<VectorIndexConfig> {
-        let mut c = VectorIndexConfig::new(&self.predicate, self.dim);
+        let mut c = VectorIndexConfig::new(&self.predicate, self.dim.unwrap_or(1));
         if let Some(m) = &self.metric {
             c.metric = sparkles::vector::Metric::parse(m)
                 .with_context(|| format!("--metric {m}: cosine, dot or euclidean"))?;
@@ -474,6 +504,7 @@ pub fn cli(a: VectorArgs, opts: StoreOptions) -> Result<()> {
                 Action::Create {
                     name: args.name,
                     config,
+                    dim: args.dim,
                 },
             )
         }
@@ -527,8 +558,13 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
         Ok(())
     };
     match action {
-        Action::Create { name, config } => {
-            let body = serde_json::to_value(&config)?;
+        Action::Create { name, config, dim } => {
+            let mut body = serde_json::to_value(&config)?;
+            if dim.is_none()
+                && let Some(o) = body.as_object_mut()
+            {
+                o.remove("dimension");
+            }
             let resp = send_remote_request(
                 &r,
                 Method::PUT,
