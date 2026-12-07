@@ -644,7 +644,7 @@ fn embedding_work_is_scheduled_only_at_publication() {
             .works
             .lock()
             .values()
-            .flat_map(|w| w.queue.iter().map(|(_, seq)| *seq).collect::<Vec<_>>())
+            .flat_map(|w| w.queued().map(|(_, seq)| seq).collect::<Vec<_>>())
             .collect()
     };
     let (observed, resume) = pause(&s, "group-synced");
@@ -673,8 +673,8 @@ fn embedding_work_is_scheduled_only_at_publication() {
                 let works = s.embed.works.lock();
                 let head = s.current.load().commit;
                 for w in works.values() {
-                    for (_, seq) in &w.queue {
-                        assert!(*seq <= head, "pair of {seq} above head {head}");
+                    for (_, seq) in w.queued() {
+                        assert!(seq <= head, "pair of {seq} above head {head}");
                     }
                 }
                 drop(works);

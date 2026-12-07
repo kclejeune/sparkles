@@ -10,15 +10,16 @@ use crate::vector::embed::mock::MockProvider;
 use std::cell::Cell;
 
 thread_local! {
-    /// Runs of query sources on this thread: `[full, bound to a subject]`.
-    pub(super) static QUERY_RUNS: Cell<[u64; 2]> = const { Cell::new([0, 0]) };
+    /// Runs of query sources on this thread: `[full pass, bound to a subject, whole
+    /// query for a batch]`.
+    pub(super) static QUERY_RUNS: Cell<[u64; 3]> = const { Cell::new([0, 0, 0]) };
 }
 
 const EMB: &str = "http://example.org/emb";
 const DIM: usize = 8;
 const PREFIXES: &str = "PREFIX ex: <http://example.org/> ";
 
-fn runs() -> [u64; 2] {
+fn runs() -> [u64; 3] {
     QUERY_RUNS.with(Cell::get)
 }
 
@@ -38,37 +39,44 @@ struct Harness {
     s: Store,
     query: String,
     opts: StoreOptions,
+    tune: fn(&mut EmbeddingConfig),
     updates: Vec<String>,
 }
 
 impl Harness {
     fn new(query: &str) -> Harness {
-        Harness::with(query, StoreOptions::default())
+        Harness::with(query, StoreOptions::default(), |_| {})
     }
 
-    fn with(query: &str, opts: StoreOptions) -> Harness {
+    fn with(query: &str, opts: StoreOptions, tune: fn(&mut EmbeddingConfig)) -> Harness {
         let mock = MockProvider::start(DIM);
         let query = format!("{PREFIXES}{query}");
-        let s = Harness::store(&mock, &query, opts.clone());
+        let s = Harness::store(opts.clone());
+        Harness::configure(&s, &mock, &query, tune);
         Harness {
             mock,
             s,
             query,
             opts,
+            tune,
             updates: Vec::new(),
         }
     }
 
-    fn store(mock: &MockProvider, query: &str, opts: StoreOptions) -> Store {
+    fn store(opts: StoreOptions) -> Store {
         let s = Store::in_memory(opts);
         s.set_embedding_environment(Some(env()));
+        s
+    }
+
+    fn configure(s: &Store, mock: &MockProvider, query: &str, tune: fn(&mut EmbeddingConfig)) {
         let mut c = VectorIndexConfig::new(EMB, DIM);
         let mut e = EmbeddingConfig::new(&mock.url(), "mock-model");
         e.max_retries = 0;
         e.query = Some(query.to_string());
+        tune(&mut e);
         c.embedding = Some(e);
         s.create_vector_index("docs", c).unwrap();
-        s
     }
 
     fn run(&mut self, u: &str) {
@@ -100,8 +108,7 @@ impl Harness {
                 .unwrap_or_default()
         };
         let mut queued: Vec<(String, String)> = w
-            .queue
-            .iter()
+            .queued()
             .map(|(p, _)| (label(&p.0), label(&p.1)))
             .collect();
         queued.sort();
@@ -128,15 +135,17 @@ impl Harness {
         out
     }
 
-    /// The vectors equal those of a new store that ran the same updates and embedded
-    /// them with one full pass; returns how many there are.
+    /// The vectors equal those of a new store that ran the same updates first and then
+    /// embedded them with the one full pass of a new index, which never maintains an
+    /// index incrementally; returns how many there are.
     fn parity(&self) -> usize {
         let saved = runs();
         let mock = MockProvider::start(DIM);
-        let fresh = Harness::store(&mock, &self.query, self.opts.clone());
+        let fresh = Harness::store(self.opts.clone());
         for u in &self.updates {
             crate::sparql::update::update(&fresh, u, &QueryOptions::default()).unwrap();
         }
+        Harness::configure(&fresh, &mock, &self.query, self.tune);
         fresh.embed_until_idle(Duration::from_secs(30)).unwrap();
         let (got, want) = (Harness::dump(&self.s), Harness::dump(&fresh));
         assert_eq!(got, want);
@@ -382,7 +391,7 @@ fn large_commits_and_bulk_loads_fall_back_to_the_full_pass() {
         bulk_threshold: 10,
         ..Default::default()
     };
-    let h = Harness::with("SELECT ?s ?text WHERE { ?s ex:title ?text }", opts);
+    let h = Harness::with("SELECT ?s ?text WHERE { ?s ex:title ?text }", opts, |_| {});
     h.embed();
     let before = runs();
     let nt: String = (0..50)
@@ -398,4 +407,144 @@ fn large_commits_and_bulk_loads_fall_back_to_the_full_pass() {
     h.embed();
     assert_eq!(runs()[0], before[0] + 1);
     assert_eq!(Harness::dump(&h.s).len(), 50);
+}
+
+#[test]
+fn minus_keeps_the_rows_it_removes_out() {
+    let mut h =
+        Harness::new("SELECT ?s ?text WHERE { ?s ex:title ?text MINUS { ?s ex:blocked true } }");
+    assert!(
+        h.s.embed.works.lock()["docs"]
+            .query_scope
+            .as_ref()
+            .unwrap()
+            .local
+            .is_none()
+    );
+    h.run("INSERT DATA { ex:b ex:title \"B\" }");
+    h.embed();
+    h.run("INSERT DATA { ex:a ex:title \"A\" ; ex:blocked true }");
+    h.embed();
+    assert_eq!(h.vectors("a"), 0);
+    assert_eq!(h.vectors("b"), 1);
+    h.run("INSERT DATA { ex:b ex:blocked true }");
+    h.embed();
+    assert_eq!(h.vectors("b"), 0);
+    h.run("DELETE DATA { ex:a ex:blocked true }");
+    h.embed();
+    assert_eq!(h.vectors("a"), 1);
+    assert_eq!(h.parity(), 1);
+}
+
+#[test]
+fn graphs_and_terms_outside_the_patterns_keep_the_full_pass() {
+    // the solutions depend on which named graphs exist
+    let mut h = Harness::new(
+        "SELECT ?s ?text ?g WHERE { GRAPH ?g { GRAPH ex:source { ?s ex:title ?text } } }",
+    );
+    assert!(h.s.embed.works.lock()["docs"].query_scope.is_none());
+    h.run("INSERT DATA { GRAPH ex:source { ex:a ex:title \"A\" } }");
+    h.embed();
+    assert_eq!(h.parity(), 1);
+    h.run("INSERT DATA { GRAPH ex:other { ex:z ex:unrelated 1 } }");
+    h.embed();
+    assert_eq!(h.parity(), 2);
+
+    // the subject is a constant of the query, which a commit outside its patterns can
+    // bring into the store
+    let mut h = Harness::new("SELECT ?s ?text WHERE { VALUES (?s ?text) { (ex:doc \"text\") } }");
+    assert!(h.s.embed.works.lock()["docs"].query_scope.is_none());
+    h.embed();
+    assert_eq!(h.vectors("doc"), 0);
+    h.run("INSERT DATA { ex:doc ex:other \"x\" }");
+    h.embed();
+    assert_eq!(h.vectors("doc"), 1);
+    h.parity();
+}
+
+#[test]
+fn applied_waits_for_the_oldest_commit_of_a_pair() {
+    let mut h = Harness::with(
+        "SELECT ?s ?text WHERE { ?s ex:title ?text }",
+        StoreOptions::default(),
+        |e| e.batch_size = 2,
+    );
+    let data: String = (0..6)
+        .map(|i| format!("ex:n{i} ex:title \"t{i}\" . "))
+        .collect();
+    h.run(&format!("INSERT DATA {{ {data} }}"));
+    h.embed();
+    // a pass for commit n, then a subject-local commit before it starts
+    h.s.reembed("docs").unwrap();
+    let n = h.s.snapshot().commit;
+    h.run("INSERT DATA { ex:n0 ex:title \"more\" }");
+    assert_eq!(h.pending(), (true, vec![pair("n0")]));
+    let _attached = h.s.embed.attach();
+    let mut steps = 0;
+    loop {
+        let st = h.s.embedding_status("docs").unwrap();
+        if st.state == "idle" {
+            break;
+        }
+        // every pair outstanding was dirtied by commit n
+        assert!(st.applied_seq < n, "{} at step {steps}", st.applied_seq);
+        match h.s.embed_prepare() {
+            Prepared::Batch(b) => {
+                let done = b.run(&|_| true);
+                h.s.embed_apply(done);
+            }
+            Prepared::Progress => {}
+            Prepared::Idle => break,
+            Prepared::Wait(d) => std::thread::sleep(d),
+        }
+        steps += 1;
+        assert!(steps < 100);
+    }
+    assert_eq!(
+        h.s.embedding_status("docs").unwrap().applied_seq,
+        h.s.snapshot().commit
+    );
+    // ex:n0 has two titles
+    assert_eq!(h.parity(), 7);
+}
+
+#[test]
+fn queued_pairs_stay_bounded_across_commits() {
+    let mut h = Harness::new("SELECT ?s ?text WHERE { ?s ex:title ?text }");
+    h.embed();
+    let first = h.s.snapshot().commit + 1;
+    // the worker is away (paused or in backoff) while commits keep coming
+    for c in 0..25 {
+        let data: String = (0..100)
+            .map(|i| format!("ex:c{c}n{i} ex:title \"t{c} {i}\" . "))
+            .collect();
+        h.run(&format!("INSERT DATA {{ {data} }}"));
+        let (_, queued) = h.pending();
+        assert!(queued.len() <= MAX_QUERY_PAIRS, "{}", queued.len());
+    }
+    let st = h.s.embedding_status("docs").unwrap();
+    assert!(h.pending().0);
+    assert!(st.applied_seq < first, "{}", st.applied_seq);
+    h.embed();
+    assert_eq!(h.parity(), 2500);
+}
+
+#[test]
+fn a_rejection_ends_when_its_inputs_change() {
+    let mut h = Harness::new("SELECT ?s ?text WHERE { ?s ex:title ?text }");
+    h.mock.state().reject = Some("BAD".into());
+    h.run("INSERT DATA { ex:a ex:title \"BAD title\" . ex:b ex:title \"good\" }");
+    h.embed();
+    assert_eq!(h.vectors("a"), 0);
+    assert_eq!(h.s.embedding_status("docs").unwrap().failed, 1);
+    // the only title goes, the provider recovers, and the same title comes back
+    h.run("DELETE DATA { ex:a ex:title \"BAD title\" }");
+    h.embed();
+    h.mock.state().reject = None;
+    let before = runs();
+    h.run("INSERT DATA { ex:a ex:title \"BAD title\" }");
+    h.embed();
+    assert_eq!(runs()[0], before[0], "no full run");
+    assert_eq!(h.vectors("a"), 1);
+    assert_eq!(h.parity(), 2);
 }

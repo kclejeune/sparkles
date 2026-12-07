@@ -8,8 +8,8 @@ use super::{EmbeddingBatch, EmbeddingError, Environment, FailureKind, Fnv};
 use crate::id::{Id, Tag};
 use crate::store::Snapshot;
 use parking_lot::{Condvar, Mutex};
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::VecDeque;
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -279,8 +279,12 @@ pub(crate) struct Work {
     pub dimension: usize,
     /// +1 whenever the configuration is replaced: a batch of another epoch is dropped
     pub epoch: u64,
-    pub queue: VecDeque<(Pair, u64)>,
-    pub queued: FxHashSet<Pair>,
+    /// the pairs to reconcile, in the order they were scheduled
+    queue: VecDeque<Pair>,
+    /// the oldest and the newest commit that dirtied each queued pair
+    queued: FxHashMap<Pair, (u64, u64)>,
+    /// how many queued pairs have each commit as their oldest
+    oldest: BTreeMap<u64, usize>,
     /// the seq of the oldest pair of the batch out, if one is
     pub in_flight: Option<u64>,
     pub pass: Option<Pass>,
@@ -317,7 +321,8 @@ impl Work {
             emb,
             epoch,
             queue: VecDeque::new(),
-            queued: FxHashSet::default(),
+            queued: FxHashMap::default(),
+            oldest: BTreeMap::new(),
             in_flight: None,
             pass: Some(Pass {
                 seq,
@@ -333,11 +338,98 @@ impl Work {
         }
     }
 
-    /// Schedule a pair, dirtied by commit `seq`.
+    /// Schedule a pair at the back of the queue, dirtied by commit `seq`.
     pub fn push(&mut self, p: Pair, seq: u64) {
-        if self.queued.insert(p.clone()) {
-            self.queue.push_back((p, seq));
+        if self.note(&p, seq) {
+            self.queue.push_back(p);
         }
+    }
+
+    /// Schedule a pair at the front of the queue (a batch that goes back), dirtied by
+    /// commit `seq`.
+    pub fn push_front(&mut self, p: Pair, seq: u64) {
+        if self.note(&p, seq) {
+            self.queue.push_front(p);
+        }
+    }
+
+    /// Record that commit `seq` dirtied `p`; `true` when `p` was not queued. A pair
+    /// queued already keeps the oldest of its commits, so that [`Work::applied`] waits
+    /// for it.
+    fn note(&mut self, p: &Pair, seq: u64) -> bool {
+        match self.queued.get_mut(p) {
+            Some((min, max)) => {
+                *max = (*max).max(seq);
+                if seq < *min {
+                    let old = std::mem::replace(min, seq);
+                    forget(&mut self.oldest, old);
+                    *self.oldest.entry(seq).or_default() += 1;
+                }
+                false
+            }
+            None => {
+                self.queued.insert(p.clone(), (seq, seq));
+                *self.oldest.entry(seq).or_default() += 1;
+                true
+            }
+        }
+    }
+
+    /// Take up to `n` pairs from the front of the queue, each with its oldest commit.
+    pub fn take(&mut self, n: usize) -> Vec<(Pair, u64)> {
+        let n = n.min(self.queue.len());
+        let mut out = Vec::with_capacity(n);
+        for p in self.queue.drain(..n) {
+            let (min, _) = self.queued.remove(&p).expect("queued");
+            forget(&mut self.oldest, min);
+            out.push((p, min));
+        }
+        out
+    }
+
+    /// Drop the queued pairs that no commit after `seq` dirtied: a full pass that reads
+    /// the state of `seq` looks at each of them.
+    pub fn drop_covered(&mut self, seq: u64) {
+        let (queued, oldest) = (&mut self.queued, &mut self.oldest);
+        self.queue.retain(|p| {
+            let (min, max) = queued[p];
+            if max > seq {
+                return true;
+            }
+            queued.remove(p);
+            forget(oldest, min);
+            false
+        });
+    }
+
+    /// The queued pairs, in order, each with its oldest commit.
+    #[cfg(test)]
+    pub fn queued(&self) -> impl Iterator<Item = (&Pair, u64)> {
+        self.queue.iter().map(|p| (p, self.queued[p].0))
+    }
+
+    /// Whether `p` is queued.
+    pub fn is_queued(&self, p: &Pair) -> bool {
+        self.queued.contains_key(p)
+    }
+
+    /// The pairs queued.
+    pub fn backlog(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// The oldest commit of a queued pair.
+    pub fn oldest_queued(&self) -> Option<u64> {
+        self.oldest.keys().next().copied()
+    }
+
+    /// Replace the queue with a full pass for its oldest commit and for `seq`.
+    pub fn promote(&mut self, seq: u64, gap: Duration) {
+        let seq = self.oldest_queued().map_or(seq, |o| o.min(seq));
+        self.queue.clear();
+        self.queued.clear();
+        self.oldest.clear();
+        self.schedule_pass(seq, gap);
     }
 
     /// Schedule a full pass for commit `seq` (spaced by `gap` from the last one).
@@ -349,7 +441,9 @@ impl Work {
                 let not_before = self
                     .last_pass
                     .map_or_else(Instant::now, |t| (t + gap).max(Instant::now()));
-                // a running pass read an older state: another one follows it
+                // a running pass read an older state: another one follows it, and
+                // takes over the commits the running one had not reconciled yet
+                let seq = self.pass.as_ref().map_or(seq, |p| p.seq.min(seq));
                 self.pass = Some(Pass {
                     seq,
                     not_before,
@@ -359,16 +453,22 @@ impl Work {
         }
     }
 
+    /// The oldest commit with work outstanding: queued, in flight or in a pass.
+    pub fn oldest_pending(&self) -> Option<u64> {
+        [
+            self.oldest_queued(),
+            self.in_flight,
+            self.pass.as_ref().map(|p| p.seq),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     /// The newest commit whose pairs are all reconciled.
     pub fn applied(&self, head: u64) -> u64 {
-        let mut oldest = self.queue.front().map(|q| q.1);
-        for s in [self.in_flight, self.pass.as_ref().map(|p| p.seq)]
-            .into_iter()
-            .flatten()
-        {
-            oldest = Some(oldest.map_or(s, |o| o.min(s)));
-        }
-        oldest.map_or(head, |s| s.saturating_sub(1).min(head))
+        self.oldest_pending()
+            .map_or(head, |s| s.saturating_sub(1).min(head))
     }
 
     pub fn error(&mut self, message: String, subject: Option<String>) {
@@ -378,6 +478,16 @@ impl Work {
             message,
             subject,
         });
+    }
+}
+
+/// Count one queued pair less whose oldest commit is `seq`.
+fn forget(oldest: &mut BTreeMap<u64, usize>, seq: u64) {
+    if let Some(n) = oldest.get_mut(&seq) {
+        *n -= 1;
+        if *n == 0 {
+            oldest.remove(&seq);
+        }
     }
 }
 
@@ -606,5 +716,80 @@ impl Batch {
             sent_chars,
             batch: self,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work() -> Work {
+        let emb = EmbeddingConfig::new("http://127.0.0.1:9/v1", "mock-model");
+        let mut w = Work::new("docs", "http://example.org/emb", 4, emb, None, 0, 1);
+        w.pass = None;
+        w
+    }
+
+    fn pair(i: u64) -> Pair {
+        (Node::Inline(i), Node::Inline(0))
+    }
+
+    #[test]
+    fn a_pair_keeps_its_oldest_commit() {
+        let mut w = work();
+        w.push(pair(1), 5);
+        w.push(pair(2), 3);
+        w.push(pair(1), 2);
+        assert_eq!(w.applied(9), 1);
+        assert_eq!(
+            w.queued().collect::<Vec<_>>(),
+            [(&pair(1), 2), (&pair(2), 3)]
+        );
+        assert_eq!(w.take(1), [(pair(1), 2)]);
+        w.in_flight = Some(2);
+        assert_eq!(w.applied(9), 1);
+        w.in_flight = None;
+        assert_eq!(w.applied(9), 2);
+        // a batch that goes back keeps the older commit of a pair queued again
+        w.push_front(pair(2), 1);
+        assert_eq!(w.queued().collect::<Vec<_>>(), [(&pair(2), 1)]);
+        assert_eq!(w.applied(9), 0);
+        assert_eq!(w.take(5), [(pair(2), 1)]);
+        assert_eq!((w.backlog(), w.applied(9)), (0, 9));
+    }
+
+    #[test]
+    fn a_pass_drops_the_pairs_it_covers() {
+        let mut w = work();
+        w.push(pair(1), 3);
+        w.push(pair(2), 4);
+        w.push(pair(2), 7);
+        w.push(pair(3), 6);
+        w.drop_covered(6);
+        assert_eq!(w.queued().collect::<Vec<_>>(), [(&pair(2), 4)]);
+        assert_eq!(w.oldest_queued(), Some(4));
+    }
+
+    #[test]
+    fn passes_take_over_the_oldest_commit() {
+        let mut w = work();
+        w.push(pair(1), 3);
+        w.push(pair(2), 8);
+        w.promote(9, Duration::ZERO);
+        assert_eq!(w.backlog(), 0);
+        assert_eq!(w.pass.as_ref().map(|p| p.seq), Some(3));
+        assert_eq!(w.applied(10), 2);
+        // a running pass that a newer commit replaces hands its commit on
+        let store = crate::store::Store::in_memory(Default::default());
+        w.pass.as_mut().unwrap().running = Some(RunningPass {
+            snap: store.snapshot(),
+            pairs: Vec::new(),
+            pos: 0,
+            query_inputs: None,
+        });
+        w.schedule_pass(10, Duration::ZERO);
+        let p = w.pass.as_ref().unwrap();
+        assert!(p.running.is_none());
+        assert_eq!(p.seq, 3);
     }
 }
