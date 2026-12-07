@@ -2408,6 +2408,9 @@ impl Store {
         };
         let seq = commit.seq;
         let mut m = mem.lock();
+        if !m.has_configurations() {
+            return Ok(None);
+        }
         // under the history lock, which a publication holds while it swaps the snapshot
         let live = self.snapshot();
         if live.commit != seq && !m.keeps(seq) {

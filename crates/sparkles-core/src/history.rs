@@ -1464,6 +1464,11 @@ impl MemHistory {
         let _ = n;
     }
 
+    /// Whether any commit currently has a recorded configuration binding.
+    pub(crate) fn has_configurations(&self) -> bool {
+        !self.configurations.is_empty()
+    }
+
     /// Drop the bindings of `released` commits that no owner keeps any more. Callers
     /// pass every commit whose owner they removed, so the map stays exact without a
     /// full sweep.
@@ -1481,7 +1486,7 @@ impl MemHistory {
         let mut checked = 0usize;
         for seq in released {
             self.count_inspected(1);
-            if !self.configurations.contains_key(&seq) {
+            if !self.configurations.contains_key(&seq) || self.owns_configuration(seq) {
                 continue;
             }
             checked += 1;
@@ -1496,7 +1501,7 @@ impl MemHistory {
                 Some(set) => set.contains(&seq),
                 None => self.pins.values().any(|(pin, _)| pin.seq == seq),
             };
-            if !pinned_here && !self.owns_configuration(seq) {
+            if !pinned_here {
                 self.configurations.remove(&seq);
             }
         }
