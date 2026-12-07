@@ -2034,6 +2034,74 @@ fn run_node<'ctx>(
             note = Some("[reached nodes counted as the walk found them]".into());
             t
         }
+        Kind::Group { keys, aggs }
+            if !has_inputs
+                && !checked_diagnostics
+                && filtered_cross.is_none()
+                && let Some((ext, k, e)) = counted_bind(ctx, n) =>
+        {
+            // The BIND below runs here: its input is read as its own operator would read
+            // it, and its rows are counted per distinct input value when they repeat.
+            let t0 = Instant::now();
+            let input = &ext.children[0];
+            let (mut m, input_info) = execute_owned_with_diagnostics(
+                ctx,
+                input,
+                algorithm && contains_algorithm(input),
+                checked_diagnostics,
+            )?;
+            match m.adopt_input(ctx, &held)? {
+                InputCredit::Lease => owned_input.set(true),
+                InputCredit::Fast => {}
+                InputCredit::Plain => held.add(m.table.mem_bytes())?,
+            }
+            let mut t = m.table;
+            let mut bind_report = ExprReport::default();
+            let rows = t.len();
+            let groups = super::exprcache::grouped_counts(ctx, &t, e, &mut bind_report, |v| {
+                column_rows(ctx, v, e)
+            })?;
+            let bind_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let out = match groups {
+                Some(groups) => {
+                    note = Some("[groups counted once per distinct BIND input]".into());
+                    ctx.check_output(groups.len(), n.vars.len())?;
+                    let mut out = Table::new(n.vars.clone());
+                    for g in &groups {
+                        let count = match i64::try_from(g.rows).ok().and_then(Id::from_i64) {
+                            Some(id) => id,
+                            None => ctx.try_intern_value(&Value::Integer(
+                                i64::try_from(g.rows).unwrap_or(i64::MAX).into(),
+                            ))?,
+                        };
+                        out.cols[0].push(g.key);
+                        for col in &mut out.cols[1..] {
+                            col.push(count);
+                        }
+                    }
+                    out.len = groups.len();
+                    out
+                }
+                None => {
+                    ctx.check_output(t.len(), 1)?;
+                    let col = compute_column(ctx, &t, e, &mut bind_report)?;
+                    held.add((col.capacity() as u64).saturating_mul(8))?;
+                    t.vars.push(k);
+                    t.cols.push(col);
+                    group_or_spill(ctx, n, t, keys, aggs, &mut expr_report, &mut note)?
+                }
+            };
+            let mut info = describe(ctx, ext);
+            info.children = vec![input_info];
+            info.actual_rows = rows as i64;
+            info.time_ms = bind_ms;
+            if let Some(x) = bind_report.note() {
+                info.description = format!("{} {x}", info.description);
+            }
+            info.counters = bind_report.counters();
+            infos.push(info);
+            out
+        }
         Kind::Group { keys, aggs } => {
             let t = child(0, infos)?;
             let out = group_or_spill(ctx, n, t, keys, aggs, &mut expr_report, &mut note)?;
@@ -12599,6 +12667,9 @@ thread_local! {
     pub(super) static REACH_COUNT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Collect both sides' runs of a count join, as before they were streamed.
     pub(super) static COUNT_JOIN_STREAM_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Turn the per-value counts of a grouped BIND off, so tests compare them with the
+    /// bound rows.
+    pub(super) static COUNTED_BIND_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A frontier at least `rows / SWEEP_RATIO` long is expanded by one merged pass over the
@@ -13680,6 +13751,45 @@ fn path_vars(spec: &PathSpec) -> (Option<VarId>, Option<VarId>, Vec<VarId>) {
         pvars.push(g);
     }
     (sv, ov, pvars)
+}
+
+/// A grouping on one key that a BIND below it computes, whose aggregates all count rows
+/// (`COUNT(*)`), and whose BIND reads one variable as the expression cache admits: the
+/// BIND node, its variable and its expression. Such a grouping counts the rows of each
+/// distinct input value and evaluates the expression once per value
+/// ([`super::exprcache::grouped_counts`]) instead of binding and grouping every row.
+fn counted_bind<'a>(ctx: &Ctx, n: &'a Node) -> Option<(&'a Node, VarId, &'a Expr)> {
+    #[cfg(test)]
+    if COUNTED_BIND_OFF.with(std::cell::Cell::get) {
+        return None;
+    }
+    let Kind::Group { keys, aggs } = &n.kind else {
+        return None;
+    };
+    let ([key], [ext]) = (&keys[..], &n.children[..]) else {
+        return None;
+    };
+    let Kind::Extend(k, e) = &ext.kind else {
+        return None;
+    };
+    let counts_rows = |a: &Agg| {
+        a.func == AggregateFunction::Count
+            && a.expr.is_none()
+            && !a.distinct
+            && a.fold.is_none()
+            && a.registered.is_none()
+    };
+    let admitted = k == key
+        && ctx.opt.expr_cache
+        && ext.children.len() == 1
+        && !aggs.is_empty()
+        && aggs.iter().all(|(_, a)| counts_rows(a))
+        && n.vars.len() == 1 + aggs.len()
+        && n.vars[0] == *k
+        && n.vars[1..].iter().zip(aggs).all(|(v, (a, _))| v == a)
+        && !ext.children[0].vars.contains(k)
+        && matches!(super::exprcache::eligible(&[e]), Ok(Some(_)));
+    admitted.then_some((ext, *k, e))
 }
 
 /// A grouping without keys whose one aggregate counts the rows of a transitive path

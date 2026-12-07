@@ -637,6 +637,125 @@ pub(super) fn column(
     Ok(Some(rows))
 }
 
+/// Rows that one task of [`grouped_counts`] counts.
+const COUNT_PIECE: usize = 1 << 16;
+
+/// One distinct result of a grouped expression: the result, the rows that give it and
+/// the first of those rows.
+pub(super) struct GroupCount {
+    pub(super) key: Id,
+    pub(super) rows: u64,
+    pub(super) first: usize,
+}
+
+/// The groups of a GROUP BY on a BIND of `e` whose aggregates only count rows: each
+/// distinct result of `e` over the rows of `t` with its rows, in order of the first row
+/// that gives it. `e` is evaluated by `eval` once per distinct input value, as
+/// [`column`] evaluates it, and the input values are counted instead of mapping every
+/// row to its result, so no per-row result column or group lookup is formed. Errors
+/// keep their meaning: a row whose result is an error leaves the BIND unbound, and those
+/// rows count in the group of the unbound key.
+///
+/// `None` when `e` is not admitted, when its input column holds more than
+/// [`HASH_DISTINCT`] distinct values (estimated first, then counted) or more than three
+/// quarters as many distinct values as rows, as [`distinct`] declines them, or when the memory
+/// budget declines the counting state. The caller then binds and groups every row, and
+/// nothing has been recorded in `report`.
+pub(super) fn grouped_counts(
+    ctx: &Ctx,
+    t: &Table,
+    e: &Expr,
+    report: &mut Report,
+    eval: impl FnOnce(&Table) -> Result<Vec<Id>>,
+) -> Result<Option<Vec<GroupCount>>> {
+    let n = t.len();
+    if !ctx.opt.expr_cache || n < MIN_ROWS {
+        return Ok(None);
+    }
+    let Ok(Some(v)) = eligible(&[e]) else {
+        return Ok(None);
+    };
+    let Some(c) = t.col_of(v) else {
+        return Ok(None);
+    };
+    let col = &t.cols[c];
+    let est = if t.sorted.first() == Some(&v) {
+        1 + col.windows(2).filter(|w| w[0] != w[1]).count()
+    } else {
+        estimate_distinct(col)
+    };
+    if est > HASH_DISTINCT {
+        return Ok(None);
+    }
+    // One map per task, each with at most HASH_DISTINCT entries of an id, a count and
+    // a first row, and a control byte, while the tasks that run at once hold theirs.
+    const ENTRY: u64 = (size_of::<(Id, (u64, usize))>() + 1) as u64;
+    let tasks = (rayon::current_num_threads() as u64)
+        .saturating_add(1)
+        .min(n.div_ceil(COUNT_PIECE) as u64);
+    let bound = tasks.saturating_mul(HASH_DISTINCT as u64 * 2 * ENTRY);
+    let Ok(_held) = ctx.charge(bound) else {
+        return Ok(None);
+    };
+    type Counts = FxHashMap<Id, (u64, usize)>;
+    let merge = |mut a: Counts, b: Counts| -> Option<Counts> {
+        for (id, (rows, first)) in b {
+            let e = a.entry(id).or_insert((0, first));
+            e.0 += rows;
+            e.1 = e.1.min(first);
+        }
+        (a.len() <= HASH_DISTINCT).then_some(a)
+    };
+    let counts = col
+        .par_chunks(COUNT_PIECE)
+        .enumerate()
+        .map(|(p, piece)| -> Result<Option<Counts>> {
+            ctx.check()?;
+            let base = p * COUNT_PIECE;
+            let mut m = Counts::default();
+            for (i, &id) in piece.iter().enumerate() {
+                m.entry(id).or_insert((0, base + i)).0 += 1;
+                if m.len() > HASH_DISTINCT {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(m))
+        })
+        .try_reduce(
+            || Some(Counts::default()),
+            |a, b| Ok(a.zip(b).and_then(|(a, b)| merge(a, b))),
+        )?;
+    let Some(counts) = counts else {
+        return Ok(None);
+    };
+    if counts.len() > n / 4 * 3 {
+        return Ok(None);
+    }
+    ctx.check()?;
+    let mut inputs: Vec<(Id, (u64, usize))> = counts.into_iter().collect();
+    inputs.sort_unstable_by_key(|&(id, _)| id);
+    let mut values = Table::new(vec![v]);
+    values.cols[0] = inputs.iter().map(|&(id, _)| id).collect();
+    values.len = inputs.len();
+    values.sorted = vec![v];
+    let results = eval(&values)?;
+    debug_assert_eq!(results.len(), inputs.len());
+    ctx.check()?;
+    report.push(ctx, &[e], n, Ok(inputs.len()));
+    let mut groups: FxHashMap<Id, (u64, usize)> = FxHashMap::default();
+    for (&key, &(_, (rows, first))) in results.iter().zip(&inputs) {
+        let g = groups.entry(key).or_insert((0, first));
+        g.0 += rows;
+        g.1 = g.1.min(first);
+    }
+    let mut out: Vec<GroupCount> = groups
+        .into_iter()
+        .map(|(key, (rows, first))| GroupCount { key, rows, first })
+        .collect();
+    out.sort_unstable_by_key(|g| g.first);
+    Ok(Some(out))
+}
+
 /// Whether the expressions are worth evaluating per value at all (pure, one input,
 /// not trivial): `Ok(v)` with the input variable, else the reason.
 pub fn eligible(exprs: &[&Expr]) -> std::result::Result<Option<VarId>, String> {

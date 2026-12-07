@@ -341,6 +341,15 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   runs' products against them directly. Neither side's runs are copied into one list, and
   the larger side's runs are never collected. A run that a block boundary splits adds up
   in parts, since the sum is linear in each run.
+* **Grouped BIND counted per value.** A GROUP BY on one key that a BIND of a pure
+  one-variable expression computes, whose aggregates are all `COUNT(*)`, counts the rows
+  of each distinct input value in parallel pieces and evaluates the expression once per
+  value. The counts of the values with the same result add up, and the groups keep their
+  order of first appearance. No per-row result column or group lookup is formed (`EXPLAIN`
+  notes `[groups counted once per distinct BIND input]`). An error leaves the BIND unbound,
+  so its rows count in the unbound group. An input with more than 16,384 distinct values,
+  or more than three quarters distinct, is bound and grouped row by row, as is a counting
+  state that the memory budget declines.
 * **Counts from statistics.** `GROUP BY ?class` over `?s a ?class` and `GROUP BY ?p` over
   `?s ?p ?o` read index statistics (`GroupCountFromMetadata`, part of `metadata_counts`) and
   adjust them at query time for delta quads and excluded graphs (distinct counts probe the
