@@ -341,6 +341,15 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   runs' products against them directly. Neither side's runs are copied into one list, and
   the larger side's runs are never collected. A run that a block boundary splits adds up
   in parts, since the sum is linear in each run.
+* **Deferred SUM and AVG under top-k.** `ORDER BY … LIMIT k` over a GROUP BY, read directly
+  or through BINDs that copy one variable, groups the rows without the SUM and AVG values
+  that no sort key reads. It keeps the first `k` rows and then groups the rows of the kept
+  groups alone for those values, which fold the same rows in the same order (`EXPLAIN`
+  notes `[SUM and AVG finished for the N of M groups the sort kept]`). An AVG whose
+  quotient does not terminate needs exact decimal division and a new term, which the
+  groups that the sort drops no longer pay. The second pass reads the input's rows again,
+  so the planner must expect at least four groups per kept row, and a grouping that would
+  spill runs with every aggregate.
 * **Grouped BIND counted per value.** A GROUP BY on one key that a BIND of a pure
   one-variable expression computes, whose aggregates are all `COUNT(*)`, counts the rows
   of each distinct input value in parallel pieces and evaluates the expression once per

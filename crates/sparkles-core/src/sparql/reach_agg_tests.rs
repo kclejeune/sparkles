@@ -1,7 +1,9 @@
 //! Executor fast paths for counts and for groupings below a top-k. Each is compared with
 //! the plan it replaces, switched off for the test, and with the reference evaluator.
 
-use super::exec::{COUNT_JOIN_STREAM_OFF, COUNTED_BIND_OFF, REACH_COUNT_OFF, REACH_DENSE_OFF};
+use super::exec::{
+    COUNT_JOIN_STREAM_OFF, COUNTED_BIND_OFF, DEFERRED_TOPK_OFF, REACH_COUNT_OFF, REACH_DENSE_OFF,
+};
 use super::opt_tests::{has_desc, has_op, load, same_as_reference_on};
 use super::*;
 use crate::io::RdfFormat;
@@ -382,4 +384,100 @@ fn counted_bind_respects_budget_and_cancellation() {
         ..opts()
     };
     assert!(answer(&s, q, &COUNTED_BIND_OFF, false, &o).is_err());
+}
+
+// ---------------------------------------------------------- deferred SUM and AVG ----
+
+/// Many groups of people with ages whose averages repeat without end, ties in the
+/// counts, and groups whose ages are a string, NaN, infinities, decimals or missing.
+fn avg_store() -> Store {
+    let mut t = String::from(
+        "@prefix ex: <http://example.org/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+    );
+    for i in 0..4000 {
+        let o = (i * 7) % 600;
+        t.push_str(&format!(
+            "ex:p{i} ex:worksFor ex:o{o} ; ex:dept ex:d{} .\n",
+            i % 3
+        ));
+        let age = match o {
+            0 => "\"old\"".to_string(),
+            1 => "\"NaN\"^^xsd:double".to_string(),
+            2 => "\"INF\"^^xsd:double".to_string(),
+            3 if i % 2 == 0 => "\"-INF\"^^xsd:double".to_string(),
+            4 => format!("{}.25", 20 + i % 13),
+            5 => format!("\"{}\"^^xsd:float", 20 + i % 13),
+            6 if i % 3 == 0 => continue,
+            _ => format!("{}", 20 + (i * 13) % 47),
+        };
+        t.push_str(&format!("ex:p{i} ex:age {age} .\n"));
+    }
+    // a few large groups, so the counts are not all tied
+    for i in 0..300 {
+        t.push_str(&format!(
+            "ex:q{i} ex:worksFor ex:o{} ; ex:age {} .\n",
+            i % 4,
+            30 + i % 11
+        ));
+    }
+    store_of(&t)
+}
+
+const DEFER_NOTE: &str = "groups the sort kept]";
+
+/// The kept groups' SUM and AVG are those of the full grouping, in the same rows and
+/// order, whatever their numeric types, errors and ties.
+#[test]
+fn deferred_aggregates_match_full_grouping() {
+    let s = avg_store();
+    for q in [
+        "SELECT ?o (AVG(?a) AS ?avg) (COUNT(?p) AS ?n) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 10",
+        "SELECT ?o (AVG(?a) AS ?avg) (COUNT(?p) AS ?n) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY ?o LIMIT 12",
+        "SELECT ?o (AVG(?a) AS ?avg) (SUM(?a) AS ?sum) (COUNT(?p) AS ?n) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 7 OFFSET 3",
+        "SELECT ?o (AVG(DISTINCT ?a) AS ?avg) (COUNT(?p) AS ?n) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY ?n DESC(?o) LIMIT 9",
+        "SELECT ?o (SUM(?a) AS ?sum) WHERE { ?p ex:worksFor ?o OPTIONAL { ?p ex:age ?a } } GROUP BY ?o ORDER BY DESC(?o) LIMIT 8",
+        "SELECT ?o ?d (AVG(?a) AS ?avg) (COUNT(*) AS ?n) WHERE { ?p ex:worksFor ?o ; ex:dept ?d ; ex:age ?a } GROUP BY ?o ?d ORDER BY DESC(?n) ?d ?o LIMIT 10",
+        "SELECT ?o (AVG(?a) AS ?avg) (COUNT(?p) AS ?n) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY DESC(?n * 2) ?o LIMIT 10",
+        "SELECT ?o (AVG(?a) AS ?avg) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY DESC(COUNT(?p)) ?o LIMIT 5",
+        "SELECT ?o (AVG(?a) AS ?avg) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY ?o LIMIT 0",
+    ] {
+        let rows = same(&s, q, &DEFERRED_TOPK_OFF, None, true);
+        assert!(!rows.is_empty() || q.ends_with("LIMIT 0"), "{q}");
+    }
+    // the benchmark's shape takes the deferral, and an error leaves its AVG unbound
+    let q = "SELECT ?o (AVG(?a) AS ?avg) (COUNT(?p) AS ?n) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 10";
+    let rows = same(&s, q, &DEFERRED_TOPK_OFF, Some(DEFER_NOTE), true);
+    assert!(rows.iter().any(|r| r.contains("/o0> UNDEF")), "{rows:?}");
+    assert!(rows.iter().any(|r| r.contains("NaN")), "{rows:?}");
+}
+
+/// A sort on an aggregate's value finishes that aggregate for every group, and still
+/// defers the others.
+#[test]
+fn deferred_aggregates_keep_sorted_values() {
+    let s = avg_store();
+    for (q, deferred) in [
+        (
+            "SELECT ?o (AVG(?a) AS ?avg) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY DESC(?avg) ?o LIMIT 6",
+            false,
+        ),
+        (
+            "SELECT ?o (AVG(?a) AS ?avg) (SUM(?a) AS ?s) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY ?avg ?o LIMIT 6",
+            true,
+        ),
+        (
+            "SELECT ?o (SUM(?a) AS ?s) (COUNT(*) AS ?n) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o HAVING (COUNT(*) > 5) ORDER BY ?n ?o LIMIT 6",
+            false,
+        ),
+    ] {
+        let rows = same(&s, q, &DEFERRED_TOPK_OFF, None, true);
+        assert!(!rows.is_empty(), "{q}");
+        let (_, r) = answer(&s, q, &DEFERRED_TOPK_OFF, false, &opts()).unwrap();
+        assert_eq!(
+            has_desc(r.plan(), DEFER_NOTE),
+            deferred,
+            "{q}: {:#?}",
+            r.plan()
+        );
+    }
 }

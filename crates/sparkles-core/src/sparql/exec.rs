@@ -1847,6 +1847,38 @@ fn run_node<'ctx>(
             t.sort_by_vars(vars);
             t
         }
+        Kind::OrderBy {
+            keys,
+            limit: Some(k),
+        } if !has_inputs
+            && !checked_diagnostics
+            && let Some(plan) = deferred_topk(n, *k) =>
+        {
+            let input = &plan.group.children[0];
+            let (mut m, input_info) = execute_owned_with_diagnostics(
+                ctx,
+                input,
+                algorithm && contains_algorithm(input),
+                checked_diagnostics,
+            )?;
+            match m.adopt_input(ctx, &held)? {
+                InputCredit::Lease => owned_input.set(true),
+                InputCredit::Fast => {}
+                InputCredit::Plain => held.add(m.table.mem_bytes())?,
+            }
+            let (t, pre) = plan.run(
+                ctx,
+                m.table,
+                keys,
+                *k,
+                &held,
+                &mut expr_report,
+                input_info,
+                infos,
+            )?;
+            note = pre;
+            t
+        }
         Kind::OrderBy { keys, limit } => {
             let t = child(0, infos)?;
             let (t, pre) = order_by(ctx, t, keys, *limit, &mut expr_report)?;
@@ -12665,6 +12697,8 @@ thread_local! {
     pub(super) static REACH_DENSE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Turn the fused reachability count off, so tests compare it with the path's rows.
     pub(super) static REACH_COUNT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Finish every SUM and AVG of a grouping below an ORDER BY with LIMIT.
+    pub(super) static DEFERRED_TOPK_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Collect both sides' runs of a count join, as before they were streamed.
     pub(super) static COUNT_JOIN_STREAM_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Turn the per-value counts of a grouped BIND off, so tests compare them with the
@@ -13751,6 +13785,318 @@ fn path_vars(spec: &PathSpec) -> (Option<VarId>, Option<VarId>, Vec<VarId>) {
         pvars.push(g);
     }
     (sv, ov, pvars)
+}
+
+/// Fewest groups the planner expects for each row an ORDER BY with LIMIT keeps before
+/// [`deferred_topk`] finishes SUM and AVG only for the kept groups. With fewer, the
+/// second pass over the input's rows could cost more than the values it saves.
+const DEFER_MIN_GROUPS_PER_ROW: f64 = 4.0;
+
+/// An ORDER BY with LIMIT over a grouping, through BINDs that copy one variable each,
+/// whose sort keys read some of the grouping's SUM or AVG values neither directly nor
+/// through those BINDs. Finishing a SUM or AVG can mean exact decimal division and a
+/// new term for every group, so [`Self::run`] groups the rows without them, keeps the
+/// first rows, and computes them for the kept groups alone, from those groups' rows.
+struct DeferredTopK<'a> {
+    /// The BINDs from the ORDER BY's input down to the grouping, each with the variable
+    /// it binds and the variable it copies.
+    binds: Vec<(&'a Node, VarId, VarId)>,
+    group: &'a Node,
+    keys: &'a [VarId],
+    aggs: &'a [(VarId, Agg)],
+    /// Whether each aggregate is computed for the kept groups only.
+    deferred: Vec<bool>,
+}
+
+/// The [`DeferredTopK`] of an ORDER BY with a LIMIT of `k`, or `None` when its input is
+/// not such a grouping, the sort keys read every SUM and AVG, or the planner expects
+/// too few groups.
+fn deferred_topk(n: &Node, k: usize) -> Option<DeferredTopK<'_>> {
+    #[cfg(test)]
+    if DEFERRED_TOPK_OFF.with(std::cell::Cell::get) {
+        return None;
+    }
+    let Kind::OrderBy { keys: sort, .. } = &n.kind else {
+        return None;
+    };
+    let [first] = &n.children[..] else {
+        return None;
+    };
+    let mut node = first;
+    let mut binds = Vec::new();
+    while let Kind::Extend(v, Expr::Var(src)) = &node.kind {
+        let [c] = &node.children[..] else {
+            return None;
+        };
+        // the BIND adds its variable's column after its input's columns
+        let adds_one = node.vars.len() == c.vars.len() + 1
+            && node.vars[..c.vars.len()] == c.vars[..]
+            && node.vars.last() == Some(v)
+            && !c.vars.contains(v);
+        if !adds_one {
+            return None;
+        }
+        binds.push((node, *v, *src));
+        node = c;
+    }
+    let Kind::Group { keys, aggs } = &node.kind else {
+        return None;
+    };
+    let nk = keys.len();
+    let layout = node.children.len() == 1
+        && node.vars.len() == nk + aggs.len()
+        && node.vars[..nk] == keys[..]
+        && node.vars[nk..].iter().zip(aggs).all(|(v, (a, _))| v == a);
+    if keys.is_empty() || !layout || node.est < k as f64 * DEFER_MIN_GROUPS_PER_ROW {
+        return None;
+    }
+    // the variables the sort keys read, and the grouping's variables the BINDs copy
+    // into them (the BINDs are listed from the top, so a copy of a copy is followed)
+    let mut read = Vec::new();
+    for (e, _) in sort {
+        e.vars(&mut read);
+    }
+    for &(_, v, src) in &binds {
+        if read.contains(&v) {
+            read.push(src);
+        }
+    }
+    let deferred: Vec<bool> = aggs
+        .iter()
+        .map(|(v, a)| {
+            matches!(a.func, AggregateFunction::Sum | AggregateFunction::Avg)
+                && matches!(a.expr, Some(Expr::Var(_)))
+                && a.fold.is_none()
+                && a.registered.is_none()
+                && !read.contains(v)
+        })
+        .collect();
+    deferred.contains(&true).then_some(DeferredTopK {
+        binds,
+        group: node,
+        keys,
+        aggs,
+        deferred,
+    })
+}
+
+impl DeferredTopK<'_> {
+    /// The ORDER BY's rows from the grouping's `input`, with the plan entries of the
+    /// grouping and the BINDs pushed to `infos` as their own operators would push them.
+    /// The groups are formed without the deferred aggregates, the BINDs copy their
+    /// columns (unbound for a deferred value) and the sort keeps the first `k` rows.
+    /// The rows of the kept groups are then grouped again for the deferred aggregates
+    /// alone, which fold the same rows in the same order, and their values fill the
+    /// kept rows. A grouping that would spill runs with every aggregate, as before.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        ctx: &Ctx,
+        input: Table,
+        sort: &[(Expr, bool)],
+        k: usize,
+        held: &Charge<'_>,
+        report: &mut ExprReport,
+        input_info: PlanInfo,
+        infos: &mut Vec<PlanInfo>,
+    ) -> Result<(Table, Option<String>)> {
+        let t0 = Instant::now();
+        let charged = ctx.spill.is_some() || ctx.mem_limit < u64::MAX || ctx.grant().is_some();
+        let pick = |deferred: bool| -> Vec<(VarId, Agg)> {
+            self.aggs
+                .iter()
+                .zip(&self.deferred)
+                .filter(|&(_, &d)| d == deferred)
+                .map(|(a, _)| a.clone())
+                .collect()
+        };
+        let mut group_report = ExprReport::default();
+        let mut group_note = None;
+        let (input, mut table) = match super::group::whole(
+            ctx,
+            &input,
+            self.keys,
+            &pick(false),
+            charged,
+            true,
+            &mut group_report,
+        ) {
+            Ok(t) => (Some(input), t),
+            Err(e) if hash::spills(ctx, &e) && super::group::hashable(ctx, self.aggs) => {
+                let t = group_or_spill(
+                    ctx,
+                    self.group,
+                    input,
+                    self.keys,
+                    self.aggs,
+                    &mut group_report,
+                    &mut group_note,
+                )?;
+                (None, t)
+            }
+            Err(e) => return Err(e),
+        };
+        let groups = table.len();
+        if input.is_some() {
+            // the grouping's columns, with the deferred values unbound for now
+            let mut cols = Vec::with_capacity(self.group.vars.len());
+            for (i, v) in self.group.vars.iter().enumerate() {
+                let deferred = i >= self.keys.len() && self.deferred[i - self.keys.len()];
+                cols.push(match table.col_of(*v) {
+                    Some(c) if !deferred => std::mem::take(&mut table.cols[c]),
+                    _ => vec![Id::UNDEF; groups],
+                });
+            }
+            table.vars = self.group.vars.clone();
+            table.cols = cols;
+        }
+        held.add(table.mem_bytes())?;
+        let group_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut info = describe(ctx, self.group);
+        info.children = vec![input_info];
+        info.actual_rows = groups as i64;
+        info.time_ms = group_ms;
+        if let Some(x) = group_report.note() {
+            append_note(&mut group_note, &x);
+        }
+        info.counters = group_report.counters();
+        for &(node, v, src) in self.binds.iter().rev() {
+            ctx.check_output(table.len(), 1)?;
+            let col = match table.vars.iter().rposition(|x| *x == src) {
+                Some(c) => table.cols[c].clone(),
+                None => vec![Id::UNDEF; table.len()],
+            };
+            held.add((col.capacity() as u64).saturating_mul(8))?;
+            table.vars.push(v);
+            table.cols.push(col);
+            let mut bind = describe(ctx, node);
+            bind.children = vec![info];
+            bind.actual_rows = groups as i64;
+            bind.time_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            info = bind;
+        }
+        let (mut top, pre) = order_by(ctx, table, sort, Some(k), report)?;
+        if let Some(input) = input {
+            self.fill(ctx, &input, &mut top, charged, held)?;
+            append_note(
+                &mut group_note,
+                &format!(
+                    "[SUM and AVG finished for the {} of {groups} groups the sort kept]",
+                    top.len()
+                ),
+            );
+        }
+        if let Some(x) = group_note {
+            // the grouping is the innermost of the entries built here
+            let mut at = &mut info;
+            while at.operator != "GroupBy" && !at.children.is_empty() {
+                at = &mut at.children[0];
+            }
+            at.description = format!("{} {x}", at.description);
+        }
+        infos.push(info);
+        Ok((top, pre))
+    }
+
+    /// Fill the deferred values of the kept rows `top`, and their copies, from the
+    /// rows of `input` in the kept groups.
+    fn fill(
+        &self,
+        ctx: &Ctx,
+        input: &Table,
+        top: &mut Table,
+        charged: bool,
+        held: &Charge<'_>,
+    ) -> Result<()> {
+        if top.is_empty() {
+            return Ok(());
+        }
+        let key_of = |t: &Table, cols: &[Option<usize>], r: usize| -> Vec<Id> {
+            cols.iter()
+                .map(|c| c.map_or(Id::UNDEF, |c| t.cols[c][r]))
+                .collect()
+        };
+        let top_cols: Vec<Option<usize>> = self.keys.iter().map(|v| top.col_of(*v)).collect();
+        let kept: FxHashSet<Vec<Id>> = (0..top.len()).map(|r| key_of(top, &top_cols, r)).collect();
+        let in_cols: Vec<Option<usize>> = self.keys.iter().map(|v| input.col_of(*v)).collect();
+        // the rows of the kept groups, in input order
+        let mut rows: Vec<usize> = Vec::new();
+        let mut key = Vec::with_capacity(self.keys.len());
+        for r in 0..input.len() {
+            if r.is_multiple_of(MAP_POLL_ROWS) {
+                ctx.check()?;
+            }
+            key.clear();
+            key.extend(
+                in_cols
+                    .iter()
+                    .map(|c| c.map_or(Id::UNDEF, |c| input.cols[c][r])),
+            );
+            if kept.contains(key.as_slice()) {
+                if rows.len() == rows.capacity() {
+                    let more = rows.capacity().max(64);
+                    held.add((more as u64).saturating_mul(8))?;
+                    rows.reserve_exact(more);
+                }
+                rows.push(r);
+            }
+        }
+        held.add((rows.len() as u64).saturating_mul(input.width() as u64 * 8))?;
+        let subset = input.take_rows(&rows);
+        drop(rows);
+        let deferred: Vec<(VarId, Agg)> = self
+            .aggs
+            .iter()
+            .zip(&self.deferred)
+            .filter(|&(_, &d)| d)
+            .map(|(a, _)| a.clone())
+            .collect();
+        let mut report = ExprReport::default();
+        let values = super::group::whole(
+            ctx,
+            &subset,
+            self.keys,
+            &deferred,
+            charged,
+            true,
+            &mut report,
+        )?;
+        drop(subset);
+        let value_cols: Vec<Option<usize>> = self.keys.iter().map(|v| values.col_of(*v)).collect();
+        let at: FxHashMap<Vec<Id>, usize> = (0..values.len())
+            .map(|r| (key_of(&values, &value_cols, r), r))
+            .collect();
+        // each deferred value's column in `values`, and its columns in `top`: its own
+        // and those of the BINDs that copy it (listed from the top, so walked upwards)
+        let mut targets = Vec::with_capacity(deferred.len());
+        for (d, _) in &deferred {
+            let mut names = vec![*d];
+            for &(_, v, src) in self.binds.iter().rev() {
+                if names.contains(&src) {
+                    names.push(v);
+                }
+            }
+            let to: Vec<usize> = names.iter().filter_map(|v| top.col_of(*v)).collect();
+            let from = values
+                .col_of(*d)
+                .ok_or_else(|| Error::invalid("a deferred aggregate has no column"))?;
+            targets.push((from, to));
+        }
+        for r in 0..top.len() {
+            let Some(&j) = at.get(&key_of(top, &top_cols, r)) else {
+                return Err(Error::invalid(
+                    "a kept group has no rows for its deferred aggregates",
+                ));
+            };
+            for (from, to) in &targets {
+                let id = values.cols[*from][j];
+                for &c in to {
+                    top.cols[c][r] = id;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A grouping on one key that a BIND below it computes, whose aggregates all count rows
