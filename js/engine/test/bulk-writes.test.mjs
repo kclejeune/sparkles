@@ -11,7 +11,7 @@ import { Readable } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { gzipSync } from 'node:zlib';
+import { brotliCompressSync, gzipSync } from 'node:zlib';
 import { randomBytes } from 'node:crypto';
 import {
   CancelledError,
@@ -561,23 +561,106 @@ test(
   'a streamed load reports a parser failure while its producer stalls',
   { timeout: 20_000 },
   async () => {
-    // a prefix that nests far deeper than the JSON-LD reader's limit, after which the
-    // producer never yields again nor ends
-    const prefix = '{"http://example.org/p":'.repeat(100_000);
+    // One chunk that one push carries whole and that nests deeper than the JSON-LD
+    // reader's limit, after which the producer never yields again nor ends. The push
+    // succeeds, so the failure is heard while the load waits for the next chunk.
+    const prefix = new TextEncoder().encode('{"http://example.org/p":'.repeat(1_000));
+    assert.ok(prefix.length < 64 << 10);
     const ds = Dataset.memory();
     try {
+      let pulled = false;
       const input = {
         async *[Symbol.asyncIterator]() {
-          yield new TextEncoder().encode(prefix);
+          yield prefix;
+          pulled = true;
           await new Promise(() => {});
         },
       };
       await assert.rejects(ds.load(input, { format: 'jsonld' }), RdfSyntaxError);
+      assert.ok(pulled, 'the load asked for the next chunk');
       assert.equal(await ds.count(), 0n);
       // the writer is free again
       assert.equal(await ds.add(f.quad(ex('after'), ex('p'), ex('o'))), true);
     } finally {
       await ds.close();
+    }
+  },
+);
+
+test(
+  'a streamed load closes a stalled Node stream that its parser refuses',
+  { timeout: 20_000 },
+  async () => {
+    const prefix = '{"http://example.org/p":'.repeat(1_000);
+    const ds = Dataset.memory();
+    try {
+      // a socket-like source that gives a bad prefix and then neither sends nor ends
+      const input = new Readable({ read() {} });
+      input.push(prefix);
+      const closed = once(input, 'close');
+      await assert.rejects(ds.load(input, { format: 'jsonld' }), RdfSyntaxError);
+      await closed;
+      assert.ok(input.destroyed);
+      assert.equal(await ds.count(), 0n);
+    } finally {
+      await ds.close();
+    }
+  },
+);
+
+test(
+  'a streamed load answers with its receipt when the worker commits before the input ends',
+  { timeout: 20_000 },
+  async () => {
+    // A Brotli body ends the decoded stream, so the worker commits while the producer has
+    // yet to signal its end.
+    const n = 100;
+    const doc = Array.from(
+      { length: n },
+      (_, i) => `<http://example.org/s${i}> <http://example.org/p> "${i}" .\n`,
+    ).join('');
+    const body = brotliCompressSync(Buffer.from(doc));
+    const sources = [
+      [
+        'iterable',
+        () => ({
+          async *[Symbol.asyncIterator]() {
+            yield body;
+            await new Promise(() => {});
+          },
+        }),
+      ],
+      [
+        'node stream',
+        () => {
+          const input = new Readable({ read() {} });
+          input.push(body);
+          return input;
+        },
+      ],
+    ];
+    for (const [kind, make] of sources) {
+      for (const seeded of [false, true]) {
+        const ds = Dataset.memory();
+        try {
+          if (seeded) await ds.add(f.quad(ex('first'), ex('p'), ex('o')));
+          const input = make();
+          const r = await ds.load(input, { format: 'nt', compression: 'brotli' });
+          assert.equal(r.inserted, BigInt(n), kind);
+          assert.equal(r.receipt.commit.kind, 'load', kind);
+          assert.equal(await ds.count(), BigInt(n + Number(seeded)), kind);
+          assert.equal(
+            await ds.has(f.quad(ex(`s${n - 1}`), ex('p'), f.literal(String(n - 1)))),
+            true,
+            kind,
+          );
+          if (input instanceof Readable) assert.ok(input.destroyed, kind);
+          // the writer is free again
+          assert.equal(await ds.add(f.quad(ex('after'), ex('p'), ex('o'))), true, kind);
+        } finally {
+          await ds.close();
+        }
+      }
     }
   },
 );

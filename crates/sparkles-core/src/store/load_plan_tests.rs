@@ -329,6 +329,27 @@ fn held_bytes_are_sized_by_their_length() {
             "{n} quads"
         );
     }
+    // Uncompressed bytes one past the stream bound still estimate to the threshold, so
+    // they stay transactional as `load_rebuilds` plans them, and one quad's worth more
+    // goes by a rebuild.
+    let bound = E * BYTES_PER_QUAD;
+    for (len, rebuilds) in [
+        (bound, false),
+        (bound + 1, false),
+        (bound + BYTES_PER_QUAD, true),
+    ] {
+        let b = lines(len);
+        assert_eq!(
+            s.load_rebuilds(from_ref(&b), &o).unwrap(),
+            rebuilds,
+            "{len} bytes"
+        );
+        assert_eq!(
+            s.load_rebuilds_held(from_ref(&b), &o).unwrap(),
+            rebuilds,
+            "{len} bytes"
+        );
+    }
 }
 
 fn restricted_opts() -> WriteOptions {

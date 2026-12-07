@@ -8790,9 +8790,10 @@ impl Store {
     }
 
     /// [`load_rebuilds`](Self::load_rebuilds) for bytes that a binding holds whole and
-    /// loads as it loads a stream. An uncompressed bytes source counts as a stream whose
-    /// decoded length is its length, so the plan sizes it without reading it ahead or
-    /// copying it. A compressed bytes source is sized by its length and its codec's
+    /// loads as it loads a stream. Into an empty dataset, an uncompressed bytes source
+    /// counts as a stream whose decoded length is its length, so the plan sizes it without
+    /// reading it ahead or copying it. Into a dataset that holds data, every bytes source
+    /// is sized as `load_rebuilds` sizes it. A compressed bytes source is sized by its length and its codec's
     /// expansion estimate, as `load_rebuilds` sizes it, and a binding that wants its
     /// decoded length offers it as a stream instead.
     pub fn load_rebuilds_held(
@@ -9141,8 +9142,8 @@ impl Store {
     }
 
     /// The [`LoadPlan`] of a load or a replace of `sources` under `o`.
-    /// The plan for loading `sources`. With `held`, an uncompressed bytes source counts
-    /// as a stream whose decoded length is its length (see
+    /// The plan for loading `sources`. With `held` and an empty head, an uncompressed
+    /// bytes source counts as a stream whose decoded length is its length (see
     /// [`load_rebuilds_held`](Self::load_rebuilds_held)).
     fn source_plan(
         &self,
@@ -9154,6 +9155,11 @@ impl Store {
         // Every stream checks the write's controls beneath its decoder whichever plan
         // runs, including one whose size the plan never reads.
         control_streams(sources, o)?;
+        let empty_head = self.snapshot().is_empty();
+        // Held bytes count as a stream only for an empty head, where streams take the
+        // small-stream rule. Into a dataset that holds data, they keep the size estimate
+        // that `load_with` gives them, so the two plans agree.
+        let held = held && empty_head;
         // the decoded length of each uncompressed bytes source sized as a stream
         let known = |s: &Source| match &s.data {
             crate::io::SourceData::Bytes(b)
@@ -9168,7 +9174,7 @@ impl Store {
             .filter_map(known)
             .fold(0u64, u64::saturating_add);
         let inputs = load_plan::LoadInputs {
-            empty_head: self.snapshot().is_empty(),
+            empty_head,
             sources: sources.len(),
             streams: sources
                 .iter()

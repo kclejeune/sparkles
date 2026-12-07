@@ -1349,61 +1349,87 @@ export class Dataset extends Queryable {
         options,
         async (cancel, signal) => {
           const upload = await this.handle.loadStart(json, cancel, progress.callback);
-          let reject!: (reason: unknown) => void;
-          const stopped = new Promise<never>((_, r) => {
-            reject = r;
-          });
-          void stopped.catch(() => {});
+          // The worker can stop before the input ends: it fails on a bad prefix, or it
+          // commits once a compressed body is complete. Each read of the input and each
+          // push races that stop and the caller's abort. One subscription to each is held
+          // for the whole upload, and only the step in flight is woken, so the handlers
+          // a long upload retains do not grow with its number of chunks.
+          let interrupt: Interrupt | undefined;
+          let wake: ((value: Interrupt) => void) | undefined;
+          const raise = (value: Interrupt) => {
+            if (interrupt) return;
+            interrupt = value;
+            const waiter = wake;
+            wake = undefined;
+            waiter?.(value);
+          };
+          const guard = <T>(step: Promise<T>): Promise<T | Interrupt> => {
+            if (interrupt) {
+              void step.catch(() => {});
+              return Promise.resolve(interrupt);
+            }
+            return new Promise<T | Interrupt>((resolve, reject) => {
+              wake = resolve;
+              step.then(
+                (value) => {
+                  if (wake === resolve) wake = undefined;
+                  resolve(value);
+                },
+                (e: unknown) => {
+                  if (wake === resolve) wake = undefined;
+                  reject(e);
+                },
+              );
+            });
+          };
           const abort = () => {
             upload.abort();
-            reject(signal.reason);
+            raise(ABORTED);
           };
           signal.addEventListener('abort', abort, { once: true });
           if (signal.aborted) abort();
+          void upload.stopped().then(
+            () => raise(WORKER_ENDED),
+            () => raise(WORKER_ENDED),
+          );
           const chunks = inputChunks(input)[Symbol.asyncIterator]();
-          // A push fails once the parser has stopped, and the parser stops before the
-          // input ends when it fails. Its own error is then the load's, and it is heard
-          // while the producer stalls, since every read and push also races the worker.
-          let parserEnded = false;
-          const ended = upload.stopped().then(() => {
-            parserEnded = true;
-            throw new InvalidInputError('upload parser ended');
-          });
-          void ended.catch(() => {});
+          let inputEnded = false;
           try {
-            while (true) {
-              const next = await Promise.race([chunks.next(), stopped, ended]);
-              if (next.done) break;
+            stream: while (true) {
+              const next = await guard(chunks.next());
+              if (next === ABORTED) throw signal.reason;
+              if (next === WORKER_ENDED) break;
+              if (next.done) {
+                inputEnded = true;
+                break;
+              }
               const chunk = next.value;
-              for (let offset = 0; offset < chunk.length; offset += 64 << 10)
-                await Promise.race([
-                  upload
-                    .push(Buffer.from(chunk.subarray(offset, offset + (64 << 10))))
-                    .catch((e: unknown) => {
-                      parserEnded = true;
-                      throw e;
-                    }),
-                  stopped,
-                  ended,
-                ]);
+              for (let offset = 0; offset < chunk.length; offset += 64 << 10) {
+                const pushed = await guard(
+                  upload.push(Buffer.from(chunk.subarray(offset, offset + (64 << 10)))).then(
+                    () => undefined,
+                    // a push fails once the worker has dropped its receiver
+                    () => WORKER_ENDED,
+                  ),
+                );
+                if (pushed === ABORTED) throw signal.reason;
+                if (pushed === WORKER_ENDED) break stream;
+              }
             }
+            // The worker's own answer is the load's: its receipt when it committed before
+            // the input ended, or the error that stopped it.
             const result = JSON.parse(await upload.finish(progress.callback));
             return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
           } catch (e) {
-            if (parserEnded && !signal.aborted) {
-              const failure = await upload.finish().then(
-                () => undefined,
-                (f: unknown) => f,
-              );
-              if (failure !== undefined) throw failure;
-            }
             upload.abort();
             await upload.finish().catch(() => {});
             throw e;
           } finally {
             signal.removeEventListener('abort', abort);
             void chunks.return?.(undefined).catch(() => {});
-            if (signal.aborted && input instanceof Readable) input.destroy();
+            // a Node stream that has not ended is closed, since its iterator's return
+            // queues behind a read that a stalled source never answers
+            if (!inputEnded && input instanceof Readable) input.destroy();
           }
         },
         true,
@@ -1662,6 +1688,11 @@ export class PreparedQuery {
     await this.close();
   }
 }
+
+/** What stops an upload before its input ends: the caller's abort or the worker's end. */
+const ABORTED = Symbol('aborted');
+const WORKER_ENDED = Symbol('worker ended');
+type Interrupt = typeof ABORTED | typeof WORKER_ENDED;
 
 function inputChunks(
   input: Exclude<RdfInput, { path: string }>,

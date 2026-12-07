@@ -380,7 +380,7 @@ const text = await ds.dumpToString({ format: 'turtle' });
 
 `load` takes a string, a `Uint8Array`, a Node.js `Readable`, a Web `ReadableStream`, any
 async iterable of strings or bytes, or `{ path }`. It returns `{ inserted, receipt }`. A
-load is one commit. The options are `format`, `baseIri`, `toGraph`, `compression`,
+load creates at most one commit. The options are `format`, `baseIri`, `toGraph`, `compression`,
 `lenient`, `signal`, `message` and, for CSV and TSV, the tabular options of
 [C05](C05-tabular-imports.md). Formats and codecs are those of the Python package,
 including Jena's TriX, RDF Thrift, RDF Protobuf and RDF/JSON. A path is read by the
@@ -395,9 +395,13 @@ the dataset past the bulk threshold. A rebuild takes the input as one source, as
 a file, and records the document's prefixes with the quads. A smaller input is inserted in
 a transaction, as a stream is, and records no prefixes. Every load is parsed through the
 loader's reader, which refuses a document that nests too deeply. A commit that a load
-creates has the kind `load`. A load that changes nothing creates no commit, and its
-receipt has `committed: false` and the existing head, whatever kind that commit has. A `Uint8Array` over a `SharedArrayBuffer` is copied by JavaScript before the
-engine reads it.
+creates has the kind `load`. A transactional load that changes nothing creates no
+commit, and its receipt has `committed: false` and the existing head, whatever kind that
+commit has. A bulk load that inserts no new quads still publishes a `load` commit. A
+streamed load whose worker finishes before the input ends, as a Brotli body does when its
+producer has yet to signal the end, answers with the worker's receipt or error and closes
+a Node.js `Readable` that has not ended. A `Uint8Array` over a `SharedArrayBuffer` is
+copied by JavaScript before the engine reads it.
 
 `dump` returns a Web `ReadableStream<Uint8Array>` at once and starts serializing when
 the stream is first read. That stream type is the one Node.js, Bun, Deno and browsers
