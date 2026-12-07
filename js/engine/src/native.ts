@@ -58,6 +58,8 @@ export interface NativeByteStream {
 export interface NativeUpload {
   push(bytes: Buffer): Promise<void>;
   finish(onProgress?: NativeProgressCallback): Promise<string>;
+  /** resolves once the load's worker has stopped, without ending the upload */
+  stopped(): Promise<void>;
   abort(): void;
 }
 export type NativeProgressCallback = (fraction: number, message: string) => void;

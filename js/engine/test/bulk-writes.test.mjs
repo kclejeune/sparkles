@@ -14,6 +14,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { gzipSync } from 'node:zlib';
 import { randomBytes } from 'node:crypto';
 import {
+  CancelledError,
   ConflictError,
   Dataset,
   InvalidInputError,
@@ -556,6 +557,77 @@ test('a buffered or streamed load refuses a document that nests too deeply', asy
   }
 });
 
+test(
+  'a streamed load reports a parser failure while its producer stalls',
+  { timeout: 20_000 },
+  async () => {
+    // a prefix that nests far deeper than the JSON-LD reader's limit, after which the
+    // producer never yields again nor ends
+    const prefix = '{"http://example.org/p":'.repeat(100_000);
+    const ds = Dataset.memory();
+    try {
+      const input = {
+        async *[Symbol.asyncIterator]() {
+          yield new TextEncoder().encode(prefix);
+          await new Promise(() => {});
+        },
+      };
+      await assert.rejects(ds.load(input, { format: 'jsonld' }), RdfSyntaxError);
+      assert.equal(await ds.count(), 0n);
+      // the writer is free again
+      assert.equal(await ds.add(f.quad(ex('after'), ex('p'), ex('o'))), true);
+    } finally {
+      await ds.close();
+    }
+  },
+);
+
+test(
+  'a streamed load aborted within its compression header stops and frees the writer',
+  { timeout: 30_000 },
+  async () => {
+    const ds = Dataset.memory();
+    try {
+      let round = 0;
+      for (const compression of ['gzip', undefined]) {
+        // the abort lands as the producer is asked for more, and after the worker has had
+        // time to read the byte it was given
+        for (const wait of [0, 1, 20]) {
+          let pulled;
+          const asked = new Promise((r) => (pulled = r));
+          const input = {
+            async *[Symbol.asyncIterator]() {
+              // the first byte of a gzip header
+              yield Uint8Array.of(0x1f);
+              pulled();
+              await new Promise(() => {});
+            },
+          };
+          const controller = new AbortController();
+          const loading = ds.load(input, {
+            format: 'nt',
+            compression,
+            signal: controller.signal,
+          });
+          void loading.catch(() => {});
+          await asked;
+          if (wait > 0) await sleep(wait);
+          const start = performance.now();
+          controller.abort(new CancelledError('load stop'));
+          await assert.rejects(loading, CancelledError, `${compression} after ${wait} ms`);
+          const elapsed = performance.now() - start;
+          assert.ok(elapsed < 5_000, `stopped after ${elapsed} ms`);
+          // the writer is free again
+          assert.equal(await ds.add(f.quad(ex(`after${round++}`), ex('p'), ex('o'))), true);
+        }
+      }
+      assert.equal(await ds.count(), BigInt(round));
+    } finally {
+      await ds.close();
+    }
+  },
+);
+
 test('graphs() keeps the names a lenient load stored', async (t) => {
   await each(t, async (ds, name) => {
     await ds.clear();
@@ -623,15 +695,26 @@ test('tx.removeMatching removes the blank node that tx.match gives', async (t) =
 });
 
 /**
- * Run `body` with `Transaction.prototype.removeMatching` reporting each call through
- * `started` before it sends the native request.
+ * Run `body` with `Transaction.prototype.removeMatching` reporting each call's native
+ * request through `started` once the addon has taken it, as `{ removal, token }`, where
+ * `removal` is the addon's promise for the removal and `token` the request's own
+ * cancellation. The request has then entered Rust, so a cancellation of its token reaches
+ * its scan.
  */
 async function watchingRemovals(body) {
   const original = Transaction.prototype.removeMatching;
   let resolve;
   const started = new Promise((r) => (resolve = r));
   Transaction.prototype.removeMatching = function (...args) {
-    resolve();
+    const handle = this.handle;
+    const removeMatching = handle.removeMatching;
+    handle.removeMatching = function (...request) {
+      handle.removeMatching = removeMatching;
+      const removal = removeMatching.apply(handle, request);
+      void removal.catch(() => {});
+      resolve({ removal, token: request[2] });
+      return removal;
+    };
     return original.apply(this, args);
   };
   try {
@@ -641,38 +724,37 @@ async function watchingRemovals(body) {
   }
 }
 
+const cancelled = (e) => /cancel/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
+
 test('an aborted replace stops removing and keeps the dataset', async () => {
   const ds = Dataset.memory();
   try {
     const n = 400_000;
     await ds.load(regular('r', n), { format: 'nt' });
-    // how long the removal of every quad takes when nothing stops it
-    let full = 0;
+    // the removal of every quad completes when nothing stops it
     await assert.rejects(
       ds.transaction(async (tx) => {
-        const start = performance.now();
         assert.equal(await tx.removeMatching(), BigInt(n));
-        full = performance.now() - start;
         throw new Error('undo');
       }),
       /undo/,
     );
     assert.equal(await ds.count(), BigInt(n));
-    // A replace aborted while its removal runs stops it long before it reaches the
-    // last quad, rolls back and frees the writer.
+    // A replace aborted once the addon has taken its removal stops that removal before
+    // it completes, rolls back and frees the writer.
     await watchingRemovals(async (started) => {
       const controller = new AbortController();
       const replacing = ds.replace([f.quad(ex('new'), ex('p'), ex('o'))], {
         signal: controller.signal,
       });
       void replacing.catch(() => {});
-      await started;
-      const start = performance.now();
-      await sleep(full / 5);
+      const { removal } = await started;
       controller.abort(new Error('stop'));
+      // The abort cancels the removal and rolls the transaction back. The removal stops
+      // within its scan, or the rollback takes the transaction before the removal reaches
+      // it, and in neither case does the removal complete.
+      await assert.rejects(removal, (e) => cancelled(e) || /transaction ended/.test(e.message));
       await assert.rejects(replacing, /stop/);
-      const elapsed = performance.now() - start;
-      assert.ok(elapsed < full * 0.75, `stopped after ${elapsed} ms of ${full} ms`);
     });
     assert.equal(await ds.count(), BigInt(n));
     assert.equal(await ds.has(f.quad(ex('new'), ex('p'), ex('o'))), false);
@@ -701,9 +783,13 @@ test('an aborted removal stops while it passes over quads it keeps', async () =>
         { signal: controller.signal },
       );
       void removing.catch(() => {});
-      await started;
+      const { removal, token } = await started;
+      // the removal's own cancellation, which the abort sets first, without the rollback
+      // that the abort also starts, so the removal must stop with a cancellation
+      token.cancel();
+      await assert.rejects(removal, cancelled);
       controller.abort(new Error('stop'));
-      await assert.rejects(removing, /stop/);
+      await assert.rejects(removing, (e) => cancelled(e) || /stop/.test(e.message));
     });
     assert.equal(await ds.count(), BigInt(n));
     assert.equal(await ds.add(f.quad(ex('after'), ex('p'), ex('o'))), true);

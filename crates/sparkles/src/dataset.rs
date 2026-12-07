@@ -2642,11 +2642,18 @@ impl QuadIter {
 
     /// Read the next batch of keys; false when the scan is done.
     pub(crate) fn fill(&mut self) -> Result<bool> {
+        self.fill_checked(None)
+    }
+
+    /// [`fill`](Self::fill), with `check` run by the index read as it reads, including
+    /// while it passes over keys that the snapshot's staged deletions remove, so that a
+    /// batch made of few visible keys among many deleted ones can still be stopped.
+    pub(crate) fn fill_checked(&mut self, check: Option<&dyn Fn() -> Result<()>>) -> Result<bool> {
         let (Some(plan), Some(lo)) = (&self.plan, self.next) else {
             return Ok(false);
         };
         let mut keys = Vec::with_capacity(QUAD_BATCH);
-        self.snap.scan_between(plan.perm, lo, self.hi, |c| {
+        let visit = |c: crate::store::Chunk<'_>| {
             match c {
                 crate::store::Chunk::Block(b, s, e) => {
                     let e = e.min(s + (QUAD_BATCH - keys.len()));
@@ -2655,7 +2662,13 @@ impl QuadIter {
                 crate::store::Chunk::Row(k) => keys.push(k),
             }
             Ok(keys.len() < QUAD_BATCH)
-        })?;
+        };
+        match check {
+            Some(check) => self
+                .snap
+                .scan_between_checked(plan.perm, lo, self.hi, check, visit)?,
+            None => self.snap.scan_between(plan.perm, lo, self.hi, visit)?,
+        }
         // a full batch continues after its last key
         self.next = if keys.len() < QUAD_BATCH {
             None

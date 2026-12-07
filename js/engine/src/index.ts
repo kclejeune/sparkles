@@ -1361,11 +1361,18 @@ export class Dataset extends Queryable {
           signal.addEventListener('abort', abort, { once: true });
           if (signal.aborted) abort();
           const chunks = inputChunks(input)[Symbol.asyncIterator]();
-          // a push fails once the parser has stopped, whose own error is the load's
+          // A push fails once the parser has stopped, and the parser stops before the
+          // input ends when it fails. Its own error is then the load's, and it is heard
+          // while the producer stalls, since every read and push also races the worker.
           let parserEnded = false;
+          const ended = upload.stopped().then(() => {
+            parserEnded = true;
+            throw new InvalidInputError('upload parser ended');
+          });
+          void ended.catch(() => {});
           try {
             while (true) {
-              const next = await Promise.race([chunks.next(), stopped]);
+              const next = await Promise.race([chunks.next(), stopped, ended]);
               if (next.done) break;
               const chunk = next.value;
               for (let offset = 0; offset < chunk.length; offset += 64 << 10)
@@ -1377,6 +1384,7 @@ export class Dataset extends Queryable {
                       throw e;
                     }),
                   stopped,
+                  ended,
                 ]);
             }
             const result = JSON.parse(await upload.finish(progress.callback));

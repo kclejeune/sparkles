@@ -181,13 +181,18 @@ impl QuadIter {
     }
 
     /// [`next_ids`](Self::next_ids), calling `check` before each batch of up to 4096
-    /// keys that the scan reads, whether or not those keys match. A scan that reads many
-    /// keys between two matches can then be stopped, which a check between matches does
-    /// not do. An error of `check` ends the scan and is returned.
+    /// keys that the scan reads, whether or not those keys match, and while the index
+    /// read merges the snapshot's staged changes into a batch, including keys that a
+    /// staged deletion removes. A scan that reads many keys between two matches, or
+    /// passes over many deleted keys, can then be stopped, which a check between matches
+    /// does not do. An error of `check` ends the scan and is returned.
     pub fn next_ids_checked(
         &mut self,
-        mut check: impl FnMut() -> Result<()>,
+        check: impl FnMut() -> Result<()>,
     ) -> Option<Result<[Id; 4]>> {
+        // the index read takes a shared check, which runs on this thread only
+        let check = std::cell::RefCell::new(check);
+        let check = || (check.borrow_mut())();
         loop {
             let Some(k) = self.batch.next() else {
                 if self.plan.is_some()
@@ -196,7 +201,7 @@ impl QuadIter {
                     self.plan = None;
                     return Some(Err(e));
                 }
-                match self.fill() {
+                match self.fill_checked(Some(&check)) {
                     Ok(true) => continue,
                     Ok(false) => return None,
                     Err(e) => {
@@ -1055,8 +1060,8 @@ mod tests {
     fn a_checked_scan_checks_before_each_batch_it_reads() {
         let ds = union_default();
         let default = pat(GraphMatch::Default, None, None);
-        // a check that never stops runs before each of the three batches of keys and
-        // once more where the scan ends, although no key matches
+        // a check that never stops runs before each of the three batches of keys, once
+        // more where the scan ends and within the index reads, although no key matches
         let mut checks = 0;
         let mut scan = quads_in(ds.snapshot(), &default);
         assert!(
@@ -1066,7 +1071,7 @@ mod tests {
             })
             .is_none()
         );
-        assert_eq!(checks, 4);
+        assert!(checks >= 4, "{checks} checks");
         // a check that fails stops the scan at the next batch and ends it
         let mut checks = 0;
         let mut scan = quads_in(ds.snapshot(), &default);
@@ -1092,5 +1097,86 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 10_000);
+    }
+
+    /// A stream reader that gives one byte of a gzip header and then fails every read
+    /// with `Cancelled`, as the Node.js upload reader does once its load is aborted.
+    struct CancelledAfterFirst(bool);
+    impl std::io::Read for CancelledAfterFirst {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(std::io::Error::other(crate::Error::Cancelled));
+            }
+            out[0] = 0x1f;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_stream_cancelled_within_its_compression_header_stops_the_parse() {
+        // The read ahead for the compression header retries an interrupted read, so a
+        // cancelled stream fails with `Cancelled` inside another kind of I/O error, which
+        // the loader gives back as `Cancelled`.
+        for compression in [crate::codec::Codec::Gzip, crate::codec::Codec::None] {
+            let mut source = crate::io::Source::from_reader(
+                CancelledAfterFirst(false),
+                crate::io::RdfSyntax::Rdf(RdfFormat::NTriples),
+                None,
+            );
+            source.compression = Some(compression);
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(crate::io::parse_source_into(&source, |_| Ok(())).map(|_| ()));
+            });
+            let r = result.recv_timeout(std::time::Duration::from_secs(10));
+            assert!(
+                matches!(r, Ok(Err(crate::Error::Cancelled))),
+                "{compression:?}: {r:?}"
+            );
+        }
+        let e = std::io::Error::other(crate::Error::Cancelled);
+        assert_ne!(e.kind(), std::io::ErrorKind::Interrupted);
+        assert!(matches!(crate::codec::io_error(e), crate::Error::Cancelled));
+    }
+
+    #[test]
+    fn a_checked_scan_checks_while_it_passes_over_staged_deletions() {
+        // 10,000 quads in the base index, all removed by the transaction, so one batch of
+        // the transaction's scan passes over every deleted base key and gives none
+        let ds = union_default();
+        ds.transaction(|tx| {
+            assert_eq!(tx.remove_matching(&QuadPattern::any())?, 10_000);
+            let snap = tx.snapshot();
+            let mut checks = 0u32;
+            let mut scan = quads_in(snap.clone(), &QuadPattern::any());
+            assert!(
+                scan.next_ids_checked(|| {
+                    checks += 1;
+                    Ok(())
+                })
+                .is_none()
+            );
+            // the merge checks as it passes over the deleted keys, not only once per batch
+            assert!(checks > 1_000, "{checks} checks");
+            // a check that fails inside the merge stops the scan there and ends it
+            let mut checks = 0u32;
+            let mut scan = quads_in(snap, &QuadPattern::any());
+            assert!(matches!(
+                scan.next_ids_checked(|| {
+                    checks += 1;
+                    if checks == 100 {
+                        Err(crate::Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Some(Err(crate::Error::Cancelled))
+            ));
+            assert_eq!(checks, 100);
+            assert!(scan.next_ids_checked(|| Ok(())).is_none());
+            Ok(())
+        })
+        .unwrap();
+        assert!(ds.snapshot().is_empty());
     }
 }

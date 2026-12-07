@@ -145,14 +145,6 @@ fn load_rebuild(
     // a load that changed nothing has the receipt of the earlier head
     Ok((if r.committed { r.commit.inserted } else { 0 }, r))
 }
-/// The bytes of a buffered load, shared with the stream that the load plan reads, so that
-/// a rebuild of uncompressed bytes takes them back whole without copying them again.
-struct Held(Arc<Vec<u8>>);
-impl AsRef<[u8]> for Held {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
 /// The bytes of a `Uint8Array`, copied while the call that receives them runs. A view
 /// of a `SharedArrayBuffer` is refused, since another thread may write its memory while
 /// it is copied, so the addon never reads shared memory. JavaScript copies such a view
@@ -249,13 +241,15 @@ struct Chunks {
     bytes: std::io::Cursor<Vec<u8>>,
     flag: Arc<AtomicBool>,
 }
+/// The error a cancelled upload's reads give. It is not `Interrupted`, which readers
+/// retry, and the loader's reading of I/O errors gives back the `Cancelled` inside it.
+fn upload_cancelled() -> std::io::Error {
+    std::io::Error::other(EngineError::Cancelled)
+}
 impl Read for Chunks {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.flag.load(Ordering::Relaxed) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "cancelled",
-            ));
+            return Err(upload_cancelled());
         }
         loop {
             let n = self.bytes.read(out)?;
@@ -264,6 +258,8 @@ impl Read for Chunks {
             }
             match self.rx.blocking_recv() {
                 Some(bytes) => self.bytes = std::io::Cursor::new(bytes),
+                // an abort closes the channel too, and is not the end of the input
+                None if self.flag.load(Ordering::Relaxed) => return Err(upload_cancelled()),
                 None => return Ok(0),
             }
         }
@@ -273,6 +269,8 @@ impl Read for Chunks {
 pub struct NativeUpload {
     sender: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     answer: Arc<tokio::sync::Mutex<Option<oneshot::Receiver<sparkles::Result<String>>>>>,
+    /// closed once the worker has stopped and sent its answer
+    stopped: tokio::sync::watch::Receiver<()>,
     flag: Arc<AtomicBool>,
     progress_slot: Option<Arc<Mutex<crate::progress::Slot>>>,
     _cleanup_marker: Arc<()>,
@@ -327,6 +325,18 @@ impl NativeUpload {
                 Ok(val)
             },
         )
+    }
+    /// Resolves once the load's worker has stopped, whether it finished or failed,
+    /// without ending the upload. A load that races its input reads and pushes against
+    /// this hears of a parser failure while its producer stalls, and `finish` then gives
+    /// the worker's result.
+    #[napi]
+    pub fn stopped<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, ()>> {
+        let mut stopped = self.stopped.clone();
+        env.spawn_future(async move {
+            while stopped.changed().await.is_ok() {}
+            Ok(())
+        })
     }
     #[napi]
     pub fn abort(&self) {
@@ -500,11 +510,12 @@ impl NativeDataset {
             let permit = permit(shared.writers.clone(), &v, &flag).await?;
             let (sender, receiver) = mpsc::channel(8);
             let (answer, reply) = oneshot::channel();
+            // closed when the worker stops, which `NativeUpload::stopped` waits for
+            let (stopping, stopped) = tokio::sync::watch::channel(());
             let workerflag = flag.clone();
             std::thread::Builder::new()
                 .name("sparkles-node-load".into())
                 .spawn(move || {
-                    let _permit = permit;
                     let result = (|| {
                         let opts = write_options(&v, workerflag.clone())?;
                         progress.report(0.0, "starting load");
@@ -530,7 +541,10 @@ impl NativeDataset {
                     } else {
                         drop(guard);
                     }
+                    // the writer is free before JavaScript hears the result
+                    drop(permit);
                     let _ = answer.send(result);
+                    drop(stopping);
                 })
                 .map_err(|e| err(e.into()))?;
             let sender = Arc::new(Mutex::new(Some(sender)));
@@ -544,6 +558,7 @@ impl NativeDataset {
             Ok(NativeUpload {
                 sender,
                 answer: Arc::new(tokio::sync::Mutex::new(Some(reply))),
+                stopped,
                 flag,
                 progress_slot,
                 _cleanup_marker: marker,
@@ -552,8 +567,11 @@ impl NativeDataset {
     }
     /// Load RDF text or bytes that JavaScript holds whole, copied before the call
     /// returns. The store's load plan decides the path. Into an empty dataset the input is
-    /// sized as a stream is, by its decoded bytes, and into any other by its length and
-    /// its codec's expansion estimate, as the loader sizes bytes it holds. An input the
+    /// sized as a stream is, by its decoded bytes. Uncompressed bytes are sized by their
+    /// length, which is their decoded length, without being read ahead, and compressed
+    /// bytes are read ahead through their decoder. Into any other dataset the input is
+    /// sized by its length and its codec's expansion estimate, as the loader sizes bytes
+    /// it holds. An input the
     /// loader would rebuild the dataset for goes to the loader as one source, as
     /// `load_paths` loads a file, and its document prefixes are recorded with the rebuild
     /// that publishes its quads. A smaller input is inserted in a transaction, as a
@@ -591,30 +609,32 @@ impl NativeDataset {
                 };
                 // The writer permit is held, so no other write of this dataset changes
                 // whether it is empty before the plan reads it.
-                let (inserted, r) = if shared.ds.is_empty() {
-                    let held = Arc::new(bytes);
+                let compressed = codec(&v)? != sparkles::codec::Codec::None;
+                let (inserted, r) = if shared.ds.is_empty() && compressed {
+                    // Compressed bytes are offered as a stream, since only their decoded
+                    // bytes tell their size. The bytes the plan reads ahead stay in the
+                    // stream for the parse that follows.
                     let stream = load_source(
                         sparkles::io::Source::from_reader(
-                            std::io::Cursor::new(Held(held.clone())),
+                            std::io::Cursor::new(bytes),
                             syntax,
                             graph.clone(),
                         ),
                         &v,
                     )?;
-                    if !store.load_rebuilds(std::slice::from_ref(&stream), &opts)? {
-                        load_transaction(&shared.ds, &stream, opts, &progress)?
-                    } else if codec(&v)? == sparkles::codec::Codec::None {
-                        // Uncompressed bytes go to the rebuild whole, which parses them
-                        // in parallel chunks, rather than as the stream the plan read.
-                        drop(stream);
-                        let bytes = Arc::try_unwrap(held).unwrap_or_else(|held| (*held).clone());
-                        load_rebuild(store, &source(bytes)?, &opts)?
-                    } else {
+                    if store.load_rebuilds(std::slice::from_ref(&stream), &opts)? {
                         load_rebuild(store, &stream, &opts)?
+                    } else {
+                        load_transaction(&shared.ds, &stream, opts, &progress)?
                     }
                 } else {
+                    // Uncompressed bytes into an empty dataset are sized by their length,
+                    // which is their decoded length, as a stream of that length would be.
+                    // Into any other dataset the plan applies the codec's expansion
+                    // estimate to their length. A rebuild of uncompressed bytes parses
+                    // them in parallel chunks.
                     let source = source(bytes)?;
-                    if store.load_rebuilds(std::slice::from_ref(&source), &opts)? {
+                    if store.load_rebuilds_held(std::slice::from_ref(&source), &opts)? {
                         load_rebuild(store, &source, &opts)?
                     } else {
                         load_transaction(&shared.ds, &source, opts, &progress)?
