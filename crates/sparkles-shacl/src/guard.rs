@@ -462,19 +462,42 @@ impl ShaclEngine {
         shapes: &Shapes,
         o: &WriteOptions,
     ) -> sparkles_core::Result<Option<State>> {
+        self.state_reusing(snap, shapes, o, None)
+    }
+
+    /// [`Self::state`], reusing the term mapping of `other`, the other state of the same
+    /// write under the same shapes, for the terms both snapshots have.
+    fn state_reusing(
+        &self,
+        snap: &Arc<Snapshot>,
+        shapes: &Shapes,
+        o: &WriteOptions,
+        other: Option<&State>,
+    ) -> sparkles_core::Result<Option<State>> {
         let Some(mut vo) = self.cfg.validate_options(snap) else {
             return Ok(None);
         };
         vo.cancel = o.cancel.clone();
         vo.cancellation = o.cancellation.clone();
         vo.deadline = o.deadline;
-        let (data, ids) = DataGraph::new(
-            snap.clone(),
-            vo.data_graph.as_deref(),
-            &vo.extra_graphs,
-            &vo.exclude_graphs,
-            shapes,
-        )
+        let (data, ids) = match other {
+            Some(other) => DataGraph::new_reusing(
+                snap.clone(),
+                vo.data_graph.as_deref(),
+                &vo.extra_graphs,
+                &vo.exclude_graphs,
+                shapes,
+                &other.data.snap,
+                &other.ids,
+            ),
+            None => DataGraph::new(
+                snap.clone(),
+                vo.data_graph.as_deref(),
+                &vo.extra_graphs,
+                &vo.exclude_graphs,
+                shapes,
+            ),
+        }
         .map_err(engine_error)?;
         Ok(Some(State {
             data,
@@ -605,7 +628,7 @@ impl ShaclEngine {
         let (shapes, model) = (&loaded.shapes, &loaded.model);
         let base = Arc::new(c.base.clone());
         let mut post = self.state(&c.view, shapes, c.opts)?;
-        let mut pre = self.state(&base, shapes, c.opts)?;
+        let mut pre = self.state_reusing(&base, shapes, c.opts, post.as_ref())?;
         let tuning = *self.tuning.read();
         let mut extra;
         let mut changes = changes;
@@ -915,8 +938,13 @@ impl GuardEngine for ShaclEngine {
 /// A changed `rdfs:subClassOf` edge `(s, rdfs:subClassOf, o)` changes which classes
 /// have the instances of `s` (and of its subclasses) as instances, and nothing else that
 /// `sh:class` and class targets read. Those instances, in the states before and after
-/// the write, are returned as changed `rdf:type` edges, so the shapes that read their
-/// types validate them; `None` when there are more than the tuning's `max_visit`.
+/// the write, are returned as changed `rdf:type` edges `(x, rdf:type, s)`, so the
+/// shapes that read their types validate them. An instance of several changed classes
+/// gets an edge for each: the dispatch reaches the class targets above `s` alone, so an
+/// edge for one changed class does not stand for another. The tuning's `max_visit`
+/// therefore bounds the `(instance, changed class)` pairs rather than the distinct
+/// instances, so the expansion stays bounded however many changed classes an instance
+/// has, and `None` is returned past it.
 fn class_changes(
     view: &Snapshot,
     states: [Option<&State>; 2],
@@ -937,7 +965,7 @@ fn class_changes(
         }
         for st in states.iter().flatten() {
             for x in st.data.instances(s).map_err(engine_error)? {
-                if seen.insert(x) {
+                if seen.insert((x, s)) {
                     out.push([x, ty, s]);
                     if out.len() > tuning.max_visit {
                         return Ok(None);

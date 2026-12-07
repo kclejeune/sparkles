@@ -700,22 +700,19 @@ impl ShexEngine {
             }
         }
         let mut seeds: Vec<(Id, PairKind)> = Vec::new();
-        let (after, values, nodes) = loop {
+        // each member is decoded and associated once, when it joins the region
+        let mut members = incremental::Region::new();
+        let (after, values) = loop {
+            if region.len() > MAX_FOCUS {
+                return Ok(Propagation::Budget);
+            }
+            members.join(&m.map, &c.view, post_data, queue.iter().copied())?;
             for n in queue.drain(..) {
                 if let Some(ks) = t.by_node.get(&n) {
                     seeds.extend(ks.iter().map(|&k| (n, k)));
                 }
             }
-            if region.len() > MAX_FOCUS {
-                return Ok(Propagation::Budget);
-            }
-            let mut ids: Vec<Id> = region.iter().copied().collect();
-            ids.sort_unstable();
-            let nodes: Vec<(Id, oxrdf::Term)> = ids
-                .into_iter()
-                .filter_map(|id| c.view.term(id).map(|term| (id, term)))
-                .collect();
-            let map = incremental::associations(&m.map, &c.view, Some(post_data), &nodes)?;
+            let map = members.map(&m.map);
             // outside the region: what conformed, and what fails whatever it reads
             let fixed = |n: Id, k: PairKind| -> Option<bool> {
                 if region.contains(&n) {
@@ -767,9 +764,10 @@ impl ShexEngine {
                 }
             }
             if !grown {
-                break (after, values, nodes);
+                break (after, values);
             }
         };
+        let nodes = members.nodes();
         // the results before the write at the region's nodes, from the head's typing
         let before_map = incremental::associations(&m.map, &c.view, Some(pre_data), &nodes)?;
         let mut before: Vec<crate::ShapeResult> = Vec::new();

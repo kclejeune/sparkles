@@ -58,12 +58,45 @@ impl DataGraph {
         Self::new_checked(snap, data_graph, extra, exclude, shapes, || Ok(()))
     }
 
+    /// [`DataGraph::new`] reusing `prior`, the ids of the same shapes' terms in another
+    /// snapshot `prior_snap` of the same store generation (the other state of a write).
+    /// A stored id that this snapshot also has is kept without a lookup. A local id, or
+    /// a delta id past this snapshot's vocabulary, is resolved again, in term order, so
+    /// the local ids come out as a fresh mapping would assign them. Without a shared
+    /// generation the terms are mapped afresh.
+    pub fn new_reusing(
+        snap: Arc<Snapshot>,
+        data_graph: Option<&str>,
+        extra: &[String],
+        exclude: &[String],
+        shapes: &Shapes,
+        prior_snap: &Snapshot,
+        prior: &[Id],
+    ) -> Result<(DataGraph, Vec<Id>)> {
+        let reuse = (Arc::ptr_eq(&snap.generation, &prior_snap.generation)
+            && prior.len() == shapes.terms.len())
+        .then_some(prior);
+        Self::build(snap, data_graph, extra, exclude, shapes, reuse, || Ok(()))
+    }
+
     pub fn new_checked(
         snap: Arc<Snapshot>,
         data_graph: Option<&str>,
         extra: &[String],
         exclude: &[String],
         shapes: &Shapes,
+        check: impl Fn() -> sparkles_core::Result<()>,
+    ) -> Result<(DataGraph, Vec<Id>)> {
+        Self::build(snap, data_graph, extra, exclude, shapes, None, check)
+    }
+
+    fn build(
+        snap: Arc<Snapshot>,
+        data_graph: Option<&str>,
+        extra: &[String],
+        exclude: &[String],
+        shapes: &Shapes,
+        reuse: Option<&[Id]>,
         check: impl Fn() -> sparkles_core::Result<()>,
     ) -> Result<(DataGraph, Vec<Id>)> {
         check()?;
@@ -85,9 +118,22 @@ impl DataGraph {
         d.rdf_rest = d.resolve(&rdf::REST.into_owned().into(), false);
         d.rdf_nil = d.resolve(&rdf::NIL.into_owned().into(), false);
         let mut ids = Vec::with_capacity(shapes.terms.len());
+        let known = d.snap.dvocab_len;
         for (i, term) in shapes.terms.iter().enumerate() {
             if i % 256 == 0 {
                 check()?;
+            }
+            if let Some(prior) = reuse {
+                let id = prior[i];
+                let stable = match id.tag() {
+                    Tag::Local | Tag::Undef => false,
+                    Tag::Delta => id.payload() < known,
+                    _ => true,
+                };
+                if stable {
+                    ids.push(id);
+                    continue;
+                }
             }
             ids.push(d.resolve(term, shapes.bnodes_in_store));
             #[cfg(test)]
@@ -278,6 +324,36 @@ impl DataGraph {
                 Ok(true)
             })?;
         Ok(found)
+    }
+
+    /// Stream the distinct objects of `(s, p, ?)` from the index scan; `f` returns
+    /// `false` to stop the scan, so the rows after it are not read.
+    pub(crate) fn stream_objects(
+        &self,
+        s: Id,
+        p: Id,
+        mut f: impl FnMut(Id) -> bool,
+    ) -> sparkles_core::Result<()> {
+        self.graph.scan_objects(s, p, |v| {
+            #[cfg(test)]
+            observe_row();
+            f(v)
+        })
+    }
+
+    /// Stream the distinct subjects of `(?, p, o)` from the index scan; `f` returns
+    /// `false` to stop the scan, so the rows after it are not read.
+    pub(crate) fn stream_subjects(
+        &self,
+        p: Id,
+        o: Id,
+        mut f: impl FnMut(Id) -> bool,
+    ) -> sparkles_core::Result<()> {
+        self.graph.scan_subjects(p, o, |v| {
+            #[cfg(test)]
+            observe_row();
+            f(v)
+        })
     }
 
     /// Collect distinct objects of `(s, p, ?)` into a caller-reused buffer, polling `check`.
@@ -613,6 +689,24 @@ pub(crate) fn mapped_terms() -> usize {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// rows the streaming scans of this thread have read
+    static ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn observe_row() {
+    ROWS.with(|r| r.set(r.get() + 1));
+}
+
+/// The rows [`DataGraph::stream_objects`] and [`DataGraph::stream_subjects`] have read
+/// on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_rows_streamed() -> usize {
+    ROWS.with(|r| r.replace(0))
+}
+
+#[cfg(test)]
 fn observe_term_mapping() {
     SETUP_MAPPING.with(|state| {
         let mut state = state.borrow_mut();
@@ -623,4 +717,72 @@ fn observe_term_mapping() {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     });
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    use sparkles_core::sparql::QueryOptions;
+    use sparkles_core::sparql::update::update;
+    use sparkles_core::store::{Store, StoreOptions};
+
+    /// Reusing the mapping of the other state of a write gives the ids a fresh mapping
+    /// gives, local ids included, in both directions, while resolving only the terms
+    /// whose ids the other state cannot share.
+    #[test]
+    fn reused_mapping_equals_a_fresh_one() {
+        let shapes = Shapes::parse(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> .
+             ex:S a sh:NodeShape ; sh:targetNode ex:old , ex:new , ex:never ;
+               sh:property [ sh:path ex:p ; sh:in ( ex:old ex:new \"lit-new\" \"lit-never\" 7 ) ] ;
+               sh:property [ sh:path ex:q ; sh:hasValue [ ] ] .",
+            crate::RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let store = Store::in_memory(StoreOptions::default());
+        let q = QueryOptions::default();
+        update(
+            &store,
+            "PREFIX ex: <http://ex.org/> INSERT DATA { ex:old ex:p ex:old }",
+            &q,
+        )
+        .unwrap();
+        let base = store.snapshot();
+        update(
+            &store,
+            "PREFIX ex: <http://ex.org/> INSERT DATA { ex:new ex:p \"lit-new\" }",
+            &q,
+        )
+        .unwrap();
+        let view = store.snapshot();
+        assert!(Arc::ptr_eq(&base.generation, &view.generation));
+        let fresh = |snap: &Arc<Snapshot>| {
+            observe_mapping_with(None);
+            let (_, ids) = DataGraph::new(snap.clone(), None, &[], &[], &shapes).unwrap();
+            (ids, mapped_terms())
+        };
+        let (post, _) = fresh(&view);
+        let (pre, pre_mapped) = fresh(&base);
+        // the state before the write, from the one after it
+        observe_mapping_with(None);
+        let (_, reused) =
+            DataGraph::new_reusing(base.clone(), None, &[], &[], &shapes, &view, &post).unwrap();
+        assert_eq!(reused, pre);
+        let resolved = mapped_terms();
+        assert!(
+            resolved < pre_mapped,
+            "{resolved} of {pre_mapped} terms resolved"
+        );
+        // ex:new and "lit-new" are store ids after the write and local ids before it
+        assert!(
+            post.iter()
+                .zip(&pre)
+                .any(|(a, b)| a.tag() != Tag::Local && b.tag() == Tag::Local)
+        );
+        // the state after the write, from the one before it
+        let (_, reused) =
+            DataGraph::new_reusing(view.clone(), None, &[], &[], &shapes, &base, &pre).unwrap();
+        assert_eq!(reused, post);
+    }
 }

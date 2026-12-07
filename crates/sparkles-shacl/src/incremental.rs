@@ -163,6 +163,313 @@ enum Plan {
     Global(Fallback),
 }
 
+/// A group of a localized shape: `(shape, index in its plan's groups)`.
+type GroupRef = (ShapeId, usize);
+
+/// The groups of the localized shapes indexed by what they read, so that a write
+/// visits only the groups that read one of its predicates on the side it changes.
+#[derive(Clone, Debug, Default)]
+struct Dispatch {
+    /// predicate → the groups that read its edges at their subject
+    out: FxHashMap<NamedNode, Vec<GroupRef>>,
+    /// predicate → the groups that read its edges at their object
+    inn: FxHashMap<NamedNode, Vec<GroupRef>>,
+    /// the groups that read every outgoing (incoming) edge
+    any_out: Vec<GroupRef>,
+    any_in: Vec<GroupRef>,
+    /// target class → its index in `class_groups`
+    class_index: FxHashMap<NamedNode, usize>,
+    /// per target class: the focus-node groups of the shapes whose only read of
+    /// `rdf:type` at the focus node is their class targets. A changed `(s, rdf:type, D)`
+    /// reaches such a group only when `D` is the class or one of its subclasses in the
+    /// state before or after the write, because only then can it change whether `s` is
+    /// a target, and nothing else the shape reads at the focus node is an `rdf:type`.
+    class_groups: Vec<Vec<GroupRef>>,
+    /// per shape: the indices of its target classes, when its focus-node group is in
+    /// `class_groups` (its `rdf:type` edges are then read through them)
+    shape_classes: Vec<Option<Vec<usize>>>,
+}
+
+impl Dispatch {
+    fn new(plans: &[Option<Plan>], class_only: &[Option<Vec<NamedNode>>]) -> Dispatch {
+        let mut d = Dispatch {
+            shape_classes: vec![None; plans.len()],
+            ..Dispatch::default()
+        };
+        for (si, plan) in plans.iter().enumerate() {
+            let Some(Plan::Local(groups)) = plan else {
+                continue;
+            };
+            let classes = class_only.get(si).and_then(Option::as_ref);
+            for (gi, g) in groups.iter().enumerate() {
+                let focus_types = classes.is_some() && g.prefix.is_empty() && !g.out.any;
+                if g.out.any {
+                    d.any_out.push((si, gi));
+                } else {
+                    for p in &g.out.set {
+                        if focus_types && p.as_ref() == rdf::TYPE {
+                            continue;
+                        }
+                        d.out.entry(p.clone()).or_default().push((si, gi));
+                    }
+                }
+                if g.inn.any {
+                    d.any_in.push((si, gi));
+                } else {
+                    for p in &g.inn.set {
+                        d.inn.entry(p.clone()).or_default().push((si, gi));
+                    }
+                }
+                if focus_types {
+                    let mut indices = Vec::new();
+                    for c in classes.into_iter().flatten() {
+                        let next = d.class_groups.len();
+                        let ci = *d.class_index.entry(c.clone()).or_insert(next);
+                        if ci == next {
+                            d.class_groups.push(Vec::new());
+                        }
+                        // the groups are visited in order, so a repeat is the last one
+                        let v = &mut d.class_groups[ci];
+                        if v.last() != Some(&(si, gi)) {
+                            v.push((si, gi));
+                        }
+                        indices.push(ci);
+                    }
+                    indices.sort_unstable();
+                    indices.dedup();
+                    d.shape_classes[si] = Some(indices);
+                }
+            }
+        }
+        d
+    }
+}
+
+/// The changed triples of a write bucketed by what reads them, shared by every group:
+/// each group reads the buckets of its predicates (and target classes), so the nodes a
+/// write reaches are never materialized per group.
+struct Changed<'a> {
+    changes: &'a [[Id; 3]],
+    /// predicate → the distinct subjects of its changed triples (with a dispatch index,
+    /// only for the predicates some group reads at their subject)
+    subjects: FxHashMap<NamedNode, Vec<Id>>,
+    /// predicate → the distinct objects of its changed triples (with a dispatch index,
+    /// only for the predicates some group reads at their object)
+    objects: FxHashMap<NamedNode, Vec<Id>>,
+    /// changed `rdf:type` class → the distinct subjects typed with it (only for a
+    /// dispatch with class targets)
+    types: FxHashMap<Id, Vec<Id>>,
+    /// target class index → the changed `rdf:type` classes at or below it whose
+    /// superclasses were looked up
+    class_types: FxHashMap<usize, Vec<Id>>,
+    /// the distinct subjects of the changed `rdf:type` classes whose superclasses were
+    /// too many to look up: every class target reads them, and only them, so the
+    /// classes that were looked up still reach their own targets alone
+    overflow: Vec<Id>,
+}
+
+/// The buckets of one changed predicate that some group reads.
+struct Bucket {
+    name: NamedNode,
+    subjects: Option<Vec<Id>>,
+    objects: Option<Vec<Id>>,
+}
+
+impl<'a> Changed<'a> {
+    fn new(
+        view: &Snapshot,
+        changes: &'a [[Id; 3]],
+        dispatch: Option<&Dispatch>,
+        states: [Option<&DataGraph>; 2],
+        max_visit: usize,
+    ) -> anyhow::Result<Changed<'a>> {
+        // per distinct predicate: the sides some group reads, decided once. Without a
+        // dispatch index every group is visited, so every side is kept.
+        let mut buckets: FxHashMap<Id, Option<Bucket>> = FxHashMap::default();
+        let mut types: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
+        let classes = dispatch.filter(|d| !d.class_groups.is_empty());
+        let ty = classes.and_then(|_| view.lookup_iri(rdf::TYPE.as_str()));
+        for &[s, p, o] in changes {
+            let bucket = buckets.entry(p).or_insert_with(|| {
+                let Some(Term::NamedNode(name)) = view.term(p) else {
+                    return None;
+                };
+                let (out, inn) = match dispatch {
+                    Some(d) => (d.out.contains_key(&name), d.inn.contains_key(&name)),
+                    None => (true, true),
+                };
+                (out || inn).then(|| Bucket {
+                    name,
+                    subjects: out.then(Vec::new),
+                    objects: inn.then(Vec::new),
+                })
+            });
+            if let Some(b) = bucket {
+                if let Some(v) = &mut b.subjects {
+                    v.push(s);
+                }
+                if let Some(v) = &mut b.objects {
+                    v.push(o);
+                }
+            }
+            if ty == Some(p) {
+                types.entry(o).or_default().push(s);
+            }
+        }
+        let mut subjects: FxHashMap<NamedNode, Vec<Id>> = FxHashMap::default();
+        let mut objects: FxHashMap<NamedNode, Vec<Id>> = FxHashMap::default();
+        for b in buckets.into_values().flatten() {
+            match (b.subjects, b.objects) {
+                (Some(xs), Some(ys)) => {
+                    objects.insert(b.name.clone(), ys);
+                    subjects.insert(b.name, xs);
+                }
+                (Some(xs), None) => {
+                    subjects.insert(b.name, xs);
+                }
+                (None, Some(ys)) => {
+                    objects.insert(b.name, ys);
+                }
+                (None, None) => {}
+            }
+        }
+        for v in subjects
+            .values_mut()
+            .chain(objects.values_mut())
+            .chain(types.values_mut())
+        {
+            v.sort_unstable();
+            v.dedup();
+        }
+        let mut class_types: FxHashMap<usize, Vec<Id>> = FxHashMap::default();
+        let mut overflow = Vec::new();
+        if let Some(d) = classes {
+            // the entries of `class_types` are bounded like the reverse walks; a class
+            // past either limit adds its subjects to the shared overflow bucket instead
+            let mut entries = 0usize;
+            for (&o, xs) in &types {
+                let found = superclasses(states, o, max_visit)?.map(|cs| {
+                    cs.into_iter()
+                        .filter_map(|c| match view.term(c) {
+                            Some(Term::NamedNode(n)) => d.class_index.get(&n).copied(),
+                            _ => None,
+                        })
+                        .collect::<Vec<usize>>()
+                });
+                match found {
+                    Some(cis) if entries + cis.len() <= max_visit => {
+                        entries += cis.len();
+                        for ci in cis {
+                            class_types.entry(ci).or_default().push(o);
+                        }
+                    }
+                    _ => overflow.extend_from_slice(xs),
+                }
+            }
+            overflow.sort_unstable();
+            overflow.dedup();
+        }
+        Ok(Changed {
+            changes,
+            subjects,
+            objects,
+            types,
+            class_types,
+            overflow,
+        })
+    }
+
+    /// The groups of `d` some change reaches, in shape and group order. Their number is
+    /// bounded by the size of the index, not by the number of changes.
+    fn reached(&self, d: &Dispatch) -> std::collections::BTreeSet<GroupRef> {
+        let mut out = std::collections::BTreeSet::new();
+        for n in self.subjects.keys() {
+            out.extend(d.out.get(n).into_iter().flatten().copied());
+        }
+        for n in self.objects.keys() {
+            out.extend(d.inn.get(n).into_iter().flatten().copied());
+        }
+        if !self.changes.is_empty() {
+            out.extend(d.any_out.iter().chain(&d.any_in).copied());
+        }
+        if self.overflow.is_empty() {
+            for &ci in self.class_types.keys() {
+                out.extend(d.class_groups[ci].iter().copied());
+            }
+        } else {
+            out.extend(d.class_groups.iter().flatten().copied());
+        }
+        out
+    }
+
+    /// Visit the changed nodes group `g` reads (with repeats), `classes` being the
+    /// indices of the target classes its `rdf:type` edges are read through; `f`
+    /// returns `false` to stop. Returns `false` when stopped.
+    fn each_node(
+        &self,
+        g: &Group,
+        classes: Option<&[usize]>,
+        f: &mut dyn FnMut(Id) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        let all = |ids: &[Id], f: &mut dyn FnMut(Id) -> anyhow::Result<bool>| {
+            for &x in ids {
+                if !f(x)? {
+                    return Ok(false);
+                }
+            }
+            Ok::<_, anyhow::Error>(true)
+        };
+        if g.out.any {
+            for &[s, _, _] in self.changes {
+                if !f(s)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for p in &g.out.set {
+                if classes.is_some() && p.as_ref() == rdf::TYPE {
+                    continue;
+                }
+                if let Some(v) = self.subjects.get(p)
+                    && !all(v, f)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        if g.inn.any {
+            for &[_, _, o] in self.changes {
+                if !f(o)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for p in &g.inn.set {
+                if let Some(v) = self.objects.get(p)
+                    && !all(v, f)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Some(cs) = classes {
+            for ci in cs {
+                for o in self.class_types.get(ci).into_iter().flatten() {
+                    if let Some(v) = self.types.get(o)
+                        && !all(v, f)?
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            if !all(&self.overflow, f)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// The incremental analysis of a shapes graph.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
@@ -174,6 +481,9 @@ pub struct Model {
     reads: Option<FxHashSet<NamedNode>>,
     /// some localized shape reads `rdf:type` with the subclass closure
     uses_classes: bool,
+    /// the localized groups by what they read (`None`: every group is checked against
+    /// every change, as an analysis under admission control leaves it)
+    dispatch: Option<Dispatch>,
 }
 
 /// Dependencies of one shape past which it is validated in full (a shapes graph whose
@@ -753,6 +1063,7 @@ impl Model {
         mut control: Option<&mut dyn FnMut() -> Result<(), Fallback>>,
     ) -> Model {
         let n = shapes.shapes.len();
+        let controlled = control.is_some();
         if let Some(check) = &mut control {
             for _ in 0..n.saturating_mul(3) {
                 if check().is_err() {
@@ -770,6 +1081,9 @@ impl Model {
             expr_steps: 0,
         };
         let mut plans = vec![None; n];
+        // per shape: its class targets, when they are its only read of `rdf:type` at the
+        // focus node
+        let mut class_only: Vec<Option<Vec<NamedNode>>> = vec![None; n];
         let mut reads: Option<FxHashSet<NamedNode>> = Some(FxHashSet::default());
         for (si, shape) in shapes.shapes.iter().enumerate() {
             if a.check().is_err() {
@@ -783,6 +1097,10 @@ impl Model {
                 Ok(mut deps) => {
                     // the targets read the focus node's own edges
                     let mut global = None;
+                    // the classes of the class targets (`None` once one is not an IRI).
+                    // Only the dispatch index reads them, which an analysis under
+                    // admission control does not build, so it copies no class IRI.
+                    let mut classes: Option<Vec<NamedNode>> = (!controlled).then(Vec::new);
                     for t in &shape.targets {
                         if let Err(f) = a.check() {
                             global = Some(f);
@@ -824,8 +1142,12 @@ impl Model {
                                 }
                                 continue;
                             }
-                            Target::Class(_) => {
+                            Target::Class(c) => {
                                 a.uses_classes = true;
+                                match (shapes.term(c), &mut classes) {
+                                    (Term::NamedNode(c), Some(cs)) => cs.push(c.clone()),
+                                    _ => classes = None,
+                                }
                                 (Some(rdf::TYPE.into_owned()), Dir::Out)
                             }
                             Target::SubjectsOf(p) | Target::ObjectsOf(p) => {
@@ -873,7 +1195,23 @@ impl Model {
                                 Ok::<_, Fallback>(())
                             })();
                             match admission {
-                                Ok(()) => Plan::Local(group(deps, &mut reads)),
+                                Ok(()) => {
+                                    // each class target adds one read of `rdf:type` at the
+                                    // focus node: are they all of them?
+                                    let focus_types = deps
+                                        .iter()
+                                        .filter(|d| {
+                                            d.prefix.is_empty()
+                                                && d.dir == Dir::Out
+                                                && d.pred
+                                                    .as_ref()
+                                                    .is_some_and(|p| p.as_ref() == rdf::TYPE)
+                                        })
+                                        .count();
+                                    class_only[si] = classes
+                                        .filter(|cs| !cs.is_empty() && cs.len() == focus_types);
+                                    Plan::Local(group(deps, &mut reads))
+                                }
                                 Err(f) => Plan::Global(f),
                             }
                         }
@@ -891,11 +1229,13 @@ impl Model {
         {
             r.insert(rdfs::SUB_CLASS_OF.into_owned());
         }
+        let dispatch = (!controlled).then(|| Dispatch::new(&plans, &class_only));
         Model {
             producer_refused: a.producer_refused,
             plans,
             reads,
             uses_classes: a.uses_classes,
+            dispatch,
         }
     }
 
@@ -922,6 +1262,10 @@ impl Model {
     pub fn reads_any(&self, view: &Snapshot, preds: &FxHashSet<Id>) -> bool {
         match &self.reads {
             None => true,
+            // decode the few changed predicates rather than look up every one read
+            Some(r) if preds.len() < r.len() => preds
+                .iter()
+                .any(|&id| matches!(view.term(id), Some(Term::NamedNode(n)) if r.contains(&n))),
             Some(r) => r.iter().any(|p| {
                 view.lookup_iri(p.as_str())
                     .is_some_and(|id| preds.contains(&id))
@@ -933,6 +1277,11 @@ impl Model {
     /// triples `changes` (`(s, p, o)`, ids of `view`): those whose result can differ
     /// between `base` and `view`. `None` for the shapes validated in full and those not
     /// validated on their own. Ids are those of `view`.
+    ///
+    /// The changed nodes are bucketed once by predicate and side (and changed class),
+    /// and each shape reads its groups' buckets in turn, so the focus budget stops a
+    /// write as soon as one shape passes it, before the nodes of later shapes are
+    /// gathered.
     pub(crate) fn affected(
         &self,
         view: &Snapshot,
@@ -941,80 +1290,178 @@ impl Model {
         tuning: &Tuning,
         last_focus: &[Option<usize>],
     ) -> anyhow::Result<Result<Vec<Option<Vec<Id>>>, Fallback>> {
-        let resolve = |p: &Preds| -> (bool, FxHashSet<Id>) {
-            (
-                p.any,
-                p.set
-                    .iter()
-                    .filter_map(|n| view.lookup_iri(n.as_str()))
-                    .collect(),
-            )
+        let d = self.dispatch.as_ref();
+        let changed = Changed::new(view, changes, d, states, tuning.max_visit)?;
+        // the groups to visit: those the index reaches, or every group
+        let reached: Box<dyn Iterator<Item = GroupRef>> = match d {
+            Some(d) => Box::new(changed.reached(d).into_iter()),
+            None => Box::new(self.plans.iter().enumerate().flat_map(|(si, p)| {
+                let n = match p {
+                    Some(Plan::Local(groups)) => groups.len(),
+                    _ => 0,
+                };
+                (0..n).map(move |gi| (si, gi))
+            })),
         };
         let mut visited = 0usize;
         let mut total = 0usize;
         let mut cache: FxHashMap<&[PropertyPath], CPath> = FxHashMap::default();
-        let mut out = Vec::with_capacity(self.plans.len());
-        for (si, plan) in self.plans.iter().enumerate() {
-            let Some(Plan::Local(groups)) = plan else {
-                out.push(None);
+        // the shapes no change reaches are validated on no node
+        let mut out: Vec<Option<Vec<Id>>> = self
+            .plans
+            .iter()
+            .map(|p| matches!(p, Some(Plan::Local(_))).then(Vec::new))
+            .collect();
+        let mut reached = reached.peekable();
+        while let Some(&(si, _)) = reached.peek() {
+            let Some(Plan::Local(groups)) = &self.plans[si] else {
+                reached.next();
                 continue;
             };
-            let mut nodes: FxHashSet<Id> = FxHashSet::default();
-            for g in groups {
-                let (out_any, out_set) = resolve(&g.out);
-                let (in_any, in_set) = resolve(&g.inn);
-                let mut xs: FxHashSet<Id> = FxHashSet::default();
-                for &[s, p, o] in changes {
-                    if out_any || out_set.contains(&p) {
-                        xs.insert(s);
-                    }
-                    if in_any || in_set.contains(&p) {
-                        xs.insert(o);
-                    }
-                }
-                if xs.is_empty() {
-                    continue;
-                }
-                if g.prefix.is_empty() {
-                    nodes.extend(xs);
-                    continue;
-                }
-                let rev = cache.entry(&g.prefix).or_insert_with(|| {
-                    let seq = PropertyPath::Sequence(g.prefix.clone());
-                    CPath::Inverse(Box::new(CPath::compile(&seq, &mut |n| {
-                        view.lookup_iri(n.as_str())
-                            .unwrap_or(Id::local(u64::MAX >> 8))
-                    })))
-                });
-                for x in xs {
-                    for data in states.iter().flatten() {
-                        let fs = rev.eval(data, x)?;
-                        visited += fs.len();
-                        if visited > tuning.max_visit {
-                            return Ok(Err(Fallback::Budget));
-                        }
-                        nodes.extend(fs);
-                    }
-                }
-            }
-            total += nodes.len();
+            let classes = d.and_then(|d| d.shape_classes[si].as_deref());
             let share_limit = last_focus
                 .get(si)
                 .copied()
                 .flatten()
                 .map(|n| (n as f64 * tuning.max_share) as usize);
-            if total > tuning.max_focus
-                || (nodes.len() > tuning.share_floor
-                    && share_limit.is_some_and(|l| nodes.len() > l))
-            {
-                return Ok(Err(Fallback::Budget));
+            // whether `n` focus nodes of this shape pass the budget: both limits grow
+            // with `n`, so the first node past them decides
+            let over = |n: usize| {
+                total + n > tuning.max_focus
+                    || (n > tuning.share_floor && share_limit.is_some_and(|l| n > l))
+            };
+            let mut nodes: FxHashSet<Id> = FxHashSet::default();
+            let mut budget = None;
+            while let Some((_, gi)) = reached.next_if(|&(s, _)| s == si) {
+                let g = &groups[gi];
+                let classes = if g.prefix.is_empty() { classes } else { None };
+                let mut first = true;
+                let mut seen: FxHashSet<Id> = FxHashSet::default();
+                let rev = if g.prefix.is_empty() {
+                    None
+                } else {
+                    Some(&*cache.entry(&g.prefix).or_insert_with(|| {
+                        let seq = PropertyPath::Sequence(g.prefix.clone());
+                        CPath::Inverse(Box::new(CPath::compile(&seq, &mut |n| {
+                            view.lookup_iri(n.as_str())
+                                .unwrap_or(Id::local(u64::MAX >> 8))
+                        })))
+                    }))
+                };
+                let done = changed.each_node(g, classes, &mut |x| {
+                    if first {
+                        first = false;
+                        #[cfg(test)]
+                        observe_group();
+                    }
+                    #[cfg(test)]
+                    observe_node();
+                    let Some(rev) = rev else {
+                        return Ok(!(nodes.insert(x) && over(nodes.len())));
+                    };
+                    if !seen.insert(x) {
+                        return Ok(true);
+                    }
+                    for data in states.iter().flatten() {
+                        // both budgets are enforced while the reverse path is walked: a
+                        // node with many readers stops it as soon as the visits are spent,
+                        // or at the first focus node past the focus budget, before the
+                        // rest of its readers are read
+                        let left = tuning.max_visit.saturating_sub(visited);
+                        let Some(n) = rev.stream_bounded(data, x, left, &mut |f| {
+                            !(nodes.insert(f) && over(nodes.len()))
+                        })?
+                        else {
+                            return Ok(false);
+                        };
+                        visited += n;
+                    }
+                    Ok(true)
+                })?;
+                if !done {
+                    budget = Some(Fallback::Budget);
+                    break;
+                }
             }
+            if let Some(f) = budget {
+                return Ok(Err(f));
+            }
+            total += nodes.len();
             let mut nodes: Vec<Id> = nodes.into_iter().collect();
             nodes.sort_unstable();
-            out.push(Some(nodes));
+            out[si] = Some(nodes);
         }
         Ok(Ok(out))
     }
+}
+
+/// `class` and its superclasses (`rdfs:subClassOf*` in the data graph) in either
+/// state; `None` past `max` of them. Each class's superclasses are streamed from the
+/// index, so a class with more direct superclasses than `max` stops the scan at the
+/// first one past it.
+fn superclasses(
+    states: [Option<&DataGraph>; 2],
+    class: Id,
+    max: usize,
+) -> anyhow::Result<Option<FxHashSet<Id>>> {
+    let mut all = FxHashSet::default();
+    all.insert(class);
+    for data in states.iter().flatten() {
+        let mut seen = FxHashSet::default();
+        seen.insert(class);
+        let mut stack = vec![class];
+        while let Some(c) = stack.pop() {
+            let mut over = false;
+            data.stream_objects(c, data.sub_class_of, |sup| {
+                if seen.insert(sup) {
+                    all.insert(sup);
+                    stack.push(sup);
+                    if all.len() > max {
+                        over = true;
+                        return false;
+                    }
+                }
+                true
+            })?;
+            if over {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(all))
+}
+
+#[cfg(test)]
+thread_local! {
+    static GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn observe_group() {
+    GROUPS.with(|g| g.set(g.get() + 1));
+}
+
+/// The groups [`Model::affected`] has visited on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_groups_visited() -> usize {
+    GROUPS.with(|g| g.replace(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    static NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn observe_node() {
+    NODES.with(|g| g.set(g.get() + 1));
+}
+
+/// The changed nodes [`Model::affected`] has read from its buckets on this thread
+/// since the last call.
+#[cfg(test)]
+pub(crate) fn take_nodes_read() -> usize {
+    NODES.with(|g| g.replace(0))
 }
 
 /// Group dependencies by prefix, and add their predicates to `reads`.
@@ -1182,6 +1629,492 @@ mod tests {
             "{:?}",
             plan_of(&s, &m, "http://ex.org/S")
         );
+    }
+
+    /// The ids of `iris` (under `http://ex.org/` unless absolute) in `snap`.
+    fn ids(snap: &Snapshot, iris: [&str; 3]) -> [Id; 3] {
+        iris.map(|i| {
+            let iri = if i.contains(':') {
+                i.to_string()
+            } else {
+                format!("http://ex.org/{i}")
+            };
+            snap.lookup_iri(&iri).unwrap()
+        })
+    }
+
+    /// One changed predicate among 10,000 disjoint local shapes visits one group, and
+    /// finds what checking every group finds; one changed type visits only the class
+    /// targets of the class and its superclasses.
+    #[test]
+    fn dispatch_visits_only_the_groups_a_change_reaches() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let n = 10_000;
+        let mut ttl = String::new();
+        for i in 0..n {
+            ttl.push_str(&format!(
+                "ex:S{i} a sh:NodeShape ; sh:targetClass ex:C{i} ;
+                   sh:property [ sh:path ex:p{i} ; sh:minCount 1 ] .\n"
+            ));
+        }
+        // a shape whose own constraint reads rdf:type at the focus node: every type
+        // change reaches it
+        ttl.push_str(
+            "ex:K a sh:NodeShape ; sh:targetClass ex:K ; sh:class ex:K .
+             ex:R a sh:NodeShape ; sh:targetSubjectsOf ex:r ;
+               sh:property [ sh:path ex:r ; sh:node ex:T ] .
+             ex:T a sh:NodeShape ; sh:property [ sh:path ex:p5 ; sh:maxCount 1 ] .",
+        );
+        let (s, m) = model(&ttl);
+        let local = m
+            .plans
+            .iter()
+            .filter(|p| matches!(p, Some(Plan::Local(_))))
+            .count();
+        assert_eq!(local, n + 2);
+        let mut scan = m.clone();
+        scan.dispatch = None;
+        let store = Store::in_memory(StoreOptions::default());
+        update(
+            &store,
+            "PREFIX ex: <http://ex.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA { ex:n5 a ex:C5 ; ex:p5 ex:v . ex:m ex:r ex:n5 . ex:n3 a ex:C3 , ex:D ; ex:unread ex:D .
+               ex:D rdfs:subClassOf ex:C9 }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let snap = store.snapshot();
+        let (data, _) = DataGraph::new(snap.clone(), None, &[], &[], &s).unwrap();
+        let tuning = Tuning::default();
+        let run = |m: &Model, change: [Id; 3]| {
+            take_groups_visited();
+            let a = m
+                .affected(&snap, [Some(&data), None], &[change], &tuning, &[])
+                .unwrap()
+                .unwrap();
+            (a, take_groups_visited())
+        };
+        let shape = |iri: &str| {
+            let node = Term::NamedNode(NamedNode::new(iri).unwrap());
+            s.shapes.iter().position(|x| x.node == node).unwrap()
+        };
+        // one predicate: the shape that reads it at the focus node, and the shape that
+        // reads it one step away (ex:R over ex:r)
+        let change = ids(&snap, ["n5", "p5", "v"]);
+        let (a, visited) = run(&m, change);
+        assert_eq!(visited, 2);
+        let (b, all) = run(&scan, change);
+        assert!(all >= 2);
+        assert_eq!(a, b);
+        assert_eq!(a[shape("http://ex.org/S5")], Some(vec![change[0]]));
+        assert_eq!(
+            a[shape("http://ex.org/R")],
+            Some(vec![ids(&snap, ["m", "r", "n5"])[0]])
+        );
+        // one type: ex:D is below ex:C9 (and itself), so S9's class target and ex:K's
+        // own rdf:type read; S3, which n3 is also a target of, is not reached
+        let change = ids(
+            &snap,
+            ["n3", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "D"],
+        );
+        let (a, visited) = run(&m, change);
+        assert_eq!(visited, 2);
+        let n3 = Some(vec![change[0]]);
+        assert_eq!(a[shape("http://ex.org/S9")], n3);
+        assert_eq!(a[shape("http://ex.org/K")], n3);
+        assert_eq!(a[shape("http://ex.org/S3")], Some(vec![]));
+        let (b, all) = run(&scan, change);
+        assert_eq!(all, n + 1);
+        // the scan reaches a superset, which validates to the same results
+        for (x, y) in a.iter().zip(&b) {
+            let (x, y) = (x.as_deref().unwrap_or(&[]), y.as_deref().unwrap_or(&[]));
+            assert!(x.iter().all(|i| y.contains(i)));
+        }
+        // the predicate skip decodes the changed predicates only
+        let preds: FxHashSet<Id> = [change[1]].into_iter().collect();
+        assert!(m.reads_any(&snap, &preds));
+        let unread: FxHashSet<Id> = [ids(&snap, ["n3", "unread", "D"])[1]].into_iter().collect();
+        assert!(!m.reads_any(&snap, &unread));
+        assert!(!scan.reads_any(&snap, &unread));
+    }
+
+    /// 2,000 shapes that all target one class and read one predicate at the focus
+    /// node, and a write of 2,000 such triples: the class table holds each group once,
+    /// and the focus budget stops the write inside the first shape, after reading one
+    /// node past it, rather than after pairing every shape with every changed node.
+    #[test]
+    fn the_focus_budget_stops_before_the_cross_product() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let n = 2000;
+        let mut ttl = String::new();
+        for i in 0..n {
+            ttl.push_str(&format!(
+                "ex:S{i} a sh:NodeShape ; sh:targetClass ex:C , ex:C ;
+                   sh:property [ sh:path ex:p ; sh:minCount 1 ] .\n"
+            ));
+        }
+        let (s, m) = model(&ttl);
+        let d = m.dispatch.as_ref().unwrap();
+        assert_eq!(d.class_groups.len(), 1);
+        assert_eq!(d.class_groups[0].len(), n);
+        assert!(d.shape_classes.iter().flatten().all(|cs| cs == &[0]));
+        let store = Store::in_memory(StoreOptions::default());
+        let mut data = String::from("PREFIX ex: <http://ex.org/> INSERT DATA {");
+        for j in 0..n {
+            data.push_str(&format!(" ex:n{j} a ex:C ; ex:p ex:v ."));
+        }
+        data.push_str(" }");
+        update(&store, &data, &QueryOptions::default()).unwrap();
+        let snap = store.snapshot();
+        let (graph, _) = DataGraph::new(snap.clone(), None, &[], &[], &s).unwrap();
+        let p = ids(&snap, ["n0", "p", "v"])[1];
+        let ty = ids(
+            &snap,
+            ["n0", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "C"],
+        );
+        let preds: Vec<[Id; 3]> = (0..n)
+            .map(|j| ids(&snap, [format!("n{j}").as_str(), "p", "v"]))
+            .collect();
+        let types: Vec<[Id; 3]> = preds.iter().map(|c| [c[0], ty[1], ty[2]]).collect();
+        assert!(preds.iter().all(|c| c[1] == p));
+        let tight = Tuning {
+            max_focus: 100,
+            ..Tuning::default()
+        };
+        for (m, changes) in [(&m, &preds), (&m, &types)] {
+            let mut scan = m.clone();
+            scan.dispatch = None;
+            for m in [m, &scan] {
+                take_nodes_read();
+                take_groups_visited();
+                let r = m
+                    .affected(&snap, [Some(&graph), None], changes, &tight, &[])
+                    .unwrap();
+                assert_eq!(r, Err(Fallback::Budget));
+                assert_eq!(take_nodes_read(), tight.max_focus + 1);
+                assert_eq!(take_groups_visited(), 1);
+                // the share of a shape's focus nodes stops it the same way
+                let share = Tuning {
+                    share_floor: 10,
+                    ..Tuning::default()
+                };
+                let last = vec![Some(n); m.plans.len()];
+                let r = m
+                    .affected(&snap, [Some(&graph), None], changes, &share, &last)
+                    .unwrap();
+                assert_eq!(r, Err(Fallback::Budget));
+                let limit = (n as f64 * share.max_share) as usize;
+                assert_eq!(take_nodes_read(), limit + 1);
+            }
+        }
+    }
+
+    /// A class with more direct superclasses than the visit limit: the scan of its
+    /// superclasses stops at the first one past the limit, and the type change reaches
+    /// every class target.
+    #[test]
+    fn superclass_scans_stop_at_the_visit_limit() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let (s, m) = model(
+            "ex:A a sh:NodeShape ; sh:targetClass ex:Top ;
+               sh:property [ sh:path ex:p ; sh:minCount 1 ] .
+             ex:B a sh:NodeShape ; sh:targetClass ex:Other ;
+               sh:property [ sh:path ex:q ; sh:minCount 1 ] .",
+        );
+        let store = Store::in_memory(StoreOptions::default());
+        let mut data = String::from(
+            "PREFIX ex: <http://ex.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA { ex:x a ex:Wide . ex:Wide rdfs:subClassOf ex:Top .",
+        );
+        for j in 0..1000 {
+            data.push_str(&format!(" ex:Wide rdfs:subClassOf ex:Sup{j} ."));
+        }
+        data.push_str(" }");
+        update(&store, &data, &QueryOptions::default()).unwrap();
+        let snap = store.snapshot();
+        let (graph, _) = DataGraph::new(snap.clone(), None, &[], &[], &s).unwrap();
+        let change = ids(
+            &snap,
+            [
+                "x",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "Wide",
+            ],
+        );
+        let wide = change[2];
+        let small = Tuning {
+            max_visit: 10,
+            ..Tuning::default()
+        };
+        crate::data::take_rows_streamed();
+        assert_eq!(
+            superclasses([Some(&graph), None], wide, small.max_visit).unwrap(),
+            None
+        );
+        // the class and its first ten superclasses pass the limit of ten classes: the
+        // scan stops at its tenth row, not after its 1,001
+        assert_eq!(crate::data::take_rows_streamed(), small.max_visit);
+        let all = superclasses([Some(&graph), None], wide, 2000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(all.len(), 1002);
+        // past the limit the change reaches both class targets, conservatively
+        let a = m
+            .affected(&snap, [Some(&graph), None], &[change], &small, &[])
+            .unwrap()
+            .unwrap();
+        let shape = |iri: &str| {
+            let node = Term::NamedNode(NamedNode::new(iri).unwrap());
+            s.shapes.iter().position(|x| x.node == node).unwrap()
+        };
+        assert_eq!(a[shape("http://ex.org/A")], Some(vec![change[0]]));
+        assert_eq!(a[shape("http://ex.org/B")], Some(vec![change[0]]));
+        // within it, only the class target above ex:Wide
+        let a = m
+            .affected(
+                &snap,
+                [Some(&graph), None],
+                &[change],
+                &Tuning::default(),
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(a[shape("http://ex.org/A")], Some(vec![change[0]]));
+        assert_eq!(a[shape("http://ex.org/B")], Some(vec![]));
+    }
+
+    /// Many class targets, one changed type with too many superclasses to look up, and
+    /// many unrelated changed types: only the overflowing type's subject reaches every
+    /// class target, once per shape, and the types that were looked up still reach
+    /// their own targets alone.
+    #[test]
+    fn superclass_overflow_reaches_every_target_with_its_own_subjects_only() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let n = 300;
+        let mut ttl = String::new();
+        for i in 0..n {
+            ttl.push_str(&format!(
+                "ex:S{i} a sh:NodeShape ; sh:targetClass ex:C{i} ;
+                   sh:property [ sh:path ex:p{i} ; sh:minCount 1 ] .\n"
+            ));
+        }
+        let (s, m) = model(&ttl);
+        let store = Store::in_memory(StoreOptions::default());
+        let mut data = String::from(
+            "PREFIX ex: <http://ex.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA { ex:x a ex:Wide . ex:y a ex:Sub . ex:Sub rdfs:subClassOf ex:C7 .
+               ex:n3 a ex:C3 .",
+        );
+        for j in 0..20 {
+            data.push_str(&format!(" ex:Wide rdfs:subClassOf ex:Sup{j} ."));
+        }
+        for j in 0..n {
+            data.push_str(&format!(" ex:u{j} a ex:U{j} ."));
+        }
+        data.push_str(" }");
+        update(&store, &data, &QueryOptions::default()).unwrap();
+        let snap = store.snapshot();
+        let (graph, _) = DataGraph::new(snap.clone(), None, &[], &[], &s).unwrap();
+        let ty = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        let mut changes = vec![
+            ids(&snap, ["x", ty, "Wide"]),
+            ids(&snap, ["y", ty, "Sub"]),
+            ids(&snap, ["n3", ty, "C3"]),
+        ];
+        for j in 0..n {
+            changes.push(ids(
+                &snap,
+                [format!("u{j}").as_str(), ty, format!("U{j}").as_str()],
+            ));
+        }
+        let [x, y, n3] = [changes[0][0], changes[1][0], changes[2][0]];
+        let shape = |i: usize| {
+            let node = Term::NamedNode(NamedNode::new(format!("http://ex.org/S{i}")).unwrap());
+            s.shapes.iter().position(|x| x.node == node).unwrap()
+        };
+        let small = Tuning {
+            max_visit: 10,
+            ..Tuning::default()
+        };
+        take_nodes_read();
+        take_groups_visited();
+        let a = m
+            .affected(&snap, [Some(&graph), None], &changes, &small, &[])
+            .unwrap()
+            .unwrap();
+        // one read of x per class target, and one of each looked-up subject: not every
+        // changed type for every shape
+        assert_eq!(take_groups_visited(), n);
+        assert_eq!(take_nodes_read(), n + 2);
+        for i in 0..n {
+            let mut want = vec![x];
+            match i {
+                3 => want.push(n3),
+                7 => want.push(y),
+                _ => {}
+            }
+            want.sort_unstable();
+            assert_eq!(a[shape(i)], Some(want), "S{i}");
+        }
+        // within the limit ex:Wide reaches no target, and the result above is the
+        // precise one with x added to every class target
+        let precise = m
+            .affected(
+                &snap,
+                [Some(&graph), None],
+                &changes,
+                &Tuning::default(),
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        for i in 0..n {
+            let want = match i {
+                3 => vec![n3],
+                7 => vec![y],
+                _ => vec![],
+            };
+            assert_eq!(precise[shape(i)], Some(want), "S{i}");
+        }
+        // and both are within what checking every group against every change finds,
+        // which pairs every shape with every changed type and so needs a focus budget
+        // past the default one
+        let mut scan = m.clone();
+        scan.dispatch = None;
+        let unbounded = Tuning {
+            max_focus: usize::MAX,
+            ..small
+        };
+        take_nodes_read();
+        let all = scan
+            .affected(&snap, [Some(&graph), None], &changes, &unbounded, &[])
+            .unwrap()
+            .unwrap();
+        assert!(take_nodes_read() >= n * (n + 3));
+        for (x, y) in a.iter().zip(&all) {
+            let (x, y) = (x.as_deref().unwrap_or(&[]), y.as_deref().unwrap_or(&[]));
+            assert!(x.iter().all(|i| y.contains(i)));
+        }
+    }
+
+    /// The changed predicates no group reads, or reads on one side only, get no bucket
+    /// for the side no group reads.
+    #[test]
+    fn unread_predicates_get_no_buckets() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let (_s, m) = model(
+            "ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+               sh:property [ sh:path ex:p ; sh:minCount 1 ] ;
+               sh:property [ sh:path [ sh:inversePath ex:b ] ; sh:minCount 1 ] .",
+        );
+        let store = Store::in_memory(StoreOptions::default());
+        update(
+            &store,
+            "PREFIX ex: <http://ex.org/>
+             INSERT DATA { ex:a ex:p ex:v ; ex:unread ex:v ; ex:q ex:z . ex:v ex:b ex:a }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let snap = store.snapshot();
+        let changes = [
+            ids(&snap, ["a", "p", "v"]),
+            ids(&snap, ["v", "b", "a"]),
+            ids(&snap, ["a", "unread", "v"]),
+            ids(&snap, ["a", "q", "z"]),
+        ];
+        let keys = |m: &FxHashMap<NamedNode, Vec<Id>>| {
+            let mut k: Vec<String> = m.keys().map(|n| n.as_str().to_string()).collect();
+            k.sort();
+            k
+        };
+        let d = m.dispatch.as_ref().unwrap();
+        let c = Changed::new(&snap, &changes, Some(d), [None, None], 100).unwrap();
+        assert_eq!(keys(&c.subjects), ["http://ex.org/p"]);
+        assert_eq!(keys(&c.objects), ["http://ex.org/b"]);
+        assert!(c.types.is_empty() && c.class_types.is_empty() && c.overflow.is_empty());
+        // without a dispatch index every group is visited, so every bucket is kept
+        let c = Changed::new(&snap, &changes, None, [None, None], 100).unwrap();
+        assert_eq!(c.subjects.len(), 4);
+        assert_eq!(c.objects.len(), 4);
+    }
+
+    /// A changed hub with 5,000 reverse readers and a focus budget of ten: the reverse
+    /// walk stops at the eleventh reader, inside the index scan, rather than reading
+    /// every reader the visit limit allows before the focus budget is checked.
+    #[test]
+    fn the_focus_budget_stops_reverse_walks_inside_the_scan() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let (s, m) = model(
+            "ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:link ;
+               sh:property [ sh:path ( ex:link ex:value ) ; sh:maxCount 1 ] .",
+        );
+        let n = 5000;
+        let store = Store::in_memory(StoreOptions::default());
+        let mut data =
+            String::from("PREFIX ex: <http://ex.org/> INSERT DATA { ex:hub ex:value ex:v .");
+        for i in 0..n {
+            data.push_str(&format!(" ex:s{i} ex:link ex:hub ."));
+        }
+        data.push_str(" }");
+        update(&store, &data, &QueryOptions::default()).unwrap();
+        let snap = store.snapshot();
+        let (graph, _) = DataGraph::new(snap.clone(), None, &[], &[], &s).unwrap();
+        let change = ids(&snap, ["hub", "value", "v"]);
+        let tight = Tuning {
+            max_focus: 10,
+            max_visit: n,
+            ..Tuning::default()
+        };
+        crate::data::take_rows_streamed();
+        let r = m
+            .affected(&snap, [Some(&graph), None], &[change], &tight, &[])
+            .unwrap();
+        assert_eq!(r, Err(Fallback::Budget));
+        assert_eq!(crate::data::take_rows_streamed(), tight.max_focus + 1);
+        // with room for every reader, the walk reads each once and finds them all
+        let wide = Tuning {
+            max_visit: n,
+            ..Tuning::default()
+        };
+        let a = m
+            .affected(&snap, [Some(&graph), None], &[change], &wide, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(crate::data::take_rows_streamed(), n);
+        let node = Term::NamedNode(NamedNode::new("http://ex.org/S").unwrap());
+        let si = s.shapes.iter().position(|x| x.node == node).unwrap();
+        assert_eq!(a[si].as_ref().map(Vec::len), Some(n));
+    }
+
+    /// An analysis under admission control builds no dispatch index, so it copies no
+    /// class IRI for one.
+    #[test]
+    fn controlled_analysis_keeps_no_class_table() {
+        let s = Shapes::parse(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> .
+             ex:S a sh:NodeShape ; sh:targetClass ex:C ;
+               sh:property [ sh:path ex:p ; sh:minCount 1 ] .",
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let mut ok = || Ok::<(), Fallback>(());
+        let m = Model::new_controlled(&s, Some(&mut ok));
+        assert!(m.dispatch.is_none());
+        assert!(
+            m.plans
+                .iter()
+                .flatten()
+                .all(|p| matches!(p, Plan::Local(_)))
+        );
+        assert!(Model::new(&s).dispatch.is_some());
     }
 
     #[test]

@@ -292,6 +292,136 @@ impl CPath {
         Ok(out)
     }
 
+    /// The distinct value nodes reachable from `node`, or `None` as soon as there are
+    /// more than `limit` of them. The predicate steps stream their index scans and the
+    /// last step of a sequence emits as it scans, so a node with many incoming or
+    /// outgoing edges stops the walk once the limit is passed instead of reading every
+    /// edge first. The steps before the last one of a sequence are still collected.
+    #[cfg(test)]
+    pub fn eval_bounded(
+        &self,
+        data: &DataGraph,
+        node: Id,
+        limit: usize,
+    ) -> anyhow::Result<Option<Vec<Id>>> {
+        let mut out = Vec::new();
+        let n = self.stream_bounded(data, node, limit, &mut |v| {
+            out.push(v);
+            true
+        })?;
+        Ok(n.map(|_| out))
+    }
+
+    /// Stream the distinct value nodes reachable from `node` to `f` as the walk finds
+    /// them, and `f` returns `false` to stop the walk. Returns how many there were, or
+    /// `None` when `f` stopped the walk or there were more than `limit` of them. The
+    /// predicate steps stream their index scans and the last step of a sequence emits
+    /// as it scans, so the edges after the stopping value are not read. The steps
+    /// before the last one of a sequence are still collected.
+    pub fn stream_bounded(
+        &self,
+        data: &DataGraph,
+        node: Id,
+        limit: usize,
+        f: &mut dyn FnMut(Id) -> bool,
+    ) -> anyhow::Result<Option<usize>> {
+        let mut seen = FxHashSet::default();
+        let done = self.walk(data, node, false, &mut |v| {
+            !seen.insert(v) || (seen.len() <= limit && f(v))
+        })?;
+        Ok(done.then_some(seen.len()))
+    }
+
+    /// Stream the value nodes reachable from `node` to `emit`, which returns `false` to
+    /// stop the walk. Returns `false` when stopped. Values may repeat.
+    fn walk(
+        &self,
+        data: &DataGraph,
+        node: Id,
+        inverse: bool,
+        emit: &mut dyn FnMut(Id) -> bool,
+    ) -> anyhow::Result<bool> {
+        match self {
+            CPath::Pred(p) => {
+                let mut go = true;
+                let f = |v| {
+                    go = emit(v);
+                    go
+                };
+                if inverse {
+                    data.stream_subjects(*p, node, f)?;
+                } else {
+                    data.stream_objects(node, *p, f)?;
+                }
+                Ok(go)
+            }
+            CPath::Inverse(x) => x.walk(data, node, !inverse, emit),
+            CPath::Alt(xs) => {
+                for x in xs {
+                    if !x.walk(data, node, inverse, emit)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            CPath::Seq(xs) => {
+                let order: Vec<&CPath> = if inverse {
+                    xs.iter().rev().collect()
+                } else {
+                    xs.iter().collect()
+                };
+                let Some((last, init)) = order.split_last() else {
+                    return Ok(emit(node));
+                };
+                let mut cur = vec![node];
+                for x in init {
+                    let mut next = Vec::new();
+                    let mut seen = FxHashSet::default();
+                    for n in cur {
+                        x.walk(data, n, inverse, &mut |v| {
+                            if seen.insert(v) {
+                                next.push(v);
+                            }
+                            true
+                        })?;
+                    }
+                    cur = next;
+                }
+                for n in cur {
+                    if !last.walk(data, n, inverse, emit)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            CPath::ZeroOrOne(x) => Ok(emit(node) && x.walk(data, node, inverse, emit)?),
+            CPath::ZeroOrMore(x) | CPath::OneOrMore(x) => {
+                let zero = matches!(self, CPath::ZeroOrMore(_));
+                let mut seen = FxHashSet::default();
+                if zero {
+                    seen.insert(node);
+                    if !emit(node) {
+                        return Ok(false);
+                    }
+                }
+                let mut frontier = vec![node];
+                while let Some(n) = frontier.pop() {
+                    let go = x.walk(data, n, inverse, &mut |v| {
+                        if seen.insert(v) {
+                            frontier.push(v);
+                            return emit(v);
+                        }
+                        true
+                    })?;
+                    if !go {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
     fn eval_into(
         &self,
         data: &DataGraph,
@@ -2942,5 +3072,128 @@ mod cache_tests {
                 "directed cycle overshot linear edge reads: {reads} reads for 101 nodes"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_walk_tests {
+    use super::*;
+    use crate::shapes::Shapes;
+    use oxrdf::NamedNode;
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+
+    const EX: &str = "http://ex.org/";
+
+    fn graph(ttl: &str) -> (Store, DataGraph) {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                format!("@prefix ex: <{EX}> .\n{ttl}").into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let shapes = Shapes::parse("", RdfFormat::Turtle, None).unwrap();
+        let (data, _) = DataGraph::new(store.snapshot(), None, &[], &[], &shapes).unwrap();
+        (store, data)
+    }
+
+    fn pred(local: &str) -> PropertyPath {
+        PropertyPath::Predicate(NamedNode::new(format!("{EX}{local}")).unwrap())
+    }
+
+    fn compile(data: &DataGraph, p: &PropertyPath) -> CPath {
+        CPath::compile(p, &mut |n| {
+            data.snap
+                .lookup_iri(n.as_str())
+                .unwrap_or(Id::local(u64::MAX >> 8))
+        })
+    }
+
+    fn id(data: &DataGraph, local: &str) -> Id {
+        data.snap.lookup_iri(&format!("{EX}{local}")).unwrap()
+    }
+
+    /// Within its limit the bounded walk finds what the unbounded evaluation finds, for
+    /// every path form; past it, `None`.
+    #[test]
+    fn bounded_walk_equals_eval_within_the_limit() {
+        let (_s, data) = graph(
+            "ex:a ex:p ex:b , ex:c . ex:b ex:p ex:d . ex:c ex:q ex:d . ex:d ex:p ex:a .
+             ex:x ex:p ex:b . ex:y ex:q ex:c . ex:d ex:r ex:e .",
+        );
+        use PropertyPath as P;
+        let paths = [
+            pred("p"),
+            P::Inverse(Box::new(pred("p"))),
+            P::Sequence(vec![pred("p"), pred("p")]),
+            P::Inverse(Box::new(P::Sequence(vec![pred("p"), pred("q")]))),
+            P::Sequence(vec![]),
+            P::Alternative(vec![pred("p"), pred("q"), pred("r")]),
+            P::ZeroOrMore(Box::new(pred("p"))),
+            P::OneOrMore(Box::new(P::Alternative(vec![pred("p"), pred("q")]))),
+            P::Inverse(Box::new(P::OneOrMore(Box::new(pred("p"))))),
+            P::ZeroOrOne(Box::new(P::Inverse(Box::new(pred("q"))))),
+            P::Sequence(vec![P::ZeroOrMore(Box::new(pred("p"))), pred("r")]),
+            pred("missing"),
+        ];
+        for p in &paths {
+            let c = compile(&data, p);
+            for start in ["a", "b", "c", "d", "x"] {
+                let node = id(&data, start);
+                let mut full = c.eval(&data, node).unwrap();
+                full.sort_unstable();
+                let mut bounded = c.eval_bounded(&data, node, full.len()).unwrap().unwrap();
+                bounded.sort_unstable();
+                assert_eq!(bounded, full, "{} from {start}", p.to_sparql());
+                if !full.is_empty() {
+                    assert_eq!(
+                        c.eval_bounded(&data, node, full.len() - 1).unwrap(),
+                        None,
+                        "{} from {start}",
+                        p.to_sparql()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A reverse star stops at the first value past the limit: the scan of the hub's
+    /// incoming edges streams, and its remaining edges are not read.
+    #[test]
+    fn reverse_star_stops_inside_the_scan() {
+        let n = 5000;
+        let mut ttl = String::new();
+        for i in 0..n {
+            ttl.push_str(&format!("ex:s{i} ex:link ex:hub .\n"));
+        }
+        let (_s, data) = graph(&ttl);
+        let hub = id(&data, "hub");
+        let star = compile(
+            &data,
+            &PropertyPath::Inverse(Box::new(PropertyPath::Sequence(vec![pred("link")]))),
+        );
+        crate::data::take_rows_streamed();
+        let mut seen = 0usize;
+        let done = star
+            .walk(&data, hub, false, &mut |_| {
+                seen += 1;
+                seen <= 10
+            })
+            .unwrap();
+        assert!(!done);
+        assert_eq!(seen, 11, "the walk stops at the first value past the limit");
+        // the rows the index scan read, not the values the walk passed on: a walk that
+        // collected the hub's edges before emitting would read all of them
+        assert_eq!(
+            crate::data::take_rows_streamed(),
+            11,
+            "the scan stops at the first row past the limit"
+        );
+        assert_eq!(star.eval_bounded(&data, hub, 10).unwrap(), None);
+        assert_eq!(crate::data::take_rows_streamed(), 11);
+        assert_eq!(star.eval_bounded(&data, hub, n).unwrap().unwrap().len(), n);
+        assert_eq!(crate::data::take_rows_streamed(), n);
     }
 }
