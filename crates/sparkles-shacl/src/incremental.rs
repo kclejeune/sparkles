@@ -282,7 +282,8 @@ impl<'a> Changed<'a> {
         dispatch: Option<&Dispatch>,
         states: [Option<&DataGraph>; 2],
         max_visit: usize,
-    ) -> anyhow::Result<Changed<'a>> {
+        deadline: Option<std::time::Instant>,
+    ) -> anyhow::Result<Result<Changed<'a>, Fallback>> {
         // per distinct predicate: the sides some group reads, decided once. Without a
         // dispatch index every group is visited, so every side is kept.
         let mut buckets: FxHashMap<Id, Option<Bucket>> = FxHashMap::default();
@@ -344,39 +345,45 @@ impl<'a> Changed<'a> {
         let mut class_types: FxHashMap<usize, Vec<Id>> = FxHashMap::default();
         let mut overflow = Vec::new();
         if let Some(d) = classes {
-            // the entries of `class_types` are bounded like the reverse walks; a class
-            // past either limit adds its subjects to the shared overflow bucket instead
+            // Each class's closure and the routing table are bounded by `max_visit`; a
+            // separate write-wide scan budget caps total superclass rows read across all
+            // changed types so many wide types cannot multiply scan work.
             let mut entries = 0usize;
+            let mut scan_budget = max_visit.saturating_mul(8);
             for (&o, xs) in &types {
-                let found = superclasses(states, o, max_visit)?.map(|cs| {
-                    cs.into_iter()
-                        .filter_map(|c| match view.term(c) {
-                            Some(Term::NamedNode(n)) => d.class_index.get(&n).copied(),
-                            _ => None,
-                        })
-                        .collect::<Vec<usize>>()
-                });
-                match found {
-                    Some(cis) if entries + cis.len() <= max_visit => {
-                        entries += cis.len();
-                        for ci in cis {
-                            class_types.entry(ci).or_default().push(o);
+                match superclasses(states, o, max_visit, &mut scan_budget, deadline)? {
+                    SuperScan::Found(cs) => {
+                        let cis: Vec<usize> = cs
+                            .into_iter()
+                            .filter_map(|c| match view.term(c) {
+                                Some(Term::NamedNode(n)) => d.class_index.get(&n).copied(),
+                                _ => None,
+                            })
+                            .collect();
+                        if entries + cis.len() <= max_visit {
+                            entries += cis.len();
+                            for ci in cis {
+                                class_types.entry(ci).or_default().push(o);
+                            }
+                        } else {
+                            overflow.extend_from_slice(xs);
                         }
                     }
-                    _ => overflow.extend_from_slice(xs),
+                    SuperScan::Overflow => overflow.extend_from_slice(xs),
+                    SuperScan::Budget => return Ok(Err(Fallback::Budget)),
                 }
             }
             overflow.sort_unstable();
             overflow.dedup();
         }
-        Ok(Changed {
+        Ok(Ok(Changed {
             changes,
             subjects,
             objects,
             types,
             class_types,
             overflow,
-        })
+        }))
     }
 
     /// The groups of `d` some change reaches, in shape and group order. Their number is
@@ -1289,9 +1296,13 @@ impl Model {
         changes: &[[Id; 3]],
         tuning: &Tuning,
         last_focus: &[Option<usize>],
+        deadline: Option<std::time::Instant>,
     ) -> anyhow::Result<Result<Vec<Option<Vec<Id>>>, Fallback>> {
         let d = self.dispatch.as_ref();
-        let changed = Changed::new(view, changes, d, states, tuning.max_visit)?;
+        let changed = match Changed::new(view, changes, d, states, tuning.max_visit, deadline)? {
+            Ok(c) => c,
+            Err(f) => return Ok(Err(f)),
+        };
         // the groups to visit: those the index reaches, or every group
         let reached: Box<dyn Iterator<Item = GroupRef>> = match d {
             Some(d) => Box::new(changed.reached(d).into_iter()),
@@ -1397,13 +1408,21 @@ impl Model {
 
 /// `class` and its superclasses (`rdfs:subClassOf*` in the data graph) in either
 /// state; `None` past `max` of them. Each class's superclasses are streamed from the
+enum SuperScan {
+    Found(FxHashSet<Id>),
+    Overflow,
+    Budget,
+}
+
 /// index, so a class with more direct superclasses than `max` stops the scan at the
-/// first one past it.
+/// first one past it, and `scan_budget` caps total rows scanned across the whole write.
 fn superclasses(
     states: [Option<&DataGraph>; 2],
     class: Id,
     max: usize,
-) -> anyhow::Result<Option<FxHashSet<Id>>> {
+    scan_budget: &mut usize,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<SuperScan> {
     let mut all = FxHashSet::default();
     all.insert(class);
     for data in states.iter().flatten() {
@@ -1411,8 +1430,24 @@ fn superclasses(
         seen.insert(class);
         let mut stack = vec![class];
         while let Some(c) = stack.pop() {
+            crate::data::check_deadline(deadline)?;
             let mut over = false;
+            let mut budget_hit = false;
+            let mut timed_out: Option<anyhow::Error> = None;
+            let mut rows = 0usize;
             data.stream_objects(c, data.sub_class_of, |sup| {
+                rows += 1;
+                if rows.is_multiple_of(256)
+                    && let Err(e) = crate::data::check_deadline(deadline)
+                {
+                    timed_out = Some(e.into());
+                    return false;
+                }
+                if *scan_budget == 0 {
+                    budget_hit = true;
+                    return false;
+                }
+                *scan_budget -= 1;
                 if seen.insert(sup) {
                     all.insert(sup);
                     stack.push(sup);
@@ -1423,12 +1458,18 @@ fn superclasses(
                 }
                 true
             })?;
+            if let Some(e) = timed_out {
+                return Err(e);
+            }
+            if budget_hit {
+                return Ok(SuperScan::Budget);
+            }
             if over {
-                return Ok(None);
+                return Ok(SuperScan::Overflow);
             }
         }
     }
-    Ok(Some(all))
+    Ok(SuperScan::Found(all))
 }
 
 #[cfg(test)]
@@ -1690,7 +1731,7 @@ mod tests {
         let run = |m: &Model, change: [Id; 3]| {
             take_groups_visited();
             let a = m
-                .affected(&snap, [Some(&data), None], &[change], &tuning, &[])
+                .affected(&snap, [Some(&data), None], &[change], &tuning, &[], None)
                 .unwrap()
                 .unwrap();
             (a, take_groups_visited())
@@ -1790,7 +1831,7 @@ mod tests {
                 take_nodes_read();
                 take_groups_visited();
                 let r = m
-                    .affected(&snap, [Some(&graph), None], changes, &tight, &[])
+                    .affected(&snap, [Some(&graph), None], changes, &tight, &[], None)
                     .unwrap();
                 assert_eq!(r, Err(Fallback::Budget));
                 assert_eq!(take_nodes_read(), tight.max_focus + 1);
@@ -1802,7 +1843,7 @@ mod tests {
                 };
                 let last = vec![Some(n); m.plans.len()];
                 let r = m
-                    .affected(&snap, [Some(&graph), None], changes, &share, &last)
+                    .affected(&snap, [Some(&graph), None], changes, &share, &last, None)
                     .unwrap();
                 assert_eq!(r, Err(Fallback::Budget));
                 let limit = (n as f64 * share.max_share) as usize;
@@ -1850,20 +1891,31 @@ mod tests {
             ..Tuning::default()
         };
         crate::data::take_rows_streamed();
-        assert_eq!(
-            superclasses([Some(&graph), None], wide, small.max_visit).unwrap(),
-            None
-        );
+        let mut budget = small.max_visit * 8;
+        assert!(matches!(
+            superclasses(
+                [Some(&graph), None],
+                wide,
+                small.max_visit,
+                &mut budget,
+                None
+            )
+            .unwrap(),
+            SuperScan::Overflow
+        ));
         // the class and its first ten superclasses pass the limit of ten classes: the
         // scan stops at its tenth row, not after its 1,001
         assert_eq!(crate::data::take_rows_streamed(), small.max_visit);
-        let all = superclasses([Some(&graph), None], wide, 2000)
-            .unwrap()
-            .unwrap();
+        let mut big_budget = 20_000;
+        let SuperScan::Found(all) =
+            superclasses([Some(&graph), None], wide, 2000, &mut big_budget, None).unwrap()
+        else {
+            panic!("expected full superclass closure within budget");
+        };
         assert_eq!(all.len(), 1002);
         // past the limit the change reaches both class targets, conservatively
         let a = m
-            .affected(&snap, [Some(&graph), None], &[change], &small, &[])
+            .affected(&snap, [Some(&graph), None], &[change], &small, &[], None)
             .unwrap()
             .unwrap();
         let shape = |iri: &str| {
@@ -1880,6 +1932,7 @@ mod tests {
                 &[change],
                 &Tuning::default(),
                 &[],
+                None,
             )
             .unwrap()
             .unwrap();
@@ -1907,11 +1960,13 @@ mod tests {
         let store = Store::in_memory(StoreOptions::default());
         let mut data = String::from(
             "PREFIX ex: <http://ex.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-             INSERT DATA { ex:x a ex:Wide . ex:y a ex:Sub . ex:Sub rdfs:subClassOf ex:C7 .
+             INSERT DATA { ex:x a ex:Wide, ex:Wide2 . ex:y a ex:Sub . ex:Sub rdfs:subClassOf ex:C7 .
                ex:n3 a ex:C3 .",
         );
         for j in 0..20 {
-            data.push_str(&format!(" ex:Wide rdfs:subClassOf ex:Sup{j} ."));
+            data.push_str(&format!(
+                " ex:Wide rdfs:subClassOf ex:Sup{j} . ex:Wide2 rdfs:subClassOf ex:SupB{j} ."
+            ));
         }
         for j in 0..n {
             data.push_str(&format!(" ex:u{j} a ex:U{j} ."));
@@ -1925,6 +1980,7 @@ mod tests {
             ids(&snap, ["x", ty, "Wide"]),
             ids(&snap, ["y", ty, "Sub"]),
             ids(&snap, ["n3", ty, "C3"]),
+            ids(&snap, ["x", ty, "Wide2"]),
         ];
         for j in 0..n {
             changes.push(ids(
@@ -1944,7 +2000,7 @@ mod tests {
         take_nodes_read();
         take_groups_visited();
         let a = m
-            .affected(&snap, [Some(&graph), None], &changes, &small, &[])
+            .affected(&snap, [Some(&graph), None], &changes, &small, &[], None)
             .unwrap()
             .unwrap();
         // one read of x per class target, and one of each looked-up subject: not every
@@ -1970,6 +2026,7 @@ mod tests {
                 &changes,
                 &Tuning::default(),
                 &[],
+                None,
             )
             .unwrap()
             .unwrap();
@@ -1992,7 +2049,7 @@ mod tests {
         };
         take_nodes_read();
         let all = scan
-            .affected(&snap, [Some(&graph), None], &changes, &unbounded, &[])
+            .affected(&snap, [Some(&graph), None], &changes, &unbounded, &[], None)
             .unwrap()
             .unwrap();
         assert!(take_nodes_read() >= n * (n + 3));
@@ -2034,12 +2091,16 @@ mod tests {
             k
         };
         let d = m.dispatch.as_ref().unwrap();
-        let c = Changed::new(&snap, &changes, Some(d), [None, None], 100).unwrap();
+        let c = Changed::new(&snap, &changes, Some(d), [None, None], 100, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(keys(&c.subjects), ["http://ex.org/p"]);
         assert_eq!(keys(&c.objects), ["http://ex.org/b"]);
         assert!(c.types.is_empty() && c.class_types.is_empty() && c.overflow.is_empty());
         // without a dispatch index every group is visited, so every bucket is kept
-        let c = Changed::new(&snap, &changes, None, [None, None], 100).unwrap();
+        let c = Changed::new(&snap, &changes, None, [None, None], 100, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(c.subjects.len(), 4);
         assert_eq!(c.objects.len(), 4);
     }
@@ -2074,7 +2135,7 @@ mod tests {
         };
         crate::data::take_rows_streamed();
         let r = m
-            .affected(&snap, [Some(&graph), None], &[change], &tight, &[])
+            .affected(&snap, [Some(&graph), None], &[change], &tight, &[], None)
             .unwrap();
         assert_eq!(r, Err(Fallback::Budget));
         assert_eq!(crate::data::take_rows_streamed(), tight.max_focus + 1);
@@ -2084,7 +2145,7 @@ mod tests {
             ..Tuning::default()
         };
         let a = m
-            .affected(&snap, [Some(&graph), None], &[change], &wide, &[])
+            .affected(&snap, [Some(&graph), None], &[change], &wide, &[], None)
             .unwrap()
             .unwrap();
         assert_eq!(crate::data::take_rows_streamed(), n);
@@ -2131,5 +2192,54 @@ mod tests {
         assert_eq!(st.len(), 2);
         assert_eq!((st[0].0.len(), st[0].2), (0, Dir::In));
         assert_eq!((st[1].0.len(), st[1].2), (1, Dir::In));
+    }
+
+    /// Many changed types descending from a wide parent hit the write-wide superclass
+    /// scan budget and return `Fallback::Budget` instead of scanning O(types × max_visit).
+    #[test]
+    fn write_wide_superclass_scan_budget_triggers_fallback() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let (s, m) = model(
+            "ex:S a sh:NodeShape ; sh:targetClass ex:C ;
+               sh:property [ sh:path ex:p ; sh:minCount 1 ] .",
+        );
+        let store = Store::in_memory(StoreOptions::default());
+        let mut data = String::from(
+            "PREFIX ex: <http://ex.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA {",
+        );
+        for j in 0..20 {
+            data.push_str(&format!(" ex:Parent rdfs:subClassOf ex:Sup{j} ."));
+        }
+        for i in 0..30 {
+            data.push_str(&format!(
+                " ex:Child{i} rdfs:subClassOf ex:Parent . ex:x{i} a ex:Child{i} ."
+            ));
+        }
+        data.push_str(" }");
+        update(&store, &data, &QueryOptions::default()).unwrap();
+        let snap = store.snapshot();
+        let (graph, _) = DataGraph::new(snap.clone(), None, &[], &[], &s).unwrap();
+        let ty = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        let changes: Vec<[Id; 3]> = (0..30)
+            .map(|i| {
+                ids(
+                    &snap,
+                    [format!("x{i}").as_str(), ty, format!("Child{i}").as_str()],
+                )
+            })
+            .collect();
+        let small = Tuning {
+            max_visit: 10,
+            ..Tuning::default()
+        };
+        crate::data::take_rows_streamed();
+        let r = m
+            .affected(&snap, [Some(&graph), None], &changes, &small, &[], None)
+            .unwrap();
+        assert_eq!(r, Err(Fallback::Budget));
+        // write-wide budget is 8 * max_visit = 80 rows (plus 1 row that detects budget == 0)
+        assert!(crate::data::take_rows_streamed() <= small.max_visit * 8 + 1);
     }
 }

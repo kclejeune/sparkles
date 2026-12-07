@@ -653,6 +653,7 @@ impl ShaclEngine {
                 changes,
                 &tuning,
                 &exact.focus,
+                Some(deadline),
             )
             .map_err(engine_error)?;
         let affected = match affected {
@@ -942,9 +943,9 @@ impl GuardEngine for ShaclEngine {
 /// shapes that read their types validate them. An instance of several changed classes
 /// gets an edge for each: the dispatch reaches the class targets above `s` alone, so an
 /// edge for one changed class does not stand for another. The tuning's `max_visit`
-/// therefore bounds the `(instance, changed class)` pairs rather than the distinct
-/// instances, so the expansion stays bounded however many changed classes an instance
-/// has, and `None` is returned past it.
+/// triggers fallback once too many distinct `(instance, changed class)` pairs have been
+/// emitted (returning `None`); it caps the emitted pairs rather than bounding
+/// `DataGraph::instances()` enumeration.
 fn class_changes(
     view: &Snapshot,
     states: [Option<&State>; 2],
