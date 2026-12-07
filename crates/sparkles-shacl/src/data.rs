@@ -341,6 +341,82 @@ impl DataGraph {
         })
     }
 
+    /// Stream distinct objects of `(s, p, ?)` while charging every raw index row against
+    /// `budget` and polling `check` before graph filtering and deduplication. Returns
+    /// `Ok(true)` if the scan completed or `f` stopped it, or `Ok(false)` if `budget` ran out.
+    pub(crate) fn stream_objects_budgeted(
+        &self,
+        s: Id,
+        p: Id,
+        budget: &mut usize,
+        check: impl Fn() -> sparkles_core::Result<()>,
+        mut f: impl FnMut(Id) -> bool,
+    ) -> sparkles_core::Result<bool> {
+        if matches!(s.tag(), Tag::Local | Tag::Undef) || matches!(p.tag(), Tag::Local | Tag::Undef)
+        {
+            return Ok(true);
+        }
+        let sel = &self.sel;
+        let mut last: Option<Id> = None;
+        let mut budget_hit = false;
+        let mut rows = 0usize;
+        self.snap
+            .scan_checked(Perm::Spo, &[s.0, p.0], &check, |c| {
+                match c {
+                    Chunk::Block(b, st, en) => {
+                        let objs = &b.cols[2][st..en];
+                        let graphs = &b.cols[3][st..en];
+                        for i in 0..objs.len() {
+                            rows += 1;
+                            if rows.is_multiple_of(256) {
+                                check()?;
+                            }
+                            if *budget == 0 {
+                                budget_hit = true;
+                                return Ok(false);
+                            }
+                            *budget -= 1;
+                            if sel.accepts(graphs[i]) {
+                                let id = Id(objs[i]);
+                                if last != Some(id) {
+                                    last = Some(id);
+                                    #[cfg(test)]
+                                    observe_row();
+                                    if !f(id) {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        rows += 1;
+                        if rows.is_multiple_of(256) {
+                            check()?;
+                        }
+                        if *budget == 0 {
+                            budget_hit = true;
+                            return Ok(false);
+                        }
+                        *budget -= 1;
+                        if sel.accepts(k[3]) {
+                            let id = Id(k[2]);
+                            if last != Some(id) {
+                                last = Some(id);
+                                #[cfg(test)]
+                                observe_row();
+                                if !f(id) {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            })?;
+        Ok(!budget_hit)
+    }
+
     /// Stream the distinct subjects of `(?, p, o)` from the index scan; `f` returns
     /// `false` to stop the scan, so the rows after it are not read.
     pub(crate) fn stream_subjects(

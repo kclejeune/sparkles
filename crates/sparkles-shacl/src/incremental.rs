@@ -1406,16 +1406,22 @@ impl Model {
     }
 }
 
-/// `class` and its superclasses (`rdfs:subClassOf*` in the data graph) in either
-/// state; `None` past `max` of them. Each class's superclasses are streamed from the
+/// Outcome of looking up the superclasses of one changed `rdf:type` class.
 enum SuperScan {
+    /// Complete transitive closure of superclasses within the per-class and write-wide limits.
     Found(FxHashSet<Id>),
+    /// This class alone exceeded `max`, so its subjects route to the shared overflow bucket.
     Overflow,
+    /// The write-wide raw-row scan budget ran out, triggering `Fallback::Budget`.
     Budget,
 }
 
-/// index, so a class with more direct superclasses than `max` stops the scan at the
-/// first one past it, and `scan_budget` caps total rows scanned across the whole write.
+/// Look up `class` and its transitive `rdfs:subClassOf` superclasses across `states`.
+///
+/// The scan streams raw index rows before graph filtering and deduplication so every row
+/// read counts against `scan_budget` and polls `deadline`. A class whose distinct
+/// superclass closure exceeds `max` returns `SuperScan::Overflow`, and exhausting
+/// `scan_budget` across the write returns `SuperScan::Budget`.
 fn superclasses(
     states: [Option<&DataGraph>; 2],
     class: Id,
@@ -1425,43 +1431,27 @@ fn superclasses(
 ) -> anyhow::Result<SuperScan> {
     let mut all = FxHashSet::default();
     all.insert(class);
+    let check = || crate::data::check_deadline(deadline);
     for data in states.iter().flatten() {
         let mut seen = FxHashSet::default();
         seen.insert(class);
         let mut stack = vec![class];
         while let Some(c) = stack.pop() {
-            crate::data::check_deadline(deadline)?;
+            check()?;
             let mut over = false;
-            let mut budget_hit = false;
-            let mut timed_out: Option<anyhow::Error> = None;
-            let mut rows = 0usize;
-            data.stream_objects(c, data.sub_class_of, |sup| {
-                rows += 1;
-                if rows.is_multiple_of(256)
-                    && let Err(e) = crate::data::check_deadline(deadline)
-                {
-                    timed_out = Some(e.into());
-                    return false;
-                }
-                if *scan_budget == 0 {
-                    budget_hit = true;
-                    return false;
-                }
-                *scan_budget -= 1;
-                if seen.insert(sup) {
-                    all.insert(sup);
-                    stack.push(sup);
-                    if all.len() > max {
-                        over = true;
-                        return false;
+            let completed =
+                data.stream_objects_budgeted(c, data.sub_class_of, scan_budget, check, |sup| {
+                    if seen.insert(sup) {
+                        all.insert(sup);
+                        stack.push(sup);
+                        if all.len() > max {
+                            over = true;
+                            return false;
+                        }
                     }
-                }
-                true
-            })?;
-            if let Some(e) = timed_out {
-                return Err(e);
-            }
-            if budget_hit {
+                    true
+                })?;
+            if !completed {
                 return Ok(SuperScan::Budget);
             }
             if over {
@@ -2241,5 +2231,44 @@ mod tests {
         assert_eq!(r, Err(Fallback::Budget));
         // write-wide budget is 8 * max_visit = 80 rows (plus 1 row that detects budget == 0)
         assert!(crate::data::take_rows_streamed() <= small.max_visit * 8 + 1);
+    }
+
+    /// Excluded named-graph `rdfs:subClassOf` rows are charged against the write-wide scan
+    /// budget before graph filtering, so a large excluded prefix triggers `Fallback::Budget`
+    /// even when it yields zero visible superclasses.
+    #[test]
+    fn excluded_graph_subclass_rows_count_against_scan_budget() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let (s, m) = model(
+            "ex:S a sh:NodeShape ; sh:targetClass ex:C ;
+               sh:property [ sh:path ex:p ; sh:minCount 1 ] .",
+        );
+        let store = Store::in_memory(StoreOptions::default());
+        let mut data = String::from(
+            "PREFIX ex: <http://ex.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA { ex:x a ex:Hidden . GRAPH ex:excluded {",
+        );
+        for j in 0..200 {
+            data.push_str(&format!(" ex:Hidden rdfs:subClassOf ex:Sup{j} ."));
+        }
+        data.push_str(" } }");
+        update(&store, &data, &QueryOptions::default()).unwrap();
+        let snap = store.snapshot();
+        // Default graph only: none of the 200 rows in `ex:excluded` are visible.
+        let (graph, _) = DataGraph::new(snap.clone(), None, &[], &[], &s).unwrap();
+        let ty = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        let change = ids(&snap, ["x", ty, "Hidden"]);
+        let small = Tuning {
+            max_visit: 10,
+            ..Tuning::default()
+        };
+        crate::data::take_rows_streamed();
+        let r = m
+            .affected(&snap, [Some(&graph), None], &[change], &small, &[], None)
+            .unwrap();
+        assert_eq!(r, Err(Fallback::Budget));
+        // Zero visible rows were emitted, yet the raw excluded prefix spent the 80-row budget.
+        assert_eq!(crate::data::take_rows_streamed(), 0);
     }
 }

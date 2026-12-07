@@ -538,10 +538,13 @@ impl ShaclEngine {
         o: &WriteOptions,
         reason: Option<Fallback>,
         commit: u64,
+        deadline: Option<(Instant, Instant)>,
         record_full: impl FnOnce(u64),
     ) -> sparkles_core::Result<Checked> {
-        let t0 = Instant::now();
-        let deadline = self.deadline(t0, o);
+        let (t0, deadline) = deadline.unwrap_or_else(|| {
+            let now = Instant::now();
+            (now, self.deadline(now, o))
+        });
         let shapes = &loaded.shapes;
         let mut post = self.state(view, shapes, o)?;
         let runs = Self::run(
@@ -622,9 +625,9 @@ impl ShaclEngine {
         loaded: &Loaded,
         exact: &Exact,
         changes: &[[Id; 3]],
+        t0: Instant,
+        deadline: Instant,
     ) -> sparkles_core::Result<Result<Checked, Fallback>> {
-        let t0 = Instant::now();
-        let deadline = self.deadline(t0, c.opts);
         let (shapes, model) = (&loaded.shapes, &loaded.model);
         let base = Arc::new(c.base.clone());
         let mut post = self.state(&c.view, shapes, c.opts)?;
@@ -741,6 +744,8 @@ impl ShaclEngine {
         ctx: &EvalContext<'_>,
     ) -> sparkles_core::Result<Checked> {
         let seq = ctx.seq();
+        let t0 = Instant::now();
+        let deadline = self.deadline(t0, c.opts);
         let base = Arc::new(c.base.clone());
         let full = |reason| {
             self.full(
@@ -750,6 +755,7 @@ impl ShaclEngine {
                 c.opts,
                 Some(reason),
                 seq,
+                Some((t0, deadline)),
                 |ms| ctx.record_full_millis(ms),
             )
         };
@@ -778,7 +784,7 @@ impl ShaclEngine {
                 changes.push([q[0], q[1], q[2]]);
             }
         }
-        match self.incremental(c, loaded, &exact, &changes)? {
+        match self.incremental(c, loaded, &exact, &changes, t0, deadline)? {
             Ok(checked) => Ok(checked),
             Err(f) => full(f),
         }
@@ -917,6 +923,7 @@ impl GuardEngine for ShaclEngine {
                     Fallback::Baseline
                 }),
                 ctx.seq(),
+                None,
                 |ms| ctx.record_full_millis(ms),
             )?;
             (checked, Some(new))
@@ -1429,6 +1436,7 @@ fn prepare(
             &WriteOptions::default(),
             None,
             snap.commit,
+            None,
             |ms| guard.inner.record_full_millis(ms),
         )?;
         let summary = checked.summary;
