@@ -41,7 +41,8 @@ between commits without a migration path.
 
 | Path | Role | Jena analogue |
 |---|---|---|
-| `crates/sparkles-core` | Engine: IDs, vocabulary, indexes, bulk builder, MVCC store, WAL, SPARQL and RDF I/O | jena-core, jena-arq, jena-tdb2 |
+| `crates/sparkles-core` | Engine: IDs, vocabulary, indexes, bulk builder, MVCC store, WAL, SPARQL and derived-index lifecycles | jena-core, jena-arq, jena-tdb2 |
+| `crates/sparkles-io` | RDF/SPARQL syntax registry, compression codecs, nesting guards, Jena binary/XML formats and parallel/streaming RDF I/O | jena-arq RIOT |
 | `crates/sparkles` | Application library: `Dataset`, `Catalog`, admin handles and query builder | jena-querybuilder, in-process RDFConnection |
 | `crates/sparkles-server` | `sparkles` CLI, web UI embedding and full HTTP router assembly | jena-fuseki2, jena-cmds |
 | `crates/sparkles-http` | HTTP router, middleware, SPARQL Protocol, Graph Store Protocol and Fuseki admin endpoints | jena-fuseki2 |
@@ -52,9 +53,17 @@ between commits without a migration path.
 | `crates/sparkles-lsp` | Formatter CLI (`sparkles fmt`), linter CLI (`sparkles lint`) and language server (`sparkles lsp`) | — |
 | `crates/sparkles-alloc` | mimalloc global allocator for the server, bindings and memory examples | — |
 | `crates/sparkles-budget` | Cooperative cancellation, deadlines and query memory/work budgets | — |
+| `crates/sparkles-geometry` | GeoSPARQL geometry model, WKT/GeoJSON/GML/KML codecs, CRS transforms, units, spatial operations and packed R-trees | jena-geosparql |
+| `crates/sparkles-text` | Full-text language analyzers, Lucene query parser, highlighter, CJK dictionaries and multi-field BM25F engine | jena-text |
+| `crates/sparkles-graph` | Whole-graph CSR representation and parallel graph algorithms | — |
+| `crates/sparkles-incremental` | Incremental view maintenance, DBSP circuits and live queries | — |
+| `crates/sparkles-schema` | Schema discovery, profiling, statistics, comparison, VoID export and shape drafting | — |
+| `crates/sparkles-mapping` | R2RML, RML, YARRRML, CSVW and CONSTRUCT-template mapping engine and stored mappings catalog | — |
+| `crates/sparkles-evidence` | Evidence input model, canonical hashing, deterministic preparation, settings and record/receipt encoding | — |
 | `crates/sparkles-reasoner` | RDFS, OWL 2 RL and Jena rules via semi-naive forward chaining and demand derivation | jena-core `reasoner` |
 | `crates/sparkles-shacl`, `crates/sparkles-shaclc`, `crates/sparkles-shex` | SHACL, SHACLC and ShEx validation over store snapshots | jena-shacl, jena-shex |
-| `crates/sparkles-owl` | OWL 2 axiom model, RDF graph mappings, functional writer and DL/EL/QL/RL checks | jena-ontapi |
+| `crates/sparkles-ontology` | OWL 2 structural axiom model, vocabulary, validation, functional-style reader and RDF forward writer | jena-ontapi |
+| `crates/sparkles-owl` | OWL 2 RDF graph reverse mapping, EL/QL/RL/DL profile checks and concurrent EL, Horn-SHIQ and bounded DL classification | jena-ontapi |
 | `crates/sparkles-backup` | Incremental, deduplicated backup repositories on filesystem or S3 (with optional encryption) | Fuseki `/$/backup` |
 | `crates/sparkles-graphql` | Read-only GraphQL-to-SPARQL compiler | — |
 | `crates/sparkles-fmt`, `crates/sparkles-fmt-wasm` | Formatter, linter and WebAssembly browser module | — |
@@ -294,17 +303,17 @@ so backtraces have file and line numbers but a debugger cannot show variables. S
 
 The default development and inherited test profile uses optimization level 0 so
 `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`,
-`sparkles-assist`, `sparkles-server`, `sparkles`, `sparkles-fmt`, `sparkles-backup` and the other
+`sparkles-assist`, `sparkles-server`, `sparkles`, `sparkles-backup` and the other
 non-engine crates compile their libraries and test harnesses without optimization
-overhead. Ten compute-heavy engine crates (`sparkles-core`, `sparkles-owl`,
+overhead. Eleven compute-heavy engine and formatter crates (`sparkles-core`, `sparkles-owl`,
 `sparkles-reasoner`, `sparkles-shacl`, `sparkles-shex`, `sparkles-incremental`,
-`sparkles-graph`, `sparkles-text`, `sparkles-geometry` and `sparkles-ontology`)
-override `profile.dev` to optimization level 1 across all of their targets, including
-their test harnesses. That optimization reduces execution time in compute-heavy OWL,
-SPARQL, SHACL, ShEx and reasoner suites, while Boxington's cache reuses their compiled
-library artifacts across builds. Line tables, debug assertions and overflow checks remain
-enabled, and nextest enforces a ten-minute per-test timeout. [Item 190](ROADMAP.md) tracks
-the remaining reasoning development-build and runtime costs.
+`sparkles-graph`, `sparkles-text`, `sparkles-geometry`, `sparkles-ontology` and
+`sparkles-fmt`) override `profile.dev` to optimization level 1 across all of their targets,
+including their test harnesses. That optimization reduces execution time in compute-heavy
+OWL, SPARQL, SHACL, ShEx, reasoner and formatter suites, while Boxington's cache reuses
+their compiled library artifacts across builds. Line tables, debug assertions and overflow
+checks remain enabled, and nextest enforces a ten-minute per-test timeout.
+[Item 190](ROADMAP.md) tracks the remaining reasoning development-build and runtime costs.
 
 For debugging an engine crate with unoptimized code and full variable information while
 non-workspace dependencies remain at optimization level 2 without debug info, override
@@ -318,17 +327,17 @@ The server stack is split across `sparkles-runtime` (the core runtime state,
 authentication, replication, backup, settings and observability), `sparkles-http`
 (the HTTP router, middleware, SPARQL/GSP/Fuseki handlers and domain routes),
 `sparkles-mcp` (MCP protocol, tool adapters, wire schemas and memory CLI),
-`sparkles-assist` (document ingestion,
-GraphRAG, Ask and Explain), `sparkles-openapi`, `sparkles-lsp`, and `sparkles-server`
-(the CLI, embedded web UI and the thin `sparkles` executable at `src/main.rs` with
-`test = false`). `mise run test` and the CI `Build tests` archive job run
+`sparkles-assist` (document ingestion, GraphRAG, Ask and Explain), `sparkles-openapi`,
+`sparkles-lsp`, and `sparkles-server` (the CLI, embedded web UI and the thin `sparkles`
+executable at `src/main.rs` with `test = false`). Locally, `mise run test` runs
 `mbx test --workspace --no-run --lib` before invoking nextest so ordinary upstream
 libraries and library `cfg(test)` unit-test harnesses build ahead of integration tests and
-binary targets. Because downstream library unit tests link the ordinary `sparkles-runtime`,
-`sparkles-http` and `sparkles-mcp` libraries, the first command compiles both ordinary and `cfg(test)`
-targets for those extracted crates; the archive job's memory sampler (`scripts/ci-memory.sh`)
-records runner RSS to determine whether the split graph requires further staging or a
-different job limit (the optional Linux arm64 and macOS CI jobs invoke nextest directly).
+binary targets. In CI, the `Build tests` archive job invokes
+`mbx nextest archive --locked --workspace` directly without that `--lib` pre-pass so Cargo
+can overlap small integration-test compiles with the long `sparkles-core` unit-test tail;
+the archive job's memory sampler (`scripts/ci-memory.sh`) records runner RSS across the
+split graph (and the optional Linux arm64 and macOS CI jobs likewise invoke nextest
+directly).
 
 No single test should dominate a run, since nextest ends only when its slowest test does.
 A test that loops over independent configurations, such as the crash images of each
@@ -1369,21 +1378,20 @@ manual **compatibility-features** input.
 |---|---|
 | Checks | Formatting of the Rust, UI, JavaScript and shell sources, shellcheck, the cited doc paths, the benchmark scripts' tests, the license notices, the generated TypeScript client against `docs/openapi.json`, the API compatibility inventory and checker fixtures, and the UI's build, type check and unit tests. It compiles small tooling fixtures and leaves the workspace crates unbuilt. |
 | Clippy | Clippy with warnings as errors on the workspace, on the formatter's wasm32 build and on the three binding crates with and without their default features. |
-| Build tests | The job builds the workspace's library `cfg(test)` targets (and the ordinary libraries they link, including `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-mcp` and `sparkles-assist`) with `mbx test --locked --workspace --lib --no-run`, then `mbx nextest archive` builds the remaining integration-test targets and the debug `sparkles` binary once and uploads three artifacts. These are the whole archive, a small archive of the binaries in `HEAVY_1` and `HEAVY_2`, and the debug server binary. `scripts/ci-free-disk.sh` removes unused preinstalled toolchains from GitHub's runner when it has less than 60 GiB free and reports the least free disk the job reached. |
+| Build tests | `mbx nextest archive --locked --workspace` builds the workspace test targets and the debug `sparkles` binary directly in one Cargo graph and uploads three artifacts: the whole archive, a small archive of the binaries in `HEAVY_1`, `HEAVY_2` and `TIMING_BINARIES`, and the debug server binary. `scripts/ci-free-disk.sh` removes unused preinstalled toolchains from GitHub's runner when it has less than 60 GiB free and reports the least free disk the job reached. |
 | Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
 | Test | Two heavy shards run the binaries with the slowest tests from the small archive. The `timing` shard runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. Six more shards split the other tests by count, and the `SPARKLES_TEST_SLICES` variable changes how many. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
 | Features | A manual run with **compatibility-features** checked runs six jobs through `scripts/test-features.sh`, compiling and testing the split server crates (`sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-server` and, when MCP features are selected, `sparkles-mcp` and `sparkles-assist`) with the default features off and one feature set each. They build apart from the archive and restore the test build's cache. |
 
-The Build tests job builds the workspace's library unit tests first with
-`mbx test --locked --workspace --lib --no-run` and then archives the remaining test targets
-with `mbx nextest archive`. Splitting the server into `sparkles-openapi`, `sparkles-lsp`,
-`sparkles-runtime`, `sparkles-http`, `sparkles-mcp`, `sparkles-assist` and `sparkles-server` broke up the old monolithic server
-compilation, though the `--lib` pass still compiles ordinary upstream libraries alongside
-library `cfg(test)` harnesses (so `sparkles-runtime`, `sparkles-http` and `sparkles-mcp` compiles can
-overlap). The archive commands that follow select the same packages, features and profile,
-reusing those compiled library targets while building the integration-test targets and the
-thin `sparkles` binary. The job adds only 2 GiB of swap, where the Doctests job adds
+The Build tests job invokes `mbx nextest archive --locked --workspace` directly rather than
+running a separate `--lib --no-run` pre-pass. Splitting the server into `sparkles-openapi`,
+`sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`, `sparkles-assist` and
+`sparkles-server` broke up the old monolithic server compilation, and removing the `--lib`
+barrier lets Cargo overlap small integration-test compiles with the long `sparkles-core`
+unit-test tail. The second archive command selects the heavy and timing binaries under the
+same packages, features and profile, reusing the compiled targets before packaging the thin
+`sparkles` binary. The job adds only 2 GiB of swap, where the Doctests job adds
 16 GiB, because a large swap lets overlapping compiles thrash for the whole job limit
 instead of ending in an out-of-memory kill with a log. GitHub's image may enable swap of
 its own, so the step prints the runner's memory and swap to record the total, and
@@ -1561,10 +1569,10 @@ use the supported Cargo shim because those tools invoke Cargo themselves. CI kee
 tested Boxington version pinned, including checksum-verified container downloads. Other
 client versions may miss cache entries or lack features used by these build scripts.
 
-The **Build tests** job holds the target lease while the server's unit tests build and while
-`mbx nextest archive` builds and writes its archive under `RUNNER_TEMP`. Recompression
-and artifact upload read that archive outside the target directory, so collection after
-the command cannot remove the upload.
+The **Build tests** job holds the target lease while `mbx nextest archive` builds the test
+targets, writes its archives under `RUNNER_TEMP` and packages the debug `sparkles` binary.
+Recompression and artifact upload read that archive outside the target directory, so
+collection after the command cannot remove the upload.
 
 The Linux wheel and Alpine addon containers install the pinned Boxington version from
 checksum-verified portable binaries. They keep the store under `.cache/mbx` in the

@@ -7,8 +7,10 @@
  *   `docs/`, and a symbolic link may only resolve to another approved source.
  * - Link and image destinations are found by parsing the Markdown, so code
  *   spans and code blocks are never changed. A link to a public page becomes
- *   its site route, and a link to any other file in the repository becomes
- *   its GitHub URL.
+ *   its site route (with raw `.md` filename labels replaced by the target
+ *   page's title), a link to an unpublished local `.md` file is unwrapped to
+ *   plain text so readers stay inside the docs site, and a link to any other
+ *   file in the repository becomes its GitHub URL.
  * - Local images must live in an approved asset directory. Any other local
  *   image, such as a screenshot under `docs/plans/` or a raw benchmark run,
  *   fails the build before Astro imports it.
@@ -67,6 +69,26 @@ function inside(dir: string, file: string): boolean {
 
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
+const RAW_MD_LABEL = /^(?:(?:\.\.?\/)*[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.md$/i;
+
+/**
+ * Whether a link's visible text is just a raw `.md` filename or relative `.md`
+ * path (optionally wrapped in a single pair of backticks), rather than
+ * descriptive prose.
+ */
+export function isRawMarkdownFilenameLabel(label: string): boolean {
+  const trimmed = label.trim();
+  const inner =
+    trimmed.startsWith("`") && trimmed.endsWith("`") && trimmed.length > 2
+      ? trimmed.slice(1, -1).trim()
+      : trimmed;
+  return RAW_MD_LABEL.test(inner);
+}
+
+/** Clean human-readable label for a published page when replacing a raw `.md` filename. */
+function pageLinkLabel(page: DocPage): string {
+  return page.title ?? page.label;
+}
 
 /** Split a file into its YAML frontmatter block (with delimiters) and its Markdown. */
 export function splitFrontmatter(source: string): { frontmatter: string; markdown: string } {
@@ -103,17 +125,28 @@ interface Span {
   start: number;
   end: number;
 }
-interface DestinationSpan extends Span {
-  kind: "link" | "image";
-}
 /**
- * The reference part of a reference-style link or image: `[label]` or `[]`
- * after the text, or an empty span after it for a shortcut reference.
+ * One inline or reference-style link or image found in Markdown, with the
+ * spans needed to rewrite its destination, humanize its label, or unwrap it.
  */
-interface ReferenceSpan extends Span {
-  kind: "link" | "image";
-  label: string;
-}
+type LinkItem =
+  | {
+      kind: "link" | "image";
+      span: Span;
+      labelTextSpan?: Span;
+      labelEnd: number;
+      resource: true;
+      destinationSpan?: Span;
+    }
+  | {
+      kind: "link" | "image";
+      span: Span;
+      labelTextSpan?: Span;
+      labelEnd: number;
+      resource: false;
+      referenceEnd: number;
+      referenceLabel: string;
+    };
 interface Definition {
   url: string;
   title: string | null | undefined;
@@ -124,8 +157,7 @@ interface HeadingInfo extends Span {
   text: string;
 }
 interface Scan {
-  destinations: DestinationSpan[];
-  references: ReferenceSpan[];
+  items: LinkItem[];
   /** Definitions by label. The first definition of a label wins, as in CommonMark. */
   definitions: Map<string, Definition>;
   /** The spans of the definitions themselves. */
@@ -137,15 +169,17 @@ interface Scan {
 
 function scanMarkdown(markdown: string): Scan {
   const events = postprocess(parse({ extensions: [gfm()] }).document().write(preprocess()(markdown, undefined, true)));
-  const destinations: DestinationSpan[] = [];
-  const references: ReferenceSpan[] = [];
+  const items: LinkItem[] = [];
   const definitionSpans: Span[] = [];
   const html: Span[] = [];
   interface Frame {
     kind: "link" | "image";
+    start: number;
     text?: string;
+    labelTextSpan?: Span;
     labelEnd?: number;
     resource: boolean;
+    destinationSpan?: Span;
     reference?: Span;
     referenceLabel?: string;
   }
@@ -155,25 +189,41 @@ function scanMarkdown(markdown: string): Scan {
     const span = { start: token.start.offset, end: token.end.offset };
     if (type === "link" || type === "image") {
       if (kind === "enter") {
-        stack.push({ kind: type, resource: false });
+        stack.push({ kind: type, start: span.start, resource: false });
         continue;
       }
       const frame = stack.pop();
-      if (frame && !frame.resource && frame.labelEnd !== undefined) {
-        references.push({
-          kind: frame.kind,
-          start: frame.labelEnd,
-          end: frame.reference?.end ?? frame.labelEnd,
-          label: normalizeLabel(frame.referenceLabel ?? frame.text ?? ""),
-        });
+      if (frame && frame.labelEnd !== undefined) {
+        const linkSpan: Span = { start: frame.start, end: span.end };
+        if (frame.resource) {
+          items.push({
+            kind: frame.kind,
+            span: linkSpan,
+            labelTextSpan: frame.labelTextSpan,
+            labelEnd: frame.labelEnd,
+            resource: true,
+            destinationSpan: frame.destinationSpan,
+          });
+        } else {
+          items.push({
+            kind: frame.kind,
+            span: linkSpan,
+            labelTextSpan: frame.labelTextSpan,
+            labelEnd: frame.labelEnd,
+            resource: false,
+            referenceEnd: frame.reference?.end ?? frame.labelEnd,
+            referenceLabel: normalizeLabel(frame.referenceLabel ?? frame.text ?? ""),
+          });
+        }
       }
       continue;
     }
     if (kind !== "enter") continue;
     const frame = stack.at(-1);
-    if (type === "resourceDestinationString") {
-      destinations.push({ ...span, kind: frame?.kind ?? "link" });
-    } else if (frame && type === "labelText") {
+    if (frame && type === "resourceDestinationString") {
+      frame.destinationSpan = span;
+    } else if (frame && type === "labelText" && frame.labelTextSpan === undefined) {
+      frame.labelTextSpan = span;
       frame.text = markdown.slice(span.start, span.end);
     } else if (frame && type === "label") {
       frame.labelEnd = span.end;
@@ -208,7 +258,7 @@ function scanMarkdown(markdown: string): Scan {
   const first = tree.children[0];
   const firstNodeIsH1 =
     first?.type === "heading" && first.depth === 1 ? headings.find((h) => h.start === first.position?.start.offset) : undefined;
-  return { destinations, references, definitions, definitionSpans, html, headings, firstNodeIsH1 };
+  return { items, definitions, definitionSpans, html, headings, firstNodeIsH1 };
 }
 
 /** How a page's Markdown is being prepared. */
@@ -388,25 +438,35 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     return mapped === undefined ? fragment : encodeURIComponent(mapped);
   }
 
+  type LinkResolution =
+    | { kind: "keep"; url: string }
+    | { kind: "internal"; url: string; page: DocPage; part: number }
+    | { kind: "github"; url: string }
+    | { kind: "unwrap" };
+
   /**
-   * Rewrite one link written in `fromFile` (an absolute path inside `docs/`).
+   * Classify one link written in `fromFile` (an absolute path inside `docs/`).
    * A relative link to a public page becomes its site route, a relative link
-   * to any other file in the repository becomes its GitHub URL, and every
-   * other link is returned unchanged. In export mode a same-page `#anchor`
-   * becomes `/route/#anchor`, which Nimbus makes absolute.
+   * to an unpublished repository `.md` file is marked to unwrap to plain text,
+   * a relative link to any other file in the repository becomes its GitHub URL,
+   * and every other link is returned unchanged. In export mode a same-page
+   * `#anchor` becomes `/route/#anchor`, which Nimbus makes absolute.
    */
-  function resolveLink(href: string, fromFile: string, mode: Mode = "render"): string {
+  function classifyLink(href: string, fromFile: string, mode: Mode = "render"): LinkResolution {
     const from = sourceOf(fromFile);
     if (href.startsWith("#")) {
-      if (!from) return href;
+      if (!from) return { kind: "keep", url: href };
       const fragment = siteFragment(from.page, from.part, href.slice(1));
-      return mode === "export" ? `${routeOf(from.page.id)}#${fragment}` : `#${fragment}`;
+      return {
+        kind: "keep",
+        url: mode === "export" ? `${routeOf(from.page.id)}#${fragment}` : `#${fragment}`,
+      };
     }
-    if (!href || SCHEME.test(href) || href.startsWith("/")) return href;
+    if (!href || SCHEME.test(href) || href.startsWith("/")) return { kind: "keep", url: href };
     const match = /^([^?#]*)([?#].*)?$/.exec(href);
     const pathname = match?.[1] ?? href;
     const suffix = match?.[2] ?? "";
-    if (pathname === "") return href;
+    if (pathname === "") return { kind: "keep", url: href };
     let decoded = pathname;
     try {
       decoded = decodeURI(pathname);
@@ -414,13 +474,13 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
       // Keep the link as written.
     }
     let target = path.resolve(path.dirname(fromFile), decoded);
-    if (!inside(repoRoot, target)) return href;
+    if (!inside(repoRoot, target)) return { kind: "keep", url: href };
 
     let isDir = false;
     try {
       isDir = fs.statSync(target).isDirectory();
     } catch {
-      // A missing target still points at GitHub, where it reports the gap.
+      // Missing local targets are still classified by path below.
     }
     if (isDir && sourceOf(path.join(target, "README.md"))) {
       target = path.join(target, "README.md");
@@ -431,12 +491,36 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     if (to) {
       const hash = suffix.indexOf("#");
       const fragment = siteFragment(to.page, to.part, hash === -1 ? "" : suffix.slice(hash + 1));
-      return `${routeOf(to.page.id)}${fragment ? `#${fragment}` : ""}`;
+      return {
+        kind: "internal",
+        url: `${routeOf(to.page.id)}${fragment ? `#${fragment}` : ""}`,
+        page: to.page,
+        part: to.part,
+      };
+    }
+
+    // Unpublished local Markdown files unwrap to plain text so the docs site
+    // never bounces readers out to raw GitHub `.md` files.
+    if (!isDir && /\.md$/i.test(target)) {
+      return { kind: "unwrap" };
     }
 
     const repoPath = toPosix(path.relative(repoRoot, target));
     const kind = isDir ? "tree" : "blob";
-    return `${GITHUB_REPO}/${kind}/${GITHUB_BRANCH}/${repoPath.split("/").map(encodeURIComponent).join("/")}${suffix}`;
+    return {
+      kind: "github",
+      url: `${GITHUB_REPO}/${kind}/${GITHUB_BRANCH}/${repoPath.split("/").map(encodeURIComponent).join("/")}${suffix}`,
+    };
+  }
+
+  /**
+   * Rewrite one link written in `fromFile` (an absolute path inside `docs/`).
+   * Returns `null` when the link targets an unpublished local `.md` file that
+   * should unwrap to plain text.
+   */
+  function resolveLink(href: string, fromFile: string, mode: Mode = "render"): string | null {
+    const res = classifyLink(href, fromFile, mode);
+    return res.kind === "unwrap" ? null : res.url;
   }
 
   /**
@@ -525,29 +609,148 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
       if (!title) edits.push({ start: 0, end: 0, text: `## ${RESULTS_HEADING}\n\n` });
     }
 
-    for (const d of scan.destinations) {
-      const raw = markdown.slice(d.start, d.end);
-      const dest = unescapeDestination(raw);
-      const next = d.kind === "image" ? image(dest) : resolveLink(dest, file, mode);
-      if (next !== dest) edits.push({ start: d.start, end: d.end, text: next });
-    }
-    for (const r of scan.references) {
-      const definition = scan.definitions.get(r.label);
-      if (!definition) continue;
-      const next = r.kind === "image" ? image(definition.url) : resolveLink(definition.url, file, mode);
-      edits.push({ start: r.start, end: r.end, text: `(${formatDestination(next)}${formatTitle(definition.title)})` });
+    for (const item of scan.items) {
+      if (item.kind === "image") {
+        if (item.resource) {
+          if (!item.destinationSpan) continue;
+          const dest = unescapeDestination(markdown.slice(item.destinationSpan.start, item.destinationSpan.end));
+          const next = image(dest);
+          if (next !== dest) edits.push({ start: item.destinationSpan.start, end: item.destinationSpan.end, text: next });
+        } else {
+          const definition = scan.definitions.get(item.referenceLabel);
+          if (!definition) continue;
+          const next = image(definition.url);
+          edits.push({
+            start: item.labelEnd,
+            end: item.referenceEnd,
+            text: `(${formatDestination(next)}${formatTitle(definition.title)})`,
+          });
+        }
+        continue;
+      }
+
+      let url: string;
+      let title: string | null | undefined;
+      if (item.resource) {
+        url = item.destinationSpan
+          ? unescapeDestination(markdown.slice(item.destinationSpan.start, item.destinationSpan.end))
+          : "";
+      } else {
+        const definition = scan.definitions.get(item.referenceLabel);
+        if (!definition) continue;
+        url = definition.url;
+        title = definition.title;
+      }
+
+      const res = classifyLink(url, file, mode);
+      if (res.kind === "unwrap") {
+        if (item.labelTextSpan) {
+          if (item.span.start < item.labelTextSpan.start) {
+            edits.push({ start: item.span.start, end: item.labelTextSpan.start, text: "" });
+          }
+          if (item.labelTextSpan.end < item.span.end) {
+            edits.push({ start: item.labelTextSpan.end, end: item.span.end, text: "" });
+          }
+        } else {
+          edits.push({ start: item.span.start, end: item.span.end, text: "" });
+        }
+        continue;
+      }
+
+      if (item.resource) {
+        if (item.destinationSpan && res.url !== url) {
+          edits.push({ start: item.destinationSpan.start, end: item.destinationSpan.end, text: res.url });
+        }
+      } else {
+        edits.push({
+          start: item.labelEnd,
+          end: item.referenceEnd,
+          text: `(${formatDestination(res.url)}${formatTitle(title)})`,
+        });
+      }
+
+      if (res.kind === "internal" && item.labelTextSpan) {
+        const labelText = markdown.slice(item.labelTextSpan.start, item.labelTextSpan.end);
+        if (isRawMarkdownFilenameLabel(labelText)) {
+          edits.push({
+            start: item.labelTextSpan.start,
+            end: item.labelTextSpan.end,
+            text: pageLinkLabel(res.page),
+          });
+        }
+      }
     }
     for (const span of scan.definitionSpans) {
       removed.push(span);
       edits.push({ ...span, text: "" });
     }
+    interface OpenHtmlLink {
+      unwrap: boolean;
+      internalPage?: DocPage;
+      openEnd: number;
+    }
+    const openHtmlLinks: OpenHtmlLink[] = [];
     for (const span of scan.html) {
       const original = markdown.slice(span.start, span.end);
-      const rewritten = original.replace(
-        /(<(?:img|source)\b[^>]*?\bsrc=|<a\b[^>]*?\bhref=)(["'])([^"']*)\2/gi,
+      let rewritten = original.replace(
+        /<a\b([^>]*?)\bhref=(["'])([^"']*)\2([^>]*)>([\s\S]*?)<\/a\s*>/gi,
+        (whole, before: string, quote: string, value: string, after: string, inner: string) => {
+          const res = classifyLink(value, file, mode);
+          if (res.kind === "unwrap") return inner;
+          const nextHref = res.url;
+          const nextInner =
+            res.kind === "internal" && isRawMarkdownFilenameLabel(inner) ? pageLinkLabel(res.page) : inner;
+          if (nextHref === value && nextInner === inner) return whole;
+          return `<a${before}href=${quote}${nextHref}${quote}${after}>${nextInner}</a>`;
+        },
+      );
+
+      const trimmed = rewritten.trim();
+      const isStandaloneClose = /^<\/a\s*>$/i.test(trimmed);
+      const standaloneOpen = /^<a\b([^>]*)>$/i.exec(trimmed);
+      if (isStandaloneClose) {
+        const top = openHtmlLinks.pop();
+        if (top?.unwrap) {
+          edits.push({ start: span.start, end: span.end, text: "" });
+          continue;
+        }
+        if (top?.internalPage) {
+          const inner = markdown.slice(top.openEnd, span.start);
+          if (isRawMarkdownFilenameLabel(inner)) {
+            edits.push({ start: top.openEnd, end: span.start, text: pageLinkLabel(top.internalPage) });
+          }
+        }
+      } else if (standaloneOpen) {
+        const attrs = standaloneOpen[1] ?? "";
+        const hrefMatch = /\bhref=(["'])([^"']*)\1/i.exec(attrs);
+        if (hrefMatch) {
+          const value = hrefMatch[2] ?? "";
+          const res = classifyLink(value, file, mode);
+          if (res.kind === "unwrap") {
+            openHtmlLinks.push({ unwrap: true, openEnd: span.end });
+            edits.push({ start: span.start, end: span.end, text: "" });
+            continue;
+          }
+          openHtmlLinks.push({
+            unwrap: false,
+            internalPage: res.kind === "internal" ? res.page : undefined,
+            openEnd: span.end,
+          });
+          if (res.url !== value) {
+            rewritten = rewritten.replace(
+              /(<a\b[^>]*?\bhref=)(["'])([^"']*)\2/i,
+              (_whole, head: string, quote: string) => `${head}${quote}${res.url}${quote}`,
+            );
+          }
+        } else {
+          openHtmlLinks.push({ unwrap: false, openEnd: span.end });
+        }
+      }
+
+      rewritten = rewritten.replace(
+        /(<(?:img|source)\b[^>]*?\bsrc=)(["'])([^"']*)\2/gi,
         (whole, head: string, quote: string, value: string) => {
-          const isImage = !/^<a\b/i.test(head);
-          const next = isImage ? image(value) : resolveLink(value, file, mode);
+          const next = image(value);
           return next === value ? whole : `${head}${quote}${next}${quote}`;
         },
       );

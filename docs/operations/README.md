@@ -175,7 +175,7 @@ The [API compatibility policy](../DEVELOPMENT.md#api-compatibility) covers HTTP 
 
 ## Known gaps
 
-Operational limits for single-node deployment, backup scope, encryption at rest, and runtime key protection are listed under [Server, access control and operations](../server/README.md#server-access-control-and-operations). Release binary, container image, and package publication limits are listed under [Bindings and packaging](../integrations/README.md#bindings-and-packaging). Degraded derived-index and WAL-replay startup reporting is tracked in roadmap [item 402](../ROADMAP.md), and full API compatibility checks in roadmap [item 60](../ROADMAP.md).
+[Replication](#replication) currently covers single-dataset asynchronous read replicas on `main`. Phase 2a NixOS VM and quiet-Intel benchmark verification alongside branch-family replication, encrypted captures, continuous archiving, synchronous quorum, and lease failover remain tracked in roadmap [item 66](../ROADMAP.md). Additional deployment, backup scope, encryption at rest, and runtime key protection limits are listed under [Server, access control and operations](../server/README.md#server-access-control-and-operations). Release binary, container image, and package publication limits are listed under [Bindings and packaging](../integrations/README.md#bindings-and-packaging). Degraded derived-index and WAL-replay startup reporting is tracked in roadmap [item 402](../ROADMAP.md), and full API compatibility checks in roadmap [item 60](../ROADMAP.md).
 
 ## Roadmap
 

@@ -46,6 +46,7 @@ describe("benchmarkTables HAST plugin", () => {
     assert.equal(isBenchmarkResultFile(path.join(DOCS_DIR, "benchmarks/synthetic/README.md")), true);
     assert.equal(isBenchmarkResultFile(path.join(DOCS_DIR, "benchmarks/watdiv/README.md")), true);
 
+    assert.equal(isBenchmarkResultFile(path.join(DOCS_DIR, "BENCHMARKING.md")), false);
     assert.equal(isBenchmarkResultFile(path.join(DOCS_DIR, "benchmarks/README.md")), false);
     assert.equal(isBenchmarkResultFile(path.join(DOCS_DIR, "benchmarks/reference/README.md")), false);
     assert.equal(isBenchmarkResultFile(path.join(DOCS_DIR, "FEATURES.md")), false);
@@ -69,7 +70,7 @@ describe("benchmarkTables HAST plugin", () => {
   });
 
   test("leaves large tables untouched on non-benchmark pages and benchmark index/reference pages", () => {
-    for (const doc of ["FEATURES.md", "COMPARISON.md", "benchmarks/README.md", "benchmarks/reference/README.md"]) {
+    for (const doc of ["FEATURES.md", "COMPARISON.md", "BENCHMARKING.md", "benchmarks/README.md", "benchmarks/reference/README.md"]) {
       const html = renderWithFile(fiveRowTable, doc);
       assert.doesNotMatch(html, /sp-table-disclosure/, `${doc} should not collapse tables`);
       assert.match(html, /<div class="nb-table-scroll"/);

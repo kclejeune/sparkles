@@ -149,6 +149,15 @@ export function parseRangeMidpoint(cell: string): number {
   return parseLeadingNumber(cell);
 }
 
+/** Parse a slash-separated triple like "2241.88 / 57.43 / 57.22". */
+function parseSlashTriple(cellValue: string): [number, number, number] {
+  const parts = cellValue.split("/").map((p) => p.trim());
+  if (parts.length !== 3) {
+    throw new Error(`benchmark-charts: expected 3 slash-separated values in "${cellValue}"`);
+  }
+  return [parseLeadingNumber(parts[0]!), parseLeadingNumber(parts[1]!), parseLeadingNumber(parts[2]!)];
+}
+
 /** Format a number with commas and compact precision. */
 export function fmtNum(value: number, maxDecimals = 2): string {
   const abs = Math.abs(value);
@@ -303,6 +312,156 @@ const THREE_ENGINES: readonly EngineCol[] = [
   { label: "Fluree", col: /^fluree/i },
 ];
 
+interface HornKoncludeRow {
+  readonly sp1: number;
+  readonly kon1: number;
+  readonly sp4: number;
+  readonly kon4: number;
+}
+
+interface IncrDlRow {
+  readonly fresh: number;
+  readonly keptRemoval: number;
+  readonly keptReturn: number;
+}
+
+interface RestartReloadRow {
+  readonly coldMs: number;
+  readonly reloadMs: number;
+  readonly speedup: number;
+}
+
+interface NativeDlData {
+  readonly hornRatio1: number;
+  readonly hornRatio4: number;
+  readonly hornSpeedup1: number;
+  readonly hornSpeedup4: number;
+  readonly ore16744: HornKoncludeRow;
+  readonly ore8737: HornKoncludeRow;
+  readonly ore3914: HornKoncludeRow;
+  readonly ore10073: HornKoncludeRow;
+  readonly ore1370: HornKoncludeRow;
+  readonly incrHornTbox1: IncrDlRow;
+  readonly incrHornTbox4: IncrDlRow;
+  readonly incrHornAbox1: IncrDlRow;
+  readonly incrHornAbox4: IncrDlRow;
+  readonly incrAlchiq4: IncrDlRow;
+  readonly incrTierD4: IncrDlRow;
+  readonly restartGo: RestartReloadRow;
+  readonly restartChebi: RestartReloadRow;
+  readonly restartSnomed: RestartReloadRow;
+  readonly phase8: {
+    readonly inputs: number;
+    readonly complete: number;
+    readonly partial: number;
+    readonly koncludeExact: string;
+    readonly hermitExact: string;
+  };
+}
+
+function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedTable[]): NativeDlData {
+  const fullPath = path.join(docsDir, "benchmarks/el-classification/RESULTS.md");
+  const raw = fs.readFileSync(fullPath, "utf8");
+  const tables = preParsedTables ?? parseMarkdownTables(raw);
+
+  const geomeanMatch =
+    /The\s+geometric\s+mean\s+of\s+the\s+ratios\s+is\s+(\d+(?:\.\d+)?)\s+on\s+one\s+thread\s+and\s+(\d+(?:\.\d+)?)\s+on\s+four/i.exec(
+      raw,
+    );
+  if (!geomeanMatch) {
+    throw new Error("benchmark-charts: missing Horn-with-individuals geomean ratios in el-classification/RESULTS.md");
+  }
+  const hornRatio1 = Number(geomeanMatch[1]);
+  const hornRatio4 = Number(geomeanMatch[2]);
+
+  const hornTable = requireTable(
+    tables,
+    (t) => /horn rules with individuals against konclude/i.test(t.heading) && t.headers.includes("Konclude 4"),
+    "Horn rules with individuals against Konclude",
+  );
+  const sp1Col = colIndex(hornTable, /^Classifier 1$/);
+  const kon1Col = colIndex(hornTable, /^Konclude 1$/);
+  const sp4Col = colIndex(hornTable, /^Classifier 4$/);
+  const kon4Col = colIndex(hornTable, /^Konclude 4$/);
+  const hornRow = (name: string): HornKoncludeRow => {
+    const r = requireRow(hornTable, (row) => (row[0] ?? "").includes(name), `Horn Konclude ${name}`);
+    return {
+      sp1: parseLeadingNumber(cell(r, sp1Col)),
+      kon1: parseLeadingNumber(cell(r, kon1Col)),
+      sp4: parseLeadingNumber(cell(r, sp4Col)),
+      kon4: parseLeadingNumber(cell(r, kon4Col)),
+    };
+  };
+
+  const incrAtlasTable = requireTable(
+    tables,
+    (t) => /^Atlas confirmation$/i.test(t.heading) && t.headers.includes("All edits"),
+    "Incremental DL Atlas confirmation",
+  );
+  const allEditsCol = colIndex(incrAtlasTable, /^All edits$/);
+  const incrRow = (workload: string, threads: string): IncrDlRow => {
+    const r = requireRow(
+      incrAtlasTable,
+      (row) => row[0] === workload && row[1] === threads,
+      `Incremental DL ${workload} ${threads}T`,
+    );
+    const [fresh, keptRemoval, keptReturn] = parseSlashTriple(cell(r, allEditsCol));
+    return { fresh, keptRemoval, keptReturn };
+  };
+
+  const restartTable = requireTable(
+    tables,
+    (t) => /kept classification reload after a restart/i.test(t.heading) && t.headers.some((h) => /reload kept read/i.test(h)),
+    "Kept classification reload after a restart",
+  );
+  const coldClsCol = colIndex(restartTable, /cold.*classify median/i);
+  const reloadReadCol = colIndex(restartTable, /reload kept read median/i);
+  const reloadSpdCol = colIndex(restartTable, /speedup vs cold.*classify/i);
+  const restartRow = (pattern: RegExp, label: string): RestartReloadRow => {
+    const r = requireRow(restartTable, (row) => pattern.test(row[0] ?? ""), `Kept restart ${label}`);
+    return {
+      coldMs: parseTimeMs(cell(r, coldClsCol)),
+      reloadMs: parseTimeMs(cell(r, reloadReadCol)),
+      speedup: parseLeadingNumber(cell(r, reloadSpdCol)),
+    };
+  };
+
+  const phase8Table = requireTable(
+    tables,
+    (t) => /ore 2015 dl held-out and final set/i.test(t.heading) && t.headers.includes("Konclude exact"),
+    "ORE 2015 DL Phase 8 parity",
+  );
+  const combinedRow = requireRow(phase8Table, (row) => row[0] === "Combined", "Phase 8 Combined");
+
+  return {
+    hornRatio1,
+    hornRatio4,
+    hornSpeedup1: 1 / hornRatio1,
+    hornSpeedup4: 1 / hornRatio4,
+    ore16744: hornRow("ore_ont_16744"),
+    ore8737: hornRow("ore_ont_8737"),
+    ore3914: hornRow("ore_ont_3914"),
+    ore10073: hornRow("ore_ont_10073"),
+    ore1370: hornRow("ore_ont_1370"),
+    incrHornTbox1: incrRow("Horn TBox", "1"),
+    incrHornTbox4: incrRow("Horn TBox", "4"),
+    incrHornAbox1: incrRow("Horn ABox", "1"),
+    incrHornAbox4: incrRow("Horn ABox", "4"),
+    incrAlchiq4: incrRow("ALCHIQ cautious", "4"),
+    incrTierD4: incrRow("Tier D cautious", "4"),
+    restartGo: restartRow(/Gene Ontology/i, "GO"),
+    restartChebi: restartRow(/ChEBI lite/i, "ChEBI lite"),
+    restartSnomed: restartRow(/SNOMED-scale/i, "SNOMED-scale"),
+    phase8: {
+      inputs: parseLeadingNumber(cell(combinedRow, colIndex(phase8Table, /^Inputs$/))),
+      complete: parseLeadingNumber(cell(combinedRow, colIndex(phase8Table, /^Complete$/))),
+      partial: parseLeadingNumber(cell(combinedRow, colIndex(phase8Table, /^Partial$/))),
+      koncludeExact: cell(combinedRow, colIndex(phase8Table, /^Konclude exact$/)),
+      hermitExact: cell(combinedRow, colIndex(phase8Table, /^HermiT exact$/)),
+    },
+  };
+}
+
 /** Build charts for `/benchmarks/` overview from `loading`, `watdiv`, `dbpedia`, `synthetic`, `reasoning`, `el-classification`, `memory`. */
 function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
   const loadingTables = readDocTables(docsDir, "benchmarks/loading/RESULTS.md");
@@ -360,6 +519,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
   );
 
   const elTables = readDocTables(docsDir, "benchmarks/el-classification/RESULTS.md");
+  const dlData = extractNativeDlData(docsDir, elTables);
   const elkTable = requireTable(elTables, (t) => /against elk/i.test(t.heading) && t.headers.includes("ELK"), "Against ELK");
   const go8Idx = elkTable.rows.findIndex((r) => /GO 2026/i.test(r[0] ?? "")) + 1;
   const chebi8Idx = elkTable.rows.findIndex((r) => /ChEBI lite/i.test(r[0] ?? "")) + 1;
@@ -526,6 +686,43 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             headline: fmtSec(spOre),
             badge: `${fmtRatio(speedupRatio(spOre, koncludeOre, "lower"))} vs Konclude`,
             bars: ore868Bars,
+            href: "/benchmarks/el-classification/",
+            hrefLabel: "Classification report",
+          },
+          {
+            id: "overview-dl-horn-konclude",
+            title: "OWL 2 DL · ORE Horn vs Konclude (47 files)",
+            subtitle: "Higher is better · geomean speedup · Intel atlas",
+            direction: "higher",
+            headline: fmtRatio(dlData.hornSpeedup4),
+            badge: `${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} vs Konclude`,
+            bars: [
+              { label: "Sparkles (4T)", value: dlData.hornSpeedup4, display: fmtRatio(dlData.hornSpeedup4), highlight: true },
+              { label: "Sparkles (1T)", value: dlData.hornSpeedup1, display: fmtRatio(dlData.hornSpeedup1), highlight: true },
+              { label: "Konclude 0.7.0", value: 1, display: "1.0×", note: "baseline" },
+            ],
+            caption: `Faster on all 47 files · Phase 8 ORE DL: ${dlData.phase8.koncludeExact} Konclude & ${dlData.phase8.hermitExact} HermiT exact`,
+            href: "/benchmarks/el-classification/",
+            hrefLabel: "Classification report",
+          },
+          {
+            id: "overview-dl-incremental",
+            title: "Incremental native DL · Horn TBox edits",
+            subtitle: "Lower is better · log scale · Intel atlas",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(dlData.incrHornTbox1.keptRemoval),
+            badge: `${fmtRatio(speedupRatio(dlData.incrHornTbox1.keptRemoval, dlData.incrHornTbox1.fresh, "lower"))} vs fresh (1T)`,
+            bars: sortBars(
+              [
+                { label: "Kept edit (1T)", value: dlData.incrHornTbox1.keptRemoval, display: fmtMs(dlData.incrHornTbox1.keptRemoval), highlight: true },
+                { label: "Kept edit (4T)", value: dlData.incrHornTbox4.keptRemoval, display: fmtMs(dlData.incrHornTbox4.keptRemoval), highlight: true },
+                { label: "Fresh rebuild (4T)", value: dlData.incrHornTbox4.fresh, display: fmtMs(dlData.incrHornTbox4.fresh) },
+                { label: "Fresh rebuild (1T)", value: dlData.incrHornTbox1.fresh, display: fmtMs(dlData.incrHornTbox1.fresh) },
+              ],
+              "lower",
+            ),
+            caption: `150/150 removals & returns exact · kept restart reload ${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)}`,
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
           },
@@ -1075,6 +1272,7 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
 
 function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/el-classification/RESULTS.md");
+  const dlData = extractNativeDlData(docsDir, tables);
   const elkTable = requireTable(tables, (t) => /against elk/i.test(t.heading) && t.headers.includes("ELK"), "Against ELK");
   const refGo = requireTable(
     tables,
@@ -1167,10 +1365,45 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
   const spReasonChebi = parseLeadingNumber(cell(spReasonRow, chebiTimeCol));
   const spClassifyChebi = parseLeadingNumber(cell(spClassifyRow, chebiTimeCol));
 
+  const makeHornKoncludeChart = (
+    id: string,
+    title: string,
+    subtitle: string,
+    row: HornKoncludeRow,
+    caption?: string,
+  ): BenchmarkChart => {
+    const bars = sortBars(
+      [
+        { label: "Sparkles (4T)", value: row.sp4, display: fmtMs(row.sp4), highlight: true },
+        { label: "Sparkles (1T)", value: row.sp1, display: fmtMs(row.sp1), highlight: true },
+        { label: "Konclude (4T)", value: row.kon4, display: fmtMs(row.kon4) },
+        { label: "Konclude (1T)", value: row.kon1, display: fmtMs(row.kon1) },
+      ],
+      "lower",
+    );
+    const scale = autoScale(bars);
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${scale === "log" ? "log scale · " : ""}${subtitle}`,
+      direction: "lower",
+      scale,
+      headline: fmtMs(row.sp4),
+      badge: `${fmtRatio(speedupRatio(row.sp4, row.kon4, "lower"))} vs Konclude (4T)`,
+      bars,
+      ...(caption ? { caption } : {}),
+    };
+  };
+
+  const tboxSpd1 = speedupRatio(dlData.incrHornTbox1.keptRemoval, dlData.incrHornTbox1.fresh, "lower");
+  const aboxSpd1 = speedupRatio(dlData.incrHornAbox1.keptRemoval, dlData.incrHornAbox1.fresh, "lower");
+  const alchiqSpd4 = speedupRatio(dlData.incrAlchiq4.keptRemoval, dlData.incrAlchiq4.fresh, "lower");
+  const tierDSpd4 = speedupRatio(dlData.incrTierD4.keptRemoval, dlData.incrTierD4.fresh, "lower");
+
   return {
     eyebrow: "OWL 2 EL & Native DL Classification",
     heading: "Classification latency and memory against ELK, Konclude, Whelk, HermiT and ROBOT",
-    summary: "Sparkles leads ELK 0.6.0 by 6.6–20.5× on 8 threads and Konclude by 4.0–23× across GO, ChEBI lite and the largest ORE 2015 EL ontologies.",
+    summary: `Sparkles leads ELK 0.6.0 by 6.6–20.5× on OWL 2 EL (8T), beats Konclude by ${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} geomean across 47 ORE Horn-with-individuals ontologies on Intel atlas, reuses incremental DL state up to ${fmtRatio(tboxSpd1)} faster, and reloads kept classifications ${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)} faster.`,
     tabs: [
       {
         label: "Against ELK (8T)",
@@ -1179,6 +1412,136 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
           makeElkChart("el-elk-chebi", /ChEBI lite/i, "ChEBI lite 256", "238,150 classes"),
           makeElkChart("el-elk-ore868", /ore_ont_868/i, "ore_ont_868 (largest ORE)", "981,151 classes"),
           makeElkChart("el-elk-ore3836", /ore_ont_3836/i, "ore_ont_3836", "58,887 classes"),
+        ],
+      },
+      {
+        label: "Horn DL vs Konclude",
+        charts: [
+          {
+            id: "dl-horn-geomean",
+            title: "ORE Horn-with-individuals · 47-file geomean",
+            subtitle: "Higher is better · speedup vs Konclude 0.7.0 · Intel atlas",
+            direction: "higher",
+            headline: fmtRatio(dlData.hornSpeedup4),
+            badge: `${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} vs Konclude`,
+            bars: [
+              { label: "Sparkles (4T)", value: dlData.hornSpeedup4, display: fmtRatio(dlData.hornSpeedup4), highlight: true },
+              { label: "Sparkles (1T)", value: dlData.hornSpeedup1, display: fmtRatio(dlData.hornSpeedup1), highlight: true },
+              { label: "Konclude 0.7.0", value: 1, display: "1.0×", note: "baseline" },
+            ],
+            caption: "Faster on all 47 files in every round · 44/44 HermiT exact & 3/3 Konclude exact · 0 axioms left out",
+          },
+          makeHornKoncludeChart(
+            "dl-horn-ore16744",
+            "ore_ont_16744 · large OBO Horn DL",
+            "1T & 4T median",
+            dlData.ore16744,
+            "Intel atlas · 4T peak RSS 2.5 GiB vs Konclude 7.8 GiB",
+          ),
+          makeHornKoncludeChart(
+            "dl-horn-ore8737",
+            "ore_ont_8737 · large OBO Horn DL",
+            "1T & 4T median",
+            dlData.ore8737,
+            "Intel atlas · 4T peak RSS 2.2 GiB vs Konclude 6.7 GiB",
+          ),
+          makeHornKoncludeChart(
+            "dl-horn-ore3914",
+            "ore_ont_3914 · ORE Horn DL",
+            "1T & 4T median",
+            dlData.ore3914,
+            "Intel atlas · exact HermiT & Konclude taxonomy parity",
+          ),
+          makeHornKoncludeChart(
+            "dl-horn-ore10073",
+            "ore_ont_10073 · ORE Horn DL",
+            "1T & 4T median",
+            dlData.ore10073,
+            "Intel atlas · 17.5× faster on 4T, 15.1× faster on 1T",
+          ),
+          makeHornKoncludeChart(
+            "dl-horn-ore1370",
+            "ore_ont_1370 · ORE Horn DL",
+            "1T & 4T median",
+            dlData.ore1370,
+            "Intel atlas · 29.4× faster on 4T, 13.1× faster on 1T",
+          ),
+        ],
+      },
+      {
+        label: "Incremental DL & Restart",
+        charts: [
+          {
+            id: "dl-incr-horn-tbox",
+            title: "Incremental Horn DL · TBox edits",
+            subtitle: "Lower is better · log scale · kept vs fresh removal (Intel atlas)",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(dlData.incrHornTbox1.keptRemoval),
+            badge: `${fmtRatio(tboxSpd1)} vs fresh (1T)`,
+            bars: sortBars(
+              [
+                { label: "Kept edit (1T)", value: dlData.incrHornTbox1.keptRemoval, display: fmtMs(dlData.incrHornTbox1.keptRemoval), highlight: true },
+                { label: "Kept edit (4T)", value: dlData.incrHornTbox4.keptRemoval, display: fmtMs(dlData.incrHornTbox4.keptRemoval), highlight: true },
+                { label: "Fresh rebuild (4T)", value: dlData.incrHornTbox4.fresh, display: fmtMs(dlData.incrHornTbox4.fresh) },
+                { label: "Fresh rebuild (1T)", value: dlData.incrHornTbox1.fresh, display: fmtMs(dlData.incrHornTbox1.fresh) },
+              ],
+              "lower",
+            ),
+            caption: "150/150 removals & returns exact · < 0.34% retained classifier memory growth",
+          },
+          {
+            id: "dl-incr-horn-abox",
+            title: "Incremental Horn DL · ABox edits",
+            subtitle: "Lower is better · log scale · kept vs fresh removal (Intel atlas)",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(dlData.incrHornAbox1.keptRemoval),
+            badge: `${fmtRatio(aboxSpd1)} vs fresh (1T)`,
+            bars: sortBars(
+              [
+                { label: "Kept edit (1T)", value: dlData.incrHornAbox1.keptRemoval, display: fmtMs(dlData.incrHornAbox1.keptRemoval), highlight: true },
+                { label: "Kept edit (4T)", value: dlData.incrHornAbox4.keptRemoval, display: fmtMs(dlData.incrHornAbox4.keptRemoval), highlight: true },
+                { label: "Fresh rebuild (4T)", value: dlData.incrHornAbox4.fresh, display: fmtMs(dlData.incrHornAbox4.fresh) },
+                { label: "Fresh rebuild (1T)", value: dlData.incrHornAbox1.fresh, display: fmtMs(dlData.incrHornAbox1.fresh) },
+              ],
+              "lower",
+            ),
+            caption: "11,517 axioms · 1,500 individuals · HasKey, inverse roles & datatype restrictions",
+          },
+          {
+            id: "dl-incr-counting",
+            title: "Incremental Counting ALCHIQ & Tier D (4T)",
+            subtitle: "Lower is better · cautious mode · kept vs fresh removal (Intel atlas)",
+            direction: "lower",
+            headline: fmtMs(dlData.incrAlchiq4.keptRemoval),
+            badge: `${fmtRatio(tierDSpd4)}–${fmtRatio(alchiqSpd4)} vs fresh`,
+            bars: sortBars(
+              [
+                { label: "ALCHIQ kept", value: dlData.incrAlchiq4.keptRemoval, display: fmtMs(dlData.incrAlchiq4.keptRemoval), highlight: true },
+                { label: "Tier D kept", value: dlData.incrTierD4.keptRemoval, display: fmtMs(dlData.incrTierD4.keptRemoval), highlight: true },
+                { label: "Tier D fresh", value: dlData.incrTierD4.fresh, display: fmtMs(dlData.incrTierD4.fresh) },
+                { label: "ALCHIQ fresh", value: dlData.incrAlchiq4.fresh, display: fmtMs(dlData.incrAlchiq4.fresh) },
+              ],
+              "lower",
+            ),
+            caption: "Disjunctions, qualified cardinality & datatype restrictions · state reused on 232/240 edits",
+          },
+          {
+            id: "dl-kept-restart",
+            title: "Kept-classification restart reload (8T)",
+            subtitle: "Higher is better · speedup vs cold classify (Intel atlas)",
+            direction: "higher",
+            headline: `${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)}`,
+            badge: `${fmtMs(dlData.restartGo.reloadMs)} GO · ${fmtMs(dlData.restartSnomed.reloadMs)} 370k`,
+            bars: [
+              { label: "GO (52k classes)", value: dlData.restartGo.speedup, display: fmtRatio(dlData.restartGo.speedup), highlight: true, note: fmtMs(dlData.restartGo.reloadMs) },
+              { label: "SNOMED-scale (370k)", value: dlData.restartSnomed.speedup, display: fmtRatio(dlData.restartSnomed.speedup), highlight: true, note: fmtMs(dlData.restartSnomed.reloadMs) },
+              { label: "ChEBI lite (238k)", value: dlData.restartChebi.speedup, display: fmtRatio(dlData.restartChebi.speedup), highlight: true, note: fmtMs(dlData.restartChebi.reloadMs) },
+              { label: "Cold classify", value: 1, display: "1.0×", note: "baseline" },
+            ],
+            caption: `SPKCLSF v1 reload with SHA-256 verification · ChEBI lite ${fmtMs(dlData.restartChebi.reloadMs)} vs ${fmtMs(dlData.restartChebi.coldMs)} cold`,
+          },
         ],
       },
       {
@@ -1257,7 +1620,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
     ],
-    footnote: "Measured on forge under the bench lock. All taxonomies match ELK 0.6.0 identically across GO, ChEBI lite and 298 ORE 2015 EL ontologies.",
+    footnote: `ELK, reference-reasoner and ROBOT comparisons ran on forge; Horn-with-individuals, incremental DL and kept-restart runs ran on Intel atlas under host locks. All EL taxonomies match ELK 0.6.0 identically across GO, ChEBI lite and 298 ORE EL ontologies; the Phase 8 ORE 2015 DL sweep (Boat worker) completed ${dlData.phase8.complete}/${dlData.phase8.inputs} inputs with ${dlData.phase8.koncludeExact} Konclude exact and ${dlData.phase8.hermitExact} HermiT exact (0 soundness mismatches; ${dlData.phase8.partial} partial inputs and quiet-Intel full DL speed gating remain under item 603).`,
   };
 }
 

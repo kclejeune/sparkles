@@ -154,11 +154,11 @@ sparkles query --loc ./data/org --at commit:42 'SELECT (COUNT(*) AS ?n) WHERE { 
 sparkles snapshot create --loc ./data/org release-2026
 ```
 
-Named snapshots pin commits across compaction with optional expiry, schedules, and materialization for fast reads. Retention windows keep recent commits readable within a disk cap through `/$/snapshots`, `/$/history`, and `sparkles snapshot`. Historical states reconstruct by replaying forward or undoing backward from the nearest sparsely indexed WAL anchor, while in-memory datasets retain states held by snapshots and the retention window.
+Named snapshots pin commits across compaction with optional expiry, schedules, and materialization for fast reads. Retention windows keep recent commits readable within a disk cap through `/$/snapshots`, `/$/history`, and `sparkles snapshot`. Historical states reconstruct by replaying forward or undoing backward from the nearest sparsely indexed WAL anchor, while in-memory datasets retain states held by snapshots and the retention window. In-memory age-based and combined count-and-age retention trims expired window states from an expiry-ordered index rather than scanning the full window on every commit, skipping already-expired states at the memory cost of two ordered-map entries per age-retained state while age retention is active.
 
 Reading a branch by timestamp inherits parent branch history strictly before the fork timestamp. When pruning has removed required resolution metadata, reads return `HistoryGone` with the original selector rather than inventing a commit number.
 
-In Rust, `Store::snapshot_at_limited`, `Store::snapshot_at_with_branch_limited`, and `Dataset::history()` prepare historical snapshots under a memory cap (up to the store history capacity), cancellation, and deadline while preserving exact inherited origins without mutating cold origin stores. These handles return raw snapshots without preparing access masks or query guards; guarded Dataset, C25, and U02 adoption is tracked in roadmap [item 395](../ROADMAP.md).
+In Rust, `Store::snapshot_at_limited`, `Store::snapshot_at_with_branch_limited`, and `Dataset::history()` prepare historical snapshots under a memory cap (up to the store history capacity), cancellation, and deadline while preserving exact inherited origins without mutating cold origin stores. These handles return raw snapshots without preparing access masks or query guards; guarded `Dataset` query and U02 reader adoption is tracked in roadmap [item 395](../ROADMAP.md).
 
 The web UI time slider steps queries and views across retained commits and highlights added or removed rows in compare mode ([The time slider](../USAGE.md#the-time-slider)).
 
@@ -261,10 +261,10 @@ Point-in-time reads require a retained generation even if the change log still h
 
 Bulk commits loading or dropping more than 1,000,000 quads into a non-empty dataset record counts only in the change log, and a crash immediately after a bulk commit can omit its change-log entry (roadmap [item 52](../ROADMAP.md)).
 
-Multi-transaction (`TX … TC`) RDF Patches commit as one transaction, patches from other datasets cannot target existing blank nodes, and neither rotating patch logs nor streaming replicas exist (roadmap [items 66 and 74](../ROADMAP.md)).
+Multi-transaction (`TX … TC`) RDF Patches commit as one transaction, and patches from other datasets cannot target existing blank nodes. Rotating patch logs do not exist (roadmap [item 74](../ROADMAP.md)), and [asynchronous read replicas](../operations/README.md#replication) cover single datasets on `main` without branch-family replication, synchronous quorum, or automated failover (roadmap [item 66](../ROADMAP.md)).
 
 ## Roadmap
 
 Core design specifications for this area are [C05](../specs/C05-tabular-imports.md), [C13](../specs/C13-automatic-compaction.md), [C26](../specs/C26-durable-jobs-and-delivery.md), [F09](../specs/F09-branches-and-merges.md), [F10](../specs/F10-replication.md), [F19](../specs/F19-mappings-and-virtual-graphs/README.md), [X07](../specs/X07-cold-sparse-reads.md), [X09](../specs/X09-group-commit-by-default.md), [X11](../specs/X11-index-compression-and-predicate-patterns.md), and [X16](../specs/X16-storage-consolidation/SPEC.md). Write measurements live in [docs/benchmarks/writes/RESULTS.md](../benchmarks/writes/RESULTS.md).
 
-The central [roadmap](../ROADMAP.md) owns priorities and dependencies, and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) cover items 1, 7, 17, 27, 52, 66, 74, 84, 88, 160, 343, 395, 448, 496–498, 516, 572, 573, 754, 1097, and 1490.
+The central [roadmap](../ROADMAP.md) owns priorities and dependencies, and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) cover items 1, 7, 14, 17, 27, 52, 66, 74, 84, 88, 160, 395, 448, 455, 460, 496–498, 516, 572, 573, 754, 1097, 1139, 1490, 1600–1604, and 1730.

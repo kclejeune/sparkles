@@ -114,9 +114,11 @@ Administration routes without dedicated typed methods still use `call_json`. Typ
 | System CA certificates | Server and CLI binaries load host system CA certificates on startup even for loopback commands like `sparkles ping`, failing in minimal images lacking `ca-certificates`. | [Item 59](../ROADMAP.md) |
 | Python gaps | Mapping runs (`run_mapping`, `mappings.run`) lack cancellation, timeouts, and `Ctrl-C`. Async administration and bulk operations remain open beyond queries, updates, cursors, and transactions. | [Items 58, 404](../ROADMAP.md) |
 | JVM and branch ownership | Java functions registered via Jena execute in ARQ rather than natively. Logical caller ownership checks for branch admin remain incomplete across Node.js manual transactions, raw FFI, nested dependencies, Python/Node.js listings, and deletion cleanup. | [Items 25, 754](../ROADMAP.md) |
+| Cross-binding API parity | Node.js and JVM omit view and live-query APIs, Python, Node.js, and JVM omit durable job handles and query-time reasoning settings, Python and Node.js omit typed kept-classification selectors, Python omits stored updates, and JVM omits stored updates and list parameters. | [Items 425, 901, 913, 1339, 1355](../ROADMAP.md) |
+| Plans, call overhead, and controls | Parameterized reusable plans, per-call binding overhead, Node.js query and export controls, and unified binding control-phase test hooks remain open. | [Items 32, 33, 329, 405](../ROADMAP.md) |
 
 ## Roadmap
 
 Core design specifications for this area are [P01](../specs/P01-python-bindings.md), [P02](../specs/P02-rust-client.md), [P03](../specs/P03-query-extensions.md), [P04](../specs/P04-jvm-bindings/SPEC.md), [P05](../specs/P05-node-bindings.md), and [P06](../specs/P06-library-admin-api.md). Binding measurements live in [docs/benchmarks/bindings/RESULTS.md](../benchmarks/bindings/RESULTS.md).
 
-The central [roadmap](../ROADMAP.md) owns priorities and dependencies, and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) cover items 8, 25, 44, 47, 58, 59, 60, 404, and 754.
+The central [roadmap](../ROADMAP.md) owns priorities and dependencies, and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) cover items 8, 25, 32, 33, 44, 47, 58, 59, 60, 329, 404, 405, 425, 754, 901, 913, 1339, and 1355.
