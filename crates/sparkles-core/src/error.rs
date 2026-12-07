@@ -419,7 +419,9 @@ impl From<sparkles_graph::Error> for Error {
 impl From<sparkles_io::Error> for Error {
     fn from(e: sparkles_io::Error) -> Self {
         match e {
-            sparkles_io::Error::Io(e) => Error::Io(e),
+            // an engine error that a reader returned inside an I/O error, such as the
+            // cancellation of a stream, is that error
+            sparkles_io::Error::Io(e) => crate::codec::io_error(e),
             sparkles_io::Error::RdfParse(m) => Error::RdfParse(m),
             sparkles_io::Error::DecompressedBytesExceeded { limit, requested } => {
                 Error::BudgetExceeded(Budget {

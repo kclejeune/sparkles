@@ -293,6 +293,65 @@ fn plan_of(s: &Store) -> LoadPlan {
     }
 }
 
+#[test]
+fn held_bytes_are_sized_by_their_length() {
+    use std::io::Write;
+    use std::slice::from_ref;
+    let o = WriteOptions::default();
+    let s = store();
+    let lines = |n: u64| Source::from_bytes(vec![b'\n'; n as usize], RdfFormat::NTriples, None);
+    // Into an empty store, bytes go by a rebuild, and uncompressed bytes sized as a stream
+    // of their length go by a transaction up to the small-stream bound.
+    let small = bytes(0, 2 * E);
+    assert!(s.load_rebuilds(from_ref(&small), &o).unwrap());
+    assert!(!s.load_rebuilds_held(from_ref(&small), &o).unwrap());
+    assert!(
+        !s.load_rebuilds_held(from_ref(&lines(SMALL_STREAM_BYTES)), &o)
+            .unwrap()
+    );
+    assert!(
+        s.load_rebuilds_held(from_ref(&lines(SMALL_STREAM_BYTES + 1)), &o)
+            .unwrap()
+    );
+    // compressed bytes are sized as `load_rebuilds` sizes them
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&ntriples(0, 2 * E)).unwrap();
+    let mut gzipped = Source::from_bytes(gz.finish().unwrap(), RdfFormat::NTriples, None);
+    gzipped.compression = Some(crate::codec::Codec::Gzip);
+    assert!(s.load_rebuilds_held(from_ref(&gzipped), &o).unwrap());
+    // into a store that holds data, held bytes are sized as `load_rebuilds` sizes them
+    let s = seeded(1);
+    for n in [E / 2, E, 2 * E] {
+        let b = bytes(0, n);
+        assert_eq!(
+            s.load_rebuilds_held(from_ref(&b), &o).unwrap(),
+            s.load_rebuilds(from_ref(&b), &o).unwrap(),
+            "{n} quads"
+        );
+    }
+    // Uncompressed bytes one past the stream bound still estimate to the threshold, so
+    // they stay transactional as `load_rebuilds` plans them, and one quad's worth more
+    // goes by a rebuild.
+    let bound = E * BYTES_PER_QUAD;
+    for (len, rebuilds) in [
+        (bound, false),
+        (bound + 1, false),
+        (bound + BYTES_PER_QUAD, true),
+    ] {
+        let b = lines(len);
+        assert_eq!(
+            s.load_rebuilds(from_ref(&b), &o).unwrap(),
+            rebuilds,
+            "{len} bytes"
+        );
+        assert_eq!(
+            s.load_rebuilds_held(from_ref(&b), &o).unwrap(),
+            rebuilds,
+            "{len} bytes"
+        );
+    }
+}
+
 fn restricted_opts() -> WriteOptions {
     WriteOptions {
         graphs: Some(Arc::new(GraphAccess::graphs(
@@ -2040,7 +2099,8 @@ fn sparql_load_bulk_unchanged_protected_quota_and_prefixes() {
             .source_plan(
                 SparqlLoad,
                 &[Source::from_path(&same_ttl_path, None).unwrap()],
-                &WriteOptions::default()
+                &WriteOptions::default(),
+                false,
             )
             .unwrap(),
         Bulk

@@ -37,6 +37,18 @@ export interface NativeTransaction {
   query(text: string, options: string, cancel: NativeCancellation): Promise<NativeResult>;
   update(text: string, options: string, cancel: NativeCancellation): Promise<string>;
   matched(pattern: string, firstRows?: number, firstBytes?: number): Promise<NativeResult>;
+  /** a match of a `TermCache` pattern, read before the call returns */
+  matchedRequest(
+    text: string,
+    data: Uint32Array,
+    firstRows: number,
+    firstBytes: number,
+  ): Promise<NativeResult>;
+  /**
+   * remove every quad that `matchedRequest` gives for a `TermCache` pattern; the number
+   * removed, as decimal text
+   */
+  removeMatching(text: string, data: Uint32Array, cancel: NativeCancellation): Promise<string>;
   end(commit: boolean): Promise<string>;
 }
 export interface NativeByteStream {
@@ -46,6 +58,8 @@ export interface NativeByteStream {
 export interface NativeUpload {
   push(bytes: Buffer): Promise<void>;
   finish(onProgress?: NativeProgressCallback): Promise<string>;
+  /** resolves once the load's worker has stopped, without ending the upload */
+  stopped(): Promise<void>;
   abort(): void;
 }
 export type NativeProgressCallback = (fraction: number, message: string) => void;
@@ -79,6 +93,28 @@ export interface NativeDataset {
    */
   containsAllTerms(text: string, data: Uint32Array): Uint32Array | Promise<Uint32Array>;
   matched(pattern: string, firstRows?: number, firstBytes?: number): Promise<NativeResult>;
+  /** a match of a `TermCache` pattern on the pool, read before the call returns */
+  matchedRequest(
+    text: string,
+    data: Uint32Array,
+    firstRows: number,
+    firstBytes: number,
+  ): Promise<NativeResult>;
+  /**
+   * the non-empty named graphs, each `I` and an IRI or `B` and a blank node label, as
+   * stored, which a lenient load does not check
+   */
+  graphNames(): Promise<string[]>;
+  /**
+   * insert or remove the one quad of a `TermCache` request in a transaction of its own;
+   * whether it changed
+   */
+  writeOne(
+    insert: boolean,
+    text: string,
+    data: Uint32Array,
+    cancel: NativeCancellation,
+  ): Promise<boolean>;
   query(text: string, options: string, cancel: NativeCancellation): Promise<NativeResult>;
   prepare(text: string, options: string): Promise<NativePreparedQuery>;
   update(text: string, options: string, cancel: NativeCancellation): Promise<string>;
@@ -118,6 +154,16 @@ export interface NativeDataset {
     cancel: NativeCancellation,
     onProgress?: NativeProgressCallback,
   ): Promise<NativeUpload>;
+  /**
+   * load text or bytes held whole; a view of a `SharedArrayBuffer` is refused, and is
+   * copied first
+   */
+  loadBuffer(
+    input: string | Uint8Array,
+    options: string,
+    cancel: NativeCancellation,
+    onProgress?: NativeProgressCallback,
+  ): Promise<string>;
   loadPaths(
     paths: string[],
     options: string,

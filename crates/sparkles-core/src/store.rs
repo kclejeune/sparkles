@@ -8786,6 +8786,35 @@ impl Store {
             .map_err(SparqlLoadError::into_inner)
     }
 
+    /// Whether [`load_with`](Self::load_with) would load `sources` by a rebuild of the
+    /// dataset rather than in a transaction, by the plan it chooses now (spec X16, phase
+    /// 4). Streams among the sources are given their decoders and read ahead as far as
+    /// the plan needs, as `load_with` reads them, and the bytes read ahead stay in each
+    /// source for the parse that follows. A binding that inserts the quads of a small
+    /// load itself asks this first, so that it takes the loader's path for a large one.
+    pub fn load_rebuilds(
+        &self,
+        sources: &[Source],
+        o: &crate::guard::WriteOptions,
+    ) -> Result<bool> {
+        Ok(self.source_plan(load_plan::Entry::Load, sources, o, false)? == LoadPlan::Bulk)
+    }
+
+    /// [`load_rebuilds`](Self::load_rebuilds) for bytes that a binding holds whole and
+    /// loads as it loads a stream. Into an empty dataset, an uncompressed bytes source
+    /// counts as a stream whose decoded length is its length, so the plan sizes it without
+    /// reading it ahead or copying it. Into a dataset that holds data, every bytes source
+    /// is sized as `load_rebuilds` sizes it. A compressed bytes source is sized by its length and its codec's
+    /// expansion estimate, as `load_rebuilds` sizes it, and a binding that wants its
+    /// decoded length offers it as a stream instead.
+    pub fn load_rebuilds_held(
+        &self,
+        sources: &[Source],
+        o: &crate::guard::WriteOptions,
+    ) -> Result<bool> {
+        Ok(self.source_plan(load_plan::Entry::Load, sources, o, true)? == LoadPlan::Bulk)
+    }
+
     /// Execute a single-operation SPARQL `LOAD` through [`LoadPlan::choose`]: a large
     /// unrestricted load takes the bulk rebuild path and smaller or graph-restricted
     /// loads stay transactional (spec X16, item 846). Returns [`SparqlLoadError`] so the
@@ -8819,7 +8848,7 @@ impl Store {
             .iter()
             .all(|s| matches!(s.data, crate::io::SourceData::File(_)));
         let plan = self
-            .source_plan(entry, sources, o)
+            .source_plan(entry, sources, o, false)
             .map_err(|e| classify_source_error(e, allow_source_io))?;
         if plan == LoadPlan::Bulk {
             let mut w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
@@ -9024,7 +9053,7 @@ impl Store {
                 _ => {}
             }
         }
-        if self.source_plan(load_plan::Entry::Replace, sources, o)? == LoadPlan::Bulk {
+        if self.source_plan(load_plan::Entry::Replace, sources, o, false)? == LoadPlan::Bulk {
             return self.replace_bulk(target, sources, kind, o, hook, declared_prefixes);
         }
         let mut parsed = Vec::with_capacity(sources.len());
@@ -9125,35 +9154,73 @@ impl Store {
     }
 
     /// The [`LoadPlan`] of a load or a replace of `sources` under `o`.
+    /// The plan for loading `sources`. With `held` and an empty head, an uncompressed
+    /// bytes source counts as a stream whose decoded length is its length (see
+    /// [`load_rebuilds_held`](Self::load_rebuilds_held)).
     fn source_plan(
         &self,
         entry: load_plan::Entry,
         sources: &[Source],
         o: &crate::guard::WriteOptions,
+        held: bool,
     ) -> Result<LoadPlan> {
         // Every stream checks the write's controls beneath its decoder whichever plan
         // runs, including one whose size the plan never reads.
         control_streams(sources, o)?;
+        let empty_head = self.snapshot().is_empty();
+        // Held bytes count as a stream only for an empty head, where streams take the
+        // small-stream rule. Into a dataset that holds data, they keep the size estimate
+        // that `load_with` gives them, so the two plans agree.
+        let held = held && empty_head;
+        // the decoded length of each uncompressed bytes source sized as a stream
+        let known = |s: &Source| match &s.data {
+            crate::io::SourceData::Bytes(b)
+                if held && matches!(s.codec(), Ok(crate::codec::Codec::None)) =>
+            {
+                Some(b.len() as u64)
+            }
+            _ => None,
+        };
+        let held_bytes = sources
+            .iter()
+            .filter_map(known)
+            .fold(0u64, u64::saturating_add);
         let inputs = load_plan::LoadInputs {
-            empty_head: self.snapshot().is_empty(),
+            empty_head,
             sources: sources.len(),
             streams: sources
                 .iter()
-                .filter(|s| matches!(s.data, crate::io::SourceData::Reader(_)))
+                .filter(|s| {
+                    matches!(s.data, crate::io::SourceData::Reader(_)) || known(s).is_some()
+                })
                 .count(),
             restricted: o.graphs.is_some(),
             ..load_plan::LoadInputs::new(entry, self.opts.bulk_threshold)
         };
-        struct SourceSizes<'a>(&'a [Source], &'a crate::guard::WriteOptions);
+        struct SourceSizes<'a> {
+            sources: &'a [Source],
+            o: &'a crate::guard::WriteOptions,
+            held: u64,
+        }
         impl load_plan::Sizes for SourceSizes<'_> {
             fn estimate(&mut self) -> u64 {
-                estimated_quads(self.0)
+                estimated_quads(self.sources)
             }
             fn exceeds(&mut self, limit: u64) -> Result<bool> {
-                streams_exceed(self.0, limit, self.1)
+                if self.held > limit {
+                    return Ok(true);
+                }
+                streams_exceed(self.sources, limit - self.held, self.o)
             }
         }
-        LoadPlan::choose(&inputs, &mut SourceSizes(sources, o))
+        LoadPlan::choose(
+            &inputs,
+            &mut SourceSizes {
+                sources,
+                o,
+                held: held_bytes,
+            },
+        )
     }
 
     /// A large replace: one rebuild that leaves out the target graphs and adds the

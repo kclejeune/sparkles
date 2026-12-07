@@ -334,6 +334,8 @@ writes. Any other label names a new node in each write, and the same label withi
 const { value, receipt } = await ds.transaction(async (tx) => {
   await tx.add(quad);
   await tx.delete(other);
+  await tx.deleteAll(quadsOrAsyncIterable);          // in requests of 4096 quads
+  await tx.removeMatching(null, null, null, graph);   // one request; the number removed
   for await (const q of tx.match(alice)) { … }      // sees the transaction's changes
   await tx.update('DELETE WHERE { ?s <urn:old> ?o }');
   const n = await tx.select('SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }');
@@ -378,11 +380,28 @@ const text = await ds.dumpToString({ format: 'turtle' });
 
 `load` takes a string, a `Uint8Array`, a Node.js `Readable`, a Web `ReadableStream`, any
 async iterable of strings or bytes, or `{ path }`. It returns `{ inserted, receipt }`. A
-load is one commit. The options are `format`, `baseIri`, `toGraph`, `compression`,
+load creates at most one commit. The options are `format`, `baseIri`, `toGraph`, `compression`,
 `lenient`, `signal`, `message` and, for CSV and TSV, the tabular options of
 [C05](C05-tabular-imports.md). Formats and codecs are those of the Python package,
 including Jena's TriX, RDF Thrift, RDF Protobuf and RDF/JSON. A path is read by the
 engine, which is the fast path. Other inputs stream through a bounded channel (§5.2).
+A string or `Uint8Array` reaches the engine in one call, and the store's load plan
+chooses its path. Into an empty dataset the plan sizes it as a stream, by its decoded
+bytes, and rebuilds the dataset past 8 MiB. Uncompressed input is sized by its length,
+which is its decoded length, without being read ahead or copied, and compressed input is
+read ahead through its decoder. Into any other dataset the plan sizes it by
+its length times its codec's expansion estimate, as it sizes bytes it holds, and rebuilds
+the dataset past the bulk threshold. A rebuild takes the input as one source, as it takes
+a file, and records the document's prefixes with the quads. A smaller input is inserted in
+a transaction, as a stream is, and records no prefixes. Every load is parsed through the
+loader's reader, which refuses a document that nests too deeply. A commit that a load
+creates has the kind `load`. A transactional load that changes nothing creates no
+commit, and its receipt has `committed: false` and the existing head, whatever kind that
+commit has. A bulk load that inserts no new quads still publishes a `load` commit. A
+streamed load whose worker finishes before the input ends, as a Brotli body does when its
+producer has yet to signal the end, answers with the worker's receipt or error and closes
+a Node.js `Readable` that has not ended. A `Uint8Array` over a `SharedArrayBuffer` is
+copied by JavaScript before the engine reads it.
 
 `dump` returns a Web `ReadableStream<Uint8Array>` at once and starts serializing when
 the stream is first read. That stream type is the one Node.js, Bun, Deno and browsers
@@ -536,7 +555,9 @@ bounded.
 * **Loads from streams.** The TypeScript layer reads chunks from the input and hands
   them to the addon. The addon puts them in a channel of eight chunks, which a parser on
   the pool reads as a `std::io::Read`. The promise for a chunk resolves only when the
-  channel has room, so the input is read no faster than the engine parses it.
+  channel has room, so the input is read no faster than the engine parses it. Each read
+  of the input and each chunk handed over also waits on the parser, so a parser that
+  fails while the input stalls rejects the load with its own error at once.
 * **Dumps and `queryToStream`.** The returned `ReadableStream` has a `pull` callback that
   asks the addon for the next chunk of about 64 KiB. The serializer runs on the pool and
   stops when the stream's queue is full.
@@ -554,7 +575,11 @@ Every long operation takes `signal` and `timeout`. The addon gives each operatio
 signal's `abort` event and sets the flag through a native call. The engine checks the
 flag in its operators and stops with `Error::Cancelled`, and the binding rejects with
 `signal.reason`. An operation still waiting in a queue for the pool or the writer is
-removed from the queue. napi-rs's own `AbortSignal` support for `AsyncTask` cannot stop a
+removed from the queue. A streamed load's reads of its input fail with `Cancelled`
+rather than a retryable interruption, so an abort that lands while the loader reads ahead
+for the compression header stops the load and frees the writer. A removal checks the
+flag as its scan passes over keys, including keys that the transaction's own deletions
+hide. napi-rs's own `AbortSignal` support for `AsyncTask` cannot stop a
 task once it has started, which is why the binding uses the engine's flag.
 
 An abandoned iterator, one left by `break` or an exception in a `for await` loop, calls

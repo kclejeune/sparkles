@@ -1,7 +1,7 @@
 use super::*;
 use napi::{
     Env,
-    bindgen_prelude::{Buffer, PromiseRaw},
+    bindgen_prelude::{Buffer, FromNapiValue, PromiseRaw, TypeName, ValidateNapiValue},
 };
 use oxrdfio::RdfParser;
 use std::io::{Read, Write};
@@ -59,6 +59,9 @@ pub(crate) fn read_quads(
             if lenient {
                 parser = parser.lenient();
             }
+            // the guard the store's loader reads a document through, which refuses one
+            // that nests deeper than the parser's recursion can take
+            let reader = sparkles::nesting::Guarded::rdf(reader, f, "<input>");
             for q in parser.for_reader(reader) {
                 match q {
                     Ok(q) => sink(q)?,
@@ -73,18 +76,180 @@ pub(crate) fn read_quads(
 pub(crate) fn codec(v: &Value) -> sparkles::Result<sparkles::codec::Codec> {
     sparkles::codec::Codec::parse(v["compression"].as_str().unwrap_or("none"))
 }
+/// A load's source in `v`'s syntax, with its compression, base IRI, leniency and target
+/// graph.
+fn load_source(
+    mut source: sparkles::io::Source,
+    v: &Value,
+) -> sparkles::Result<sparkles::io::Source> {
+    source.compression = Some(codec(v)?);
+    source.base = v["baseIri"].as_str().map(str::to_owned);
+    source.lenient = v["lenient"].as_bool() == Some(true);
+    source.name = "<input>".into();
+    Ok(source)
+}
+/// The graph that `v` loads the default graph's triples into.
+fn to_graph(v: &Value) -> sparkles::Result<Option<oxrdf::NamedNode>> {
+    v["toGraph"]
+        .as_str()
+        .map(oxrdf::NamedNode::new)
+        .transpose()
+        .map_err(|e| EngineError::invalid(e.to_string()))
+}
+/// Insert the quads of `source` in one transaction recorded as a load; the number that
+/// were not there and the receipt. The source is parsed by the store's reader, with the
+/// nesting guard and the options that the loader applies. This is the path of a streamed
+/// load and of a buffered load that the loader would not rebuild the dataset for. It
+/// records no prefixes of the document.
+fn load_transaction(
+    ds: &sparkles::Dataset,
+    source: &sparkles::io::Source,
+    opts: WriteOptions,
+    progress: &sparkles::task::Progress,
+) -> sparkles::Result<(u64, sparkles::commit::Receipt)> {
+    let p = progress.clone();
+    ds.transaction_receipt_as(
+        sparkles::commit::CommitKind::Load,
+        opts.clone(),
+        move |tx| {
+            let mut inserted = 0u64;
+            let mut seen = 0u64;
+            sparkles::io::parse_source_into(source, |q| {
+                opts.check()?;
+                inserted += tx.insert(q.as_ref())? as u64;
+                seen += 1;
+                if seen.is_multiple_of(4096) {
+                    // Monotonic bounded asymptote during unbounded stream reads
+                    let f = 0.9 * (1.0 - 1.0 / (1.0 + (seen as f32) / 50_000.0));
+                    p.report(f.max(0.05), &format!("loaded {seen} quads"));
+                }
+                Ok(())
+            })?;
+            p.report(0.95, "committing");
+            Ok(inserted)
+        },
+    )
+}
+/// Load `source` by the store's loader, which rebuilds the dataset for it; the number of
+/// quads that were not there and the receipt.
+fn load_rebuild(
+    store: &sparkles::store::Store,
+    source: &sparkles::io::Source,
+    opts: &WriteOptions,
+) -> sparkles::Result<(u64, sparkles::commit::Receipt)> {
+    let r = store.load_with(
+        std::slice::from_ref(source),
+        sparkles::commit::CommitKind::Load,
+        opts,
+    )?;
+    // a load that changed nothing has the receipt of the earlier head
+    Ok((if r.committed { r.commit.inserted } else { 0 }, r))
+}
+/// The bytes of a `Uint8Array`, copied while the call that receives them runs. A view
+/// of a `SharedArrayBuffer` is refused, since another thread may write its memory while
+/// it is copied, so the addon never reads shared memory. JavaScript copies such a view
+/// into memory of its own before it calls.
+pub struct PrivateBytes(Vec<u8>);
+
+impl TypeName for PrivateBytes {
+    fn type_name() -> &'static str {
+        "Uint8Array"
+    }
+    fn value_type() -> napi::ValueType {
+        napi::ValueType::Object
+    }
+}
+
+impl ValidateNapiValue for PrivateBytes {
+    unsafe fn validate(
+        env: napi::sys::napi_env,
+        value: napi::sys::napi_value,
+    ) -> napi::Result<napi::sys::napi_value> {
+        let mut is = false;
+        // SAFETY: `env` and `value` are valid handles of the current call.
+        napi::check_status!(
+            unsafe { napi::sys::napi_is_typedarray(env, value, &mut is) },
+            "failed to inspect a load input"
+        )?;
+        if !is {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "expected a string or a Uint8Array",
+            ));
+        }
+        Ok(std::ptr::null_mut())
+    }
+}
+
+impl FromNapiValue for PrivateBytes {
+    unsafe fn from_napi_value(
+        env: napi::sys::napi_env,
+        value: napi::sys::napi_value,
+    ) -> napi::Result<Self> {
+        let mut kind = 0;
+        let mut len = 0usize;
+        let mut data = std::ptr::null_mut();
+        let mut buffer = std::ptr::null_mut();
+        let mut offset = 0usize;
+        // SAFETY: `env` and `value` are valid handles of the current call, and every
+        // out-pointer is a valid local.
+        napi::check_status!(
+            unsafe {
+                napi::sys::napi_get_typedarray_info(
+                    env,
+                    value,
+                    &mut kind,
+                    &mut len,
+                    &mut data,
+                    &mut buffer,
+                    &mut offset,
+                )
+            },
+            "expected a Uint8Array"
+        )?;
+        if kind != napi::sys::TypedarrayType::uint8_array {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "expected a Uint8Array",
+            ));
+        }
+        // `napi_is_arraybuffer` is false for a `SharedArrayBuffer`.
+        let mut private = false;
+        // SAFETY: `buffer` is the backing store handle `napi_get_typedarray_info` gave.
+        napi::check_status!(
+            unsafe { napi::sys::napi_is_arraybuffer(env, buffer, &mut private) },
+            "failed to inspect a load input"
+        )?;
+        if !private {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "a Uint8Array over shared memory must be copied before it is loaded",
+            ));
+        }
+        if len == 0 || data.is_null() {
+            return Ok(PrivateBytes(Vec::new()));
+        }
+        // SAFETY: the view's `len` bytes at `data` belong to an `ArrayBuffer` that no
+        // other thread can reach, and JavaScript cannot run while this call copies them.
+        Ok(PrivateBytes(
+            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }.to_vec(),
+        ))
+    }
+}
 struct Chunks {
     rx: mpsc::Receiver<Vec<u8>>,
     bytes: std::io::Cursor<Vec<u8>>,
     flag: Arc<AtomicBool>,
 }
+/// The error a cancelled upload's reads give. It is not `Interrupted`, which readers
+/// retry, and the loader's reading of I/O errors gives back the `Cancelled` inside it.
+fn upload_cancelled() -> std::io::Error {
+    std::io::Error::other(EngineError::Cancelled)
+}
 impl Read for Chunks {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.flag.load(Ordering::Relaxed) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "cancelled",
-            ));
+            return Err(upload_cancelled());
         }
         loop {
             let n = self.bytes.read(out)?;
@@ -93,6 +258,8 @@ impl Read for Chunks {
             }
             match self.rx.blocking_recv() {
                 Some(bytes) => self.bytes = std::io::Cursor::new(bytes),
+                // an abort closes the channel too, and is not the end of the input
+                None if self.flag.load(Ordering::Relaxed) => return Err(upload_cancelled()),
                 None => return Ok(0),
             }
         }
@@ -102,6 +269,8 @@ impl Read for Chunks {
 pub struct NativeUpload {
     sender: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     answer: Arc<tokio::sync::Mutex<Option<oneshot::Receiver<sparkles::Result<String>>>>>,
+    /// closed once the worker has stopped and sent its answer
+    stopped: tokio::sync::watch::Receiver<()>,
     flag: Arc<AtomicBool>,
     progress_slot: Option<Arc<Mutex<crate::progress::Slot>>>,
     _cleanup_marker: Arc<()>,
@@ -156,6 +325,18 @@ impl NativeUpload {
                 Ok(val)
             },
         )
+    }
+    /// Resolves once the load's worker has stopped, whether it finished or failed,
+    /// without ending the upload. A load that races its input reads and pushes against
+    /// this hears of a parser failure while its producer stalls, and `finish` then gives
+    /// the worker's result.
+    #[napi]
+    pub fn stopped<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, ()>> {
+        let mut stopped = self.stopped.clone();
+        env.spawn_future(async move {
+            while stopped.changed().await.is_ok() {}
+            Ok(())
+        })
     }
     #[napi]
     pub fn abort(&self) {
@@ -329,65 +510,25 @@ impl NativeDataset {
             let permit = permit(shared.writers.clone(), &v, &flag).await?;
             let (sender, receiver) = mpsc::channel(8);
             let (answer, reply) = oneshot::channel();
+            // closed when the worker stops, which `NativeUpload::stopped` waits for
+            let (stopping, stopped) = tokio::sync::watch::channel(());
             let workerflag = flag.clone();
             std::thread::Builder::new()
                 .name("sparkles-node-load".into())
                 .spawn(move || {
-                    let _permit = permit;
                     let result = (|| {
                         let opts = write_options(&v, workerflag.clone())?;
-                        let syntax = syntax(&v)?;
                         progress.report(0.0, "starting load");
                         let reader = Chunks {
                             rx: receiver,
                             bytes: std::io::Cursor::new(Vec::new()),
                             flag: workerflag.clone(),
                         };
-                        let reader = codec(&v)?.reader(reader, None)?;
-                        let base = v["baseIri"].as_str().map(str::to_owned);
-                        let lenient = v["lenient"].as_bool() == Some(true);
-                        let graph = v["toGraph"]
-                            .as_str()
-                            .map(oxrdf::NamedNode::new)
-                            .transpose()
-                            .map_err(|e| EngineError::invalid(e.to_string()))?;
-                        let p = progress.clone();
-                        let (inserted, r) =
-                            shared
-                                .ds
-                                .transaction_receipt_with(opts.clone(), move |tx| {
-                                    let mut inserted = 0u64;
-                                    let mut seen = 0u64;
-                                    read_quads(
-                                        syntax,
-                                        reader,
-                                        base.as_deref(),
-                                        lenient,
-                                        |mut q| {
-                                            opts.check()?;
-                                            if q.graph_name.is_default_graph()
-                                                && let Some(g) = &graph
-                                            {
-                                                q.graph_name = g.clone().into();
-                                            }
-                                            inserted += tx.insert(q.as_ref())? as u64;
-                                            seen += 1;
-                                            if seen.is_multiple_of(4096) {
-                                                // Monotonic bounded asymptote during unbounded stream reads
-                                                let f = 0.9
-                                                    * (1.0
-                                                        - 1.0 / (1.0 + (seen as f32) / 50_000.0));
-                                                p.report(
-                                                    f.max(0.05),
-                                                    &format!("loaded {seen} quads"),
-                                                );
-                                            }
-                                            Ok(())
-                                        },
-                                    )?;
-                                    p.report(0.95, "committing");
-                                    Ok(inserted)
-                                })?;
+                        let source = load_source(
+                            sparkles::io::Source::from_reader(reader, syntax(&v)?, to_graph(&v)?),
+                            &v,
+                        )?;
+                        let (inserted, r) = load_transaction(&shared.ds, &source, opts, &progress)?;
                         progress.report(1.0, "loaded");
                         Ok(json!({
                             "inserted": inserted.to_string(),
@@ -400,7 +541,10 @@ impl NativeDataset {
                     } else {
                         drop(guard);
                     }
+                    // the writer is free before JavaScript hears the result
+                    drop(permit);
                     let _ = answer.send(result);
+                    drop(stopping);
                 })
                 .map_err(|e| err(e.into()))?;
             let sender = Arc::new(Mutex::new(Some(sender)));
@@ -414,10 +558,96 @@ impl NativeDataset {
             Ok(NativeUpload {
                 sender,
                 answer: Arc::new(tokio::sync::Mutex::new(Some(reply))),
+                stopped,
                 flag,
                 progress_slot,
                 _cleanup_marker: marker,
             })
+        })
+    }
+    /// Load RDF text or bytes that JavaScript holds whole, copied before the call
+    /// returns. The store's load plan decides the path. Into an empty dataset the input is
+    /// sized as a stream is, by its decoded bytes. Uncompressed bytes are sized by their
+    /// length, which is their decoded length, without being read ahead, and compressed
+    /// bytes are read ahead through their decoder. Into any other dataset the input is
+    /// sized by its length and its codec's expansion estimate, as the loader sizes bytes
+    /// it holds. An input the
+    /// loader would rebuild the dataset for goes to the loader as one source, as
+    /// `load_paths` loads a file, and its document prefixes are recorded with the rebuild
+    /// that publishes its quads. A smaller input is inserted in a transaction, as a
+    /// streamed load is, and records no prefixes. Both paths record a load.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn load_buffer<'env>(
+        &self,
+        env: &'env Env,
+        #[napi(ts_arg_type = "string | Uint8Array")] input: Either<String, PrivateBytes>,
+        options: String,
+        cancel: &Cancellation,
+        on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
+    ) -> napi::Result<PromiseRaw<'env, String>> {
+        let shared = self.get(true)?;
+        let v = parse(&options)?;
+        let bytes = match input {
+            Either::A(text) => text.into_bytes(),
+            Either::B(bytes) => bytes.0,
+        };
+        let flag = cancel.flag.clone();
+        crate::progress::spawn(env, on_progress, move |progress| async move {
+            let _permit = permit(shared.writers.clone(), &v, &flag).await?;
+            blocking(move || {
+                let opts = write_options(&v, flag)?;
+                opts.check()?;
+                progress.report(0.0, "starting load");
+                let store = shared.ds.store();
+                let syntax = syntax(&v)?;
+                let graph = to_graph(&v)?;
+                let source = |data: Vec<u8>| {
+                    load_source(
+                        sparkles::io::Source::from_bytes(data, syntax, graph.clone()),
+                        &v,
+                    )
+                };
+                // The writer permit is held, so no other write of this dataset changes
+                // whether it is empty before the plan reads it.
+                let compressed = codec(&v)? != sparkles::codec::Codec::None;
+                let (inserted, r) = if shared.ds.is_empty() && compressed {
+                    // Compressed bytes are offered as a stream, since only their decoded
+                    // bytes tell their size. The bytes the plan reads ahead stay in the
+                    // stream for the parse that follows.
+                    let stream = load_source(
+                        sparkles::io::Source::from_reader(
+                            std::io::Cursor::new(bytes),
+                            syntax,
+                            graph.clone(),
+                        ),
+                        &v,
+                    )?;
+                    if store.load_rebuilds(std::slice::from_ref(&stream), &opts)? {
+                        load_rebuild(store, &stream, &opts)?
+                    } else {
+                        load_transaction(&shared.ds, &stream, opts, &progress)?
+                    }
+                } else {
+                    // Uncompressed bytes into an empty dataset are sized by their length,
+                    // which is their decoded length, as a stream of that length would be.
+                    // Into any other dataset the plan applies the codec's expansion
+                    // estimate to their length. A rebuild of uncompressed bytes parses
+                    // them in parallel chunks.
+                    let source = source(bytes)?;
+                    if store.load_rebuilds_held(std::slice::from_ref(&source), &opts)? {
+                        load_rebuild(store, &source, &opts)?
+                    } else {
+                        load_transaction(&shared.ds, &source, opts, &progress)?
+                    }
+                };
+                progress.report(1.0, "loaded");
+                Ok(json!({
+                    "inserted": inserted.to_string(),
+                    "receipt": receipt(&r),
+                })
+                .to_string())
+            })
+            .await
         })
     }
     #[napi]

@@ -15,6 +15,7 @@ export type { BackupPolicy, PolicyRun, RetentionReport, RetentionBackup } from '
 import { policyResult, type BackupPolicy, type PolicyRun, type RetentionReport } from './policy.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readable } from 'node:stream';
+import { types as utilTypes } from 'node:util';
 import type * as RDF from '@rdfjs/types';
 import {
   Bindings,
@@ -22,6 +23,7 @@ import {
   factory,
   encodeTerm,
   wireTerms,
+  storedGraphName,
   nativeError,
   InvalidInputError,
   UnsupportedError,
@@ -251,6 +253,8 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
   /** `next()` calls queued or running, which a ready item must not overtake */
   private busy = 0;
   private names: string[] = [];
+  /** the position of each variable name, shared by the rows when there are many names */
+  private index?: Map<string, number>;
   /** the next batch, requested once half of the current one has been consumed */
   private prefetched?: Promise<T[] | null>;
   private exhausted = false;
@@ -270,6 +274,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     this.type = info.type;
     this.variables = (info.variables ?? []).map(factory.variable!);
     this.names = this.variables.map((v) => v.value);
+    if (this.names.length > 4) this.index = new Map(this.names.map((name, i) => [name, i]));
     this.size = info.size;
     this.timing = info.timing;
     this.plan = info.plan;
@@ -314,8 +319,9 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     let cell = 4 + 4 * entries;
     if (this.type === 'bindings') {
       const names = this.names;
+      const index = this.index;
       for (let r = 0; r < rows; r++, cell += width)
-        out[r] = new LazyBindings(names, data, decode, cell) as T;
+        out[r] = new LazyBindings(names, data, decode, cell, index) as T;
       return out;
     }
     // a quad is four cells, subject, predicate, object and graph, each a term of the batch
@@ -426,8 +432,20 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
   }
   async toArray() {
     const result: T[] = [];
-    for await (const value of this) result.push(value);
-    return result;
+    while (true) {
+      // The items of a decoded batch are taken at once, so that a batch costs one wait
+      // for the next rather than a promise per item. `next()` then fetches the next
+      // batch, keeping its order with calls made elsewhere and its abort and close checks.
+      if (this.busy === 0 && !this.closed && !this.options.signal?.aborted) {
+        const batch = this.batch;
+        for (let i = this.position; i < batch.length; i++) result.push(batch[i]);
+        this.batch = [];
+        this.position = 0;
+      }
+      const step = await this.next();
+      if (step.done) return result;
+      result.push(step.value);
+    }
   }
   toStream(): Readable {
     return Readable.from(this);
@@ -842,16 +860,10 @@ export class Dataset extends Queryable {
         completed(() => ds.addAll(stream as unknown as AsyncIterable<RDF.Quad>)),
       remove: (stream: RDF.Stream) =>
         completed(() =>
-          ds.transaction(async (tx) => {
-            for await (const q of stream as unknown as AsyncIterable<RDF.Quad>) await tx.delete(q);
-          }),
+          ds.transaction((tx) => tx.deleteAll(stream as unknown as AsyncIterable<RDF.Quad>)),
         ),
       removeMatches: (s, p, o, g) =>
-        completed(() =>
-          ds.transaction(async (tx) => {
-            for await (const q of tx.match(s, p, o, g)) await tx.delete(q);
-          }),
-        ),
+        completed(() => ds.transaction((tx) => tx.removeMatching(s, p, o, g))),
       deleteGraph: (graph) =>
         completed(() =>
           ds.clearGraph(typeof graph === 'string' ? factory.namedNode(graph) : graph),
@@ -994,10 +1006,12 @@ export class Dataset extends Queryable {
       try {
         const value = await operation(cancel!, controller?.signal as AbortSignal);
         // a partial classification answers with what it proved when the caller's timeout
-        // or signal stops it, but not when the dataset closes
+        // or signal stops it, but not when the dataset closes, and a write that the addon
+        // reports done answers with its result, since it has published
         if (
           stopped &&
-          !(stopped.byCaller && (options as { answersWhenStopped?: boolean }).answersWhenStopped)
+          !(stopped.byCaller && (options as { answersWhenStopped?: boolean }).answersWhenStopped) &&
+          !(options as { publishedWins?: boolean }).publishedWins
         ) {
           const handle = value as any;
           if (handle && typeof handle.end === 'function') await handle.end(false);
@@ -1120,9 +1134,15 @@ export class Dataset extends Queryable {
     o?: RDF.Term | null,
     g?: RDF.Term | null,
   ): Promise<QuadsResult> {
-    return this.run<NativeResult>({}, () =>
-      this.handle.matched(pattern(s, p, o, g), defaults.batchSize, defaults.batchBytes),
-    ).then((handle) => this.result(handle, {}, scanInfo) as QuadsResult);
+    return this.run<NativeResult>({}, () => {
+      const { text, data } = this.terms.pattern(s, p, o, g);
+      try {
+        return this.handle.matchedRequest(text, data, defaults.batchSize, defaults.batchBytes);
+      } catch (e) {
+        this.terms.forget();
+        throw e;
+      }
+    }).then((handle) => this.result(handle, {}, scanInfo) as QuadsResult);
   }
   has(quad: RDF.Quad): Promise<boolean> {
     if (this.path === null) {
@@ -1186,13 +1206,42 @@ export class Dataset extends Queryable {
       return true;
     return false;
   }
-  async add(quad: RDF.Quad) {
-    const { value } = await this.transaction(async (tx) => tx.add(quad));
-    return value;
+  add(quad: RDF.Quad): Promise<boolean> {
+    return this.writeOne(true, quad);
   }
-  async delete(quad: RDF.Quad) {
-    const { value } = await this.transaction(async (tx) => tx.delete(quad));
-    return value;
+  delete(quad: RDF.Quad): Promise<boolean> {
+    return this.writeOne(false, quad);
+  }
+  /**
+   * Insert or remove one quad in a transaction of its own, which the addon runs and
+   * commits in one call. A quad that does not encode, such as one with a literal
+   * predicate, takes the general transaction path, which reports it as before.
+   */
+  private writeOne(insert: boolean, quad: RDF.Quad): Promise<boolean> {
+    let request: { text: string; data: Uint32Array };
+    try {
+      this.check(true);
+      request = this.terms.encodeQuad(quad);
+    } catch {
+      return this.transaction(async (tx) => (insert ? tx.add(quad) : tx.delete(quad))).then(
+        ({ value }) => value,
+      );
+    }
+    // Once the addon resolves, the write has committed, so a close that raced it does
+    // not turn the result into an error. Closing still cancels a write that waits for
+    // the writer or has not published.
+    return this.run(
+      { publishedWins: true } as OperationOptions,
+      (cancel) => {
+        try {
+          return this.handle.writeOne(insert, request.text, request.data, cancel);
+        } catch (e) {
+          this.terms.forget();
+          throw e;
+        }
+      },
+      true,
+    );
   }
   async addAll(quads: Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>, options: UpdateOptions = {}) {
     return this.transaction((tx) => tx.addAll(quads), options).then(({ value, receipt }) => ({
@@ -1202,33 +1251,26 @@ export class Dataset extends Queryable {
   }
   async replace(quads: Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>, options: UpdateOptions = {}) {
     const { value, receipt } = await this.transaction(async (tx) => {
-      let deleted = 0n;
-      for await (const q of tx.match()) if (await tx.delete(q)) deleted++;
+      const deleted = await tx.removeMatching();
       const inserted = await tx.addAll(quads);
       return { inserted, deleted };
     }, options);
     return { ...value, receipt };
   }
   async clearGraph(graph: RDF.Term) {
-    let deleted = 0n;
-    const { receipt } = await this.transaction(async (tx) => {
-      for await (const q of tx.match(null, null, null, graph)) if (await tx.delete(q)) deleted++;
-    });
+    const { value: deleted, receipt } = await this.transaction((tx) =>
+      tx.removeMatching(null, null, null, graph),
+    );
     return { deleted, receipt };
   }
   async clear() {
-    let deleted = 0n;
-    const { receipt } = await this.transaction(async (tx) => {
-      for await (const q of tx.match()) if (await tx.delete(q)) deleted++;
-    });
+    const { value: deleted, receipt } = await this.transaction((tx) => tx.removeMatching());
     return { deleted, receipt };
   }
-  async graphs() {
-    const result = new Map<string, RDF.Term>();
-    for await (const q of this.match())
-      if (q.graph.termType !== 'DefaultGraph')
-        result.set(q.graph.termType + '\0' + q.graph.value, q.graph);
-    return [...result.values()];
+  async graphs(): Promise<RDF.Term[]> {
+    // each name is tagged with its kind, and is kept as it was stored
+    const names = await this.run<string[]>({}, () => this.handle.graphNames());
+    return names.map(storedGraphName);
   }
   async beginTransaction(options: UpdateOptions = {}): Promise<Transaction> {
     if (options.dryRun)
@@ -1281,34 +1323,101 @@ export class Dataset extends Queryable {
       toGraph: options.toGraph?.value,
     });
     const progress = makeProgress(options.onProgress);
+    if (typeof input === 'string' || input instanceof Uint8Array) {
+      // Input held whole goes to the addon in one call. A view of shared memory is first
+      // copied by JavaScript into memory of its own, since another thread may write the
+      // shared memory while the addon copies it, and the addon refuses such a view.
+      const whole =
+        typeof input === 'string' || !utilTypes.isSharedArrayBuffer(input.buffer)
+          ? input
+          : new Uint8Array(input);
+      try {
+        const result = JSON.parse(
+          await this.run<string>(
+            options,
+            (cancel) => this.handle.loadBuffer(whole, json, cancel, progress.callback),
+            true,
+          ),
+        );
+        return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
+      } finally {
+        progress.stop();
+      }
+    }
     try {
       return await this.run(
         options,
         async (cancel, signal) => {
           const upload = await this.handle.loadStart(json, cancel, progress.callback);
-          let reject!: (reason: unknown) => void;
-          const stopped = new Promise<never>((_, r) => {
-            reject = r;
-          });
-          void stopped.catch(() => {});
+          // The worker can stop before the input ends: it fails on a bad prefix, or it
+          // commits once a compressed body is complete. Each read of the input and each
+          // push races that stop and the caller's abort. One subscription to each is held
+          // for the whole upload, and only the step in flight is woken, so the handlers
+          // a long upload retains do not grow with its number of chunks.
+          let interrupt: Interrupt | undefined;
+          let wake: ((value: Interrupt) => void) | undefined;
+          const raise = (value: Interrupt) => {
+            if (interrupt) return;
+            interrupt = value;
+            const waiter = wake;
+            wake = undefined;
+            waiter?.(value);
+          };
+          const guard = <T>(step: Promise<T>): Promise<T | Interrupt> => {
+            if (interrupt) {
+              void step.catch(() => {});
+              return Promise.resolve(interrupt);
+            }
+            return new Promise<T | Interrupt>((resolve, reject) => {
+              wake = resolve;
+              step.then(
+                (value) => {
+                  if (wake === resolve) wake = undefined;
+                  resolve(value);
+                },
+                (e: unknown) => {
+                  if (wake === resolve) wake = undefined;
+                  reject(e);
+                },
+              );
+            });
+          };
           const abort = () => {
             upload.abort();
-            reject(signal.reason);
+            raise(ABORTED);
           };
           signal.addEventListener('abort', abort, { once: true });
           if (signal.aborted) abort();
+          void upload.stopped().then(
+            () => raise(WORKER_ENDED),
+            () => raise(WORKER_ENDED),
+          );
           const chunks = inputChunks(input)[Symbol.asyncIterator]();
+          let inputEnded = false;
           try {
-            while (true) {
-              const next = await Promise.race([chunks.next(), stopped]);
-              if (next.done) break;
+            stream: while (true) {
+              const next = await guard(chunks.next());
+              if (next === ABORTED) throw signal.reason;
+              if (next === WORKER_ENDED) break;
+              if (next.done) {
+                inputEnded = true;
+                break;
+              }
               const chunk = next.value;
-              for (let offset = 0; offset < chunk.length; offset += 64 << 10)
-                await Promise.race([
-                  upload.push(Buffer.from(chunk.subarray(offset, offset + (64 << 10)))),
-                  stopped,
-                ]);
+              for (let offset = 0; offset < chunk.length; offset += 64 << 10) {
+                const pushed = await guard(
+                  upload.push(Buffer.from(chunk.subarray(offset, offset + (64 << 10)))).then(
+                    () => undefined,
+                    // a push fails once the worker has dropped its receiver
+                    () => WORKER_ENDED,
+                  ),
+                );
+                if (pushed === ABORTED) throw signal.reason;
+                if (pushed === WORKER_ENDED) break stream;
+              }
             }
+            // The worker's own answer is the load's: its receipt when it committed before
+            // the input ended, or the error that stopped it.
             const result = JSON.parse(await upload.finish(progress.callback));
             return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
           } catch (e) {
@@ -1318,7 +1427,9 @@ export class Dataset extends Queryable {
           } finally {
             signal.removeEventListener('abort', abort);
             void chunks.return?.(undefined).catch(() => {});
-            if (signal.aborted && input instanceof Readable) input.destroy();
+            // a Node stream that has not ended is closed, since its iterator's return
+            // queues behind a read that a stalled source never answers
+            if (!inputEnded && input instanceof Readable) input.destroy();
           }
         },
         true,
@@ -1577,6 +1688,11 @@ export class PreparedQuery {
     await this.close();
   }
 }
+
+/** What stops an upload before its input ends: the caller's abort or the worker's end. */
+const ABORTED = Symbol('aborted');
+const WORKER_ENDED = Symbol('worker ended');
+type Interrupt = typeof ABORTED | typeof WORKER_ENDED;
 
 function inputChunks(
   input: Exclude<RdfInput, { path: string }>,
@@ -1901,6 +2017,51 @@ export class Transaction extends Queryable {
     if (batch.length) inserted += await this.write(true, batch);
     return BigInt(inserted);
   }
+  /**
+   * Remove the quads of an array, an iterable or an async iterable, in requests of up to
+   * 4096 quads; the number that were there.
+   */
+  async deleteAll(quads: Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>) {
+    let deleted = 0;
+    if (Array.isArray(quads)) {
+      for (let i = 0; i < quads.length; i += ADD_BATCH)
+        deleted += await this.write(false, quads.slice(i, i + ADD_BATCH));
+      return BigInt(deleted);
+    }
+    let batch: RDF.Quad[] = [];
+    for await (const q of quads) {
+      batch.push(q);
+      if (batch.length >= ADD_BATCH) {
+        deleted += await this.write(false, batch);
+        batch = [];
+      }
+    }
+    if (batch.length) deleted += await this.write(false, batch);
+    return BigInt(deleted);
+  }
+  /**
+   * Remove every quad that a match of the pattern gives, in one request; the number
+   * removed. Missing terms match any, and blank nodes name the nodes that `match` gives,
+   * as for `match`. Ending the transaction, by an abort or a timeout, stops the removal.
+   */
+  async removeMatching(
+    s?: RDF.Term | null,
+    p?: RDF.Term | null,
+    o?: RDF.Term | null,
+    g?: RDF.Term | null,
+  ): Promise<bigint> {
+    const removed = await this.call<string>({}, (cancel) => {
+      const terms = this.ds.terms;
+      const { text, data } = terms.pattern(s, p, o, g);
+      try {
+        return this.handle.removeMatching(text, data, cancel);
+      } catch (e) {
+        terms.forget();
+        throw e;
+      }
+    });
+    return BigInt(removed);
+  }
   add(quad: RDF.Quad): Promise<boolean> {
     return this.writeOne(true, quad);
   }
@@ -1909,9 +2070,16 @@ export class Transaction extends Queryable {
   }
   match(s?: RDF.Term | null, p?: RDF.Term | null, o?: RDF.Term | null, g?: RDF.Term | null) {
     return deferredQuads(
-      this.call<NativeResult>({}, () =>
-        this.handle.matched(pattern(s, p, o, g), defaults.batchSize, defaults.batchBytes),
-      ).then((handle) => this.result(handle, {}, scanInfo) as QuadsResult),
+      this.call<NativeResult>({}, () => {
+        const terms = this.ds.terms;
+        const { text, data } = terms.pattern(s, p, o, g);
+        try {
+          return this.handle.matchedRequest(text, data, defaults.batchSize, defaults.batchBytes);
+        } catch (e) {
+          terms.forget();
+          throw e;
+        }
+      }).then((handle) => this.result(handle, {}, scanInfo) as QuadsResult),
     );
   }
   async commit(): Promise<CommitReceipt> {

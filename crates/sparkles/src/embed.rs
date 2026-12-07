@@ -177,9 +177,31 @@ impl QuadIter {
     /// decoding its terms. A binding that sends terms once per batch decodes each
     /// distinct id once with [`Snapshot::term`].
     pub fn next_ids(&mut self) -> Option<Result<[Id; 4]>> {
+        self.next_ids_checked(|| Ok(()))
+    }
+
+    /// [`next_ids`](Self::next_ids), calling `check` before each batch of up to 4096
+    /// keys that the scan reads, whether or not those keys match, and while the index
+    /// read merges the snapshot's staged changes into a batch, including keys that a
+    /// staged deletion removes. A scan that reads many keys between two matches, or
+    /// passes over many deleted keys, can then be stopped, which a check between matches
+    /// does not do. An error of `check` ends the scan and is returned.
+    pub fn next_ids_checked(
+        &mut self,
+        check: impl FnMut() -> Result<()>,
+    ) -> Option<Result<[Id; 4]>> {
+        // the index read takes a shared check, which runs on this thread only
+        let check = std::cell::RefCell::new(check);
+        let check = || (check.borrow_mut())();
         loop {
             let Some(k) = self.batch.next() else {
-                match self.fill() {
+                if self.plan.is_some()
+                    && let Err(e) = check()
+                {
+                    self.plan = None;
+                    return Some(Err(e));
+                }
+                match self.fill_checked(Some(&check)) {
                     Ok(true) => continue,
                     Ok(false) => return None,
                     Err(e) => {
@@ -234,6 +256,14 @@ impl Transaction<'_> {
     /// not present.
     pub fn insert_ids(&mut self, q: [Id; 4]) -> Result<bool> {
         self.txn.insert(q)
+    }
+
+    /// Remove the quad of ids (subject, predicate, object, graph) that
+    /// [`intern_term`](Self::intern_term) gave, or [`Id::DEFAULT_GRAPH`]; true if it was
+    /// present. The ids must belong to this transaction's vocabulary generation
+    /// ([`vocab_uid`](Self::vocab_uid)).
+    pub fn remove_ids(&mut self, q: [Id; 4]) -> Result<bool> {
+        self.txn.delete(q)
     }
 
     /// The identity of the vocabulary generation that this transaction's ids belong to.
@@ -1009,5 +1039,144 @@ mod tests {
                 .as_deref(),
             Some("controlled commit")
         );
+    }
+
+    /// A dataset whose default graph reads as the union of the named graphs, with
+    /// 10,000 quads in the stored default graph and none in a named graph. A scan of the
+    /// default graph then reads every key and matches none of them.
+    fn union_default() -> Dataset {
+        let ds = Dataset::from_store(crate::store::Store::in_memory(crate::store::StoreOptions {
+            union_default_graph: true,
+            ..Default::default()
+        }));
+        let text: String = (0..10_000)
+            .map(|i| format!("<http://ex.org/s{i}> <http://ex.org/p> <http://ex.org/o> .\n"))
+            .collect();
+        ds.load_str(&text, RdfFormat::NTriples).unwrap();
+        ds
+    }
+
+    #[test]
+    fn a_checked_scan_checks_before_each_batch_it_reads() {
+        let ds = union_default();
+        let default = pat(GraphMatch::Default, None, None);
+        // a check that never stops runs before each of the three batches of keys, once
+        // more where the scan ends and within the index reads, although no key matches
+        let mut checks = 0;
+        let mut scan = quads_in(ds.snapshot(), &default);
+        assert!(
+            scan.next_ids_checked(|| {
+                checks += 1;
+                Ok(())
+            })
+            .is_none()
+        );
+        assert!(checks >= 4, "{checks} checks");
+        // a check that fails stops the scan at the next batch and ends it
+        let mut checks = 0;
+        let mut scan = quads_in(ds.snapshot(), &default);
+        let stop = |checks: &mut u32| {
+            *checks += 1;
+            if *checks == 2 {
+                Err(crate::Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        assert!(matches!(
+            scan.next_ids_checked(|| stop(&mut checks)),
+            Some(Err(crate::Error::Cancelled))
+        ));
+        assert_eq!(checks, 2);
+        assert!(scan.next_ids_checked(|| stop(&mut checks)).is_none());
+        // the unchecked scan of every graph gives every quad
+        let mut scan = quads_in(ds.snapshot(), &QuadPattern::any());
+        let mut n = 0;
+        while let Some(q) = scan.next_ids() {
+            q.unwrap();
+            n += 1;
+        }
+        assert_eq!(n, 10_000);
+    }
+
+    /// A stream reader that gives one byte of a gzip header and then fails every read
+    /// with `Cancelled`, as the Node.js upload reader does once its load is aborted.
+    struct CancelledAfterFirst(bool);
+    impl std::io::Read for CancelledAfterFirst {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(std::io::Error::other(crate::Error::Cancelled));
+            }
+            out[0] = 0x1f;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_stream_cancelled_within_its_compression_header_stops_the_parse() {
+        // The read ahead for the compression header retries an interrupted read, so a
+        // cancelled stream fails with `Cancelled` inside another kind of I/O error, which
+        // the loader gives back as `Cancelled`.
+        for compression in [crate::codec::Codec::Gzip, crate::codec::Codec::None] {
+            let mut source = crate::io::Source::from_reader(
+                CancelledAfterFirst(false),
+                crate::io::RdfSyntax::Rdf(RdfFormat::NTriples),
+                None,
+            );
+            source.compression = Some(compression);
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(crate::io::parse_source_into(&source, |_| Ok(())).map(|_| ()));
+            });
+            let r = result.recv_timeout(std::time::Duration::from_secs(10));
+            assert!(
+                matches!(r, Ok(Err(crate::Error::Cancelled))),
+                "{compression:?}: {r:?}"
+            );
+        }
+        let e = std::io::Error::other(crate::Error::Cancelled);
+        assert_ne!(e.kind(), std::io::ErrorKind::Interrupted);
+        assert!(matches!(crate::codec::io_error(e), crate::Error::Cancelled));
+    }
+
+    #[test]
+    fn a_checked_scan_checks_while_it_passes_over_staged_deletions() {
+        // 10,000 quads in the base index, all removed by the transaction, so one batch of
+        // the transaction's scan passes over every deleted base key and gives none
+        let ds = union_default();
+        ds.transaction(|tx| {
+            assert_eq!(tx.remove_matching(&QuadPattern::any())?, 10_000);
+            let snap = tx.snapshot();
+            let mut checks = 0u32;
+            let mut scan = quads_in(snap.clone(), &QuadPattern::any());
+            assert!(
+                scan.next_ids_checked(|| {
+                    checks += 1;
+                    Ok(())
+                })
+                .is_none()
+            );
+            // the merge checks as it passes over the deleted keys, not only once per batch
+            assert!(checks > 1_000, "{checks} checks");
+            // a check that fails inside the merge stops the scan there and ends it
+            let mut checks = 0u32;
+            let mut scan = quads_in(snap, &QuadPattern::any());
+            assert!(matches!(
+                scan.next_ids_checked(|| {
+                    checks += 1;
+                    if checks == 100 {
+                        Err(crate::Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Some(Err(crate::Error::Cancelled))
+            ));
+            assert_eq!(checks, 100);
+            assert!(scan.next_ids_checked(|| Ok(())).is_none());
+            Ok(())
+        })
+        .unwrap();
+        assert!(ds.snapshot().is_empty());
     }
 }
