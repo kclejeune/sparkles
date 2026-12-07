@@ -128,6 +128,7 @@ mod schedule;
 mod simulation;
 mod snapshot;
 pub(crate) mod staged;
+mod staged_load;
 pub(crate) mod text_pins;
 #[cfg(feature = "text")]
 pub(crate) mod text_recovery;
@@ -3202,6 +3203,26 @@ struct BuiltGeneration {
     retained_extra: Vec<[Id; 4]>,
     /// the quads the sources gave, duplicates included
     parsed: u64,
+}
+
+/// What [`Store::publish_bulk_generation`] needs from the checks that preceded the build
+/// of a bulk commit's generation.
+struct BulkPublish<'a, 'h> {
+    txn_log: Option<&'a [(u8, [Id; 4])]>,
+    o: &'a crate::guard::WriteOptions,
+    /// a dry run previewed as a new branch, which skips branch protection
+    as_new_branch: bool,
+    bulk: BulkCommit<'h>,
+    configuration: crate::history::ConfigurationBinding,
+    started: std::time::Instant,
+    /// the committed head before the bulk commit
+    prior: Arc<Snapshot>,
+    message: Option<Arc<str>>,
+    dry: Option<crate::preview::DryRun>,
+    change_cap: Option<u64>,
+    extra_over_cap: bool,
+    drop_graphs: &'a [Id],
+    prior_dropped: Option<Vec<[Id; 4]>>,
 }
 
 /// A failed switch of `CURRENT` (see [`Store::switch_generation`]).
@@ -8940,6 +8961,10 @@ impl Store {
             .source_plan(entry, sources, o, false)
             .map_err(|e| classify_source_error(e, allow_source_io))?;
         if plan == LoadPlan::Bulk {
+            let mut hook = hook;
+            if let Some(receipt) = self.load_bulk_staged(entry, sources, kind, o, &mut hook)? {
+                return Ok(receipt);
+            }
             let mut w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
             if w.poisoned {
                 return Err(SparqlLoadError::Store(Error::Poisoned));
@@ -9489,7 +9514,7 @@ impl Store {
         extra: &[Source],
         extra_quads: Vec<[Id; 4]>,
         drop_graphs: &[Id],
-        bulk: BulkCommit<'_>,
+        mut bulk: BulkCommit<'_>,
         check: RebuildCheck<'_>,
     ) -> std::result::Result<(u64, Receipt, Arc<Snapshot>), SparqlLoadError> {
         let (txn_log, o) = check;
@@ -9503,7 +9528,7 @@ impl Store {
             self.check_protected(bulk.kind)
                 .map_err(SparqlLoadError::Store)?;
         }
-        let admitted = match bulk.admission {
+        let admitted = match bulk.admission.take() {
             Some(admitted) => admitted,
             None => self
                 .capture_managed_admission(None)
@@ -9599,15 +9624,7 @@ impl Store {
                 prior_dropped = Some(v);
             }
         }
-        let BuiltGeneration {
-            dir,
-            name,
-            tmp,
-            meta,
-            sourced,
-            retained_extra,
-            parsed,
-        } = self.build_generation_classified(
+        let built = self.build_generation_classified(
             w,
             snap,
             GenerationInput {
@@ -9621,6 +9638,68 @@ impl Store {
                 opts: o,
             },
         )?;
+        self.publish_bulk_generation(
+            w,
+            snap,
+            snap,
+            built,
+            BulkPublish {
+                txn_log,
+                o,
+                as_new_branch,
+                bulk,
+                configuration,
+                started,
+                prior,
+                message,
+                dry,
+                change_cap,
+                extra_over_cap,
+                drop_graphs,
+                prior_dropped,
+            },
+        )
+    }
+
+    /// Check, validate and publish the generation `built` of a bulk commit, with the
+    /// writer lock held: the second half of
+    /// [`rebuild_locked_classified`](Self::rebuild_locked_classified), which a staged
+    /// incremental load shares (see `staged_load`). `snap` is the head the commit
+    /// replaces, and `candidate_view` the snapshot whose ids the retained extra quads use
+    /// for the change log, which is `snap` unless the quads were staged against a private
+    /// fork of its vocabulary.
+    fn publish_bulk_generation(
+        &self,
+        w: &mut WriterState,
+        snap: &Snapshot,
+        candidate_view: &Snapshot,
+        built: BuiltGeneration,
+        publish: BulkPublish<'_, '_>,
+    ) -> std::result::Result<(u64, Receipt, Arc<Snapshot>), SparqlLoadError> {
+        let BuiltGeneration {
+            dir,
+            name,
+            tmp,
+            meta,
+            sourced,
+            retained_extra,
+            parsed,
+        } = built;
+        let BulkPublish {
+            txn_log,
+            o,
+            as_new_branch,
+            bulk,
+            configuration,
+            started,
+            prior,
+            message,
+            dry,
+            change_cap,
+            extra_over_cap,
+            drop_graphs,
+            prior_dropped,
+        } = publish;
         let dropped = if drop_graphs.is_empty() {
             Some(Vec::new())
         } else {
@@ -10052,7 +10131,7 @@ impl Store {
             change_cap.map(|_| changelog::BulkCandidates {
                 sources: sourced,
                 dropped,
-                view: snap,
+                view: candidate_view,
                 log: txn_log.unwrap_or(&[]),
                 bulk: &retained_extra,
             })

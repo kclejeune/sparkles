@@ -1836,6 +1836,76 @@ impl Store {
         self.build_compacted_reference(snap, dir, o, bopts, interrupt)
     }
 
+    /// Write the generation of `snap`, a base with a delta, to `dir` the way a
+    /// compaction does, without decoding the rows the delta leaves alone through the
+    /// reference builder: a partial rewrite when the delta adds no terms and the store's
+    /// partial-compaction setting accepts its plan, else the streaming full build, which
+    /// remaps the base blocks. Returns how it built, or `None` when neither applies and
+    /// `dir` is gone, so that the caller builds with the reference builder. A staged
+    /// incremental load merges its quads into the head this way (see `staged_load`).
+    pub(super) fn build_merged(
+        &self,
+        snap: &Snapshot,
+        dir: &Path,
+        next_bnode: u64,
+        interrupt: &crate::builder::InterruptFn,
+    ) -> Result<Option<(IndexMeta, &'static str)>> {
+        let bopts = self.build_options(&snap.generation);
+        let mode = self.compaction.settings.lock().partial.unwrap_or_default();
+        let codec = snap.generation.vocab_codec();
+        let patterns_ok = !(bopts.patterns
+            && snap.generation.patterns.file.is_none()
+            && (snap.generation.meta.patterns.is_none()
+                || snap.generation.patterns.missing.as_deref()
+                    == Some(crate::patterns::DISABLED_FOR_BUILD)));
+        if mode != PartialMode::Off
+            && bopts.vocab_codec == Some(codec)
+            && patterns_ok
+            && let Ok(plan) = partial::plan(snap)
+            && (mode != PartialMode::Auto || plan.auto_refusal().is_none())
+        {
+            let meta = partial::write(
+                snap,
+                &plan,
+                dir,
+                next_bnode,
+                self.prefixes(),
+                bopts.patterns,
+                interrupt,
+            )?;
+            interrupt()?;
+            return Ok(Some((meta, "partial")));
+        }
+        let peer_stop = AtomicBool::new(false);
+        match streaming_full::try_build(
+            self,
+            snap,
+            dir,
+            next_bnode,
+            &CompactOptions::default(),
+            &bopts,
+            &peer_stop,
+            interrupt,
+            #[cfg(any(test, feature = "failpoints"))]
+            None,
+        )? {
+            streaming_full::Outcome::Built(meta) => {
+                interrupt()?;
+                Ok(Some((meta, "streaming")))
+            }
+            streaming_full::Outcome::Fallback(reason) => {
+                tracing::debug!(
+                    target: "sparkles::store::compaction",
+                    "staged load merge falling back to the reference builder: {reason}"
+                );
+                if dir.exists() {
+                    std::fs::remove_dir_all(dir)?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
     /// Reference full-compaction path through [`Builder`] and [`write_snapshot`].
     fn build_compacted_reference(
         &self,
