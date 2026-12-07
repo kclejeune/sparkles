@@ -478,25 +478,6 @@ impl<'a> FormatCache<'a> {
         self.map.contains_key(&id)
     }
 
-    /// Exact heap bytes charged by a default [`FormatCache`] after inserting one short
-    /// entry (one initial hash table + one initial arena block), for exact unwind tests.
-    #[cfg(test)]
-    pub(super) fn single_entry_charged_bytes() -> u64 {
-        struct DummyFmt;
-        impl TermFormatter for DummyFmt {
-            fn write_term(out: &mut impl Write, _term: TermRef<'_>) -> io::Result<()> {
-                out.write_all(b"\"small\"")
-            }
-        }
-        let mut cache = FormatCache::new_borrowed(None);
-        let mut sink = Vec::new();
-        let term = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("small"));
-        cache
-            .write_term::<DummyFmt>(&mut sink, Id::vocab(0), term.as_ref())
-            .expect("dummy write");
-        cache.stats().charged_bytes
-    }
-
     #[inline]
     fn heap_bytes(&self) -> u64 {
         (self.map.allocation_size() + self.arena.capacity()) as u64

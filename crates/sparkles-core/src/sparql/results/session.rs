@@ -1138,6 +1138,9 @@ fn write_batch_select_row(
     out: &mut Explicit<'_, '_>,
     width: usize,
 ) -> Result<()> {
+    if state.wire_format().is_some() && write_rendered_select_row(state, rows, i, out)? {
+        return Ok(());
+    }
     let mut retried = false;
     loop {
         let row = match state.cache() {
@@ -1166,6 +1169,43 @@ fn write_batch_select_row(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Write row `i` of a batch from the bytes the cursor rendered for it, when it rendered
+/// them. A refusal of memory leaves the row to the encoder's own path, which retries it as
+/// it retries any row.
+#[inline]
+fn write_rendered_select_row(
+    state: &mut SelectState,
+    rows: &mut CursorRows<'_>,
+    i: usize,
+    out: &mut Explicit<'_, '_>,
+) -> Result<bool> {
+    let Some(bytes) = rows.rendered(i)? else {
+        return Ok(false);
+    };
+    if let Err(error) = out.begin_row() {
+        if is_memory_budget(&error) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    let skip = match state {
+        SelectState::Json(enc) => enc.rendered_skip(),
+        _ => 0,
+    };
+    if let Err(err) = out.write_all(&bytes[skip..]) {
+        if state.has_cache_charge() && out.recover_memory_refusal() {
+            state.release_cache();
+            return Ok(false);
+        }
+        return Err(io(err));
+    }
+    out.end_row(1).map_err(io)?;
+    if let SelectState::Json(enc) = state {
+        enc.rendered_written();
+    }
+    Ok(true)
 }
 
 fn write_select_row(

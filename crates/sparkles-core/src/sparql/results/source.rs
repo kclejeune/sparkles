@@ -90,6 +90,12 @@ pub(super) trait RowBatch {
     fn len(&self) -> usize;
     fn row(&mut self, i: usize) -> Result<RowView<'_>>;
     fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>>;
+    /// Row `i` rendered whole in the writer's wire format, when the source rendered it
+    /// ahead of the writer. The bytes are what the writer's encoder writes for the row.
+    #[inline]
+    fn rendered(&mut self, _i: usize) -> Result<Option<&[u8]>> {
+        Ok(None)
+    }
 }
 
 /// The writer's side of [`SolutionSource::drive`]: it writes each batch the source hands
@@ -237,8 +243,8 @@ struct ChunkWireRows<'a> {
     failure: &'a ChunkFailure,
     start: usize,
     end: usize,
-    /// the row last handed out, dropped before the next is decoded
-    current: Option<ChunkWireRow<'a>>,
+    /// the row last handed out, whose slots the next row reuses
+    current: ChunkWireRow<'a>,
     /// the index of the row last asked for
     at: usize,
     /// the error came from decoding a row or from the prefetch thread, not the writer
@@ -255,8 +261,33 @@ impl RowBatch for ChunkWireRows<'_> {
         self.row_cached(i, &disabled)
     }
 
+    #[inline]
+    fn rendered(&mut self, i: usize) -> Result<Option<&[u8]>> {
+        let index = self.start + i;
+        let Some(bytes) = self.d.rendered(index) else {
+            return Ok(None);
+        };
+        self.at = index;
+        if self.failure.failed() {
+            self.row_failed = true;
+            // the prefetch thread's error is the one recorded, and this one is dropped
+            return Err(Error::invalid("query output prefetch failed"));
+        }
+        let ctx = &self.r.inner.ctx;
+        let checked = if i.is_multiple_of(super::CHUNK_ROW_CHECK) {
+            ctx.check()
+        } else {
+            ctx.check_memory_failure()
+        };
+        if let Err(error) = checked {
+            self.row_failed = true;
+            return Err(error);
+        }
+        self.row_failed = false;
+        Ok(Some(bytes))
+    }
+
     fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>> {
-        self.current = None;
         let index = self.start + i;
         self.at = index;
         if self.failure.failed() {
@@ -264,11 +295,10 @@ impl RowBatch for ChunkWireRows<'_> {
             // the prefetch thread's error is the one recorded, and this one is dropped
             return Err(Error::invalid("query output prefetch failed"));
         }
-        match ChunkWireRow::decode(self.r, self.d, index, cache) {
-            Ok(row) => {
+        match self.current.decode(self.r, self.d, index, i, cache) {
+            Ok(()) => {
                 self.row_failed = false;
-                let row = self.current.insert(row);
-                Ok(RowView::Cells(&row.cells))
+                Ok(RowView::Cells(&self.current.cells))
             }
             Err(error) => {
                 self.row_failed = true;
@@ -316,12 +346,10 @@ impl SolutionSource for EagerSolutions<'_> {
             drop(rows);
             return r.inner.ctx.check_memory_failure();
         }
-        if self.mode == EagerMode::Scratch || n <= DECODE_ROWS {
-            // a result of one chunk is decoded row by row: under concurrent load that
-            // keeps less memory live per request than a chunk's table of terms, and in the
-            // 10.5M benchmark it served 25% more requests a second
-            // Even a small answer's terms lie on scattered vocabulary pages. Keep
-            // row-by-row decoding's small working set, but overlap those cold reads.
+        if self.mode == EagerMode::Scratch || n < super::WIRE_CHUNK_MIN_ROWS {
+            // a small result is decoded row by row, which keeps its working set small
+            // (see `WIRE_CHUNK_MIN_ROWS`). Even a small answer's terms lie on scattered
+            // vocabulary pages, so the decode overlaps those cold reads.
             let ahead = n.min(DECODE_ROWS);
             if ahead >= 2 && crate::index::io_hints() {
                 prefetch_answer(r, ahead)?;
@@ -376,6 +404,8 @@ impl SolutionSource for EagerSolutions<'_> {
                 } else {
                     None
                 };
+                // the slots of the chunk's rows, reserved before the next chunk is read
+                let current = ChunkWireRow::new(r)?;
                 let failure_ref = &failure;
                 let next = (end < n).then(|| {
                     sc.spawn(move || {
@@ -410,7 +440,7 @@ impl SolutionSource for EagerSolutions<'_> {
                     failure: &failure,
                     start,
                     end,
-                    current: None,
+                    current,
                     at: start,
                     row_failed: false,
                 };
@@ -606,6 +636,17 @@ impl<'b> CursorRows<'b> {
 impl RowBatch for CursorRows<'_> {
     fn len(&self) -> usize {
         self.len
+    }
+
+    #[inline]
+    fn rendered(&mut self, i: usize) -> Result<Option<&[u8]>> {
+        let Some(bytes) = self.wire.and_then(|w| w.rendered(i)) else {
+            return Ok(None);
+        };
+        if i.is_multiple_of(1024) {
+            self.cursor.check()?;
+        }
+        Ok(Some(bytes))
     }
 
     fn row(&mut self, i: usize) -> Result<RowView<'_>> {

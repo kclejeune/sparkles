@@ -327,6 +327,14 @@ trait RowEncoder {
     const WIRE_FORMAT: WireFormat;
     fn cache(&self) -> &FormatCache<'_>;
     fn release_cache(&mut self) -> bool;
+    /// The bytes that the next row leaves out of a row rendered ahead of the writer.
+    #[inline]
+    fn rendered_skip(&self) -> usize {
+        0
+    }
+    /// A rendered row was written.
+    #[inline]
+    fn rendered_written(&mut self) {}
     fn row(
         &mut self,
         out: &mut Explicit<'_, '_>,
@@ -404,6 +412,16 @@ impl RowEncoder for Json<'_> {
         width: usize,
     ) -> std::io::Result<()> {
         Json::row(self, out, row, width)
+    }
+
+    #[inline]
+    fn rendered_skip(&self) -> usize {
+        Json::rendered_skip(self)
+    }
+
+    #[inline]
+    fn rendered_written(&mut self) {
+        Json::rendered_written(self)
     }
 }
 
@@ -488,6 +506,9 @@ impl<E: RowEncoder> BatchVisitor for EncodedRows<'_, '_, E> {
 
     fn batch<B: RowBatch>(&mut self, batch: &mut B) -> Result<()> {
         for i in 0..batch.len() {
+            if self.rendered_row(batch, i)? {
+                continue;
+            }
             let mut retried = false;
             loop {
                 let row = match batch.row_cached(i, self.encoder.cache()) {
@@ -526,6 +547,35 @@ impl<E: RowEncoder> BatchVisitor for EncodedRows<'_, '_, E> {
             self.out.flush().map_err(io)?;
         }
         Ok(())
+    }
+}
+
+impl<E: RowEncoder> EncodedRows<'_, '_, E> {
+    /// Write row `i` from the bytes the source rendered for it, when it rendered them.
+    /// A refusal of memory leaves the row to the encoder's own path, which retries it as
+    /// it retries any row.
+    #[inline]
+    fn rendered_row<B: RowBatch>(&mut self, batch: &mut B, i: usize) -> Result<bool> {
+        let Some(bytes) = batch.rendered(i)? else {
+            return Ok(false);
+        };
+        if let Err(error) = self.out.begin_row() {
+            if is_memory_budget(&error) {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        let skip = self.encoder.rendered_skip();
+        if let Err(err) = self.out.write_all(&bytes[skip..]) {
+            if self.encoder.cache().has_charge() && self.out.recover_memory_refusal() {
+                self.encoder.release_cache();
+                return Ok(false);
+            }
+            return Err(io(err));
+        }
+        self.out.end_row(1).map_err(io)?;
+        self.encoder.rendered_written();
+        Ok(true)
     }
 }
 

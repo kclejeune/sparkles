@@ -510,16 +510,38 @@ are outside the page cache, such as on the first queries after a restart.
   the resident pages of its other index files, and the next start reads them on a
   background thread after it is ready. [Memory and caches](../USAGE.md#memory-and-caches)
   describes it.
-* **Decoding the next cursor batch ahead.** A result writer that reads
-  a cursor decodes the terms of the next batch on another Rayon thread while it writes the
-  current one. It writes the first batch before it pulls the second, so the first rows
+* **Decoding cursor batches ahead.** A result writer that reads
+  a cursor decodes the terms of the next batches on the Rayon pool while it writes the
+  current ones. It writes the first batch before it pulls the second, so the first rows
   wait for one batch only, and it reads ahead only when the memory budget has room for
-  twice what the first batch took. The decoded terms of a batch are charged to the
-  query's memory ledger, and a batch whose terms the ledger refuses is decoded cell by
-  cell as before. With one Rayon thread the writer decodes in turn. Together with
-  charging each written row's terms once, in local measurements this took a streamed TSV
-  export of 500,000 rows from 134.7 ms to 72 ms at 12 threads, where eager execution takes
-  84 ms.
+  twice what the first batch took. A writer in a SPARQL results format then pulls up to
+  eight batches at a time, as many as the pool has threads beside it and the budget has
+  room for twice over, and decodes them at once while it writes the group before them.
+  The decoded terms of a batch are charged to the query's memory ledger, and a batch
+  whose terms the ledger refuses is decoded cell by cell as before. With one Rayon thread
+  the writer decodes in turn. A batch sorts its term ids with a radix sort over their
+  significant bits before it decodes them in id order. Decoding eight batches at once
+  holds up to sixteen batches, about 11 MiB for a three-column export, where one batch
+  ahead held two. In local measurements on a loaded 20-thread host, a streamed TSV export
+  of 500,000 rows took 58 ms with one batch ahead and rendered rows, 26 ms with three and
+  18 ms with eight.
+* **Rows rendered ahead of the writer** (`sparql/results/rendered.rs`). When a cursor
+  batch or an eager answer's chunk decodes its distinct terms into TSV, CSV, JSON or XML
+  wire bytes, the same Rayon tasks lay out each whole row, the cells' bytes with their
+  separators, keys or binding tags. The writer copies each row in one piece instead of
+  looking up and writing each cell, which had made it the serial bottleneck of a large
+  answer. A row with a cell that has no wire bytes, such as a blank node or a term of the
+  delta vocabulary, is written from its cells as before. The rendered rows hold the
+  batch's output bytes once more, under an optional reservation that falls back to the
+  per-cell path when the budget declines it. An eager answer of 4,096 rows or more is
+  decoded in chunks this way, and smaller answers row by row. The rows of a chunk reuse
+  one reservation for their cells instead of charging the memory ledger for each row.
+  Locally, against the same build without these changes and with the export's decoding
+  ahead included, the HTTP wall time of `export-500k` fell to 0.35 of its time, that of
+  `optional-chain`, which returns 300,000 rows, to 0.47 and that of `star-join`, which
+  returns 30,000 rows, to 0.75, with no change outside the noise for the other queries
+  of the 10.5M benchmark. These are interleaved runs on a shared 20-thread host, not
+  benchmark-host numbers.
 * **Predicate patterns** (`predicate_patterns`). A generation keeps `patterns.bin`, which
   gives every subject the number of its set of predicates and lists those sets, once for
   the default graph and once for the union of the named graphs. A `GROUP BY ?p` that

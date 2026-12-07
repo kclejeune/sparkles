@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Faster result serialization and single-parse small updates (item 1738)
+
+Large SPARQL results spend less time in serialization. The Rayon tasks that decode a
+cursor batch or an eager answer's chunk into TSV, CSV, JSON or XML wire bytes now also
+render each whole row, so the writer copies rows instead of formatting each cell. A
+cursor writer decodes up to eight batches at once ahead of the batches it writes, and a
+batch sorts its term ids with a radix sort. Eager answers of 4,096 rows or more are
+decoded in chunks, and a chunk's rows reuse one memory reservation instead of charging
+the ledger per row. Response bytes are unchanged. Rendered rows hold a batch's output
+bytes once more under an optional reservation, and decoding eight batches ahead holds up
+to sixteen batches at once, as
+[the optimizations guide](docs/internals/OPTIMIZATIONS.md) describes. A small SPARQL Update
+over HTTP is now parsed once, and the same parse serves its run in place and its run on
+the blocking pool after a busy writer.
+
 ### Asynchronous read replicas (F10 Phase 2a)
 
 Sparkles adds single-dataset asynchronous read replicas on `main` under

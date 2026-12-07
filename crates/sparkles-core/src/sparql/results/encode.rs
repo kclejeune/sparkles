@@ -90,7 +90,7 @@ pub(in crate::sparql) fn text_key_as_term_ref(key: &[u8]) -> Option<TermRef<'_>>
 /// Whether `id` can be formatted directly from its inline payload into a stack buffer
 /// without allocating an owned `Term`.
 #[inline]
-pub(super) fn is_inline_direct_id(id: Id) -> bool {
+pub(in crate::sparql) fn is_inline_direct_id(id: Id) -> bool {
     matches!(
         id.tag(),
         Tag::Bool | Tag::Int | Tag::Double | Tag::Decimal | Tag::DateTime | Tag::Date | Tag::BNode
@@ -193,7 +193,10 @@ fn fmt_packed_date_time<const N: usize>(
 /// formatter ever overflows the stack buffer, so every inline ID always formats. Returns
 /// `None` only for non-inline tags.
 #[inline]
-pub(super) fn with_inline_term_ref<R>(id: Id, f: impl FnOnce(TermRef<'_>) -> R) -> Option<R> {
+pub(in crate::sparql) fn with_inline_term_ref<R>(
+    id: Id,
+    f: impl FnOnce(TermRef<'_>) -> R,
+) -> Option<R> {
     let mut buf = StackBuf::<384>::new();
     let owned: String;
     let term = match id.tag() {
@@ -722,10 +725,7 @@ impl<'a> Json<'a> {
         let keys = variables
             .iter()
             .map(|v| {
-                // the escaped, quoted name and a colon
-                let mut key = Vec::with_capacity(json_escaped_len(v) + 1);
-                json_escaped(&mut key, v);
-                key.push(b':');
+                let key = json_key(v);
                 debug_assert_eq!(key.len(), key.capacity());
                 key.into_boxed_slice()
             })
@@ -787,6 +787,19 @@ impl<'a> Json<'a> {
     pub(super) fn row_fits(&self, row: &RowView<'_>, remaining: u64) -> bool {
         self.write_row_readonly(&mut SizeLimit::new(remaining), row, self.first)
             .is_ok()
+    }
+
+    /// The bytes that the next row leaves out of a row rendered ahead of the writer (see
+    /// [`super::rendered`]): the comma that a rendered row starts with, before the first.
+    #[inline]
+    pub(super) fn rendered_skip(&self) -> usize {
+        usize::from(self.first)
+    }
+
+    /// A rendered row was written.
+    #[inline]
+    pub(super) fn rendered_written(&mut self) {
+        self.first = false;
     }
 
     /// The pre-escaped key bytes (`"name":`) for `column`.
@@ -994,6 +1007,24 @@ fn json_string(out: &mut impl Write, s: &str) -> Result<()> {
 }
 
 /// The length of `s` escaped and quoted by [`json_escaped`].
+/// The key of a JSON binding, the escaped and quoted name and a colon, at its exact size.
+pub(in crate::sparql) fn json_key(name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(json_escaped_len(name) + 1);
+    json_escaped(&mut key, name);
+    key.push(b':');
+    key
+}
+
+/// The opening tag of an XML binding of `name`, at its exact size.
+pub(in crate::sparql) fn xml_binding_tag(name: &str) -> Vec<u8> {
+    let mut tag =
+        Vec::with_capacity(BINDING_OPEN.len() + xml_escaped_len(name) + BINDING_CLOSE.len());
+    tag.extend_from_slice(BINDING_OPEN);
+    xml_escaped(&mut tag, name);
+    tag.extend_from_slice(BINDING_CLOSE);
+    tag
+}
+
 fn json_escaped_len(s: &str) -> usize {
     2 + s.bytes().map(json_escape_len).sum::<usize>()
 }
@@ -1250,10 +1281,7 @@ impl<'a> Xml<'a> {
         let tags = variables
             .iter()
             .map(|v| {
-                let mut tag = Vec::with_capacity(Self::tag_len(v));
-                tag.extend_from_slice(BINDING_OPEN);
-                xml_escaped(&mut tag, v);
-                tag.extend_from_slice(BINDING_CLOSE);
+                let tag = xml_binding_tag(v);
                 debug_assert_eq!(tag.len(), tag.capacity());
                 tag.into_boxed_slice()
             })
