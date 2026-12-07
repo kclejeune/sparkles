@@ -223,6 +223,13 @@ impl ViewPage {
     }
 }
 
+/// A sequential reader's place in a [`ViewTable`]: a page and a row of that page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewPos {
+    page: usize,
+    at: usize,
+}
+
 /// The row ids and multiplicities of one immutable view version, as a sequence of
 /// shared pages. A version made from another copies only the pages a change touches and
 /// shares the rest, so a small change to a large view copies a bounded number of rows
@@ -350,6 +357,25 @@ impl ViewTable {
         assert!(index < self.len, "view table row {index} out of bounds");
         let (page, at) = self.locate(index);
         self.pages[page].row(self.width, at)
+    }
+
+    /// The row at `pos` with its multiplicity, advancing `pos` to the next row, or
+    /// `None` once every row is read. A sequential read stays on a page until its last
+    /// row, so it never searches the page starts.
+    pub fn next_row(&self, pos: &mut ViewPos) -> Option<(&[Id], i64)> {
+        let page = self.pages.get(pos.page)?;
+        let row = page.row(self.width, pos.at);
+        pos.at += 1;
+        if pos.at == page.len() {
+            pos.page += 1;
+            pos.at = 0;
+        }
+        Some(row)
+    }
+
+    /// Whether a read at `pos` has passed the last row.
+    pub fn read_all(&self, pos: ViewPos) -> bool {
+        pos.page >= self.pages.len()
     }
 
     /// The rows in order with their multiplicities.

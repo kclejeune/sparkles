@@ -324,6 +324,10 @@ pub struct Circuit {
     /// where each row of an unordered version's table stands, so that a pass copies
     /// only the pages its changes touch
     pub(crate) slots: Option<SlotIndex>,
+    /// whether the published table may lack changes that the result holds, after a pass
+    /// that changed the result failed before its version was installed, so that the
+    /// next version is made from every row
+    pub(crate) version_stale: bool,
     /// the annotation the circuit keeps besides the weights (spec F13 §5)
     prov: Provenance,
     /// the annotations of the result's rows
@@ -561,6 +565,7 @@ impl Circuit {
             version: None,
             version_pool: None,
             slots: None,
+            version_stale: false,
             prov: Provenance::None,
             ann: AnnMap::default(),
             facts: FactCache::default(),
@@ -987,6 +992,16 @@ impl Circuit {
         }
     }
 
+    /// The scratch bytes [`Self::for_each_published_row`] allocates to project away the
+    /// window's hidden sort keys.
+    fn projection_scratch(&self) -> u64 {
+        self.root
+            .result_window()
+            .filter(|(w, _)| w.positions)
+            .and_then(|(_, cols)| cols)
+            .map_or(0, |cols| (cols.len() * std::mem::size_of::<Id>()) as u64)
+    }
+
     /// Visit the rows the published table holds, in window order when the query orders
     /// its result.
     fn for_each_published_row(&self, f: &mut dyn FnMut(&[Id], i64)) {
@@ -1150,6 +1165,9 @@ impl Circuit {
             self.version_publish_attempts += 1;
         }
         let mut scratch = self.budget.scratch_lease();
+        scratch.try_reserve(self.projection_scratch())?;
+        // a table that may lack the result's latest changes is made again from every row
+        let changes = changes.filter(|_| !self.version_stale);
         let plan = self.plan_table(changes, &mut scratch)?;
         let alloc_bytes = self.projected_version_alloc_bytes(reuse_terms, &plan)?;
         let target = self
@@ -1251,6 +1269,7 @@ impl Circuit {
         };
         let published = self.version_charge();
         self.slots = slots;
+        self.version_stale = false;
         self.version = Some(Arc::new(ViewVersion {
             columns,
             commit: self.applied,
@@ -1296,6 +1315,12 @@ impl Circuit {
     ) -> Result<()> {
         // A live-only circuit already has a version, so preserve it if new publication
         // admission fails when the first named view attaches.
+        // The old index stays allocated until the attach commits or fails, so its charge
+        // moves from the state to a lease that it keeps until then.
+        let mut old_slots_lease = self
+            .budget
+            .move_state_to_scratch(self.slots.as_ref().map_or(0, SlotIndex::bytes))?;
+        let mut scratch = self.budget.scratch_lease();
         let old_pool = self.version_pool.replace(pool);
         let old_bytes = self.version_bytes();
         let old_version = self.version.take();
@@ -1305,6 +1330,7 @@ impl Circuit {
             if self.snap.is_none() {
                 return Ok(());
             }
+            scratch.try_reserve(self.projection_scratch())?;
             let plan = TablePlan::Fresh {
                 rows: self.version_row_count(),
             };
@@ -1322,16 +1348,23 @@ impl Circuit {
         let committed = publish
             .and_then(|()| self.budget.commit_pass(self.accounted_bytes()))
             .and_then(|()| persist());
+        drop(scratch);
         if let Err(error) = committed {
             self.version_pool = old_pool;
             self.version = old_version;
             self.slots = old_slots;
             self.publication_installed();
+            // the restored index's charge returns to the state with it
+            let bytes = old_slots_lease.bytes();
+            self.budget
+                .handle()
+                .move_scratch_to_pass(&mut old_slots_lease, bytes);
             self.budget.abort_pass(self.accounted_bytes());
             return Err(error);
         }
         drop(old_version);
         drop(old_slots);
+        drop(old_slots_lease);
         Ok(())
     }
 
@@ -1342,6 +1375,9 @@ impl Circuit {
             self.version = None;
             self.publication_installed();
             return Ok(());
+        }
+        if self.version_stale {
+            return self.publish_fresh_version_budgeted();
         }
         if let Some(prev) = self.version.as_ref() {
             let hdr = if self.version_pool.is_some() {
@@ -2074,6 +2110,7 @@ impl Circuit {
             // the result may hold part of the changes, so the next version is made again
             // from every row
             self.slots = None;
+            self.version_stale = true;
             drop(ann);
             drop(out);
             drop(out_lease);
@@ -2084,6 +2121,8 @@ impl Circuit {
             let res = self.absorb_budgeted(Some(a));
             drop(a_lease);
             if let Err(e) = res {
+                self.slots = None;
+                self.version_stale = true;
                 drop(out);
                 drop(out_lease);
                 self.budget.abort_pass(self.accounted_bytes());
@@ -2100,7 +2139,8 @@ impl Circuit {
         // An unchanged bag proves an unordered table unchanged. An ordered table also
         // needs the window's own proof that no row entered, left or moved, since rows
         // can change places while the bag stays.
-        let published = if out.is_empty() && !remapped && (!self.ordered() || self.window_still()) {
+        let unchanged = out.is_empty() && !remapped && (!self.ordered() || self.window_still());
+        let published = if unchanged {
             self.bump_version_budgeted(commit, snap)
         } else {
             self.publish_updated_version_budgeted(remapped, &out)
@@ -2109,6 +2149,13 @@ impl Circuit {
             self.applied = prev_applied;
             self.snap = prev_snap;
             self.last = prev_last;
+            // The result and the operators keep the pass's changes, which a retry from the
+            // restored commit does not repeat, so the next version is made from every row
+            // rather than from the next pass's changes to this one.
+            if !unchanged {
+                self.slots = None;
+                self.version_stale = true;
+            }
             drop(out);
             drop(out_lease);
             self.budget.abort_pass(self.accounted_bytes());

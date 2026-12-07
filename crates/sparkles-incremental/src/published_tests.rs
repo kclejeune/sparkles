@@ -12,10 +12,15 @@ const ROWS: usize = 10 * VIEW_PAGE_ROWS + 300;
 const XSD_INT: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
 fn store_with(rows: usize) -> Store {
+    store_of((0..rows).map(|i| (format!("s{i}"), i)))
+}
+
+/// A store holding `<urn:{s}> <urn:p> v` for each subject and integer value.
+fn store_of(rows: impl Iterator<Item = (String, usize)>) -> Store {
     let store = Store::in_memory(StoreOptions::default());
     let mut nt = String::new();
-    for i in 0..rows {
-        nt.push_str(&format!("<urn:s{i}> <urn:p> \"{i}\"^^<{XSD_INT}> .\n"));
+    for (s, v) in rows {
+        nt.push_str(&format!("<urn:{s}> <urn:p> \"{v}\"^^<{XSD_INT}> .\n"));
     }
     store
         .load(&[sparkles_core::io::Source::from_bytes(
@@ -93,8 +98,7 @@ fn check_unordered(c: &Circuit) {
             );
         }
     }
-    // a table of one page is published whole and keeps no index unless it shrank
-    // from a larger one
+    // a table of one page is published whole and keeps no index
     let Some(index) = c.slots.as_ref() else {
         assert!(
             v.table.len() <= VIEW_PAGE_ROWS,
@@ -102,8 +106,18 @@ fn check_unordered(c: &Circuit) {
         );
         return;
     };
+    assert!(
+        v.table.len() > VIEW_PAGE_ROWS,
+        "a table of one page has no index"
+    );
     assert!(index.describes(&v.table));
     assert_eq!(index.len(), v.table.len());
+    assert!(
+        index.bytes() <= 4 * SlotIndex::bytes_for(v.table.len()),
+        "an index of {} bytes for {} rows",
+        index.bytes(),
+        v.table.len()
+    );
     for slot in 0..v.table.len() {
         assert_eq!(index.find(&v.table, v.table.row(slot).0), Some(slot as u32));
     }
@@ -326,12 +340,22 @@ fn an_ordered_window_reuses_pages_around_a_change() {
             p.len()
         );
     }
+    assert!(
+        ViewTable::needs_starts(v4.table.pages().iter().map(|p| p.len())),
+        "the changes left pages of several lengths"
+    );
+    let mut pos = sparkles_core::sparql::viewsvc::ViewPos::default();
     for i in 0..v4.table.len() {
         let (ids, w) = v4.table.row(i);
         let (page, at) = v4.table.locate(i);
         assert_eq!(v4.table.page_start(page) + at, i);
         assert_eq!((ids, w), v4.table.pages()[page].row(v4.table.width, at));
+        // a sequential reader steps through the pages to the same rows
+        assert!(!v4.table.read_all(pos));
+        assert_eq!(v4.table.next_row(&mut pos), Some((ids, w)));
     }
+    assert!(v4.table.read_all(pos));
+    assert_eq!(v4.table.next_row(&mut pos), None);
     check_fresh(&store, &c, &text);
 
     // the pinned first version still reads its rows in its order
@@ -399,7 +423,7 @@ fn an_empty_view_publishes_no_pages_and_grows_from_them() {
 }
 
 #[test]
-fn a_refused_publication_keeps_the_version_and_index() {
+fn a_refused_publication_keeps_the_version_and_publishes_every_row_next() {
     let store = store_with(ROWS);
     let text = "SELECT ?o WHERE { ?s <urn:p> ?o }";
     for pooled in [false, true] {
@@ -434,7 +458,8 @@ fn a_refused_publication_keeps_the_version_and_index() {
         assert_eq!(c.version_publish_attempts, attempts + 1);
         assert_eq!(c.version_allocs, allocs, "refused before allocating");
         assert!(Arc::ptr_eq(&version(&c), &v0));
-        assert!(c.slots.as_ref().is_some_and(|ix| ix.describes(&v0.table)));
+        // the result kept the pass's change, so the index no longer serves the next one
+        assert!(c.version_stale && c.slots.is_none());
         assert_eq!(
             published.as_ref().map(|p| p.load(Ordering::Relaxed)),
             counted
@@ -446,6 +471,328 @@ fn a_refused_publication_keeps_the_version_and_index() {
             assert_eq!(p.load(Ordering::Relaxed), 0);
         }
     }
+
+    // A refused publication leaves the result and the operators with the pass's
+    // changes. DISTINCT then emits only the next new value when the pass is retried
+    // from the restored commit, so the next version is made from every row.
+    let text = "SELECT DISTINCT ?o WHERE { ?s <urn:p> ?o }";
+    for pooled in [false, true] {
+        let pool = QueryPool::new(64 << 20);
+        let published = pooled.then(|| Arc::new(AtomicU64::new(0)));
+        let parsed = parse_query(text, None, &[]).unwrap();
+        let mut c = Circuit::new(super::super::compile::compile(&parsed, None).unwrap(), None);
+        c.set_pool(Some(pool.clone()), Some(pool.work_parent()));
+        c.set_version_pool(published.clone()).unwrap();
+        c.build(store.snapshot(), &Control::none()).unwrap();
+        let v0 = version(&c);
+        assert!(v0.table.pages().len() > 1 && c.slots.is_some());
+        let limit = Some(c.bytes() + 4096);
+        c.max_memory_bytes = limit;
+        c.set_local_limit(limit);
+        let allocs = c.version_allocs;
+        let first = format!("<urn:first{pooled}> <urn:p> \"first{pooled}\" ");
+        let res = run(&store, &mut c, &format!("INSERT DATA {{ {first} }}"));
+        assert!(
+            matches!(&res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+            "{:?}",
+            res.map(|_| ())
+        );
+        assert_eq!(c.version_allocs, allocs, "the publication was refused");
+        assert!(Arc::ptr_eq(&version(&c), &v0));
+        assert!(c.version_stale && c.slots.is_none());
+        assert_eq!(
+            c.result.len(),
+            v0.table.len() + 1,
+            "the result kept the pass"
+        );
+
+        c.max_memory_bytes = None;
+        c.set_local_limit(None);
+        run(
+            &store,
+            &mut c,
+            &format!("INSERT DATA {{ <urn:second{pooled}> <urn:p> \"second{pooled}\" }}"),
+        )
+        .unwrap();
+        let v1 = version(&c);
+        assert!(!c.version_stale);
+        assert_eq!(v1.table.len(), v0.table.len() + 2, "both new values");
+        let terms = sorted_terms(&v1);
+        for value in [format!("first{pooled}"), format!("second{pooled}")] {
+            let term = Some(oxrdf::Term::from(oxrdf::Literal::new_simple_literal(value)));
+            assert!(
+                terms
+                    .iter()
+                    .any(|(row, _)| row == std::slice::from_ref(&term))
+            );
+        }
+        check_unordered(&c);
+        check_fresh(&store, &c, text);
+        // incremental publication resumes from the version made whole
+        run(
+            &store,
+            &mut c,
+            &format!("INSERT DATA {{ <urn:third{pooled}> <urn:p> \"third{pooled}\" }}"),
+        )
+        .unwrap();
+        assert_eq!(copied(&v1.table, &version(&c).table), 1);
+        check_unordered(&c);
+        check_fresh(&store, &c, text);
+    }
+}
+
+#[test]
+fn replacing_rows_at_an_index_capacity_boundary_reuses_its_allocation() {
+    // 7168 rows fill a hash table of 8192 buckets exactly
+    let rows = 7 * VIEW_PAGE_ROWS;
+    assert_eq!(
+        sparkles_budget::sizes::table_capacity(rows),
+        rows,
+        "the view sits at a capacity boundary"
+    );
+    let store = store_with(rows);
+    let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+    let mut c = circuit(&store, text, None);
+    let (serial, bytes) = {
+        let index = c.slots.as_ref().expect("an index");
+        (index.serial, index.bytes())
+    };
+    assert_eq!(bytes, SlotIndex::bytes_for(rows));
+    let batch = 200;
+    for pass in 0..rows / batch {
+        let mut text_update = String::from("DELETE DATA { ");
+        for k in 0..batch {
+            let i = pass * batch + k;
+            text_update.push_str(&format!("<urn:s{i}> <urn:p> \"{i}\"^^<{XSD_INT}> . "));
+        }
+        text_update.push_str("} ; INSERT DATA { ");
+        for k in 0..batch {
+            text_update.push_str(&format!("<urn:r{pass}-{k}> <urn:p> <urn:o{k}> . "));
+        }
+        text_update.push('}');
+        run(&store, &mut c, &text_update).unwrap();
+        assert_eq!(version(&c).table.len(), rows);
+        let index = c.slots.as_ref().expect("an index");
+        assert_eq!(index.serial, serial, "pass {pass} built a new index");
+        assert_eq!(index.bytes(), bytes);
+        check_unordered(&c);
+    }
+    let index = c.slots.as_ref().unwrap();
+    assert!(index.refills <= 1, "{} refills", index.refills);
+    check_fresh(&store, &c, text);
+}
+
+#[test]
+fn an_index_without_room_for_new_rows_refills_its_allocation() {
+    let row = |i: usize| -> Row { Box::new([Id(i as u64)]) };
+    let rows = 7 * VIEW_PAGE_ROWS;
+    let mut result = ZSet::new();
+    for i in 0..rows {
+        result.add(row(i), 1);
+    }
+    let fill = |result: &ZSet| {
+        let mut ids: Vec<_> = result.iter().map(|(r, w)| (r.to_vec(), w)).collect();
+        ids.sort();
+        ids
+    };
+    let mut table = Arc::new(published::fresh_table(
+        1,
+        rows,
+        |f| {
+            for (r, w) in result.iter() {
+                f(r, w);
+            }
+        },
+        Arc::new,
+    ));
+    let mut index = SlotIndex::build(&table);
+    let serial = index.as_ref().unwrap().serial;
+    let mut next = rows;
+    let mut pass = |table: &mut Arc<ViewTable>,
+                    index: &mut Option<SlotIndex>,
+                    result: &mut ZSet,
+                    delete: std::ops::Range<usize>,
+                    insert: usize| {
+        let mut changes: Changes = delete.map(|i| (row(i), -1)).collect();
+        changes.extend((next..next + insert).map(|i| (row(i), 1)));
+        next += insert;
+        for (r, w) in &changes {
+            result.add(r.clone(), *w);
+        }
+        let plan = SlotPlan::new(table, index.as_ref().unwrap(), &changes, result).unwrap();
+        assert_eq!(
+            plan.index_alloc_bytes(),
+            0,
+            "the index keeps its allocation"
+        );
+        *table = plan.apply(index, Arc::new, Arc::new);
+        let ix = index.as_ref().unwrap();
+        assert_eq!(ix.serial, serial);
+        assert_eq!(ix.len(), table.len());
+        for slot in 0..table.len() {
+            assert_eq!(ix.find(table, table.row(slot).0), Some(slot as u32));
+        }
+        assert_eq!(fill(result), sorted_ids(table));
+        ix.refills
+    };
+    // new rows fill the room the index was built with
+    assert_eq!(pass(&mut table, &mut index, &mut result, 0..0, 5532), 0);
+    // more new rows than the room left, in a table its allocation still holds
+    assert_eq!(pass(&mut table, &mut index, &mut result, 0..1800, 1700), 1);
+    assert_eq!(table.len(), 12_600);
+}
+
+#[test]
+fn a_view_that_shrinks_releases_its_index() {
+    let rows = 8 * VIEW_PAGE_ROWS;
+    let store = store_with(rows);
+    let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+    let mut c = circuit(&store, text, None);
+    let first = c.slots.as_ref().expect("an index");
+    let (serial, bytes) = (first.serial, first.bytes());
+    let mut gone = 0;
+    let mut delete = |c: &mut Circuit, n: usize| {
+        let mut text_update = String::from("DELETE DATA { ");
+        for i in gone..gone + n {
+            text_update.push_str(&format!("<urn:s{i}> <urn:p> \"{i}\"^^<{XSD_INT}> . "));
+        }
+        text_update.push('}');
+        gone += n;
+        run(&store, c, &text_update).unwrap();
+        check_unordered(c);
+        version(c).table.len()
+    };
+    // passes below the share of rows that publishes a view whole
+    for _ in 0..6 {
+        assert!(delete(&mut c, VIEW_PAGE_ROWS) > VIEW_PAGE_ROWS);
+        assert_eq!(c.slots.as_ref().unwrap().serial, serial);
+    }
+    // an index four times larger than a fresh one is built again smaller
+    assert_eq!(delete(&mut c, 948), 1100);
+    let index = c.slots.as_ref().expect("an index");
+    assert_ne!(index.serial, serial);
+    assert_eq!(index.bytes(), SlotIndex::bytes_for(1100));
+    assert!(index.bytes() * 4 < bytes);
+    // a view of one page drops its index
+    assert_eq!(delete(&mut c, 100), 1000);
+    assert!(c.slots.is_none());
+    assert_eq!(delete(&mut c, 1000), 0);
+    assert!(c.slots.is_none());
+    check_fresh(&store, &c, text);
+}
+
+#[test]
+fn ordered_pages_that_start_alike_are_reused_in_order() {
+    // every page of the projected window starts with the value 0, while the hidden sort
+    // key tells the rows apart
+    let rows = 8 * VIEW_PAGE_ROWS;
+    let value = |i: usize| {
+        if i.is_multiple_of(VIEW_PAGE_ROWS) {
+            0
+        } else {
+            i
+        }
+    };
+    let store = store_of((0..rows).map(|i| (format!("s{i:05}"), value(i))));
+    let text = format!("SELECT ?v WHERE {{ ?s <urn:p> ?v }} ORDER BY ?s LIMIT {rows}");
+    let mut c = circuit(&store, &text, None);
+    assert!(c.ordered());
+    let v0 = version(&c);
+    assert_eq!(v0.table.pages().len(), 8);
+    let last = rows - 1;
+    run(
+        &store,
+        &mut c,
+        &format!(
+            "DELETE DATA {{ <urn:s{last:05}> <urn:p> \"{last}\"^^<{XSD_INT}> }} ; \
+             INSERT DATA {{ <urn:s{last:05}> <urn:p> \"99999\"^^<{XSD_INT}> }}"
+        ),
+    )
+    .unwrap();
+    let v1 = version(&c);
+    assert_eq!(v1.table.pages().len(), 8);
+    for p in 0..7 {
+        assert!(
+            Arc::ptr_eq(&v0.table.pages()[p], &v1.table.pages()[p]),
+            "page {p} is reused"
+        );
+    }
+    assert_eq!(copied(&v0.table, &v1.table), 1);
+    check_fresh(&store, &c, &text);
+}
+
+#[test]
+fn short_ordered_pages_made_neighbours_by_a_delete_merge() {
+    // values ten apart leave room for rows between the pages
+    let pages = 4;
+    let store = store_of((0..pages * VIEW_PAGE_ROWS).map(|i| (format!("s{i}"), 10 * i)));
+    let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY ?o LIMIT 100000";
+    let mut c = circuit(&store, text, None);
+    assert!(c.ordered());
+    let lens =
+        |c: &Circuit| -> Vec<usize> { version(c).table.pages().iter().map(|p| p.len()).collect() };
+    let full = VIEW_PAGE_ROWS;
+    assert_eq!(lens(&c), vec![full; pages]);
+    // one row between each two pages stands alone as a page between them
+    let mut text_update = String::from("INSERT DATA { ");
+    for k in 1..pages {
+        let o = 10 * k * VIEW_PAGE_ROWS - 5;
+        text_update.push_str(&format!("<urn:x{k}> <urn:p> \"{o}\"^^<{XSD_INT}> . "));
+    }
+    text_update.push('}');
+    run(&store, &mut c, &text_update).unwrap();
+    assert_eq!(lens(&c), vec![full, 1, full, 1, full, 1, full]);
+    let v0 = version(&c);
+    // removing the full pages between them leaves the single rows side by side
+    let mut text_update = String::from("DELETE DATA { ");
+    for i in VIEW_PAGE_ROWS..3 * VIEW_PAGE_ROWS {
+        let o = 10 * i;
+        text_update.push_str(&format!("<urn:s{i}> <urn:p> \"{o}\"^^<{XSD_INT}> . "));
+    }
+    text_update.push('}');
+    run(&store, &mut c, &text_update).unwrap();
+    assert_eq!(lens(&c), vec![full, 3, full]);
+    let v1 = version(&c);
+    assert!(Arc::ptr_eq(&v0.table.pages()[0], &v1.table.pages()[0]));
+    assert!(Arc::ptr_eq(&v0.table.pages()[6], &v1.table.pages()[2]));
+    check_fresh(&store, &c, text);
+}
+
+#[test]
+fn an_ordered_plan_keeps_new_rows_as_one_run() {
+    // an empty window that gains ten pages of rows plans one run, which the scratch for
+    // an empty table covers, and splits it into pages only as they are made
+    let old = Arc::new(ViewTable::from_pages(1, Vec::new()));
+    let mut planner = OrderedPlanner::new(&old);
+    let rows = 10 * VIEW_PAGE_ROWS - 240;
+    for i in 0..rows {
+        planner.push(&[Id(i as u64)], 1);
+    }
+    let plan = planner.finish(&old);
+    assert_eq!(plan.run_count(), 1);
+    assert!(plan.runs_bytes() <= published::ordered_plan_scratch(0));
+    let lens = plan.page_lens();
+    assert_eq!(lens.len(), 10);
+    assert_eq!(lens.iter().sum::<usize>(), rows);
+    assert!(lens.iter().all(|&l| l == 1000));
+    let table = plan.apply(
+        |f| {
+            for i in 0..rows {
+                f(&[Id(i as u64)], 1);
+            }
+        },
+        Arc::new,
+    );
+    assert_eq!(
+        table.pages().iter().map(|p| p.len()).collect::<Vec<_>>(),
+        lens
+    );
+    assert!(
+        table
+            .iter()
+            .enumerate()
+            .all(|(i, (r, _))| r == [Id(i as u64)])
+    );
 }
 
 #[test]
