@@ -336,6 +336,11 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   stay exact 64-bit integers until a non-inline-integer value arrives.
 * **Count joins from key runs.** `COUNT(*)` over two scans joined on one variable reads both
   sorted indexes as `(key, run length)` pairs and sums their products (`CountJoinFromRuns`).
+  The runs of the side the planner expects to be smaller are kept in the pieces their
+  blocks were read in, and the other side's blocks are read in parallel and add their
+  runs' products against them directly. Neither side's runs are copied into one list, and
+  the larger side's runs are never collected. A run that a block boundary splits adds up
+  in parts, since the sum is linear in each run.
 * **Counts from statistics.** `GROUP BY ?class` over `?s a ?class` and `GROUP BY ?p` over
   `?s ?p ?o` read index statistics (`GroupCountFromMetadata`, part of `metadata_counts`) and
   adjust them at query time for delta quads and excluded graphs (distinct counts probe the

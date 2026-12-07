@@ -1572,32 +1572,42 @@ fn run_node<'ctx>(
             None => group_count_scan(ctx, spec, &n.vars, counts.len())?,
         },
         Kind::CountJoinRuns { var } => {
-            let mut sides = Vec::with_capacity(2);
-            for c in &n.children {
-                let t0 = Instant::now();
-                let Kind::Scan(spec) = &c.kind else {
-                    unreachable!("CountJoinRuns children are scans")
-                };
-                let runs = key_runs(ctx, spec)?;
-                let mut info = describe(ctx, c);
-                info.actual_rows = runs.0.len() as i64;
-                info.time_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                infos.push(info);
-                held.add(super::ctx::table_bytes(runs.0.len(), 2))?;
-                sides.push(runs);
-            }
-            let ((lk, lc), (rk, rc)) = (&sides[0], &sides[1]);
-            let (mut i, mut j, mut total) = (0, 0, 0u64);
-            while i < lk.len() && j < rk.len() {
-                match lk[i].cmp(&rk[j]) {
-                    Ordering::Less => i += 1,
-                    Ordering::Greater => j += 1,
-                    Ordering::Equal => {
-                        total = total.saturating_add(lc[i].saturating_mul(rc[j]));
-                        i += 1;
-                        j += 1;
-                    }
+            let scan = |i: usize| match &n.children[i].kind {
+                Kind::Scan(spec) => spec,
+                _ => unreachable!("CountJoinRuns children are scans"),
+            };
+            // The runs of the side with fewer rows are kept, and the other side's runs
+            // are streamed into the dot product against them (see `dot_key_runs`).
+            let kept = usize::from(n.children[1].est < n.children[0].est);
+            let t0 = Instant::now();
+            let parts = key_run_parts(ctx, scan(kept))?;
+            let runs = RunParts::new(parts);
+            held.add(runs.bytes())?;
+            let kept_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            #[cfg(test)]
+            let (total, streamed_runs) = if COUNT_JOIN_STREAM_OFF.with(std::cell::Cell::get) {
+                let other = RunParts::new(vec![key_runs(ctx, scan(1 - kept))?]);
+                let mut cursor = RunCursor::new(&runs);
+                let mut total = 0u64;
+                for (k, c) in other.parts.iter().flat_map(|(k, c)| k.iter().zip(c)) {
+                    total = total.saturating_add(cursor.rows_of(k.0).saturating_mul(*c));
                 }
+                (total, other.runs)
+            } else {
+                dot_key_runs(ctx, scan(1 - kept), &runs)?
+            };
+            #[cfg(not(test))]
+            let (total, streamed_runs) = dot_key_runs(ctx, scan(1 - kept), &runs)?;
+            let streamed_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            for (i, c) in n.children.iter().enumerate() {
+                let mut info = describe(ctx, c);
+                (info.actual_rows, info.time_ms) = if i == kept {
+                    (runs.runs as i64, kept_ms)
+                } else {
+                    (streamed_runs as i64, streamed_ms)
+                };
+                infos.push(info);
             }
             let mut t = Table::new(vec![*var]);
             t.push_row(&[Id::from_i64(total.min(i64::MAX as u64) as i64).unwrap_or(Id::UNDEF)]);
@@ -3242,6 +3252,234 @@ fn par_key_runs(
         counts.extend_from_slice(&c[skip..]);
     }
     Ok(Some((keys, counts)))
+}
+
+/// The runs of a scan's first free key column as [`par_key_runs`] reads them, in pieces
+/// in key order whose concatenation is the runs of [`key_runs`] except that a run may
+/// continue from the end of one piece into the start of the next.
+fn key_run_parts(ctx: &Ctx, spec: &ScanSpec) -> Result<Vec<(Vec<Id>, Vec<u64>)>> {
+    if !spec.dedup {
+        let parts = ctx.snap.par_blocks_in_ranges(
+            spec.perm,
+            &[whole_range(spec)],
+            run_mask(spec),
+            PIECE,
+            |b, s, e| {
+                let mut keys: Vec<Id> = Vec::new();
+                let mut counts: Vec<u64> = Vec::new();
+                block_runs(spec, b, s, e, |k, n| {
+                    keys.push(Id(k));
+                    counts.push(n);
+                });
+                ctx.check()?;
+                Ok((keys, counts))
+            },
+        )?;
+        if let Some(parts) = parts {
+            let total: usize = parts.iter().map(|p| p.0.len()).sum();
+            // a key and a count per run
+            ctx.check_output(total, 2)?;
+            return Ok(parts);
+        }
+    }
+    Ok(vec![key_runs(ctx, spec)?])
+}
+
+/// Runs of a scan's first free key column in pieces (see [`key_run_parts`]), which
+/// [`RunCursor`] reads as one sequence.
+struct RunParts {
+    parts: Vec<(Vec<Id>, Vec<u64>)>,
+    /// the runs, counting a run split between two pieces once
+    runs: usize,
+}
+
+impl RunParts {
+    fn new(mut parts: Vec<(Vec<Id>, Vec<u64>)>) -> Self {
+        parts.retain(|(k, _)| !k.is_empty());
+        let mut runs = 0;
+        for (i, (k, _)) in parts.iter().enumerate() {
+            runs += k.len();
+            if i > 0 && parts[i - 1].0.last() == k.first() {
+                runs -= 1;
+            }
+        }
+        Self { parts, runs }
+    }
+
+    fn bytes(&self) -> u64 {
+        let elems: usize = self
+            .parts
+            .iter()
+            .map(|(k, c)| k.capacity() + c.capacity())
+            .sum();
+        (elems as u64).saturating_mul(8)
+    }
+}
+
+/// A position in [`RunParts`] that moves forward through ascending keys.
+struct RunCursor<'a> {
+    runs: &'a RunParts,
+    part: usize,
+    at: usize,
+    started: bool,
+    /// The key asked for last and its rows, since a key may be asked for again: once
+    /// per row of a scan that drops repeated triples, or once per chunk of a run that
+    /// continues from one chunk into the next.
+    last: Option<(u64, u64)>,
+}
+
+impl<'a> RunCursor<'a> {
+    fn new(runs: &'a RunParts) -> Self {
+        Self {
+            runs,
+            part: 0,
+            at: 0,
+            started: false,
+            last: None,
+        }
+    }
+
+    /// The rows of key `k` in the runs. Keys asked for never decrease. The first one is
+    /// found by binary search, and later ones by stepping forward.
+    #[inline]
+    fn rows_of(&mut self, k: u64) -> u64 {
+        if let Some((key, rows)) = self.last
+            && key == k
+        {
+            return rows;
+        }
+        let rows = self.seek(k);
+        self.last = Some((k, rows));
+        rows
+    }
+
+    fn seek(&mut self, k: u64) -> u64 {
+        let parts = &self.runs.parts;
+        if !self.started {
+            self.started = true;
+            self.part = parts.partition_point(|(keys, _)| keys.last().is_some_and(|l| l.0 < k));
+            self.at = match parts.get(self.part) {
+                Some((keys, _)) => keys.partition_point(|x| x.0 < k),
+                None => 0,
+            };
+        }
+        let mut rows = 0u64;
+        while let Some((keys, counts)) = parts.get(self.part) {
+            while self.at < keys.len() && keys[self.at].0 < k {
+                self.at += 1;
+            }
+            while self.at < keys.len() && keys[self.at].0 == k {
+                rows = rows.saturating_add(counts[self.at]);
+                self.at += 1;
+            }
+            if self.at < keys.len() {
+                break;
+            }
+            // the run may continue into the next piece
+            self.part += 1;
+            self.at = 0;
+        }
+        rows
+    }
+}
+
+/// The number of pairs of rows of a scan and kept runs (`runs`) that share the scan's
+/// first free key column: the sum over the scan's runs of their length times the kept
+/// rows of their key, with the scan's runs streamed rather than collected. The sum is
+/// linear in the runs, so the blocks of the scan are read in parallel when
+/// [`par_blocks_in_ranges`](crate::store::Snapshot::par_blocks_in_ranges) takes them,
+/// and a run split between two blocks adds up in parts. Also returns the scan's runs,
+/// counting a split run once.
+fn dot_key_runs(ctx: &Ctx, spec: &ScanSpec, runs: &RunParts) -> Result<(u64, usize)> {
+    // (rows of pairs, runs, first and last key) of one piece of the scan
+    type Piece = (u64, usize, Option<u64>, Option<u64>);
+    if !spec.dedup {
+        let pieces = ctx.snap.par_blocks_in_ranges(
+            spec.perm,
+            &[whole_range(spec)],
+            run_mask(spec),
+            PIECE,
+            |b, s, e| -> Result<Piece> {
+                let mut cursor = RunCursor::new(runs);
+                let (mut total, mut n_runs, mut first, mut last) = (0u64, 0usize, None, None);
+                block_runs(spec, b, s, e, |k, n| {
+                    total = total.saturating_add(cursor.rows_of(k).saturating_mul(n));
+                    if last != Some(k) {
+                        n_runs += 1;
+                    }
+                    first.get_or_insert(k);
+                    last = Some(k);
+                });
+                ctx.check()?;
+                Ok((total, n_runs, first, last))
+            },
+        )?;
+        if let Some(pieces) = pieces {
+            let (mut total, mut n_runs, mut prev) = (0u64, 0usize, None);
+            for (t, r, first, last) in pieces {
+                total = total.saturating_add(t);
+                n_runs += r;
+                if first.is_some() && first == prev {
+                    n_runs -= 1;
+                }
+                if last.is_some() {
+                    prev = last;
+                }
+            }
+            return Ok((total, n_runs));
+        }
+    }
+    let kc = spec.cols[0].0;
+    let kcs: Vec<usize> = spec.cols.iter().map(|(k, _)| *k).collect();
+    let mut cursor = RunCursor::new(runs);
+    let (mut total, mut n_runs, mut prev) = (0u64, 0usize, None);
+    let mut add = |k: u64, n: u64| {
+        total = total.saturating_add(cursor.rows_of(k).saturating_mul(n));
+        if prev != Some(k) {
+            n_runs += 1;
+            prev = Some(k);
+        }
+    };
+    let mut last: Option<[u64; 4]> = None;
+    let (lo, hi) = whole_range(spec);
+    ctx.snap
+        .scan_between_cols(spec.perm, lo, hi, run_mask(spec), |chunk| {
+            let mut row = |k: &[u64; 4]| {
+                if !spec.graph.accepts(k[spec.graph_col])
+                    || spec.eqs.iter().any(|&(a, b)| k[a] != k[b])
+                {
+                    return;
+                }
+                if spec.dedup {
+                    let mut proj = [0u64; 4];
+                    for (i, &c) in kcs.iter().enumerate() {
+                        proj[i] = k[c];
+                    }
+                    if last == Some(proj) {
+                        return;
+                    }
+                    last = Some(proj);
+                }
+                add(k[kc], 1);
+            };
+            match chunk {
+                Chunk::Block(b, s, e) if !spec.dedup && block_passes(spec, b, s, e) => {
+                    let col = &b.cols[kc][s..e];
+                    let mut i = 0;
+                    while i < col.len() {
+                        let v = col[i];
+                        let run = run_len(&col[i..], v);
+                        add(v, run as u64);
+                        i += run;
+                    }
+                }
+                Chunk::Block(b, s, e) => (s..e).for_each(|i| row(&b.key(i))),
+                Chunk::Row(k) => row(&k),
+            }
+            ctx.check()?;
+            Ok(true)
+        })?;
+    Ok((total, n_runs))
 }
 
 /// The distinct values of a scan's first free key column with the number of rows of each,
@@ -12359,6 +12597,8 @@ thread_local! {
     pub(super) static REACH_DENSE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Turn the fused reachability count off, so tests compare it with the path's rows.
     pub(super) static REACH_COUNT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Collect both sides' runs of a count join, as before they were streamed.
+    pub(super) static COUNT_JOIN_STREAM_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A frontier at least `rows / SWEEP_RATIO` long is expanded by one merged pass over the

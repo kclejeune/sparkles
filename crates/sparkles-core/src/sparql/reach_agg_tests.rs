@@ -1,8 +1,8 @@
 //! Executor fast paths for counts and for groupings below a top-k. Each is compared with
 //! the plan it replaces, switched off for the test, and with the reference evaluator.
 
-use super::exec::{REACH_COUNT_OFF, REACH_DENSE_OFF};
-use super::opt_tests::{has_desc, load, same_as_reference_on};
+use super::exec::{COUNT_JOIN_STREAM_OFF, REACH_COUNT_OFF, REACH_DENSE_OFF};
+use super::opt_tests::{has_desc, has_op, load, same_as_reference_on};
 use super::*;
 use crate::io::RdfFormat;
 use crate::store::{Store, StoreOptions};
@@ -221,4 +221,61 @@ fn reach_count_respects_budget_and_cancellation() {
         ..opts()
     };
     assert!(answer(&s, q, &REACH_COUNT_OFF, false, &o).is_err());
+}
+
+// ------------------------------------------------------------ count join runs ----
+
+/// Runs longer than a parallel piece of a scan on both sides of the join (a hub with
+/// 10,000 objects and a sink with 10,000 subjects), with named graphs, the union graph
+/// and updates, and few enough pairs for the reference evaluator.
+#[test]
+fn streamed_count_join_matches_collected_runs() {
+    let mut t = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..10_000 {
+        t.push_str(&format!(
+            "ex:h ex:knows ex:a{i} .\nex:a{i} ex:knows ex:z .\n"
+        ));
+        if i % 50 == 0 {
+            t.push_str(&format!(
+                "ex:g{} {{ ex:a{i} ex:knows ex:a{} }}\n",
+                i % 2,
+                i + 1
+            ));
+        }
+        // the same long runs in two graphs, whose merge drops the repeats row by row
+        if i < 3_000 {
+            t.push_str(&format!("ex:g0 {{ ex:k ex:knows ex:a{i} }}\n"));
+            t.push_str(&format!("ex:g1 {{ ex:k ex:knows ex:a{i} }}\n"));
+        }
+        if i < 5 {
+            t.push_str(&format!("ex:g{} {{ ex:a{i} ex:knows ex:k }}\n", i % 2));
+        }
+    }
+    t.push_str(
+        "ex:z ex:knows ex:h , ex:y .\nex:x ex:knows ex:h .\nex:g0 { ex:h ex:knows ex:a1 }\n",
+    );
+    let s = store_of(&t);
+    let qs = [
+        "SELECT (COUNT(*) AS ?n) WHERE { ?a ex:knows ?b . ?b ex:knows ?c }",
+        "SELECT (COUNT(*) AS ?n) WHERE { GRAPH <urn:x-arq:UnionGraph> { ?a ex:knows ?b . ?b ex:knows ?c } }",
+        "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ex:g0 { ?a ex:knows ?b . ?b ex:knows ?c } }",
+        "SELECT (COUNT(*) AS ?n) FROM ex:g0 FROM ex:g1 WHERE { ?a ex:knows ?b . ?b ex:knows ?c }",
+    ];
+    let check = |s: &Store| {
+        for q in qs {
+            same(s, q, &COUNT_JOIN_STREAM_OFF, None, true);
+            let (_, r) = answer(s, q, &COUNT_JOIN_STREAM_OFF, false, &opts()).unwrap();
+            assert!(has_op(r.plan(), "CountJoinFromRuns"), "{q}");
+        }
+    };
+    check(&s);
+    apply(
+        &s,
+        "INSERT DATA { ex:x ex:knows ex:h2 . ex:h2 ex:knows ex:y . ex:y ex:knows ex:x . ex:z ex:knows ex:a5 }",
+    );
+    apply(
+        &s,
+        "DELETE DATA { ex:a12 ex:knows ex:z . ex:h ex:knows ex:a7000 }",
+    );
+    check(&s);
 }
