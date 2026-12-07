@@ -95,7 +95,11 @@ This walkthrough loads a one-triple dataset, queries it in process, serves it ov
 
 Datasets open asynchronously after the server binds its socket. Requests to an opening dataset return `503` with `Retry-After`, and `/$/ready` reports each dataset as opening, open or failed. Because the server holds an exclusive lock on open datasets, send queries over HTTP while it runs or stop the server before invoking local `--loc` commands.
 
-Explore offline loading, dumping, compaction and inspection in [command-line tools](USAGE.md#command-line-tools). When compiled with UI assets, the web workbench serves at `http://localhost:3030/ui/`, and [Core concepts](CONCEPTS.md) introduces the datasets, commits and branches behind these commands.
+Offline loading, dumping, compaction and inspection are covered in [command-line tools](USAGE.md#command-line-tools), and [Core concepts](CONCEPTS.md) introduces the datasets, commits and branches behind these commands. When compiled with UI assets, the embedded web workbench serves at `http://localhost:3030/ui/` for interactive SPARQL querying, graph exploration, history and administration ([Web UI tour](visualization/README.md#web-ui-tour)).
+
+![The SPARQL query editor showing a grouped SELECT query, execution phase timings and tabular results](images/query.png)
+
+![The Explore resource view rendering Atlas Open Data Foundation as an interactive graph beside its properties and incoming references](images/explore.png)
 
 ## Evaluate compatibility
 

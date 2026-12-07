@@ -73,6 +73,10 @@ The ARQ function libraries include `fn:round-half-to-even`, `fn:format-number`, 
 
 Pure single-variable `BIND` expressions can reuse evaluated results across cursor batches inside a query-owned, budgeted cache while preserving RDF term identity and expression errors. Admission uses observed repetition within and across batches, bounded snapshot statistics, and measured evaluation cost when running on more than one worker, leaving rarely repeating inputs rowwise. Volatile expressions and application callbacks always run per row (roadmap [item 293](../ROADMAP.md)). Expressions that can construct a geometry remain outside the cache because constructed geometries stay charged until query end, and roadmap [item 1321](../ROADMAP.md) tracks a releasable charge to admit them. Retrying a single unfinished miss that both performed a large transient allocation and interned an intermediate term before refusing can exceed a tight budget that rowwise evaluation fits (roadmap [item 1322](../ROADMAP.md)).
 
+The embedded web UI pairs a syntax-aware SPARQL editor with per-phase execution timings and table, graph, facet, and plan views ([Query page](../visualization/README.md#query-page)).
+
+![The SPARQL query editor with a grouped SELECT query, per-phase execution timings and tabular results](../images/query.png)
+
 ### Aggregate errors
 
 SPARQL allows multiple answers when an argument to `MIN`, `MAX`, `AVG`, or `GROUP_CONCAT` evaluates to an error, such as an unbound variable from `OPTIONAL`. Every query runs under one of three modes, with `jena` as the default across all interfaces.
@@ -201,6 +205,10 @@ Under `execution=streaming`, non-`SILENT` `SERVICE` streams remote rows as they 
 
 Rust, Python, and Node.js expose snapshot-owning `SELECT` and graph cursors, and the JVM pulls `SELECT` batches. All result formats use shared columnar writers across eager and cursor paths (including streamed SPARQL Results Thrift) and cancel on client disconnect. On HTTP, pool-routed cursors open and serialize in one blocking task, eligible automatic cursors drain in place up to 1 MiB before handing off the cursor and buffered prefix to a streaming task, and explicit `execution=streaming` stays on the blocking pool for early first-batch commit and disconnect cancellation. Each active streamed HTTP response uses a bounded 16-entry channel (up to 64 KiB per post-switch chunk, trading up to 768 KiB of queued bytes per stream to avoid producer stalls). Standard `SELECT` responses up to 65,536 rows validate each complete decoded row under query memory credit before writing, preserving exact row counts on budget refusal ([X14 accounting outcome](../specs/X14-unified-executor/SPEC.md#outcome)). Rust callers using `sparql::results::write_with_completion` can run a post-write completion check such as `LimitedWriter::check_completion` without extra I/O, noting that cursor streams and Jena graph and Thrift formats flush the underlying writer before the callback runs.
 
+In the web UI, the Facets tab summarizes returned bindings interactively and writes brushed ranges or selected terms back into the query as triple patterns and `FILTER` clauses ([Facets and Use in query](../USAGE.md#facets-and-use-in-query)).
+
+![The query page Facets tab counting values of ?person across solutions, with a brush on join years that writes the corresponding triple pattern and FILTER into the editor](../images/query-facets.png)
+
 #### Disk spill
 
 Disk spill allows large queries to finish within their memory budget ([X08](../specs/X08-disk-spill-and-server-memory.md)). `sparkles serve` enables spill by default, `--spill off` disables it, and `--spill encrypted` seals every spill frame with AES-256-GCM under a per-file in-memory key. Embedded stores enable spill by setting a directory on `QueryOptions::spill`. Spill files are versioned, CRC-checked, unnamed while open, and deleted when the query or process ends.
@@ -306,6 +314,10 @@ The formatter, linter, and language server share one engine across the CLI, HTTP
 The formatter preserves comments and verifies that every formatted output parses to the identical algebra, dataset, or JSON and is idempotent. Configuration in `.sparklesfmt.toml` controls line width, indentation, prefix grouping and pruning, `a` shorthand, IRI compaction, quote style, operator placement, aligned `VALUES`, directive style, and `turtle-layout = "conventional"` alongside the default diff-friendly layout. The CLI traverses directories respecting ignore files with `--check`, `--write`, `--diff`, and Prettier-style exit codes. Files over `--max-bytes` format statement by statement in bounded memory unless sorting is enabled, and N-Triples and N-Quads also support parallel canonical formatting, external `--sort`, and RDFC-1.0 `--canonicalize`.
 
 The linter checks for undefined or unused prefixes, unused, single-use, or unbound variables, cartesian products, `SELECT *` with grouping, ungrouped variables, `FILTER` scope and equality issues, IRIs with spaces, language tags, redundant or suspicious datatypes, deprecated names, and unused or unmapped JSON-LD terms. Inside Turtle, TriG, and JSON-LD shapes graphs, it checks embedded SPARQL in `sh:select`, `sh:ask`, `sh:construct`, and `sh:update` using `sh:declare` prefixes and SHACL pre-bound variables. Severities are configured in `.sparklesfmt.toml` or via `--rule`, and `--fix` applies verified safe fixes. Editor guides in [editors.md](../editors.md) cover Neovim, Helix, Emacs, and VS Code.
+
+In the web UI, the Pattern pane stays synchronized beside the formatted SPARQL text editor so graph patterns, optional blocks, and filters can be inspected and edited visually ([The Pattern pane](../USAGE.md#the-pattern-pane)).
+
+![The SPARQL query editor beside the Pattern pane showing variable nodes, triple edges, an optional dashed hull, a filter chip, a locked BIND block and result rows](../images/pattern.png)
 
 ## Configuration and usage
 

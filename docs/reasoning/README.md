@@ -64,6 +64,8 @@ Each fetched `owl:imports` document commits independently. Sparkles reserves spa
 
 Select reasoning modes via HTTP `reasoning`, CLI `--reasoning`, MCP `reasoning`, Rust `ReasoningMode` or `Dataset::inference_view`, or the UI query **Options** menu. Materialization, demand derivation, OWL 2 QL rewriting, and bounded entailment analysis reserve memory from the configured query pool alongside ordinary queries and incremental views. A nested reasoner also counts toward its query's local limit, and retained results keep their credit until released.
 
+![The query page Options menu with Demand reasoning and the RDFS profile selected over a result whose badge reports 322 derived facts](../images/query-reasoning.png)
+
 Demand tables cache per snapshot and view, carrying across commits that touch no rule-read, rule-derived, schema, list, or `owl:sameAs` quads (tables with generated blank nodes remain uncached). A process-wide `--derived-table-cache-mb` budget (default 256 MiB, 64 MiB under `--memory-profile small`, `0` disables; Rust `sparkles_reasoner::tables::set_capacity` and `tables::snapshot`; visible in `/$/stats` and `/$/server/memory`) bounds calibrated retained-byte estimates across deduplicated shared tables and chunks, spare vector capacity, local-term buffers, cache-key strings, hash-table capacity, and allocator metadata, preferring unborrowed entries for eviction and tracking caller-held evicted tables until dropped. Embedded query providers implement `ReasoningSession::intensional` returning `Result<bool>` and `AnalysisContext::new` returning `anyhow::Result<Arc<Self>>` so memory reservation failures propagate cleanly.
 
 Rule files support declared Datalog relations (`.decl name(col, …)`), `not` negation, `head :- body.` clauses, and `_` or `?_` wildcards ([C24 §6.2](../specs/C24-json-query-languages.md#62-syntax), [F23](../specs/F23-reasoner-core/SPEC.md#rule-ir)). Relations stay internal rather than writing RDF and work across materialization, query-time reasoning, explanations, witnesses, and why-not. Programs must stratify without negative recursion, cannot include OWL rule sets, run without closure operators, maintain incrementally when negation-free, and bind the first column of 3-or-more-column relations during demand.
@@ -84,6 +86,8 @@ chain(?x, ?h, ?r2, ?z) :- chain(?x, ?h, ?r, ?y), (?r rdf:first ?p), (?r rdf:rest
 | Opt-in reasoner witnesses | `ReasonOptions::witnesses` retains bounded minimal input-quad witness sets per derived fact in memory (`Cache::witnesses`, `Cache::witness_dependents`), maintained incrementally across updates and deletions ([F18](../specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416)). |
 
 In Rust, `diff_admitted` and `diff_preview_admitted` retain pool credit with the returned diff, whereas the original methods return an application-owned `EntailmentDiff`. Reasoner witnesses remain off by default because at a bound of 8 on LUBM(10), materialization takes ~10× longer for RDFS (574 MiB) and ~40× longer for OWL 2 RL (1.75 GiB; [results](../benchmarks/reasoning/RESULTS.md#reasoner-witnesses)).
+
+![Resource explorer with the Why panel explaining Alice's inferred Person type via rdfs9 from Manager and Employee subclass rules and highlighting every premise on the graph](../images/explore-why.png)
 
 ### SHACL rules
 
@@ -109,6 +113,10 @@ SHACL 1.2 support covers `sh:targetWhere`, list constraints (`sh:memberShape`, `
 
 `sparkles-shex` validates ShEx 2.2 (cargo feature `shex`, enabled by default) across ShExC, ShExJ, and ShExR (in any supported RDF syntax), supporting `EXTENDS`, `ABSTRACT`, `EXTERNAL`, annotations, Test semantic actions, and inline, `--load-dir`, or outbound-policy HTTP imports ([API.md](../API.md#shex-validation)). Compact and JSON shape maps support `{FOCUS p o}` and budgeted `SPARQL` selectors (without `SERVICE`), using stratified greatest-fixed-point typing for recursion and negation. Validation is exposed via `POST /{ds}/shex` (JSON, ShapeMap JSON, compact, or text) and `sparkles shex validate|parse` with Jena-compatible flags.
 
+The dataset Validate panel runs SHACL and ShEx schemas with shape maps directly in the browser beside OWL 2 RL consistency checks and nonconformant node details.
+
+![The dataset Validate panel running a ShEx schema and shape map against the default graph with nonconformant node details beside OWL 2 RL consistency checks](../images/validate.png)
+
 ### OWL 2 ontologies
 
 `sparkles-owl` (cargo feature `ontology`, on by default in the server) implements the OWL 2 structural axiom model, RDF forward and reverse mappings, functional-style and Manchester syntax readers, profile validators, an incremental multi-threaded classifier, DL queries, and ROBOT-compatible CLI pipelines.
@@ -127,6 +135,8 @@ OWL 2 Functional-Style Syntax (`.ofn`, `text/owl-functional`) streams into tripl
 Equivalences, unions, intersections, `SameIndividual`, and `HasKey` continue to deduplicate with `BTreeSet<T>`. Rust callers constructing the five `Multiset<T>` `AxiomKind` variants directly from a `BTreeSet<T>` convert with `.into()`, `Ontology::disjoint_unions` returns `Vec<Multiset<ClassExpression>>`, and `Axiom::disjoint_classes` keeps its generic `IntoIterator` signature. During classification, repeated class or property operands force the repeated expression or property empty and repeated individuals make `DifferentIndividuals` inconsistent, subject to each tier's role, counting, and datatype rules. `sparkles_owl::profiles::partition` splits axioms by profile grammar, powering `owl-rl` materialization warnings (referencing `crates/sparkles-reasoner/rules/owl-rl.gaps`) and OWL 2 QL rewriting.
 
 Rust `ds.ontology()` caches the last four reads up to 2M triples each for unrestricted callers, and atomic axiom edits add automatic declarations and clean up orphan blank nodes. MCP exposes `ontology_axioms`, `ontology_entities`, `ontology_entity`, `ontology_classify`, `ontology_dl_query`, and `ontology_parse`, resolving server import targets identically to HTTP while local `--loc` CLI reads resolve dataset graphs without a server import map. Reads with `inferences` (and `--inferences` on CLI read commands) include materialized closures and report staleness across all surfaces. `sparkles_owl::manchester` (`POST /$/ontology/{ds}/parse`, bindings, `sparkles ontology parse`, and MCP `ontology_parse`) parses Manchester expressions and one-line axioms against prefixes, local names, and labels.
+
+![The ontology editor with the class tree and the Manchester-syntax frame of Professor](../images/ontology-editor.png)
 
 #### OWL 2 classification
 
@@ -188,6 +198,8 @@ Long-running classifications such as SNOMED CT execute as built-in `classify` du
 
 The [classification report](../benchmarks/el-classification/RESULTS.md#result-index) indexes earlier comparisons of these rule sets and the runs that qualified bounded counting and rooted reasoning. The current classifier selects the rules from the input.
 
+![The ontology editor showing asserted and OWL 2 EL inferred class trees side by side](../images/ontology-inferred.png)
+
 #### DL Query, ROBOT pipelines, and Workbench editor
 
 | Surface | Capabilities |
@@ -206,13 +218,7 @@ sparkles ontology reason --input go.owl \
   reduce --output y.owl
 ```
 
-![The ontology editor with the class tree and the frame of Professor](../images/ontology-editor.png)
-
-![The DL Query tab with the answers of a class expression and the frame of a subclass](../images/ontology-dl-query.png)
-
-![The asserted and inferred class trees side by side](../images/ontology-inferred.png)
-
-![The preview of a new subclass, with the axioms it adds and the triples it changes](../images/ontology-preview.png)
+![The DL Query tab answering a Manchester class expression beside the Professor frame](../images/ontology-dl-query.png)
 
 ### Write-time validation
 
@@ -242,6 +248,10 @@ flowchart TD
 | Nested editing forms | Shape-driven UI editing forms edit nested blank-node children, SHACL 1.2 lists, and `sh:or`/`sh:xone` alternatives in one guarded commit ([nested forms](../visualization/README.md#nested-forms-lists-and-alternatives)). |
 
 Metrics and timings appear in `sparkles_validation_*`, access logs, and `sparkles stats`. Full validation also triggers when computed predicates cannot localize. ShEx schemas copied into the dataset verify their digest before install or reuse; legacy configurations without digests run a full locked validation on open until re-saved.
+
+In Explore, the validation overlay badges SHACL violations on drawn nodes and previews dry-run updates that satisfy the active write-time guard ([The validation overlay](../USAGE.md#the-validation-overlay)).
+
+![The resource explorer with SHACL violation badges on drawn nodes, the severity legend and a suggested-fix preview checked against the write-time guard](../images/validation-overlay.png)
 
 ### Gate suite validation
 

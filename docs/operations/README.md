@@ -51,6 +51,14 @@ Published release binaries, signed provenance, additional platforms, and publish
 
 `sparkles settings` inspects, edits, resets, and applies dataset settings from the CLI ([USAGE.md](../USAGE.md#changing-dataset-settings-from-the-command-line)), and the NixOS module validates generated files at build time. HTTPS model providers can trust an internal CA (`tls.caCert`) or disable verification (`tls.insecureSkipVerify`, which is logged and flagged in the UI).
 
+The Server page manages outbound notification channels, event routes, active conditions, and recent deliveries directly in the web UI.
+
+![The Notifications section of the Server page showing ntfy and webhook channels, event routes, active conditions and recent deliveries](../images/notifications-settings.png)
+
+Entity and subtree watches monitor ontology changes and batch verified email digests through `watchers` notification channels alongside the in-app Watches feed ([Watches API](../API.md#watches)).
+
+![The Watches page with a subtree watch on Professor expanded to list the commits that modified watched terms](../images/watches.png)
+
 ### Memory and resource limits
 
 | Budget or cache | Controls and accounting | Reference |

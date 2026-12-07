@@ -68,6 +68,10 @@ flowchart TB
 
 The server supports Ollama, OpenAI-compatible, and Anthropic providers configured with named secrets and ordered role lists via `--model-config`, `GET /$/models`, and `POST /$/models/{name}/test`, falling back from structured output to JSON mode and plain text. Anthropic providers enable prompt caching by default on system text, dataset grounding, repair prefixes, and ingestion vocabularies via `promptCaching`, accounting for cache writes and reads separately. OpenAI providers with `promptCaching.enabled: true` send Ask repairs as follow-up user messages so the cached question prefix hits automatically ([API.md](../API.md#model-providers)).
 
+The web UI Server Models page manages provider allowlists, role assignments, and per-model token, timeout, and pricing options through typed forms ([changing models at runtime](../USAGE.md#changing-models-and-keys-at-runtime)).
+
+![Server Models configuration form showing a reorderable allowlist of three models and typed per-model token, temperature, timeout, structured-output and pricing cards](../images/models-settings.png)
+
 #### Schema, predicate, and entity grounding
 
 Ask allocates half its schema budget to common vocabulary and half to question-matched classes and predicates. Mention linking applies popularity ordering and bounded type and label evidence, falling back to plain linking past the byte cap, while sampling predicates used by linked entities and 200 instances of the two best-matching classes (adding ~8% to the first prompt and 2–3 bounded queries per entity).
@@ -81,6 +85,8 @@ Four repair switches live under `repairs` in `assistant.json`, request flags (`e
 Draft rules request only answer columns to avoid spurious projections, and role escalation triggers only on verified signals such as failed repairs, a `why_empty` query verdict, provider errors, high complexity, or user **Try harder**. `why_empty` and `POST /{ds}/sparql/diagnose` isolate the first empty pattern, join, or filter with a verdict of `query`, `data`, or `unknown`. `POST /{ds}/check` and `POST /{ds}/recall` expose checking and recall over HTTP, and `share_query` hands an agent-authored query to the web UI without executing it.
 
 `assistant.json` (`/$/assistant/{ds}`) governs enablement, per-provider egress limits, token budgets, deadlines, and `historyDays` retention in `/$/asks/{ds}`, storing threads and answers without result rows. Usage and costs report through `GET /$/models/usage` and `/$/metrics`, and `scripts/eval-ask` evaluates models on `testsuite/ask/demo.json`.
+
+![The Ask page showing a grounded answer alongside its checked SPARQL query, result rows, first cited row and quoted memory sources](../images/ask-answer.png)
 
 ### The Ask thread
 
@@ -106,6 +112,8 @@ Setting `RUST_LOG=warn,sparkles::ask::profile=debug` emits bounded JSON stage ti
 | Session episodes and briefs | Opt-in episode sync indexes transcripts from Claude Code, Codex, Gemini CLI, Cursor, Copilot CLI, Aider, and generic files. `sparkles memory brief` (`POST /{ds}/memory/brief`) outputs ranked, cited briefs. | [USAGE.md](../USAGE.md#agent-memory) |
 | Consolidation and retention | Consolidation promotes multi-agent corroborated facts and flags conflicts; retention prunes reviewed session graphs. `recall` supports a `recency` half-life and resolves passage citations without loading source chunks. | [USAGE.md](../USAGE.md#maintaining-agent-memory), [API.md](../API.md#memory-maintenance) |
 | Scratch-branch governance | Idle scratch branches expire under `memory.scratchBranches.ttl` unless marked `keep: true` or promoted via `PATCH /$/branches/{ds}/{name}`, bounded by `maxPerPrincipal` with `notifyBefore` warnings. | [API.md](../API.md#memory-maintenance) |
+
+![The Memory page showing fact, agent, source and branch counts over a search with fact cards displaying review status, confidence, provenance, quotes and a conflict indicator](../images/memory.png)
 
 Review-inbox counts appear in metrics, UI badges, briefs, and `sparkles://{ds}/memory/review`. Recall resolves passage citations to visible document sources by checking links in the fact's graph first, then elsewhere in the caller's view in lexical IRI order. Two deterministic test packs verify memory workflows: the [project handover corpus](../../testsuite/memory/acceptance/README.md) covers HTTP and MCP memory flows, while the [agent-memory and ontology evolution fixture pack](../../testsuite/memory/agent-memory/README.md) provides versioned OWL 2 and SHACL assets, rollback scenarios, multi-graph C25 and C27 fixtures, six frozen competency queries, and CLI, Python, and TypeScript harnesses with `--dry-run` and `--live` modes (item 462 tracks shape templates, composite tools, adapters, in-process APIs, and A2A skills).
 
@@ -202,6 +210,8 @@ Review, availability, and scope declarations in this offline tool are simulated,
 GraphRAG partitions a projection into Leiden communities and invokes the `community` model role to generate cited hierarchical summaries ([C22](../specs/C22-graph-rag-community-summaries.md), [USAGE.md](../USAGE.md#community-reports-graphrag), [API.md](../API.md#graphrag)). Reading the reports graph requires grants covering the full build footprint, and reports built under a review policy or support-gated projection require unrestricted read access.
 
 Builds run inside server query and spill budgets, estimate upper-bound token costs for confirmation, enforce per-build and daily budgets, and refresh only changed communities (`refresh.mode: auto`) through an internal F13 accumulator circuit that tracks per-community change counts incrementally with checkpoint recovery. Under `reviewPolicy`, reports read the accepted projection, attach `prov:used` links to claims, decisions, and child reports, and refresh when reviewed evidence or access policies change ([C25](../specs/C25-evidence-and-assessments.md#reports-on-accepted-evidence)).
+
+![The dataset Communities tab drawing a GraphRAG hierarchy as a treemap sized by members and tinted by report status beside the selected community report](../images/communities-map.png)
 
 Global Ask runs map-reduce over reports and falls back to SPARQL for callers without report access. Reports are also exposed through MCP `community_reports`, `recall` with `communities`, memory briefs, `sparkles graphrag`, and the web UI Communities tab.
 
