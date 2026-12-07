@@ -59,7 +59,21 @@ for row in rows:
 
 // Representative published results. Each figure keeps its report's dataset,
 // build and timing contract; the reports record the full method.
-const results = [
+interface HomepageResult {
+  readonly label: string;
+  readonly direction: string;
+  readonly headline: string;
+  readonly report: string;
+  readonly bars: readonly {
+    readonly engine: string;
+    readonly value: number;
+    readonly display: string;
+    readonly highlight?: boolean;
+  }[];
+  readonly note?: string;
+}
+
+const results: readonly HomepageResult[] = [
   {
     label: "Bulk load · 10.5M triples",
     direction: "Lower is better",
@@ -108,6 +122,30 @@ const results = [
       { engine: "Fluree", value: 2919, display: "2,919 s" },
     ],
   },
+  {
+    label: "OWL 2 EL · 981k-class ORE (8T)",
+    direction: "Lower is better · ore_ont_868",
+    headline: "0.60 s",
+    report: "/benchmarks/el-classification/",
+    bars: [
+      { engine: "Sparkles", value: 0.6, display: "0.60 s", highlight: true },
+      { engine: "ELK 0.6.0", value: 5.53, display: "5.53 s" },
+      { engine: "Konclude", value: 12.23, display: "12.23 s" },
+    ],
+    note: "GO in 77 ms & ChEBI lite in 393 ms vs ELK 0.6.0 · identical taxonomies across 298 ORE EL files",
+  },
+  {
+    label: "OWL 2 DL · ORE Horn vs Konclude",
+    direction: "Higher is better · 47-file geomean",
+    headline: "11.9×",
+    report: "/benchmarks/el-classification/",
+    bars: [
+      { engine: "Sparkles 4T", value: 11.9, display: "11.9×", highlight: true },
+      { engine: "Sparkles 1T", value: 11.5, display: "11.5×", highlight: true },
+      { engine: "Konclude", value: 1.0, display: "1.0×" },
+    ],
+    note: "Faster on all 47 files · Phase 8 ORE DL: 249/249 Konclude & 236/236 HermiT exact · up to 39× incremental",
+  },
 ];
 
 const pillars = [
@@ -126,7 +164,7 @@ const pillars = [
   {
     icon: "ph:tree-structure",
     title: "Reasoning & validation",
-    body: "Native OWL 2 EL and RL reasoning, Datalog rules, and write-time SHACL 1.2 and ShEx 2.2 guards.",
+    body: "Native OWL 2 EL, Horn-SHIQ and bounded DL classification, OWL 2 RL/QL, Datalog, and SHACL 1.2 / ShEx 2.2 guards.",
     href: "/reasoning/",
   },
   {
@@ -238,7 +276,7 @@ const surfaces = [
           <div class="flex flex-wrap items-end justify-between gap-4">
             <div>
               <p class="sp-eyebrow">Benchmarks</p>
-              <h2 id="results-heading" class="sp-h2 mt-2">Published results against Jena, QLever, Fluree and Oxigraph</h2>
+              <h2 id="results-heading" class="sp-h2 mt-2">Published results against triple stores and OWL reasoners</h2>
             </div>
             <a href={href("/benchmarks/#known-tradeoffs")} class="sp-link text-sm">
               Known tradeoffs →
@@ -265,7 +303,7 @@ const surfaces = [
                     {r.bars.map((b) => {
                       const pct = Math.max(3, Math.round((b.value / max) * 100));
                       return (
-                        <li class="grid grid-cols-[5.25rem_1fr_4.5rem] items-center gap-3 text-xs">
+                        <li class="grid grid-cols-[5.75rem_1fr_4.5rem] items-center gap-3 text-xs">
                           <span class:list={["truncate", b.highlight ? "font-semibold text-foreground" : "text-muted-foreground"]}>
                             {b.engine}
                           </span>
@@ -282,14 +320,19 @@ const surfaces = [
                       );
                     })}
                   </ul>
+                  {r.note && (
+                    <p class="mt-auto pt-4 text-xs leading-relaxed text-muted-foreground">
+                      {r.note}
+                    </p>
+                  )}
                 </a>
               );
             })}
           </div>
           <p class="mt-4 max-w-3xl text-[0.8125rem] leading-relaxed text-muted-foreground">
-            Reference runs use an Intel Core i5-13500 with 16 GiB of RAM and an NVMe SSD. Each engine runs alone
-            with result caches disabled, and answers are checked before timing. Each linked report documents the
-            dataset, build configuration and timing rules for its numbers.
+            Timed runs above execute alone on an Intel Core i5-13500 with 16 GiB of RAM and an NVMe SSD, with result
+            caches disabled and answers checked before timing. The Phase 8 ORE 2015 DL parity sweep ran on a separate
+            worker. Each linked report documents the dataset, build configuration and timing rules for its numbers.
           </p>
         </div>
       </section>

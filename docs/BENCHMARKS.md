@@ -12,7 +12,7 @@ Reference comparisons run alone on an Intel Core i5-13500 with 16 GiB RAM and an
 |---|---|---|
 | SPARQL queries | Leads 27 of 28 synthetic queries at 10.5M triples (3.8× median speedup over QLever) and posts a 4.63 ms WatDiv geometric mean vs. 6.97 ms for Fluree and 17.9 ms for QLever. | [Synthetic](benchmarks/synthetic/RESULTS.md), [WatDiv](benchmarks/watdiv/RESULTS.md) |
 | Bulk loading | Loads 10.5M triples in 3.67 s (vs. 9.35 s QLever, 18.22 s Oxigraph, 45.70 s TDB2) and 1.24B English DBpedia triples in 480 s (vs. 1,674 s QLever, 2,919 s Fluree). | [Loading](benchmarks/loading/RESULTS.md), [DBpedia](benchmarks/dbpedia/RESULTS.md) |
-| Reasoning and OWL 2 | Materializes LUBM-100 OWL 2 RL in 21.1 s on 20 threads (32.8 s on 1) vs. 304.3 s for Nemo 0.10.1. Classifies GO in 77 ms and ChEBI lite in 393 ms vs. ELK 0.6.0. | [Reasoning](benchmarks/reasoning/RESULTS.md), [EL classification](benchmarks/el-classification/RESULTS.md) |
+| Reasoning and OWL 2 | Materializes LUBM-100 OWL 2 RL in 21.1 s on 20 threads vs. 304.3 s for Nemo. Leads ELK on GO (77 ms) and beats Konclude 11.5×–11.9× on 47 ORE Horn DL files. | [Reasoning](benchmarks/reasoning/RESULTS.md), [EL and DL classification](benchmarks/el-classification/RESULTS.md) |
 | Key tradeoffs | Trades RAM for speed via a default 1 GiB decoded-block cache (`--cache-mb`), uses synchronized commits by default, and carries fixed binding overhead on tiny lookups. | [Known tradeoffs](#known-tradeoffs), [Memory](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys) |
 
 ## Representative results
@@ -43,7 +43,7 @@ Individual reports record any exception to the reference hardware, memory cap, o
 | OWL 2 RL materialization (LUBM-100) | 32.8 s (1 thread) and 21.1 s (20 threads) for the 10.9M-triple closure. | 304.3 s for Nemo 0.10.1; faster on all eight measured inputs, higher memory on seven. | [Against Nemo](benchmarks/reasoning/RESULTS.md#against-nemo) |
 | OWL 2 EL classification (GO, ChEBI lite) | 77 ms on GO and 393 ms on ChEBI lite on 8 threads. | 579 ms and 2,591 ms for ELK 0.6.0; leads every measured ORE 2015 ontology with identical taxonomies. | [Against ELK](benchmarks/el-classification/RESULTS.md#against-elk) |
 | OWL 2 EL single-thread (GO, 981k-class ORE) | 0.28 s on GO and 1.4 s on the 981,151-class ORE 2015 ontology. | 1.3 s and 12.4 s for Konclude 0.7.0-1138 on one thread. | [Reference reasoners](benchmarks/el-classification/RESULTS.md#reference-reasoners) |
-| Native DL classification | Coverage and exact taxonomy agreement by split and fragment. | Checked against HermiT and Konclude; includes incremental edits and kept reload. | [DL parity](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8) |
+| Native DL classification | 11.5×–11.9× geomean speedup across 47 ORE Horn-with-individuals files on Intel, up to 39× incremental reuse, and 36.2×–50.3× kept restart reload. | Beats Konclude 0.7.0 on all 47 Horn files (44/44 HermiT, 3/3 Konclude exact); Phase 8 ORE DL hits 249/249 Konclude and 236/236 HermiT exact across 384 inputs. | [DL parity](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8), [Horn vs. Konclude](benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude) |
 | End-to-end ontology file CLI | Classifies ChEBI lite from functional syntax in 1.13 s. | `ontology classify` is 5.1× faster than `robot reason` on GO; `ontology reason` is 4.1× faster. | [ROBOT workflows](benchmarks/el-classification/RESULTS.md#robot) |
 
 ## Known tradeoffs
@@ -78,9 +78,9 @@ Implementation delivery and peer measurement coverage are tracked separately; [F
 | Query, load, and write comparisons | Measured with partial coverage | Published tables cover named datasets, engines, and timing contracts; larger suites, sustained runs, and broader hardware remain open. |
 | Bindings and model-assisted workflows | Partial coverage | Listed APIs, models, and question sets have measurements; targeted controls and internal A/Bs do not replace peer-suite refreshes. |
 | Spatial and query-time reasoning | Unmeasured against peers | Conformance suites and internal checks do not establish comparative rankings. |
-| OWL 2 EL classification | Measured against ELK, Konclude, Whelk, HermiT, and ROBOT | [ELK 0.6.0](benchmarks/el-classification/RESULTS.md#against-elk) and [reference reasoner](benchmarks/el-classification/RESULTS.md#reference-reasoners) runs cover GO, ChEBI lite, and large ORE 2015 ontologies, leading ELK and Konclude on every input and thread count. |
+| OWL 2 EL and native DL classification | Measured on EL and Horn DL; full ORE DL timing open | Intel runs cover EL vs. ELK/Konclude, 47 ORE Horn-with-individuals files vs. Konclude, incremental DL, and kept reload; full ORE 2015 DL Intel timing and remaining partial inputs stay open. |
 | OWL 2 RL materialization | Measured against Nemo on a benchmark worker | [Nemo 0.10.1](benchmarks/reasoning/RESULTS.md#against-nemo) `owl-rl` and `rdfs` runs cover LUBM(10), LUBM(100), and OWL2Bench(1)/(5) with identical closures, leading on every input; a reference-host run remains open. |
-| Evidence and maintained analysis | Unmeasured | Evidence proposals, resolution, projections, `quads` jobs, and temporal queries lack peer benchmarks; maintained analysis, outboxes, and recurring jobs remain planned. |
+| Evidence, durable jobs, and maintained analysis | Unmeasured | Evidence proposals, resolution, projections, durable `quads` jobs, delivery outboxes, recurring schedules, and temporal queries lack peer benchmarks; maintained analysis remains planned. |
 
 ## Reading the comparisons
 

@@ -124,7 +124,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
           workload("dbpedia", "DBpedia"),
           workload("bsbm", "BSBM"),
           workload("reasoning", "LUBM and Reasoning"),
-          workload("el-classification", "OWL 2 EL Classification"),
+          workload("el-classification", "OWL 2 EL & DL Classification"),
           workload("full-text", "Full-Text Search"),
           workload("entity-search", "Entity Search"),
           workload("vector", "Vector Search"),

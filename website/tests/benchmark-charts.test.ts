@@ -89,6 +89,16 @@ describe("benchmark-charts extraction", () => {
     assert.equal(goElk.bars.find((b) => b.label === "Sparkles")!.value, 77);
     assert.equal(goElk.bars.find((b) => b.label === "ELK 0.6.0")!.value, 579);
 
+    const dlOverviewHorn = allOverview.find((c) => c.id === "overview-dl-horn-konclude")!;
+    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (4T)")!.value - 1 / 0.084) < 1e-9);
+    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (1T)")!.value - 1 / 0.087) < 1e-9);
+    assert.equal(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (4T)")!.display, "11.9×");
+    assert.equal(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (1T)")!.display, "11.5×");
+
+    const dlOverviewIncr = allOverview.find((c) => c.id === "overview-dl-incremental")!;
+    assert.equal(dlOverviewIncr.bars.find((b) => b.label === "Kept edit (1T)")!.value, 57.43);
+    assert.equal(dlOverviewIncr.bars.find((b) => b.label === "Fresh rebuild (1T)")!.value, 2241.88);
+
     const spatial = getBenchmarkCharts("benchmarks/spatial")!;
     const knn = spatial.charts!.find((c) => c.id === "geo-knn")!;
     assert.equal(knn.bars.find((b) => b.highlight)!.value, 7.2);
@@ -98,6 +108,59 @@ describe("benchmark-charts extraction", () => {
     const chebiOpen = webui.charts!.find((c) => c.id === "ui-open-chebi")!;
     assert.equal(chebiOpen.bars.find((b) => b.highlight)!.value, 902);
     assert.equal(chebiOpen.bars.find((b) => !b.highlight)!.value, 9892);
+  });
+
+  test("extracts verified OWL 2 DL benchmark charts and keeps el-classification route intact", () => {
+    const manifestPage = DOC_PAGES.find((p) => p.id === "benchmarks/el-classification")!;
+    assert.equal(manifestPage.label, "OWL 2 EL & DL Classification");
+    assert.equal(routeOf(manifestPage.id), "/benchmarks/el-classification/");
+
+    const elSection = getBenchmarkCharts("benchmarks/el-classification")!;
+    const allElCharts = elSection.tabs!.flatMap((t) => t.charts);
+
+    const geomean = allElCharts.find((c) => c.id === "dl-horn-geomean")!;
+    assert.equal(geomean.headline, "11.9×");
+    assert.equal(geomean.bars.find((b) => b.label === "Sparkles (1T)")!.display, "11.5×");
+    assert.equal(geomean.bars.find((b) => b.label === "Konclude 0.7.0")!.value, 1);
+
+    const ore16744 = allElCharts.find((c) => c.id === "dl-horn-ore16744")!;
+    assert.equal(ore16744.bars.find((b) => b.label === "Sparkles (4T)")!.value, 1790);
+    assert.equal(ore16744.bars.find((b) => b.label === "Konclude (4T)")!.value, 10920);
+    assert.equal(ore16744.bars.find((b) => b.label === "Sparkles (1T)")!.value, 4352);
+    assert.equal(ore16744.bars.find((b) => b.label === "Konclude (1T)")!.value, 10811);
+
+    const ore8737 = allElCharts.find((c) => c.id === "dl-horn-ore8737")!;
+    assert.equal(ore8737.bars.find((b) => b.label === "Sparkles (4T)")!.value, 1529);
+    assert.equal(ore8737.bars.find((b) => b.label === "Konclude (4T)")!.value, 9400);
+
+    const ore3914 = allElCharts.find((c) => c.id === "dl-horn-ore3914")!;
+    assert.equal(ore3914.bars.find((b) => b.label === "Sparkles (4T)")!.value, 501);
+    assert.equal(ore3914.bars.find((b) => b.label === "Konclude (4T)")!.value, 3642);
+
+    const ore10073 = allElCharts.find((c) => c.id === "dl-horn-ore10073")!;
+    assert.equal(ore10073.bars.find((b) => b.label === "Sparkles (4T)")!.value, 106);
+    assert.equal(ore10073.bars.find((b) => b.label === "Konclude (4T)")!.value, 1857);
+
+    const incrTbox = allElCharts.find((c) => c.id === "dl-incr-horn-tbox")!;
+    assert.equal(incrTbox.bars.find((b) => b.label === "Kept edit (1T)")!.value, 57.43);
+    assert.equal(incrTbox.bars.find((b) => b.label === "Fresh rebuild (1T)")!.value, 2241.88);
+    assert.equal(incrTbox.bars.find((b) => b.label === "Kept edit (4T)")!.value, 69.72);
+    assert.equal(incrTbox.bars.find((b) => b.label === "Fresh rebuild (4T)")!.value, 881.98);
+
+    const incrAbox = allElCharts.find((c) => c.id === "dl-incr-horn-abox")!;
+    assert.equal(incrAbox.bars.find((b) => b.label === "Kept edit (1T)")!.value, 57.53);
+    assert.equal(incrAbox.bars.find((b) => b.label === "Fresh rebuild (1T)")!.value, 2179.25);
+
+    const incrCounting = allElCharts.find((c) => c.id === "dl-incr-counting")!;
+    assert.equal(incrCounting.bars.find((b) => b.label === "ALCHIQ kept")!.value, 2.09);
+    assert.equal(incrCounting.bars.find((b) => b.label === "ALCHIQ fresh")!.value, 10.36);
+    assert.equal(incrCounting.bars.find((b) => b.label === "Tier D kept")!.value, 3.05);
+    assert.equal(incrCounting.bars.find((b) => b.label === "Tier D fresh")!.value, 9.91);
+
+    const keptRestart = allElCharts.find((c) => c.id === "dl-kept-restart")!;
+    assert.equal(keptRestart.bars.find((b) => b.label === "GO (52k classes)")!.value, 50.3);
+    assert.equal(keptRestart.bars.find((b) => b.label === "SNOMED-scale (370k)")!.value, 40.9);
+    assert.equal(keptRestart.bars.find((b) => b.label === "ChEBI lite (238k)")!.value, 36.2);
   });
 
   test("returns undefined for non-benchmark pages", () => {
