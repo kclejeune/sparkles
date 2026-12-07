@@ -98,7 +98,10 @@ export interface NativeDataset {
     firstRows: number,
     firstBytes: number,
   ): Promise<NativeResult>;
-  /** the non-empty named graphs, each an IRI or `_:` and a blank node label */
+  /**
+   * the non-empty named graphs, each `I` and an IRI or `B` and a blank node label, as
+   * stored, which a lenient load does not check
+   */
   graphNames(): Promise<string[]>;
   /**
    * insert or remove the one quad of a `TermCache` request in a transaction of its own;

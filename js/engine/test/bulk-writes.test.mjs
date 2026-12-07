@@ -11,12 +11,16 @@ import { Readable } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { gzipSync } from 'node:zlib';
+import { randomBytes } from 'node:crypto';
 import {
   ConflictError,
   Dataset,
   InvalidInputError,
   PermissionDeniedError,
   QueryTimeoutError,
+  RdfSyntaxError,
+  Transaction,
   factory as f,
 } from '../dist/index.js';
 
@@ -438,14 +442,141 @@ test('a small buffered load stays transactional and leaves the prefixes alone', 
   );
   assert.equal(stdout, '1 1');
 
-  // a Turtle document's prefixes are not recorded by a load below the bulk path
+  // a Turtle document's prefixes are not recorded by a load below the bulk path, which
+  // records a load all the same, in its receipt and in the history
   await each(t, async (ds, name) => {
     const before = await ds.prefixes.list();
     const r = await ds.load('@prefix zz: <http://example.org/zz#> . zz:a zz:b zz:c .', {
       format: 'ttl',
     });
     assert.equal(r.inserted, 1n, name);
+    assert.equal(r.receipt.commit.kind, 'load', name);
+    assert.equal(r.receipt.commit.bulk, false, name);
+    assert.equal((await ds.history.commit()).kind, 'load', name);
     assert.deepEqual(await ds.prefixes.list(), before, name);
+  });
+  // into an empty dataset too
+  const ds = Dataset.memory();
+  try {
+    const r = await ds.load('<urn:s> <urn:p> <urn:o> .', { format: 'nt' });
+    assert.equal(r.receipt.commit.kind, 'load');
+    assert.equal(r.receipt.commit.bulk, false);
+    assert.equal((await ds.history.commit()).kind, 'load');
+  } finally {
+    await ds.close();
+  }
+});
+
+/** N-Triples of `n` quads about `prefix`, which gzip compresses well. */
+function regular(prefix, n) {
+  const lines = [];
+  for (let i = 0; i < n; i++)
+    lines.push(`<http://example.org/${prefix}/${i}> <http://example.org/p> "${i}" .`);
+  return lines.join('\n') + '\n';
+}
+
+test('a compressed buffered load into an empty dataset is sized by its decoded bytes', async () => {
+  // the store's loader inserts a stream of up to 8 MiB into an empty store in a
+  // transaction and rebuilds the store for a longer one, whatever its compressed length
+  for (const [n, bulk] of [
+    [130_000, false],
+    [170_000, true],
+  ]) {
+    const text = regular('gz', n);
+    assert.equal(text.length > 8 << 20, bulk);
+    const bytes = gzipSync(text);
+    assert.ok(bytes.length < 2 << 20);
+    const ds = Dataset.memory();
+    try {
+      const r = await ds.load(bytes, { format: 'nt', compression: 'gzip' });
+      assert.equal(r.inserted, BigInt(n));
+      assert.equal(r.receipt.commit.kind, 'load');
+      assert.equal(r.receipt.commit.bulk, bulk, `${n} quads`);
+      assert.equal(await ds.count(), BigInt(n));
+    } finally {
+      await ds.close();
+    }
+  }
+});
+
+test('a compressed buffered load into a nonempty dataset is sized by the codec estimate', async () => {
+  // Into a dataset that holds data, the loader estimates the quads of bytes it holds
+  // from their length times the codec's expansion, eight for gzip, at 80 bytes a quad,
+  // and rebuilds the dataset past its threshold of 250,000 quads, which is 2.5 MB of gzip.
+  const limit = (250_000 * 80) / 8;
+  const random = (n) => {
+    const lines = [];
+    for (let i = 0; i < n; i++)
+      lines.push(`<urn:r:${i}> <urn:p> "${randomBytes(48).toString('base64')}" .`);
+    return lines.join('\n') + '\n';
+  };
+  for (const [n, bulk] of [
+    [10_000, false],
+    [60_000, true],
+  ]) {
+    const bytes = gzipSync(random(n));
+    assert.equal(bytes.length > limit, bulk, `${bytes.length} bytes`);
+    const ds = Dataset.memory();
+    try {
+      await ds.add(f.quad(ex('first'), ex('p'), ex('o')));
+      const r = await ds.load(bytes, { format: 'nt', compression: 'gzip' });
+      assert.equal(r.inserted, BigInt(n));
+      assert.equal(r.receipt.commit.kind, 'load');
+      assert.equal(r.receipt.commit.bulk, bulk, `${bytes.length} bytes`);
+      assert.equal(await ds.count(), BigInt(n + 1));
+    } finally {
+      await ds.close();
+    }
+  }
+});
+
+test('a buffered or streamed load refuses a document that nests too deeply', async () => {
+  // far deeper than the JSON-LD reader's limit, and far below the bulk path's size
+  const depth = 100_000;
+  const doc = '{"http://example.org/p":'.repeat(depth) + '{}' + '}'.repeat(depth);
+  assert.ok(doc.length < 8 << 20);
+  const inputs = [
+    ['string', () => doc],
+    ['bytes', () => new TextEncoder().encode(doc)],
+    ['stream', () => Readable.from([doc.slice(0, doc.length >> 1), doc.slice(doc.length >> 1)])],
+  ];
+  for (const [kind, input] of inputs) {
+    // into an empty dataset, where the plan reads the input as a stream, and into one
+    // that holds data, where it sizes the bytes
+    const ds = Dataset.memory();
+    try {
+      await assert.rejects(ds.load(input(), { format: 'jsonld' }), RdfSyntaxError, kind);
+      assert.equal(await ds.count(), 0n, kind);
+      await ds.add(f.quad(ex('first'), ex('p'), ex('o')));
+      await assert.rejects(ds.load(input(), { format: 'jsonld' }), RdfSyntaxError, kind);
+      assert.equal(await ds.count(), 1n, kind);
+    } finally {
+      await ds.close();
+    }
+  }
+});
+
+test('graphs() keeps the names a lenient load stored', async (t) => {
+  await each(t, async (ds, name) => {
+    await ds.clear();
+    const r = await ds.load(
+      '<http://example.org/s> <http://example.org/p> <http://example.org/o> <relative-name> .\n' +
+        '<http://example.org/s> <http://example.org/p> <http://example.org/o> <_:not-blank> .\n' +
+        '<http://example.org/s> <http://example.org/p> <http://example.org/o> _:blank .\n',
+      { format: 'nq', lenient: true },
+    );
+    assert.equal(r.inserted, 3n, name);
+    const graphs = await ds.graphs();
+    const named = graphs
+      .filter((g) => g.termType === 'NamedNode')
+      .map((g) => g.value)
+      .sort();
+    assert.deepEqual(named, ['_:not-blank', 'relative-name'], name);
+    assert.equal(graphs.filter((g) => g.termType === 'BlankNode').length, 1, name);
+    // each name is the one match() gives for its quads
+    const matched = new Map();
+    for await (const q of ds.match()) matched.set(key(q.graph), q.graph);
+    assert.deepEqual(keys(graphs), keys([...matched.values()]), name);
   });
 });
 
@@ -460,6 +591,8 @@ test('a large buffered load into an empty dataset takes the bulk path', async ()
     const r = await ds.load(text, { format: 'nt' });
     assert.equal(r.inserted, 140_000n);
     assert.equal(r.receipt.committed, true);
+    assert.equal(r.receipt.commit.kind, 'load');
+    assert.equal(r.receipt.commit.bulk, true);
     assert.equal(await ds.count(), 140_000n);
     // the same text again changes nothing
     const again = await ds.load(text, { format: 'nt' });
@@ -489,21 +622,90 @@ test('tx.removeMatching removes the blank node that tx.match gives', async (t) =
   });
 });
 
+/**
+ * Run `body` with `Transaction.prototype.removeMatching` reporting each call through
+ * `started` before it sends the native request.
+ */
+async function watchingRemovals(body) {
+  const original = Transaction.prototype.removeMatching;
+  let resolve;
+  const started = new Promise((r) => (resolve = r));
+  Transaction.prototype.removeMatching = function (...args) {
+    resolve();
+    return original.apply(this, args);
+  };
+  try {
+    return await body(started);
+  } finally {
+    Transaction.prototype.removeMatching = original;
+  }
+}
+
 test('an aborted replace stops removing and keeps the dataset', async () => {
   const ds = Dataset.memory();
   try {
-    const many = Array.from({ length: 200_000 }, (_, i) =>
-      f.quad(ex(`r${i}`), ex('p'), f.literal(String(i))),
+    const n = 400_000;
+    await ds.load(regular('r', n), { format: 'nt' });
+    // how long the removal of every quad takes when nothing stops it
+    let full = 0;
+    await assert.rejects(
+      ds.transaction(async (tx) => {
+        const start = performance.now();
+        assert.equal(await tx.removeMatching(), BigInt(n));
+        full = performance.now() - start;
+        throw new Error('undo');
+      }),
+      /undo/,
     );
-    await ds.addAll(many);
-    const controller = new AbortController();
-    const replacing = ds.replace([f.quad(ex('new'), ex('p'), ex('o'))], {
-      signal: controller.signal,
+    assert.equal(await ds.count(), BigInt(n));
+    // A replace aborted while its removal runs stops it long before it reaches the
+    // last quad, rolls back and frees the writer.
+    await watchingRemovals(async (started) => {
+      const controller = new AbortController();
+      const replacing = ds.replace([f.quad(ex('new'), ex('p'), ex('o'))], {
+        signal: controller.signal,
+      });
+      void replacing.catch(() => {});
+      await started;
+      const start = performance.now();
+      await sleep(full / 5);
+      controller.abort(new Error('stop'));
+      await assert.rejects(replacing, /stop/);
+      const elapsed = performance.now() - start;
+      assert.ok(elapsed < full * 0.75, `stopped after ${elapsed} ms of ${full} ms`);
     });
-    setImmediate(() => controller.abort(new Error('stop')));
-    await assert.rejects(replacing, /stop/);
-    assert.equal(await ds.count(), 200_000n);
+    assert.equal(await ds.count(), BigInt(n));
+    assert.equal(await ds.has(f.quad(ex('new'), ex('p'), ex('o'))), false);
     // the writer is free again
+    assert.equal(await ds.add(f.quad(ex('after'), ex('p'), ex('o'))), true);
+  } finally {
+    await ds.close();
+  }
+});
+
+test('an aborted removal stops while it passes over quads it keeps', async () => {
+  // The default graph reads as the union of the named graphs, which hold nothing, so a
+  // removal of the default graph reads every stored quad and removes none.
+  const ds = Dataset.memory({ unionDefaultGraph: true });
+  try {
+    const n = 200_000;
+    await ds.load(regular('u', n), { format: 'nt' });
+    assert.equal(
+      (await ds.transaction((tx) => tx.removeMatching(null, null, null, f.defaultGraph()))).value,
+      0n,
+    );
+    await watchingRemovals(async (started) => {
+      const controller = new AbortController();
+      const removing = ds.transaction(
+        (tx) => tx.removeMatching(null, null, null, f.defaultGraph()),
+        { signal: controller.signal },
+      );
+      void removing.catch(() => {});
+      await started;
+      controller.abort(new Error('stop'));
+      await assert.rejects(removing, /stop/);
+    });
+    assert.equal(await ds.count(), BigInt(n));
     assert.equal(await ds.add(f.quad(ex('after'), ex('p'), ex('o'))), true);
   } finally {
     await ds.close();

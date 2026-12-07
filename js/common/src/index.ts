@@ -571,6 +571,17 @@ export class LazyBindings extends Bindings {
 }
 
 /**
+ * A named graph's name as the engine lists it, `I` and an IRI or `B` and a blank node
+ * label. The term is made without checking the name, since the engine gives it as it was
+ * stored, and a lenient load stores names that are not IRIs.
+ * @internal
+ */
+export function storedGraphName(tagged: string): NamedNode | BlankNode {
+  const name = tagged.slice(1);
+  return tagged.startsWith('B') ? new BlankNode(name) : trustedNamedNode(name);
+}
+
+/**
  * The terms of a result batch in the engine's binary form: `text` holds the terms' text,
  * and `data` starts with a header of four words (entries, rows, cells per row, flags),
  * then four words per term entry, then the cells. The engine package decodes its

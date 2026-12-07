@@ -1711,11 +1711,19 @@ impl Dataset {
         opts: crate::guard::WriteOptions,
         f: impl FnOnce(&mut Transaction<'_>) -> Result<R>,
     ) -> Result<(R, Receipt)> {
+        self.transaction_receipt_as(CommitKind::Transaction, opts, f)
+    }
+
+    /// [`transaction_receipt_with`](Self::transaction_receipt_with), recording the commit
+    /// as `kind`, as a binding's load does when it inserts a small input itself.
+    pub fn transaction_receipt_as<R>(
+        &self,
+        kind: CommitKind,
+        opts: crate::guard::WriteOptions,
+        f: impl FnOnce(&mut Transaction<'_>) -> Result<R>,
+    ) -> Result<(R, Receipt)> {
         let mut tx = Transaction {
-            txn: self
-                .inner
-                .store
-                .try_write_with(CommitKind::Transaction, opts)?,
+            txn: self.inner.store.try_write_with(kind, opts)?,
             labels: HashMap::new(),
             ds: self,
         };

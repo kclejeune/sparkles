@@ -8775,6 +8775,20 @@ impl Store {
             .map_err(SparqlLoadError::into_inner)
     }
 
+    /// Whether [`load_with`](Self::load_with) would load `sources` by a rebuild of the
+    /// dataset rather than in a transaction, by the plan it chooses now (spec X16, phase
+    /// 4). Streams among the sources are given their decoders and read ahead as far as
+    /// the plan needs, as `load_with` reads them, and the bytes read ahead stay in each
+    /// source for the parse that follows. A binding that inserts the quads of a small
+    /// load itself asks this first, so that it takes the loader's path for a large one.
+    pub fn load_rebuilds(
+        &self,
+        sources: &[Source],
+        o: &crate::guard::WriteOptions,
+    ) -> Result<bool> {
+        Ok(self.source_plan(load_plan::Entry::Load, sources, o)? == LoadPlan::Bulk)
+    }
+
     /// Execute a single-operation SPARQL `LOAD` through [`LoadPlan::choose`]: a large
     /// unrestricted load takes the bulk rebuild path and smaller or graph-restricted
     /// loads stay transactional (spec X16, item 846). Returns [`SparqlLoadError`] so the

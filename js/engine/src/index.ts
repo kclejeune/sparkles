@@ -23,6 +23,7 @@ import {
   factory,
   encodeTerm,
   wireTerms,
+  storedGraphName,
   nativeError,
   InvalidInputError,
   UnsupportedError,
@@ -1267,11 +1268,9 @@ export class Dataset extends Queryable {
     return { deleted, receipt };
   }
   async graphs(): Promise<RDF.Term[]> {
-    // an IRI, or `_:` and a blank node label, which no IRI can start with
+    // each name is tagged with its kind, and is kept as it was stored
     const names = await this.run<string[]>({}, () => this.handle.graphNames());
-    return names.map((name) =>
-      name.startsWith('_:') ? factory.blankNode(name.slice(2)) : factory.namedNode(name),
-    );
+    return names.map(storedGraphName);
   }
   async beginTransaction(options: UpdateOptions = {}): Promise<Transaction> {
     if (options.dryRun)
@@ -1362,6 +1361,8 @@ export class Dataset extends Queryable {
           signal.addEventListener('abort', abort, { once: true });
           if (signal.aborted) abort();
           const chunks = inputChunks(input)[Symbol.asyncIterator]();
+          // a push fails once the parser has stopped, whose own error is the load's
+          let parserEnded = false;
           try {
             while (true) {
               const next = await Promise.race([chunks.next(), stopped]);
@@ -1369,13 +1370,25 @@ export class Dataset extends Queryable {
               const chunk = next.value;
               for (let offset = 0; offset < chunk.length; offset += 64 << 10)
                 await Promise.race([
-                  upload.push(Buffer.from(chunk.subarray(offset, offset + (64 << 10)))),
+                  upload
+                    .push(Buffer.from(chunk.subarray(offset, offset + (64 << 10))))
+                    .catch((e: unknown) => {
+                      parserEnded = true;
+                      throw e;
+                    }),
                   stopped,
                 ]);
             }
             const result = JSON.parse(await upload.finish(progress.callback));
             return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
           } catch (e) {
+            if (parserEnded && !signal.aborted) {
+              const failure = await upload.finish().then(
+                () => undefined,
+                (f: unknown) => f,
+              );
+              if (failure !== undefined) throw failure;
+            }
             upload.abort();
             await upload.finish().catch(() => {});
             throw e;

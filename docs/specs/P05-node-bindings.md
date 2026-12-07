@@ -385,12 +385,16 @@ load is one commit. The options are `format`, `baseIri`, `toGraph`, `compression
 [C05](C05-tabular-imports.md). Formats and codecs are those of the Python package,
 including Jena's TriX, RDF Thrift, RDF Protobuf and RDF/JSON. A path is read by the
 engine, which is the fast path. Other inputs stream through a bounded channel (§5.2).
-A string or `Uint8Array` reaches the engine in one call. When it is large enough that the
-store's loader rebuilds the dataset for it, which is past 8 MiB into an empty dataset or
-past the bulk threshold's size into any other, the loader takes it as one source as it
-takes a file, and records the document's prefixes with the rebuild. A smaller one is
-inserted in a transaction, as a stream is, and records no prefixes. A `Uint8Array` over a
-`SharedArrayBuffer` is copied by JavaScript before the engine reads it.
+A string or `Uint8Array` reaches the engine in one call, and the store's load plan
+chooses its path. Into an empty dataset the plan sizes it as a stream, by its decoded
+bytes, and rebuilds the dataset past 8 MiB. Into any other dataset the plan sizes it by
+its length times its codec's expansion estimate, as it sizes bytes it holds, and rebuilds
+the dataset past the bulk threshold. A rebuild takes the input as one source, as it takes
+a file, and records the document's prefixes with the quads. A smaller input is inserted in
+a transaction, as a stream is, and records no prefixes. Every load is parsed through the
+loader's reader, which refuses a document that nests too deeply, and records a `load`
+commit. A `Uint8Array` over a `SharedArrayBuffer` is copied by JavaScript before the
+engine reads it.
 
 `dump` returns a Web `ReadableStream<Uint8Array>` at once and starts serializing when
 the stream is first read. That stream type is the one Node.js, Bun, Deno and browsers

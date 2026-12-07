@@ -8,12 +8,6 @@ use std::io::{Read, Write};
 use tokio::sync::{mpsc, oneshot};
 
 const CHUNK: usize = 64 << 10;
-/// The largest buffered load into an empty dataset that is inserted in a transaction,
-/// the bound under which the store's loader also inserts a stream into an empty store.
-const SMALL_LOAD_BYTES: u64 = 8 << 20;
-/// The bytes the store's loader counts per quad when it sizes a load against its bulk
-/// threshold.
-const BYTES_PER_QUAD: u64 = 80;
 enum StreamResult {
     Eager(Box<QueryResult>),
     Streaming(sparkles::sparql::QueryExecution),
@@ -65,6 +59,9 @@ pub(crate) fn read_quads(
             if lenient {
                 parser = parser.lenient();
             }
+            // the guard the store's loader reads a document through, which refuses one
+            // that nests deeper than the parser's recursion can take
+            let reader = sparkles::nesting::Guarded::rdf(reader, f, "<input>");
             for q in parser.for_reader(reader) {
                 match q {
                     Ok(q) => sink(q)?,
@@ -79,48 +76,82 @@ pub(crate) fn read_quads(
 pub(crate) fn codec(v: &Value) -> sparkles::Result<sparkles::codec::Codec> {
     sparkles::codec::Codec::parse(v["compression"].as_str().unwrap_or("none"))
 }
-/// Insert the quads that `reader` decodes to, in `v`'s syntax, in one transaction; the
-/// number that were not there and the receipt. This is the path of a streamed load and
-/// of a buffered load below the bulk path. It records no prefixes of the document.
-fn load_transaction(
-    ds: &sparkles::Dataset,
+/// A load's source in `v`'s syntax, with its compression, base IRI, leniency and target
+/// graph.
+fn load_source(
+    mut source: sparkles::io::Source,
     v: &Value,
-    opts: WriteOptions,
-    reader: impl Read,
-    progress: &sparkles::task::Progress,
-) -> sparkles::Result<(u64, sparkles::commit::Receipt)> {
-    let syntax = syntax(v)?;
-    let reader = codec(v)?.reader(reader, None)?;
-    let base = v["baseIri"].as_str().map(str::to_owned);
-    let lenient = v["lenient"].as_bool() == Some(true);
-    let graph = v["toGraph"]
+) -> sparkles::Result<sparkles::io::Source> {
+    source.compression = Some(codec(v)?);
+    source.base = v["baseIri"].as_str().map(str::to_owned);
+    source.lenient = v["lenient"].as_bool() == Some(true);
+    source.name = "<input>".into();
+    Ok(source)
+}
+/// The graph that `v` loads the default graph's triples into.
+fn to_graph(v: &Value) -> sparkles::Result<Option<oxrdf::NamedNode>> {
+    v["toGraph"]
         .as_str()
         .map(oxrdf::NamedNode::new)
         .transpose()
-        .map_err(|e| EngineError::invalid(e.to_string()))?;
+        .map_err(|e| EngineError::invalid(e.to_string()))
+}
+/// Insert the quads of `source` in one transaction recorded as a load; the number that
+/// were not there and the receipt. The source is parsed by the store's reader, with the
+/// nesting guard and the options that the loader applies. This is the path of a streamed
+/// load and of a buffered load that the loader would not rebuild the dataset for. It
+/// records no prefixes of the document.
+fn load_transaction(
+    ds: &sparkles::Dataset,
+    source: &sparkles::io::Source,
+    opts: WriteOptions,
+    progress: &sparkles::task::Progress,
+) -> sparkles::Result<(u64, sparkles::commit::Receipt)> {
     let p = progress.clone();
-    ds.transaction_receipt_with(opts.clone(), move |tx| {
-        let mut inserted = 0u64;
-        let mut seen = 0u64;
-        read_quads(syntax, reader, base.as_deref(), lenient, |mut q| {
-            opts.check()?;
-            if q.graph_name.is_default_graph()
-                && let Some(g) = &graph
-            {
-                q.graph_name = g.clone().into();
-            }
-            inserted += tx.insert(q.as_ref())? as u64;
-            seen += 1;
-            if seen.is_multiple_of(4096) {
-                // Monotonic bounded asymptote during unbounded stream reads
-                let f = 0.9 * (1.0 - 1.0 / (1.0 + (seen as f32) / 50_000.0));
-                p.report(f.max(0.05), &format!("loaded {seen} quads"));
-            }
-            Ok(())
-        })?;
-        p.report(0.95, "committing");
-        Ok(inserted)
-    })
+    ds.transaction_receipt_as(
+        sparkles::commit::CommitKind::Load,
+        opts.clone(),
+        move |tx| {
+            let mut inserted = 0u64;
+            let mut seen = 0u64;
+            sparkles::io::parse_source_into(source, |q| {
+                opts.check()?;
+                inserted += tx.insert(q.as_ref())? as u64;
+                seen += 1;
+                if seen.is_multiple_of(4096) {
+                    // Monotonic bounded asymptote during unbounded stream reads
+                    let f = 0.9 * (1.0 - 1.0 / (1.0 + (seen as f32) / 50_000.0));
+                    p.report(f.max(0.05), &format!("loaded {seen} quads"));
+                }
+                Ok(())
+            })?;
+            p.report(0.95, "committing");
+            Ok(inserted)
+        },
+    )
+}
+/// Load `source` by the store's loader, which rebuilds the dataset for it; the number of
+/// quads that were not there and the receipt.
+fn load_rebuild(
+    store: &sparkles::store::Store,
+    source: &sparkles::io::Source,
+    opts: &WriteOptions,
+) -> sparkles::Result<(u64, sparkles::commit::Receipt)> {
+    let r = store.load_with(
+        std::slice::from_ref(source),
+        sparkles::commit::CommitKind::Load,
+        opts,
+    )?;
+    // a load that changed nothing has the receipt of the earlier head
+    Ok((if r.committed { r.commit.inserted } else { 0 }, r))
+}
+/// The bytes of a buffered load, shared with the stream that the load plan reads, so that
+/// a rebuild of uncompressed bytes takes them back whole without copying them again.
+struct Held(Arc<Vec<u8>>);
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 /// The bytes of a `Uint8Array`, copied while the call that receives them runs. A view
 /// of a `SharedArrayBuffer` is refused, since another thread may write its memory while
@@ -482,8 +513,11 @@ impl NativeDataset {
                             bytes: std::io::Cursor::new(Vec::new()),
                             flag: workerflag.clone(),
                         };
-                        let (inserted, r) =
-                            load_transaction(&shared.ds, &v, opts, reader, &progress)?;
+                        let source = load_source(
+                            sparkles::io::Source::from_reader(reader, syntax(&v)?, to_graph(&v)?),
+                            &v,
+                        )?;
+                        let (inserted, r) = load_transaction(&shared.ds, &source, opts, &progress)?;
                         progress.report(1.0, "loaded");
                         Ok(json!({
                             "inserted": inserted.to_string(),
@@ -517,16 +551,18 @@ impl NativeDataset {
         })
     }
     /// Load RDF text or bytes that JavaScript holds whole, copied before the call
-    /// returns. An input that the store's loader would rebuild the dataset for, one past
-    /// [`SMALL_LOAD_BYTES`] into an empty dataset or past the bulk threshold's size into
-    /// any, goes to the loader as one source, as `load_paths` loads a file, and its
-    /// document prefixes are recorded with the rebuild that publishes its quads. A smaller
-    /// input is inserted in a transaction, as a streamed load is, and records no prefixes.
+    /// returns. The store's load plan decides the path. Into an empty dataset the input is
+    /// sized as a stream is, by its decoded bytes, and into any other by its length and
+    /// its codec's expansion estimate, as the loader sizes bytes it holds. An input the
+    /// loader would rebuild the dataset for goes to the loader as one source, as
+    /// `load_paths` loads a file, and its document prefixes are recorded with the rebuild
+    /// that publishes its quads. A smaller input is inserted in a transaction, as a
+    /// streamed load is, and records no prefixes. Both paths record a load.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn load_buffer<'env>(
         &self,
         env: &'env Env,
-        input: Either<String, PrivateBytes>,
+        #[napi(ts_arg_type = "string | Uint8Array")] input: Either<String, PrivateBytes>,
         options: String,
         cancel: &Cancellation,
         on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
@@ -544,33 +580,45 @@ impl NativeDataset {
                 let opts = write_options(&v, flag)?;
                 opts.check()?;
                 progress.report(0.0, "starting load");
-                // The writer permit is held, so no other write of this dataset changes
-                // whether it is empty before the loader looks.
                 let store = shared.ds.store();
-                let len = bytes.len() as u64;
-                let bulk = (len > SMALL_LOAD_BYTES && shared.ds.is_empty())
-                    || len / BYTES_PER_QUAD > store.options().bulk_threshold;
-                let (inserted, r) = if bulk {
-                    let graph = v["toGraph"]
-                        .as_str()
-                        .map(oxrdf::NamedNode::new)
-                        .transpose()
-                        .map_err(|e| EngineError::invalid(e.to_string()))?;
-                    let mut source = sparkles::io::Source::from_bytes(bytes, syntax(&v)?, graph);
-                    source.compression = Some(codec(&v)?);
-                    source.base = v["baseIri"].as_str().map(str::to_owned);
-                    source.lenient = v["lenient"].as_bool() == Some(true);
-                    source.name = "<input>".into();
-                    let r = store.load_with(
-                        std::slice::from_ref(&source),
-                        sparkles::commit::CommitKind::Load,
-                        &opts,
+                let syntax = syntax(&v)?;
+                let graph = to_graph(&v)?;
+                let source = |data: Vec<u8>| {
+                    load_source(
+                        sparkles::io::Source::from_bytes(data, syntax, graph.clone()),
+                        &v,
+                    )
+                };
+                // The writer permit is held, so no other write of this dataset changes
+                // whether it is empty before the plan reads it.
+                let (inserted, r) = if shared.ds.is_empty() {
+                    let held = Arc::new(bytes);
+                    let stream = load_source(
+                        sparkles::io::Source::from_reader(
+                            std::io::Cursor::new(Held(held.clone())),
+                            syntax,
+                            graph.clone(),
+                        ),
+                        &v,
                     )?;
-                    // a load that changed nothing has the receipt of the earlier head
-                    (if r.committed { r.commit.inserted } else { 0 }, r)
+                    if !store.load_rebuilds(std::slice::from_ref(&stream), &opts)? {
+                        load_transaction(&shared.ds, &stream, opts, &progress)?
+                    } else if codec(&v)? == sparkles::codec::Codec::None {
+                        // Uncompressed bytes go to the rebuild whole, which parses them
+                        // in parallel chunks, rather than as the stream the plan read.
+                        drop(stream);
+                        let bytes = Arc::try_unwrap(held).unwrap_or_else(|held| (*held).clone());
+                        load_rebuild(store, &source(bytes)?, &opts)?
+                    } else {
+                        load_rebuild(store, &stream, &opts)?
+                    }
                 } else {
-                    let reader = std::io::Cursor::new(bytes);
-                    load_transaction(&shared.ds, &v, opts, reader, &progress)?
+                    let source = source(bytes)?;
+                    if store.load_rebuilds(std::slice::from_ref(&source), &opts)? {
+                        load_rebuild(store, &source, &opts)?
+                    } else {
+                        load_transaction(&shared.ds, &source, opts, &progress)?
+                    }
                 };
                 progress.report(1.0, "loaded");
                 Ok(json!({

@@ -177,8 +177,25 @@ impl QuadIter {
     /// decoding its terms. A binding that sends terms once per batch decodes each
     /// distinct id once with [`Snapshot::term`].
     pub fn next_ids(&mut self) -> Option<Result<[Id; 4]>> {
+        self.next_ids_checked(|| Ok(()))
+    }
+
+    /// [`next_ids`](Self::next_ids), calling `check` before each batch of up to 4096
+    /// keys that the scan reads, whether or not those keys match. A scan that reads many
+    /// keys between two matches can then be stopped, which a check between matches does
+    /// not do. An error of `check` ends the scan and is returned.
+    pub fn next_ids_checked(
+        &mut self,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Option<Result<[Id; 4]>> {
         loop {
             let Some(k) = self.batch.next() else {
+                if self.plan.is_some()
+                    && let Err(e) = check()
+                {
+                    self.plan = None;
+                    return Some(Err(e));
+                }
                 match self.fill() {
                     Ok(true) => continue,
                     Ok(false) => return None,
@@ -1017,5 +1034,63 @@ mod tests {
                 .as_deref(),
             Some("controlled commit")
         );
+    }
+
+    /// A dataset whose default graph reads as the union of the named graphs, with
+    /// 10,000 quads in the stored default graph and none in a named graph. A scan of the
+    /// default graph then reads every key and matches none of them.
+    fn union_default() -> Dataset {
+        let ds = Dataset::from_store(crate::store::Store::in_memory(crate::store::StoreOptions {
+            union_default_graph: true,
+            ..Default::default()
+        }));
+        let text: String = (0..10_000)
+            .map(|i| format!("<http://ex.org/s{i}> <http://ex.org/p> <http://ex.org/o> .\n"))
+            .collect();
+        ds.load_str(&text, RdfFormat::NTriples).unwrap();
+        ds
+    }
+
+    #[test]
+    fn a_checked_scan_checks_before_each_batch_it_reads() {
+        let ds = union_default();
+        let default = pat(GraphMatch::Default, None, None);
+        // a check that never stops runs before each of the three batches of keys and
+        // once more where the scan ends, although no key matches
+        let mut checks = 0;
+        let mut scan = quads_in(ds.snapshot(), &default);
+        assert!(
+            scan.next_ids_checked(|| {
+                checks += 1;
+                Ok(())
+            })
+            .is_none()
+        );
+        assert_eq!(checks, 4);
+        // a check that fails stops the scan at the next batch and ends it
+        let mut checks = 0;
+        let mut scan = quads_in(ds.snapshot(), &default);
+        let stop = |checks: &mut u32| {
+            *checks += 1;
+            if *checks == 2 {
+                Err(crate::Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        assert!(matches!(
+            scan.next_ids_checked(|| stop(&mut checks)),
+            Some(Err(crate::Error::Cancelled))
+        ));
+        assert_eq!(checks, 2);
+        assert!(scan.next_ids_checked(|| stop(&mut checks)).is_none());
+        // the unchecked scan of every graph gives every quad
+        let mut scan = quads_in(ds.snapshot(), &QuadPattern::any());
+        let mut n = 0;
+        while let Some(q) = scan.next_ids() {
+            q.unwrap();
+            n += 1;
+        }
+        assert_eq!(n, 10_000);
     }
 }
