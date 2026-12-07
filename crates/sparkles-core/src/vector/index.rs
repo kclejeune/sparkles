@@ -2123,33 +2123,28 @@ mod tests {
                 crate::vector::canonical(v)
             )
         };
+        let run_update = |u: &str| {
+            crate::sparql::update(&store, u, &crate::sparql::QueryOptions::default()).unwrap();
+        };
         let dim = |store: &Store| first_dimension(&store.snapshot(), "urn:emb").unwrap();
         assert_eq!(dim(&store), None);
         // a literal that is no vector is skipped
-        store
-            .update("INSERT DATA { <urn:t> <urn:emb> \"text\" }")
-            .unwrap();
+        run_update("INSERT DATA { <urn:t> <urn:emb> \"text\" }");
         assert_eq!(dim(&store), None);
         // an insert that no compaction has folded into the base
         let three = lit(&[1.0, 2.0, 3.0]);
-        store
-            .update(&format!("INSERT DATA {{ <urn:a> <urn:emb> {three} }}"))
-            .unwrap();
+        run_update(&format!("INSERT DATA {{ <urn:a> <urn:emb> {three} }}"));
         assert_eq!(dim(&store), Some(3));
         store.compact().unwrap();
         assert_eq!(dim(&store), Some(3));
         // the base vector is deleted and another dimension inserted, uncompacted
         let two = lit(&[1.0, 2.0]);
-        store
-            .update(&format!(
-                "DELETE DATA {{ <urn:a> <urn:emb> {three} }} ; INSERT DATA {{ <urn:b> <urn:emb> {two} }}"
-            ))
-            .unwrap();
+        run_update(&format!(
+            "DELETE DATA {{ <urn:a> <urn:emb> {three} }} ; INSERT DATA {{ <urn:b> <urn:emb> {two} }}"
+        ));
         assert_eq!(dim(&store), Some(2));
         // with every vector deleted, the base row alone gives no dimension
-        store
-            .update(&format!("DELETE DATA {{ <urn:b> <urn:emb> {two} }}"))
-            .unwrap();
+        run_update(&format!("DELETE DATA {{ <urn:b> <urn:emb> {two} }}"));
         assert_eq!(dim(&store), None);
     }
 
