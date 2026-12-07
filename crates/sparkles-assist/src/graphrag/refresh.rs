@@ -50,7 +50,7 @@ use sparkles::incr::{Counts, InternalAccess, InternalCircuit, InternalSpec};
 #[cfg(test)]
 use sparkles::store::ChangesOptions;
 use sparkles::store::HistoryPattern;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -119,6 +119,11 @@ pub struct Watch {
     /// which the evidence graphs' changes were read, the evidence configuration and the
     /// access policy's generation it last saw, and its own backoff
     private: Private,
+    /// the community membership of the last build a due check counted against, reused
+    /// while the build's communities stay exactly the same
+    membership: Option<Arc<MembershipIndex>>,
+    /// how many times a due check built [`MembershipIndex`], for tests
+    membership_builds: u64,
 }
 
 /// What the loop remembers for the private check of one dataset.
@@ -192,6 +197,25 @@ impl Watch {
     /// The private check's record, for tests.
     pub fn private(&self) -> &Private {
         &self.private
+    }
+
+    /// How many times a due check built the community membership index, for tests.
+    pub fn membership_builds(&self) -> u64 {
+        self.membership_builds
+    }
+
+    /// The membership index of `state`: the kept one when it was built from exactly the
+    /// same communities, else a new one, which replaces it.
+    fn membership(&mut self, state: &BuildState) -> Arc<MembershipIndex> {
+        if let Some(m) = &self.membership
+            && m.matches(state)
+        {
+            return m.clone();
+        }
+        let m = Arc::new(MembershipIndex::new(state));
+        self.membership_builds += 1;
+        self.membership = Some(m.clone());
+        m
     }
 
     /// Follow the refresh this loop started, whose task is in `state`: whether it is
@@ -1480,7 +1504,8 @@ fn due_outcome(
                             ),
                         )
                     } else {
-                        let mut counter = Counter::new(&state, &live_settings);
+                        let index = w.membership(&state);
+                        let mut counter = Counter::with_index(index, &live_settings);
                         if let Some(joined) = counter.apply_counts(&counts) {
                             return Ok(DueOutcome::Reason(joined, Box::new(live_settings)));
                         }
@@ -1542,27 +1567,111 @@ fn source_changed(store: &sparkles::store::Store, after: u64) -> bool {
 /// The most commits whose kinds [`source_changed`] reads one by one.
 const MAX_KIND_CHECKS: u64 = 10_000;
 
-/// The changed facts of each stored community.
-struct Counter<'a> {
+/// The community membership of one build: what a due check totals changes onto. It
+/// depends only on each stored community's IRI, members and number of fact digests, so
+/// a due check keeps it in its [`Watch`] and builds it again only when those change.
+/// Member terms are interned once and shared between the lookup map and the copy of
+/// the build's membership that [`MembershipIndex::matches`] compares.
+#[derive(Debug)]
+struct MembershipIndex {
     /// the communities whose reports have fact digests, and their sizes
-    communities: Vec<(&'a str, usize)>,
-    /// each member's communities that have digests
-    of: HashMap<&'a str, Vec<usize>>,
-    /// every member of a stored community
-    known: HashSet<&'a str>,
+    communities: Vec<(Arc<str>, usize)>,
+    /// every member of a stored community, with its communities that have digests
+    of: HashMap<Arc<str>, Vec<usize>>,
+    /// each stored community in build order: its position in `communities` when it has
+    /// digests, and its members, exactly as the build stored them
+    source: Vec<(Option<usize>, Vec<Arc<str>>)>,
+}
+
+impl MembershipIndex {
+    fn new(state: &BuildState) -> MembershipIndex {
+        let mut m = MembershipIndex {
+            communities: Vec::new(),
+            of: HashMap::new(),
+            source: Vec::new(),
+        };
+        for s in state.last_build.iter().flat_map(|b| b.communities.iter()) {
+            let at = (!s.facts.is_empty()).then(|| {
+                m.communities
+                    .push((Arc::from(s.iri.as_str()), s.facts.len()));
+                m.communities.len() - 1
+            });
+            let mut members = Vec::with_capacity(s.members.len());
+            for member in &s.members {
+                let key = match m.of.get_key_value(member.as_str()) {
+                    Some((k, _)) => k.clone(),
+                    None => {
+                        let k: Arc<str> = Arc::from(member.as_str());
+                        m.of.insert(k.clone(), Vec::new());
+                        k
+                    }
+                };
+                if let Some(i) = at
+                    && let Some(cs) = m.of.get_mut(&*key)
+                {
+                    cs.push(i);
+                }
+                members.push(key);
+            }
+            m.source.push((at, members));
+        }
+        m
+    }
+
+    /// Whether `state` stores exactly the communities this index was built from: the
+    /// same members in the same order, and the same IRI and number of fact digests for
+    /// each community that has digests. A comparison of the stored strings, with no
+    /// hashing or allocation.
+    fn matches(&self, state: &BuildState) -> bool {
+        let stored = state
+            .last_build
+            .as_ref()
+            .map_or(&[][..], |b| &b.communities[..]);
+        stored.len() == self.source.len()
+            && stored.iter().zip(&self.source).all(|(s, (at, members))| {
+                let same_digests = match at {
+                    Some(i) => {
+                        let (iri, n) = &self.communities[*i];
+                        !s.facts.is_empty() && s.facts.len() == *n && **iri == *s.iri
+                    }
+                    None => s.facts.is_empty(),
+                };
+                same_digests
+                    && s.members.len() == members.len()
+                    && s.members
+                        .iter()
+                        .zip(members)
+                        .all(|(a, b)| a.as_str() == &**b)
+            })
+    }
+
+    /// Whether some stored community holds `term`.
+    fn known(&self, term: &str) -> bool {
+        self.of.contains_key(term)
+    }
+}
+
+/// The changed facts of each stored community.
+struct Counter {
+    index: Arc<MembershipIndex>,
     #[cfg(test)]
-    excluded: HashSet<String>,
+    excluded: std::collections::HashSet<String>,
     changed: Vec<usize>,
 }
 
-impl<'a> Counter<'a> {
-    fn new(state: &'a BuildState, settings: &GraphragSettings) -> Counter<'a> {
+impl Counter {
+    #[cfg(test)]
+    fn new(state: &BuildState, settings: &GraphragSettings) -> Counter {
+        Counter::with_index(Arc::new(MembershipIndex::new(state)), settings)
+    }
+
+    /// A counter at zero over `index`.
+    fn with_index(index: Arc<MembershipIndex>, settings: &GraphragSettings) -> Counter {
         #[cfg(not(test))]
         let _ = settings;
-        let mut c = Counter {
-            communities: Vec::new(),
-            of: HashMap::new(),
-            known: HashSet::new(),
+        Counter {
+            changed: vec![0; index.communities.len()],
+            index,
             #[cfg(test)]
             excluded: settings
                 .projection
@@ -1571,23 +1680,7 @@ impl<'a> Counter<'a> {
                 .filter_map(|p| oxrdf::NamedNode::new(p.as_str()).ok())
                 .map(|n| n.to_string())
                 .collect(),
-            changed: Vec::new(),
-        };
-        for s in state.last_build.iter().flat_map(|b| b.communities.iter()) {
-            for m in &s.members {
-                c.known.insert(m.as_str());
-            }
-            if s.facts.is_empty() {
-                continue;
-            }
-            let i = c.communities.len();
-            c.communities.push((s.iri.as_str(), s.facts.len()));
-            for m in &s.members {
-                c.of.entry(m.as_str()).or_default().push(i);
-            }
         }
-        c.changed = vec![0; c.communities.len()];
-        c
     }
 
     /// Total the accumulator's per-key counts onto each stored community. Returns `Some`
@@ -1606,7 +1699,7 @@ impl<'a> Counter<'a> {
             // Key layout: `[s, peer]` when rdf:type is excluded, or `[s, peer, nonfact]`
             // where `nonfact` is bound (`Some(false)`) only for non-excluded rdf:type.
             let is_fact = key.get(2).is_none_or(Option::is_none);
-            if is_fact && let Some(cs) = self.of.get(st.as_str()) {
+            if is_fact && let Some(cs) = self.index.of.get(st.as_str()) {
                 let delta = usize::try_from(*n).unwrap_or(usize::MAX);
                 for &i in cs {
                     self.changed[i] = self.changed[i].saturating_add(delta);
@@ -1617,10 +1710,7 @@ impl<'a> Counter<'a> {
             {
                 let ot = peer.to_string();
                 if st != ot {
-                    let (a, b) = (
-                        self.known.contains(st.as_str()),
-                        self.known.contains(ot.as_str()),
-                    );
+                    let (a, b) = (self.index.known(&st), self.index.known(&ot));
                     if a != b {
                         let new = if a { ot } else { st };
                         if joined.as_ref().is_none_or(|cur| new < *cur) {
@@ -1643,7 +1733,7 @@ impl<'a> Counter<'a> {
         // a fact of a member as the build reads it: neither rdf:type nor a blank or
         // triple object
         let fact = p != RDF_TYPE && matches!(o, Term::NamedNode(_) | Term::Literal(_));
-        if fact && let Some(cs) = self.of.get(st.as_str()) {
+        if fact && let Some(cs) = self.index.of.get(st.as_str()) {
             for &i in cs {
                 self.changed[i] += 1;
             }
@@ -1651,10 +1741,7 @@ impl<'a> Counter<'a> {
         if let (oxrdf::NamedOrBlankNode::NamedNode(_), Term::NamedNode(_)) = (s, o) {
             let ot = o.to_string();
             if st != ot {
-                let (a, b) = (
-                    self.known.contains(st.as_str()),
-                    self.known.contains(ot.as_str()),
-                );
+                let (a, b) = (self.index.known(&st), self.index.known(&ot));
                 if a != b {
                     let new = if a { ot } else { st };
                     return Some(format!("{new} joined a community"));
@@ -1666,7 +1753,8 @@ impl<'a> Counter<'a> {
 
     /// Whether some community's changed facts reach `fraction` of its facts.
     fn verdict(&self, fraction: f64) -> Option<String> {
-        self.communities
+        self.index
+            .communities
             .iter()
             .zip(&self.changed)
             .find(|((_, n), changed)| **changed > 0 && **changed as f64 >= fraction * *n as f64)

@@ -233,12 +233,13 @@ fn an_internal_accumulator_counts_as_the_feed_counter_does() {
             assert!(counts.complete(), "{counts:?}");
             // the counts per subject, totalled per community as the counter does
             let counter = Counter::new(&st, &settings);
-            let mut got = vec![0usize; counter.communities.len()];
+            let mut got = vec![0usize; counter.index.communities.len()];
             for (key, n) in &counts.keys {
                 let Some(Term::NamedNode(sub)) = &key[0] else {
                     continue;
                 };
                 for &i in counter
+                    .index
                     .of
                     .get(sub.to_string().as_str())
                     .into_iter()
@@ -838,4 +839,87 @@ fn accumulator_query_exact_graph_cutoff_at_16_and_17() {
         counter.apply_counts(&counts);
         assert_eq!(counter.changed, vec![2], "{label}");
     }
+}
+
+/// A due check builds the membership index of a build once and reuses it while the
+/// build's communities stay the same, and builds it again for a build whose members,
+/// IRIs or fact digests differ, whatever its commit and time.
+#[test]
+fn a_due_check_reuses_the_membership_index_of_the_same_build() {
+    let mut w = Watch::default();
+    let st = state();
+    let first = w.membership(&st);
+    assert_eq!(w.membership_builds(), 1);
+    // the same build read again from disk: equal content, new allocations
+    let again = state();
+    assert!(Arc::ptr_eq(&first, &w.membership(&again)));
+    assert!(Arc::ptr_eq(&first, &w.membership(&again)));
+    assert_eq!(w.membership_builds(), 1);
+    // fields the index does not read leave it in place
+    let mut later = state();
+    {
+        let b = later.last_build.as_mut().unwrap();
+        b.finished_at = "2026-12-01T00:00:00Z".into();
+        b.tokens = 99;
+        b.pending = vec!["urn:x".into()];
+    }
+    assert!(Arc::ptr_eq(&first, &w.membership(&later)));
+    assert_eq!(w.membership_builds(), 1);
+    // a new build with a changed membership, IRI, digest count or community list,
+    // including one at the same commit and second, gets a new index
+    let edits: [fn(&mut BuildRecord); 6] = [
+        |b| b.communities[0].members.push("<http://ex/c>".into()),
+        |b| b.communities[0].members[1] = "<http://ex/z>".into(),
+        |b| b.communities[0].iri = "urn:d".into(),
+        |b| b.communities[0].facts.push(10),
+        |b| b.communities[0].facts.clear(),
+        |b| {
+            let mut c = b.communities[0].clone();
+            c.iri = "urn:e".into();
+            b.communities.push(c);
+        },
+    ];
+    let mut builds = 1;
+    for (i, edit) in edits.iter().enumerate() {
+        let mut changed = state();
+        edit(changed.last_build.as_mut().unwrap());
+        let m = w.membership(&changed);
+        builds += 1;
+        assert!(!Arc::ptr_eq(&first, &m), "edit {i}");
+        assert_eq!(w.membership_builds(), builds, "edit {i}");
+        assert!(Arc::ptr_eq(&m, &w.membership(&changed)), "edit {i}");
+        assert_eq!(w.membership_builds(), builds, "edit {i}");
+        // the counts over the kept index equal those over a new one
+        let fresh = MembershipIndex::new(&changed);
+        assert_eq!(m.communities, fresh.communities, "edit {i}");
+        assert_eq!(m.of, fresh.of, "edit {i}");
+    }
+    // no build at all
+    let none = BuildState::default();
+    let m = w.membership(&none);
+    assert!(m.communities.is_empty() && m.of.is_empty());
+    assert!(Arc::ptr_eq(&m, &w.membership(&none)));
+    assert!(!w.membership(&st).matches(&none));
+}
+
+/// A counter over a kept index starts at zero each time and totals as a new one does.
+#[test]
+fn a_kept_membership_index_counts_like_a_new_one() {
+    let st = state();
+    let mut w = Watch::default();
+    let a = NamedOrBlankNode::NamedNode(iri("http://ex/a"));
+    let lit = Term::Literal(oxrdf::Literal::new_simple_literal("x"));
+    for _ in 0..3 {
+        let mut kept = Counter::with_index(w.membership(&st), &GraphragSettings::default());
+        let mut fresh = Counter::new(&st, &GraphragSettings::default());
+        assert_eq!(kept.changed, vec![0]);
+        for c in [&mut kept, &mut fresh] {
+            c.change(&a, "<http://ex/name>", &lit);
+            c.change(&a, "<http://ex/name>", &lit);
+        }
+        assert_eq!(kept.changed, fresh.changed);
+        assert_eq!(kept.verdict(0.2), fresh.verdict(0.2));
+        assert!(kept.verdict(0.2).is_some());
+    }
+    assert_eq!(w.membership_builds(), 1);
 }
