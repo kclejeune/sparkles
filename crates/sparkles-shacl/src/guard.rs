@@ -538,13 +538,11 @@ impl ShaclEngine {
         o: &WriteOptions,
         reason: Option<Fallback>,
         commit: u64,
-        deadline: Option<(Instant, Instant)>,
+        deadline: Option<Instant>,
         record_full: impl FnOnce(u64),
     ) -> sparkles_core::Result<Checked> {
-        let (t0, deadline) = deadline.unwrap_or_else(|| {
-            let now = Instant::now();
-            (now, self.deadline(now, o))
-        });
+        let t0 = Instant::now();
+        let deadline = deadline.unwrap_or_else(|| self.deadline(t0, o));
         let shapes = &loaded.shapes;
         let mut post = self.state(view, shapes, o)?;
         let runs = Self::run(
@@ -755,7 +753,7 @@ impl ShaclEngine {
                 c.opts,
                 Some(reason),
                 seq,
-                Some((t0, deadline)),
+                Some(deadline),
                 |ms| ctx.record_full_millis(ms),
             )
         };
