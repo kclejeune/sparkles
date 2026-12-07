@@ -4680,6 +4680,18 @@ with its explicit project key. When a file exceeds the redaction budget, sync ke
 existing sources whose ownership or absence it cannot establish. The next complete
 sync checks the server again before recording deletions.
 
+A sync skips the server when nothing changed since the last one, and it decides this
+from a local cache under `$XDG_STATE_HOME/sparkles/memory`. On Unix the cache records each
+file's device, inode, length and modification and status-change times from the read
+that gave its digest, and a file whose metadata still matches is not read again. Any
+write, rename over the file or change of its modification time moves the status-change
+time, so an edit that keeps the length and restores the modification time is still
+read. A file changed within three seconds of its read, and every file on other
+platforms, is read and hashed on the next sync. A change to the redaction patterns or
+known values makes the next sync reconcile every area with the server, since redaction
+can change a memory's key. So does a cached file that the scan no longer lists, such as
+one replaced by a symbolic link.
+
 A direct registration under the import base, or in any graph when
 `redaction.everywhere` is true, fails with `secret-detected` when the server detects a
 match. Redaction coverage depends on the configured detectors.

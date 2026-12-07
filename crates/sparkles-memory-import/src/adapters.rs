@@ -2,6 +2,7 @@
 //! structural facts each file gives.
 
 use crate::frontmatter;
+use crate::identity::{self, FileIdentity, Stable};
 use crate::ids::{self, Ctx};
 use crate::project::{self, Project};
 use crate::redact::{self, Pattern};
@@ -234,12 +235,20 @@ pub fn scan_with_project_key(
     policy: &redact::Policy,
     project_key: Option<String>,
 ) -> Scan {
-    collect_files(req, policy, project_key, false, None).0
+    collect_files(req, policy, project_key, false, None, Carried::default()).0
 }
 
 /// Keep every distinct file that could own a source when comparing disk with the server.
 pub fn scan_for_status(req: &Request, policy: &redact::Policy, project_key: String) -> Scan {
-    collect_files(req, policy, Some(project_key), true, None).0
+    collect_files(
+        req,
+        policy,
+        Some(project_key),
+        true,
+        None,
+        Carried::default(),
+    )
+    .0
 }
 
 /// What a caller recorded of a file it imported before: the file's graph when the
@@ -256,15 +265,36 @@ pub type Known<'a> = &'a dyn Fn(&Path) -> Option<String>;
 /// gives it: in full for an instruction file or an index, and up to the area for a
 /// memory file, whose key its frontmatter names.
 ///
-/// Returns `None` as soon as the scan would import a file `known` does not vouch for, a
-/// new or changed one, and the caller then makes the full scan. Otherwise the files carry
-/// only their identity (adapter, harness, kind, scope, path and graph, and the key of an
-/// instruction file or index) and no text, facts or digests. Files skipped, refused or
-/// missing are recorded as the full scan records them, so a file that is gone is absent
-/// and the caller finds its deletion by comparing its record with the files.
-pub fn scan_unchanged(req: &Request, policy: &redact::Policy, known: Known<'_>) -> Option<Scan> {
-    let (scan, changed) = collect_files(req, policy, None, false, Some(known));
-    (!changed).then_some(scan)
+/// The scan is `None` as soon as the scan would import a file `known` does not vouch
+/// for, a new or changed one, and the caller then makes the full scan with
+/// [`scan_carried`], which reuses every file this probe read instead of reading and
+/// redacting it again. Otherwise the files carry only their identity (adapter, harness,
+/// kind, scope, path and graph, and the key of an instruction file or index) and no
+/// text, facts or digests. Files skipped, refused or missing are recorded as the full
+/// scan records them, so a file that is gone is absent and the caller finds its deletion
+/// by comparing its record with the files.
+pub fn scan_unchanged(
+    req: &Request,
+    policy: &redact::Policy,
+    known: Known<'_>,
+) -> (Option<Scan>, Carried) {
+    let (scan, changed, carried) =
+        collect_files(req, policy, None, false, Some(known), Carried::default());
+    ((!changed).then_some(scan), carried)
+}
+
+/// The scan of [`scan_with_policy`], taking the files a probe of [`scan_unchanged`]
+/// with the same request and policy already read from `carried` instead of reading
+/// them again.
+pub fn scan_carried(req: &Request, policy: &redact::Policy, carried: Carried) -> Scan {
+    collect_files(req, policy, None, false, None, carried).0
+}
+
+/// The files a probe of [`scan_unchanged`] read, each read once and redacted, for the
+/// full scan that follows it.
+#[derive(Default)]
+pub struct Carried {
+    reads: HashMap<PathBuf, Loaded>,
 }
 
 fn collect_files(
@@ -273,7 +303,8 @@ fn collect_files(
     project_key: Option<String>,
     keep_collisions: bool,
     known: Option<Known<'_>>,
-) -> (Scan, bool) {
+    carried: Carried,
+) -> (Scan, bool, Carried) {
     let mut s = Scanner {
         keep_collisions,
         req,
@@ -287,6 +318,7 @@ fn collect_files(
         attempted_instructions: HashMap::new(),
         known,
         changed: false,
+        carried,
     };
     for a in &req.adapters {
         match a {
@@ -301,16 +333,27 @@ fn collect_files(
     areas.sort();
     areas.dedup();
     s.out.areas = areas;
-    (s.out, s.changed)
+    (s.out, s.changed, s.carried)
 }
 
 /// A file read and redacted.
+#[derive(Clone)]
 struct Read {
     bytes: Vec<u8>,
     text: String,
     redactions: Vec<String>,
     edits: Vec<redact::Edit>,
     modified: String,
+    identity: Option<FileIdentity>,
+}
+
+/// What reading a file gave, before the scan records a skip or a refusal.
+#[derive(Clone)]
+enum Loaded {
+    Skip(&'static str),
+    /// Redaction refused the text.
+    Refused,
+    Read(Read),
 }
 
 struct Scanner<'a> {
@@ -327,6 +370,8 @@ struct Scanner<'a> {
     known: Option<Known<'a>>,
     /// [`scan_unchanged`] met a file `known` does not vouch for, and stops
     changed: bool,
+    /// The reads of a probe, which it records and the full scan after it takes.
+    carried: Carried,
 }
 
 fn rel(path: &Path, root: &Path) -> String {
@@ -438,11 +483,9 @@ fn at_imports(body: &str) -> Vec<(String, String)> {
     out
 }
 
-fn mtime(meta: &std::fs::Metadata) -> String {
-    let t: chrono::DateTime<chrono::Utc> = meta
-        .modified()
-        .map(Into::into)
-        .unwrap_or_else(|_| chrono::Utc::now());
+fn mtime(modified: Option<std::time::SystemTime>) -> String {
+    let t: chrono::DateTime<chrono::Utc> =
+        modified.map(Into::into).unwrap_or_else(chrono::Utc::now);
     t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
@@ -487,10 +530,25 @@ impl Scanner<'_> {
             .push(self.ctx().graph(harness.segment(), project_segment, tail));
     }
 
-    /// Read a file: the size limit, UTF-8, the generated marker, then redaction.
+    /// Read a file: the size limit, UTF-8, the generated marker, then redaction. A probe
+    /// keeps what it read in [`Self::carried`], and a full scan takes a carried read
+    /// instead of reading the file again.
     fn read(&mut self, path: &Path, rel_path: &str, graph_prefix: &str) -> Option<Read> {
-        #[cfg(test)]
-        tests::READS.with(|r| r.borrow_mut().push(path.to_path_buf()));
+        let loaded = if self.known.is_some() {
+            match self.carried.reads.get(path) {
+                Some(l) => l.clone(),
+                None => {
+                    let l = self.load(path);
+                    self.carried.reads.insert(path.to_path_buf(), l.clone());
+                    l
+                }
+            }
+        } else {
+            match self.carried.reads.remove(path) {
+                Some(l) => l,
+                None => self.load(path),
+            }
+        };
         let skip = |me: &mut Self, reason: &str| {
             me.out.skipped.push(Skipped {
                 path: path.to_path_buf(),
@@ -498,20 +556,44 @@ impl Scanner<'_> {
             });
             None
         };
-        let Ok(meta) = std::fs::metadata(path) else {
-            return skip(self, "unreadable");
-        };
-        if meta.len() > MAX_FILE_BYTES {
-            return skip(self, "too-large");
+        match loaded {
+            Loaded::Read(r) => Some(r),
+            Loaded::Skip(reason) => skip(self, reason),
+            Loaded::Refused => {
+                let published = self.redact(rel_path).text;
+                if self.keep_collisions && published != rel_path {
+                    self.out
+                        .masked_refusal_digests
+                        .entry(graph_prefix.to_owned())
+                        .or_default()
+                        .insert(ids::digest(rel_path.as_bytes()));
+                }
+                self.out.incomplete_areas.insert(graph_prefix.to_owned());
+                self.out
+                    .refused_paths
+                    .entry(graph_prefix.to_owned())
+                    .or_default()
+                    .insert(published);
+                skip(self, "redaction-too-large")
+            }
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            return skip(self, "unreadable");
+    }
+
+    /// Read a file from disk and redact it, recording its identity when the read was
+    /// stable.
+    fn load(&self, path: &Path) -> Loaded {
+        #[cfg(test)]
+        tests::READS.with(|r| r.borrow_mut().push(path.to_path_buf()));
+        let (modified, bytes, identity) = match identity::read_stable(path, MAX_FILE_BYTES) {
+            Stable::Unreadable => return Loaded::Skip("unreadable"),
+            Stable::TooLarge => return Loaded::Skip("too-large"),
+            Stable::Read(modified, bytes, identity) => (modified, bytes, identity),
         };
         let Ok(text) = std::str::from_utf8(&bytes) else {
-            return skip(self, "not-utf8");
+            return Loaded::Skip("not-utf8");
         };
         if crate::is_generated(text) {
-            return skip(self, "generated");
+            return Loaded::Skip("generated");
         }
         let Ok((r, edits)) = self.policy.redact_bounded(
             text,
@@ -519,28 +601,15 @@ impl Scanner<'_> {
             || Ok(()),
             || "redaction-too-large",
         ) else {
-            let published = self.redact(rel_path).text;
-            if self.keep_collisions && published != rel_path {
-                self.out
-                    .masked_refusal_digests
-                    .entry(graph_prefix.to_owned())
-                    .or_default()
-                    .insert(ids::digest(rel_path.as_bytes()));
-            }
-            self.out.incomplete_areas.insert(graph_prefix.to_owned());
-            self.out
-                .refused_paths
-                .entry(graph_prefix.to_owned())
-                .or_default()
-                .insert(published);
-            return skip(self, "redaction-too-large");
+            return Loaded::Refused;
         };
-        Some(Read {
-            modified: mtime(&meta),
+        Loaded::Read(Read {
+            modified: mtime(modified),
             text: r.text,
             redactions: r.names,
             edits,
             bytes,
+            identity,
         })
     }
 
@@ -664,6 +733,7 @@ impl Scanner<'_> {
             redactions: read.redactions,
             facts,
             text: read.text,
+            identity: read.identity,
         });
     }
 
@@ -713,6 +783,7 @@ impl Scanner<'_> {
             redactions: Vec::new(),
             facts: Vec::new(),
             text: String::new(),
+            identity: None,
         });
     }
 
@@ -1633,14 +1704,14 @@ mod tests {
                     .filter(|(_, st)| st.is_some() && *st == stamp(p))
                     .map(|(g, _)| g.clone())
             };
-            let out = scan_unchanged(&req, &policy, &known);
-            (out, READS.with(|r| r.borrow().clone()))
+            let (out, carried) = scan_unchanged(&req, &policy, &known);
+            (out, READS.with(|r| r.borrow().clone()), carried)
         };
 
         let full = scan_with_policy(&req, &policy);
         assert_eq!(full.files.len(), 6, "{:?}", identity(&full));
         let rec = record(&full);
-        let (unchanged, read) = probe(&rec);
+        let (unchanged, read, _) = probe(&rec);
         let unchanged = unchanged.expect("nothing changed");
         assert_eq!(identity(&unchanged), identity(&full));
         assert_eq!(unchanged.areas, full.areas);
@@ -1659,11 +1730,25 @@ mod tests {
                 .all(|f| f.facts.is_empty() && f.digest.is_empty())
         );
 
-        // a changed memory file, read at once
+        // a changed memory file, read at once, and not again by the full scan
         write(&memdir.join("b.md"), "# Deploy\nRun the checklist twice.\n");
-        let (out, read) = probe(&rec);
+        let (out, read, carried) = probe(&rec);
         assert!(out.is_none());
         assert!(read.contains(&memdir.join("b.md")));
+        READS.with(|r| r.borrow_mut().clear());
+        let full = scan_carried(&req, &policy, carried);
+        let reread = READS.with(|r| r.borrow().clone());
+        for p in &read {
+            assert!(!reread.contains(p), "{} read twice", p.display());
+        }
+        let fresh = scan_with_policy(&req, &policy);
+        let digests = |s: &Scan| -> BTreeSet<(PathBuf, String, String)> {
+            s.files
+                .iter()
+                .map(|f| (f.path.clone(), f.graph.clone(), f.digest.clone()))
+                .collect()
+        };
+        assert_eq!(digests(&full), digests(&fresh));
         let rec = record(&scan_with_policy(&req, &policy));
         assert!(probe(&rec).0.is_some());
 
@@ -1686,7 +1771,7 @@ mod tests {
 
         // a file an unchanged instruction file names appears
         write(&repo.join("docs/later.md"), "Later notes.\n");
-        let (out, read) = probe(&rec);
+        let (out, read, _) = probe(&rec);
         assert!(out.is_none());
         assert!(read.contains(&repo.join("docs/later.md")));
         let rec = record(&scan_with_policy(&req, &policy));
@@ -1694,7 +1779,7 @@ mod tests {
         // a deleted file is absent from the probe, which the caller compares with its
         // record
         std::fs::remove_file(memdir.join("c.md")).unwrap();
-        let (out, read) = probe(&rec);
+        let (out, read, _) = probe(&rec);
         let out = out.expect("a deletion reads nothing new");
         assert!(out.files.iter().all(|f| f.path != memdir.join("c.md")));
         assert_eq!(out.files.len() + 1, rec.len());

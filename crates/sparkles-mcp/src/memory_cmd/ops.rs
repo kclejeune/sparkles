@@ -1016,6 +1016,9 @@ fn import(
         None
     };
     let mut cache = Cache::load(&cache_path)?;
+    // A new redaction policy can give a memory another key, so no area counts as
+    // reconciled until a sync under this policy reconciles it again.
+    cache.apply_policy(&policy);
     let mut opts = SyncOpts {
         branch: env.common.branch.clone(),
         dry_run: flags.dry_run,
@@ -1027,20 +1030,26 @@ fn import(
     let mut runs = 0;
     loop {
         runs += 1;
-        // A first incremental run asks the cache before reading: a file whose time and
-        // length it recorded is not read, hashed or projected, and the full scan runs
-        // only when some file is new, changed or gone.
-        let probe = (incremental && opts.only.is_none() && runs == 1)
-            .then(|| {
-                let known = sync::known_unchanged(&cache);
-                sparkles_memory_import::scan_unchanged(&req, &policy, &known)
-            })
-            .flatten()
-            .filter(|p| sync::unchanged_by_probe(p, &cache));
+        // A first incremental run asks the cache before reading: a file whose identity
+        // still matches the one recorded from the read that gave its digest is not read,
+        // hashed or projected, and the full scan runs only when some file is new, changed
+        // or gone. The full scan reuses what the probe read.
+        let mut carried = None;
+        let probe = if incremental && opts.only.is_none() && runs == 1 {
+            let known = sync::known_unchanged(&cache);
+            let (probe, c) = sparkles_memory_import::scan_unchanged(&req, &policy, &known);
+            carried = Some(c);
+            probe.filter(|p| sync::unchanged_by_probe(p, &cache))
+        } else {
+            None
+        };
         if let Some(scan) = probe {
             reports = unchanged_reports(&scan);
         } else {
-            let scan = sparkles_memory_import::scan_with_policy(&req, &policy);
+            let scan = match carried {
+                Some(c) => sparkles_memory_import::scan_carried(&req, &policy, c),
+                None => sparkles_memory_import::scan_with_policy(&req, &policy),
+            };
             if !flags.dry_run && cache.invalidate_incomplete(&scan) {
                 cache.save(&cache_path)?;
             }
@@ -1050,6 +1059,9 @@ fn import(
                 reports = sync::sync(&conn, &scan, &mut cache, &opts)?;
             } else {
                 reports = unchanged_reports(&scan);
+                if !flags.dry_run {
+                    sync::refresh_identities(&scan, &mut cache);
+                }
             }
         }
         if !flags.dry_run {

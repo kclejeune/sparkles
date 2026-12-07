@@ -14,6 +14,7 @@
 
 use aho_corasick::AhoCorasick;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::Ipv6Addr;
@@ -162,6 +163,8 @@ pub struct Policy {
     pub allow: Vec<Regex>,
     known_matcher: Option<AhoCorasick>,
     known_count: usize,
+    /// SHA-256 of the sorted known values, for [`Policy::fingerprint`]
+    known_digest: [u8; 32],
     pub known_label: String,
 }
 
@@ -194,6 +197,7 @@ impl Policy {
             allow: Vec::new(),
             known_matcher: None,
             known_count: 0,
+            known_digest: [0; 32],
             known_label: "known-value".into(),
         }
     }
@@ -214,12 +218,55 @@ impl Policy {
         kept.dedup();
         self.known_label = label.into();
         self.known_count = kept.len();
+        let mut h = Sha256::new();
+        for v in &kept {
+            h.update((v.len() as u64).to_le_bytes());
+            h.update(v.as_bytes());
+        }
+        self.known_digest = h.finalize().into();
         self.known_matcher = if kept.is_empty() {
             None
         } else {
             AhoCorasick::new(&kept).ok()
         };
         self
+    }
+
+    /// A digest of everything that decides what this policy redacts: its patterns, its
+    /// entropy and personal-data detectors, its allow-list, its known values and their
+    /// label. Two policies with the same fingerprint redact every text alike. `salt`
+    /// keeps a stored fingerprint from serving as a lookup of the known values.
+    pub fn fingerprint(&self, salt: &[u8]) -> String {
+        let mut h = Sha256::new();
+        let mut field = |b: &[u8]| {
+            h.update((b.len() as u64).to_le_bytes());
+            h.update(b);
+        };
+        field(b"sparkles-redaction-policy-1");
+        field(salt);
+        for p in &self.patterns {
+            field(p.name.as_bytes());
+            field(p.regex.as_str().as_bytes());
+        }
+        field(b"entropy");
+        if let Some(e) = &self.entropy {
+            field(&(e.min_length as u64).to_le_bytes());
+            field(&e.min_bits_per_char.to_bits().to_le_bytes());
+        }
+        field(b"personal");
+        for c in &self.personal {
+            field(c.as_str().as_bytes());
+        }
+        field(b"allow");
+        for a in &self.allow {
+            field(a.as_str().as_bytes());
+        }
+        field(b"known");
+        field(&(self.known_count as u64).to_le_bytes());
+        field(&self.known_digest);
+        field(self.known_label.as_bytes());
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{hex}")
     }
 
     /// Replace every match of this policy in `text`.
@@ -969,6 +1016,29 @@ fn continues_dotted_address(bytes: &[u8], end: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fingerprint_follows_every_rule() {
+        let base = Policy::from_patterns(builtin());
+        let fp = |p: &Policy| p.fingerprint(b"salt");
+        assert_eq!(fp(&base), fp(&Policy::from_patterns(builtin())));
+        assert_ne!(fp(&base), base.fingerprint(b"other"));
+        let mut more = builtin();
+        more.push(Pattern::new("alias", "staging-alias").unwrap());
+        assert_ne!(fp(&base), fp(&Policy::from_patterns(more)));
+        let known = |v: &[&str]| Policy::from_patterns(builtin()).with_known_values(v, "k");
+        assert_ne!(fp(&known(&["secret-one"])), fp(&known(&["secret-two"])));
+        assert_eq!(
+            fp(&known(&["secret-one", "secret-two"])),
+            fp(&known(&["secret-two", "secret-one"]))
+        );
+        let mut personal = Policy::from_patterns(builtin());
+        personal.personal = vec![PersonalCategory::Email];
+        assert_ne!(fp(&base), fp(&personal));
+        let mut allow = Policy::from_patterns(builtin());
+        allow.allow = vec![Regex::new("x").unwrap()];
+        assert_ne!(fp(&base), fp(&allow));
+    }
 
     #[test]
     fn email_after_multibyte_whitespace() {

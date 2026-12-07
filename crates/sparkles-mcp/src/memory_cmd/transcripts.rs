@@ -422,6 +422,7 @@ pub fn sync(run: &Run, cache: &mut Cache) -> Result<Vec<FileReport>, CmdError> {
             graph: graph.clone(),
             mtime: stamp.map_or(0, |s| s.0),
             len: stamp.map_or(0, |s| s.1),
+            identity: None,
         };
         if same {
             rep.status = "unchanged".into();
@@ -501,6 +502,7 @@ pub fn sync(run: &Run, cache: &mut Cache) -> Result<Vec<FileReport>, CmdError> {
                 redactions: names.clone(),
                 facts,
                 text: parts[0].clone(),
+                identity: None,
             };
             let current = if server.is_some() {
                 sync::current_facts(run.conn, &graph)?
