@@ -260,8 +260,18 @@ fn serve_and_map_help() {
     for (heading, option) in [
         ("Network and HTTP", "--port"),
         ("Datasets and storage", "--data"),
-        ("Queries and request limits", "--max-rows"),
+        ("Queries and request limits", "--timeout"),
         ("Memory and spill", "--spill-dir"),
+        ("Advanced: request and response limits", "--max-rows"),
+        (
+            "Advanced: request and response limits",
+            "--max-query-body-mb",
+        ),
+        (
+            "Advanced: memory, spill, and disk budgets",
+            "--query-spill-mb",
+        ),
+        ("Advanced: concurrency and background work", "--max-tasks"),
         ("Search, reasoning, and validation", "--query-reasoning"),
         ("Authentication and access", "--auth-config"),
         ("Logging, metrics, and tracing", "--no-access-log"),
@@ -280,6 +290,44 @@ fn serve_and_map_help() {
     }
 
     assert_eq!(help.contains("--format-endpoint"), cfg!(feature = "fmt"));
+
+    // the advanced headings come after the common ones, and before the store options
+    let at = |heading: &str| {
+        help.find(&format!("\n{heading}:\n"))
+            .unwrap_or_else(|| panic!("{heading}: {help}"))
+    };
+    let advanced = at("Advanced: request and response limits");
+    assert!(at("Network and HTTP") < advanced);
+    assert!(at("Replication") < advanced);
+    assert!(advanced < at("Advanced: memory, spill, and disk budgets"));
+    assert!(
+        at("Advanced: memory, spill, and disk budgets")
+            < at("Advanced: concurrency and background work")
+    );
+    assert!(at("Advanced: concurrency and background work") < at("Store and engine options"));
+    // `-h` leaves the advanced flags out and points to `--help`
+    let short = run(&["serve", "-h"]);
+    assert!(short.status.success());
+    let short = out(&short);
+    assert!(!short.contains("Advanced: "), "{short}");
+    for flag in [
+        "--max-rows ",
+        "--max-query-body-mb",
+        "--max-tasks",
+        "--geo-mb",
+    ] {
+        assert!(!short.contains(flag), "{flag}: {short}");
+    }
+    for flag in [
+        "--port",
+        "--data",
+        "--timeout",
+        "--query-memory-mb",
+        "--spill-dir",
+    ] {
+        assert!(short.contains(flag), "{flag}: {short}");
+    }
+    assert!(short.contains("see more with '--help'"), "{short}");
 
     for command in ["run", "get"] {
         let map = run(&["map", command, "--help"]);
