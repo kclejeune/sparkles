@@ -3218,6 +3218,16 @@ fn declaration_edit_in_a_large_abox_timing() {
             let out = ds.ontology().classify(&req(), &c, &opts()).unwrap();
             times.push(start.elapsed());
             assert!(out.retained);
+            let s = &out.classification.stats;
+            println!(
+                "remap={remap} edit {i}: total {:?}, index {:?}, saturation {:?}, marking {:?}, taxonomy {:?}, coverage {:?}",
+                start.elapsed(),
+                s.index,
+                s.saturation,
+                s.marking,
+                s.taxonomy,
+                s.coverage
+            );
         }
         RETYPED_REMAP_OFF.with(|f| f.set(false));
         let fresh = ds
