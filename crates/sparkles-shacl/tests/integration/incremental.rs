@@ -506,7 +506,7 @@ fn shapes_text(r: &mut Rng, sparql: bool, recursive: bool, lists: bool, exprs: b
 }
 
 /// The results of a full validation of `data` (as JSON, sorted) and their counts.
-fn full(data: &BTreeSet<String>, shapes: &Shapes) -> (Vec<String>, SeverityCounts) {
+pub(super) fn full(data: &BTreeSet<String>, shapes: &Shapes) -> (Vec<String>, SeverityCounts) {
     let s = Store::in_memory(StoreOptions::default());
     if !data.is_empty() {
         let nt: String = data.iter().map(|t| format!("{t} .\n")).collect();
@@ -529,7 +529,7 @@ fn full(data: &BTreeSet<String>, shapes: &Shapes) -> (Vec<String>, SeverityCount
     (sorted(&report.results), c)
 }
 
-fn sorted(rs: &[ValidationResult]) -> Vec<String> {
+pub(super) fn sorted(rs: &[ValidationResult]) -> Vec<String> {
     let mut v: Vec<String> = rs
         .iter()
         .map(|r| identity(&sparkles_shacl::report::result_json(r)))
@@ -541,7 +541,7 @@ fn sorted(rs: &[ValidationResult]) -> Vec<String> {
 /// A result without its messages (they may list a shape's predicates in another
 /// order after another parse of the same shapes) and details, as the guard matches
 /// results.
-fn identity(r: &J) -> String {
+pub(super) fn identity(r: &J) -> String {
     let mut r = r.clone();
     r.as_object_mut().unwrap().remove("messages");
     r.as_object_mut().unwrap().remove("details");
@@ -553,7 +553,7 @@ fn identity(r: &J) -> String {
 }
 
 /// `a − b` as multisets of sorted lists.
-fn minus(a: &[String], b: &[String]) -> Vec<String> {
+pub(super) fn minus(a: &[String], b: &[String]) -> Vec<String> {
     let mut left: BTreeMap<&String, usize> = BTreeMap::new();
     for x in b {
         *left.entry(x).or_default() += 1;
@@ -570,15 +570,15 @@ fn minus(a: &[String], b: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn blocking(c: &SeverityCounts) -> u64 {
+pub(super) fn blocking(c: &SeverityCounts) -> u64 {
     c.violation
 }
 
-fn is_blocking(json: &str) -> bool {
+pub(super) fn is_blocking(json: &str) -> bool {
     !(json.contains("shacl#Warning") || json.contains("shacl#Info"))
 }
 
-fn config(mode: GuardMode, baseline: BaselinePolicy, shapes: &str) -> ValidationConfig {
+pub(super) fn config(mode: GuardMode, baseline: BaselinePolicy, shapes: &str) -> ValidationConfig {
     ValidationConfig {
         format: 2,
         language: None,
