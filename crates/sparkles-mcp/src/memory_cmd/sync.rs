@@ -997,13 +997,7 @@ fn entry(f: &FileImport, stamp: Option<(i128, u64)>) -> CacheEntry {
 /// Whether the cache says no scanned file changed since the last sync, so a sync may
 /// skip the server entirely (files only; deletions are found by the listing).
 pub fn unchanged_by_cache(scan: &Scan, cache: &Cache) -> bool {
-    scan.incomplete_areas.is_empty()
-        && scan.areas.iter().all(|a| {
-            cache
-                .reconciled_areas
-                .iter()
-                .any(|known| a.starts_with(known))
-        })
+    listing_unchanged(scan, cache)
         && scan.files.iter().all(|f| {
             cache
                 .files
@@ -1013,6 +1007,42 @@ pub fn unchanged_by_cache(scan: &Scan, cache: &Cache) -> bool {
                         && e.digest == cache_digest(f)
                         && Some((e.mtime, e.len)) == stamp(&f.path)
                 })
+        })
+}
+
+/// The file graph the cache recorded for `path` while the file's modification time and
+/// length are still the ones recorded with it: what
+/// [`sparkles_memory_import::scan_unchanged`] takes as unchanged without reading it.
+pub fn known_unchanged(cache: &Cache) -> impl Fn(&Path) -> Option<String> + '_ {
+    |path| {
+        let e = cache.files.get(&path.display().to_string())?;
+        (Some((e.mtime, e.len)) == stamp(path)).then(|| e.graph.clone())
+    }
+}
+
+/// Whether a probe of [`sparkles_memory_import::scan_unchanged`], whose files the cache
+/// vouched for one by one, leaves the sync nothing to do: every listed area was
+/// reconciled before, none is incomplete, every scanned file is the one the cache
+/// recorded, and no file the cache recorded is gone.
+pub fn unchanged_by_probe(probe: &Scan, cache: &Cache) -> bool {
+    listing_unchanged(probe, cache)
+        && probe.files.iter().all(|f| {
+            cache
+                .files
+                .get(&f.path.display().to_string())
+                .is_some_and(|e| e.graph == f.graph)
+        })
+}
+
+/// The checks of a scan's listing: its areas were reconciled before, none is
+/// incomplete, and every file the cache recorded still exists.
+fn listing_unchanged(scan: &Scan, cache: &Cache) -> bool {
+    scan.incomplete_areas.is_empty()
+        && scan.areas.iter().all(|a| {
+            cache
+                .reconciled_areas
+                .iter()
+                .any(|known| a.starts_with(known))
         })
         && cache.files.keys().all(|p| Path::new(p).exists())
 }
@@ -1152,6 +1182,90 @@ mod tests {
         let k = idem_key(&"x".repeat(5000), "a", "b", Some(7), 3);
         assert!(k.len() <= 128);
         assert_ne!(k, idem_key("x", "a", "b", Some(7), 3));
+    }
+
+    /// A sync asks the cache before reading: files whose time and length it recorded are
+    /// vouched for, and a changed, new or deleted file sends it to the full scan.
+    #[test]
+    fn the_cache_vouches_for_unchanged_files_before_any_read() {
+        use sparkles_memory_import::{Adapter, Ctx, Request, Roots, redact};
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("notes");
+        let write = |name: &str, text: &str| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), text).unwrap();
+        };
+        write("a.md", "---\nname: Alpha\n---\nFirst.\n");
+        write("b.md", "# Beta\nSecond.\n");
+        let home = d.path().join("home");
+        let roots = Roots {
+            claude: home.join(".claude"),
+            codex: home.join(".codex"),
+            gemini: home.join(".gemini"),
+            cursor: home.join(".cursor"),
+            copilot: home.join(".copilot"),
+            managed: d.path().join("etc"),
+            home: home.clone(),
+        };
+        let ctx = Ctx {
+            base: "https://example.org/memory/import/".into(),
+            principal: "ana".into(),
+            dataset_id: uuid::Uuid::nil(),
+        };
+        let patterns = redact::builtin();
+        let policy = redact::Policy::from_patterns(redact::builtin());
+        let req = |names: &[&str]| Request {
+            ctx: &ctx,
+            roots: &roots,
+            adapters: vec![Adapter::Generic],
+            project: None,
+            user_scope: false,
+            paths: names.iter().map(|n| dir.join(n)).collect(),
+            instructions_only: false,
+            patterns: &patterns,
+        };
+        // the cache a sync of `names` leaves
+        let synced = |names: &[&str]| {
+            let scan = sparkles_memory_import::scan_with_policy(&req(names), &policy);
+            let mut cache = Cache::default();
+            for f in &scan.files {
+                cache
+                    .files
+                    .insert(f.path.display().to_string(), entry(f, stamp(&f.path)));
+            }
+            assert!(unchanged_by_cache(&scan, &cache));
+            cache
+        };
+        let probe = |names: &[&str], cache: &Cache| {
+            let known = known_unchanged(cache);
+            sparkles_memory_import::scan_unchanged(&req(names), &policy, &known)
+        };
+
+        let cache = synced(&["a.md", "b.md"]);
+        let p = probe(&["a.md", "b.md"], &cache).expect("unchanged");
+        assert_eq!(p.files.len(), 2);
+        assert!(unchanged_by_probe(&p, &cache));
+        // a file the cache recorded in another area, such as another project's
+        let mut other = synced(&["a.md", "b.md"]);
+        other.files.values_mut().next().unwrap().graph = "urn:elsewhere/memory/a".into();
+        assert!(probe(&["a.md", "b.md"], &other).is_none());
+
+        // a changed file
+        write("a.md", "---\nname: Alpha\n---\nFirst, edited.\n");
+        assert!(probe(&["a.md", "b.md"], &cache).is_none());
+        let cache = synced(&["a.md", "b.md"]);
+        assert!(probe(&["a.md", "b.md"], &cache).is_some());
+
+        // a new file
+        write("c.md", "Third.\n");
+        assert!(probe(&["a.md", "b.md", "c.md"], &cache).is_none());
+        let cache = synced(&["a.md", "b.md", "c.md"]);
+
+        // a deleted file: the probe reads nothing, and its record is gone from disk
+        std::fs::remove_file(dir.join("b.md")).unwrap();
+        let p = probe(&["a.md", "b.md", "c.md"], &cache).expect("nothing new to read");
+        assert_eq!(p.files.len(), 2);
+        assert!(!unchanged_by_probe(&p, &cache));
     }
 
     #[test]

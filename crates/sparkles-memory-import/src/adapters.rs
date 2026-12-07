@@ -234,12 +234,37 @@ pub fn scan_with_project_key(
     policy: &redact::Policy,
     project_key: Option<String>,
 ) -> Scan {
-    collect_files(req, policy, project_key, false)
+    collect_files(req, policy, project_key, false, None).0
 }
 
 /// Keep every distinct file that could own a source when comparing disk with the server.
 pub fn scan_for_status(req: &Request, policy: &redact::Policy, project_key: String) -> Scan {
-    collect_files(req, policy, Some(project_key), true)
+    collect_files(req, policy, Some(project_key), true, None).0
+}
+
+/// What a caller recorded of a file it imported before: the file's graph when the
+/// file's metadata still matches the record, else `None`.
+pub type Known<'a> = &'a dyn Fn(&Path) -> Option<String>;
+
+/// The scan of [`scan_with_policy`] when `known` vouches for every file it would import,
+/// reading only what discovering the files needs.
+///
+/// A memory file or an index that `known` vouches for is neither read, hashed nor
+/// projected, nor is an instruction file that imports nothing. An instruction file that
+/// may import others is read and redacted to follow its `@path` lines, and is not hashed
+/// or projected either. `known` vouches for a file when its graph is the one this scan
+/// gives it: in full for an instruction file or an index, and up to the area for a
+/// memory file, whose key its frontmatter names.
+///
+/// Returns `None` as soon as the scan would import a file `known` does not vouch for, a
+/// new or changed one, and the caller then makes the full scan. Otherwise the files carry
+/// only their identity (adapter, harness, kind, scope, path and graph, and the key of an
+/// instruction file or index) and no text, facts or digests. Files skipped, refused or
+/// missing are recorded as the full scan records them, so a file that is gone is absent
+/// and the caller finds its deletion by comparing its record with the files.
+pub fn scan_unchanged(req: &Request, policy: &redact::Policy, known: Known<'_>) -> Option<Scan> {
+    let (scan, changed) = collect_files(req, policy, None, false, Some(known));
+    (!changed).then_some(scan)
 }
 
 fn collect_files(
@@ -247,7 +272,8 @@ fn collect_files(
     policy: &redact::Policy,
     project_key: Option<String>,
     keep_collisions: bool,
-) -> Scan {
+    known: Option<Known<'_>>,
+) -> (Scan, bool) {
     let mut s = Scanner {
         keep_collisions,
         req,
@@ -259,6 +285,8 @@ fn collect_files(
         out: Scan::default(),
         seen: HashMap::new(),
         attempted_instructions: HashMap::new(),
+        known,
+        changed: false,
     };
     for a in &req.adapters {
         match a {
@@ -273,7 +301,7 @@ fn collect_files(
     areas.sort();
     areas.dedup();
     s.out.areas = areas;
-    s.out
+    (s.out, s.changed)
 }
 
 /// A file read and redacted.
@@ -295,6 +323,10 @@ struct Scanner<'a> {
     /// Includes refused and discarded paths, which never enter `seen`.
     attempted_instructions: HashMap<String, HashSet<PathBuf>>,
     keep_collisions: bool,
+    /// [`scan_unchanged`]'s record of the files imported before
+    known: Option<Known<'a>>,
+    /// [`scan_unchanged`] met a file `known` does not vouch for, and stops
+    changed: bool,
 }
 
 fn rel(path: &Path, root: &Path) -> String {
@@ -457,6 +489,8 @@ impl Scanner<'_> {
 
     /// Read a file: the size limit, UTF-8, the generated marker, then redaction.
     fn read(&mut self, path: &Path, rel_path: &str, graph_prefix: &str) -> Option<Read> {
+        #[cfg(test)]
+        tests::READS.with(|r| r.borrow_mut().push(path.to_path_buf()));
         let skip = |me: &mut Self, reason: &str| {
             me.out.skipped.push(Skipped {
                 path: path.to_path_buf(),
@@ -633,6 +667,55 @@ impl Scanner<'_> {
         });
     }
 
+    /// Whether [`scan_unchanged`]'s record vouches for `path` under `graph`, or under a
+    /// graph in `area` with `in_area`.
+    fn vouched(&self, path: &Path, graph: &str, in_area: bool) -> Option<String> {
+        let g = (self.known?)(path)?;
+        let ok = if in_area {
+            g.len() > graph.len() && g.starts_with(graph)
+        } else {
+            g == graph
+        };
+        ok.then_some(g)
+    }
+
+    /// A file [`scan_unchanged`] knows unchanged: its identity alone, kept or left out
+    /// as [`Self::push`] keeps or leaves out a file that it reads.
+    #[allow(clippy::too_many_arguments)]
+    fn push_known(
+        &mut self,
+        adapter: Adapter,
+        harness: Harness,
+        kind: FileKind,
+        scope: Option<Scope>,
+        path: &Path,
+        key: String,
+        graph: String,
+    ) {
+        let paths = self.seen.entry(graph.clone()).or_default();
+        if (!self.keep_collisions && !paths.is_empty()) || !paths.insert(path.to_owned()) {
+            return;
+        }
+        self.out.files.push(FileImport {
+            adapter,
+            harness,
+            kind,
+            scope,
+            path: path.to_path_buf(),
+            rel_path: String::new(),
+            local_path_digest: None,
+            key,
+            digest: String::new(),
+            body_digest: String::new(),
+            graph,
+            entity: None,
+            title: String::new(),
+            redactions: Vec::new(),
+            facts: Vec::new(),
+            text: String::new(),
+        });
+    }
+
     /// The offset of the body in the original bytes: the frontmatter's length, which
     /// redaction may have changed in the text but not in the bytes.
     fn body_offset(bytes: &[u8]) -> usize {
@@ -660,9 +743,21 @@ impl Scanner<'_> {
         let area = self
             .ctx()
             .graph(harness.segment(), project_segment, "memory/");
+        if self.changed {
+            return;
+        }
+        if let Some(graph) = self.vouched(path, &area, true) {
+            let kind = FileKind::Memory;
+            self.push_known(adapter, harness, kind, None, path, String::new(), graph);
+            return;
+        }
         let Some(read) = self.read(path, &rel_path, &area) else {
             return;
         };
+        if self.known.is_some() {
+            self.changed = true;
+            return;
+        }
         let doc = frontmatter::parse(&read.text);
         let name = doc
             .scalar("name")
@@ -790,9 +885,22 @@ impl Scanner<'_> {
             .ctx()
             .graph(harness.segment(), project_segment, "index");
         let rel_path = rel(path, memdir);
+        if self.changed {
+            return;
+        }
+        if let Some(graph) = self.vouched(path, &graph, false) {
+            let kind = FileKind::Index;
+            let a = Adapter::ClaudeCode;
+            self.push_known(a, harness, kind, None, path, "index".into(), graph);
+            return;
+        }
         let Some(read) = self.read(path, &rel_path, &graph) else {
             return;
         };
+        if self.known.is_some() {
+            self.changed = true;
+            return;
+        }
         let mut facts = Vec::new();
         let mut position = 0usize;
         let mut done = HashSet::new();
@@ -913,6 +1021,9 @@ impl Scanner<'_> {
             0,
         ));
         while let Some((path, scope, user, root, key_prefix, depth)) = queue.pop_front() {
+            if self.changed {
+                return;
+            }
             let project_key = if user {
                 "user".to_string()
             } else {
@@ -935,6 +1046,14 @@ impl Scanner<'_> {
                 .or_default()
                 .insert(path.clone())
             {
+                continue;
+            }
+            let vouched = self
+                .known
+                .map(|_| self.vouched(&path, &graph, false).is_some());
+            if vouched == Some(true) && !follow_imports {
+                let kind = FileKind::Instructions;
+                self.push_known(adapter, harness, kind, Some(scope), &path, key, graph);
                 continue;
             }
             let Some(read) = self.read(&path, &rel_path, &area) else {
@@ -964,12 +1083,32 @@ impl Scanner<'_> {
                 }
                 continue;
             };
+            if vouched == Some(false) {
+                self.changed = true;
+                return;
+            }
             // Read distinct paths even when sync will keep only the first graph.
             // A refusal on a colliding path affects whether the first can be synced.
             if !self.keep_collisions && self.seen.contains_key(&graph) {
                 continue;
             }
             let doc = frontmatter::parse(&read.text);
+            if vouched == Some(true) {
+                // unchanged: only the files it imports, which may have changed
+                let base_dir = path.parent().unwrap_or(&root).to_path_buf();
+                for (raw, _) in at_imports(doc.body) {
+                    if let Some((t, tscope, tuser, troot, tprefix)) =
+                        self.resolve_import(&raw, &base_dir)
+                        && t.is_file()
+                        && depth < MAX_IMPORT_DEPTH
+                    {
+                        queue.push_back((t, tscope, tuser, troot, tprefix, depth + 1));
+                    }
+                }
+                let kind = FileKind::Instructions;
+                self.push_known(adapter, harness, kind, Some(scope), &path, key, graph);
+                continue;
+            }
             let i = self
                 .ctx()
                 .instructions_iri(harness.segment(), &project_key, &key);
@@ -1393,6 +1532,183 @@ fn heading_or_name(body: &str, path: &Path, policy: &redact::Policy) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The files `Scanner::read` read on this thread.
+        pub(super) static READS: std::cell::RefCell<Vec<PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn write(p: &Path, text: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    /// Each imported file's graph and metadata, as a caller records them.
+    type Record = HashMap<PathBuf, (String, Option<(std::time::SystemTime, u64)>)>;
+
+    fn stamp(p: &Path) -> Option<(std::time::SystemTime, u64)> {
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    }
+
+    /// A probe reads no memory file, index or instruction file that imports nothing
+    /// while the record vouches for them, gives the full scan's graphs, and gives up on
+    /// a changed, new or newly imported file.
+    #[test]
+    fn a_probe_reads_only_what_discovery_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("src/shop");
+        write(
+            &repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/shop.git\n",
+        );
+        let roots = Roots {
+            claude: home.join(".claude"),
+            codex: home.join(".codex"),
+            gemini: home.join(".gemini"),
+            cursor: home.join(".cursor"),
+            copilot: home.join(".copilot"),
+            managed: dir.path().join("etc/claude-code"),
+            home: home.clone(),
+        };
+        let project = Project::of(&repo);
+        let name: String = project
+            .dir
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let memdir = roots.claude.join("projects").join(name).join("memory");
+        write(
+            &memdir.join("a.md"),
+            "---\nname: Staging DB\n---\nPort 5433.\n",
+        );
+        write(&memdir.join("b.md"), "# Deploy\nRun the checklist.\n");
+        write(
+            &memdir.join("MEMORY.md"),
+            "- [Staging](a.md) — port\n- [Deploy](b.md)\n",
+        );
+        write(
+            &repo.join("CLAUDE.md"),
+            "Use pnpm.\n@docs/testing.md\n@docs/later.md\n",
+        );
+        write(&repo.join("docs/testing.md"), "Run `pnpm test`.\n");
+        write(&repo.join("AGENTS.md"), "Codex: use pnpm.\n");
+        let ctx = Ctx {
+            base: "https://example.org/memory/import/".into(),
+            principal: "ana".into(),
+            dataset_id: uuid::Uuid::nil(),
+        };
+        let patterns = redact::builtin();
+        let req = Request {
+            ctx: &ctx,
+            roots: &roots,
+            adapters: vec![Adapter::ClaudeCode, Adapter::Codex],
+            project: Some(project),
+            user_scope: false,
+            paths: vec![],
+            instructions_only: false,
+            patterns: &patterns,
+        };
+        let policy = redact::Policy::from_patterns(redact::builtin());
+        let identity = |s: &Scan| -> BTreeSet<(PathBuf, String, &'static str)> {
+            s.files
+                .iter()
+                .map(|f| (f.path.clone(), f.graph.clone(), f.kind.name()))
+                .collect()
+        };
+        // the record of an import: each file's graph and metadata
+        let record = |s: &Scan| -> Record {
+            s.files
+                .iter()
+                .map(|f| (f.path.clone(), (f.graph.clone(), stamp(&f.path))))
+                .collect()
+        };
+        let probe = |rec: &Record| {
+            READS.with(|r| r.borrow_mut().clear());
+            let known = |p: &Path| {
+                rec.get(p)
+                    .filter(|(_, st)| st.is_some() && *st == stamp(p))
+                    .map(|(g, _)| g.clone())
+            };
+            let out = scan_unchanged(&req, &policy, &known);
+            (out, READS.with(|r| r.borrow().clone()))
+        };
+
+        let full = scan_with_policy(&req, &policy);
+        assert_eq!(full.files.len(), 6, "{:?}", identity(&full));
+        let rec = record(&full);
+        let (unchanged, read) = probe(&rec);
+        let unchanged = unchanged.expect("nothing changed");
+        assert_eq!(identity(&unchanged), identity(&full));
+        assert_eq!(unchanged.areas, full.areas);
+        assert!(unchanged.incomplete_areas.is_empty());
+        // only the instruction files that follow imports were read
+        assert_eq!(
+            read.iter().cloned().collect::<BTreeSet<_>>(),
+            [repo.join("CLAUDE.md"), repo.join("docs/testing.md")]
+                .into_iter()
+                .collect(),
+        );
+        assert!(
+            unchanged
+                .files
+                .iter()
+                .all(|f| f.facts.is_empty() && f.digest.is_empty())
+        );
+
+        // a changed memory file, read at once
+        write(&memdir.join("b.md"), "# Deploy\nRun the checklist twice.\n");
+        let (out, read) = probe(&rec);
+        assert!(out.is_none());
+        assert!(read.contains(&memdir.join("b.md")));
+        let rec = record(&scan_with_policy(&req, &policy));
+        assert!(probe(&rec).0.is_some());
+
+        // a metadata change alone counts as a change
+        let f = std::fs::File::options()
+            .write(true)
+            .open(memdir.join("a.md"))
+            .unwrap();
+        f.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7))
+            .unwrap();
+        drop(f);
+        assert!(probe(&rec).0.is_none());
+        let rec = record(&scan_with_policy(&req, &policy));
+
+        // a new memory file
+        write(&memdir.join("c.md"), "A new note.\n");
+        assert!(probe(&rec).0.is_none());
+        let rec = record(&scan_with_policy(&req, &policy));
+        assert!(probe(&rec).0.is_some());
+
+        // a file an unchanged instruction file names appears
+        write(&repo.join("docs/later.md"), "Later notes.\n");
+        let (out, read) = probe(&rec);
+        assert!(out.is_none());
+        assert!(read.contains(&repo.join("docs/later.md")));
+        let rec = record(&scan_with_policy(&req, &policy));
+
+        // a deleted file is absent from the probe, which the caller compares with its
+        // record
+        std::fs::remove_file(memdir.join("c.md")).unwrap();
+        let (out, read) = probe(&rec);
+        let out = out.expect("a deletion reads nothing new");
+        assert!(out.files.iter().all(|f| f.path != memdir.join("c.md")));
+        assert_eq!(out.files.len() + 1, rec.len());
+        assert!(!read.iter().any(|p| p.starts_with(&memdir)));
+
+        // a record under another graph is not vouched for
+        let mut moved = rec.clone();
+        moved
+            .get_mut(&repo.join("AGENTS.md"))
+            .unwrap()
+            .0
+            .push_str("-old");
+        assert!(probe(&moved).0.is_none());
+    }
 
     #[test]
     fn links_and_imports() {

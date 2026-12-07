@@ -930,6 +930,21 @@ fn state_paths(conn: &Conn, principal: &str) -> (PathBuf, String) {
     )
 }
 
+/// The reports of a sync that found no file changed.
+fn unchanged_reports(scan: &sparkles_memory_import::Scan) -> Vec<sync::FileReport> {
+    scan.files
+        .iter()
+        .map(|f| sync::FileReport {
+            path: f.path.display().to_string(),
+            graph: f.graph.clone(),
+            harness: f.harness.segment().into(),
+            kind: f.kind.name().into(),
+            status: "unchanged".into(),
+            ..Default::default()
+        })
+        .collect()
+}
+
 /// `import` (`incremental` false) and `sync`. `quiet` is `Some` for `sync`.
 fn import(
     env: &Env,
@@ -1012,26 +1027,30 @@ fn import(
     let mut runs = 0;
     loop {
         runs += 1;
-        let scan = sparkles_memory_import::scan_with_policy(&req, &policy);
-        if !flags.dry_run && cache.invalidate_incomplete(&scan) {
-            cache.save(&cache_path)?;
-        }
-        let skip = incremental && opts.only.is_none() && sync::unchanged_by_cache(&scan, &cache);
-        if !skip || runs > 1 {
-            reports = sync::sync(&conn, &scan, &mut cache, &opts)?;
+        // A first incremental run asks the cache before reading: a file whose time and
+        // length it recorded is not read, hashed or projected, and the full scan runs
+        // only when some file is new, changed or gone.
+        let probe = (incremental && opts.only.is_none() && runs == 1)
+            .then(|| {
+                let known = sync::known_unchanged(&cache);
+                sparkles_memory_import::scan_unchanged(&req, &policy, &known)
+            })
+            .flatten()
+            .filter(|p| sync::unchanged_by_probe(p, &cache));
+        if let Some(scan) = probe {
+            reports = unchanged_reports(&scan);
         } else {
-            reports = scan
-                .files
-                .iter()
-                .map(|f| sync::FileReport {
-                    path: f.path.display().to_string(),
-                    graph: f.graph.clone(),
-                    harness: f.harness.segment().into(),
-                    kind: f.kind.name().into(),
-                    status: "unchanged".into(),
-                    ..Default::default()
-                })
-                .collect();
+            let scan = sparkles_memory_import::scan_with_policy(&req, &policy);
+            if !flags.dry_run && cache.invalidate_incomplete(&scan) {
+                cache.save(&cache_path)?;
+            }
+            let skip =
+                incremental && opts.only.is_none() && sync::unchanged_by_cache(&scan, &cache);
+            if !skip || runs > 1 {
+                reports = sync::sync(&conn, &scan, &mut cache, &opts)?;
+            } else {
+                reports = unchanged_reports(&scan);
+            }
         }
         if !flags.dry_run {
             let _ = cache.save(&cache_path);
