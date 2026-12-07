@@ -4,16 +4,28 @@ description: Tour of the embedded web UI, covering the query builder, graph expl
 
 # Visualization and editing capabilities
 
-Sparkles embeds a SvelteKit web UI at `/ui/`. The sections below cover the
-[Web UI tour](#web-ui-tour), [capability notes](#web-ui), [known gaps](#known-gaps),
-[configuration and usage](#configuration-and-usage), and [roadmap](#roadmap) links. The
-[capability matrix](../FEATURES.md#capability-status) records delivery status for each
-area.
+Sparkles embeds a SvelteKit web UI at `/ui/`. The sections below cover the [Web UI tour](#web-ui-tour), [capability notes](#web-ui), [known gaps](#known-gaps), [configuration and usage](#configuration-and-usage), and [roadmap](#roadmap) links. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
+
+```mermaid
+flowchart LR
+    subgraph browser["Browser SvelteKit UI (/ui/)"]
+        query["Query, Pattern Pane, and Ask"]
+        explore["Explore, Linked Views, Maps, and Embeddings"]
+        workbench["Browse and Ontology, SKOS, SHACL Workbench"]
+        forms["Shape Forms, Memory, and Admin"]
+    end
+    api["Sparkles HTTP and SSE APIs (SPARQL, /$/ontology, /$/schema, /$/coedit, /$/asks)"]
+    engine["Dataset Storage, Reasoning, Validation, and Search Engine"]
+    query <--> api
+    explore <--> api
+    workbench <--> api
+    forms <--> api
+    api <--> engine
+```
 
 ## Web UI tour
 
-These screenshots cover querying, history and branches, graph exploration, AI and
-GraphRAG, ontology and SKOS authoring, SHACL shape editing, and administration.
+These screenshots cover querying, history and branches, graph exploration, AI and GraphRAG, ontology and SKOS authoring, SHACL shape editing, and administration.
 
 ### Querying, visual patterns, and profiling
 
@@ -109,290 +121,97 @@ GraphRAG, ontology and SKOS authoring, SHACL shape editing, and administration.
 
 ## Web UI
 
-The SvelteKit UI is embedded in the server binary at `/ui/`. The sections below describe
-each page's controls, bounds, and keyboard shortcuts.
+The SvelteKit UI is embedded in the server binary at `/ui/`. The sections below document each workspace's controls, bounds, and keyboard shortcuts.
 
 ### App shell
 
-Every page runs inside one shared shell. A top bar holds the brand, a search field whose
-leading segment switches datasets and displays the active branch, connection status,
-theme, and account controls. On large and medium viewports, the search field stays
-centered.
+Every page shares a top bar holding the brand, a centered search field with a leading dataset switcher and active branch indicator, connection status, theme, IRI formatting (**Prefixed** or **Full IRIs** using dataset plus conventional `rdf`, `owl`, `skos`, and `dcterms` prefixes), and account controls.
 
-A navigation rail beside the page lists the working pages above a rule and the
-administration pages below it in this order: Query, Explore, Browse, Workbench, Similar,
-and Memory, followed by Datasets and Admin. Workbench holds the Ontology, Thesaurus, and
-SHACL shapes editors; Similar holds Search and Map; Admin holds Server, Backups, and
-Tokens. Group items expand when a child page is open or toggled. The rail shows Workbench
-only when the caller can write to the open dataset, leaving readers with Browse alone.
-Each page uses at most one tab row, placing secondary choices in a select or segmented
-control. Above 1,200 px the rail displays labels, below 1,200 px it collapses to icons
-with tooltips, and at 760 px or narrower it moves into a drawer opened from the menu
-button alongside the dataset switcher, status, theme, and account. Switching datasets
-reopens the current page on the new dataset. A **Prefixed** or **Full IRIs** toggle beside
-the theme button (also available in the command palette) controls how every page formats
-IRIs using the dataset's prefix map plus conventional prefixes such as `rdf`, `owl`,
-`skos`, and `dcterms`, stored per viewer in the browser.
+The side navigation rail groups working pages above a rule (Query, Explore, Browse, Workbench, Similar, Memory) and administration pages below it (Datasets, Admin). Workbench holds Ontology, Thesaurus, and SHACL shapes and appears only when the caller has write access, leaving readers with Browse; Similar holds Search and Map; Admin holds Server, Backups, and Tokens. Switching datasets reopens the active page on the new dataset, and each page uses at most one tab row.
 
-* **Command palette and search.** `Ctrl+K` or `Cmd+K` toggles the command palette from
-  anywhere, including inside the query editor. Outside text fields, `/` opens the palette
-  unless the page defines its own search input, such as the ontology class-tree filter,
-  the thesaurus label search, or Explore's text-search tab. `Escape` restores prior focus,
-  and in-place commands return focus before running. On phones, the search button or keys
-  expand the input across the top bar with a back button
-  ([screenshot](../images/palette-phone.png)).
-* **Palette results and ranking.** When empty, the palette lists recent picks, commands
-  for the active page, and shell pages ([screenshot](../images/palette.png)). Typing
-  searches classes, properties, individuals, and SKOS concepts through
-  [entity search](../search/README.md#entity-search), along with commands, datasets, saved
-  queries, and branches on pages that support branches. Pressing Enter opens an entity in
-  Browse or a saved query in a new Query tab ([screenshot](../images/shell-search.png)).
-  On Explore, the same field acts as the resource finder, offering matching resources, an
-  **Open** row for typed IRIs or prefixed names, and **Ask a question…** when enabled.
-* **Type prefixes.** Prefixing a query with `>` filters to commands and pages, `@` to
-  entities, `#` to datasets and branches, and `?` to saved queries; touch chips above the
-  results set the same prefixes. Pressing `Escape` on an empty prefix returns to all
-  groups before a second `Escape` closes the palette
-  ([screenshot](../images/palette-commands.png)). Local items rank by exact match,
-  prefix, word start, all-words start, initials (such as `fq` for Format query), and
-  single-typo tolerance on five or more characters. Command keywords match word starts
-  only, while entities use the server's typo-tolerant ranking.
-* **Page commands and recent picks.** Shell commands switch datasets or branches, open
-  saved queries, change themes, open admin pages, and create datasets. Query registers
-  run, format, explain, save, new tab, history, and the pattern pane; Ontology registers
-  session start, entity creation, undo, redo, and DL Query; Thesaurus registers session
-  start, concept/scheme/collection creation, checks, undo, and redo; Datasets refreshes the
-  list and opens dataset tabs. Recent picks are kept in browser local storage per dataset
-  and degrade cleanly when storage is blocked.
-* **Extensibility and design tokens.** Pages extend the palette through
-  `ui/src/lib/launcher.svelte.ts` using `useCommands`, `useProvider`, `launcher.register`,
-  and `usePageSearch`. Shared design tokens in `ui/src/app.css` define light and dark
-  palettes, typography, a 4 px spacing scale, responsive gutters (24, 20, and 16 px),
-  radii, and shadows. Unit tests verify at least 4.5:1 text contrast in both themes
-  ([medium width](../images/shell-medium.png), [phone](../images/shell-phone.png)).
-* **Responsive layout conventions.** Toolbars use one `.toolbar` row with the primary
-  action at the end, wrapping the end group flush right when space runs out. On phones,
-  toolbar and page-head buttons show icons while preserving accessible labels; Query drops
-  labels for **History**, **Pattern**, and **Format** below 1,200 px, and Explore does the
-  same below 860 px. Dialogs dock as bottom sheets at 760 px and below. Wide tables scroll
-  inside their containers with pinned action columns and collapse into row cards on
-  phones. Overflowing filter bars fold into a **Filters** button showing the active filter
-  count, and overflowing page-head secondary actions fold into a **More** menu.
+| Component | Behaviour and bounds |
+|---|---|
+| Responsive breakpoints | Above 1,200 px the rail displays labels; below 1,200 px it collapses to icon tooltips; at 760 px or narrower it moves into a drawer and dialogs dock as bottom sheets ([medium width](../images/shell-medium.png), [phone](../images/shell-phone.png)). Query drops toolbar labels below 1,200 px and Explore below 860 px. |
+| Command palette | `Ctrl+K` or `Cmd+K` opens the palette anywhere, and `/` opens it outside text fields unless the page owns its own search input; `Escape` restores focus ([palette](../images/palette.png), [phone](../images/palette-phone.png)). Typing queries [entity search](../search/README.md#entity-search), commands, datasets, branches, and saved queries ([search](../images/shell-search.png)). |
+| Type prefixes and ranking | Prefixes `>` (commands), `@` (entities), `#` (datasets and branches), and `?` (saved queries) filter results, with touch chips and single-step `Escape` clearing ([commands](../images/palette-commands.png)). Local matching ranks exact, prefix, word start, initials (such as `fq`), and single-typo hits on 5+ characters. |
+| Extensibility and design tokens | Pages register commands via `ui/src/lib/launcher.svelte.ts`. `ui/src/app.css` defines light and dark tokens with tested 4.5:1 text contrast, a 4 px scale, responsive gutters, and scrolling tables that collapse on phones. |
+
+Recent palette picks persist in browser local storage per dataset and degrade cleanly when storage is blocked. On Explore, the top bar field acts as a resource finder offering matching entities, an **Open** row for typed IRIs or prefixed names, and **Ask a question…** when enabled.
 
 ### Query page
 
-* The query editor provides declared-prefix completion, browser-side linting and
-  formatting, and table, graph, or execution-plan result views.
-* The toolbar holds query kind and endpoint selectors, **Examples**, **Saved**, and
-  **Options**, followed by the pattern pane toggle, **Format**, **Explain**, and **Run**.
-  **Options** groups branch selection, point-in-time reads, the history slider, row
-  limits, and reasoning controls, summarizing non-default selections on its button.
-* **Reasoning selector.** The reasoning control sets the query's `reasoning` parameter:
-  **Dataset default** sends no override, **Off** reads asserted data only,
-  **Materialized** reads materialized inferences, and **Demand** or **Auto** derive at
-  query time ([API.md](../API.md#query-time-reasoning)). Under **Demand** and **Auto**, a
-  **Profile** selector overrides the dataset's rule profile. Derived results show a badge
-  with the mode, derived-fact count, and cached tables from the `Sparkles-Reasoning`
-  header. Selections persist per browser and carry over to result downloads. Under
-  query-time modes, Ask bar checks, empty-result diagnosis, and facets read materialized
-  inferences without deriving new facts, and graph lenses use the dataset's default mode.
-  Tracked in roadmap item 986.
+The query editor provides declared-prefix completion, browser-side linting and formatting, and table, graph, or execution-plan views. The toolbar holds query kind and endpoint selectors, **Examples**, **Saved**, **Options** (grouping branch, point-in-time reads, history slider, row limits, and reasoning), the pattern pane toggle, **Format**, **Explain**, and **Run**.
 
-  ![The query page's Options menu with Demand reasoning and the RDFS profile, over a result whose badge reports 322 derived facts](../images/query-reasoning.png)
+| Feature | Details | Reference |
+|---|---|---|
+| Reasoning selector | Sets `reasoning` to **Dataset default**, **Off**, **Materialized**, **Demand**, or **Auto** (with a **Profile** override under Demand/Auto). Derived results show a badge from `Sparkles-Reasoning` reporting mode, derived count, and cached tables. Tracked in roadmap item 986. | [API.md](../API.md#query-time-reasoning) |
+| Streaming results | Uses the server's default streaming execution; hitting the row limit displays a `+` suffix (`1,000+`) until raised or downloaded from **Raw**. Time-slider comparisons read both commits eagerly. | [USAGE.md](../USAGE.md#incremental-query-execution) |
+| Saved queries and Ask bar | **Saved** builds typed parameter forms and lets administrators save or delete queries. The Ask bar supports **Preview first**, **Run, then show**, clickable `[n]` row citations, clarifications, follow-ups, and **Summarize again**. | [USAGE.md](../USAGE.md#the-ask-bar) |
+| Pattern pane and plans | `Alt+P` renders and edits graph patterns beside SPARQL text with single-step undo ([pattern](../images/pattern.png), [predicate picker](../images/pattern-edit.png)). **Plan on pattern** overlays estimated vs. actual rows and join order ([screenshot](../images/plan-pattern.png)). | [U08](../specs/U08-visual-query-builder.md), [U04](../specs/U04-live-query-profiling.md) |
+| Large graph results and paths | Graph results past 2,000 nodes switch to WebGL (up to 100,000 nodes), and the path finder operates directly over result graphs ([screenshot](../images/query-paths.png)). | [USAGE.md](../USAGE.md#finding-paths-on-the-query-page) |
 
-* **Streaming results.** The result table uses the server's default execution mode, so
-  cursor plans stream. When a streamed response hits the row limit, the **Table** tab
-  displays a `+` suffix (such as `1,000+`) and notes that the total is unknown; raising
-  the limit or downloading from **Raw** reads the full result. Time-slider comparisons
-  read both commits eagerly to compute exact diffs
-  ([USAGE.md](../USAGE.md#incremental-query-execution)).
-* **Saved queries and Ask bar.** **Saved** lists stored dataset queries, builds typed
-  parameter forms, and lets administrators save or delete queries. The Ask bar supports
-  **Preview first** and **Run, then show**, step indicators, summaries whose `[n]`
-  citations select table rows, clarification prompts, follow-ups, and **Summarize again**
-  ([USAGE.md](../USAGE.md#the-ask-bar)). Local question history lets users promote good
-  questions into stored examples or accept reader suggestions.
-* **Plans, visual patterns, and graphs.** Plan explanations sit beside the plan tree with
-  clickable operator links, and stopped queries offer **Explain why**. The Pattern pane
-  (`Alt+P`) renders and edits the query's graph pattern beside the text, showing classes
-  as subtitles, filters as chips, `OPTIONAL` blocks as hulls, and unsupported clauses as
-  locked blocks ([U08](../specs/U08-visual-query-builder.md),
-  [USAGE.md](../USAGE.md#the-pattern-pane), [pattern view](../images/pattern.png),
-  [predicate picker](../images/pattern-edit.png)). Canvas edits splice query text with
-  single-step undo. **Plan on pattern** overlays estimated and actual row counts, flags
-  misestimates, and numbers join order ([U04](../specs/U04-live-query-profiling.md),
-  [screenshot](../images/plan-pattern.png)). Graph results above 2,000 nodes switch to
-  WebGL (up to 100,000 nodes), and the path finder works directly over result graphs
-  ([USAGE.md](../USAGE.md#finding-paths-on-the-query-page),
-  [screenshot](../images/query-paths.png)).
+Under query-time reasoning modes, Ask bar checks, empty-result diagnosis, and facets still read materialized inferences without deriving new facts, and graph lenses use the dataset's default mode.
+
+![The query page's Options menu with Demand reasoning and the RDFS profile, over a result whose badge reports 322 derived facts](../images/query-reasoning.png)
 
 ### Explore
 
-* Explore inspects an entity's properties, nearest vector neighbours, ranked `text:query`
-  hits, and a Nearby map card. The Similar page searches from an entity or a pasted
-  vector. The top bar's search selects the starting resource, and the graph toolbar's
-  **View** menu toggles literals and `rdf:type` edges.
-* **Dataset overview.** Explore opens on a class-and-predicate overview rendered with
-  sigma.js on WebGL and ForceAtlas2 in a web worker
-  ([U06](../specs/U06-large-graph-rendering.md), [USAGE.md](../USAGE.md#the-explore-overview),
-  [API.md](../API.md#graph-overview)). Opening a class loads its members, or above 5,000
-  instances groups them by community or the highest-splitting property. **Group by** can
-  display GraphRAG communities beside their reports
-  ([screenshot](../images/explore-communities.png)). A list view (`L`) provides keyboard
-  and screen-reader parity, and environments without WebGL fall back to Cytoscape.
-* **Graph canvas, fan-out grouping, and client filters.** The explored graph retains up to
-  100,000 nodes in memory and renders up to a 5,000-node draw budget. Past 1,000 visible
-  nodes, rendering switches from Cytoscape to WebGL and switches back below 700. Click,
-  double-click expansion, context menus, edge derivation inspection, selection highlights,
-  lenses, and path overlays work in both renderers. New nodes stay beside their neighbours
-  until **Re-run layout**. In WebGL mode, time-slider diffs tint added and removed nodes
-  instead of fading, validation badges are non-interactive, parallel predicates collapse
-  to one selectable line, and self-loops are omitted. High-fan-out nodes (>25 edges per
-  predicate and direction) collapse into **N via predicate** group nodes whose panel pages
-  100 members at a time with name filtering and class splitting. The **Filters** panel
-  (`Shift+G`) toggles classes, edge types, minimum degree, leaf hiding, community hiding,
-  and draw budgets locally without server round-trips. Retaining the explored graph in
-  page memory buys instant filter updates while bounding frame cost to the draw budget
-  ([measurements](../benchmarks/web-ui-scale/RESULTS.md)).
-* **Paths, lenses, and algorithms.** The **Paths** panel (`Shift+P`) finds one shortest,
-  all shortest, or k shortest paths with length, direction, predicate, hub, and reifier
-  weight filters ([U09](../specs/U09-path-finder.md),
-  [USAGE.md](../USAGE.md#finding-paths-in-explore), [screenshot](../images/path-finder.png)).
-  The **Lenses** menu (`Shift+L`) maps node size, colour, and badges and dashed inferred
-  edges to interactive legends ([U10](../specs/U10-canvas-lenses.md),
-  [USAGE.md](../USAGE.md#lenses-on-the-graph), [screenshot](../images/explore-lenses.png)).
-  Algorithm lenses size nodes by PageRank, betweenness, BFS depth, k-core, or triangles
-  and colour by WCC, label propagation, Louvain, Leiden, or GraphRAG communities in the
-  background with progress and **Cancel** ([USAGE.md](../USAGE.md#algorithm-lenses),
-  [API.md](../API.md#view-only-runs), [screenshot](../images/explore-algo-lenses.png)).
-* **Inference explanations, facets, maps, embeddings, and validation.** Clicking a dashed
-  edge or pressing `W` opens the **Why?** derivation tree beside the graph, highlighting
-  premises with **Show on graph**, cycling up to five derivations with **Next**, and
-  noting stale inferences ([USAGE.md](../USAGE.md#why-is-this-inferred),
-  [derivation](../images/explore-why.png), [stale notice](../images/explore-why-stale.png)).
-  **Facets** (`Shift+F`) count numeric ranges, years, or the top 12 values in Explore and
-  `SELECT` results; brushing dims non-matching nodes, **Apply to query** writes a triple
-  and `FILTER`, and **Use in query** emits up to 1,000 selected entities in a `VALUES`
-  block ([U11](../specs/U11-linked-views.md#outcome),
-  [USAGE.md](../USAGE.md#facets-and-use-in-query), [API.md](../API.md#facets),
-  [screenshot](../images/explore-facets.png)). Explore's **Map** (`Shift+M`) and query
-  **Arcs** draw predicate-coloured great-circle arcs with merged markers, shared
-  selection, and accessible lists ([USAGE.md](../USAGE.md#arcs-on-the-map)).
-  `/ui/similar/map` projects vector indexes by PCA or force layout (sampling above 50,000
-  entities) with lasso selection into Explore or SPARQL, costing about 24 bytes of server
-  memory per entity across up to four cached projections capped at 1 GiB total
-  ([USAGE.md](../USAGE.md#the-embedding-map), [API.md](../API.md#embedding-map),
-  [screenshot](../images/embedding-map.png)). The validation overlay badges SHACL and ShEx
-  violations on drawn nodes, highlights offending triples, and previews dry-run updates
-  via **Suggest fix** ([USAGE.md](../USAGE.md#the-validation-overlay),
-  [U07](../specs/U07-data-quality-and-schema-diagram.md#outcome),
-  [screenshot](../images/validation-overlay.png)).
+Explore inspects an entity's properties, nearest vector neighbours, ranked `text:query` hits, and a Nearby map card, while the Similar page searches from an entity or pasted vector. The graph toolbar's **View** menu toggles literals and `rdf:type` edges.
+
+#### Overview, canvas rendering, and client filters
+
+Explore opens on a class-and-predicate overview rendered with sigma.js on WebGL and ForceAtlas2 in a web worker ([U06](../specs/U06-large-graph-rendering.md), [USAGE.md](../USAGE.md#the-explore-overview), [API.md](../API.md#graph-overview)). Opening a class loads its members or groups instances above 5,000 by community or highest-splitting property; **Group by** can display GraphRAG communities beside their reports ([screenshot](../images/explore-communities.png)). A list view (`L`) provides keyboard and screen-reader parity, and non-WebGL browsers fall back to Cytoscape.
+
+The canvas holds up to 100,000 nodes in memory under a 5,000-node draw budget, switching from Cytoscape to WebGL past 1,000 visible nodes and back below 700. Clicks, double-click expansion, context menus, derivation inspection, selection, lenses, and path overlays work in both renderers. High-fan-out nodes (>25 edges per predicate and direction) collapse into **N via predicate** group nodes paging 100 members at a time with filtering and class splitting. The **Filters** panel (`Shift+G`) filters classes, edge types, degree, leaves, communities, and draw budgets locally without server round-trips, trading page memory for instant filtering ([measurements](../benchmarks/web-ui-scale/RESULTS.md)). In WebGL mode, time-slider diffs tint nodes instead of fading, validation badges are non-interactive, parallel predicates collapse to one line, and self-loops are omitted.
+
+#### Paths, lenses, explanations, facets, maps, and embeddings
+
+| Panel or overlay | Shortcut and behaviour | Reference |
+|---|---|---|
+| Paths | `Shift+P` finds one, all, or k shortest paths with length, direction, predicate, hub, and reifier-weight filters ([screenshot](../images/path-finder.png)). | [U09](../specs/U09-path-finder.md), [USAGE.md](../USAGE.md#finding-paths-in-explore) |
+| Canvas and algorithm lenses | `Shift+L` maps size, colour, badges, and dashed inferred edges ([lenses](../images/explore-lenses.png)). Algorithm lenses compute PageRank, betweenness, BFS depth, k-core, triangles, WCC, label propagation, Louvain, Leiden, or GraphRAG communities in the background with **Cancel** ([screenshot](../images/explore-algo-lenses.png)). | [U10](../specs/U10-canvas-lenses.md), [USAGE.md](../USAGE.md#algorithm-lenses), [API.md](../API.md#view-only-runs) |
+| Why? derivations | Clicking a dashed edge or pressing `W` opens the derivation tree, highlights premises via **Show on graph**, cycles up to five derivations, and flags stale inferences ([derivation](../images/explore-why.png), [stale notice](../images/explore-why-stale.png)). | [USAGE.md](../USAGE.md#why-is-this-inferred) |
+| Facets and Use in query | `Shift+F` counts ranges, years, or top 12 values in Explore and `SELECT` results; brushing dims non-matches, **Apply to query** writes a triple and `FILTER`, and **Use in query** emits up to 1,000 entities in `VALUES` ([screenshot](../images/explore-facets.png)). | [U11](../specs/U11-linked-views.md#outcome), [USAGE.md](../USAGE.md#facets-and-use-in-query), [API.md](../API.md#facets) |
+| Arcs and embedding map | `Shift+M` draws predicate-coloured great-circle arcs ([USAGE.md](../USAGE.md#arcs-on-the-map)). `/ui/similar/map` projects vector indexes via PCA or force layout (sampling above 50,000 entities; ~24 bytes/entity, up to four cached projections capped at 1 GiB) with lasso selection ([screenshot](../images/embedding-map.png)). | [USAGE.md](../USAGE.md#the-embedding-map), [API.md](../API.md#embedding-map) |
+| Validation overlay | Badges SHACL and ShEx violations on drawn nodes, highlights offending triples, and previews dry-run updates via **Suggest fix** ([screenshot](../images/validation-overlay.png)). | [U07](../specs/U07-data-quality-and-schema-diagram.md#outcome), [USAGE.md](../USAGE.md#the-validation-overlay) |
 
 ### Maps
 
-* Results containing geometry literals open a Map tab with per-row popups. The browser
-  decodes CRS84, EPSG:4326, and Web Mercator directly, and converts other CRSs through
-  `POST /$/geo/convert`.
-* The dataset page's Spatial index panel reports index status, CRSs, and memory use,
-  configures or rebuilds the index, and renders indexed geometries in view.
-* Maps use MapLibre GL JS over a bundled Natural Earth basemap with no external network
-  requests unless `serve --map-style-url URL` specifies a custom MapLibre style.
+Results containing geometry literals open a Map tab with per-row popups, decoding CRS84, EPSG:4326, and Web Mercator in the browser and converting other CRSs via `POST /$/geo/convert`. The dataset Spatial index panel reports status, CRSs, and memory use, configures or rebuilds the index, and renders indexed geometries in view. Maps render through MapLibre GL JS over a bundled Natural Earth basemap with zero external network requests unless `serve --map-style-url URL` overrides the style.
 
 ### History and time travel
 
-* The UI exposes commit history, write receipts, per-commit diffs, named snapshots, and
-  point-in-time query results.
-* A time slider moves query results, entity properties, the Explore graph, the schema tab,
-  and the Memory tab across retained commits, compares two commits or branch heads, plays
-  through history, and follows new commits ([USAGE.md](../USAGE.md#the-time-slider)).
-* Commit diffs render as graphs (grouped by class for large changes) and play back as
-  commit-by-commit time-lapses ([USAGE.md](../USAGE.md#commit-diffs-on-the-graph),
-  [diff graph](../images/diff-graph.png), [time-lapse](../images/diff-lapse.png)).
-* The History panel draws every branch in a commit graph, while the Branches panel and
-  merge page manage branching and conflict-checked merges.
+The UI surfaces commit history, write receipts, per-commit diffs, named snapshots, and point-in-time reads. A time slider moves query results, entity properties, Explore, Schema, and Memory across retained commits, compares two commits or branch heads, plays through history, and follows new commits ([USAGE.md](../USAGE.md#the-time-slider)). Commit diffs render as graphs (grouped by class on large commits) and play back as time-lapses ([USAGE.md](../USAGE.md#commit-diffs-on-the-graph), [diff graph](../images/diff-graph.png), [time-lapse](../images/diff-lapse.png)). The History panel plots all branches as a commit graph alongside conflict-checked branching and merge previews.
 
 ### Datasets, validation and editing
 
-* **Dataset administration.** The dataset page manages full-text, vector (with recall
-  checks), and spatial indexes, uploads documents for ingestion, edits settings with
-  field-source indicators, and displays quotas and compaction state.
-* **Schema browser and validation.** The schema browser reads `/$/schema` with graph
-  selection, an inference toggle, observed counts beside SHACL constraints, class
-  profiles, **Compare** schema diffs, and **Draft shapes** to install generated SHACL or
-  ShEx shapes as a `warn` guard. The Validate panel runs SHACL (Turtle or SHACLC) and ShEx
-  with shape maps, exports ShapeMap JSON, and configures write-time guards while showing
-  recent rejections.
-* **SHACL-generated editing forms.** Forms open from Explore's **Edit** button or
-  `/datasets/{name}/edit?iri=…` ([U02](../specs/U02-shape-driven-forms/SPEC.md#outcome),
-  [USAGE.md](../USAGE.md#editing-forms), [API.md](../API.md#editing-forms),
-  [screenshot](../images/forms.png)). Fields merge all applying shapes using `sh:group`,
-  `sh:order`, `sh:name`, and known DASH widgets. Validation runs live in the browser and
-  on the server, **Preview** runs a dry run, and **Save** writes one commit to `main` or
-  to a session branch when `main` is protected, surfacing concurrent-edit conflicts.
-  Validation follows shape dependencies beyond a fixed graph radius, refuses incomplete
-  discovery, and invalidates prior browser approval on a failed recheck. Blank-node
-  `sh:node` fields become nested forms, SHACL 1.2 lists become ordered editors, and
-  `sh:or`/`sh:xone` value shapes offer per-value selectors
-  ([nested forms](../images/forms-nested.png), [lists](../images/forms-list.png)).
-  `Dataset::forms()` and Python's `Dataset.forms` expose the same model.
-* **Agent memory and GraphRAG communities.** A resource's Memory tab renders one card per
-  predicate with review status, confidence, agent, source, quote, conflict flags, and a
-  newest-first timeline of superseded or retracted values
-  ([screenshot](../images/memory-facts.png)). The Memory page summarizes counts, agents,
-  sources, activity, review branches, search recall ([screenshot](../images/memory.png)),
-  and an Inbox tab with **Accept all that pass**, **Promote selected**, and **Reject
-  selected**. The dataset Communities tab renders the GraphRAG hierarchy as a tree or a
-  member-sized treemap tinted by report status
-  ([screenshot](../images/communities-map.png)).
-* **Server page and Models configuration.** The server page reports readiness, requests,
-  caches, backups, and runtime model settings
-  ([USAGE.md](../USAGE.md#changing-models-and-keys-at-runtime),
-  [form](../images/models-settings.png), [errors](../images/models-settings-errors.png)).
-  The Models form is generated from the OpenAPI `ModelsSettings` schema with typed bounds,
-  reorderable model allowlists, per-model option cards, role lists, inline validation, and
-  a synchronized JSON editor under **Advanced**.
+| Area | Capabilities | Reference |
+|---|---|---|
+| Dataset administration | Manages full-text, vector (with recall checks), and spatial indexes, document uploads, settings with field-source indicators, quotas, and compaction state. | [USAGE.md](../USAGE.md) |
+| Schema and validation | Reads `/$/schema` with graph selection, inference toggle, observed counts beside SHACL constraints, **Compare** diffs, and **Draft shapes**. The Validate panel runs SHACL and ShEx with shape maps and write guards. | [API.md](../API.md) |
+| SHACL editing forms | Opens from Explore's **Edit** button or `/datasets/{name}/edit?iri=…`, merging shapes via `sh:group`, `sh:order`, `sh:name`, and DASH widgets with live client/server checks, **Preview**, and **Save** to `main` or a session branch ([screenshot](../images/forms.png)). Exposed in Rust (`Dataset::forms()`) and Python (`Dataset.forms`). | [U02](../specs/U02-shape-driven-forms/SPEC.md#outcome), [USAGE.md](../USAGE.md#editing-forms), [API.md](../API.md#editing-forms) |
+| Memory and GraphRAG UI | Resource Memory tabs pair predicate fact cards with a newest-first supersession timeline ([screenshot](../images/memory-facts.png)). The Memory page adds counts, search recall ([screenshot](../images/memory.png)), and batch Inbox controls; the Communities tab draws GraphRAG hierarchies as a tree or treemap ([screenshot](../images/communities-map.png)). | [AI guide](../ai/README.md#agent-memory) |
+| Server and Models page | Displays readiness, requests, caches, backups, and OpenAPI-generated `ModelsSettings` forms with reorderable allowlists, per-model cards, inline validation, and an **Advanced** JSON editor ([form](../images/models-settings.png), [errors](../images/models-settings-errors.png)). | [USAGE.md](../USAGE.md#changing-models-and-keys-at-runtime) |
+
+Form validation follows shape dependencies past a fixed graph radius, refuses incomplete discovery, and invalidates prior browser approval if a recheck fails. Blank-node `sh:node` fields render nested forms, SHACL 1.2 lists render ordered editors, and `sh:or`/`sh:xone` offer per-value selectors ([nested forms](../images/forms-nested.png), [lists](../images/forms-list.png)).
 
 ### Nested forms, lists and alternatives
 
-A property shape with `sh:node` renders each blank-node value as a nested form built from
-every reaching `sh:node` declaration. The nested model tracks each child's RDF identity,
-visible parent edges, and value graphs, showing shared children once and referencing
-cycles in place. **Add** initializes a child from its shape template, and removing a child
-deletes its edge plus any unreferenced visible triples beneath it. One save commits
-changes across the root resource and all nested children under the writer lock, reporting
-a parent-field conflict if another writer removed a child concurrently.
+A property shape with `sh:node` renders each blank-node value as a nested form across every reaching `sh:node` declaration, showing shared children once and referencing cycles in place. **Add** initializes children from templates, removing a child deletes its edge and unreferenced visible triples beneath it, and one save commits root and nested changes atomically under the writer lock while reporting concurrent parent-field conflicts.
 
-SHACL 1.2 list fields edit `rdf:List` entries in order with move, add, and remove controls
-and live checks for `sh:minListLength`, `sh:maxListLength`, `sh:uniqueMembers`, and member
-shapes, replacing the stored list on save. Fields whose `sh:or` or `sh:xone` lists
-path-free value shapes provide a **Kind of** selector per value and flag values matching
-none (or more than one for `sh:xone`).
+SHACL 1.2 list fields edit `rdf:List` entries in order with live checks for `sh:minListLength`, `sh:maxListLength`, `sh:uniqueMembers`, and member shapes. Path-free `sh:or` and `sh:xone` value shapes offer a **Kind of** selector per value and flag unmatched or ambiguous values.
 
 ![A SKOS concept's form with its stored SKOS-XL label edited and a new label added as nested forms](../images/forms-nested.png)
 
 ![A SKOS collection's form with a member chosen among the sh:or alternatives and the ordered member list after a move](../images/forms-list.png)
 
-Rust exposes this model via `dataset.forms().nested_model(&request, &options)`, returning
-the root form, `nested_nodes` pool, and `templates`; HTTP accepts `nested=true` on reads
-and `nested` entries on checks and saves, and Python accepts `nested=True`. A single
-request admits at most 64 nested identities, 512 generated field views, 512 parent
-anchors, and 16 discovery levels. Exceeding the shared preparation allowance falls back to
-the flat model with nested values read-only. Complex nested paths, visible blank-named
-graph contexts, and matching composite range bounds are also refused pending controlled
-admission. The allowance bounds adapter preparation and retention, while physical reader
-and mask admission are tracked in [roadmap item 395](../ROADMAP.md) (see the
-[unit calculation](../specs/U02-shape-driven-forms/SPEC.md#231-nested-read-models-in-the-rust-library)).
+Rust exposes nested forms via `dataset.forms().nested_model(&request, &options)`, HTTP accepts `nested=true` on reads and `nested` entries on checks and saves, and Python accepts `nested=True`. One request admits at most 64 nested identities, 512 generated field views, 512 parent anchors, and 16 discovery levels, falling back to a flat model with read-only nested values if the preparation allowance is exceeded. Complex nested paths, visible blank-named graph contexts, and matching composite range bounds remain refused pending controlled admission; physical reader and mask admission are tracked in [roadmap item 395](../ROADMAP.md) ([unit calculation](../specs/U02-shape-driven-forms/SPEC.md#231-nested-read-models-in-the-rust-library)).
 
 ### Browse and the Workbench
 
-Reading and authoring live in separate spaces. **Browse** provides a read-focused page per
-term (with optional in-place edit mode), while **Workbench** hosts tree-and-frame editors
-for ontologies, thesauri, and SHACL shapes. Browse term pages link to **Open in Ontology**
-or **Open in Thesaurus** with the selected IRI revealed in the tree, and editor panels
-link back via **Open page**. The command palette and Explore's details panel link to both.
+Reading and authoring live in distinct spaces. **Browse** gives each term a read-focused reference page with optional in-place editing, while **Workbench** hosts tree-and-frame editors for ontologies, thesauri, and SHACL shapes. Links cross-navigate between Browse and Workbench with the selected IRI revealed, and read-only callers can open Workbench trees, DL Query, headers, history, and validation with editing controls hidden.
 
-URL query parameters capture every active tab and control via `ui/src/lib/routes.ts`, so
-shared links, reloads, and browser history preserve exact state.
+URL query parameters capture every active tab and control via `ui/src/lib/routes.ts` so reloads, shared links, and browser history preserve exact state.
 
 | Address | View |
 |---|---|
@@ -404,364 +223,92 @@ shared links, reloads, and browser history preserve exact state.
 | `/ui/similar?ds=NAME` and `/ui/similar/map?ds=NAME` | Similar Search and Embedding Map pages. |
 | `/ui/admin/server`, `/ui/admin/backups`, and `/ui/admin/tokens` | Admin pages. `tab=repositories`, `policies`, or `activity` selects a Backups tab. |
 
-Callers with read-only access can still follow links into Workbench; editing controls are
-hidden while trees, DL Query, headers, history, and validation remain readable.
-
-Both editor trees virtualize rendered rows and maintain full-tree keyboard navigation
-(Arrow keys, Home, End, Page Up/Down, type-ahead, and Enter) as a single tab stop with
-ARIA level and position metadata. Indentation is 14 px per level for the first four levels
-and 6 px below that, with guide lines, sticky ancestor headers while scrolling, and a
-breadcrumb above the entity panel. Levels exceeding 1,000 children paginate with a **Show
-more** row. Virtualization keeps DOM size constant across ontologies with millions of
-classes at the memory cost of tracking open node IDs.
-
-Edit previews and history tabs share one change-set layout: each subject block is titled
-by its `rdfs:label`, `skos:prefLabel`, or `sh:name`, with signed property/value lines and
-an **N-Quads** tab for raw lines.
+Both editor trees virtualize rows with full-tree keyboard navigation (Arrow keys, Home, End, Page Up/Down, type-ahead, Enter) as one ARIA tab stop, indenting 14 px for the first four levels and 6 px below with sticky ancestor headers, breadcrumbs, and **Show more** pagination past 1,000 children. Virtualization holds DOM size constant on million-class ontologies at the memory cost of tracking open node IDs. Edit previews and history tabs share one subject-grouped change-set view with an **N-Quads** tab.
 
 ### Rendering preferences
 
-The top bar's **Rendering preferences** button (and the phone drawer) selects **Label**,
-**Prefixed name**, or **Full IRI** across editors, Browse, and query results, plus a
-comma-separated language preference order. An empty language list uses browser languages;
-regional tags fall back to their primary language, then untagged values, English, any
-available language, a prefixed name, and finally the full IRI. Preferences persist in
-browser storage, and the thesaurus editor's **Label language** field can override the
-language order locally.
+The top bar's **Rendering preferences** button (and phone drawer) chooses **Label**, **Prefixed name**, or **Full IRI** across editors, Browse, and query results alongside a comma-separated language preference list. An empty list uses browser languages; regional tags fall back to primary language, untagged literals, English, any language, prefixed name, and full IRI. Preferences persist in browser storage, and the thesaurus editor's **Label language** overrides the order locally.
 
-Changing preferences keeps unsaved drafts and open concept-picker schemes intact, and a
-failed label refresh preserves current editor state. Query tables fetch labels in batches
-at the result's branch and commit, graph results use label literals present in their
-triples, and copying or navigation always preserves the underlying IRI.
+Preference changes preserve unsaved drafts and open pickers, failed label refreshes keep current state, query tables fetch labels in batches at the result's commit, and copying or navigation always preserves the underlying IRI.
 
 ### Visual SHACL shape editor
 
-**SHACL shapes** in the Workbench opens `/ui/workbench/shapes`
-([editor screenshot](../images/shape-editor.png)), also linked from the dataset Validate
-panel. Select a branch and shapes graph (leave empty for the stored default graph, even
-when queries use a union default graph; reserved default and union query selectors cannot
-be used as named authoring graphs).
+**SHACL shapes** (`/ui/workbench/shapes`, [editor screenshot](../images/shape-editor.png)) edits node and property shapes (including anonymous and nested shapes) on a selected branch and shapes graph (empty selects the stored default graph; reserved default/union query selectors are disallowed). Shared or recursive references display as link leaves up to 5,000 repeated leaves. Forms cover Core targets, implicit class targets, severity, deactivation, metadata, all SHACL Core constraints, the four SHACL 1.2 draft list constraints, logical constraints, and recursive paths while retaining custom severities, datatypes, language tags, and base direction.
 
-The shape tree covers node and property shapes, including anonymous and nested shapes,
-showing shared or recursive references as link leaves (displaying up to 5,000 repeated
-reference leaves and reporting omissions). Forms edit Core target predicates, implicit
-class targets, severity, deactivation, names, descriptions, messages, groups, order,
-default values, all SHACL Core constraints, the engine's four SHACL 1.2 draft list
-constraints, logical constraints, and recursive SHACL paths. Custom severities accept IRIs
-and literals retain datatype, language, and base direction.
+Local drafts keep up to 30 undo/redo states. **Preview commit** displays up to 50 changed triples ([screenshot](../images/shape-editor-preview.png)) and commits against the captured source UUID and commit precondition; **Undo commit** and **Redo commit** preserve stored blank-node identities, and protected branches offer **Start session**. Sample validation checks up to 100 explicit focus nodes or declared targets at the source commit with debouncing, cancellation, a 100-row cap, a 5 s server deadline, and a 10 s client deadline.
 
-Apply field or path edits to the local draft before switching shapes or previewing.
-**Undo draft** and **Redo draft** keep up to 30 local states. **Preview commit** displays
-the exact RDF additions and removals (up to 50 changed triples shown in the preview,
-[screenshot](../images/shape-editor-preview.png)) and commits using the captured source
-UUID, commit, and precondition, preserving the draft if another writer committed first.
-**Undo commit** and **Redo commit** revert commits on the branch while preserving stored
-blank-node identities. Protected branches offer **Start session**, and every request
-enforces the caller's graph, endpoint, and write grants.
-
-Sample validation checks up to 100 explicit focus nodes or all declared targets in a
-sample graph against the draft at its source commit (including literal targets), with
-debouncing, cancellation, a 100-row cap, a 5 s server deadline, and a 10 s client
-deadline. Conforming samples do not guarantee whole-dataset conformance, and a sample
-report must match the captured source UUID and commit before displaying.
-
-The editor reads complete graphs of at most 5,000 triples, caps decoded responses at 2 MiB
-before JSON parsing, and refuses incomplete, oversized, or triple-filtered views. Paths
-nest up to 64 levels and expand shared operands up to 1,000 steps. Unrecognized RDF stays
-intact under **Additional RDF** and **View Turtle**, while malformed paths or lists
-require explicit replacement. **Use in text validator** copies Turtle into the dataset's
-text validator draft; installing a write-time guard stays a separate action on the dataset
-page.
+The editor caps complete graphs at 5,000 triples and decoded responses at 2 MiB, refuses incomplete, oversized, or triple-filtered views, nests paths up to 64 levels (1,000 expanded steps), keeps unrecognized RDF under **Additional RDF** and **View Turtle**, and copies Turtle to the dataset validator via **Use in text validator** without altering active write guards.
 
 ### Ontology editor
 
-The **Ontology** editor (`/ui/workbench/ontology`) browses and edits the OWL ontology of a
-graph and its imports ([U12](../specs/U12-ontology-workbench/SPEC.md#outcome),
-[reasoning guide](../reasoning/README.md#owl-2-ontologies),
-[screenshot](../images/ontology-editor.png)). Trees of classes, object, data, and
-annotation properties, and individuals sit beside the selected entity's frame, whose add
-fields accept Manchester syntax (with name/label completion and inline parse underlines)
-or functional-style syntax. Tabs cover **Tree**, **DL Query**, **Header**, **History**,
-**Discussions**, **Bulk edits**, **Patterns**, and **Imports**, with a tree kind selector and a
-frame/usage/history/discussion segmented control on the entity panel.
+The **Ontology** editor (`/ui/workbench/ontology`) browses and edits OWL ontologies across classes, properties, and individuals ([U12](../specs/U12-ontology-workbench/SPEC.md#outcome), [reasoning guide](../reasoning/README.md#owl-2-ontologies), [screenshot](../images/ontology-editor.png)). Entity add fields accept Manchester syntax (with completion and parse underlines) or functional-style syntax. Tabs span **Tree**, **DL Query**, **Header**, **History**, **Discussions**, **Bulk edits**, **Patterns**, and **Imports**, paired with a frame, usage, history, and discussion control on the entity panel.
 
-* **Incremental loading and individuals.** Opening the editor loads only the ontology
-  header summary, declared entity counts, and top tree level without mapping all axioms.
-  Full axiom counts and diagnostics load on demand in the Header tab or via **Count the
-  axioms**. Pickers preload kinds up to 5,000 entities and fall back to server entity
-  search above that. The Individuals tree groups named individuals by asserted type (100
-  members per page, plus an Untyped bucket; anonymous individuals are excluded;
-  [screenshot](../images/ontology-individuals.png)). The Individuals filter searches at
-  the current branch head and checks memberships at the displayed commit; historical name
-  search is tracked in roadmap item 658. Python (`Dataset.ontology.individuals`), Node.js,
-  and the JVM (`SparklesOnt.individuals`) expose the same paged API. Paged responses do
-  not yet bound server scan work, as bucket discovery and typed pages scan the authorized
-  graph scope (tracked in roadmap items 736 and 749). Individual reads reject entities
-  with more than 1,000 named types and refuse more than 100,000 type buckets rather than
-  returning truncated data.
-* **Ontology metrics.** Both the Header view and the Browse landing page include an
-  on-demand **Ontology metrics** panel ([screenshot](../images/ontology-metrics.png)).
-  **Read metrics** counts mapped axioms and distinct signature entities, streams instance
-  assertions, checks all four OWL 2 profiles (listing up to 100 violations per profile),
-  and reports a conservative containing DL expressivity label (from EL through SROIQ(D)).
-  Header metrics include dataset-local imports, while Browse metrics cover the selected
-  graph without imports. Metrics refuse more than one million mapped axioms, assertion
-  triples, or signature entities and report limits or deadlines as errors rather than
-  partial counts.
-* **DL Query and inferred trees.** **DL Query** evaluates a Manchester class expression
-  for equivalent, super, sub, and instance answers, labelling whether OWL 2 EL
-  classification or OWL 2 RL rules answered and listing axioms outside the profile
-  ([screenshot](../images/ontology-dl-query.png)). **Inferred** shows the kept class
-  hierarchy beside the asserted tree with its tier and outcome
-  ([screenshot](../images/ontology-inferred.png)), while **Classify tree** explicitly
-  computes a full taxonomy through bounded POST pages.
-* **Previews, sessions, and real-time co-editing.** Every edit, undo, and redo runs a
-  dry-run preview pinned to the displayed commit
-  ([screenshot](../images/ontology-preview.png)), either on the active branch or on a
-  session branch created via **Start session**. Bulk, tree, header, Browse, Thesaurus,
-  and Shapes previews keep strict `If-Match` preconditions so a concurrent commit refuses
-  the write with `412`. Entity frame edits in the Ontology Workbench opt into concurrent
-  axiom-level merge (`merge: true`, `ifHead`) against the frame's base commit. Active
-  co-editors on the open entity appear as presence badges showing viewing or editing mode
-  through `/$/ontology/{ds}/coedit/presence` and `/$/ontology/{ds}/coedit/stream`, which
-  isolate rooms by branch and graph and recompute deltas under restricted views.
-  Non-conflicting remote updates merge into the open frame while preserving unsaved
-  drafts. When a remote commit changes or removes an axiom being edited, or when a preview
-  or commit returns `409 coedit-conflict`, the editor offers to keep and review the edit on
-  the latest commit or discard and reload. Live co-editing deltas cover the Workbench axiom
-  and entity-removal routes, while other writes reach open pages through the commit feed;
-  store-wide delta broadcasts are tracked in roadmap item 1630, and query-pool memory
-  charging for historical delta recomputation is tracked in roadmap item 1631.
-* **Entity history.** The entity frame's **History** view pages commits touching triples
-  that name the entity (200 change-log entries per position per page,
-  [screenshot](../images/entity-history.png)), expands each commit via
-  `GET /$/ontology/{ds}/diff?entity=`, and lets callers with full-branch write grants
-  preview and revert commits. Bulk-load commits and commits older than the change log
-  appear at the end, and commits touching only blank nodes of a restriction or annotated
-  axiom are omitted.
-* **Discussions.** The entity **Discussion** view and ontology **Discussions** tab store
-  WebProtégé-style comment threads with `@name` mentions and resolve/reopen actions
-  ([screenshot](../images/ontology-discussions.png), reading up to 1,000 comments and
-  replies per view). Threads are stored as W3C Web Annotation RDF (`oa:Annotation`,
-  `oa:TextualBody`, `dcterms:creator`, `schema:mentions`) in a sibling named graph
-  (`urn:x-sparkles:discussions:<graph-iri>` or `urn:x-sparkles:discussions:default`) so
-  they stay out of ontology frames and trees while participating in ordinary branch
-  commits and access grants. An optional unversioned discussion store is tracked in
-  roadmap item 769.
-* **Watches.** The entity frame's **Watch** button watches an entity or its asserted
-  subtree (`rdfs:subClassOf`, `rdfs:subPropertyOf`, `skos:broader`, `skos:narrower`) with
-  optional depth limits ([screenshot](../images/watches.png)). The **Watches** page lists
-  matched commits, supports **Mark read** and **Remove**, and updates the top-bar unread
-  badge at most once per minute. Anonymous and static-token callers cannot watch. When an
-  administrator marks an email [notification](../operations/README.md#operations) channel
-  with `watchers`, matches batch every five minutes and mail the owner's verified address
-  after re-checking current access grants. See [API: Watches](../API.md#watches).
-* **Change requests.** The Workbench's **Change requests** page lists a dataset's
-  governed vocabularies with the caller's roles and its change requests by state. An
-  editor opens a request from a source branch, and the open request shows its history,
-  its approvals at the source's head and the actions the caller's roles allow, which are
-  **Comment**, **Approve**, **Ask for changes**, **Merge**, **Withdraw** and **Reject**. The
-  server decides each action, so a refusal shows as a message. Requests are reviewed by
-  their history and approvals, and the branch diff shows their changes. See
-  [API: Change requests](../API.md#change-requests).
-* **Bulk edits.** The **Bulk edits** tab applies **Find and replace** (literal or regex
-  with language filters), **Set annotation**, **Remove annotation**, and **Move classes**
-  in a single previewed commit across up to 1,000 selected entities
-  ([screenshot](../images/ontology-bulk.png)). Operations refuse more than 1,000 changes,
-  graphs with more than 100,000 annotation assertions or `SubClassOf` axioms, moves
-  exceeding 10,000 changed axioms, empty-matching regexes, and cyclic class moves. Larger
-  ontology bulk edits are tracked in roadmap item 770.
-* **Patterns.** The **Patterns** tab generates OWL 2 axioms from uploaded or pasted CSV
-  and TSV spreadsheets through ROBOT-template column directives (`ID`, `LABEL`, `TYPE`,
-  `SC`, `EC`, `DC`, `SP`, `C`, `I`, `TI`, `A`, `SPLIT`, and axiom annotations) or DOSDP
-  and Cellfie style parameterized Manchester and functional-style axiom rules (`${col}`
-  placeholders and filters). Starter presets, live preview of new and existing axioms,
-  per-row validation diagnostics, dry-run triple diffs, and single-commit apply with
-  `If-Match` preconditions are built in, bounded to 2 MiB, 5,000 data rows, and 50,000
-  unique generated axioms. Readers and protected branches can preview without committing.
-* **Imports.** The **Imports** tab draws the `owl:imports` closure tree, marks cycles and
-  unreadable targets, and manages the dataset-wide import map
-  ([screenshot](../images/ontology-imports.png)). Imports resolve in order through the
-  import map, matching graph IRI, and matching resource-catalog namespace. Administrators
-  can load OASIS XML catalogs with local files or **Fetch into graph** / **Refresh** HTTP
-  imports through the server's outbound policy. The **Imported axioms** switch toggles
-  imported axioms across views while keeping edits targeted at the selected graph. Reads
-  never fetch over the network (tracked in roadmap item 559), and reasoning runs use their
-  own location mapping (tracked in roadmap item 772).
+#### Loading, individuals, metrics, and reasoning
+
+Opening the editor fetches only header summaries, entity counts, and top tree levels; full axiom counts load on demand. Pickers preload up to 5,000 entities before switching to server search. The Individuals tree groups named individuals by asserted type (100 per page plus Untyped; anonymous individuals excluded; [screenshot](../images/ontology-individuals.png)), rejects entities with over 1,000 named types or 100,000 buckets, and mirrors Python (`Dataset.ontology.individuals`), Node.js, and JVM (`SparklesOnt.individuals`). Historical name search is tracked in item 658 and server scan bounds in items 736 and 749.
+
+On-demand **Ontology metrics** ([screenshot](../images/ontology-metrics.png)) in Header (with local imports) and Browse (single graph) count mapped axioms and signature entities, stream assertions, check all four OWL 2 profiles (up to 100 violations each), and report conservative DL expressivity up to SROIQ(D), refusing graphs above one million axioms, assertions, or entities. **DL Query** evaluates Manchester class expressions and labels whether OWL 2 EL classification or OWL 2 RL rules answered ([screenshot](../images/ontology-dl-query.png)). **Inferred** shows kept class hierarchies beside asserted trees ([screenshot](../images/ontology-inferred.png)), while **Classify tree** computes a full taxonomy through bounded POST pages.
+
+#### Collaboration, governance, bulk edits, patterns, and imports
+
+| Workflow | Behaviour and bounds | Reference |
+|---|---|---|
+| Previews and co-editing | Every edit runs a dry-run preview ([screenshot](../images/ontology-preview.png)) on the active or session branch. Entity frame edits opt into axiom-level merge (`merge: true`, `ifHead`) with presence badges and live deltas via `/$/ontology/{ds}/coedit/presence` and `/coedit/stream`, prompting on `409 coedit-conflict`. Store-wide broadcasts and historical delta pool charging are items 1630 and 1631. | [API.md](../API.md#ontology) |
+| Entity history | Pages commits touching triples naming the entity (200 entries per position per page; [screenshot](../images/entity-history.png)), expands diffs via `GET /$/ontology/{ds}/diff?entity=`, and reverts commits for full-branch writers while placing bulk/old commits at the end. | [API.md](../API.md#ontology) |
+| Discussions | WebProtégé-style comment threads with `@name` mentions and resolve/reopen (up to 1,000 items; [screenshot](../images/ontology-discussions.png)), stored as W3C Web Annotation RDF in sibling named graphs (`urn:x-sparkles:discussions:<graph-iri>`). Optional unversioned storage is item 769. | [API.md](../API.md#ontology) |
+| Watches | Watches entities or asserted subtrees with depth limits ([screenshot](../images/watches.png)), updating unread badges at most once per minute (anonymous and static-token callers excluded) and batching verified email digests every five minutes via `watchers` [notification](../operations/README.md#operations) channels. | [API: Watches](../API.md#watches) |
+| Change requests | Lists governed vocabularies, caller roles, and branch change requests with server-enforced **Comment**, **Approve**, **Ask for changes**, **Merge**, **Withdraw**, and **Reject** actions alongside branch diffs. | [API: Change requests](../API.md#change-requests) |
+| Bulk edits | Single-commit **Find and replace**, **Set annotation**, **Remove annotation**, and **Move classes** across up to 1,000 entities ([screenshot](../images/ontology-bulk.png)), refusing >1,000 changes, graphs over 100,000 axioms, >10,000 moved axioms, empty regexes, and cycles (larger edits are item 770). | [API.md](../API.md#ontology) |
+| Patterns | Generates OWL 2 axioms from CSV/TSV via ROBOT-template columns or DOSDP/Cellfie `${col}` Manchester and functional rules, bounded to 2 MiB, 5,000 rows, and 50,000 axioms with dry-run diffs. | [API.md](../API.md#ontology) |
+| Imports | Draws the `owl:imports` closure tree ([screenshot](../images/ontology-imports.png)), resolves via import map, graph IRI, and resource catalog, loads OASIS XML catalogs, and fetches HTTP imports via outbound policy while keeping reads offline (items 559 and 772). | [API.md](../API.md#ontology) |
 
 ### Ontology browser
 
-The **Browse** page (`/ui/browse`) provides OLS- and Ontobee-style reference pages for
-ontologies and SKOS thesauri ([U12](../specs/U12-ontology-workbench/SPEC.md#ontology-browser),
-[screenshot](../images/browse-term.png)). `/ui/browse?ds=NAME` opens the ontology landing
-page, `&iri=IRI` opens an entity, and `graph`, `branch`, and `at` select the view scope.
+The **Browse** page (`/ui/browse`) serves OLS- and Ontobee-style reference pages for ontologies and SKOS thesauri using the `hierarchy` and `term` routes of [API.md](../API.md#ontology) to keep page cost constant on large ontologies like GO and ChEBI ([U12](../specs/U12-ontology-workbench/SPEC.md#ontology-browser), [screenshot](../images/browse-term.png)). Components live in `ui/src/lib/components/browse`.
 
-An entity page opens with its label, short form, kind, formatted IRI (always copied in
-full), linked non-zero summary counts (parents, children, incoming links, synonyms, and
-other datasets), deprecation notice if present, and page-level actions (**Open in
-Explore**, **Open in Ontology** or **Open in Thesaurus**, **Ask about this**, and
-**Edit**, folding overflow into **More**). Below the header, the left column displays the
-term's sections and the right rail holds sticky **Metadata**, **Identifiers** (linking
-well-known databases such as Wikipedia, PubMed, and DOI without external lookups),
-serialization downloads (Turtle, RDF/XML, OWL functional syntax, JSON-LD), and
-**Hierarchy** cards.
+The landing page (`/ui/browse?ds=NAME`) displays ontology header metadata, a graph picker, full-width search with kind filters, top classes (`IAO_0000700` roots or parentless classes) with definitions and child counts, entity counts, and on-demand metrics ([screenshot](../images/browse-landing.png)). Term pages (`&iri=IRI`, with optional `graph`, `branch`, `at`) show label, short form, kind, formatted IRI (copied in full), non-zero summary counts, deprecation notice, and actions (**Open in Explore**, **Open in Ontology** or **Thesaurus**, **Ask about this**, **Edit**).
 
-One lead text displays directly beneath the counts (selecting the first definition by
-`obo:IAO_0000115` or `skos:definition`, then description, comment, scope note, or note),
-with a linked property chip on every value and datatype chips on typed literals. Remaining
-texts sit in independent closed disclosures (such as other languages, comments, and
-notes), all opened automatically in edit mode. Subsequent sections cover **Logical
-definition**, **Synonyms** (or SKOS **Labels** with an opt-in Hidden toggle), **Axioms**
-in linked Manchester syntax with **Copy**, **See also**, **Mappings**, **What links
-here**, **In other datasets** (checking up to 20 readable datasets on the server),
-**Similar terms** (from the first ready vector index), and **All other statements**.
+Below the header, the main column presents one lead definition (`obo:IAO_0000115`, `skos:definition`, description, comment, scope note, or note) with property and datatype chips, closed disclosures for secondary texts, **Logical definition**, **Synonyms** or SKOS **Labels**, linked Manchester **Axioms**, **See also**, **Mappings**, **What links here**, **In other datasets** (up to 20 readable datasets), **Similar terms**, and **All other statements**. The sticky right rail holds **Metadata**, **Identifiers** (linking Wikipedia, PubMed, DOI locally), serialization downloads (Turtle, RDF/XML, OWL functional syntax, JSON-LD), and the **Hierarchy** card toggling between **Tree** and local **Graph** (stacking below 1,100 px and opening on demand on phones; [screenshot](../images/browse-phone.png)).
 
-Named-class frames read direct parents and equivalences from the kept entity report at
-the displayed branch and commit. **Kept taxonomy axioms** pages through the emitted
-axioms that mention the selected IRI under the same result pin. The frame reports
-unavailability, staleness and the outcome of a matching result. **Classify** requests one
-bounded frame projection, and **Read fresh materialized axioms** reads an existing
-materialization at the displayed scope. Property and individual pages report the kept
-classification's coverage and read their frames and hierarchies from matching fresh
-RDFS or OWL RL producers. They use exact revision pins and inferred badges, and count
-universal entailments such as `owl:Thing`.
-The [materialized property view](../images/ontology-materialized-properties.png) and
-[individual page](../images/browse-materialized-individual.png) show these sources.
-Disabled change logs or
-reverted inputs refuse stale reads conservatively.
+#### Kept classification, materialized frames, and in-place editing
 
-The **Hierarchy** card toggles between a scrollable **Tree** view (lineage, direct
-parents, children with counts, and collapsed siblings) and a local **Graph** preview with
-an **Expand** dialog. On viewports below 1,100 px the layout stacks into one column; on
-phones the Hierarchy card opens on demand ([screenshot](../images/browse-phone.png)).
+Named-class frames read direct parents and equivalences from the kept entity report at the active branch and commit, paging **Kept taxonomy axioms** under the same pin while reporting unavailability, staleness, or outcome; **Classify** requests a bounded projection and **Read fresh materialized axioms** reads an existing materialization. Property and individual pages report kept coverage and read frames and hierarchies from fresh RDFS or OWL RL producers with exact revision pins, inferred badges, and universal entailments like `owl:Thing`, refusing stale reads conservatively when change logs are disabled or inputs revert ([materialized property view](../images/ontology-materialized-properties.png), [individual page](../images/browse-materialized-individual.png)).
 
-* **In-place edit mode.** Writers can press **Edit**, `E`, or **Edit this page** in the
-  command palette to edit definitions, synonyms, annotations, parents, Manchester axioms,
-  and SKOS labels or links directly on the term page
-  ([screenshot](../images/browse-edit.png)). An edit bar shows the target branch,
-  **Undo**, **Redo**, **Start session**, a Workbench link, and **Done**. Every save runs a
-  dry-run preview against the displayed commit ([screenshot](../images/browse-edit-preview.png)),
-  preserving axiom annotations, sharing undo/redo history with the Workbench editors, and
-  disabling edits on protected branches until **Start session** is clicked. Shortcuts
-  include `Mod+S` to preview, `Esc` to exit, and `S`, `P`, and `A` to focus add rows. On
-  phones, the edit bar docks at the bottom ([screenshot](../images/browse-edit-phone.png)).
-* **Landing page and routes.** The landing page shows ontology header metadata, a graph
-  picker, full-width search with kind filters, top classes (`IAO_0000700` roots or
-  parentless classes) with definitions and child counts, entity counts, and on-demand
-  metrics ([screenshot](../images/browse-landing.png)). Browse reads the `hierarchy` and
-  `term` routes of the [API reference](../API.md#ontology), keeping page cost constant on
-  large ontologies such as GO or ChEBI. Its components live in
-  `ui/src/lib/components/browse`.
+Writers toggle in-place edit mode with **Edit** or `E` to update definitions, synonyms, annotations, parents, Manchester axioms, and SKOS labels/links directly on the term page ([screenshot](../images/browse-edit.png), [phone](../images/browse-edit-phone.png)). The edit bar displays target branch, **Undo**, **Redo**, **Start session**, and **Done**, shares undo/redo history with Workbench, previews dry-run triple diffs (`Mod+S`, `Esc` to exit, `S`/`P`/`A` for add rows; [screenshot](../images/browse-edit-preview.png)), preserves axiom annotations, and locks protected branches until a session starts.
 
 ### Thesaurus editor
 
-The **Thesaurus** editor (`/ui/workbench/thesaurus`) edits SKOS concept schemes, concepts,
-collections, and SKOS-XL labels within a graph
-([U12](../specs/U12-ontology-workbench/SPEC.md#thesaurus-editor),
-[screenshot](../images/thesaurus-editor.png)). The concept tree starts at top concepts and
-expands `skos:broader` and `skos:narrower` one level at a time, flagging polyhierarchical
-concepts with broader counts and marking unlinked non-top concepts. Search matches
-preferred, alternative, and hidden labels (including SKOS-XL) in any or one language, and
-the tree supports a per-page label language override. Tabs cover **Tree**, **History**,
-and **Validation**, with a tree toggle between concepts and collections.
+The **Thesaurus** editor (`/ui/workbench/thesaurus`) manages SKOS concept schemes, concepts, collections, and SKOS-XL labels ([U12](../specs/U12-ontology-workbench/SPEC.md#thesaurus-editor), [screenshot](../images/thesaurus-editor.png)). The tree expands `skos:broader` and `skos:narrower` lazily from top concepts, badging polyhierarchical concepts and unlinked non-top concepts, with multilingual label search across preferred, alternative, and hidden labels (including SKOS-XL), a local language override, and tabs for **Tree**, **History**, and **Validation**.
 
-Dragging a concept onto another moves it (holding `Ctrl` or `Alt` adds a broader parent
-without removing the old one), previewing both hierarchy directions as one commit
-([screenshot](../images/thesaurus-move.png)) and refusing cycles. Dropping onto the top
-zone promotes the concept to a top concept.
+Dragging a concept onto another moves it (holding `Ctrl` or `Alt` adds a broader parent), previewing both directions as one commit ([screenshot](../images/thesaurus-move.png)) and refusing cycles; dropping onto the top zone promotes it to a top concept. The resource panel switches between **Labels** (with SKOS-XL conversion and clash detection), **Relations** (repairing one-way links and cross-dataset mappings), **Members** (`skos:memberList` via [editing forms](#nested-forms-lists-and-alternatives)), and **Notes**. **Validation** runs built-in SKOS Reference SHACL shapes ([screenshot](../images/thesaurus-checks.png), [API reference](../API.md#skos-shapes)) and can install them as the write guard.
 
-The resource panel switches between **Labels** (preferred, alternative, and hidden labels
-by language, SKOS-XL conversion, and clash detection), **Relations** (broader, narrower,
-related, and cross-scheme/cross-dataset mappings, flagging and repairing one-way links),
-**Members** (ordered `skos:memberList` editing via
-[editing forms](#nested-forms-lists-and-alternatives)), and **Notes** (built-in SKOS
-shapes). **Validation** runs the built-in SKOS Reference integrity shapes
-([screenshot](../images/thesaurus-checks.png), [API reference](../API.md#skos-shapes)) and
-lets administrators install them as the dataset's write guard.
-
-Tree, label, and link edits share the [ontology editor](#ontology-editor) session model:
-dry-run previews with `If-Match`, commit-reverting undo/redo, `skos.<user>.<date>` session
-branches, live reload on concurrent commits, and read-only mode on protected branches.
-Because notes and members use the general editing-forms path, they are editable only in
-single-graph datasets without partial-graph grants, and under authentication are read-only
-on non-main branches for non-administrators.
+Tree, label, and link edits share the [ontology editor](#ontology-editor) session model (`skos.<user>.<date>` branches, `If-Match` dry-run previews, commit-reverting undo/redo, live reload, protected-branch locks). Notes and members inherit the general editing-forms limits, staying editable only in single-graph datasets without partial-graph grants and read-only on non-main branches for non-administrators under auth.
 
 ## Known gaps
 
-These limits name the roadmap items that address them. Current priorities and dependencies
-are tracked in the [central roadmap](../ROADMAP.md).
+These limits name the roadmap items that address them. Current priorities and dependencies are tracked in the [central roadmap](../ROADMAP.md).
 
 ### Web UI
 
-* **Editing forms.** Forms edit predicate and inverse paths with literal and IRI values,
-  nested blank-node children, ordered lists, and value alternatives. Node-level `sh:or`
-  and `sh:xone` sub-forms (roadmap item 612), nested values over complex paths (item 613),
-  blank-named graph contexts in nested models (item 614), lists of blank nodes, and
-  ShEx-driven forms are not supported. Validation checks admit up to 500 additional
-  affected targets beyond directly touched resources and refuse incomplete discovery.
-  Graph-reading target filters and unsupported target-node expressions are refused before
-  evaluation (item 615), and property functions or indirect SPARQL query dependencies
-  refuse incomplete checks. Discovery bounds do not enforce a total SHACL heap limit;
-  controlled cold-reader admission is tracked in roadmap item 395.
-* **Pattern pane and live profiling.** The Pattern pane edits basic graph patterns,
-  filters, one level of `OPTIONAL`, simple paths, projections, and modifiers; `UNION`,
-  `GRAPH`, inline `VALUES`, `MINUS`, and `FILTER NOT EXISTS` remain locked text blocks,
-  waiting nodes do not survive reload, and the pane requires the browser formatter module
-  with no server fallback (roadmap item 101). Plan on pattern reflects completed or
-  explained plans rather than updating live while a query runs (roadmap item 27).
-* **Large-graph rendering.** Layouts run in the browser without server caching or binary
-  transfer, GPU frame-rate targets lack automated GPU-runner coverage, and the Explore
-  overview opens one path below one class at a time without named-graph grouping (roadmap
-  item 29).
-* **Linked views and embedding map.** The embedding map cannot colour by a kept Leiden
-  run, `Shift+M` does not open it, date facets group by whole years only, facets stack
-  below the graph on phones, Explore maps and facets read `main` only, and `VALUES` blocks
-  from **Use in query** remain locked on the Pattern canvas (roadmap item 140). Arc and
-  embedding-map frame rates have been measured only under software rendering (item 141),
-  and projections live in memory only and are unavailable to callers with partial access
-  (item 142).
-* **Validation overlay.** The overlay re-validates drawn nodes instead of reading recorded
-  guard results (roadmap item 120), cannot prove whether a previewed fix clears a result
-  under an incremental guard with other dataset violations (item 121), and is unavailable
-  to callers with partial-graph grants (item 75).
-* **Ontology editor and DL Query.** Classifier-backed property and individual entailments
-  depend on F24 and roadmap item 1380. IRI policy lives in browser storage per
-  dataset (item 610), and rename does not cover IRIs inside triple terms; triple-term
-  rename and an editable schema diagram are tracked in roadmap item 457. DL Query
-  instance answers reuse an eligible assertion-inclusive kept saturation. In automatic mode, queries outside
-  OWL 2 EL still copy the ontology into memory for RL rules, where class answers may be
-  incomplete (roadmap item 662).
-* The inferred named-class tree and named-class frames read the kept taxonomy.
-  Inferred object-property and data-property trees, individual listings, and property
-  and individual frames use materialized inference. Named-class frames display up to
-  1,000 rows per part, including emitted taxonomy axioms. Materialized sources report unknown
-  completeness and consistency. Explanation links wait for F24 justifications under
-  roadmap item 1381. The full **Classify tree** action uses explicit POST pages.
-* **Thesaurus editor.** The editor reads up to 2,000 narrower concepts per concept and
-  5,000 roots per scheme, and label search returns the first 100 substring matches
-  (roadmap item 638). Cross-dataset mappings display target IRIs and list only locally
-  stated mappings (item 639), `skosxl:labelRelation` links are not edited (item 640), and
-  installing SKOS rules as a write guard replaces the existing guard rather than composing
-  with it (item 641). Editing forms lack per-request graph and commit preconditions, so
-  notes and members forms stay read-only in multi-graph datasets and resources defined
-  only in named graphs have no editable form (item 642). Duplicate-text blank-node SKOS-XL
-  labels are displayed read-only.
-* **Branch grants, history, and browser edit mode.** Write capability in the ontology
-  editor checks dataset-level access, so branch-only writers see the branch read-only, and
-  undo/revert requires whole-branch write access (roadmap item 611). Entity History omits
-  commits that touch only blank nodes of restrictions or annotated axioms (item 765) and
-  reads the graph twice per opened commit. Browse edit mode leaves SKOS-XL labels and
-  collection members to the thesaurus editor and property assertions, keys, and chains to
-  raw axiom entry (item 706); its first preview on a large ontology waits on full axiom
-  loading (item 707). Derived frames are read-only. Search reads the branch head, so
-  historical views hide the search box (item 658). See [server-local term publishing](../server/README.md#linked-data-publishing). Thesaurus label search and DL Query completion use separate name
-  lookups rather than entity search (item 660). Deleting a selected entity can leave an
-  unhandled tree-reveal rejection (item 751).
+| Area | Current limitation | Roadmap |
+|---|---|---|
+| Editing forms | Node-level `sh:or`/`sh:xone` sub-forms, complex nested paths, blank-named graph contexts, blank-node lists, ShEx forms, and graph-reading target filters are unsupported. Validation admits up to 500 affected targets without a SHACL heap cap. | [Items 395, 612–615](../ROADMAP.md) |
+| Pattern pane and profiling | `UNION`, `GRAPH`, inline `VALUES`, `MINUS`, and `FILTER NOT EXISTS` stay locked text blocks without a server formatter fallback. Plan on pattern displays completed or explained plans rather than live updates. | [Items 27, 101](../ROADMAP.md) |
+| Large-graph rendering | Layouts run client-side without server caching or binary transfer, GPU frame rates lack GPU-runner coverage, and Explore overview opens one path below one class without named-graph grouping. | [Item 29](../ROADMAP.md) |
+| Linked views and facets | Date facets group by whole years, facets stack below graphs on phones, Explore maps and facets read `main` only, and `VALUES` blocks from **Use in query** remain locked in Pattern. | [Item 140](../ROADMAP.md) |
+| Embedding map | The embedding map omits kept-Leiden colouring and `Shift+M`, has software-rendered frame-rate measurements only, and keeps projections in memory without partial-access support. | [Items 140–142](../ROADMAP.md) |
+| Validation overlay | The overlay re-validates drawn nodes instead of reading guard results, cannot prove a fix clears a violation alongside other dataset violations, and is unavailable under partial-graph grants. | [Items 75, 120, 121](../ROADMAP.md) |
+| Ontology editor and DL Query | Classifier-backed property and individual entailments wait on F24. IRI policy stays in browser storage, rename skips IRIs inside triple terms, and automatic DL Query outside EL copies into memory for RL rules. | [Items 457, 610, 662, 1380](../ROADMAP.md) |
+| Derived trees and explanations | Inferred named-class frames cap at 1,000 rows per part, materialized sources report unknown completeness, explanation links wait on F24 justifications, and **Classify tree** uses explicit POST pages. | [Item 1381](../ROADMAP.md) |
+| Thesaurus editor | Caps at 2,000 narrower concepts per concept, 5,000 roots per scheme, and 100 search matches. Cross-dataset mappings show local IRIs only, `skosxl:labelRelation` is unedited, and SKOS write guards replace existing guards. | [Items 638–642](../ROADMAP.md) |
+| Branch grants and entity history | Ontology writes check dataset-level access rather than branch-only grants, and undo/revert requires whole-branch writes. Entity History omits blank-node-only commits and reads the graph twice. | [Items 611, 765](../ROADMAP.md) |
+| Browse edit mode and search | Browse edit defers SKOS-XL, collections, property assertions, keys, and chains, waits on full axiom loads, and keeps derived frames read-only. Search reads branch head only, and deleting a selected entity can leave a tree-reveal rejection ([term publishing](../server/README.md#linked-data-publishing)). | [Items 658, 660, 706, 707, 751](../ROADMAP.md) |
+
+Notes and members forms in the Thesaurus editor stay read-only in multi-graph datasets, duplicate-text blank-node SKOS-XL labels render read-only, and Thesaurus label search and DL Query completion use separate name lookups rather than entity search.
 
 ## Configuration and usage
 
-The following guides describe configuration and supported UI, command-line, HTTP, and
-library workflows. Exact HTTP contracts live in the [API reference](../API.md).
+The following guides describe configuration and supported UI, command-line, HTTP, and library workflows. Exact HTTP contracts live in the [API reference](../API.md).
 
 * [The Ask bar](../USAGE.md#the-ask-bar)
 * [The Pattern pane](../USAGE.md#the-pattern-pane)
@@ -776,17 +323,6 @@ library workflows. Exact HTTP contracts live in the [API reference](../API.md).
 
 ## Roadmap
 
-A standalone desktop application is planned, with its framework comparison and parity
-requirements in [U13](../specs/U13-desktop-application/README.md)
-([roadmap item 746](../ROADMAP.md)). The current interface is served by the Sparkles
-server.
+A standalone desktop application is planned, with its framework comparison and parity requirements in [U13](../specs/U13-desktop-application/README.md) ([roadmap item 746](../ROADMAP.md)). The current interface is served by the Sparkles server.
 
-The remaining UI work includes governance items 1655–1659, presence and query-pool
-items 1630 and 1631, and [item 658](../ROADMAP.md),
-[item 612](../ROADMAP.md), [item 613](../ROADMAP.md), [item 614](../ROADMAP.md),
-[item 615](../ROADMAP.md), [item 27](../ROADMAP.md), [item 29](../ROADMAP.md),
-[item 75](../ROADMAP.md), [item 101](../ROADMAP.md), [item 120](../ROADMAP.md),
-[item 121](../ROADMAP.md), [item 140](../ROADMAP.md), [item 141](../ROADMAP.md), and
-[item 142](../ROADMAP.md). The central roadmap owns priorities and dependencies, and its
-[completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) link
-partially complete specs to their remaining work and acceptance criteria.
+The remaining UI work includes governance items 1655–1659, presence and query-pool items 1630 and 1631, and [item 658](../ROADMAP.md), [item 612](../ROADMAP.md), [item 613](../ROADMAP.md), [item 614](../ROADMAP.md), [item 615](../ROADMAP.md), [item 27](../ROADMAP.md), [item 29](../ROADMAP.md), [item 75](../ROADMAP.md), [item 101](../ROADMAP.md), [item 120](../ROADMAP.md), [item 121](../ROADMAP.md), [item 140](../ROADMAP.md), [item 141](../ROADMAP.md), and [item 142](../ROADMAP.md). The central roadmap owns priorities and dependencies, and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) link partially complete specs to their remaining work and acceptance criteria.
