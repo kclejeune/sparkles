@@ -23,7 +23,7 @@
 //! and each row's index into them are the cache: at most one entry per input row, charged
 //! to the query's memory budget while they are built.
 
-use super::ctx::{Ctx, RetainedCharge};
+use super::ctx::{Charge, Ctx, RetainedCharge};
 use super::exec::PAR_MIN_LEN;
 use super::expr::{Expr, Func, needs_values};
 use super::table::{Table, VarId};
@@ -640,6 +640,60 @@ pub(super) fn column(
 /// Rows that one task of [`grouped_counts`] counts.
 const COUNT_PIECE: usize = 1 << 16;
 
+/// The bytes of an entry of [`Counts`] with its control byte.
+const ENTRY: u64 = (size_of::<(Id, (u64, usize))>() + 1) as u64;
+
+/// The rows of each input value of [`grouped_counts`] and the first row that has it.
+type Counts = hashbrown::HashMap<Id, (u64, usize), rustc_hash::FxBuildHasher>;
+
+/// The counts of some rows of [`grouped_counts`], with the charge of their table.
+struct Tally<'c> {
+    map: Counts,
+    charge: Charge<'c>,
+}
+
+impl Tally<'_> {
+    /// Count `rows` more rows of `id`, the first of them at row `first`, or `false` when
+    /// a new id would make more than [`HASH_DISTINCT`] or the memory budget refuses the
+    /// table's growth, which is admitted with the old table and the new one together.
+    fn count(&mut self, id: Id, rows: u64, first: usize) -> bool {
+        if let Some(e) = self.map.get_mut(&id) {
+            e.0 += rows;
+            e.1 = e.1.min(first);
+            return true;
+        }
+        if self.map.len() >= HASH_DISTINCT {
+            return false;
+        }
+        if self.map.len() == self.map.capacity() {
+            let old = self.map.allocation_size() as u64;
+            let grown = counts_bytes(self.map.capacity().saturating_add(1));
+            if !self.charge.try_resize_optional(old.saturating_add(grown))
+                || self.map.try_reserve(1).is_err()
+                || !self
+                    .charge
+                    .try_resize_optional(self.map.allocation_size() as u64)
+            {
+                return false;
+            }
+        }
+        self.map.insert(id, (rows, first));
+        true
+    }
+}
+
+/// The most bytes a [`Counts`] that holds `target` entries allocates.
+fn counts_bytes(target: usize) -> u64 {
+    let buckets = if target < 4 {
+        4usize
+    } else if target < 8 {
+        8
+    } else {
+        (target.saturating_mul(8) / 7).next_power_of_two()
+    };
+    (buckets as u64).saturating_mul(ENTRY).saturating_add(32)
+}
+
 /// One distinct result of a grouped expression: the result, the rows that give it and
 /// the first of those rows.
 pub(super) struct GroupCount {
@@ -687,50 +741,68 @@ pub(super) fn grouped_counts(
     if est > HASH_DISTINCT {
         return Ok(None);
     }
-    // One map per task, each with at most HASH_DISTINCT entries of an id, a count and
-    // a first row, and a control byte, while the tasks that run at once hold theirs.
-    const ENTRY: u64 = (size_of::<(Id, (u64, usize))>() + 1) as u64;
-    let tasks = (rayon::current_num_threads() as u64)
-        .saturating_add(1)
-        .min(n.div_ceil(COUNT_PIECE) as u64);
-    let bound = tasks.saturating_mul(HASH_DISTINCT as u64 * 2 * ENTRY);
-    let Ok(_held) = ctx.charge(bound) else {
-        return Ok(None);
-    };
-    type Counts = FxHashMap<Id, (u64, usize)>;
-    let merge = |mut a: Counts, b: Counts| -> Option<Counts> {
-        for (id, (rows, first)) in b {
-            let e = a.entry(id).or_insert((0, first));
-            e.0 += rows;
-            e.1 = e.1.min(first);
-        }
-        (a.len() <= HASH_DISTINCT).then_some(a)
+    // One map per task, merged pairwise. Each map admits its table's growth to the
+    // memory budget before it grows, and takes no id past HASH_DISTINCT, so that a
+    // refusal or too many ids leave the rows to be bound one by one.
+    let tally = || {
+        ctx.try_charge_optional(0).map(|charge| Tally {
+            map: Counts::default(),
+            charge,
+        })
     };
     let counts = col
         .par_chunks(COUNT_PIECE)
         .enumerate()
-        .map(|(p, piece)| -> Result<Option<Counts>> {
+        .map(|(p, piece)| -> Result<Option<Tally<'_>>> {
             ctx.check()?;
             let base = p * COUNT_PIECE;
-            let mut m = Counts::default();
+            let Some(mut m) = tally() else {
+                return Ok(None);
+            };
             for (i, &id) in piece.iter().enumerate() {
-                m.entry(id).or_insert((0, base + i)).0 += 1;
-                if m.len() > HASH_DISTINCT {
+                if !m.count(id, 1, base + i) {
                     return Ok(None);
                 }
             }
             Ok(Some(m))
         })
-        .try_reduce(
-            || Some(Counts::default()),
-            |a, b| Ok(a.zip(b).and_then(|(a, b)| merge(a, b))),
-        )?;
+        .try_reduce(tally, |a, b| {
+            Ok(a.zip(b).and_then(|(a, b)| {
+                // the smaller map is folded into the larger
+                let (mut a, b) = if a.map.len() < b.map.len() {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                b.map
+                    .into_iter()
+                    .all(|(id, (rows, first))| a.count(id, rows, first))
+                    .then_some(a)
+            }))
+        })?;
     let Some(counts) = counts else {
         return Ok(None);
     };
-    if counts.len() > n / 4 * 3 {
+    if counts.map.len() > n / 4 * 3 {
         return Ok(None);
     }
+    // The values in order, their results, the groups of the results and the output,
+    // each with at most one entry per value, admitted before they are formed.
+    let distinct = counts.map.len() as u64;
+    let rest = distinct.saturating_mul(
+        (size_of::<(Id, (u64, usize))>() + 2 * size_of::<Id>() + size_of::<GroupCount>()) as u64
+            + 2 * ENTRY,
+    );
+    if !counts
+        .charge
+        .try_resize_optional(counts.charge.bytes().saturating_add(rest))
+    {
+        return Ok(None);
+    }
+    let Tally {
+        map: counts,
+        charge: _held,
+    } = counts;
     ctx.check()?;
     let mut inputs: Vec<(Id, (u64, usize))> = counts.into_iter().collect();
     inputs.sort_unstable_by_key(|&(id, _)| id);

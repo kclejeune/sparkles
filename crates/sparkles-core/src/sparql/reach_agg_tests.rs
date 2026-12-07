@@ -27,7 +27,7 @@ fn answer(
     let r = query(s.snapshot(), &format!("{PREFIXES}{text}"), o);
     switch.with(|c| c.set(false));
     let r = r?;
-    Ok((result_rows(&r), r))
+    Ok((result_rows(&r)?, r))
 }
 
 /// The answer to `text` with the optimization behind `switch` and without it, which must
@@ -65,16 +65,18 @@ fn opts() -> QueryOptions {
     }
 }
 
-fn result_rows(r: &QueryResult) -> Vec<String> {
-    r.test_application_rows()
-        .into_iter()
+/// The rows of an answer as text, decoded under the query's memory budget.
+fn result_rows(r: &QueryResult) -> Result<Vec<String>> {
+    Ok(r.rows()?
+        .iter()
         .map(|row| {
-            row.into_iter()
-                .map(|t| t.map_or("UNDEF".to_string(), |t| t.to_string()))
+            row.values()
+                .iter()
+                .map(|t| t.as_ref().map_or("UNDEF".to_string(), |t| t.to_string()))
                 .collect::<Vec<_>>()
                 .join(" ")
         })
-        .collect()
+        .collect())
 }
 
 fn store_of(text: &str) -> Store {
@@ -480,4 +482,242 @@ fn deferred_aggregates_keep_sorted_values() {
             r.plan()
         );
     }
+}
+
+// ------------------------------------------------------- budgets and accounting ----
+
+/// The smallest memory limit between `lo` and `hi`, to within 1/64, under which `runs`
+/// answers, given that it answers under `hi`.
+fn least_limit(lo: u64, hi: u64, runs: impl Fn(u64) -> bool) -> u64 {
+    assert!(runs(hi), "no answer under {hi} bytes");
+    let (mut lo, mut hi) = (lo, hi);
+    while hi - lo > hi / 64 {
+        let mid = lo + (hi - lo) / 2;
+        if runs(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// The answer to `text` under a memory limit, `None` when the budget refuses it.
+fn under_limit(
+    s: &Store,
+    text: &str,
+    switch: Switch,
+    off: bool,
+    limit: u64,
+) -> Option<Vec<String>> {
+    let o = QueryOptions {
+        max_memory_bytes: Some(limit),
+        ..opts()
+    };
+    match answer(s, text, switch, off, &o) {
+        Ok((rows, _)) => Some(rows),
+        Err(crate::Error::BudgetExceeded(_)) => None,
+        Err(e) => panic!("{text} under {limit}: {e}"),
+    }
+}
+
+/// The rows `text` produces with the optimization behind `switch` on and off, as the
+/// work budget counts them, with each answer.
+fn work_of(s: &Store, text: &str, switch: Switch, off: bool) -> (u64, Vec<String>) {
+    let work = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let o = QueryOptions {
+        work: Some(work.clone()),
+        ..opts()
+    };
+    let (rows, _) = answer(s, text, switch, off, &o).unwrap_or_else(|e| panic!("{text}: {e}"));
+    (work.load(std::sync::atomic::Ordering::Relaxed), rows)
+}
+
+/// A walk that fits the memory budget on its hash set alone also fits with the bitmap,
+/// whose set of the other ids replaces the old set rather than staying beside it.
+#[test]
+fn reach_count_bitmap_fits_where_set_fits() {
+    let s = reach_store();
+    let q = "SELECT (COUNT(*) AS ?c) WHERE { ex:n0 ex:p* ?x }";
+    let sparse = |limit| {
+        REACH_DENSE_OFF.with(|c| c.set(true));
+        let r = under_limit(&s, q, &REACH_COUNT_OFF, false, limit);
+        REACH_DENSE_OFF.with(|c| c.set(false));
+        r
+    };
+    let least = least_limit(16 << 10, 64 << 20, |limit| sparse(limit).is_some());
+    let expected = sparse(least).unwrap();
+    for limit in [least, least + (least >> 5), least + (least >> 3)] {
+        assert_eq!(
+            under_limit(&s, q, &REACH_COUNT_OFF, false, limit).as_ref(),
+            Some(&expected),
+            "the bitmap walk under {limit} bytes, where the set walk fits under {least}"
+        );
+    }
+}
+
+/// A run of one key across many pieces of both sides of the join: a hub with 40,000
+/// subjects and 30,000 objects, read with either side kept, counts the same as both
+/// sides collected and merged, and as the product of its runs.
+#[test]
+fn streamed_count_join_hub_spans_pieces() {
+    for (ins, outs) in [(40_000usize, 30_000usize), (30_000, 40_000)] {
+        let mut t = String::from("@prefix ex: <http://example.org/> .\n");
+        for i in 0..ins {
+            t.push_str(&format!("ex:s{i} ex:knows ex:hub .\n"));
+        }
+        for i in 0..outs {
+            t.push_str(&format!("ex:hub ex:knows ex:t{i} .\n"));
+        }
+        // a small hub after the large one, whose run starts where the large one ends
+        t.push_str("ex:hub ex:knows ex:i0 .\nex:i0 ex:knows ex:i1 , ex:i2 .\n");
+        let s = store_of(&t);
+        let q = "SELECT (COUNT(*) AS ?n) WHERE { ?a ex:knows ?b . ?b ex:knows ?c }";
+        let (on, r) = answer(&s, q, &COUNT_JOIN_STREAM_OFF, false, &opts()).unwrap();
+        assert!(has_op(r.plan(), "CountJoinFromRuns"), "{q}");
+        let (off, _) = answer(&s, q, &COUNT_JOIN_STREAM_OFF, true, &opts()).unwrap();
+        assert_eq!(on, off);
+        // under a memory budget the pieces' charges move to the operator's, and a budget
+        // too small for them refuses the query rather than answering differently
+        assert_eq!(
+            under_limit(&s, q, &COUNT_JOIN_STREAM_OFF, false, 256 << 20).as_ref(),
+            Some(&on)
+        );
+        assert_eq!(
+            under_limit(&s, q, &COUNT_JOIN_STREAM_OFF, false, 4 << 10),
+            None
+        );
+        let pairs = ins as u64 * (outs as u64 + 1) + 2;
+        assert_eq!(
+            on,
+            [format!(
+                "\"{pairs}\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            )]
+        );
+    }
+}
+
+/// 16,384 distinct input values, as many as a grouped BIND counts per value, read in
+/// their order so that they are counted exactly, under budgets too small for the
+/// counts: the rows are bound one by one instead, and the answer is the bound rows'
+/// wherever they fit.
+#[test]
+fn counted_bind_most_values_under_tight_budget() {
+    let mut t = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..40_000 {
+        t.push_str(&format!("ex:v{} ex:of ex:d{i} .\n", i % 16_384));
+    }
+    let s = store_of(&t);
+    let q = "SELECT ?k (COUNT(*) AS ?c) WHERE { ?y ex:of ?d BIND(STR(?y) AS ?k) } GROUP BY ?k";
+    let rows = same(&s, q, &COUNTED_BIND_OFF, Some(BIND_NOTE), false);
+    assert_eq!(rows.len(), 16_384);
+    let mut expected = rows;
+    expected.sort();
+    let least = least_limit(64 << 10, 256 << 20, |limit| {
+        under_limit(&s, q, &COUNTED_BIND_OFF, true, limit).is_some()
+    });
+    // the bound rows' output table and the counted groups' may differ by a few bytes
+    let mut limit = least + least / 16;
+    while limit < least * 4 {
+        let mut on = under_limit(&s, q, &COUNTED_BIND_OFF, false, limit)
+            .unwrap_or_else(|| panic!("refused under {limit}, where bound rows fit under {least}"));
+        on.sort();
+        assert_eq!(on, expected, "{limit}");
+        limit += least / 4;
+    }
+}
+
+/// The fast paths count the rows they still form against the work budget, as the
+/// operators they replace would: the groups and the BINDs' rows below a deferred top-k,
+/// and the bound rows of a grouped BIND whose values do not repeat enough.
+#[test]
+fn fast_paths_count_formed_rows() {
+    let s = avg_store();
+    for q in [
+        "SELECT ?o (AVG(?a) AS ?avg) (COUNT(?p) AS ?n) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY DESC(?n) ?o LIMIT 10",
+        "SELECT ?o (AVG(?a) AS ?avg) (SUM(?a) AS ?s) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY ?o LIMIT 5",
+    ] {
+        let (on, rows) = work_of(&s, q, &DEFERRED_TOPK_OFF, false);
+        let (off, expected) = work_of(&s, q, &DEFERRED_TOPK_OFF, true);
+        assert_eq!(rows, expected, "{q}");
+        assert_eq!(on, off, "{q}");
+        let o = QueryOptions {
+            max_rows_produced: Some(on - 1),
+            ..opts()
+        };
+        assert!(
+            matches!(
+                answer(&s, q, &DEFERRED_TOPK_OFF, false, &o),
+                Err(crate::Error::BudgetExceeded(_))
+            ),
+            "{q}"
+        );
+    }
+    let s = year_store(6000);
+    // values that hardly repeat are bound row by row, and those rows count
+    let q = "SELECT ?k (COUNT(*) AS ?c) WHERE { ?d ex:year ?y BIND(STR(?d) AS ?k) } GROUP BY ?k ORDER BY ?k LIMIT 5";
+    let (on, rows) = work_of(&s, q, &COUNTED_BIND_OFF, false);
+    let (off, expected) = work_of(&s, q, &COUNTED_BIND_OFF, true);
+    assert_eq!((on, rows), (off, expected), "{q}");
+    // values counted once each form no bound rows
+    let q = "SELECT ?decade (COUNT(*) AS ?c) WHERE { ?d ex:year ?y BIND(FLOOR(?y / 10) * 10 AS ?decade) } GROUP BY ?decade";
+    let (on, rows) = work_of(&s, q, &COUNTED_BIND_OFF, false);
+    let (off, mut expected) = work_of(&s, q, &COUNTED_BIND_OFF, true);
+    let mut rows = rows;
+    rows.sort();
+    expected.sort();
+    assert_eq!(rows, expected, "{q}");
+    assert!(
+        on < off,
+        "{q}: {on} rows produced, {off} without the counts"
+    );
+}
+
+/// A repeated grouping key keeps one column per mention, matched by position.
+#[test]
+fn deferred_aggregates_repeated_group_key() {
+    let s = avg_store();
+    for q in [
+        "SELECT ?o (AVG(?a) AS ?avg) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ?o ORDER BY ?o LIMIT 1",
+        "SELECT ?o (AVG(?a) AS ?avg) (COUNT(*) AS ?n) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ?o ORDER BY DESC(?n) ?o LIMIT 7",
+        "SELECT ?o ?d (SUM(?a) AS ?s) WHERE { ?p ex:worksFor ?o ; ex:dept ?d ; ex:age ?a } GROUP BY ?d ?o ?d ORDER BY ?o ?d LIMIT 4",
+    ] {
+        let rows = same(&s, q, &DEFERRED_TOPK_OFF, Some(DEFER_NOTE), true);
+        assert!(!rows.is_empty(), "{q}");
+    }
+}
+
+/// A kept group that holds nearly every input row is folded a batch at a time, so the
+/// deferral fits wherever the full grouping fits, without a copy of the group's rows.
+#[test]
+fn deferred_aggregates_fold_large_group_in_tight_memory() {
+    let mut t = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..60_000 {
+        t.push_str(&format!(
+            "ex:p{i} ex:worksFor ex:big ; ex:age {} .\n",
+            20 + i % 47
+        ));
+    }
+    for i in 0..400 {
+        for j in 0..2 {
+            t.push_str(&format!(
+                "ex:q{i}_{j} ex:worksFor ex:o{i} ; ex:age {} .\n",
+                30 + (i + j) % 11
+            ));
+        }
+    }
+    let s = store_of(&t);
+    let q = "SELECT ?o (AVG(?a) AS ?avg) (SUM(?a) AS ?sum) WHERE { ?p ex:worksFor ?o ; ex:age ?a } GROUP BY ?o ORDER BY DESC(COUNT(*)) LIMIT 1";
+    let rows = same(&s, q, &DEFERRED_TOPK_OFF, Some(DEFER_NOTE), true);
+    assert!(rows[0].contains("/big>"), "{rows:?}");
+    let least = least_limit(64 << 10, 256 << 20, |limit| {
+        under_limit(&s, q, &DEFERRED_TOPK_OFF, true, limit).is_some()
+    });
+    // one batch of the fold and its group state, far less than a copy of 60,000 rows
+    let limit = least + (64 << 10);
+    assert_eq!(
+        under_limit(&s, q, &DEFERRED_TOPK_OFF, false, limit).as_ref(),
+        Some(&rows),
+        "the deferral under {limit} bytes, where the full grouping fits under {least}"
+    );
 }

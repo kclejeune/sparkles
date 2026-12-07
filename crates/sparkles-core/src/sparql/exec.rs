@@ -1580,20 +1580,30 @@ fn run_node<'ctx>(
             // are streamed into the dot product against them (see `dot_key_runs`).
             let kept = usize::from(n.children[1].est < n.children[0].est);
             let t0 = Instant::now();
-            let parts = key_run_parts(ctx, scan(kept))?;
-            let runs = RunParts::new(parts);
-            held.add(runs.bytes())?;
+            // `held` keeps the kept runs' credit until the dot product has read them.
+            let runs = key_run_parts(ctx, scan(kept), &held)?;
             let kept_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t1 = Instant::now();
             #[cfg(test)]
             let (total, streamed_runs) = if COUNT_JOIN_STREAM_OFF.with(std::cell::Cell::get) {
-                let other = RunParts::new(vec![key_runs(ctx, scan(1 - kept))?]);
-                let mut cursor = RunCursor::new(&runs);
-                let mut total = 0u64;
-                for (k, c) in other.parts.iter().flat_map(|(k, c)| k.iter().zip(c)) {
-                    total = total.saturating_add(cursor.rows_of(k.0).saturating_mul(*c));
+                // Both sides collected whole and merged as before the runs were kept in
+                // pieces, so that a test compares the pieces with an independent count.
+                let (lk, lc) = key_runs(ctx, scan(kept))?;
+                let (rk, rc) = key_runs(ctx, scan(1 - kept))?;
+                assert_eq!(runs.runs, lk.len(), "the kept runs, counted in pieces");
+                let (mut i, mut j, mut total) = (0, 0, 0u64);
+                while i < lk.len() && j < rk.len() {
+                    match lk[i].cmp(&rk[j]) {
+                        Ordering::Less => i += 1,
+                        Ordering::Greater => j += 1,
+                        Ordering::Equal => {
+                            total = total.saturating_add(lc[i].saturating_mul(rc[j]));
+                            i += 1;
+                            j += 1;
+                        }
+                    }
                 }
-                (total, other.runs)
+                (total, rk.len())
             } else {
                 dot_key_runs(ctx, scan(1 - kept), &runs)?
             };
@@ -1852,7 +1862,7 @@ fn run_node<'ctx>(
             limit: Some(k),
         } if !has_inputs
             && !checked_diagnostics
-            && let Some(plan) = deferred_topk(n, *k) =>
+            && let Some(plan) = deferred_topk(ctx, n, *k) =>
         {
             let input = &plan.group.children[0];
             let (mut m, input_info) = execute_owned_with_diagnostics(
@@ -2120,6 +2130,8 @@ fn run_node<'ctx>(
                     held.add((col.capacity() as u64).saturating_mul(8))?;
                     t.vars.push(k);
                     t.cols.push(col);
+                    // the bound rows, which the BIND's own operator would produce
+                    ctx.produced(t.len())?;
                     group_or_spill(ctx, n, t, keys, aggs, &mut expr_report, &mut note)?
                 }
             };
@@ -3355,9 +3367,10 @@ fn par_key_runs(
 }
 
 /// The runs of a scan's first free key column as [`par_key_runs`] reads them, in pieces
-/// in key order whose concatenation is the runs of [`key_runs`] except that a run may
-/// continue from the end of one piece into the start of the next.
-fn key_run_parts(ctx: &Ctx, spec: &ScanSpec) -> Result<Vec<(Vec<Id>, Vec<u64>)>> {
+/// in key order whose concatenation is the runs of [`key_runs`] (see [`RunParts`]). Each
+/// piece admits its buffers' growth to the query's memory budget before they grow, and
+/// that credit moves to `held`, which keeps it while the runs are read.
+fn key_run_parts(ctx: &Ctx, spec: &ScanSpec, held: &Charge<'_>) -> Result<RunParts> {
     if !spec.dedup {
         let parts = ctx.snap.par_blocks_in_ranges(
             spec.perm,
@@ -3365,54 +3378,103 @@ fn key_run_parts(ctx: &Ctx, spec: &ScanSpec) -> Result<Vec<(Vec<Id>, Vec<u64>)>>
             run_mask(spec),
             PIECE,
             |b, s, e| {
+                let charge = ctx.charge(0)?;
                 let mut keys: Vec<Id> = Vec::new();
                 let mut counts: Vec<u64> = Vec::new();
+                let mut refused = None;
                 block_runs(spec, b, s, e, |k, n| {
-                    keys.push(Id(k));
-                    counts.push(n);
+                    if refused.is_none()
+                        && let Err(e) = push_run(&mut keys, &mut counts, k, n, &charge)
+                    {
+                        refused = Some(e);
+                    }
                 });
+                if let Some(e) = refused {
+                    return Err(e);
+                }
                 ctx.check()?;
-                Ok((keys, counts))
+                Ok((keys, counts, charge))
             },
         )?;
         if let Some(parts) = parts {
-            let total: usize = parts.iter().map(|p| p.0.len()).sum();
-            // a key and a count per run
-            ctx.check_output(total, 2)?;
-            return Ok(parts);
+            // the vector of the pieces as collected, and the one the runs keep
+            const PIECE_HEADER: usize = size_of::<(Vec<Id>, Vec<u64>, Charge<'static>)>();
+            const RUN_HEADER: usize = size_of::<(Vec<Id>, Vec<u64>)>();
+            held.add((parts.capacity() * PIECE_HEADER + parts.len() * RUN_HEADER) as u64)?;
+            let mut runs = Vec::with_capacity(parts.len());
+            let mut total = 0usize;
+            for (keys, counts, charge) in parts {
+                total += keys.len();
+                held.adopt_charge(&mut Some(charge))?;
+                runs.push((keys, counts));
+            }
+            // the runs' bytes are charged above, so only their number is checked here
+            ctx.check_output_rows(total)?;
+            return Ok(RunParts::new(runs));
         }
     }
-    Ok(vec![key_runs(ctx, spec)?])
+    let (keys, counts) = key_runs(ctx, spec)?;
+    held.add(super::ctx::table_bytes(
+        keys.capacity().max(counts.capacity()),
+        2,
+    ))?;
+    Ok(RunParts::new(vec![(keys, counts)]))
 }
 
-/// Runs of a scan's first free key column in pieces (see [`key_run_parts`]), which
-/// [`RunCursor`] reads as one sequence.
+/// Push run `(k, n)` onto the buffers of a piece of [`key_run_parts`], admitting their
+/// growth on `charge` first, with the old and the new buffers both live while they move.
+fn push_run(
+    keys: &mut Vec<Id>,
+    counts: &mut Vec<u64>,
+    k: u64,
+    n: u64,
+    charge: &Charge<'_>,
+) -> Result<()> {
+    if keys.len() == keys.capacity() || counts.len() == counts.capacity() {
+        let old = keys.capacity().max(counts.capacity());
+        let cap = old.saturating_mul(2).max(64);
+        let bytes = |cap: usize| (cap as u64).saturating_mul(16);
+        charge.resize(bytes(old).saturating_add(bytes(cap)))?;
+        keys.reserve_exact(cap - keys.len());
+        counts.reserve_exact(cap - counts.len());
+        charge.resize(bytes(keys.capacity().max(counts.capacity())))?;
+    }
+    keys.push(Id(k));
+    counts.push(n);
+    Ok(())
+}
+
+/// Runs of a scan's first free key column in pieces in key order (see
+/// [`key_run_parts`]), which [`RunCursor`] reads as one sequence. A run split between
+/// pieces is folded into the piece where it starts, so every key is in one piece and a
+/// key whose run spans many pieces is found by one step.
 struct RunParts {
     parts: Vec<(Vec<Id>, Vec<u64>)>,
-    /// the runs, counting a run split between two pieces once
     runs: usize,
 }
 
 impl RunParts {
     fn new(mut parts: Vec<(Vec<Id>, Vec<u64>)>) -> Self {
-        parts.retain(|(k, _)| !k.is_empty());
-        let mut runs = 0;
-        for (i, (k, _)) in parts.iter().enumerate() {
-            runs += k.len();
-            if i > 0 && parts[i - 1].0.last() == k.first() {
-                runs -= 1;
+        // the last piece that holds a run
+        let mut prev: Option<usize> = None;
+        for i in 0..parts.len() {
+            if let Some(p) = prev {
+                let (head, tail) = parts.split_at_mut(i);
+                let ((pk, pc), (k, c)) = (&mut head[p], &mut tail[0]);
+                if !k.is_empty() && pk.last() == k.first() {
+                    let rows = pc.last_mut().expect("a count per key");
+                    *rows = rows.saturating_add(c[0]);
+                    k.remove(0);
+                    c.remove(0);
+                }
+            }
+            if !parts[i].0.is_empty() {
+                prev = Some(i);
             }
         }
+        parts.retain(|(k, _)| !k.is_empty());
+        let runs = parts.iter().map(|(k, _)| k.len()).sum();
         Self { parts, runs }
-    }
-
-    fn bytes(&self) -> u64 {
-        let elems: usize = self
-            .parts
-            .iter()
-            .map(|(k, c)| k.capacity() + c.capacity())
-            .sum();
-        (elems as u64).saturating_mul(8)
     }
 }
 
@@ -12494,7 +12556,11 @@ impl<'a> Growth<'a> {
 type PathVisited = hashbrown::HashSet<u64, rustc_hash::FxBuildHasher>;
 
 fn path_set_growth_bound(set: &PathVisited) -> u64 {
-    let target = set.capacity().saturating_add(1).max(16);
+    path_set_bytes(set.capacity().saturating_add(1).max(16))
+}
+
+/// The most bytes a [`PathVisited`] that holds `target` entries allocates.
+fn path_set_bytes(target: usize) -> u64 {
     let buckets = if target < 4 {
         4usize
     } else if target < 8 {
@@ -12576,16 +12642,13 @@ const REACH_DENSE_MAX_IDS: u64 = 1 << 31;
 /// stays small never allocates one.
 const REACH_DENSE_MIN_SEEN: usize = 4_096;
 
-/// A hash-set entry costs about this many bytes with its control byte and load factor.
-/// A [`ReachSeen`] tries its bitmap once its set would take at least as many bytes.
-const REACH_SET_ENTRY_BYTES: u64 = 16;
-
 /// The nodes a fused reachability count has visited ([`Graph::reach_count`]). The walk
-/// starts with a hash set. Once the set holds as many bytes as a bitmap over the whole
-/// base vocabulary would, the base vocabulary ids move to that bitmap, and only the
-/// other ids (delta, blank node, inline literal) stay in the set. Both are charged
-/// with the walk's other buffers, and a bitmap that the memory budget refuses is not
-/// tried again.
+/// starts with a hash set. Once the set's allocation is as large as a bitmap over the
+/// whole base vocabulary would be, the base vocabulary ids move to that bitmap, and only
+/// the other ids (delta, blank node, inline literal) stay in a new set sized for them,
+/// while the old set is freed. Both are charged with the walk's other buffers, and a
+/// bitmap that the memory budget refuses, or that would not take fewer bytes than the
+/// set, is not tried again.
 struct ReachSeen {
     sparse: PathVisited,
     dense: Vec<u64>,
@@ -12641,8 +12704,7 @@ impl ReachSeen {
         self.len += 1;
         if !self.tried
             && self.sparse.len() >= REACH_DENSE_MIN_SEEN
-            && (self.sparse.len() as u64).saturating_mul(REACH_SET_ENTRY_BYTES)
-                >= self.vocab_ids / 8
+            && self.sparse.allocation_size() as u64 >= self.vocab_ids.div_ceil(64) * 8
         {
             self.tried = true;
             self.make_dense(ctx, held, other)?;
@@ -12651,7 +12713,10 @@ impl ReachSeen {
     }
 
     /// Make the bitmap and move the base vocabulary ids of the set into it, unless the
-    /// memory budget refuses it.
+    /// memory budget refuses it or the bitmap and a set of the other ids would take more
+    /// bytes than the set does now. The set's old allocation is freed once its ids have
+    /// moved, so the walk holds no more after the move than before it, and a walk that
+    /// fits on its set alone also fits with the bitmap.
     #[cold]
     fn make_dense(&mut self, ctx: &Ctx, held: &super::ctx::Charge<'_>, other: u64) -> Result<()> {
         #[cfg(test)]
@@ -12659,21 +12724,38 @@ impl ReachSeen {
             return Ok(());
         }
         let words = self.vocab_ids.div_ceil(64) as usize;
+        let dense_bytes = (words as u64).saturating_mul(8);
         let sparse = self.sparse.allocation_size() as u64;
+        let vocab_ids = self.vocab_ids;
+        let covered = |y: u64| Id(y).tag() == crate::id::Tag::Vocab && Id(y).payload() < vocab_ids;
+        let mut rest = 0usize;
+        for (i, &y) in self.sparse.iter().enumerate() {
+            if i.is_multiple_of(65_536) {
+                ctx.check()?;
+            }
+            rest += usize::from(!covered(y));
+        }
+        let rest_bytes = if rest == 0 { 0 } else { path_set_bytes(rest) };
+        if dense_bytes.saturating_add(rest_bytes) > sparse {
+            return Ok(());
+        }
+        // the old set, the bitmap and the new set are live together while the ids move
         let restore = other.saturating_add(sparse);
-        match held.resize(restore.saturating_add((words as u64).saturating_mul(8))) {
+        match held.resize(
+            restore
+                .saturating_add(dense_bytes)
+                .saturating_add(rest_bytes),
+        ) {
             Ok(()) => {}
             Err(e) if super::ctx::is_memory_refusal(&e) => return held.resize(restore),
             Err(e) => return Err(e),
         }
         let mut dense: Vec<u64> = Vec::new();
-        if dense.try_reserve_exact(words).is_err() {
+        let mut others = PathVisited::default();
+        if dense.try_reserve_exact(words).is_err() || others.try_reserve(rest).is_err() {
             return held.resize(restore);
         }
         dense.resize(words, 0);
-        held.resize(restore.saturating_add(vec_u64_bytes(&dense)))?;
-        let covered =
-            |y: u64| Id(y).tag() == crate::id::Tag::Vocab && Id(y).payload() < self.vocab_ids;
         for (i, &y) in self.sparse.iter().enumerate() {
             if i.is_multiple_of(65_536) {
                 ctx.check()?;
@@ -12681,13 +12763,14 @@ impl ReachSeen {
             if covered(y) {
                 let p = Id(y).payload() as usize;
                 dense[p / 64] |= 1u64 << (p % 64);
+            } else {
+                others.insert(y);
             }
         }
-        // The set keeps its allocation, which its other ids go on filling.
-        self.sparse.retain(|&y| !covered(y));
+        self.sparse = others;
         self.dense = dense;
         self.dense_ids = self.vocab_ids;
-        Ok(())
+        held.resize(other.saturating_add(self.bytes()))
     }
 }
 
@@ -13811,7 +13894,7 @@ struct DeferredTopK<'a> {
 /// The [`DeferredTopK`] of an ORDER BY with a LIMIT of `k`, or `None` when its input is
 /// not such a grouping, the sort keys read every SUM and AVG, or the planner expects
 /// too few groups.
-fn deferred_topk(n: &Node, k: usize) -> Option<DeferredTopK<'_>> {
+fn deferred_topk<'a>(ctx: &Ctx, n: &'a Node, k: usize) -> Option<DeferredTopK<'a>> {
     #[cfg(test)]
     if DEFERRED_TOPK_OFF.with(std::cell::Cell::get) {
         return None;
@@ -13868,6 +13951,7 @@ fn deferred_topk(n: &Node, k: usize) -> Option<DeferredTopK<'_>> {
                 && matches!(a.expr, Some(Expr::Var(_)))
                 && a.fold.is_none()
                 && a.registered.is_none()
+                && super::group::op::running(ctx, a)
                 && !read.contains(v)
         })
         .collect();
@@ -13880,14 +13964,18 @@ fn deferred_topk(n: &Node, k: usize) -> Option<DeferredTopK<'_>> {
     })
 }
 
+/// Input rows of the kept groups that [`DeferredTopK::fold`] hands the grouping at a time.
+const DEFER_FOLD_ROWS: usize = 1024;
+
 impl DeferredTopK<'_> {
     /// The ORDER BY's rows from the grouping's `input`, with the plan entries of the
     /// grouping and the BINDs pushed to `infos` as their own operators would push them.
-    /// The groups are formed without the deferred aggregates, the BINDs copy their
-    /// columns (unbound for a deferred value) and the sort keeps the first `k` rows.
-    /// The rows of the kept groups are then grouped again for the deferred aggregates
-    /// alone, which fold the same rows in the same order, and their values fill the
-    /// kept rows. A grouping that would spill runs with every aggregate, as before.
+    /// The groups are formed without the deferred aggregates, the BINDs copy the columns
+    /// they have, and the sort keeps the first `k` rows. The deferred aggregates are then
+    /// folded for the kept groups alone from their rows, in input order, so they fold
+    /// the same rows in the same order, and their values and their copies are added to
+    /// the kept rows. A grouping that would spill runs with every aggregate, as before.
+    /// The columns are matched by position, since a grouping key may repeat.
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -13902,21 +13990,14 @@ impl DeferredTopK<'_> {
     ) -> Result<(Table, Option<String>)> {
         let t0 = Instant::now();
         let charged = ctx.spill.is_some() || ctx.mem_limit < u64::MAX || ctx.grant().is_some();
-        let pick = |deferred: bool| -> Vec<(VarId, Agg)> {
-            self.aggs
-                .iter()
-                .zip(&self.deferred)
-                .filter(|&(_, &d)| d == deferred)
-                .map(|(a, _)| a.clone())
-                .collect()
-        };
+        let nk = self.keys.len();
         let mut group_report = ExprReport::default();
         let mut group_note = None;
         let (input, mut table) = match super::group::whole(
             ctx,
             &input,
             self.keys,
-            &pick(false),
+            &self.pick(false),
             charged,
             true,
             &mut group_report,
@@ -13937,20 +14018,33 @@ impl DeferredTopK<'_> {
             Err(e) => return Err(e),
         };
         let groups = table.len();
-        if input.is_some() {
-            // the grouping's columns, with the deferred values unbound for now
-            let mut cols = Vec::with_capacity(self.group.vars.len());
-            for (i, v) in self.group.vars.iter().enumerate() {
-                let deferred = i >= self.keys.len() && self.deferred[i - self.keys.len()];
-                cols.push(match table.col_of(*v) {
-                    Some(c) if !deferred => std::mem::take(&mut table.cols[c]),
-                    _ => vec![Id::UNDEF; groups],
-                });
-            }
-            table.vars = self.group.vars.clone();
-            table.cols = cols;
-        }
+        // the rows the grouping's own operator would produce
+        ctx.produced(groups)?;
         held.add(table.mem_bytes())?;
+        // The variables of the rows the ORDER BY returns (the grouping's, then the
+        // BINDs'), and the column of `table` that holds each. A deferred value and its
+        // copies have none until the kept rows are known.
+        let mut names = self.group.vars.clone();
+        let mut at: Vec<Option<usize>> = if input.is_some() {
+            let mut next = nk;
+            (0..names.len())
+                .map(|i| {
+                    if i < nk {
+                        Some(i)
+                    } else if self.deferred[i - nk] {
+                        None
+                    } else {
+                        next += 1;
+                        Some(next - 1)
+                    }
+                })
+                .collect()
+        } else {
+            (0..names.len()).map(Some).collect()
+        };
+        if table.width() != at.iter().flatten().count() {
+            return Err(Error::invalid("a grouping's columns do not match its plan"));
+        }
         let group_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let mut info = describe(ctx, self.group);
         info.children = vec![input_info];
@@ -13961,31 +14055,47 @@ impl DeferredTopK<'_> {
         }
         info.counters = group_report.counters();
         for &(node, v, src) in self.binds.iter().rev() {
-            ctx.check_output(table.len(), 1)?;
-            let col = match table.vars.iter().rposition(|x| *x == src) {
-                Some(c) => table.cols[c].clone(),
-                None => vec![Id::UNDEF; table.len()],
+            let from = names.iter().rposition(|x| *x == src);
+            let c = match from.map(|i| at[i]) {
+                // a copy of a deferred value, which the sort does not read
+                Some(None) => None,
+                from => {
+                    ctx.check_output(table.len(), 1)?;
+                    let col = match from.flatten() {
+                        Some(c) => table.cols[c].clone(),
+                        None => vec![Id::UNDEF; table.len()],
+                    };
+                    held.add((col.capacity() as u64).saturating_mul(8))?;
+                    table.vars.push(v);
+                    table.cols.push(col);
+                    Some(table.cols.len() - 1)
+                }
             };
-            held.add((col.capacity() as u64).saturating_mul(8))?;
-            table.vars.push(v);
-            table.cols.push(col);
+            names.push(v);
+            at.push(c);
+            // the rows the BIND's own operator would produce
+            ctx.produced(groups)?;
             let mut bind = describe(ctx, node);
             bind.children = vec![info];
             bind.actual_rows = groups as i64;
             bind.time_ms = t0.elapsed().as_secs_f64() * 1000.0;
             info = bind;
         }
-        let (mut top, pre) = order_by(ctx, table, sort, Some(k), report)?;
-        if let Some(input) = input {
-            self.fill(ctx, &input, &mut top, charged, held)?;
-            append_note(
-                &mut group_note,
-                &format!(
-                    "[SUM and AVG finished for the {} of {groups} groups the sort kept]",
-                    top.len()
-                ),
-            );
-        }
+        let (top, pre) = order_by(ctx, table, sort, Some(k), report)?;
+        let top = match input {
+            Some(input) => {
+                let kept = top.len();
+                let top = self.finish(ctx, &input, top, &names, &at, charged, held)?;
+                append_note(
+                    &mut group_note,
+                    &format!(
+                        "[SUM and AVG finished for the {kept} of {groups} groups the sort kept]"
+                    ),
+                );
+                top
+            }
+            None => top,
+        };
         if let Some(x) = group_note {
             // the grouping is the innermost of the entries built here
             let mut at = &mut info;
@@ -13998,104 +14108,158 @@ impl DeferredTopK<'_> {
         Ok((top, pre))
     }
 
-    /// Fill the deferred values of the kept rows `top`, and their copies, from the
-    /// rows of `input` in the kept groups.
-    fn fill(
+    /// The aggregates that are deferred, or those that are not.
+    fn pick(&self, deferred: bool) -> Vec<(VarId, Agg)> {
+        self.aggs
+            .iter()
+            .zip(&self.deferred)
+            .filter(|&(_, &d)| d == deferred)
+            .map(|(a, _)| a.clone())
+            .collect()
+    }
+
+    /// The kept rows `top` with the columns `names`: those `top` holds (at the positions
+    /// `at` gives), and the deferred values, folded from the rows of `input` in the kept
+    /// groups, with the BINDs' copies of them.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
         &self,
         ctx: &Ctx,
         input: &Table,
-        top: &mut Table,
+        mut top: Table,
+        names: &[VarId],
+        at: &[Option<usize>],
         charged: bool,
         held: &Charge<'_>,
-    ) -> Result<()> {
-        if top.is_empty() {
-            return Ok(());
+    ) -> Result<Table> {
+        let rows = top.len();
+        // the deferred values and their copies, admitted before they are formed
+        let missing = at.iter().filter(|c| c.is_none()).count();
+        held.add(super::ctx::table_bytes(rows, missing))?;
+        let mut values = self.fold(ctx, input, &top, charged)?.into_iter();
+        let mut cols: Vec<Vec<Id>> = Vec::with_capacity(names.len());
+        for (i, c) in at.iter().enumerate() {
+            let col = match c {
+                Some(c) => std::mem::take(&mut top.cols[*c]),
+                None if i < self.group.vars.len() => values
+                    .next()
+                    .ok_or_else(|| Error::invalid("a deferred aggregate has no values"))?,
+                None => {
+                    // a BIND's copy of a deferred value or of a copy of one
+                    let src = self.binds[self.binds.len() - 1 - (i - self.group.vars.len())].2;
+                    let from = names[..i]
+                        .iter()
+                        .rposition(|x| *x == src)
+                        .ok_or_else(|| Error::invalid("a deferred copy has no source"))?;
+                    cols[from].clone()
+                }
+            };
+            cols.push(col);
         }
-        let key_of = |t: &Table, cols: &[Option<usize>], r: usize| -> Vec<Id> {
-            cols.iter()
-                .map(|c| c.map_or(Id::UNDEF, |c| t.cols[c][r]))
-                .collect()
-        };
-        let top_cols: Vec<Option<usize>> = self.keys.iter().map(|v| top.col_of(*v)).collect();
-        let kept: FxHashSet<Vec<Id>> = (0..top.len()).map(|r| key_of(top, &top_cols, r)).collect();
-        let in_cols: Vec<Option<usize>> = self.keys.iter().map(|v| input.col_of(*v)).collect();
-        // the rows of the kept groups, in input order
-        let mut rows: Vec<usize> = Vec::new();
-        let mut key = Vec::with_capacity(self.keys.len());
+        let mut out = Table::new(names.to_vec());
+        out.cols = cols;
+        out.len = rows;
+        Ok(out)
+    }
+
+    /// The deferred aggregates' values of the kept rows `top`, one column each in the
+    /// order of the aggregates and of `top`'s rows. The rows of `input` in the kept groups
+    /// are handed to a grouping on the deferred aggregates alone, a bounded batch at a
+    /// time in input order, so only the kept groups' state and one batch are held
+    /// whatever share of the input the kept groups hold.
+    fn fold(&self, ctx: &Ctx, input: &Table, top: &Table, charged: bool) -> Result<Vec<Vec<Id>>> {
+        let deferred = self.pick(true);
+        let rows = top.len();
+        if rows == 0 {
+            return Ok(vec![Vec::new(); deferred.len()]);
+        }
+        let nk = self.keys.len();
+        // the kept groups' keys, which are `top`'s first columns, with their rows
+        let entry = size_of::<(Vec<Id>, usize)>() + nk * size_of::<Id>() + 1;
+        let _kept_charge = ctx.charge((rows.saturating_mul(2 * entry) + 64) as u64)?;
+        let mut kept: FxHashMap<Vec<Id>, usize> = FxHashMap::default();
+        kept.reserve(rows);
+        for r in 0..rows {
+            kept.entry((0..nk).map(|c| top.cols[c][r]).collect())
+                .or_insert(r);
+        }
+        // the batch holds the keys and the deferred aggregates' arguments
+        let mut vars: Vec<VarId> = Vec::new();
+        for v in
+            self.keys
+                .iter()
+                .copied()
+                .chain(deferred.iter().filter_map(|(_, a)| match &a.expr {
+                    Some(Expr::Var(v)) => Some(*v),
+                    _ => None,
+                }))
+        {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+        let in_cols: Vec<Option<usize>> = vars.iter().map(|v| input.col_of(*v)).collect();
+        let key_cols: Vec<Option<usize>> = self.keys.iter().map(|v| input.col_of(*v)).collect();
+        let mut grouping =
+            super::group::Grouping::new(ctx, self.keys, &deferred, &vars, charged, false)?;
+        let mut report = ExprReport::default();
+        let _batch_charge = ctx.charge(super::ctx::table_bytes(DEFER_FOLD_ROWS, vars.len()))?;
+        let mut batch = Table::new(vars.clone());
+        for col in &mut batch.cols {
+            col.reserve_exact(DEFER_FOLD_ROWS);
+        }
+        let mut key: Vec<Id> = Vec::with_capacity(nk);
         for r in 0..input.len() {
             if r.is_multiple_of(MAP_POLL_ROWS) {
                 ctx.check()?;
             }
             key.clear();
             key.extend(
-                in_cols
+                key_cols
                     .iter()
                     .map(|c| c.map_or(Id::UNDEF, |c| input.cols[c][r])),
             );
-            if kept.contains(key.as_slice()) {
-                if rows.len() == rows.capacity() {
-                    let more = rows.capacity().max(64);
-                    held.add((more as u64).saturating_mul(8))?;
-                    rows.reserve_exact(more);
+            if !kept.contains_key(key.as_slice()) {
+                continue;
+            }
+            for (col, c) in batch.cols.iter_mut().zip(&in_cols) {
+                col.push(c.map_or(Id::UNDEF, |c| input.cols[c][r]));
+            }
+            batch.len += 1;
+            if batch.len == DEFER_FOLD_ROWS {
+                grouping.add(ctx, &batch, &mut report)?;
+                for col in &mut batch.cols {
+                    col.clear();
                 }
-                rows.push(r);
+                batch.len = 0;
             }
         }
-        held.add((rows.len() as u64).saturating_mul(input.width() as u64 * 8))?;
-        let subset = input.take_rows(&rows);
-        drop(rows);
-        let deferred: Vec<(VarId, Agg)> = self
-            .aggs
-            .iter()
-            .zip(&self.deferred)
-            .filter(|&(_, &d)| d)
-            .map(|(a, _)| a.clone())
-            .collect();
-        let mut report = ExprReport::default();
-        let values = super::group::whole(
-            ctx,
-            &subset,
-            self.keys,
-            &deferred,
-            charged,
-            true,
-            &mut report,
-        )?;
-        drop(subset);
-        let value_cols: Vec<Option<usize>> = self.keys.iter().map(|v| values.col_of(*v)).collect();
-        let at: FxHashMap<Vec<Id>, usize> = (0..values.len())
-            .map(|r| (key_of(&values, &value_cols, r), r))
-            .collect();
-        // each deferred value's column in `values`, and its columns in `top`: its own
-        // and those of the BINDs that copy it (listed from the top, so walked upwards)
-        let mut targets = Vec::with_capacity(deferred.len());
-        for (d, _) in &deferred {
-            let mut names = vec![*d];
-            for &(_, v, src) in self.binds.iter().rev() {
-                if names.contains(&src) {
-                    names.push(v);
-                }
-            }
-            let to: Vec<usize> = names.iter().filter_map(|v| top.col_of(*v)).collect();
-            let from = values
-                .col_of(*d)
-                .ok_or_else(|| Error::invalid("a deferred aggregate has no column"))?;
-            targets.push((from, to));
+        if batch.len > 0 {
+            grouping.add(ctx, &batch, &mut report)?;
         }
-        for r in 0..top.len() {
-            let Some(&j) = at.get(&key_of(top, &top_cols, r)) else {
-                return Err(Error::invalid(
-                    "a kept group has no rows for its deferred aggregates",
-                ));
+        drop(batch);
+        let mut out_vars = self.keys.to_vec();
+        out_vars.extend(deferred.iter().map(|(v, _)| *v));
+        let folded = grouping
+            .output(ctx, &out_vars, usize::MAX)?
+            .unwrap_or_else(|| Table::new(out_vars.clone()));
+        if folded.len() != rows {
+            return Err(Error::invalid(
+                "a kept group has no rows for its deferred aggregates",
+            ));
+        }
+        let mut values = vec![vec![Id::UNDEF; rows]; deferred.len()];
+        for j in 0..folded.len() {
+            key.clear();
+            key.extend((0..nk).map(|c| folded.cols[c][j]));
+            let Some(&r) = kept.get(key.as_slice()) else {
+                return Err(Error::invalid("a group the sort did not keep was folded"));
             };
-            for (from, to) in &targets {
-                let id = values.cols[*from][j];
-                for &c in to {
-                    top.cols[c][r] = id;
-                }
+            for (a, col) in values.iter_mut().enumerate() {
+                col[r] = folded.cols[nk + a][j];
             }
         }
-        Ok(())
+        Ok(values)
     }
 }
 
@@ -23000,6 +23164,39 @@ mod reach_seen_tests {
             src: None,
         };
         (store, spec, s)
+    }
+
+    /// A run split between pieces is folded into the piece where it starts, however many
+    /// pieces it spans, so that each key is in one piece and a cursor finds every key.
+    #[test]
+    fn run_parts_fold_split_runs() {
+        let piece = |keys: &[u64], counts: &[u64]| -> (Vec<Id>, Vec<u64>) {
+            (keys.iter().map(|&k| Id(k)).collect(), counts.to_vec())
+        };
+        let runs = RunParts::new(vec![
+            piece(&[1, 5], &[2, 3]),
+            piece(&[5], &[4]),
+            piece(&[], &[]),
+            piece(&[5], &[1]),
+            piece(&[5, 7], &[6, 1]),
+            piece(&[7], &[2]),
+            piece(&[9], &[3]),
+        ]);
+        assert_eq!(runs.runs, 4);
+        let keys: Vec<u64> = runs
+            .parts
+            .iter()
+            .flat_map(|(k, _)| k.iter().map(|k| k.0))
+            .collect();
+        assert_eq!(keys, [1, 5, 7, 9]);
+        let mut cursor = RunCursor::new(&runs);
+        let rows: Vec<u64> = [0, 1, 5, 5, 6, 7, 9, 10]
+            .iter()
+            .map(|&k| cursor.rows_of(k))
+            .collect();
+        assert_eq!(rows, [0, 2, 14, 14, 0, 3, 3, 0]);
+        let mut cursor = RunCursor::new(&runs);
+        assert_eq!(cursor.rows_of(7), 3);
     }
 
     /// The count of a walk equals the nodes [`Graph::reach`] returns, a cancelled walk
