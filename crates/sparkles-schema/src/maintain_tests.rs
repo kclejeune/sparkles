@@ -3,6 +3,7 @@
 
 use super::*;
 use sparkles_core::history::At;
+use sparkles_core::id::iri_key;
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::store::{DiffOptions, Store, StoreOptions};
 
@@ -406,4 +407,154 @@ fn small_named_graphs_are_copied() {
     )
     .unwrap();
     assert_eq!(draft.shapes.len(), 2);
+}
+
+/// An update shares the accumulators and declaration scans the changes did not touch
+/// with the report it starts from, copies or reads again only those they did, and
+/// equals a report computed from scratch after data inserts and deletes, declaration
+/// edits and a compaction.
+#[test]
+fn updates_share_what_the_changes_did_not_touch() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+    let up = |u: &str| {
+        sparkles_core::sparql::update::update(
+            &store,
+            &format!("{PREFIXES}{u}"),
+            &QueryOptions::default(),
+        )
+        .unwrap()
+    };
+    up(
+        "INSERT DATA { ex:a a ex:C ; ex:p 1 ; ex:q \"x\" . ex:b ex:q \"y\" . \
+        ex:C a owl:Class ; rdfs:subClassOf ex:D ; rdfs:label \"C\" . \
+        ex:p rdfs:domain ex:C ; a owl:DatatypeProperty . \
+        ex:D rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p ; owl:someValuesFrom xsd:integer ] }",
+    );
+    let opts = SchemaOptions::default();
+    let mut old = discover(&store.snapshot(), &opts).unwrap();
+    let pred = |r: &SchemaReport, iri: &str| {
+        r.maintenance.as_ref().unwrap().preds[&iri_key(iri)]
+            .1
+            .clone()
+    };
+    let rels =
+        |r: &SchemaReport, iri: &str| r.maintenance.as_ref().unwrap().declared.rels[iri].clone();
+    let typed =
+        |r: &SchemaReport, iri: &str| r.maintenance.as_ref().unwrap().declared.typed[iri].clone();
+    const P: &str = "http://ex.org/p";
+    const Q: &str = "http://ex.org/q";
+    const SUB: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+    const DOMAIN: &str = "http://www.w3.org/2000/01/rdf-schema#domain";
+    const OWL_CLASS: &str = "http://www.w3.org/2002/07/owl#Class";
+    const OWL_OBJECT_PROPERTY: &str = "http://www.w3.org/2002/07/owl#ObjectProperty";
+    // the update of the last write, checked against a new report
+    let next = |old: &SchemaReport| -> SchemaReport {
+        let snap = store.snapshot();
+        let diff = store
+            .diff(
+                &At::Commit(old.snapshot.commit),
+                &At::Commit(snap.commit),
+                &DiffOptions::default(),
+            )
+            .unwrap();
+        let r = update(old, &snap, &diff, &opts)
+            .unwrap()
+            .expect("an update");
+        assert_eq!(json(&r), json(&discover(&snap, &opts).unwrap()));
+        r
+    };
+    let all_scans_shared = |a: &SchemaReport, b: &SchemaReport, except: &[&str]| {
+        let (x, y) = (
+            &a.maintenance.as_ref().unwrap().declared,
+            &b.maintenance.as_ref().unwrap().declared,
+        );
+        assert_eq!((x.rels.len(), x.typed.len()), (7, 17));
+        for (k, v) in &x.rels {
+            assert_eq!(Arc::ptr_eq(v, &y.rels[k]), !except.contains(k), "{k}");
+        }
+        for (k, v) in &x.typed {
+            assert_eq!(Arc::ptr_eq(v, &y.typed[k]), !except.contains(k), "{k}");
+        }
+    };
+
+    // a data insert copies the accumulator of its predicate alone, and reads no
+    // declaration again
+    up("INSERT DATA { ex:c ex:p 2 }");
+    let r = next(&old);
+    assert!(!Arc::ptr_eq(&pred(&old, P), &pred(&r, P)));
+    assert!(Arc::ptr_eq(&pred(&old, Q), &pred(&r, Q)));
+    assert!(Arc::ptr_eq(&pred(&old, SUB), &pred(&r, SUB)));
+    all_scans_shared(&old, &r, &[]);
+    old = r;
+
+    // a delete, and an instance of a class that is no declaration type
+    up("DELETE DATA { ex:b ex:q \"y\" } ; INSERT DATA { ex:c a ex:C }");
+    let r = next(&old);
+    assert!(Arc::ptr_eq(&pred(&old, P), &pred(&r, P)));
+    assert!(!Arc::ptr_eq(&pred(&old, Q), &pred(&r, Q)));
+    assert_eq!(
+        r.classes
+            .iter()
+            .find(|c| c.iri == "http://ex.org/C")
+            .unwrap()
+            .observed
+            .instances,
+        2
+    );
+    all_scans_shared(&old, &r, &[]);
+    old = r;
+
+    // a declaration edit reads that predicate's pairs again, and only those
+    up("INSERT DATA { ex:D rdfs:subClassOf ex:E }");
+    let r = next(&old);
+    assert!(!Arc::ptr_eq(&rels(&old, SUB), &rels(&r, SUB)));
+    assert!(Arc::ptr_eq(&rels(&old, DOMAIN), &rels(&r, DOMAIN)));
+    all_scans_shared(&old, &r, &[SUB]);
+    old = r;
+
+    // a declaration type: its subjects are read again, the other types' are not
+    up("INSERT DATA { ex:p2 a owl:ObjectProperty } ; DELETE DATA { ex:p rdfs:domain ex:C }");
+    let r = next(&old);
+    assert!(!Arc::ptr_eq(
+        &typed(&old, OWL_OBJECT_PROPERTY),
+        &typed(&r, OWL_OBJECT_PROPERTY)
+    ));
+    assert!(Arc::ptr_eq(&typed(&old, OWL_CLASS), &typed(&r, OWL_CLASS)));
+    all_scans_shared(&old, &r, &[OWL_OBJECT_PROPERTY, DOMAIN]);
+    old = r;
+
+    // the parts of a class expression are read again whatever changed
+    up(
+        "DELETE WHERE { ?r owl:someValuesFrom ?v } ; INSERT { ?r owl:allValuesFrom xsd:string } WHERE { ?r a owl:Restriction }",
+    );
+    let r = next(&old);
+    all_scans_shared(&old, &r, &[]);
+    old = r;
+
+    // a label edit, in a later generation: the scans are read again, and ids looked up
+    store.compact().unwrap();
+    up("INSERT DATA { ex:C rdfs:label \"Class C\" . ex:d ex:p 3 }");
+    let snap = store.snapshot();
+    if let Ok(diff) = store.diff(
+        &At::Commit(old.snapshot.commit),
+        &At::Commit(snap.commit),
+        &DiffOptions::default(),
+    ) {
+        assert_ne!(
+            old.maintenance.as_ref().unwrap().generation,
+            snap.generation.uid
+        );
+        let r = update(&old, &snap, &diff, &opts)
+            .unwrap()
+            .expect("an update");
+        assert_eq!(json(&r), json(&discover(&snap, &opts).unwrap()));
+        assert!(Arc::ptr_eq(&pred(&old, Q), &pred(&r, Q)));
+        assert!(!Arc::ptr_eq(&rels(&old, DOMAIN), &rels(&r, DOMAIN)));
+        // and the next update in that generation shares them again
+        old = r;
+        up("INSERT DATA { ex:e ex:q \"z\" }");
+        let r = next(&old);
+        all_scans_shared(&old, &r, &[]);
+    }
 }

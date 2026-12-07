@@ -990,12 +990,42 @@ impl PredAcc {
 
 /// What a report keeps to be brought up to date from the changes after its commit
 /// ([`update`]): the accumulators of its predicates, by the predicate's vocabulary key,
-/// which every generation shares.
+/// which every generation shares, with the ids, class instances and declaration scans
+/// of the generation it was computed in, which a later state of that generation reuses.
+///
+/// Accumulators and scans sit behind `Arc`s, so a maintained report shares the ones the
+/// changes did not touch with the report it was brought up from, and copies only those
+/// they did. The declaration scans make a maintainable report hold the pairs of each
+/// declaration predicate and the subjects of each declaration type, which is memory a
+/// report did not hold before, to skip reading them again when nothing changed them.
 #[derive(Clone, Debug, Default)]
 pub struct Maintenance {
     /// the commit the report was computed at
     pub(crate) commit: u64,
-    pub(crate) preds: FxHashMap<Vec<u8>, PredAcc>,
+    /// the generation ([`sparkles_core::store::Generation::uid`]) whose ids this records
+    pub(crate) generation: u64,
+    /// by vocabulary key: the predicate's id in `generation`, and its accumulator
+    pub(crate) preds: KeptPreds,
+    /// the instances of each class that has any, by id in `generation`
+    pub(crate) class_instances: FxHashMap<u64, u64>,
+    /// the declaration scans, by ids in `generation`
+    pub(crate) declared: DeclaredScans,
+}
+
+/// A report's accumulators by the predicate's vocabulary key, with the predicate's id
+/// in the generation the report was computed in.
+pub(crate) type KeptPreds = FxHashMap<Vec<u8>, (u64, Arc<PredAcc>)>;
+
+/// What the declared layer read from the declared graphs, before the labels: the
+/// distinct `(subject, object)` pairs of each declaration predicate in `PSO` order, and
+/// the distinct IRI subjects of each declaration type in `POS` order. Each depends only
+/// on the triples of its predicate, or of `rdf:type` with its type, in the declared
+/// graphs, so a state of the same generation whose changes touch none of those has the
+/// same scan.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeclaredScans {
+    pub(crate) rels: FxHashMap<&'static str, Arc<Vec<(u64, u64)>>>,
+    pub(crate) typed: FxHashMap<&'static str, Arc<Vec<u64>>>,
 }
 
 /// Pass A over `PSO[p]`: triples, distinct subjects, objects per subject, and with
@@ -1308,7 +1338,10 @@ type Joins = FxHashMap<u64, (FxHashMap<u64, SubjectCount>, SubjectCount)>;
 /// The observed layer of a report, by id: the accumulator of every used predicate and
 /// the instances of every IRI class.
 struct Observed {
-    preds: FxHashMap<u64, PredAcc>,
+    preds: FxHashMap<u64, Arc<PredAcc>>,
+    /// the accumulators by vocabulary key and id when [`update`] already has them, which
+    /// the report's [`Maintenance`] takes as they are
+    maintained: Option<KeptPreds>,
     class_instances: FxHashMap<u64, u64>,
     /// the subject classes of each predicate by class id, named at the end
     joins: Option<Joins>,
@@ -1316,11 +1349,34 @@ struct Observed {
 }
 
 /// Labels a report may take from an earlier report of the same selection: those of
-/// entries whose subjects' labels, comments and version info did not change.
+/// entries whose subjects' labels, comments and version info did not change. With
+/// `scans`, the declaration scans of that report, in the same generation, which it may
+/// take for every declaration predicate and type not in `touched`.
 struct Reuse<'a> {
     old: &'a SchemaReport,
     /// ids of the subjects whose labels, comments or version info changed
     changed: FxHashSet<u64>,
+    scans: Option<&'a DeclaredScans>,
+    /// the declaration predicates and types whose triples in the declared graphs changed
+    touched: FxHashSet<&'static str>,
+}
+
+impl Reuse<'_> {
+    /// The kept pairs of declaration predicate `iri`, when the changes did not touch it.
+    fn rels(&self, iri: &'static str) -> Option<Arc<Vec<(u64, u64)>>> {
+        if self.touched.contains(iri) {
+            return None;
+        }
+        self.scans?.rels.get(iri).cloned()
+    }
+
+    /// The kept subjects of declaration type `iri`, when the changes did not touch it.
+    fn typed(&self, iri: &'static str) -> Option<Arc<Vec<u64>>> {
+        if self.touched.contains(iri) {
+            return None;
+        }
+        self.scans?.typed.get(iri).cloned()
+    }
 }
 
 /// `opts` with its view's undecided guards decided against `snap`, when it has any.
@@ -1383,7 +1439,7 @@ pub fn discover(snap: &Arc<Snapshot>, opts: &SchemaOptions) -> Result<SchemaRepo
     let preds = in_phase(src.distinct_first(Perm::Pso), || {
         "listing predicates".into()
     })?;
-    let mut accs: FxHashMap<u64, PredAcc> = FxHashMap::default();
+    let mut accs: FxHashMap<u64, Arc<PredAcc>> = FxHashMap::default();
     let mut class_instances: FxHashMap<u64, u64> = FxHashMap::default();
     let types = match rdf_type.filter(|_| opts.subject_classes) {
         Some(t) => in_phase(subject_types(&src, t, observed, &budget), || {
@@ -1408,7 +1464,7 @@ pub fn discover(snap: &Arc<Snapshot>, opts: &SchemaOptions) -> Result<SchemaRepo
         }
         let ci = (Some(p) == rdf_type).then_some(&mut class_instances);
         in_phase(object_pass(&src, p, observed, &budget, &mut acc, ci), phase)?;
-        accs.insert(p, acc);
+        accs.insert(p, Arc::new(acc));
     }
     let term_totals = if opts.term_totals {
         Some(in_phase(term_totals(&src, observed, &budget), || {
@@ -1419,6 +1475,7 @@ pub fn discover(snap: &Arc<Snapshot>, opts: &SchemaOptions) -> Result<SchemaRepo
     };
     let obs = Observed {
         preds: accs,
+        maintained: None,
         class_instances,
         joins: opts.subject_classes.then_some(joins),
         term_totals,
@@ -1433,7 +1490,7 @@ fn assemble(
     opts: &SchemaOptions,
     sel: &Selected,
     budget: &Budget,
-    obs: Observed,
+    mut obs: Observed,
     reuse: Option<&Reuse>,
 ) -> Result<SchemaReport, SchemaError> {
     let snap: &Snapshot = src;
@@ -1443,16 +1500,24 @@ fn assemble(
     let anon_types = rdf_type
         .and_then(|t| obs.preds.get(&t))
         .map_or(0, |a| a.blank.distinct);
-    let maintenance = (!opts.subject_classes).then(|| {
-        Arc::new(Maintenance {
-            commit: snap.commit,
-            preds: obs
-                .preds
-                .iter()
-                .filter_map(|(p, a)| Some((snap.key(Id(*p))?.into_owned(), a.clone())))
-                .collect(),
-        })
+    // what the report keeps for [`update`]: the accumulators are shared, not copied
+    let keep = !opts.subject_classes;
+    let kept_preds = keep.then(|| match obs.maintained.take() {
+        Some(m) => m,
+        None => obs
+            .preds
+            .iter()
+            .filter_map(|(p, a)| Some((snap.key(Id(*p))?.into_owned(), (*p, a.clone()))))
+            .collect(),
     });
+    let kept_instances = keep.then(|| {
+        obs.class_instances
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(c, n)| (*c, *n))
+            .collect::<FxHashMap<u64, u64>>()
+    });
+    let mut scans = DeclaredScans::default();
     let mut props: FxHashMap<u64, PropDecl> = FxHashMap::default();
     for (p, acc) in &obs.preds {
         if is_iri(snap, *p) {
@@ -1477,9 +1542,12 @@ fn assemble(
     // -- declarations ---------------------------------------------------------------
     let decl_phase = || "reading declarations".to_string();
     let mut anon_exprs: FxHashSet<u64> = FxHashSet::default();
-    let triples_of = |p: &str| -> Result<Vec<(u64, u64)>, SchemaError> {
-        let Some(p) = snap.lookup_iri(p) else {
-            return Ok(Vec::new());
+    let triples_of = |iri: &'static str| -> Result<Arc<Vec<(u64, u64)>>, SchemaError> {
+        if let Some(kept) = reuse.and_then(|r| r.rels(iri)) {
+            return Ok(kept);
+        }
+        let Some(p) = snap.lookup_iri(iri) else {
+            return Ok(Arc::default());
         };
         let mut out: Vec<(u64, u64)> = Vec::new();
         in_phase(
@@ -1490,10 +1558,11 @@ fn assemble(
             }),
             decl_phase,
         )?;
-        Ok(out)
+        Ok(Arc::new(out))
     };
     for (iri, rel) in CLASS_RELS {
-        for (s, o) in triples_of(iri)? {
+        let pairs = triples_of(iri)?;
+        for &(s, o) in pairs.iter() {
             if !is_iri(snap, s) {
                 continue;
             }
@@ -1528,9 +1597,11 @@ fn assemble(
                 }
             }
         }
+        scans.rels.insert(iri, pairs);
     }
     for (iri, rel) in PROP_RELS {
-        for (s, o) in triples_of(iri)? {
+        let pairs = triples_of(iri)?;
+        for &(s, o) in pairs.iter() {
             if !is_iri(snap, s) {
                 continue;
             }
@@ -1559,10 +1630,14 @@ fn assemble(
                 PropRel::InverseOf => e.inverse.insert(o),
             };
         }
+        scans.rels.insert(iri, pairs);
     }
-    let typed = |t: &str| -> Result<Vec<u64>, SchemaError> {
-        let (Some(ty), Some(t)) = (rdf_type, snap.lookup_iri(t)) else {
-            return Ok(Vec::new());
+    let typed = |iri: &'static str| -> Result<Arc<Vec<u64>>, SchemaError> {
+        if let Some(kept) = reuse.and_then(|r| r.typed(iri)) {
+            return Ok(kept);
+        }
+        let (Some(ty), Some(t)) = (rdf_type, snap.lookup_iri(iri)) else {
+            return Ok(Arc::default());
         };
         let mut out: Vec<u64> = Vec::new();
         in_phase(
@@ -1573,19 +1648,24 @@ fn assemble(
             }),
             decl_phase,
         )?;
-        Ok(out)
+        Ok(Arc::new(out))
     };
     for t in CLASS_TYPES {
-        for s in typed(t)? {
+        let subjects = typed(t)?;
+        for &s in subjects.iter() {
             classes.entry(s).or_default().types.insert(t);
         }
+        scans.typed.insert(t, subjects);
     }
     for t in PROPERTY_TYPES {
-        for s in typed(t)? {
+        let subjects = typed(t)?;
+        for &s in subjects.iter() {
             props.entry(s).or_default().types.insert(t);
         }
+        scans.typed.insert(t, subjects);
     }
     let ontologies = typed(OWL_ONTOLOGY)?;
+    scans.typed.insert(OWL_ONTOLOGY, ontologies.clone());
 
     for (kind, n) in [("classes", classes.len()), ("predicates", props.len())] {
         if n > opts.max_entries {
@@ -1702,7 +1782,7 @@ fn assemble(
     pred_list.sort_by(|a, b| a.iri.cmp(&b.iri));
 
     let mut ontology = Vec::new();
-    for id in ontologies {
+    for &id in ontologies.iter() {
         let Some(iri) = iris.get(id) else { continue };
         let old = kept(id).and_then(|o| {
             o.ontology
@@ -1723,6 +1803,17 @@ fn assemble(
     ontology.sort_by(|a, b| a.iri.cmp(&b.iri));
 
     let hierarchy = hierarchy(&class_list);
+    let maintenance = kept_preds
+        .zip(kept_instances)
+        .map(|(preds, class_instances)| {
+            Arc::new(Maintenance {
+                commit: snap.commit,
+                generation: snap.generation.uid,
+                preds,
+                class_instances,
+                declared: scans,
+            })
+        });
     Ok(SchemaReport {
         schema_format: SCHEMA_FORMAT,
         basis: Basis::Exact,

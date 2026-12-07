@@ -199,7 +199,8 @@ pub(super) fn observed(
         }
     }
     Ok(Some(Observed {
-        preds,
+        preds: preds.into_iter().map(|(p, a)| (p, Arc::new(a))).collect(),
+        maintained: None,
         class_instances,
         joins: None,
         term_totals: None,
