@@ -1368,10 +1368,69 @@ pub(crate) struct MemHistory {
     /// that hold each. A fork holds the commit from its capture until its branch base
     /// is installed, so the commit keeps its original binding meanwhile.
     fork_holds: BTreeMap<u64, usize>,
+    /// The expiry order of the window states that only age retention can still keep,
+    /// which lets an age trim retire the expired states without reading the others.
+    aged: AgeIndex,
     /// The owner and window entries that trims and releases have inspected, so tests
     /// can bound the work of an operation without timing it.
     #[cfg(test)]
     pub(crate) inspected: usize,
+}
+
+/// The window states that age retention decides, ordered by the time each stopped
+/// being the head, so an age trim reads only the states that expire.
+///
+/// A window state `s` is indexed once `s + 1` is below the trim's head and the count
+/// policy no longer keeps it. Its key is then the catalog timestamp of `s + 1`, which no
+/// later trim reads differently: the head is the only commit whose timestamp a trim
+/// overrides with the clock, and only a move of the head back can rewrite a commit, which
+/// first lowers [`upto`](Self::upto) past it. The state just below the head, and the
+/// states the count keeps, stay out of the index and are decided at each trim, so a
+/// state enters it at most once per head move past it.
+///
+/// The index costs two ordered-map entries per window state while age retention is on
+/// and nothing while it is off. It is valid only while age retention is on: a trim
+/// without it clears the index, and the next age trim rebuilds it from the window.
+#[derive(Default)]
+struct AgeIndex {
+    /// Every window state below this commit is indexed, and none at or past it.
+    upto: u64,
+    /// The newest window commit the last age trim saw, so that a state pushed below
+    /// `upto` since then is noticed and indexed.
+    last_back: Option<u64>,
+    /// the key of each indexed state, by commit
+    by_seq: BTreeMap<u64, i64>,
+    /// the indexed states by key, then commit
+    by_expiry: std::collections::BTreeSet<(i64, u64)>,
+    /// commits the trim retires, reused so a steady trim allocates nothing
+    scratch: Vec<u64>,
+}
+
+impl AgeIndex {
+    fn clear(&mut self) {
+        self.upto = 0;
+        self.last_back = None;
+        self.by_seq.clear();
+        self.by_expiry.clear();
+    }
+
+    fn is_clear(&self) -> bool {
+        self.upto == 0 && self.last_back.is_none() && self.by_seq.is_empty()
+    }
+
+    /// Index commit `seq` under `key`, replacing an earlier key it had.
+    fn insert(&mut self, seq: u64, key: i64) {
+        if let Some(old) = self.by_seq.insert(seq, key) {
+            self.by_expiry.remove(&(old, seq));
+        }
+        self.by_expiry.insert((key, seq));
+    }
+
+    fn remove(&mut self, seq: u64) {
+        if let Some(key) = self.by_seq.remove(&seq) {
+            self.by_expiry.remove(&(key, seq));
+        }
+    }
 }
 
 /// The commits a trim retires. They are collected only while bindings exist, and the
@@ -1573,6 +1632,7 @@ impl MemHistory {
     pub(crate) fn clear_past(&mut self, head: u64) {
         let window = std::mem::take(&mut self.window);
         let replay = std::mem::take(&mut self.replay_held);
+        self.aged.clear();
         self.trim_configurations(head);
         self.release_configurations(window.iter().map(|s| s.commit).chain(replay.into_keys()));
     }
@@ -1685,12 +1745,18 @@ impl MemHistory {
     /// no longer cover (`ts(s)` gives a commit's timestamp).
     ///
     /// Both are ordered by commit, so this retires only the states that leave them:
-    /// replay-held states below the fence floor, window states at or past `head`, and,
-    /// under count-only retention, the oldest window states. A count keeps a suffix of
-    /// the window, so the first state it keeps ends the eviction. Age retention reads
-    /// commit timestamps, which stamped commits and a clock that steps back can leave
-    /// out of order, so it still checks every window state. Only the commits that left
-    /// release their configuration bindings.
+    /// replay-held states below the fence floor, window states at or past `head`, and
+    /// the window states retention no longer keeps. A count keeps a suffix of the
+    /// window, so under count-only retention the first state it keeps ends the
+    /// eviction. Age retention reads commit timestamps, which stamped commits and a
+    /// clock that steps back can leave out of order, so it keeps the states the count
+    /// does not in an [`AgeIndex`] ordered by the time each stopped being the head, and
+    /// retires the expired ones from its front. Only the commits that left release
+    /// their configuration bindings.
+    ///
+    /// `ts` gives a commit's timestamp for a contiguous run of commits that reaches the
+    /// head, as the catalog does. A commit outside the run expires the state before it,
+    /// and the run's start only rises, so those states are a prefix of the index.
     pub fn trim(&mut self, head: u64, now_ms: i64, ts: &dyn Fn(u64) -> Option<i64>) {
         let r = self.retention;
         let fence_floor = self
@@ -1733,6 +1799,9 @@ impl MemHistory {
         };
         match r.keep_age_ms {
             None => {
+                if !self.aged.is_clear() {
+                    self.aged.clear();
+                }
                 while let Some(s) = self.window.front() {
                     inspected += 1;
                     if by_count(s.commit) {
@@ -1743,22 +1812,154 @@ impl MemHistory {
                 }
             }
             Some(age) => {
-                let cutoff = now_ms.saturating_sub(age as i64);
-                // s was the head until ts(s + 1)
-                let keep = |s: u64| by_count(s) || ts(s + 1).is_some_and(|t| t > cutoff);
-                inspected += self.window.len();
-                self.window.retain(|s| {
-                    let kept = keep(s.commit);
-                    if !kept {
-                        released.push(s.commit);
-                    }
-                    kept
-                });
+                inspected += self.trim_by_age(head, now_ms, age, ts, &mut released);
             }
         }
         self.count_inspected(inspected);
         self.trim_configurations(head);
         self.release_configurations(released.commits());
+    }
+
+    /// The age half of [`trim`](Self::trim), once the window holds no state at or past
+    /// `head`: retire the window states that neither the count nor `age` keeps, and
+    /// return the index and window entries inspected.
+    ///
+    /// A state `s` was the head until `ts(s + 1)`, and age keeps it while that time is
+    /// after `now_ms - age`. The states the count keeps are a suffix of the window, and
+    /// the state just below the head is read through the head's timestamp, which a
+    /// publication takes from its clock. The other states are in the index, which
+    /// first follows the head and the count to the states they now leave to age.
+    fn trim_by_age(
+        &mut self,
+        head: u64,
+        now_ms: i64,
+        age: u64,
+        ts: &dyn Fn(u64) -> Option<i64>,
+        released: &mut Retired,
+    ) -> usize {
+        let n = self.retention.keep_commits.filter(|n| *n > 0);
+        let by_count = |s: u64| n.is_some_and(|n| s.saturating_add(n) > head);
+        let cutoff = now_ms.saturating_sub(age as i64);
+        let expired = |key: i64| key <= cutoff;
+        // the states below `upto` are the ones age alone decides, the head's
+        // predecessor excepted
+        let upto = match n {
+            Some(n) if head < n => 0,
+            Some(n) => head - n + 1,
+            None => u64::MAX,
+        }
+        .min(head.saturating_sub(1));
+        let mut inspected = 0usize;
+        let aged = &mut self.aged;
+        // A state pushed below `upto` since the last age trim, which a publication
+        // never does, is indexed below.
+        let first_new = match aged.last_back {
+            Some(back) => self.window.partition_point(|s| s.commit <= back),
+            None => 0,
+        };
+        if let Some(s) = self.window.get(first_new) {
+            aged.upto = aged.upto.min(s.commit);
+        }
+        // A head moved back or a count widened takes states from age, and a head moved
+        // back can rewrite the commits past it.
+        if aged.upto > upto {
+            for (seq, key) in aged.by_seq.split_off(&upto) {
+                inspected += 1;
+                aged.by_expiry.remove(&(key, seq));
+            }
+            aged.upto = upto;
+        }
+        if aged.upto < upto {
+            let from = self.window.partition_point(|s| s.commit < aged.upto);
+            for s in self.window.range(from..) {
+                if s.commit >= upto {
+                    break;
+                }
+                inspected += 1;
+                aged.insert(s.commit, ts(s.commit + 1).unwrap_or(i64::MIN));
+            }
+            aged.upto = upto;
+        }
+        let mut gone = std::mem::take(&mut aged.scratch);
+        gone.clear();
+        // commits the catalog no longer has expire the states before them
+        while let Some((&seq, _)) = aged.by_seq.first_key_value() {
+            inspected += 1;
+            if ts(seq + 1).is_some() {
+                break;
+            }
+            aged.remove(seq);
+            gone.push(seq);
+        }
+        while let Some(&(key, seq)) = aged.by_expiry.first() {
+            inspected += 1;
+            if !expired(key) {
+                break;
+            }
+            aged.remove(seq);
+            gone.push(seq);
+        }
+        if let Some(s) = self.window.back()
+            && s.commit >= upto
+            && !by_count(s.commit)
+        {
+            inspected += 1;
+            if ts(s.commit + 1).is_none_or(expired) {
+                gone.push(s.commit);
+            }
+        }
+        inspected += self.remove_window_commits(&mut gone, released);
+        self.aged.scratch = gone;
+        self.aged.last_back = self.window.back().map(|s| s.commit);
+        inspected
+    }
+
+    /// Remove the window states of the commits in `gone`, which it may leave unsorted,
+    /// and pass the ones the window had to `released`. States at either end leave in
+    /// constant time each. States in the middle, which only out-of-order timestamps
+    /// expire, are removed one at a time while few, and by one pass of the window when
+    /// many. Returns the window entries inspected beyond the removed ones.
+    fn remove_window_commits(&mut self, gone: &mut [u64], released: &mut Retired) -> usize {
+        if gone.is_empty() {
+            return 0;
+        }
+        gone.sort_unstable();
+        let mut lo = 0;
+        while lo < gone.len() && self.window.front().is_some_and(|s| s.commit == gone[lo]) {
+            released.push(gone[lo]);
+            self.window.pop_front();
+            lo += 1;
+        }
+        let mut hi = gone.len();
+        while hi > lo && self.window.back().is_some_and(|s| s.commit == gone[hi - 1]) {
+            released.push(gone[hi - 1]);
+            self.window.pop_back();
+            hi -= 1;
+        }
+        let middle = &gone[lo..hi];
+        if middle.is_empty() {
+            return 0;
+        }
+        if middle.len() <= 8 {
+            let mut inspected = 0;
+            for &seq in middle {
+                if let Ok(i) = self.window.binary_search_by_key(&seq, |s| s.commit) {
+                    inspected += i.min(self.window.len() - i);
+                    released.push(seq);
+                    self.window.remove(i);
+                }
+            }
+            return inspected;
+        }
+        let inspected = self.window.len();
+        self.window.retain(|s| {
+            let leaves = middle.binary_search(&s.commit).is_ok();
+            if leaves {
+                released.push(s.commit);
+            }
+            !leaves
+        });
+        inspected
     }
 }
 
