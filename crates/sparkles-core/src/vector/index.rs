@@ -120,6 +120,130 @@ pub struct Built {
     pub live: Arc<super::live::Live>,
     /// the graph was carried over from the previous generation's build
     pub carried: bool,
+    /// graph membership of the frozen nodes per graph scope, reused across filtered
+    /// searches of every snapshot of the generation ([`MembershipCache`])
+    pub(crate) membership: MembershipCache,
+}
+
+/// Graph scopes a build keeps frozen-node membership for, most recently used last.
+pub(crate) const MAX_MEMBERSHIP_SCOPES: usize = 4;
+
+/// Base graphs above which a graph scope is not cached: its key would grow with the
+/// number of graphs and each lookup compares it whole.
+pub(crate) const MAX_MEMBERSHIP_GRAPHS: usize = 4096;
+
+/// Which frozen nodes of a build hold a base row in an accepted graph, for one graph
+/// scope. It ignores the deletions of any snapshot, so it depends only on the build
+/// (its segment and node map are immutable) and the scope, and every snapshot of the
+/// generation can reuse it. A search copies the mask and applies its own snapshot's
+/// deletions and live nodes on top.
+pub(crate) struct FrozenMembership {
+    /// the scope: bit `i` is set when the graph of `Built::graph_rows[i]` is accepted
+    pub(crate) scope: Box<[u64]>,
+    /// bit `x` is set when frozen node `x` has a base row in an accepted graph
+    pub(crate) mask: hnsw::NodeMask,
+    /// base rows in accepted graphs, over all frozen nodes
+    pub(crate) rows: u64,
+}
+
+impl FrozenMembership {
+    /// Heap and inline bytes this entry retains.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.mask
+            .heap_bytes()
+            .saturating_add((self.scope.len() as u64).saturating_mul(8))
+            .saturating_add(size_of::<Self>() as u64)
+    }
+}
+
+/// Counters of a [`MembershipCache`], for tests.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MembershipStats {
+    /// searches that reused a cached scope
+    pub(crate) hits: u64,
+    /// frozen memberships built because the scope was not cached
+    pub(crate) builds: u64,
+    /// memberships the generation budget refused to keep
+    pub(crate) refused: u64,
+    /// scopes held now
+    pub(crate) entries: usize,
+    /// bytes held now
+    pub(crate) bytes: u64,
+}
+
+/// A small LRU of [`FrozenMembership`] by graph scope. Its bytes count toward the
+/// build's [`Built::bytes`], entries are admitted under the generation budget
+/// ([`GenerationVectors::keep_membership`]), and the generation drops them when it needs
+/// the room. The mutex is a leaf lock: nothing else is acquired while it is held.
+#[derive(Default)]
+pub(crate) struct MembershipCache {
+    entries: Mutex<Vec<Arc<FrozenMembership>>>,
+    bytes: AtomicU64,
+    hits: AtomicU64,
+    builds: AtomicU64,
+    refused: AtomicU64,
+}
+
+impl MembershipCache {
+    /// The cached membership of `scope`, marked most recently used.
+    pub(crate) fn get(&self, scope: &[u64]) -> Option<Arc<FrozenMembership>> {
+        let mut e = self.entries.lock();
+        let i = e.iter().position(|m| &*m.scope == scope)?;
+        let m = e.remove(i);
+        e.push(m.clone());
+        drop(e);
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(m)
+    }
+
+    /// Record that a search built a membership because its scope was not cached.
+    pub(crate) fn note_build(&self) {
+        self.builds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut e = self.entries.lock();
+        e.clear();
+        self.bytes.store(0, Ordering::Release);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn stats(&self) -> MembershipStats {
+        let e = self.entries.lock();
+        MembershipStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            builds: self.builds.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
+            entries: e.len(),
+            bytes: self.bytes(),
+        }
+    }
+
+    /// Insert `m` (replacing an entry of the same scope) and drop the least recently used
+    /// entries beyond [`MAX_MEMBERSHIP_SCOPES`] or beyond `room` bytes. Returns false,
+    /// keeping nothing new, when `m` alone exceeds `room`.
+    fn insert_within(&self, m: Arc<FrozenMembership>, room: u64) -> bool {
+        let need = m.bytes();
+        if need > room {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let mut e = self.entries.lock();
+        e.retain(|x| x.scope != m.scope);
+        e.push(m);
+        let mut total: u64 = e.iter().map(|x| x.bytes()).sum();
+        while e.len() > MAX_MEMBERSHIP_SCOPES || total > room {
+            let old = e.remove(0);
+            total = total.saturating_sub(old.bytes());
+        }
+        self.bytes.store(total, Ordering::Release);
+        true
+    }
 }
 
 impl Built {
@@ -154,7 +278,9 @@ impl Built {
                 .saturating_add(self.graph.as_ref().map_or(0, |g| g.bytes()))
                 .saturating_add(self.node_rows.len() as u64 * 4)
         };
-        resident.saturating_add(self.live.read().bytes())
+        resident
+            .saturating_add(self.live.read().bytes())
+            .saturating_add(self.membership.bytes())
     }
 
     pub fn mapped(&self) -> bool {
@@ -285,9 +411,73 @@ impl GenerationVectors {
 
     /// Evict result-cache entries so `index_used_bytes() + needed_extra + cache <= budget`.
     /// Caller must hold `self.budget_mu`.
+    /// Frozen-node membership caches ([`MembershipCache`]) count in `index_used_bytes()`
+    /// but are evictable too: when trimming the result cache leaves too little room they
+    /// are dropped, then the result cache is trimmed again.
     fn trim_result_cache_locked(&self, budget: u64, needed_extra: u64) {
         let target = budget.saturating_sub(self.index_used_bytes().saturating_add(needed_extra));
         self.result_cache.trim_to(target);
+        let over = self
+            .index_used_bytes()
+            .saturating_add(needed_extra)
+            .saturating_add(self.result_cache.used_bytes())
+            > budget;
+        if over && self.drop_memberships() {
+            let target =
+                budget.saturating_sub(self.index_used_bytes().saturating_add(needed_extra));
+            self.result_cache.trim_to(target);
+        }
+    }
+
+    /// Drop every build's cached frozen-node membership; true if any bytes were freed.
+    fn drop_memberships(&self) -> bool {
+        let mut freed = false;
+        for b in self.built.read().values() {
+            if b.membership.bytes() > 0 {
+                b.membership.clear();
+                freed = true;
+            }
+        }
+        freed
+    }
+
+    /// Keep frozen-node membership `m` of build `b` within `budget`, evicting result-cache
+    /// entries for it if needed (membership is reused by every snapshot of the generation
+    /// and costs a pass over the build to make, so it ranks above a cached result). Does
+    /// nothing when `b` is no longer the installed build of its index. Returns whether
+    /// `m` was kept.
+    ///
+    /// The caller must not hold `b.live`'s lock: this takes `budget_mu`, which is always
+    /// acquired outermost.
+    pub(crate) fn keep_membership(
+        &self,
+        b: &Arc<Built>,
+        m: Arc<FrozenMembership>,
+        budget: u64,
+    ) -> bool {
+        let _guard = self.budget_mu.lock();
+        let installed = self
+            .built
+            .read()
+            .get(&b.name)
+            .is_some_and(|cur| Arc::ptr_eq(cur, b));
+        if !installed {
+            return false;
+        }
+        let need = m.bytes();
+        let held = b.membership.bytes();
+        // The room for the build's membership cache is what the budget leaves beside
+        // everything else once evictable results make way; older scopes of the build are
+        // dropped (least recently used first) when the room cannot hold them all.
+        let others = self.index_used_bytes().saturating_sub(held);
+        if others.saturating_add(need) <= budget {
+            self.result_cache
+                .trim_to(budget.saturating_sub(others.saturating_add(held.saturating_add(need))));
+        }
+        let room = budget
+            .saturating_sub(others)
+            .saturating_sub(self.result_cache.used_bytes());
+        b.membership.insert_within(m, room)
     }
 
     /// Atomically trim evictable result-cache entries and reserve headroom under
@@ -1388,6 +1578,7 @@ pub(crate) fn build_index(
         hnsw_pending: cfg.hnsw.is_some(),
         live: Default::default(),
         carried: false,
+        membership: Default::default(),
     };
     if let Some(h) = cfg.hnsw {
         partial(Arc::new(Built {
@@ -1721,6 +1912,7 @@ fn clone_meta(b: &Built) -> Built {
         hnsw_pending: b.hnsw_pending,
         live: b.live.clone(),
         carried: b.carried,
+        membership: Default::default(),
     }
 }
 
@@ -2073,6 +2265,7 @@ fn read_file(
         hnsw_pending: false,
         live,
         carried: false,
+        membership: Default::default(),
     })
 }
 
