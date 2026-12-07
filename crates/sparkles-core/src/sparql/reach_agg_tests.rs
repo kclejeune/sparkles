@@ -1,0 +1,224 @@
+//! Executor fast paths for counts and for groupings below a top-k. Each is compared with
+//! the plan it replaces, switched off for the test, and with the reference evaluator.
+
+use super::exec::{REACH_COUNT_OFF, REACH_DENSE_OFF};
+use super::opt_tests::{has_desc, load, same_as_reference_on};
+use super::*;
+use crate::io::RdfFormat;
+use crate::store::{Store, StoreOptions};
+use std::cell::Cell;
+use std::thread::LocalKey;
+
+const PREFIXES: &str = "PREFIX ex: <http://example.org/> PREFIX foaf: <http://xmlns.com/foaf/0.1/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+
+type Switch = &'static LocalKey<Cell<bool>>;
+
+/// The answer to `text` with `switch` set to `off`, rows in order, with its plan.
+fn answer(
+    s: &Store,
+    text: &str,
+    switch: Switch,
+    off: bool,
+    o: &QueryOptions,
+) -> Result<(Vec<String>, QueryResult)> {
+    switch.with(|c| c.set(off));
+    let r = query(s.snapshot(), &format!("{PREFIXES}{text}"), o);
+    switch.with(|c| c.set(false));
+    let r = r?;
+    Ok((result_rows(&r), r))
+}
+
+/// The answer to `text` with the optimization behind `switch` and without it, which must
+/// be equal row for row (`ordered`) or as multisets, and the reference evaluator's. The
+/// optimized plan must mention `note` when it is given.
+fn same(s: &Store, text: &str, switch: Switch, note: Option<&str>, ordered: bool) -> Vec<String> {
+    let o = opts();
+    let (mut on, r) = answer(s, text, switch, false, &o).unwrap_or_else(|e| panic!("{text}: {e}"));
+    let (mut off, r_off) =
+        answer(s, text, switch, true, &o).unwrap_or_else(|e| panic!("{text}: {e}"));
+    if let Some(note) = note {
+        assert!(
+            has_desc(r.plan(), note),
+            "{text}: no {note:?} in {:#?}",
+            r.plan()
+        );
+        assert!(
+            !has_desc(r_off.plan(), note),
+            "{text}: {note:?} while switched off"
+        );
+    }
+    if !ordered {
+        on.sort();
+        off.sort();
+    }
+    assert_eq!(on, off, "{text}");
+    same_as_reference_on(&s.snapshot(), &format!("{PREFIXES}{text}"), &r);
+    on
+}
+
+fn opts() -> QueryOptions {
+    QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    }
+}
+
+fn result_rows(r: &QueryResult) -> Vec<String> {
+    r.test_application_rows()
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|t| t.map_or("UNDEF".to_string(), |t| t.to_string()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+fn store_of(text: &str) -> Store {
+    let s = Store::in_memory(StoreOptions::default());
+    load(&s, text, RdfFormat::TriG);
+    s
+}
+
+fn apply(s: &Store, text: &str) {
+    super::update::update(s, &format!("{PREFIXES}{text}"), &QueryOptions::default()).unwrap();
+}
+
+// ------------------------------------------------------------- reachability counts ----
+
+/// A chain long enough for the visited set to move to its bitmap, which closes into a
+/// cycle back to its start, with branches, a literal, a blank node and a named graph.
+fn reach_store() -> Store {
+    let mut t = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..6000 {
+        t.push_str(&format!("ex:n{i} ex:p ex:n{} .\n", (i + 1) % 6000));
+        if i % 7 == 0 {
+            t.push_str(&format!("ex:n{i} ex:q ex:m{} .\n", i % 50));
+            t.push_str(&format!("ex:m{} ex:p ex:n{} .\n", i % 50, (i * 3) % 6000));
+        }
+    }
+    t.push_str("ex:x ex:p ex:x .\n");
+    t.push_str("ex:n10 ex:p \"literal\" .\nex:n20 ex:p _:b .\n_:b ex:p ex:n30 .\n");
+    t.push_str("ex:g { ex:a ex:p ex:b . ex:b ex:p ex:c . ex:c ex:p ex:a . ex:c ex:p ex:d }\n");
+    let s = store_of(&t);
+    // cut the chain, so ex:n0 reaches ex:n4999 at most through ex:p
+    apply(&s, "DELETE DATA { ex:n4999 ex:p ex:n5000 }");
+    s
+}
+
+const REACH_NOTE: &str = "[reached nodes counted as the walk found them]";
+
+const REACH_QUERIES: &[&str] = &[
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:n0 ex:p* ?x }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:n0 ex:p+ ?x }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:n5000 ex:p+ ?x }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:n4000 ex:p+ ?x }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?x ex:p* ex:n3000 }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:n3000 ^ex:p+ ?x }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:n0 (ex:p|ex:q)* ?x }",
+    "SELECT (COUNT(?x) AS ?c) WHERE { ex:n0 ex:p* ?x }",
+    "SELECT (COUNT(DISTINCT ?x) AS ?c) WHERE { ex:n0 ex:p+ ?x }",
+    // a cycle of one: the start is reached once, after one step
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:x ex:p+ ?x }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:x ex:p* ?x }",
+    // zero steps from a node without edges, and none from a node not in the data
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:d ex:p* ?x }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:nowhere ex:p* ?x }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ex:nowhere ex:p+ ?x }",
+    "SELECT (COUNT(*) AS ?c) WHERE { GRAPH ex:g { ex:a ex:p+ ?x } }",
+    "SELECT (COUNT(*) AS ?c) WHERE { GRAPH ex:g { ex:a ex:p* ?x } }",
+];
+
+/// The fused count gives the count of the path's rows from either end, through cycles,
+/// alternatives, inverse steps, zero-length paths, literals, blank nodes and a named
+/// graph, with and without the bitmap.
+#[test]
+fn reach_count_equals_counted_rows() {
+    let s = reach_store();
+    let mut counts = Vec::new();
+    for q in REACH_QUERIES {
+        let rows = same(&s, q, &REACH_COUNT_OFF, Some(REACH_NOTE), true);
+        REACH_DENSE_OFF.with(|c| c.set(true));
+        let sparse = same(&s, q, &REACH_COUNT_OFF, Some(REACH_NOTE), true);
+        REACH_DENSE_OFF.with(|c| c.set(false));
+        assert_eq!(rows, sparse, "{q}");
+        counts.push(rows[0].clone());
+    }
+    let int = |n: usize| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    // ex:n0 to ex:n4999, the literal and the blank node, where the cut chain no longer
+    // leads back to ex:n0 after one step or more
+    assert_eq!(counts[0], int(5002));
+    assert_eq!(counts[1], int(5001));
+    assert_eq!(counts[9], int(1));
+    assert_eq!(counts[10], int(1));
+    assert_eq!(counts[11], int(1));
+    assert_eq!(counts[12], int(1));
+    assert_eq!(counts[13], int(0));
+    assert_eq!(counts[14], int(4));
+    assert_eq!(counts[15], int(4));
+}
+
+/// Shapes the fused count does not take still answer as before: a path between two
+/// variables, a grouped count, a count with another aggregate and a range path.
+#[test]
+fn reach_count_leaves_other_shapes() {
+    let s = reach_store();
+    for q in [
+        "SELECT (COUNT(*) AS ?c) WHERE { ?a ex:p ?x . ex:n0 ex:p* ?x }",
+        "SELECT ?x (COUNT(*) AS ?c) WHERE { ex:n0 ex:p* ?x } GROUP BY ?x LIMIT 3",
+        "SELECT (COUNT(*) AS ?c) (SAMPLE(?x) AS ?s) WHERE { ex:a ex:p* ?x FILTER(?x = ex:a) }",
+        "SELECT (SUM(1) AS ?c) WHERE { ex:n0 ex:p* ?x }",
+        "SELECT (COUNT(*) AS ?c) WHERE { ex:n0 ex:p? ?x }",
+    ] {
+        let (rows, r) = answer(&s, q, &REACH_COUNT_OFF, false, &opts()).unwrap();
+        assert!(!has_desc(r.plan(), REACH_NOTE), "{q}");
+        let (off, _) = answer(&s, q, &REACH_COUNT_OFF, true, &opts()).unwrap();
+        assert_eq!(rows, off, "{q}");
+    }
+}
+
+/// Nodes added by an update carry delta ids, which stay in the hash set beside the
+/// bitmap of the base vocabulary.
+#[test]
+fn reach_count_reads_delta_nodes() {
+    let s = reach_store();
+    apply(
+        &s,
+        "INSERT DATA { ex:n4999 ex:p ex:new1 . ex:new1 ex:p ex:new2 . ex:new2 ex:p ex:n2 . \
+         ex:new2 ex:p ex:new3 . ex:n100 ex:p ex:new3 }",
+    );
+    apply(&s, "DELETE DATA { ex:n2000 ex:p ex:n2001 }");
+    for q in REACH_QUERIES {
+        let rows = same(&s, q, &REACH_COUNT_OFF, Some(REACH_NOTE), true);
+        REACH_DENSE_OFF.with(|c| c.set(true));
+        assert_eq!(rows, same(&s, q, &REACH_COUNT_OFF, None, true), "{q}");
+        REACH_DENSE_OFF.with(|c| c.set(false));
+    }
+}
+
+/// Under a memory budget too small for the walk, the fused count fails as the budget
+/// says, and never answers differently; a cancelled query stops.
+#[test]
+fn reach_count_respects_budget_and_cancellation() {
+    let s = reach_store();
+    let q = "SELECT (COUNT(*) AS ?c) WHERE { ex:n0 ex:p* ?x }";
+    let (expected, _) = answer(&s, q, &REACH_COUNT_OFF, true, &opts()).unwrap();
+    for limit in [16 << 10, 64 << 10, 256 << 10, 1 << 20, 16 << 20] {
+        let o = QueryOptions {
+            max_memory_bytes: Some(limit),
+            ..opts()
+        };
+        match answer(&s, q, &REACH_COUNT_OFF, false, &o) {
+            Ok((rows, _)) => assert_eq!(rows, expected, "{limit}"),
+            Err(crate::Error::BudgetExceeded(_)) => {}
+            Err(e) => panic!("{limit}: {e}"),
+        }
+    }
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let o = QueryOptions {
+        cancellation: Some(crate::task::Cancellation::from_flags([cancelled])),
+        ..opts()
+    };
+    assert!(answer(&s, q, &REACH_COUNT_OFF, false, &o).is_err());
+}

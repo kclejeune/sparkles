@@ -349,6 +349,17 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
 
 * **Batched path frontiers.** `p*` and `p+` traversals expand large BFS levels with one
   merged pass over the predicate's index rows instead of one seek per node.
+* **Fused reachability counts.** `COUNT(*)`, `COUNT(?x)` or `COUNT(DISTINCT ?x)` of a
+  transitive path from a constant end counts the nodes as the walk finds them instead of
+  collecting the reached nodes as rows (`EXPLAIN` notes `[reached nodes counted as the walk
+  found them]`). The visited nodes start in a hash set. Once the set holds as many bytes as
+  a bitmap over the whole base vocabulary would, one bit per term for up to 2^31 terms,
+  the base vocabulary ids move to that bitmap and the other ids, such as terms added by
+  updates and blank nodes, stay in the set. The bitmap is charged to the query's memory
+  budget before it is made, and a walk whose bitmap the budget refuses continues on its
+  set. A walk that reaches few nodes never allocates the bitmap. The set keeps its
+  allocation beside the bitmap, so a walk holds about twice the bitmap's bytes from then
+  on, where a set alone grows with every node the walk reaches.
 * **Selective column decoding.** Scans decode only the columns they read (variables, graph,
   repeated variables) into the block cache, reducing decode work and cache footprint.
 * **Decorrelated EXISTS.** `FILTER EXISTS { P }` and `FILTER NOT EXISTS { P }` (where `P`

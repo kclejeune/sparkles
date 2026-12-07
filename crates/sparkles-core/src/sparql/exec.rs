@@ -2015,6 +2015,15 @@ fn run_node<'ctx>(
                 }
             }
         }
+        Kind::Group { .. }
+            if !has_inputs
+                && !checked_diagnostics
+                && let Some((t, info)) = reach_count(ctx, n)? =>
+        {
+            infos.push(info);
+            note = Some("[reached nodes counted as the walk found them]".into());
+            t
+        }
         Kind::Group { keys, aggs } => {
             let t = child(0, infos)?;
             let out = group_or_spill(ctx, n, t, keys, aggs, &mut expr_report, &mut note)?;
@@ -12216,6 +12225,142 @@ fn admit_path_vec_push(
     Ok(())
 }
 
+#[inline]
+fn vec_u64_bytes(v: &Vec<u64>) -> u64 {
+    (v.capacity() as u64).saturating_mul(8)
+}
+
+/// Most base vocabulary ids that the bitmap of a [`ReachSeen`] covers, 256 MiB of bits.
+/// A larger vocabulary keeps every visited node in the hash set.
+const REACH_DENSE_MAX_IDS: u64 = 1 << 31;
+
+/// Fewest visited nodes before a [`ReachSeen`] tries its bitmap, so that a walk that
+/// stays small never allocates one.
+const REACH_DENSE_MIN_SEEN: usize = 4_096;
+
+/// A hash-set entry costs about this many bytes with its control byte and load factor.
+/// A [`ReachSeen`] tries its bitmap once its set would take at least as many bytes.
+const REACH_SET_ENTRY_BYTES: u64 = 16;
+
+/// The nodes a fused reachability count has visited ([`Graph::reach_count`]). The walk
+/// starts with a hash set. Once the set holds as many bytes as a bitmap over the whole
+/// base vocabulary would, the base vocabulary ids move to that bitmap, and only the
+/// other ids (delta, blank node, inline literal) stay in the set. Both are charged
+/// with the walk's other buffers, and a bitmap that the memory budget refuses is not
+/// tried again.
+struct ReachSeen {
+    sparse: PathVisited,
+    dense: Vec<u64>,
+    /// The base ids below this are in `dense`, none before the bitmap is made.
+    dense_ids: u64,
+    vocab_ids: u64,
+    /// Whether the bitmap was tried, made or refused.
+    tried: bool,
+    len: usize,
+}
+
+impl ReachSeen {
+    fn new(vocab_ids: u64) -> Self {
+        Self {
+            sparse: PathVisited::default(),
+            dense: Vec::new(),
+            dense_ids: 0,
+            vocab_ids,
+            tried: vocab_ids == 0 || vocab_ids > REACH_DENSE_MAX_IDS,
+            len: 0,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        (self.sparse.allocation_size() as u64).saturating_add(vec_u64_bytes(&self.dense))
+    }
+
+    /// Add `y`, and whether it is new. `other` is the bytes of the walk's other buffers,
+    /// which `held` charges with this set.
+    #[inline]
+    fn insert(
+        &mut self,
+        ctx: &Ctx,
+        y: u64,
+        held: &super::ctx::Charge<'_>,
+        other: u64,
+    ) -> Result<bool> {
+        let id = Id(y);
+        if id.tag() == crate::id::Tag::Vocab && id.payload() < self.dense_ids {
+            let i = id.payload() as usize;
+            let (word, bit) = (&mut self.dense[i / 64], 1u64 << (i % 64));
+            if *word & bit != 0 {
+                return Ok(false);
+            }
+            *word |= bit;
+            self.len += 1;
+            return Ok(true);
+        }
+        let dense = vec_u64_bytes(&self.dense);
+        if !admit_path_seen(&mut self.sparse, y, held, other.saturating_add(dense))? {
+            return Ok(false);
+        }
+        self.len += 1;
+        if !self.tried
+            && self.sparse.len() >= REACH_DENSE_MIN_SEEN
+            && (self.sparse.len() as u64).saturating_mul(REACH_SET_ENTRY_BYTES)
+                >= self.vocab_ids / 8
+        {
+            self.tried = true;
+            self.make_dense(ctx, held, other)?;
+        }
+        Ok(true)
+    }
+
+    /// Make the bitmap and move the base vocabulary ids of the set into it, unless the
+    /// memory budget refuses it.
+    #[cold]
+    fn make_dense(&mut self, ctx: &Ctx, held: &super::ctx::Charge<'_>, other: u64) -> Result<()> {
+        #[cfg(test)]
+        if REACH_DENSE_OFF.with(std::cell::Cell::get) {
+            return Ok(());
+        }
+        let words = self.vocab_ids.div_ceil(64) as usize;
+        let sparse = self.sparse.allocation_size() as u64;
+        let restore = other.saturating_add(sparse);
+        match held.resize(restore.saturating_add((words as u64).saturating_mul(8))) {
+            Ok(()) => {}
+            Err(e) if super::ctx::is_memory_refusal(&e) => return held.resize(restore),
+            Err(e) => return Err(e),
+        }
+        let mut dense: Vec<u64> = Vec::new();
+        if dense.try_reserve_exact(words).is_err() {
+            return held.resize(restore);
+        }
+        dense.resize(words, 0);
+        held.resize(restore.saturating_add(vec_u64_bytes(&dense)))?;
+        let covered =
+            |y: u64| Id(y).tag() == crate::id::Tag::Vocab && Id(y).payload() < self.vocab_ids;
+        for (i, &y) in self.sparse.iter().enumerate() {
+            if i.is_multiple_of(65_536) {
+                ctx.check()?;
+            }
+            if covered(y) {
+                let p = Id(y).payload() as usize;
+                dense[p / 64] |= 1u64 << (p % 64);
+            }
+        }
+        // The set keeps its allocation, which its other ids go on filling.
+        self.sparse.retain(|&y| !covered(y));
+        self.dense = dense;
+        self.dense_ids = self.vocab_ids;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Keep a fused reachability count on its hash set, so tests compare the two.
+    pub(super) static REACH_DENSE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Turn the fused reachability count off, so tests compare it with the path's rows.
+    pub(super) static REACH_COUNT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A frontier at least `rows / SWEEP_RATIO` long is expanded by one merged pass over the
 /// predicate's rows instead of one index seek per node (a seek costs about as much as
 /// merging a few hundred rows).
@@ -12714,6 +12859,47 @@ impl Graph<'_> {
             std::mem::swap(&mut frontier, &mut next);
         }
         Ok(out)
+    }
+
+    /// The number of nodes [`Self::reach`] returns from `start`, counted as the walk
+    /// finds them instead of collected, for a COUNT over a path from a constant end. The
+    /// visited nodes move from a hash set to a bitmap over the base vocabulary once the
+    /// walk has found enough of them to pay for it (see [`ReachSeen`]). Every buffer is
+    /// admitted to the query's memory budget before it grows, and a refused bitmap leaves
+    /// the walk on its hash set.
+    fn reach_count(&self, start: u64, forward: bool) -> Result<u64> {
+        debug_assert!(self.spec.count.is_none() && !self.spec.max_one);
+        // Declared first so the buffers drop before the charge is released.
+        let held = self.ctx.charge(64)?;
+        let mut seen = ReachSeen::new(self.ctx.snap.generation.vocab.len());
+        let mut frontier: Vec<u64> = Vec::new();
+        let mut next: Vec<u64> = Vec::new();
+        admit_path_vec_push(&mut frontier, start, &held, 0)?;
+        if self.spec.min == 0 {
+            seen.insert(self.ctx, start, &held, vec_u64_bytes(&frontier))?;
+        }
+        let mut whole = false;
+        while !frontier.is_empty() {
+            self.ctx.check()?;
+            if !whole {
+                whole = self.read_walk_whole(forward, seen.len);
+            }
+            next.clear();
+            if frontier.len() > 1 {
+                frontier.sort_unstable();
+            }
+            let frontier_bytes = vec_u64_bytes(&frontier);
+            self.expand_visit(&frontier, forward, |y| {
+                let other = frontier_bytes.saturating_add(vec_u64_bytes(&next));
+                if seen.insert(self.ctx, y, &held, other)? {
+                    let other = frontier_bytes.saturating_add(seen.bytes());
+                    admit_path_vec_push(&mut next, y, &held, other)?;
+                }
+                Ok(())
+            })?;
+            std::mem::swap(&mut frontier, &mut next);
+        }
+        Ok(seen.len as u64)
     }
 
     /// Estimated degree of `x` in direction `forward`, used to pick the smaller side on
@@ -13254,6 +13440,86 @@ fn path_vars(spec: &PathSpec) -> (Option<VarId>, Option<VarId>, Vec<VarId>) {
         pvars.push(g);
     }
     (sv, ov, pvars)
+}
+
+/// A grouping without keys whose one aggregate counts the rows of a transitive path
+/// from a constant end, `COUNT(*)`, `COUNT(?x)` or `COUNT(DISTINCT ?x)` of its other
+/// end: the count of the nodes the walk reaches, which [`Graph::reach_count`] finds
+/// without collecting them, with the path's plan entry. `None` for any other node,
+/// which runs as before. The path reads one graph and, without a range count, reaches
+/// every node once, so the distinct count is the same.
+fn reach_count(ctx: &Ctx, n: &Node) -> Result<Option<(Table, PlanInfo)>> {
+    #[cfg(test)]
+    if REACH_COUNT_OFF.with(std::cell::Cell::get) {
+        return Ok(None);
+    }
+    let Kind::Group { keys, aggs } = &n.kind else {
+        return Ok(None);
+    };
+    let ([(var, agg)], [path]) = (&aggs[..], &n.children[..]) else {
+        return Ok(None);
+    };
+    let Kind::Path {
+        spec,
+        bound_from_left: false,
+    } = &path.kind
+    else {
+        return Ok(None);
+    };
+    let (start, end, forward) = match (&spec.subj, &spec.obj) {
+        (PathEnd::Const(s), PathEnd::Var(o)) => (s.0, *o, true),
+        (PathEnd::Var(s), PathEnd::Const(o)) => (o.0, *s, false),
+        _ => return Ok(None),
+    };
+    let counts_rows = match &agg.expr {
+        None => true,
+        Some(Expr::Var(v)) => *v == end,
+        Some(_) => false,
+    };
+    if !keys.is_empty()
+        || !path.children.is_empty()
+        || n.vars != [*var]
+        || agg.func != AggregateFunction::Count
+        || agg.fold.is_some()
+        || agg.registered.is_some()
+        || !counts_rows
+        || spec.count.is_some()
+        || spec.max_one
+        || spec.graph_var.is_some()
+        || spec.edge_vars.is_some()
+        || (spec.simple.is_none() && spec.preds.is_none())
+    {
+        return Ok(None);
+    }
+    let t0 = Instant::now();
+    let sweeps = std::cell::Cell::new(0);
+    let g = Graph {
+        ctx,
+        spec,
+        graph: spec.graph.clone(),
+        fwd: None,
+        bwd: None,
+        sweeps: &sweeps,
+    };
+    let count = g.reach_count(start, forward)?;
+    let mut info = describe(ctx, path);
+    info.actual_rows = i64::try_from(count).unwrap_or(i64::MAX);
+    info.time_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if sweeps.get() > 0 {
+        info.description.push_str(&format!(
+            " [{} frontier levels expanded by index sweeps]",
+            sweeps.get()
+        ));
+    }
+    let id = match i64::try_from(count).ok().and_then(Id::from_i64) {
+        Some(id) => id,
+        None => ctx.try_intern_value(&Value::Integer(
+            i64::try_from(count).unwrap_or(i64::MAX).into(),
+        ))?,
+    };
+    let mut t = Table::new(vec![*var]);
+    t.push_row(&[id]);
+    Ok(Some((t, info)))
 }
 
 /// The graphs a path is evaluated in, each with the id that its graph variable takes.
@@ -21910,5 +22176,161 @@ mod map_batch_tests {
         assert_eq!(rows_idx.len(), 1);
         assert_eq!(rows_idx, rows_oracle);
         assert!(format!("{rows_idx:?}").contains("urn:c_hit"));
+    }
+}
+
+#[cfg(test)]
+mod reach_seen_tests {
+    use super::*;
+    use crate::id::Tag;
+    use crate::store::{Store, StoreOptions};
+
+    /// The set moves its base vocabulary ids to the bitmap once it is as large as the
+    /// bitmap would be, keeps the other ids, and answers membership the same before and
+    /// after, with every buffer charged.
+    #[test]
+    fn reach_seen_moves_base_ids_to_bitmap() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let before = ctx.live_bytes();
+        let vocab = 1u64 << 16;
+        {
+            let held = ctx.charge(64).unwrap();
+            let mut seen = ReachSeen::new(vocab);
+            let others = [
+                Id::delta(7).0,
+                Id::bnode(3).0,
+                Id::from_i64(-5).unwrap().0,
+                Id::vocab(vocab + 9).0,
+            ];
+            for &y in &others {
+                assert!(seen.insert(&ctx, y, &held, 0).unwrap());
+            }
+            for i in 0..5_000u64 {
+                assert!(
+                    seen.insert(&ctx, Id::vocab(i * 13 % vocab).0, &held, 0)
+                        .unwrap()
+                );
+                assert!(
+                    !seen
+                        .insert(&ctx, Id::vocab(i * 13 % vocab).0, &held, 0)
+                        .unwrap()
+                );
+            }
+            assert_eq!(seen.dense_ids, vocab, "the bitmap was made");
+            assert_eq!(seen.len, 5_004);
+            assert!(
+                seen.sparse
+                    .iter()
+                    .all(|&y| Id(y).tag() != Tag::Vocab || Id(y).payload() >= vocab)
+            );
+            for &y in &others {
+                assert!(!seen.insert(&ctx, y, &held, 0).unwrap());
+            }
+            assert!(seen.insert(&ctx, Id::vocab(1).0, &held, 0).unwrap());
+            assert!(ctx.live_bytes() >= before + seen.bytes());
+        }
+        assert_eq!(ctx.live_bytes(), before);
+    }
+
+    /// A bitmap the memory budget refuses leaves the set as it was, its charge where it
+    /// was, and the walk on the set, which is not offered the bitmap again.
+    #[test]
+    fn reach_seen_keeps_set_when_bitmap_refused() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = ctx.live_bytes() + (1 << 20);
+        let held = ctx.charge(64).unwrap();
+        // a 128 MiB bitmap
+        let mut seen = ReachSeen::new(1 << 30);
+        for i in 0..100u64 {
+            assert!(seen.insert(&ctx, Id::vocab(i).0, &held, 0).unwrap());
+        }
+        let charged = ctx.live_bytes();
+        seen.tried = true;
+        seen.make_dense(&ctx, &held, 0).unwrap();
+        assert_eq!(seen.dense_ids, 0);
+        assert!(seen.dense.is_empty());
+        assert_eq!(ctx.live_bytes(), charged);
+        for i in 0..100u64 {
+            assert!(!seen.insert(&ctx, Id::vocab(i).0, &held, 0).unwrap());
+        }
+        assert!(seen.insert(&ctx, Id::vocab(100).0, &held, 0).unwrap());
+        assert_eq!(seen.len, 101);
+    }
+
+    fn chain_graph<'a>(
+        ctx: &'a Ctx,
+        spec: &'a PathSpec,
+        sweeps: &'a std::cell::Cell<usize>,
+    ) -> Graph<'a> {
+        Graph {
+            ctx,
+            spec,
+            graph: spec.graph.clone(),
+            fwd: None,
+            bwd: None,
+            sweeps,
+        }
+    }
+
+    fn chain(n: usize) -> (Store, PathSpec, u64) {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut text = String::new();
+        for i in 0..n {
+            text.push_str(&format!("<urn:n{i}> <urn:p> <urn:n{}> .\n", i + 1));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                text.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let p = snap.lookup_iri("urn:p").unwrap().0;
+        let s = snap.lookup_iri("urn:n0").unwrap().0;
+        let spec = PathSpec {
+            subj: PathEnd::Const(Id(s)),
+            obj: PathEnd::Var(0),
+            min: 0,
+            max_one: false,
+            simple: Some((p, false)),
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+        (store, spec, s)
+    }
+
+    /// The count of a walk equals the nodes [`Graph::reach`] returns, a cancelled walk
+    /// stops, and a walk past the memory budget fails without an answer.
+    #[test]
+    fn reach_count_counts_reach_and_stops() {
+        let (store, spec, s) = chain(20_000);
+        let sweeps = std::cell::Cell::new(0);
+        let ctx = Ctx::new(store.snapshot());
+        let g = chain_graph(&ctx, &spec, &sweeps);
+        assert_eq!(
+            g.reach_count(s, true).unwrap(),
+            g.reach(s, true).unwrap().len() as u64
+        );
+        assert_eq!(g.reach_count(s, true).unwrap(), 20_001);
+        assert_eq!(g.reach_count(s, false).unwrap(), 1);
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(g.reach_count(s, true), Err(Error::Cancelled)));
+
+        let mut tight = Ctx::new(store.snapshot());
+        let base = tight.live_bytes();
+        tight.mem_limit = base + (16 << 10);
+        let g = chain_graph(&tight, &spec, &sweeps);
+        assert!(matches!(
+            g.reach_count(s, true),
+            Err(Error::BudgetExceeded(_))
+        ));
+        assert_eq!(tight.live_bytes(), base);
     }
 }

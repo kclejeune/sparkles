@@ -6233,3 +6233,5 @@ mod fixture_query_aggregates;
 #[cfg(test)]
 #[path = "../../tests/private/query_pool.rs"]
 mod fixture_query_pool;
+#[cfg(test)]
+mod reach_agg_tests;
