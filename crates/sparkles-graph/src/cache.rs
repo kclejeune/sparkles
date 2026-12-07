@@ -89,25 +89,28 @@ pub fn put(key: String, graph: Arc<Graph>) {
     let Ok(bytes) = graph.cache_bytes() else {
         return;
     };
-    put_entry(key, bytes, graph);
+    let _ = put_entry(key, bytes, graph);
 }
 
+/// Keep `owner` under `key` as [`put`] does, and say whether the cache admitted it. A
+/// value the cache does not admit, because it is off or the value is larger than the
+/// bound, is dropped.
 #[doc(hidden)]
-pub fn put_owner<T: Send + Sync + 'static>(key: String, bytes: u64, owner: Arc<T>) {
-    put_entry(key, bytes, owner);
+pub fn put_owner<T: Send + Sync + 'static>(key: String, bytes: u64, owner: Arc<T>) -> bool {
+    put_entry(key, bytes, owner)
 }
 
-fn put_entry(key: String, bytes: u64, value: Arc<dyn Any + Send + Sync>) {
+fn put_entry(key: String, bytes: u64, value: Arc<dyn Any + Send + Sync>) -> bool {
     let limit = LIMIT.load(Ordering::Relaxed);
     if bytes > limit {
-        return;
+        return false;
     }
     let mut detached = Vec::new();
     {
         let mut c = CACHE.lock();
         let limit = LIMIT.load(Ordering::Relaxed);
         if bytes > limit {
-            return;
+            return false;
         }
         if c.map.contains_key(&key) {
             detached.reserve(1);
@@ -130,6 +133,7 @@ fn put_entry(key: String, bytes: u64, value: Arc<dyn Any + Send + Sync>) {
         c.bytes += bytes;
     }
     drop(detached);
+    true
 }
 
 /// The bytes and the number of projections the cache holds.

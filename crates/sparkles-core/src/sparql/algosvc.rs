@@ -20,6 +20,7 @@
 //! The projection is read from the permutations of the query's snapshot, so it holds
 //! what the caller may read: the graphs of the view and the masked triples.
 
+use super::cache::{Atom, Footprint, Graphs, Pin, PinRevoke, PinSlot};
 use super::ctx::Ctx;
 use super::plan::{ActiveGraph, GraphFilter, Kind, Node, PT, PathEnd, Planner};
 use super::table::{Materialized, Table, VarId};
@@ -2442,23 +2443,283 @@ fn projection_in_graph(
     } else {
         None
     };
-    if let Some(k) = &key
-        && let Some(g) = algo::cache::get(std::str::from_utf8(&k.bytes).expect("formatted UTF8"))
-    {
-        ctl.charge(g.base_bytes()?)?;
-        return Ok((g, true));
+    if let Some(k) = &key {
+        let text = std::str::from_utf8(&k.bytes).expect("formatted UTF8");
+        let hit = match algo::cache::get_owner::<CachedProjection>(text) {
+            Some(c) => Some(c.graph.clone()),
+            None => reuse_projection(ctx, &spec.proj, filter, text, ctl)?,
+        };
+        if let Some(g) = hit {
+            ctl.charge(g.base_bytes()?)?;
+            return Ok((g, true));
+        }
     }
     let g = std::sync::Arc::new(build_graph_in_graph(ctx, spec, edges, par, ctl, filter)?);
     if let Some(key) = key {
         let bytes = key.bytes.capacity() as u64;
-        algo::cache::put(
-            String::from_utf8(key.bytes.into_output()).expect("formatted UTF8"),
-            g.clone(),
-        );
+        let key = String::from_utf8(key.bytes.into_output()).expect("formatted UTF8");
+        cache_projection(ctx, &spec.proj, filter, key, &g, ctl);
         // Ownership moved to the independently budgeted plain cache key.
         ctl.release(bytes);
     }
     Ok((g, false))
+}
+
+/// A cached projection, with what a later commit needs to reuse it. The cache drops the
+/// pin with the entry when it evicts or clears it, or does not admit it, and the anchor
+/// revokes it when it is replaced or evicted.
+struct CachedProjection {
+    graph: std::sync::Arc<Graph>,
+    reuse: Option<ProjectionReuse>,
+}
+
+/// The footprint of a cached projection and the state it was built at or last proven
+/// for.
+struct ProjectionReuse {
+    footprint: Footprint,
+    slot: PinSlot,
+}
+
+/// Keep `g`, the projection of `proj` in `filter`, under `key`. A projection that a later
+/// commit may reuse keeps its footprint and this state's pin in its cache entry, and is
+/// noted as an anchor only when the cache admits it. The anchor's scratch is admitted
+/// through `ctl` before it is allocated and released once the cache owns its copy. A
+/// call that cannot admit it caches the projection without an anchor.
+fn cache_projection(
+    ctx: &Ctx,
+    proj: &ProjectionSpec,
+    filter: &GraphFilter,
+    key: String,
+    g: &std::sync::Arc<Graph>,
+    ctl: &Control,
+) {
+    let Ok(graph_bytes) = g.cache_bytes() else {
+        return;
+    };
+    let mut charged = 0u64;
+    let mut reuse = None;
+    let mut anchor = None;
+    if let Some(rest) = reusable_rest(ctx, proj, &key)
+        && let Some(pin) = Pin::of(&ctx.snap)
+    {
+        // the anchor's copies of the key and of its rest
+        let copies = (key.len() + rest.len() + 4 * size_of::<usize>()) as u64;
+        if ctl.charge(copies).is_ok() {
+            charged += copies;
+            if let Ok(Some((footprint, bytes))) = projection_footprint(proj, filter, ctl) {
+                charged += bytes;
+                let generation = pin.generation();
+                let slot = PinSlot::new(pin);
+                anchor = Some(ProjectionAnchor {
+                    rest: rest.into(),
+                    generation,
+                    stored: key.as_str().into(),
+                    _revoke: slot.revoker(),
+                });
+                reuse = Some(ProjectionReuse { footprint, slot });
+            }
+        }
+    }
+    let bytes = graph_bytes.saturating_add(reuse.as_ref().map_or(0, |r| {
+        r.footprint.bytes() + size_of::<ProjectionReuse>() as u64 + PinSlot::bytes()
+    }));
+    let entry = std::sync::Arc::new(CachedProjection {
+        graph: g.clone(),
+        reuse,
+    });
+    if algo::cache::put_owner(key, bytes, entry)
+        && let Some(anchor) = anchor
+    {
+        anchor_projection(anchor);
+    }
+    ctl.release(charged);
+}
+
+/// The number of atoms in the footprint of a projection of `proj` from the store, or
+/// `None` when it has none: it reads every predicate or a nested pattern, names a weight
+/// property or a node class the store did not have when it was planned, or reads more
+/// quad patterns than a footprint holds.
+fn footprint_atoms(proj: &ProjectionSpec) -> Option<usize> {
+    if proj.pattern.is_some() {
+        return None;
+    }
+    let mut atoms = proj.predicates.as_ref()?.len();
+    if !proj.node_class_names.is_empty() {
+        proj.rdf_type?;
+        if proj.node_classes.len() != proj.node_class_names.len() {
+            return None;
+        }
+        atoms += proj.node_classes.len();
+    }
+    if let Some(weight) = proj.weight {
+        // a weight property the store did not have, or weights without reifiers
+        if weight.is_none() || proj.reifies.is_none() {
+            return None;
+        }
+        atoms += 2;
+    }
+    (atoms <= super::cache::FOOTPRINT_MAX_ATOMS).then_some(atoms)
+}
+
+/// The quads a projection from the store reads: those of its listed predicates, of
+/// `rdf:type` with its node classes and of its weight property with `rdf:reifies`, in
+/// the graphs of `filter`, which the atoms share. The footprint's bytes are admitted
+/// through `ctl` before it is built and returned with it, for the caller to release.
+/// `None`, with nothing held, when [`footprint_atoms`] gives none.
+fn projection_footprint(
+    proj: &ProjectionSpec,
+    filter: &GraphFilter,
+    ctl: &Control,
+) -> Result<Option<(Footprint, u64)>> {
+    let Some(atoms) = footprint_atoms(proj) else {
+        return Ok(None);
+    };
+    let bytes = Footprint::bytes_for(atoms) + Graphs::bytes_of(filter);
+    ctl.charge(bytes)?;
+    let graphs = Graphs::of(filter);
+    let mut fp = Footprint::with_capacity(atoms);
+    let mut add = |p: u64, o: Option<u64>| {
+        Atom::new([None, Some(p), o, None], graphs.clone()).is_some_and(|a| fp.push(a))
+    };
+    let mut ok = proj.predicates.iter().flatten().all(|&(p, _)| add(p, None));
+    if ok && !proj.node_class_names.is_empty() {
+        let ty = proj.rdf_type.expect("footprint_atoms checked it");
+        ok = proj.node_classes.iter().all(|&c| add(ty, Some(c)));
+    }
+    if ok && let Some(Some(w)) = proj.weight {
+        let reifies = proj.reifies.expect("footprint_atoms checked it");
+        ok = add(w, None) && add(reifies, None);
+    }
+    if !ok {
+        drop(fp);
+        ctl.release(bytes);
+        return Ok(None);
+    }
+    Ok(Some((fp, bytes)))
+}
+
+/// Where the cache keeps a projection that later commits may still use: the key it is
+/// cached under, by that key without its generation and commit. The entry holds the
+/// footprint and the pin, which the anchor revokes when it is replaced or evicted.
+struct ProjectionAnchor {
+    rest: Box<str>,
+    generation: u64,
+    stored: std::sync::Arc<str>,
+    _revoke: PinRevoke,
+}
+
+/// The most projection anchors kept, and the longest key one is kept for.
+const PROJECTION_ANCHORS: usize = 64;
+const PROJECTION_ANCHOR_KEY: usize = 16 * 1024;
+
+static PROJECTION_ANCHORS_HELD: parking_lot::Mutex<std::collections::VecDeque<ProjectionAnchor>> =
+    parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+/// The projection anchors held, for tests.
+#[cfg(test)]
+pub(crate) fn projection_anchors() -> usize {
+    PROJECTION_ANCHORS_HELD.lock().len()
+}
+
+/// Where a projection key continues after its generation and commit, when a later
+/// commit may reuse a projection of `proj` cached under `key`: `ctx` reads a plain state,
+/// the key is short enough to anchor and the projection has a footprint.
+fn reusable_rest<'k>(ctx: &Ctx, proj: &ProjectionSpec, key: &'k str) -> Option<&'k str> {
+    if key.len() > PROJECTION_ANCHOR_KEY
+        || !super::cache::plain(&ctx.snap)
+        || footprint_atoms(proj).is_none()
+    {
+        return None;
+    }
+    // the view key starts `g{generation}|c{commit}|`, and the rest does not name the commit
+    let prefix = key.match_indices('|').nth(1)?.0 + 1;
+    Some(&key[prefix..])
+}
+
+/// Note `anchor` as the place a later commit finds the projection of its key.
+fn anchor_projection(anchor: ProjectionAnchor) {
+    let mut held = PROJECTION_ANCHORS_HELD.lock();
+    held.retain(|a| a.rest != anchor.rest || a.generation != anchor.generation);
+    if held.len() >= PROJECTION_ANCHORS {
+        held.pop_front();
+    }
+    held.push_back(anchor);
+}
+
+/// The projection cached for the same call at another commit, when a proof shows that
+/// none of the quads it reads changed since. The entry moves to this state. Nothing is
+/// allocated for the proof unless an anchor of the call exists, and its scratch is
+/// admitted through `ctl` first. A call whose memory limit cannot admit that scratch
+/// misses and builds the projection instead, while a cancellation, a timeout or another
+/// error ends the call.
+fn reuse_projection(
+    ctx: &Ctx,
+    proj: &ProjectionSpec,
+    filter: &GraphFilter,
+    key: &str,
+    ctl: &Control,
+) -> Result<Option<std::sync::Arc<Graph>>> {
+    match prove_projection(ctx, proj, filter, key, ctl) {
+        Err(e) if super::ctx::is_memory_refusal(&e) => Ok(None),
+        other => other,
+    }
+}
+
+fn prove_projection(
+    ctx: &Ctx,
+    proj: &ProjectionSpec,
+    filter: &GraphFilter,
+    key: &str,
+    ctl: &Control,
+) -> Result<Option<std::sync::Arc<Graph>>> {
+    let Some(rest) = reusable_rest(ctx, proj, key) else {
+        return Ok(None);
+    };
+    let generation = ctx.snap.generation.uid;
+    let Some(stored) = PROJECTION_ANCHORS_HELD
+        .lock()
+        .iter()
+        .find(|a| &*a.rest == rest && a.generation == generation)
+        .map(|a| a.stored.clone())
+    else {
+        return Ok(None);
+    };
+    let Some(cached) = algo::cache::get_owner::<CachedProjection>(&stored) else {
+        PROJECTION_ANCHORS_HELD
+            .lock()
+            .retain(|a| !std::sync::Arc::ptr_eq(&a.stored, &stored));
+        return Ok(None);
+    };
+    let Some(reuse) = &cached.reuse else {
+        return Ok(None);
+    };
+    let commit = ctx.snap.commit;
+    let Some(pin) = reuse.slot.pin_for(commit) else {
+        return Ok(None);
+    };
+    let Some((footprint, bytes)) = projection_footprint(proj, filter, ctl)? else {
+        return Ok(None);
+    };
+    let same = footprint == reuse.footprint;
+    drop(footprint);
+    ctl.release(bytes);
+    if !same {
+        return Ok(None);
+    }
+    let scratch = reuse.footprint.proof_bytes();
+    ctl.charge(scratch)?;
+    let proven = super::cache::unchanged(&pin, &ctx.snap, &reuse.footprint, &mut || ctl.check());
+    ctl.release(scratch);
+    if !proven? {
+        reuse.slot.failed(commit);
+        return Ok(None);
+    }
+    if !pin.same_state(&ctx.snap)
+        && let Some(next) = Pin::of(&ctx.snap)
+    {
+        reuse.slot.advance(&pin, next);
+    }
+    Ok(Some(cached.graph.clone()))
 }
 
 /// Build the projection of a call from the store, or from the rows of a nested pattern.

@@ -1137,12 +1137,16 @@ fn execute_owned_with_diagnostics<'ctx>(
     } else {
         None
     };
+    // the subtree beside its key, whose footprint a reuse proof and the insertion share
+    let plan = super::cache::KeyPlan::new(n);
     if let Some(k) = &key {
         let start = Instant::now();
         let hit = if algorithm {
-            results.get_owned(k, ctx)?
+            results.get_owned(k, &plan, ctx)?
         } else {
-            results.get(k, ctx)?.map(Materialized::plain)
+            results
+                .get_with_plan(k, &plan, ctx)?
+                .map(Materialized::plain)
         };
         if let Some(t) = hit {
             ctx.produced(t.table.len())?;
@@ -1167,7 +1171,7 @@ fn execute_owned_with_diagnostics<'ctx>(
     if let Some(k) = key {
         // only worth caching when recomputation is not trivially cheap
         if info.time_ms >= results.min_ms {
-            results.put(k, &t.table, ctx);
+            results.put_with_plan(k, plan, &t.table, ctx);
         }
     }
     Ok((t, info))

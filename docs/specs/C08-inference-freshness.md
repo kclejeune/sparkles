@@ -792,9 +792,13 @@ full-text search read stored triples. Updates write to the stored graphs, as in 
 an RDF body, which is stored with the dataset. `GET` reports it and `DELETE` removes it.
 `serve --rdfs NAME=FILE` sets it at startup, like Fuseki's `--rdfs`, and
 `sparkles query --rdfs FILE` applies it to one local query. The setting of a persistent
-dataset is kept in `rdfs.json`. A schema graph is read again after each commit, when a
-query needs it. Schema terms that are blank nodes cannot be constants of the rewritten
-query, so they are left out with a warning. Everyone who may query the dataset sees the
+dataset is kept in `rdfs.json`. A schema graph is read again after a commit, when a query
+needs it, unless the later state is a plain snapshot that resolves the graph and the
+subclass, subproperty, domain and range predicates to the same IDs and a bounded walk of
+the delta finds no changed triple of those predicates in the graph. Such a state reuses
+the schema, as [Memory and caches](../USAGE.md#memory-and-caches) describes. Schema terms
+that are blank nodes cannot be constants of the rewritten query, so they are left out
+with a warning. Everyone who may query the dataset sees the
 consequences of the schema, whatever graphs they may read.
 
 **Testing.** Fixtures run the same queries over the same data and schema in Jena 6.2

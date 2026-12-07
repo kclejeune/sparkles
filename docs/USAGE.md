@@ -680,6 +680,30 @@ blocks, and one that is idle loses them to the others. `/$/server/memory` shows 
 each cache every dataset holds, and `POST /$/cache/clear/{ds}` empties the result and
 SERVICE entries of one dataset only.
 
+A cached query subtree, an algorithm projection and the RDFS schema of a graph source can
+answer a later commit when nothing they read has changed. Reuse covers subtrees whose scans
+all have a constant predicate and whose expressions call no extension function,
+projections of listed predicates, node classes and weights, and the four schema
+predicates in the schema graph. The engine walks the delta between the two commits over
+the graphs the cached value can read, together with graphs first used since when the value
+names particular graphs, and reuses the value when no changed quad can match its scans. A
+value that reads the named graphs does not walk the default graph, and one that reads the
+default graph does not walk the named graphs. The walk stops after 4,096 changed quads in
+those graphs or after 262,144 steps, whichever comes first, and the value is then computed
+again. Masked, historical and uncommitted views, linked branch generations and states
+across a compaction never reuse a value of another commit. A term first used after a value
+was cached counts as a match for every constant of a cached subtree or projection, so the
+first write that introduces a new predicate or graph next to the value's data recomputes
+it once. To prove the next reuse, each cache entry that is noted for reuse keeps the
+graph-first insert and delete key sets of the commit it was last proven for. They share
+their nodes with later deltas, so the extra memory is the nodes that later writes copied,
+which the cache's byte budget does not count. At most 256 result entries per dataset and
+64 projections per process are noted for reuse, so at most that many entries keep these
+sets. An entry stops being noted when a newer entry of the same subtree or projection
+replaces it, when the limit or a new generation retires it, or when the cache evicts or
+clears it, and it releases its sets at that point while it stays cached for the commit it
+was computed at. While the cache is off no sets are kept.
+
 Demand reasoning has a separate process-wide cache of derived tables, set by
 `--derived-table-cache-mb`. Its default is 256 MiB, or 64 MiB with `--memory-profile
 small`, and zero disables retention. This limit bounds the calibrated retained-table estimate across deduplicated
