@@ -188,7 +188,7 @@ for v in "${VARIANT_LIST[@]}"; do
   rm -rf "stores/$v"
   mkdir -p stores
   if [ "${STORE_OF[$v]}" != "$v" ]; then
-    ln -s "${STORE_OF[$v]}" "stores/$v"
+    cp -al "stores/${STORE_OF[$v]}" "stores/$v"
     continue
   fi
   t0=$EPOCHREALTIME
