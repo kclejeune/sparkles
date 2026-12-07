@@ -33,7 +33,14 @@ pub(crate) const MAX_STAGED_BYTES: usize = 16 << 20;
 thread_local! {
     /// The most bytes a batch on this thread held (see [`StagedQuads::bytes`]).
     pub(crate) static PEAK_BYTES_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many quads [`StagedQuads::prepare`] prepared on this thread.
+    pub(crate) static PREPARED_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+/// The longest lexical form an inline literal can have. Numbers, booleans and dates are
+/// inlined only in their canonical form, which is far shorter, so a literal whose lexical
+/// form is longer always keeps its lexical form when prepared.
+const MAX_INLINE_LEXICAL: usize = 64;
 
 /// The bytes a prepared term holds, beyond its slot in the quad.
 fn term_bytes(t: &StagedTerm) -> usize {
@@ -67,6 +74,33 @@ fn term_size(t: &Term) -> usize {
 /// The bytes a prepared quad holds, its slot included.
 pub(crate) fn quad_bytes(q: &[StagedTerm; 4]) -> usize {
     std::mem::size_of::<[StagedTerm; 4]>() + q.iter().map(term_bytes).sum::<usize>()
+}
+
+/// At most the bytes [`quad_bytes`] counts for `q` once prepared, from its borrowed terms
+/// and without copying them. A quad whose lower bound would take a batch past
+/// [`MAX_STAGED_BYTES`] is never prepared, so one large literal is not copied outside the
+/// writer lock only to be refused there.
+pub(crate) fn quad_bytes_at_least(q: &Quad) -> usize {
+    // a vocabulary key holds `<` and the IRI
+    let named = |iri: &str| iri.len() + 1;
+    let s = match &q.subject {
+        NamedOrBlankNode::NamedNode(n) => named(n.as_str()),
+        NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+    };
+    let p = named(q.predicate.as_str());
+    let o = match &q.object {
+        Term::NamedNode(n) => named(n.as_str()),
+        // as a key or a term, the lexical form is held whole
+        Term::Literal(l) if l.value().len() > MAX_INLINE_LEXICAL => l.value().len(),
+        Term::Literal(_) => 0,
+        t => term_size(t),
+    };
+    let g = match &q.graph_name {
+        GraphName::DefaultGraph => 0,
+        GraphName::NamedNode(n) => named(n.as_str()),
+        GraphName::BlankNode(b) => b.as_str().len(),
+    };
+    std::mem::size_of::<[StagedTerm; 4]>() + s + p + o + g
 }
 
 /// A term prepared outside the writer lock.
@@ -137,6 +171,8 @@ impl StagedQuads {
 
     /// The prepared form of `q`, term by term as [`WriteTxn::encode_quad`] reads it.
     pub(crate) fn prepare(&self, q: &Quad) -> [StagedTerm; 4] {
+        #[cfg(test)]
+        PREPARED_FOR_TEST.with(|c| c.set(c.get() + 1));
         let s = match &q.subject {
             NamedOrBlankNode::NamedNode(n) => self.key(id::iri_key(n.as_str())),
             NamedOrBlankNode::BlankNode(b) => StagedTerm::Scoped(Term::BlankNode(b.clone())),
@@ -267,6 +303,38 @@ mod tests {
                 GraphName::BlankNode(BlankNode::new("x").unwrap()),
             ),
         ]
+    }
+
+    /// The lower bound never passes what a prepared quad holds, so it refuses only quads
+    /// that preparing would refuse.
+    #[test]
+    fn the_lower_bound_of_a_prepared_quad_stays_below_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        let staged = StagedQuads::new(&store);
+        let iri = |s: &str| NamedNode::new(s).unwrap();
+        let mut all = quads();
+        all.push(Quad::new(
+            iri("urn:a"),
+            iri("urn:p"),
+            Literal::new_simple_literal("x".repeat(1000)),
+            GraphName::DefaultGraph,
+        ));
+        all.push(Quad::new(
+            iri("urn:a"),
+            iri("urn:p"),
+            Literal::new_typed_literal(
+                "1".repeat(100),
+                iri("http://www.w3.org/2001/XMLSchema#integer"),
+            ),
+            GraphName::DefaultGraph,
+        ));
+        for q in &all {
+            assert!(
+                quad_bytes_at_least(q) <= quad_bytes(&staged.prepare(q)),
+                "{q}"
+            );
+        }
     }
 
     /// Staged encoding gives the ids that direct encoding gives, before and after the

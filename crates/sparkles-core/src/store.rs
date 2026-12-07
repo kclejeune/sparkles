@@ -4626,7 +4626,7 @@ impl Store {
         if ctx.is_none() {
             // the builds of staged loads that a crash interrupted, whichever generation
             // they would have become
-            staged_load::reclaim_stages(root);
+            staged_load::reclaim_stages(root, dataset_id);
         }
         let mut history = open_history(
             root,
@@ -5609,7 +5609,26 @@ impl Store {
                     },
                 ));
             }
-            let in_flight = h.flights.lock().inflight.get(&(owner, seq)).cloned();
+            // The flight table's lock is taken under the reader's controls too, so a
+            // `no_wait` reader never parks on it. A flight that a `no_wait` leader settled
+            // without the table's lock is retired here.
+            let in_flight = {
+                let mut f = limit.read_limit().lock(&*h.flights)?;
+                match f.inflight.get(&(owner, seq)).cloned() {
+                    Some(flight) => match flight.settled() {
+                        None => Some(flight),
+                        Some(outcome) => {
+                            f.retire((owner, seq), &flight);
+                            if let crate::history::FlightOutcome::Built(snap) = outcome {
+                                shared = Some(snap);
+                                continue;
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            };
             let Some(flight) = in_flight else {
                 break owner;
             };
@@ -5639,7 +5658,7 @@ impl Store {
             } else {
                 (limit, 0)
             };
-        let mut lead = LeadFlight::register(&h, owner, seq);
+        let mut lead = LeadFlight::register(&h, owner, seq, &limit.read_limit())?;
         drop(h);
         self.failpoint("history-replay");
         let t0 = std::time::Instant::now();
@@ -9092,10 +9111,16 @@ impl Store {
                             &mut early,
                         )?;
                         if txn.is_none() {
-                            let prepared = staged.prepare(&q);
-                            if staged.bytes() + staged::quad_bytes(&prepared)
-                                <= staged::MAX_STAGED_BYTES
-                            {
+                            // A quad whose borrowed terms already take the batch past the
+                            // byte cap is not prepared, so its terms are not copied.
+                            let prepared = (staged.bytes() + staged::quad_bytes_at_least(&q)
+                                <= staged::MAX_STAGED_BYTES)
+                                .then(|| staged.prepare(&q))
+                                .filter(|p| {
+                                    staged.bytes() + staged::quad_bytes(p)
+                                        <= staged::MAX_STAGED_BYTES
+                                });
+                            if let Some(prepared) = prepared {
                                 staged.push_prepared(prepared);
                                 staged_sources.push(n);
                                 if staged.len() >= staged::MAX_STAGED_QUADS {
@@ -13263,51 +13288,53 @@ struct LeadFlight {
     key: (u32, u64),
     flight: Arc<crate::history::Flight>,
     settled: bool,
+    /// the leader's reads refuse to wait for a lock
+    no_wait: bool,
 }
 
 impl LeadFlight {
     /// Register a reconstruction of commit `seq` in generation `owner`, with `h` the
     /// locked history state, so that no collection can run between the lookup that
-    /// found no flight and the registration.
-    fn register(h: &crate::history::HistoryState, owner: u32, seq: u64) -> Self {
+    /// found no flight and the registration. The flight table's lock is taken under
+    /// `limit`, so a `no_wait` reader that finds it held fails rather than parks.
+    fn register(
+        h: &crate::history::HistoryState,
+        owner: u32,
+        seq: u64,
+        limit: &crate::history::ReadLimit<'_>,
+    ) -> Result<Self> {
         let flight = Arc::new(crate::history::Flight::default());
         {
-            let mut f = h.flights.lock();
+            let mut f = limit.lock(&*h.flights)?;
             f.inflight.insert((owner, seq), flight.clone());
             *f.reading.entry(owner).or_insert(0) += 1;
         }
-        LeadFlight {
+        Ok(LeadFlight {
             flights: h.flights.clone(),
             key: (owner, seq),
             flight,
             settled: false,
-        }
+            no_wait: crate::budgeted::Control::no_wait(limit),
+        })
     }
 
-    /// Settle the flight with `outcome` and release the generation. Only the flight
-    /// table's lock is taken, which nothing holds while it waits, so this never waits
-    /// for the history lock and never parks a `no_wait` reader.
+    /// Settle the flight with `outcome`, which wakes its waiters, and release the
+    /// generation. This never waits for the history lock. A `no_wait` leader only tries
+    /// the flight table's lock: when another thread holds it, the settled flight stays in
+    /// the table, and the next reader of the commit or the next collection retires it
+    /// and releases the generation (see [`crate::history::Flights::prune_settled`]).
     fn settle(&mut self, outcome: crate::history::FlightOutcome) {
         if self.settled {
             return;
         }
         self.settled = true;
-        {
-            let mut f = self.flights.lock();
-            if f.inflight
-                .get(&self.key)
-                .is_some_and(|x| Arc::ptr_eq(x, &self.flight))
-            {
-                f.inflight.remove(&self.key);
-            }
-            if let std::collections::btree_map::Entry::Occupied(mut readers) =
-                f.reading.entry(self.key.0)
-            {
-                *readers.get_mut() -= 1;
-                if *readers.get() == 0 {
-                    readers.remove();
-                }
-            }
+        let table = if self.no_wait {
+            self.flights.try_lock()
+        } else {
+            Some(self.flights.lock())
+        };
+        if let Some(mut f) = table {
+            f.retire(self.key, &self.flight);
         }
         self.flight.settle(outcome);
     }
@@ -13435,7 +13462,11 @@ fn collect_generations(
     // A generation that a reconstruction reads outside the history lock stays until the
     // read ends, and the next collection point removes it. A reconstruction registers
     // under the history lock, which the caller holds, so the set cannot grow meanwhile.
-    let reading: BTreeSet<u32> = h.flights.lock().reading.keys().copied().collect();
+    let reading: BTreeSet<u32> = {
+        let mut f = h.flights.lock();
+        f.prune_settled();
+        f.reading.keys().copied().collect()
+    };
     let doomed: Vec<(u32, PathBuf)> = h
         .gens
         .iter()

@@ -141,6 +141,23 @@ fn current_generation(dir: &Path) -> String {
         .to_string()
 }
 
+/// The dataset id of the dataset directory `dir`.
+fn reopened_id(dir: &Path) -> uuid::Uuid {
+    commit::read_dataset_file(dir).unwrap().expect("a dataset")
+}
+
+/// Whether `snap` holds a quad whose subject is the IRI `iri`.
+fn has_subject(snap: &Snapshot, iri: &str) -> bool {
+    let want = Term::NamedNode(NamedNode::new(iri).unwrap());
+    let mut found = false;
+    snap.for_each_quad(|q| {
+        found |= snap.term(q[0]).as_ref() == Some(&want);
+        Ok(())
+    })
+    .unwrap();
+    found
+}
+
 fn generations(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -566,6 +583,11 @@ fn an_unfinished_stage_is_reclaimed_on_open_whatever_the_current_generation() {
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(left.join("tmp")).unwrap();
+    std::fs::write(
+        left.join(staged_load::STAGE_MARKER),
+        reopened_id(dir.path()).to_string(),
+    )
+    .unwrap();
     std::fs::write(left.join("spo.idx"), vec![7u8; 64 << 10]).unwrap();
     std::fs::write(left.join("tmp/run.0"), b"scratch").unwrap();
     let reopened = Store::open(dir.path(), options()).unwrap();
@@ -611,11 +633,13 @@ fn a_forced_branch_deletion_during_a_stage_does_not_recreate_the_branch() {
     paused_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("the staged load made its build directory");
+    let branches = root.join(branching::BRANCHES_DIR);
     assert_eq!(
-        stages(&root).len(),
+        stages(&branches).len(),
         1,
-        "the stage builds in the dataset directory"
+        "the stage builds in the dataset's branches directory"
     );
+    assert!(stages(&root).is_empty());
     main.delete_branch("dev", true).unwrap();
     assert!(!branch_dir.exists());
     go_tx.send(()).unwrap();
@@ -629,7 +653,7 @@ fn a_forced_branch_deletion_during_a_stage_does_not_recreate_the_branch() {
         !branch_dir.exists(),
         "the resumed build never recreates the deleted branch's directory"
     );
-    assert!(stages(&root).is_empty(), "the stage was removed");
+    assert!(stages(&branches).is_empty(), "the stage was removed");
 }
 
 #[test]
@@ -791,4 +815,187 @@ fn a_transactional_load_stops_preparing_at_the_byte_cap() {
     assert!(!r.commit.bulk);
     assert_eq!(r.commit.inserted, 100);
     assert_eq!(store.snapshot().len(), 101);
+}
+
+#[test]
+fn an_oversized_quad_goes_to_the_transaction_without_being_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path(),
+        StoreOptions {
+            bulk_threshold: u64::MAX,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store
+        .load(&[source("<urn:seed> <urn:p> <urn:o> .\n")])
+        .unwrap();
+    // two literals of more than half the byte cap each: the second would take the
+    // prepared terms past the cap
+    let big = "x".repeat(staged::MAX_STAGED_BYTES / 2 + (1 << 20));
+    let text = format!(
+        "<urn:small> <urn:p> <urn:o> .\n<urn:first> <urn:p> \"{big}\" .\n<urn:big> <urn:p> \"{big}y\" .\n<urn:after> <urn:p> <urn:o> .\n"
+    );
+    staged::PREPARED_FOR_TEST.with(|c| c.set(0));
+    staged::PEAK_BYTES_FOR_TEST.with(|p| p.set(0));
+    let r = store.load_as(&[source(&text)], CommitKind::Load).unwrap();
+    assert_eq!(
+        staged::PREPARED_FOR_TEST.with(|c| c.get()),
+        2,
+        "the quad past the cap and the rest were not prepared"
+    );
+    let peak = staged::PEAK_BYTES_FOR_TEST.with(|p| p.get());
+    assert!(peak <= staged::MAX_STAGED_BYTES, "{peak}");
+    assert!(!r.commit.bulk);
+    assert_eq!(r.commit.inserted, 4);
+    assert!(has_subject(&store.snapshot(), "urn:big"));
+    assert!(has_subject(&store.snapshot(), "urn:after"));
+}
+
+#[test]
+fn a_rebuild_that_failed_above_current_never_becomes_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let head = store.head_commit().seq;
+    let live = current_generation(dir.path());
+    drop(store);
+    // What a bulk load leaves when it wrote its generation and commit.json and failed
+    // before CURRENT switched to it: made in a copy of the dataset, where it succeeds.
+    let copy = tempfile::tempdir().unwrap();
+    compaction_tests::copy_dir(dir.path(), copy.path());
+    let failed = {
+        let other = Store::open(copy.path(), options()).unwrap();
+        unstaged(|| {
+            let mut text = String::new();
+            for i in 0..300 {
+                text.push_str(&format!("<urn:failed> <urn:p> \"never committed {i}\" .\n"));
+            }
+            let r = other.load_as(&[source(&text)], CommitKind::Load).unwrap();
+            assert!(r.commit.bulk, "the load rebuilt the generation");
+        });
+        assert_eq!(other.head_commit().seq, head + 1);
+        current_generation(copy.path())
+    };
+    assert!(commit::generation_number(&failed) > commit::generation_number(&live));
+    let store = Store::open(dir.path(), options()).unwrap();
+    compaction_tests::copy_dir(&copy.path().join(&failed), &dir.path().join(&failed));
+    assert!(
+        commit::read_gen_commit(&dir.path().join(&failed))
+            .unwrap()
+            .is_some()
+    );
+    // a small write commits the same sequence number, and a pin holds it
+    update(&store, "INSERT DATA { <urn:real> <urn:p> \"committed\" }");
+    let pinned = store.head_commit().seq;
+    assert_eq!(pinned, head + 1);
+    let expected = store.snapshot().len();
+    store
+        .create_snapshot("real", &crate::history::At::Commit(pinned), None)
+        .unwrap();
+    last_staged();
+    store
+        .load_as(&[source(&load_text())], CommitKind::Load)
+        .unwrap();
+    assert!(last_staged().is_some(), "the load was staged");
+    let check = |store: &Store| {
+        let at = crate::history::At::Snapshot("real".into());
+        let (snap, _) = store.snapshot_at(&at, &Default::default()).unwrap();
+        assert!(has_subject(&snap, "urn:real"), "the pin reads the commit");
+        assert!(
+            !has_subject(&snap, "urn:failed"),
+            "the pin never reads the failed rebuild"
+        );
+        assert_eq!(snap.len(), expected);
+    };
+    check(&store);
+    // a collection point keeps what the pin holds
+    store.compact().unwrap();
+    check(&store);
+    drop(store);
+    let reopened = Store::open(dir.path(), options()).unwrap();
+    check(&reopened);
+    reopened.compact().unwrap();
+    check(&reopened);
+    // no generation below CURRENT carries the failed rebuild's base
+    let current = commit::generation_number(&current_generation(dir.path()));
+    for name in generations(dir.path()) {
+        let no = commit::generation_number(&name);
+        if no == 0 || no >= current {
+            continue;
+        }
+        if let Ok(Some((_, c, _))) = commit::read_gen_commit(&dir.path().join(&name)) {
+            assert!(c.seq <= head, "{name} has base {} above the head", c.seq);
+        }
+    }
+}
+
+#[test]
+fn only_marked_stages_of_the_dataset_are_reclaimed_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let main = seeded(&root);
+    main.create_branch("dev", &crate::branch::BranchOptions::default())
+        .unwrap();
+    let id = main.dataset_id();
+    let expected = dump(&main);
+    drop(main);
+    let branches = root.join(branching::BRANCHES_DIR);
+    let stage = |parent: &Path, name: &str, marker: Option<String>| {
+        let p = parent.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("spo.idx"), b"data").unwrap();
+        if let Some(m) = marker {
+            std::fs::write(p.join(staged_load::STAGE_MARKER), m).unwrap();
+        }
+        p
+    };
+    let uuid = || format!("{}{}", staged_load::STAGE_PREFIX, uuid::Uuid::new_v4());
+    // not a stage's name, even with the marker
+    let backup = stage(&root, ".load-stage-backup", Some(id.to_string()));
+    // a stage's name without the marker, or with another dataset's
+    let unmarked = stage(&root, &uuid(), None);
+    let foreign = stage(&root, &uuid(), Some(uuid::Uuid::new_v4().to_string()));
+    // stages of this dataset, the main branch's and another branch's
+    let ours = stage(&root, &uuid(), Some(id.to_string()));
+    let branch = stage(&branches, &uuid(), Some(id.to_string()));
+    let branch_backup = stage(&branches, ".load-stage-old", None);
+    let reopened = Store::open(&root, options()).unwrap();
+    assert!(backup.exists(), "a directory of another origin stays");
+    assert!(unmarked.exists(), "an unmarked directory stays");
+    assert!(foreign.exists(), "another dataset's stage stays");
+    assert!(branch_backup.exists());
+    assert!(!ours.exists(), "the dataset's stage is reclaimed");
+    assert!(!branch.exists(), "a branch's stage is reclaimed");
+    assert_eq!(dump(&reopened), expected);
+    // the branches still open and load
+    let dev = reopened.branch("dev").unwrap().shared().unwrap();
+    dev.load_as(&[source("<urn:dev> <urn:p> \"1\" .\n")], CommitKind::Load)
+        .unwrap();
+}
+
+#[test]
+fn a_stage_on_another_filesystem_falls_back_to_the_unstaged_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain = seeded(plain_dir.path());
+    let before = generations(dir.path());
+    staged_load::CROSS_DEVICE_FOR_TEST.with(|c| c.set(true));
+    let a = store.load_as(&[source(&load_text())], CommitKind::Load);
+    staged_load::CROSS_DEVICE_FOR_TEST.with(|c| c.set(false));
+    let a = a.unwrap();
+    let b = unstaged(|| {
+        plain
+            .load_as(&[source(&load_text())], CommitKind::Load)
+            .unwrap()
+    });
+    assert_eq!(a.commit.seq, b.commit.seq);
+    assert_eq!(a.commit.inserted, b.commit.inserted);
+    assert_eq!(dump(&store), dump(&plain));
+    assert!(stages(dir.path()).is_empty(), "the stage was removed");
+    assert_ne!(generations(dir.path()), before, "the unstaged load rebuilt");
+    let expected = dump(&store);
+    drop(store);
+    assert_eq!(dump(&Store::open(dir.path(), options()).unwrap()), expected);
 }

@@ -429,3 +429,87 @@ fn a_no_wait_or_expiring_reader_does_not_park_on_the_history_lock_after_its_repl
     assert_eq!(quads(&snap), 7);
     settled(&store);
 }
+
+#[test]
+fn a_no_wait_reader_does_not_park_on_the_flight_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = persistent(dir.path());
+    let receipts = history(&store, 12);
+    let flights = store.history.as_ref().unwrap().lock().flights.clone();
+    let no_wait = || {
+        crate::access::Preparation::new(crate::task::Control::none(), 64 << 20)
+            .unwrap()
+            .with_no_wait(true)
+    };
+    // The table is held when the reader looks its commit up: it fails at once.
+    let at = crate::history::At::Commit(receipts[5].commit.seq);
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let held = flights.lock();
+        scope.spawn(|| {
+            let prep = no_wait();
+            let r = store
+                .snapshot_at_inner(&at, &prep, Some(64 << 20))
+                .map(|_| ());
+            let _ = tx.send(r);
+        });
+        let r = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the reader returns while the flight table is held");
+        drop(held);
+        let err = r.expect_err("the reader cannot take the flight table");
+        assert!(err.to_string().contains("no_wait"), "{err}");
+    });
+    settled(&store);
+    // The table and the history lock are held when a no_wait leader settles: it wakes
+    // its flight and returns, and leaves the settled flight to the next reader.
+    let seq = receipts[7].commit.seq;
+    let at = crate::history::At::Commit(seq);
+    let gate = gate(&store, 1);
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let prep = no_wait();
+            let r = store
+                .snapshot_at_inner(&at, &prep, Some(64 << 20))
+                .map(|_| ());
+            let _ = tx.send(r);
+        });
+        gate.wait_entered();
+        let held_history = store.history.as_ref().unwrap().lock();
+        let held_table = flights.lock();
+        gate.release.send(()).unwrap();
+        let r = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the leader returns while the flight table is held");
+        drop(held_table);
+        drop(held_history);
+        let err = r.expect_err("the leader cannot publish");
+        assert!(err.to_string().contains("no_wait"), "{err}");
+    });
+    {
+        let f = flights.lock();
+        let flight = f
+            .inflight
+            .get(&f.inflight.keys().next().copied().expect("left registered"))
+            .cloned()
+            .unwrap();
+        assert!(
+            matches!(
+                flight.settled(),
+                Some(crate::history::FlightOutcome::Built(_))
+            ),
+            "the leader settled its flight without the table"
+        );
+        assert_eq!(f.reading.values().sum::<usize>(), 1);
+    }
+    let before = materializations(&store);
+    let (snap, _) = store.snapshot_at(&at, &Default::default()).unwrap();
+    assert_eq!(quads(&snap), 8);
+    assert_eq!(
+        materializations(&store),
+        before,
+        "the next reader takes the settled state"
+    );
+    settled(&store);
+}

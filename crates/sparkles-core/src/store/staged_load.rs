@@ -11,16 +11,23 @@
 //! than decoding their rows. Only when neither applies does the reference builder run,
 //! still outside the lock.
 //!
-//! The merged generation is built in a staging directory of the dataset, named
-//! [`STAGE_PREFIX`] and a random id, outside every branch's directory and outside the
-//! `gen-*` names. A forced deletion of the branch while the stage builds therefore
-//! never sees its directory made again, a staging directory is never mistaken for a
-//! generation, and the open that next holds the dataset's lock removes any a crash left.
-//! The quota leaves staging directories out of its measurement, as it leaves out a
-//! compaction's build, while the free-space reserve still sees them. Only under the
-//! writer lock, once the load is ready to publish, does the stage take the next
-//! generation number above the live head and any reservation, and its directory is
-//! renamed to that name. No existing directory is ever replaced to make room for it.
+//! The merged generation is built in a staging directory named [`STAGE_PREFIX`] and a
+//! random id, in the dataset directory for the main branch and in the dataset's
+//! `branches/` directory for the others. Either is on the filesystem of the branch's
+//! directory and outside it and the `gen-*` names. A forced deletion of the branch while
+//! the stage builds therefore never sees its directory made again, and a staging
+//! directory is never mistaken for a generation. The stage writes a marker naming the
+//! dataset ([`STAGE_MARKER`]) as soon as it makes its directory, and the open that next
+//! holds the dataset's lock removes the marked stages a crash left and nothing else. The
+//! quota skips staging directories in its walk, as it skips a compaction's build, while
+//! the free-space reserve still sees them. Only under the writer lock, once the load is
+//! ready to publish, does the stage take the next generation number above the live head
+//! and any reservation, and its directory is renamed to that name. A generation above the
+//! live head that no compaction reserved is a rebuild that failed before `CURRENT`
+//! switched to it, and it is removed or set aside before the rename, so that it never
+//! sits below `CURRENT` as if it were committed history. When the rename fails because
+//! the stage is on another filesystem after all, the stage is removed and the load runs
+//! the unstaged path.
 //!
 //! The writer lock is then taken to reconcile. When the head is still the one the stage
 //! read (same commit, generation and blank node counter), the built generation is
@@ -43,34 +50,77 @@ use super::*;
 /// The most quads a staged load holds in memory.
 pub(super) const STAGE_MAX_QUADS: usize = 1 << 22;
 
-/// The name prefix of a staged load's build directory in the dataset directory.
-pub(crate) const STAGE_PREFIX: &str = ".load-stage-";
+/// The name prefix of a staged load's build directory.
+pub(crate) const STAGE_PREFIX: &str = crate::formats::LOAD_STAGE_PREFIX;
 
-/// Remove the staging directories in the dataset directory `root` that a crash or a
-/// power loss left (see the module's notes). Only the open that holds the dataset's
-/// exclusive lock calls this, before any of its stores can stage a load.
-pub(super) fn reclaim_stages(root: &Path) {
-    let Ok(entries) = std::fs::read_dir(root) else {
+/// The file a staged load writes in its build directory as soon as it makes it, naming
+/// the dataset. Only a directory with this marker is ever reclaimed as a stage.
+pub(crate) const STAGE_MARKER: &str = ".sparkles-load-stage";
+
+/// Whether `name` is a staging directory's name: [`STAGE_PREFIX`] and a UUID.
+fn stage_name(name: &str) -> bool {
+    name.strip_prefix(STAGE_PREFIX)
+        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+}
+
+/// Where the stages of the store at `root` are made: the dataset directory for the main
+/// branch, and the dataset's `branches/` directory for a branch store, whose root is
+/// `<dataset>/branches/<id>`. Both are on the filesystem of the branch's directory and
+/// outside it, so nothing a build makes can recreate a deleted branch's directory.
+fn stage_parent(root: &Path, branch: bool) -> Result<PathBuf> {
+    if !branch {
+        return Ok(root.to_path_buf());
+    }
+    root.parent().map(Path::to_path_buf).ok_or_else(|| {
+        Error::Corrupt(format!(
+            "{} is not inside a dataset's branches/ directory",
+            root.display()
+        ))
+    })
+}
+
+/// Remove the staging directories that a crash or a power loss left in the dataset
+/// directory `root` and its `branches/` directory (see the module's notes). A directory
+/// is reclaimed only when its name is [`STAGE_PREFIX`] and a UUID and it holds the
+/// [`STAGE_MARKER`] naming `dataset_id`, so a directory of another origin that happens
+/// to share the prefix is left alone. Only the open that holds the dataset's exclusive
+/// lock calls this, before any of its stores can stage a load.
+pub(super) fn reclaim_stages(root: &Path, dataset_id: uuid::Uuid) {
+    for dir in [root.to_path_buf(), root.join(branching::BRANCHES_DIR)] {
+        reclaim_stages_in(&dir, dataset_id);
+    }
+}
+
+fn reclaim_stages_in(parent: &Path, dataset_id: uuid::Uuid) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
     for e in entries.flatten() {
-        let staged = e
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.starts_with(STAGE_PREFIX));
-        if !staged || !e.file_type().is_ok_and(|t| t.is_dir()) {
+        let named = e.file_name().to_str().is_some_and(stage_name);
+        if !named || !e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        match std::fs::remove_dir_all(e.path()) {
+        let path = e.path();
+        let ours = std::fs::read_to_string(path.join(STAGE_MARKER))
+            .is_ok_and(|m| m.trim() == dataset_id.to_string());
+        if !ours {
+            tracing::warn!(
+                target: "sparkles::store",
+                "{}: not a staged load of this dataset; left alone",
+                path.display()
+            );
+            continue;
+        }
+        match std::fs::remove_dir_all(&path) {
             Ok(()) => tracing::warn!(
                 target: "sparkles::store",
                 "removed {}, the build of a staged load that a crash interrupted",
-                e.path().display()
+                path.display()
             ),
             Err(err) => tracing::warn!(
                 target: "sparkles::store",
                 "could not remove {}, the build of an interrupted staged load: {err}",
-                e.path().display()
+                path.display()
             ),
         }
     }
@@ -98,24 +148,26 @@ impl<'a> StageDir<'a> {
                 armed: true,
             });
         };
-        // a branch store's root is `<dataset>/branches/<id>`: its stages sit in the
-        // dataset directory, where nothing a build makes can recreate the branch's
-        let parent = if store.branching.ident.is_some() {
-            link::dataset_root_of(root)?
-        } else {
-            root.clone()
-        };
+        let parent = stage_parent(root, store.branching.ident.is_some())?;
         store.check_branch_writable()?;
         let path = parent.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
         // `create_dir`, not `create_dir_all`: a dataset directory that is gone stays gone
         std::fs::create_dir(&path)?;
         store.quota.stage(&path);
-        Ok(StageDir {
+        let dir = StageDir {
             store,
             path,
             tmp: None,
             armed: true,
-        })
+        };
+        // the marker that lets a later open reclaim it; a failure removes it again
+        let dataset = store
+            .branching
+            .ident
+            .as_ref()
+            .map_or_else(|| store.dataset_id(), |i| i.dataset_id);
+        std::fs::write(dir.path.join(STAGE_MARKER), dataset.to_string().as_bytes())?;
+        Ok(dir)
     }
 
     /// Hand the directory over to a built generation, which removes it when it is not
@@ -148,9 +200,21 @@ thread_local! {
     #[allow(clippy::type_complexity)]
     pub(super) static BEFORE_RECONCILE_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> =
         const { std::cell::RefCell::new(None) };
+    /// Make this thread's stages fail to move into place as if across filesystems.
+    pub(super) static CROSS_DEVICE_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// How the last staged load on this thread went: (merge kinds, off-lock attempts, under lock).
     pub(super) static LAST_STAGED_FOR_TEST: std::cell::RefCell<Option<(Vec<&'static str>, usize, bool)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Move a staged build to its generation's name.
+fn rename_stage(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if CROSS_DEVICE_FOR_TEST.with(|c| c.get()) {
+        return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+    }
+    std::fs::rename(from, to)
 }
 
 fn stage_max() -> usize {
@@ -541,9 +605,7 @@ impl Store {
             return Ok(None);
         };
         self.failpoint("staged-load-parsed");
-        let hook = hook.take();
         self.publish_staged(parsed, kind, o, hook, skip_if_unchanged, sources)
-            .map(Some)
     }
 
     /// Whether a bulk load of `sources` under `o` is staged (see the module's notes).
@@ -633,16 +695,19 @@ impl Store {
     }
 
     /// Merge the stage into a generation and publish it as a bulk commit, staging again
-    /// against the head while it moves (see the module's notes).
+    /// against the head while it moves (see the module's notes). `None` when the staged
+    /// generation cannot be moved into the branch's directory, which lies on another
+    /// filesystem than the stage: the caller loads the sources without a stage, with
+    /// `hook` still in place.
     fn publish_staged(
         &self,
         parsed: Parsed,
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
-        hook: Option<crate::guard::CommitHook<'_>>,
+        hook: &mut Option<crate::guard::CommitHook<'_>>,
         skip_if_unchanged: bool,
         sources: &[Source],
-    ) -> std::result::Result<Receipt, SparqlLoadError> {
+    ) -> std::result::Result<Option<Receipt>, SparqlLoadError> {
         let Parsed {
             mut stage,
             prefixes,
@@ -812,13 +877,19 @@ impl Store {
 
     /// Move the staged generation `built` into the generation namespace of the branch,
     /// with the writer lock held and the load ready to publish: it takes the next number
-    /// above the live head and any number a compaction reserved, skipping any directory
-    /// that exists, so that no generation is ever replaced. The rename is fenced against
+    /// above the live head and any number a compaction reserved. Every other generation
+    /// above the live head is a rebuild that failed before `CURRENT` switched to it, since
+    /// no rebuild can be writing one while the lock is held, and it is removed or set
+    /// aside first (see [`crate::history::settle_unpublished_generations`]): left below the new
+    /// `CURRENT`, the next open would read its `commit.json` as a committed historical
+    /// generation. No existing directory is ever replaced. The rename is fenced against
     /// a forced deletion of the branch, so a deleted branch's directory is never made
     /// again.
-    fn place_staged(&self, built: &mut BuiltGeneration) -> Result<()> {
+    /// `false`, with nothing moved, when the stage lies on another filesystem than the
+    /// branch's directory.
+    fn place_staged(&self, built: &mut BuiltGeneration, head: u64) -> Result<bool> {
         let Some(root) = &self.root else {
-            return Ok(());
+            return Ok(true);
         };
         let _fence = self.branching.sidecar_fence.read();
         self.check_branch_writable()?;
@@ -826,21 +897,34 @@ impl Store {
             return Err(crate::branch::no_such_branch(&self.branch_name()));
         }
         let live = commit::generation_number(&self.snapshot().generation.name);
-        let mut n = live.max(self.compaction.reserved.load(Ordering::Relaxed)) + 1;
-        let (name, dest) = loop {
-            let name = format!("gen-{n:04}");
-            let dest = root.join(&name);
-            if std::fs::symlink_metadata(&dest).is_err() {
-                break (name, dest);
-            }
-            n += 1;
-        };
-        std::fs::rename(&built.dir, &dest)?;
+        let reserved = self.compaction.reserved.load(Ordering::Relaxed);
+        crate::history::settle_unpublished_generations(
+            root,
+            self.dataset_id(),
+            live,
+            head,
+            reserved,
+        );
+        let n = live.max(reserved) + 1;
+        let name = format!("gen-{n:04}");
+        let dest = root.join(&name);
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            // the failed rebuild could be neither removed nor set aside
+            return Err(Error::Conflict(format!(
+                "{} is an unpublished generation that could not be removed or set aside",
+                dest.display()
+            )));
+        }
+        match rename_stage(&built.dir, &dest) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
         self.quota.unstage(&built.dir);
         self.quota.invalidate();
         built.dir = dest;
         built.name = name;
-        Ok(())
+        Ok(true)
     }
 
     /// Publish the merged generation `built` of `stage`, with the writer lock held and
@@ -855,10 +939,10 @@ impl Store {
         mut built: BuiltGeneration,
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
-        hook: Option<crate::guard::CommitHook<'_>>,
+        hook: &mut Option<crate::guard::CommitHook<'_>>,
         skip_if_unchanged: bool,
         sources: &[Source],
-    ) -> std::result::Result<Receipt, SparqlLoadError> {
+    ) -> std::result::Result<Option<Receipt>, SparqlLoadError> {
         let snap = stage.head.clone();
         let refuse = |e: Error, built: BuiltGeneration| {
             self.discard_staged(built);
@@ -917,8 +1001,17 @@ impl Store {
         if let Err(e) = durable {
             return refuse(e, built);
         }
-        if let Err(e) = self.place_staged(&mut built) {
-            return refuse(e, built);
+        match self.place_staged(&mut built, w.head.seq) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    target: "sparkles::store",
+                    "the staged generation is on another filesystem than the branch; the load runs without a stage"
+                );
+                self.discard_staged(built);
+                return Ok(None);
+            }
+            Err(e) => return refuse(e, built),
         }
         // The load is ready to replace the generation: a running compaction gives up,
         // as it does once the unstaged path's build starts. Under `skip_if_unchanged`
@@ -935,7 +1028,7 @@ impl Store {
             built.retained_extra = stage.rows.clone();
         }
         let bulk = BulkCommit {
-            hook,
+            hook: hook.take(),
             kind,
             net_del: 0,
             start_len: snap.len(),
@@ -967,7 +1060,7 @@ impl Store {
                 prior_dropped: None,
             },
         )
-        .map(|(_, receipt, _)| receipt)
+        .map(|(_, receipt, _)| Some(receipt))
     }
 }
 

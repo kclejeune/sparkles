@@ -101,13 +101,21 @@ impl Measurement {
         true
     }
 
-    fn building_bytes(&self) -> u64 {
-        self.stores
+    /// The size of `root` without the generations being built: the compactions' and the
+    /// staged loads'. They are skipped in the same walk rather than measured in walks of
+    /// their own and subtracted, since they grow while the walk runs, and a separate
+    /// walk would count their growth in between as dataset data or take too much off.
+    fn walk_without_builds(&self, root: &Path) -> u64 {
+        let builds: FxHashSet<&Path> = self
+            .stores
             .values()
             .filter_map(|p| p.building.as_deref())
             .chain(self.staging.iter().map(PathBuf::as_path))
-            .map(dir_size)
-            .sum()
+            .collect();
+        if builds.is_empty() {
+            return dir_size(root);
+        }
+        dir_size_skipping(root, &|path| builds.contains(path))
     }
 }
 
@@ -165,8 +173,7 @@ impl Quota {
     pub(crate) fn fresh_used(&self) -> u64 {
         let Some(root) = &self.root else { return 0 };
         let mut m = self.measured.lock();
-        let building = m.building_bytes();
-        m.physical_bytes = dir_size(root).saturating_sub(building);
+        m.physical_bytes = m.walk_without_builds(root);
         m.at = Some(Instant::now());
         self.measures.fetch_add(1, Ordering::Relaxed);
         m.physical_bytes
@@ -188,8 +195,7 @@ impl Quota {
             if let Some(hook) = self.walking.lock().take() {
                 hook();
             }
-            let building = m.building_bytes();
-            m.physical_bytes = dir_size(root).saturating_sub(building);
+            m.physical_bytes = m.walk_without_builds(root);
             m.at = Some(Instant::now());
             // counted once the walk is done, so that a fence that read the count while
             // this walk was reading the directory sees it change
@@ -524,8 +530,8 @@ impl Quota {
             return None;
         };
         let measured = self.measured.lock();
-        let now = dir_size(root)
-            .saturating_sub(measured.building_bytes())
+        let now = measured
+            .walk_without_builds(root)
             .saturating_sub(measured.padding);
         let old = old.map_or(0, |path| {
             let padding = generation_store

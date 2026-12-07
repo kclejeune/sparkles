@@ -1012,6 +1012,12 @@ impl Flight {
         self.done.notify_all();
     }
 
+    /// The outcome once the flight settled, `None` while it runs.
+    pub(crate) fn settled(&self) -> Option<FlightOutcome> {
+        let held = self.outcome.lock();
+        (!matches!(*held, FlightOutcome::Pending)).then(|| held.clone())
+    }
+
     /// Wait until the flight settles. `check` runs between waits of at most 10 ms, so
     /// the waiter's own cancellation and deadline end the wait, and the flight is left
     /// as it is.
@@ -1040,6 +1046,45 @@ pub(crate) struct Flights {
     /// reconstructions reading each. Collection keeps them until the count drops to zero,
     /// and the next collection point removes them.
     pub(crate) reading: BTreeMap<u32, usize>,
+}
+
+impl Flights {
+    /// Remove `flight` from the table, when it is the one registered under `key`, and
+    /// release its hold on the generation. A registration is retired once, by its
+    /// leader or by whoever finds it settled, since only the one that finds it in the
+    /// table under this lock removes it.
+    pub(crate) fn retire(&mut self, key: (u32, u64), flight: &Arc<Flight>) -> bool {
+        if !self
+            .inflight
+            .get(&key)
+            .is_some_and(|x| Arc::ptr_eq(x, flight))
+        {
+            return false;
+        }
+        self.inflight.remove(&key);
+        if let std::collections::btree_map::Entry::Occupied(mut readers) = self.reading.entry(key.0)
+        {
+            *readers.get_mut() -= 1;
+            if *readers.get() == 0 {
+                readers.remove();
+            }
+        }
+        true
+    }
+
+    /// Retire the flights that their leaders settled without taking this table's lock (a
+    /// `no_wait` reader that found it held).
+    pub(crate) fn prune_settled(&mut self) {
+        let settled: Vec<((u32, u64), Arc<Flight>)> = self
+            .inflight
+            .iter()
+            .filter(|(_, f)| f.settled().is_some())
+            .map(|(k, f)| (*k, f.clone()))
+            .collect();
+        for (key, flight) in settled {
+            self.retire(key, &flight);
+        }
+    }
 }
 
 /// The in-memory history state of a persistent store.
@@ -2106,6 +2151,34 @@ pub(crate) fn settle_newer_generations(
     head: u64,
     modern: bool,
 ) -> Vec<Newer> {
+    settle_newer_generations_except(root, dataset_id, current, head, modern, None)
+}
+
+/// [`settle_newer_generations`] for a store that is open, with its writer lock held so
+/// that no rebuild is writing a generation, except the one numbered `keep`, which a
+/// running compaction reserved and may still be building. Every other generation above
+/// `current` is a rebuild that failed before `CURRENT` switched to it, and a publication
+/// that takes a higher number settles it first: a `commit.json` it wrote must never sit
+/// below `CURRENT`, where the next open would read it as a committed historical
+/// generation. The current generation has a `commit.json` once the store is open.
+pub(crate) fn settle_unpublished_generations(
+    root: &Path,
+    dataset_id: uuid::Uuid,
+    current: u32,
+    head: u64,
+    keep: u32,
+) -> Vec<Newer> {
+    settle_newer_generations_except(root, dataset_id, current, head, true, Some(keep))
+}
+
+fn settle_newer_generations_except(
+    root: &Path,
+    dataset_id: uuid::Uuid,
+    current: u32,
+    head: u64,
+    modern: bool,
+    keep: Option<u32>,
+) -> Vec<Newer> {
     let mut out = Vec::new();
     if current == 0 {
         return out;
@@ -2123,7 +2196,7 @@ pub(crate) fn settle_newer_generations(
                 return None;
             }
             let no: u32 = num.parse().ok()?;
-            (no > current).then_some((no, name))
+            (no > current && Some(no) != keep).then_some((no, name))
         })
         .collect();
     newer.sort();
