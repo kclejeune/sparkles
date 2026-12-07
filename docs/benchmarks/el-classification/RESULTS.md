@@ -2057,24 +2057,34 @@ which limits the precision on the ten files that it classifies within 20 ms. No 
 slower than Konclude, so the item gives none a roadmap item of its own or a place in items
 693 and 1025, which measure the Horn rules against the EL rules.
 
-| Ontology | Classifier 1 | Konclude 1 | Ratio 1 | Classifier 4 | Konclude 4 | Ratio 4 |
-|---|---:|---:|---:|---:|---:|---:|
-| `ore_ont_16744` | 4,352 | 10,811 | 0.40 | 1,790 | 10,920 | 0.16 |
-| `ore_ont_8737` | 4,100 | 9,557 | 0.43 | 1,529 | 9,400 | 0.16 |
-| `ore_ont_3914` | 880 | 5,117 | 0.17 | 501 | 3,642 | 0.14 |
-| `ore_ont_10073` | 154 | 2,326 | 0.07 | 106 | 1,857 | 0.06 |
-| `ore_ont_5481` | 138 | 2,253 | 0.06 | 107 | 1,836 | 0.06 |
-| `ore_ont_4755` | 135 | 1,484 | 0.09 | 83.0 | 1,268 | 0.07 |
-| `ore_ont_4510` | 197 | 1,323 | 0.15 | 133 | 871 | 0.15 |
-| `ore_ont_1370` | 101 | 1,319 | 0.08 | 72.3 | 2,125 | 0.03 |
-| `ore_ont_4572` | 289 | 1,138 | 0.25 | 277 | 771 | 0.36 |
-| `ore_ont_12414` | 69.8 | 1,079 | 0.06 | 56.5 | 924 | 0.06 |
-| `ore_ont_12901` | 144 | 971 | 0.15 | 102 | 647 | 0.16 |
-| `ore_ont_12448` | 58.6 | 733 | 0.08 | 42.0 | 671 | 0.06 |
-| `ore_ont_11110` | 42.5 | 568 | 0.07 | 30.2 | 512 | 0.06 |
-| `ore_ont_11311` | 48.2 | 437 | 0.11 | 28.9 | 411 | 0.07 |
-| `ore_ont_14375` | 26.9 | 362 | 0.07 | 24.3 | 320 | 0.08 |
-| `ore_ont_10951` | 12.0 | 251 | 0.05 | 12.1 | 245 | 0.05 |
+| Ontology | Classifier 1 | Konclude 1 | Ratio 1 | Classifier 4 | Konclude 4 | Ratio 4 | HermiT 1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ore_ont_16744` | 4,352 | 10,811 | 0.40 | 1,790 | 10,920 | 0.16 | timeout (>180 s) |
+| `ore_ont_8737` | 4,100 | 9,557 | 0.43 | 1,529 | 9,400 | 0.16 | OOM / error |
+| `ore_ont_3914` | 880 | 5,117 | 0.17 | 501 | 3,642 | 0.14 | 50,890 |
+| `ore_ont_10073` | 154 | 2,326 | 0.07 | 106 | 1,857 | 0.06 | 3,500 |
+| `ore_ont_5481` | 138 | 2,253 | 0.06 | 107 | 1,836 | 0.06 | 3,230 |
+| `ore_ont_4755` | 135 | 1,484 | 0.09 | 83.0 | 1,268 | 0.07 | 4,117 |
+| `ore_ont_4510` | 197 | 1,323 | 0.15 | 133 | 871 | 0.15 | 64,417 |
+| `ore_ont_1370` | 101 | 1,319 | 0.08 | 72.3 | 2,125 | 0.03 | 3,577 |
+| `ore_ont_4572` | 289 | 1,138 | 0.25 | 277 | 771 | 0.36 | 1,569 |
+| `ore_ont_12414` | 69.8 | 1,079 | 0.06 | 56.5 | 924 | 0.06 | 2,024 |
+| `ore_ont_12901` | 144 | 971 | 0.15 | 102 | 647 | 0.16 | 20,224 |
+| `ore_ont_12448` | 58.6 | 733 | 0.08 | 42.0 | 671 | 0.06 | 1,802 |
+| `ore_ont_11110` | 42.5 | 568 | 0.07 | 30.2 | 512 | 0.06 | 1,410 |
+| `ore_ont_11311` | 48.2 | 437 | 0.11 | 28.9 | 411 | 0.07 | timeout (>180 s) |
+| `ore_ont_14375` | 26.9 | 362 | 0.07 | 24.3 | 320 | 0.08 | 1,176 |
+| `ore_ont_10951` | 12.0 | 251 | 0.05 | 12.1 | 245 | 0.05 | 515 |
+
+A separate matched-host run on `atlas` timed HermiT 1.4.5.519 on one thread (`-Xms1g -Xmx10g`,
+13 GiB scope, 180 s timeout per invocation, under the same benchmark and heavy locks) across
+all 47 files in [record.json](runs/2026-12-07-horn-hermit-atlas/record.json). HermiT completed
+44 files (the same 44 files that carry HermiT taxonomy references), timed out at 180 s on
+`ore_ont_11311` and `ore_ont_16744`, and failed in tableau satisfiability under the 10 GiB
+heap on `ore_ont_8737`. Across the 44 completed files, the geometric mean classification
+latency on `atlas` is 9.48 ms for Sparkles (4T), 9.61 ms for Sparkles (1T), 116.6 ms for
+Konclude (4T), 119.5 ms for Konclude (1T), and 390.6 ms for HermiT (1T) — 40.6× faster than
+HermiT on one thread and 41.2× faster on four threads.
 
 <a id="code-layout"></a>
 
