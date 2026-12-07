@@ -938,3 +938,253 @@ fn a_fresh_index_has_the_projected_size() {
         assert_eq!(index.bytes(), SlotIndex::bytes_for(rows), "{rows} rows");
     }
 }
+
+#[test]
+fn a_pass_retried_after_a_refused_publication_evaluates_the_query_again() {
+    // The refused pass leaves its insert in the result and the operators. The quad is
+    // then deleted, so the changes since the restored commit net it away, and a pass
+    // that applied them would publish the stale row under the newer commit.
+    let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+    for pooled in [false, true] {
+        let store = store_with(ROWS);
+        let pool = QueryPool::new(64 << 20);
+        let published = pooled.then(|| Arc::new(AtomicU64::new(0)));
+        let parsed = parse_query(text, None, &[]).unwrap();
+        let mut c = Circuit::new(super::super::compile::compile(&parsed, None).unwrap(), None);
+        c.set_pool(Some(pool.clone()), Some(pool.work_parent()));
+        c.set_version_pool(published.clone()).unwrap();
+        c.build(store.snapshot(), &Control::none()).unwrap();
+        let v0 = version(&c);
+        let applied = c.applied;
+        let limit = Some(c.bytes() + 4096);
+        c.max_memory_bytes = limit;
+        c.set_local_limit(limit);
+        let quad = format!("<urn:gone{pooled}> <urn:p> \"gone\" ");
+        let res = run(&store, &mut c, &format!("INSERT DATA {{ {quad} }}"));
+        assert!(
+            matches!(&res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+            "{:?}",
+            res.map(|_| ())
+        );
+        assert!(Arc::ptr_eq(&version(&c), &v0));
+        assert_eq!(c.applied, applied);
+        assert_eq!(
+            c.result.len(),
+            v0.table.len() + 1,
+            "the result kept the pass"
+        );
+        assert!(c.rebuild_pending);
+
+        c.max_memory_bytes = None;
+        c.set_local_limit(None);
+        update::update(
+            &store,
+            &format!("DELETE DATA {{ {quad} }}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let d = DeltaSet::read(&store, c.applied, &Control::none());
+        assert!(d.complete && d.added.is_empty() && d.removed.is_empty());
+        let advance = c.advance(&d, &Control::none()).unwrap();
+        assert!(matches!(advance, Advance::Reset(_)));
+        assert!(!c.rebuild_pending && !c.version_stale);
+        let v1 = version(&c);
+        assert_eq!(v1.commit, store.snapshot().commit);
+        assert_eq!(v1.table.len(), ROWS);
+        let gone = Some(oxrdf::Term::from(oxrdf::Literal::new_simple_literal(
+            "gone",
+        )));
+        assert!(
+            sorted_terms(&v1).iter().all(|(row, _)| row[1] != gone),
+            "the deleted row is not published"
+        );
+        check_unordered(&c);
+        check_fresh(&store, &c, text);
+        // later passes apply their changes incrementally again
+        run(
+            &store,
+            &mut c,
+            &format!("INSERT DATA {{ <urn:next{pooled}> <urn:p> \"next\" }}"),
+        )
+        .unwrap();
+        assert_eq!(copied(&v1.table, &version(&c).table), 1);
+        check_unordered(&c);
+        check_fresh(&store, &c, text);
+        drop((v0, v1));
+        drop(c);
+        assert_eq!(pool.granted(), 0);
+    }
+}
+
+#[test]
+fn a_short_last_page_that_starts_alike_does_not_skip_the_pages_before_it() {
+    // the first page and the one-row last page both start with the value 0, which the
+    // hidden sort key tells apart
+    let rows = 4 * VIEW_PAGE_ROWS + 1;
+    let value = |i: usize| if i == 0 || i == rows - 1 { 0 } else { i };
+    let store = store_of((0..rows).map(|i| (format!("s{i:05}"), value(i))));
+    let text = "SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?s LIMIT 100000";
+    let mut c = circuit(&store, text, None);
+    assert!(c.ordered());
+    let v0 = version(&c);
+    let lens =
+        |v: &ViewVersion| -> Vec<usize> { v.table.pages().iter().map(|p| p.len()).collect() };
+    assert_eq!(
+        lens(&v0),
+        vec![
+            VIEW_PAGE_ROWS,
+            VIEW_PAGE_ROWS,
+            VIEW_PAGE_ROWS,
+            VIEW_PAGE_ROWS,
+            1
+        ]
+    );
+    // another 0 right after the first page
+    let after = VIEW_PAGE_ROWS - 1;
+    run(
+        &store,
+        &mut c,
+        &format!("INSERT DATA {{ <urn:s{after:05}a> <urn:p> \"0\"^^<{XSD_INT}> }}"),
+    )
+    .unwrap();
+    let v1 = version(&c);
+    assert_eq!(
+        lens(&v1),
+        vec![
+            VIEW_PAGE_ROWS,
+            1,
+            VIEW_PAGE_ROWS,
+            VIEW_PAGE_ROWS,
+            VIEW_PAGE_ROWS,
+            1
+        ]
+    );
+    for p in 0..v0.table.pages().len() {
+        assert!(
+            v1.table
+                .pages()
+                .iter()
+                .any(|q| Arc::ptr_eq(&v0.table.pages()[p], q)),
+            "page {p} is reused"
+        );
+    }
+    assert_eq!(copied(&v0.table, &v1.table), 1);
+    check_fresh(&store, &c, text);
+}
+
+#[test]
+fn a_deletion_that_shrinks_the_index_fits_a_tight_budget() {
+    // 1594 rows keep the index built for 8192, and 1593 cross the shrink threshold
+    let rows = 8 * VIEW_PAGE_ROWS;
+    let keep = 1594;
+    let store = store_with(rows);
+    let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+    let pool = QueryPool::new(64 << 20);
+    let parsed = parse_query(text, None, &[]).unwrap();
+    let make = || {
+        let mut c = Circuit::new(super::super::compile::compile(&parsed, None).unwrap(), None);
+        c.set_pool(Some(pool.clone()), Some(pool.work_parent()));
+        c.set_version_pool(None).unwrap();
+        c.build(store.snapshot(), &Control::none()).unwrap();
+        c
+    };
+    // an unbudgeted twin measures the pages the deletion copies
+    let (mut c, mut twin) = (make(), make());
+    let delete = |range: std::ops::Range<usize>| {
+        let mut text_update = String::from("DELETE DATA { ");
+        for i in range {
+            text_update.push_str(&format!("<urn:s{i}> <urn:p> \"{i}\"^^<{XSD_INT}> . "));
+        }
+        text_update.push('}');
+        update::update(&store, &text_update, &QueryOptions::default()).unwrap();
+    };
+    let advance = |c: &mut Circuit| {
+        let d = DeltaSet::read(&store, c.applied, &Control::none());
+        c.advance(&d, &Control::none()).map(|_| ())
+    };
+    let mut gone = 0;
+    while gone < rows - keep {
+        let n = (rows - keep - gone).min(VIEW_PAGE_ROWS);
+        delete(gone..gone + n);
+        advance(&mut c).unwrap();
+        advance(&mut twin).unwrap();
+        gone += n;
+    }
+    assert_eq!(version(&c).table.len(), keep);
+    let (serial, bytes) = {
+        let index = c.slots.as_ref().expect("an index");
+        (index.serial, index.bytes())
+    };
+    assert!(SlotIndex::bytes_for(keep) * 4 >= bytes);
+    assert!(SlotIndex::bytes_for(keep - 1) * 4 < bytes);
+    delete(gone..gone + 1);
+    let before = version(&twin);
+    advance(&mut twin).unwrap();
+    let after = version(&twin);
+    let pages: u64 = after
+        .table
+        .pages()
+        .iter()
+        .filter(|p| !before.table.pages().iter().any(|q| Arc::ptr_eq(p, q)))
+        .map(|p| ViewPage::bytes_for(2, p.len()))
+        .sum();
+    assert!(pages > 0);
+    // room for the copied pages and the pass, not for a second index beside the first
+    let slack = 6 << 10;
+    assert!(SlotIndex::bytes_for(keep - 1) > slack);
+    let limit = Some(c.bytes() + pages + slack);
+    c.max_memory_bytes = limit;
+    c.set_local_limit(limit);
+    advance(&mut c).unwrap();
+    assert_eq!(version(&c).table.len(), keep - 1);
+    let index = c.slots.as_ref().expect("an index");
+    assert_ne!(index.serial, serial, "the index was built again");
+    assert_eq!(index.bytes(), SlotIndex::bytes_for(keep - 1));
+    check_unordered(&c);
+    check_fresh(&store, &c, text);
+}
+
+#[test]
+fn an_index_grown_into_its_headroom_refills_when_its_rows_fit() {
+    // an index built for 6144 rows holds 7168 entries
+    let rows = 6 * VIEW_PAGE_ROWS;
+    let grown = 7000;
+    let store = store_with(rows);
+    let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+    let mut c = circuit(&store, text, None);
+    let (serial, bytes, capacity) = {
+        let index = c.slots.as_ref().expect("an index");
+        (index.serial, index.bytes(), index.capacity)
+    };
+    assert_eq!(capacity, 7 * VIEW_PAGE_ROWS);
+    let mut text_update = String::from("INSERT DATA { ");
+    for i in rows..grown {
+        text_update.push_str(&format!("<urn:s{i}> <urn:p> \"{i}\"^^<{XSD_INT}> . "));
+    }
+    text_update.push('}');
+    run(&store, &mut c, &text_update).unwrap();
+    assert_eq!(version(&c).table.len(), grown);
+    assert_eq!(c.slots.as_ref().unwrap().serial, serial);
+    // churn larger than the room left, in rows the cleared allocation holds
+    let batch = 200;
+    for pass in 0..4 {
+        let mut text_update = String::from("DELETE DATA { ");
+        for k in 0..batch {
+            let i = pass * batch + k;
+            text_update.push_str(&format!("<urn:s{i}> <urn:p> \"{i}\"^^<{XSD_INT}> . "));
+        }
+        text_update.push_str("} ; INSERT DATA { ");
+        for k in 0..batch {
+            text_update.push_str(&format!("<urn:r{pass}-{k}> <urn:p> <urn:o{k}> . "));
+        }
+        text_update.push('}');
+        run(&store, &mut c, &text_update).unwrap();
+        assert_eq!(version(&c).table.len(), grown);
+        let index = c.slots.as_ref().expect("an index");
+        assert_eq!(index.serial, serial, "pass {pass} built a new index");
+        assert_eq!(index.bytes(), bytes);
+        check_unordered(&c);
+    }
+    assert!(c.slots.as_ref().unwrap().refills >= 1);
+    check_fresh(&store, &c, text);
+}

@@ -264,7 +264,9 @@ pub enum Advance {
     Skipped,
     /// the circuit's result changed by these rows (possibly none)
     Changed(Changes),
-    /// the circuit was evaluated again; its result changed by these rows
+    /// the circuit was evaluated again; its result changed by these rows, compared with
+    /// the result it held before, which after a failed pass may include that pass's
+    /// changes
     Reset(Changes),
 }
 
@@ -328,6 +330,11 @@ pub struct Circuit {
     /// that changed the result failed before its version was installed, so that the
     /// next version is made from every row
     pub(crate) version_stale: bool,
+    /// whether a pass changed the operators or the result and then failed before its
+    /// commit was applied, so that the next pass evaluates the query again at its
+    /// snapshot instead of applying changes from the restored commit to state that
+    /// already holds some of them
+    pub(crate) rebuild_pending: bool,
     /// the annotation the circuit keeps besides the weights (spec F13 §5)
     prov: Provenance,
     /// the annotations of the result's rows
@@ -566,6 +573,7 @@ impl Circuit {
             version_pool: None,
             slots: None,
             version_stale: false,
+            rebuild_pending: false,
             prov: Provenance::None,
             ann: AnnMap::default(),
             facts: FactCache::default(),
@@ -655,6 +663,7 @@ impl Circuit {
         self.snap = None;
         self.version = None;
         self.slots = None;
+        self.rebuild_pending = false;
         self.budget.clear_state();
     }
 
@@ -1685,6 +1694,7 @@ impl Circuit {
         self.facts.clear();
         self.version = None;
         self.slots = None;
+        self.rebuild_pending = false;
         self.publication_installed();
         // the schema may have changed in changes no pass saw
         self.resolved = None;
@@ -1901,6 +1911,7 @@ impl Circuit {
         self.facts.clear();
         self.version = None;
         self.slots = None;
+        self.rebuild_pending = false;
         self.publication_installed();
         self.budget.shrink_state_to(0);
         let budget_handle = self.budget.handle();
@@ -2107,10 +2118,11 @@ impl Circuit {
             }
         };
         if let Err(e) = self.apply_result_budgeted(&out) {
-            // the result may hold part of the changes, so the next version is made again
-            // from every row
+            // the operators and possibly part of the result hold the pass's changes, so
+            // the next pass evaluates the query again
             self.slots = None;
             self.version_stale = true;
+            self.rebuild_pending = true;
             drop(ann);
             drop(out);
             drop(out_lease);
@@ -2123,6 +2135,7 @@ impl Circuit {
             if let Err(e) = res {
                 self.slots = None;
                 self.version_stale = true;
+                self.rebuild_pending = true;
                 drop(out);
                 drop(out_lease);
                 self.budget.abort_pass(self.accounted_bytes());
@@ -2149,13 +2162,14 @@ impl Circuit {
             self.applied = prev_applied;
             self.snap = prev_snap;
             self.last = prev_last;
-            // The result and the operators keep the pass's changes, which a retry from the
-            // restored commit does not repeat, so the next version is made from every row
-            // rather than from the next pass's changes to this one.
-            if !unchanged {
-                self.slots = None;
-                self.version_stale = true;
-            }
+            // The result and the operators keep the pass's changes. A retry from the
+            // restored commit reads the changes since that commit, which may net this
+            // pass's changes away or repeat them, so applying them to the state that
+            // already holds this pass would diverge. The next pass evaluates the query
+            // again at its own snapshot, and its version is made from every row.
+            self.slots = None;
+            self.version_stale = true;
+            self.rebuild_pending = true;
             drop(out);
             drop(out_lease);
             self.budget.abort_pass(self.accounted_bytes());
@@ -2207,7 +2221,9 @@ impl Circuit {
     ) -> Result<ChargedAdvance> {
         self.clear_moves();
         let snap = d.snapshot.clone();
-        if !d.complete {
+        // A failed pass left state that holds changes after `self.applied`, which no
+        // delta from `self.applied` describes, so the query is evaluated again.
+        if !d.complete || self.rebuild_pending {
             let (diff, lease) = self.reset_charged(d, control)?;
             return Ok(ChargedAdvance::Reset(diff, lease));
         }

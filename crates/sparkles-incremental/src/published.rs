@@ -18,6 +18,9 @@
 //! next table is planned by reading the window in order against the current pages and
 //! reusing each page whose rows recur unchanged and in sequence, so a change in the middle
 //! of the window copies the pages around it and shares the pages before and after it.
+//! A page that matches past the next expected page is reused only once the next row
+//! starts none of the pages it would skip, so a repeated first row does not give up the
+//! unchanged pages between.
 //! Pages of such a table hold up to [`VIEW_PAGE_ROWS`] rows each.
 //!
 //! Every plan computes the bytes it will allocate before it allocates them, so that the
@@ -125,7 +128,7 @@ pub(crate) struct SlotIndex {
     slots: HashTable<u32>,
     /// the entries the allocation holds once cleared, which removed entries can lower
     /// `slots.capacity()` below until it is cleared
-    capacity: usize,
+    pub(crate) capacity: usize,
     /// a number of this index's allocation, which a refill keeps and a build changes
     #[cfg(test)]
     pub(crate) serial: u64,
@@ -236,6 +239,8 @@ pub(crate) struct SlotPlan<'a> {
     moved: Vec<(u32, u32)>,
     /// what becomes of the index
     step: IndexStep,
+    /// the bytes a build of the index adds beyond the index it replaces
+    index_growth: u64,
 }
 
 /// How a plan keeps the index of an unordered table.
@@ -377,10 +382,19 @@ impl<'a> SlotPlan<'a> {
             IndexStep::Build
         } else if inserted <= room {
             IndexStep::Insert
-        } else if index_room(len) <= index.capacity {
+        } else if len <= index.capacity {
+            // the headroom sizes only a new allocation, and a cleared one that holds
+            // the next table's rows is filled again in place
             IndexStep::Refill
         } else {
             IndexStep::Build
+        };
+        // a build drops the current index before it allocates the next one, so only
+        // the growth beyond the current index is admitted
+        let index_growth = if step == IndexStep::Build {
+            SlotIndex::bytes_for(len).saturating_sub(index.bytes())
+        } else {
+            0
         };
         Some(SlotPlan {
             old: old.clone(),
@@ -390,6 +404,7 @@ impl<'a> SlotPlan<'a> {
             deleted,
             moved,
             step,
+            index_growth,
         })
     }
 
@@ -406,13 +421,10 @@ impl<'a> SlotPlan<'a> {
             })
     }
 
-    /// The bytes the index allocates when it grows for the plan.
+    /// The bytes the index adds for the plan. A build drops the current index, whose
+    /// bytes are charged, before it allocates the next one, so a smaller index adds none.
     pub(crate) fn index_alloc_bytes(&self) -> u64 {
-        if self.step == IndexStep::Build {
-            SlotIndex::bytes_for(self.len)
-        } else {
-            0
-        }
+        self.index_growth
     }
 
     /// Make the next table, sealing each new page with `seal` and the table with
@@ -535,6 +547,9 @@ pub(crate) struct OrderedPlanner<'t> {
     cand: Option<(usize, usize)>,
     /// the first current page a later row may reuse
     next_old: usize,
+    /// a matched page past `next_old` whose reuse waits for the next row, which may
+    /// start one of the pages it would skip
+    pending: Option<usize>,
 }
 
 /// The scratch bytes an ordered plan over a table of `pages` pages uses at most: the
@@ -565,6 +580,7 @@ impl<'t> OrderedPlanner<'t> {
             fresh: 0,
             cand: None,
             next_old: 0,
+            pending: None,
         }
     }
 
@@ -573,6 +589,20 @@ impl<'t> OrderedPlanner<'t> {
     }
 
     pub(crate) fn push(&mut self, ids: &[Id], w: i64) {
+        if let Some(j) = self.pending.take() {
+            // A page past `next_old` matched, which would give up the pages between. When
+            // the next row starts one of them that is at least as long, the match was
+            // ambiguous, such as a short last page that starts with a value the rows
+            // repeat, so its rows are copied and the earlier page is matched instead.
+            match self.starting_page(ids, w) {
+                Some(i) if i < j && self.page_len(i) >= self.page_len(j) => {
+                    self.fresh += self.page_len(j);
+                    self.start(i);
+                    return;
+                }
+                _ => self.take_page(j),
+            }
+        }
         if let Some((j, k)) = self.cand.take() {
             if self.old.pages()[j].row(self.old.width, k) == (ids, w) {
                 if k + 1 == self.page_len(j) {
@@ -585,14 +615,19 @@ impl<'t> OrderedPlanner<'t> {
             self.fresh += k;
         }
         if let Some(j) = self.starting_page(ids, w) {
-            if self.page_len(j) == 1 {
-                self.reuse(j);
-            } else {
-                self.cand = Some((j, 1));
-            }
+            self.start(j);
             return;
         }
         self.fresh += 1;
+    }
+
+    /// Begin matching page `j` at its first row, which the latest row repeats.
+    fn start(&mut self, j: usize) {
+        if self.page_len(j) == 1 {
+            self.reuse(j);
+        } else {
+            self.cand = Some((j, 1));
+        }
     }
 
     /// The earliest current page from `next_old` on that starts with the row.
@@ -612,7 +647,17 @@ impl<'t> OrderedPlanner<'t> {
         None
     }
 
+    /// Reuse page `j`, whose rows the latest rows repeat, or wait for the next row first
+    /// when the reuse would skip pages.
     fn reuse(&mut self, j: usize) {
+        if j > self.next_old {
+            self.pending = Some(j);
+        } else {
+            self.take_page(j);
+        }
+    }
+
+    fn take_page(&mut self, j: usize) {
         self.next_old = j + 1;
         let len = self.page_len(j);
         if self.fresh > 0 && self.fresh + len <= VIEW_PAGE_ROWS {
@@ -651,6 +696,9 @@ impl<'t> OrderedPlanner<'t> {
     }
 
     pub(crate) fn finish(mut self, old: &Arc<ViewTable>) -> OrderedPlan {
+        if let Some(j) = self.pending.take() {
+            self.take_page(j);
+        }
         if let Some((_, k)) = self.cand.take() {
             self.fresh += k;
         }
