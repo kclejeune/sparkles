@@ -171,13 +171,10 @@ async fn a_failing_quick_query_reports_its_error_and_runs_on_the_pool_next() {
     assert_eq!(ok.text(), first.text());
 }
 
-/// Parses of the update text `u` so far, by every request of every test.
+/// Runs of the SPARQL Update parser on the text `u` so far, by every request of every
+/// test, whether to classify the update or to run it.
 fn parses(u: &str) -> u64 {
-    crate::sparql::UPDATE_PARSES
-        .lock()
-        .get(u)
-        .copied()
-        .unwrap_or(0)
+    sparkles::sparql::update::update_parses_for_test(u)
 }
 
 /// A small update is parsed once, whether it runs in place, on the blocking pool after a

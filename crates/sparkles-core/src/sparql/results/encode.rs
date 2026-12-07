@@ -1015,6 +1015,16 @@ pub(in crate::sparql) fn json_key(name: &str) -> Vec<u8> {
     key
 }
 
+/// The length of [`json_key`] of `name`, without building it.
+pub(in crate::sparql) fn json_key_len(name: &str) -> usize {
+    json_escaped_len(name) + 1
+}
+
+/// The length of [`xml_binding_tag`] of `name`, without building it.
+pub(in crate::sparql) fn xml_binding_tag_len(name: &str) -> usize {
+    BINDING_OPEN.len() + xml_escaped_len(name) + BINDING_CLOSE.len()
+}
+
 /// The opening tag of an XML binding of `name`, at its exact size.
 pub(in crate::sparql) fn xml_binding_tag(name: &str) -> Vec<u8> {
     let mut tag =

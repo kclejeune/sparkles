@@ -517,6 +517,11 @@ are outside the page cache, such as on the first queries after a restart.
   twice what the first batch took. A writer in a SPARQL results format then pulls up to
   eight batches at a time, as many as the pool has threads beside it and the budget has
   room for twice over, and decodes them at once while it writes the group before them.
+  It pulls each batch ahead only while the room of the query and the server pool still
+  holds two batches of what the first took, and otherwise writes the group it holds
+  first. Once that group is written, it goes on with the next group's batches that have
+  decoded, in order. A failed pull or decode is reported after every batch before it is
+  written.
   The decoded terms of a batch are charged to the query's memory ledger, and a batch
   whose terms the ledger refuses is decoded cell by cell as before. With one Rayon thread
   the writer decodes in turn. A batch sorts its term ids with a radix sort over their
@@ -533,8 +538,11 @@ are outside the page cache, such as on the first queries after a restart.
   answer. A row with a cell that has no wire bytes, such as a blank node or a term of the
   delta vocabulary, is written from its cells as before. The rendered rows hold the
   batch's output bytes once more, under an optional reservation that falls back to the
-  per-cell path when the budget declines it. An eager answer of 4,096 rows or more is
-  decoded in chunks this way, and smaller answers row by row. The rows of a chunk reuse
+  per-cell path when the budget declines it. When the writer's own buffer or row marks
+  cannot grow, the writer drops the rendered rows of the batch, gives their memory back
+  and writes the rest of the batch from its cells. An eager answer of 4,096 rows or more
+  is decoded in chunks this way, and smaller answers row by row. An answer of one chunk
+  whose chunk tables the budget refuses before its first row is written row by row too. The rows of a chunk reuse
   one reservation for their cells instead of charging the memory ledger for each row.
   Locally, against the same build without these changes and with the export's decoding
   ahead included, the HTTP wall time of `export-500k` fell to 0.35 of its time, that of

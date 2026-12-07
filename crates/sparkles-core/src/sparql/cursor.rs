@@ -727,9 +727,23 @@ impl QueryBatch {
         fmt: super::results::encode::WireFormat,
         bytes_per_row: usize,
     ) -> Result<Option<WireBatchCache>> {
+        #[cfg(test)]
+        {
+            let key = (Arc::as_ptr(&self.inner.ctx) as usize, self.id(0, 0));
+            if WIRE_DECODE_FAILS.lock().contains(&key) {
+                return Err(Error::invalid("injected wire decode failure"));
+            }
+        }
         WireBatchCache::try_new(self, fmt, Some(bytes_per_row))
     }
 }
+
+/// The batches, by their query's context and their first cell, whose rendered wire
+/// decoding fails (for tests). The decoding runs on the pool, so the failure is chosen
+/// here rather than by a thread's probe.
+#[cfg(test)]
+static WIRE_DECODE_FAILS: parking_lot::Mutex<Vec<(usize, Id)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// The most batches whose wire bytes [`QueryCursor::for_each_wire_decoded`] decodes at
 /// once while its writer writes the batches before them. Once rows are rendered ahead,
@@ -739,6 +753,10 @@ impl QueryBatch {
 /// ahead, 26 ms with three, 20 ms with five and 18 ms with eight, holding up to sixteen
 /// 4,096-row batches with their wire bytes and rendered rows, about 11 MiB.
 const WIRE_AHEAD: usize = 8;
+
+/// The wire cache of a batch decoding ahead of the writer, once its task has built it.
+#[derive(Default)]
+struct WireSlot(parking_lot::Mutex<Option<Result<Option<WireBatchCache>>>>);
 
 /// How many batches to decode at once ahead of the writer: as many as [`WIRE_AHEAD`] and
 /// the pool allow while the memory budget has room for twice that many batches of what
@@ -1323,9 +1341,17 @@ impl<'a> WireDecodedBatch<'a> {
     }
 
     /// Row `row` rendered whole in the batch's wire format, when it was.
-    #[inline]
+    #[cfg(test)]
     pub(in crate::sparql) fn rendered(&self, row: usize) -> Option<&[u8]> {
         self.cache.rendered.as_ref()?.row(row)
+    }
+
+    /// The batch's rows rendered whole, taken for the writer, which can drop them to give
+    /// their memory back while the batch's wire bytes stay.
+    pub(in crate::sparql) fn take_rendered(
+        &mut self,
+    ) -> Option<super::results::rendered::RenderedRows> {
+        self.cache.rendered.take()
     }
 
     /// The bytes of a rendered row on average, when the batch's rows were rendered.
@@ -3451,15 +3477,19 @@ impl QueryCursor {
     ///
     /// Decoding ahead works as in [`QueryCursor::for_each_decoded`], except that up to
     /// [`WIRE_AHEAD`] batches are pulled and decoded at once while `each` writes the group
-    /// pulled before them, when the memory budget has room for twice that many batches of
-    /// what the first batch took. Decoding is then the longer part of a batch, and several
-    /// batches decoding at once keep the writer fed. An error while pulling a batch ahead
-    /// is returned after `each` has been called with every batch pulled before it.
+    /// pulled before them, when the memory room of the query and the server pool holds
+    /// twice that many batches of what the first batch took. A batch is pulled ahead only
+    /// while the room still holds two such batches, and otherwise the group ends there and
+    /// waits for the writer. Decoding is then the longer part of a batch, and several
+    /// batches decoding at once keep the writer fed. Once the writer has written the group
+    /// before, it goes on with the batches of the next group that have decoded, in order,
+    /// while the rest decode. Every batch before a failed pull or a failed decode is
+    /// written, and then the error is returned.
     pub(super) fn for_each_wire_decoded(
         &mut self,
         send: Option<usize>,
         fmt: super::results::encode::WireFormat,
-        mut each: impl FnMut(&Self, &QueryBatch, Option<&WireDecodedBatch<'_>>) -> Result<()>,
+        mut each: impl FnMut(&Self, &QueryBatch, Option<&mut WireDecodedBatch<'_>>) -> Result<()>,
     ) -> Result<usize> {
         let mut remaining = send.unwrap_or(usize::MAX);
         let mut ahead = self.ctx.opt.decode_ahead && rayon::current_num_threads() >= 2;
@@ -3472,78 +3502,133 @@ impl QueryCursor {
             let Some(batch) = self.next_batch_at_most(remaining)? else {
                 return Ok(remaining);
             };
-            let decoded = batch
+            let mut decoded = batch
                 .wire_cache_rendered(fmt, row_bytes)?
                 .map(|cache| WireDecodedBatch::new(&batch, cache));
             row_bytes = decoded
                 .as_ref()
                 .and_then(WireDecodedBatch::bytes_per_row)
                 .unwrap_or(row_bytes);
-            each(self, &batch, decoded.as_ref())?;
+            each(self, &batch, decoded.as_mut())?;
             remaining -= batch.len().min(remaining);
             if first {
                 first = false;
                 took = self.ctx.mem_peak().saturating_sub(before);
-                ahead = ahead && self.ctx.memory_remaining() >= took.saturating_mul(2);
+                ahead = ahead && self.ctx.memory_room() >= took.saturating_mul(2);
             }
         }
         if remaining == 0 {
             return Ok(remaining);
         }
-        let depth = wire_ahead_depth(self.ctx.memory_remaining(), took);
-        // the first group is decoded before any of it is written
-        let (pulled, mut failed) = self.pull_group(depth, &mut remaining);
-        let mut current = Self::decode_group(pulled, fmt, row_bytes)?;
-        while !current.is_empty() {
-            let (next, pull_failed) = if failed.is_none() {
-                self.pull_group(depth, &mut remaining)
+        let depth = wire_ahead_depth(self.ctx.memory_room(), took);
+        // a batch pulled ahead of the writer holds itself and its decoding
+        let allowance = took.saturating_mul(2);
+        // the decoded batches the writer writes next, in order
+        let mut current: Vec<(QueryBatch, Option<WireBatchCache>)> = Vec::new();
+        // the first failure, after the batches before it are written
+        let mut failed = None;
+        loop {
+            let next = if failed.is_none() && remaining > 0 {
+                let (group, pull_failed) =
+                    self.pull_group(depth, &mut remaining, allowance, !current.is_empty());
+                failed = pull_failed;
+                group
             } else {
-                (Vec::new(), None)
+                Vec::new()
             };
-            failed = failed.or(pull_failed);
-            let mut built: Vec<Option<Result<Option<WireBatchCache>>>> =
-                std::iter::repeat_with(|| None).take(next.len()).collect();
+            if current.is_empty() && next.is_empty() {
+                break;
+            }
+            let slots: Vec<WireSlot> = std::iter::repeat_with(WireSlot::default)
+                .take(next.len())
+                .collect();
+            // the batches of `next` written while the rest decoded, and a failed decode
+            // met among them
+            let mut written_ahead = 0;
+            let mut decode_failed = None;
             let this = &*self;
-            let (each_ref, current_ref) = (&mut each, &mut current);
+            let each_ref = &mut each;
+            let current_ref = &mut current;
+            let decode_bytes = row_bytes;
             let written = rayon::in_place_scope(|scope| -> Result<()> {
-                for (slot, upcoming) in built.iter_mut().zip(&next) {
+                for (slot, upcoming) in slots.iter().zip(&next) {
                     scope.spawn(move |_| {
-                        *slot = Some(upcoming.wire_cache_rendered(fmt, row_bytes));
+                        *slot.0.lock() = Some(upcoming.wire_cache_rendered(fmt, decode_bytes));
                     });
                 }
-                for (batch, cache) in current_ref.drain(..) {
-                    let decoded = cache.map(|cache| WireDecodedBatch::new(&batch, cache));
+                let mut write = |batch: &QueryBatch, cache: Option<WireBatchCache>| {
+                    let mut decoded = cache.map(|cache| WireDecodedBatch::new(batch, cache));
                     if let Some(bytes) = decoded.as_ref().and_then(WireDecodedBatch::bytes_per_row)
                     {
                         row_bytes = bytes;
                     }
-                    each_ref(this, &batch, decoded.as_ref())?;
+                    each_ref(this, batch, decoded.as_mut())
+                };
+                for (batch, cache) in current_ref.drain(..) {
+                    write(&batch, cache)?;
+                }
+                // then the batches of the next group that have decoded, in order
+                for (slot, batch) in slots.iter().zip(&next) {
+                    let Some(built) = slot.0.lock().take() else {
+                        break;
+                    };
+                    match built {
+                        Ok(cache) => {
+                            write(batch, cache)?;
+                            written_ahead += 1;
+                        }
+                        Err(error) => {
+                            decode_failed = Some(error);
+                            break;
+                        }
+                    }
                 }
                 Ok(())
             });
+            // a write's error wins, and the scope has joined every decoding task
             written?;
-            current = next
-                .into_iter()
-                .zip(built)
-                .map(|(batch, cache)| Ok((batch, cache.expect("the wire decoding task ran")?)))
-                .collect::<Result<_>>()?;
+            if let Some(error) = decode_failed {
+                // the batches before it are written. It comes before a failed pull that
+                // ended the group
+                failed = Some(error);
+                break;
+            }
+            for (batch, slot) in next.into_iter().zip(slots).skip(written_ahead) {
+                match slot.0.into_inner().expect("the wire decoding task ran") {
+                    Ok(cache) => current.push((batch, cache)),
+                    Err(error) => {
+                        // the batches before it are written next, and then it fails
+                        failed = Some(error);
+                        break;
+                    }
+                }
+            }
         }
-        // the batches pulled before a failed pull are written, and then it fails
+        // the batches pulled before a failed pull or decoded before a failed decode are
+        // written, and then it fails
         if let Some(error) = failed {
             return Err(error);
         }
         Ok(remaining)
     }
 
-    /// Pull up to `depth` batches of the `remaining` rows, counting them off. A failed pull
-    /// ends the group and is returned beside the batches pulled before it.
+    /// Pull up to `depth` batches of the `remaining` rows, counting them off. A batch
+    /// pulled while the writer has batches to write (`holding`), or after the first of the
+    /// group, is pulled ahead of the writer, and only while the memory room of the query
+    /// and the server pool holds `allowance`. A failed pull ends the group and is returned
+    /// beside the batches pulled before it.
     fn pull_group(
         &mut self,
         depth: usize,
         remaining: &mut usize,
+        allowance: u64,
+        holding: bool,
     ) -> (Vec<QueryBatch>, Option<Error>) {
         let mut group = Vec::with_capacity(depth);
         while group.len() < depth && *remaining > 0 {
+            if (holding || !group.is_empty()) && self.ctx.memory_room() < allowance {
+                break;
+            }
             match self.next_batch_at_most(*remaining) {
                 Ok(Some(batch)) => {
                     *remaining -= batch.len().min(*remaining);
@@ -3554,26 +3639,6 @@ impl QueryCursor {
             }
         }
         (group, None)
-    }
-
-    /// The wire caches of a group of batches, decoded at once on the pool.
-    fn decode_group(
-        group: Vec<QueryBatch>,
-        fmt: super::results::encode::WireFormat,
-        row_bytes: usize,
-    ) -> Result<Vec<(QueryBatch, Option<WireBatchCache>)>> {
-        let mut built: Vec<Option<Result<Option<WireBatchCache>>>> =
-            std::iter::repeat_with(|| None).take(group.len()).collect();
-        rayon::in_place_scope(|scope| {
-            for (slot, batch) in built.iter_mut().zip(&group) {
-                scope.spawn(move |_| *slot = Some(batch.wire_cache_rendered(fmt, row_bytes)));
-            }
-        });
-        group
-            .into_iter()
-            .zip(built)
-            .map(|(batch, cache)| Ok((batch, cache.expect("the wire decoding task ran")?)))
-            .collect()
     }
 
     pub(in crate::sparql) fn next_batch_at_most(
@@ -12718,6 +12783,58 @@ mod wire_render_tests {
             sort_pairs(&ctx, &mut pairs);
             assert_eq!(pairs, want, "{n} pairs of {bits} bits");
         }
+    }
+
+    /// A batch whose decoding ahead of the writer fails is reported after every batch
+    /// before it is written, also the batches of its own group that decoded, and no batch
+    /// after it is written.
+    #[test]
+    fn a_failed_decode_ahead_writes_the_batches_before_it() {
+        let mut ttl = String::from("@prefix ex: <http://example.org/> .\n");
+        for i in 0..2_000 {
+            ttl.push_str(&format!("ex:s{i:05} ex:k \"v{i}\" .\n"));
+        }
+        let store = store(&ttl);
+        let q = "PREFIX ex: <http://example.org/> SELECT ?s ?k WHERE { ?s ex:k ?k }";
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        let cursor_options = CursorOptions {
+            batch_rows: 64,
+            ..Default::default()
+        };
+        let firsts = |cursor: &mut QueryCursor| {
+            let mut firsts = Vec::new();
+            let r = cursor.for_each_wire_decoded(None, WireFormat::Tsv, |_, batch, _| {
+                firsts.push(batch.id(0, 0));
+                Ok(())
+            });
+            (firsts, r)
+        };
+        let mut plain = select_cursor(store.snapshot(), q, &opts, &cursor_options).unwrap();
+        let (all, r) = firsts(&mut plain);
+        r.unwrap();
+        assert!(all.len() >= 20, "{} batches", all.len());
+        // the failing batch is the third of a group only with three batches decoding at
+        // once, which takes four threads
+        if rayon::current_num_threads() < 4 {
+            return;
+        }
+        let mut cursor = select_cursor(store.snapshot(), q, &opts, &cursor_options).unwrap();
+        assert!(cursor.ctx.opt.decode_ahead);
+        // the third batch of the first group that decodes ahead
+        let failing = 3;
+        let key = (Arc::as_ptr(&cursor.ctx) as usize, all[failing]);
+        WIRE_DECODE_FAILS.lock().push(key);
+        let (written, r) = firsts(&mut cursor);
+        WIRE_DECODE_FAILS.lock().retain(|k| *k != key);
+        let error = r.unwrap_err();
+        assert!(
+            error.to_string().contains("injected wire decode failure"),
+            "{error}"
+        );
+        assert_eq!(written, all[..failing]);
     }
 
     fn store(ttl: &str) -> Store {

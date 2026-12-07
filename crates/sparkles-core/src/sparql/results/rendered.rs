@@ -17,7 +17,8 @@
 //! reservation, and when the budget declines them the writer keeps the per-cell path.
 
 use super::encode::{
-    WireFormat, is_inline_direct_id, json_key, with_inline_term_ref, xml_binding_tag,
+    WireFormat, is_inline_direct_id, json_key, json_key_len, with_inline_term_ref, xml_binding_tag,
+    xml_binding_tag_len,
 };
 use crate::error::Result;
 use crate::id::Id;
@@ -94,11 +95,28 @@ impl Layout {
         }
     }
 
-    /// The bytes the layout keeps beside the rendered rows.
-    fn bytes(&self) -> u64 {
+    /// The bytes the layout of `fmt` for `variables` keeps beside the rendered rows,
+    /// computed from the names so that they are reserved before the layout is built.
+    fn bytes(fmt: WireFormat, variables: &[String]) -> u64 {
+        let names = |len: fn(&str) -> usize| {
+            variables
+                .iter()
+                .map(|v| (len(v) + std::mem::size_of::<Vec<u8>>()) as u64)
+                .sum::<u64>()
+        };
+        match fmt {
+            WireFormat::Tsv | WireFormat::Csv => 0,
+            WireFormat::Json => names(json_key_len),
+            WireFormat::Xml => names(xml_binding_tag_len),
+        }
+    }
+
+    /// What [`Layout::bytes`] reserved for this layout, from the keys or tags built.
+    #[cfg(debug_assertions)]
+    fn held(&self) -> u64 {
         let names = |v: &[Vec<u8>]| {
             v.iter()
-                .map(|k| (k.len() + std::mem::size_of::<Vec<u8>>()) as u64)
+                .map(|k| (k.capacity() + std::mem::size_of::<Vec<u8>>()) as u64)
                 .sum::<u64>()
         };
         match self {
@@ -123,11 +141,13 @@ impl RenderedRows {
         cell: impl Fn(usize, usize) -> Cell<'c> + Sync,
     ) -> Result<Option<Self>> {
         use rayon::prelude::*;
-        let layout = Layout::new(fmt, variables);
-        // the keys or tags, reserved while the rows are rendered
-        let Some(_layout) = ctx.try_charge_optional(layout.bytes()) else {
+        // the keys or tags, reserved before they are built and while the rows are rendered
+        let Some(_layout) = ctx.try_charge_optional(Layout::bytes(fmt, variables)) else {
             return Ok(None);
         };
+        let layout = Layout::new(fmt, variables);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(layout.held(), Layout::bytes(fmt, variables));
         let width = variables.len();
         let tasks = rows.div_ceil(TASK_ROWS);
         let render = |task: usize| {

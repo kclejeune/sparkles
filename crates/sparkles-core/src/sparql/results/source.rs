@@ -96,6 +96,19 @@ pub(super) trait RowBatch {
     fn rendered(&mut self, _i: usize) -> Result<Option<&[u8]>> {
         Ok(None)
     }
+    /// Whether the batch still holds rows rendered ahead of the writer.
+    #[inline]
+    fn has_rendered(&self) -> bool {
+        false
+    }
+    /// Drop the rows rendered ahead of the writer and give their memory back, so that a
+    /// mandatory allocation of the writer that the budget refused can be retried. The
+    /// rest of the batch's rows are written from their cells. Returns whether any were
+    /// held.
+    #[inline]
+    fn release_rendered(&mut self) -> bool {
+        false
+    }
 }
 
 /// The writer's side of [`SolutionSource::drive`]: it writes each batch the source hands
@@ -243,6 +256,8 @@ struct ChunkWireRows<'a> {
     failure: &'a ChunkFailure,
     start: usize,
     end: usize,
+    /// the chunk's rows rendered whole, until the writer gives their memory back
+    rendered: Option<super::rendered::RenderedRows>,
     /// the row last handed out, whose slots the next row reuses
     current: ChunkWireRow<'a>,
     /// the index of the row last asked for
@@ -263,15 +278,26 @@ impl RowBatch for ChunkWireRows<'_> {
 
     #[inline]
     fn rendered(&mut self, i: usize) -> Result<Option<&[u8]>> {
-        let index = self.start + i;
-        let Some(bytes) = self.d.rendered(index) else {
+        let Some(rendered) = &self.rendered else {
             return Ok(None);
         };
+        if rendered.row(i).is_none() {
+            return Ok(None);
+        }
+        let index = self.start + i;
         self.at = index;
         if self.failure.failed() {
             self.row_failed = true;
             // the prefetch thread's error is the one recorded, and this one is dropped
             return Err(Error::invalid("query output prefetch failed"));
+        }
+        // a row decoded from its cells before may own a large term: it goes before this
+        // row is written, keeping its slots
+        if self.current.holds()
+            && let Err(error) = self.current.clear()
+        {
+            self.row_failed = true;
+            return Err(error);
         }
         let ctx = &self.r.inner.ctx;
         let checked = if i.is_multiple_of(super::CHUNK_ROW_CHECK) {
@@ -284,7 +310,16 @@ impl RowBatch for ChunkWireRows<'_> {
             return Err(error);
         }
         self.row_failed = false;
-        Ok(Some(bytes))
+        Ok(self.rendered.as_ref().and_then(|r| r.row(i)))
+    }
+
+    #[inline]
+    fn has_rendered(&self) -> bool {
+        self.rendered.is_some()
+    }
+
+    fn release_rendered(&mut self) -> bool {
+        self.rendered.take().is_some()
     }
 
     fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>> {
@@ -304,6 +339,37 @@ impl RowBatch for ChunkWireRows<'_> {
                 self.row_failed = true;
                 Err(error)
             }
+        }
+    }
+}
+
+impl EagerSolutions<'_> {
+    /// Write the first `n` rows decoded row by row into one scratch row, which keeps the
+    /// working set of a small answer small (see `WIRE_CHUNK_MIN_ROWS`). Even a small
+    /// answer's terms lie on scattered vocabulary pages, so the decode overlaps those
+    /// cold reads.
+    fn scratch_rows<V: BatchVisitor>(&self, n: usize, visitor: &mut V) -> Result<()> {
+        let r = self.r;
+        let ahead = n.min(DECODE_ROWS);
+        if ahead >= 2 && crate::index::io_hints() {
+            prefetch_answer(r, ahead)?;
+        }
+        let is_wire = matches!(self.mode, EagerMode::Chunks(_));
+        if is_wire {
+            r.inner.ctx.check()?;
+        }
+        let row = if is_wire {
+            output::ScratchRow::new_cached(r)?
+        } else {
+            output::ScratchRow::new(r)?
+        };
+        let mut rows = ScratchRows::<false> { row, r, n };
+        visitor.batch(&mut rows)?;
+        drop(rows);
+        if is_wire {
+            r.inner.ctx.check()
+        } else {
+            r.inner.ctx.check_memory_failure()
         }
     }
 }
@@ -347,30 +413,7 @@ impl SolutionSource for EagerSolutions<'_> {
             return r.inner.ctx.check_memory_failure();
         }
         if self.mode == EagerMode::Scratch || n < super::WIRE_CHUNK_MIN_ROWS {
-            // a small result is decoded row by row, which keeps its working set small
-            // (see `WIRE_CHUNK_MIN_ROWS`). Even a small answer's terms lie on scattered
-            // vocabulary pages, so the decode overlaps those cold reads.
-            let ahead = n.min(DECODE_ROWS);
-            if ahead >= 2 && crate::index::io_hints() {
-                prefetch_answer(r, ahead)?;
-            }
-            let is_wire = matches!(self.mode, EagerMode::Chunks(_));
-            if is_wire {
-                r.inner.ctx.check()?;
-            }
-            let row = if is_wire {
-                output::ScratchRow::new_cached(r)?
-            } else {
-                output::ScratchRow::new(r)?
-            };
-            let mut rows = ScratchRows::<false> { row, r, n };
-            visitor.batch(&mut rows)?;
-            drop(rows);
-            return if is_wire {
-                r.inner.ctx.check()
-            } else {
-                r.inner.ctx.check_memory_failure()
-            };
+            return self.scratch_rows(n, visitor);
         }
         let EagerMode::Chunks(wire_fmt) = self.mode else {
             unreachable!("non-chunk eager modes returned above");
@@ -383,20 +426,36 @@ impl SolutionSource for EagerSolutions<'_> {
         // closure's locals before scope automatically joins its real workers.
         let mut packet = None;
         let failure = ChunkFailure::default();
-        std::thread::scope(|sc| -> Result<()> {
+        // An answer of one chunk took the row-by-row decode before chunks served answers
+        // this small, and its chunk's tables are an optimization: when the budget refuses
+        // them before a row is written, the answer is written row by row after all.
+        let optional = n <= DECODE_ROWS;
+        let chunked = std::thread::scope(|sc| -> Result<bool> {
             #[cfg(test)]
             let _unwind_observer = super::ChunkCallerUnwindTrace(&r.inner.ctx);
-            let mut cells = Some(Cells::try_new(r, chunk(0), true)?);
+            let mut cells = match Cells::try_new(r, chunk(0), true) {
+                Ok(cells) => Some(cells),
+                Err(error) if optional && is_memory_budget(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            };
             let mut start = 0;
             while start < n {
                 let end = n.min(start + DECODE_ROWS);
                 let next_cells = cells.take().expect("owned next chunk");
-                let d = match WireDecoded::try_new(r, next_cells, wire_fmt) {
+                let mut d = match WireDecoded::try_new(r, next_cells, wire_fmt) {
                     Ok(d) => d,
                     Err(error) if is_memory_budget(&error) && visitor.release_optional_cache() => {
-                        let retry_cells = Cells::try_new(r, chunk(start), true)?;
-                        WireDecoded::try_new(r, retry_cells, wire_fmt)?
+                        let retried = Cells::try_new(r, chunk(start), true)
+                            .and_then(|cells| WireDecoded::try_new(r, cells, wire_fmt));
+                        match retried {
+                            Ok(d) => d,
+                            Err(error) if optional && is_memory_budget(&error) => {
+                                return Ok(false);
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
+                    Err(error) if optional && is_memory_budget(&error) => return Ok(false),
                     Err(error) => return Err(error),
                 };
                 packet = if end < n {
@@ -405,7 +464,15 @@ impl SolutionSource for EagerSolutions<'_> {
                     None
                 };
                 // the slots of the chunk's rows, reserved before the next chunk is read
-                let current = ChunkWireRow::new(r)?;
+                let current = match ChunkWireRow::new(r) {
+                    Ok(current) => current,
+                    Err(error) if optional && is_memory_budget(&error) => {
+                        drop(packet.take());
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let rendered = d.take_rendered();
                 let failure_ref = &failure;
                 let next = (end < n).then(|| {
                     sc.spawn(move || {
@@ -440,6 +507,7 @@ impl SolutionSource for EagerSolutions<'_> {
                     failure: &failure,
                     start,
                     end,
+                    rendered,
                     current,
                     at: start,
                     row_failed: false,
@@ -492,9 +560,12 @@ impl SolutionSource for EagerSolutions<'_> {
                 start = end;
             }
             r.inner.ctx.check()?;
-            Ok(())
+            Ok(true)
         })?;
         drop(scope_header);
+        if !chunked {
+            return self.scratch_rows(n, visitor);
+        }
         Ok(())
     }
 
@@ -579,6 +650,8 @@ pub(super) struct CursorRows<'b> {
     batch: &'b crate::sparql::QueryBatch,
     decoded: Option<&'b crate::sparql::cursor::DecodedBatch<'b>>,
     wire: Option<&'b crate::sparql::cursor::WireDecodedBatch<'b>>,
+    /// the batch's rows rendered whole, until the writer gives their memory back
+    rendered: Option<super::rendered::RenderedRows>,
     charge: &'b mut RowCharge,
     len: usize,
 }
@@ -591,17 +664,21 @@ impl<'b> CursorRows<'b> {
         charge: &'b mut RowCharge,
         len: usize,
     ) -> Result<Self> {
-        Self::new_with_wire(cursor, batch, decoded, None, charge, len)
+        Self::new_with_wire(cursor, batch, decoded, None, None, charge, len)
     }
 
+    /// The rows of `batch` from its wire bytes, and from `rendered`, the rows that
+    /// [`crate::sparql::cursor::WireDecodedBatch::take_rendered`] took from it, when the
+    /// writer writes rendered rows.
     pub(super) fn new_wire(
         cursor: &'b crate::sparql::QueryCursor,
         batch: &'b crate::sparql::QueryBatch,
         wire: Option<&'b crate::sparql::cursor::WireDecodedBatch<'b>>,
+        rendered: Option<super::rendered::RenderedRows>,
         charge: &'b mut RowCharge,
         len: usize,
     ) -> Result<Self> {
-        Self::new_with_wire(cursor, batch, None, wire, charge, len)
+        Self::new_with_wire(cursor, batch, None, wire, rendered, charge, len)
     }
 
     fn new_with_wire(
@@ -609,6 +686,7 @@ impl<'b> CursorRows<'b> {
         batch: &'b crate::sparql::QueryBatch,
         decoded: Option<&'b crate::sparql::cursor::DecodedBatch<'b>>,
         wire: Option<&'b crate::sparql::cursor::WireDecodedBatch<'b>>,
+        rendered: Option<super::rendered::RenderedRows>,
         charge: &'b mut RowCharge,
         len: usize,
     ) -> Result<Self> {
@@ -627,6 +705,7 @@ impl<'b> CursorRows<'b> {
             batch,
             decoded,
             wire,
+            rendered,
             charge,
             len,
         })
@@ -640,13 +719,28 @@ impl RowBatch for CursorRows<'_> {
 
     #[inline]
     fn rendered(&mut self, i: usize) -> Result<Option<&[u8]>> {
-        let Some(bytes) = self.wire.and_then(|w| w.rendered(i)) else {
+        if self.rendered.as_ref().and_then(|r| r.row(i)).is_none() {
             return Ok(None);
-        };
+        }
         if i.is_multiple_of(1024) {
             self.cursor.check()?;
         }
-        Ok(Some(bytes))
+        // a row written from its cells before may own a large term: it goes before this
+        // row is written, keeping the slots' capacity
+        if !self.cells.is_empty() {
+            self.cells.clear();
+            self.raw_keys.clear();
+        }
+        Ok(self.rendered.as_ref().and_then(|r| r.row(i)))
+    }
+
+    #[inline]
+    fn has_rendered(&self) -> bool {
+        self.rendered.is_some()
+    }
+
+    fn release_rendered(&mut self) -> bool {
+        self.rendered.take().is_some()
     }
 
     fn row(&mut self, i: usize) -> Result<RowView<'_>> {
@@ -840,18 +934,30 @@ impl SolutionSource for CursorSolutions<'_> {
         let mut row_charge = RowCharge::default();
         let remaining = if let Some(fmt) = visitor.wire_format() {
             self.cursor
-                .for_each_wire_decoded(send, fmt, |cursor, batch, wire| {
+                .for_each_wire_decoded(send, fmt, |cursor, batch, mut wire| {
                     let len = batch.len().min(left);
-                    let mut rows =
-                        match CursorRows::new_wire(cursor, batch, wire, &mut row_charge, len) {
-                            Ok(rows) => rows,
-                            Err(error)
-                                if is_memory_budget(&error) && visitor.release_optional_cache() =>
-                            {
-                                CursorRows::new_wire(cursor, batch, wire, &mut row_charge, len)?
-                            }
-                            Err(error) => return Err(error),
-                        };
+                    let rendered = wire.as_mut().and_then(|w| w.take_rendered());
+                    let had_rendered = rendered.is_some();
+                    let wire = wire.map(|w| &*w);
+                    let mut rows = match CursorRows::new_wire(
+                        cursor,
+                        batch,
+                        wire,
+                        rendered,
+                        &mut row_charge,
+                        len,
+                    ) {
+                        Ok(rows) => rows,
+                        // the rendered rows went with the refused rows, which gave their
+                        // memory back
+                        Err(error)
+                            if is_memory_budget(&error)
+                                && (had_rendered || visitor.release_optional_cache()) =>
+                        {
+                            CursorRows::new_wire(cursor, batch, wire, None, &mut row_charge, len)?
+                        }
+                        Err(error) => return Err(error),
+                    };
                     visitor.batch(&mut rows)?;
                     left -= len;
                     Ok(())

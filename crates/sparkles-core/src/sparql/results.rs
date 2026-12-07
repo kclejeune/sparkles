@@ -1445,10 +1445,10 @@ impl WireDecoded {
         })
     }
 
-    /// Row `index` of the answer rendered whole, when it was.
-    #[inline]
-    fn rendered(&self, index: usize) -> Option<&[u8]> {
-        self.rendered.as_ref()?.row(index.checked_sub(self.start)?)
+    /// The chunk's rows rendered whole, taken for the writer, which can drop them to
+    /// give their memory back while the chunk's wire bytes stay.
+    fn take_rendered(&mut self) -> Option<rendered::RenderedRows> {
+        self.rendered.take()
     }
 
     fn cell<'a>(
@@ -1547,6 +1547,12 @@ impl<'a> ChunkWireRow<'a> {
             credit,
             slots,
         })
+    }
+
+    /// Whether the last row's cells, or what its owned terms reserved, are still held.
+    #[inline]
+    fn holds(&self) -> bool {
+        !self.cells.is_empty() || self.credit.bytes() > self.slots
     }
 
     /// Drop the last row's cells and release what its owned terms reserved.

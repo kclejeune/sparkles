@@ -217,9 +217,35 @@ pub fn parse_update(u: &str, opts: &QueryOptions) -> Result<spargebra::Update> {
     if !opts.list_bindings.is_empty() {
         p = p.with_leading_values(super::list_values(&opts.list_bindings)?);
     }
+    count_parse(u);
     let mut parsed = p.parse_update(u)?;
     protocol_dataset(&mut parsed, opts)?;
     Ok(parsed)
+}
+
+/// Runs of the SPARQL Update parser on each text (for other crates' tests), so that a test
+/// counts the parses of its own text while other tests run in parallel.
+#[cfg(feature = "failpoints")]
+static UPDATE_PARSES: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Count a run of the SPARQL Update parser on `u` when built for other crates' tests.
+#[inline]
+fn count_parse(u: &str) {
+    #[cfg(feature = "failpoints")]
+    {
+        *UPDATE_PARSES.lock().entry(u.to_string()).or_default() += 1;
+    }
+    let _ = u;
+}
+
+/// How many times the SPARQL Update parser has run on `u` in this process, whether to
+/// classify it ([`data_only`]) or to run it.
+#[doc(hidden)]
+#[cfg(feature = "failpoints")]
+pub fn update_parses_for_test(u: &str) -> u64 {
+    UPDATE_PARSES.lock().get(u).copied().unwrap_or(0)
 }
 
 /// Malformed geometry constants fail before anything is written.
@@ -285,6 +311,7 @@ pub fn data_only(u: &str, opts: &QueryOptions) -> bool {
             Err(_) => return false,
         }
     }
+    count_parse(u);
     p.parse_update(u).is_ok_and(|parsed| is_data_only(&parsed))
 }
 

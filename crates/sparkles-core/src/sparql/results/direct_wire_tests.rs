@@ -967,3 +967,50 @@ fn eager_mid_size_answers_decode_one_chunk_with_reused_rows() {
         .expect_err("a cancelled answer is not written");
     assert!(matches!(err, Error::Cancelled), "{err:?}");
 }
+
+/// An answer of one chunk whose chunk tables the memory budget refuses before a row is
+/// written is written row by row, as answers of its size were before they took chunks,
+/// in every format and byte for byte.
+#[test]
+fn eager_one_chunk_answer_is_written_row_by_row_when_its_chunk_is_refused() {
+    // every row repeats one object, which the row-by-row writer formats once
+    let mut ttl = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..6_000usize {
+        ttl.push_str(&format!("ex:s{i} ex:p ex:o .\n"));
+    }
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[IoSource::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    store.compact().unwrap();
+    let q = "PREFIX ex: <http://example.org/> SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+    let opts = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(64 << 20),
+        ..Default::default()
+    };
+    let r = query(store.snapshot(), q, &opts).unwrap();
+    assert_eq!(r.len(), 6_000);
+    assert!(r.len() >= super::WIRE_CHUNK_MIN_ROWS && r.len() <= DECODE_ROWS);
+    let ctx = &r.inner.ctx;
+    // the chunk's (id, cell) pairs alone take 16 bytes for each of its 18,000 cells,
+    // 288,000 bytes, and the row-by-row writer fits in less than this
+    let room = 256 << 10;
+    for fmt in FORMATS {
+        let oracle = sparesults_oracle(&r, fmt);
+        let pressure = ctx.charge(ctx.memory_remaining() - room).unwrap();
+        let refused = super::Cells::try_new(&r, 0..r.len(), true).err();
+        assert!(
+            matches!(&refused, Some(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+            "{refused:?}"
+        );
+        let mut out = Vec::new();
+        write_solutions(&r, fmt, &mut out, None).unwrap();
+        assert_eq!(out, oracle, "{fmt:?}");
+        drop(pressure);
+    }
+}

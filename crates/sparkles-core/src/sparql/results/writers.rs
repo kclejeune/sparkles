@@ -509,32 +509,29 @@ impl<E: RowEncoder> BatchVisitor for EncodedRows<'_, '_, E> {
             if self.rendered_row(batch, i)? {
                 continue;
             }
-            let mut retried = false;
+            // A refusal of memory gives back the batch's rendered rows first and then the
+            // format cache, and retries the row after each.
             loop {
                 let row = match batch.row_cached(i, self.encoder.cache()) {
                     Ok(row) => row,
-                    Err(error)
-                        if !retried && is_memory_budget(&error) && self.encoder.release_cache() =>
-                    {
-                        retried = true;
-                        continue;
+                    Err(error) => {
+                        if is_memory_budget(&error) && self.release(batch) {
+                            continue;
+                        }
+                        return Err(error);
                     }
-                    Err(error) => return Err(error),
                 };
                 if let Err(error) = self.out.begin_row() {
-                    if !retried && is_memory_budget(&error) && self.encoder.release_cache() {
-                        retried = true;
+                    if is_memory_budget(&error) && self.release(batch) {
                         continue;
                     }
                     return Err(error);
                 }
                 if let Err(err) = self.encoder.row(&mut self.out, row, self.width) {
-                    if !retried
-                        && self.encoder.cache().has_charge()
+                    if (batch.has_rendered() || self.encoder.cache().has_charge())
                         && self.out.recover_memory_refusal()
                     {
-                        self.encoder.release_cache();
-                        retried = true;
+                        self.release(batch);
                         continue;
                     }
                     return Err(io(err));
@@ -551,9 +548,16 @@ impl<E: RowEncoder> BatchVisitor for EncodedRows<'_, '_, E> {
 }
 
 impl<E: RowEncoder> EncodedRows<'_, '_, E> {
+    /// Give back the memory of the batch's rendered rows, or else of the format cache.
+    /// Returns whether either held any.
+    #[cold]
+    fn release<B: RowBatch>(&mut self, batch: &mut B) -> bool {
+        batch.release_rendered() || self.encoder.release_cache()
+    }
+
     /// Write row `i` from the bytes the source rendered for it, when it rendered them.
-    /// A refusal of memory leaves the row to the encoder's own path, which retries it as
-    /// it retries any row.
+    /// A refusal of memory gives back the batch's rendered rows and leaves the row to the
+    /// encoder's own path, which retries it as it retries any row.
     #[inline]
     fn rendered_row<B: RowBatch>(&mut self, batch: &mut B, i: usize) -> Result<bool> {
         let Some(bytes) = batch.rendered(i)? else {
@@ -561,14 +565,15 @@ impl<E: RowEncoder> EncodedRows<'_, '_, E> {
         };
         if let Err(error) = self.out.begin_row() {
             if is_memory_budget(&error) {
+                batch.release_rendered();
                 return Ok(false);
             }
             return Err(error);
         }
         let skip = self.encoder.rendered_skip();
         if let Err(err) = self.out.write_all(&bytes[skip..]) {
-            if self.encoder.cache().has_charge() && self.out.recover_memory_refusal() {
-                self.encoder.release_cache();
+            if self.out.recover_memory_refusal() {
+                batch.release_rendered();
                 return Ok(false);
             }
             return Err(io(err));
@@ -1233,4 +1238,96 @@ pub(super) fn write_select_with_limits(
         Source::Graph(_) => unreachable!("SELECT sources only"),
     }
     Ok(result_info.expect("result info captured"))
+}
+
+#[cfg(test)]
+mod rendered_release_tests {
+    use super::*;
+    use crate::sparql::ctx::Charge;
+
+    /// A batch of one-column rows that are all unbound, each rendered as its line end,
+    /// whose rendered rows hold a charge on the query until the writer gives them back.
+    struct Rendered<'c> {
+        rows: usize,
+        rendered: Option<Charge<'c>>,
+        released: bool,
+    }
+
+    impl RowBatch for Rendered<'_> {
+        fn len(&self) -> usize {
+            self.rows
+        }
+
+        fn row(&mut self, _i: usize) -> Result<RowView<'_>> {
+            Ok(RowView::Cells(&[]))
+        }
+
+        fn row_cached(&mut self, _i: usize, _cache: &FormatCache<'_>) -> Result<RowView<'_>> {
+            Ok(RowView::Cells(&[]))
+        }
+
+        fn rendered(&mut self, _i: usize) -> Result<Option<&[u8]>> {
+            Ok(self.rendered.as_ref().map(|_| &b"\n"[..]))
+        }
+
+        fn has_rendered(&self) -> bool {
+            self.rendered.is_some()
+        }
+
+        fn release_rendered(&mut self) -> bool {
+            let held = self.rendered.take().is_some();
+            self.released |= held;
+            held
+        }
+    }
+
+    /// When a batch's rendered rows fit but leave no room for the writer's row marks to
+    /// grow, the writer gives the rendered rows back and writes the rest of the batch from
+    /// its cells, instead of failing on a budget that the per-cell path fits in.
+    #[test]
+    fn a_refused_mark_growth_releases_the_rendered_rows() {
+        let store = crate::store::Store::in_memory(crate::store::StoreOptions::default());
+        let r = crate::sparql::query(
+            store.snapshot(),
+            "SELECT ?x WHERE { VALUES ?x { UNDEF } }",
+            &crate::sparql::QueryOptions {
+                no_cache: true,
+                max_memory_bytes: Some(64 << 20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ctx = r.inner.ctx.clone();
+        let rows = 5_000;
+        let count = RowCount::new();
+        let mut sink = Vec::new();
+        let mut released = false;
+        write_buffered(&mut sink, &count, Some(ctx.clone()), &mut |out, _| {
+            let mut explicit = Explicit::new(out);
+            Tsv::header(&mut explicit, &["x".to_string()]).map_err(io)?;
+            // the rendered rows take all but a little of the room, too little for the
+            // marks of the buffer's one-byte rows
+            let room = ctx.memory_remaining();
+            let mut batch = Rendered {
+                rows,
+                rendered: Some(ctx.charge(room - 1024)?),
+                released: false,
+            };
+            let mut encoded = EncodedRows {
+                out: explicit,
+                width: 1,
+                flush: false,
+                encoder: Tsv::with_cache(FormatCache::disabled()),
+            };
+            let written = encoded.batch(&mut batch);
+            released = batch.released;
+            written
+        })
+        .unwrap();
+        assert!(released, "the writer gave the rendered rows back");
+        let mut want = b"?x\n".to_vec();
+        want.extend(std::iter::repeat_n(b'\n', rows));
+        assert_eq!(sink, want);
+        assert_eq!(count.get(), rows as u64);
+    }
 }
