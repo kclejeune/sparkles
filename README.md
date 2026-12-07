@@ -56,15 +56,15 @@ Sparkles is built around four engineering goals:
   retained commit supporting point-in-time reads, RDF Patch and graph diffs, change feeds,
   named snapshots, and conflict-checked branch merges. See
   [storage and history](docs/storage/README.md#versioning-and-history).
-* **Search, spatial, and graph analytics.** BM25 full-text search (`text:query`), HNSW
-  vector indexes with embeddings computed on write, hybrid ranking, GeoSPARQL 1.1 spatial
-  indexes and joins, weighted shortest-path search, and graph algorithms (PageRank, Leiden
-  communities, centrality) run directly inside SPARQL. See the
-  [search guide](docs/search/README.md#search).
+* **Search, spatial, and graph analytics.** BM25 full-text search (`text:query`), quantized
+  (`sq8` default, `f16`, `bq`, `pq`) and filtered HNSW vector indexes with embeddings
+  computed on write, hybrid ranking, GeoSPARQL 1.1 spatial indexes and joins, weighted
+  shortest-path search, and graph algorithms (PageRank, Leiden communities, centrality) run
+  directly inside SPARQL. See the [search guide](docs/search/README.md#search).
 * **Reasoning, ontologies, and validation.** Incremental materialization and query-time
   derivation cover RDFS, OWL 2 RL, OWL 2 QL, Jena rules, Datalog, and SHACL-AF rules
-  alongside a concurrent OWL 2 EL/Horn/ALCHI classifier, an OWL 2 axiom API, SHACL 1.2 and
-  ShEx 2.2 write-time guards, and schema drafting. See
+  alongside a concurrent OWL 2 EL, Horn-SHIQ, and bounded disjunctive DL classifier, an
+  OWL 2 axiom API, SHACL 1.2 and ShEx 2.2 write-time guards, and schema drafting. See
   [reasoning and validation](docs/reasoning/README.md#reasoning-validation-and-schema).
 * **AI, GraphRAG, and agent memory.** Grant-checked MCP tools, natural-language question
   answering over verified SPARQL, provenance-tracked agent memory with branch review,
@@ -85,9 +85,10 @@ Sparkles is built around four engineering goals:
   SHACL-generated forms, and ontology, SKOS thesaurus, and SHACL shape editors. See the
   [Web UI guide](docs/visualization/README.md#web-ui).
 * **Operations and backups.** Sparkles runs as a single binary packaged for Docker, NixOS,
-  and Kubernetes (Helm), with Prometheus metrics, OpenTelemetry tracing, shared memory
-  pools, and incremental, deduplicated, optionally encrypted filesystem or S3 backups. See
-  the [operations guide](docs/operations/README.md).
+  and Kubernetes (Helm), with single-dataset asynchronous read replicas on `main`,
+  Prometheus metrics, OpenTelemetry tracing, shared memory pools, and incremental,
+  deduplicated, optionally encrypted filesystem or S3 backups. See the
+  [operations guide](docs/operations/README.md).
 
 See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability matrix and
 [known gaps](docs/FEATURES.md#known-gaps), including compatibility differences from Jena.
@@ -108,7 +109,13 @@ running alone, result caches disabled, and answer checks qualifying the reported
 * **Large-scale queries and reasoning.** On 1.24B-triple English DBpedia, Sparkles beats
   QLever on 29 qualified warm queries and 29 of 31 cold queries. On OWL 2 EL
   classification with eight threads, Sparkles classifies GO in 77 ms and ChEBI lite in
-  393 ms against ELK 0.6.0's 579 ms and 2,591 ms ([EL classification](docs/benchmarks/el-classification/RESULTS.md#against-elk)).
+  393 ms against ELK 0.6.0's 579 ms and 2,591 ms
+  ([EL classification](docs/benchmarks/el-classification/RESULTS.md#against-elk)). On 47
+  ORE 2015 DL Horn-with-individuals ontologies on Intel `atlas`, Sparkles is 11.5×–11.9×
+  faster than Konclude (geometric mean on 1 and 4 threads), and the 384-input ORE 2015 DL
+  held-out and final sweep achieves 249/249 Konclude exact and 236/236 HermiT exact
+  taxonomy parity with zero soundness mismatches and 132 partial inputs remaining
+  ([EL and DL classification](docs/benchmarks/el-classification/RESULTS.md)).
 * **Comparison limits.** In the 10.5M synthetic suite, Fluree uses a different TSV
   encoding and exceeds the 12 GiB memory limit on `optional-chain`. The
   [synthetic report](docs/benchmarks/synthetic/RESULTS.md) records the qualification rules
@@ -278,9 +285,10 @@ packaging work.
   are available, with further phases planned.
 * Evidence and valid-time vocabularies, shapes, query resources, authenticated evidence
   proposals, reference resolution, review decisions with accepted projections, reversible
-  identity maps, and `quads` durable jobs are available.
-* Maintained analysis, transactional delivery outboxes and recurring job definitions,
-  temporal runtime helpers, and additional model integrations remain planned.
+  identity maps, and durable jobs with atomic quad publication, signed webhook outboxes,
+  recurring schedules, and restore recovery are available.
+* Maintained analysis, additional maintenance job kinds and binding surfaces, temporal
+  runtime helpers, and additional model integrations remain planned.
 
 Sparkles is licensed under the [Apache License 2.0](LICENSE). The vendored `spargebra`
 crate retains its MIT OR Apache-2.0 license. Third-party crate and npm package licenses
