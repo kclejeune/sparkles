@@ -23,6 +23,52 @@ use std::sync::Arc;
 /// staging buffer stays bounded whatever the request's size.
 pub(crate) const MAX_STAGED_QUADS: usize = 1 << 16;
 
+/// The most bytes of prepared terms one write holds outside the writer lock. Each quad
+/// keeps its own copy of its keys and terms until the lock is taken, where the unstaged
+/// path interns a repeated term once, so a write whose quads repeat large literals
+/// stops preparing before this many bytes and handles the rest under the lock.
+pub(crate) const MAX_STAGED_BYTES: usize = 16 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// The most bytes a batch on this thread held (see [`StagedQuads::bytes`]).
+    pub(crate) static PEAK_BYTES_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes a prepared term holds, beyond its slot in the quad.
+fn term_bytes(t: &StagedTerm) -> usize {
+    match t {
+        StagedTerm::Id(_) => 0,
+        StagedTerm::Key { key, .. } => key.capacity(),
+        StagedTerm::Scoped(t) | StagedTerm::Plain(t) => term_size(t),
+    }
+}
+
+/// An estimate of the heap bytes of `t`: its strings, and those of a triple term's parts.
+fn term_size(t: &Term) -> usize {
+    match t {
+        Term::NamedNode(n) => n.as_str().len(),
+        Term::BlankNode(b) => b.as_str().len(),
+        Term::Literal(l) => {
+            l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len)
+        }
+        Term::Triple(t) => {
+            std::mem::size_of::<oxrdf::Triple>()
+                + match &t.subject {
+                    NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                    NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+                }
+                + t.predicate.as_str().len()
+                + term_size(&t.object)
+        }
+    }
+}
+
+/// The bytes a prepared quad holds, its slot included.
+pub(crate) fn quad_bytes(q: &[StagedTerm; 4]) -> usize {
+    std::mem::size_of::<[StagedTerm; 4]>() + q.iter().map(term_bytes).sum::<usize>()
+}
+
 /// A term prepared outside the writer lock.
 #[derive(Clone, Debug)]
 pub(crate) enum StagedTerm {
@@ -42,6 +88,8 @@ pub(crate) struct StagedQuads {
     /// the generation whose base vocabulary the preparation read
     generation: Arc<Generation>,
     pub(crate) quads: Vec<[StagedTerm; 4]>,
+    /// the bytes the prepared quads hold (see [`quad_bytes`])
+    bytes: usize,
 }
 
 impl StagedQuads {
@@ -50,7 +98,13 @@ impl StagedQuads {
         StagedQuads {
             generation: store.snapshot().generation.clone(),
             quads: Vec::new(),
+            bytes: 0,
         }
+    }
+
+    /// The bytes the prepared quads hold.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -64,7 +118,21 @@ impl StagedQuads {
     /// Prepare `q` and keep it.
     pub(crate) fn push(&mut self, q: &Quad) {
         let staged = self.prepare(q);
-        self.quads.push(staged);
+        self.push_prepared(staged);
+    }
+
+    /// Keep a quad [`prepare`](Self::prepare) gave.
+    pub(crate) fn push_prepared(&mut self, q: [StagedTerm; 4]) {
+        self.bytes += quad_bytes(&q);
+        self.quads.push(q);
+        #[cfg(test)]
+        PEAK_BYTES_FOR_TEST.with(|p| p.set(p.get().max(self.bytes)));
+    }
+
+    /// Forget the prepared quads, once they were encoded under the lock.
+    pub(crate) fn clear(&mut self) {
+        self.quads.clear();
+        self.bytes = 0;
     }
 
     /// The prepared form of `q`, term by term as [`WriteTxn::encode_quad`] reads it.

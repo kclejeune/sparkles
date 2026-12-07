@@ -11,6 +11,17 @@
 //! than decoding their rows. Only when neither applies does the reference builder run,
 //! still outside the lock.
 //!
+//! The merged generation is built in a staging directory of the dataset, named
+//! [`STAGE_PREFIX`] and a random id, outside every branch's directory and outside the
+//! `gen-*` names. A forced deletion of the branch while the stage builds therefore
+//! never sees its directory made again, a staging directory is never mistaken for a
+//! generation, and the open that next holds the dataset's lock removes any a crash left.
+//! The quota leaves staging directories out of its measurement, as it leaves out a
+//! compaction's build, while the free-space reserve still sees them. Only under the
+//! writer lock, once the load is ready to publish, does the stage take the next
+//! generation number above the live head and any reservation, and its directory is
+//! renamed to that name. No existing directory is ever replaced to make room for it.
+//!
 //! The writer lock is then taken to reconcile. When the head is still the one the stage
 //! read (same commit, generation and blank node counter), the built generation is
 //! published through the bulk commit's usual checks and publication
@@ -31,6 +42,98 @@ use super::*;
 
 /// The most quads a staged load holds in memory.
 pub(super) const STAGE_MAX_QUADS: usize = 1 << 22;
+
+/// The name prefix of a staged load's build directory in the dataset directory.
+pub(crate) const STAGE_PREFIX: &str = ".load-stage-";
+
+/// Remove the staging directories in the dataset directory `root` that a crash or a
+/// power loss left (see the module's notes). Only the open that holds the dataset's
+/// exclusive lock calls this, before any of its stores can stage a load.
+pub(super) fn reclaim_stages(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let staged = e
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(STAGE_PREFIX));
+        if !staged || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        match std::fs::remove_dir_all(e.path()) {
+            Ok(()) => tracing::warn!(
+                target: "sparkles::store",
+                "removed {}, the build of a staged load that a crash interrupted",
+                e.path().display()
+            ),
+            Err(err) => tracing::warn!(
+                target: "sparkles::store",
+                "could not remove {}, the build of an interrupted staged load: {err}",
+                e.path().display()
+            ),
+        }
+    }
+}
+
+/// A staged load's build directory until it is published: removed, and counted by the
+/// quota again, when it drops still armed (a failed build or a panic).
+struct StageDir<'a> {
+    store: &'a Store,
+    path: PathBuf,
+    /// the temporary directory of an in-memory store's build
+    tmp: Option<tempfile::TempDir>,
+    armed: bool,
+}
+
+impl<'a> StageDir<'a> {
+    /// A new, empty staging directory for `store`.
+    fn create(store: &'a Store) -> Result<Self> {
+        let Some(root) = &store.root else {
+            let t = tempfile::Builder::new().prefix("sparkles-mem-").tempdir()?;
+            return Ok(StageDir {
+                store,
+                path: t.path().to_path_buf(),
+                tmp: Some(t),
+                armed: true,
+            });
+        };
+        // a branch store's root is `<dataset>/branches/<id>`: its stages sit in the
+        // dataset directory, where nothing a build makes can recreate the branch's
+        let parent = if store.branching.ident.is_some() {
+            link::dataset_root_of(root)?
+        } else {
+            root.clone()
+        };
+        store.check_branch_writable()?;
+        let path = parent.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
+        // `create_dir`, not `create_dir_all`: a dataset directory that is gone stays gone
+        std::fs::create_dir(&path)?;
+        store.quota.stage(&path);
+        Ok(StageDir {
+            store,
+            path,
+            tmp: None,
+            armed: true,
+        })
+    }
+
+    /// Hand the directory over to a built generation, which removes it when it is not
+    /// published (see [`Store::discard_staged`]).
+    fn keep(mut self) -> (PathBuf, Option<tempfile::TempDir>) {
+        self.armed = false;
+        (self.path.clone(), self.tmp.take())
+    }
+}
+
+impl Drop for StageDir<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            drop(self.tmp.take());
+            self.store.remove_stage(&self.path);
+        }
+    }
+}
 
 /// The merges a staged load attempts outside the writer lock before its last attempt,
 /// which holds the lock.
@@ -413,27 +516,31 @@ impl Store {
         }
         let skip_if_unchanged = entry == load_plan::Entry::SparqlLoad;
         // Capture the head under the writer lock, so that it is a committed head with
-        // its blank node counter, and stop a running compaction as the unstaged path
-        // does once it holds the lock.
+        // its blank node counter. The branch's writability and protection are checked
+        // here, before any source is read, as the unstaged path checks them before its
+        // build, and again at reconciliation. A running compaction keeps its tap until
+        // the load is ready to replace the generation (see `publish_staged_locked`).
         let captured = {
-            let mut w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
+            let w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
             if w.poisoned {
                 return Err(SparqlLoadError::Store(Error::Poisoned));
+            }
+            self.check_branch_writable()
+                .map_err(SparqlLoadError::Store)?;
+            if !skip_if_unchanged {
+                self.check_protected(kind).map_err(SparqlLoadError::Store)?;
             }
             let head = self.snapshot();
             if head.commit != w.head.seq || head.is_empty() {
                 return Ok(None);
             }
-            if !skip_if_unchanged {
-                w.tap = None;
-            }
             (head, w.head, w.next_bnode)
         };
-        self.compaction.rebuilding.store(true, Ordering::Relaxed);
-        let _rebuilding = compaction::Rebuilding(&self.compaction.rebuilding);
+        let _rebuilding = compaction::Rebuilding::start(&self.compaction.rebuilding);
         let Some(parsed) = self.stage_sources(sources, captured, o)? else {
             return Ok(None);
         };
+        self.failpoint("staged-load-parsed");
         let hook = hook.take();
         self.publish_staged(parsed, kind, o, hook, skip_if_unchanged, sources)
             .map(Some)
@@ -561,14 +668,7 @@ impl Store {
             } else {
                 None
             };
-            let name = match &locked {
-                Some(w) => self.staged_generation_name(&stage.head, w),
-                None => {
-                    let w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
-                    self.staged_generation_name(&stage.head, &w)
-                }
-            };
-            let built = self.build_staged(&stage, &name, o, &mut kinds)?;
+            let built = self.build_staged(&stage, o, &mut kinds)?;
             #[cfg(test)]
             BEFORE_RECONCILE_FOR_TEST.with(|f| {
                 if let Some(f) = f.borrow_mut().as_mut() {
@@ -625,27 +725,13 @@ impl Store {
         unreachable!("the last attempt holds the writer lock")
     }
 
-    /// The name of the generation a staged load builds on `head`: above both the head's
-    /// and any a compaction reserved. The number is reserved, so that a compaction that
-    /// starts while the stage builds takes the next one.
-    fn staged_generation_name(&self, head: &Snapshot, _w: &WriterState) -> String {
-        if self.root.is_none() {
-            return "mem".into();
-        }
-        let n = commit::generation_number(&head.generation.name)
-            .max(self.compaction.reserved.load(Ordering::Relaxed))
-            + 1;
-        self.compaction.reserved.store(n, Ordering::Relaxed);
-        format!("gen-{n:04}")
-    }
-
-    /// Build the merged generation of `stage` under `name`, without the writer lock
-    /// unless the caller holds it. Returns it with the view whose ids its staged quads use.
+    /// Build the merged generation of `stage` in a new staging directory, without the
+    /// writer lock unless the caller holds it. Returns it with the view whose ids its
+    /// staged quads use.
     #[allow(clippy::type_complexity)]
     fn build_staged(
         &self,
         stage: &Stage,
-        name: &str,
         o: &crate::guard::WriteOptions,
         kinds: &mut Vec<&'static str>,
     ) -> std::result::Result<(BuiltGeneration, Snapshot), SparqlLoadError> {
@@ -653,34 +739,9 @@ impl Store {
         let (delta, _) = stage.delta(&check).map_err(SparqlLoadError::Store)?;
         let view = stage.view(self, delta);
         self.failpoint("bulk-before-build-dir");
-        let (dir, tmp) = match &self.root {
-            Some(root) => {
-                let dir = root.join(name);
-                // Fence the creation of the build directory against a forced branch
-                // deletion, as the unstaged build does, so that a deleted branch's
-                // directory is never made again.
-                let _fence = self.branching.sidecar_fence.read();
-                self.check_branch_writable()
-                    .map_err(SparqlLoadError::Store)?;
-                if !root.is_dir() {
-                    return Err(SparqlLoadError::Store(crate::branch::no_such_branch(
-                        &self.branch_name(),
-                    )));
-                }
-                if dir.exists() {
-                    std::fs::remove_dir_all(&dir).map_err(|e| SparqlLoadError::Store(e.into()))?;
-                }
-                std::fs::create_dir_all(&dir).map_err(|e| SparqlLoadError::Store(e.into()))?;
-                (dir, None)
-            }
-            None => {
-                let t = tempfile::Builder::new()
-                    .prefix("sparkles-mem-")
-                    .tempdir()
-                    .map_err(|e| SparqlLoadError::Store(e.into()))?;
-                (t.path().to_path_buf(), Some(t))
-            }
-        };
+        let staged = StageDir::create(self).map_err(SparqlLoadError::Store)?;
+        self.failpoint("staged-load-dir-created");
+        let dir = staged.path.clone();
         let interrupt = self
             .build_interrupt(Some(o.clone()), &dir)
             .unwrap_or_else(|| Arc::new(|| Ok(())));
@@ -702,23 +763,30 @@ impl Store {
             Ok(meta)
         })();
         match built {
-            Ok(meta) => Ok((
-                BuiltGeneration {
-                    dir,
-                    name: name.to_string(),
-                    tmp,
-                    meta,
-                    sourced: Some(Vec::new()),
-                    retained_extra: Vec::new(),
-                    parsed: 0,
-                },
-                view,
-            )),
+            Ok(meta) => {
+                let name = match &self.root {
+                    Some(_) => dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    None => "mem".to_string(),
+                };
+                let (dir, tmp) = staged.keep();
+                Ok((
+                    BuiltGeneration {
+                        dir,
+                        name,
+                        tmp,
+                        meta,
+                        sourced: Some(Vec::new()),
+                        retained_extra: Vec::new(),
+                        parsed: 0,
+                    },
+                    view,
+                ))
+            }
             Err(e) => {
-                if self.root.is_some() {
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
-                self.quota.invalidate();
+                drop(staged);
                 if let Err(closed) = self.check_branch_writable() {
                     return Err(SparqlLoadError::Store(closed));
                 }
@@ -727,13 +795,52 @@ impl Store {
         }
     }
 
+    /// Remove the staging directory `dir` and count it in the quota again.
+    fn remove_stage(&self, dir: &Path) {
+        if self.root.is_some() {
+            let _ = std::fs::remove_dir_all(dir);
+            self.quota.unstage(dir);
+        }
+        self.quota.invalidate();
+    }
+
     /// Remove a staged generation that will not be published.
     fn discard_staged(&self, built: BuiltGeneration) {
         drop(built.tmp);
-        if self.root.is_some() {
-            let _ = std::fs::remove_dir_all(&built.dir);
+        self.remove_stage(&built.dir);
+    }
+
+    /// Move the staged generation `built` into the generation namespace of the branch,
+    /// with the writer lock held and the load ready to publish: it takes the next number
+    /// above the live head and any number a compaction reserved, skipping any directory
+    /// that exists, so that no generation is ever replaced. The rename is fenced against
+    /// a forced deletion of the branch, so a deleted branch's directory is never made
+    /// again.
+    fn place_staged(&self, built: &mut BuiltGeneration) -> Result<()> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
+        if !root.is_dir() {
+            return Err(crate::branch::no_such_branch(&self.branch_name()));
         }
+        let live = commit::generation_number(&self.snapshot().generation.name);
+        let mut n = live.max(self.compaction.reserved.load(Ordering::Relaxed)) + 1;
+        let (name, dest) = loop {
+            let name = format!("gen-{n:04}");
+            let dest = root.join(&name);
+            if std::fs::symlink_metadata(&dest).is_err() {
+                break (name, dest);
+            }
+            n += 1;
+        };
+        std::fs::rename(&built.dir, &dest)?;
+        self.quota.unstage(&built.dir);
         self.quota.invalidate();
+        built.dir = dest;
+        built.name = name;
+        Ok(())
     }
 
     /// Publish the merged generation `built` of `stage`, with the writer lock held and
@@ -786,9 +893,6 @@ impl Store {
         let configuration = admitted.configuration;
         let started = std::time::Instant::now();
         let prior = self.snapshot();
-        if !skip_if_unchanged {
-            w.tap = None;
-        }
         let message = match o.message.as_ref() {
             Some(m) => match crate::annotations::validate_message(m) {
                 Ok(m) => m,
@@ -812,6 +916,15 @@ impl Store {
         })();
         if let Err(e) = durable {
             return refuse(e, built);
+        }
+        if let Err(e) = self.place_staged(&mut built) {
+            return refuse(e, built);
+        }
+        // The load is ready to replace the generation: a running compaction gives up,
+        // as it does once the unstaged path's build starts. Under `skip_if_unchanged`
+        // the publication stops it only once the load is known to change quads.
+        if !skip_if_unchanged {
+            w.tap = None;
         }
         let change_cap = (!prior.is_empty())
             .then(|| self.bulk_change_cap())

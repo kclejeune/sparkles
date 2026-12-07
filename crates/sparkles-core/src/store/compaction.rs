@@ -16,7 +16,7 @@ use super::link::{LINK_FILE, LinkFile, OVERLAY_FILE, Overlay, Segment};
 use super::partial::{self, PartialMode};
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize};
 use std::time::{Duration, Instant};
 
 /// The file in a dataset directory that holds the dataset's own compaction settings.
@@ -425,8 +425,8 @@ pub(crate) struct Track {
     oldest_change_ms: AtomicI64,
     /// when the last commit was made (`NONE`: not known)
     last_commit_ms: AtomicI64,
-    /// a bulk commit is rebuilding the generation
-    pub rebuilding: AtomicBool,
+    /// how many bulk commits are rebuilding the generation (see [`Rebuilding`])
+    pub rebuilding: AtomicUsize,
     /// a compaction is running
     pub running: AtomicBool,
     /// the generation number a background compaction builds (0: none)
@@ -443,7 +443,7 @@ impl Track {
             base_seq: AtomicU64::new(base_seq),
             oldest_change_ms: AtomicI64::new(oldest.unwrap_or(NONE)),
             last_commit_ms: AtomicI64::new(last.unwrap_or(NONE)),
-            rebuilding: AtomicBool::new(false),
+            rebuilding: AtomicUsize::new(0),
             running: AtomicBool::new(false),
             reserved: AtomicU32::new(0),
             settings: Mutex::new(CompactionSettings::default()),
@@ -549,12 +549,21 @@ impl RebuildStats {
     }
 }
 
-/// Clears `Track::rebuilding` when a bulk rebuild ends, however it ends.
-pub(crate) struct Rebuilding<'a>(pub &'a AtomicBool);
+/// Counts one bulk rebuild in `Track::rebuilding` while it lives. Rebuilds can overlap
+/// (staged loads build outside the writer lock), so the bulk-load blocker stays active
+/// until the last of them ends, however it ends.
+pub(crate) struct Rebuilding<'a>(&'a AtomicUsize);
+
+impl<'a> Rebuilding<'a> {
+    pub(crate) fn start(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Rebuilding(count)
+    }
+}
 
 impl Drop for Rebuilding<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -993,7 +1002,7 @@ impl Store {
         if self.compaction.running.load(Ordering::Relaxed) {
             return b("running", "a compaction is running".into());
         }
-        if self.compaction.rebuilding.load(Ordering::Relaxed) {
+        if self.compaction.rebuilding.load(Ordering::Acquire) > 0 {
             return b(
                 "bulk-load",
                 "a bulk commit is rebuilding the dataset".into(),

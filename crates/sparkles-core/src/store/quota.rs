@@ -83,6 +83,11 @@ struct Measurement {
     physical_bytes: u64,
     stores: FxHashMap<Uuid, StoreUsage>,
     padding: u64,
+    /// Generations that staged bulk loads are building and have not published. They
+    /// are left out of the measured size, as a compaction's build is, so that one
+    /// load's candidate does not count against another's rebuild check. The physical
+    /// free-space reserve still sees them.
+    staging: FxHashSet<PathBuf>,
 }
 
 impl Measurement {
@@ -100,6 +105,7 @@ impl Measurement {
         self.stores
             .values()
             .filter_map(|p| p.building.as_deref())
+            .chain(self.staging.iter().map(PathBuf::as_path))
             .map(dir_size)
             .sum()
     }
@@ -304,6 +310,21 @@ impl Quota {
         }
     }
 
+    /// Leave `dir`, a generation a staged bulk load is building, out of the measured
+    /// size until [`unstage`](Self::unstage).
+    pub(crate) fn stage(&self, dir: &Path) {
+        let mut measured = self.measured.lock();
+        measured.staging.insert(dir.to_path_buf());
+        measured.at = None;
+    }
+
+    /// Count `dir` again (it was published, or removed).
+    pub(crate) fn unstage(&self, dir: &Path) {
+        let mut measured = self.measured.lock();
+        measured.staging.remove(dir);
+        measured.at = None;
+    }
+
     /// The next [`used`](Self::used) walks the directory (after a rebuild).
     pub(crate) fn invalidate(&self) {
         self.measured.lock().at = None;
@@ -448,6 +469,7 @@ impl Quota {
             .iter()
             .filter(|(id, _)| **id != store)
             .filter_map(|(_, usage)| usage.building.as_deref())
+            .chain(measured.staging.iter().map(PathBuf::as_path))
             .collect();
         // Skip the other builds in the same walk, since their sizes can still change.
         let projected = dir_size_skipping(root, &|path| other_builds.contains(path))

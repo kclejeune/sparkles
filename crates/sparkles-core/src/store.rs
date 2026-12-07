@@ -4623,6 +4623,11 @@ impl Store {
         } else {
             0
         };
+        if ctx.is_none() {
+            // the builds of staged loads that a crash interrupted, whichever generation
+            // they would have become
+            staged_load::reclaim_stages(root);
+        }
         let mut history = open_history(
             root,
             dataset_id,
@@ -5604,7 +5609,8 @@ impl Store {
                     },
                 ));
             }
-            let Some(flight) = h.inflight.get(&(owner, seq)).cloned() else {
+            let in_flight = h.flights.lock().inflight.get(&(owner, seq)).cloned();
+            let Some(flight) = in_flight else {
                 break owner;
             };
             if limit.read_limit().options.no_wait() {
@@ -5633,7 +5639,7 @@ impl Store {
             } else {
                 (limit, 0)
             };
-        let mut lead = LeadFlight::register(hist, &mut h, owner, seq);
+        let mut lead = LeadFlight::register(&h, owner, seq);
         drop(h);
         self.failpoint("history-replay");
         let t0 = std::time::Instant::now();
@@ -5661,9 +5667,17 @@ impl Store {
             delta_bytes: delta_charge,
             generation_bytes,
         };
-        // Publishing takes the lock without the reader's controls: the reconstruction is
-        // done, and its waiters are owed its outcome.
-        let mut h = hist.lock();
+        // Publishing takes the lock under the reader's controls, so a `no_wait` reader
+        // does not park behind a collection and a deadline still ends the wait. A reader
+        // that cannot take it hands the state to its waiters without caching it, through
+        // the flight table's own lock, and fails as its controls say.
+        let mut h = match limit.read_limit().lock(hist) {
+            Ok(h) => h,
+            Err(e) => {
+                lead.settle(crate::history::FlightOutcome::Built(Arc::new(snap)));
+                return Err(e);
+            }
+        };
         h.materializations += 1;
         h.materialize_nanos += took;
         // A generation that left the table while the log was replayed (a replication
@@ -5683,7 +5697,7 @@ impl Store {
             } else {
                 Arc::new(snap)
             };
-            lead.publish(&mut h, &snap);
+            lead.settle(crate::history::FlightOutcome::Built(snap.clone()));
             return Ok((snap, r, charge));
         }
         // Charge the shared history budget before evicting so states still pinned
@@ -5729,7 +5743,7 @@ impl Store {
             drop(hold);
             Arc::new(snap)
         };
-        lead.publish(&mut h, &snap);
+        lead.settle(crate::history::FlightOutcome::Built(snap.clone()));
         Ok((snap, r, charge))
     }
 
@@ -5941,9 +5955,20 @@ impl Store {
             }
         }
         // A cached state nearer than the base or the live state is copied under the
-        // history lock; the copy shares its structure with the cached one.
-        let cached: Option<(wal::WalPoint, Delta)> = {
-            let h = hist.lock();
+        // history lock; the copy shares its structure with the cached one. The lock is
+        // taken under the reader's controls, and a `no_wait` reader that finds it held
+        // starts from the base or the live state rather than wait.
+        let cached: Option<(wal::WalPoint, Delta)> = 'seed: {
+            let read_limit = limit.read_limit();
+            let h = if read_limit.options.no_wait() {
+                read_limit.check(0)?;
+                match hist.try_lock() {
+                    Some(h) => h,
+                    None => break 'seed None,
+                }
+            } else {
+                read_limit.lock(hist)?
+            };
             let mut nearest: Option<(u64, usize)> = None;
             for (i, c) in h.cache.iter().enumerate() {
                 if c.generation != owner {
@@ -8994,10 +9019,13 @@ impl Store {
     /// A load that stays transactional (small or graph-restricted). The sources are
     /// parsed, and up to [`staged::MAX_STAGED_QUADS`] of their quads prepared, before
     /// the writer lock is taken, so the lock is held to encode and insert them and to
-    /// commit (spec R4, Wave 2 item 6). A load with more quads takes the lock once the
-    /// staging buffer is full and handles the rest as it reads them, as it did before, so
-    /// what it buffers stays bounded. A failure before the lock is taken leaves nothing
-    /// to roll back.
+    /// commit (spec R4, Wave 2 item 6). A load with more quads, or whose prepared terms
+    /// would pass [`staged::MAX_STAGED_BYTES`], takes the lock once the staging buffer is
+    /// full and handles the rest as it reads them, as it did before, so what it buffers
+    /// stays bounded. A source that fails to parse still takes the writer and inserts the
+    /// quads read before the error, so that a refusal of the write (a poisoned store, a
+    /// closed branch, a quad the store refuses) is reported before the source error, as
+    /// the unstaged path reports it, and is then rolled back.
     fn load_transactional<'s>(
         &'s self,
         sources: &[Source],
@@ -9032,13 +9060,14 @@ impl Store {
             }
             let t = txn.as_mut().expect("opened above");
             let same = staged.same_generation(&t.base.generation);
-            for (i, q) in staged.quads.drain(..).enumerate() {
+            for (i, q) in staged.quads.iter().enumerate() {
                 if i % 4096 == 4095 {
                     o.check()?;
                 }
-                let ids = t.encode_staged(&q, same, &mut labels[staged_sources[i]])?;
+                let ids = t.encode_staged(q, same, &mut labels[staged_sources[i]])?;
                 t.insert(ids)?;
             }
+            staged.clear();
             Ok(())
         };
         // the source of each staged quad, for its labels
@@ -9062,20 +9091,27 @@ impl Store {
                             crate::preview::RefusalStage::Parse,
                             &mut early,
                         )?;
-                        match txn.as_mut() {
-                            Some(t) => {
-                                let ids = t.encode_quad(&q, &mut labels[n])?;
-                                t.insert(ids)?;
-                            }
-                            None => {
-                                staged.push(&q);
+                        if txn.is_none() {
+                            let prepared = staged.prepare(&q);
+                            if staged.bytes() + staged::quad_bytes(&prepared)
+                                <= staged::MAX_STAGED_BYTES
+                            {
+                                staged.push_prepared(prepared);
                                 staged_sources.push(n);
                                 if staged.len() >= staged::MAX_STAGED_QUADS {
                                     open(&mut txn, &mut staged, &mut labels, &staged_sources)?;
                                     staged_sources.clear();
                                 }
+                                return Ok(());
                             }
+                            // the quad would take the prepared terms past their byte
+                            // cap: it and the rest go through the transaction
+                            open(&mut txn, &mut staged, &mut labels, &staged_sources)?;
+                            staged_sources.clear();
                         }
+                        let t = txn.as_mut().expect("opened above");
+                        let ids = t.encode_quad(&q, &mut labels[n])?;
+                        t.insert(ids)?;
                         Ok(())
                     })();
                     if let Err(e) = step {
@@ -9087,9 +9123,19 @@ impl Store {
                 if let Some(e) = sink_err {
                     return Err(SparqlLoadError::Store(e));
                 }
-                let p = res.map_err(|e| {
-                    classify_source_error(e, matches!(s.data, crate::io::SourceData::File(_)))
-                })?;
+                let p = match res {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // The writer's admission and the quads before the error come
+                        // first: a refusal of the write wins over the source error.
+                        open(&mut txn, &mut staged, &mut labels, &staged_sources)
+                            .map_err(SparqlLoadError::Store)?;
+                        return Err(classify_source_error(
+                            e,
+                            matches!(s.data, crate::io::SourceData::File(_)),
+                        ));
+                    }
+                };
                 prefixes.extend(p);
             }
             if txn.is_none() || !staged.is_empty() {
@@ -9554,8 +9600,7 @@ impl Store {
         if !bulk.skip_if_unchanged && o.dry_run.is_none() {
             w.tap = None;
         }
-        self.compaction.rebuilding.store(true, Ordering::Relaxed);
-        let _rebuilding = compaction::Rebuilding(&self.compaction.rebuilding);
+        let _rebuilding = compaction::Rebuilding::start(&self.compaction.rebuilding);
         let message = match o.message.as_ref() {
             Some(m) => crate::annotations::validate_message(m).map_err(SparqlLoadError::Store)?,
             None => None,
@@ -13213,73 +13258,64 @@ fn delta_bytes(d: &Delta) -> u64 {
 /// reader that stops without publishing (an error, a cancellation, a panic) fails the
 /// flight when this drops, so that its waiters try again under their own limits, and
 /// releases the hold. Nothing is poisoned.
-struct LeadFlight<'a> {
-    history: &'a Mutex<crate::history::HistoryState>,
+struct LeadFlight {
+    flights: Arc<Mutex<crate::history::Flights>>,
     key: (u32, u64),
     flight: Arc<crate::history::Flight>,
     settled: bool,
 }
 
-impl<'a> LeadFlight<'a> {
+impl LeadFlight {
     /// Register a reconstruction of commit `seq` in generation `owner`, with `h` the
-    /// locked state of `history`.
-    fn register(
-        history: &'a Mutex<crate::history::HistoryState>,
-        h: &mut crate::history::HistoryState,
-        owner: u32,
-        seq: u64,
-    ) -> Self {
+    /// locked history state, so that no collection can run between the lookup that
+    /// found no flight and the registration.
+    fn register(h: &crate::history::HistoryState, owner: u32, seq: u64) -> Self {
         let flight = Arc::new(crate::history::Flight::default());
-        h.inflight.insert((owner, seq), flight.clone());
-        *h.reading.entry(owner).or_insert(0) += 1;
+        {
+            let mut f = h.flights.lock();
+            f.inflight.insert((owner, seq), flight.clone());
+            *f.reading.entry(owner).or_insert(0) += 1;
+        }
         LeadFlight {
-            history,
+            flights: h.flights.clone(),
             key: (owner, seq),
             flight,
             settled: false,
         }
     }
 
-    /// Hand the built state to the waiters, with `h` the locked history state.
-    fn publish(&mut self, h: &mut crate::history::HistoryState, snap: &Arc<Snapshot>) {
-        self.settle(h, crate::history::FlightOutcome::Built(snap.clone()));
-    }
-
-    fn settle(
-        &mut self,
-        h: &mut crate::history::HistoryState,
-        outcome: crate::history::FlightOutcome,
-    ) {
+    /// Settle the flight with `outcome` and release the generation. Only the flight
+    /// table's lock is taken, which nothing holds while it waits, so this never waits
+    /// for the history lock and never parks a `no_wait` reader.
+    fn settle(&mut self, outcome: crate::history::FlightOutcome) {
         if self.settled {
             return;
         }
         self.settled = true;
-        if h.inflight
-            .get(&self.key)
-            .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
         {
-            h.inflight.remove(&self.key);
-        }
-        if let std::collections::btree_map::Entry::Occupied(mut readers) =
-            h.reading.entry(self.key.0)
-        {
-            *readers.get_mut() -= 1;
-            if *readers.get() == 0 {
-                readers.remove();
+            let mut f = self.flights.lock();
+            if f.inflight
+                .get(&self.key)
+                .is_some_and(|x| Arc::ptr_eq(x, &self.flight))
+            {
+                f.inflight.remove(&self.key);
+            }
+            if let std::collections::btree_map::Entry::Occupied(mut readers) =
+                f.reading.entry(self.key.0)
+            {
+                *readers.get_mut() -= 1;
+                if *readers.get() == 0 {
+                    readers.remove();
+                }
             }
         }
-        // lock order: history, then the flight
         self.flight.settle(outcome);
     }
 }
 
-impl Drop for LeadFlight<'_> {
+impl Drop for LeadFlight {
     fn drop(&mut self) {
-        if !self.settled {
-            // the caller's history guard is declared after this one and drops first
-            let mut h = self.history.lock();
-            self.settle(&mut h, crate::history::FlightOutcome::Failed);
-        }
+        self.settle(crate::history::FlightOutcome::Failed);
     }
 }
 
@@ -13397,13 +13433,13 @@ fn collect_generations(
         h.needed(current, head, now_ms, &ts, max_gens)
     };
     // A generation that a reconstruction reads outside the history lock stays until the
-    // read ends, and the next collection point removes it.
+    // read ends, and the next collection point removes it. A reconstruction registers
+    // under the history lock, which the caller holds, so the set cannot grow meanwhile.
+    let reading: BTreeSet<u32> = h.flights.lock().reading.keys().copied().collect();
     let doomed: Vec<(u32, PathBuf)> = h
         .gens
         .iter()
-        .filter(|(no, _)| {
-            **no != current && !needed.contains_key(no) && !h.reading.contains_key(no)
-        })
+        .filter(|(no, _)| **no != current && !needed.contains_key(no) && !reading.contains(no))
         .map(|(no, g)| (*no, g.dir.clone()))
         .collect();
     let mut retired = Vec::new();
@@ -13426,7 +13462,7 @@ fn collect_generations(
         .superseded_gens
         .iter()
         .filter(|(no, _)| {
-            **no != current && h.lease_holds(**no).next().is_none() && !h.reading.contains_key(no)
+            **no != current && h.lease_holds(**no).next().is_none() && !reading.contains(no)
         })
         .map(|(no, dir)| (*no, dir.clone()))
         .collect();

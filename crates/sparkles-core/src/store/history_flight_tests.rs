@@ -63,8 +63,9 @@ fn materializations(store: &Store) -> u64 {
 
 fn settled(store: &Store) {
     let h = store.history.as_ref().unwrap().lock();
-    assert!(h.inflight.is_empty(), "no reconstruction stays registered");
-    assert!(h.reading.is_empty(), "no generation stays held for reading");
+    let f = h.flights.lock();
+    assert!(f.inflight.is_empty(), "no reconstruction stays registered");
+    assert!(f.reading.is_empty(), "no generation stays held for reading");
 }
 
 /// A gate the `history-replay` failpoint blocks on, for the first `blocked` replays.
@@ -112,7 +113,8 @@ fn await_waiters(store: &Store, seq: u64, n: usize) {
     loop {
         let count = {
             let h = store.history.as_ref().unwrap().lock();
-            h.inflight
+            let f = h.flights.lock();
+            f.inflight
                 .iter()
                 .find(|((_, s), _)| *s == seq)
                 .map_or(0, |(_, f)| Arc::strong_count(f))
@@ -284,7 +286,15 @@ fn a_cancelled_waiter_leaves_the_flight_to_its_leader() {
         assert!(matches!(waiter.join().unwrap(), Err(Error::Cancelled)));
         // the leader is still parked and its flight still registered
         assert_eq!(
-            store.history.as_ref().unwrap().lock().inflight.len(),
+            store
+                .history
+                .as_ref()
+                .unwrap()
+                .lock()
+                .flights
+                .lock()
+                .inflight
+                .len(),
             1,
             "a waiter's cancellation does not settle the flight"
         );
@@ -357,4 +367,65 @@ fn a_generation_being_replayed_outlives_collection_until_the_read_ends() {
         !old.1.exists(),
         "the next collection removes the old generation"
     );
+}
+
+#[test]
+fn a_no_wait_or_expiring_reader_does_not_park_on_the_history_lock_after_its_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = persistent(dir.path());
+    let receipts = history(&store, 12);
+    let gate = gate(&store, 2);
+    // a no_wait reader, then a reader with a deadline, each finding the history lock
+    // held once its replay starts
+    let readers: [(u64, bool); 2] = [
+        (receipts[6].commit.seq, true),
+        (receipts[4].commit.seq, false),
+    ];
+    for (seq, no_wait) in readers {
+        let at = crate::history::At::Commit(seq);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let r = if no_wait {
+                    let prep =
+                        crate::access::Preparation::new(crate::task::Control::none(), 64 << 20)
+                            .unwrap()
+                            .with_no_wait(true);
+                    store
+                        .snapshot_at_inner(&at, &prep, Some(64 << 20))
+                        .map(|_| ())
+                } else {
+                    let o = crate::history::HistoryOptions {
+                        cancel: None,
+                        deadline: Some(std::time::Instant::now() + Duration::from_secs(2)),
+                    };
+                    store.snapshot_at(&at, &o).map(|_| ())
+                };
+                let _ = tx.send(r);
+            });
+            gate.wait_entered();
+            let held = store.history.as_ref().unwrap().lock();
+            gate.release.send(()).unwrap();
+            let r = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the reader returns while the history lock is held");
+            drop(held);
+            let err = r.expect_err("the reader cannot take the lock");
+            if no_wait {
+                assert!(err.to_string().contains("no_wait"), "{err}");
+            } else {
+                assert!(matches!(err, Error::Timeout), "{err:?}");
+            }
+        });
+        settled(&store);
+    }
+    // the states are read normally once the lock is free
+    let (snap, _) = store
+        .snapshot_at(
+            &crate::history::At::Commit(receipts[6].commit.seq),
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(quads(&snap), 7);
+    settled(&store);
 }

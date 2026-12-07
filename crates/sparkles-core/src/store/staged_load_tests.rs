@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::io::RdfFormat;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -124,6 +125,22 @@ fn unstaged<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+fn stages(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(staged_load::STAGE_PREFIX))
+        .collect()
+}
+
+fn current_generation(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
 fn generations(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -194,9 +211,21 @@ fn a_staged_load_matches_the_unstaged_rebuild_and_survives_reopening() {
 }
 
 #[test]
-fn a_staged_load_of_known_terms_reuses_the_head_blocks() {
+fn a_staged_load_of_known_terms_rewrites_the_head_blocks_in_part() {
+    // A base with no delta: every term the load names is in the base vocabulary, so the
+    // merged delta adds no terms and the partial rewrite applies.
     let dir = tempfile::tempdir().unwrap();
-    let store = seeded(dir.path());
+    let store = Store::open(dir.path(), options()).unwrap();
+    let mut base = String::new();
+    for i in 0..400 {
+        base.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+    }
+    store.load(&[source(&base)]).unwrap();
+    assert!(
+        store.snapshot().delta.inserts() == 0,
+        "the base holds everything"
+    );
+    store.compaction.settings.lock().partial = Some(PartialMode::Always);
     let mut text = String::new();
     for i in 0..50 {
         text.push_str(&format!("<urn:s{i}> <urn:p> \"v{}\" .\n", i + 1));
@@ -204,11 +233,15 @@ fn a_staged_load_of_known_terms_reuses_the_head_blocks() {
     last_staged();
     let r = store.load_as(&[source(&text)], CommitKind::Load).unwrap();
     let (kinds, _, _) = last_staged().expect("staged");
-    assert_eq!(kinds.len(), 1);
-    assert_ne!(kinds[0], "reference");
+    assert_eq!(
+        kinds,
+        vec!["partial"],
+        "the merge rewrote the touched blocks"
+    );
     assert_eq!(r.commit.inserted, 50);
     let plain_dir = tempfile::tempdir().unwrap();
-    let plain = seeded(plain_dir.path());
+    let plain = Store::open(plain_dir.path(), options()).unwrap();
+    plain.load(&[source(&base)]).unwrap();
     unstaged(|| plain.load_as(&[source(&text)], CommitKind::Load).unwrap());
     assert_eq!(dump(&store), dump(&plain));
 }
@@ -442,4 +475,320 @@ fn an_in_memory_store_stages_its_loads_too() {
     assert!(last_staged().is_some());
     unstaged(|| plain.load(&[source(&load_text())]).unwrap());
     assert_eq!(dump(&staged), dump(&plain));
+}
+
+#[test]
+fn a_generation_a_compaction_publishes_during_the_stage_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    // A compaction publishes the next generation number while the load parses: the
+    // stage's head is the one before it.
+    let compacted: Arc<Mutex<Option<String>>> = Default::default();
+    let seen = compacted.clone();
+    store.set_failpoint(
+        "staged-load-parsed",
+        Some(Arc::new(move |s: &Store| {
+            let mut seen = seen.lock();
+            if seen.is_none() {
+                s.compact().unwrap();
+                *seen = Some(s.snapshot().generation.name.clone());
+            }
+        })),
+    );
+    let root = dir.path().to_path_buf();
+    let checked = Arc::new(AtomicBool::new(false));
+    let flag = checked.clone();
+    let name = compacted.clone();
+    staged_load::BEFORE_RECONCILE_FOR_TEST.with(|f| {
+        *f.borrow_mut() = Some(Box::new(move |attempt| {
+            if attempt == 0 {
+                // the compaction's generation is CURRENT and intact
+                let name = name.lock().clone().expect("compacted");
+                assert_eq!(current_generation(&root), name);
+                let (_, c, _) = commit::read_gen_commit(&root.join(&name))
+                    .unwrap()
+                    .expect("its commit record is there");
+                assert!(c.seq > 0);
+                flag.store(true, Ordering::Relaxed);
+            }
+        }));
+    });
+    last_staged();
+    store
+        .load_as(&[source(&load_text())], CommitKind::Load)
+        .unwrap();
+    staged_load::BEFORE_RECONCILE_FOR_TEST.with(|f| f.borrow_mut().take());
+    store.set_failpoint("staged-load-parsed", None);
+    assert!(checked.load(Ordering::Relaxed));
+    let (_, attempt, _) = last_staged().expect("staged");
+    assert!(attempt >= 1, "the moved head was reconciled");
+    let compacted = compacted.lock().clone().unwrap();
+    let current = current_generation(dir.path());
+    assert!(
+        commit::generation_number(&current) > commit::generation_number(&compacted),
+        "{current} follows {compacted}"
+    );
+    assert!(dir.path().join(&current).is_dir());
+    assert!(
+        stages(dir.path()).is_empty(),
+        "no staging directory is left"
+    );
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain = seeded(plain_dir.path());
+    unstaged(|| {
+        plain
+            .load_as(&[source(&load_text())], CommitKind::Load)
+            .unwrap()
+    });
+    let expected = dump(&plain);
+    assert_eq!(dump(&store), expected);
+    drop(store);
+    let reopened = Store::open(dir.path(), options()).unwrap();
+    assert_eq!(dump(&reopened), expected);
+}
+
+#[test]
+fn an_unfinished_stage_is_reclaimed_on_open_whatever_the_current_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    // Several rebuilds put CURRENT well above the first generation numbers.
+    for _ in 0..3 {
+        update(&store, "INSERT DATA { <urn:more> <urn:p> 1 }");
+        store.compact().unwrap();
+    }
+    let expected = dump(&store);
+    let gens = generations(dir.path());
+    drop(store);
+    // what a crash during a staged build leaves: a half-written generation
+    let left = dir.path().join(format!(
+        "{}{}",
+        staged_load::STAGE_PREFIX,
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(left.join("tmp")).unwrap();
+    std::fs::write(left.join("spo.idx"), vec![7u8; 64 << 10]).unwrap();
+    std::fs::write(left.join("tmp/run.0"), b"scratch").unwrap();
+    let reopened = Store::open(dir.path(), options()).unwrap();
+    assert!(!left.exists(), "the open removed the unfinished stage");
+    assert!(stages(dir.path()).is_empty());
+    assert_eq!(generations(dir.path()), gens);
+    assert_eq!(dump(&reopened), expected);
+}
+
+#[test]
+fn a_forced_branch_deletion_during_a_stage_does_not_recreate_the_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let main = seeded(&root);
+    let info = main
+        .create_branch("dev", &crate::branch::BranchOptions::default())
+        .unwrap();
+    let dev = main.branch("dev").unwrap().shared().unwrap();
+    // the branch's own full index, which a stage can merge into
+    dev.load_as(&[source("<urn:dev> <urn:p> \"1\" .\n")], CommitKind::Load)
+        .unwrap();
+    dev.compact().unwrap();
+    assert!(dev.snapshot().generation.link.is_none());
+    let branch_dir = root.join(branching::BRANCHES_DIR).join(info.id.to_string());
+    assert!(branch_dir.is_dir());
+    let (paused_tx, paused_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let paused_tx = Mutex::new(Some(paused_tx));
+    let go_rx = Mutex::new(go_rx);
+    dev.set_failpoint(
+        "staged-load-dir-created",
+        Some(Arc::new(move |_: &Store| {
+            if let Some(tx) = paused_tx.lock().take() {
+                let _ = tx.send(());
+                let _ = go_rx.lock().recv_timeout(Duration::from_secs(30));
+            }
+        })),
+    );
+    let loader = {
+        let dev = dev.clone();
+        std::thread::spawn(move || dev.load_as(&[source(&load_text())], CommitKind::Load))
+    };
+    paused_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the staged load made its build directory");
+    assert_eq!(
+        stages(&root).len(),
+        1,
+        "the stage builds in the dataset directory"
+    );
+    main.delete_branch("dev", true).unwrap();
+    assert!(!branch_dir.exists());
+    go_tx.send(()).unwrap();
+    let err = loader
+        .join()
+        .unwrap()
+        .expect_err("a load into a deleted branch fails");
+    dev.set_failpoint("staged-load-dir-created", None);
+    assert_eq!(err.code(), "no-such-branch", "{err:?}");
+    assert!(
+        !branch_dir.exists(),
+        "the resumed build never recreates the deleted branch's directory"
+    );
+    assert!(stages(&root).is_empty(), "the stage was removed");
+}
+
+#[test]
+fn the_quota_leaves_other_unpublished_stages_out_of_a_rebuild_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    store.quota.invalidate();
+    let used = store.quota.used();
+    store.set_quota(Some(used + (600 << 10))).unwrap();
+    // another load's candidate, larger than what the quota has left
+    let other = staged_load::StageDir::create(&store).unwrap();
+    std::fs::write(other.path.join("spo.idx"), vec![1u8; 1 << 20]).unwrap();
+    store.quota.invalidate();
+    assert!(
+        store.quota.used() < used + (64 << 10),
+        "an unpublished stage is not dataset data"
+    );
+    // this load's candidate fits on its own
+    let mine = dir.path().join("gen-9999");
+    std::fs::create_dir(&mine).unwrap();
+    std::fs::write(mine.join("spo.idx"), vec![2u8; 400 << 10]).unwrap();
+    store
+        .quota
+        .check_rebuild(Some(store.dataset_id()), None, &mine)
+        .expect("the other stage does not count against this rebuild");
+    let path = other.path.clone();
+    drop(other);
+    assert!(!path.exists(), "a dropped stage is removed");
+    std::fs::remove_dir_all(&mine).unwrap();
+}
+
+#[test]
+fn a_protected_branch_refuses_a_bulk_load_before_its_source_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    store.set_branch_protected("main", true).unwrap();
+    let mut text = load_text();
+    text.push_str("<urn:broken> <urn:p> .\n");
+    let err = store
+        .load_as(&[source(&text)], CommitKind::Load)
+        .expect_err("refused");
+    assert_eq!(err.code(), "branch-protected", "{err:?}");
+    store.set_branch_protected("main", false).unwrap();
+}
+
+#[test]
+fn a_staged_load_that_cannot_publish_leaves_a_running_compaction_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    // a compaction's tap, as a running compaction leaves it
+    let active = Arc::new(AtomicBool::new(true));
+    store.writer.lock().tap = Some(compaction::Tap {
+        active: active.clone(),
+        commits: Vec::new(),
+    });
+    let mut text = load_text();
+    text.push_str("<urn:broken> <urn:p> .\n");
+    store
+        .load_as(&[source(&text)], CommitKind::Load)
+        .expect_err("a malformed source fails");
+    let mut w = store.writer.lock();
+    assert!(
+        w.tap
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(&t.active, &active)),
+        "the compaction keeps its tap"
+    );
+    w.tap = None;
+}
+
+/// A small store whose loads stay transactional.
+fn transactional(dir: &Path) -> Store {
+    let store = Store::open(dir, StoreOptions::default()).unwrap();
+    store
+        .load(&[source("<urn:seed> <urn:p> <urn:o> .\n")])
+        .unwrap();
+    update(&store, "INSERT DATA { <urn:seed2> <urn:p> <urn:o> }");
+    store
+}
+
+#[test]
+fn a_transactional_load_on_a_poisoned_store_reports_the_poisoning_before_a_parse_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = transactional(dir.path());
+    store.writer.lock().poisoned = true;
+    let Err(err) = store.load_sparql(
+        &source("<urn:a> <urn:p> <urn:o> .\n<urn:broken> <urn:p> .\n"),
+        CommitKind::Load,
+        &Default::default(),
+        None,
+    ) else {
+        panic!("the load fails");
+    };
+    assert!(
+        matches!(err, SparqlLoadError::Store(Error::Poisoned)),
+        "{:?}",
+        err.into_inner()
+    );
+}
+
+#[test]
+fn a_refused_quad_before_a_parse_error_is_reported_as_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = transactional(dir.path());
+    let head = store.head_commit();
+    // the write may change the default graph only
+    let o = crate::guard::WriteOptions {
+        graphs: Some(Arc::new(crate::access::GraphAccess::graphs(
+            crate::access::Graphs::All,
+            crate::access::Graphs::Only(crate::access::GraphRule::new(["default"], &[])),
+        ))),
+        ..Default::default()
+    };
+    let Err(err) = store.load_sparql(
+        &source("<urn:a> <urn:p> <urn:o> <urn:forbidden> .\n<urn:broken> <urn:p> .\n"),
+        CommitKind::Load,
+        &o,
+        None,
+    ) else {
+        panic!("the load fails");
+    };
+    // `LOAD SILENT` silences source errors only, so the refusal stays
+    let refused = matches!(err, SparqlLoadError::Store(_));
+    let err = err.into_inner();
+    assert!(refused, "{err:?}");
+    assert_eq!(err.code(), "not-permitted", "{err:?}");
+    assert_eq!(store.head_commit(), head);
+    update(&store, "INSERT DATA { <urn:after> <urn:p> 1 }");
+}
+
+#[test]
+fn a_transactional_load_stops_preparing_at_the_byte_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path(),
+        StoreOptions {
+            bulk_threshold: u64::MAX,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store
+        .load(&[source("<urn:seed> <urn:p> <urn:o> .\n")])
+        .unwrap();
+    // one large literal, repeated: the unstaged path interns it once
+    let big = "x".repeat(256 << 10);
+    let mut text = String::new();
+    for i in 0..100 {
+        text.push_str(&format!("<urn:s{i}> <urn:p> \"{big}\" .\n"));
+    }
+    staged::PEAK_BYTES_FOR_TEST.with(|p| p.set(0));
+    let r = store.load_as(&[source(&text)], CommitKind::Load).unwrap();
+    let peak = staged::PEAK_BYTES_FOR_TEST.with(|p| p.get());
+    assert!(peak > 0, "the load prepared quads");
+    assert!(
+        peak <= staged::MAX_STAGED_BYTES,
+        "{peak} bytes prepared outside the lock"
+    );
+    assert!(!r.commit.bulk);
+    assert_eq!(r.commit.inserted, 100);
+    assert_eq!(store.snapshot().len(), 101);
 }

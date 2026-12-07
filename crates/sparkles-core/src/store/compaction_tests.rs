@@ -772,9 +772,15 @@ fn a_backup_lease_and_too_little_disk_make_it_wait() {
         assert!(b.detail.contains("backup:nightly"), "{b:?}");
         s.history.as_ref().unwrap().lock().leases.remove(&id);
         assert_eq!(s.compaction_blocker(true), None);
-        s.compaction.rebuilding.store(true, Ordering::Relaxed);
-        assert_eq!(s.compaction_blocker(false).unwrap().reason, "bulk-load");
-        s.compaction.rebuilding.store(false, Ordering::Relaxed);
+        {
+            // overlapping rebuilds keep the blocker until the last one ends
+            let first = compaction::Rebuilding::start(&s.compaction.rebuilding);
+            let second = compaction::Rebuilding::start(&s.compaction.rebuilding);
+            assert_eq!(s.compaction_blocker(false).unwrap().reason, "bulk-load");
+            drop(first);
+            assert_eq!(s.compaction_blocker(false).unwrap().reason, "bulk-load");
+            drop(second);
+        }
     }
     let s = Store::open(
         &root,

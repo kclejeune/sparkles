@@ -1031,6 +1031,17 @@ impl Flight {
     }
 }
 
+/// The reconstructions of past states that readers lead outside the history lock.
+#[derive(Default)]
+pub(crate) struct Flights {
+    /// reconstructions in progress, by generation and commit
+    pub(crate) inflight: BTreeMap<(u32, u64), Arc<Flight>>,
+    /// Generations that reconstructions read outside the history lock, with the number of
+    /// reconstructions reading each. Collection keeps them until the count drops to zero,
+    /// and the next collection point removes them.
+    pub(crate) reading: BTreeMap<u32, usize>,
+}
+
 /// The in-memory history state of a persistent store.
 pub(crate) struct HistoryState {
     pub pins: BTreeMap<String, Pin>,
@@ -1066,12 +1077,12 @@ pub(crate) struct HistoryState {
     pub(crate) replay_fences: Option<crate::store::replay_contract::ReplayFenceView>,
     /// active read-replica holds on this primary, read lock-free when collecting (F10 §2.3.3)
     pub(crate) replica_holds: Option<Arc<arc_swap::ArcSwap<Vec<ReplicaHold>>>>,
-    /// reconstructions of past states in progress, by generation and commit
-    pub(crate) inflight: BTreeMap<(u32, u64), Arc<Flight>>,
-    /// Generations that reconstructions read outside the history lock, with the number of
-    /// reconstructions reading each. Collection keeps them until the count drops to zero,
-    /// and the next collection point removes them.
-    pub(crate) reading: BTreeMap<u32, usize>,
+    /// Reconstructions of past states in progress and the generations they read. The
+    /// table has its own lock, which is held only to read or change it and never while
+    /// waiting for anything else, so a reconstruction settles its flight and releases
+    /// its generation without waiting for the history lock (see [`Flights`]). Lock
+    /// order: the history lock, then this one.
+    pub(crate) flights: Arc<parking_lot::Mutex<Flights>>,
     /// the byte budget the cached states are charged to, shared with other stores when
     /// the server shares its caches. Individual cached snapshots own a
     /// [`BudgetHold`](crate::store::caches::BudgetHold) against this budget so evicted
@@ -1107,8 +1118,7 @@ impl HistoryState {
             held: None,
             replay_fences: None,
             replica_holds: None,
-            inflight: BTreeMap::new(),
-            reading: BTreeMap::new(),
+            flights: Default::default(),
             budget: Arc::new(crate::store::caches::ByteBudget::new(u64::MAX)),
         }
     }
