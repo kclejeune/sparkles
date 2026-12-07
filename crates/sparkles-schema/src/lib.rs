@@ -996,12 +996,18 @@ impl PredAcc {
 /// Accumulators and scans sit behind `Arc`s, so a maintained report shares the ones the
 /// changes did not touch with the report it was brought up from, and copies only those
 /// they did. The declaration scans make a maintainable report hold the pairs of each
-/// declaration predicate and the subjects of each declaration type, which is memory a
-/// report did not hold before, to skip reading them again when nothing changed them.
+/// declaration predicate with an IRI subject and the IRI subjects of each declaration
+/// type, which is memory a report did not hold before, to skip reading them again when
+/// nothing changed them. A report keeps at most [`KEPT_SCAN_BYTES`] of them, and a
+/// predicate or type whose scan does not fit is read again on every update.
 #[derive(Clone, Debug, Default)]
 pub struct Maintenance {
     /// the commit the report was computed at
     pub(crate) commit: u64,
+    /// the inferred graph of the request, which decides what both selections hold
+    pub(crate) inferred_graph: Option<String>,
+    /// whether the default graph was the union of the named graphs
+    pub(crate) union_default: bool,
     /// the generation ([`sparkles_core::store::Generation::uid`]) whose ids this records
     pub(crate) generation: u64,
     /// by vocabulary key: the predicate's id in `generation`, and its accumulator
@@ -1026,6 +1032,57 @@ pub(crate) type KeptPreds = FxHashMap<Vec<u8>, (u64, Arc<PredAcc>)>;
 pub(crate) struct DeclaredScans {
     pub(crate) rels: FxHashMap<&'static str, Arc<Vec<(u64, u64)>>>,
     pub(crate) typed: FxHashMap<&'static str, Arc<Vec<u64>>>,
+    /// the bytes the kept scans hold
+    pub(crate) bytes: usize,
+}
+
+/// The most bytes of declaration scans one report keeps for [`update`]: 16 MiB, a
+/// million pairs. The scans of an ordinary ontology are far smaller, and a larger one
+/// costs a read of its predicates on each update instead of memory for the report's
+/// lifetime.
+pub const KEPT_SCAN_BYTES: usize = 16 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// [`KEPT_SCAN_BYTES`] on this thread, which tests lower
+    pub(crate) static KEPT_SCAN_BUDGET: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(KEPT_SCAN_BYTES) };
+}
+
+#[cfg(test)]
+fn kept_scan_budget() -> usize {
+    KEPT_SCAN_BUDGET.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn kept_scan_budget() -> usize {
+    KEPT_SCAN_BYTES
+}
+
+impl DeclaredScans {
+    /// Whether `bytes` more fit the budget, which then counts them.
+    fn admit(&mut self, bytes: usize) -> bool {
+        let total = self.bytes.saturating_add(bytes);
+        let fits = total <= kept_scan_budget();
+        if fits {
+            self.bytes = total;
+        }
+        fits
+    }
+
+    /// Keep the pairs of declaration predicate `iri`, when they fit.
+    fn keep_rels(&mut self, iri: &'static str, pairs: Arc<Vec<(u64, u64)>>) {
+        if self.admit(std::mem::size_of_val(pairs.as_slice())) {
+            self.rels.insert(iri, pairs);
+        }
+    }
+
+    /// Keep the subjects of declaration type `iri`, when they fit.
+    fn keep_typed(&mut self, iri: &'static str, subjects: Arc<Vec<u64>>) {
+        if self.admit(std::mem::size_of_val(subjects.as_slice())) {
+            self.typed.insert(iri, subjects);
+        }
+    }
 }
 
 /// Pass A over `PSO[p]`: triples, distinct subjects, objects per subject, and with
@@ -1551,8 +1608,10 @@ fn assemble(
         };
         let mut out: Vec<(u64, u64)> = Vec::new();
         in_phase(
+            // only a pair with an IRI subject declares anything
             src.for_each_key(Perm::Pso, &[p.0], budget, |k| {
-                if declared.accepts(k[3]) && out.last() != Some(&(k[1], k[2])) {
+                if declared.accepts(k[3]) && out.last() != Some(&(k[1], k[2])) && is_iri(snap, k[1])
+                {
                     out.push((k[1], k[2]));
                 }
             }),
@@ -1597,7 +1656,7 @@ fn assemble(
                 }
             }
         }
-        scans.rels.insert(iri, pairs);
+        scans.keep_rels(iri, pairs);
     }
     for (iri, rel) in PROP_RELS {
         let pairs = triples_of(iri)?;
@@ -1630,7 +1689,7 @@ fn assemble(
                 PropRel::InverseOf => e.inverse.insert(o),
             };
         }
-        scans.rels.insert(iri, pairs);
+        scans.keep_rels(iri, pairs);
     }
     let typed = |iri: &'static str| -> Result<Arc<Vec<u64>>, SchemaError> {
         if let Some(kept) = reuse.and_then(|r| r.typed(iri)) {
@@ -1655,17 +1714,17 @@ fn assemble(
         for &s in subjects.iter() {
             classes.entry(s).or_default().types.insert(t);
         }
-        scans.typed.insert(t, subjects);
+        scans.keep_typed(t, subjects);
     }
     for t in PROPERTY_TYPES {
         let subjects = typed(t)?;
         for &s in subjects.iter() {
             props.entry(s).or_default().types.insert(t);
         }
-        scans.typed.insert(t, subjects);
+        scans.keep_typed(t, subjects);
     }
     let ontologies = typed(OWL_ONTOLOGY)?;
-    scans.typed.insert(OWL_ONTOLOGY, ontologies.clone());
+    scans.keep_typed(OWL_ONTOLOGY, ontologies.clone());
 
     for (kind, n) in [("classes", classes.len()), ("predicates", props.len())] {
         if n > opts.max_entries {
@@ -1808,6 +1867,8 @@ fn assemble(
         .map(|(preds, class_instances)| {
             Arc::new(Maintenance {
                 commit: snap.commit,
+                inferred_graph: opts.inferred_graph.clone(),
+                union_default: snap.union_default_graph,
                 generation: snap.generation.uid,
                 preds,
                 class_instances,

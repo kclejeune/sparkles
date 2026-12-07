@@ -96,8 +96,9 @@ impl KeyFilter {
 /// Returns `Ok(None)` when it cannot, and the caller computes a new report: when `old`
 /// keeps no [`Maintenance`] or `diff` does not start at its commit, when the options ask
 /// for subject classes, distinct-term totals or a limited graph view, or when the counts
-/// of `old` do not hold the changes (which would mean they were wrong). `opts` must
-/// select the same graphs as the request that computed `old`.
+/// of `old` do not hold the changes (which would mean they were wrong), or when `opts`
+/// selects other graphs than the request that computed `old`, including through
+/// another inferred graph.
 pub fn update(
     old: &SchemaReport,
     snap: &Arc<Snapshot>,
@@ -132,6 +133,9 @@ pub fn update(
         || old.selection.declared_graph != declared_sel.name()
         || old.selection.reasoning != opts.include_inferred
         || (old.selection.declared == "all") != opts.declared_from_inferred
+        // the inferred graph decides which graphs both selections hold
+        || m.inferred_graph != opts.inferred_graph
+        || m.union_default != snap.union_default_graph
     {
         return Ok(None);
     }

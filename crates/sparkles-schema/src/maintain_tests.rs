@@ -532,29 +532,163 @@ fn updates_share_what_the_changes_did_not_touch() {
     all_scans_shared(&old, &r, &[]);
     old = r;
 
-    // a label edit, in a later generation: the scans are read again, and ids looked up
+    // a compaction starts a later generation at the same commit: the update of its
+    // empty diff looks the ids up again and reads every scan again
     store.compact().unwrap();
-    up("INSERT DATA { ex:C rdfs:label \"Class C\" . ex:d ex:p 3 }");
     let snap = store.snapshot();
-    if let Ok(diff) = store.diff(
-        &At::Commit(old.snapshot.commit),
-        &At::Commit(snap.commit),
-        &DiffOptions::default(),
-    ) {
-        assert_ne!(
-            old.maintenance.as_ref().unwrap().generation,
-            snap.generation.uid
-        );
-        let r = update(&old, &snap, &diff, &opts)
+    assert_eq!(snap.commit, old.snapshot.commit);
+    assert_ne!(
+        old.maintenance.as_ref().unwrap().generation,
+        snap.generation.uid
+    );
+    let diff = store
+        .diff(
+            &At::Commit(old.snapshot.commit),
+            &At::Commit(snap.commit),
+            &DiffOptions::default(),
+        )
+        .expect("the diff of a commit with itself");
+    assert_eq!(diff.len(), 0);
+    let r = update(&old, &snap, &diff, &opts)
+        .unwrap()
+        .expect("an update");
+    assert_eq!(json(&r), json(&discover(&snap, &opts).unwrap()));
+    assert_eq!(
+        r.maintenance.as_ref().unwrap().generation,
+        snap.generation.uid
+    );
+    assert!(Arc::ptr_eq(&pred(&old, Q), &pred(&r, Q)));
+    assert!(!Arc::ptr_eq(&rels(&old, DOMAIN), &rels(&r, DOMAIN)));
+    old = r;
+
+    // a label edit in that generation shares the scans again
+    up("INSERT DATA { ex:C rdfs:label \"Class C\" . ex:d ex:p 3 }");
+    let r = next(&old);
+    all_scans_shared(&old, &r, &[]);
+    old = r;
+    up("INSERT DATA { ex:e ex:q \"z\" }");
+    let r = next(&old);
+    all_scans_shared(&old, &r, &[]);
+}
+
+/// The inferred graph decides what a selection holds, so a report of another inferred
+/// graph is computed again, and equals a new report.
+#[test]
+fn no_update_for_another_inferred_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+    let up = |u: &str| {
+        sparkles_core::sparql::update::update(
+            &store,
+            &format!("{PREFIXES}{u}"),
+            &QueryOptions::default(),
+        )
+        .unwrap()
+    };
+    up(
+        "INSERT DATA { GRAPH ex:g1 { ex:A a owl:Class } GRAPH ex:g2 { ex:B a owl:Class } ex:x ex:p 1 }",
+    );
+    // asserted declarations over the union, without the observed inferences
+    let with = |g: &str| SchemaOptions {
+        graph: GraphSelection::Union,
+        inferred_graph: Some(g.into()),
+        include_inferred: false,
+        declared_from_inferred: false,
+        ..Default::default()
+    };
+    let (g1, g2) = (with("http://ex.org/g1"), with("http://ex.org/g2"));
+    let old = discover(&store.snapshot(), &g1).unwrap();
+    up("INSERT DATA { ex:y ex:p 2 }");
+    let snap = store.snapshot();
+    let diff = store
+        .diff(
+            &At::Commit(old.snapshot.commit),
+            &At::Commit(snap.commit),
+            &DiffOptions::default(),
+        )
+        .unwrap();
+    let fresh = discover(&snap, &g2).unwrap();
+    let classes = |r: &SchemaReport| -> Vec<String> {
+        r.classes
+            .iter()
+            .filter(|c| !c.declared.types.is_empty())
+            .map(|c| c.iri.clone())
+            .collect()
+    };
+    assert_eq!(classes(&fresh), ["http://ex.org/A"]);
+    assert_eq!(classes(&old), ["http://ex.org/B"]);
+    // the report of `ex:g1` would keep the declarations of `ex:g1` left out
+    assert!(update(&old, &snap, &diff, &g2).unwrap().is_none());
+    // the same inferred graph is maintained
+    let r = update(&old, &snap, &diff, &g1).unwrap().expect("an update");
+    assert_eq!(json(&r), json(&discover(&snap, &g1).unwrap()));
+}
+
+/// A report keeps only the declaration pairs assembly can use, and no more scan bytes
+/// than its budget: a scan over the budget is read again on each update, which still
+/// equals a new report.
+#[test]
+fn kept_declaration_scans_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+    let up = |u: &str| {
+        sparkles_core::sparql::update::update(
+            &store,
+            &format!("{PREFIXES}{u}"),
+            &QueryOptions::default(),
+        )
+        .unwrap()
+    };
+    const SUB: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+    const DOMAIN: &str = "http://www.w3.org/2000/01/rdf-schema#domain";
+    let mut text = String::from(
+        "INSERT DATA { ex:A rdfs:subClassOf ex:B . ex:C rdfs:subClassOf ex:B . ex:p rdfs:domain ex:A . ",
+    );
+    for i in 0..50 {
+        text.push_str(&format!("[] rdfs:subClassOf ex:B{i} . "));
+    }
+    text.push('}');
+    up(&text);
+    let opts = SchemaOptions::default();
+    let declared = |r: &SchemaReport| r.maintenance.as_ref().unwrap().declared.clone();
+    let next = |old: &SchemaReport| -> SchemaReport {
+        let snap = store.snapshot();
+        let diff = store
+            .diff(
+                &At::Commit(old.snapshot.commit),
+                &At::Commit(snap.commit),
+                &DiffOptions::default(),
+            )
+            .unwrap();
+        let r = update(old, &snap, &diff, &opts)
             .unwrap()
             .expect("an update");
         assert_eq!(json(&r), json(&discover(&snap, &opts).unwrap()));
-        assert!(Arc::ptr_eq(&pred(&old, Q), &pred(&r, Q)));
-        assert!(!Arc::ptr_eq(&rels(&old, DOMAIN), &rels(&r, DOMAIN)));
-        // and the next update in that generation shares them again
-        old = r;
-        up("INSERT DATA { ex:e ex:q \"z\" }");
-        let r = next(&old);
-        all_scans_shared(&old, &r, &[]);
-    }
+        r
+    };
+
+    // blank-node subjects declare nothing, and are not kept
+    let old = discover(&store.snapshot(), &opts).unwrap();
+    let d = declared(&old);
+    assert_eq!(d.rels[SUB].len(), 2);
+    assert_eq!(d.rels[DOMAIN].len(), 1);
+    let pairs: usize = d.rels.values().map(|v| v.len() * 16).sum();
+    let subjects: usize = d.typed.values().map(|v| v.len() * 8).sum();
+    assert_eq!(d.bytes, pairs + subjects);
+
+    // a budget that holds the domain pairs but not the subclass pairs as well
+    KEPT_SCAN_BUDGET.with(|b| b.set(16));
+    let old = discover(&store.snapshot(), &opts).unwrap();
+    let d = declared(&old);
+    assert!(d.bytes <= 16);
+    assert!(!d.rels.contains_key(SUB));
+    up("INSERT DATA { ex:x ex:q 1 }");
+    let r = next(&old);
+    assert!(!declared(&r).rels.contains_key(SUB));
+    up("INSERT DATA { ex:D rdfs:subClassOf ex:B . [] rdfs:subClassOf ex:E }");
+    let r = next(&r);
+    up("DELETE DATA { ex:A rdfs:subClassOf ex:B }");
+    let r = next(&r);
+    assert!(declared(&r).bytes <= 16);
+    KEPT_SCAN_BUDGET.with(|b| b.set(KEPT_SCAN_BYTES));
 }

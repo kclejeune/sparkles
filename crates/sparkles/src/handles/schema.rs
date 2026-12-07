@@ -279,6 +279,10 @@ fn selection(opts: &SchemaOptions) -> u64 {
     if let Some(n) = opts.statistics_above {
         s.push_str(&format!("\nstatisticsAbove={n}"));
     }
+    // the inferred graph decides which graphs the observed and declared selections hold
+    if let Some(g) = &opts.inferred_graph {
+        s.push_str(&format!("\ninferredGraph={g}"));
+    }
     fnv(&s)
 }
 

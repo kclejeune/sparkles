@@ -1220,8 +1220,14 @@ sorted in memory instead, so the report does not read the rest of the store.
 **Reports kept up to date.** After a write, the next request for the same selection
 brings the kept report up to date from the changes since its commit, instead of reading
 the selection again. Each changed triple moves the counts by what it adds to or removes
-from the selection, the declarations are read again, and labels are reread only for the
-subjects whose labels changed. The result equals a report computed from scratch. A
+from the selection, and labels are reread only for the subjects whose labels changed.
+The declarations of each declaration predicate or type whose triples the changes did
+not touch are taken from the kept report when the store has not been compacted since,
+and the others are read again. A report keeps at most 16 MiB of these declaration
+scans, the pairs with an IRI subject and the IRI subjects of each type, and reads a
+predicate or type that does not fit again on every update. A request with another
+inferred graph is a different selection. The result equals a report computed from
+scratch. A
 persistent dataset reads the changes from its write-ahead logs, and an in-memory one
 compares the deltas of the two states. A new report is computed instead when the changes
 number more than one per 500 triples of the report (at least 256), when the history
