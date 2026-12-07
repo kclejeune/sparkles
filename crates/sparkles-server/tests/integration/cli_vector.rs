@@ -161,6 +161,48 @@ fn vector_index_lifecycle() {
     );
 }
 
+/// `vector create` without `--dim` takes the dimension of the vectors the predicate
+/// holds, as `PUT /$/vector/{ds}/{name}` does, and refuses a predicate without vectors
+/// and a database that does not exist.
+#[test]
+fn vector_create_infers_the_dimension() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data.nt");
+    std::fs::write(&data, fixture(50)).unwrap();
+    let db = dir.path().join("db").to_str().unwrap().to_string();
+    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    let create = |loc: &str, name: &str, predicate: &str, code: i32| {
+        expect(
+            &[
+                "vector",
+                "create",
+                "--loc",
+                loc,
+                "--name",
+                name,
+                "--predicate",
+                predicate,
+            ],
+            code,
+        )
+    };
+    let o = create(&db, "emb", "urn:emb", 0);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("created") && err.contains("50 rows"), "{err}");
+    let o = expect(&["vector", "status", "--loc", &db, "--name", "emb"], 0);
+    let s: J = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(s["dimension"], 3, "{s}");
+    assert_eq!(s["skipped"]["wrongDimension"], 1);
+    // a predicate without vectors needs --dim
+    let o = create(&db, "none", "urn:nothing", 1);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("--dim is missing"), "{err}");
+    // without --dim there is nothing to read the dimension from, so no database is made
+    let missing = dir.path().join("missing");
+    create(missing.to_str().unwrap(), "emb", "urn:emb", 1);
+    assert!(!missing.exists());
+}
+
 #[cfg(feature = "auth")]
 #[test]
 fn vector_index_on_a_server() {
@@ -229,6 +271,35 @@ fn vector_index_on_a_server() {
         serde_json::from_slice::<J>(&o.stdout).unwrap(),
         serde_json::json!([])
     );
+    // without --dim the server infers the dimension from the predicate's vectors
+    let o = remote(
+        &[
+            "vector",
+            "create",
+            "--name",
+            "inferred",
+            "--predicate",
+            "urn:emb",
+        ],
+        0,
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("created"));
+    let o = remote(&["vector", "status", "--name", "inferred"], 0);
+    let s: J = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(s["dimension"], 3, "{s}");
+    let o = remote(
+        &[
+            "vector",
+            "create",
+            "--name",
+            "none",
+            "--predicate",
+            "urn:nothing",
+        ],
+        1,
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("cannot be inferred"), "{err}");
 }
 
 /// `vector create --embed-*`, `vector embed` and `vector reembed` against a mock

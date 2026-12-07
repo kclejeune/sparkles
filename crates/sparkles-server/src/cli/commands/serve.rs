@@ -46,6 +46,13 @@ pub enum SpillMode {
     Encrypted,
 }
 
+/// The headings of the fine-grained limits and tuning flags of `serve`. Their flags
+/// come last in [`ServeArgs`], because clap orders headings by their first flag, and
+/// `-h` leaves them out (`hide_short_help`) while `--help` lists them.
+pub(crate) const ADVANCED_REQUEST_LIMITS: &str = "Advanced: request and response limits";
+pub(crate) const ADVANCED_MEMORY_LIMITS: &str = "Advanced: memory, spill, and disk budgets";
+pub(crate) const ADVANCED_CONCURRENCY: &str = "Advanced: concurrency and background work";
+
 #[derive(clap::Args)]
 #[group(skip)]
 pub struct ServeArgs {
@@ -181,14 +188,6 @@ pub struct ServeArgs {
     /// the ones recorded before in the background (off by default)
     #[arg(long, help_heading = "Datasets and storage")]
     pub prewarm: bool,
-    /// Seconds between two recordings of the prewarm lists (with --prewarm)
-    #[arg(
-        long,
-        value_name = "SECONDS",
-        default_value_t = 300.0,
-        help_heading = "Datasets and storage"
-    )]
-    pub prewarm_interval: f64,
     /// Enable full-text search for a dataset: NAME, or NAME=CONFIG.json
     #[arg(long, help_heading = "Search, reasoning, and validation")]
     pub text: Vec<String>,
@@ -223,18 +222,6 @@ pub struct ServeArgs {
         help_heading = "Search, reasoning, and validation"
     )]
     pub query_reasoning: Vec<String>,
-    /// Memory for each dataset's spatial index, in MiB; a build that would exceed it
-    /// is refused and queries run without the index
-    #[arg(long, default_value_t = 4096, help_heading = "Memory and spill")]
-    pub geo_mb: u64,
-    /// Largest sum of input vertices of one geometry operation (overlay, buffer,
-    /// hull, relate); larger ones are a type error
-    #[arg(
-        long,
-        default_value_t = 2_000_000,
-        help_heading = "Search, reasoning, and validation"
-    )]
-    pub geo_op_vertices: u64,
     /// Never rewrite GeoSPARQL topological properties, whatever a dataset's geo.json
     /// says
     #[arg(long, help_heading = "Search, reasoning, and validation")]
@@ -248,15 +235,6 @@ pub struct ServeArgs {
         help_heading = "Search, reasoning, and validation"
     )]
     pub map_style_url: Option<String>,
-    /// Largest number of classes, and of predicates, a schema report may have
-    #[arg(long, default_value_t = sparkles::schema::DEFAULT_MAX_ENTRIES, help_heading = "Search, reasoning, and validation")]
-    pub schema_max_entries: usize,
-    /// Above this many quads, the schema reports of the MCP tools, `check_query` and
-    /// the asking pipeline count classes and predicates from the index statistics
-    /// instead of scanning the indexes; `off` always scans. `/{ds}/schema` always
-    /// scans
-    #[arg(long, value_name = "QUADS", default_value_t = state::StatisticsAbove::default(), help_heading = "Search, reasoning, and validation")]
-    pub schema_statistics_above: state::StatisticsAbove,
     // the ceilings of GraphQL requests
     #[cfg(feature = "graphql")]
     #[command(flatten, next_help_heading = "Optional services and models")]
@@ -317,10 +295,6 @@ pub struct ServeArgs {
     /// pool off.
     #[arg(long, help_heading = "Memory and spill")]
     pub total_query_memory_mb: Option<u64>,
-    /// Seconds a request waits for the query memory pool before it answers `503`
-    /// with `Retry-After`
-    #[arg(long, default_value_t = 2.0, help_heading = "Memory and spill")]
-    pub query_admission_wait: f64,
     /// Whether streamed sorts, groupings, DISTINCT and joins that outgrow their memory
     /// budget write their excess to disk (`on`, the default), do so with every spill
     /// file encrypted under a key held only in memory (`encrypted`), or fail with
@@ -334,32 +308,6 @@ pub struct ServeArgs {
     /// `<data>/.spill`)
     #[arg(long, value_name = "DIR", help_heading = "Memory and spill")]
     pub spill_dir: Option<PathBuf>,
-    /// Disk all queries' spill files may reserve together, in MiB, at least 1 (default:
-    /// a quarter of the free space of the spill directory at start, at most 64 GiB)
-    #[arg(long, help_heading = "Memory and spill")]
-    pub spill_max_mb: Option<u64>,
-    /// Disk one query's spill files may reserve, in MiB; a request may lower it with
-    /// `spill-mb`
-    #[arg(long, default_value_t = 16384, help_heading = "Memory and spill")]
-    pub query_spill_mb: u64,
-    /// Budget for the serialized body of a SPARQL query response, in MiB (0: unlimited)
-    #[arg(long, default_value_t = 1024, help_heading = "Memory and spill")]
-    pub max_result_mb: u64,
-    /// Budget for the serialized body of a Graph Store GET (a graph or whole-dataset
-    /// export), in MiB (0: unlimited)
-    #[arg(long, default_value_t = 0, help_heading = "Memory and spill")]
-    pub max_export_mb: u64,
-    /// Maximum number of rows of any intermediate result
-    #[arg(
-        long,
-        default_value_t = 200_000_000,
-        help_heading = "Queries and request limits"
-    )]
-    pub max_rows: usize,
-    /// Budget for the rows all the operators of one query produce together (0:
-    /// unlimited); `max-rows-produced=` lowers it per request
-    #[arg(long, default_value_t = 0, help_heading = "Queries and request limits")]
-    pub max_rows_produced: u64,
     /// Honor `validate=false` on writes, which skips write-time validation
     #[arg(long, help_heading = "Authentication and access")]
     pub allow_unvalidated_writes: bool,
@@ -379,64 +327,6 @@ pub struct ServeArgs {
         help_heading = "Search, reasoning, and validation"
     )]
     pub auto_reason: Option<f64>,
-    /// With --auto-reason: run at the latest this many seconds after the inferences
-    /// became stale, even while writes continue (default: 12 x the debounce)
-    #[arg(
-        long,
-        value_name = "SECS",
-        requires = "auto_reason",
-        help_heading = "Search, reasoning, and validation"
-    )]
-    pub auto_reason_max_delay: Option<f64>,
-    /// Keep the closure of each dataset's last materialization in memory, up to this
-    /// many derived triples, so that the next run updates it incrementally (0: keep
-    /// none; a run then reads it back from a persistent dataset)
-    #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_CACHE_TRIPLES, help_heading = "Memory and spill")]
-    pub reason_cache_triples: usize,
-    /// The most live queries (`GET /{ds}/live`) running at once on one dataset
-    #[arg(
-        long,
-        value_name = "N",
-        default_value_t = 1000,
-        help_heading = "Queries and request limits"
-    )]
-    pub max_live_queries: usize,
-    /// The most live queries one principal runs on a dataset at once
-    #[arg(
-        long,
-        value_name = "N",
-        default_value_t = 20,
-        help_heading = "Queries and request limits"
-    )]
-    pub max_live_queries_per_principal: usize,
-    /// A view's maintenance pass that runs longer suspends the view
-    #[arg(
-        long,
-        value_name = "SECS",
-        default_value_t = 30.0,
-        help_heading = "Queries and request limits"
-    )]
-    pub view_pass_timeout: f64,
-    /// The memory all views of a dataset may keep together, in MiB (default: no
-    /// limit beyond each view's memoryBytes)
-    #[arg(long, value_name = "MB", help_heading = "Memory and spill")]
-    pub views_memory: Option<u64>,
-    /// Threads that materializations evaluate rules on, shared by all runs (default:
-    /// half the cores; 0: all of them, on the pool queries also use)
-    #[arg(
-        long,
-        value_name = "N",
-        help_heading = "Search, reasoning, and validation"
-    )]
-    pub reason_threads: Option<usize>,
-    /// The derived triples a materialization may produce before it fails, for every
-    /// run of the server; a request may ask for fewer with `maxInferred` (0: no limit)
-    #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED, help_heading = "Search, reasoning, and validation")]
-    pub reason_max_inferred: usize,
-    /// The facts one query's query-time reasoning (`reasoning=demand`) may derive,
-    /// magic facts aside; a request may ask for fewer with `maxDerived` (0: no limit)
-    #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_DERIVED, help_heading = "Search, reasoning, and validation")]
-    pub reason_max_derived: usize,
     /// Compress responses for clients that accept it: auto or off
     #[arg(
         long,
@@ -445,12 +335,6 @@ pub struct ServeArgs {
         help_heading = "Network and HTTP"
     )]
     pub http_compression: String,
-    /// Maximum time ready response data or EOF can remain unread, in seconds
-    #[arg(long, env = "SPARKLES_STREAM_IDLE_TIMEOUT", default_value = "60", value_name = "SECONDS", value_parser = parse_stream_timeout, help_heading = "Network and HTTP")]
-    pub stream_idle_timeout: Duration,
-    /// Optional absolute streamed-response transfer deadline, in seconds
-    #[arg(long, env = "SPARKLES_STREAM_TRANSFER_TIMEOUT", value_name = "SECONDS", value_parser = parse_stream_timeout, help_heading = "Network and HTTP")]
-    pub stream_transfer_timeout: Option<Duration>,
     /// Response compression level: fastest, default (zstd 3, brotli 4, gzip 6), best
     /// or a number for the chosen algorithm
     #[arg(
@@ -470,61 +354,6 @@ pub struct ServeArgs {
         help_heading = "Network and HTTP"
     )]
     pub http_compression_algorithms: String,
-    /// Largest decompressed request body or RDF source size, including plain RDF, in MiB
-    /// (0: unlimited)
-    #[arg(
-        long,
-        default_value_t = 65536,
-        help_heading = "Queries and request limits"
-    )]
-    pub max_decompressed_mb: u64,
-    /// Largest request body of a SPARQL query (also explain and a /shacl shapes
-    /// graph), in MiB (0: unlimited)
-    #[arg(
-        long,
-        default_value_t = 16,
-        help_heading = "Queries and request limits"
-    )]
-    pub max_query_body_mb: u64,
-    /// Largest request body of a SPARQL update, in MiB (0: unlimited); bulk data
-    /// goes through the Graph Store or upload endpoints
-    #[arg(
-        long,
-        default_value_t = 256,
-        help_heading = "Queries and request limits"
-    )]
-    pub max_update_body_mb: u64,
-    /// Largest request body of an admin (/$/…) request or a prefix change, in MiB
-    /// (0: unlimited)
-    #[arg(
-        long,
-        default_value_t = 16,
-        help_heading = "Queries and request limits"
-    )]
-    pub max_admin_body_mb: u64,
-    /// Largest body of a Graph Store write or upload, in MiB, counted after HTTP
-    /// decompression (0: unlimited)
-    #[arg(
-        long,
-        default_value_t = 4096,
-        help_heading = "Queries and request limits"
-    )]
-    pub max_upload_mb: u64,
-    /// Refuse (507) to spool a request body to the temporary directory, and to commit
-    /// to a persistent dataset or write an N-Quads backup in the data directory,
-    /// once that would leave less than this much free disk space, in MiB (0: no
-    /// check)
-    #[arg(long, default_value_t = 1024, help_heading = "Datasets and storage")]
-    pub min_free_disk_mb: u64,
-    /// Largest size of an in-memory dataset, in MiB: a commit that would grow one
-    /// past it is refused with 507 (0: unlimited)
-    #[arg(long, default_value_t = 4096, help_heading = "Datasets and storage")]
-    pub max_mem_dataset_mb: u64,
-    /// Default storage quota of a persistent dataset, in MiB of its directory on
-    /// disk: a write that would take a dataset past it is refused with 507 (0:
-    /// unlimited); PUT /$/quota/{ds} or `sparkles quota` sets one per dataset
-    #[arg(long, default_value_t = 0, help_heading = "Datasets and storage")]
-    pub max_dataset_mb: u64,
     /// On SIGTERM or SIGINT, seconds to let requests in flight finish before they
     /// are cancelled (a cancelled write commits nothing)
     #[arg(
@@ -546,9 +375,6 @@ pub struct ServeArgs {
     /// degraded
     #[arg(long, help_heading = "Datasets and storage")]
     pub require_all_datasets: bool,
-    /// Datasets opened at once at startup (default: the number of cores, at most 4)
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), help_heading = "Datasets and storage")]
-    pub open_threads: Option<u32>,
     /// Where request work runs on a processor with performance and efficiency cores:
     /// `auto` runs it on the performance cores while at most one request per
     /// performance core is in flight and sizes the query pool to leave room for it,
@@ -556,15 +382,6 @@ pub struct ServeArgs {
     /// pool's size
     #[arg(long, hide = true, value_enum, default_value_t = RequestCpus::Auto, help_heading = "Queries and request limits")]
     pub request_cpus: RequestCpus,
-    /// Background tasks (compaction, clones, reasoning, full-text builds, N-Quads
-    /// backups) that run at once; more wait, queued (0: no limit). Backup repository
-    /// tasks have their own --backup-max-tasks
-    #[arg(long, default_value_t = state::DEFAULT_MAX_TASKS, help_heading = "Queries and request limits")]
-    pub max_tasks: usize,
-    /// Clones that run at once, within --max-tasks; more wait, queued (0: only
-    /// --max-tasks limits them)
-    #[arg(long, default_value_t = state::DEFAULT_MAX_CLONES, help_heading = "Queries and request limits")]
-    pub max_clones: usize,
     #[command(flatten, next_help_heading = "Datasets and storage")]
     pub auto_compact: compaction::AutoCompactArgs,
     /// Limit a request class per client: CLASS[@DATASET]=RATE[,burst=N]
@@ -615,10 +432,6 @@ pub struct ServeArgs {
         help_heading = "Datasets and storage"
     )]
     pub backup_config: Option<PathBuf>,
-    /// Backup, restore, verify and GC tasks that run at once; more wait, queued
-    #[cfg(feature = "backup")]
-    #[arg(long, default_value_t = 2, help_heading = "Datasets and storage")]
-    pub backup_max_tasks: usize,
     /// Serve HTTPS with this PEM certificate chain (the server's certificate first;
     /// with --tls-key). HTTP/2 and HTTP/1.1 are negotiated through ALPN, and the files
     /// are read again on SIGHUP and when they change. Most deployments terminate TLS
@@ -742,12 +555,182 @@ pub struct ServeArgs {
     #[cfg(feature = "fmt")]
     #[arg(long, value_enum, default_value_t = state::FormatEndpoint::On, value_name = "MODE", help_heading = "Optional services and models")]
     pub format_endpoint: state::FormatEndpoint,
+    #[cfg(feature = "mcp")]
+    #[command(flatten, next_help_heading = "Optional services and models")]
+    pub mcp: mcp::http::ServeArgs,
+    /// Maximum number of rows of any intermediate result
+    #[arg(
+        long,
+        default_value_t = 200_000_000,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_rows: usize,
+    /// Budget for the rows all the operators of one query produce together (0:
+    /// unlimited); `max-rows-produced=` lowers it per request
+    #[arg(
+        long,
+        default_value_t = 0,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_rows_produced: u64,
+    /// Largest request body of a SPARQL query (also explain and a /shacl shapes
+    /// graph), in MiB (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 16,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_query_body_mb: u64,
+    /// Largest request body of a SPARQL update, in MiB (0: unlimited); bulk data
+    /// goes through the Graph Store or upload endpoints
+    #[arg(
+        long,
+        default_value_t = 256,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_update_body_mb: u64,
+    /// Largest request body of an admin (/$/…) request or a prefix change, in MiB
+    /// (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 16,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_admin_body_mb: u64,
+    /// Largest body of a Graph Store write or upload, in MiB, counted after HTTP
+    /// decompression (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 4096,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_upload_mb: u64,
+    /// Largest decompressed request body or RDF source size, including plain RDF, in MiB
+    /// (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 65536,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_decompressed_mb: u64,
+    /// Budget for the serialized body of a SPARQL query response, in MiB (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 1024,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_result_mb: u64,
+    /// Budget for the serialized body of a Graph Store GET (a graph or whole-dataset
+    /// export), in MiB (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 0,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_export_mb: u64,
+    /// Maximum time ready response data or EOF can remain unread, in seconds
+    #[arg(
+        long,
+        env = "SPARKLES_STREAM_IDLE_TIMEOUT",
+        default_value = "60",
+        value_name = "SECONDS",
+        value_parser = parse_stream_timeout,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub stream_idle_timeout: Duration,
+    /// Optional absolute streamed-response transfer deadline, in seconds
+    #[arg(
+        long,
+        env = "SPARKLES_STREAM_TRANSFER_TIMEOUT",
+        value_name = "SECONDS",
+        value_parser = parse_stream_timeout,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub stream_transfer_timeout: Option<Duration>,
+    /// The most live queries (`GET /{ds}/live`) running at once on one dataset
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 1000,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_live_queries: usize,
+    /// The most live queries one principal runs on a dataset at once
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 20,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_live_queries_per_principal: usize,
+    /// A view's maintenance pass that runs longer suspends the view
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = 30.0,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub view_pass_timeout: f64,
+    /// The facts one query's query-time reasoning (`reasoning=demand`) may derive,
+    /// magic facts aside; a request may ask for fewer with `maxDerived` (0: no limit)
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = state::DEFAULT_REASON_MAX_DERIVED,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub reason_max_derived: usize,
+    /// Largest sum of input vertices of one geometry operation (overlay, buffer,
+    /// hull, relate); larger ones are a type error
+    #[arg(
+        long,
+        default_value_t = 2_000_000,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub geo_op_vertices: u64,
+    /// Largest number of classes, and of predicates, a schema report may have
+    #[arg(
+        long,
+        default_value_t = sparkles::schema::DEFAULT_MAX_ENTRIES,
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub schema_max_entries: usize,
+    /// Above this many quads, the schema reports of the MCP tools, `check_query` and
+    /// the asking pipeline count classes and predicates from the index statistics
+    /// instead of scanning the indexes; `off` always scans. `/{ds}/schema` always
+    /// scans
+    #[arg(
+        long,
+        value_name = "QUADS",
+        default_value_t = state::StatisticsAbove::default(),
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
+    )]
+    pub schema_statistics_above: state::StatisticsAbove,
     /// Largest request body of POST /$/format, in MiB (0: unlimited)
     #[cfg(feature = "fmt")]
     #[arg(
         long,
         default_value_t = 16,
-        help_heading = "Optional services and models"
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
     )]
     pub format_max_mb: u64,
     /// Seconds a POST /$/format request may take, waiting for a slot included
@@ -756,12 +739,151 @@ pub struct ServeArgs {
         long,
         default_value_t = 10.0,
         value_name = "SECS",
-        help_heading = "Optional services and models"
+        help_heading = ADVANCED_REQUEST_LIMITS,
+        hide_short_help = true
     )]
     pub format_timeout: f64,
-    #[cfg(feature = "mcp")]
-    #[command(flatten, next_help_heading = "Optional services and models")]
-    pub mcp: mcp::http::ServeArgs,
+    /// Seconds a request waits for the query memory pool before it answers `503`
+    /// with `Retry-After`
+    #[arg(
+        long,
+        default_value_t = 2.0,
+        help_heading = ADVANCED_MEMORY_LIMITS,
+        hide_short_help = true
+    )]
+    pub query_admission_wait: f64,
+    /// Disk all queries' spill files may reserve together, in MiB, at least 1 (default:
+    /// a quarter of the free space of the spill directory at start, at most 64 GiB)
+    #[arg(long, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
+    pub spill_max_mb: Option<u64>,
+    /// Disk one query's spill files may reserve, in MiB; a request may lower it with
+    /// `spill-mb`
+    #[arg(
+        long,
+        default_value_t = 16384,
+        help_heading = ADVANCED_MEMORY_LIMITS,
+        hide_short_help = true
+    )]
+    pub query_spill_mb: u64,
+    /// The memory all views of a dataset may keep together, in MiB (default: no
+    /// limit beyond each view's memoryBytes)
+    #[arg(long, value_name = "MB", help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
+    pub views_memory: Option<u64>,
+    /// Keep the closure of each dataset's last materialization in memory, up to this
+    /// many derived triples, so that the next run updates it incrementally (0: keep
+    /// none; a run then reads it back from a persistent dataset)
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = state::DEFAULT_REASON_CACHE_TRIPLES,
+        help_heading = ADVANCED_MEMORY_LIMITS,
+        hide_short_help = true
+    )]
+    pub reason_cache_triples: usize,
+    /// Memory for each dataset's spatial index, in MiB; a build that would exceed it
+    /// is refused and queries run without the index
+    #[arg(
+        long,
+        default_value_t = 4096,
+        help_heading = ADVANCED_MEMORY_LIMITS,
+        hide_short_help = true
+    )]
+    pub geo_mb: u64,
+    /// Refuse (507) to spool a request body to the temporary directory, and to commit
+    /// to a persistent dataset or write an N-Quads backup in the data directory,
+    /// once that would leave less than this much free disk space, in MiB (0: no
+    /// check)
+    #[arg(
+        long,
+        default_value_t = 1024,
+        help_heading = ADVANCED_MEMORY_LIMITS,
+        hide_short_help = true
+    )]
+    pub min_free_disk_mb: u64,
+    /// Largest size of an in-memory dataset, in MiB: a commit that would grow one
+    /// past it is refused with 507 (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 4096,
+        help_heading = ADVANCED_MEMORY_LIMITS,
+        hide_short_help = true
+    )]
+    pub max_mem_dataset_mb: u64,
+    /// Default storage quota of a persistent dataset, in MiB of its directory on
+    /// disk: a write that would take a dataset past it is refused with 507 (0:
+    /// unlimited); PUT /$/quota/{ds} or `sparkles quota` sets one per dataset
+    #[arg(long, default_value_t = 0, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
+    pub max_dataset_mb: u64,
+    /// Background tasks (compaction, clones, reasoning, full-text builds, N-Quads
+    /// backups) that run at once; more wait, queued (0: no limit). Backup repository
+    /// tasks have their own --backup-max-tasks
+    #[arg(
+        long,
+        default_value_t = state::DEFAULT_MAX_TASKS,
+        help_heading = ADVANCED_CONCURRENCY,
+        hide_short_help = true
+    )]
+    pub max_tasks: usize,
+    /// Clones that run at once, within --max-tasks; more wait, queued (0: only
+    /// --max-tasks limits them)
+    #[arg(
+        long,
+        default_value_t = state::DEFAULT_MAX_CLONES,
+        help_heading = ADVANCED_CONCURRENCY,
+        hide_short_help = true
+    )]
+    pub max_clones: usize,
+    /// Datasets opened at once at startup (default: the number of cores, at most 4)
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..),
+        help_heading = ADVANCED_CONCURRENCY,
+        hide_short_help = true
+    )]
+    pub open_threads: Option<u32>,
+    /// Backup, restore, verify and GC tasks that run at once; more wait, queued
+    #[cfg(feature = "backup")]
+    #[arg(long, default_value_t = 2, help_heading = ADVANCED_CONCURRENCY, hide_short_help = true)]
+    pub backup_max_tasks: usize,
+    /// Threads that materializations evaluate rules on, shared by all runs (default:
+    /// half the cores; 0: all of them, on the pool queries also use)
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = ADVANCED_CONCURRENCY,
+        hide_short_help = true
+    )]
+    pub reason_threads: Option<usize>,
+    /// The derived triples a materialization may produce before it fails, for every
+    /// run of the server; a request may ask for fewer with `maxInferred` (0: no limit)
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = state::DEFAULT_REASON_MAX_INFERRED,
+        help_heading = ADVANCED_CONCURRENCY,
+        hide_short_help = true
+    )]
+    pub reason_max_inferred: usize,
+    /// With --auto-reason: run at the latest this many seconds after the inferences
+    /// became stale, even while writes continue (default: 12 x the debounce)
+    #[arg(
+        long,
+        value_name = "SECS",
+        requires = "auto_reason",
+        help_heading = ADVANCED_CONCURRENCY,
+        hide_short_help = true
+    )]
+    pub auto_reason_max_delay: Option<f64>,
+    /// Seconds between two recordings of the prewarm lists (with --prewarm)
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 300.0,
+        help_heading = ADVANCED_CONCURRENCY,
+        hide_short_help = true
+    )]
+    pub prewarm_interval: f64,
 }
 
 impl ServeArgs {
@@ -2168,5 +2290,212 @@ mod watch_config_tests {
             );
         }
         let _ = Cli::try_parse_from(["sparkles", "serve"]).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod advanced_flag_tests {
+    use super::*;
+    use crate::{Cli, Cmd};
+    use clap::{CommandFactory, Parser};
+
+    /// The fine-grained flags under the advanced headings, as `serve --help` lists them.
+    const ADVANCED: &[(&str, &str)] = &[
+        ("max-rows", ADVANCED_REQUEST_LIMITS),
+        ("max-rows-produced", ADVANCED_REQUEST_LIMITS),
+        ("max-query-body-mb", ADVANCED_REQUEST_LIMITS),
+        ("max-update-body-mb", ADVANCED_REQUEST_LIMITS),
+        ("max-admin-body-mb", ADVANCED_REQUEST_LIMITS),
+        ("max-upload-mb", ADVANCED_REQUEST_LIMITS),
+        ("max-decompressed-mb", ADVANCED_REQUEST_LIMITS),
+        ("max-result-mb", ADVANCED_REQUEST_LIMITS),
+        ("max-export-mb", ADVANCED_REQUEST_LIMITS),
+        ("stream-idle-timeout", ADVANCED_REQUEST_LIMITS),
+        ("stream-transfer-timeout", ADVANCED_REQUEST_LIMITS),
+        ("max-live-queries", ADVANCED_REQUEST_LIMITS),
+        ("max-live-queries-per-principal", ADVANCED_REQUEST_LIMITS),
+        ("view-pass-timeout", ADVANCED_REQUEST_LIMITS),
+        ("reason-max-derived", ADVANCED_REQUEST_LIMITS),
+        ("geo-op-vertices", ADVANCED_REQUEST_LIMITS),
+        ("schema-max-entries", ADVANCED_REQUEST_LIMITS),
+        ("schema-statistics-above", ADVANCED_REQUEST_LIMITS),
+        #[cfg(feature = "fmt")]
+        ("format-max-mb", ADVANCED_REQUEST_LIMITS),
+        #[cfg(feature = "fmt")]
+        ("format-timeout", ADVANCED_REQUEST_LIMITS),
+        ("query-admission-wait", ADVANCED_MEMORY_LIMITS),
+        ("spill-max-mb", ADVANCED_MEMORY_LIMITS),
+        ("query-spill-mb", ADVANCED_MEMORY_LIMITS),
+        ("views-memory", ADVANCED_MEMORY_LIMITS),
+        ("reason-cache-triples", ADVANCED_MEMORY_LIMITS),
+        ("geo-mb", ADVANCED_MEMORY_LIMITS),
+        ("min-free-disk-mb", ADVANCED_MEMORY_LIMITS),
+        ("max-mem-dataset-mb", ADVANCED_MEMORY_LIMITS),
+        ("max-dataset-mb", ADVANCED_MEMORY_LIMITS),
+        ("max-tasks", ADVANCED_CONCURRENCY),
+        ("max-clones", ADVANCED_CONCURRENCY),
+        ("open-threads", ADVANCED_CONCURRENCY),
+        #[cfg(feature = "backup")]
+        ("backup-max-tasks", ADVANCED_CONCURRENCY),
+        ("reason-threads", ADVANCED_CONCURRENCY),
+        ("reason-max-inferred", ADVANCED_CONCURRENCY),
+        ("auto-reason-max-delay", ADVANCED_CONCURRENCY),
+        ("prewarm-interval", ADVANCED_CONCURRENCY),
+    ];
+
+    /// Every advanced flag keeps its name and parses as before, and `-h` leaves it out
+    /// while `--help` lists it under its heading.
+    #[test]
+    fn advanced_flags_keep_their_names_and_values() {
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                let cmd = Cli::command();
+                let serve = cmd.find_subcommand("serve").unwrap();
+                for (long, heading) in ADVANCED {
+                    let arg = serve
+                        .get_arguments()
+                        .find(|a| a.get_long() == Some(long))
+                        .unwrap_or_else(|| panic!("--{long}"));
+                    assert_eq!(arg.get_help_heading(), Some(*heading), "--{long}");
+                    assert!(arg.is_hide_short_help_set(), "--{long}");
+                    assert!(!arg.is_hide_set(), "--{long}");
+                }
+                // no other flag of `serve` sits under an advanced heading
+                let advanced = serve
+                    .get_arguments()
+                    .filter(|a| {
+                        a.get_help_heading()
+                            .is_some_and(|h| h.starts_with("Advanced: "))
+                    })
+                    .count();
+                assert_eq!(advanced, ADVANCED.len());
+
+                let mut args = vec![
+                    "sparkles",
+                    "serve",
+                    "--max-rows",
+                    "11",
+                    "--max-rows-produced",
+                    "12",
+                    "--max-query-body-mb",
+                    "13",
+                    "--max-update-body-mb",
+                    "14",
+                    "--max-admin-body-mb",
+                    "15",
+                    "--max-upload-mb",
+                    "16",
+                    "--max-decompressed-mb",
+                    "17",
+                    "--max-result-mb",
+                    "18",
+                    "--max-export-mb",
+                    "19",
+                    "--stream-idle-timeout",
+                    "20",
+                    "--stream-transfer-timeout",
+                    "21",
+                    "--max-live-queries",
+                    "22",
+                    "--max-live-queries-per-principal",
+                    "23",
+                    "--view-pass-timeout",
+                    "24",
+                    "--reason-max-derived",
+                    "25",
+                    "--geo-op-vertices",
+                    "26",
+                    "--schema-max-entries",
+                    "27",
+                    "--schema-statistics-above",
+                    "off",
+                    "--query-admission-wait",
+                    "28",
+                    "--spill-max-mb",
+                    "29",
+                    "--query-spill-mb",
+                    "30",
+                    "--views-memory",
+                    "31",
+                    "--reason-cache-triples",
+                    "32",
+                    "--geo-mb",
+                    "33",
+                    "--min-free-disk-mb",
+                    "34",
+                    "--max-mem-dataset-mb",
+                    "35",
+                    "--max-dataset-mb",
+                    "36",
+                    "--max-tasks",
+                    "37",
+                    "--max-clones",
+                    "38",
+                    "--open-threads",
+                    "39",
+                    "--reason-threads",
+                    "40",
+                    "--reason-max-inferred",
+                    "41",
+                    "--auto-reason",
+                    "5",
+                    "--auto-reason-max-delay",
+                    "42",
+                    "--prewarm-interval",
+                    "43",
+                ];
+                #[cfg(feature = "fmt")]
+                args.extend(["--format-max-mb", "44", "--format-timeout", "45"]);
+                #[cfg(feature = "backup")]
+                args.extend(["--backup-max-tasks", "46"]);
+                let Cmd::Serve(s) = Cli::try_parse_from(args).unwrap().cmd else {
+                    unreachable!()
+                };
+                assert_eq!(s.max_rows, 11);
+                assert_eq!(s.max_rows_produced, 12);
+                assert_eq!(s.max_query_body_mb, 13);
+                assert_eq!(s.max_update_body_mb, 14);
+                assert_eq!(s.max_admin_body_mb, 15);
+                assert_eq!(s.max_upload_mb, 16);
+                assert_eq!(s.max_decompressed_mb, 17);
+                assert_eq!(s.max_result_mb, 18);
+                assert_eq!(s.max_export_mb, 19);
+                assert_eq!(s.stream_idle_timeout, Duration::from_secs(20));
+                assert_eq!(s.stream_transfer_timeout, Some(Duration::from_secs(21)));
+                assert_eq!(s.max_live_queries, 22);
+                assert_eq!(s.max_live_queries_per_principal, 23);
+                assert_eq!(s.view_pass_timeout, 24.0);
+                assert_eq!(s.reason_max_derived, 25);
+                assert_eq!(s.geo_op_vertices, 26);
+                assert_eq!(s.schema_max_entries, 27);
+                assert_eq!(s.schema_statistics_above, state::StatisticsAbove(None));
+                assert_eq!(s.query_admission_wait, 28.0);
+                assert_eq!(s.spill_max_mb, Some(29));
+                assert_eq!(s.query_spill_mb, 30);
+                assert_eq!(s.views_memory, Some(31));
+                assert_eq!(s.reason_cache_triples, 32);
+                assert_eq!(s.geo_mb, 33);
+                assert_eq!(s.min_free_disk_mb, 34);
+                assert_eq!(s.max_mem_dataset_mb, 35);
+                assert_eq!(s.max_dataset_mb, 36);
+                assert_eq!(s.max_tasks, 37);
+                assert_eq!(s.max_clones, 38);
+                assert_eq!(s.open_threads, Some(39));
+                assert_eq!(s.reason_threads, Some(40));
+                assert_eq!(s.reason_max_inferred, 41);
+                assert_eq!(s.auto_reason_max_delay, Some(42.0));
+                assert_eq!(s.prewarm_interval, 43.0);
+                #[cfg(feature = "fmt")]
+                {
+                    assert_eq!(s.format_max_mb, 44);
+                    assert_eq!(s.format_timeout, 45.0);
+                }
+                #[cfg(feature = "backup")]
+                assert_eq!(s.backup_max_tasks, 46);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

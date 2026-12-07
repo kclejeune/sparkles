@@ -482,6 +482,12 @@ flags under *Store and engine options*. `sparkles --help` and the help of comman
 open no database, such as `ping`, `fmt` and `openapi`, leave them out, and those commands
 ignore them.
 
+`sparkles serve --help` groups the flags by topic. The fine-grained limits and tuning flags
+come last, under *Advanced: request and response limits*, *Advanced: memory, spill, and
+disk budgets* and *Advanced: concurrency and background work*. `sparkles serve -h` leaves
+those three groups out and lists the common flags only. The grouping changes no flag name,
+so every flag parses as before.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--host ADDR` | `127.0.0.1` | Listen address. A non-loopback address needs `--auth-config` or `--allow-open-network`. |
@@ -897,7 +903,7 @@ sparkles index geo rebuild --loc db
 sparkles index dict fetch ja-dict
 sparkles index dict install zh-dict --from dict.txt --license LICENSE
 sparkles index dict list --json
-sparkles index vector create --loc db --name emb --predicate http://example.org/emb --dim 384
+sparkles index vector create --loc db --name emb --predicate http://example.org/emb   # dimension of the loaded vectors
 sparkles index vector list --loc db
 sparkles index vector status --server URL --dataset NAME --name emb
 sparkles index vector create --loc db --name docs --predicate http://example.org/emb --dim 768 \
@@ -1053,7 +1059,11 @@ imports again. A run without these options reads the graphs the recorded status 
 ([API.md](API.md#input-graphs-and-imports)).
 
 `sparkles index vector create` saves a named index in `vector.json`, builds it, and waits
-for the build. A later store open maps the built index from its file. The `rebuild`
+for the build. Without `--dim`, the index takes the dimension of the vectors that its
+predicate already holds, and a create on a server also takes it from a loaded local
+embedding model that the index names, as `PUT /$/vector/{ds}/{name}` does. A predicate
+that holds no vectors yet needs `--dim`, and a local create without it opens only an
+existing database. A later store open maps the built index from its file. The `rebuild`
 operation rebuilds a named index from RDF, and `drop` removes the named configuration
 and its index files. The `list` operation prints a table, and `status` prints JSON.
 With the `auth` build feature, `create`, `rebuild`, `drop`, `list`, `status` and `reembed`
