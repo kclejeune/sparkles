@@ -728,7 +728,7 @@ impl QueryBatch {
         bytes_per_row: usize,
     ) -> Result<Option<WireBatchCache>> {
         #[cfg(test)]
-        if self.len() > 0 && self.width() > 0 {
+        if !self.is_empty() && self.width() > 0 {
             let key = (Arc::as_ptr(&self.inner.ctx) as usize, self.id(0, 0));
             if WIRE_DECODE_FAILS.lock().contains(&key) {
                 return Err(Error::invalid("injected wire decode failure"));
