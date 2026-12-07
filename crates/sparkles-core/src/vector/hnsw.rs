@@ -151,6 +151,38 @@ impl NodeMask {
         }
     }
 
+    /// A mask covering `len` nodes whose first `prefix.len` bits are copied from
+    /// `prefix` (word copies, no per-bit work); `len` must cover `prefix`.
+    pub(crate) fn with_prefix(len: usize, prefix: &NodeMask) -> Self {
+        debug_assert!(prefix.len <= len);
+        let mut words = vec![0u64; len.div_ceil(64)];
+        let n = prefix.words.len().min(words.len());
+        words[..n].copy_from_slice(&prefix.words[..n]);
+        NodeMask {
+            words,
+            len,
+            count: prefix.count,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unset(&mut self, i: u32) {
+        let idx = i as usize;
+        if idx < self.len {
+            let w = &mut self.words[idx >> 6];
+            let bit = 1u64 << (idx & 63);
+            if (*w & bit) != 0 {
+                *w &= !bit;
+                self.count -= 1;
+            }
+        }
+    }
+
+    /// Heap bytes of the mask's words.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        (self.words.capacity() as u64).saturating_mul(size_of::<u64>() as u64)
+    }
+
     #[inline]
     pub(crate) fn get(&self, i: u32) -> bool {
         let idx = i as usize;

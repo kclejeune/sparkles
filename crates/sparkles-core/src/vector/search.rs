@@ -11,16 +11,17 @@ use super::cache::{
 };
 use super::config::SearchMode;
 use super::hnsw::{self, NodeMask};
-use super::index::{Built, Segment};
+use super::index::{Built, FrozenMembership, MAX_MEMBERSHIP_GRAPHS, Segment};
 use super::live::{LiveState, View};
 use super::{Metric, budget, graph_dist, norm, score};
 use crate::error::{Error, Result};
 use crate::index::Perm;
 use crate::store::Snapshot;
+use crate::store::keyset::KeySet;
 use rustc_hash::FxHashSet;
 use sparkles_budget::sizes::{table_bytes, table_capacity, table_grown, vec_grown};
 use std::collections::BinaryHeap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// One search hit.
 #[derive(Clone, Copy, Debug)]
@@ -451,30 +452,36 @@ fn search_with_admit_and_budget(
             return Ok((cached.hits, cached.info));
         }
     }
-    let del_est_bytes = table_bytes(table_capacity(del_count), size_of::<[u64; 3]>()) as u64;
-    admit(del_est_bytes)?;
-    let mut deleted: FxHashSet<[u64; 3]> = FxHashSet::default();
-    let mut deleted_in_graph = 0u64;
-    if del_count > 0 {
-        deleted.reserve(del_count);
-        for (i, k) in snap.delta.del[pi].range(lo..=hi).enumerate() {
-            if i.is_multiple_of(4096) {
-                check()?;
-            }
-            if deleted.insert([k[1], k[2], k[3]]) && (q.graph)(k[3]) {
-                deleted_in_graph += 1;
-            }
-        }
+    // The snapshot's deletions of the predicate (unique keys, so `del_count` is the
+    // number of deleted quads). An HNSW search that reads only the rows of the nodes it
+    // visits probes them in the delta; every other path materializes them once.
+    let deleted = Tombstones::new(&snap.delta.del[pi], q.pred, del_count);
+    let ann_ok = match &base {
+        Base::Index(b) => ann_eligible(snap, b, q).ok(),
+        Base::Implicit(_) => None,
+    };
+    let probe = match (&base, ann_ok) {
+        (Base::Index(b), Some(h)) => deleted.should_probe(b, q, h),
+        _ => false,
+    };
+    if !probe {
+        deleted.materialize(0, check, admit)?;
     }
-    let del_bytes = table_bytes(deleted.capacity(), size_of::<[u64; 3]>()) as u64;
-    admit(del_bytes)?;
-    info.deleted = deleted.len() as u64;
+    info.deleted = del_count as u64;
     let seg = base.segment(dim);
     let ctx = Ctx {
         snap,
         q,
         qnorm,
         deleted: &deleted,
+    };
+    // Frozen-node membership built by this search for a graph scope the build had not
+    // cached, kept in the build's cache once the live-layer lock is released.
+    let mut fill: Option<Arc<FrozenMembership>> = None;
+    let keep_fill = |fill: &mut Option<Arc<FrozenMembership>>| {
+        if let (Some(m), Base::Index(b)) = (fill.take(), &base) {
+            gv.keep_membership(b, m, gen_budget);
+        }
     };
     // For unconfigured (implicit) predicates, treat a base segment with zero visible rows
     // (after graph scope and delta/mask deletions) as absent so hidden base rows cannot
@@ -508,13 +515,14 @@ fn search_with_admit_and_budget(
                         .as_deref()
                         .expect("live read lock held for index"),
                     h,
-                    deleted_in_graph,
-                    del_bytes,
+                    deleted.bytes(),
                     check,
                     admit,
+                    &mut fill,
                 )?;
                 if planned.is_err() {
                     live_guard = None;
+                    keep_fill(&mut fill);
                 }
                 plan = Some(planned);
             }
@@ -534,14 +542,14 @@ fn search_with_admit_and_budget(
         live_guard.as_deref(),
         &mut ins_dims,
         check,
-        del_bytes.saturating_add(mask_bytes),
+        deleted.bytes().saturating_add(mask_bytes),
         admit,
     )?;
     info.inserted = pending.saturating_add(covered);
     info.pending = pending;
     if seg.is_none() && pending == 0 && covered == 0 {
         if configured.is_none() && !ins_dims.contains(&dim) {
-            let base_bytes = del_bytes.saturating_add(dimension_bytes(&ins_dims));
+            let base_bytes = deleted.bytes().saturating_add(dimension_bytes(&ins_dims));
             let mut dims: Vec<usize> = Vec::new();
             let mut push_dim = |dims: &mut Vec<usize>, d: usize| -> Result<()> {
                 if dims.len() == dims.capacity() {
@@ -594,7 +602,8 @@ fn search_with_admit_and_budget(
     }
     info.rows = seg.map_or(0, |s| s.rows() as u64);
     let overlay_bytes = |inserted: &Vec<Hit>, dims: &FxHashSet<usize>, mask_b: u64| {
-        del_bytes
+        deleted
+            .bytes()
             .saturating_add(mask_b)
             .saturating_add(hit_bytes(inserted))
             .saturating_add(dimension_bytes(dims))
@@ -622,6 +631,7 @@ fn search_with_admit_and_budget(
                 };
                 drop(ann_plan);
                 drop(live_guard);
+                keep_fill(&mut fill);
                 match ann_res {
                     Some(h) => h,
                     None => {
@@ -629,6 +639,7 @@ fn search_with_admit_and_budget(
                         // row and scanning the exact base (or subject candidates).
                         info.reason = Some("the graph found fewer than k rows");
                         drop(inserted);
+                        deleted.materialize(0, check, admit)?;
                         let (ins, _, pend) = inserted_rows_charged(
                             snap,
                             q,
@@ -636,7 +647,7 @@ fn search_with_admit_and_budget(
                             None,
                             &mut ins_dims,
                             check,
-                            del_bytes,
+                            deleted.bytes(),
                             admit,
                         )?;
                         inserted = ins;
@@ -658,6 +669,7 @@ fn search_with_admit_and_budget(
             (_, Some(Err(reason))) => {
                 drop(live_guard);
                 info.reason = reason;
+                deleted.materialize(overlay_bytes(&inserted, &ins_dims, 0), check, admit)?;
                 if let Some(subjects) = q.subjects {
                     info.method = "candidates";
                     ctx.subjects(seg, subjects, &mut info, check, &mut |bytes| {
@@ -671,6 +683,7 @@ fn search_with_admit_and_budget(
             }
             (_, _) => {
                 drop(live_guard);
+                deleted.materialize(overlay_bytes(&inserted, &ins_dims, 0), check, admit)?;
                 if let Some(subjects) = q.subjects {
                     info.method = "candidates";
                     ctx.subjects(seg, subjects, &mut info, check, &mut |bytes| {
@@ -1152,10 +1165,10 @@ fn plan_ann(
     seg: &Segment,
     live: &LiveState,
     h: super::config::HnswConfig,
-    deleted_in_graph: u64,
     base_bytes: u64,
     check: &(dyn Fn() -> Result<()> + Sync),
     admit: &mut dyn FnMut(u64) -> Result<()>,
+    fill: &mut Option<Arc<FrozenMembership>>,
 ) -> Result<std::result::Result<AnnPlan, Option<&'static str>>> {
     let q = ctx.q;
     let g = b.graph.as_ref().expect("checked in ann_eligible");
@@ -1231,6 +1244,8 @@ fn plan_ann(
             }
         }
 
+        let base_bytes =
+            base_bytes.saturating_add(ctx.deleted.materialize(base_bytes, check, admit)?);
         let mask_bytes = NodeMask::bytes_for(total_nodes).unwrap_or(u64::MAX);
         admit(base_bytes.saturating_add(mask_bytes))?;
         let mut mask = NodeMask::new(total_nodes);
@@ -1345,6 +1360,7 @@ fn plan_ann(
     let inserted = ctx.snap.delta.ins[pi]
         .count_between(&[q.pred, 0, 0, 0], &[q.pred, u64::MAX, u64::MAX, u64::MAX])
         as u64;
+    let deleted_in_graph = ctx.deleted.count_in_graph(q.graph, check)?;
     let mut all_graphs_accepted = true;
     let mut graph_rows_in_scope = 0u64;
     for (idx, &(gid, count)) in b.graph_rows.iter().enumerate() {
@@ -1394,17 +1410,39 @@ fn plan_ann(
     }
 
     let mask_bytes = NodeMask::bytes_for(total_nodes).unwrap_or(u64::MAX);
-    admit(base_bytes.saturating_add(mask_bytes))?;
-    let mut mask = NodeMask::new(total_nodes);
-    let mut accepted_rows = 0u64;
     let mut examined = 0usize;
-    for (xi, &r_u32) in b.node_rows.iter().enumerate() {
-        let rows_ok = ctx.count_run_accepted(seg, r_u32 as usize, q.dedup, &mut examined, check)?;
-        if rows_ok > 0 {
-            mask.set(xi as u32);
-            accepted_rows += rows_ok;
+    let (mut mask, mut accepted_rows, held_bytes) = match membership_mask(
+        ctx,
+        b,
+        seg,
+        total_nodes,
+        deleted_in_graph,
+        base_bytes.saturating_add(mask_bytes),
+        &mut examined,
+        check,
+        admit,
+        fill,
+    )? {
+        Some(found) => found,
+        None => {
+            // Scan every frozen node's rows against the scope and the hashed deletions.
+            let base_bytes =
+                base_bytes.saturating_add(ctx.deleted.materialize(base_bytes, check, admit)?);
+            admit(base_bytes.saturating_add(mask_bytes))?;
+            let mut mask = NodeMask::new(total_nodes);
+            let mut accepted_rows = 0u64;
+            for (xi, &r_u32) in b.node_rows.iter().enumerate() {
+                let rows_ok =
+                    ctx.count_run_accepted(seg, r_u32 as usize, q.dedup, &mut examined, check)?;
+                if rows_ok > 0 {
+                    mask.set(xi as u32);
+                    accepted_rows += rows_ok;
+                }
+            }
+            (mask, accepted_rows, 0)
         }
-    }
+    };
+    let mask_bytes = mask_bytes.saturating_add(held_bytes);
     let base_id = live.base();
     for j in 0..live.nodes() {
         let x = base_id + j as u32;
@@ -1430,11 +1468,294 @@ fn plan_ann(
     }))
 }
 
+/// Searches whose expected row reads per deletion fall below this probe the delta for
+/// each row they read instead of hashing every deletion of the predicate first. A probe
+/// descends the delta's tree, so it costs several hash lookups, and a search of `ef`
+/// visits at most about `2 * m * ef` nodes per round.
+const PROBE_READS_PER_NODE: usize = 2;
+
+/// The snapshot's deleted quads of one predicate.
+///
+/// A path that reads many base rows (an exact scan, the candidate rows of bound
+/// subjects, a mask built by scanning every node) hashes them once with
+/// [`Tombstones::materialize`]. An HNSW search reads only the rows of the nodes it
+/// visits and of the deleted pairs, so when the predicate has many more deletions than
+/// that it probes the delta directly and never builds the set.
+struct Tombstones<'a> {
+    del: &'a KeySet,
+    pred: u64,
+    /// the predicate's deleted quads (the delta's keys are unique)
+    count: usize,
+    set: OnceLock<FxHashSet<[u64; 3]>>,
+}
+
+impl<'a> Tombstones<'a> {
+    fn new(del: &'a KeySet, pred: u64, count: usize) -> Self {
+        Tombstones {
+            del,
+            pred,
+            count,
+            set: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, k: &[u64; 3]) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        match self.set.get() {
+            Some(set) => set.contains(k),
+            None => self.del.contains(&[self.pred, k[0], k[1], k[2]]),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn materialized(&self) -> bool {
+        self.count == 0 || self.set.get().is_some()
+    }
+
+    /// Bytes of the hash set (0 while the delta is probed).
+    fn bytes(&self) -> u64 {
+        self.set.get().map_or(0, |s| {
+            table_bytes(s.capacity(), size_of::<[u64; 3]>()) as u64
+        })
+    }
+
+    /// Whether an HNSW search of `b` should probe rather than hash the deletions: it
+    /// reads far fewer rows than there are deletions. Subject-bound searches read every
+    /// row of their subjects and always hash.
+    fn should_probe(&self, b: &Built, q: &Search<'_>, h: super::config::HnswConfig) -> bool {
+        if self.count == 0 || q.subjects.is_some() {
+            return false;
+        }
+        let m = b.graph.as_ref().map_or(16, |g| g.m.max(1));
+        let ef = q.mode.ef.unwrap_or(h.ef_search).max(q.k);
+        self.count
+            > ef.saturating_mul(m)
+                .saturating_mul(2 * PROBE_READS_PER_NODE)
+    }
+
+    /// Hash the deletions (once), admitting `base` plus the set before and after it is
+    /// built. Returns the bytes this call added (0 when they were already hashed, or
+    /// there are none).
+    fn materialize(
+        &self,
+        base: u64,
+        check: &dyn Fn() -> Result<()>,
+        admit: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<u64> {
+        if self.materialized() {
+            return Ok(0);
+        }
+        let est = table_bytes(table_capacity(self.count), size_of::<[u64; 3]>()) as u64;
+        admit(base.saturating_add(est))?;
+        let mut set: FxHashSet<[u64; 3]> = FxHashSet::default();
+        set.reserve(self.count);
+        let lo = [self.pred, 0, 0, 0];
+        let hi = [self.pred, u64::MAX, u64::MAX, u64::MAX];
+        for (i, k) in self.del.range(lo..=hi).enumerate() {
+            if i.is_multiple_of(4096) {
+                check()?;
+            }
+            set.insert([k[1], k[2], k[3]]);
+        }
+        let bytes = table_bytes(set.capacity(), size_of::<[u64; 3]>()) as u64;
+        admit(base.saturating_add(bytes))?;
+        let _ = self.set.set(set);
+        Ok(bytes)
+    }
+
+    /// Deleted quads in a graph `graph` accepts.
+    fn count_in_graph(
+        &self,
+        graph: &dyn Fn(u64) -> bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        if self.count == 0 {
+            return Ok(0);
+        }
+        let lo = [self.pred, 0, 0, 0];
+        let hi = [self.pred, u64::MAX, u64::MAX, u64::MAX];
+        let mut n = 0u64;
+        for (i, k) in self.del.range(lo..=hi).enumerate() {
+            if i & 4095 == 4095 {
+                check()?;
+            }
+            if graph(k[3]) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// Snapshots with more than one deletion in an accepted graph per this many frozen
+/// nodes build a graph-filter mask by scanning every node: applying one deletion to a
+/// cached membership searches the node map and rereads the node's rows.
+const MEMBERSHIP_DELETE_RATIO: usize = 16;
+
+/// The frozen node of pair `(s, o)`: the segment is in PSO order, so the first rows of
+/// the nodes are ordered by pair.
+fn frozen_node_of(seg: &Segment, node_rows: &[u32], s: u64, o: u64) -> Option<u32> {
+    let pair = |r: u32| {
+        let [rs, ro, _] = seg.ids[r as usize];
+        (rs, ro)
+    };
+    let i = node_rows.partition_point(|&r| pair(r) < (s, o));
+    (i < node_rows.len() && pair(node_rows[i]) == (s, o)).then_some(i as u32)
+}
+
+/// The graph-filter mask of an HNSW search from the build's cached frozen-node
+/// membership for the search's graph scope, built and handed back through `fill` (for
+/// the caller to keep once it releases the live layer) when the scope is not cached.
+///
+/// The cached membership ignores deletions, so it holds for every snapshot of the
+/// generation. On a copy of it, the search clears each frozen node whose accepted rows
+/// its own snapshot deleted, rereading the rows of the deleted pairs only: a node stands
+/// for its pair's rows in every graph and stays accepted while any accepted row of it
+/// survives. Live nodes are added by the caller. Returns the mask, the accepted rows
+/// (nodes when deduplicating) and the bytes of a membership built here, or `None` when
+/// the scope cannot be cached, the snapshot has too many deletions, or the query budget
+/// refuses a new membership: the caller then scans every node.
+#[allow(clippy::too_many_arguments)]
+fn membership_mask(
+    ctx: &Ctx<'_>,
+    b: &Built,
+    seg: &Segment,
+    total_nodes: usize,
+    deleted_in_graph: u64,
+    base_bytes: u64,
+    examined: &mut usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+    admit: &mut dyn FnMut(u64) -> Result<()>,
+    fill: &mut Option<Arc<FrozenMembership>>,
+) -> Result<Option<(NodeMask, u64, u64)>> {
+    let q = ctx.q;
+    let frozen_nodes = b.graph.as_ref().map_or(0, |g| g.nodes);
+    if frozen_nodes == 0
+        || b.node_rows.len() != frozen_nodes
+        || b.graph_rows.len() > MAX_MEMBERSHIP_GRAPHS
+        || (deleted_in_graph as usize).saturating_mul(MEMBERSHIP_DELETE_RATIO) > frozen_nodes
+    {
+        return Ok(None);
+    }
+    let words = b.graph_rows.len().div_ceil(64);
+    let scope_bytes = (words as u64).saturating_mul(size_of::<u64>() as u64);
+    admit(base_bytes.saturating_add(scope_bytes))?;
+    let mut scope = vec![0u64; words];
+    for (i, &(gid, _)) in b.graph_rows.iter().enumerate() {
+        if *examined & 4095 == 4095 {
+            check()?;
+        }
+        *examined += 1;
+        if (q.graph)(gid) {
+            scope[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+    let poll = |examined: &mut usize| -> Result<()> {
+        if *examined & 4095 == 4095 {
+            check()?;
+        }
+        *examined += 1;
+        Ok(())
+    };
+    let (frozen, held) = match b.membership.get(&scope) {
+        Some(m) => (m, 0),
+        None => {
+            let frozen_bytes = NodeMask::bytes_for(frozen_nodes)
+                .unwrap_or(u64::MAX)
+                .saturating_add(scope_bytes)
+                .saturating_add(size_of::<FrozenMembership>() as u64);
+            match admit(base_bytes.saturating_add(frozen_bytes)) {
+                Ok(()) => {}
+                Err(Error::BudgetExceeded(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            let mut mask = NodeMask::new(frozen_nodes);
+            let mut rows = 0u64;
+            for (xi, &r) in b.node_rows.iter().enumerate() {
+                let [s, o, _] = seg.ids[r as usize];
+                let mut i = r as usize;
+                let mut n = 0u64;
+                while i < seg.rows() && seg.ids[i][0] == s && seg.ids[i][1] == o {
+                    poll(examined)?;
+                    if (q.graph)(seg.ids[i][2]) {
+                        n += 1;
+                    }
+                    i += 1;
+                }
+                if n > 0 {
+                    mask.set(xi as u32);
+                    rows += n;
+                }
+            }
+            b.membership.note_build();
+            let m = Arc::new(FrozenMembership {
+                scope: scope.into_boxed_slice(),
+                mask,
+                rows,
+            });
+            let held = m.bytes();
+            *fill = Some(m.clone());
+            (m, held)
+        }
+    };
+    let mut mask = NodeMask::with_prefix(total_nodes, &frozen.mask);
+    let mut accepted = if q.dedup {
+        frozen.mask.count() as u64
+    } else {
+        frozen.rows
+    };
+    if !ctx.deleted.is_empty() {
+        let lo = [q.pred, 0, 0, 0];
+        let hi = [q.pred, u64::MAX, u64::MAX, u64::MAX];
+        let mut prev: Option<(u64, u64)> = None;
+        for k in ctx.deleted.del.range(lo..=hi) {
+            poll(examined)?;
+            let pair = (k[1], k[2]);
+            // Deletions in excluded graphs leave a node's accepted rows as they are.
+            if prev == Some(pair) || !(q.graph)(k[3]) {
+                continue;
+            }
+            prev = Some(pair);
+            let Some(x) = frozen_node_of(seg, &b.node_rows, pair.0, pair.1) else {
+                continue;
+            };
+            if !frozen.mask.get(x) {
+                continue;
+            }
+            let r = b.node_rows[x as usize] as usize;
+            let mut before = 0u64;
+            let mut i = r;
+            while i < seg.rows() && seg.ids[i][0] == pair.0 && seg.ids[i][1] == pair.1 {
+                poll(examined)?;
+                if (q.graph)(seg.ids[i][2]) {
+                    before += 1;
+                    if q.dedup {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            let after = ctx.count_run_accepted(seg, r, q.dedup, examined, check)?;
+            accepted = accepted.saturating_sub(before).saturating_add(after);
+            if after == 0 {
+                mask.unset(x);
+            }
+        }
+    }
+    Ok(Some((mask, accepted, held)))
+}
+
 struct Ctx<'a> {
     snap: &'a Snapshot,
     q: &'a Search<'a>,
     qnorm: f32,
-    deleted: &'a FxHashSet<[u64; 3]>,
+    deleted: &'a Tombstones<'a>,
 }
 
 impl Ctx<'_> {
@@ -3963,7 +4284,8 @@ mod tests {
             subjects: None,
             mode: SearchMode::default(),
         };
-        let empty_deleted = FxHashSet::default();
+        let empty_del = KeySet::new();
+        let empty_deleted = Tombstones::new(&empty_del, q_retained.pred, 0);
         let ctx_retained = Ctx {
             snap: &retained_snap,
             q: &q_retained,
@@ -3978,12 +4300,12 @@ mod tests {
             &live2,
             built2.config.hnsw.unwrap(),
             0,
-            0,
             &|| {
                 empty_live_polls.fetch_add(1, Ordering::Relaxed);
                 Err(Error::Cancelled)
             },
             &mut |_| Ok(()),
+            &mut None,
         );
         assert!(matches!(err, Err(Error::Cancelled)));
         assert_eq!(empty_live_polls.load(Ordering::Relaxed), 1);
@@ -6086,6 +6408,653 @@ mod tests {
         assert_eq!(
             mixed_peak, tight_limit,
             "hidden dimensions must not add any bytes to mismatch dimension scratch"
+        );
+    }
+
+    /// Graph-filter fixture for cached frozen-node membership: node `i` (subject
+    /// `urn:m:{i}`) has a row in `urn:g:{i % 4}`, every tenth node a second row of the same
+    /// pair in `urn:g:dup`, and nodes 1 to 3 a third row in the sparse `urn:g:rare`.
+    struct MemberFixture {
+        store: Store,
+        pred: u64,
+        lits: Vec<String>,
+        vecs: Vec<Vec<f32>>,
+    }
+
+    fn member_quad(subject: &str, lit: &str, g: &str) -> String {
+        format!("<{subject}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <{g}> .\n")
+    }
+
+    fn member_fixture(n: usize, m: usize, ef: usize, seed: u64) -> MemberFixture {
+        let dim = 8;
+        let vecs: Vec<Vec<f32>> = clustered_vecs(n, dim, 10, seed)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
+        let lits: Vec<String> = vecs.iter().map(|v| crate::vector::canonical(v)).collect();
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        store.pause_vector_catch_up(true);
+        let mut nq = String::new();
+        for (i, lit) in lits.iter().enumerate() {
+            let s = format!("urn:m:{i:05}");
+            nq.push_str(&member_quad(&s, lit, &format!("urn:g:{}", i % 4)));
+            if i % 10 == 0 {
+                nq.push_str(&member_quad(&s, lit, "urn:g:dup"));
+            }
+            if (1..=3).contains(&i) {
+                nq.push_str(&member_quad(&s, lit, "urn:g:rare"));
+            }
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store.compact().unwrap();
+        let cfg = crate::vector::VectorIndexConfig {
+            hnsw: Some(crate::vector::HnswConfig {
+                m,
+                ef_construction: ef.max(32),
+                ef_search: ef,
+            }),
+            exact_threshold: 0,
+            metric: Metric::Cosine,
+            ..crate::vector::VectorIndexConfig::new("urn:emb", dim)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+        let pred = store.snapshot().lookup_iri("urn:emb").unwrap().0;
+        MemberFixture {
+            store,
+            pred,
+            lits,
+            vecs,
+        }
+    }
+
+    fn member_update(store: &Store, op: &str, quads: &[(usize, &str, &str)]) {
+        let mut u = format!("{op} DATA {{\n");
+        for (i, lit, g) in quads {
+            u.push_str(&format!(
+                "GRAPH <{g}> {{ <urn:m:{i:05}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> }}\n"
+            ));
+        }
+        u.push('}');
+        crate::sparql::update::update(store, &u, &crate::sparql::QueryOptions::default()).unwrap();
+    }
+
+    fn graph_ids(snap: &Snapshot, names: &[&str]) -> Vec<u64> {
+        names
+            .iter()
+            .map(|n| snap.lookup_iri(n).unwrap().0)
+            .collect()
+    }
+
+    /// Nodes and accepted rows of the mask built the way `plan_ann` did before frozen
+    /// membership was cached: every frozen node's rows against the scope and the hashed
+    /// deletions, then every live node's delta rows.
+    fn direct_mask(
+        snap: &Snapshot,
+        b: &Built,
+        live: &LiveState,
+        q: &Search<'_>,
+    ) -> (Vec<u32>, u64) {
+        let pi = Perm::Pso.index();
+        let lo = [q.pred, 0, 0, 0];
+        let hi = [q.pred, u64::MAX, u64::MAX, u64::MAX];
+        let del = &snap.delta.del[pi];
+        let tomb = Tombstones::new(del, q.pred, del.count_between(&lo, &hi));
+        tomb.materialize(0, &|| Ok(()), &mut |_| Ok(())).unwrap();
+        let ctx = Ctx {
+            snap,
+            q,
+            qnorm: norm(q.query),
+            deleted: &tomb,
+        };
+        let mut nodes = Vec::new();
+        let mut rows = 0u64;
+        let mut ex = 0usize;
+        for (xi, &r) in b.node_rows.iter().enumerate() {
+            let n = ctx
+                .count_run_accepted(&b.segment, r as usize, q.dedup, &mut ex, &|| Ok(()))
+                .unwrap();
+            if n > 0 {
+                nodes.push(xi as u32);
+                rows += n;
+            }
+        }
+        for j in 0..live.nodes() {
+            let x = live.base() + j as u32;
+            let n = ctx
+                .count_live_accepted(live, x, q.dedup, &mut ex, &|| Ok(()))
+                .unwrap();
+            if n > 0 {
+                nodes.push(x);
+                rows += n;
+            }
+        }
+        (nodes, rows)
+    }
+
+    type PlannedMask = std::result::Result<Option<(Vec<u32>, u64)>, Option<&'static str>>;
+
+    /// `plan_ann` on `snap` with the deletions probed (as an HNSW search with many
+    /// deletions does), its mask as node list and accepted rows, the membership it built
+    /// for the cache, and the direct oracle.
+    fn plan_vs_direct(
+        snap: &Snapshot,
+        b: &Built,
+        q: &Search<'_>,
+        admit: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> (PlannedMask, Option<Arc<FrozenMembership>>, (Vec<u32>, u64)) {
+        let pi = Perm::Pso.index();
+        let lo = [q.pred, 0, 0, 0];
+        let hi = [q.pred, u64::MAX, u64::MAX, u64::MAX];
+        let del = &snap.delta.del[pi];
+        let tomb = Tombstones::new(del, q.pred, del.count_between(&lo, &hi));
+        let ctx = Ctx {
+            snap,
+            q,
+            qnorm: norm(q.query),
+            deleted: &tomb,
+        };
+        let live = b.live.read();
+        let total = b.graph.as_ref().unwrap().nodes + live.nodes();
+        let mut fill = None;
+        let planned = plan_ann(
+            &ctx,
+            b,
+            &b.segment,
+            &live,
+            b.config.hnsw.unwrap(),
+            0,
+            &|| Ok(()),
+            admit,
+            &mut fill,
+        )
+        .unwrap();
+        let got = planned.map(|p| {
+            p.mask.map(|m| {
+                let nodes: Vec<u32> = (0..total as u32).filter(|&x| m.get(x)).collect();
+                assert_eq!(nodes.len(), m.count(), "mask count matches its bits");
+                (nodes, p.accepted_rows)
+            })
+        });
+        let direct = direct_mask(snap, b, &live, q);
+        (got, fill, direct)
+    }
+
+    fn member_search<'a>(
+        pred: u64,
+        query: &'a [f32],
+        graph: &'a (dyn Fn(u64) -> bool + Sync),
+        dedup: bool,
+        distinct_subject: bool,
+        exact: bool,
+    ) -> Search<'a> {
+        Search {
+            pred,
+            query,
+            k: 10,
+            metric: Metric::Cosine,
+            graph,
+            dedup,
+            distinct_subject,
+            subjects: None,
+            mode: SearchMode { exact, ef: None },
+        }
+    }
+
+    /// Cached frozen membership is built once per graph scope and reused by distinct
+    /// query vectors, by older pinned snapshots and by later snapshots, whose deletions
+    /// (including one of two rows of a pair in two accepted graphs), re-insertions and
+    /// live nodes are applied on top; every mask matches the direct scan exactly.
+    #[test]
+    fn membership_cache_reuses_scope_across_queries_snapshots_and_deltas() {
+        let fx = member_fixture(2_000, 8, 32, 77);
+        let pred = fx.pred;
+        let snap0 = fx.store.snapshot();
+        let gv = &snap0.generation.vectors;
+        let b = gv.built("emb").unwrap();
+        let gs = graph_ids(
+            &snap0,
+            &[
+                "urn:g:0",
+                "urn:g:1",
+                "urn:g:2",
+                "urn:g:3",
+                "urn:g:dup",
+                "urn:g:rare",
+            ],
+        );
+        let (g0, g1, g2, gdup, grare) = (gs[0], gs[1], gs[2], gs[4], gs[5]);
+        let scope = move |g: u64| g == g0 || g == g1 || g == gdup;
+        let query: Vec<f32> = fx.vecs[0].clone();
+        let mut ok = |_| Ok(());
+
+        // First plan of the scope builds the membership; the next reuses it.
+        let q = member_search(pred, &query, &scope, false, false, false);
+        let (got, fill, direct) = plan_vs_direct(&snap0, &b, &q, &mut ok);
+        assert_eq!(got, Ok(Some(direct)));
+        let fill = fill.expect("an uncached scope builds membership");
+        assert!(gv.keep_membership(&b, fill, budget()));
+        let st = b.membership.stats();
+        assert_eq!((st.builds, st.hits, st.entries), (1, 0, 1));
+        assert!(st.bytes >= NodeMask::bytes_for(2_000).unwrap());
+        for dedup in [false, true] {
+            let q = member_search(pred, &fx.vecs[7], &scope, dedup, false, false);
+            let (got, fill, direct) = plan_vs_direct(&snap0, &b, &q, &mut ok);
+            assert!(fill.is_none(), "a cached scope builds nothing");
+            assert_eq!(got, Ok(Some(direct)));
+        }
+        assert_eq!(b.membership.stats().hits, 2);
+
+        // Deletions: node 4's only row (cleared), node 10's accepted duplicate row while
+        // its other row is excluded (cleared), node 20's duplicate row while its g:0 row
+        // stays (kept, one row fewer), both rows of node 40 (cleared) and node 6's row in
+        // an excluded graph (no change).
+        let l = &fx.lits;
+        member_update(
+            &fx.store,
+            "DELETE",
+            &[
+                (4, &l[4], "urn:g:0"),
+                (10, &l[10], "urn:g:dup"),
+                (20, &l[20], "urn:g:dup"),
+                (40, &l[40], "urn:g:0"),
+                (40, &l[40], "urn:g:dup"),
+                (6, &l[6], "urn:g:2"),
+            ],
+        );
+        let snap1 = fx.store.snapshot();
+        for dedup in [false, true] {
+            let q = member_search(pred, &fx.vecs[11], &scope, dedup, false, false);
+            let (got, fill, direct) = plan_vs_direct(&snap1, &b, &q, &mut ok);
+            assert!(fill.is_none());
+            let (nodes, rows) = got.unwrap().unwrap();
+            assert_eq!((&nodes, rows), (&direct.0, direct.1), "dedup {dedup}");
+            let node_of = |i: usize| {
+                let s = snap1.lookup_iri(&format!("urn:m:{i:05}")).unwrap().0;
+                let r = b.segment.subject_rows(s).start as u32;
+                b.node_rows.iter().position(|&x| x == r).unwrap() as u32
+            };
+            for gone in [4, 10, 40] {
+                assert!(nodes.binary_search(&node_of(gone)).is_err(), "node {gone}");
+            }
+            for kept in [20, 0, 1] {
+                assert!(nodes.binary_search(&node_of(kept)).is_ok(), "node {kept}");
+            }
+        }
+        // The pinned older snapshot reuses the same membership without the deletions.
+        let q = member_search(pred, &fx.vecs[12], &scope, false, false, false);
+        let (got, fill, direct) = plan_vs_direct(&snap0, &b, &q, &mut ok);
+        assert!(fill.is_none());
+        assert_eq!(got, Ok(Some(direct)));
+
+        // Controls before any live node: an all-graph search needs no mask, and a sparse
+        // scope is routed to the exact scan before any mask, so neither touches the cache.
+        let st = b.membership.stats();
+        let all = |_: u64| true;
+        let rare = move |g: u64| g == grare;
+        for (graph, method) in [
+            (&all as &(dyn Fn(u64) -> bool + Sync), "hnsw"),
+            (&rare, "exact"),
+        ] {
+            let (_, info) = search(
+                &snap1,
+                &member_search(pred, &fx.vecs[30], graph, false, false, false),
+                &|| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(info.method, method, "{info:?}");
+        }
+        let st2 = b.membership.stats();
+        assert_eq!((st2.builds, st2.hits), (st.builds, st.hits));
+
+        // Re-insert node 4's row, move node 10's vector into accepted g:1, and add new
+        // pairs in accepted and excluded graphs; live nodes come from catch-up.
+        member_update(
+            &fx.store,
+            "INSERT",
+            &[(4, &l[4], "urn:g:0"), (10, &l[10], "urn:g:1")],
+        );
+        let mut nq = String::new();
+        for j in 0..120usize {
+            let v: Vec<f32> = fx.vecs[j]
+                .iter()
+                .map(|x| x + 0.01 * (j as f32 + 1.0))
+                .collect();
+            let lit = crate::vector::canonical(&v);
+            let g = if j % 2 == 0 { "urn:g:1" } else { "urn:g:3" };
+            nq.push_str(&member_quad(&format!("urn:new:{j:04}"), &lit, g));
+        }
+        fx.store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        let snap2 = fx.store.snapshot();
+        let q = member_search(pred, &fx.vecs[13], &scope, false, false, false);
+        let (got, _, direct) = plan_vs_direct(&snap2, &b, &q, &mut ok);
+        assert_eq!(got, Ok(Some(direct)));
+        crate::vector::live::catch_up(&snap2, &b, &|| false);
+        assert!(b.live.read().nodes() >= 120);
+        for dedup in [false, true] {
+            let q = member_search(pred, &fx.vecs[14], &scope, dedup, false, false);
+            let (got, fill, direct) = plan_vs_direct(&snap2, &b, &q, &mut ok);
+            assert!(fill.is_none());
+            assert_eq!(got, Ok(Some(direct)), "dedup {dedup}");
+        }
+        // Older snapshots ignore live nodes their delta lacks.
+        let q = member_search(pred, &fx.vecs[15], &scope, false, false, false);
+        let (got, _, direct) = plan_vs_direct(&snap1, &b, &q, &mut ok);
+        assert_eq!(got, Ok(Some(direct)));
+        assert_eq!(b.membership.stats().builds, 1, "one scope, one build");
+
+        // Distinct query vectors through the full search: exact parity of the filter,
+        // no deleted or excluded rows, recall against the exact oracle, and one build.
+        let hits_before = b.membership.stats().hits;
+        let mut recall = 0.0;
+        let queries = 12;
+        for qi in 0..queries {
+            let qv: Vec<f32> = fx.vecs[100 + qi].iter().map(|x| x * 0.9 + 0.05).collect();
+            for (dedup, distinct) in [(false, false), (true, false), (false, true)] {
+                let (got, info) = search(
+                    &snap2,
+                    &member_search(pred, &qv, &scope, dedup, distinct, false),
+                    &|| Ok(()),
+                )
+                .unwrap();
+                assert_eq!(info.method, "hnsw", "{info:?}");
+                assert_eq!(got.len(), 10);
+                for h in &got {
+                    assert!(scope(h.g));
+                    assert!(
+                        !snap2.delta.del[Perm::Pso.index()].contains(&[pred, h.s, h.o, h.g]),
+                        "a deleted row is never returned"
+                    );
+                }
+                if distinct {
+                    let mut ss: Vec<u64> = got.iter().map(|h| h.s).collect();
+                    ss.sort_unstable();
+                    ss.dedup();
+                    assert_eq!(ss.len(), got.len(), "distinct subjects");
+                }
+                let (exact, _) = search(
+                    &snap2,
+                    &member_search(pred, &qv, &scope, dedup, distinct, true),
+                    &|| Ok(()),
+                )
+                .unwrap();
+                recall += hit_recall(&got, &exact);
+            }
+        }
+        let recall = recall / (queries * 3) as f64;
+        assert!(recall >= 0.9, "filtered recall@10 = {recall:.3}");
+        let st = b.membership.stats();
+        assert_eq!(st.builds, 1);
+        assert_eq!(st.hits - hits_before, (queries * 3) as u64);
+
+        // After catch-up the live nodes lift the sparse scope's safe upper bound, so the
+        // planner confirms it with a mask (built once, then reused) before routing it to
+        // the exact scan.
+        let rare = move |g: u64| g == grare;
+        for qi in 0..2 {
+            let (got, info) = search(
+                &snap2,
+                &member_search(pred, &fx.vecs[30 + qi], &rare, false, false, false),
+                &|| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(info.method, "exact", "{info:?}");
+            assert!(got.iter().all(|h| h.g == grare));
+        }
+        let st2 = b.membership.stats();
+        assert!(st2.builds <= st.builds + 1, "{st2:?}");
+        assert_eq!(st2.entries, 2);
+        let _ = g2;
+    }
+
+    /// Budgets: a query budget that refuses the membership falls back to the direct scan
+    /// with the same mask; the generation budget refuses or keeps an entry; growth that
+    /// needs the room drops it; and scopes beyond the cap evict the least recently used.
+    #[test]
+    fn membership_cache_respects_query_and_generation_budgets() {
+        let fx = member_fixture(1_200, 6, 24, 91);
+        let pred = fx.pred;
+        let snap = fx.store.snapshot();
+        let gv = &snap.generation.vectors;
+        let b = gv.built("emb").unwrap();
+        let gs = graph_ids(
+            &snap,
+            &["urn:g:0", "urn:g:1", "urn:g:2", "urn:g:3", "urn:g:dup"],
+        );
+        let (g0, g1) = (gs[0], gs[1]);
+        let scope = move |g: u64| g == g0 || g == g1;
+        let mask_bytes = NodeMask::bytes_for(1_200).unwrap();
+
+        // The query budget admits the mask and the scope key but not a frozen mask.
+        let q = member_search(pred, &fx.vecs[0], &scope, false, false, false);
+        let mut peak = 0u64;
+        let limit = mask_bytes + 16;
+        let (got, fill, direct) = plan_vs_direct(&snap, &b, &q, &mut |bytes| {
+            if bytes > limit {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit,
+                    requested: bytes,
+                }));
+            }
+            peak = peak.max(bytes);
+            Ok(())
+        });
+        assert!(fill.is_none(), "a refused membership is not built");
+        assert_eq!(got, Ok(Some(direct)));
+        assert!(peak <= limit);
+        assert_eq!(b.membership.stats().builds, 0);
+
+        // Deletions do not change what the cache holds.
+        let l = &fx.lits;
+        member_update(&fx.store, "DELETE", &[(8, &l[8], "urn:g:0")]);
+        let snap = fx.store.snapshot();
+
+        // The generation budget refuses an entry with no room and keeps one with room.
+        let (got, fill, direct) = plan_vs_direct(&snap, &b, &q, &mut |_| Ok(()));
+        assert_eq!(got, Ok(Some(direct)));
+        let m = fill.unwrap();
+        let need = m.bytes();
+        let used = gv.used_bytes();
+        assert!(!gv.keep_membership(&b, m.clone(), used + need - 1));
+        let st = b.membership.stats();
+        assert_eq!((st.refused, st.entries, st.bytes), (1, 0, 0));
+        assert!(gv.keep_membership(&b, m, used + need));
+        assert_eq!(b.membership.stats().bytes, need);
+        assert_eq!(gv.used_bytes(), used + need);
+        let (got, fill, direct) = plan_vs_direct(&snap, &b, &q, &mut |_| Ok(()));
+        assert!(fill.is_none());
+        assert_eq!(got, Ok(Some(direct)));
+
+        // Live-layer growth that needs the room drops cached membership.
+        let r = gv.reserve_live_growth(used + need, need, |room| room);
+        assert_eq!(b.membership.stats().bytes, 0);
+        assert_eq!(
+            gv.used_bytes(),
+            used + need,
+            "the room went to the reservation"
+        );
+        drop(r);
+        assert_eq!(gv.used_bytes(), used);
+
+        // More scopes than the cap: the least recently used is dropped.
+        let plan_scope = |ex: u64| {
+            let sc = move |g: u64| g != ex;
+            let q = member_search(pred, &fx.vecs[3], &sc, false, false, false);
+            let (got, fill, direct) = plan_vs_direct(&snap, &b, &q, &mut |_| Ok(()));
+            assert_eq!(got, Ok(Some(direct)));
+            fill
+        };
+        for &ex in &gs {
+            let fill = plan_scope(ex).expect("a new scope");
+            assert!(gv.keep_membership(&b, fill, budget()));
+        }
+        assert_eq!(
+            b.membership.stats().entries,
+            crate::vector::index::MAX_MEMBERSHIP_SCOPES
+        );
+        assert!(plan_scope(gs[0]).is_some(), "the oldest scope was dropped");
+        assert!(plan_scope(gs[4]).is_none(), "the newest scope is kept");
+    }
+
+    /// Searches racing a catch-up of the live layer and each other: each sees only its
+    /// own snapshot's rows, keeps cached membership under the budget lock without
+    /// deadlocking against growth reservations, and the final mask matches the direct
+    /// scan.
+    #[test]
+    fn membership_cache_with_concurrent_catch_up() {
+        let fx = member_fixture(1_500, 8, 32, 123);
+        let pred = fx.pred;
+        let l = &fx.lits;
+        member_update(
+            &fx.store,
+            "DELETE",
+            &[
+                (0, &l[0], "urn:g:0"),
+                (1, &l[1], "urn:g:1"),
+                (20, &l[20], "urn:g:dup"),
+            ],
+        );
+        let mut nq = String::new();
+        for j in 0..1_200usize {
+            let v: Vec<f32> = fx.vecs[j]
+                .iter()
+                .map(|x| x - 0.02 * (j % 7) as f32)
+                .collect();
+            let g = format!("urn:g:{}", j % 4);
+            nq.push_str(&member_quad(
+                &format!("urn:new:{j:04}"),
+                &crate::vector::canonical(&v),
+                &g,
+            ));
+        }
+        fx.store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        let snap = fx.store.snapshot();
+        let b = snap.generation.vectors.built("emb").unwrap();
+        let gs = graph_ids(&snap, &["urn:g:0", "urn:g:1", "urn:g:dup"]);
+        let scope = move |g: u64| gs.contains(&g);
+        let del = &snap.delta.del[Perm::Pso.index()];
+        std::thread::scope(|ts| {
+            ts.spawn(|| crate::vector::live::catch_up(&snap, &b, &|| false));
+            for t in 0..3usize {
+                let (snap, vecs, scope) = (&snap, &fx.vecs, &scope);
+                ts.spawn(move || {
+                    for qi in 0..15usize {
+                        let qv: Vec<f32> = vecs[200 + t * 50 + qi]
+                            .iter()
+                            .map(|x| x + 0.003 * t as f32)
+                            .collect();
+                        let (got, info) = search(
+                            snap,
+                            &member_search(pred, &qv, scope, qi % 2 == 0, false, false),
+                            &|| Ok(()),
+                        )
+                        .unwrap();
+                        assert_eq!(info.method, "hnsw", "{info:?}");
+                        assert_eq!(got.len(), 10);
+                        for h in &got {
+                            assert!(scope(h.g));
+                            assert!(!del.contains(&[pred, h.s, h.o, h.g]));
+                        }
+                    }
+                });
+            }
+        });
+        assert!(b.live.read().nodes() >= 1_200);
+        let st = b.membership.stats();
+        assert!(
+            st.entries == 1 && st.builds >= 1 && st.builds + st.hits >= 45,
+            "{st:?}"
+        );
+        let q = member_search(pred, &fx.vecs[5], &scope, false, false, false);
+        let (got, _, direct) = plan_vs_direct(&snap, &b, &q, &mut |_| Ok(()));
+        assert_eq!(got, Ok(Some(direct)));
+    }
+
+    /// An HNSW search of a predicate with many more deletions than it reads rows probes
+    /// the delta and never admits a hashed deletion set; its results exclude every
+    /// deleted row and keep their recall, and the exact fallback still hashes them.
+    #[test]
+    fn hnsw_search_probes_many_deletions_without_hashing_them() {
+        let fx = member_fixture(2_400, 4, 16, 2718);
+        let pred = fx.pred;
+        let l = &fx.lits;
+        // 600 deletions: more than `2 * PROBE_READS_PER_NODE * m * ef` (256), and fewer
+        // than half the nodes, so an all-graph search stays on the unmasked graph.
+        let dels: Vec<(usize, &str, String)> = (0..600usize)
+            .map(|i| {
+                (
+                    i * 4 + 1,
+                    l[i * 4 + 1].as_str(),
+                    format!("urn:g:{}", (i * 4 + 1) % 4),
+                )
+            })
+            .collect();
+        let refs: Vec<(usize, &str, &str)> = dels
+            .iter()
+            .map(|(i, lit, g)| (*i, *lit, g.as_str()))
+            .collect();
+        member_update(&fx.store, "DELETE", &refs);
+        let snap = fx.store.snapshot();
+        let del = &snap.delta.del[Perm::Pso.index()];
+        assert_eq!(
+            del.count_between(&[pred, 0, 0, 0], &[pred, u64::MAX, u64::MAX, u64::MAX]),
+            600
+        );
+        let set_bytes = table_bytes(table_capacity(600), size_of::<[u64; 3]>()) as u64;
+        let all = |_: u64| true;
+        let mut recall = 0.0;
+        for qi in 0..10usize {
+            let qv: Vec<f32> = fx.vecs[1_000 + qi].iter().map(|x| x + 0.01).collect();
+            let mut peak = 0u64;
+            let (got, info) = search_with_admit(
+                &snap,
+                &member_search(pred, &qv, &all, false, false, false),
+                &|| Ok(()),
+                &mut |bytes| {
+                    peak = peak.max(bytes);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(info.method, "hnsw", "{info:?}");
+            assert_eq!(info.deleted, 600);
+            assert!(
+                peak < set_bytes,
+                "peak {peak} admitted a hashed set of {set_bytes}"
+            );
+            for h in &got {
+                assert!(!del.contains(&[pred, h.s, h.o, h.g]));
+            }
+            let mut exact_peak = 0u64;
+            let (exact, einfo) = search_with_admit(
+                &snap,
+                &member_search(pred, &qv, &all, false, false, true),
+                &|| Ok(()),
+                &mut |bytes| {
+                    exact_peak = exact_peak.max(bytes);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(einfo.method, "exact");
+            assert!(
+                exact_peak >= set_bytes,
+                "the exact scan hashes the deletions"
+            );
+            recall += hit_recall(&got, &exact);
+        }
+        let recall = recall / 10.0;
+        assert!(
+            recall >= 0.9,
+            "recall@10 with probed deletions = {recall:.3}"
         );
     }
 }
