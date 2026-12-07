@@ -462,19 +462,42 @@ impl ShaclEngine {
         shapes: &Shapes,
         o: &WriteOptions,
     ) -> sparkles_core::Result<Option<State>> {
+        self.state_reusing(snap, shapes, o, None)
+    }
+
+    /// [`Self::state`], reusing the term mapping of `other`, the other state of the same
+    /// write under the same shapes, for the terms both snapshots have.
+    fn state_reusing(
+        &self,
+        snap: &Arc<Snapshot>,
+        shapes: &Shapes,
+        o: &WriteOptions,
+        other: Option<&State>,
+    ) -> sparkles_core::Result<Option<State>> {
         let Some(mut vo) = self.cfg.validate_options(snap) else {
             return Ok(None);
         };
         vo.cancel = o.cancel.clone();
         vo.cancellation = o.cancellation.clone();
         vo.deadline = o.deadline;
-        let (data, ids) = DataGraph::new(
-            snap.clone(),
-            vo.data_graph.as_deref(),
-            &vo.extra_graphs,
-            &vo.exclude_graphs,
-            shapes,
-        )
+        let (data, ids) = match other {
+            Some(other) => DataGraph::new_reusing(
+                snap.clone(),
+                vo.data_graph.as_deref(),
+                &vo.extra_graphs,
+                &vo.exclude_graphs,
+                shapes,
+                &other.data.snap,
+                &other.ids,
+            ),
+            None => DataGraph::new(
+                snap.clone(),
+                vo.data_graph.as_deref(),
+                &vo.extra_graphs,
+                &vo.exclude_graphs,
+                shapes,
+            ),
+        }
         .map_err(engine_error)?;
         Ok(Some(State {
             data,
@@ -605,7 +628,7 @@ impl ShaclEngine {
         let (shapes, model) = (&loaded.shapes, &loaded.model);
         let base = Arc::new(c.base.clone());
         let mut post = self.state(&c.view, shapes, c.opts)?;
-        let mut pre = self.state(&base, shapes, c.opts)?;
+        let mut pre = self.state_reusing(&base, shapes, c.opts, post.as_ref())?;
         let tuning = *self.tuning.read();
         let mut extra;
         let mut changes = changes;
