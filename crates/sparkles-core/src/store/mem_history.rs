@@ -5,25 +5,36 @@ use super::*;
 use crate::history::{At, HistoryGone, NamedSnapshot, Pin, Retention};
 
 impl Store {
-    /// Store the admitted pair before its data snapshot becomes visible. This is
-    /// primary memory history, not certification from a current settings digest.
+    /// Store the admitted pair of commit `seq` and show its `snapshot`. This is primary
+    /// memory history, not certification from a current settings digest.
     ///
     /// When [`remember_past`](Self::remember_past) has already trimmed history to
     /// `seq`, the configuration head is `seq` and the trim here does no work. When it
-    /// returned early, the trim releases the old head's binding unless a pin, branch
-    /// base or source hold keeps it.
-    pub(super) fn note_configuration(
+    /// returned early, the trim moves the configuration head here. The commit the
+    /// store showed keeps its binding until the swap, which runs under the history
+    /// lock: a pin deleted after the trim cannot drop the binding of the state that is
+    /// still live, and a source hold or evidence read that loads the live snapshot
+    /// under the lock sees either the old head while it is bound or the new one. The
+    /// replaced snapshot is dropped after the lock is released.
+    pub(super) fn publish_configured(
         &self,
         seq: u64,
         binding: crate::history::ConfigurationBinding,
+        snapshot: Arc<Snapshot>,
     ) {
-        if let Some(mem) = &self.mem_history {
-            let mut history = mem.lock();
-            if binding.configuration().is_some() {
-                history.configurations.insert(seq, binding);
-            }
-            history.trim_configurations(seq);
+        let Some(mem) = &self.mem_history else {
+            self.current.store(snapshot);
+            return;
+        };
+        let mut history = mem.lock();
+        if binding.configuration().is_some() {
+            history.configurations.insert(seq, binding);
         }
+        history.trim_configurations(seq);
+        let replaced = self.current.swap(snapshot);
+        history.show_head(seq);
+        drop(history);
+        drop(replaced);
     }
 
     /// The `410` of an in-memory store's commit that no pin or window keeps.
@@ -249,17 +260,7 @@ impl Store {
         let Some(mem) = &self.mem_history else {
             return Vec::new();
         };
-        let mut m = mem.lock();
-        let gone: Vec<String> = m
-            .pins
-            .iter()
-            .filter(|(_, (p, _))| p.expires_ms.is_some_and(|t| t <= now_ms))
-            .map(|(n, _)| n.clone())
-            .collect();
-        for n in &gone {
-            m.remove_pin(n);
-        }
-        gone
+        mem.lock().expire_pins(now_ms)
     }
 }
 

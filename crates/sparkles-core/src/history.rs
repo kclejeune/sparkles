@@ -1360,6 +1360,50 @@ pub(crate) struct MemHistory {
     pub configurations: BTreeMap<u64, ConfigurationBinding>,
     /// The head the configuration map was last trimmed against.
     config_head: u64,
+    /// The commit whose state the store shows. A publication trims history against
+    /// its new head before it swaps the snapshot, so the head it replaces stays an
+    /// owner until [`show_head`](Self::show_head) runs with the swap.
+    visible_head: u64,
+    /// Commits whose states forks in progress have captured, with the number of forks
+    /// that hold each. A fork holds the commit from its capture until its branch base
+    /// is installed, so the commit keeps its original binding meanwhile.
+    fork_holds: BTreeMap<u64, usize>,
+    /// The owner and window entries that trims and releases have inspected, so tests
+    /// can bound the work of an operation without timing it.
+    #[cfg(test)]
+    pub(crate) inspected: usize,
+}
+
+/// The commits a trim retires. They are collected only while bindings exist, and the
+/// first is kept inline, so a publication that evicts one state allocates nothing.
+struct Retired {
+    track: bool,
+    first: Option<u64>,
+    rest: Vec<u64>,
+}
+
+impl Retired {
+    fn new(track: bool) -> Self {
+        Self {
+            track,
+            first: None,
+            rest: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, seq: u64) {
+        if !self.track {
+            return;
+        }
+        match self.first {
+            None => self.first = Some(seq),
+            Some(_) => self.rest.push(seq),
+        }
+    }
+
+    fn commits(self) -> impl Iterator<Item = u64> {
+        self.first.into_iter().chain(self.rest)
+    }
 }
 
 impl MemHistory {
@@ -1371,6 +1415,53 @@ impl MemHistory {
         if old != head {
             self.release_configurations([old]);
         }
+    }
+
+    /// Record that the store now shows commit `head`, releasing the binding of the
+    /// commit it showed before unless something else keeps it. A publication calls
+    /// this under the history lock together with the snapshot swap, so a reader that
+    /// loads the live snapshot under that lock finds its commit bound.
+    pub(crate) fn show_head(&mut self, head: u64) {
+        let old = std::mem::replace(&mut self.visible_head, head);
+        if old != head {
+            self.release_configurations([old]);
+        }
+    }
+
+    /// Whether any owner keeps the state or the binding of `seq`: a pin, the
+    /// configuration head, the shown head or a kept state.
+    pub(crate) fn keeps(&self, seq: u64) -> bool {
+        self.owns_configuration(seq) || self.pins.values().any(|(pin, _)| pin.seq == seq)
+    }
+
+    /// Hold commit `seq` for a fork that captured its state, until
+    /// [`release_fork_base`](Self::release_fork_base).
+    pub(crate) fn hold_fork_base(&mut self, seq: u64) {
+        *self.fork_holds.entry(seq).or_default() += 1;
+    }
+
+    /// Release one fork's hold of commit `seq`, and its binding when nothing else
+    /// keeps it.
+    pub(crate) fn release_fork_base(&mut self, seq: u64) {
+        let std::collections::btree_map::Entry::Occupied(mut entry) = self.fork_holds.entry(seq)
+        else {
+            return;
+        };
+        *entry.get_mut() -= 1;
+        if *entry.get() == 0 {
+            entry.remove();
+            self.release_configurations([seq]);
+        }
+    }
+
+    #[inline]
+    fn count_inspected(&mut self, n: usize) {
+        #[cfg(test)]
+        {
+            self.inspected += n;
+        }
+        #[cfg(not(test))]
+        let _ = n;
     }
 
     /// Drop the bindings of `released` commits that no owner keeps any more. Callers
@@ -1389,10 +1480,15 @@ impl MemHistory {
         let mut pinned: Option<std::collections::HashSet<u64>> = None;
         let mut checked = 0usize;
         for seq in released {
+            self.count_inspected(1);
             if !self.configurations.contains_key(&seq) {
                 continue;
             }
             checked += 1;
+            if checked <= 8 {
+                // a linear scan below the threshold, the set's build at it
+                self.count_inspected(self.pins.len());
+            }
             if checked == 8 {
                 pinned = Some(self.pins.values().map(|(pin, _)| pin.seq).collect());
             }
@@ -1406,9 +1502,12 @@ impl MemHistory {
         }
     }
 
-    /// Whether the head or a kept state other than a pin owns the binding of `seq`.
+    /// Whether a head, a fork in progress or a kept state other than a pin owns the
+    /// binding of `seq`.
     fn owns_configuration(&self, seq: u64) -> bool {
         seq == self.config_head
+            || seq == self.visible_head
+            || self.fork_holds.contains_key(&seq)
             || self.branch_bases.contains_key(&seq)
             || self.held.contains_key(&seq)
             || self.replay_held.contains_key(&seq)
@@ -1420,6 +1519,25 @@ impl MemHistory {
         let removed = self.pins.remove(name)?;
         self.release_configurations([removed.0.seq]);
         Some(removed)
+    }
+
+    /// Remove the pins that have expired at `now_ms` and return their names. The pins
+    /// go first and their commits are released together, so many pins that expire at
+    /// once cost one scan of the pins that remain instead of one scan each.
+    pub(crate) fn expire_pins(&mut self, now_ms: i64) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut released = Vec::new();
+        self.pins.retain(|name, (pin, _)| {
+            let expired = pin.expires_ms.is_some_and(|t| t <= now_ms);
+            if expired {
+                names.push(name.clone());
+                released.push(pin.seq);
+            }
+            !expired
+        });
+        self.count_inspected(self.pins.len() + names.len());
+        self.release_configurations(released);
+        names
     }
 
     /// Keep only the source holds `keep` accepts, releasing the bindings they kept.
@@ -1574,22 +1692,33 @@ impl MemHistory {
             .replay_fences
             .as_ref()
             .and_then(|view| view.floor_at(now_ms));
-        let mut released = Vec::new();
+        // Nothing is bound when configuration history is off, so the retired commits
+        // need not be collected.
+        let mut released = Retired::new(!self.configurations.is_empty());
+        let mut inspected = 0usize;
         match fence_floor {
             Some(floor) => {
                 while let Some(entry) = self.replay_held.first_entry() {
+                    inspected += 1;
                     if *entry.key() >= floor {
                         break;
                     }
                     released.push(entry.remove_entry().0);
                 }
             }
-            None => released.extend(std::mem::take(&mut self.replay_held).into_keys()),
+            None => {
+                let replay = std::mem::take(&mut self.replay_held);
+                inspected += replay.len();
+                for seq in replay.into_keys() {
+                    released.push(seq);
+                }
+            }
         }
         // the window is ascending: the states at or past the head are its suffix
         while let Some(s) = self.window.back()
             && s.commit >= head
         {
+            inspected += 1;
             released.push(s.commit);
             self.window.pop_back();
         }
@@ -1599,9 +1728,11 @@ impl MemHistory {
         };
         match r.keep_age_ms {
             None => {
-                while let Some(s) = self.window.front()
-                    && !by_count(s.commit)
-                {
+                while let Some(s) = self.window.front() {
+                    inspected += 1;
+                    if by_count(s.commit) {
+                        break;
+                    }
                     released.push(s.commit);
                     self.window.pop_front();
                 }
@@ -1610,6 +1741,7 @@ impl MemHistory {
                 let cutoff = now_ms.saturating_sub(age as i64);
                 // s was the head until ts(s + 1)
                 let keep = |s: u64| by_count(s) || ts(s + 1).is_some_and(|t| t > cutoff);
+                inspected += self.window.len();
                 self.window.retain(|s| {
                     let kept = keep(s.commit);
                     if !kept {
@@ -1619,8 +1751,9 @@ impl MemHistory {
                 });
             }
         }
+        self.count_inspected(inspected);
         self.trim_configurations(head);
-        self.release_configurations(released);
+        self.release_configurations(released.commits());
     }
 }
 

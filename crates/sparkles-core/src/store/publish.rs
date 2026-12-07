@@ -170,13 +170,13 @@ impl Store {
         }
         if self.root.is_none() {
             self.remember_past(seq, prev_commit);
+            self.failpoint("memory-past-remembered");
         }
         // before the publication: a view runtime woken by it finds the changes
         if let Some(changes) = c.changes {
             self.deltas.noted(seq, generation, changes);
         }
-        self.note_configuration(seq, c.configuration);
-        self.current.store(c.snapshot.clone());
+        self.publish_configured(seq, c.configuration, c.snapshot.clone());
         self.commits.send_replace(seq);
         self.failpoint("commit-published");
         // after the publication: a worker that takes these pairs reads this state

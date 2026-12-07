@@ -231,6 +231,8 @@ impl Model {
         }
         swept_configurations(&mut self.swept, head);
         self.incremental.trim_configurations(head);
+        // the snapshot swap: the old head was bound until here
+        self.incremental.show_head(head);
         self.head = head;
     }
 
@@ -255,6 +257,7 @@ impl Model {
         let ts = |s: u64| stamps.get(&s).copied();
         swept_trim(&mut self.swept, to, self.now, &ts);
         self.incremental.trim(to, self.now, &ts);
+        self.incremental.show_head(to);
         self.head = to;
     }
 
@@ -753,11 +756,271 @@ fn retention_policy_changes_retire_exactly_what_the_new_policy_drops() {
     );
 }
 
-// ------------------------------------------------------------------ the timing ------
+/// The owner and window entries one publication's history upkeep inspects with
+/// `retained` commits in the window, beside 16 pins: the trim, the configuration step
+/// and the release of the replaced head.
+fn history_upkeep_work(retained: u64) -> usize {
+    let base = model_base();
+    let mut m = MemHistory::default();
+    m.retention = Retention {
+        keep_commits: Some(retained),
+        ..Default::default()
+    };
+    let state = |seq: u64| {
+        let mut s = mem_history::past(&base);
+        s.commit = seq;
+        Arc::new(s)
+    };
+    for seq in 0..retained {
+        m.window.push_back(state(seq));
+        m.configurations.insert(seq, binding(seq));
+    }
+    for p in 0..16u64 {
+        m.pins.insert(format!("p{p}"), (pin(p * 3), state(p * 3)));
+    }
+    let mut head = retained;
+    m.configurations.insert(head, binding(head));
+    let ts = |_: u64| None;
+    // settle the window at the head first, so every measured round evicts one state
+    m.trim(head, 0, &ts);
+    m.show_head(head);
+    let mut work = Vec::new();
+    for _ in 0..64 {
+        let prev = head;
+        head += 1;
+        let before = m.inspected;
+        m.window.push_back(state(prev));
+        m.trim(head, 0, &ts);
+        m.configurations.insert(head, binding(head));
+        m.trim_configurations(head);
+        m.show_head(head);
+        work.push(m.inspected - before);
+    }
+    assert_eq!(m.window.len() as u64, retained - 1);
+    assert_eq!(m.configurations, m.swept_configurations());
+    work.into_iter().max().unwrap()
+}
+
+/// Publication's history upkeep inspects the same few entries with 100K retained
+/// commits as with 1K, where the full sweep inspected every one of them.
+#[test]
+fn publication_history_upkeep_work_does_not_grow_with_the_retained_window() {
+    let small = history_upkeep_work(1_000);
+    let medium = history_upkeep_work(50_000);
+    let large = history_upkeep_work(100_000);
+    assert_eq!(small, medium);
+    assert_eq!(small, large);
+    // the evicted state and the first kept one, then three releases (the evicted
+    // commit, the old configuration head and the replaced head) that each scan the
+    // 16 pins
+    assert!(small <= 2 + 3 * (1 + 16), "{small} entries inspected");
+}
+
+/// The same check through real publications of an in-memory store with configuration
+/// history on: a commit inspects as many history entries with 4K retained commits as
+/// with 200.
+#[test]
+fn store_publication_work_does_not_grow_with_the_retained_window() {
+    let s = bound_store(Retention {
+        keep_commits: Some(1_000_000),
+        ..Default::default()
+    });
+    let work = |s: &Store| {
+        (0..50)
+            .map(|_| {
+                let before = mem(s).inspected;
+                insert(s, s.head_commit().seq + 1);
+                mem(s).inspected - before
+            })
+            .max()
+            .unwrap()
+    };
+    bump(&s, 200);
+    let small = work(&s);
+    bump(&s, 3_800);
+    assert!(mem(&s).window.len() >= 4_000);
+    assert!(mem(&s).configurations.len() >= 4_000);
+    let large = work(&s);
+    assert_eq!(small, large);
+    assert!(small <= 8, "{small} entries inspected");
+}
+
+/// Many named pins of distinct bound commits that expire on one tick release their
+/// bindings in one pass: the work is linear in the pins, where a release per pin
+/// scanned the remaining pins each time.
+#[test]
+fn pins_that_expire_together_release_their_bindings_in_one_pass() {
+    const PINS: u64 = 4_000;
+    let base = model_base();
+    let mut m = MemHistory::default();
+    let state = |seq: u64| {
+        let mut s = mem_history::past(&base);
+        s.commit = seq;
+        Arc::new(s)
+    };
+    let head = 2 * PINS;
+    for seq in 0..=head {
+        m.configurations.insert(seq, binding(seq));
+    }
+    m.trim_configurations(head);
+    m.show_head(head);
+    for seq in 0..2 * PINS {
+        // the even commits expire, the odd ones stay
+        let expires = if seq % 2 == 0 { 100 } else { 10_000 };
+        let mut p = pin(seq);
+        p.expires_ms = Some(expires);
+        m.pins.insert(format!("p{seq:05}"), (p, state(seq)));
+    }
+    // one expiring commit is also a source hold's, and keeps its binding
+    m.held.insert(4, (info(4, 0), state(4)));
+    let before = m.inspected;
+    let gone = m.expire_pins(500);
+    let work = m.inspected - before;
+    assert_eq!(gone.len() as u64, PINS);
+    assert_eq!(m.pins.len() as u64, PINS);
+    assert_eq!(m.configurations, m.swept_configurations());
+    assert!(m.configurations.contains_key(&4));
+    assert!(!m.configurations.contains_key(&2));
+    assert!(m.configurations.contains_key(&3));
+    let n = 2 * PINS as usize;
+    assert!(work <= 12 * n, "{work} entries inspected for {n} pins");
+}
+
+/// An explicit evidence read of commit `seq` on `s`: its pinned evidence configuration
+/// is available only while the commit keeps its original binding.
+fn evidence_read_is_bound(s: &Store, seq: u64) -> bool {
+    let origin = s
+        .snapshot()
+        .history_origin
+        .as_ref()
+        .expect("resident history origin")
+        .upgrade()
+        .expect("live history origin");
+    let (snapshot, _held) = origin
+        .snapshot_at_commit(seq, &preparation())
+        .unwrap()
+        .expect("the commit is retained");
+    assert_eq!(snapshot.commit, seq);
+    !matches!(
+        snapshot.pinned_evidence,
+        Some(crate::access::triples::evidence::EvidenceConfig::Unavailable(_))
+    )
+}
+
+/// A fork that captured a commit only a named pin keeps holds the commit's original
+/// binding while it initializes: the pin deleted meanwhile leaves the binding to the
+/// branch base, and an explicit evidence read of the commit on the upstream succeeds.
+#[test]
+fn a_fork_keeps_the_captured_binding_while_its_pin_is_deleted() {
+    let s = bound_store(Retention {
+        keep_commits: Some(2),
+        ..Default::default()
+    });
+    bump(&s, 3);
+    let target = s.head_commit().seq;
+    let original = s.configuration_binding_at(target, &preparation()).unwrap();
+    assert!(original.configuration().is_some());
+    s.create_snapshot("keep", &At::Commit(target), None)
+        .unwrap();
+    bump(&s, 5);
+    assert!(evidence_read_is_bound(&s, target));
+    let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = deleted.clone();
+    s.set_failpoint(
+        "memory-branch-indexes",
+        Some(Arc::new(move |store: &Store| {
+            if !d.swap(true, Ordering::SeqCst) {
+                assert!(store.delete_snapshot("keep").unwrap());
+            }
+        })),
+    );
+    s.create_branch(
+        "dev",
+        &BranchOptions {
+            at: At::Commit(target),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.set_failpoint("memory-branch-indexes", None);
+    assert!(
+        deleted.load(Ordering::SeqCst),
+        "the pin went during the fork"
+    );
+    assert!(s.snapshots().is_empty());
+    assert_exact(&s);
+    assert!(mem(&s).branch_bases.contains_key(&target));
+    assert_eq!(
+        s.configuration_binding_at(target, &preparation()).unwrap(),
+        original
+    );
+    assert!(evidence_read_is_bound(&s, target));
+}
+
+/// With `keep_commits: 1`, the head that a publication is replacing stays bound until
+/// the snapshot swap: a pin of it deleted after the trim, followed by a source hold
+/// that captures the still-live state, leaves the held commit with its binding.
+#[test]
+fn the_replaced_head_stays_bound_until_the_snapshot_swap() {
+    let s = bound_store(Retention {
+        keep_commits: Some(1),
+        ..Default::default()
+    });
+    bump(&s, 2);
+    let target = s.head_commit().seq;
+    let original = s.configuration_binding_at(target, &preparation()).unwrap();
+    assert!(original.configuration().is_some());
+    s.create_snapshot("head", &At::Commit(target), None)
+        .unwrap();
+    let hold = uuid::Uuid::from_u128(5);
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f = fired.clone();
+    s.set_failpoint(
+        "memory-past-remembered",
+        Some(Arc::new(move |store: &Store| {
+            if f.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            // history is trimmed for the new head, and the target is still live
+            assert_eq!(store.snapshot().commit, target);
+            assert!(store.delete_snapshot("head").unwrap());
+            store
+                .acquire_hold(
+                    OwnerKind::Evidence,
+                    hold,
+                    &[CommitRef {
+                        branch_id: store.dataset_id(),
+                        seq: target,
+                    }],
+                )
+                .unwrap();
+        })),
+    );
+    insert(&s, target + 1);
+    s.set_failpoint("memory-past-remembered", None);
+    assert!(fired.load(Ordering::SeqCst));
+    assert_eq!(s.head_commit().seq, target + 1);
+    assert!(mem(&s).held.contains_key(&target));
+    assert_exact(&s);
+    assert_eq!(
+        s.configuration_binding_at(target, &preparation()).unwrap(),
+        original
+    );
+    assert!(evidence_read_is_bound(&s, target));
+    s.release_holds(OwnerKind::Evidence, &[hold]).unwrap();
+    assert_exact(&s);
+    assert!(!mem(&s).configurations.contains_key(&target));
+}
+
+// ----------------------------------------------------- quiet-host timing ------
+//
+// Wall-clock comparisons of samples taken at different times flake on a shared host,
+// so these run only on request (`--ignored`) on a quiet one. The work-count tests above
+// carry the default suite's check.
 
 /// The median time of one publication's history upkeep with `retained` commits in the
 /// window: the trim and the configuration step of `remember_past` and
-/// `note_configuration`, on a history whose window and binding map hold `retained`
+/// `publish_configured`, on a history whose window and binding map hold `retained`
 /// commits with a few pins beside them.
 fn history_upkeep_median(retained: u64, rounds: usize, incremental: bool) -> Duration {
     let base = model_base();
@@ -781,6 +1044,7 @@ fn history_upkeep_median(retained: u64, rounds: usize, incremental: bool) -> Dur
     let mut head = retained;
     m.configurations.insert(head, binding(head));
     m.trim_configurations(head);
+    m.show_head(head);
     let ts = |_: u64| None;
     let mut samples = Vec::with_capacity(rounds);
     for _ in 0..rounds {
@@ -793,6 +1057,7 @@ fn history_upkeep_median(retained: u64, rounds: usize, incremental: bool) -> Dur
             m.trim(head, 0, &ts);
             m.configurations.insert(head, binding(head));
             m.trim_configurations(head);
+            m.show_head(head);
         } else {
             swept_trim(&mut m, head, 0, &ts);
             m.configurations.insert(head, binding(head));
@@ -809,6 +1074,7 @@ fn history_upkeep_median(retained: u64, rounds: usize, incremental: bool) -> Dur
 /// Publication's history upkeep costs the same with 100K retained commits as with 1K,
 /// where the full sweep grows with the window.
 #[test]
+#[ignore = "wall-clock timing: run on a quiet host"]
 fn publication_history_upkeep_does_not_grow_with_the_retained_window() {
     let small = history_upkeep_median(1_000, 2_000, true);
     let medium = history_upkeep_median(50_000, 2_000, true);
@@ -830,6 +1096,7 @@ fn publication_history_upkeep_does_not_grow_with_the_retained_window() {
 /// The same check through real publications of an in-memory store with configuration
 /// history on: a commit with 20K retained commits costs about what one with 1K does.
 #[test]
+#[ignore = "wall-clock timing: run on a quiet host"]
 fn store_publication_latency_does_not_grow_with_the_retained_window() {
     let s = bound_store(Retention {
         keep_commits: Some(1_000_000),

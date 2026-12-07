@@ -1281,9 +1281,11 @@ impl HistoryOrigin {
         let Some(current_swap) = self.current.upgrade() else {
             return Ok(None);
         };
-        let live = current_swap.load_full();
         if let Some(mem) = &self.mem_history {
             let m = preparation.lock(mem)?;
+            // under the history lock, which a publication holds while it swaps the
+            // snapshot: a live commit found here still has its binding
+            let live = current_swap.load_full();
             let snap = if seq == live.commit {
                 live.clone()
             } else {
@@ -1301,6 +1303,7 @@ impl HistoryOrigin {
             held.merge(pin_held);
             return Ok(Some((snap, held)));
         }
+        let live = current_swap.load_full();
         let (Some(root), Some(hist), Some(cache), Some(results)) =
             (&self.root, &self.history, &self.cache, &self.results)
         else {

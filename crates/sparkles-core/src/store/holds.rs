@@ -599,8 +599,10 @@ impl Store {
             return Ok(());
         }
         if let Some(mem) = &self.mem_history {
-            let live = self.snapshot();
             let mut m = mem.lock();
+            // under the history lock, which a publication holds while it swaps the
+            // snapshot: a live commit found here still has its binding
+            let live = self.snapshot();
             if m.held.contains_key(&seq) {
                 return Ok(());
             }
