@@ -1,0 +1,4 @@
+atlas
+Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64 GNU/Linux
+0.13 0.10 0.02 1/671 784155
+17:59:33  up 16 days  6:51,  0 users,  load average: 0.13, 0.10, 0.02

@@ -91,10 +91,10 @@ describe("benchmark-charts extraction", () => {
 
     const dlOverviewHorn = allOverview.find((c) => c.id === "overview-dl-horn-konclude")!;
     assert.equal(dlOverviewHorn.direction, "lower");
-    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (4T)")!.value - 12.09) < 0.05);
-    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (1T)")!.value - 12.89) < 0.05);
-    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Konclude (4T)")!.value - 144.79) < 0.1);
-    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Konclude (1T)")!.value - 148.42) < 0.1);
+    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (4T)")!.value - 9.48) < 0.05);
+    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (1T)")!.value - 9.61) < 0.05);
+    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Konclude (4T)")!.value - 116.57) < 0.1);
+    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "HermiT 1.4.5 (1T)")!.value - 390.63) < 0.1);
 
     const dlOverviewIncr = allOverview.find((c) => c.id === "overview-dl-incremental")!;
     assert.equal(dlOverviewIncr.bars.find((b) => b.label === "Kept edit (1T)")!.value, 57.43);
@@ -121,9 +121,10 @@ describe("benchmark-charts extraction", () => {
 
     const geomean = allElCharts.find((c) => c.id === "dl-horn-geomean")!;
     assert.equal(geomean.direction, "lower");
-    assert.equal(geomean.headline, "12.1 ms");
-    assert.equal(geomean.bars.find((b) => b.label === "Sparkles (1T)")!.display, "12.9 ms");
-    assert.equal(geomean.bars.find((b) => b.label === "Konclude (4T)")!.display, "144.8 ms");
+    assert.equal(geomean.headline, "9.48 ms");
+    assert.equal(geomean.bars.find((b) => b.label === "Sparkles (1T)")!.display, "9.61 ms");
+    assert.equal(geomean.bars.find((b) => b.label === "Konclude (4T)")!.display, "116.6 ms");
+    assert.equal(geomean.bars.find((b) => b.label === "HermiT 1.4.5 (1T)")!.display, "390.6 ms");
 
     const ore16744 = allElCharts.find((c) => c.id === "dl-horn-ore16744")!;
     assert.equal(ore16744.bars.find((b) => b.label === "Sparkles (4T)")!.value, 1790);
@@ -138,10 +139,12 @@ describe("benchmark-charts extraction", () => {
     const ore3914 = allElCharts.find((c) => c.id === "dl-horn-ore3914")!;
     assert.equal(ore3914.bars.find((b) => b.label === "Sparkles (4T)")!.value, 501);
     assert.equal(ore3914.bars.find((b) => b.label === "Konclude (4T)")!.value, 3642);
+    assert.ok(Math.abs(ore3914.bars.find((b) => b.label === "HermiT (1T)")!.value - 50889.6) < 0.5);
 
     const ore10073 = allElCharts.find((c) => c.id === "dl-horn-ore10073")!;
     assert.equal(ore10073.bars.find((b) => b.label === "Sparkles (4T)")!.value, 106);
     assert.equal(ore10073.bars.find((b) => b.label === "Konclude (4T)")!.value, 1857);
+    assert.ok(Math.abs(ore10073.bars.find((b) => b.label === "HermiT (1T)")!.value - 3499.7) < 0.5);
 
     const incrTbox = allElCharts.find((c) => c.id === "dl-incr-horn-tbox")!;
     assert.equal(incrTbox.bars.find((b) => b.label === "Kept edit (1T)")!.value, 57.43);

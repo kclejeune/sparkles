@@ -1,0 +1,381 @@
+{
+ "suite": "el-classification",
+ "kind": "measurement",
+ "scale": "the 47 Horn files with individuals, functional data properties or top properties of the ORE 2015 DL development set (affected-files.txt), matching runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json",
+ "host": {
+  "name": "atlas",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+  "cpus": 20,
+  "ram_mib": 15614,
+  "before": [
+   "atlas",
+   "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64 GNU/Linux",
+   "0.13 0.10 0.02 1/671 784155",
+   "17:59:33  up 16 days  6:51,  0 users,  load average: 0.13, 0.10, 0.02"
+  ],
+  "after": [
+   "atlas",
+   "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64 GNU/Linux",
+   "1.75 2.12 1.52 1/654 788634",
+   "18:15:14  up 16 days  7:06,  0 users,  load average: 1.75, 2.12, 1.52"
+  ]
+ },
+ "manifest": {
+  "hermit": {
+   "version": "1.4.5.519",
+   "store_path": "/nix/store/r0l9qni556kvw6vliqmif0pdrjkrdsx6-hermit-1.4.5.519",
+   "java": "OpenJDK 64-Bit Server VM 17.0.20.1",
+   "jvm_args": [
+    "-Xms1g",
+    "-Xmx10g"
+   ]
+  },
+  "data": "same 47 ORE 2015 DL development files as runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json"
+ },
+ "settings": {
+  "threads": 1,
+  "repeat": 3,
+  "repeat_large": 1,
+  "memory_max": "13G",
+  "memory_swap_max": "0",
+  "timeout_s": 180
+ },
+ "method": "Ran as systemd user unit horn-hermit-atlas on atlas under flock ~/lanes/.bench.lock and ~/lanes/.heavy.lock in a 13G scope without swap, with nothing else running. Each file ran hermit-classify (ElkClassify --reasoner hermit --threads 1) with -Xms1g -Xmx10g and a 180 s per-invocation timeout.",
+ "summary": {
+  "total_files": 47,
+  "completed_files": 44,
+  "timeouts": [
+   "ore_ont_11311",
+   "ore_ont_16744"
+  ],
+  "errors": [
+   "ore_ont_8737"
+  ],
+  "hermit_geomean_ms_completed": 390.63
+ },
+ "results": {
+  "ore_ont_10073": {
+   "status": "ok",
+   "median_classify_ms": 3499.7,
+   "median_load_ms": 2029.1,
+   "repeat": 1,
+   "peak_rss_kib": 3408852
+  },
+  "ore_ont_10123": {
+   "status": "ok",
+   "median_classify_ms": 320.4,
+   "median_load_ms": 182.5,
+   "repeat": 3,
+   "peak_rss_kib": 856816
+  },
+  "ore_ont_10781": {
+   "status": "ok",
+   "median_classify_ms": 97.0,
+   "median_load_ms": 59.4,
+   "repeat": 3,
+   "peak_rss_kib": 358680
+  },
+  "ore_ont_10951": {
+   "status": "ok",
+   "median_classify_ms": 514.9,
+   "median_load_ms": 173.3,
+   "repeat": 3,
+   "peak_rss_kib": 548848
+  },
+  "ore_ont_11110": {
+   "status": "ok",
+   "median_classify_ms": 1409.9,
+   "median_load_ms": 521.8,
+   "repeat": 3,
+   "peak_rss_kib": 2364544
+  },
+  "ore_ont_11311": {
+   "status": "timeout",
+   "wall_ms": 180156.16,
+   "timeout_s": 180
+  },
+  "ore_ont_12317": {
+   "status": "ok",
+   "median_classify_ms": 1644.1,
+   "median_load_ms": 503.7,
+   "repeat": 3,
+   "peak_rss_kib": 2941776
+  },
+  "ore_ont_12414": {
+   "status": "ok",
+   "median_classify_ms": 2023.6,
+   "median_load_ms": 939.0,
+   "repeat": 3,
+   "peak_rss_kib": 2959164
+  },
+  "ore_ont_12448": {
+   "status": "ok",
+   "median_classify_ms": 1801.7,
+   "median_load_ms": 656.6,
+   "repeat": 3,
+   "peak_rss_kib": 2421028
+  },
+  "ore_ont_12901": {
+   "status": "ok",
+   "median_classify_ms": 20224.4,
+   "median_load_ms": 1384.1,
+   "repeat": 3,
+   "peak_rss_kib": 1320708
+  },
+  "ore_ont_1370": {
+   "status": "ok",
+   "median_classify_ms": 3576.5,
+   "median_load_ms": 1447.2,
+   "repeat": 1,
+   "peak_rss_kib": 2297936
+  },
+  "ore_ont_13755": {
+   "status": "ok",
+   "median_classify_ms": 215.7,
+   "median_load_ms": 79.5,
+   "repeat": 3,
+   "peak_rss_kib": 927884
+  },
+  "ore_ont_13762": {
+   "status": "ok",
+   "median_classify_ms": 19.1,
+   "median_load_ms": 10.5,
+   "repeat": 3,
+   "peak_rss_kib": 158144
+  },
+  "ore_ont_14375": {
+   "status": "ok",
+   "median_classify_ms": 1175.5,
+   "median_load_ms": 304.3,
+   "repeat": 3,
+   "peak_rss_kib": 657904
+  },
+  "ore_ont_14450": {
+   "status": "ok",
+   "median_classify_ms": 215.4,
+   "median_load_ms": 109.6,
+   "repeat": 3,
+   "peak_rss_kib": 924228
+  },
+  "ore_ont_14776": {
+   "status": "ok",
+   "median_classify_ms": 1265.3,
+   "median_load_ms": 423.2,
+   "repeat": 3,
+   "peak_rss_kib": 2462240
+  },
+  "ore_ont_15231": {
+   "status": "ok",
+   "median_classify_ms": 18.3,
+   "median_load_ms": 12.3,
+   "repeat": 3,
+   "peak_rss_kib": 196360
+  },
+  "ore_ont_15733": {
+   "status": "ok",
+   "median_classify_ms": 10570.3,
+   "median_load_ms": 295.0,
+   "repeat": 3,
+   "peak_rss_kib": 1504636
+  },
+  "ore_ont_16744": {
+   "status": "timeout",
+   "wall_ms": 180366.92,
+   "timeout_s": 180
+  },
+  "ore_ont_2456": {
+   "status": "ok",
+   "median_classify_ms": 38.5,
+   "median_load_ms": 19.2,
+   "repeat": 3,
+   "peak_rss_kib": 283268
+  },
+  "ore_ont_2491": {
+   "status": "ok",
+   "median_classify_ms": 603.6,
+   "median_load_ms": 289.1,
+   "repeat": 3,
+   "peak_rss_kib": 1301540
+  },
+  "ore_ont_2624": {
+   "status": "ok",
+   "median_classify_ms": 272.2,
+   "median_load_ms": 163.6,
+   "repeat": 3,
+   "peak_rss_kib": 1173020
+  },
+  "ore_ont_2775": {
+   "status": "ok",
+   "median_classify_ms": 14.4,
+   "median_load_ms": 7.3,
+   "repeat": 3,
+   "peak_rss_kib": 162880
+  },
+  "ore_ont_3260": {
+   "status": "ok",
+   "median_classify_ms": 15.6,
+   "median_load_ms": 10.3,
+   "repeat": 3,
+   "peak_rss_kib": 175740
+  },
+  "ore_ont_3529": {
+   "status": "ok",
+   "median_classify_ms": 1184.2,
+   "median_load_ms": 205.6,
+   "repeat": 3,
+   "peak_rss_kib": 1220452
+  },
+  "ore_ont_3775": {
+   "status": "ok",
+   "median_classify_ms": 14.3,
+   "median_load_ms": 8.4,
+   "repeat": 3,
+   "peak_rss_kib": 166036
+  },
+  "ore_ont_3905": {
+   "status": "ok",
+   "median_classify_ms": 261.0,
+   "median_load_ms": 97.6,
+   "repeat": 3,
+   "peak_rss_kib": 962380
+  },
+  "ore_ont_3914": {
+   "status": "ok",
+   "median_classify_ms": 50889.6,
+   "median_load_ms": 6367.1,
+   "repeat": 1,
+   "peak_rss_kib": 4144228
+  },
+  "ore_ont_4510": {
+   "status": "ok",
+   "median_classify_ms": 64416.8,
+   "median_load_ms": 1800.6,
+   "repeat": 3,
+   "peak_rss_kib": 2529188
+  },
+  "ore_ont_4527": {
+   "status": "ok",
+   "median_classify_ms": 136.2,
+   "median_load_ms": 57.3,
+   "repeat": 3,
+   "peak_rss_kib": 699420
+  },
+  "ore_ont_4572": {
+   "status": "ok",
+   "median_classify_ms": 1568.9,
+   "median_load_ms": 1726.0,
+   "repeat": 3,
+   "peak_rss_kib": 1389752
+  },
+  "ore_ont_4662": {
+   "status": "ok",
+   "median_classify_ms": 386.9,
+   "median_load_ms": 215.1,
+   "repeat": 3,
+   "peak_rss_kib": 1443756
+  },
+  "ore_ont_4755": {
+   "status": "ok",
+   "median_classify_ms": 4116.9,
+   "median_load_ms": 1689.9,
+   "repeat": 1,
+   "peak_rss_kib": 2069564
+  },
+  "ore_ont_5481": {
+   "status": "ok",
+   "median_classify_ms": 3230.2,
+   "median_load_ms": 1970.4,
+   "repeat": 1,
+   "peak_rss_kib": 2891344
+  },
+  "ore_ont_580": {
+   "status": "ok",
+   "median_classify_ms": 7.8,
+   "median_load_ms": 6.6,
+   "repeat": 3,
+   "peak_rss_kib": 140372
+  },
+  "ore_ont_6478": {
+   "status": "ok",
+   "median_classify_ms": 572.5,
+   "median_load_ms": 410.5,
+   "repeat": 3,
+   "peak_rss_kib": 1307560
+  },
+  "ore_ont_6817": {
+   "status": "ok",
+   "median_classify_ms": 103.8,
+   "median_load_ms": 48.3,
+   "repeat": 3,
+   "peak_rss_kib": 480784
+  },
+  "ore_ont_6855": {
+   "status": "ok",
+   "median_classify_ms": 12.7,
+   "median_load_ms": 9.2,
+   "repeat": 3,
+   "peak_rss_kib": 164964
+  },
+  "ore_ont_7195": {
+   "status": "ok",
+   "median_classify_ms": 265.0,
+   "median_load_ms": 119.0,
+   "repeat": 3,
+   "peak_rss_kib": 962756
+  },
+  "ore_ont_7251": {
+   "status": "ok",
+   "median_classify_ms": 414.4,
+   "median_load_ms": 196.2,
+   "repeat": 3,
+   "peak_rss_kib": 1681976
+  },
+  "ore_ont_7417": {
+   "status": "ok",
+   "median_classify_ms": 16.0,
+   "median_load_ms": 8.6,
+   "repeat": 3,
+   "peak_rss_kib": 185100
+  },
+  "ore_ont_7663": {
+   "status": "ok",
+   "median_classify_ms": 23.6,
+   "median_load_ms": 10.3,
+   "repeat": 3,
+   "peak_rss_kib": 196840
+  },
+  "ore_ont_7858": {
+   "status": "ok",
+   "median_classify_ms": 517.9,
+   "median_load_ms": 198.2,
+   "repeat": 3,
+   "peak_rss_kib": 1949104
+  },
+  "ore_ont_8203": {
+   "status": "ok",
+   "median_classify_ms": 255.5,
+   "median_load_ms": 107.2,
+   "repeat": 3,
+   "peak_rss_kib": 905580
+  },
+  "ore_ont_8347": {
+   "status": "ok",
+   "median_classify_ms": 626.3,
+   "median_load_ms": 211.4,
+   "repeat": 3,
+   "peak_rss_kib": 1959308
+  },
+  "ore_ont_8737": {
+   "status": "error",
+   "wall_ms": 129309.61,
+   "returncode": 1
+  },
+  "ore_ont_9761": {
+   "status": "ok",
+   "median_classify_ms": 272.5,
+   "median_load_ms": 188.3,
+   "repeat": 3,
+   "peak_rss_kib": 820152
+  }
+ }
+}

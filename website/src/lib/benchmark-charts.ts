@@ -317,6 +317,7 @@ interface HornKoncludeRow {
   readonly kon1: number;
   readonly sp4: number;
   readonly kon4: number;
+  readonly hermit1?: number;
 }
 
 interface IncrDlRow {
@@ -340,6 +341,13 @@ interface NativeDlData {
   readonly hornGeomeanKon1Ms: number;
   readonly hornGeomeanSp4Ms: number;
   readonly hornGeomeanKon4Ms: number;
+  readonly hornGeomean44Sp1Ms: number;
+  readonly hornGeomean44Sp4Ms: number;
+  readonly hornGeomean44Kon1Ms: number;
+  readonly hornGeomean44Kon4Ms: number;
+  readonly hornGeomean44Hermit1Ms: number;
+  readonly hornSpeedup44Kon4: number;
+  readonly hornSpeedup44Hermit4: number;
   readonly ore16744: HornKoncludeRow;
   readonly ore8737: HornKoncludeRow;
   readonly ore3914: HornKoncludeRow;
@@ -399,6 +407,24 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
   const hornGeomeanSp4Ms = gmean(hornEntries.map((e) => e.t4.sparkles_ms));
   const hornGeomeanKon4Ms = gmean(hornEntries.map((e) => e.t4.konclude_ms));
 
+  const hermitRecordPath = path.join(
+    docsDir,
+    "benchmarks/el-classification/runs/2026-12-07-horn-hermit-atlas/record.json",
+  );
+  const hermitRecord = JSON.parse(fs.readFileSync(hermitRecordPath, "utf8")) as {
+    results: Record<string, { status: string; median_classify_ms?: number }>;
+  };
+  const completedKeys = Object.entries(hermitRecord.results)
+    .filter(([, v]) => v.status === "ok" && typeof v.median_classify_ms === "number")
+    .map(([k]) => k);
+  const hornGeomean44Sp1Ms = gmean(completedKeys.map((k) => hornRecord.results[k]!.t1.sparkles_ms));
+  const hornGeomean44Sp4Ms = gmean(completedKeys.map((k) => hornRecord.results[k]!.t4.sparkles_ms));
+  const hornGeomean44Kon1Ms = gmean(completedKeys.map((k) => hornRecord.results[k]!.t1.konclude_ms));
+  const hornGeomean44Kon4Ms = gmean(completedKeys.map((k) => hornRecord.results[k]!.t4.konclude_ms));
+  const hornGeomean44Hermit1Ms = gmean(
+    completedKeys.map((k) => hermitRecord.results[k]!.median_classify_ms!),
+  );
+
   const hornTable = requireTable(
     tables,
     (t) => /horn rules with individuals against konclude/i.test(t.heading) && t.headers.includes("Konclude 4"),
@@ -410,11 +436,15 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
   const kon4Col = colIndex(hornTable, /^Konclude 4$/);
   const hornRow = (name: string): HornKoncludeRow => {
     const r = requireRow(hornTable, (row) => (row[0] ?? "").includes(name), `Horn Konclude ${name}`);
+    const hm = hermitRecord.results[name];
     return {
       sp1: parseLeadingNumber(cell(r, sp1Col)),
       kon1: parseLeadingNumber(cell(r, kon1Col)),
       sp4: parseLeadingNumber(cell(r, sp4Col)),
       kon4: parseLeadingNumber(cell(r, kon4Col)),
+      ...(hm?.status === "ok" && typeof hm.median_classify_ms === "number"
+        ? { hermit1: hm.median_classify_ms }
+        : {}),
     };
   };
 
@@ -467,6 +497,13 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
     hornGeomeanKon1Ms,
     hornGeomeanSp4Ms,
     hornGeomeanKon4Ms,
+    hornGeomean44Sp1Ms,
+    hornGeomean44Sp4Ms,
+    hornGeomean44Kon1Ms,
+    hornGeomean44Kon4Ms,
+    hornGeomean44Hermit1Ms,
+    hornSpeedup44Kon4: hornGeomean44Kon4Ms / hornGeomean44Sp4Ms,
+    hornSpeedup44Hermit4: hornGeomean44Hermit1Ms / hornGeomean44Sp4Ms,
     ore16744: hornRow("ore_ont_16744"),
     ore8737: hornRow("ore_ont_8737"),
     ore3914: hornRow("ore_ont_3914"),
@@ -720,21 +757,23 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "overview-dl-horn-konclude",
-            title: "OWL 2 DL · ORE Horn vs Konclude (47 files)",
-            subtitle: "Lower is better · geomean latency · Intel atlas",
+            title: "OWL 2 DL · ORE Horn vs Konclude & HermiT",
+            subtitle: "Lower is better · log scale · 44-file geomean · Intel atlas",
             direction: "lower",
-            headline: fmtMs(dlData.hornGeomeanSp4Ms),
-            badge: `${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} vs Konclude`,
+            scale: "log",
+            headline: fmtMs(dlData.hornGeomean44Sp4Ms),
+            badge: `${fmtRatio(dlData.hornSpeedup44Kon4)} Konclude · ${fmtRatio(dlData.hornSpeedup44Hermit4)} HermiT`,
             bars: sortBars(
               [
-                { label: "Sparkles (4T)", value: dlData.hornGeomeanSp4Ms, display: fmtMs(dlData.hornGeomeanSp4Ms), highlight: true },
-                { label: "Sparkles (1T)", value: dlData.hornGeomeanSp1Ms, display: fmtMs(dlData.hornGeomeanSp1Ms), highlight: true },
-                { label: "Konclude (4T)", value: dlData.hornGeomeanKon4Ms, display: fmtMs(dlData.hornGeomeanKon4Ms) },
-                { label: "Konclude (1T)", value: dlData.hornGeomeanKon1Ms, display: fmtMs(dlData.hornGeomeanKon1Ms) },
+                { label: "Sparkles (4T)", value: dlData.hornGeomean44Sp4Ms, display: fmtMs(dlData.hornGeomean44Sp4Ms), highlight: true },
+                { label: "Sparkles (1T)", value: dlData.hornGeomean44Sp1Ms, display: fmtMs(dlData.hornGeomean44Sp1Ms), highlight: true },
+                { label: "Konclude (4T)", value: dlData.hornGeomean44Kon4Ms, display: fmtMs(dlData.hornGeomean44Kon4Ms) },
+                { label: "Konclude (1T)", value: dlData.hornGeomean44Kon1Ms, display: fmtMs(dlData.hornGeomean44Kon1Ms) },
+                { label: "HermiT 1.4.5 (1T)", value: dlData.hornGeomean44Hermit1Ms, display: fmtMs(dlData.hornGeomean44Hermit1Ms) },
               ],
               "lower",
             ),
-            caption: `Faster on all 47 files · Phase 8 ORE DL: ${dlData.phase8.koncludeExact} Konclude & ${dlData.phase8.hermitExact} HermiT exact`,
+            caption: `All 47 files vs Konclude: ${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} · HermiT timed out/OOMed on 3 OBO files`,
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
           },
@@ -1405,16 +1444,22 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
     row: HornKoncludeRow,
     caption?: string,
   ): BenchmarkChart => {
-    const bars = sortBars(
-      [
-        { label: "Sparkles (4T)", value: row.sp4, display: fmtMs(row.sp4), highlight: true },
-        { label: "Sparkles (1T)", value: row.sp1, display: fmtMs(row.sp1), highlight: true },
-        { label: "Konclude (4T)", value: row.kon4, display: fmtMs(row.kon4) },
-        { label: "Konclude (1T)", value: row.kon1, display: fmtMs(row.kon1) },
-      ],
-      "lower",
-    );
+    const rawBars: BenchmarkBar[] = [
+      { label: "Sparkles (4T)", value: row.sp4, display: fmtMs(row.sp4), highlight: true },
+      { label: "Sparkles (1T)", value: row.sp1, display: fmtMs(row.sp1), highlight: true },
+      { label: "Konclude (4T)", value: row.kon4, display: fmtMs(row.kon4) },
+      { label: "Konclude (1T)", value: row.kon1, display: fmtMs(row.kon1) },
+    ];
+    if (typeof row.hermit1 === "number") {
+      rawBars.push({ label: "HermiT (1T)", value: row.hermit1, display: fmtMs(row.hermit1) });
+    }
+    const bars = sortBars(rawBars, "lower");
     const scale = autoScale(bars);
+    const konSpd = fmtRatio(speedupRatio(row.sp4, row.kon4, "lower"));
+    const badge =
+      typeof row.hermit1 === "number"
+        ? `${konSpd} Konclude · ${fmtRatio(speedupRatio(row.sp4, row.hermit1, "lower"))} HermiT`
+        : `${konSpd} vs Konclude (4T)`;
     return {
       id,
       title,
@@ -1422,7 +1467,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: fmtMs(row.sp4),
-      badge: `${fmtRatio(speedupRatio(row.sp4, row.kon4, "lower"))} vs Konclude (4T)`,
+      badge,
       bars,
       ...(caption ? { caption } : {}),
     };
@@ -1448,39 +1493,41 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
       {
-        label: "Horn DL vs Konclude",
+        label: "Horn DL vs Konclude & HermiT",
         charts: [
           {
             id: "dl-horn-geomean",
-            title: "ORE Horn-with-individuals · 47-file geomean",
-            subtitle: "Lower is better · geomean latency · Intel atlas",
+            title: "ORE Horn-with-individuals · 44-file 3-way geomean",
+            subtitle: "Lower is better · log scale · geomean latency · Intel atlas",
             direction: "lower",
-            headline: fmtMs(dlData.hornGeomeanSp4Ms),
-            badge: `${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} vs Konclude`,
+            scale: "log",
+            headline: fmtMs(dlData.hornGeomean44Sp4Ms),
+            badge: `${fmtRatio(dlData.hornSpeedup44Kon4)} Konclude · ${fmtRatio(dlData.hornSpeedup44Hermit4)} HermiT`,
             bars: sortBars(
               [
-                { label: "Sparkles (4T)", value: dlData.hornGeomeanSp4Ms, display: fmtMs(dlData.hornGeomeanSp4Ms), highlight: true },
-                { label: "Sparkles (1T)", value: dlData.hornGeomeanSp1Ms, display: fmtMs(dlData.hornGeomeanSp1Ms), highlight: true },
-                { label: "Konclude (4T)", value: dlData.hornGeomeanKon4Ms, display: fmtMs(dlData.hornGeomeanKon4Ms) },
-                { label: "Konclude (1T)", value: dlData.hornGeomeanKon1Ms, display: fmtMs(dlData.hornGeomeanKon1Ms) },
+                { label: "Sparkles (4T)", value: dlData.hornGeomean44Sp4Ms, display: fmtMs(dlData.hornGeomean44Sp4Ms), highlight: true },
+                { label: "Sparkles (1T)", value: dlData.hornGeomean44Sp1Ms, display: fmtMs(dlData.hornGeomean44Sp1Ms), highlight: true },
+                { label: "Konclude (4T)", value: dlData.hornGeomean44Kon4Ms, display: fmtMs(dlData.hornGeomean44Kon4Ms) },
+                { label: "Konclude (1T)", value: dlData.hornGeomean44Kon1Ms, display: fmtMs(dlData.hornGeomean44Kon1Ms) },
+                { label: "HermiT 1.4.5 (1T)", value: dlData.hornGeomean44Hermit1Ms, display: fmtMs(dlData.hornGeomean44Hermit1Ms) },
               ],
               "lower",
             ),
-            caption: "Faster on all 47 files in every round · 44/44 HermiT exact & 3/3 Konclude exact · 0 axioms left out",
+            caption: `All 47 files vs Konclude: ${fmtMs(dlData.hornGeomeanSp4Ms)} vs ${fmtMs(dlData.hornGeomeanKon4Ms)} (${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)}) · HermiT timed out/OOMed on 3 OBO files`,
           },
           makeHornKoncludeChart(
             "dl-horn-ore16744",
             "ore_ont_16744 · large OBO Horn DL",
             "1T & 4T median",
             dlData.ore16744,
-            "Intel atlas · 4T peak RSS 2.5 GiB vs Konclude 7.8 GiB",
+            "Intel atlas · 4T peak RSS 2.5 GiB vs Konclude 7.8 GiB · HermiT timed out (>180 s)",
           ),
           makeHornKoncludeChart(
             "dl-horn-ore8737",
             "ore_ont_8737 · large OBO Horn DL",
             "1T & 4T median",
             dlData.ore8737,
-            "Intel atlas · 4T peak RSS 2.2 GiB vs Konclude 6.7 GiB",
+            "Intel atlas · 4T peak RSS 2.2 GiB vs Konclude 6.7 GiB · HermiT OOMed under 10 GiB heap",
           ),
           makeHornKoncludeChart(
             "dl-horn-ore3914",
