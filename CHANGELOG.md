@@ -42,7 +42,13 @@ status`, `index geo status`, their `disable` operations and the local `index vec
 operations other than `create` refuse a path that is not a database instead of creating
 one. `SPARKLES_NO_IN_PLACE`, `SPARKLES_IO_HINTS`, `SPARKLES_DEMAND_CLOSURES` and
 `SPARKLES_GROUP_COMMIT` are documented as diagnostics. Roadmap item 1739 keeps the
-full-text language default, `vector create --dim` and the shape of the index admin APIs.
+full-text language default and the shape of the index admin APIs.
+
+`sparkles serve --help` lists 37 fine-grained limit and tuning flags last, under
+*Advanced: request and response limits*, *Advanced: memory, spill, and disk budgets* and
+*Advanced: concurrency and background work*, and `sparkles serve -h` leaves them out. No
+flag is renamed or removed. `--dim` of `vector create` is optional, as the Compatibility
+section describes.
 
 ### Faster result serialization and single-parse small updates (item 1738)
 
@@ -3107,6 +3113,12 @@ and a `geo.json` that leaves `wgs84` out keeps it off as before. The `default` m
 caches are smaller on hosts with less than about 8.3 GiB unless a flag sets them, and
 `--memory-profile small` lowers the derived table cache from 256 MiB to 64 MiB. An empty
 dataset name in `POST /$/datasets` answers with a message that names `dbName`.
+
+`--dim` of `sparkles index vector create` and `sparkles vector create` is optional. Without
+it, a local create takes the dimension of the vectors that the predicate already holds,
+and a create on a server sends no dimension, so the server infers it as
+`PUT /$/vector/{ds}/{name}` does. A command line that passes `--dim` parses and behaves as
+before.
 
 `sparkles update` rejects explicit local and remote target options together with
 status 2 before reading the input. Explicit `--loc` takes precedence over
