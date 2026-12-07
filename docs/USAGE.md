@@ -694,12 +694,15 @@ again. Masked, historical and uncommitted views, linked branch generations and s
 across a compaction never reuse a value of another commit. A term first used after a value
 was cached counts as a match for every constant of a cached subtree or projection, so the
 first write that introduces a new predicate or graph next to the value's data recomputes
-it once. To prove the next reuse, each reusable cache entry keeps the graph-first insert
-and delete key sets of the commit it was last proven for. They share their nodes with
-later deltas, so the extra memory is the nodes that later writes copied. The cache
-releases them with the entry when it evicts or clears it, and keeps none while the cache
-is off. At most 256 result entries per dataset and 64 projections per process are noted
-for reuse.
+it once. To prove the next reuse, each cache entry that is noted for reuse keeps the
+graph-first insert and delete key sets of the commit it was last proven for. They share
+their nodes with later deltas, so the extra memory is the nodes that later writes copied,
+which the cache's byte budget does not count. At most 256 result entries per dataset and
+64 projections per process are noted for reuse, so at most that many entries keep these
+sets. An entry stops being noted when a newer entry of the same subtree or projection
+replaces it, when the limit or a new generation retires it, or when the cache evicts or
+clears it, and it releases its sets at that point while it stays cached for the commit it
+was computed at. While the cache is off no sets are kept.
 
 Demand reasoning has a separate process-wide cache of derived tables, set by
 `--derived-table-cache-mb`. Its default is 256 MiB, or 64 MiB with `--memory-profile

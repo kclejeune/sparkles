@@ -759,12 +759,14 @@ below describe. The full Graphalytics harness and the other surfaces under "Not 
   `runMs`, `peakBytes` and `cachedProjections`.
 * **Projection cache.** `algo/cache.rs` keeps built projections under a byte budget
   (`--algo-cache-mb`), keyed by the query's view and the projection's definition, and
-  evicts the least recently used. A committed write changes the key, so the next
-  call rebuilds. Transaction views explicitly disable lookup and insertion, including
-  through masked and derived snapshots, so pending changes neither reuse committed
-  projections nor enter their cache. Committed views retain projection reuse when
-  the query result cache is disabled. Patching a projection with a commit stays the work of F13, as
-  question 4 of §11 decided.
+  evicts the least recently used. A committed write changes the key. The next call
+  reuses the projection of the earlier commit unchanged when a bounded walk of the
+  delta shows that none of the quads it reads changed, and rebuilds it otherwise.
+  Transaction views explicitly disable lookup and insertion, including through masked
+  and derived snapshots, so pending changes neither reuse committed projections nor
+  enter their cache. Committed views retain projection reuse when the query result
+  cache is disabled. Patching a projection with a commit that changes its edges stays
+  the work of F13, as question 4 of §11 decided.
   Sum aggregation retains multiplicity weights even without an explicit weight
   predicate. Each resulting edge uses one additional `f32`, including its reverse
   entry when built. Build reservations and cache accounting include those weights,

@@ -331,6 +331,14 @@ impl std::fmt::Debug for Anchor {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread between a schema reader's miss and its lookup of the
+    /// builds in progress, for tests of that interleaving.
+    pub(crate) static MISS_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// RDFS on read for a dataset: the schema's source, and the schema of a graph source as
 /// last read.
 ///
@@ -510,14 +518,25 @@ impl RdfsOnRead {
             if let Some(s) = self.cached(snap, key, graph.as_deref(), check)? {
                 return Ok(s);
             }
+            #[cfg(test)]
+            if let Some(hook) = MISS_HOOK.with(std::cell::Cell::take) {
+                hook();
+            }
             // The first reader of this state builds its schema; the others wait for that
             // build, polling their own controls, and take its schema. A failed build
-            // leaves them to try again.
+            // leaves them to try again. A build of this state that finished since the
+            // miss above has published its schema as the last one read, so a reader that
+            // finds no build checks that first, without a proof under the lock.
             let (flight, leader) = {
                 let mut building = self.building.lock();
                 match building.get(&key) {
                     Some(f) => (f.clone(), false),
                     None => {
+                        if let Some((k, s)) = &*self.last.lock()
+                            && *k == key
+                        {
+                            return Ok(s.clone());
+                        }
                         let f = Arc::new(Flight::default());
                         building.insert(key, f.clone());
                         (f, true)
@@ -534,9 +553,12 @@ impl RdfsOnRead {
                         }
                     }
                     parking_lot::MutexGuard::unlocked(&mut done, &mut *check)?;
-                    flight
-                        .ready
-                        .wait_for(&mut done, std::time::Duration::from_millis(2));
+                    // the build may have finished while the controls were polled
+                    if done.is_none() {
+                        flight
+                            .ready
+                            .wait_for(&mut done, std::time::Duration::from_millis(2));
+                    }
                 }
                 continue;
             }

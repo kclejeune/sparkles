@@ -210,6 +210,36 @@ fn concurrent_readers_of_a_new_state_build_its_schema_once() {
     assert!(schemas.iter().all(|x| Arc::ptr_eq(x, &schemas[0])));
 }
 
+/// A reader that misses, then pauses while another reader of the same state builds and
+/// publishes its schema, takes that schema when it finds no build in progress instead of
+/// building again.
+#[test]
+fn a_reader_that_misses_before_a_build_finishes_takes_its_schema() {
+    use crate::sparql::rdfs::MISS_HOOK;
+    let s = store();
+    run(
+        &s,
+        &format!("INSERT DATA {{ <urn:A> <{SUB}> <urn:B> . <urn:B> <{SUB}> <urn:C> }}"),
+    );
+    let r = Arc::new(RdfsOnRead::new(SchemaSource::Graph(None)));
+    let snap = s.snapshot();
+    let inner = Arc::new(parking_lot::Mutex::new(None));
+    {
+        let (r, snap, inner) = (r.clone(), snap.clone(), inner.clone());
+        MISS_HOOK.with(|h| {
+            h.set(Some(Box::new(move || {
+                *inner.lock() = Some(r.schema(&snap).unwrap());
+            })))
+        });
+    }
+    let outer = r.schema(&snap).unwrap();
+    let inner = inner.lock().take().expect("the hook ran");
+    assert_eq!(r.builds(), 1, "the paused reader built the schema again");
+    assert!(Arc::ptr_eq(&outer, &inner));
+    assert_eq!(r.building(), 0);
+    assert_eq!(*outer, schema_of_graph(&snap, None).unwrap());
+}
+
 #[test]
 fn rdfs_builds_wait_only_for_a_build_of_their_own_state() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -676,6 +706,12 @@ fn query_results_are_not_reused_for_masked_or_historical_views() {
 // ------------------------------------------------------- algorithm projections ------
 
 fn edges_read(s: &Store, text: &str) -> (usize, Vec<Vec<Option<Term>>>) {
+    edges_read_at(s.snapshot(), text)
+}
+
+/// The edges and classes a query of `snap` read while it built projections, and its
+/// rows.
+fn edges_read_at(snap: Arc<Snapshot>, text: &str) -> (usize, Vec<Vec<Option<Term>>>) {
     use crate::algo::memory;
     use std::cell::Cell;
     use std::rc::Rc;
@@ -689,8 +725,9 @@ fn edges_read(s: &Store, text: &str) -> (usize, Vec<Vec<Option<Term>>>) {
         },
         None,
     );
-    let result = query(s.snapshot(), text, &QueryOptions::default()).unwrap();
+    let result = query(snap, text, &QueryOptions::default());
     drop(hook);
+    let result = result.unwrap_or_else(|e| panic!("{text}: {e}"));
     let mut rows = result.test_application_rows();
     rows.sort_by_key(|r| format!("{r:?}"));
     (read.get(), rows)
@@ -875,6 +912,74 @@ fn projections_are_not_reused_for_masked_or_historical_views() {
     assert!(probe(Arc::new(past)) > 0);
 }
 
+/// The peak memory of the algorithm call of a query of `s`.
+fn algo_peak(s: &Store, text: &str) -> u64 {
+    fn walk(p: &PlanInfo) -> Option<u64> {
+        if p.operator == "AlgoCall" {
+            return p.counters.as_ref()?.get("peakBytes")?.as_u64();
+        }
+        p.children.iter().find_map(walk)
+    }
+    let r = query(s.snapshot(), text, &QueryOptions::default()).unwrap();
+    walk(r.plan()).expect("an algorithm call")
+}
+
+/// A reuse proof whose scratch the call's memory limit cannot admit is a miss: the call
+/// builds the projection within the limit instead of failing.
+#[test]
+fn projection_reuse_past_the_memory_limit_builds_instead() {
+    // every term the later writes use is known before the projection is cached, so a
+    // write to graph B alone proves
+    let load = |s: &Store| {
+        run(
+            s,
+            "INSERT DATA { GRAPH <urn:A> { <urn:a> <urn:pm> <urn:b> . <urn:b> <urn:pm> <urn:c> } GRAPH <urn:B> { <urn:x> <urn:q> <urn:y> } }",
+        )
+    };
+    let text = |limit: Option<u64>| {
+        let limit = limit.map_or(String::new(), |l| format!("algo:maxMemory {l} ;"));
+        format!(
+            "PREFIX algo:<urn:x-sparkles:algo#> SELECT ?n ?c WHERE {{ GRAPH <urn:A> {{ SERVICE algo:wcc {{ [] algo:predicate <urn:pm> ; algo:concurrency 1 ; {limit} algo:node ?n ; algo:component ?c }} }} }}"
+        )
+    };
+    let s = Store::in_memory(StoreOptions::default());
+    load(&s);
+    // the cold build's peak, which leaves an anchor
+    let cold = algo_peak(&s, &text(None));
+    let expected = fresh_rows(&s, &text(None));
+    // a store of the same data has no anchor, and its cold build fits the limit
+    let twin = Store::in_memory(StoreOptions::default());
+    load(&twin);
+    let (read, got) = edges_read(&twin, &text(Some(cold)));
+    assert!(read > 0);
+    assert_eq!(got, expected);
+    // a write to graph B proves without a limit
+    run(
+        &s,
+        "INSERT DATA { GRAPH <urn:B> { <urn:x> <urn:pm> <urn:y> } }",
+    );
+    let (read, got) = edges_read(&s, &text(None));
+    assert_eq!(read, 0);
+    assert_eq!(got, expected);
+    // after another such write, the warm anchor's proof needs more scratch than the
+    // limit admits, so the call builds the projection again within it
+    run(
+        &s,
+        "INSERT DATA { GRAPH <urn:B> { <urn:y> <urn:pm> <urn:x> } }",
+    );
+    let (read, got) = edges_read(&s, &text(Some(cold)));
+    assert!(read > 0, "the projection was reused past its memory limit");
+    assert_eq!(got, expected);
+    // without the limit an anchor proves and the projection is reused
+    run(
+        &s,
+        "INSERT DATA { GRAPH <urn:B> { <urn:y> <urn:pm> <urn:y> } }",
+    );
+    let (read, got) = edges_read(&s, &text(None));
+    assert_eq!(read, 0);
+    assert_eq!(got, expected);
+}
+
 // ------------------------------------------------------------- pin lifetimes ------
 
 /// Set in the process that [`pins_live_only_with_admitted_cache_entries`] starts.
@@ -943,7 +1048,9 @@ fn pins_live_only_with_admitted_cache_entries() {
     algo::cache::set_limit(256 << 20);
     let s = store();
     load(&s);
-    let (_, hit) = rows(&s, COUNT_A, false);
+    // the state whose entries are computed, and which reuse at later commits answers
+    let first = s.snapshot();
+    let (first_rows, hit) = rows(&s, COUNT_A, false);
     assert!(!hit);
     let results = cache::live_pins();
     assert!(results > 0);
@@ -961,6 +1068,29 @@ fn pins_live_only_with_admitted_cache_entries() {
         assert_eq!(edges_read(&s, WCC).0, 0);
         assert_eq!(cache::live_pins(), both);
     }
+    // a write to a dependency replaces each anchor with one of the new state's entry: the
+    // old exact-key entries stay cached for their own state, and the retired anchors
+    // revoke their pins, so the pins stay those of the anchors
+    let entries = s.result_cache().entries();
+    let projections = sparkles_graph::cache::stats().1;
+    for i in 0..4 {
+        run(
+            &s,
+            &format!("INSERT DATA {{ GRAPH <urn:A> {{ <urn:x{i}> <urn:p> <urn:o0> }} }}"),
+        );
+        let (now, _) = rows(&s, COUNT_A, false);
+        assert_eq!(now, rows(&s, COUNT_A, true).0);
+        assert!(edges_read(&s, WCC).0 > 0);
+        assert_eq!(cache::live_pins(), both, "write {i} left a retired pin");
+        assert_eq!(projection_anchors(), 1);
+    }
+    assert!(s.result_cache().entries() > entries);
+    assert!(sparkles_graph::cache::stats().1 > projections);
+    let r = query(first.clone(), COUNT_A, &QueryOptions::default()).unwrap();
+    assert!(cached(r.plan()), "the first state's entry was dropped");
+    assert_eq!(r.test_application_rows(), first_rows);
+    assert_eq!(edges_read_at(first, WCC).0, 0);
+    assert_eq!(cache::live_pins(), both);
     // evicting the projections releases their pins
     algo::cache::set_limit(0);
     assert_eq!(cache::live_pins(), results);

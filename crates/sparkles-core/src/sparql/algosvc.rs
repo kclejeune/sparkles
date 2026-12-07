@@ -20,7 +20,7 @@
 //! The projection is read from the permutations of the query's snapshot, so it holds
 //! what the caller may read: the graphs of the view and the masked triples.
 
-use super::cache::{Atom, Footprint, Graphs, Pin};
+use super::cache::{Atom, Footprint, Graphs, Pin, PinRevoke, PinSlot};
 use super::ctx::Ctx;
 use super::plan::{ActiveGraph, GraphFilter, Kind, Node, PT, PathEnd, Planner};
 use super::table::{Materialized, Table, VarId};
@@ -2466,17 +2466,18 @@ fn projection_in_graph(
 }
 
 /// A cached projection, with what a later commit needs to reuse it. The cache drops the
-/// pin with the entry when it evicts or clears it, or does not admit it.
+/// pin with the entry when it evicts or clears it, or does not admit it, and the anchor
+/// revokes it when it is replaced or evicted.
 struct CachedProjection {
     graph: std::sync::Arc<Graph>,
     reuse: Option<ProjectionReuse>,
 }
 
-/// The footprint of a cached projection, the state it was built at or last proven for,
-/// and the last commit a proof failed for.
+/// The footprint of a cached projection and the state it was built at or last proven
+/// for.
 struct ProjectionReuse {
     footprint: Footprint,
-    state: parking_lot::Mutex<(Pin, u64)>,
+    slot: PinSlot,
 }
 
 /// Keep `g`, the projection of `proj` in `filter`, under `key`. A projection that a later
@@ -2507,20 +2508,20 @@ fn cache_projection(
             charged += copies;
             if let Ok(Some((footprint, bytes))) = projection_footprint(proj, filter, ctl) {
                 charged += bytes;
+                let generation = pin.generation();
+                let slot = PinSlot::new(pin);
                 anchor = Some(ProjectionAnchor {
                     rest: rest.into(),
-                    generation: pin.generation(),
+                    generation,
                     stored: key.as_str().into(),
+                    _revoke: slot.revoker(),
                 });
-                reuse = Some(ProjectionReuse {
-                    footprint,
-                    state: parking_lot::Mutex::new((pin, u64::MAX)),
-                });
+                reuse = Some(ProjectionReuse { footprint, slot });
             }
         }
     }
     let bytes = graph_bytes.saturating_add(reuse.as_ref().map_or(0, |r| {
-        r.footprint.bytes() + size_of::<ProjectionReuse>() as u64
+        r.footprint.bytes() + size_of::<ProjectionReuse>() as u64 + PinSlot::bytes()
     }));
     let entry = std::sync::Arc::new(CachedProjection {
         graph: g.clone(),
@@ -2599,20 +2600,20 @@ fn projection_footprint(
 
 /// Where the cache keeps a projection that later commits may still use: the key it is
 /// cached under, by that key without its generation and commit. The entry holds the
-/// footprint and the pin.
+/// footprint and the pin, which the anchor revokes when it is replaced or evicted.
 struct ProjectionAnchor {
     rest: Box<str>,
     generation: u64,
     stored: std::sync::Arc<str>,
+    _revoke: PinRevoke,
 }
 
 /// The most projection anchors kept, and the longest key one is kept for.
 const PROJECTION_ANCHORS: usize = 64;
 const PROJECTION_ANCHOR_KEY: usize = 16 * 1024;
 
-static PROJECTION_ANCHORS_HELD: parking_lot::Mutex<
-    std::collections::VecDeque<std::sync::Arc<ProjectionAnchor>>,
-> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+static PROJECTION_ANCHORS_HELD: parking_lot::Mutex<std::collections::VecDeque<ProjectionAnchor>> =
+    parking_lot::Mutex::new(std::collections::VecDeque::new());
 
 /// The projection anchors held, for tests.
 #[cfg(test)]
@@ -2642,14 +2643,29 @@ fn anchor_projection(anchor: ProjectionAnchor) {
     if held.len() >= PROJECTION_ANCHORS {
         held.pop_front();
     }
-    held.push_back(std::sync::Arc::new(anchor));
+    held.push_back(anchor);
 }
 
 /// The projection cached for the same call at another commit, when a proof shows that
 /// none of the quads it reads changed since. The entry moves to this state. Nothing is
 /// allocated for the proof unless an anchor of the call exists, and its scratch is
-/// admitted through `ctl` first.
+/// admitted through `ctl` first. A call whose memory limit cannot admit that scratch
+/// misses and builds the projection instead, while a cancellation, a timeout or another
+/// error ends the call.
 fn reuse_projection(
+    ctx: &Ctx,
+    proj: &ProjectionSpec,
+    filter: &GraphFilter,
+    key: &str,
+    ctl: &Control,
+) -> Result<Option<std::sync::Arc<Graph>>> {
+    match prove_projection(ctx, proj, filter, key, ctl) {
+        Err(e) if super::ctx::is_memory_refusal(&e) => Ok(None),
+        other => other,
+    }
+}
+
+fn prove_projection(
     ctx: &Ctx,
     proj: &ProjectionSpec,
     filter: &GraphFilter,
@@ -2660,30 +2676,26 @@ fn reuse_projection(
         return Ok(None);
     };
     let generation = ctx.snap.generation.uid;
-    let Some(anchor) = PROJECTION_ANCHORS_HELD
+    let Some(stored) = PROJECTION_ANCHORS_HELD
         .lock()
         .iter()
         .find(|a| &*a.rest == rest && a.generation == generation)
-        .cloned()
+        .map(|a| a.stored.clone())
     else {
         return Ok(None);
     };
-    let Some(cached) = algo::cache::get_owner::<CachedProjection>(&anchor.stored) else {
+    let Some(cached) = algo::cache::get_owner::<CachedProjection>(&stored) else {
         PROJECTION_ANCHORS_HELD
             .lock()
-            .retain(|a| !std::sync::Arc::ptr_eq(a, &anchor));
+            .retain(|a| !std::sync::Arc::ptr_eq(&a.stored, &stored));
         return Ok(None);
     };
     let Some(reuse) = &cached.reuse else {
         return Ok(None);
     };
     let commit = ctx.snap.commit;
-    let pin = {
-        let state = reuse.state.lock();
-        if state.1 == commit {
-            return Ok(None);
-        }
-        state.0.clone()
+    let Some(pin) = reuse.slot.pin_for(commit) else {
+        return Ok(None);
     };
     let Some((footprint, bytes)) = projection_footprint(proj, filter, ctl)? else {
         return Ok(None);
@@ -2699,16 +2711,13 @@ fn reuse_projection(
     let proven = super::cache::unchanged(&pin, &ctx.snap, &reuse.footprint, &mut || ctl.check());
     ctl.release(scratch);
     if !proven? {
-        reuse.state.lock().1 = commit;
+        reuse.slot.failed(commit);
         return Ok(None);
     }
     if !pin.same_state(&ctx.snap)
         && let Some(next) = Pin::of(&ctx.snap)
     {
-        let mut state = reuse.state.lock();
-        if state.0.same_pin(&pin) {
-            *state = (next, u64::MAX);
-        }
+        reuse.slot.advance(&pin, next);
     }
     Ok(Some(cached.graph.clone()))
 }

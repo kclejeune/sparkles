@@ -190,13 +190,35 @@ impl ResultCache {
         self.ns
     }
 
-    /// Look up a cached result. The request's row and memory budgets apply before the
-    /// columns are copied, exactly as they would to recomputing the result.
-    pub fn get(&self, key: &CacheKey, n: &Node, ctx: &Ctx) -> crate::error::Result<Option<Table>> {
+    /// Look up a cached result stored under exactly `key`. The request's row and memory
+    /// budgets apply before the columns are copied, exactly as they would to recomputing
+    /// the result.
+    pub fn get(&self, key: &CacheKey, ctx: &Ctx) -> crate::error::Result<Option<Table>> {
+        self.get_planned(key, None, ctx)
+    }
+
+    /// [`get`](Self::get) for the executor, which also passes the subtree `plan` the key
+    /// describes, so that an entry of another commit can answer when a proof shows that
+    /// no quad the subtree reads changed since.
+    pub(crate) fn get_with_plan(
+        &self,
+        key: &CacheKey,
+        plan: &KeyPlan<'_>,
+        ctx: &Ctx,
+    ) -> crate::error::Result<Option<Table>> {
+        self.get_planned(key, Some(plan), ctx)
+    }
+
+    fn get_planned(
+        &self,
+        key: &CacheKey,
+        plan: Option<&KeyPlan<'_>>,
+        ctx: &Ctx,
+    ) -> crate::error::Result<Option<Table>> {
         if self.store.cache.is_none() {
             return Ok(None);
         }
-        Ok(match self.lookup(key, n, ctx)? {
+        Ok(match self.lookup(key, plan, ctx)? {
             Some(e) => {
                 ctx.check_output(e.len, e.cols.len())?;
                 self.hits.fetch_add(1, Ordering::Relaxed);
@@ -221,7 +243,7 @@ impl ResultCache {
     pub(super) fn get_owned<'ctx>(
         &self,
         key: &CacheKey,
-        n: &Node,
+        plan: &KeyPlan<'_>,
         ctx: &'ctx Ctx,
     ) -> crate::error::Result<Option<super::table::Materialized<'ctx>>> {
         use super::table::Materialized;
@@ -230,7 +252,7 @@ impl ResultCache {
         if self.store.cache.is_none() {
             return Ok(None);
         }
-        let Some(e) = self.lookup(key, n, ctx)? else {
+        let Some(e) = self.lookup(key, Some(plan), ctx)? else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
@@ -264,10 +286,20 @@ impl ResultCache {
         Ok(Some(out))
     }
 
-    /// Cache a result of the subtree `n` unless it holds query-local terms or is too
-    /// large. A result of a subtree with a footprint on a plain snapshot keeps that
+    /// Cache a result stored under exactly `key` unless it holds query-local terms or is
+    /// too large.
+    pub fn put(&self, key: CacheKey, t: &Table, ctx: &Ctx) {
+        self.put_planned(key, None, t, ctx);
+    }
+
+    /// [`put`](Self::put) for the executor, which also passes the subtree `plan` the key
+    /// describes. A result of a subtree with a footprint on a plain snapshot keeps that
     /// snapshot's pin in its entry, and the view notes where later commits find it.
-    pub fn put(&self, mut key: CacheKey, n: &Node, t: &Table, ctx: &Ctx) {
+    pub(crate) fn put_with_plan(&self, key: CacheKey, plan: KeyPlan<'_>, t: &Table, ctx: &Ctx) {
+        self.put_planned(key, Some(plan), t, ctx);
+    }
+
+    fn put_planned(&self, key: CacheKey, plan: Option<KeyPlan<'_>>, t: &Table, ctx: &Ctx) {
         let Some(c) = &self.store.cache else { return };
         let bytes = (t.len() * t.width() * 8) as u64;
         if bytes > self.store.max_entry_bytes {
@@ -281,19 +313,21 @@ impl ResultCache {
             return;
         }
         let mut anchor = None;
-        let reuse = key.stable.take().and_then(|stable| {
-            stable.footprint(n)?;
-            let pin = Pin::of(&ctx.snap)?;
-            let footprint = stable.footprint.into_inner().flatten()?;
-            anchor = Some((stable.prefix, pin.generation()));
-            Some(Reuse {
-                footprint,
-                state: Mutex::new(ReuseState {
-                    pin,
-                    failed: u64::MAX,
-                }),
-            })
-        });
+        let reuse = match (&key.stable, plan) {
+            (Some(stable), Some(plan))
+                if key.key.len() <= MAX_ANCHOR_KEY
+                    && key.key.len() - stable.prefix <= MAX_ANCHOR_KEY =>
+            {
+                plan.into_footprint().and_then(|footprint| {
+                    let pin = Pin::of(&ctx.snap)?;
+                    let generation = pin.generation();
+                    let slot = PinSlot::new(pin);
+                    anchor = Some((stable.prefix, generation, slot.revoker()));
+                    Some(Reuse { footprint, slot })
+                })
+            }
+            _ => None,
+        };
         let store = |v: &VarId| key.canonical(&ctx.var_name(*v));
         let entry = Arc::new(Entry {
             vars: t.vars.iter().map(store).collect(),
@@ -302,11 +336,12 @@ impl ResultCache {
             len: t.len(),
             reuse,
         });
-        let rest = anchor.map(|(prefix, generation)| {
+        let rest = anchor.map(|(prefix, generation, revoke)| {
             (
                 key.key[prefix..].to_owned(),
                 Arc::<str>::from(key.key.as_str()),
                 generation,
+                revoke,
             )
         });
         c.insert(
@@ -316,19 +351,20 @@ impl ResultCache {
             },
             entry,
         );
-        if let Some((rest, stored, generation)) = rest {
-            self.anchors.lock().insert(rest, stored, generation);
+        if let Some((rest, stored, generation, revoke)) = rest {
+            self.anchors.lock().insert(rest, stored, generation, revoke);
         }
     }
 
-    /// The entry stored under `key`, or the entry of an anchor with the same key at
-    /// another commit when a proof shows that no quad its subtree reads changed since.
-    /// A proven entry moves to this snapshot's state, so the next proof starts there.
-    /// The footprint of `n` is built only when such an anchor exists.
+    /// The entry stored under `key`, or, with the subtree's `plan`, the entry of an
+    /// anchor with the same key at another commit when a proof shows that no quad its
+    /// subtree reads changed since. A proven entry moves to this snapshot's state, so the
+    /// next proof starts there. The footprint of the plan is built only when such an
+    /// anchor exists.
     fn lookup(
         &self,
         key: &CacheKey,
-        n: &Node,
+        plan: Option<&KeyPlan<'_>>,
         ctx: &Ctx,
     ) -> crate::error::Result<Option<Arc<Entry>>> {
         let Some(c) = self.store.cache.as_ref() else {
@@ -338,19 +374,19 @@ impl ResultCache {
         if let Some(e) = get(&key.key) {
             return Ok(Some(e));
         }
-        let Some(stable) = &key.stable else {
+        let (Some(stable), Some(plan)) = (&key.stable, plan) else {
             return Ok(None);
         };
         let rest = &key.key[stable.prefix..];
-        let Some(anchor) = self.anchors.lock().map.get(rest).cloned() else {
+        let Some(stored) = self.anchors.lock().map.get(rest).map(|a| a.stored.clone()) else {
             return Ok(None);
         };
-        let Some(e) = get(&anchor.stored) else {
+        let Some(e) = get(&stored) else {
             let mut anchors = self.anchors.lock();
             if anchors
                 .map
                 .get(rest)
-                .is_some_and(|a| Arc::ptr_eq(a, &anchor))
+                .is_some_and(|a| Arc::ptr_eq(&a.stored, &stored))
             {
                 anchors.remove(rest);
             }
@@ -360,28 +396,20 @@ impl ResultCache {
             return Ok(None);
         };
         let commit = ctx.snap.commit;
-        let pin = {
-            let state = reuse.state.lock();
-            if state.failed == commit {
-                return Ok(None);
-            }
-            state.pin.clone()
+        let Some(pin) = reuse.slot.pin_for(commit) else {
+            return Ok(None);
         };
-        if stable.footprint(n) != Some(&reuse.footprint) {
+        if plan.footprint() != Some(&reuse.footprint) {
             return Ok(None);
         }
         if !unchanged(&pin, &ctx.snap, &reuse.footprint, &mut || ctx.check())? {
-            reuse.state.lock().failed = commit;
+            reuse.slot.failed(commit);
             return Ok(None);
         }
         if !pin.same_state(&ctx.snap)
             && let Some(next) = Pin::of(&ctx.snap)
         {
-            let mut state = reuse.state.lock();
-            if state.pin.same_pin(&pin) {
-                state.pin = next;
-                state.failed = u64::MAX;
-            }
+            reuse.slot.advance(&pin, next);
         }
         Ok(Some(e))
     }
@@ -467,18 +495,40 @@ pub struct CacheKey {
     stable: Option<Stable>,
 }
 
-/// The part of a cache key that does not name the commit, and the subtree's footprint,
-/// built when a reuse proof or an insertion first needs it.
+/// Where a cache key of a plain snapshot continues after its generation and commit.
 struct Stable {
-    /// where the key continues after its generation and commit
     prefix: usize,
+}
+
+/// The subtree a cache key describes, with its footprint, built when a reuse proof or
+/// an insertion first needs it. The executor keeps it beside the key for one evaluation
+/// of the subtree, so the key itself stays plain shared data.
+pub(crate) struct KeyPlan<'n> {
+    node: &'n Node,
     footprint: std::cell::OnceCell<Option<Footprint>>,
 }
 
-impl Stable {
-    /// The footprint of `n`, the subtree this key describes.
-    fn footprint(&self, n: &Node) -> Option<&Footprint> {
-        self.footprint.get_or_init(|| footprint_of(n)).as_ref()
+impl<'n> KeyPlan<'n> {
+    pub(crate) fn new(node: &'n Node) -> KeyPlan<'n> {
+        KeyPlan {
+            node,
+            footprint: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The footprint of the subtree.
+    fn footprint(&self) -> Option<&Footprint> {
+        self.footprint
+            .get_or_init(|| footprint_of(self.node))
+            .as_ref()
+    }
+
+    /// The footprint of the subtree, built now when no proof needed it.
+    fn into_footprint(self) -> Option<Footprint> {
+        let node = self.node;
+        self.footprint
+            .into_inner()
+            .unwrap_or_else(|| footprint_of(node))
     }
 }
 
@@ -557,10 +607,7 @@ pub fn key(n: &Node, ctx: &Ctx) -> Option<CacheKey> {
     let stable = (!ctx.calls_extensions && plain(&ctx.snap))
         .then(|| {
             let prefix = key.match_indices('|').nth(1)?.0 + 1;
-            Some(Stable {
-                prefix,
-                footprint: std::cell::OnceCell::new(),
-            })
+            Some(Stable { prefix })
         })
         .flatten();
     Some(CacheKey { key, anon, stable })
@@ -1061,6 +1108,10 @@ pub(crate) const PROOF_MAX_QUADS: u64 = 4096;
 pub(crate) const PROOF_MAX_POLLS: u64 = 4096;
 /// The most quad patterns a footprint holds. A larger one is not worth proving.
 pub(crate) const FOOTPRINT_MAX_ATOMS: usize = 64;
+/// The tree levels a proof's leaf cursor is assumed to stack at most. A delta key set's
+/// branches hold at least half of their 32 children, so 32 levels cover any set an
+/// address space can hold, and a cursor's stack doubles to at most twice its height.
+const PROOF_CURSOR_LEVELS: usize = 32;
 
 /// The graphs a footprint atom reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1235,25 +1286,27 @@ impl Footprint {
         bytes
     }
 
-    /// The most heap bytes a proof of this footprint allocates for its ranges.
+    /// The most heap bytes a proof of this footprint allocates: its ranges, and the two
+    /// leaf cursors that walk the delta trees. Counted without allocating, so a caller
+    /// can admit the bytes before the proof.
     pub(crate) fn proof_bytes(&self) -> u64 {
-        let mut sets: Vec<&Arc<[u64]>> = Vec::new();
         let mut spans = 1usize;
-        for a in &self.atoms {
+        for (i, a) in self.atoms.iter().enumerate() {
             spans += match &a.graphs {
+                // a graph set shared by earlier atoms is walked once
                 Graphs::Set(ids) if a.quad[3].is_none() => {
-                    if sets.iter().any(|s| Arc::ptr_eq(s, ids)) {
-                        0
-                    } else {
-                        sets.push(ids);
-                        ids.len()
-                    }
+                    let seen = self.atoms[..i].iter().any(|b| {
+                        b.quad[3].is_none()
+                            && matches!(&b.graphs, Graphs::Set(other) if Arc::ptr_eq(other, ids))
+                    });
+                    if seen { 0 } else { ids.len() }
                 }
                 _ => 2,
             };
         }
         let per = 2 * size_of::<(u64, u64)>() + size_of::<(Key, Key)>() + size_of::<usize>();
-        (spans * per + self.atoms.len() * size_of::<usize>()) as u64
+        let cursors = 2 * PROOF_CURSOR_LEVELS * 2 * size_of::<(usize, usize)>();
+        (spans * per + self.atoms.len() * size_of::<usize>() + cursors) as u64
     }
 
     /// The disjoint GSPO key ranges a proof walks: the graphs the atoms can read, and the
@@ -1460,32 +1513,97 @@ pub(crate) fn unchanged(
     Ok(true)
 }
 
-/// The footprint of a cached result and the state it was computed at or last proven
-/// for, kept in its cache entry so the cache releases the pin with the entry.
-struct Reuse {
-    footprint: Footprint,
-    state: Mutex<ReuseState>,
-}
+/// The state a cached value was computed at or last proven for, which the anchor that
+/// notes the value can revoke. The value's cache entry owns the slot, so evicting or
+/// clearing the entry drops the pin, and the anchor holds a [`PinRevoke`], so retiring
+/// the anchor drops the pin while the entry stays to answer its own commit.
+pub(crate) struct PinSlot(Arc<Mutex<PinState>>);
 
-struct ReuseState {
-    pin: Pin,
+struct PinState {
+    /// `None` once the anchor is retired
+    pin: Option<Pin>,
     /// the last commit a proof failed for
     failed: u64,
 }
 
+impl PinSlot {
+    pub(crate) fn new(pin: Pin) -> PinSlot {
+        PinSlot(Arc::new(Mutex::new(PinState {
+            pin: Some(pin),
+            failed: u64::MAX,
+        })))
+    }
+
+    /// The handle that revokes the slot's pin when it is dropped.
+    pub(crate) fn revoker(&self) -> PinRevoke {
+        PinRevoke(Arc::downgrade(&self.0))
+    }
+
+    /// The pin a proof at `commit` starts from, unless the slot is revoked or a proof
+    /// already failed for that commit.
+    pub(crate) fn pin_for(&self, commit: u64) -> Option<Pin> {
+        let state = self.0.lock();
+        if state.failed == commit {
+            return None;
+        }
+        state.pin.clone()
+    }
+
+    /// Note that a proof failed for `commit`.
+    pub(crate) fn failed(&self, commit: u64) {
+        self.0.lock().failed = commit;
+    }
+
+    /// Move the slot from `from`, which a proof started at, to `next`, unless another
+    /// reader moved it or its anchor revoked it meanwhile.
+    pub(crate) fn advance(&self, from: &Pin, next: Pin) {
+        let mut state = self.0.lock();
+        if state.pin.as_ref().is_some_and(|p| p.same_pin(from)) {
+            state.pin = Some(next);
+            state.failed = u64::MAX;
+        }
+    }
+
+    /// The bytes of the slot without the pin's shared key sets.
+    pub(crate) fn bytes() -> u64 {
+        (size_of::<PinState>() + 2 * size_of::<usize>() + size_of::<Mutex<()>>()) as u64
+    }
+}
+
+/// Revokes the pin of a [`PinSlot`] when dropped, held by the anchor that notes it.
+pub(crate) struct PinRevoke(std::sync::Weak<Mutex<PinState>>);
+
+impl Drop for PinRevoke {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.upgrade() {
+            let pin = state.lock().pin.take();
+            drop(pin);
+        }
+    }
+}
+
+/// The footprint of a cached result and the state it was computed at or last proven
+/// for, kept in its cache entry so the cache releases the pin with the entry.
+struct Reuse {
+    footprint: Footprint,
+    slot: PinSlot,
+}
+
 impl Reuse {
     fn bytes(&self) -> u64 {
-        self.footprint.bytes() + size_of::<Reuse>() as u64
+        self.footprint.bytes() + size_of::<Reuse>() as u64 + PinSlot::bytes()
     }
 }
 
 /// Where a cached result that later commits may still answer is stored: the key of the
-/// commit it was computed at. The entry holds the footprint and the pin.
+/// commit it was computed at. The entry holds the footprint and the pin, which the
+/// anchor revokes when it is replaced, evicted or cleared.
 struct Anchor {
     stored: Arc<str>,
     generation: u64,
     /// insertion order, for eviction
     seq: u64,
+    _revoke: PinRevoke,
 }
 
 /// The most anchors a result cache view keeps.
@@ -1498,7 +1616,7 @@ const MAX_ANCHOR_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Default)]
 struct Anchors {
     /// by the key without its view prefix
-    map: std::collections::HashMap<String, Arc<Anchor>>,
+    map: std::collections::HashMap<String, Anchor>,
     bytes: usize,
     seq: u64,
 }
@@ -1510,7 +1628,10 @@ impl Anchors {
         }
     }
 
-    fn insert(&mut self, rest: String, stored: Arc<str>, generation: u64) {
+    /// Note `stored` as the entry a later commit finds for `rest`. An anchor this
+    /// replaces or evicts revokes its entry's pin, and so does `revoke` when the anchor
+    /// is not kept.
+    fn insert(&mut self, rest: String, stored: Arc<str>, generation: u64, revoke: PinRevoke) {
         let size = rest.len() + stored.len();
         if rest.len() > MAX_ANCHOR_KEY || stored.len() > MAX_ANCHOR_KEY {
             self.remove(&rest);
@@ -1537,11 +1658,12 @@ impl Anchors {
         self.bytes += size;
         self.map.insert(
             rest,
-            Arc::new(Anchor {
+            Anchor {
                 stored,
                 generation,
                 seq: self.seq,
-            }),
+                _revoke: revoke,
+            },
         );
     }
 }
@@ -1754,9 +1876,46 @@ mod tests {
     }
 }
 
+/// A cache key is plain data that threads share.
+#[allow(dead_code)]
+fn _assert_cache_key_sync() {
+    fn is_sync<T: Send + Sync>() {}
+    is_sync::<CacheKey>();
+}
+
 #[cfg(test)]
 mod shard_tests {
     use super::*;
+
+    /// The public lookup and insertion take a key and a context alone, and answer the
+    /// exact key.
+    #[test]
+    fn public_get_and_put_answer_the_exact_key() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let cache = ResultCache::new(1 << 20, 0.0);
+        let key = || CacheKey {
+            key: "g0|c0|exact".to_string(),
+            anon: Vec::new(),
+            stable: Some(Stable { prefix: 6 }),
+        };
+        assert!(cache.get(&key(), &ctx).unwrap().is_none());
+        let x = ctx.var("x");
+        let table = Table {
+            vars: vec![x],
+            cols: vec![vec![Id(7), Id(9)]],
+            len: 2,
+            sorted: vec![x],
+        };
+        cache.put(key(), &table, &ctx);
+        let got = cache.get(&key(), &ctx).unwrap().expect("cached");
+        assert_eq!(got.cols, table.cols);
+        assert_eq!(got.vars, table.vars);
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 1);
+        // without a plan the entry is noted for no reuse, so it holds no pin
+        assert!(cache.anchors.lock().map.is_empty());
+    }
 
     /// The largest entry `put` accepts is kept, whatever number of shards the host asks
     /// for. The default asks for four per CPU, so 64 on a host with 16 CPUs.
