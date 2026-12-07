@@ -912,7 +912,7 @@ fn shapes_can_come_from_their_own_graph() {
 }
 
 #[test]
-fn an_incremental_run_materializes_in_full_and_says_why() {
+fn an_incremental_run_maintains_the_inferences_in_a_persistent_store() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
     let shapes = "ex:S a sh:NodeShape ; sh:targetClass ex:A ;
@@ -945,17 +945,8 @@ fn an_incremental_run_materializes_in_full_and_says_why() {
     )
     .unwrap();
     let pool = sparkles_core::sparql::pool::QueryPool::new(8 << 20);
-    let inspect_pool = pool.clone();
     let opts = ReasonOptions {
         memory_parent: Some(pool.work_parent()),
-        inspect: Some(std::sync::Arc::new(move |_| {
-            assert_eq!(
-                inspect_pool.granted(),
-                0,
-                "full SHACL-AF must skip incremental staging"
-            );
-            Ok(Vec::new())
-        })),
         ..Default::default()
     };
     let since = first.receipt.as_ref().map(|r| r.commit.seq);
@@ -970,16 +961,11 @@ fn an_incremental_run_materializes_in_full_and_says_why() {
         &opts,
     )
     .unwrap();
+    // the run's staging and work memory are released once it ends
     assert_eq!(pool.granted(), 0);
-    assert_eq!(second.method, Method::Full);
-    assert!(
-        second
-            .fallback
-            .as_deref()
-            .is_some_and(|f| f.contains("958")),
-        "{:?}",
-        second.fallback
-    );
+    assert_eq!(second.method, Method::Incremental);
+    assert_eq!(second.fallback, None);
+    assert_eq!(second.inferred_added, 1);
     assert_eq!(inferred(&s).len(), 2, "{:?}", inferred(&s));
 }
 

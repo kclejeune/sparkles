@@ -2602,12 +2602,7 @@ fn materialize_admitted(
 ) -> anyhow::Result<contract::MaterializeOutcome> {
     let mut laps = Laps::new(t0);
     let staging = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
-    let inc_for_lock = if matches!(profile, Profile::ShaclAf(_)) {
-        Incremental {
-            since: None,
-            cache: None,
-        }
-    } else if matches!(
+    let inc_for_lock = if matches!(
         controls.mode,
         contract::MaintenanceMode::PinnedFullRecompute
     ) {
@@ -2711,35 +2706,145 @@ fn materialize_admitted(
     };
     let digest = rules_digest(profile, extras);
     if let Profile::ShaclAf(cfg) = profile {
-        let shacl_reason = || contract::FallbackReason::UnsupportedProfile {
-            profile: "shacl-af".into(),
-            detail: "SHACL-AF rules are materialized in full; their maintenance follows roadmap \
-                     item 958"
-                .to_string(),
-        };
-        match controls.mode {
-            contract::MaintenanceMode::IncrementalOnly => {
-                return Err(contract::FallbackRefused(shacl_reason()).into());
-            }
-            contract::MaintenanceMode::PinnedFullRecompute => {
-                fallback_reason = Some(contract::FallbackReason::ForcedFullRecompute);
-            }
-            contract::MaintenanceMode::IncrementalWithBoundedFallback => {
-                if inc.since.is_some() {
-                    fallback_reason = Some(shacl_reason());
-                }
-            }
-        }
         if !extras.vocabularies.is_empty() || extras.geo_default_geometry {
             anyhow::bail!("the shacl-af profile takes no vocabularies or default geometries");
         }
         let ids = resolved.ids(&snap);
+        let graphs = resolved.graph_set();
+        let mut maintained: Option<MaintainedShaclAf> = None;
+        match controls.mode {
+            contract::MaintenanceMode::PinnedFullRecompute => {
+                fallback_reason = Some(contract::FallbackReason::ForcedFullRecompute);
+            }
+            contract::MaintenanceMode::IncrementalOnly if inc.since.is_none() => {
+                return Err(
+                    contract::FallbackRefused(contract::FallbackReason::NoPriorEpoch).into(),
+                );
+            }
+            _ => {
+                if let (Some(since), Some(raw)) = (inc.since, raw) {
+                    let strict = controls.mode == contract::MaintenanceMode::IncrementalOnly;
+                    let attempt = maintain_shacl_af(
+                        store, &mut txn, &snap, cfg, since, digest, &graphs, &ids, inc.cache, raw,
+                        opts, strict,
+                    );
+                    let reason = match attempt {
+                        Ok(Ok(m)) => {
+                            maintained = Some(m);
+                            None
+                        }
+                        Ok(Err(reason)) => Some(reason),
+                        Err(e) => {
+                            let memory = e
+                                .downcast_ref::<budget::MemoryExceeded>()
+                                .filter(|_| controls.handle_memory_fallback)
+                                .map(|me| contract::FallbackReason::MemoryBoundExceeded {
+                                    held_bytes: me.limit.saturating_add(1),
+                                    limit_bytes: me.limit,
+                                });
+                            if memory.is_none() {
+                                if let Err(r) = txn.discard_terms() {
+                                    tracing::error!(
+                                        "a failed shacl-af run could not remove its terms: {r}"
+                                    );
+                                }
+                                return Err(e);
+                            }
+                            memory
+                        }
+                    };
+                    if let Some(reason) = reason {
+                        // the maintained run interned the terms its rules computed, which a
+                        // full run interns again
+                        txn.discard_terms()?;
+                        if strict {
+                            return Err(contract::FallbackRefused(reason).into());
+                        }
+                        tracing::info!(reason = %reason, code = reason.code(), "materializing in full");
+                        fallback_reason = Some(reason);
+                    }
+                }
+            }
+        }
+        let capture_parity = controls
+            .parity
+            .as_ref()
+            .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
         // the run interns the terms its rules compute in the transaction: a run that
         // fails, is cancelled or passes its budget before the commit removes them again
         let run = (|| -> anyhow::Result<_> {
-            let (d, groups) = shacl_af::derive(&mut txn, snap.clone(), cfg, &ids, opts)?;
-            laps.lap("derive");
-            progress(opts, 0.8, "writing inferred graph");
+            let (d, groups, state, method, changes, prepared) = match maintained {
+                Some(MaintainedShaclAf {
+                    d,
+                    groups,
+                    mut kept,
+                    changes: ch,
+                    held,
+                }) => {
+                    laps.lap("derive");
+                    progress(opts, 0.8, "writing inferred graph (incremental)");
+                    // the inferred graph changes only where the presence of an inferred
+                    // triple, of an input triple or of a triple of the graph itself changed
+                    let changed = kept.take_changed();
+                    let candidates = changed
+                        .iter()
+                        .chain(&ch.base_added)
+                        .chain(&ch.base_removed)
+                        .chain(&ch.inferred_added)
+                        .chain(&ch.inferred_removed);
+                    let want = |t: &[u64; 3]| d.graph.position(t).is_some();
+                    let prepared = prepare_changes_by(
+                        exec,
+                        &txn,
+                        &snap,
+                        &d.terms,
+                        &want,
+                        candidates,
+                        &d.budget,
+                        opts.max_inferred,
+                        opts.inferred_change,
+                        opts.inferred_change || capture_parity,
+                    )?;
+                    let derived = changed.iter().filter(|t| kept.infers(t)).count() as u64;
+                    let changes = Changes {
+                        base_added: ch.base_added.len() as u64,
+                        base_removed: ch.base_removed.len() as u64,
+                        checked: 0,
+                        removed: changed.len() as u64 - derived,
+                        derived,
+                        source: "memory".to_string(),
+                    };
+                    drop(changed);
+                    drop(ch);
+                    drop(held);
+                    (
+                        d,
+                        groups,
+                        Some(maintain::ShaclState::Kept(Box::new(kept))),
+                        Method::Incremental,
+                        Some(changes),
+                        Some(prepared),
+                    )
+                }
+                None => {
+                    let (d, groups, kept, blocker) = shacl_af::derive_for_cache(
+                        &mut txn,
+                        snap.clone(),
+                        cfg,
+                        &ids,
+                        opts,
+                        inc.cache.is_some(),
+                    )?;
+                    laps.lap("derive");
+                    progress(opts, 0.8, "writing inferred graph");
+                    let state = match (kept, blocker) {
+                        (Some(k), _) => Some(maintain::ShaclState::Kept(Box::new(k))),
+                        (None, Some(r)) => Some(maintain::ShaclState::Blocked(r)),
+                        (None, None) => None,
+                    };
+                    (d, groups, state, Method::Full, None, None)
+                }
+            };
             let mut warnings = WorkingWarnings::try_clone_from(d.warnings.as_slice(), &d.budget)?;
             warnings.extend_borrowed(&inspected)?;
             if wanted_witnesses(opts)?.is_some() {
@@ -2747,11 +2852,14 @@ fn materialize_admitted(
                     "the shacl-af profile keeps no witnesses of its inferences"
                 ))?;
             }
-            let w = write_full(&mut txn, &snap, &d, opts, None)?;
+            let w = match prepared {
+                Some(p) => apply_changes_of(&mut txn, &snap, &d.terms, p)?,
+                None => write_full(&mut txn, &snap, &d, opts, None)?,
+            };
             laps.lap("write");
-            Ok((d, groups, warnings, w))
+            Ok((d, groups, state, method, changes, warnings, w))
         })();
-        let (d, groups, warnings, w) = match run {
+        let (d, groups, state, method, changes, warnings, w) = match run {
             Ok(r) => r,
             Err(e) => {
                 if let Err(r) = txn.discard_terms() {
@@ -2772,14 +2880,25 @@ fn materialize_admitted(
                 resolved.also_read.push(g);
             }
         }
+        let Derivation {
+            graph,
+            terms,
+            rules,
+            iterations,
+            budget,
+            base_scans,
+            threads,
+            ..
+        } = d;
+        drop(graph);
         let done = Done {
             rule_groups: groups,
-            rules: d.rules,
-            iterations: d.iterations,
-            budget: d.budget.clone(),
-            base_scans: d.base_scans,
-            threads: d.threads,
-            closure: None,
+            rules,
+            iterations,
+            budget,
+            base_scans,
+            threads,
+            closure: state.map(|s| ClosureState::ShaclAf(Box::new(s), terms)),
             witnesses: None,
             generalized: FxHashSet::default(),
             generalized_held: None,
@@ -2787,11 +2906,10 @@ fn materialize_admitted(
             written: w,
             warnings,
             final_warnings: None,
-            method: Method::Full,
+            method,
             fallback: fallback_reason.as_ref().map(ToString::to_string),
-            changes: None,
+            changes,
         };
-        drop(d);
         let finished = finish(
             exec, store, txn, &snap, profile, extras, digest, &resolved, inc, opts, controls, t0,
             done, laps, None, prepare,
@@ -3049,6 +3167,118 @@ type LockedChanges<'s> = (
 /// read again, up to three times. The changes are those of the input graphs that the
 /// state before the lock resolves; when the locked state resolves others, the run is a
 /// full one.
+/// A maintained `shacl-af` run before its write.
+struct MaintainedShaclAf {
+    d: Derivation,
+    groups: Vec<shacl_af::RuleGroup>,
+    kept: shacl_af::Kept,
+    /// the changes of the input graphs and of the inferred graph since the kept state
+    changes: maintain::Changes,
+    /// the charge of `changes`
+    held: Held,
+}
+
+/// Maintain the inferences of the `shacl-af` run of commit `since`, which `cache` keeps,
+/// over `snap`, whose input graphs are `graphs` (`ids` in `snap`), with the `raw` changes
+/// since. `Ok(Err)` says why the run must be a full one. A strict run, which refuses
+/// that, puts a state it did not change back.
+#[allow(clippy::too_many_arguments)]
+fn maintain_shacl_af(
+    store: &Store,
+    txn: &mut sparkles_core::store::WriteTxn<'_>,
+    snap: &Arc<Snapshot>,
+    cfg: &shacl_af::ShaclAf,
+    since: u64,
+    digest: u64,
+    graphs: &[GraphRef],
+    ids: &[Id],
+    cache: Option<&Cache>,
+    raw: Result<maintain::RawChanges, String>,
+    opts: &ReasonOptions,
+    strict: bool,
+) -> anyhow::Result<Result<MaintainedShaclAf, contract::FallbackReason>> {
+    use contract::FallbackReason as Reason;
+    if since > snap.commit {
+        return Ok(Err(Reason::EpochMovedBackwards {
+            since,
+            head: snap.commit,
+        }));
+    }
+    let taken = match maintain::take_shacl(store, cache, snap, since, digest, graphs, strict) {
+        maintain::ShaclTaken::None => {
+            return Ok(Err(Reason::NoPriorState {
+                since,
+                detail: "no state of the previous shacl-af run is kept in memory".into(),
+            }));
+        }
+        maintain::ShaclTaken::RulesChanged => return Ok(Err(Reason::ProgramChanged)),
+        maintain::ShaclTaken::InputsChanged => return Ok(Err(Reason::InputsChanged)),
+        maintain::ShaclTaken::Blocked(detail) => return Ok(Err(Reason::RuleBlocker { detail })),
+        maintain::ShaclTaken::Kept(t) => *t,
+    };
+    // the state is unchanged until the rules run: a strict run puts it back
+    let unchanged = |taken: maintain::TakenShacl| {
+        if strict {
+            maintain::restore_shacl(cache, taken);
+        }
+    };
+    let raw = match raw {
+        Ok(r) => r,
+        Err(reason) => {
+            unchanged(taken);
+            return Ok(Err(Reason::DeltaUnavailable { reason }));
+        }
+    };
+    let (mut changes, held) = match raw.resolve_in(snap, ids) {
+        Ok(c) => c,
+        Err(e) => {
+            unchanged(taken);
+            return match e.downcast::<Fallback>() {
+                Ok(f) => Ok(Err(f.0)),
+                Err(e) => Err(e),
+            };
+        }
+    };
+    if !changes.base_moved.is_empty() {
+        unchanged(taken);
+        return Ok(Err(Reason::Other(
+            "a triple moved between input graphs, which a maintained shacl-af run does not follow"
+                .into(),
+        )));
+    }
+    let local = |t: &[u64; 3]| t.iter().any(|&x| Id(x).tag() == Tag::Local);
+    if changes
+        .base_added
+        .iter()
+        .chain(&changes.base_removed)
+        .chain(&changes.inferred_added)
+        .chain(&changes.inferred_removed)
+        .any(local)
+    {
+        unchanged(taken);
+        return Ok(Err(Reason::Other(
+            "a changed triple names a term the store does not hold".into(),
+        )));
+    }
+    let base = shacl_af::BaseChanges {
+        added: std::mem::take(&mut changes.base_added),
+        removed: std::mem::take(&mut changes.base_removed),
+    };
+    let r = shacl_af::maintain(txn, snap.clone(), taken.into_kept(), cfg, ids, &base, opts)?;
+    changes.base_added = base.added;
+    changes.base_removed = base.removed;
+    Ok(match r {
+        Ok((d, groups, kept)) => Ok(MaintainedShaclAf {
+            d,
+            groups,
+            kept,
+            changes,
+            held,
+        }),
+        Err(f) => Err(f.reason()),
+    })
+}
+
 fn reason_write_options(opts: &ReasonOptions) -> sparkles_core::guard::WriteOptions {
     sparkles_core::guard::WriteOptions {
         cancel: opts.cancel.clone(),
@@ -3144,6 +3374,8 @@ enum ClosureState {
     Derived(Derivation),
     /// terms only, after releasing a full derivation's graph that will not be cached
     TermsOnly(Terms),
+    /// what a `shacl-af` run keeps for the next one, with the run's terms
+    ShaclAf(Box<maintain::ShaclState>, Terms),
 }
 
 impl ClosureState {
@@ -3151,7 +3383,7 @@ impl ClosureState {
         match self {
             ClosureState::Ready(c) => &c.terms,
             ClosureState::Derived(d) => &d.terms,
-            ClosureState::TermsOnly(t) => t,
+            ClosureState::TermsOnly(t) | ClosureState::ShaclAf(_, t) => t,
         }
     }
 
@@ -3170,7 +3402,9 @@ impl ClosureState {
                 .map_err(|e| tracing::warn!("keeping the closure for incremental runs: {e:#}"))
                 .ok()
                 .flatten(),
-            ClosureState::Derived(_) | ClosureState::TermsOnly(_) => None,
+            ClosureState::Derived(_) | ClosureState::TermsOnly(_) | ClosureState::ShaclAf(..) => {
+                None
+            }
         }
     }
 }
@@ -3467,7 +3701,9 @@ fn finish(
             if store.is_persistent() {
                 anyhow::bail!("analysis witnesses cannot be persisted");
             }
-            if let Some(closure) = &done.closure {
+            if let Some(closure) = &done.closure
+                && !matches!(closure, ClosureState::ShaclAf(..))
+            {
                 context.capture_typings(closure.terms(), &done.generalized)?;
             } else {
                 anyhow::bail!("analysis closure was unavailable before diagnostics capture");
@@ -3669,7 +3905,19 @@ fn finish(
     let graphs = resolved.graph_set();
     let mut kept = false;
     let witness_report = done.witnesses.as_ref().map(|w| w.report.clone());
-    if let Some(state) = done.closure {
+    if let Some(ClosureState::ShaclAf(state, _)) = done.closure {
+        kept = maintain::keep_shacl(
+            store,
+            inc.cache,
+            &receipt,
+            snap,
+            &committed_snap,
+            digest,
+            &graphs,
+            *state,
+        );
+        laps.lap("keep");
+    } else if let Some(state) = done.closure {
         let saved = maintain::save(
             store,
             &receipt,
@@ -4463,6 +4711,43 @@ pub(crate) fn prepare_changes<'a>(
     capture_change_triples: bool,
 ) -> anyhow::Result<PreparedChanges> {
     let defaults = c.defaults.as_ref();
+    // the default geometries are flagged explicit in the closure but belong to the
+    // inferred graph
+    let want = |t: &[u64; 3]| {
+        c.graph
+            .position(t)
+            .is_some_and(|r| !c.flagged(r) || defaults.is_some_and(|d| d.contains(t)))
+    };
+    prepare_changes_by(
+        exec,
+        txn,
+        snap,
+        &c.terms,
+        &want,
+        candidates,
+        budget,
+        max_inferred,
+        report_change,
+        capture_change_triples,
+    )
+}
+
+/// [`prepare_changes`] for the triples of `terms` that `want` says the inferred graph
+/// holds (and that are valid RDF): a candidate the graph should hold and does not is
+/// inserted, and one it holds and should not is deleted.
+#[allow(clippy::too_many_arguments)]
+fn prepare_changes_by<'a>(
+    exec: &pool::Exec,
+    txn: &sparkles_core::store::WriteTxn<'_>,
+    snap: &Snapshot,
+    terms: &Terms,
+    want: &dyn Fn(&[u64; 3]) -> bool,
+    candidates: impl Iterator<Item = &'a [u64; 3]>,
+    budget: &Arc<Budget>,
+    max_inferred: usize,
+    report_change: bool,
+    capture_change_triples: bool,
+) -> anyhow::Result<PreparedChanges> {
     let graph = snap.lookup_iri(INFERRED_GRAPH);
     let fact = size_of::<[u64; 3]>();
     let context = || " (writing the inferred graph)".to_string();
@@ -4478,13 +4763,7 @@ pub(crate) fn prepare_changes<'a>(
         if !seen.insert(*t) {
             continue;
         }
-        // the default geometries are flagged explicit in the closure but belong to the
-        // inferred graph
-        let want = c
-            .graph
-            .position(t)
-            .is_some_and(|r| !c.flagged(r) || defaults.is_some_and(|d| d.contains(t)))
-            && c.terms.valid(t);
+        let want = want(t) && terms.valid(t);
         if cands.len() == cands.capacity() {
             let old = cands.capacity();
             let new = (old * 2).max(4);
@@ -4605,23 +4884,20 @@ pub(crate) fn prepare_changes<'a>(
         };
         let mut max_vocab_scratch = 0usize;
         for t in delete.iter().chain(&insert) {
-            let s = c
-                .terms
+            let s = terms
                 .term_decode_bytes_admitted(t[0], budget)
                 .map_err(wrap_ctx)?;
-            let p = c
-                .terms
+            let p = terms
                 .term_decode_bytes_admitted(t[1], budget)
                 .map_err(wrap_ctx)?;
-            let o = c
-                .terms
+            let o = terms
                 .term_decode_bytes_admitted(t[2], budget)
                 .map_err(wrap_ctx)?;
             if let (Some((sb, ss)), Some((pb, ps)), Some((ob, os))) = (s, p, o) {
-                if !matches!(c.terms.kind(t[0]), terms::Kind::Iri | terms::Kind::BNode) {
+                if !matches!(terms.kind(t[0]), terms::Kind::Iri | terms::Kind::BNode) {
                     anyhow::bail!("staged triple has non-subject term");
                 }
-                if c.terms.kind(t[1]) != terms::Kind::Iri {
+                if terms.kind(t[1]) != terms::Kind::Iri {
                     anyhow::bail!("staged triple has non-IRI predicate");
                 }
                 max_vocab_scratch = max_vocab_scratch.max(ss).max(ps).max(os);
@@ -4665,6 +4941,16 @@ pub(crate) fn apply_changes(
     c: &incremental::Closure,
     prepared: PreparedChanges,
 ) -> anyhow::Result<Written> {
+    apply_changes_of(txn, snap, &c.terms, prepared)
+}
+
+/// [`apply_changes`] for triples of `terms`.
+fn apply_changes_of(
+    txn: &mut sparkles_core::store::WriteTxn<'_>,
+    snap: &Snapshot,
+    terms: &Terms,
+    prepared: PreparedChanges,
+) -> anyhow::Result<Written> {
     let PreparedChanges {
         graph,
         before,
@@ -4696,7 +4982,7 @@ pub(crate) fn apply_changes(
         };
         let mut quads = Vec::with_capacity(insert.len());
         for t in &insert {
-            let ids = store_ids(txn, &c.terms, &mut w.stored, t)?;
+            let ids = store_ids(txn, terms, &mut w.stored, t)?;
             if let Some((v, _)) = change.as_mut() {
                 v.push((ids, 1));
             }

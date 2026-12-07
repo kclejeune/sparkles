@@ -18,9 +18,16 @@
 //! per rule, template label and solution, so a rule that makes blank nodes reaches a
 //! fixed point. A run reads the shapes graph into memory, and each round decodes the
 //! nodes the rules produce, so the profile suits rule sets over data that fits a SHACL
-//! validation. An incremental run of the profile materializes in full.
+//! validation.
+//!
+//! An incremental run with a [`crate::Cache`] maintains the inferences of the previous
+//! run when its rules read only the edges of their focus nodes, evaluating the rules
+//! again only at the nodes whose edges changed, and otherwise materializes in full with
+//! the reason. The state a maintained run starts from lives in the cache, charged to
+//! the cache's retained budget, and a run that cannot use it materializes in full.
 
-use crate::budget::{Budget, Held, WorkingWarnings};
+use crate::budget::{Budget, Held, WorkingWarnings, table_bytes};
+use crate::contract::FallbackReason;
 use crate::terms::Terms;
 use crate::{Derivation, InferredLimitExceeded, ReasonOptions, facts, graph, progress};
 use anyhow::{Context as _, Result, bail};
@@ -211,26 +218,7 @@ impl Interner<'_, '_> {
     }
 }
 
-/// Derive the closure of the `shacl-af` rules over the input graphs `graphs` of `snap`,
-/// the state `txn` holds.
-pub(crate) fn derive(
-    txn: &mut WriteTxn<'_>,
-    snap: Arc<Snapshot>,
-    cfg: &ShaclAf,
-    graphs: &[Id],
-    opts: &ReasonOptions,
-) -> Result<(Derivation, Vec<RuleGroup>)> {
-    derive_kept(txn, snap, cfg, graphs, opts, false).map(|(d, g, _)| (d, g))
-}
-
 /// What a run reads besides the data: the shapes and the analysis of their rules.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 struct Program {
     shapes: Arc<Shapes>,
     plan: Arc<Plan>,
@@ -306,8 +294,8 @@ fn shapes_digest(snap: &Snapshot, graphs: &[String]) -> Result<u64> {
     Ok(h.finish())
 }
 
-/// Derive as [`derive`] does, and keep what a maintained run of the rules starts from
-/// when `keep` is set and the rules can be maintained ([`Plan::reason`]).
+/// Derive as [`derive_for_cache`] does, without the reason.
+#[cfg(test)]
 pub(crate) fn derive_kept(
     txn: &mut WriteTxn<'_>,
     snap: Arc<Snapshot>,
@@ -316,6 +304,25 @@ pub(crate) fn derive_kept(
     opts: &ReasonOptions,
     keep: bool,
 ) -> Result<(Derivation, Vec<RuleGroup>, Option<Kept>)> {
+    derive_for_cache(txn, snap, cfg, graphs, opts, keep).map(|(d, g, k, _)| (d, g, k))
+}
+
+/// A full run: its derivation and groups, what it keeps for a maintained run, and why
+/// the rules cannot be maintained.
+pub(crate) type Derived = (Derivation, Vec<RuleGroup>, Option<Kept>, Option<String>);
+
+/// Derive the closure of the `shacl-af` rules over the input graphs `graphs` of `snap`,
+/// the state `txn` holds. When `keep` is set, keep what a maintained run of the rules
+/// starts from if the rules can be maintained ([`Plan::reason`]), and return why not
+/// otherwise.
+pub(crate) fn derive_for_cache(
+    txn: &mut WriteTxn<'_>,
+    snap: Arc<Snapshot>,
+    cfg: &ShaclAf,
+    graphs: &[Id],
+    opts: &ReasonOptions,
+    keep: bool,
+) -> Result<Derived> {
     progress(opts, 0.0, "reading the shapes graph");
     let base_snap = snap.clone();
     // the terms the rules compute go to the transaction's delta vocabulary, which a
@@ -337,6 +344,11 @@ pub(crate) fn derive_kept(
     let shapes = program.shapes.clone();
     let iris = &program.iris;
     let rules = shapes.rules().context("reading the SHACL rules")?;
+    let blocker = if keep {
+        program.plan.reason.clone()
+    } else {
+        None
+    };
     let keep = keep && program.plan.reason.is_none();
     let vopts = validate_options(opts, &budget);
     let mut interner = Interner {
@@ -497,7 +509,7 @@ pub(crate) fn derive_kept(
         base_scans: base.scans(),
         threads: 1,
     };
-    Ok((d, groups, kept))
+    Ok((d, groups, kept, blocker))
 }
 
 /// The id of `rdfs:subClassOf` in `snap`.
@@ -536,13 +548,6 @@ pub(crate) struct Plan {
     classes: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 #[derive(Debug)]
 struct GroupPlan {
     rules: std::ops::Range<usize>,
@@ -641,13 +646,6 @@ impl GroupState {
 
 /// What a `shacl-af` run keeps for the next run to maintain: the inferences of each rule
 /// at each focus node, grouped as the rules run, and the blank nodes the rules made.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 pub(crate) struct Kept {
     /// the snapshot the inferences are of, whose input graphs the next run compares
     pub(crate) snap: Arc<Snapshot>,
@@ -665,6 +663,8 @@ pub(crate) struct Kept {
     sub_class_of: Option<u64>,
     /// the inferred `rdfs:subClassOf` triples, which class targets read at every node
     subclass: FxHashSet<[u64; 3]>,
+    /// the inferred triples whose presence a maintained run changed, while it runs
+    changed: Option<FxHashSet<[u64; 3]>>,
 }
 
 impl std::fmt::Debug for Kept {
@@ -678,13 +678,6 @@ impl std::fmt::Debug for Kept {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 impl Kept {
     fn new(
         snap: Arc<Snapshot>,
@@ -706,6 +699,7 @@ impl Kept {
             adj: FxHashMap::default(),
             sub_class_of,
             subclass: FxHashSet::default(),
+            changed: None,
         };
         for (i, g) in groups.iter().enumerate() {
             for t in g.counts.keys() {
@@ -717,14 +711,66 @@ impl Kept {
     }
 
     /// The triples the rules infer, those of the input graphs included.
+    #[cfg(test)]
     pub(crate) fn inferred(&self) -> impl Iterator<Item = &[u64; 3]> {
         self.owners.keys()
+    }
+
+    /// The number of triples the rules infer, those of the input graphs included.
+    pub(crate) fn inferred_len(&self) -> usize {
+        self.owners.len()
+    }
+
+    /// Whether the rules infer `t`.
+    pub(crate) fn infers(&self, t: &[u64; 3]) -> bool {
+        self.owners.contains_key(t)
+    }
+
+    /// The inferred triples whose presence the last maintained run changed: those it
+    /// added or removed, and some it removed and added again.
+    pub(crate) fn take_changed(&mut self) -> FxHashSet<[u64; 3]> {
+        self.changed.take().unwrap_or_default()
+    }
+
+    /// The heap the state holds, by the capacities of its tables, without the shapes,
+    /// which the run reads again.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let triple = size_of::<[u64; 3]>();
+        let mut n = table_bytes(self.owners.capacity(), size_of::<([u64; 3], u64)>())
+            + table_bytes(self.subclass.capacity(), triple)
+            + table_bytes(self.adj.capacity(), size_of::<(u64, Vec<[u64; 3]>)>())
+            + table_bytes(
+                self.blanks.capacity(),
+                size_of::<((usize, String, Vec<Option<u64>>), Id)>(),
+            )
+            + self.groups.capacity() * size_of::<GroupState>();
+        n += self
+            .adj
+            .values()
+            .map(|v| v.capacity() * triple)
+            .sum::<usize>();
+        n += self
+            .blanks
+            .keys()
+            .map(|(_, l, s)| l.capacity() + s.capacity() * size_of::<Option<u64>>())
+            .sum::<usize>();
+        for g in &self.groups {
+            n += table_bytes(
+                g.outputs.capacity(),
+                size_of::<((u32, u64), Box<[[u64; 3]]>)>(),
+            ) + table_bytes(g.counts.capacity(), size_of::<([u64; 3], u32)>());
+            n += g.outputs.values().map(|v| v.len() * triple).sum::<usize>();
+        }
+        n
     }
 
     /// Record that group `gi` infers `t`.
     fn own(&mut self, t: [u64; 3], gi: usize) {
         let e = self.owners.entry(t).or_insert(0);
         if *e == 0 {
+            if let Some(c) = self.changed.as_mut() {
+                c.insert(t);
+            }
             if Some(t[1]) == self.sub_class_of {
                 self.subclass.insert(t);
             }
@@ -744,6 +790,9 @@ impl Kept {
         *e &= !(1u64 << gi);
         if *e != 0 {
             return;
+        }
+        if let Some(c) = self.changed.as_mut() {
+            c.insert(t);
         }
         self.owners.remove(&t);
         self.subclass.remove(&t);
@@ -768,34 +817,30 @@ impl Kept {
 }
 
 /// Why a maintained run gave way to a full run.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 #[derive(Debug)]
 pub(crate) struct Fallback(pub(crate) String);
 
+const OPTIONS_CHANGED: &str = "the profile's options changed";
+const GRAPHS_CHANGED: &str = "the input graphs changed";
+const STORE_REWRITTEN: &str = "the store was rewritten since the previous run";
+const SHAPES_CHANGED: &str = "the shapes changed";
+
+impl Fallback {
+    /// The reason of the contract: a change of the options or the shapes is a change of
+    /// the program, and the other reasons keep their words.
+    pub(crate) fn reason(self) -> FallbackReason {
+        match self.0.as_str() {
+            OPTIONS_CHANGED | SHAPES_CHANGED => FallbackReason::ProgramChanged,
+            GRAPHS_CHANGED => FallbackReason::InputsChanged,
+            _ => FallbackReason::Other(self.0),
+        }
+    }
+}
+
 /// The result of a maintained run.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 pub(crate) type Maintained = (Derivation, Vec<RuleGroup>, Kept);
 
 /// The changes of the union of the input graphs since the kept state, as triples.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 #[derive(Default, Debug)]
 pub(crate) struct BaseChanges {
     pub(crate) added: Vec<[u64; 3]>,
@@ -808,13 +853,6 @@ pub(crate) struct BaseChanges {
 /// supported and derives it again where it still holds (DRed), and other groups count
 /// the rules and focus nodes that infer each triple. `Ok(Err)` says why the run must be
 /// a full one, and returns nothing of `kept`, which the caller drops.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 pub(crate) fn maintain(
     txn: &mut WriteTxn<'_>,
     snap: Arc<Snapshot>,
@@ -825,11 +863,14 @@ pub(crate) fn maintain(
     opts: &ReasonOptions,
 ) -> Result<std::result::Result<Maintained, Fallback>> {
     let fallback = |m: String| Ok(Err(Fallback(m)));
-    if &kept.cfg != cfg || kept.graphs != graphs {
-        return fallback("the profile's options or input graphs changed".into());
+    if &kept.cfg != cfg {
+        return fallback(OPTIONS_CHANGED.into());
+    }
+    if kept.graphs != graphs {
+        return fallback(GRAPHS_CHANGED.into());
     }
     if !Arc::ptr_eq(&kept.snap.generation, &snap.generation) {
-        return fallback("the store was rewritten since the previous run".into());
+        return fallback(STORE_REWRITTEN.into());
     }
     if let Some(r) = &kept.program.plan.reason {
         return fallback(r.clone());
@@ -837,7 +878,7 @@ pub(crate) fn maintain(
     if let Some(d) = kept.program.shapes_digest
         && shapes_digest(&snap, &cfg.shapes)? != d
     {
-        return fallback("the shapes changed".into());
+        return fallback(SHAPES_CHANGED.into());
     }
     let base_snap = snap.clone();
     let snap = {
@@ -854,12 +895,12 @@ pub(crate) fn maintain(
     if cfg.shapes.is_empty() {
         for t in changes.added.iter().chain(&changes.removed) {
             if kept.program.schema_nodes.contains(&t[0]) {
-                return fallback("the shapes changed".into());
+                return fallback(SHAPES_CHANGED.into());
             }
             if let (Some(Term::NamedNode(p)), Some(o)) = (snap.term(Id(t[1])), snap.term(Id(t[2])))
                 && RuleSchema::schema_triple(p.as_str(), &o)
             {
-                return fallback("the shapes changed".into());
+                return fallback(SHAPES_CHANGED.into());
             }
         }
     }
@@ -874,6 +915,9 @@ pub(crate) fn maintain(
     }
     progress(opts, 0.1, "maintaining the SHACL rules");
     let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+    // the state the run updates in place is charged to it while it runs
+    let _kept_held = Held::try_new(&budget, kept.heap_bytes())?;
+    kept.changed = Some(FxHashSet::default());
     let base = Arc::new(facts::Base::new(snap.clone(), graphs)?);
     let Some(&first) = graphs.first() else {
         bail!("the shacl-af profile has no input graph to read");
@@ -1010,13 +1054,6 @@ pub(crate) fn maintain(
 }
 
 /// The state of a maintained run.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 struct Maint<'a, 'k> {
     kept: &'k mut Kept,
     base: &'a facts::Base,
@@ -1037,33 +1074,12 @@ struct Maint<'a, 'k> {
 
 /// The inferred triples a group's run changed, with whether the group inferred each
 /// before the run, and the rounds it took.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 type GroupChange = (FxHashMap<[u64; 3], bool>, usize);
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 fn endpoints(t: &[u64; 3]) -> [u64; 2] {
     [t[0], t[2]]
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the materialization path keeps and maintains this state once its cache and contract wiring for roadmap item 958 lands"
-    )
-)]
 impl Maint<'_, '_> {
     fn in_base(&self, t: &[u64; 3]) -> Result<bool> {
         self.base.contains(t)

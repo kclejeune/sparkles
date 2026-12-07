@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct CacheSlot {
     kept: Option<Kept>,
+    /// the state of the last `shacl-af` run: a run of either kind replaces the other's
+    shacl: Option<ShaclEntry>,
     generation: u64,
 }
 
@@ -80,6 +82,7 @@ impl Cache {
         Cache {
             kept: Mutex::new(CacheSlot {
                 kept: None,
+                shacl: None,
                 generation: 0,
             }),
             max_triples: AtomicUsize::new(max_triples),
@@ -149,9 +152,21 @@ impl Cache {
                 return;
             }
             slot.generation = slot.generation.wrapping_add(1);
-            slot.kept.take()
+            (slot.kept.take(), slot.shacl.take())
         };
         drop(old);
+    }
+
+    /// The triples the rules of the kept `shacl-af` state infer, and the commit it
+    /// belongs to, when one is kept.
+    #[doc(hidden)]
+    pub fn shacl_kept(&self) -> Option<(usize, u64)> {
+        let slot = self.kept.lock();
+        let e = slot.shacl.as_ref()?;
+        match &e.state {
+            ShaclState::Kept(k) => Some((k.inferred_len(), e.commit)),
+            ShaclState::Blocked(_) => None,
+        }
     }
 
     /// The witnesses of `t` in the kept closure: `None` when no closure with witnesses
@@ -372,10 +387,223 @@ impl Cache {
         let old = {
             let mut slot = self.kept.lock();
             slot.generation = slot.generation.wrapping_add(1);
-            slot.kept.replace(k)
+            (slot.kept.replace(k), slot.shacl.take())
         };
         drop(old);
     }
+
+    /// Take the kept `shacl-af` state out for a run that wants the state of `want`, as
+    /// [`Cache::take_for`] takes a closure. A state of another dataset, branch, commit or
+    /// generation, or for other rules or input graphs, is dropped unless
+    /// `preserve_on_mismatch` is set. The reason why the rules cannot be maintained stays.
+    fn take_shacl(&self, want: &Want<'_>, preserve_on_mismatch: bool) -> ShaclTaken {
+        let (dropped, outcome) = {
+            let mut slot = self.kept.lock();
+            let Some(e) = slot.shacl.as_ref() else {
+                return ShaclTaken::None;
+            };
+            let mismatch = if e.dataset_id != want.dataset_id
+                || e.branch_id != want.branch_id
+                || e.commit != want.since
+                || !Arc::ptr_eq(&e.snap.generation, want.generation)
+            {
+                Some(ShaclTaken::None)
+            } else if e.digest != want.digest {
+                Some(ShaclTaken::RulesChanged)
+            } else if e.inputs != want.inputs {
+                Some(ShaclTaken::InputsChanged)
+            } else if let ShaclState::Blocked(r) = &e.state {
+                return ShaclTaken::Blocked(r.clone());
+            } else {
+                None
+            };
+            match mismatch {
+                Some(outcome) if preserve_on_mismatch => return outcome,
+                Some(outcome) => {
+                    slot.generation = slot.generation.wrapping_add(1);
+                    (slot.shacl.take(), outcome)
+                }
+                None => {
+                    let slot_generation = slot.generation;
+                    let entry = slot.shacl.take().expect("checked above");
+                    (
+                        None,
+                        ShaclTaken::Kept(Box::new(TakenShacl {
+                            entry,
+                            slot_generation,
+                        })),
+                    )
+                }
+            }
+        };
+        drop(dropped);
+        outcome
+    }
+}
+
+/// The state a `shacl-af` run kept in a [`Cache`] for the next run.
+struct ShaclEntry {
+    dataset_id: uuid::Uuid,
+    branch_id: uuid::Uuid,
+    /// the commit the state is the materialization of
+    commit: u64,
+    digest: u64,
+    /// the input graphs, sorted
+    inputs: Vec<GraphRef>,
+    /// the snapshot at `commit`
+    snap: Arc<Snapshot>,
+    state: ShaclState,
+    /// the retained charge of `state`, declared after it so that the state drops first
+    _held: Option<Held>,
+}
+
+/// What a `shacl-af` run keeps for the next one.
+pub(crate) enum ShaclState {
+    /// the inferences of each rule at each focus node, for a maintained run
+    Kept(Box<crate::shacl_af::Kept>),
+    /// why the rules cannot be maintained
+    Blocked(String),
+}
+
+/// A kept `shacl-af` state taken out of a [`Cache`], with the slot generation it was taken
+/// at, so that a run that does not change it can put it back.
+pub(crate) struct TakenShacl {
+    entry: ShaclEntry,
+    slot_generation: u64,
+}
+
+impl TakenShacl {
+    /// The state, for a run that changes it: its retained charge is released, and the run
+    /// charges it while it runs.
+    pub(crate) fn into_kept(self) -> crate::shacl_af::Kept {
+        let ShaclEntry { state, _held, .. } = self.entry;
+        drop(_held);
+        match state {
+            ShaclState::Kept(k) => *k,
+            ShaclState::Blocked(_) => unreachable!("a blocked state is never taken"),
+        }
+    }
+}
+
+/// What [`take_shacl`] found.
+pub(crate) enum ShaclTaken {
+    /// no state is kept, or one of another dataset, branch, commit or generation
+    None,
+    /// the kept state is for other rules
+    RulesChanged,
+    /// the kept state is for other input graphs
+    InputsChanged,
+    /// the previous run's rules cannot be maintained, for this reason
+    Blocked(String),
+    Kept(Box<TakenShacl>),
+}
+
+/// Take the `shacl-af` state kept for commit `since` of `snap`'s generation, the rules
+/// of `digest` and the input graphs `inputs` out of `cache`.
+pub(crate) fn take_shacl(
+    store: &Store,
+    cache: Option<&Cache>,
+    snap: &Arc<Snapshot>,
+    since: u64,
+    digest: u64,
+    inputs: &[GraphRef],
+    preserve_on_mismatch: bool,
+) -> ShaclTaken {
+    let Some(cache) = cache else {
+        return ShaclTaken::None;
+    };
+    let want = Want {
+        dataset_id: store.dataset_id(),
+        branch_id: store.branch_id(),
+        since,
+        generation: &snap.generation,
+        digest,
+        inputs,
+        witnesses: None,
+    };
+    cache.take_shacl(&want, preserve_on_mismatch)
+}
+
+/// Put a taken `shacl-af` state that a run did not change back into `cache`, unless
+/// another run changed the slot since it was taken.
+pub(crate) fn restore_shacl(cache: Option<&Cache>, taken: TakenShacl) {
+    let Some(cache) = cache else {
+        return;
+    };
+    let displaced = {
+        let mut slot = cache.kept.lock();
+        if slot.generation == taken.slot_generation && slot.kept.is_none() && slot.shacl.is_none() {
+            slot.shacl = Some(taken.entry);
+            None
+        } else {
+            Some(taken)
+        }
+    };
+    drop(displaced);
+}
+
+/// Keep what a `shacl-af` run keeps for the next one in `cache` after the run's commit,
+/// while the commit kept the generation (a commit that rebuilt it changed every id the
+/// state holds). A state of more inferred triples than the cache keeps, or one that does
+/// not fit the cache's retained budget, is not kept. Whether it was kept.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn keep_shacl(
+    store: &Store,
+    cache: Option<&Cache>,
+    receipt: &sparkles_core::commit::Receipt,
+    before: &Arc<Snapshot>,
+    committed_snap: &Arc<Snapshot>,
+    digest: u64,
+    inputs: &[GraphRef],
+    mut state: ShaclState,
+) -> bool {
+    let Some(cache) = cache else {
+        return false;
+    };
+    let snap = if receipt.committed {
+        committed_snap.clone()
+    } else {
+        before.clone()
+    };
+    if snap.commit != receipt.commit.seq || !Arc::ptr_eq(&snap.generation, &before.generation) {
+        return false;
+    }
+    let held = match &mut state {
+        ShaclState::Kept(k) => {
+            if k.inferred_len() > cache.limit() {
+                return false;
+            }
+            k.snap = snap.clone();
+            // drop a stale entry first, so that replacing it does not hold both
+            cache.clear();
+            let retained = Budget::retained(None, cache.retained_parent());
+            match Held::try_new_exact(&retained, k.heap_bytes()) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    tracing::warn!("the kept shacl-af state did not fit the retained budget: {e}");
+                    return false;
+                }
+            }
+        }
+        ShaclState::Blocked(_) => None,
+    };
+    let entry = ShaclEntry {
+        dataset_id: store.dataset_id(),
+        branch_id: store.branch_id(),
+        commit: receipt.commit.seq,
+        digest,
+        inputs: inputs.to_vec(),
+        snap,
+        state,
+        _held: held,
+    };
+    let old = {
+        let mut slot = cache.kept.lock();
+        slot.generation = slot.generation.wrapping_add(1);
+        (slot.kept.take(), slot.shacl.replace(entry))
+    };
+    drop(old);
+    true
 }
 
 /// The state a run needs the kept closure to be the materialization of.
@@ -814,15 +1042,22 @@ pub(crate) fn kept_changes(
 ) -> anyhow::Result<Option<Result<RawChanges, String>>> {
     let old = cache.and_then(|c| {
         let slot = c.kept.lock();
+        let of = |dataset_id: uuid::Uuid, branch_id: uuid::Uuid, commit: u64, s: &Snapshot| {
+            dataset_id == store.dataset_id()
+                && branch_id == store.branch_id()
+                && commit == since
+                && Arc::ptr_eq(&s.generation, &snap.generation)
+        };
         slot.kept
             .as_ref()
-            .filter(|k| {
-                k.dataset_id == store.dataset_id()
-                    && k.branch_id == store.branch_id()
-                    && k.commit == since
-                    && Arc::ptr_eq(&k.snap.generation, &snap.generation)
-            })
+            .filter(|k| of(k.dataset_id, k.branch_id, k.commit, &k.snap))
             .map(|k| k.snap.clone())
+            .or_else(|| {
+                slot.shacl
+                    .as_ref()
+                    .filter(|e| of(e.dataset_id, e.branch_id, e.commit, &e.snap))
+                    .map(|e| e.snap.clone())
+            })
     });
     let Some(old) = old else {
         return Ok(None);
@@ -1263,6 +1498,20 @@ impl RawChanges {
             RawChangeData::Ids { changes, .. } => changes.base_moved.len(),
             RawChangeData::Quads { .. } => 0,
         }
+    }
+
+    /// The changes as ids of `snap`, whose input graphs are `inputs`, with their charge.
+    /// A term the snapshot lacks gets a local id.
+    pub(crate) fn resolve_in(
+        self,
+        snap: &Arc<Snapshot>,
+        inputs: &[Id],
+    ) -> anyhow::Result<(Changes, Held)> {
+        let budget = self.budget();
+        let terms = Terms::new_in(snap.clone(), &budget)?;
+        let mut held = Held::new(&budget);
+        let changes = self.resolve(&terms, snap, inputs, &mut held)?;
+        Ok((changes, held))
     }
 
     /// The changes as ids of `terms`, whose snapshot is `snap`; `inputs` are the ids of
