@@ -131,6 +131,10 @@ Graph algorithms run through `SERVICE algo:<name>`, `sparkles algo`, `POST /$/al
 
 Under `GRAPH ?g`, each graph executes on its own edges. PageRank requires finite non-negative weights (treating zero-out-weight nodes as dangling, finite in `f32`), and Graphalytics clustering defaults to forward edges. All runs reserve workspace memory before growing and poll cancellation and deadlines in long loops.
 
+In the web UI, algorithm lenses compute centrality and community metrics over the active graph and map scores and communities onto node sizes and colours ([Algorithm lenses](../USAGE.md#algorithm-lenses)).
+
+![The resource explorer with algorithm lenses sizing nodes by PageRank and colouring them by Leiden communities beside a score and community-size legend](../images/explore-algo-lenses.png)
+
 ## GeoSPARQL
 
 GeoSPARQL 1.1 and Apache Jena spatial functions run over an exact per-dataset spatial index. Spatial support requires the `geo` cargo feature, which is enabled in standard server builds.

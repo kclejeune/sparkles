@@ -25,9 +25,21 @@ flowchart LR
 
 ## Web UI tour
 
-These screenshots cover querying, history and branches, graph exploration, AI and GraphRAG, ontology and SKOS authoring, SHACL shape editing, and administration.
+This visual gallery organizes the embedded web UI by workspace area, linking each set of screenshots to its technical reference below and to the corresponding feature guide.
+
+| Workspace area | Visual gallery | Technical reference |
+|---|---|---|
+| Query and Pattern | [Querying, visual patterns, and profiling](#querying-visual-patterns-and-profiling) | [Query page](#query-page), [Querying guide](../querying/README.md#sparql-queries-and-updates) |
+| History and Diffs | [Time travel, commit diffs, and branches](#time-travel-commit-diffs-and-branches) | [History and time travel](#history-and-time-travel), [Storage guide](../storage/README.md#versioning-and-history) |
+| Explore and Lenses | [Graph exploration, lenses, maps, and embeddings](#graph-exploration-lenses-maps-and-embeddings) | [Explore](#explore), [Maps](#maps), [Search guide](../search/README.md#search) |
+| AI and Memory | [AI, GraphRAG, and agent memory](#ai-graphrag-and-agent-memory) | [AI guide](../ai/README.md#ai-and-agents) |
+| Ontology and Thesaurus | [Ontology authoring, browsing, and SKOS thesauri](#ontology-authoring-browsing-and-skos-thesauri) | [Ontology editor](#ontology-editor), [Ontology browser](#ontology-browser), [Thesaurus editor](#thesaurus-editor) |
+| Shapes and Forms | [SHACL shapes, editing forms, and schema](#shacl-shapes-editing-forms-and-schema) | [Visual SHACL shape editor](#visual-shacl-shape-editor), [Nested forms](#nested-forms-lists-and-alternatives) |
+| Shell and Settings | [Navigation, administration, and mobile layout](#navigation-administration-and-mobile-layout) | [App shell](#app-shell), [Datasets, validation and editing](#datasets-validation-and-editing) |
 
 ### Querying, visual patterns, and profiling
+
+The [Query page](#query-page) combines SPARQL editing, synchronized visual patterns, execution plans, path overlays, and interactive result facets ([Querying guide](../querying/README.md#sparql-queries-and-updates)).
 
 | ![A CONSTRUCT query's results drawn as a graph of people, who they know and where they work, with one person's neighborhood highlighted](../images/graph.png) | ![The query editor with a SPARQL query and its results](../images/query.png) |
 |---|---|
@@ -43,6 +55,8 @@ These screenshots cover querying, history and branches, graph exploration, AI an
 
 ### Time travel, commit diffs, and branches
 
+[History and time travel](#history-and-time-travel) views inspect retained commits, animate per-commit graph diffs, and preview branch merges before writing ([Storage guide](../storage/README.md#versioning-and-history)).
+
 | ![The query page with the time slider in compare mode, marking one team membership as added and one as removed between two commits](../images/time-slider.png) | ![The resource explorer with the time slider in compare mode, drawing a new edge in green and a removed one as a dashed ghost](../images/time-slider-graph.png) |
 |---|---|
 | The time slider compares query results between two retained commits. | Compare mode highlights added edges in green and removed edges as dashed ghosts in Explore. |
@@ -53,21 +67,41 @@ These screenshots cover querying, history and branches, graph exploration, AI an
 
 ### Graph exploration, lenses, maps, and embeddings
 
+[Explore](#explore) and [Maps](#maps) pair interactive graph traversal with degree and algorithm lenses, derivation inspection, spatial layers, and vector projections ([Search guide](../search/README.md#search)).
+
+#### Resource graph, lenses, and facets
+
+Explore opens individual resources or class overviews and applies degree, class, inference, algorithm, and facet filters directly on the canvas.
+
 | ![The resource explorer showing one resource as a graph, with its properties and the resources that refer to it](../images/explore.png) | ![The resource explorer with lenses on, sizing nodes by their degree in the dataset, colouring them by class, badging the nodes with inferred edges and drawing those edges dashed, with the legend beside the graph](../images/explore-lenses.png) |
 |---|---|
 | The resource explorer inspects a node's properties, incoming links, and local graph. | Canvas lenses size nodes by degree, colour by class, and draw inferred edges dashed. |
 | ![The resource explorer with algorithm lenses, sizing nodes by PageRank over the drawn graph and colouring them by Leiden communities, with the legend giving the score ranges and each community's size](../images/explore-algo-lenses.png) | ![Resource explorer with the Facets panel brushing an age histogram and one employer, counting 41 matching people across facets while dimming non-matching nodes on the graph](../images/explore-facets.png) |
 | Algorithm lenses size nodes by PageRank and colour them by Leiden community. | Brushing facet histograms and bar lists filters the explored graph interactively. |
+
+#### Paths, validation, and derivation explanations
+
+Diagnostic overlays trace shortest paths, highlight SHACL constraint violations with suggested fixes, and step through inference derivation trees.
+
 | ![Resource explorer with the Paths panel listing three shortest foaf:knows paths from Freya Lindqvist to Lukáš Novák across ten people, drawn with numbered edge overlays](../images/path-finder.png) | ![The resource explorer with validation badges on three people, the validation lens's legend grouping the nodes by their worst severity, and a results panel previewing an update that adds a missing name](../images/validation-overlay.png) |
+|---|---|
 | The Paths panel finds and overlays the k shortest paths between two entities. | The validation lens badges SHACL results on the graph and previews a suggested fix. |
 | ![Resource explorer with the Why panel explaining Alice's inferred Person type via rdfs9 from Manager and Employee subclass rules, highlighting every premise on the graph](../images/explore-why.png) | ![Why panel flagging inferences two commits stale as computed at commit 2, showing the second derivation of Alice as Employee via rdfs3 from reportsTo range](../images/explore-why-stale.png) |
 | The Why panel shows an inferred edge's derivation tree and highlights its premises on the graph. | Stale inferences carry an explicit commit notice alongside alternate derivations. |
+
+#### Maps, geographic arcs, and vector embeddings
+
+GeoSPARQL results and located graph edges render over a bundled MapLibre basemap, while the embedding map projects high-dimensional vector indexes into 2D.
+
 | ![GeoSPARQL query results drawn on a map beside a list of the places](../images/map.png) | ![The resource explorer showing a freight company's graph as a world map, with arcs from its head office in Dubai to its offices, partners and employees on six continents, coloured by predicate](../images/map-arcs.png) |
+|---|---|
 | GeoSPARQL query results plotted on a bundled MapLibre basemap. | Located graph relations rendered as predicate-coloured great-circle arcs in Explore. |
 | ![A query result drawn as labelled great-circle arcs for 37 freight routes between cities on six continents, beside the list of rows](../images/result-arcs.png) | ![Embedding map projecting 6,000 64-dimensional freight shipment vectors to 2D by cargo class, with a lasso selecting 1,171 shipments for Use in query or Open as graph](../images/embedding-map.png) |
 | Query result rows drawn as labelled great-circle arcs between places. | The embedding map projects vector indexes to 2D with lasso selection into SPARQL or Explore. |
 
 ### AI, GraphRAG, and agent memory
+
+Grounded plain-language Ask threads, GraphRAG community views, and cited agent memory integrate directly into the workbench ([AI guide](../ai/README.md#ai-and-agents)).
 
 | ![The Ask page with a thread's answer, its checked query, its rows and its sources, with the first cited row marked and the memory facts about it quoted](../images/ask-answer.png) | ![The Ask drawer docked beside the Query page while it works, showing Summarizing after the query results have arrived, with Stop beside the field](../images/ask-steps.png) |
 |---|---|
@@ -83,29 +117,47 @@ These screenshots cover querying, history and branches, graph exploration, AI an
 
 ### Ontology authoring, browsing, and SKOS thesauri
 
+[Browse and the Workbench](#browse-and-the-workbench) separate reference term pages from full tree-and-frame editors for OWL 2 ontologies and SKOS thesauri ([Reasoning guide](../reasoning/README.md#owl-2-ontologies)).
+
+#### Ontology workbench and DL Query
+
+The [Ontology editor](#ontology-editor) combines asserted and EL-inferred class trees, Manchester-syntax frames, DL Query evaluation, and dry-run commit previews.
+
 | ![The ontology editor with the class tree of a university ontology and the frame of Professor, listing its labels in French and English, its superclasses Employee and teaches some Course, its instance and an axiom on its range, each with an add field](../images/ontology-editor.png) | ![The ontology editor with the asserted and inferred class trees side by side, the EL classifier placing Professor under Teacher, which is defined as a Person who teaches some Course](../images/ontology-inferred.png) |
 |---|---|
 | The ontology editor pairs class and property trees with an entity's Manchester-syntax frame. | Asserted and EL-inferred class hierarchies appear side by side in the ontology editor. |
 | ![DL Query tab answering Person and (teaches some Course) completely via the OWL 2 EL classifier, showing equivalent, super, sub, and instance answers beside the Professor frame](../images/ontology-dl-query.png) | ![The preview of an ontology edit that creates the class teaching assistant, listing the declaration, label and subclass axioms it adds, the three triples it writes and the commit message](../images/ontology-preview.png) |
 | DL Query evaluates Manchester class expressions and labels the reasoning tier that answered. | Every ontology edit previews its exact axiom and triple changes before committing. |
+
+#### Term reference browser and inline editing
+
+The [Ontology browser](#ontology-browser) presents OLS-style landing and term reference pages with optional branch-aware inline editing and dry-run previews.
+
 | ![Ontology browser landing page for a cell organelle ontology showing its header metadata, search matches for mitoch, top classes with definitions and child counts, and entity counts](../images/browse-landing.png) | ![Ontology browser page for mitochondrion with summary counts, a lead definition with its property chip, disclosed secondary texts, uniform sections, and a metadata/hierarchy rail](../images/browse-term.png) |
+|---|---|
 | An ontology landing page in Browse with full-width search, top classes, and entity counts. | Each entity page in Browse combines definitions, linked axioms, metadata, and hierarchy. |
 | ![Ontology browser page for mitochondrion in edit mode, showing the branch edit bar with undo/redo/session controls, an editable definition with source chips, and inline synonym and annotation editors](../images/browse-edit.png) | ![Browse edit-mode preview showing the removed and added definitions with source annotations, six removed and six added dry-run triples, and the commit button](../images/browse-edit-preview.png) |
 | In-place edit mode on a Browse term page supports session branches, undo, and redo. | Browser edits preview dry-run triple diffs before writing a commit. |
+
+#### SKOS thesauri and subtree watches
+
+The [Thesaurus editor](#thesaurus-editor) manages polyhierarchical SKOS trees, multilingual and SKOS-XL labels, integrity checks, and entity or subtree watches.
+
 | ![Thesaurus editor showing a polyhierarchical animals concept tree with 2-broader badges on Whales and Penguins beside a multilingual label table with edit, remove, and SKOS-XL controls](../images/thesaurus-editor.png) | ![Thesaurus drag preview moving Bats under Flying animals, removing its Mammal broader/narrower links and adding Flying animals links above the commit message](../images/thesaurus-move.png) |
+|---|---|
 | The thesaurus editor manages polyhierarchical SKOS trees and multilingual or SKOS-XL labels. | Dragging a concept to a new broader term previews both hierarchy directions as one commit. |
 | ![The checks of the thesaurus editor, listing the concept Owls as breaking S13 because one label is both preferred and alternative, with a button that enforces the SKOS rules on writes](../images/thesaurus-checks.png) | ![The Watches page with a subtree watch on Professor opened, listing the commits that put a class below it and labelled it](../images/watches.png) |
 | Built-in SHACL shapes verify SKOS Reference integrity conditions and can guard writes. | Entity and subtree watches list the commits that modified watched terms. |
 
 ### SHACL shapes, editing forms, and schema
 
+The [visual SHACL shape editor](#visual-shacl-shape-editor), schema browser, and shape-driven editing forms author constraints and validate updates before commit (see [Nested forms, lists and alternatives](#nested-forms-lists-and-alternatives) for nested blank-node and ordered-list form screenshots).
+
 | ![The SHACL shape editor with a tree of a Person node shape and its Email, Employer and Name property shapes, and the form of the Employer shape with a sequence path of worksFor and organization, its targets and its name](../images/shape-editor.png) | ![The preview of a shape edit that raises the minimum count of the Name property shape from 1 to 2, with the RDF patch pinned to the source commit, the one triple it removes and the one it adds, and a button that commits it](../images/shape-editor-preview.png) |
 |---|---|
 | The SHACL shape editor displays shapes in a tree and edits targets, paths, and constraints in forms. | Every shape edit previews an exact RDF patch pinned to the source commit before saving. |
 | ![Resource explorer beside a SHACL-generated editing form flagging an invalid email pattern inline and a server check reporting a non-company employer](../images/forms.png) | ![Standalone editing form saved to session branch edits.anonymous.20261024 while main is protected, showing a Review and merge banner and an inline minimum-age validation error](../images/forms-branch.png) |
 | SHACL-generated forms validate values in the browser and against the server. | When main is protected, form saves commit to a session branch with a link to review and merge. |
-| ![SKOS concept editing form with nested SKOS-XL label forms editing a stored label to All animals, adding a French label, and previewing added and removed triples](../images/forms-nested.png) | ![The editing form of a SKOS collection, with its member chosen as a Concept among the alternatives of sh:or and its ordered member list after fish moved up, each member with buttons that move or remove it](../images/forms-list.png) |
-| Nested blank-node children edit and commit atomically with their parent form. | Forms include ordered list editors and selectors for sh:or and sh:xone alternatives. |
 
 ![The schema browser with a class hierarchy, instance counts and the properties of the selected class](../images/schema.png)
 
@@ -113,11 +165,15 @@ These screenshots cover querying, history and branches, graph exploration, AI an
 
 ### Navigation, administration, and mobile layout
 
+The shared [App shell](#app-shell) adapts from desktop to phone viewports with a keyboard command palette alongside server model, notification, and validation panels ([Operations guide](../operations/README.md#settings-and-notifications)).
+
 | ![The command palette on the Query page with nothing typed, listing the page's commands with their shortcuts and the pages of the shell](../images/palette.png) | ![The web UI on a phone, with the drawer open over a dataset page, holding the dataset switcher, the pages, the connection status and the theme](../images/shell-phone.png) |
 |---|---|
 | Ctrl+K opens the command palette for page commands, entities, datasets, and saved queries. | On narrow viewports, navigation moves into a drawer and search expands across the top bar. |
-| ![Server Models configuration form showing a reorderable list of three allowed models and two per-model option cards with typed token, temperature, timeout, structured-output, and pricing fields](../images/models-settings.png) | ![Model configuration form showing a new model card with two inline validation errors on context tokens and temperature above the provider-and-model role lists](../images/models-settings-errors.png) |
-| The server Models page edits provider allowlists and per-model options in typed forms. | Client and server validation errors appear directly beside the offending configuration fields. |
+| ![Server Models configuration form showing a reorderable list of three allowed models and two per-model option cards with typed token, temperature, timeout, structured-output, and pricing fields](../images/models-settings.png) | ![The Notifications section of the Server page showing ntfy and webhook channels, event routes, active conditions and recent deliveries](../images/notifications-settings.png) |
+| The server Models page edits provider allowlists and per-model options in typed forms. | The Notifications panel manages webhook, ntfy, and email channels, routes, and delivery logs. |
+| ![The dataset Validate panel running a ShEx schema and shape map against the default graph with nonconformant node details beside OWL 2 RL consistency checks](../images/validate.png) | ![Model configuration form showing a new model card with two inline validation errors on context tokens and temperature above the provider-and-model role lists](../images/models-settings-errors.png) |
+| The Validate panel runs SHACL and ShEx schemas beside OWL 2 RL consistency checks. | Client and server validation errors appear directly beside the offending configuration fields. |
 
 ## Web UI
 

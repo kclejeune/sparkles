@@ -160,6 +160,10 @@ Reading a branch by timestamp inherits parent branch history strictly before the
 
 In Rust, `Store::snapshot_at_limited`, `Store::snapshot_at_with_branch_limited`, and `Dataset::history()` prepare historical snapshots under a memory cap (up to the store history capacity), cancellation, and deadline while preserving exact inherited origins without mutating cold origin stores. These handles return raw snapshots without preparing access masks or query guards; guarded Dataset, C25, and U02 adoption is tracked in roadmap [item 395](../ROADMAP.md).
 
+The web UI time slider steps queries and views across retained commits and highlights added or removed rows in compare mode ([The time slider](../USAGE.md#the-time-slider)).
+
+![The query page with the time slider in compare mode, marking one team membership as added and one as removed between two retained commits](../images/time-slider.png)
+
 ### Diffs, change feed and history queries
 
 | Surface | Capabilities |
@@ -175,6 +179,10 @@ History queries accept join-driven terms and commit ranges, report unrecorded ga
 
 ![The diff graph of one commit, drawing a new employee, a new job title and a move to Los Angeles in green and the removed job title, home city and acquaintance as dashed red ghosts](../images/diff-graph.png)
 
+Per-entity history views page the commits that touched a resource, expand individual diffs, and offer single-commit revert controls for branch writers.
+
+![The entity history view listing commits that modified Professor with an expanded annotation diff and a button to revert commit 2](../images/entity-history.png)
+
 ### Branches and merges
 
 Branches provide git-like isolated workspaces over the quad store ([F09](../specs/F09-branches-and-merges.md), [API.md](../API.md#branches-and-merges)).
@@ -186,6 +194,8 @@ Branches provide git-like isolated workspaces over the quad store ([F09](../spec
 | Administration | Managed via `/$/branches`, `/$/merge`, `/$/revert`, `/$/cherry-pick`, `sparkles branch|merge|revert|cherry-pick`, and the web UI, supporting protection rules, renames, deletions (re-parenting child branches), grant restrictions, and independent restores. |
 | Required gate suites | Protected branches can require pinned SHACL, ShEx, diagnostic, and query gate suites on merges, refusing failures unless overridden by an administrator for the exact branches and heads and recording runs in the merge commit ([API.md](../API.md#required-gate-suites)). |
 | Change requests | Governed vocabularies place a protected release branch under editor, reviewer, and approver roles so merges happen only through approved change requests that also pass branch gate suites ([API.md](../API.md#change-requests)). |
+
+![A dataset page listing its branches above a commit history graph that includes a merge](../images/branches.png)
 
 In-memory branches share immutable base state with separate deltas and validation states. Direct Rust `Store` and `Dataset` calls to delete, rename, inspect, or edit notes on a branch return `conflict` without mutating state when the calling thread holds a conflicting write transaction, while other threads wait normally. Deleting an unrelated branch can defer old-generation cleanup on an open transaction's store until the next compaction or reopen. Python `branches.update` clears a note on explicit `note=None` and leaves it unchanged when omitted. Further worker-mediated branch ownership checks remain in roadmap [item 754](../ROADMAP.md).
 
