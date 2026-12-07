@@ -905,6 +905,10 @@ pub struct Optimizations {
     /// the predicates of a set of subjects, with the subjects having each, and
     /// `spk:hasPredicate` are read from the generation's predicate patterns
     pub predicate_patterns: bool,
+    /// `?s rdf:type <C> . ?s ?p ?o` grouped by `?p` is answered from the generation's
+    /// characteristic sets when they are exact for the snapshot and the query's graphs
+    /// (see [`super::patternplan::class_sets`])
+    pub charset_answers: bool,
     /// cyclic BGP subgraphs run through a worst-case optimal Leapfrog Triejoin over
     /// the sorted permutations instead of binary join trees
     pub multiway_join: bool,
@@ -926,7 +930,7 @@ pub struct Optimizations {
 }
 
 impl Optimizations {
-    pub const NAMES: [&str; 45] = [
+    pub const NAMES: [&str; 46] = [
         "range_pushdown",
         "incremental_group",
         "count_join_runs",
@@ -966,6 +970,7 @@ impl Optimizations {
         "bound_order_keys",
         "grow_input",
         "predicate_patterns",
+        "charset_answers",
         "multiway_join",
         "bound_service",
         "half_join_lower",
@@ -1025,6 +1030,7 @@ impl Optimizations {
         decode_ahead: true,
         grow_input: true,
         predicate_patterns: true,
+        charset_answers: true,
         multiway_join: true,
         bound_service: true,
         half_join_lower: true,
@@ -1084,6 +1090,7 @@ impl Optimizations {
         decode_ahead: true,
         grow_input: false,
         predicate_patterns: false,
+        charset_answers: false,
         multiway_join: false,
         bound_service: false,
         half_join_lower: false,
@@ -1133,6 +1140,7 @@ impl Optimizations {
             "bound_order_keys" => &mut self.bound_order_keys,
             "grow_input" => &mut self.grow_input,
             "predicate_patterns" => &mut self.predicate_patterns,
+            "charset_answers" => &mut self.charset_answers,
             "multiway_join" => &mut self.multiway_join,
             "bound_service" => &mut self.bound_service,
             "half_join_lower" => &mut self.half_join_lower,

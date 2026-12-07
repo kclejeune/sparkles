@@ -20,7 +20,7 @@ authoritative whenever an operator or its cost model changes.
 | Filters & scans | `count_filter_runs`, `filter_scan_runs`, `expr_cache`, `range_pushdown`, `point_patterns` |
 | Joins & stars | `anti_join`, `merge_left_join`, `merge_pair_conditions`, `probed_optional`, `keyed_join`, `keyed_left_join`, `batched_join`, `gallop_index_join`, `star_fusion`, `fused_star_costs` |
 | Aggregation & top-k | `metadata_counts`, `topk_heap`, `topk_first_key`, `bound_order_keys` |
-| Streaming | `predicate_patterns`, `grow_input` |
+| Streaming | `predicate_patterns`, `charset_answers`, `grow_input` |
 
 * [Optimizations adopted from QLever](#optimizations-adopted-from-qlever)
 * [Further scan and filter optimizations](#further-scan-and-filter-optimizations)
@@ -533,6 +533,19 @@ are outside the page cache, such as on the first queries after a restart.
   one subject per 32 quads (at least 1,024 and at most a million), the query reads the
   permutations. The plan does not use the tables under a triple-level protection, with
   RDFS on read, for a set of named graphs or for the named table under a graph view.
+* **Class characteristic sets** (`charset_answers`). When the input of such a count is
+  exactly `?s rdf:type <C>`, the plan sums the generation's characteristic sets that hold
+  the class item of `C` and reads neither the input nor the pattern table. The sets also
+  count the triples of each predicate, so `COUNT(?s)` and `COUNT(*)` over `?s ?p ?o` are
+  answered as well. The plan uses the sets only when they are exact for the query. The
+  snapshot has no delta, triple-level mask, RDFS on read, query-time reasoning or graph
+  view, the sets hold every subject and every quad with an empty remainder, their
+  instances of `C` equal the class statistics, and the query's graphs select every graph
+  that holds a quad. Counts of rows and triples further need all quads in one graph.
+  Class items are never returned as predicates. Otherwise the query falls back to the
+  pattern table or the generic operators. In local measurements at 10.5M triples,
+  `class-predicates` and `class-predicate-list` take under 0.05 ms against about 15 ms
+  with the switch off, which reads the class's 300,000 instances.
 * **Growing filter and top-k inputs** (`grow_input`). A cursor filter starts by asking
   for 32,768 rows and doubles its demand with each read up to 262,144 rows while the row
   budget and the memory ledger have room. The scan below it still stops at the caller's
