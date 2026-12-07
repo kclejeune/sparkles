@@ -849,7 +849,15 @@ impl Binary {
         let held = set.bytes();
         let rows = (set.len() as u64).saturating_mul(2);
         let feed = move |route: &mut dyn FnMut(&Table) -> Result<()>| -> Result<()> {
-            let mut chunk = Buffer::new(ctx, &[build_var], KEY_CHUNK)?;
+            let total_keys = set.len() + usize::from(unbound);
+            let mut cap = total_keys.clamp(1, KEY_CHUNK);
+            let mut chunk = loop {
+                match Buffer::new(ctx, &[build_var], cap) {
+                    Ok(buf) => break buf,
+                    Err(_) if cap > 1 => cap /= 2,
+                    Err(e) => return Err(e),
+                }
+            };
             {
                 let mut keys = set
                     .iter()
@@ -859,7 +867,7 @@ impl Binary {
                     ctx.check()?;
                     let col = &mut chunk.table.cols[0];
                     col.clear();
-                    col.extend(keys.by_ref().take(KEY_CHUNK));
+                    col.extend(keys.by_ref().take(cap));
                     chunk.table.len = col.len();
                     if chunk.table.len == 0 {
                         break;
