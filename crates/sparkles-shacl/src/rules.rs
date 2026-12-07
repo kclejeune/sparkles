@@ -87,6 +87,17 @@ impl Shapes {
         data_graphs: &[String],
         prefixes: &[(String, String)],
     ) -> Result<Shapes> {
+        Ok(Self::for_rules_schema(snap, graphs, data_graphs, prefixes)?.0)
+    }
+
+    /// [`Shapes::for_rules_with_data`], with what a maintained run of the rules needs to
+    /// tell a change of the shapes from a change of the data ([`RuleSchema`]).
+    pub fn for_rules_schema(
+        snap: &Snapshot,
+        graphs: &[String],
+        data_graphs: &[String],
+        prefixes: &[(String, String)],
+    ) -> Result<(Shapes, RuleSchema)> {
         let mut g = oxrdf::Graph::new();
         for iri in graphs {
             if sparkles_core::validation::graph_id(snap, iri).is_none() {
@@ -94,7 +105,8 @@ impl Shapes {
             }
             g.extend(crate::data::read_graph(snap, Some(iri))?.iter());
         }
-        if crate::spin::has_rules(&g) {
+        let schema = RuleSchema::of(&g);
+        if schema.spin {
             let extra =
                 (!data_graphs.is_empty()).then(|| crate::spin::ExtraTypes::new(snap, data_graphs));
             let spin = crate::spin::translate_with_extra_types(&g, extra.as_ref(), prefixes)?;
@@ -102,7 +114,7 @@ impl Shapes {
         }
         let mut shapes = Parser::new(&g).parse(true)?;
         shapes.source_graph = graphs.first().cloned();
-        Ok(shapes)
+        Ok((shapes, schema))
     }
 
     /// The active SHACL-AF rules of the shapes graph, ordered by [`Rule::key`] and then by
@@ -114,6 +126,62 @@ impl Shapes {
             Some(e) => Err(anyhow!("{e}")),
             None => Ok(&self.rules),
         }
+    }
+}
+
+/// What a shapes graph holds besides its shapes, for a maintained run of its rules.
+#[derive(Clone, Debug, Default)]
+pub struct RuleSchema {
+    /// the graph has SPIN rules, which are translated with the types of the data
+    pub spin: bool,
+    /// the nodes that describe shapes, rules, paths, node expressions and their lists:
+    /// the subjects of SHACL predicates and SHACL types, and the blank nodes their
+    /// triples reach. When the shapes are read from the data graph, a triple with one of
+    /// these subjects, a SHACL predicate or a SHACL type changes the shapes.
+    pub nodes: Vec<Term>,
+}
+
+impl RuleSchema {
+    fn of(g: &oxrdf::Graph) -> RuleSchema {
+        let spin = crate::spin::has_rules(g);
+        let mut seen: rustc_hash::FxHashSet<Term> = Default::default();
+        let mut stack: Vec<Term> = Vec::new();
+        for t in g.iter() {
+            if Self::schema_triple(t.predicate.as_str(), &t.object.into_owned()) {
+                let s: Term = t.subject.into_owned().into();
+                if seen.insert(s.clone()) {
+                    stack.push(s);
+                }
+            }
+        }
+        while let Some(n) = stack.pop() {
+            let Some(s) = as_subject(&n) else { continue };
+            for t in g.triples_for_subject(s) {
+                let o: Term = t.object.into_owned();
+                if matches!(o, Term::BlankNode(_)) && seen.insert(o.clone()) {
+                    stack.push(o);
+                }
+            }
+        }
+        let mut nodes: Vec<Term> = seen.into_iter().collect();
+        nodes.sort_by_cached_key(|t| t.to_string());
+        RuleSchema { spin, nodes }
+    }
+
+    /// Whether a triple with this predicate and object belongs to the shapes, whatever
+    /// its subject: a SHACL or SPIN predicate, or a SHACL type.
+    pub fn schema_triple(predicate: &str, object: &Term) -> bool {
+        const SPIN: [&str; 3] = [
+            "http://spinrdf.org/spin#",
+            "http://spinrdf.org/sp#",
+            "http://spinrdf.org/spl#",
+        ];
+        let ns = |iri: &str| {
+            iri.starts_with(crate::vocab::SH_NS) || SPIN.iter().any(|n| iri.starts_with(n))
+        };
+        ns(predicate)
+            || (predicate == rdf::TYPE.as_str()
+                && matches!(object, Term::NamedNode(o) if ns(o.as_str())))
     }
 }
 
@@ -246,6 +314,555 @@ impl Parser<'_> {
     }
 }
 
+/// What a rule reads and writes, when its maintenance is local ([`Rule::maintenance`]).
+///
+/// A rule is local when what it infers at a focus node, and whether the node is a focus
+/// node, depend only on the triples whose subject or object is that node, the shapes
+/// and the class hierarchy. A change of the data then changes the inferences of the
+/// nodes it touches and no others, so a maintained run evaluates the rule again at
+/// those nodes alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Maintenance {
+    /// the predicates of the edges the rule reads at a focus node, `None` for any
+    pub reads: Option<std::collections::BTreeSet<oxrdf::NamedNode>>,
+    /// the predicates of the triples the rule infers, `None` for any
+    pub writes: Option<std::collections::BTreeSet<oxrdf::NamedNode>>,
+    /// whether a node gains no focus node status, condition or value it had when the
+    /// data gains triples, so that the rule infers at least what it did before
+    pub monotone: bool,
+    /// whether the rule reads the class hierarchy (`rdfs:subClassOf`), through class
+    /// targets or `sh:class` at the focus node
+    pub classes: bool,
+}
+
+impl Maintenance {
+    fn read(&mut self, p: &oxrdf::NamedNode) {
+        if let Some(r) = &mut self.reads {
+            r.insert(p.clone());
+        }
+    }
+
+    fn write(&mut self, p: &oxrdf::NamedNode) {
+        if let Some(w) = &mut self.writes {
+            w.insert(p.clone());
+        }
+    }
+
+    /// Whether a triple one rule infers can be an edge another rule reads.
+    pub fn feeds(writes: &Maintenance, reads: &Maintenance) -> bool {
+        match (&writes.writes, &reads.reads) {
+            (Some(w), Some(r)) => w.iter().any(|p| r.contains(p)),
+            (Some(w), None) => !w.is_empty(),
+            (None, Some(r)) => !r.is_empty(),
+            (None, None) => true,
+        }
+    }
+}
+
+/// The most nested shapes [`Rule::maintenance`] follows.
+const MAX_MAINTENANCE_DEPTH: usize = 32;
+
+impl Rule {
+    /// Whether the rule's inferences can be maintained by evaluating it again at the
+    /// nodes a change touches, and what it reads and writes. `Err` says why not: a
+    /// target, condition, node expression or query that reads beyond the edges of the
+    /// focus node, or that does not give the same result on every evaluation.
+    ///
+    /// The fragment is the triple rules whose node expressions are constants, the focus
+    /// node, the values of a path of one step (a predicate, its inverse, an alternative
+    /// of these or an optional one), and their unions, intersections, differences and
+    /// filters by shapes that test the node alone, and the SPARQL rules whose `WHERE`
+    /// clause is a basic graph pattern whose every triple pattern has `$this` as subject
+    /// or object, with `FILTER` and `BIND` expressions that hold no `EXISTS`, no
+    /// extension function and no function whose value changes between evaluations. A
+    /// focus node's shape takes its targets from `sh:targetNode` with constants,
+    /// `sh:targetClass` (or an implicit class target), `sh:targetSubjectsOf` and
+    /// `sh:targetObjectsOf`, and each condition tests the focus node and the values of
+    /// one-step paths with constraints that read nothing else.
+    pub fn maintenance(&self, shapes: &Shapes) -> std::result::Result<Maintenance, String> {
+        let mut m = Maintenance {
+            reads: Some(Default::default()),
+            writes: Some(Default::default()),
+            monotone: true,
+            classes: false,
+        };
+        let shape = &shapes.shapes[self.shape];
+        if shape.deactivated_expr.is_some() {
+            return Err("the shape of the rule is deactivated by a node expression".into());
+        }
+        if shape.targets.is_empty() {
+            return Err("the shape of the rule has no target".into());
+        }
+        for t in &shape.targets {
+            use crate::shapes::Target;
+            match t {
+                Target::Node(_) => {}
+                Target::Class(_) => {
+                    m.read(&oxrdf::vocab::rdf::TYPE.into_owned());
+                    m.classes = true;
+                }
+                Target::SubjectsOf(p) | Target::ObjectsOf(p) => match shapes.term(*p) {
+                    Term::NamedNode(n) => m.read(&n.clone()),
+                    _ => return Err("a target predicate is not an IRI".into()),
+                },
+                Target::Expr(_) => return Err("a target is a node expression".into()),
+                Target::Where(_) => return Err("a target is sh:targetWhere".into()),
+            }
+        }
+        for &c in &self.conditions {
+            let mut stack = Vec::new();
+            focus_shape(shapes, c, &mut m, &mut stack)
+                .map_err(|e| format!("the condition {}: {e}", shapes.shapes[c].node))?;
+        }
+        match &self.kind {
+            RuleKind::Triple {
+                subject,
+                predicate,
+                object,
+            } => {
+                for (what, e) in [
+                    ("subject", subject),
+                    ("predicate", predicate),
+                    ("object", object),
+                ] {
+                    local_expr(shapes, *e, &mut m, 0).map_err(|err| format!("sh:{what}: {err}"))?;
+                }
+                match constant_iris(shapes, *predicate) {
+                    Some(ps) => {
+                        for p in ps {
+                            m.write(&p);
+                        }
+                    }
+                    None => m.writes = None,
+                }
+            }
+            RuleKind::Sparql { query, .. } => {
+                let Query::Construct {
+                    template,
+                    graph_templates,
+                    dataset,
+                    pattern,
+                    ..
+                } = query.as_ref()
+                else {
+                    return Err("the rule's query is not a CONSTRUCT query".into());
+                };
+                if dataset.is_some() {
+                    return Err("the rule's query has a dataset clause".into());
+                }
+                if !graph_templates.is_empty() {
+                    return Err("the rule's template has GRAPH blocks".into());
+                }
+                // the parser projects the WHERE clause on its variables
+                let pattern = match pattern {
+                    spargebra::algebra::GraphPattern::Project { inner, .. } => inner.as_ref(),
+                    p => p,
+                };
+                local_where(pattern, &mut m)?;
+                for t in template {
+                    match &t.predicate {
+                        spargebra::term::NamedNodePattern::NamedNode(n) => m.write(n),
+                        spargebra::term::NamedNodePattern::Variable(_) => m.writes = None,
+                    }
+                    for tp in [&t.subject, &t.object] {
+                        if matches!(tp, TermPattern::Triple(_)) {
+                            return Err("the rule's template has a triple term".into());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(m)
+    }
+}
+
+/// The IRIs a node expression of constants evaluates to, or `None` when it is not one.
+fn constant_iris(shapes: &Shapes, e: ExprId) -> Option<Vec<oxrdf::NamedNode>> {
+    use crate::nodeexpr::Expr;
+    let iri = |t: &crate::shapes::Tid| match shapes.term(*t) {
+        Term::NamedNode(n) => Some(n.clone()),
+        _ => None,
+    };
+    match &shapes.exprs[e] {
+        Expr::Const(t) => Some(iri(t).into_iter().collect()),
+        Expr::List(ts) => Some(ts.iter().filter_map(iri).collect()),
+        Expr::Empty => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// The predicates of a path of one step from the focus node, or `Err` for a longer
+/// path.
+fn one_step(p: &crate::path::PropertyPath, m: &mut Maintenance) -> std::result::Result<(), String> {
+    use crate::path::PropertyPath as P;
+    match p {
+        P::Predicate(n) => {
+            m.read(n);
+            Ok(())
+        }
+        P::Inverse(i) => match i.as_ref() {
+            P::Predicate(n) => {
+                m.read(n);
+                Ok(())
+            }
+            _ => Err(format!(
+                "the path {p:?} reads beyond the edges of the focus node"
+            )),
+        },
+        P::Alternative(ps) => ps.iter().try_for_each(|p| one_step(p, m)),
+        P::ZeroOrOne(i) => one_step(i, m),
+        _ => Err(format!(
+            "the path {p:?} reads beyond the edges of the focus node"
+        )),
+    }
+}
+
+/// Check that a node expression of a triple rule reads only the edges of the focus node.
+fn local_expr(
+    shapes: &Shapes,
+    e: ExprId,
+    m: &mut Maintenance,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    use crate::nodeexpr::Expr;
+    if depth > MAX_MAINTENANCE_DEPTH {
+        return Err("the node expression is nested too deep".into());
+    }
+    match &shapes.exprs[e] {
+        Expr::Const(_) | Expr::Empty | Expr::List(_) => Ok(()),
+        Expr::Var(v) if v == "focusNode" => Ok(()),
+        Expr::PathValues { path, focus: None } => one_step(path, m),
+        Expr::Distinct(x) => local_expr(shapes, *x, m, depth + 1),
+        Expr::Intersection(xs) | Expr::Concat(xs) => xs
+            .iter()
+            .try_for_each(|x| local_expr(shapes, *x, m, depth + 1)),
+        Expr::Remove { nodes, remove } => {
+            m.monotone = false;
+            local_expr(shapes, *nodes, m, depth + 1)?;
+            local_expr(shapes, *remove, m, depth + 1)
+        }
+        Expr::FilterShape { nodes, shape } => {
+            local_expr(shapes, *nodes, m, depth + 1)?;
+            term_shape(shapes, *shape, &mut Vec::new())
+        }
+        other => Err(format!(
+            "the node expression {} is outside the maintained fragment ({})",
+            shapes.expr_nodes[e],
+            expr_kind(other)
+        )),
+    }
+}
+
+fn expr_kind(e: &crate::nodeexpr::Expr) -> &'static str {
+    use crate::nodeexpr::Expr;
+    match e {
+        Expr::Var(_) => "a variable",
+        Expr::PathValues { .. } => "the values of a path from another node",
+        Expr::FlatMap { .. } => "a path from other nodes",
+        Expr::Count(_) | Expr::Min(_) | Expr::Max(_) | Expr::Sum(_) => "an aggregate",
+        Expr::SparqlFn { .. } | Expr::Select(_) | Expr::SparqlExpr(_) | Expr::SparqlCall { .. } => {
+            "a SPARQL expression"
+        }
+        Expr::InstancesOf(_) | Expr::NodesMatching(_) => "a scan of the data graph",
+        _ => "an expression that may read beyond the edges of the focus node",
+    }
+}
+
+/// Enter shape `si` once along the current chain of references.
+fn enter(stack: &mut Vec<ShapeId>, si: ShapeId) -> std::result::Result<(), String> {
+    if stack.contains(&si) {
+        return Err("the shapes refer to each other in a cycle".into());
+    }
+    if stack.len() >= MAX_MAINTENANCE_DEPTH {
+        return Err("the shapes are nested too deep".into());
+    }
+    stack.push(si);
+    Ok(())
+}
+
+/// Check that conformance to shape `si` at a node reads only the node's edges.
+fn focus_shape(
+    shapes: &Shapes,
+    si: ShapeId,
+    m: &mut Maintenance,
+    stack: &mut Vec<ShapeId>,
+) -> std::result::Result<(), String> {
+    use crate::shapes::Constraint as C;
+    enter(stack, si)?;
+    let shape = &shapes.shapes[si];
+    if shape.deactivated {
+        stack.pop();
+        return Ok(());
+    }
+    if shape.deactivated_expr.is_some() || shape.values.is_some() || shape.default_value.is_some() {
+        return Err("a shape computes its values or its deactivation".into());
+    }
+    match &shape.path {
+        None => {
+            for c in &shape.constraints {
+                match c {
+                    c if term_constraint(c) => {}
+                    C::Class(_) => {
+                        m.read(&oxrdf::vocab::rdf::TYPE.into_owned());
+                        m.classes = true;
+                    }
+                    C::Equals(p) | C::Disjoint(p) | C::LessThan(p) | C::LessThanOrEquals(p) => {
+                        read_tid(shapes, *p, m)?;
+                        m.monotone = false;
+                    }
+                    C::And(xs) | C::Or(xs) => {
+                        for &x in xs {
+                            focus_shape(shapes, x, m, stack)?;
+                        }
+                    }
+                    C::Node(x) | C::Property(x) => focus_shape(shapes, *x, m, stack)?,
+                    C::Not(x) => {
+                        focus_shape(shapes, *x, m, stack)?;
+                        m.monotone = false;
+                    }
+                    C::Xone(xs) => {
+                        for &x in xs {
+                            focus_shape(shapes, x, m, stack)?;
+                        }
+                        m.monotone = false;
+                    }
+                    C::Closed { .. } => {
+                        m.reads = None;
+                        m.monotone = false;
+                    }
+                    other => return Err(constraint_reason(other)),
+                }
+            }
+        }
+        Some(path) => {
+            one_step(path, m)?;
+            for c in &shape.constraints {
+                match c {
+                    C::MinCount(_) | C::HasValue(_) => {}
+                    C::MaxCount(_) => m.monotone = false,
+                    c if term_constraint(c) => m.monotone = false,
+                    C::Equals(p) | C::Disjoint(p) | C::LessThan(p) | C::LessThanOrEquals(p) => {
+                        read_tid(shapes, *p, m)?;
+                        m.monotone = false;
+                    }
+                    C::Not(x) | C::Node(x) => {
+                        term_shape(shapes, *x, stack)?;
+                        m.monotone = false;
+                    }
+                    C::And(xs) | C::Or(xs) | C::Xone(xs) => {
+                        for &x in xs {
+                            term_shape(shapes, x, stack)?;
+                        }
+                        m.monotone = false;
+                    }
+                    other => return Err(constraint_reason(other)),
+                }
+            }
+        }
+    }
+    stack.pop();
+    Ok(())
+}
+
+/// Check that conformance to shape `si` at a node reads nothing but the node itself.
+fn term_shape(
+    shapes: &Shapes,
+    si: ShapeId,
+    stack: &mut Vec<ShapeId>,
+) -> std::result::Result<(), String> {
+    use crate::shapes::Constraint as C;
+    enter(stack, si)?;
+    let shape = &shapes.shapes[si];
+    if shape.deactivated {
+        stack.pop();
+        return Ok(());
+    }
+    if shape.path.is_some()
+        || shape.deactivated_expr.is_some()
+        || shape.values.is_some()
+        || shape.default_value.is_some()
+    {
+        return Err("a shape applied to the values of a path reads beyond them".into());
+    }
+    for c in &shape.constraints {
+        match c {
+            c if term_constraint(c) => {}
+            C::Not(x) | C::Node(x) => term_shape(shapes, *x, stack)?,
+            C::And(xs) | C::Or(xs) | C::Xone(xs) => {
+                for &x in xs {
+                    term_shape(shapes, x, stack)?;
+                }
+            }
+            other => return Err(constraint_reason(other)),
+        }
+    }
+    stack.pop();
+    Ok(())
+}
+
+/// Whether a constraint of a node shape tests the node alone.
+fn term_constraint(c: &crate::shapes::Constraint) -> bool {
+    use crate::shapes::Constraint as C;
+    matches!(
+        c,
+        C::Datatype(_)
+            | C::NodeKind(_)
+            | C::MinCount(_)
+            | C::MaxCount(_)
+            | C::MinExclusive(..)
+            | C::MinInclusive(..)
+            | C::MaxExclusive(..)
+            | C::MaxInclusive(..)
+            | C::MinLength(_)
+            | C::MaxLength(_)
+            | C::Pattern(_)
+            | C::LanguageIn(_)
+            | C::UniqueLang
+            | C::HasValue(_)
+            | C::In(_)
+    )
+}
+
+fn read_tid(
+    shapes: &Shapes,
+    t: crate::shapes::Tid,
+    m: &mut Maintenance,
+) -> std::result::Result<(), String> {
+    match shapes.term(t) {
+        Term::NamedNode(n) => {
+            m.read(&n.clone());
+            Ok(())
+        }
+        other => Err(format!("{other} is not a predicate")),
+    }
+}
+
+fn constraint_reason(c: &crate::shapes::Constraint) -> String {
+    format!(
+        "the constraint component {} reads beyond the edges of the focus node",
+        c.component()
+    )
+}
+
+/// Check that a rule's `WHERE` clause is a basic graph pattern anchored at `$this`, with
+/// filters and bindings that read nothing else.
+fn local_where(
+    p: &spargebra::algebra::GraphPattern,
+    m: &mut Maintenance,
+) -> std::result::Result<(), String> {
+    use spargebra::algebra::GraphPattern as G;
+    match p {
+        G::Bgp { patterns } => {
+            for tp in patterns {
+                let this =
+                    |t: &TermPattern| matches!(t, TermPattern::Variable(v) if v.as_str() == "this");
+                if !this(&tp.subject) && !this(&tp.object) {
+                    return Err(format!(
+                        "the triple pattern {tp} does not have $this as its subject or object"
+                    ));
+                }
+                if matches!(tp.subject, TermPattern::Triple(_))
+                    || matches!(tp.object, TermPattern::Triple(_))
+                {
+                    return Err("the rule's query matches triple terms".into());
+                }
+                match &tp.predicate {
+                    spargebra::term::NamedNodePattern::NamedNode(n) => m.read(n),
+                    spargebra::term::NamedNodePattern::Variable(_) => m.reads = None,
+                }
+            }
+            Ok(())
+        }
+        G::Join { left, right } => {
+            local_where(left, m)?;
+            local_where(right, m)
+        }
+        G::Filter { expr, inner } => {
+            local_expression(expr)?;
+            local_where(inner, m)
+        }
+        G::Extend {
+            inner, expression, ..
+        } => {
+            local_expression(expression)?;
+            local_where(inner, m)
+        }
+        other => Err(format!(
+            "the rule's query is not a basic graph pattern with filters and bindings ({})",
+            pattern_kind(other)
+        )),
+    }
+}
+
+fn pattern_kind(p: &spargebra::algebra::GraphPattern) -> &'static str {
+    use spargebra::algebra::GraphPattern as G;
+    match p {
+        G::Path { .. } => "a property path",
+        G::LeftJoin { .. } => "OPTIONAL",
+        G::Union { .. } => "UNION",
+        G::Graph { .. } => "GRAPH",
+        G::Minus { .. } | G::AntiJoin { .. } => "MINUS",
+        G::Values { .. } => "VALUES",
+        G::Group { .. } => "an aggregate",
+        G::Service { .. } => "SERVICE",
+        G::Project { .. } | G::Distinct { .. } | G::Reduced { .. } | G::Slice { .. } => {
+            "a subquery"
+        }
+        G::OrderBy { .. } => "ORDER BY",
+        _ => "an operator outside the fragment",
+    }
+}
+
+/// Check that an expression reads only its solution and gives the same value on every
+/// evaluation.
+fn local_expression(e: &spargebra::algebra::Expression) -> std::result::Result<(), String> {
+    use spargebra::algebra::{Expression as E, Function as F};
+    match e {
+        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => Ok(()),
+        E::Exists(_) => Err("the rule's query has EXISTS or NOT EXISTS".into()),
+        E::Or(a, b)
+        | E::And(a, b)
+        | E::Equal(a, b)
+        | E::SameTerm(a, b)
+        | E::Greater(a, b)
+        | E::GreaterOrEqual(a, b)
+        | E::Less(a, b)
+        | E::LessOrEqual(a, b)
+        | E::Add(a, b)
+        | E::Subtract(a, b)
+        | E::Multiply(a, b)
+        | E::Divide(a, b) => {
+            local_expression(a)?;
+            local_expression(b)
+        }
+        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => local_expression(a),
+        E::In(a, bs) => {
+            local_expression(a)?;
+            bs.iter().try_for_each(local_expression)
+        }
+        E::If(a, b, c) => {
+            local_expression(a)?;
+            local_expression(b)?;
+            local_expression(c)
+        }
+        E::Coalesce(xs) => xs.iter().try_for_each(local_expression),
+        E::FunctionCall(f, args) => {
+            match f {
+                F::BNode | F::Rand | F::Now | F::Uuid | F::StrUuid => {
+                    return Err(format!(
+                        "the rule's query calls {f}, whose value changes between evaluations"
+                    ));
+                }
+                F::Custom(n) => {
+                    return Err(format!("the rule's query calls the extension function {n}"));
+                }
+                _ => {}
+            }
+            args.iter().try_for_each(local_expression)
+        }
+    }
+}
+
 /// A node a rule inferred.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Node {
@@ -326,7 +943,64 @@ impl RuleSession<'_> {
     /// `emit`. Focus-separable SPARQL rules execute in bounded `$this` batches; all other
     /// rules fall back cleanly to per-focus execution.
     pub fn run(&self, rule: &Rule, emit: &mut dyn FnMut([Node; 3]) -> Result<()>) -> Result<()> {
+        self.run_inner(rule, true, &mut |_, t| emit(t))
+    }
+
+    /// [`RuleSession::run`], passing each triple with the focus node that inferred it.
+    /// The triples of one focus node are what the rule infers from the edges of that
+    /// node when the rule is maintainable ([`Rule::maintenance`]).
+    pub fn run_focused(
+        &self,
+        rule: &Rule,
+        emit: &mut dyn FnMut(Id, [Node; 3]) -> Result<()>,
+    ) -> Result<()> {
         self.run_inner(rule, true, emit)
+    }
+
+    /// Evaluate `rule` at those of the nodes `candidates` that are its focus nodes: the
+    /// targets of its shape that conform to its conditions. Each triple is passed with
+    /// the focus node that inferred it. Candidates that are not focus nodes infer
+    /// nothing.
+    pub fn run_at(
+        &self,
+        rule: &Rule,
+        candidates: &[Id],
+        emit: &mut dyn FnMut(Id, [Node; 3]) -> Result<()>,
+    ) -> Result<()> {
+        let mut cx = Cx::default();
+        for (i, &f) in candidates.iter().enumerate() {
+            if i % 64 == 0 {
+                self.engine.check_limits()?;
+            }
+            if !self.engine.is_target(rule.shape, f)? {
+                continue;
+            }
+            if !self.eligible(rule, f, &mut cx)? {
+                continue;
+            }
+            match &rule.kind {
+                RuleKind::Triple {
+                    subject,
+                    predicate,
+                    object,
+                } => self.triple_at(f, [*subject, *predicate, *object], &mut cx, emit)?,
+                RuleKind::Sparql { query, .. } => {
+                    self.data
+                        .construct(&self.engine, query, f, &mut |t| emit(f, t))?
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the focus node `f` conforms to every condition of `rule`.
+    fn eligible(&self, rule: &Rule, f: Id, cx: &mut Cx) -> Result<bool> {
+        for &c in &rule.conditions {
+            if !self.engine.conforms(c, f, cx)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -335,14 +1009,14 @@ impl RuleSession<'_> {
         rule: &Rule,
         emit: &mut dyn FnMut([Node; 3]) -> Result<()>,
     ) -> Result<()> {
-        self.run_inner(rule, false, emit)
+        self.run_inner(rule, false, &mut |_, t| emit(t))
     }
 
     fn run_inner(
         &self,
         rule: &Rule,
         allow_batch: bool,
-        emit: &mut dyn FnMut([Node; 3]) -> Result<()>,
+        emit: &mut dyn FnMut(Id, [Node; 3]) -> Result<()>,
     ) -> Result<()> {
         let mut cx = Cx::default();
         let focus = self.engine.focus_nodes(rule.shape)?;
@@ -352,76 +1026,26 @@ impl RuleSession<'_> {
                 predicate,
                 object,
             } => {
-                'focus: for (i, f) in focus.into_iter().enumerate() {
+                for (i, f) in focus.into_iter().enumerate() {
                     if i % 64 == 0 {
                         self.engine.check_limits()?;
                     }
-                    for &c in &rule.conditions {
-                        if !self.engine.conforms(c, f, &mut cx)? {
-                            continue 'focus;
-                        }
-                    }
-                    let scope = Scope::default();
-                    let os = self.engine.eval(*object, f, &scope, &mut cx)?;
-                    if os.is_empty() {
+                    if !self.eligible(rule, f, &mut cx)? {
                         continue;
                     }
-                    // the subjects that are not literals and the predicates that are
-                    // IRIs, each once, so that every combination is a new triple
-                    let mut ss = self.engine.eval(*subject, f, &scope, &mut cx)?;
-                    ss.sort_unstable();
-                    ss.dedup();
-                    let mut keep = Vec::with_capacity(ss.len());
-                    for s in ss {
-                        if !matches!(self.data.term_of(s)?, Term::Literal(_)) {
-                            keep.push(s);
-                        }
-                    }
-                    let ss = keep;
-                    let mut ps = self.engine.eval(*predicate, f, &scope, &mut cx)?;
-                    ps.sort_unstable();
-                    ps.dedup();
-                    let mut keep = Vec::with_capacity(ps.len());
-                    for p in ps {
-                        if matches!(self.data.term_of(p)?, Term::NamedNode(_)) {
-                            keep.push(p);
-                        }
-                    }
-                    let ps = keep;
-                    let mut os = os;
-                    os.sort_unstable();
-                    os.dedup();
-                    let mut n = 0u32;
-                    for s in &ss {
-                        for p in &ps {
-                            for o in &os {
-                                n = n.wrapping_add(1);
-                                if n.is_multiple_of(4096) {
-                                    self.engine.check_limits()?;
-                                }
-                                emit([
-                                    self.data.node(*s)?,
-                                    self.data.node(*p)?,
-                                    self.data.node(*o)?,
-                                ])?;
-                            }
-                        }
-                    }
+                    self.triple_at(f, [*subject, *predicate, *object], &mut cx, emit)?;
                 }
             }
             RuleKind::Sparql { query, .. } => {
                 // Evaluate per-focus `sh:condition` filters before any batched execution.
                 let mut eligible = Vec::new();
-                'focus: for (i, f) in focus.into_iter().enumerate() {
+                for (i, f) in focus.into_iter().enumerate() {
                     if i % 64 == 0 {
                         self.engine.check_limits()?;
                     }
-                    for &c in &rule.conditions {
-                        if !self.engine.conforms(c, f, &mut cx)? {
-                            continue 'focus;
-                        }
+                    if self.eligible(rule, f, &mut cx)? {
+                        eligible.push(f);
                     }
-                    eligible.push(f);
                 }
                 if eligible.is_empty() {
                     return Ok(());
@@ -440,8 +1064,70 @@ impl RuleSession<'_> {
                         if i % 64 == 0 {
                             self.engine.check_limits()?;
                         }
-                        self.data.construct(&self.engine, query, f, emit)?;
+                        self.data
+                            .construct(&self.engine, query, f, &mut |t| emit(f, t))?;
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The triples a triple rule with the node expressions `[subject, predicate, object]`
+    /// infers at the focus node `f`.
+    fn triple_at(
+        &self,
+        f: Id,
+        [subject, predicate, object]: [ExprId; 3],
+        cx: &mut Cx,
+        emit: &mut dyn FnMut(Id, [Node; 3]) -> Result<()>,
+    ) -> Result<()> {
+        let scope = Scope::default();
+        let os = self.engine.eval(object, f, &scope, cx)?;
+        if os.is_empty() {
+            return Ok(());
+        }
+        // the subjects that are not literals and the predicates that are IRIs, each
+        // once, so that every combination is a new triple
+        let mut ss = self.engine.eval(subject, f, &scope, cx)?;
+        ss.sort_unstable();
+        ss.dedup();
+        let mut keep = Vec::with_capacity(ss.len());
+        for s in ss {
+            if !matches!(self.data.term_of(s)?, Term::Literal(_)) {
+                keep.push(s);
+            }
+        }
+        let ss = keep;
+        let mut ps = self.engine.eval(predicate, f, &scope, cx)?;
+        ps.sort_unstable();
+        ps.dedup();
+        let mut keep = Vec::with_capacity(ps.len());
+        for p in ps {
+            if matches!(self.data.term_of(p)?, Term::NamedNode(_)) {
+                keep.push(p);
+            }
+        }
+        let ps = keep;
+        let mut os = os;
+        os.sort_unstable();
+        os.dedup();
+        let mut n = 0u32;
+        for s in &ss {
+            for p in &ps {
+                for o in &os {
+                    n = n.wrapping_add(1);
+                    if n.is_multiple_of(4096) {
+                        self.engine.check_limits()?;
+                    }
+                    emit(
+                        f,
+                        [
+                            self.data.node(*s)?,
+                            self.data.node(*p)?,
+                            self.data.node(*o)?,
+                        ],
+                    )?;
                 }
             }
         }
@@ -476,7 +1162,7 @@ impl RuleData {
         engine: &Engine<'_>,
         query: &Query,
         sorted_focus: &[Id],
-        emit: &mut dyn FnMut([Node; 3]) -> Result<()>,
+        emit: &mut dyn FnMut(Id, [Node; 3]) -> Result<()>,
     ) -> Result<()> {
         let Query::Construct { template, .. } = query else {
             bail!("not a CONSTRUCT query");
@@ -490,7 +1176,7 @@ impl RuleData {
                 if i % 64 == 0 {
                     engine.check_limits()?;
                 }
-                self.construct(engine, query, f, emit)?;
+                self.construct(engine, query, f, &mut |t| emit(f, t))?;
             }
         }
         Ok(())
@@ -503,7 +1189,7 @@ impl RuleData {
         table: &sparkles_core::sparql::table::Table,
         ctx: &sparkles_core::sparql::Ctx,
         local_map: Option<&rustc_hash::FxHashMap<Id, Id>>,
-        emit: &mut dyn FnMut([Node; 3]) -> Result<()>,
+        emit: &mut dyn FnMut(Id, [Node; 3]) -> Result<()>,
     ) -> Result<()> {
         if table.is_empty() {
             return Ok(());
@@ -587,7 +1273,7 @@ impl RuleData {
                 if !self.valid_subject(&s)? || !self.valid_predicate(&p)? {
                     continue;
                 }
-                emit([s, p, o])?;
+                emit(focus, [s, p, o])?;
             }
         }
         Ok(())
