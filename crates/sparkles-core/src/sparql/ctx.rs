@@ -905,6 +905,10 @@ pub struct Optimizations {
     /// the predicates of a set of subjects, with the subjects having each, and
     /// `spk:hasPredicate` are read from the generation's predicate patterns
     pub predicate_patterns: bool,
+    /// `?s rdf:type <C> . ?s ?p ?o` grouped by `?p` is answered from the generation's
+    /// characteristic sets when they are exact for the snapshot and the query's graphs
+    /// (see [`super::patternplan::class_sets`])
+    pub charset_answers: bool,
     /// cyclic BGP subgraphs run through a worst-case optimal Leapfrog Triejoin over
     /// the sorted permutations instead of binary join trees
     pub multiway_join: bool,
@@ -914,6 +918,10 @@ pub struct Optimizations {
     /// lower decorrelatable `FILTER [NOT] EXISTS`, `OPTIONAL ... FILTER(!BOUND(?w))`, and
     /// `COUNT(*)` over half-joins to `HalfJoin` / `CountHalfJoin` with sorted merge kernels
     pub half_join_lower: bool,
+    /// `COUNT(*)` over a semi-join or anti-join on one variable counts the left rows
+    /// against a set of the right input's keys, without a hash index of row lists or a
+    /// verdict per row, and a cursor counts its streamed left batches the same way
+    pub keyset_half_count: bool,
     /// lower joins under `DISTINCT` whose right child contributes no live variables to a
     /// semi-join so right-side duplicates never multiply left rows
     pub distinct_semi_join: bool,
@@ -926,7 +934,7 @@ pub struct Optimizations {
 }
 
 impl Optimizations {
-    pub const NAMES: [&str; 45] = [
+    pub const NAMES: [&str; 47] = [
         "range_pushdown",
         "incremental_group",
         "count_join_runs",
@@ -966,9 +974,11 @@ impl Optimizations {
         "bound_order_keys",
         "grow_input",
         "predicate_patterns",
+        "charset_answers",
         "multiway_join",
         "bound_service",
         "half_join_lower",
+        "keyset_half_count",
         "distinct_semi_join",
         "sorted_union_distinct",
         "factorized_agg",
@@ -1025,9 +1035,11 @@ impl Optimizations {
         decode_ahead: true,
         grow_input: true,
         predicate_patterns: true,
+        charset_answers: true,
         multiway_join: true,
         bound_service: true,
         half_join_lower: true,
+        keyset_half_count: true,
         distinct_semi_join: true,
         sorted_union_distinct: true,
         factorized_agg: true,
@@ -1084,9 +1096,11 @@ impl Optimizations {
         decode_ahead: true,
         grow_input: false,
         predicate_patterns: false,
+        charset_answers: false,
         multiway_join: false,
         bound_service: false,
         half_join_lower: false,
+        keyset_half_count: false,
         distinct_semi_join: false,
         sorted_union_distinct: false,
         factorized_agg: false,
@@ -1133,9 +1147,11 @@ impl Optimizations {
             "bound_order_keys" => &mut self.bound_order_keys,
             "grow_input" => &mut self.grow_input,
             "predicate_patterns" => &mut self.predicate_patterns,
+            "charset_answers" => &mut self.charset_answers,
             "multiway_join" => &mut self.multiway_join,
             "bound_service" => &mut self.bound_service,
             "half_join_lower" => &mut self.half_join_lower,
+            "keyset_half_count" => &mut self.keyset_half_count,
             "distinct_semi_join" => &mut self.distinct_semi_join,
             "sorted_union_distinct" => &mut self.sorted_union_distinct,
             "factorized_agg" => &mut self.factorized_agg,

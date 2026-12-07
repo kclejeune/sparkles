@@ -6889,6 +6889,17 @@ fn count_half_join(
         };
         return Ok(count as u64);
     }
+    if let [(lc, rc)] = lay.shared[..]
+        && ctx.opt.keyset_half_count
+        && !has_undef(r, rc)
+    {
+        *note = Some(format!(
+            "[count {}-join on ?{} by key set]",
+            if anti { "anti" } else { "semi" },
+            ctx.var_name(l.vars[lc])
+        ));
+        return keyset_half_count(ctx, &l.cols[lc], &r.cols[rc], anti);
+    }
     let index = hash_index(ctx, l, r, &lay.shared, &mut None)?;
     let join = index.join(
         if anti { Mode::Anti } else { Mode::Semi },
@@ -6899,6 +6910,51 @@ fn count_half_join(
     let keep = hash_filter(ctx, &join)?;
     drop(index);
     Ok(keep.iter().filter(|&&k| k).count() as u64)
+}
+
+/// Rows of the left key column `lk` per piece of a parallel key-set count.
+const KEYSET_PIECE: usize = 1 << 15;
+
+/// `COUNT(*)` over a semi-join (or anti-join) on one shared variable, from the set of
+/// the right input's keys: the left rows whose key the set holds (or does not hold),
+/// each counted once however many right rows share its key. Neither a hash index of
+/// row lists nor a verdict per left row is formed. The right keys are all bound and the
+/// right input is not empty, so a left row that leaves the key unbound is compatible
+/// with every right row, and passes a semi-join and fails an anti-join, as the hash
+/// kernel decides it. The set is charged at its full table size before it is built.
+pub(super) fn keyset_half_count(ctx: &Ctx, lk: &[Id], rk: &[Id], anti: bool) -> Result<u64> {
+    debug_assert!(!rk.is_empty() && rk.iter().all(|k| !k.is_undef()));
+    let _held = ctx.charge(super::join::hash::map_bytes(rk.len(), 8))?;
+    let mut set: FxHashSet<u64> = FxHashSet::with_capacity_and_hasher(rk.len(), Default::default());
+    for (i, k) in rk.iter().enumerate() {
+        if i.is_multiple_of(4096) {
+            ctx.check()?;
+        }
+        set.insert(k.0);
+    }
+    let piece = |keys: &[Id]| -> Result<u64> {
+        ctx.check()?;
+        Ok(keys
+            .iter()
+            .filter(|k| k.is_undef() || set.contains(&k.0))
+            .count() as u64)
+    };
+    let matched = if lk.len() >= PAR_THRESHOLD {
+        lk.par_chunks(KEYSET_PIECE)
+            .map(piece)
+            .try_reduce(|| 0, |a, b| Ok(a + b))?
+    } else {
+        let mut n = 0;
+        for keys in lk.chunks(KEYSET_PIECE) {
+            n += piece(keys)?;
+        }
+        n
+    };
+    Ok(if anti {
+        lk.len() as u64 - matched
+    } else {
+        matched
+    })
 }
 
 /// The rows of `l` that `keep` marks, in order, with its sort order.

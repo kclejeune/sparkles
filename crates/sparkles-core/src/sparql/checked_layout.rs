@@ -833,6 +833,10 @@ impl<'a> Layout<'a> {
             }
             Kind::PatternCount(spec) => {
                 self.slots::<super::patternplan::PatternCountSpec>(1)?;
+                if let super::patternplan::CountSource::ClassSets(sets) = &spec.source {
+                    self.slots::<super::patternplan::ClassSets>(1)?;
+                    self.vector(&sets.rows)?;
+                }
                 self.vector(&spec.counts)
             }
             Kind::PatternScan(_) => self.slots::<super::patternplan::PatternScanSpec>(1),

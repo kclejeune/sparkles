@@ -22,9 +22,9 @@ authoritative whenever an operator or its cost model changes.
 |---|---|
 | Cardinality & planning | `sampled_filters`, `characteristic_sets`, `set_remainders`, `node_sets`, `key_backoff`, `domain_estimates`, `probed_keys` |
 | Filters & scans | `count_filter_runs`, `filter_scan_runs`, `expr_cache`, `range_pushdown`, `point_patterns` |
-| Joins & stars | `anti_join`, `merge_left_join`, `merge_pair_conditions`, `probed_optional`, `keyed_join`, `keyed_left_join`, `batched_join`, `gallop_index_join`, `star_fusion`, `fused_star_costs` |
+| Joins & stars | `anti_join`, `keyset_half_count`, `merge_left_join`, `merge_pair_conditions`, `probed_optional`, `keyed_join`, `keyed_left_join`, `batched_join`, `gallop_index_join`, `star_fusion`, `fused_star_costs` |
 | Aggregation & top-k | `metadata_counts`, `topk_heap`, `topk_first_key`, `bound_order_keys` |
-| Streaming | `predicate_patterns`, `grow_input` |
+| Streaming | `predicate_patterns`, `charset_answers`, `grow_input` |
 
 * [Optimizations adopted from QLever](#optimizations-adopted-from-qlever)
 * [Further scan and filter optimizations](#further-scan-and-filter-optimizations)
@@ -362,6 +362,23 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   variable, matching left rows are removed by merge (if both inputs are sorted) or via an
   ID hash set (`EXPLAIN` notes `[anti-join on ?p by merge]`). Other shapes keep generic
   compatibility testing.
+* **Key-set half-join counts** (`keyset_half_count`). `COUNT(*)` over a semi-join or
+  anti-join on one variable, such as a decorrelated `FILTER EXISTS`, counts the left rows
+  whose key a set of the right input's keys holds, when the inputs are not both sorted on
+  the key. The eager kernel counts the left key column in parallel pieces and forms
+  neither row lists nor a verdict per row (`EXPLAIN` notes `[count semi-join on ?a by key
+  set]`). A cursor reads the right input into the set, charged by its allocation with
+  both tables admitted while it grows, and counts each streamed left batch against it in
+  chunks of 1,024 keys without forming the join's rows (the plan's `countedByKey`
+  counter). In a query that may spill, a set that outgrows half of the memory room hands
+  its distinct keys to the partitioned join in charged chunks of 4,096 keys, and the
+  partitioned join's rows are then counted in batches within the cursor's caps. A count
+  over a half-join on several variables filters each probe batch through the join's
+  index with scratch sized from the batch. A row that leaves the key unbound is compatible with every row of the other
+  side. The eager kernel leaves a right input with unbound keys to the hash kernel. In
+  local measurements at 10.5M triples, `exists-join` takes about 82 million user-space
+  instructions per query in either executor, against 128 million (eager) and 122 million
+  (cursor) with the switch off.
 * **Merge left joins** (`merge_left_join`). An `OPTIONAL` sharing one always-bound variable
   with both sides sorted on it runs as a branch-free zipper merge, preserving left-side sort
   order for upstream operators and evaluating inner FILTERs on matched pairs before falling
@@ -551,6 +568,25 @@ flowchart TB
   one subject per 32 quads (at least 1,024 and at most a million), the query reads the
   permutations. The plan does not use the tables under a triple-level protection, with
   RDFS on read, for a set of named graphs or for the named table under a graph view.
+* **Class characteristic sets** (`charset_answers`). When the input of such a count is
+  exactly `?s rdf:type <C>`, the plan sums the generation's characteristic sets that hold
+  the class item of `C` and reads neither the input nor the pattern table. The sets also
+  count the triples of each predicate, so `COUNT(?s)` and `COUNT(*)` over `?s ?p ?o` are
+  answered as well. The plan uses the sets only when they are exact for the query. The
+  snapshot has no delta, triple-level mask, RDFS on read, query-time reasoning or graph
+  view, the sets hold every subject and every quad with an empty remainder, their
+  instances of `C` equal the class statistics, and the query's graphs select every graph
+  that holds a quad. Counts of rows and triples further need all quads in one graph.
+  Class items are never returned as predicates. A registered property function for
+  `rdf:type` computes the class pattern itself, and a class with fewer than one instance
+  per 16 characteristic sets is cheaper to read than to find among the sets, so both run
+  generically. Whether the sets cover the generation, and a copy of the class statistics
+  sorted by class, are computed once per generation and kept with it. The sums per
+  predicate are charged to the query while the plan is made, and the result cache keys a
+  count by the class's id. Otherwise the query falls back to the pattern table or the
+  generic operators. In local measurements at 10.5M triples,
+  `class-predicates` and `class-predicate-list` take under 0.05 ms against about 15 ms
+  with the switch off, which reads the class's 300,000 instances.
 * **Growing filter and top-k inputs** (`grow_input`). A cursor filter starts by asking
   for 32,768 rows and doubles its demand with each read up to 262,144 rows while the row
   budget and the memory ledger have room. The scan below it still stops at the caller's

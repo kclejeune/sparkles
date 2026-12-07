@@ -5700,6 +5700,8 @@ mod access_tests;
 #[cfg(test)]
 mod callback_guard_tests;
 #[cfg(test)]
+mod charset_answer_tests;
+#[cfg(test)]
 mod charsets_tests;
 #[cfg(test)]
 mod costcal_tests;
@@ -5723,6 +5725,8 @@ mod join_tests;
 mod joinorder_tests;
 #[cfg(test)]
 mod keyprobe_tests;
+#[cfg(test)]
+mod keyset_count_tests;
 #[cfg(test)]
 mod opt_tests;
 #[cfg(test)]

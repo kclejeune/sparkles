@@ -13,7 +13,8 @@ use super::joinspill::JoinSpill;
 use super::{Buffer, CursorOptions, Operator, merge};
 use crate::error::{Error, Result};
 use crate::id::Id;
-use crate::sparql::ctx::{Ctx, RetainedCharge};
+use crate::sparql::charged::Charged;
+use crate::sparql::ctx::{Ctx, OwnedCharge, RetainedCharge};
 use crate::sparql::expr::Expr;
 use crate::sparql::join::hash::{Join, Probe, composite_key};
 use crate::sparql::join::inequality::{RangeIndex, RangeSpec};
@@ -24,6 +25,15 @@ use std::sync::Arc;
 pub(super) use crate::sparql::join::hash::{
     EqualityIndex, HashIndex, Mode, NO_ROW, gather, map_bytes, spills,
 };
+
+/// The distinct build keys of a count by key set, charged by their allocation.
+type KeySet = Charged<hashbrown::HashSet<u64, rustc_hash::FxBuildHasher>, OwnedCharge>;
+
+/// Probe keys looked up between checks for cancellation in a count by key set.
+const PROBE_CHUNK: usize = 1024;
+
+/// Rows of the buffer that hands a count's keys to the partitioned join.
+const KEY_CHUNK: usize = 4096;
 
 pub(super) fn eligible(node: &Node) -> bool {
     node.children.len() == 2
@@ -609,6 +619,277 @@ impl Binary {
         self.build = None;
         self.set_probe(None);
         self.spill = None;
+    }
+
+    /// Whether a count over this join counts the probe rows that pass instead of forming
+    /// its rows ([`Self::count`]): a semi-join or anti-join without a condition that has
+    /// read nothing yet.
+    pub(super) fn counts_rows(&self, ctx: &Ctx) -> bool {
+        ctx.opt.keyset_half_count
+            && matches!(self.mode, Mode::Semi | Mode::Anti)
+            && self.expression.is_none()
+            && self.equality.is_none()
+            && self.range.is_none()
+            && !self.deferred
+            && self.build.is_none()
+            && self.probe.is_none()
+            && self.spill.is_none()
+    }
+
+    /// The rows of this semi-join or anti-join, counted without forming them. The build
+    /// input is read and indexed on its keys as [`Self::next`] does, after the first probe
+    /// batch, and may spill the same way. Each probe batch is then filtered against the
+    /// index, which decides unbound keys on either side as the join does, and only the
+    /// number of passing rows is kept: no output batch is gathered and no row reaches the
+    /// count above. The passing rows of a batch are listed in scratch sized from the
+    /// batch. A join that spilled counts the rows its partitions form, in batches of at
+    /// most `cap` rows, which the caller bounds as it bounds the join's batches.
+    pub(super) fn count(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        children: &mut [Operator],
+        options: &CursorOptions,
+        vars: &[VarId],
+        cap: usize,
+    ) -> Result<u64> {
+        debug_assert!(self.counts_rows(ctx));
+        if !self.ensure_probe(ctx, children, options, cap)? {
+            return Ok(0);
+        }
+        self.build(ctx, children, options)?;
+        let mut count = 0u64;
+        if self.spill.is_some() {
+            while let Some(batch) = self.next(ctx, children, options, vars, cap)? {
+                count += batch.table.len as u64;
+            }
+            return Ok(count);
+        }
+        let mut scratch = OwnedCharge::new(ctx, 0)?;
+        let mut lp: Vec<u32> = Vec::new();
+        while self.ensure_probe(ctx, children, options, cap)? {
+            ctx.check()?;
+            let rows = self.probe.as_ref().expect("available probe").table.len - self.row;
+            if lp.capacity() < rows {
+                // the old scratch is freed before the new one is admitted
+                lp = Vec::new();
+                scratch.resize(0)?;
+                scratch.resize(rows as u64 * 4)?;
+                lp.reserve_exact(rows);
+                scratch.resize(lp.capacity() as u64 * 4)?;
+            }
+            lp.clear();
+            self.filter(ctx, rows, &mut lp)?;
+            count += lp.len() as u64;
+        }
+        drop(lp);
+        drop(scratch);
+        self.release_working_sets();
+        Ok(count)
+    }
+
+    /// Whether [`Self::count_by_key_set`] counts this join: [`Self::counts_rows`], on one
+    /// shared variable that is the build input's only column, with the probe input
+    /// streamed.
+    pub(super) fn counts_by_key_set(&self, ctx: &Ctx, children: &[Operator]) -> bool {
+        self.counts_rows(ctx)
+            && self.probe_side == 0
+            && self.shared.len() == 1
+            && children[1].vars.len() == 1
+            && children[1].vars[0] == self.build_vars[self.shared[0].1]
+    }
+
+    /// The rows of this semi-join or anti-join, counted against a set of the build
+    /// input's keys without an index of build rows. The set is charged by its allocation,
+    /// and a growth admits its old table and its new one together before it allocates
+    /// (see [`crate::sparql::charged`]). In a query that may spill the set keeps to the
+    /// half of the room that [`Self::build`] keeps to. A build input that outgrows that
+    /// room hands the keys read so far, one row per distinct key, and the batch that did
+    /// not fit to the partitioned join ([`Self::count_spilled_keys`]), whose rows are then
+    /// counted, which is exact since a semi-join or anti-join decides a probe row by
+    /// whether any build row matches it. A probe row passes a semi-join when the set holds
+    /// its key, or when its key is unbound or some build row leaves the key unbound, since
+    /// such rows are compatible with every row of the other side, and an anti-join keeps
+    /// the other probe rows. The probe keys are looked up in chunks of [`PROBE_CHUNK`],
+    /// with a check for cancellation between them. As in [`Self::next`], the build input
+    /// is read only once the probe input has a row.
+    pub(super) fn count_by_key_set(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        children: &mut [Operator],
+        options: &CursorOptions,
+        vars: &[VarId],
+        cap: usize,
+    ) -> Result<u64> {
+        debug_assert!(self.counts_by_key_set(ctx, children));
+        if !self.ensure_probe(ctx, children, options, cap)? {
+            return Ok(0);
+        }
+        let build_var = children[1].vars[0];
+        let probe_var = self.probe_vars[self.shared[0].0];
+        let threshold = ctx
+            .spill
+            .is_some()
+            .then(|| (ctx.memory_room() / 2).max(super::joinspill::MIN_BUDGET));
+        let mut set: KeySet = Charged::empty(OwnedCharge::new(ctx, 0)?)?;
+        let mut build_rows = 0usize;
+        let mut unbound = false;
+        while let Some(batch) = children[1].next(ctx, options, options.batch_rows)? {
+            ctx.check()?;
+            let t = &batch.table;
+            build_rows = build_rows.saturating_add(t.len);
+            ctx.check_rows(build_rows)?;
+            let Some(c) = t.col_of(build_var) else {
+                unbound |= t.len > 0;
+                continue;
+            };
+            let growth = set.growth(t.len);
+            let grown = match threshold {
+                Some(threshold)
+                    if growth > 0
+                        && !set.is_empty()
+                        && set.bytes().saturating_add(growth) > threshold =>
+                {
+                    Err(ctx.memory_exceeded(threshold))
+                }
+                _ => set.reserve(t.len),
+            };
+            if let Err(error) = grown {
+                if !spills(ctx, &error) {
+                    return Err(error);
+                }
+                return self.count_spilled_keys(
+                    ctx, children, options, vars, cap, set, unbound, batch, error,
+                );
+            }
+            for (i, k) in t.cols[c][..t.len].iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                if k.is_undef() {
+                    unbound = true;
+                } else {
+                    set.insert_reserved(k.0);
+                }
+            }
+        }
+        let (mut rows, mut matched) = (0u64, 0u64);
+        while self.ensure_probe(ctx, children, options, cap)? {
+            ctx.check()?;
+            let t = &self.probe.as_ref().expect("available probe").table;
+            let at = self.row;
+            let n = (t.len - at) as u64;
+            rows += n;
+            matched += if build_rows == 0 {
+                0
+            } else if unbound {
+                n
+            } else {
+                match t.col_of(probe_var) {
+                    // every probe row leaves the key unbound
+                    None => n,
+                    Some(c) => {
+                        let mut m = 0u64;
+                        for (i, keys) in t.cols[c][at..t.len].chunks(PROBE_CHUNK).enumerate() {
+                            if i > 0 {
+                                ctx.check()?;
+                            }
+                            m += keys
+                                .iter()
+                                .filter(|k| k.is_undef() || set.contains(&k.0))
+                                .count() as u64;
+                        }
+                        m
+                    }
+                }
+            };
+            self.row = t.len;
+        }
+        drop(set);
+        self.release_working_sets();
+        Ok(if self.mode == Mode::Anti {
+            rows - matched
+        } else {
+            matched
+        })
+    }
+
+    /// The count of [`Self::count_by_key_set`] once its set outgrew its room: the distinct
+    /// keys of `set`, and an unbound row when `unbound`, go to the partitions in chunks of
+    /// one buffer of [`KEY_CHUNK`] rows, admitted before it is filled, and the set is freed
+    /// before the batch `pending` and the rest of the build input are partitioned. The
+    /// partition key is chosen as [`Self::start_spill`] chooses it, from the keys read so
+    /// far or, when they are all unbound, from `pending`.
+    #[allow(clippy::too_many_arguments)]
+    fn count_spilled_keys(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        children: &mut [Operator],
+        options: &CursorOptions,
+        vars: &[VarId],
+        cap: usize,
+        set: KeySet,
+        unbound: bool,
+        pending: Buffer,
+        error: Error,
+    ) -> Result<u64> {
+        let build_var = children[1].vars[0];
+        let mut sample = Table::new(vec![build_var]);
+        if let Some(&k) = set.iter().next() {
+            sample.cols[0].push(Id(k));
+            sample.len = 1;
+        } else if unbound {
+            sample.cols[0].push(Id::UNDEF);
+            sample.len = 1;
+        }
+        self.clear_index();
+        let Some(key) = self.select_spill_key(ctx, &sample, Some(&pending.table))? else {
+            return Err(error);
+        };
+        drop(sample);
+        let held = set.bytes();
+        let rows = (set.len() as u64).saturating_mul(2);
+        let feed = move |route: &mut dyn FnMut(&Table) -> Result<()>| -> Result<()> {
+            let mut chunk = Buffer::new(ctx, &[build_var], KEY_CHUNK)?;
+            {
+                let mut keys = set
+                    .iter()
+                    .map(|&k| Id(k))
+                    .chain(unbound.then_some(Id::UNDEF));
+                loop {
+                    ctx.check()?;
+                    let col = &mut chunk.table.cols[0];
+                    col.clear();
+                    col.extend(keys.by_ref().take(KEY_CHUNK));
+                    chunk.table.len = col.len();
+                    if chunk.table.len == 0 {
+                        break;
+                    }
+                    route(&chunk.table)?;
+                }
+            }
+            drop(chunk);
+            drop(set);
+            Ok(())
+        };
+        let child = &mut children[1 - self.probe_side];
+        let spill = JoinSpill::start_from(
+            ctx,
+            self,
+            key,
+            held,
+            rows,
+            feed,
+            Some(pending),
+            child,
+            options,
+            error,
+        )?;
+        self.spill = Some(Box::new(spill));
+        let mut count = 0u64;
+        while let Some(out) = self.next(ctx, children, options, vars, cap)? {
+            count += out.table.len as u64;
+        }
+        Ok(count)
     }
 
     pub(super) fn next(

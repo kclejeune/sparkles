@@ -3724,8 +3724,12 @@ impl<'a> Planner<'a> {
         aggregates: &[(spargebra::term::Variable, AggregateExpression)],
         g: &ActiveGraph,
     ) -> Result<Option<Node>> {
-        use super::patternplan::{Measure, PatternCountSpec, count_shape, usable};
-        if !self.ctx.opt.predicate_patterns || matches!(g, ActiveGraph::Var(_)) {
+        use super::patternplan::{
+            CountSource, Measure, PatternCountSpec, class_sets, count_shape, usable,
+        };
+        if !(self.ctx.opt.predicate_patterns || self.ctx.opt.charset_answers)
+            || matches!(g, ActiveGraph::Var(_))
+        {
             return Ok(None);
         }
         // `GRAPH <urn:x-arq:UnionGraph> { … }` around the pattern reads the named table
@@ -3759,6 +3763,69 @@ impl<'a> Planner<'a> {
         let Some((gf, None)) = self.graph_filter(g)? else {
             return Ok(None);
         };
+        let counts: Vec<(VarId, Measure)> = shape
+            .counts
+            .iter()
+            .map(|(v, m)| (self.ctx.var(v.as_str()), *m))
+            .collect();
+        // `?s rdf:type <C> . ?s ?p ?o`: the exact characteristic sets of the class. An
+        // application callback registered for `rdf:type` computes the input's solutions
+        // instead of the stored triples, so the sets do not answer it.
+        if let [t] = shape.rest.as_slice()
+            && !super::propertyext::has_calls(self.ctx, &shape.rest)
+            && !super::arqpf::has_calls(&shape.rest)
+            && matches!(&t.subject, TermPattern::Variable(v) if *v == shape.s)
+            && matches!(&t.predicate, NamedNodePattern::NamedNode(n) if n.as_str() == oxrdf::vocab::rdf::TYPE.as_str())
+            && let TermPattern::NamedNode(_) = &t.object
+            && let PT::C(class) = self.term_pattern(&t.object)
+        {
+            let measures: Vec<Measure> = counts.iter().map(|c| c.1).collect();
+            if let Some(sets) = class_sets(self.ctx, &gf, class, &measures)? {
+                let mut vars = vec![p];
+                vars.extend(counts.iter().map(|c| c.0));
+                let est = sets.rows.len().max(1) as f64;
+                let desc = format!(
+                    "?{} by subjects of ?{}{} [characteristic sets of {}]",
+                    self.ctx.var_name(p),
+                    self.ctx.var_name(s),
+                    counts
+                        .iter()
+                        .map(|(v, m)| format!(
+                            " ?{}={}",
+                            self.ctx.var_name(*v),
+                            match m {
+                                Measure::Subjects => "subjects",
+                                Measure::Rows => "rows",
+                                Measure::Triples => "triples",
+                            }
+                        ))
+                        .collect::<String>(),
+                    self.pt_str(&PT::C(class))
+                );
+                let src = self.source_pattern(g, || {
+                    (
+                        source_term(&shape.triple.subject),
+                        source_named(&shape.triple.predicate),
+                        source_term(&shape.triple.object),
+                    )
+                });
+                let spec = PatternCountSpec {
+                    source: CountSource::ClassSets(Arc::new(sets)),
+                    subject: None,
+                    pred: p,
+                    counts,
+                    src,
+                };
+                let mut n = Node::leaf(Kind::PatternCount(Box::new(spec)), vars, est, desc);
+                n.cost = est;
+                n.sorted = vec![p];
+                return Ok(Some(n));
+            }
+        }
+        // the pattern table knows which predicates a subject has, not how many triples
+        if !self.ctx.opt.predicate_patterns || counts.iter().any(|c| c.1 == Measure::Triples) {
+            return Ok(None);
+        }
         let Some(uses) = usable(self.ctx, &gf) else {
             return Ok(None);
         };
@@ -3777,11 +3844,6 @@ impl<'a> Planner<'a> {
             }
             Some(n)
         };
-        let counts: Vec<(VarId, Measure)> = shape
-            .counts
-            .iter()
-            .map(|(v, m)| (self.ctx.var(v.as_str()), *m))
-            .collect();
         let mut vars = vec![p];
         vars.extend(counts.iter().map(|c| c.0));
         let est = (self.ctx.snap.generation.stats.distinct_predicates.max(1) as f64).min(
@@ -3806,6 +3868,7 @@ impl<'a> Planner<'a> {
                     match m {
                         Measure::Subjects => "subjects",
                         Measure::Rows => "rows",
+                        Measure::Triples => "triples",
                     }
                 ))
                 .collect::<String>(),
@@ -3823,7 +3886,7 @@ impl<'a> Planner<'a> {
             )
         });
         let spec = PatternCountSpec {
-            uses,
+            source: CountSource::Patterns(uses),
             subject: input.as_ref().map(|_| s),
             pred: p,
             counts,

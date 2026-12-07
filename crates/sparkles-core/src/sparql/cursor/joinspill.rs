@@ -661,9 +661,46 @@ impl JoinSpill {
         options: &CursorOptions,
         error: Error,
     ) -> Result<Self> {
+        let held = build.charge.bytes();
+        let rows = build.table.len as u64 * 2;
+        Self::start_from(
+            ctx,
+            binary,
+            key,
+            held,
+            rows,
+            move |route| {
+                route(&build.table)?;
+                drop(build);
+                Ok(())
+            },
+            pending,
+            child,
+            options,
+            error,
+        )
+    }
+
+    /// [`Self::start`] for build rows held in another form than a buffer: `feed` gives
+    /// them to the route it is called with, in tables of any size, and frees what holds
+    /// them before it returns, before the rest of the input is read. `held` is the bytes
+    /// it frees, and `rows` the rows it gives, for the partitions' sizes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_from(
+        ctx: &Arc<Ctx>,
+        binary: &mut Binary,
+        key: JoinKey,
+        held: u64,
+        rows: u64,
+        feed: impl FnOnce(&mut dyn FnMut(&Table) -> Result<()>) -> Result<()>,
+        pending: Option<Buffer>,
+        child: &mut Operator,
+        options: &CursorOptions,
+        error: Error,
+    ) -> Result<Self> {
         let query = ctx.spill.clone().ok_or(error)?;
         // Half of the room the join has once the build rows it holds are on disk.
-        let held = build.charge.bytes() + pending.as_ref().map_or(0, |p| p.charge.bytes());
+        let held = held + pending.as_ref().map_or(0, |p| p.charge.bytes());
         let budget = ((held + ctx.memory_room()) / 2).max(MIN_BUDGET);
         let width = binary.build_vars.len();
         // The estimated build bytes over the memory for one partition's table, as a
@@ -671,7 +708,7 @@ impl JoinSpill {
         let composite = key.is_composite();
         let row = chunk_row_bytes(width, composite);
         let estimate = (binary.build_est.max(0.0) as u64)
-            .max(build.table.len as u64 * 2 + pending.as_ref().map_or(0, |p| p.table.len as u64))
+            .max(rows + pending.as_ref().map_or(0, |p| p.table.len as u64))
             .saturating_mul(row);
         let mut fanout = (estimate / (budget / 2).max(1))
             .max(1)
@@ -715,8 +752,7 @@ impl JoinSpill {
             },
         };
         let mut parts = Parts::new(ctx, &query, width, fanout, frame_rows)?;
-        spill.route_build(ctx, &mut parts, &build.table)?;
-        drop(build);
+        feed(&mut |table: &Table| spill.route_build(ctx, &mut parts, table))?;
         if let Some(pending) = pending {
             spill.route_build(ctx, &mut parts, &pending.table)?;
         }

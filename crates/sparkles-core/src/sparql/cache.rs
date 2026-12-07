@@ -721,6 +721,11 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             );
             true
         }
+        // the class of a class-set count by id, beside its IRI in the text
+        Kind::PatternCount(spec) => {
+            let _ = write!(s, "{{{}}}", spec.cache_key());
+            true
+        }
         // the change log grows and retention trims it: not cached
         Kind::HistoryChanges(_) => false,
         // views move with their own passes: not cached

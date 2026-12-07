@@ -61,7 +61,7 @@
 
 use crate::error::{Error, Result};
 use crate::id::Id;
-use crate::sparql::ctx::{OwnedCharge, RetainedCharge};
+use crate::sparql::ctx::{Charge, OwnedCharge, RetainedCharge};
 use rustc_hash::FxBuildHasher;
 use std::hash::BuildHasher;
 use std::ops::Deref;
@@ -83,6 +83,14 @@ impl Account for RetainedCharge {
 impl Account for OwnedCharge {
     fn resize(&mut self, bytes: u64) -> Result<()> {
         OwnedCharge::resize(self, bytes)
+    }
+}
+
+/// A charge on a borrowed context, for state that a plan or an eager operator holds
+/// while it runs.
+impl Account for Charge<'_> {
+    fn resize(&mut self, bytes: u64) -> Result<()> {
+        Charge::resize(self, bytes)
     }
 }
 
@@ -450,6 +458,13 @@ impl<T, A: Account> Charged<hashbrown::HashTable<T>, A> {
         }
         let grown = table_growth::<T>(self.value.len(), self.value.capacity(), more);
         self.grow(grown, grown, |t| t.try_reserve(more, hasher))
+    }
+
+    /// The entry of `hash` that `eq` accepts, to change in place. It never grows the
+    /// table.
+    #[inline]
+    pub(super) fn find_mut(&mut self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<&mut T> {
+        self.value.find_mut(hash, eq)
     }
 
     /// Add an entry to room that [`Self::reserve`] made.
