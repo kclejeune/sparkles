@@ -11,9 +11,13 @@
 //! joins each changed triple at each triple pattern with the merge after the change for
 //! the patterns before it and before the change for those after it, which gives the
 //! exact change of the solutions ([`Entailed`]). RDFS on read, a view restricted by
-//! access, a store whose default graph is the union of its graphs, a rewritten store
-//! and a change of more triples than the node keeps rows evaluate the query again.
+//! access, a store whose default graph is the union of its graphs, a rewritten store,
+//! a pattern that calls a property function, a change of more triples than the node
+//! keeps rows, and joins that would visit more triples or hold more scratch memory than
+//! the pass allows evaluate the query again. The joins' scratch is charged to the pass's
+//! budget as it grows.
 
+use super::super::budget::ScratchLease;
 use super::super::footprint::{Footprint, Resolved};
 use super::super::pass::{GraphSel, Pass, Which};
 use super::super::persist::{Reader, Writer};
@@ -89,9 +93,11 @@ impl Recompute {
         if p.full
             && self.dataset.is_none()
             && let Some(e) = &self.entailed
-            && let Some(d) = e.delta(p, schema, self.prev.len())?
+            && let Some((d, lease)) = e.delta(p, schema, self.prev.len())?
         {
-            return self.apply(p, schema, d);
+            let out = self.apply(p, schema, d);
+            drop(lease);
+            return out;
         }
         if !p.full {
             if p.added.is_empty() && p.removed.is_empty() {
@@ -211,6 +217,14 @@ impl Recompute {
         self.resolved = None;
     }
 
+    /// Bound the join work of the passes that enumerate this node's change.
+    #[cfg(test)]
+    pub(crate) fn set_max_join_work(&mut self, w: u64) {
+        if let Some(e) = &mut self.entailed {
+            e.max_work = w;
+        }
+    }
+
     /// Whether a pass can enumerate the change of this node's output rather than evaluate
     /// it again, when the dataset's inference allows it.
     pub fn enumerable(&self) -> bool {
@@ -232,6 +246,20 @@ impl Recompute {
 /// node keeps more rows than that.
 const MAX_ENUMERATED: usize = 4096;
 
+/// The most triples a pass's joins visit, and solutions they produce, before it evaluates
+/// the node again, unless the node keeps more rows than a sixteenth of that.
+const MAX_JOIN_WORK: u64 = 1 << 20;
+
+/// Whether the predicate `iri` names a function the query engine computes, whose answers
+/// read triples the pattern does not name.
+fn computed(iri: &str) -> bool {
+    super::super::compile::property_function(iri)
+        || iri == sparkles_core::sparql::patternplan::HAS_PREDICATE
+        || iri == sparkles_core::sparql::patternplan::QL_HAS_PREDICATE
+        || sparkles_core::geo::SpatialPfKind::from_iri(iri).is_some()
+        || sparkles_core::geo::Relation::from_property(iri).is_some()
+}
+
 /// A position of a triple pattern of an [`Entailed`] pattern.
 #[derive(Clone, Debug)]
 enum Slot {
@@ -246,6 +274,8 @@ enum Slot {
 pub(crate) struct Entailed {
     patterns: Vec<[Slot; 3]>,
     vars: Vec<String>,
+    /// the most join work a pass does before it evaluates the node again
+    pub(crate) max_work: u64,
 }
 
 /// A position resolved at a pass.
@@ -256,7 +286,9 @@ enum At {
 }
 
 impl Entailed {
-    /// The pattern of a whole query that is a basic graph pattern, projected or not.
+    /// The pattern of a whole query that is a basic graph pattern, projected or not, of
+    /// stored triples. A property function computes its answers from triples its pattern
+    /// does not name, so a pattern that calls one is evaluated again.
     fn of(pattern: &GraphPattern) -> Option<Entailed> {
         let patterns = match pattern {
             GraphPattern::Bgp { patterns } => patterns,
@@ -266,9 +298,13 @@ impl Entailed {
             },
             _ => return None,
         };
+        if sparkles_core::sparql::arqpf::has_calls(patterns) {
+            return None;
+        }
         let mut e = Entailed {
             patterns: Vec::with_capacity(patterns.len()),
             vars: Vec::new(),
+            max_work: MAX_JOIN_WORK,
         };
         let var = |name: String, vars: &mut Vec<String>| -> usize {
             match vars.iter().position(|v| *v == name) {
@@ -295,7 +331,12 @@ impl Entailed {
             let s = slot(&tp.subject)?;
             let o = slot(&tp.object)?;
             let p = match &tp.predicate {
-                NamedNodePattern::NamedNode(n) => Slot::Const(Term::NamedNode(n.clone())),
+                NamedNodePattern::NamedNode(n) => {
+                    if computed(n.as_str()) {
+                        return None;
+                    }
+                    Slot::Const(Term::NamedNode(n.clone()))
+                }
                 NamedNodePattern::Variable(v) => {
                     Slot::Var(var(v.as_str().to_string(), &mut e.vars))
                 }
@@ -305,11 +346,17 @@ impl Entailed {
         Some(e)
     }
 
-    /// The change of the pattern's solutions over the schema `schema` in this pass, or
-    /// `None` when the pass must evaluate the pattern again: the dataset's default graph
-    /// is not the merge of stored graphs, the pass cannot compare the snapshots, or the
-    /// change is large.
-    fn delta(&self, p: &mut Pass, schema: &[u32], kept: usize) -> Result<Option<Changes>> {
+    /// The change of the pattern's solutions over the schema `schema` in this pass, with
+    /// the lease that charges it, or `None` when the pass must evaluate the pattern again:
+    /// the dataset's default graph is not the merge of stored graphs, the pass cannot
+    /// compare the snapshots, the change is large, or its joins would visit more triples
+    /// or hold more memory than the pass allows.
+    fn delta(
+        &self,
+        p: &mut Pass,
+        schema: &[u32],
+        kept: usize,
+    ) -> Result<Option<(Changes, ScratchLease)>> {
         let Some(inf) = p.inference.clone() else {
             return Ok(None);
         };
@@ -324,6 +371,14 @@ impl Entailed {
         {
             return Ok(None);
         }
+        let mut scratch = Scratch {
+            work: 0,
+            max_work: self.max_work.max((kept as u64).saturating_mul(16)),
+            bytes: 0,
+            max_bytes: p.max_memory_bytes,
+            lease: p.scratch_lease(),
+            over: false,
+        };
         // the graphs whose merge is the default graph
         let mut graphs = vec![Id::DEFAULT_GRAPH];
         for iri in &inf.default_graph_extra {
@@ -336,27 +391,39 @@ impl Entailed {
         // the triples of the merge that changed
         let mut seen: FxHashSet<[Id; 3]> = FxHashSet::default();
         let mut changed: Vec<([Id; 3], i64)> = Vec::new();
-        let quads: Vec<[Id; 4]> = p.added.iter().chain(p.removed.iter()).copied().collect();
-        for q in quads {
+        for k in 0..p.added.len() + p.removed.len() {
+            let q = if k < p.added.len() {
+                p.added[k]
+            } else {
+                p.removed[k - p.added.len()]
+            };
             if !graphs.contains(&q[3]) {
                 continue;
             }
             let t = [q[0], q[1], q[2]];
-            if !seen.insert(t) {
+            if seen.contains(&t) {
                 continue;
             }
+            if !scratch.grow(SET_ENTRY)? {
+                return Ok(None);
+            }
+            seen.insert(t);
             p.tick()?;
             let before = in_merge(p, Which::Old, &graphs, t)?;
             let after = in_merge(p, Which::New, &graphs, t)?;
             if before != after {
+                if !scratch.grow(CHANGED_ENTRY)? {
+                    return Ok(None);
+                }
                 changed.push((t, if after { 1 } else { -1 }));
             }
             if changed.len() > MAX_ENUMERATED.max(kept) {
                 return Ok(None);
             }
         }
+        drop(seen);
         if changed.is_empty() {
-            return Ok(Some(Changes::new()));
+            return Ok(Some((Changes::new(), scratch.lease)));
         }
         // the constants, which no quad holds when the store does not know them
         let mut patterns = Vec::with_capacity(self.patterns.len());
@@ -367,15 +434,28 @@ impl Entailed {
                     Slot::Var(v) => At::Var(*v),
                     Slot::Const(t) => match p.constant(t) {
                         Some(id) => At::Id(id),
-                        None => return Ok(Some(Changes::new())),
+                        None => return Ok(Some((Changes::new(), scratch.lease))),
                     },
                 };
             }
             patterns.push(r);
         }
+        // the solutions are projected onto the schema as the joins produce them, since a
+        // projection keeps their multiplicity
+        let cols: Vec<Option<usize>> = schema
+            .iter()
+            .map(|&v| self.vars.iter().position(|x| *x == p.vars[v as usize]))
+            .collect();
+        let mut j = Join {
+            patterns: &patterns,
+            graphs: &graphs,
+            cols: &cols,
+            out: FxHashMap::default(),
+            out_entry: OUT_ENTRY.saturating_add(super::super::zset::row_bytes(cols.len())),
+            scratch,
+        };
         // each changed triple at each pattern, joined with the merge after the change
         // before it and before the change after it
-        let mut full: FxHashMap<Box<[Id]>, i64> = FxHashMap::default();
         let n = self.vars.len();
         for i in 0..patterns.len() {
             for &(t, w) in &changed {
@@ -385,24 +465,168 @@ impl Entailed {
                 }
                 let mut done = vec![false; patterns.len()];
                 done[i] = true;
-                join(p, &patterns, &graphs, i, &mut done, &b, w, &mut full)?;
+                if !j.join(p, i, &mut done, &b, w)? {
+                    return Ok(None);
+                }
             }
         }
-        // the solutions over the schema
-        let cols: Vec<Option<usize>> = schema
-            .iter()
-            .map(|&v| self.vars.iter().position(|x| *x == p.vars[v as usize]))
-            .collect();
-        let mut out: FxHashMap<Row, i64> = FxHashMap::default();
-        for (m, w) in full {
-            if w == 0 {
-                continue;
+        let Join { out, scratch, .. } = j;
+        Ok(Some((
+            out.into_iter().filter(|(_, w)| *w != 0).collect(),
+            scratch.lease,
+        )))
+    }
+}
+
+/// The charge of an entry of a hash set of triples, with the table's control byte and
+/// slack.
+const SET_ENTRY: u64 = 3 * 8 + 8;
+/// The charge of a changed triple with its weight.
+const CHANGED_ENTRY: u64 = 4 * 8;
+/// The charge of an entry of the projected change, besides its row.
+const OUT_ENTRY: u64 = std::mem::size_of::<(Row, i64)>() as u64 + 8;
+/// The charge of a triple a join holds while it extends a solution with it, in the set
+/// that merges the graphs and the sorted list.
+const FOUND_ENTRY: u64 = SET_ENTRY + 3 * 8;
+
+/// The work and memory the enumeration of one pass's change has spent, with their bounds.
+struct Scratch {
+    work: u64,
+    max_work: u64,
+    bytes: u64,
+    max_bytes: Option<u64>,
+    lease: ScratchLease,
+    /// a bound was reached, and the pass evaluates the node again
+    over: bool,
+}
+
+impl Scratch {
+    /// Count one unit of work and charge `bytes` more, or `false` when a bound would be
+    /// passed, in which case the pass evaluates the node again. The budget's refusal is a
+    /// bound like the others, since the evaluation the pass falls back to is charged in
+    /// its own right.
+    fn grow(&mut self, bytes: u64) -> Result<bool> {
+        if self.over {
+            return Ok(false);
+        }
+        self.work += 1;
+        let next = self.bytes.saturating_add(bytes);
+        if self.work > self.max_work || self.max_bytes.is_some_and(|m| next > m) {
+            self.over = true;
+            return Ok(false);
+        }
+        if next > self.lease.bytes() {
+            match self.lease.try_set(next) {
+                Ok(()) => {}
+                Err(sparkles_core::error::Error::BudgetExceeded(_)) => {
+                    self.over = true;
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
             }
+        }
+        self.bytes = next;
+        Ok(true)
+    }
+
+    /// Release `bytes` of scratch that the enumeration no longer holds.
+    fn shrink(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+        self.lease
+            .release(self.lease.bytes().saturating_sub(self.bytes));
+    }
+}
+
+/// The joins of one pass's enumeration, with the projected change they accumulate.
+struct Join<'a> {
+    patterns: &'a [[At; 3]],
+    graphs: &'a [Id],
+    cols: &'a [Option<usize>],
+    out: FxHashMap<Row, i64>,
+    /// the charge of a new entry of `out`
+    out_entry: u64,
+    scratch: Scratch,
+}
+
+impl Join<'_> {
+    /// Extend the solution `b` with the patterns not `done`, the most bound first: those
+    /// before `pivot` over the merge after the change, those after it over the merge
+    /// before. `false` when a bound of the scratch was reached.
+    fn join(
+        &mut self,
+        p: &mut Pass,
+        pivot: usize,
+        done: &mut [bool],
+        b: &[Option<Id>],
+        w: i64,
+    ) -> Result<bool> {
+        let bound = |a: &At, b: &[Option<Id>]| match a {
+            At::Id(id) => Some(*id),
+            At::Var(v) => b[*v],
+        };
+        let patterns = self.patterns;
+        let next = (0..patterns.len())
+            .filter(|&j| !done[j])
+            .max_by_key(|&j| patterns[j].iter().filter(|a| bound(a, b).is_some()).count());
+        let Some(j) = next else {
             p.tick()?;
-            let row: Row = cols.iter().map(|c| c.map_or(Id::UNDEF, |c| m[c])).collect();
-            *out.entry(row).or_default() += w;
+            let row: Row = self
+                .cols
+                .iter()
+                .map(|c| c.and_then(|c| b[c]).unwrap_or(Id::UNDEF))
+                .collect();
+            if let Some(x) = self.out.get_mut(&row) {
+                *x += w;
+                return self.scratch.grow(0);
+            }
+            if !self.scratch.grow(self.out_entry)? {
+                return Ok(false);
+            }
+            self.out.insert(row, w);
+            return Ok(true);
+        };
+        let which = if j < pivot { Which::New } else { Which::Old };
+        let [s, pr, o] = patterns[j].map(|a| bound(&a, b));
+        // the triples of the merge, each once, charged as they are found
+        let mut found: FxHashSet<[Id; 3]> = FxHashSet::default();
+        let graphs = self.graphs;
+        for &g in graphs {
+            let scratch = &mut self.scratch;
+            p.scan(which, s, pr, o, GraphSel::Exact(g), &mut |q| {
+                let t = [q[0], q[1], q[2]];
+                if found.contains(&t) {
+                    return Ok(true);
+                }
+                if !scratch.grow(FOUND_ENTRY)? {
+                    return Ok(false);
+                }
+                found.insert(t);
+                Ok(true)
+            })?;
+            if self.scratch.over {
+                return Ok(false);
+            }
         }
-        Ok(Some(out.into_iter().filter(|(_, w)| *w != 0).collect()))
+        let level = (found.len() as u64).saturating_mul(FOUND_ENTRY);
+        let mut found: Vec<[Id; 3]> = found.into_iter().collect();
+        found.sort_unstable();
+        done[j] = true;
+        let mut ok = true;
+        for t in found {
+            p.tick()?;
+            let mut nb = b.to_vec();
+            if unify(&patterns[j], t, &mut nb) && !self.join(p, pivot, done, &nb, w)? {
+                ok = false;
+                break;
+            }
+        }
+        done[j] = false;
+        // the triples this level found are freed, and what deeper levels added to the
+        // change stays charged
+        if ok {
+            self.scratch.shrink(level);
+        }
+        Ok(ok)
     }
 }
 
@@ -445,54 +669,4 @@ fn unify(tp: &[At; 3], t: [Id; 3], b: &mut [Option<Id>]) -> bool {
         }
     }
     true
-}
-
-/// Extend the solution `b` with the patterns not `done`, the most bound first: those
-/// before `pivot` over the merge after the change, those after it over the merge before.
-#[allow(clippy::too_many_arguments)]
-fn join(
-    p: &mut Pass,
-    patterns: &[[At; 3]],
-    graphs: &[Id],
-    pivot: usize,
-    done: &mut [bool],
-    b: &[Option<Id>],
-    w: i64,
-    out: &mut FxHashMap<Box<[Id]>, i64>,
-) -> Result<()> {
-    let bound = |a: &At, b: &[Option<Id>]| match a {
-        At::Id(id) => Some(*id),
-        At::Var(v) => b[*v],
-    };
-    let next = (0..patterns.len())
-        .filter(|&j| !done[j])
-        .max_by_key(|&j| patterns[j].iter().filter(|a| bound(a, b).is_some()).count());
-    let Some(j) = next else {
-        p.tick()?;
-        let m: Box<[Id]> = b.iter().map(|x| x.unwrap_or(Id::UNDEF)).collect();
-        *out.entry(m).or_default() += w;
-        return Ok(());
-    };
-    let which = if j < pivot { Which::New } else { Which::Old };
-    let [s, pr, o] = patterns[j].map(|a| bound(&a, b));
-    // the triples of the merge, each once
-    let mut found: FxHashSet<[Id; 3]> = FxHashSet::default();
-    for &g in graphs {
-        p.scan(which, s, pr, o, GraphSel::Exact(g), &mut |q| {
-            found.insert([q[0], q[1], q[2]]);
-            Ok(true)
-        })?;
-    }
-    let mut found: Vec<[Id; 3]> = found.into_iter().collect();
-    found.sort_unstable();
-    done[j] = true;
-    for t in found {
-        p.tick()?;
-        let mut nb = b.to_vec();
-        if unify(&patterns[j], t, &mut nb) {
-            join(p, patterns, graphs, pivot, done, &nb, w, out)?;
-        }
-    }
-    done[j] = false;
-    Ok(())
 }

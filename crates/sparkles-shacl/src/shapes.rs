@@ -324,7 +324,7 @@ pub struct GroupInfo {
 #[derive(Clone, Debug, Default)]
 pub struct Shapes {
     pub(crate) terms: Vec<Term>,
-    tindex: FxHashMap<Term, Tid>,
+    pub(crate) tindex: FxHashMap<Term, Tid>,
     pub(crate) shapes: Vec<Shape>,
     pub(crate) by_node: FxHashMap<Term, ShapeId>,
     /// blank nodes of this shapes graph are store blank nodes (read via

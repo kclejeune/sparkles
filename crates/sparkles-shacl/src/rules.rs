@@ -117,6 +117,55 @@ impl Shapes {
         Ok((shapes, schema))
     }
 
+    /// An estimate of the heap the parsed shapes hold, for a caller that keeps them: the
+    /// terms and their index, the shapes with their targets, messages and constraints,
+    /// the node expressions and the rules, a SPARQL rule's query at several times the
+    /// size of its text.
+    pub fn heap_bytes(&self) -> usize {
+        use sparkles_budget::sizes::table_bytes;
+        use std::mem::size_of;
+        let term = |t: &Term| -> usize {
+            match t {
+                Term::NamedNode(n) => n.as_str().len(),
+                Term::BlankNode(b) => b.as_str().len(),
+                Term::Literal(l) => {
+                    l.value().len() + l.language().map_or(0, str::len) + l.datatype().as_str().len()
+                }
+                #[allow(unreachable_patterns)]
+                _ => 64,
+            }
+        };
+        let terms: usize = self.terms.iter().map(term).sum();
+        let mut n = self.terms.capacity() * size_of::<Term>()
+            + terms
+            + table_bytes(
+                self.tindex.capacity(),
+                size_of::<(Term, crate::shapes::Tid)>(),
+            )
+            + terms
+            + self.shapes.capacity() * size_of::<crate::shapes::Shape>()
+            + table_bytes(self.by_node.capacity(), size_of::<(Term, ShapeId)>())
+            + self.by_node.keys().map(term).sum::<usize>()
+            + self.exprs.capacity() * size_of::<crate::nodeexpr::Expr>()
+            + self.expr_nodes.capacity() * size_of::<Term>()
+            + self.expr_nodes.iter().map(term).sum::<usize>()
+            + self.rules.capacity() * size_of::<Rule>();
+        for sh in &self.shapes {
+            n += term(&sh.node)
+                + sh.targets.capacity() * size_of::<crate::shapes::Target>()
+                + sh.messages.capacity() * size_of::<oxrdf::Literal>()
+                + sh.messages.iter().map(|m| m.value().len()).sum::<usize>()
+                + sh.constraints.capacity() * size_of::<crate::shapes::Constraint>();
+        }
+        for r in &self.rules {
+            n += term(&r.node) + r.conditions.capacity() * size_of::<ShapeId>();
+            if let RuleKind::Sparql { text, .. } = &r.kind {
+                n += text.capacity() + 8 * text.len() + size_of::<Query>();
+            }
+        }
+        n
+    }
+
     /// The active SHACL-AF rules of the shapes graph, ordered by [`Rule::key`] and then by
     /// their nodes. The rules of deactivated shapes and deactivated rules are left out.
     /// A rule the parser could not read fails here, and not when the shapes are read for
@@ -135,9 +184,10 @@ pub struct RuleSchema {
     /// the graph has SPIN rules, which are translated with the types of the data
     pub spin: bool,
     /// the nodes that describe shapes, rules, paths, node expressions and their lists:
-    /// the subjects of SHACL predicates and SHACL types, and the blank nodes their
-    /// triples reach. When the shapes are read from the data graph, a triple with one of
-    /// these subjects, a SHACL predicate or a SHACL type changes the shapes.
+    /// the subjects of SHACL predicates and SHACL types, and the blank nodes and the
+    /// cells of RDF lists, named or not, that their triples reach. When the shapes are
+    /// read from the data graph, a triple with one of these subjects, a SHACL predicate,
+    /// a SHACL type or `rdfs:subPropertyOf` changes the shapes.
     pub nodes: Vec<Term>,
 }
 
@@ -154,11 +204,22 @@ impl RuleSchema {
                 }
             }
         }
+        // a cell of an RDF list, which the parser reads whatever its kind of node
+        let first = rdf::FIRST;
+        let rest = rdf::REST;
+        let cell = |o: &Term| match o {
+            Term::NamedNode(n) => {
+                n.as_ref() != rdf::NIL
+                    && (g.object_for_subject_predicate(n.as_ref(), first).is_some()
+                        || g.object_for_subject_predicate(n.as_ref(), rest).is_some())
+            }
+            _ => false,
+        };
         while let Some(n) = stack.pop() {
             let Some(s) = as_subject(&n) else { continue };
             for t in g.triples_for_subject(s) {
                 let o: Term = t.object.into_owned();
-                if matches!(o, Term::BlankNode(_)) && seen.insert(o.clone()) {
+                if (matches!(o, Term::BlankNode(_)) || cell(&o)) && seen.insert(o.clone()) {
                     stack.push(o);
                 }
             }
@@ -169,7 +230,8 @@ impl RuleSchema {
     }
 
     /// Whether a triple with this predicate and object belongs to the shapes, whatever
-    /// its subject: a SHACL or SPIN predicate, or a SHACL type.
+    /// its subject: a SHACL or SPIN predicate, a SHACL type, or `rdfs:subPropertyOf`,
+    /// through which a property becomes a SPIN rule property.
     pub fn schema_triple(predicate: &str, object: &Term) -> bool {
         const SPIN: [&str; 3] = [
             "http://spinrdf.org/spin#",
@@ -180,6 +242,7 @@ impl RuleSchema {
             iri.starts_with(crate::vocab::SH_NS) || SPIN.iter().any(|n| iri.starts_with(n))
         };
         ns(predicate)
+            || predicate == oxrdf::vocab::rdfs::SUB_PROPERTY_OF.as_str()
             || (predicate == rdf::TYPE.as_str()
                 && matches!(object, Term::NamedNode(o) if ns(o.as_str())))
     }
@@ -346,6 +409,15 @@ impl Maintenance {
         if let Some(w) = &mut self.writes {
             w.insert(p.clone());
         }
+    }
+
+    /// Whether the rule can infer `rdfs:subClassOf` triples, which change the class
+    /// hierarchy that class targets and `sh:class` read at every node.
+    pub fn writes_class_hierarchy(&self) -> bool {
+        self.writes.as_ref().is_none_or(|w| {
+            w.iter()
+                .any(|p| p.as_ref() == oxrdf::vocab::rdfs::SUB_CLASS_OF)
+        })
     }
 
     /// Whether a triple one rule infers can be an edge another rule reads.
@@ -753,6 +825,15 @@ fn local_where(
     use spargebra::algebra::GraphPattern as G;
     match p {
         G::Bgp { patterns } => {
+            // a property function computes its answers from triples beyond the edges of
+            // the focus node, such as the cells of a list
+            if !crate::memo::bgp_is_plain(patterns) {
+                return Err(
+                    "the rule's query calls a property function, which reads beyond the edges \
+                     of the focus node"
+                        .into(),
+                );
+            }
             for tp in patterns {
                 let this =
                     |t: &TermPattern| matches!(t, TermPattern::Variable(v) if v.as_str() == "this");

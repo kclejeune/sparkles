@@ -3914,3 +3914,152 @@ fn r4_p2_rollback_preserves_prior_cache_under_contended_shared_retained_parent()
     assert_eq!(pool.domain_stats().retained_reserved, 0);
     assert_eq!(pool.granted(), 0);
 }
+
+fn incremental_only() -> MaintenanceRequest {
+    MaintenanceRequest {
+        mode: MaintenanceMode::IncrementalOnly,
+        ..parity_request()
+    }
+}
+
+/// A strict refusal before the rules run keeps the state of the previous run: a change
+/// of the shapes refuses, and once it is reverted the next strict step is maintained
+/// from the same state.
+#[test]
+fn shacl_af_strict_refusals_keep_the_state() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!("{SHACL_TYPES} ex:a a ex:Person ."),
+        shacl_af_fixpoint(),
+    );
+    let kept = m.cache().unwrap().shacl_kept();
+    assert!(kept.is_some());
+    sparql_update(&store, "INSERT DATA { ex:New a sh:NodeShape }");
+    let err = m.maintain(&store, &incremental_only()).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<FallbackRefused>(),
+        Some(&FallbackRefused(FallbackReason::ProgramChanged))
+    );
+    assert_eq!(m.cache().unwrap().shacl_kept(), kept);
+    sparql_update(&store, "DELETE DATA { ex:New a sh:NodeShape }");
+    sparql_update(&store, "INSERT DATA { ex:b a ex:Person }");
+    let rep = m.maintain(&store, &incremental_only()).unwrap();
+    assert_eq!(rep.executed_method, Method::Incremental);
+    assert!(rep.parity.as_ref().expect("parity").passed);
+    assert_eq!(rep.inferred_total, 4);
+}
+
+/// The deletion bounds of the request bound the deletions of rules that read what they
+/// infer: a strict step past them refuses with the typed reason, writes nothing and
+/// keeps the state, and the step within them is maintained.
+#[test]
+fn shacl_af_deletion_bounds_refuse_strict_steps() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!("{SHACL_RECURSIVE} ex:a ex:parent ex:b . ex:b ex:parent ex:c ."),
+        shacl_af_fixpoint(),
+    );
+    sparql_update(&store, "DELETE DATA { ex:a ex:parent ex:b }");
+    let before = read_inferred_triples(&store.snapshot()).unwrap();
+    let mut bounded = incremental_only();
+    bounded.limits.max_deletion_visits = Some(0);
+    let err = m.maintain(&store, &bounded).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<FallbackRefused>(),
+            Some(FallbackRefused(FallbackReason::VisitBoundExceeded {
+                limit: 0,
+                visited,
+                estimated: false,
+            })) if *visited > 0
+        ),
+        "{err:#}"
+    );
+    assert_eq!(read_inferred_triples(&store.snapshot()).unwrap(), before);
+    let rep = m.maintain(&store, &incremental_only()).unwrap();
+    assert_eq!(rep.executed_method, Method::Incremental);
+    assert!(rep.parity.as_ref().expect("parity").passed);
+    assert!(rep.budget.deletion_visits > 0);
+    assert!(rep.budget.deletion_visit_limit.is_some());
+    assert_eq!(rep.inferred_total, 1);
+}
+
+/// A SPARQL rule that calls `list:member` reads every cell of the list, so a change of
+/// a later cell runs in full with the rule's reason and matches a full run.
+#[test]
+fn shacl_af_property_function_rules_run_in_full() {
+    let (store, mut m) = shacl_af_after_full_run(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:head ;
+             sh:rule [ a sh:SPARQLRule ; sh:construct '''
+                PREFIX ex: <http://ex.org/>
+                PREFIX list: <http://jena.apache.org/ARQ/list#>
+                CONSTRUCT { $this ex:has ?v } WHERE { $this list:member ?v }''' ] .
+         ex:head rdf:first ex:x ; rdf:rest ex:cell2 . ex:cell2 rdf:first ex:y ; rdf:rest rdf:nil .",
+        shacl_af_fixpoint(),
+    );
+    let rep = shacl_af_step(
+        &store,
+        &mut m,
+        "DELETE DATA { ex:cell2 rdf:first ex:y } ; INSERT DATA { ex:cell2 rdf:first ex:z }",
+    );
+    assert_eq!(rep.executed_method, Method::Full);
+    assert!(
+        matches!(
+            &rep.fallback_reason,
+            Some(FallbackReason::RuleBlocker { detail }) if detail.contains("property function")
+        ),
+        "{:?}",
+        rep.fallback_reason
+    );
+    assert_eq!(rep.inferred_total, 2);
+}
+
+/// A rule that infers a subclass and a rule of the same order that targets the
+/// superclass run in full, and match a full run on an instance of the subclass.
+#[test]
+fn shacl_af_subclass_feedback_runs_in_full() {
+    let (store, mut m) = shacl_af_after_full_run(
+        "ex:S1 a sh:NodeShape ; sh:targetNode ex:Child ;
+             sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate rdfs:subClassOf ;
+                sh:object ex:Parent ] .
+         ex:S2 a sh:NodeShape ; sh:targetClass ex:Parent ;
+             sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:isParent ;
+                sh:object true ] .
+         ex:old a ex:Child .",
+        shacl_af_fixpoint(),
+    );
+    let rep = shacl_af_step(&store, &mut m, "INSERT DATA { ex:new a ex:Child }");
+    assert_eq!(rep.executed_method, Method::Full);
+    assert!(
+        matches!(
+            &rep.fallback_reason,
+            Some(FallbackReason::RuleBlocker { .. })
+        ),
+        "{:?}",
+        rep.fallback_reason
+    );
+    // the subclass and ex:isParent of both instances
+    assert_eq!(rep.inferred_total, 3);
+}
+
+/// Declaring a property a SPIN rule property is a change of the shapes.
+#[test]
+fn shacl_af_spin_rule_aliases_change_the_shapes() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!(
+            "{SHACL_TYPES} ex:a a ex:Person .
+             ex:Person ex:customRule ex:r1 .
+             ex:r1 a <http://spinrdf.org/sp#Construct> ;
+                <http://spinrdf.org/sp#text> '''
+                    PREFIX ex: <http://ex.org/>
+                    CONSTRUCT {{ ?this ex:spun true }} WHERE {{ ?this ex:label ?l }}''' .
+             ex:a ex:label \"a\" ."
+        ),
+        shacl_af_fixpoint(),
+    );
+    let rep = shacl_af_step(
+        &store,
+        &mut m,
+        "INSERT DATA { ex:customRule rdfs:subPropertyOf <http://spinrdf.org/spin#rule> }",
+    );
+    assert_eq!(rep.executed_method, Method::Full);
+    assert_eq!(rep.fallback_reason, Some(FallbackReason::ProgramChanged));
+}

@@ -24,7 +24,13 @@
 //! run when its rules read only the edges of their focus nodes, evaluating the rules
 //! again only at the nodes whose edges changed, and otherwise materializes in full with
 //! the reason. The state a maintained run starts from lives in the cache, charged to
-//! the cache's retained budget, and a run that cannot use it materializes in full.
+//! the cache's retained budget with the parsed shapes it holds, and a run that cannot
+//! use it materializes in full. A full run charges the state it builds to its own
+//! budget as each group of rules ends, until the cache admits it. Rules that call
+//! property functions, a group of rules of one `sh:order` that infers the class
+//! hierarchy it reads, a change of the shapes (their nodes, their RDF lists or
+//! `rdfs:subPropertyOf`), an input triple that names a blank node the rules made and a
+//! deletion past its visit or memory bound materialize in full.
 
 use crate::budget::{Budget, Held, WorkingWarnings, table_bytes};
 use crate::contract::FallbackReason;
@@ -175,6 +181,16 @@ struct Interner<'t, 's> {
     /// names its new blank nodes afresh in each execution, which the rule's evaluation
     /// keeps apart by label, and in each round
     labels: FxHashMap<(usize, usize, String), Id>,
+    /// every blank node the rules made, which an input triple must not name for a
+    /// maintained run to stay a run in full up to the names of blank nodes
+    generated: FxHashSet<u64>,
+    /// the bytes of the keys of `blanks` besides the table
+    blank_bytes: usize,
+}
+
+/// The bytes of a key of [`Interner::blanks`] besides its table entry.
+fn blank_key_bytes(label: &str, solution: &[Option<u64>]) -> usize {
+    label.len() + std::mem::size_of_val(solution)
 }
 
 impl Interner<'_, '_> {
@@ -190,6 +206,7 @@ impl Interner<'_, '_> {
                         None => {
                             let id = self.txn.new_bnode();
                             self.labels.insert(k, id);
+                            self.generated.insert(id.0);
                             id.0
                         }
                     }
@@ -209,7 +226,9 @@ impl Interner<'_, '_> {
                     Some(id) => id.0,
                     None => {
                         let id = self.txn.new_bnode();
+                        self.blank_bytes += blank_key_bytes(&k.1, &k.2);
                         self.blanks.insert(k, id);
+                        self.generated.insert(id.0);
                         id.0
                     }
                 }
@@ -219,6 +238,7 @@ impl Interner<'_, '_> {
 }
 
 /// What a run reads besides the data: the shapes and the analysis of their rules.
+#[derive(Clone)]
 struct Program {
     shapes: Arc<Shapes>,
     plan: Arc<Plan>,
@@ -229,6 +249,15 @@ struct Program {
     schema_nodes: FxHashSet<u64>,
     /// a digest of the shapes graphs, when they are not the input graphs
     shapes_digest: Option<u64>,
+    /// the heap the parsed shapes, the plan and the IRIs hold, estimated when read
+    shapes_bytes: usize,
+}
+
+impl Program {
+    /// The heap the program holds.
+    fn heap_bytes(&self) -> usize {
+        self.shapes_bytes + table_bytes(self.schema_nodes.capacity(), size_of::<u64>())
+    }
 }
 
 /// Read the shapes of a run.
@@ -260,12 +289,20 @@ fn program(snap: &Snapshot, cfg: &ShaclAf, graphs: &[Id]) -> Result<Program> {
             Some(shapes_digest(snap, &cfg.shapes)?),
         )
     };
+    let shapes_bytes = shapes.heap_bytes()
+        + plan.groups.capacity() * size_of::<GroupPlan>()
+        + plan.reason.as_ref().map_or(0, String::capacity)
+        + iris
+            .iter()
+            .map(|i| i.capacity() + size_of::<String>())
+            .sum::<usize>();
     Ok(Program {
         shapes: Arc::new(shapes),
         plan: Arc::new(plan),
         iris,
         schema_nodes,
         shapes_digest,
+        shapes_bytes,
     })
 }
 
@@ -355,6 +392,8 @@ pub(crate) fn derive_for_cache(
         txn,
         blanks: FxHashMap::default(),
         labels: FxHashMap::default(),
+        generated: FxHashSet::default(),
+        blank_bytes: 0,
     };
     let cancelled = || {
         opts.cancel
@@ -366,7 +405,9 @@ pub(crate) fn derive_for_cache(
     let mut rounds = 0usize;
     let mut groups = Vec::new();
     let mut kept_groups: Vec<GroupState> = Vec::new();
+    // the charge of the state of every group that ended, which the run keeps
     let mut kept_held = Held::new(&budget);
+    let mut kept_bytes = 0usize;
     let mut at = 0usize;
     while at < rules.len() {
         let key = rules[at].key();
@@ -379,8 +420,10 @@ pub(crate) fn derive_for_cache(
             format!("{} of shapes of order {}", key.1, key.0)
         };
         let mut round = 0usize;
-        // the inferences of each rule and focus node in the group's last round
+        // the inferences of each rule and focus node in the group's last round, with
+        // their charge
         let mut last: Outputs = FxHashMap::default();
+        let mut last_held = Held::new(&budget);
         loop {
             if rounds >= opts.max_iterations {
                 bail!(
@@ -466,14 +509,21 @@ pub(crate) fn derive_for_cache(
             drop(found_held);
             if keep {
                 last = outs;
-                kept_held = outs_held;
+                last_held = outs_held;
             }
             if added == 0 || cfg.one_pass {
                 break;
             }
         }
         if keep {
-            kept_groups.push(GroupState::from_outputs(last));
+            // the group's state is admitted beside the outputs it is built from, and
+            // then charged at its size
+            kept_held.try_grow(GroupState::estimate(&last))?;
+            let st = GroupState::from_outputs(last);
+            drop(last_held);
+            kept_bytes += st.heap_bytes();
+            kept_held.try_set(kept_bytes)?;
+            kept_groups.push(st);
         }
         groups.push(RuleGroup {
             shape_order: key.0,
@@ -484,8 +534,16 @@ pub(crate) fn derive_for_cache(
     }
     budget.check_peak()?;
     let kept = if keep {
-        let Interner { blanks, .. } = interner;
-        Some(Kept::new(
+        let Interner {
+            blanks,
+            generated,
+            blank_bytes,
+            ..
+        } = interner;
+        // the indexes of the inferred triples are admitted before they are built
+        let n: usize = kept_groups.iter().map(|g| g.counts.len()).sum();
+        kept_held.try_grow(Kept::index_estimate(n))?;
+        let mut k = Kept::new(
             base_snap,
             sub_class_of_id(&snap),
             cfg.clone(),
@@ -493,11 +551,18 @@ pub(crate) fn derive_for_cache(
             program,
             kept_groups,
             blanks,
-        ))
+            blank_bytes,
+            generated,
+            &base,
+        )?;
+        // the state stays charged to the run until the cache admits it
+        kept_held.try_set(k.heap_bytes())?;
+        k.held = Some(kept_held);
+        Some(k)
     } else {
+        drop(kept_held);
         None
     };
-    drop(kept_held);
     let d = Derivation {
         graph: g,
         terms,
@@ -598,6 +663,19 @@ impl Plan {
                 && ms
                     .iter()
                     .any(|w| ms.iter().any(|r| Maintenance::feeds(w, r)));
+            // a rule of the group that infers the class hierarchy changes the nodes of
+            // every class the group's rules read, beyond the edges of a changed node
+            if !cfg.one_pass
+                && ms.iter().any(|m| m.classes)
+                && ms.iter().any(Maintenance::writes_class_hierarchy)
+            {
+                plan.reason = Some(format!(
+                    "the SHACL rules of order {} infer rdfs:subClassOf triples and read the \
+                     class hierarchy",
+                    key.1
+                ));
+                return plan;
+            }
             if feeds && ms.iter().any(|m| !m.monotone) {
                 plan.reason = Some(format!(
                     "the SHACL rules of order {} read what they infer and are not monotonic",
@@ -621,12 +699,14 @@ impl Plan {
 }
 
 /// The inferences of one group of rules.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct GroupState {
     /// the triples each rule (by its index) infers at each focus node, sorted
     outputs: FxHashMap<(u32, u64), Box<[[u64; 3]]>>,
     /// the number of rules and focus nodes that infer each triple
     counts: FxHashMap<[u64; 3], u32>,
+    /// the bytes of the slices of `outputs`
+    output_bytes: usize,
 }
 
 impl GroupState {
@@ -638,9 +718,27 @@ impl GroupState {
             for t in &v {
                 *st.counts.entry(*t).or_default() += 1;
             }
+            st.output_bytes += v.len() * size_of::<[u64; 3]>();
             st.outputs.insert(k, v.into_boxed_slice());
         }
         st
+    }
+
+    /// The most heap the state of `outs` holds once built.
+    fn estimate(outs: &Outputs) -> usize {
+        let n: usize = outs.values().map(Vec::len).sum();
+        table_bytes(outs.len(), size_of::<((u32, u64), Box<[[u64; 3]]>)>())
+            + n * size_of::<[u64; 3]>()
+            + table_bytes(n, size_of::<([u64; 3], u32)>())
+    }
+
+    /// The heap the state holds, by the capacities of its tables.
+    fn heap_bytes(&self) -> usize {
+        table_bytes(
+            self.outputs.capacity(),
+            size_of::<((u32, u64), Box<[[u64; 3]]>)>(),
+        ) + table_bytes(self.counts.capacity(), size_of::<([u64; 3], u32)>())
+            + self.output_bytes
     }
 }
 
@@ -663,8 +761,19 @@ pub(crate) struct Kept {
     sub_class_of: Option<u64>,
     /// the inferred `rdfs:subClassOf` triples, which class targets read at every node
     subclass: FxHashSet<[u64; 3]>,
-    /// the inferred triples whose presence a maintained run changed, while it runs
-    changed: Option<FxHashSet<[u64; 3]>>,
+    /// the inferred triples whose presence a maintained run changed, with whether the
+    /// rules inferred each before the run, while it runs
+    changed: Option<FxHashMap<[u64; 3], bool>>,
+    /// every blank node the rules made
+    generated: FxHashSet<u64>,
+    /// the inferred triples that the input graphs do not hold
+    derived: usize,
+    /// the bytes of the vectors of `adj`
+    adj_bytes: usize,
+    /// the bytes of the keys of `blanks` besides the table
+    blank_bytes: usize,
+    /// the charge of the state to the run that made it, until the cache admits it
+    pub(crate) held: Option<Held>,
 }
 
 impl std::fmt::Debug for Kept {
@@ -674,11 +783,13 @@ impl std::fmt::Debug for Kept {
             .field("cfg", &self.cfg)
             .field("graphs", &self.graphs)
             .field("inferred", &self.owners.len())
+            .field("derived", &self.derived)
             .finish_non_exhaustive()
     }
 }
 
 impl Kept {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         snap: Arc<Snapshot>,
         sub_class_of: Option<u64>,
@@ -687,7 +798,10 @@ impl Kept {
         program: Program,
         groups: Vec<GroupState>,
         blanks: FxHashMap<(usize, String, Vec<Option<u64>>), Id>,
-    ) -> Kept {
+        blank_bytes: usize,
+        generated: FxHashSet<u64>,
+        base: &facts::Base,
+    ) -> Result<Kept> {
         let mut k = Kept {
             snap,
             cfg,
@@ -700,6 +814,11 @@ impl Kept {
             sub_class_of,
             subclass: FxHashSet::default(),
             changed: None,
+            generated,
+            derived: 0,
+            adj_bytes: 0,
+            blank_bytes,
+            held: None,
         };
         for (i, g) in groups.iter().enumerate() {
             for t in g.counts.keys() {
@@ -707,7 +826,51 @@ impl Kept {
             }
         }
         k.groups = groups;
-        k
+        let mut derived = 0;
+        for t in k.owners.keys() {
+            if !base.contains(t)? {
+                derived += 1;
+            }
+        }
+        k.derived = derived;
+        Ok(k)
+    }
+
+    /// The most heap the indexes of `n` inferred triples hold.
+    fn index_estimate(n: usize) -> usize {
+        let triple = size_of::<[u64; 3]>();
+        table_bytes(n, size_of::<([u64; 3], u64)>())
+            + table_bytes(2 * n, size_of::<(u64, Vec<[u64; 3]>)>())
+            + 4 * n * triple
+            + table_bytes(n, triple)
+    }
+
+    /// A copy of the state, without its charge, for a run that must leave the state as
+    /// it was until its commit. The copy is charged to the run that maintains it.
+    pub(crate) fn duplicate(&self) -> Result<Kept> {
+        Ok(Kept {
+            snap: self.snap.clone(),
+            cfg: self.cfg.clone(),
+            graphs: self.graphs.clone(),
+            program: self.program.clone(),
+            groups: self.groups.clone(),
+            blanks: self.blanks.clone(),
+            owners: self.owners.clone(),
+            adj: self.adj.clone(),
+            sub_class_of: self.sub_class_of,
+            subclass: self.subclass.clone(),
+            changed: None,
+            generated: self.generated.clone(),
+            derived: self.derived,
+            // a cloned vector's capacity is its length
+            adj_bytes: self
+                .adj
+                .values()
+                .map(|v| v.len() * size_of::<[u64; 3]>())
+                .sum(),
+            blank_bytes: self.blank_bytes,
+            held: None,
+        })
     }
 
     /// The triples the rules infer, those of the input graphs included.
@@ -726,14 +889,16 @@ impl Kept {
         self.owners.contains_key(t)
     }
 
-    /// The inferred triples whose presence the last maintained run changed: those it
-    /// added or removed, and some it removed and added again.
-    pub(crate) fn take_changed(&mut self) -> FxHashSet<[u64; 3]> {
+    /// The inferred triples whose presence the last maintained run changed, with whether
+    /// the rules inferred each before the run: those it added or removed, and some it
+    /// removed and added again.
+    pub(crate) fn take_changed(&mut self) -> FxHashMap<[u64; 3], bool> {
         self.changed.take().unwrap_or_default()
     }
 
-    /// The heap the state holds, by the capacities of its tables, without the shapes,
-    /// which the run reads again.
+    /// The heap the state holds, by the capacities of its tables and the sizes the state
+    /// keeps of its vectors, with the parsed shapes and the blank nodes the rules made.
+    /// It takes a step per group of rules, not per inferred triple.
     pub(crate) fn heap_bytes(&self) -> usize {
         let triple = size_of::<[u64; 3]>();
         let mut n = table_bytes(self.owners.capacity(), size_of::<([u64; 3], u64)>())
@@ -743,43 +908,42 @@ impl Kept {
                 self.blanks.capacity(),
                 size_of::<((usize, String, Vec<Option<u64>>), Id)>(),
             )
-            + self.groups.capacity() * size_of::<GroupState>();
-        n += self
-            .adj
-            .values()
-            .map(|v| v.capacity() * triple)
-            .sum::<usize>();
-        n += self
-            .blanks
-            .keys()
-            .map(|(_, l, s)| l.capacity() + s.capacity() * size_of::<Option<u64>>())
-            .sum::<usize>();
+            + table_bytes(self.generated.capacity(), size_of::<u64>())
+            + self.groups.capacity() * size_of::<GroupState>()
+            + self.adj_bytes
+            + self.blank_bytes
+            + self.program.heap_bytes();
         for g in &self.groups {
-            n += table_bytes(
-                g.outputs.capacity(),
-                size_of::<((u32, u64), Box<[[u64; 3]]>)>(),
-            ) + table_bytes(g.counts.capacity(), size_of::<([u64; 3], u32)>());
-            n += g.outputs.values().map(|v| v.len() * triple).sum::<usize>();
+            n += g.heap_bytes();
         }
         n
+    }
+
+    /// Push `t` on the inferred triples of node `n`.
+    fn adj_push(&mut self, n: u64, t: [u64; 3]) {
+        let v = self.adj.entry(n).or_default();
+        let before = v.capacity();
+        v.push(t);
+        self.adj_bytes += (v.capacity() - before) * size_of::<[u64; 3]>();
     }
 
     /// Record that group `gi` infers `t`.
     fn own(&mut self, t: [u64; 3], gi: usize) {
         let e = self.owners.entry(t).or_insert(0);
-        if *e == 0 {
+        let new = *e == 0;
+        *e |= 1 << gi;
+        if new {
             if let Some(c) = self.changed.as_mut() {
-                c.insert(t);
+                c.entry(t).or_insert(false);
             }
             if Some(t[1]) == self.sub_class_of {
                 self.subclass.insert(t);
             }
-            self.adj.entry(t[0]).or_default().push(t);
+            self.adj_push(t[0], t);
             if t[2] != t[0] {
-                self.adj.entry(t[2]).or_default().push(t);
+                self.adj_push(t[2], t);
             }
         }
-        *e |= 1 << gi;
     }
 
     /// Record that group `gi` no longer infers `t`.
@@ -792,7 +956,7 @@ impl Kept {
             return;
         }
         if let Some(c) = self.changed.as_mut() {
-            c.insert(t);
+            c.entry(t).or_insert(true);
         }
         self.owners.remove(&t);
         self.subclass.remove(&t);
@@ -802,6 +966,7 @@ impl Kept {
                     v.swap_remove(i);
                 }
                 if v.is_empty() {
+                    self.adj_bytes -= v.capacity() * size_of::<[u64; 3]>();
                     self.adj.remove(&n);
                 }
             }
@@ -816,19 +981,32 @@ impl Kept {
     }
 }
 
-/// Why a maintained run gave way to a full run.
+/// Why a maintained run gave way to a full run: its words, and the reason of the
+/// contract when it is not one the words name.
 #[derive(Debug)]
-pub(crate) struct Fallback(pub(crate) String);
+pub(crate) struct Fallback(pub(crate) String, pub(crate) Option<FallbackReason>);
 
 const OPTIONS_CHANGED: &str = "the profile's options changed";
 const GRAPHS_CHANGED: &str = "the input graphs changed";
 const STORE_REWRITTEN: &str = "the store was rewritten since the previous run";
 const SHAPES_CHANGED: &str = "the shapes changed";
+const GENERATED_BLANK: &str = "an input triple names a blank node the rules made";
 
 impl Fallback {
+    fn text(m: impl Into<String>) -> Fallback {
+        Fallback(m.into(), None)
+    }
+
+    fn typed(r: FallbackReason) -> Fallback {
+        Fallback(r.to_string(), Some(r))
+    }
+
     /// The reason of the contract: a change of the options or the shapes is a change of
     /// the program, and the other reasons keep their words.
     pub(crate) fn reason(self) -> FallbackReason {
+        if let Some(r) = self.1 {
+            return r;
+        }
         match self.0.as_str() {
             OPTIONS_CHANGED | SHAPES_CHANGED => FallbackReason::ProgramChanged,
             GRAPHS_CHANGED => FallbackReason::InputsChanged,
@@ -838,7 +1016,7 @@ impl Fallback {
 }
 
 /// The result of a maintained run.
-pub(crate) type Maintained = (Derivation, Vec<RuleGroup>, Kept);
+pub(crate) type Maintained = (Derivation, Vec<RuleGroup>, Kept, DeletionWork);
 
 /// The changes of the union of the input graphs since the kept state, as triples.
 #[derive(Default, Debug)]
@@ -847,13 +1025,142 @@ pub(crate) struct BaseChanges {
     pub(crate) removed: Vec<[u64; 3]>,
 }
 
-/// Maintain the inferences of `kept` over `snap`, whose input graphs differ from those of
-/// `kept.snap` by `changes`. The rules are evaluated again at the nodes the changes
-/// touch: a group that reads what it infers deletes what the removed triples may have
-/// supported and derives it again where it still holds (DRed), and other groups count
-/// the rules and focus nodes that infer each triple. `Ok(Err)` says why the run must be
-/// a full one, and returns nothing of `kept`, which the caller drops.
+/// The bounds of the deletions of a maintained run ([`crate::contract::DerivationLimits`]):
+/// the nodes and inferences the deletions of the groups that read what they infer may
+/// visit, and the scratch memory they may hold. `None` takes the default: four visits
+/// per inferred triple with a floor of 2^20, and the state's heap with a floor of 64 MiB.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DeletionBounds {
+    pub(crate) visits: Option<u64>,
+    pub(crate) held_bytes: Option<usize>,
+}
+
+/// The work of the deletions of a maintained run, with their bounds when a group that
+/// reads what it infers ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeletionWork {
+    pub(crate) visits: u64,
+    pub(crate) visit_limit: Option<u64>,
+    pub(crate) peak_held_bytes: u64,
+    pub(crate) held_limit_bytes: Option<u64>,
+}
+
+/// Whether `kept` can be maintained over `snap`, whose input graphs differ from those of
+/// `kept.snap` by `changes`, before the run changes it: the options, the input graphs,
+/// the store's generation, the rules, the shapes, the class hierarchy that rules read
+/// and the blank nodes the rules made. `Some` says why the run must be a full one.
+pub(crate) fn check(
+    kept: &Kept,
+    snap: &Snapshot,
+    cfg: &ShaclAf,
+    graphs: &[Id],
+    changes: &BaseChanges,
+) -> Result<Option<Fallback>> {
+    let fallback = |m: &str| Ok(Some(Fallback::text(m)));
+    if &kept.cfg != cfg {
+        return fallback(OPTIONS_CHANGED);
+    }
+    if kept.graphs != graphs {
+        return fallback(GRAPHS_CHANGED);
+    }
+    if !Arc::ptr_eq(&kept.snap.generation, &snap.generation) {
+        return fallback(STORE_REWRITTEN);
+    }
+    if let Some(r) = &kept.program.plan.reason {
+        return fallback(r.as_str());
+    }
+    if let Some(d) = kept.program.shapes_digest
+        && shapes_digest(snap, &cfg.shapes)? != d
+    {
+        return fallback(SHAPES_CHANGED);
+    }
+    let all = {
+        let mut s = snap.clone();
+        s.dvocab_len = u64::MAX;
+        s
+    };
+    let changed = || changes.added.iter().chain(&changes.removed);
+    if cfg.shapes.is_empty() {
+        for t in changed() {
+            if kept.program.schema_nodes.contains(&t[0]) {
+                return fallback(SHAPES_CHANGED);
+            }
+            if let (Some(Term::NamedNode(p)), Some(o)) = (all.term(Id(t[1])), all.term(Id(t[2])))
+                && RuleSchema::schema_triple(p.as_str(), &o)
+            {
+                return fallback(SHAPES_CHANGED);
+            }
+        }
+    }
+    let sub_class_of = sub_class_of_id(&all);
+    if kept.program.plan.classes && changed().any(|t| Some(t[1]) == sub_class_of) {
+        return fallback("the class hierarchy changed");
+    }
+    // a full run names the blank nodes of its rules afresh, so that an input triple that
+    // names one the rules made here is about a node a full run does not make
+    if changes
+        .added
+        .iter()
+        .any(|t| kept.generated.contains(&t[0]) || kept.generated.contains(&t[2]))
+    {
+        return fallback(GENERATED_BLANK);
+    }
+    Ok(None)
+}
+
+/// [`check`], then [`maintain_checked`] with the default deletion bounds.
+#[cfg(test)]
 pub(crate) fn maintain(
+    txn: &mut WriteTxn<'_>,
+    snap: Arc<Snapshot>,
+    kept: Kept,
+    cfg: &ShaclAf,
+    graphs: &[Id],
+    changes: &BaseChanges,
+    opts: &ReasonOptions,
+) -> Result<std::result::Result<Maintained, Fallback>> {
+    maintain_bounded(
+        txn,
+        snap,
+        kept,
+        cfg,
+        graphs,
+        changes,
+        opts,
+        DeletionBounds::default(),
+    )
+}
+
+/// [`check`], then [`maintain_checked`].
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maintain_bounded(
+    txn: &mut WriteTxn<'_>,
+    snap: Arc<Snapshot>,
+    kept: Kept,
+    cfg: &ShaclAf,
+    graphs: &[Id],
+    changes: &BaseChanges,
+    opts: &ReasonOptions,
+    bounds: DeletionBounds,
+) -> Result<std::result::Result<Maintained, Fallback>> {
+    if let Some(f) = check(&kept, &snap, cfg, graphs, changes)? {
+        return Ok(Err(f));
+    }
+    maintain_checked(txn, snap, kept, cfg, graphs, changes, opts, bounds)
+}
+
+/// Maintain the inferences of `kept`, which [`check`] passed, over `snap`, whose input
+/// graphs differ from those of `kept.snap` by `changes`. The rules are evaluated again
+/// at the nodes the changes touch: a group that reads what it infers deletes what the
+/// removed triples may have supported and derives it again where it still holds (DRed),
+/// within `bounds`, and other groups count the rules and focus nodes that infer each
+/// triple. The derivation the run returns holds no derived triple: the inferred triples
+/// are those `kept` infers and the input graphs do not hold, whose number the run keeps
+/// from the triples whose presence changed. `Ok(Err)` says why the run must be a full
+/// one, and returns nothing of `kept`, which the caller drops.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maintain_checked(
     txn: &mut WriteTxn<'_>,
     snap: Arc<Snapshot>,
     mut kept: Kept,
@@ -861,25 +1168,9 @@ pub(crate) fn maintain(
     graphs: &[Id],
     changes: &BaseChanges,
     opts: &ReasonOptions,
+    bounds: DeletionBounds,
 ) -> Result<std::result::Result<Maintained, Fallback>> {
-    let fallback = |m: String| Ok(Err(Fallback(m)));
-    if &kept.cfg != cfg {
-        return fallback(OPTIONS_CHANGED.into());
-    }
-    if kept.graphs != graphs {
-        return fallback(GRAPHS_CHANGED.into());
-    }
-    if !Arc::ptr_eq(&kept.snap.generation, &snap.generation) {
-        return fallback(STORE_REWRITTEN.into());
-    }
-    if let Some(r) = &kept.program.plan.reason {
-        return fallback(r.clone());
-    }
-    if let Some(d) = kept.program.shapes_digest
-        && shapes_digest(&snap, &cfg.shapes)? != d
-    {
-        return fallback(SHAPES_CHANGED.into());
-    }
+    let fallback = |m: String| Ok(Err(Fallback::text(m)));
     let base_snap = snap.clone();
     let snap = {
         let mut s = (*snap).clone();
@@ -892,32 +1183,13 @@ pub(crate) fn maintain(
         kept.sub_class_of = sub_class_of;
     }
     let classes = kept.program.plan.classes;
-    if cfg.shapes.is_empty() {
-        for t in changes.added.iter().chain(&changes.removed) {
-            if kept.program.schema_nodes.contains(&t[0]) {
-                return fallback(SHAPES_CHANGED.into());
-            }
-            if let (Some(Term::NamedNode(p)), Some(o)) = (snap.term(Id(t[1])), snap.term(Id(t[2])))
-                && RuleSchema::schema_triple(p.as_str(), &o)
-            {
-                return fallback(SHAPES_CHANGED.into());
-            }
-        }
-    }
-    if classes
-        && changes
-            .added
-            .iter()
-            .chain(&changes.removed)
-            .any(|t| Some(t[1]) == sub_class_of)
-    {
-        return fallback("the class hierarchy changed".into());
-    }
     progress(opts, 0.1, "maintaining the SHACL rules");
     let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
-    // the state the run updates in place is charged to it while it runs
-    let _kept_held = Held::try_new(&budget, kept.heap_bytes())?;
-    kept.changed = Some(FxHashSet::default());
+    // the state the run updates in place is charged to it while it runs, and after it
+    // until the cache admits it
+    drop(kept.held.take());
+    let mut kept_held = Held::try_new(&budget, kept.heap_bytes())?;
+    kept.changed = Some(FxHashMap::default());
     let base = Arc::new(facts::Base::new(snap.clone(), graphs)?);
     let Some(&first) = graphs.first() else {
         bail!("the shacl-af profile has no input graph to read");
@@ -928,11 +1200,20 @@ pub(crate) fn maintain(
     let rules = shapes.rules().context("reading the SHACL rules")?;
     let iris = kept.program.iris.clone();
     let blanks = std::mem::take(&mut kept.blanks);
+    let generated = std::mem::take(&mut kept.generated);
     let mut interner = Interner {
         txn,
         blanks,
         labels: FxHashMap::default(),
+        generated,
+        blank_bytes: kept.blank_bytes,
     };
+    let max_visits = bounds
+        .visits
+        .unwrap_or_else(|| (kept.owners.len() as u64).saturating_mul(4).max(1 << 20));
+    let max_held = bounds
+        .held_bytes
+        .unwrap_or_else(|| kept.heap_bytes().max(64 << 20));
     let mut cx = Maint {
         kept: &mut kept,
         base: &base,
@@ -947,6 +1228,9 @@ pub(crate) fn maintain(
         cfg,
         rounds: 0,
         budget: &budget,
+        work: DeletionWork::default(),
+        max_visits,
+        max_held,
     };
     // the changes of the state the next group reads: the input graphs and the
     // inferences of the groups so far
@@ -971,6 +1255,8 @@ pub(crate) fn maintain(
             Ok(r) => r,
             Err(f) => return Ok(Err(f)),
         };
+        // the state grew or shrank with the group's inferences
+        kept_held.try_set(cx.kept.heap_bytes())?;
         if classes && changed.keys().any(|t| Some(t[1]) == sub_class_of) {
             return fallback("the rules changed the class hierarchy".into());
         }
@@ -1017,25 +1303,55 @@ pub(crate) fn maintain(
         });
     }
     let rounds = cx.rounds;
-    // the inferred triples that the input graphs do not hold
-    let mut derived = Vec::with_capacity(kept.owners.len());
-    for t in kept.owners.keys() {
-        if !base.contains(t)? {
-            derived.push(*t);
+    let work = cx.work;
+    // the number of inferred triples the input graphs do not hold, from the triples
+    // whose presence in either changed
+    let added: FxHashSet<[u64; 3]> = changes.added.iter().copied().collect();
+    let removed: FxHashSet<[u64; 3]> = changes.removed.iter().copied().collect();
+    let mut derived = kept.derived as i64;
+    {
+        let changed = kept
+            .changed
+            .as_ref()
+            .expect("a maintained run tracks its changes");
+        let mut seen: FxHashSet<[u64; 3]> = FxHashSet::default();
+        for t in changed.keys().chain(&added).chain(&removed) {
+            if !seen.insert(*t) {
+                continue;
+            }
+            let now_base = base.contains(t)?;
+            let then_base = if added.contains(t) {
+                false
+            } else if removed.contains(t) {
+                true
+            } else {
+                now_base
+            };
+            let now = kept.infers(t);
+            let then = changed.get(t).copied().unwrap_or(now);
+            derived += i64::from(now && !now_base) - i64::from(then && !then_base);
         }
     }
-    if derived.len() > opts.max_inferred {
+    kept.derived = usize::try_from(derived).unwrap_or(0);
+    if kept.derived > opts.max_inferred {
         return fallback(format!(
             "the rules infer more than {} triples",
             opts.max_inferred
         ));
     }
-    derived.sort_unstable();
-    let mut g = graph::Graph::with_base_in(base.clone(), &budget)?;
-    g.try_add_batch(derived.iter().copied())?;
-    let Interner { blanks, .. } = interner;
+    let g = graph::Graph::with_base_in(base.clone(), &budget)?;
+    let Interner {
+        blanks,
+        generated,
+        blank_bytes,
+        ..
+    } = interner;
     kept.blanks = blanks;
+    kept.generated = generated;
+    kept.blank_bytes = blank_bytes;
     kept.snap = base_snap;
+    kept_held.try_set(kept.heap_bytes())?;
+    kept.held = Some(kept_held);
     budget.check_peak()?;
     let terms = Terms::new_in(snap.clone(), &budget)?;
     let warnings = WorkingWarnings::new(&budget);
@@ -1050,7 +1366,7 @@ pub(crate) fn maintain(
         base_scans: base.scans(),
         threads: 1,
     };
-    Ok(Ok((d, report, kept)))
+    Ok(Ok((d, report, kept, work)))
 }
 
 /// The state of a maintained run.
@@ -1070,6 +1386,12 @@ struct Maint<'a, 'k> {
     /// the rounds of evaluation so far
     rounds: usize,
     budget: &'a Arc<Budget>,
+    /// the work of the deletions so far
+    work: DeletionWork,
+    /// the most nodes and inferences the deletions visit
+    max_visits: u64,
+    /// the most scratch memory the deletions hold
+    max_held: usize,
 }
 
 /// The inferred triples a group's run changed, with whether the group inferred each
@@ -1085,6 +1407,27 @@ impl Maint<'_, '_> {
         self.base.contains(t)
     }
 
+    /// Count `n` visits of a deletion that holds `held` bytes of scratch, or say why the
+    /// run must be a full one when either passes its bound.
+    fn deletion_step(&mut self, n: u64, held: usize) -> Option<Fallback> {
+        self.work.visits = self.work.visits.saturating_add(n);
+        self.work.peak_held_bytes = self.work.peak_held_bytes.max(held as u64);
+        if self.work.visits > self.max_visits {
+            return Some(Fallback::typed(FallbackReason::VisitBoundExceeded {
+                visited: self.work.visits,
+                limit: self.max_visits,
+                estimated: false,
+            }));
+        }
+        if held > self.max_held {
+            return Some(Fallback::typed(FallbackReason::MemoryBoundExceeded {
+                held_bytes: held,
+                limit_bytes: self.max_held,
+            }));
+        }
+        None
+    }
+
     /// Evaluate the rules of a group at the nodes `focus`, over the input graphs and the
     /// inferred triples `visible` keeps, and return what each rule infers at each node.
     fn eval(
@@ -1095,7 +1438,7 @@ impl Maint<'_, '_> {
         visible: &dyn Fn(&Kept, &[u64; 3]) -> bool,
     ) -> Result<std::result::Result<Outputs, Fallback>> {
         if self.rounds >= self.opts.max_iterations {
-            return Ok(Err(Fallback(format!(
+            return Ok(Err(Fallback::text(format!(
                 "the maintained run passed {} iterations",
                 self.opts.max_iterations
             ))));
@@ -1172,6 +1515,8 @@ impl Maint<'_, '_> {
             .outputs
             .remove(&key)
             .unwrap_or_default();
+        self.kept.groups[gi].output_bytes -= std::mem::size_of_val(&*old);
+        self.kept.groups[gi].output_bytes += std::mem::size_of_val(&*new);
         let (mut i, mut j) = (0, 0);
         while i < old.len() || j < new.len() {
             let ord = match (old.get(i), new.get(j)) {
@@ -1267,6 +1612,15 @@ impl Maint<'_, '_> {
         let mut doubt: FxHashSet<[u64; 3]> = FxHashSet::default();
         let mut dirty: FxHashSet<u64> = FxHashSet::default();
         let mut queue: Vec<u64> = Vec::new();
+        self.work.visit_limit = Some(self.max_visits);
+        self.work.held_limit_bytes = Some(self.max_held as u64);
+        // the scratch of the deletion, charged to the run as well as bounded
+        let mut scratch = Held::new(self.budget);
+        let held = |doubt: &FxHashSet<[u64; 3]>, dirty: &FxHashSet<u64>, queue: &Vec<u64>| {
+            table_bytes(doubt.capacity(), size_of::<[u64; 3]>())
+                + table_bytes(dirty.capacity(), size_of::<u64>())
+                + queue.capacity() * size_of::<u64>()
+        };
         for t in del {
             queue.extend(endpoints(t));
             if self.kept.owned_by(t, bit) {
@@ -1276,6 +1630,11 @@ impl Maint<'_, '_> {
         // delete: every inference at a node whose edges lost a triple is in doubt, and
         // so are those at the nodes of each triple in doubt
         while let Some(f) = queue.pop() {
+            let h = held(&doubt, &dirty, &queue);
+            if let Some(fb) = self.deletion_step(1, h) {
+                return Ok(Err(fb));
+            }
+            scratch.try_set(h)?;
             if !dirty.insert(f) {
                 continue;
             }
@@ -1285,6 +1644,11 @@ impl Maint<'_, '_> {
                     continue;
                 };
                 let old = old.clone();
+                let h = held(&doubt, &dirty, &queue) + std::mem::size_of_val(&*old);
+                if let Some(fb) = self.deletion_step(old.len() as u64, h) {
+                    return Ok(Err(fb));
+                }
+                scratch.try_set(h)?;
                 for t in old.iter() {
                     if !doubt.contains(t) && !(self.in_base(t)? || self.kept.owned_by(t, lower)) {
                         doubt.insert(*t);
@@ -1305,7 +1669,7 @@ impl Maint<'_, '_> {
         let mut rounds = 0usize;
         while !pending.is_empty() {
             if rounds == self.cfg.max_rounds {
-                return Ok(Err(Fallback(format!(
+                return Ok(Err(Fallback::text(format!(
                     "the maintained rules of order {} passed {} rounds",
                     self.rules[gp.rules.start].key().1,
                     self.cfg.max_rounds

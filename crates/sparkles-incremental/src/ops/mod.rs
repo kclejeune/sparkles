@@ -247,7 +247,7 @@ impl Node {
         }
     }
 
-    fn children_mut(&mut self) -> Vec<&mut Node> {
+    pub(crate) fn children_mut(&mut self) -> Vec<&mut Node> {
         match &mut self.op {
             Op::Bgp(_) | Op::Values(_) | Op::Recompute(_) | Op::Path(_) => vec![],
             Op::Filter(o) => vec![&mut o.inner],

@@ -2712,6 +2712,9 @@ fn materialize_admitted(
         let ids = resolved.ids(&snap);
         let graphs = resolved.graph_set();
         let mut maintained: Option<MaintainedShaclAf> = None;
+        // the kept state a strict run left whole, put back on any abort before the commit
+        let mut shacl_guard = CacheRestoreGuard::new(inc.cache);
+        let mut deletion = shacl_af::DeletionWork::default();
         match controls.mode {
             contract::MaintenanceMode::PinnedFullRecompute => {
                 fallback_reason = Some(contract::FallbackReason::ForcedFullRecompute);
@@ -2724,12 +2727,18 @@ fn materialize_admitted(
             _ => {
                 if let (Some(since), Some(raw)) = (inc.since, raw) {
                     let strict = controls.mode == contract::MaintenanceMode::IncrementalOnly;
+                    let bounds = shacl_af::DeletionBounds {
+                        visits: controls.max_deletion_visits,
+                        held_bytes: controls.max_deletion_held_bytes,
+                    };
                     let attempt = maintain_shacl_af(
                         store, &mut txn, &snap, cfg, since, digest, &graphs, &ids, inc.cache, raw,
-                        opts, strict,
+                        opts, strict, bounds,
                     );
                     let reason = match attempt {
-                        Ok(Ok(m)) => {
+                        Ok(Ok(mut m)) => {
+                            shacl_guard.shacl = m.backup.take();
+                            deletion = m.deletion;
                             maintained = Some(m);
                             None
                         }
@@ -2780,32 +2789,56 @@ fn materialize_admitted(
                     mut kept,
                     changes: ch,
                     held,
+                    ..
                 }) => {
                     laps.lap("derive");
                     progress(opts, 0.8, "writing inferred graph (incremental)");
                     // the inferred graph changes only where the presence of an inferred
-                    // triple, of an input triple or of a triple of the graph itself changed
+                    // triple, of an input triple or of a triple of the graph itself changed,
+                    // and holds a candidate when the rules infer it and the input graphs do
+                    // not, which the run checks for the candidates alone
                     let changed = kept.take_changed();
-                    let candidates = changed
-                        .iter()
-                        .chain(&ch.base_added)
-                        .chain(&ch.base_removed)
-                        .chain(&ch.inferred_added)
-                        .chain(&ch.inferred_removed);
-                    let want = |t: &[u64; 3]| d.graph.position(t).is_some();
+                    let candidates = || {
+                        changed
+                            .keys()
+                            .chain(&ch.base_added)
+                            .chain(&ch.base_removed)
+                            .chain(&ch.inferred_added)
+                            .chain(&ch.inferred_removed)
+                    };
+                    let base = d
+                        .graph
+                        .base()
+                        .ok_or_else(|| anyhow::anyhow!("a maintained run reads no input graphs"))?;
+                    let mut wanted: FxHashSet<[u64; 3]> = FxHashSet::default();
+                    let mut wanted_held = Held::new(&d.budget);
+                    for t in candidates() {
+                        if !wanted.contains(t) && kept.infers(t) && !base.contains(t)? {
+                            room_for_key(
+                                &mut wanted_held,
+                                wanted.capacity(),
+                                wanted.len(),
+                                size_of::<[u64; 3]>(),
+                            )?;
+                            wanted.insert(*t);
+                        }
+                    }
+                    let want = |t: &[u64; 3]| wanted.contains(t);
                     let prepared = prepare_changes_by(
                         exec,
                         &txn,
                         &snap,
                         &d.terms,
                         &want,
-                        candidates,
+                        candidates(),
                         &d.budget,
                         opts.max_inferred,
                         opts.inferred_change,
                         opts.inferred_change || capture_parity,
                     )?;
-                    let derived = changed.iter().filter(|t| kept.infers(t)).count() as u64;
+                    drop(wanted);
+                    drop(wanted_held);
+                    let derived = changed.keys().filter(|t| kept.infers(t)).count() as u64;
                     let changes = Changes {
                         base_added: ch.base_added.len() as u64,
                         base_removed: ch.base_removed.len() as u64,
@@ -2911,8 +2944,22 @@ fn materialize_admitted(
             changes,
         };
         let finished = finish(
-            exec, store, txn, &snap, profile, extras, digest, &resolved, inc, opts, controls, t0,
-            done, laps, None, prepare,
+            exec,
+            store,
+            txn,
+            &snap,
+            profile,
+            extras,
+            digest,
+            &resolved,
+            inc,
+            opts,
+            controls,
+            t0,
+            done,
+            laps,
+            Some(&mut shacl_guard),
+            prepare,
         )?;
         return Ok(contract::MaterializeOutcome {
             report: finished.report,
@@ -2924,10 +2971,10 @@ fn materialize_admitted(
             base_removed: raw_base_removed,
             base_moved: raw_base_moved,
             checked_facts: 0,
-            deletion_visits: 0,
-            deletion_visit_limit: None,
-            deletion_peak_held_bytes: 0,
-            deletion_held_limit_bytes: None,
+            deletion_visits: deletion.visits,
+            deletion_visit_limit: deletion.visit_limit,
+            deletion_peak_held_bytes: deletion.peak_held_bytes,
+            deletion_held_limit_bytes: deletion.held_limit_bytes,
             delete_micros: 0,
             insert_micros: 0,
             attempted_peak_bytes: 0,
@@ -3176,12 +3223,20 @@ struct MaintainedShaclAf {
     changes: maintain::Changes,
     /// the charge of `changes`
     held: Held,
+    /// the work of the deletions of the groups that read what they infer
+    deletion: shacl_af::DeletionWork,
+    /// the state a strict run left as it was, which goes back to the cache unless the
+    /// run commits
+    backup: Option<maintain::TakenShacl>,
 }
 
 /// Maintain the inferences of the `shacl-af` run of commit `since`, which `cache` keeps,
 /// over `snap`, whose input graphs are `graphs` (`ids` in `snap`), with the `raw` changes
-/// since. `Ok(Err)` says why the run must be a full one. A strict run, which refuses
-/// that, puts a state it did not change back.
+/// since. `Ok(Err)` says why the run must be a full one. The checks that need no change
+/// of the state run first, and a run they refuse puts the state back when it is strict.
+/// A strict run then maintains a copy of the state, so that the state it took stays
+/// whole until the run commits, and goes back to the cache when the run refuses, fails
+/// or aborts before that.
 #[allow(clippy::too_many_arguments)]
 fn maintain_shacl_af(
     store: &Store,
@@ -3196,6 +3251,7 @@ fn maintain_shacl_af(
     raw: Result<maintain::RawChanges, String>,
     opts: &ReasonOptions,
     strict: bool,
+    bounds: shacl_af::DeletionBounds,
 ) -> anyhow::Result<Result<MaintainedShaclAf, contract::FallbackReason>> {
     use contract::FallbackReason as Reason;
     if since > snap.commit {
@@ -3264,18 +3320,59 @@ fn maintain_shacl_af(
         added: std::mem::take(&mut changes.base_added),
         removed: std::mem::take(&mut changes.base_removed),
     };
-    let r = shacl_af::maintain(txn, snap.clone(), taken.into_kept(), cfg, ids, &base, opts)?;
+    // the options, the shapes, the class hierarchy and the blank nodes of the changes
+    match shacl_af::check(taken.kept(), snap, cfg, ids, &base) {
+        Ok(None) => {}
+        Ok(Some(f)) => {
+            unchanged(taken);
+            return Ok(Err(f.reason()));
+        }
+        Err(e) => {
+            unchanged(taken);
+            return Err(e);
+        }
+    }
+    let (kept, backup) = if strict {
+        let copy = match taken.kept().duplicate() {
+            Ok(k) => k,
+            Err(e) => {
+                unchanged(taken);
+                return Err(e);
+            }
+        };
+        (copy, Some(taken))
+    } else {
+        (taken.into_kept(), None)
+    };
+    let restore = |backup: Option<maintain::TakenShacl>| {
+        if let Some(b) = backup {
+            maintain::restore_shacl(cache, b);
+        }
+    };
+    let r = match shacl_af::maintain_checked(txn, snap.clone(), kept, cfg, ids, &base, opts, bounds)
+    {
+        Ok(r) => r,
+        Err(e) => {
+            restore(backup);
+            return Err(e);
+        }
+    };
     changes.base_added = base.added;
     changes.base_removed = base.removed;
     Ok(match r {
-        Ok((d, groups, kept)) => Ok(MaintainedShaclAf {
+        Ok((d, groups, kept, deletion)) => Ok(MaintainedShaclAf {
             d,
             groups,
             kept,
             changes,
             held,
+            deletion,
+            backup,
         }),
-        Err(f) => Err(f.reason()),
+        Err(f) => {
+            restore(backup);
+            Err(f.reason())
+        }
     })
 }
 
@@ -3480,6 +3577,8 @@ fn build_witnesses(
 struct CacheRestoreGuard<'a> {
     cache: Option<&'a Cache>,
     receipt: Option<maintain::PriorCacheReceipt>,
+    /// the kept `shacl-af` state a strict run left unchanged while it maintained a copy
+    shacl: Option<maintain::TakenShacl>,
 }
 
 impl<'a> CacheRestoreGuard<'a> {
@@ -3487,11 +3586,15 @@ impl<'a> CacheRestoreGuard<'a> {
         Self {
             cache,
             receipt: None,
+            shacl: None,
         }
     }
 
+    /// The run committed: the prior state is not restored, and its charges are released
+    /// before the run keeps its own.
     fn disarm(&mut self) {
         self.receipt = None;
+        self.shacl = None;
     }
 }
 
@@ -3499,6 +3602,9 @@ impl Drop for CacheRestoreGuard<'_> {
     fn drop(&mut self) {
         if let Some(r) = self.receipt.take() {
             maintain::restore_prior(self.cache, r);
+        }
+        if let Some(t) = self.shacl.take() {
+            maintain::restore_shacl(self.cache, t);
         }
     }
 }

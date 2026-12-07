@@ -219,8 +219,23 @@ impl Harness {
         )
         .unwrap();
         match r {
-            Ok((d, _, kept)) => {
-                let derived = derived_of(&d);
+            Ok((d, _, kept, _)) => {
+                // a maintained run builds no derived tier: the inferred triples are
+                // those the state infers and the input graphs do not hold
+                assert_eq!(d.graph.derived_len(), 0, "after `{u}`");
+                let all = snap_all(txn.base());
+                let mut derived: Vec<[u64; 3]> = kept
+                    .inferred()
+                    .filter(|t| {
+                        !self
+                            .graphs
+                            .iter()
+                            .any(|&g| all.contains(&[Id(t[0]), Id(t[1]), Id(t[2]), g]).unwrap())
+                    })
+                    .copied()
+                    .collect();
+                derived.sort_unstable();
+                assert_eq!(kept.derived, derived.len(), "after `{u}`: the count");
                 let got = canonical(txn.base(), &self.graphs, &derived);
                 drop(d);
                 Self::commit(txn, &derived);
@@ -229,7 +244,7 @@ impl Harness {
                 assert_eq!(got, want, "after `{u}` the maintained run differs");
                 Ran::Maintained
             }
-            Err(Fallback(reason)) => {
+            Err(Fallback(reason, _)) => {
                 txn.discard_terms().unwrap();
                 drop(txn);
                 assert_eq!(self.full_and_keep(), None, "the rules are maintainable");
@@ -698,4 +713,271 @@ fn random_histories_match_full_runs() {
             assert_eq!(ran, Ran::Maintained, "{ops:?}");
         }
     }
+}
+
+/// A rule whose query calls a property function reads the cells of a list beyond the
+/// edges of its focus node, so its rules are not maintained.
+#[test]
+fn property_functions_block_maintenance() {
+    let ttl = "ex:S a sh:NodeShape ; sh:targetNode ex:head ;
+         sh:rule [ a sh:SPARQLRule ; sh:construct '''
+            PREFIX ex: <http://ex.org/>
+            PREFIX list: <http://jena.apache.org/ARQ/list#>
+            CONSTRUCT { $this ex:has ?v } WHERE { $this list:member ?v }''' ] .
+         ex:head rdf:first ex:x ; rdf:rest ex:cell2 . ex:cell2 rdf:first ex:y ; rdf:rest rdf:nil .";
+    let mut h = Harness::new(ttl, fixpoint());
+    assert!(h.kept.is_none());
+    let reason = h.full_and_keep().unwrap();
+    assert!(reason.contains("property function"), "{reason}");
+}
+
+/// A group of rules of one order that infers a subclass and reads the class hierarchy
+/// sees that subclass at nodes no changed edge touches, so it is not maintained.
+#[test]
+fn subclass_feedback_within_a_group_blocks_maintenance() {
+    let ttl = "ex:S1 a sh:NodeShape ; sh:targetNode ex:Child ;
+         sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate rdfs:subClassOf ;
+            sh:object ex:Parent ] .
+         ex:S2 a sh:NodeShape ; sh:targetClass ex:Parent ;
+         sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:isParent ;
+            sh:object true ] .
+         ex:old a ex:Child .";
+    let mut h = Harness::new(ttl, fixpoint());
+    assert!(h.kept.is_none());
+    let reason = h.full_and_keep().unwrap();
+    assert!(reason.contains("rdfs:subClassOf"), "{reason}");
+    // one pass: the rules do not see each other's inferences, and are maintained
+    let mut h = Harness::new(ttl, one_pass());
+    assert!(h.kept.is_some());
+    assert_eq!(h.step("INSERT DATA { ex:new a ex:Child }"), Ran::Maintained);
+}
+
+/// A named RDF list the shapes read, here the values of `sh:in`, belongs to the shapes,
+/// and a change of one of its cells falls back.
+#[test]
+fn named_lists_of_the_shapes_fall_back() {
+    let ttl = "ex:Allowed a sh:NodeShape ;
+             sh:property [ sh:path ex:color ; sh:in ex:allowed ] .
+         ex:allowed rdf:first ex:red ; rdf:rest ex:allowed2 .
+         ex:allowed2 rdf:first ex:green ; rdf:rest rdf:nil .
+         ex:S a sh:NodeShape ; sh:targetClass ex:Thing ;
+         sh:rule [ a sh:TripleRule ; sh:condition ex:Allowed ;
+            sh:subject sh:this ; sh:predicate ex:ok ; sh:object true ] .
+         ex:a a ex:Thing ; ex:color ex:red .
+         ex:b a ex:Thing ; ex:color ex:blue .
+         ex:c a ex:Thing ; ex:color ex:green .";
+    let mut h = Harness::new(ttl, fixpoint());
+    assert!(h.kept.is_some());
+    assert_eq!(h.inferred().len(), 2);
+    assert_eq!(
+        h.step(
+            "DELETE DATA { ex:allowed rdf:first ex:red } ;
+             INSERT DATA { ex:allowed rdf:first ex:blue }"
+        ),
+        Ran::Fallback("the shapes changed".into())
+    );
+    assert_eq!(h.inferred().len(), 2);
+    // a cell after the head
+    assert_eq!(
+        h.step(
+            "DELETE DATA { ex:allowed2 rdf:first ex:green } ;
+             INSERT DATA { ex:allowed2 rdf:first ex:red }"
+        ),
+        Ran::Fallback("the shapes changed".into())
+    );
+    assert_eq!(h.inferred().len(), 2);
+    assert_eq!(
+        h.step("INSERT DATA { ex:d a ex:Thing ; ex:color ex:red }"),
+        Ran::Maintained
+    );
+    assert_eq!(h.inferred().len(), 3);
+}
+
+/// `rdfs:subPropertyOf` can make a property a SPIN rule property, so a change of it falls
+/// back when the shapes are read from the input graphs.
+#[test]
+fn sub_property_changes_fall_back() {
+    let mut h = Harness::new(&format!("{TYPES} ex:a a ex:Person ."), fixpoint());
+    assert_eq!(
+        h.step("INSERT DATA { ex:customRule rdfs:subPropertyOf ex:otherRule }"),
+        Ran::Fallback("the shapes changed".into())
+    );
+    assert_eq!(h.step("INSERT DATA { ex:b a ex:Person }"), Ran::Maintained);
+}
+
+/// An input triple that names a blank node the rules made, here a copy of the inferred
+/// graph, falls back: a full run names its blank nodes afresh.
+#[test]
+fn input_triples_naming_generated_blank_nodes_fall_back() {
+    let mut h = Harness::new(&format!("{BLANKS} ex:a ex:city \"Paris\" ."), fixpoint());
+    assert_eq!(h.inferred().len(), 4);
+    assert_eq!(
+        h.step(&format!(
+            "INSERT {{ ?s ?p ?o }} WHERE {{ GRAPH <{INFERRED}> {{ ?s ?p ?o }} }}"
+        )),
+        Ran::Fallback("an input triple names a blank node the rules made".into())
+    );
+    assert_eq!(
+        h.step("INSERT DATA { ex:b ex:city \"Lyon\" }"),
+        Ran::Maintained
+    );
+}
+
+/// The proof tables of every group a full run keeps are charged while the run goes on:
+/// many groups whose focus nodes all infer one triple pass a memory bound that the same
+/// run without the state fits.
+#[test]
+fn proof_tables_of_every_group_are_charged() {
+    let mut ttl = String::new();
+    for i in 0..24 {
+        ttl.push_str(&format!(
+            "ex:S{i} a sh:NodeShape ; sh:targetClass ex:Person ;
+             sh:rule [ a sh:TripleRule ; sh:order {i} ; sh:subject ex:x ; sh:predicate ex:p ;
+                sh:object ex:y ] .\n"
+        ));
+    }
+    for n in 0..400 {
+        ttl.push_str(&format!("ex:n{n} a ex:Person .\n"));
+    }
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            format!("{PREFIXES}{ttl}").into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let cfg = one_pass();
+    let graphs = vec![Id::DEFAULT_GRAPH];
+    let proofs = 24 * 400 * size_of::<[u64; 3]>();
+    let run = |keep: bool, opts: &ReasonOptions| -> Result<usize> {
+        let mut txn = store.write();
+        let snap = txn.base().clone();
+        let r = derive_kept(&mut txn, snap, &cfg, &graphs, opts, keep);
+        txn.discard_terms().unwrap();
+        let (d, _, k) = r?;
+        assert_eq!(d.graph.derived_len(), 1);
+        if keep {
+            let k = k.expect("kept");
+            // the state stays charged to the run until a cache admits it
+            assert!(k.held.as_ref().is_some_and(|h| h.bytes() >= k.heap_bytes()));
+            assert!(k.heap_bytes() > proofs);
+        }
+        Ok(d.budget.peak())
+    };
+    let plain = run(false, &ReasonOptions::default()).unwrap();
+    let kept = run(true, &ReasonOptions::default()).unwrap();
+    assert!(kept > plain + proofs, "{kept} against {plain}");
+    let opts = ReasonOptions {
+        max_memory: Some(plain + proofs / 2),
+        ..ReasonOptions::default()
+    };
+    run(false, &opts).expect("the run without the state fits");
+    let err = run(true, &opts).expect_err("the kept proof tables pass the bound");
+    assert!(
+        crate::budget::BudgetFailure::from_anyhow(&err).is_some()
+            || err
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some(),
+        "{err:#}"
+    );
+}
+
+/// The retained charge of a kept state holds the parsed shapes, which grow with the
+/// shapes graph whatever the rules infer.
+#[test]
+fn retained_charge_holds_the_parsed_shapes() {
+    let small = Harness::new(&format!("{TYPES} ex:a a ex:Person ."), fixpoint());
+    let mut big = format!("{TYPES} ex:a a ex:Person .\n");
+    for i in 0..2000 {
+        big.push_str(&format!(
+            "ex:Unused{i} a sh:NodeShape ; sh:targetClass ex:Other{i} ;
+               sh:property [ sh:path ex:p{i} ; sh:minCount 1 ;
+                 sh:message \"a long message that the shapes graph holds for shape {i}\" ] .\n"
+        ));
+    }
+    let big = Harness::new(&big, fixpoint());
+    let (s, b) = (small.kept.as_ref().unwrap(), big.kept.as_ref().unwrap());
+    assert_eq!(s.inferred_len(), b.inferred_len());
+    assert!(
+        b.program.heap_bytes() > 2000 * 200,
+        "{}",
+        b.program.heap_bytes()
+    );
+    assert!(
+        b.heap_bytes() > s.heap_bytes() + 2000 * 200,
+        "{} against {}",
+        b.heap_bytes(),
+        s.heap_bytes()
+    );
+}
+
+/// The deletions of a group that reads what it infers stop at their visit and memory
+/// bounds with the typed reason and the work they did.
+#[test]
+fn deletion_bounds_stop_maintenance() {
+    for (bounds, visits) in [
+        (
+            DeletionBounds {
+                visits: Some(0),
+                held_bytes: None,
+            },
+            true,
+        ),
+        (
+            DeletionBounds {
+                visits: None,
+                held_bytes: Some(0),
+            },
+            false,
+        ),
+    ] {
+        let mut h = Harness::new(
+            &format!("{ANCESTORS} ex:a ex:parent ex:b . ex:b ex:parent ex:c ."),
+            fixpoint(),
+        );
+        h.update("DELETE DATA { ex:a ex:parent ex:b }");
+        let kept = h.kept.take().unwrap();
+        let mut txn = h.store.write();
+        let snap = txn.base().clone();
+        let changes = h.changes(&kept.snap, &snap);
+        let r = maintain_bounded(
+            &mut txn, snap, kept, &h.cfg, &h.graphs, &changes, &h.opts, bounds,
+        )
+        .unwrap();
+        let Err(Fallback(_, Some(reason))) = r else {
+            panic!("the deletion passes its bound");
+        };
+        if visits {
+            assert!(
+                matches!(
+                    reason,
+                    FallbackReason::VisitBoundExceeded {
+                        visited,
+                        limit: 0,
+                        estimated: false
+                    } if visited > 0
+                ),
+                "{reason:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    reason,
+                    FallbackReason::MemoryBoundExceeded { limit_bytes: 0, .. }
+                ),
+                "{reason:?}"
+            );
+        }
+        txn.discard_terms().unwrap();
+    }
+    // the default bounds maintain the same deletion
+    let mut h = Harness::new(
+        &format!("{ANCESTORS} ex:a ex:parent ex:b . ex:b ex:parent ex:c ."),
+        fixpoint(),
+    );
+    assert_eq!(
+        h.step("DELETE DATA { ex:a ex:parent ex:b }"),
+        Ran::Maintained
+    );
 }

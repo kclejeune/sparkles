@@ -2295,3 +2295,105 @@ fn materialized_inference_views_enumerate_their_change() {
         assert_eq!(enumerated(&c.root), 0, "{q} evaluates again");
     }
 }
+
+/// A view that calls a property function over a dataset's materialized inferences is
+/// evaluated again: `list:member` reads every cell of the list, which its pattern does
+/// not name, so a change of a later cell changes the view.
+#[test]
+fn materialized_inference_views_with_property_functions_evaluate_again() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let s = store();
+    upd(
+        &s,
+        &format!(
+            "{PREFIX} PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+             INSERT DATA {{ :head rdf:first :x ; rdf:rest :cell2 .
+                           :cell2 rdf:first :y ; rdf:rest rdf:nil }}"
+        ),
+    )
+    .unwrap();
+    let q = "SELECT ?v WHERE { :head <http://jena.apache.org/ARQ/list#member> ?v }";
+    let mut c = inferred_circuit(&s, q, &inf);
+    assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf), "build");
+    assert_eq!(result(&c).len(), 2);
+    for u in [
+        "DELETE DATA { :cell2 rdf:first :y } ; INSERT DATA { :cell2 rdf:first :z }",
+        "INSERT DATA { GRAPH <urn:x-sparkles:inferred> { :cell2 rdf:first :w } }",
+        "DELETE DATA { :cell2 rdf:first :z }",
+    ] {
+        upd(
+            &s,
+            &format!("{PREFIX} PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> {u}"),
+        )
+        .unwrap();
+        step(&s, &mut c);
+        assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf), "after {u}");
+    }
+    assert_eq!(enumerated(&c.root), 0, "the view evaluates again");
+}
+
+/// Set the join work bound of every enumerable node of `n`.
+fn bound_join_work(n: &mut super::ops::Node, w: u64) {
+    if let super::ops::Op::Recompute(r) = &mut n.op {
+        r.set_max_join_work(w);
+    }
+    for c in n.children_mut() {
+        bound_join_work(c, w);
+    }
+}
+
+/// One inserted triple that joins with many stored ones: the enumeration stops at its
+/// work bound or the circuit's memory bound before it holds the join, and the pass
+/// evaluates the view again or refuses cleanly.
+#[test]
+fn materialized_inference_views_bound_their_join_fan_out() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let fan_out = 3000;
+    let seed = |s: &Store| {
+        let mut body = String::new();
+        for i in 0..fan_out {
+            body.push_str(&format!(":hub :q :z{i} . "));
+        }
+        upd(s, &format!("{PREFIX} INSERT DATA {{ {body} }}")).unwrap();
+    };
+    let q = "SELECT ?x WHERE { ?x :p ?y . ?y :q ?z }";
+
+    // under the work bound the change is enumerated
+    let s = store();
+    seed(&s);
+    let mut c = inferred_circuit(&s, q, &inf);
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :a :p :hub }}")).unwrap();
+    step(&s, &mut c);
+    assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf));
+    assert_eq!(enumerated(&c.root), 1);
+
+    // past the work bound the view is evaluated again, with the same result
+    let s = store();
+    seed(&s);
+    let mut c = inferred_circuit(&s, q, &inf);
+    bound_join_work(&mut c.root, 100);
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :a :p :hub }}")).unwrap();
+    step(&s, &mut c);
+    assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf));
+    assert_eq!(enumerated(&c.root), 0, "the join passed its work bound");
+
+    // past the circuit's memory bound the enumeration gives way before it holds the
+    // join's triples, and the evaluation it falls back to fits or refuses cleanly
+    let s = store();
+    seed(&s);
+    let mut c = inferred_circuit(&s, q, &inf);
+    c.max_memory_bytes = Some(64 << 10);
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :a :p :hub }}")).unwrap();
+    let d = DeltaSet::read(&s, c.applied, &Control::none());
+    match c.advance(&d, &Control::none()) {
+        Ok(a) => {
+            assert!(!matches!(a, Advance::Reset(_)));
+            assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf));
+        }
+        Err(e) => assert!(
+            matches!(e, sparkles_core::error::Error::BudgetExceeded(_)),
+            "{e}"
+        ),
+    }
+    assert_eq!(enumerated(&c.root), 0, "the join passed the memory bound");
+}

@@ -473,6 +473,14 @@ pub(crate) struct TakenShacl {
 }
 
 impl TakenShacl {
+    /// The state, unchanged, for the checks a run makes before it changes a state.
+    pub(crate) fn kept(&self) -> &crate::shacl_af::Kept {
+        match &self.entry.state {
+            ShaclState::Kept(k) => k,
+            ShaclState::Blocked(_) => unreachable!("a blocked state is never taken"),
+        }
+    }
+
     /// The state, for a run that changes it: its retained charge is released, and the run
     /// charges it while it runs.
     pub(crate) fn into_kept(self) -> crate::shacl_af::Kept {
@@ -578,7 +586,11 @@ pub(crate) fn keep_shacl(
             cache.clear();
             let retained = Budget::retained(None, cache.retained_parent());
             match Held::try_new_exact(&retained, k.heap_bytes()) {
-                Ok(h) => Some(h),
+                Ok(h) => {
+                    // the cache's charge takes over from the run's
+                    drop(k.held.take());
+                    Some(h)
+                }
                 Err(e) => {
                     tracing::warn!("the kept shacl-af state did not fit the retained budget: {e}");
                     return false;

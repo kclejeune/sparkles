@@ -1017,8 +1017,18 @@ of Phases 2 and 3 is not built, and [ROADMAP](../ROADMAP.md) item 17 tracks it a
   The footprint is that of the query rewritten over stored triples for the current
   schema. A change of `rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain` or
   `rdfs:range` in the schema's graph touches every such circuit, and a change in the
-  inferred graph counts as a change of the default graph. Item 221 tracks maintaining
-  these views incrementally.
+  inferred graph counts as a change of the default graph. With materialized inferences
+  and no RDFS on read, a whole query that is a basic graph pattern, projected or not,
+  without a dataset clause or a property-function call is not evaluated again. Its node
+  finds the triples of the merged default graph whose presence the commit changed,
+  joins each at each triple pattern with the merge after the change for the patterns
+  before it and before the change for those after it, and applies that exact change to
+  its kept rows. The joins charge their scratch to the view's budget as it grows. A
+  view restricted by access, a union default graph, a rewritten store, a change of more
+  triples than the larger of 4,096 and the node's kept rows, and joins that would visit
+  more than the larger of 2^20 triples and 16 per kept row or pass the view's memory
+  bound evaluate the query again. Item 221 tracks maintaining the other views
+  incrementally.
 - Turning RDFS on read or the materialized inferences on or off compiles every circuit
   again for the new setting and evaluates it on the next round. Views stay attached, and
   live queries receive the difference as a diff or a `reset`. A live query resumed at or
