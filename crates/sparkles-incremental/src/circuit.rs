@@ -9,6 +9,7 @@ use super::ops::{Node, Op, PlanNode};
 use super::pass::{Pass, PassStats, Vis};
 use super::persist::{Reader, Writer};
 use super::prov::{self, AChanges, AnnMap, Annotation, FactCache, FactKey, Provenance};
+use super::published::{self, OrderedPlan, OrderedPlanner, SlotIndex, SlotPlan};
 use super::terms::Terms;
 use super::zset::{Changes, Row, ZSet};
 use oxrdf::Term;
@@ -18,7 +19,9 @@ use sparkles_core::access::GraphAccess;
 use sparkles_core::error::{Error, Result};
 use sparkles_core::id::Id;
 use sparkles_core::sparql::pool::QueryPool;
-use sparkles_core::sparql::viewsvc::{PublishedBytes, ViewPatterns, ViewTable, ViewVersion};
+use sparkles_core::sparql::viewsvc::{
+    PublishedBytes, VIEW_PAGE_ROWS, ViewPage, ViewPatterns, ViewTable, ViewVersion,
+};
 use sparkles_core::store::{ChangesOptions, Snapshot, Store};
 use sparkles_core::task::Control;
 use std::borrow::Cow;
@@ -318,6 +321,9 @@ pub struct Circuit {
     /// result so streaming cursors read without holding the circuit's lock.
     pub(crate) version: Option<Arc<ViewVersion>>,
     pub(crate) version_pool: Option<Arc<AtomicU64>>,
+    /// where each row of an unordered version's table stands, so that a pass copies
+    /// only the pages its changes touch
+    pub(crate) slots: Option<SlotIndex>,
     /// the annotation the circuit keeps besides the weights (spec F13 §5)
     prov: Provenance,
     /// the annotations of the result's rows
@@ -342,6 +348,16 @@ pub struct Circuit {
     /// pass scratch, and nested SPARQL evaluation. Declared last so all payloads drop
     /// strictly before parent credit returns.
     budget: ViewBudget,
+}
+
+/// How the next published table is made.
+enum TablePlan<'a> {
+    /// every row copied into new pages
+    Fresh { rows: usize },
+    /// an unordered table's changed places, sharing the other pages
+    Slots(SlotPlan<'a>),
+    /// an ordered table's pages, reusing those the order kept
+    Ordered(OrderedPlan),
 }
 
 type LiveDiffRows = (
@@ -544,6 +560,7 @@ impl Circuit {
             keep_result: true,
             version: None,
             version_pool: None,
+            slots: None,
             prov: Provenance::None,
             ann: AnnMap::default(),
             facts: FactCache::default(),
@@ -632,6 +649,7 @@ impl Circuit {
         self.schema_resolved = None;
         self.snap = None;
         self.version = None;
+        self.slots = None;
         self.budget.clear_state();
     }
 
@@ -954,37 +972,112 @@ impl Circuit {
             + self.version_bytes()
             + prov::map_bytes(&self.ann, self.root.schema.len())
             + self.facts.bytes()
+            + self.slots.as_ref().map_or(0, SlotIndex::bytes)
     }
 
+    /// The rows the next published table holds: the window's runs when the query
+    /// orders its result, or else the result's rows of positive weight.
     fn version_row_count(&self) -> usize {
         if let Some((w, _)) = self.root.result_window()
             && w.positions
         {
             w.row_count()
         } else {
-            self.result.len()
+            self.result.iter().filter(|&(_, w)| w > 0).count()
         }
     }
 
-    /// Projected new allocation bytes needed to publish a [`ViewVersion`] (matching
-    /// [`Self::version_bytes`] for newly allocated pieces), paired with the row count.
-    fn projected_version_alloc_bytes(&self, reuse_terms: bool) -> Result<(usize, u64)> {
+    /// Visit the rows the published table holds, in window order when the query orders
+    /// its result.
+    fn for_each_published_row(&self, f: &mut dyn FnMut(&[Id], i64)) {
+        if let Some((w, cols)) = self.root.result_window()
+            && w.positions
+        {
+            let mut buf = Vec::with_capacity(cols.map_or(0, <[_]>::len));
+            let _ = w.for_each_row(
+                |r, n| -> std::result::Result<(), std::convert::Infallible> {
+                    if n > 0 {
+                        match cols {
+                            None => f(r, n),
+                            Some(cols) => {
+                                buf.clear();
+                                buf.extend(cols.iter().map(|c| c.map_or(Id::UNDEF, |i| r[i])));
+                                f(&buf, n);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            return;
+        }
+        for (r, w) in self.result.iter() {
+            if w > 0 {
+                f(r, w);
+            }
+        }
+    }
+
+    /// Choose how the next table is made. A pass's `changes` let it copy only the pages
+    /// they touch of the current version's table. Without them, or when the changes
+    /// reach a large share of the rows, every row goes to new pages. The plan's scratch
+    /// is charged to `scratch`.
+    fn plan_table<'a>(
+        &self,
+        changes: Option<&'a Changes>,
+        scratch: &mut super::budget::ScratchLease,
+    ) -> Result<TablePlan<'a>> {
+        let fresh = |this: &Self| TablePlan::Fresh {
+            rows: this.version_row_count(),
+        };
+        let (Some(changes), Some(prev)) = (changes, self.version.as_ref()) else {
+            return Ok(fresh(self));
+        };
+        let old = &prev.table;
+        if self.ordered() {
+            scratch.try_reserve(published::ordered_plan_scratch(old.pages().len()))?;
+            let mut planner = OrderedPlanner::new(old);
+            self.for_each_published_row(&mut |ids, n| planner.push(ids, n));
+            return Ok(TablePlan::Ordered(planner.finish(old)));
+        }
+        let Some(index) = self.slots.as_ref() else {
+            return Ok(fresh(self));
+        };
+        if changes.len() > (old.len() / 4).max(VIEW_PAGE_ROWS) {
+            return Ok(fresh(self));
+        }
+        scratch.try_reserve(published::slot_plan_scratch(changes.len()))?;
+        Ok(match SlotPlan::new(old, index, changes, &self.result) {
+            Some(plan) => TablePlan::Slots(plan),
+            None => fresh(self),
+        })
+    }
+
+    /// Projected new allocation bytes needed to publish a [`ViewVersion`] by `plan`
+    /// (matching [`Self::version_bytes`] for newly allocated pieces, and the slot index's
+    /// growth).
+    fn projected_version_alloc_bytes(
+        &self,
+        reuse_terms: bool,
+        plan: &TablePlan<'_>,
+    ) -> Result<u64> {
         let overflow = || super::budget::budget_error(sparkles_budget::ParentRefused::Overflow);
-        let row_count = self.version_row_count();
         let width = self.root.schema.len();
-        let rows_u64 = u64::try_from(row_count).map_err(|_| overflow())?;
         let width_u64 = u64::try_from(width).map_err(|_| overflow())?;
-        let ids_bytes = rows_u64
-            .checked_mul(width_u64)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<Id>() as u64))
-            .ok_or_else(overflow)?;
-        let weights_bytes = rows_u64
-            .checked_mul(std::mem::size_of::<i64>() as u64)
-            .ok_or_else(overflow)?;
-        let table_bytes = (std::mem::size_of::<ViewTable>() as u64)
-            .checked_add(ids_bytes)
-            .and_then(|n| n.checked_add(weights_bytes))
-            .ok_or_else(overflow)?;
+        let (table_bytes, index_bytes) = match plan {
+            TablePlan::Fresh { rows } => {
+                let pages = published::uniform_pages_bytes(width, *rows)?;
+                let spine = ViewTable::spine_bytes_for(published::uniform_page_count(*rows), false);
+                let index = if self.ordered() || !SlotIndex::worth(*rows) {
+                    0
+                } else {
+                    SlotIndex::bytes_for(*rows)
+                };
+                (pages.checked_add(spine).ok_or_else(overflow)?, index)
+            }
+            TablePlan::Slots(plan) => (plan.alloc_bytes()?, plan.index_alloc_bytes()),
+            TablePlan::Ordered(plan) => (plan.alloc_bytes()?, 0),
+        };
         let has_pool = self.version_pool.is_some();
         let table_total = if has_pool {
             table_bytes.checked_add(16).ok_or_else(overflow)?
@@ -1024,74 +1117,31 @@ impl Circuit {
         } else {
             (std::mem::size_of::<ViewVersion>() + 64) as u64
         };
-        let total = version_hdr
+        version_hdr
             .checked_add(cols_bytes)
             .and_then(|n| n.checked_add(terms_bytes))
             .and_then(|n| n.checked_add(table_total))
-            .ok_or_else(overflow)?;
-        Ok((row_count, total))
-    }
-
-    /// Build a flat immutable [`ViewTable`] from the current result (in window order when
-    /// the query orders it) without materializing temporary window rows.
-    fn build_view_table(&self, row_count: usize) -> ViewTable {
-        let width = self.root.schema.len();
-        let mut ids = Vec::with_capacity(row_count * width);
-        let mut weights = Vec::with_capacity(row_count);
-        let mut total_rows = 0u64;
-        if let Some((w, cols)) = self.root.result_window()
-            && w.positions
-        {
-            let _ = w.for_each_row(
-                |r, n| -> std::result::Result<(), std::convert::Infallible> {
-                    if n > 0 {
-                        match cols {
-                            None => ids.extend_from_slice(r),
-                            Some(cols) => {
-                                ids.extend(cols.iter().map(|c| c.map_or(Id::UNDEF, |i| r[i])));
-                            }
-                        }
-                        weights.push(n);
-                        total_rows = total_rows.saturating_add(n as u64);
-                    }
-                    Ok(())
-                },
-            );
-            return ViewTable {
-                width,
-                ids,
-                weights,
-                total_rows,
-                published: None,
-            };
-        }
-        for (r, w) in self.result.iter() {
-            if w > 0 {
-                ids.extend_from_slice(r);
-                weights.push(w);
-                total_rows = total_rows.saturating_add(w as u64);
-            }
-        }
-        ViewTable {
-            width,
-            ids,
-            weights,
-            total_rows,
-            published: None,
-        }
+            .and_then(|n| n.checked_add(index_bytes))
+            .ok_or_else(overflow)
     }
 
     fn publish_fresh_version_budgeted(&mut self) -> Result<()> {
-        self.publish_version_budgeted(false)
+        self.publish_version_budgeted(false, None)
     }
 
-    fn publish_updated_version_budgeted(&mut self, remapped: bool) -> Result<()> {
-        self.publish_version_budgeted(!remapped)
+    fn publish_updated_version_budgeted(&mut self, remapped: bool, out: &Changes) -> Result<()> {
+        // A remap moved the state to other ids, so every row is published again.
+        self.publish_version_budgeted(!remapped, (!remapped).then_some(out))
     }
 
-    fn publish_version_budgeted(&mut self, reuse_terms: bool) -> Result<()> {
+    fn publish_version_budgeted(
+        &mut self,
+        reuse_terms: bool,
+        changes: Option<&Changes>,
+    ) -> Result<()> {
         if !self.keep_result || self.snap.is_none() {
             self.version = None;
+            self.slots = None;
             self.publication_installed();
             return Ok(());
         }
@@ -1099,20 +1149,25 @@ impl Circuit {
         {
             self.version_publish_attempts += 1;
         }
-        let (row_count, alloc_bytes) = self.projected_version_alloc_bytes(reuse_terms)?;
+        let mut scratch = self.budget.scratch_lease();
+        let plan = self.plan_table(changes, &mut scratch)?;
+        let alloc_bytes = self.projected_version_alloc_bytes(reuse_terms, &plan)?;
         let target = self
             .accounted_bytes()
             .checked_add(alloc_bytes)
             .ok_or_else(|| super::budget::budget_error(sparkles_budget::ParentRefused::Overflow))?;
         self.budget.try_reserve_pass_to_cover(target)?;
-        self.publish_version_with_rows(reuse_terms, row_count);
+        self.publish_version_with_plan(reuse_terms, plan);
+        drop(scratch);
         self.publication_installed();
         Ok(())
     }
 
-    fn publish_version_with_rows(&mut self, reuse_terms: bool, row_count: usize) {
+    /// Make and install the next version by `plan`, whose bytes are admitted.
+    fn publish_version_with_plan(&mut self, reuse_terms: bool, plan: TablePlan<'_>) {
         let Some(snap) = self.snap.clone().filter(|_| self.keep_result) else {
             self.version = None;
+            self.slots = None;
             return;
         };
         #[cfg(test)]
@@ -1152,18 +1207,56 @@ impl Circuit {
                 Arc::new(terms)
             }
         };
-        let mut table = self.build_view_table(row_count);
-        table.published = pool.map(|p| {
-            let bytes = table.retained_bytes() + 16;
-            PublishedBytes::new(p, bytes, credit(bytes))
-        });
+        // Each new page carries its own charge, so a page that later versions share
+        // returns its bytes only when the last version holding it drops.
+        let seal = |mut page: ViewPage| {
+            page.published = pool.map(|p| {
+                let bytes = page.retained_bytes();
+                PublishedBytes::new(p, bytes, credit(bytes))
+            });
+            Arc::new(page)
+        };
+        let share = |mut table: ViewTable| {
+            table.published = pool.map(|p| {
+                let bytes = table.spine_bytes() + 16;
+                PublishedBytes::new(p, bytes, credit(bytes))
+            });
+            Arc::new(table)
+        };
+        let width = self.root.schema.len();
+        let (table, slots) = match plan {
+            TablePlan::Fresh { rows } => {
+                let table = share(published::fresh_table(
+                    width,
+                    rows,
+                    |f| self.for_each_published_row(f),
+                    seal,
+                ));
+                let slots = if self.ordered() || !SlotIndex::worth(rows) {
+                    None
+                } else {
+                    SlotIndex::build(&table)
+                };
+                (table, slots)
+            }
+            TablePlan::Slots(plan) => {
+                let mut slots = self.slots.take();
+                let table = plan.apply(&mut slots, seal, share);
+                (table, slots)
+            }
+            TablePlan::Ordered(plan) => {
+                let table = share(plan.apply(|f| self.for_each_published_row(f), seal));
+                (table, None)
+            }
+        };
         let published = self.version_charge();
+        self.slots = slots;
         self.version = Some(Arc::new(ViewVersion {
             columns,
             commit: self.applied,
             snap,
             terms,
-            table: Arc::new(table),
+            table,
             evaluated_under: None,
             published,
             published_columns,
@@ -1190,6 +1283,7 @@ impl Circuit {
         }
         self.version_pool = None;
         self.version = None;
+        self.slots = None;
         self.publication_installed();
         self.budget.abort_pass(self.accounted_bytes());
         Ok(())
@@ -1205,19 +1299,23 @@ impl Circuit {
         let old_pool = self.version_pool.replace(pool);
         let old_bytes = self.version_bytes();
         let old_version = self.version.take();
+        let old_slots = self.slots.take();
         self.publication_installed();
         let publish = (|| {
             if self.snap.is_none() {
                 return Ok(());
             }
-            let (rows, bytes) = self.projected_version_alloc_bytes(false)?;
+            let plan = TablePlan::Fresh {
+                rows: self.version_row_count(),
+            };
+            let bytes = self.projected_version_alloc_bytes(false, &plan)?;
             let old_live_bytes = if old_pool.is_none() { old_bytes } else { 0 };
             let target = self
                 .accounted_bytes()
                 .saturating_add(old_live_bytes)
                 .saturating_add(bytes);
             self.budget.try_reserve_pass_to_cover(target).map(|()| {
-                self.publish_version_with_rows(false, rows);
+                self.publish_version_with_plan(false, plan);
                 self.publication_installed();
             })
         })();
@@ -1227,11 +1325,13 @@ impl Circuit {
         if let Err(error) = committed {
             self.version_pool = old_pool;
             self.version = old_version;
+            self.slots = old_slots;
             self.publication_installed();
             self.budget.abort_pass(self.accounted_bytes());
             return Err(error);
         }
         drop(old_version);
+        drop(old_slots);
         Ok(())
     }
 
@@ -1548,6 +1648,7 @@ impl Circuit {
         self.ann = AnnMap::default();
         self.facts.clear();
         self.version = None;
+        self.slots = None;
         self.publication_installed();
         // the schema may have changed in changes no pass saw
         self.resolved = None;
@@ -1763,6 +1864,7 @@ impl Circuit {
         self.ann = AnnMap::default();
         self.facts.clear();
         self.version = None;
+        self.slots = None;
         self.publication_installed();
         self.budget.shrink_state_to(0);
         let budget_handle = self.budget.handle();
@@ -1969,6 +2071,9 @@ impl Circuit {
             }
         };
         if let Err(e) = self.apply_result_budgeted(&out) {
+            // the result may hold part of the changes, so the next version is made again
+            // from every row
+            self.slots = None;
             drop(ann);
             drop(out);
             drop(out_lease);
@@ -1998,7 +2103,7 @@ impl Circuit {
         let published = if out.is_empty() && !remapped && (!self.ordered() || self.window_still()) {
             self.bump_version_budgeted(commit, snap)
         } else {
-            self.publish_updated_version_budgeted(remapped)
+            self.publish_updated_version_budgeted(remapped, &out)
         };
         if let Err(e) = published {
             self.applied = prev_applied;
@@ -2500,3 +2605,7 @@ fn circuit_test_hook(phase: CircuitTestPhase) {
 #[cfg(test)]
 #[path = "circuit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "published_tests.rs"]
+mod published_tests;

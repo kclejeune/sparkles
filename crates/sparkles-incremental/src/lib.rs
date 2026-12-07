@@ -26,6 +26,7 @@ pub mod live;
 pub mod ops;
 pub mod pass;
 pub mod prov;
+pub(crate) mod published;
 pub mod runtime;
 
 #[cfg(test)]

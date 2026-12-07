@@ -122,19 +122,51 @@ impl Drop for PublishedBytes {
     }
 }
 
-/// Flat row ids and multiplicities of one immutable view version.
+/// The most rows one page of a published [`ViewTable`] holds.
+pub const VIEW_PAGE_ROWS: usize = 1024;
+
+/// The bytes an `Arc` adds in front of its value (strong and weak counts).
+const ARC_HEADER: usize = 16;
+
+/// A page of an immutable view table: the ids and multiplicities of up to
+/// [`VIEW_PAGE_ROWS`] consecutive rows. Versions share unchanged pages through `Arc`,
+/// so a page's charge returns only when the last version that holds it drops.
 #[derive(Debug, Default)]
-pub struct ViewTable {
-    pub width: usize,
-    pub ids: Vec<Id>,
-    pub weights: Vec<i64>,
-    /// Sum of positive weights across all rows.
-    pub total_rows: u64,
+pub struct ViewPage {
+    ids: Box<[Id]>,
+    weights: Box<[i64]>,
+    /// Sum of the page's positive weights, saturating.
+    total_rows: u64,
     #[doc(hidden)]
     pub published: Option<PublishedBytes>,
 }
 
-impl ViewTable {
+/// The rows of a [`ViewPage`] while they are written.
+#[derive(Debug, Default)]
+pub struct ViewPageBuilder {
+    ids: Vec<Id>,
+    weights: Vec<i64>,
+    total_rows: u64,
+}
+
+impl ViewPageBuilder {
+    /// An empty page with room for exactly `rows` rows of `width` ids.
+    pub fn with_capacity(width: usize, rows: usize) -> Self {
+        Self {
+            ids: Vec::with_capacity(rows * width),
+            weights: Vec::with_capacity(rows),
+            total_rows: 0,
+        }
+    }
+
+    pub fn push(&mut self, ids: &[Id], weight: i64) {
+        self.ids.extend_from_slice(ids);
+        self.weights.push(weight);
+        if weight > 0 {
+            self.total_rows = self.total_rows.saturating_add(weight as u64);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.weights.len()
     }
@@ -143,15 +175,209 @@ impl ViewTable {
         self.weights.is_empty()
     }
 
-    pub fn row(&self, index: usize) -> (&[Id], i64) {
-        let start = index * self.width;
-        (&self.ids[start..start + self.width], self.weights[index])
+    /// The finished page. A builder filled to its capacity keeps its allocations.
+    pub fn finish(self) -> ViewPage {
+        ViewPage {
+            ids: self.ids.into_boxed_slice(),
+            weights: self.weights.into_boxed_slice(),
+            total_rows: self.total_rows,
+            published: None,
+        }
+    }
+}
+
+impl ViewPage {
+    pub fn len(&self) -> usize {
+        self.weights.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.weights.is_empty()
+    }
+
+    /// The ids and multiplicity of row `index` of the page, `width` ids wide.
+    pub fn row(&self, width: usize, index: usize) -> (&[Id], i64) {
+        let start = index * width;
+        (&self.ids[start..start + width], self.weights[index])
+    }
+
+    /// The bytes a page of `rows` rows of `width` ids retains once shared, including
+    /// its `Arc` header.
+    pub fn bytes_for(width: usize, rows: usize) -> u64 {
+        (ARC_HEADER
+            + std::mem::size_of::<Self>()
+            + rows * width * std::mem::size_of::<Id>()
+            + rows * std::mem::size_of::<i64>()) as u64
+    }
+
+    /// The bytes the shared page retains, including its `Arc` header.
     pub fn retained_bytes(&self) -> u64 {
+        (ARC_HEADER
+            + std::mem::size_of::<Self>()
+            + std::mem::size_of_val::<[Id]>(&self.ids)
+            + std::mem::size_of_val::<[i64]>(&self.weights)) as u64
+    }
+
+    fn published_bytes(&self) -> u64 {
+        self.published.as_ref().map_or(0, PublishedBytes::bytes)
+    }
+}
+
+/// The row ids and multiplicities of one immutable view version, as a sequence of
+/// shared pages. A version made from another copies only the pages a change touches and
+/// shares the rest, so a small change to a large view copies a bounded number of rows
+/// and the page list.
+#[derive(Debug, Default)]
+pub struct ViewTable {
+    pub width: usize,
+    pages: Vec<Arc<ViewPage>>,
+    /// The first row of each page when some page other than the last holds fewer than
+    /// [`VIEW_PAGE_ROWS`] rows, and empty when every page is full except the last.
+    starts: Box<[usize]>,
+    len: usize,
+    /// Sum of positive weights across all rows.
+    pub total_rows: u64,
+    /// Bytes the pages retain, summed when the table is made.
+    page_bytes: u64,
+    /// Charges of the pages, summed when the table is made.
+    page_published: u64,
+    /// The charge of the table itself and its page list. Each page carries its own.
+    #[doc(hidden)]
+    pub published: Option<PublishedBytes>,
+}
+
+impl ViewTable {
+    /// A table of `width` ids per row over `pages`, which are non-empty. The page list
+    /// keeps its capacity, so a caller that sized it exactly has the bytes of
+    /// [`Self::spine_bytes_for`].
+    pub fn from_pages(width: usize, pages: Vec<Arc<ViewPage>>) -> Self {
+        let mut len = 0usize;
+        let mut total_rows = 0u64;
+        let mut page_bytes = 0u64;
+        let mut page_published = 0u64;
+        let mut uniform = true;
+        let last = pages.len().saturating_sub(1);
+        for (i, page) in pages.iter().enumerate() {
+            debug_assert!(!page.is_empty(), "a view table page is never empty");
+            if i < last && page.len() != VIEW_PAGE_ROWS {
+                uniform = false;
+            }
+            len += page.len();
+            total_rows = total_rows.saturating_add(page.total_rows);
+            page_bytes = page_bytes.saturating_add(page.retained_bytes());
+            page_published = page_published.saturating_add(page.published_bytes());
+        }
+        let starts = if uniform {
+            Box::default()
+        } else {
+            let mut at = 0usize;
+            pages
+                .iter()
+                .map(|page| {
+                    let start = at;
+                    at += page.len();
+                    start
+                })
+                .collect()
+        };
+        Self {
+            width,
+            pages,
+            starts,
+            len,
+            total_rows,
+            page_bytes,
+            page_published,
+            published: None,
+        }
+    }
+
+    /// Whether a table over pages of these lengths keeps the first row of each page.
+    pub fn needs_starts(page_lens: impl IntoIterator<Item = usize>) -> bool {
+        let mut lens = page_lens.into_iter().peekable();
+        while let Some(len) = lens.next() {
+            if lens.peek().is_some() && len != VIEW_PAGE_ROWS {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The bytes of a table's own allocation and its page lists for `pages` pages, the
+    /// pages themselves excluded.
+    pub fn spine_bytes_for(pages: usize, starts: bool) -> u64 {
         (std::mem::size_of::<Self>()
-            + self.ids.capacity() * std::mem::size_of::<Id>()
-            + self.weights.capacity() * std::mem::size_of::<i64>()) as u64
+            + pages * std::mem::size_of::<Arc<ViewPage>>()
+            + if starts {
+                pages * std::mem::size_of::<usize>()
+            } else {
+                0
+            }) as u64
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn pages(&self) -> &[Arc<ViewPage>] {
+        &self.pages
+    }
+
+    /// The first row of page `page`.
+    pub fn page_start(&self, page: usize) -> usize {
+        if self.starts.is_empty() {
+            page * VIEW_PAGE_ROWS
+        } else {
+            self.starts[page]
+        }
+    }
+
+    /// The page holding row `index` and the row's place in it.
+    pub fn locate(&self, index: usize) -> (usize, usize) {
+        if self.starts.is_empty() {
+            (index / VIEW_PAGE_ROWS, index % VIEW_PAGE_ROWS)
+        } else {
+            let page = self.starts.partition_point(|&s| s <= index) - 1;
+            (page, index - self.starts[page])
+        }
+    }
+
+    pub fn row(&self, index: usize) -> (&[Id], i64) {
+        assert!(index < self.len, "view table row {index} out of bounds");
+        let (page, at) = self.locate(index);
+        self.pages[page].row(self.width, at)
+    }
+
+    /// The rows in order with their multiplicities.
+    pub fn iter(&self) -> impl Iterator<Item = (&[Id], i64)> + '_ {
+        let width = self.width;
+        self.pages
+            .iter()
+            .flat_map(move |page| (0..page.len()).map(move |i| page.row(width, i)))
+    }
+
+    /// Bytes of the table's own allocation and page lists, the pages excluded.
+    pub fn spine_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>()
+            + self.pages.capacity() * std::mem::size_of::<Arc<ViewPage>>()
+            + std::mem::size_of_val::<[usize]>(&self.starts)) as u64
+    }
+
+    /// Bytes the table retains with every page, shared pages included.
+    pub fn retained_bytes(&self) -> u64 {
+        self.spine_bytes().saturating_add(self.page_bytes)
+    }
+
+    /// The charges of the table and of every page it holds, shared pages included.
+    pub fn published_bytes(&self) -> u64 {
+        self.published
+            .as_ref()
+            .map_or(0, PublishedBytes::bytes)
+            .saturating_add(self.page_published)
     }
 }
 
@@ -191,11 +417,7 @@ impl ViewVersion {
                 .published_columns
                 .as_deref()
                 .map_or(0, PublishedBytes::bytes)
-            + self
-                .table
-                .published
-                .as_ref()
-                .map_or(0, PublishedBytes::bytes)
+            + self.table.published_bytes()
             + self.terms.published_bytes()
     }
 
@@ -203,8 +425,7 @@ impl ViewVersion {
     /// path admits its own decoded copy separately from this shared version.
     pub fn to_view_rows(&self) -> ViewRows {
         let mut rows = Vec::with_capacity(self.table.len());
-        for i in 0..self.table.len() {
-            let (ids, w) = self.table.row(i);
+        for (ids, w) in self.table.iter() {
             let terms = ids
                 .iter()
                 .map(|&id| self.terms.term(&self.snap, id))

@@ -1,0 +1,620 @@
+//! Paged publication of a circuit's result (spec F13 §3.3).
+//!
+//! A published [`ViewTable`] is a list of shared [`ViewPage`]s. A pass that changes a
+//! few rows makes the next version from the current one by copying only the pages the
+//! change touches and sharing the others, so the cost of publishing a small change to a
+//! large view is the touched pages and the page list, not every row.
+//!
+//! An unordered result keeps a [`SlotIndex`] from each published row to its place. A
+//! changed weight rewrites the row's page, a new row fills the place of a removed row or
+//! goes after the last one, and a removed row that no new row replaces takes the last row
+//! in its place. Every page except the last then stays full.
+//!
+//! An ordered result has no index, since an entering row moves every row after it. Its
+//! next table is planned by reading the window in order against the current pages and
+//! reusing each page whose rows recur unchanged and in sequence, so a change in the middle
+//! of the window copies the pages around it and shares the pages before and after it.
+//! Pages of such a table hold up to [`VIEW_PAGE_ROWS`] rows each.
+//!
+//! Every plan computes the bytes it will allocate before it allocates them, so that the
+//! circuit admits the new pages first and a refusal leaves the published version, the
+//! index and the result as they were.
+
+use super::zset::{Changes, ZSet};
+use hashbrown::HashTable;
+use rustc_hash::{FxBuildHasher, FxHashMap};
+use sparkles_budget::sizes::{table_bytes_for, table_capacity};
+use sparkles_core::error::Result;
+use sparkles_core::id::Id;
+use sparkles_core::sparql::viewsvc::{VIEW_PAGE_ROWS, ViewPage, ViewPageBuilder, ViewTable};
+use std::hash::BuildHasher;
+use std::sync::{Arc, Weak};
+
+fn hash_row(ids: &[Id]) -> u64 {
+    FxBuildHasher.hash_one(ids)
+}
+
+fn hash_weighted(row: (&[Id], i64)) -> u64 {
+    FxBuildHasher.hash_one(row)
+}
+
+/// The pages a table of `rows` rows splits into when every page but the last is full.
+pub(crate) fn uniform_page_count(rows: usize) -> usize {
+    rows.div_ceil(VIEW_PAGE_ROWS)
+}
+
+/// The length of page `page` of a table of `rows` rows whose pages are full but the last.
+fn uniform_page_len(rows: usize, page: usize) -> usize {
+    (rows - page * VIEW_PAGE_ROWS).min(VIEW_PAGE_ROWS)
+}
+
+/// The bytes the pages of a fresh table of `rows` rows retain.
+pub(crate) fn uniform_pages_bytes(width: usize, rows: usize) -> Result<u64> {
+    let pages = uniform_page_count(rows);
+    if pages == 0 {
+        return Ok(0);
+    }
+    let full = u64::try_from(pages - 1).map_err(|_| overflow())?;
+    full.checked_mul(ViewPage::bytes_for(width, VIEW_PAGE_ROWS))
+        .and_then(|b| {
+            b.checked_add(ViewPage::bytes_for(
+                width,
+                uniform_page_len(rows, pages - 1),
+            ))
+        })
+        .ok_or_else(overflow)
+}
+
+fn overflow() -> sparkles_core::error::Error {
+    super::budget::budget_error(sparkles_budget::ParentRefused::Overflow)
+}
+
+/// Split `rows` rows into `ceil(rows / VIEW_PAGE_ROWS)` pages of nearly equal length.
+fn balanced(rows: usize, out: &mut Vec<usize>) {
+    let pages = uniform_page_count(rows);
+    for i in 0..pages {
+        out.push(rows / pages + usize::from(i < rows % pages));
+    }
+}
+
+/// Where each row of an unordered published table stands. The index belongs to one
+/// table and is valid only while that table is the circuit's published one.
+pub(crate) struct SlotIndex {
+    table: Weak<ViewTable>,
+    slots: HashTable<u32>,
+}
+
+impl SlotIndex {
+    /// The bytes an index of `rows` rows allocates when built for them.
+    pub(crate) fn bytes_for(rows: usize) -> u64 {
+        if rows == 0 {
+            0
+        } else {
+            table_bytes_for::<u32>(table_capacity(rows)) as u64
+        }
+    }
+
+    /// Whether a fresh table of `rows` rows keeps an index. A table of one page is
+    /// published again whole at little cost, so it saves the index's memory, and places
+    /// must fit in `u32`.
+    pub(crate) fn worth(rows: usize) -> bool {
+        rows > VIEW_PAGE_ROWS && u32::try_from(rows).is_ok()
+    }
+
+    /// An index of every row of `table`, or `None` when its places do not fit in `u32`.
+    pub(crate) fn build(table: &Arc<ViewTable>) -> Option<SlotIndex> {
+        u32::try_from(table.len()).ok()?;
+        let mut slots = if table.is_empty() {
+            HashTable::new()
+        } else {
+            HashTable::with_capacity(table.len())
+        };
+        for (slot, (ids, _)) in table.iter().enumerate() {
+            slots.insert_unique(hash_row(ids), slot as u32, |&s| {
+                hash_row(table.row(s as usize).0)
+            });
+        }
+        Some(SlotIndex {
+            table: Arc::downgrade(table),
+            slots,
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.slots.allocation_size() as u64
+    }
+
+    /// Whether the index describes `table`.
+    pub(crate) fn describes(&self, table: &Arc<ViewTable>) -> bool {
+        std::ptr::eq(self.table.as_ptr(), Arc::as_ptr(table))
+    }
+
+    pub(crate) fn find(&self, table: &ViewTable, ids: &[Id]) -> Option<u32> {
+        self.slots
+            .find(hash_row(ids), |&s| table.row(s as usize).0 == ids)
+            .copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+/// What a place of the next unordered table holds.
+#[derive(Clone, Copy)]
+enum Src<'a> {
+    /// the row at this place of the current table, with its weight
+    Old(u32, i64),
+    /// a row the current table lacks
+    New(&'a [Id], i64),
+}
+
+/// The changes an unordered table takes from one pass, with the pages they copy.
+pub(crate) struct SlotPlan<'a> {
+    old: Arc<ViewTable>,
+    len: usize,
+    /// changed places, ascending
+    assign: Vec<(u32, Src<'a>)>,
+    /// pages of the next table to copy, ascending
+    touched: Vec<usize>,
+    /// places of rows that leave
+    deleted: Vec<u32>,
+    /// rows that move, from and to
+    moved: Vec<(u32, u32)>,
+    /// whether the index grows by building it again with room for the next table
+    rebuild_index: bool,
+}
+
+/// The scratch bytes a plan for `changes` changes uses at most.
+pub(crate) fn slot_plan_scratch(changes: usize) -> u64 {
+    // the rows found in the table, those whose weight changes, and the new rows
+    let maps = 2 * table_bytes_for::<(u32, i64)>(table_capacity(changes))
+        + table_bytes_for::<(&[Id], i64)>(table_capacity(changes));
+    let vecs = changes
+        * (std::mem::size_of::<(u32, Src<'_>)>()
+            + std::mem::size_of::<(&[Id], i64)>()
+            + std::mem::size_of::<usize>()
+            + 3 * std::mem::size_of::<u32>()
+            + std::mem::size_of::<(u32, u32)>())
+        + std::mem::size_of::<usize>();
+    (maps + vecs) as u64
+}
+
+impl<'a> SlotPlan<'a> {
+    /// Plan the next table from `old` and the pass's `changes` to `result`, which already
+    /// holds the changes. `index` describes `old`.
+    pub(crate) fn new(
+        old: &Arc<ViewTable>,
+        index: &SlotIndex,
+        changes: &'a Changes,
+        result: &ZSet,
+    ) -> Option<SlotPlan<'a>> {
+        if ViewTable::needs_starts(old.pages().iter().map(|p| p.len())) || !index.describes(old) {
+            return None;
+        }
+        let n = old.len();
+        let mut existing: FxHashMap<u32, i64> =
+            FxHashMap::with_capacity_and_hasher(changes.len(), FxBuildHasher);
+        let mut fresh: FxHashMap<&'a [Id], i64> =
+            FxHashMap::with_capacity_and_hasher(changes.len(), FxBuildHasher);
+        let mut fresh_order: Vec<(&'a [Id], i64)> = Vec::with_capacity(changes.len());
+        for (row, _) in changes {
+            let w = result.get(row);
+            match index.find(old, row) {
+                Some(slot) => {
+                    existing.insert(slot, w);
+                }
+                None if w > 0 && fresh.insert(&row[..], w).is_none() => {
+                    fresh_order.push((&row[..], w));
+                }
+                None => {}
+            }
+        }
+        drop(fresh);
+        let mut deleted: Vec<u32> = Vec::with_capacity(existing.len());
+        let mut updated: FxHashMap<u32, i64> =
+            FxHashMap::with_capacity_and_hasher(existing.len(), FxBuildHasher);
+        for (&slot, &w) in &existing {
+            if w <= 0 {
+                deleted.push(slot);
+            } else if w != old.row(slot as usize).1 {
+                updated.insert(slot, w);
+            }
+        }
+        drop(existing);
+        deleted.sort_unstable();
+        let len = n - deleted.len() + fresh_order.len();
+        u32::try_from(len).ok()?;
+        let mut assign: Vec<(u32, Src<'a>)> = Vec::with_capacity(changes.len());
+        let mut moved: Vec<(u32, u32)> = Vec::new();
+        let fills = deleted.len().min(fresh_order.len());
+        for (&slot, &(ids, w)) in deleted.iter().zip(&fresh_order) {
+            assign.push((slot, Src::New(ids, w)));
+        }
+        for (k, &(ids, w)) in fresh_order[fills..].iter().enumerate() {
+            assign.push(((n + k) as u32, Src::New(ids, w)));
+        }
+        let holes = &deleted[fills..];
+        if !holes.is_empty() {
+            // rows after the new end move into the holes before it
+            let low = holes.partition_point(|&h| (h as usize) < len);
+            let mut high = holes[low..].iter().peekable();
+            let mut tail = Vec::with_capacity(low);
+            for t in len..n {
+                if high.peek().is_some_and(|&&h| h as usize == t) {
+                    high.next();
+                } else {
+                    tail.push(t as u32);
+                }
+            }
+            debug_assert_eq!(tail.len(), low);
+            moved.reserve_exact(low);
+            for (&hole, &src) in holes[..low].iter().zip(&tail) {
+                let w = updated
+                    .get(&src)
+                    .copied()
+                    .unwrap_or_else(|| old.row(src as usize).1);
+                assign.push((hole, Src::Old(src, w)));
+                moved.push((src, hole));
+            }
+        }
+        for (&slot, &w) in &updated {
+            if (slot as usize) < len {
+                assign.push((slot, Src::Old(slot, w)));
+            }
+        }
+        assign.sort_unstable_by_key(|&(slot, _)| slot);
+        let mut touched: Vec<usize> = Vec::with_capacity(assign.len() + 1);
+        for &(slot, _) in &assign {
+            let page = slot as usize / VIEW_PAGE_ROWS;
+            if touched.last() != Some(&page) {
+                touched.push(page);
+            }
+        }
+        let pages = uniform_page_count(len);
+        if pages > 0 {
+            let last = pages - 1;
+            let old_len = old.pages().get(last).map_or(0, |p| p.len());
+            if old_len != uniform_page_len(len, last) && touched.last() != Some(&last) {
+                touched.push(last);
+            }
+        }
+        let inserted = fresh_order.len();
+        let rebuild_index = inserted > index.slots.capacity() - index.slots.len();
+        Some(SlotPlan {
+            old: old.clone(),
+            len,
+            assign,
+            touched,
+            deleted,
+            moved,
+            rebuild_index,
+        })
+    }
+
+    /// The bytes of the next table that the plan allocates: the table with its page
+    /// list, and the pages it copies.
+    pub(crate) fn alloc_bytes(&self) -> Result<u64> {
+        let width = self.old.width;
+        let pages = uniform_page_count(self.len);
+        self.touched
+            .iter()
+            .try_fold(ViewTable::spine_bytes_for(pages, false), |acc, &p| {
+                acc.checked_add(ViewPage::bytes_for(width, uniform_page_len(self.len, p)))
+                    .ok_or_else(overflow)
+            })
+    }
+
+    /// The bytes the index allocates when it grows for the plan.
+    pub(crate) fn index_alloc_bytes(&self) -> u64 {
+        if self.rebuild_index {
+            SlotIndex::bytes_for(self.len)
+        } else {
+            0
+        }
+    }
+
+    /// Make the next table, sealing each new page with `seal` and the table with
+    /// `share`, and move `index` to it.
+    pub(crate) fn apply(
+        self,
+        index: &mut Option<SlotIndex>,
+        mut seal: impl FnMut(ViewPage) -> Arc<ViewPage>,
+        share: impl FnOnce(ViewTable) -> Arc<ViewTable>,
+    ) -> Arc<ViewTable> {
+        let old = &self.old;
+        let width = old.width;
+        let count = uniform_page_count(self.len);
+        let mut pages: Vec<Arc<ViewPage>> = Vec::with_capacity(count);
+        let mut touched = self.touched.iter().peekable();
+        let mut assign = self.assign.iter().peekable();
+        for p in 0..count {
+            if touched.next_if_eq(&&p).is_none() {
+                pages.push(old.pages()[p].clone());
+                continue;
+            }
+            let rows = uniform_page_len(self.len, p);
+            let mut page = ViewPageBuilder::with_capacity(width, rows);
+            for slot in p * VIEW_PAGE_ROWS..p * VIEW_PAGE_ROWS + rows {
+                match assign.next_if(|&&(s, _)| s as usize == slot) {
+                    Some(&(_, Src::Old(src, w))) => page.push(old.row(src as usize).0, w),
+                    Some(&(_, Src::New(ids, w))) => page.push(ids, w),
+                    None => {
+                        let (ids, w) = old.row(slot);
+                        page.push(ids, w);
+                    }
+                }
+            }
+            pages.push(seal(page.finish()));
+        }
+        debug_assert!(assign.next().is_none());
+        let table = share(ViewTable::from_pages(width, pages));
+        if self.rebuild_index {
+            *index = None;
+            *index = SlotIndex::build(&table);
+            return table;
+        }
+        let Some(ix) = index.as_mut() else {
+            return table;
+        };
+        for &slot in &self.deleted {
+            if let Ok(entry) = ix
+                .slots
+                .find_entry(hash_row(old.row(slot as usize).0), |&s| s == slot)
+            {
+                entry.remove();
+            }
+        }
+        for &(src, dst) in &self.moved {
+            if let Ok(mut entry) = ix
+                .slots
+                .find_entry(hash_row(old.row(src as usize).0), |&s| s == src)
+            {
+                *entry.get_mut() = dst;
+            }
+        }
+        for &(slot, src) in &self.assign {
+            if let Src::New(ids, _) = src {
+                // the plan found room for every new row, so no entry is hashed again
+                ix.slots
+                    .insert_unique(hash_row(ids), slot, |&s| hash_row(table.row(s as usize).0));
+            }
+        }
+        ix.table = Arc::downgrade(&table);
+        table
+    }
+}
+
+/// One page of the next ordered table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutPage {
+    /// the current table's page, shared
+    Reuse(usize),
+    /// a new page of this many rows
+    Fresh(usize),
+}
+
+/// The pages of the next ordered table: which current pages recur and how the rows
+/// between them split into new pages.
+pub(crate) struct OrderedPlan {
+    old: Arc<ViewTable>,
+    pages: Vec<OutPage>,
+}
+
+/// Plans an ordered table while the window's rows pass in order.
+pub(crate) struct OrderedPlanner<'t> {
+    old: &'t ViewTable,
+    /// the current page that each first row's hash starts, the earliest when several do
+    first: FxHashMap<u64, usize>,
+    segs: Vec<OutPage>,
+    /// rows read since the last reused page that go to new pages
+    fresh: usize,
+    /// a current page whose first rows the latest rows repeat, and how many
+    cand: Option<(usize, usize)>,
+    /// the first current page a later row may reuse
+    next_old: usize,
+}
+
+/// The scratch bytes an ordered plan over a table of `pages` pages uses at most.
+pub(crate) fn ordered_plan_scratch(pages: usize) -> u64 {
+    (table_bytes_for::<(u64, usize)>(table_capacity(pages))
+        + (2 * pages + 1) * std::mem::size_of::<OutPage>() * 2) as u64
+}
+
+impl<'t> OrderedPlanner<'t> {
+    pub(crate) fn new(old: &'t ViewTable) -> Self {
+        let count = old.pages().len();
+        let mut first: FxHashMap<u64, usize> =
+            FxHashMap::with_capacity_and_hasher(count, FxBuildHasher);
+        for (j, page) in old.pages().iter().enumerate() {
+            first
+                .entry(hash_weighted(page.row(old.width, 0)))
+                .or_insert(j);
+        }
+        OrderedPlanner {
+            old,
+            first,
+            segs: Vec::with_capacity(2 * count + 1),
+            fresh: 0,
+            cand: None,
+            next_old: 0,
+        }
+    }
+
+    fn page_len(&self, j: usize) -> usize {
+        self.old.pages()[j].len()
+    }
+
+    pub(crate) fn push(&mut self, ids: &[Id], w: i64) {
+        if let Some((j, k)) = self.cand.take() {
+            if self.old.pages()[j].row(self.old.width, k) == (ids, w) {
+                if k + 1 == self.page_len(j) {
+                    self.reuse(j);
+                } else {
+                    self.cand = Some((j, k + 1));
+                }
+                return;
+            }
+            self.fresh += k;
+        }
+        if let Some(&j) = self.first.get(&hash_weighted((ids, w)))
+            && j >= self.next_old
+            && self.old.pages()[j].row(self.old.width, 0) == (ids, w)
+        {
+            if self.page_len(j) == 1 {
+                self.reuse(j);
+            } else {
+                self.cand = Some((j, 1));
+            }
+            return;
+        }
+        self.fresh += 1;
+    }
+
+    fn reuse(&mut self, j: usize) {
+        self.next_old = j + 1;
+        let len = self.page_len(j);
+        if self.fresh > 0 && self.fresh + len <= VIEW_PAGE_ROWS {
+            // copy a page rather than leave a short new page beside it
+            self.fresh += len;
+            return;
+        }
+        self.flush();
+        self.segs.push(OutPage::Reuse(j));
+    }
+
+    fn flush(&mut self) {
+        if self.fresh == 0 {
+            return;
+        }
+        if let Some(&OutPage::Reuse(i)) = self.segs.last()
+            && self.page_len(i) + self.fresh <= VIEW_PAGE_ROWS
+        {
+            self.segs.pop();
+            self.fresh += self.page_len(i);
+        }
+        match self.segs.last_mut() {
+            Some(OutPage::Fresh(m)) => *m += self.fresh,
+            _ => self.segs.push(OutPage::Fresh(self.fresh)),
+        }
+        self.fresh = 0;
+    }
+
+    pub(crate) fn finish(mut self, old: &Arc<ViewTable>) -> OrderedPlan {
+        if let Some((_, k)) = self.cand.take() {
+            self.fresh += k;
+        }
+        self.flush();
+        let mut pages = Vec::with_capacity(self.segs.len());
+        let mut lens = Vec::new();
+        for seg in &self.segs {
+            match *seg {
+                OutPage::Reuse(j) => pages.push(OutPage::Reuse(j)),
+                OutPage::Fresh(n) => {
+                    lens.clear();
+                    balanced(n, &mut lens);
+                    pages.extend(lens.iter().map(|&l| OutPage::Fresh(l)));
+                }
+            }
+        }
+        OrderedPlan {
+            old: old.clone(),
+            pages,
+        }
+    }
+}
+
+impl OrderedPlan {
+    fn lens(&self) -> impl Iterator<Item = usize> + '_ {
+        self.pages.iter().map(|p| match *p {
+            OutPage::Reuse(j) => self.old.pages()[j].len(),
+            OutPage::Fresh(n) => n,
+        })
+    }
+
+    /// The bytes of the next table that the plan allocates: the table with its page
+    /// lists, and the pages it copies.
+    pub(crate) fn alloc_bytes(&self) -> Result<u64> {
+        let width = self.old.width;
+        let starts = ViewTable::needs_starts(self.lens());
+        self.pages.iter().try_fold(
+            ViewTable::spine_bytes_for(self.pages.len(), starts),
+            |acc, p| match *p {
+                OutPage::Reuse(_) => Ok(acc),
+                OutPage::Fresh(n) => acc
+                    .checked_add(ViewPage::bytes_for(width, n))
+                    .ok_or_else(overflow),
+            },
+        )
+    }
+
+    /// Make the next table from the window's rows, which `rows` visits in the same order
+    /// as when the plan was made.
+    pub(crate) fn apply(
+        self,
+        rows: impl FnOnce(&mut dyn FnMut(&[Id], i64)),
+        mut seal: impl FnMut(ViewPage) -> Arc<ViewPage>,
+    ) -> ViewTable {
+        let old = &self.old;
+        let width = old.width;
+        let mut out: Vec<Arc<ViewPage>> = Vec::with_capacity(self.pages.len());
+        let mut next = self.pages.iter();
+        let mut skip = 0usize;
+        let mut cur: Option<(ViewPageBuilder, usize)> = None;
+        rows(&mut |ids, w| {
+            loop {
+                if skip > 0 {
+                    skip -= 1;
+                    return;
+                }
+                if let Some((page, left)) = cur.as_mut() {
+                    page.push(ids, w);
+                    *left -= 1;
+                    if *left == 0 {
+                        let (page, _) = cur.take().expect("a page in progress");
+                        out.push(seal(page.finish()));
+                    }
+                    return;
+                }
+                match next.next() {
+                    Some(&OutPage::Reuse(j)) => {
+                        out.push(old.pages()[j].clone());
+                        skip = old.pages()[j].len();
+                    }
+                    Some(&OutPage::Fresh(n)) => {
+                        cur = Some((ViewPageBuilder::with_capacity(width, n), n));
+                    }
+                    None => unreachable!("the window holds more rows than its plan"),
+                }
+            }
+        });
+        debug_assert!(skip == 0 && cur.is_none() && next.next().is_none());
+        ViewTable::from_pages(width, out)
+    }
+}
+
+/// Make a fresh table of `rows` rows whose pages are full but the last.
+pub(crate) fn fresh_table(
+    width: usize,
+    rows: usize,
+    fill: impl FnOnce(&mut dyn FnMut(&[Id], i64)),
+    mut seal: impl FnMut(ViewPage) -> Arc<ViewPage>,
+) -> ViewTable {
+    let count = uniform_page_count(rows);
+    let mut pages: Vec<Arc<ViewPage>> = Vec::with_capacity(count);
+    let mut cur: Option<ViewPageBuilder> = None;
+    let mut done = 0usize;
+    fill(&mut |ids, w| {
+        let page = cur.get_or_insert_with(|| {
+            ViewPageBuilder::with_capacity(width, uniform_page_len(rows, pages.len()))
+        });
+        page.push(ids, w);
+        done += 1;
+        if page.len() == VIEW_PAGE_ROWS || done == rows {
+            pages.push(seal(cur.take().expect("a page in progress").finish()));
+        }
+    });
+    debug_assert_eq!(done, rows);
+    ViewTable::from_pages(width, pages)
+}

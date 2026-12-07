@@ -160,9 +160,8 @@ fn decode_rows(
     )?;
     let columns = version.columns.to_vec();
     let mut rows = Vec::with_capacity(slots);
-    for i in 0..version.table.len() {
+    for (ids, weight) in version.table.iter() {
         check()?;
-        let (ids, weight) = version.table.row(i);
         let before = lease.bytes();
         lease.try_reserve((ids.len() * std::mem::size_of::<Option<Term>>()) as u64)?;
         let mut terms = Vec::with_capacity(ids.len());
