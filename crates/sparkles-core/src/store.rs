@@ -127,6 +127,7 @@ pub use replication::{
 mod schedule;
 mod simulation;
 mod snapshot;
+pub(crate) mod staged;
 pub(crate) mod text_pins;
 #[cfg(feature = "text")]
 pub(crate) mod text_recovery;
@@ -8961,55 +8962,124 @@ impl Store {
                 .rebuild_locked_classified(&mut w, &snap, sources, Vec::new(), &[], bulk, check)?
                 .1)
         } else {
-            let mut txn = self
-                .try_write_with(kind, o.clone())
-                .map_err(SparqlLoadError::Store)?;
-            let mut prefixes = BTreeMap::new();
-            let mut parsed = 0;
-            let mut parsed_reifier_keys = 0;
-            let mut early = None;
-            let prepared = (|| -> std::result::Result<(), SparqlLoadError> {
-                for s in sources {
-                    o.check().map_err(SparqlLoadError::Store)?;
-                    let mut labels = std::collections::HashMap::new();
-                    let mut sink_err: Option<Error> = None;
-                    let res = crate::io::parse_source_into(s, |q| {
-                        let step = (|| -> Result<()> {
-                            parsed += 1;
-                            parsed_reifier_keys += parsed_quad_reifier_keys(&q);
-                            if parsed % 65_536 == 1 {
-                                o.check()?;
+            self.load_transactional(sources, kind, o, hook)
+        }
+    }
+
+    /// A load that stays transactional (small or graph-restricted). The sources are
+    /// parsed, and up to [`staged::MAX_STAGED_QUADS`] of their quads prepared, before
+    /// the writer lock is taken, so the lock is held to encode and insert them and to
+    /// commit (spec R4, Wave 2 item 6). A load with more quads takes the lock once the
+    /// staging buffer is full and handles the rest as it reads them, as it did before, so
+    /// what it buffers stays bounded. A failure before the lock is taken leaves nothing
+    /// to roll back.
+    fn load_transactional<'s>(
+        &'s self,
+        sources: &[Source],
+        kind: CommitKind,
+        o: &crate::guard::WriteOptions,
+        hook: Option<crate::guard::CommitHook<'_>>,
+    ) -> std::result::Result<Receipt, SparqlLoadError> {
+        let mut txn: Option<WriteTxn<'s>> = None;
+        let mut staged = staged::StagedQuads::new(self);
+        let mut labels: Vec<std::collections::HashMap<String, Id>> = Vec::new();
+        let mut prefixes = BTreeMap::new();
+        let mut parsed = 0;
+        let mut parsed_reifier_keys = 0;
+        let mut early = None;
+        // a refusal to take the writer lock returns as it is, as it did before staging
+        let lock_failed = std::cell::Cell::new(false);
+        // Take the writer lock, then encode and insert the staged quads in it, each with
+        // the blank node labels of its own source.
+        let open = |txn: &mut Option<WriteTxn<'s>>,
+                    staged: &mut staged::StagedQuads,
+                    labels: &mut Vec<std::collections::HashMap<String, Id>>,
+                    staged_sources: &[usize]|
+         -> Result<()> {
+            if txn.is_none() {
+                match self.try_write_with(kind, o.clone()) {
+                    Ok(t) => *txn = Some(t),
+                    Err(e) => {
+                        lock_failed.set(true);
+                        return Err(e);
+                    }
+                }
+            }
+            let t = txn.as_mut().expect("opened above");
+            let same = staged.same_generation(&t.base.generation);
+            for (i, q) in staged.quads.drain(..).enumerate() {
+                if i % 4096 == 4095 {
+                    o.check()?;
+                }
+                let ids = t.encode_staged(&q, same, &mut labels[staged_sources[i]])?;
+                t.insert(ids)?;
+            }
+            Ok(())
+        };
+        // the source of each staged quad, for its labels
+        let mut staged_sources: Vec<usize> = Vec::new();
+        let prepared = (|| -> std::result::Result<(), SparqlLoadError> {
+            for (n, s) in sources.iter().enumerate() {
+                o.check().map_err(SparqlLoadError::Store)?;
+                labels.push(std::collections::HashMap::new());
+                let mut sink_err: Option<Error> = None;
+                let res = crate::io::parse_source_into(s, |q| {
+                    let step = (|| -> Result<()> {
+                        parsed += 1;
+                        parsed_reifier_keys += parsed_quad_reifier_keys(&q);
+                        if parsed % 65_536 == 1 {
+                            o.check()?;
+                        }
+                        self.check_memory_before(
+                            parsed,
+                            parsed_reifier_keys,
+                            o,
+                            crate::preview::RefusalStage::Parse,
+                            &mut early,
+                        )?;
+                        match txn.as_mut() {
+                            Some(t) => {
+                                let ids = t.encode_quad(&q, &mut labels[n])?;
+                                t.insert(ids)?;
                             }
-                            self.check_memory_before(
-                                parsed,
-                                parsed_reifier_keys,
-                                o,
-                                crate::preview::RefusalStage::Parse,
-                                &mut early,
-                            )?;
-                            let ids = txn.encode_quad(&q, &mut labels)?;
-                            txn.insert(ids)?;
-                            Ok(())
-                        })();
-                        if let Err(e) = step {
-                            sink_err = Some(e);
-                            return Err(Error::Cancelled);
+                            None => {
+                                staged.push(&q);
+                                staged_sources.push(n);
+                                if staged.len() >= staged::MAX_STAGED_QUADS {
+                                    open(&mut txn, &mut staged, &mut labels, &staged_sources)?;
+                                    staged_sources.clear();
+                                }
+                            }
                         }
                         Ok(())
-                    });
-                    if let Some(e) = sink_err {
-                        return Err(SparqlLoadError::Store(e));
+                    })();
+                    if let Err(e) = step {
+                        sink_err = Some(e);
+                        return Err(Error::Cancelled);
                     }
-                    let p = res.map_err(|e| {
-                        classify_source_error(e, matches!(s.data, crate::io::SourceData::File(_)))
-                    })?;
-                    prefixes.extend(p);
+                    Ok(())
+                });
+                if let Some(e) = sink_err {
+                    return Err(SparqlLoadError::Store(e));
                 }
-                Ok(())
-            })();
-            if let Err(load_error) = prepared {
-                let is_source = matches!(load_error, SparqlLoadError::Source(_));
-                let error = load_error.into_inner();
+                let p = res.map_err(|e| {
+                    classify_source_error(e, matches!(s.data, crate::io::SourceData::File(_)))
+                })?;
+                prefixes.extend(p);
+            }
+            if txn.is_none() || !staged.is_empty() {
+                open(&mut txn, &mut staged, &mut labels, &staged_sources)
+                    .map_err(SparqlLoadError::Store)?;
+            }
+            Ok(())
+        })();
+        if let Err(load_error) = prepared {
+            if lock_failed.get() {
+                return Err(load_error);
+            }
+            let is_source = matches!(load_error, SparqlLoadError::Source(_));
+            let error = load_error.into_inner();
+            if let Some(mut txn) = txn {
                 // No uncommitted views escape this loader. Remove its terms while
                 // holding the writer lock; earlier group-commit terms precede mark.
                 if let Err(rollback_error) = txn.base.generation.rollback_dvocab(&txn.mark) {
@@ -9020,14 +9090,15 @@ impl Store {
                     return Err(SparqlLoadError::Store(rollback_error));
                 }
                 txn.guard.next_bnode = txn.start_bnode;
-                return Err(self.classify_refusal_after_drain(is_source, error, o));
             }
-            let r = with_early_refusal(txn.commit_with_hook(hook), early)
-                .map_err(SparqlLoadError::Store)?;
-            self.add_prefixes(prefixes)
-                .map_err(SparqlLoadError::Store)?;
-            Ok(r)
+            return Err(self.classify_refusal_after_drain(is_source, error, o));
         }
+        let txn = txn.expect("the writer lock is taken before the commit");
+        let r = with_early_refusal(txn.commit_with_hook(hook), early)
+            .map_err(SparqlLoadError::Store)?;
+        self.add_prefixes(prefixes)
+            .map_err(SparqlLoadError::Store)?;
+        Ok(r)
     }
 
     /// Drain group commit after a failed transactional load and classify the resulting

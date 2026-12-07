@@ -414,6 +414,9 @@ fn run_update(
             hook,
         );
     }
+    // The terms of INSERT DATA operations are prepared before the writer lock is taken,
+    // up to a bounded number of quads, so the lock is held to intern and insert them.
+    let staged = stage_insert_data(store, parsed, &req)?;
     // only a store that groups commits drains on a refusal, so only it needs a copy
     let after = store.groups_commits().then(|| wopts.clone());
     let mut txn = store.try_write_with(kind, wopts)?;
@@ -421,7 +424,14 @@ fn run_update(
         let last = parsed.operations.len().saturating_sub(1);
         for (i, op) in parsed.operations.iter().enumerate() {
             req.check()?;
-            run_op(&mut txn, op, &req, &mut stats, i == last)?;
+            run_op_staged(
+                &mut txn,
+                op,
+                staged[i].as_ref(),
+                &req,
+                &mut stats,
+                i == last,
+            )?;
         }
         // a request cancelled or timed out before this point publishes nothing
         req.check()?;
@@ -535,6 +545,50 @@ impl Request<'_> {
     }
 }
 
+/// The parsed form of an `INSERT DATA` quad, as the store encodes it.
+fn data_quad(q: &spargebra::term::Quad) -> oxrdf::Quad {
+    oxrdf::Quad::new(
+        q.subject.clone(),
+        q.predicate.clone(),
+        q.object.clone(),
+        match &q.graph_name {
+            GraphName::DefaultGraph => oxrdf::GraphName::DefaultGraph,
+            GraphName::NamedNode(n) => oxrdf::GraphName::NamedNode(n.clone()),
+        },
+    )
+}
+
+/// The prepared terms of each `INSERT DATA` operation of `parsed`, by operation, for as
+/// many operations as fit [`MAX_STAGED_QUADS`](crate::store::staged::MAX_STAGED_QUADS)
+/// quads between them. The preparation runs before the writer lock is taken; the other
+/// operations prepare their terms under the lock as before.
+fn stage_insert_data(
+    store: &Store,
+    parsed: &spargebra::Update,
+    req: &Request<'_>,
+) -> Result<Vec<Option<crate::store::staged::StagedQuads>>> {
+    let mut room = crate::store::staged::MAX_STAGED_QUADS;
+    let mut staged = Vec::with_capacity(parsed.operations.len());
+    for op in &parsed.operations {
+        match op {
+            GraphUpdateOperation::InsertData { data } if data.len() <= room => {
+                room -= data.len();
+                let mut batch = crate::store::staged::StagedQuads::new(store);
+                batch.quads.reserve_exact(data.len());
+                for (i, q) in data.iter().enumerate() {
+                    if i % 4096 == 4095 {
+                        req.check()?;
+                    }
+                    batch.push(&data_quad(q));
+                }
+                staged.push(Some(batch));
+            }
+            _ => staged.push(None),
+        }
+    }
+    Ok(staged)
+}
+
 /// Run one operation of an update request in `txn`. `tail` is set for the last
 /// operation of a request whose transaction commits right after it, so nothing reads the
 /// transaction's view after the operation: a large `CLEAR` or `DROP` may then drop its
@@ -546,23 +600,36 @@ fn run_op(
     stats: &mut UpdateStats,
     tail: bool,
 ) -> Result<()> {
+    run_op_staged(txn, op, None, req, stats, tail)
+}
+
+/// [`run_op`] with the terms of an `INSERT DATA` operation prepared already.
+fn run_op_staged(
+    txn: &mut WriteTxn<'_>,
+    op: &GraphUpdateOperation,
+    staged: Option<&crate::store::staged::StagedQuads>,
+    req: &Request<'_>,
+    stats: &mut UpdateStats,
+    tail: bool,
+) -> Result<()> {
     match op {
+        GraphUpdateOperation::InsertData { .. } if let Some(staged) = staged => {
+            let mut labels = std::collections::HashMap::new();
+            stats.inserted += txn.insert_staged(staged, &mut labels, |i| {
+                if i % 4096 == 4095 {
+                    req.check()
+                } else {
+                    Ok(())
+                }
+            })?;
+        }
         GraphUpdateOperation::InsertData { data } => {
             let mut labels = std::collections::HashMap::new();
             for (i, q) in data.iter().enumerate() {
                 if i % 4096 == 4095 {
                     req.check()?;
                 }
-                let quad = oxrdf::Quad::new(
-                    q.subject.clone(),
-                    q.predicate.clone(),
-                    q.object.clone(),
-                    match &q.graph_name {
-                        GraphName::DefaultGraph => oxrdf::GraphName::DefaultGraph,
-                        GraphName::NamedNode(n) => oxrdf::GraphName::NamedNode(n.clone()),
-                    },
-                );
-                let ids = txn.encode_quad(&quad, &mut labels)?;
+                let ids = txn.encode_quad(&data_quad(q), &mut labels)?;
                 if txn.insert(ids)? {
                     stats.inserted += 1;
                 }
