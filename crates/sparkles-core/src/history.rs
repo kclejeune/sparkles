@@ -976,6 +976,61 @@ pub(crate) struct Cached {
     pub end: crate::store::wal::WalPoint,
 }
 
+/// One reconstruction of a past state in progress. The reader that starts it replays
+/// the log outside the history lock, and other readers of the same state wait on the
+/// flight instead of replaying the log again. Readers of other states, and the writers
+/// and collectors that take the history lock, do not wait for it.
+#[derive(Default)]
+pub(crate) struct Flight {
+    outcome: parking_lot::Mutex<FlightOutcome>,
+    done: parking_lot::Condvar,
+}
+
+/// The outcome of a [`Flight`].
+#[derive(Default, Clone)]
+pub(crate) enum FlightOutcome {
+    /// the reconstruction still runs
+    #[default]
+    Pending,
+    /// the reconstructed state, which the cache may or may not hold
+    Built(Arc<Snapshot>),
+    /// The reconstruction failed, was cancelled or ran out of its reader's budget. Each
+    /// waiter tries again under its own limits, since the failure may be the first
+    /// reader's alone.
+    Failed,
+}
+
+impl Flight {
+    /// Settle the flight and wake every waiter. A flight settles once, so a later call
+    /// changes nothing.
+    pub(crate) fn settle(&self, outcome: FlightOutcome) {
+        let mut held = self.outcome.lock();
+        if matches!(*held, FlightOutcome::Pending) {
+            *held = outcome;
+        }
+        drop(held);
+        self.done.notify_all();
+    }
+
+    /// Wait until the flight settles. `check` runs between waits of at most 10 ms, so
+    /// the waiter's own cancellation and deadline end the wait, and the flight is left
+    /// as it is.
+    pub(crate) fn wait(&self, mut check: impl FnMut() -> Result<()>) -> Result<FlightOutcome> {
+        let mut held = self.outcome.lock();
+        loop {
+            if !matches!(*held, FlightOutcome::Pending) {
+                return Ok(held.clone());
+            }
+            parking_lot::MutexGuard::unlocked(&mut held, &mut check)?;
+            if !matches!(*held, FlightOutcome::Pending) {
+                return Ok(held.clone());
+            }
+            self.done
+                .wait_for(&mut held, std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 /// The in-memory history state of a persistent store.
 pub(crate) struct HistoryState {
     pub pins: BTreeMap<String, Pin>,
@@ -1011,6 +1066,12 @@ pub(crate) struct HistoryState {
     pub(crate) replay_fences: Option<crate::store::replay_contract::ReplayFenceView>,
     /// active read-replica holds on this primary, read lock-free when collecting (F10 §2.3.3)
     pub(crate) replica_holds: Option<Arc<arc_swap::ArcSwap<Vec<ReplicaHold>>>>,
+    /// reconstructions of past states in progress, by generation and commit
+    pub(crate) inflight: BTreeMap<(u32, u64), Arc<Flight>>,
+    /// Generations that reconstructions read outside the history lock, with the number of
+    /// reconstructions reading each. Collection keeps them until the count drops to zero,
+    /// and the next collection point removes them.
+    pub(crate) reading: BTreeMap<u32, usize>,
     /// the byte budget the cached states are charged to, shared with other stores when
     /// the server shares its caches. Individual cached snapshots own a
     /// [`BudgetHold`](crate::store::caches::BudgetHold) against this budget so evicted
@@ -1046,6 +1107,8 @@ impl HistoryState {
             held: None,
             replay_fences: None,
             replica_holds: None,
+            inflight: BTreeMap::new(),
+            reading: BTreeMap::new(),
             budget: Arc::new(crate::store::caches::ByteBudget::new(u64::MAX)),
         }
     }

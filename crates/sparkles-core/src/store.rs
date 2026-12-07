@@ -23,6 +23,8 @@ mod change_request_tests;
 mod changelog;
 #[cfg(test)]
 mod gate_tests;
+#[cfg(test)]
+mod history_flight_tests;
 #[doc(hidden)]
 pub mod source_manifests;
 pub(crate) use changelog::HistoryPages;
@@ -5498,53 +5500,104 @@ impl Store {
             crate::history::At::Snapshot(n) => Some(n.clone()),
             _ => None,
         };
-        // one materialization at a time: concurrent requests for a state wait for it
+        // The history lock is held only to look a state up, to register a reconstruction
+        // and to publish it. The log replay itself runs outside it, so readers of other
+        // states, writers and collectors do not wait for it. Concurrent readers of the
+        // same state wait on its flight and share the one reconstruction.
         let mut h = limit.read_limit().lock(hist)?;
         let limit = limit.narrowed(h.budget.capacity());
-        let Some(owner) = h.owner_with(seq, current, r.head, &limit)? else {
-            if self.starts_at(seq) {
+        let mut shared: Option<Arc<Snapshot>> = None;
+        let owner = loop {
+            let Some(owner) = h.owner_with(seq, current, r.head, &limit)? else {
+                if self.starts_at(seq) {
+                    drop(h);
+                    return Err(self.inherited_with(at, seq, &limit)?);
+                }
+                return Err(self.history_gone_with(
+                    &h,
+                    seq,
+                    r.head,
+                    snapshot_name,
+                    Some(r.commit),
+                    &limit,
+                )?);
+            };
+            let mut cached = None;
+            for (index, entry) in h.cache.iter().enumerate() {
+                limit.check(0)?;
+                if entry.generation == owner && entry.seq == seq {
+                    cached = Some(index);
+                    break;
+                }
+            }
+            if let Some(i) = cached {
+                let generation_bytes =
+                    if C::ACCOUNTS && !Arc::ptr_eq(&h.cache[i].snap.generation, &live.generation) {
+                        h.cache[i].snap.generation.retained_bytes_with(&limit)?
+                    } else {
+                        0
+                    };
+                limit.check(generation_bytes)?;
+                limit.check(
+                    generation_bytes.saturating_add(history_limited::SHARED_SNAPSHOT_BYTES),
+                )?;
+                let e = h.cache.remove(i);
+                let snap = e.snap.clone();
+                h.cache.insert(0, e);
+                h.hits += 1;
+                return Ok((
+                    snap,
+                    r,
+                    history_limited::SnapshotCharge {
+                        delta_bytes: history_limited::SHARED_SNAPSHOT_BYTES,
+                        generation_bytes,
+                    },
+                ));
+            }
+            if let Some(snap) = shared.take() {
+                // Another reader built the state, and the cache did not keep it. This
+                // reader holds the shared state as its own and is charged for all of it.
+                h.hits += 1;
                 drop(h);
-                return Err(self.inherited_with(at, seq, &limit)?);
-            }
-            return Err(self.history_gone_with(
-                &h,
-                seq,
-                r.head,
-                snapshot_name,
-                Some(r.commit),
-                &limit,
-            )?);
-        };
-        let mut cached = None;
-        for (index, entry) in h.cache.iter().enumerate() {
-            limit.check(0)?;
-            if entry.generation == owner && entry.seq == seq {
-                cached = Some(index);
-                break;
-            }
-        }
-        if let Some(i) = cached {
-            let generation_bytes =
-                if C::ACCOUNTS && !Arc::ptr_eq(&h.cache[i].snap.generation, &live.generation) {
-                    h.cache[i].snap.generation.retained_bytes_with(&limit)?
+                let delta_bytes = if C::ACCOUNTS {
+                    history_limited::preparation_delta_bytes(&snap.delta)
+                        .max(history_limited::SHARED_SNAPSHOT_BYTES)
                 } else {
-                    0
+                    history_limited::SHARED_SNAPSHOT_BYTES
                 };
-            limit.check(generation_bytes)?;
-            limit.check(generation_bytes.saturating_add(history_limited::SHARED_SNAPSHOT_BYTES))?;
-            let e = h.cache.remove(i);
-            let snap = e.snap.clone();
-            h.cache.insert(0, e);
-            h.hits += 1;
-            return Ok((
-                snap,
-                r,
-                history_limited::SnapshotCharge {
-                    delta_bytes: history_limited::SHARED_SNAPSHOT_BYTES,
-                    generation_bytes,
-                },
-            ));
-        }
+                let read_limit = limit.read_limit().holding(delta_bytes)?;
+                let generation_bytes =
+                    if C::ACCOUNTS && !Arc::ptr_eq(&snap.generation, &live.generation) {
+                        snap.generation.retained_bytes_with(&read_limit)?
+                    } else {
+                        0
+                    };
+                read_limit.check(generation_bytes)?;
+                return Ok((
+                    snap,
+                    r,
+                    history_limited::SnapshotCharge {
+                        delta_bytes,
+                        generation_bytes,
+                    },
+                ));
+            }
+            let Some(flight) = h.inflight.get(&(owner, seq)).cloned() else {
+                break owner;
+            };
+            if limit.read_limit().options.no_wait() {
+                return Err(Error::invalid(
+                    "controlled view preparation would wait (no_wait)",
+                ));
+            }
+            drop(h);
+            match flight.wait(|| limit.check(0))? {
+                crate::history::FlightOutcome::Built(snap) => shared = Some(snap),
+                // the reader that led it failed: try again, perhaps as the leader
+                crate::history::FlightOutcome::Failed | crate::history::FlightOutcome::Pending => {}
+            }
+            h = limit.read_limit().lock(hist)?;
+        };
         h.misses += 1;
         // Snapshot/entry/path metadata remains live beside replay's owned buffers.
         let limit = limit.holding(16 << 10)?;
@@ -5558,8 +5611,11 @@ impl Store {
             } else {
                 (limit, 0)
             };
+        let mut lead = LeadFlight::register(hist, &mut h, owner, seq);
+        drop(h);
+        self.failpoint("history-replay");
         let t0 = std::time::Instant::now();
-        let (delta, end) = self.materialize(&h, owner, &entry, &generation, live, seq, &limit)?;
+        let (delta, end) = self.materialize(hist, owner, &entry, &generation, live, seq, &limit)?;
         let delta_charge = if C::ACCOUNTS {
             let bytes = history_limited::preparation_delta_bytes(&delta)
                 .max(history_limited::SHARED_SNAPSHOT_BYTES);
@@ -5569,8 +5625,7 @@ impl Store {
             limit.check(0)?;
             0
         };
-        h.materializations += 1;
-        h.materialize_nanos += t0.elapsed().as_nanos() as u64;
+        let took = t0.elapsed().as_nanos() as u64;
         let bytes = delta_bytes(&delta);
         let dvocab_len = generation.dvocab.len_with(&limit)?;
         let mut snap = self
@@ -5584,21 +5639,35 @@ impl Store {
             delta_bytes: delta_charge,
             generation_bytes,
         };
+        // Publishing takes the lock without the reader's controls: the reconstruction is
+        // done, and its waiters are owed its outcome.
+        let mut h = hist.lock();
+        h.materializations += 1;
+        h.materialize_nanos += took;
+        // A generation that left the table while the log was replayed (a replication
+        // replacement supersedes it) serves no later read, so its state is not cached.
+        let current_entry = h.gens.get(&owner).is_some_and(|g| g.dir == entry.dir);
         if C::ACCOUNTS {
-            let snap = Self::cache_limited_snapshot(
-                &mut h,
-                snap,
-                owner,
-                seq,
-                bytes,
-                end,
-                &limit.read_limit(),
-            )?;
+            let snap = if current_entry {
+                Self::cache_limited_snapshot(
+                    &mut h,
+                    snap,
+                    owner,
+                    seq,
+                    bytes,
+                    end,
+                    &limit.read_limit(),
+                )?
+            } else {
+                Arc::new(snap)
+            };
+            lead.publish(&mut h, &snap);
             return Ok((snap, r, charge));
         }
         // Charge the shared history budget before evicting so states still pinned
         // by active controlled views or derived masks stay accounted through eviction.
-        let hold = (bytes > 0).then(|| caches::BudgetHold::new(h.budget.clone(), bytes));
+        let hold =
+            (bytes > 0 && current_entry).then(|| caches::BudgetHold::new(h.budget.clone(), bytes));
         let warm: Vec<(u32, u64)> = h
             .pins
             .values()
@@ -5606,7 +5675,7 @@ impl Store {
             .filter_map(|p| h.owner(p.seq, current, r.head).map(|o| (o, p.seq)))
             .collect();
         let new_is_warm = warm.contains(&(owner, seq));
-        while h.budget.over() && !h.cache.is_empty() {
+        while current_entry && h.budget.over() && !h.cache.is_empty() {
             if let Some(i) = (0..h.cache.len())
                 .rev()
                 .find(|&i| !warm.contains(&(h.cache[i].generation, h.cache[i].seq)))
@@ -5620,7 +5689,7 @@ impl Store {
         }
         // Other stores' caches, warm pins, or evicted states still pinned by active
         // views can leave the shared budget over capacity; do not cache the new state.
-        let snap = if !h.budget.over() {
+        let snap = if current_entry && !h.budget.over() {
             snap.history_charge = hold;
             let snap = Arc::new(snap);
             h.cache.insert(
@@ -5638,6 +5707,7 @@ impl Store {
             drop(hold);
             Arc::new(snap)
         };
+        lead.publish(&mut h, &snap);
         Ok((snap, r, charge))
     }
 
@@ -5806,10 +5876,14 @@ impl Store {
     /// generation) the live state. Later states are reached by replaying the log
     /// forward, earlier ones by undoing it backward. An accounting control starts only
     /// from a state whose copy fits what it still admits.
+    ///
+    /// The caller holds the generation against collection (see [`LeadFlight`]) and not
+    /// the history lock: the lock is taken only for the moment it takes to choose and
+    /// copy a cached starting state, and the log is read and replayed without it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn materialize<C: crate::budgeted::Control>(
         &self,
-        h: &crate::history::HistoryState,
+        hist: &Mutex<crate::history::HistoryState>,
         owner: u32,
         entry: &crate::history::GenEntry,
         generation: &Arc<Generation>,
@@ -5826,7 +5900,7 @@ impl Store {
             seq: entry.base.seq,
             offset: 0,
         };
-        // (cost, start, its delta): the base, cached states, the live state
+        // (cost, start, its delta): the base, the live state, cached states
         let base_delta = generation.link.as_ref().map(|l| &l.base_delta);
         let mut best: (u64, wal::WalPoint, Option<&Delta>) = (
             if base_delta.is_none_or(fits) {
@@ -5837,15 +5911,6 @@ impl Store {
             base,
             base_delta,
         );
-        for c in h.cache.iter().filter(|c| c.generation == owner) {
-            if C::ACCOUNTS {
-                limit.check(0)?;
-            }
-            let cost = c.end.offset.abs_diff(target.offset);
-            if cost < best.0 && fits(&c.snap.delta) {
-                best = (cost, c.end, Some(&c.snap.delta));
-            }
-        }
         if Arc::ptr_eq(&live.generation, generation) && !live.historical && fits(&live.delta) {
             let p = wal_point_with(generation, entry, live.commit, limit)?;
             let cost = p.offset.abs_diff(target.offset);
@@ -5853,11 +5918,34 @@ impl Store {
                 best = (cost, p, Some(&live.delta));
             }
         }
-        let (_, from, start) = best;
+        // A cached state nearer than the base or the live state is copied under the
+        // history lock; the copy shares its structure with the cached one.
+        let cached: Option<(wal::WalPoint, Delta)> = {
+            let h = hist.lock();
+            let mut nearest: Option<(u64, usize)> = None;
+            for (i, c) in h.cache.iter().enumerate() {
+                if c.generation != owner {
+                    continue;
+                }
+                if C::ACCOUNTS {
+                    limit.check(0)?;
+                }
+                let cost = c.end.offset.abs_diff(target.offset);
+                if cost < nearest.map_or(best.0, |(n, _)| n) && fits(&c.snap.delta) {
+                    nearest = Some((cost, i));
+                }
+            }
+            nearest.map(|(_, i)| (h.cache[i].end, h.cache[i].snap.delta.clone()))
+        };
+        let (from, start) = match &cached {
+            Some((end, delta)) => (*end, Some(delta)),
+            None => (best.1, best.2),
+        };
         if C::ACCOUNTS {
             limit.check(start.map_or(0, history_limited::preparation_delta_bytes))?;
         }
         let mut delta = start.cloned().unwrap_or_default();
+        drop(cached);
         if from.offset <= target.offset {
             wal::apply_forward(
                 &path,
@@ -12969,6 +13057,82 @@ fn delta_bytes(d: &Delta) -> u64 {
 
 /// The control of one historical read, which narrows to the history cache once the
 /// read holds it and grows by the metadata it keeps beside replay.
+/// The reconstruction of a past state that one reader leads: its flight, which other
+/// readers of the state wait on, and its hold on the generation whose log it replays,
+/// which keeps collection from removing the generation's files during the replay. A
+/// reader that stops without publishing (an error, a cancellation, a panic) fails the
+/// flight when this drops, so that its waiters try again under their own limits, and
+/// releases the hold. Nothing is poisoned.
+struct LeadFlight<'a> {
+    history: &'a Mutex<crate::history::HistoryState>,
+    key: (u32, u64),
+    flight: Arc<crate::history::Flight>,
+    settled: bool,
+}
+
+impl<'a> LeadFlight<'a> {
+    /// Register a reconstruction of commit `seq` in generation `owner`, with `h` the
+    /// locked state of `history`.
+    fn register(
+        history: &'a Mutex<crate::history::HistoryState>,
+        h: &mut crate::history::HistoryState,
+        owner: u32,
+        seq: u64,
+    ) -> Self {
+        let flight = Arc::new(crate::history::Flight::default());
+        h.inflight.insert((owner, seq), flight.clone());
+        *h.reading.entry(owner).or_insert(0) += 1;
+        LeadFlight {
+            history,
+            key: (owner, seq),
+            flight,
+            settled: false,
+        }
+    }
+
+    /// Hand the built state to the waiters, with `h` the locked history state.
+    fn publish(&mut self, h: &mut crate::history::HistoryState, snap: &Arc<Snapshot>) {
+        self.settle(h, crate::history::FlightOutcome::Built(snap.clone()));
+    }
+
+    fn settle(
+        &mut self,
+        h: &mut crate::history::HistoryState,
+        outcome: crate::history::FlightOutcome,
+    ) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if h.inflight
+            .get(&self.key)
+            .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+        {
+            h.inflight.remove(&self.key);
+        }
+        if let std::collections::btree_map::Entry::Occupied(mut readers) =
+            h.reading.entry(self.key.0)
+        {
+            *readers.get_mut() -= 1;
+            if *readers.get() == 0 {
+                readers.remove();
+            }
+        }
+        // lock order: history, then the flight
+        self.flight.settle(outcome);
+    }
+}
+
+impl Drop for LeadFlight<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            // the caller's history guard is declared after this one and drops first
+            let mut h = self.history.lock();
+            self.settle(&mut h, crate::history::FlightOutcome::Failed);
+        }
+    }
+}
+
 trait HistoryRead: crate::budgeted::Control + Copy {
     /// The control once the history cache of `capacity` bytes is known.
     fn narrowed(self, capacity: u64) -> Self;
@@ -13082,10 +13246,14 @@ fn collect_generations(
         let ts = |s: u64| cat.get(s).map(|c| c.timestamp_ms);
         h.needed(current, head, now_ms, &ts, max_gens)
     };
+    // A generation that a reconstruction reads outside the history lock stays until the
+    // read ends, and the next collection point removes it.
     let doomed: Vec<(u32, PathBuf)> = h
         .gens
         .iter()
-        .filter(|(no, _)| **no != current && !needed.contains_key(no))
+        .filter(|(no, _)| {
+            **no != current && !needed.contains_key(no) && !h.reading.contains_key(no)
+        })
         .map(|(no, g)| (*no, g.dir.clone()))
         .collect();
     let mut retired = Vec::new();
@@ -13107,7 +13275,9 @@ fn collect_generations(
     let doomed_superseded: Vec<(u32, PathBuf)> = h
         .superseded_gens
         .iter()
-        .filter(|(no, _)| **no != current && h.lease_holds(**no).next().is_none())
+        .filter(|(no, _)| {
+            **no != current && h.lease_holds(**no).next().is_none() && !h.reading.contains_key(no)
+        })
         .map(|(no, dir)| (*no, dir.clone()))
         .collect();
     for (no, dir) in doomed_superseded {
