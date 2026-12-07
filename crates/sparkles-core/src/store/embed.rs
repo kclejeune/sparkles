@@ -5,10 +5,11 @@
 use super::{Chunk, Snapshot, Store};
 use crate::commit::CommitKind;
 use crate::error::{Error, Result};
-use crate::id::Id;
+use crate::id::{Id, Tag};
 use crate::index::Perm;
 use crate::vector::config::VectorIndexConfig;
 use crate::vector::embed::client::{self, CallError, Waits};
+use crate::vector::embed::scope::QueryScope;
 use crate::vector::embed::worker::{
     Embedded, Item, Node, Pair, Pass, Prepared, RunningPass, Work, inputs_hash, pair_hash,
 };
@@ -18,6 +19,7 @@ use crate::vector::embed::{
 };
 use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -27,6 +29,9 @@ type PairTexts = FxHashMap<(u64, u64), Vec<(usize, String)>>;
 
 /// Pairs one commit may schedule; past it, a full pass replaces them.
 const MAX_SCHEDULED: usize = 10_000;
+/// Pairs one commit may schedule for a query source, each of which runs the query for
+/// its subject; past it, a full pass replaces them.
+const MAX_QUERY_PAIRS: usize = 1000;
 /// Pairs a full pass looks at per step.
 const PASS_STEP: usize = 2000;
 /// The least time between two passes of a query source.
@@ -178,6 +183,12 @@ fn query_rows(
             None => return Ok(FxHashMap::default()),
         }
     }
+    #[cfg(test)]
+    tests::QUERY_RUNS.with(|c| {
+        let mut runs = c.get();
+        runs[usize::from(subject.is_some())] += 1;
+        c.set(runs);
+    });
     let r = crate::sparql::query(snap.clone(), emb.query.as_deref().unwrap_or(""), &opts)?;
     let col = |n: &str| r.variables().iter().position(|v| v == n);
     let (cs, ct, cg) = (col("s"), col("text"), col("g"));
@@ -224,6 +235,94 @@ fn pair_inputs(
         ))
     } else {
         predicate_inputs(snap, src, s, g)
+    }
+}
+
+/// What one commit asks of a query source.
+#[derive(Debug, PartialEq, Eq)]
+enum QueryChange {
+    /// No quad it changed can change the query's solutions or the index's vectors.
+    Nothing,
+    /// Only these pairs (ids of the commit's snapshot) can have changed.
+    Pairs(FxHashSet<(Id, Id)>),
+    /// Any pair can have changed: a full pass.
+    Full,
+}
+
+/// What the changes `log` of a commit, published in `snap`, ask of a query source with
+/// `scope` whose vectors are under predicate `target`.
+///
+/// A changed quad of the target predicate asks for its own pair. A changed quad outside
+/// the query's footprint asks for nothing more. One inside it asks for the pairs of the
+/// nodes it names in the positions the scope's locality records, in its own graph when
+/// the query selects `?g` from `GRAPH ?g` and in the default graph otherwise. Without a
+/// locality, or past [`MAX_QUERY_PAIRS`] pairs, it asks for a full pass.
+fn query_change(
+    snap: &Snapshot,
+    scope: Option<&QueryScope>,
+    target: &str,
+    log: &[(u8, [Id; 4])],
+) -> QueryChange {
+    let Some(scope) = scope else {
+        return QueryChange::Full;
+    };
+    let ids = |set: &BTreeSet<String>| -> FxHashSet<Id> {
+        set.iter().filter_map(|i| snap.lookup_iri(i)).collect()
+    };
+    let target = snap.lookup_iri(target);
+    let preds = scope.preds.as_ref().map(ids);
+    let graphs = scope.graphs.as_ref().map(ids);
+    let local = scope
+        .local
+        .as_ref()
+        .map(|l| (ids(&l.subject_of), ids(&l.object_of), l));
+    let mut pairs: FxHashSet<(Id, Id)> = FxHashSet::default();
+    for (_, q) in log {
+        if Some(q[1]) == target {
+            pairs.insert((q[0], q[3]));
+        }
+        let reads = preds.as_ref().is_none_or(|p| p.contains(&q[1]))
+            && graphs.as_ref().is_none_or(|g| g.contains(&q[3]));
+        if reads {
+            let Some((subject_of, object_of, l)) = &local else {
+                return QueryChange::Full;
+            };
+            let sub = l.any_subject || subject_of.contains(&q[1]);
+            let obj = l.any_object || object_of.contains(&q[1]);
+            if !sub && !obj {
+                return QueryChange::Full;
+            }
+            let g = if l.graph_scoped {
+                q[3]
+            } else {
+                Id::DEFAULT_GRAPH
+            };
+            if sub {
+                pairs.insert((q[0], g));
+            }
+            if obj && is_node(snap, q[2]) {
+                pairs.insert((q[2], g));
+            }
+        }
+        if pairs.len() > MAX_QUERY_PAIRS {
+            return QueryChange::Full;
+        }
+    }
+    if pairs.is_empty() {
+        QueryChange::Nothing
+    } else {
+        QueryChange::Pairs(pairs)
+    }
+}
+
+/// Whether `id` is an IRI or a blank node, the terms a query source's `?s` may hold.
+fn is_node(snap: &Snapshot, id: Id) -> bool {
+    match id.tag() {
+        Tag::BNode => true,
+        Tag::Vocab | Tag::Delta => {
+            matches!(snap.term(id), Some(Term::NamedNode(_) | Term::BlankNode(_)))
+        }
+        _ => false,
     }
 }
 
@@ -315,8 +414,21 @@ impl Store {
         let mut any = false;
         for w in works.values_mut() {
             if w.emb.query.is_some() {
-                w.schedule_pass(seq, QUERY_PASS_GAP);
-                any = true;
+                match query_change(snap, w.query_scope.as_ref(), &w.predicate, log) {
+                    QueryChange::Nothing => {}
+                    QueryChange::Full => {
+                        w.schedule_pass(seq, QUERY_PASS_GAP);
+                        any = true;
+                    }
+                    QueryChange::Pairs(pairs) => {
+                        for (s, g) in pairs {
+                            if let (Some(s), Some(g)) = (Node::of(snap, s), Node::of(snap, g)) {
+                                w.push((s, g), seq);
+                                any = true;
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let src = Source::of(snap, &w.emb, &w.predicate);
@@ -1057,6 +1169,10 @@ impl Store {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "embed_tests.rs"]
+mod tests;
 
 /// What became of one pair of a batch.
 enum Outcome {

@@ -292,6 +292,9 @@ pub(crate) struct Work {
     pub stats: Stats,
     pub retry_at: Option<(Instant, i64)>,
     pub next_request: Option<Instant>,
+    /// what the query of a query source reads (`None`: a predicate source, or a query
+    /// whose footprint cannot be proven)
+    pub query_scope: Option<super::scope::QueryScope>,
 }
 
 impl Work {
@@ -305,6 +308,7 @@ impl Work {
         seq: u64,
     ) -> Work {
         let identity = emb.identity(dimension);
+        let query_scope = emb.query.as_deref().and_then(super::scope::QueryScope::of);
         Work {
             name: name.into(),
             predicate: predicate.into(),
@@ -325,6 +329,7 @@ impl Work {
             stats: Stats::default(),
             retry_at: None,
             next_request: None,
+            query_scope,
         }
     }
 
