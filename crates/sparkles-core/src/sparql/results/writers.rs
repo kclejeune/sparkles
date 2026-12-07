@@ -450,13 +450,7 @@ impl RowEncoder for Xml<'_> {
 
 #[inline]
 fn is_memory_budget(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::BudgetExceeded(crate::error::Budget {
-            kind: crate::error::BudgetKind::Memory,
-            ..
-        })
-    )
+    crate::sparql::ctx::is_memory_refusal(error)
 }
 
 /// A SELECT in a format the engine encodes, its header, its rows, each marked in the

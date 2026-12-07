@@ -132,13 +132,7 @@ pub(super) trait BatchVisitor {
 
 #[inline]
 fn is_memory_budget(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::BudgetExceeded(crate::error::Budget {
-            kind: crate::error::BudgetKind::Memory,
-            ..
-        })
-    )
+    crate::sparql::ctx::is_memory_refusal(error)
 }
 
 /// The solutions of a SELECT or the boolean of an ASK, with the checks, the accounting
