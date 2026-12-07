@@ -4,6 +4,8 @@ use super::*;
 
 pub(crate) mod parse_cache;
 
+use sparkles::sparql::update::ParsedUpdate;
+
 pub(super) async fn dataset_root(
     st: St,
     Path(name): Path<String>,
@@ -880,9 +882,9 @@ pub async fn execute_update(
                 .map_err(|e| write_error(e, restricted))
                 .map(|stats| update_response(ds, stats, wanted, restricted)),
         };
-    let run = |ds: &Dataset, update: &str, opts: &QueryOptions| {
+    let run = |ds: &Dataset, update: &ParsedUpdate, opts: &QueryOptions| {
         let t0 = sparkles_runtime::otel::start();
-        let stats = sparkles::sparql::update::update_as(
+        let stats = sparkles::sparql::update::update_parsed_as(
             &ds.store,
             update,
             opts,
@@ -891,24 +893,51 @@ pub async fn execute_update(
         sparkles_runtime::otel::update_done(t0, &stats);
         Ok(stats)
     };
+    // A small update is parsed here, once: the parse tells whether it only inserts or
+    // deletes data, and the same parse runs in place and, when the writer is busy, on the
+    // blocking pool. A larger update is parsed on the blocking pool.
+    if update.len() > inline::QUICK_UPDATE_BYTES || !inline::available() {
+        return blocking(move || {
+            let r = parse_update(&update, &opts).and_then(|parsed| run(&ds, &parsed, &opts));
+            finish(&ds, r)
+        })
+        .await
+        .map_err(|e| with_timeout(e, timeout));
+    }
+    let parsed = match parse_update(&update, &opts) {
+        Ok(parsed) => parsed,
+        Err(e) => return finish(&ds, Err(e)).map_err(|e| with_timeout(e, timeout)),
+    };
     // a small update that only inserts or deletes data runs in place (see `inline`),
     // unless it would wait for another write or for write-time validation
-    if update.len() <= inline::QUICK_UPDATE_BYTES
-        && inline::available()
-        && ds.store.guard().is_none()
-        && sparkles::sparql::update::data_only(&update, &opts)
-    {
+    if parsed.data_only() && ds.store.guard().is_none() {
         let mut now = opts.clone();
         now.write.no_wait = true;
-        match inline::run(|| run(&ds, &update, &now)) {
+        match inline::run(|| run(&ds, &parsed, &now)) {
             Ok(Err(Error::WriterBusy)) => {}
             Ok(r) => return finish(&ds, r).map_err(|e| with_timeout(e, timeout)),
             Err(e) => return Err(e),
         }
     }
-    blocking(move || finish(&ds, run(&ds, &update, &opts)))
+    blocking(move || finish(&ds, run(&ds, &parsed, &opts)))
         .await
         .map_err(|e| with_timeout(e, timeout))
+}
+
+/// Parses of each update text so far (for tests), so that a test counts the parses of its
+/// own text while other tests run in parallel.
+#[cfg(test)]
+pub(crate) static UPDATE_PARSES: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Parse a SPARQL Update request under the options it runs with.
+fn parse_update(update: &str, opts: &QueryOptions) -> Result<ParsedUpdate, Error> {
+    #[cfg(test)]
+    {
+        *UPDATE_PARSES.lock().entry(update.to_string()).or_default() += 1;
+    }
+    ParsedUpdate::parse(update, opts)
 }
 
 /// The response to a SPARQL Update: its statistics, and the receipt when `wanted`.
