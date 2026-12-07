@@ -44,19 +44,24 @@ pre.mermaid:not([data-processed])::after {
 /* Container wrapper for diagram + annotation */
 .mermaid-container {
 	position: relative;
-	background: transparent;
+	background: var(--nb-card);
 	overflow: hidden;
-	margin: 1rem 0;
+	margin: 1.5rem 0;
 	border: 1px solid var(--nb-border);
-	border-radius: 0.5rem;
-	box-shadow: none;
+	border-radius: var(--nb-radius, 0.5rem);
+	box-shadow: var(--nb-shadow-sm);
+	transition: border-color 0.15s ease;
+}
+
+.mermaid-container:hover {
+	border-color: var(--nb-border-strong);
 }
 
 /* Expand button */
 .mermaid-expand {
 	position: absolute;
-	top: 0.5rem;
-	right: 0.5rem;
+	top: 0.625rem;
+	right: 0.625rem;
 	z-index: 1;
 	display: flex;
 	align-items: center;
@@ -70,17 +75,18 @@ pre.mermaid:not([data-processed])::after {
 	background: var(--nb-card);
 	color: var(--nb-muted-foreground);
 	cursor: pointer;
-	opacity: 0;
+	opacity: 0.6;
 	box-sizing: border-box;
 	line-height: 1;
 	outline-offset: 2px;
 	-webkit-appearance: none;
 	appearance: none;
 	text-decoration: none;
-	box-shadow: none;
+	box-shadow: var(--nb-shadow-sm);
 	transition:
 		opacity 0.15s ease,
 		background 0.15s ease,
+		border-color 0.15s ease,
 		color 0.15s ease;
 }
 

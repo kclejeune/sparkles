@@ -113,7 +113,7 @@ const showToc = headings !== false && (hasToc || headings.length > 0);
               text readers reach it before the sidebar; `order-first` keeps
               the sidebar on the left. */}
           <main id="main-content" tabindex="-1" transition:name="nb-content" class="flex-1 min-w-0">
-            <div class="mx-auto max-w-(--nb-content-max) px-4 md:px-6 pt-6 pb-12">
+            <div class="mx-auto max-w-(--nb-content-max) px-4 md:px-6 pt-7 pb-16">
               {versionStatus?.isDeprecated && (
                 <Banner
                   variant="caution"
@@ -164,6 +164,7 @@ const showToc = headings !== false && (hasToc || headings.length > 0);
                     {!description && !markdownUrl && audience !== "human" && <div class="mb-4" />}
                   </Fragment>
                 )}
+                <slot name="above-content" />
                 <article class="docs-content max-w-none">
                   <slot />
                 </article>
