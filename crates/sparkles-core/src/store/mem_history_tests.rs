@@ -1411,3 +1411,59 @@ fn store_publication_latency_does_not_grow_with_the_retained_window() {
         "20K retained: {large:?} against 1K retained: {small:?}"
     );
 }
+
+#[test]
+fn age_trim_bulk_middle_eviction_full_expiry_and_disable_cleanup() {
+    let base = model_base();
+    let state = |seq: u64| {
+        let mut s = mem_history::past(&base);
+        s.commit = seq;
+        Arc::new(s)
+    };
+    let mut m = MemHistory::default();
+    m.retention = Retention {
+        keep_commits: Some(50),
+        ..Default::default()
+    };
+    let mut times = BTreeMap::new();
+    for seq in 0..40u64 {
+        m.window.push_back(state(seq));
+        // Alternate old and fresh timestamps so >8 non-adjacent middle states expire at once.
+        let t = if seq > 0 && seq < 35 && seq % 2 == 1 {
+            100
+        } else {
+            10_000
+        };
+        times.insert(seq + 1, t);
+    }
+    let ts = |s: u64| times.get(&s).copied();
+    // Switch count-only window to age-only: already-expired states are retired directly
+    // without being inserted into the age index, and >8 middle states leave via linear merge.
+    m.retention = Retention {
+        keep_commits: None,
+        keep_age_ms: Some(500),
+        ..Default::default()
+    };
+    let mut reference = MemHistory::default();
+    reference.retention = m.retention;
+    for s in &m.window {
+        reference.window.push_back(Arc::clone(s));
+    }
+    m.trim(40, 10_200, &ts);
+    swept_trim(&mut reference, 40, 10_200, &ts);
+    let actual: Vec<u64> = m.window.iter().map(|s| s.commit).collect();
+    let expected: Vec<u64> = reference.window.iter().map(|s| s.commit).collect();
+    assert_eq!(actual, expected);
+    assert!(actual.len() < 40 && !actual.is_empty());
+
+    // Advance past every remaining timestamp: full-window expiry clears the index in one pass.
+    m.trim(40, 50_000, &ts);
+    swept_trim(&mut reference, 40, 50_000, &ts);
+    assert!(m.window.is_empty());
+    assert!(reference.window.is_empty());
+
+    // Disabling age retention frees the expiry scratch buffer.
+    m.retention = Retention::default();
+    m.trim(40, 50_000, &ts);
+    assert_eq!(m.age_scratch_capacity(), 0);
+}

@@ -1402,7 +1402,8 @@ struct AgeIndex {
     by_seq: BTreeMap<u64, i64>,
     /// the indexed states by key, then commit
     by_expiry: std::collections::BTreeSet<(i64, u64)>,
-    /// commits the trim retires, reused so a steady trim allocates nothing
+    /// commits the trim retires, reused while age retention is on (retains its
+    /// high-water capacity until `clear` releases it)
     scratch: Vec<u64>,
 }
 
@@ -1412,6 +1413,7 @@ impl AgeIndex {
         self.last_back = None;
         self.by_seq.clear();
         self.by_expiry.clear();
+        self.scratch = Vec::new();
     }
 
     fn is_clear(&self) -> bool {
@@ -1852,13 +1854,31 @@ impl MemHistory {
         let mut inspected = 0usize;
         let aged = &mut self.aged;
         // A state pushed below `upto` since the last age trim, which a publication
-        // never does, is indexed below.
-        let first_new = match aged.last_back {
-            Some(back) => self.window.partition_point(|s| s.commit <= back),
-            None => 0,
-        };
-        if let Some(s) = self.window.get(first_new) {
-            aged.upto = aged.upto.min(s.commit);
+        // never does, is indexed below. Fast-path steady single-commit appends in O(1).
+        match aged.last_back {
+            Some(back) => {
+                if let Some(last) = self.window.back()
+                    && last.commit > back
+                {
+                    let len = self.window.len();
+                    if len >= 2 && self.window[len - 2].commit == back {
+                        aged.upto = aged.upto.min(last.commit);
+                    } else {
+                        let first_new = self.window.partition_point(|s| {
+                            inspected += 1;
+                            s.commit <= back
+                        });
+                        if let Some(s) = self.window.get(first_new) {
+                            aged.upto = aged.upto.min(s.commit);
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(s) = self.window.front() {
+                    aged.upto = aged.upto.min(s.commit);
+                }
+            }
         }
         // A head moved back or a count widened takes states from age, and a head moved
         // back can rewrite the commits past it.
@@ -1869,19 +1889,41 @@ impl MemHistory {
             }
             aged.upto = upto;
         }
+        let mut gone = std::mem::take(&mut aged.scratch);
+        gone.clear();
         if aged.upto < upto {
-            let from = self.window.partition_point(|s| s.commit < aged.upto);
+            let len = self.window.len();
+            let from = if len == 0 || self.window[len - 1].commit < aged.upto {
+                len
+            } else {
+                // Fast-path O(1) lookup when window commits near the tail are contiguous.
+                let last_c = self.window[len - 1].commit;
+                let back_off = (last_c - aged.upto).min(len as u64) as usize;
+                let guess = len.saturating_sub(back_off + 1);
+                if guess < len
+                    && self.window[guess].commit >= aged.upto
+                    && (guess == 0 || self.window[guess - 1].commit < aged.upto)
+                {
+                    guess
+                } else {
+                    self.window.partition_point(|s| {
+                        inspected += 1;
+                        s.commit < aged.upto
+                    })
+                }
+            };
             for s in self.window.range(from..) {
                 if s.commit >= upto {
                     break;
                 }
                 inspected += 1;
-                aged.insert(s.commit, ts(s.commit + 1).unwrap_or(i64::MIN));
+                match ts(s.commit + 1) {
+                    Some(key) if !expired(key) => aged.insert(s.commit, key),
+                    _ => gone.push(s.commit),
+                }
             }
             aged.upto = upto;
         }
-        let mut gone = std::mem::take(&mut aged.scratch);
-        gone.clear();
         // commits the catalog no longer has expire the states before them
         while let Some((&seq, _)) = aged.by_seq.first_key_value() {
             inspected += 1;
@@ -1891,13 +1933,26 @@ impl MemHistory {
             aged.remove(seq);
             gone.push(seq);
         }
-        while let Some(&(key, seq)) = aged.by_expiry.first() {
-            inspected += 1;
-            if !expired(key) {
-                break;
+        if aged
+            .by_expiry
+            .last()
+            .is_some_and(|&(max_key, _)| expired(max_key))
+        {
+            for &seq in aged.by_seq.keys() {
+                inspected += 1;
+                gone.push(seq);
             }
-            aged.remove(seq);
-            gone.push(seq);
+            aged.by_seq.clear();
+            aged.by_expiry.clear();
+        } else {
+            while let Some(&(key, seq)) = aged.by_expiry.first() {
+                inspected += 1;
+                if !expired(key) {
+                    break;
+                }
+                aged.remove(seq);
+                gone.push(seq);
+            }
         }
         if let Some(s) = self.window.back()
             && s.commit >= upto
@@ -1952,14 +2007,26 @@ impl MemHistory {
             return inspected;
         }
         let inspected = self.window.len();
+        let mut cursor = 0usize;
         self.window.retain(|s| {
-            let leaves = middle.binary_search(&s.commit).is_ok();
+            while cursor < middle.len() && middle[cursor] < s.commit {
+                cursor += 1;
+            }
+            let leaves = cursor < middle.len() && middle[cursor] == s.commit;
             if leaves {
+                while cursor < middle.len() && middle[cursor] == s.commit {
+                    cursor += 1;
+                }
                 released.push(s.commit);
             }
             !leaves
         });
         inspected
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_scratch_capacity(&self) -> usize {
+        self.aged.scratch.capacity()
     }
 }
 
