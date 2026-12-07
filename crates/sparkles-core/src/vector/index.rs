@@ -2124,7 +2124,8 @@ mod tests {
             )
         };
         let run_update = |u: &str| {
-            crate::sparql::update(&store, u, &crate::sparql::QueryOptions::default()).unwrap();
+            crate::sparql::update::update(&store, u, &crate::sparql::QueryOptions::default())
+                .unwrap();
         };
         let dim = |store: &Store| first_dimension(&store.snapshot(), "urn:emb").unwrap();
         assert_eq!(dim(&store), None);
