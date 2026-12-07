@@ -344,15 +344,28 @@ impl ResultCache {
                 revoke,
             )
         });
-        c.insert(
-            NsKey {
-                ns: self.ns,
-                key: key.key,
-            },
-            entry,
-        );
+        let ns_key = NsKey {
+            ns: self.ns,
+            key: key.key,
+        };
+        c.insert(ns_key.clone(), entry);
         if let Some((rest, stored, generation, revoke)) = rest {
-            self.anchors.lock().insert(rest, stored, generation, revoke);
+            let mut retired = Vec::new();
+            let rejected = {
+                let mut anchors = self.anchors.lock();
+                let still_winner = c
+                    .get(&ns_key)
+                    .and_then(|e| e.reuse.as_ref().map(|r| revoke.owns(&r.slot)))
+                    .unwrap_or(false);
+                if still_winner {
+                    anchors.insert(rest, stored, generation, revoke, &mut retired);
+                    None
+                } else {
+                    Some(revoke)
+                }
+            };
+            drop(rejected);
+            drop(retired);
         }
     }
 
@@ -382,14 +395,19 @@ impl ResultCache {
             return Ok(None);
         };
         let Some(e) = get(&stored) else {
-            let mut anchors = self.anchors.lock();
-            if anchors
-                .map
-                .get(rest)
-                .is_some_and(|a| Arc::ptr_eq(&a.stored, &stored))
-            {
-                anchors.remove(rest);
-            }
+            let removed = {
+                let mut anchors = self.anchors.lock();
+                if anchors
+                    .map
+                    .get(rest)
+                    .is_some_and(|a| Arc::ptr_eq(&a.stored, &stored))
+                {
+                    anchors.remove(rest)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
             return Ok(None);
         };
         let Some(reuse) = &e.reuse else {
@@ -416,7 +434,8 @@ impl ResultCache {
 
     /// Drop this view's entries. Another namespace's stay.
     pub fn clear(&self) {
-        *self.anchors.lock() = Anchors::default();
+        let old_anchors = std::mem::take(&mut *self.anchors.lock());
+        drop(old_anchors);
         let Some(c) = &self.store.cache else { return };
         if self.shared {
             let ns = self.ns;
@@ -1573,6 +1592,13 @@ impl PinSlot {
 /// Revokes the pin of a [`PinSlot`] when dropped, held by the anchor that notes it.
 pub(crate) struct PinRevoke(std::sync::Weak<Mutex<PinState>>);
 
+impl PinRevoke {
+    /// Whether this revoker belongs to `slot`.
+    pub(crate) fn owns(&self, slot: &PinSlot) -> bool {
+        std::sync::Weak::as_ptr(&self.0) == Arc::as_ptr(&slot.0)
+    }
+}
+
 impl Drop for PinRevoke {
     fn drop(&mut self) {
         if let Some(state) = self.0.upgrade() {
@@ -1622,27 +1648,47 @@ struct Anchors {
 }
 
 impl Anchors {
-    fn remove(&mut self, rest: &str) {
-        if let Some((k, a)) = self.map.remove_entry(rest) {
-            self.bytes = self.bytes.saturating_sub(k.len() + a.stored.len());
-        }
+    fn remove(&mut self, rest: &str) -> Option<Anchor> {
+        let (k, a) = self.map.remove_entry(rest)?;
+        self.bytes = self.bytes.saturating_sub(k.len() + a.stored.len());
+        Some(a)
     }
 
-    /// Note `stored` as the entry a later commit finds for `rest`. An anchor this
-    /// replaces or evicts revokes its entry's pin, and so does `revoke` when the anchor
-    /// is not kept.
-    fn insert(&mut self, rest: String, stored: Arc<str>, generation: u64, revoke: PinRevoke) {
+    /// Note `stored` as the entry a later commit finds for `rest`. Any anchor this
+    /// replaces, retires or evicts is pushed onto `retired` so the caller drops its pin
+    /// outside the anchor lock.
+    fn insert(
+        &mut self,
+        rest: String,
+        stored: Arc<str>,
+        generation: u64,
+        revoke: PinRevoke,
+        retired: &mut Vec<Anchor>,
+    ) {
         let size = rest.len() + stored.len();
         if rest.len() > MAX_ANCHOR_KEY || stored.len() > MAX_ANCHOR_KEY {
-            self.remove(&rest);
+            if let Some(old) = self.remove(&rest) {
+                retired.push(old);
+            }
             return;
         }
         // anchors of another generation never prove again
         if self.map.values().any(|a| a.generation != generation) {
-            self.map.retain(|_, a| a.generation == generation);
-            self.bytes = self.map.iter().map(|(k, a)| k.len() + a.stored.len()).sum();
+            let stale: Vec<String> = self
+                .map
+                .iter()
+                .filter(|(_, a)| a.generation != generation)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale {
+                if let Some(old) = self.remove(&k) {
+                    retired.push(old);
+                }
+            }
         }
-        self.remove(&rest);
+        if let Some(old) = self.remove(&rest) {
+            retired.push(old);
+        }
         while !self.map.is_empty()
             && (self.map.len() >= MAX_ANCHORS || self.bytes + size > MAX_ANCHOR_BYTES)
         {
@@ -1652,7 +1698,9 @@ impl Anchors {
                 .min_by_key(|(_, a)| a.seq)
                 .map(|(k, _)| k.clone())
                 .expect("not empty");
-            self.remove(&oldest);
+            if let Some(old) = self.remove(&oldest) {
+                retired.push(old);
+            }
         }
         self.seq += 1;
         self.bytes += size;

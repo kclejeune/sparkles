@@ -2502,8 +2502,8 @@ fn cache_projection(
     if let Some(rest) = reusable_rest(ctx, proj, &key)
         && let Some(pin) = Pin::of(&ctx.snap)
     {
-        // the anchor's copies of the key and of its rest
-        let copies = (key.len() + rest.len() + 4 * size_of::<usize>()) as u64;
+        // the anchor's copies of the key and of its rest, plus the pin slot allocation
+        let copies = (key.len() + rest.len() + 4 * size_of::<usize>()) as u64 + PinSlot::bytes();
         if ctl.charge(copies).is_ok() {
             charged += copies;
             if let Ok(Some((footprint, bytes))) = projection_footprint(proj, filter, ctl) {
@@ -2636,14 +2636,38 @@ fn reusable_rest<'k>(ctx: &Ctx, proj: &ProjectionSpec, key: &'k str) -> Option<&
     Some(&key[prefix..])
 }
 
-/// Note `anchor` as the place a later commit finds the projection of its key.
+/// Note `anchor` as the place a later commit finds the projection of its key, provided
+/// its entry still won cache insertion. Any replaced or evicted anchor is dropped outside
+/// the process-wide anchor lock so freeing a delta tree never blocks other datasets.
 fn anchor_projection(anchor: ProjectionAnchor) {
-    let mut held = PROJECTION_ANCHORS_HELD.lock();
-    held.retain(|a| a.rest != anchor.rest || a.generation != anchor.generation);
-    if held.len() >= PROJECTION_ANCHORS {
-        held.pop_front();
+    let mut retired = Vec::new();
+    {
+        let mut held = PROJECTION_ANCHORS_HELD.lock();
+        let still_winner = algo::cache::get_owner::<CachedProjection>(&anchor.stored)
+            .and_then(|c| c.reuse.as_ref().map(|r| anchor._revoke.owns(&r.slot)))
+            .unwrap_or(false);
+        if still_winner {
+            let mut i = 0;
+            while i < held.len() {
+                if held[i].rest == anchor.rest && held[i].generation == anchor.generation {
+                    if let Some(old) = held.remove(i) {
+                        retired.push(old);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if held.len() >= PROJECTION_ANCHORS
+                && let Some(old) = held.pop_front()
+            {
+                retired.push(old);
+            }
+            held.push_back(anchor);
+        } else {
+            retired.push(anchor);
+        }
     }
-    held.push_back(anchor);
+    drop(retired);
 }
 
 /// The projection cached for the same call at another commit, when a proof shows that
@@ -2685,9 +2709,21 @@ fn prove_projection(
         return Ok(None);
     };
     let Some(cached) = algo::cache::get_owner::<CachedProjection>(&stored) else {
-        PROJECTION_ANCHORS_HELD
-            .lock()
-            .retain(|a| !std::sync::Arc::ptr_eq(&a.stored, &stored));
+        let mut retired = Vec::new();
+        {
+            let mut held = PROJECTION_ANCHORS_HELD.lock();
+            let mut i = 0;
+            while i < held.len() {
+                if std::sync::Arc::ptr_eq(&held[i].stored, &stored) {
+                    if let Some(old) = held.remove(i) {
+                        retired.push(old);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        drop(retired);
         return Ok(None);
     };
     let Some(reuse) = &cached.reuse else {

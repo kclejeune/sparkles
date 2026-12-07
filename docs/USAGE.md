@@ -699,10 +699,13 @@ graph-first insert and delete key sets of the commit it was last proven for. The
 their nodes with later deltas, so the extra memory is the nodes that later writes copied,
 which the cache's byte budget does not count. At most 256 result entries per dataset and
 64 projections per process are noted for reuse, so at most that many entries keep these
-sets. An entry stops being noted when a newer entry of the same subtree or projection
-replaces it, when the limit or a new generation retires it, or when the cache evicts or
-clears it, and it releases its sets at that point while it stays cached for the commit it
-was computed at. While the cache is off no sets are kept.
+sets. A result entry stops being noted when a newer entry of the same subtree replaces it,
+when the 256-entry limit retires it, or when a new generation retires older anchors; a
+projection entry stops being noted when a newer entry of the same projection and generation
+replaces it or when the 64-entry limit retires it. When an entry stops being noted, it
+releases its sets immediately while remaining in the cache for exact-key lookups at the
+commit it was computed at. When the cache evicts or clears an entry, the entry is removed
+and its sets are released as well. While the cache is off no sets are kept.
 
 Demand reasoning has a separate process-wide cache of derived tables, set by
 `--derived-table-cache-mb`. Its default is 256 MiB, or 64 MiB with `--memory-profile
