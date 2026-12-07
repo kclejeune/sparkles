@@ -10,9 +10,9 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DOC_PAGES, type DocPage } from "../src/lib/docs-manifest.ts";
+import { DOC_PAGES, routeOf, type DocPage } from "../src/lib/docs-manifest.ts";
 import { docsLoader } from "../src/lib/docs-loader.ts";
-import { createDocsSite, PublicationBoundaryError, SITE } from "../src/lib/docs-source.ts";
+import { createDocsSite, DOCS_DIR, docsSite, isRawMarkdownFilenameLabel, PublicationBoundaryError, SITE } from "../src/lib/docs-source.ts";
 
 const CANARY = "PRIVATE-CANARY-7f3a";
 const roots: string[] = [];
@@ -235,7 +235,7 @@ describe("link rewriting", () => {
     "",
     '<a href="../CONCEPTS.md">html</a> and [unlisted](../INTERNAL.md) and [dir](../guide/) and [ext](https://example.com/x.md).',
     "",
-    "[Same page](#section) and [escaped](../CONCEPTS\\_x.md).",
+    "[Same page](#section) and [escaped](../CONCEPTS\\_x.md) and [source](../../crates/sparkles\\_core/src/lib.rs).",
     "",
     "## Section",
     "",
@@ -254,10 +254,10 @@ describe("link rewriting", () => {
     assert.match(render, /> \[fenced\]\(\.\.\/CONCEPTS\.md\)/);
     assert.match(render, /\[tilde\]\(\.\.\/CONCEPTS\.md\)/);
     assert.match(render, /<a href="\/concepts\/">html<\/a>/);
-    assert.match(render, /\[unlisted\]\(https:\/\/github\.com\/kclejeune\/sparkles\/blob\/main\/docs\/INTERNAL\.md\)/);
-    assert.match(render, /\[dir\]\(\/guide\/\)/);
+    assert.match(render, / and unlisted and \[dir\]\(\/guide\/\)/);
     assert.match(render, /\[ext\]\(https:\/\/example\.com\/x\.md\)/);
-    assert.match(render, /\[escaped\]\(https:\/\/github\.com\/kclejeune\/sparkles\/blob\/main\/docs\/CONCEPTS_x\.md\)/);
+    assert.match(render, /and escaped and \[source\]\(https:\/\/github\.com\/kclejeune\/sparkles\/blob\/main\/crates\/sparkles_core\/src\/lib\.rs\)/);
+    assert.doesNotMatch(render, /github\.com\/kclejeune\/sparkles\/blob\/main\/[^)\s"]+\.md/);
     assert.match(render, /^# Guide$/m, "the render form keeps the title for heading ids");
   });
 
@@ -268,6 +268,130 @@ describe("link rewriting", () => {
     assert.match(page.export, /\[Same page\]\(\/guide\/#section\)/);
     assert.doesNotMatch(page.export, /^# Guide$/m);
     assert.match(page.export, /`\[code\]\(\.\.\/CONCEPTS\.md\)`/);
+  });
+
+  test("unpublished internal .md links unwrap cleanly to plain text while keeping child nodes", () => {
+    const md = [
+      "Tracked in [roadmap item 293](../ROADMAP.md) and [X14](../specs/X14-unified-executor/SPEC.md#stage-1).",
+      "",
+      "Build details live in [DEVELOPMENT.md](../DEVELOPMENT.md) and [`vendor/spargebra/PATCHED.md`](../../vendor/spargebra/PATCHED.md).",
+      "",
+      "Styled [**spec** *notes*](../specs/C01.md) and reference [plan][p] and [short].",
+      "",
+      "Nested image: [![Graph](../images/graph.png)](../INTERNAL.md).",
+      "",
+      'Inline HTML <a href="../ROADMAP.md">roadmap</a> and anchor <a id="keep"></a>.',
+      "",
+      "<div><a href=\"../specs/X01.md\">block spec</a></div>",
+      "",
+      "[p]: ../PERFORMANCE-EXPERIMENTS.md",
+      "[short]: ../benchmarks/w/RECORDS.md",
+    ].join("\n");
+
+    const site = smallSite({
+      "docs/guide/README.md": doc("Guide", md),
+      "docs/ROADMAP.md": doc("Roadmap"),
+      "docs/DEVELOPMENT.md": doc("Development"),
+      "docs/PERFORMANCE-EXPERIMENTS.md": doc("Experiments"),
+      "docs/specs/X14-unified-executor/SPEC.md": doc("X14"),
+      "docs/benchmarks/w/RECORDS.md": doc("Records"),
+      "docs/images/graph.png": "png",
+      "vendor/spargebra/PATCHED.md": doc("Patched"),
+    });
+
+    const page = guide(site);
+    for (const out of [page.render, page.export]) {
+      assert.match(out, /Tracked in roadmap item 293 and X14\./);
+      assert.match(out, /Build details live in DEVELOPMENT\.md and `vendor\/spargebra\/PATCHED\.md`\./);
+      assert.match(out, /Styled \*\*spec\*\* \*notes\* and reference plan and short\./);
+      assert.match(out, /Inline HTML roadmap and anchor <a id="keep"><\/a>\./);
+      assert.match(out, /<div>block spec<\/div>/);
+      assert.doesNotMatch(out, /github\.com\/kclejeune\/sparkles\/[^)\s"]+\.md/i);
+      assert.doesNotMatch(out, /^\[(p|short)\]:/m);
+    }
+    assert.match(page.render, /Nested image: !\[Graph\]\(\.\.\/images\/graph\.png\)\./);
+    assert.match(page.export, new RegExp(`Nested image: !\\[Graph\\]\\(${SITE}/docs-assets/images/graph\\.png\\)\\.`));
+  });
+
+  test("raw .md filename labels on published links are humanized without altering descriptive prose", () => {
+    const pages: DocPage[] = [
+      { id: "concepts", label: "Core Concepts", sources: ["CONCEPTS.md"] },
+      { id: "usage", label: "Usage", sources: ["USAGE.md"] },
+      { id: "benchmarks/index", label: "Overview", title: "Benchmarks", sources: ["BENCHMARKS.md"] },
+      { id: "benchmarks/methodology", label: "Methodology", sources: ["BENCHMARKING.md"] },
+      { id: "benchmarks/w", label: "W", sources: ["benchmarks/w/README.md", "benchmarks/w/RESULTS.md"] },
+      { id: "guide/index", label: "Guide", sources: ["guide/README.md"] },
+    ];
+    const md = [
+      "See [USAGE.md](../USAGE.md), [../CONCEPTS.md](../CONCEPTS.md#terms), and [`USAGE.md`](../USAGE.md#cli).",
+      "",
+      "Benchmarks: [BENCHMARKS.md](../BENCHMARKS.md), [BENCHMARKING.md](../BENCHMARKING.md#hosts), and [docs/benchmarks/w/RESULTS.md](../benchmarks/w/RESULTS.md).",
+      "",
+      "Reference: [CONCEPTS.md][c] and [USAGE.md].",
+      "",
+      "Descriptive prose stays: [the usage guide](../USAGE.md) and [see USAGE.md for flags](../USAGE.md).",
+      "",
+      "Code stays: `[USAGE.md](../USAGE.md)` and `USAGE.md`.",
+      "",
+      '<a href="../CONCEPTS.md">CONCEPTS.md</a> and <a href="../USAGE.md">the usage doc</a>.',
+      "",
+      "[c]: ../CONCEPTS.md",
+      "[USAGE.md]: ../USAGE.md",
+    ].join("\n");
+
+    const { repoRoot, docsDir } = fixture({
+      "docs/CONCEPTS.md": doc("Core concepts"),
+      "docs/USAGE.md": doc("Usage"),
+      "docs/BENCHMARKS.md": doc("Benchmarks"),
+      "docs/BENCHMARKING.md": doc("Running benchmarks"),
+      "docs/benchmarks/w/README.md": doc("W"),
+      "docs/benchmarks/w/RESULTS.md": doc("W results"),
+      "docs/guide/README.md": doc("Guide", md),
+    });
+    const site = createDocsSite({ repoRoot, docsDir, pages, assetDirs: ["images"] });
+    const { render, export: exported } = site.preparePage(pages[5] as DocPage);
+
+    for (const out of [render, exported]) {
+      assert.match(out, /See \[Usage\]\(\/usage\/\), \[Core Concepts\]\(\/concepts\/#terms\), and \[Usage\]\(\/usage\/#cli\)\./);
+      assert.match(
+        out,
+        /Benchmarks: \[Benchmarks\]\(\/benchmarks\/\), \[Methodology\]\(\/benchmarks\/methodology\/#hosts\), and \[W\]\(\/benchmarks\/w\/#results\)\./,
+      );
+      assert.match(out, /Reference: \[Core Concepts\]\(\/concepts\/\) and \[Usage\]\(\/usage\/\)\./);
+      assert.match(out, /Descriptive prose stays: \[the usage guide\]\(\/usage\/\) and \[see USAGE\.md for flags\]\(\/usage\/\)\./);
+      assert.match(out, /Code stays: `\[USAGE\.md\]\(\.\.\/USAGE\.md\)` and `USAGE\.md`\./);
+      assert.match(out, /<a href="\/concepts\/">Core Concepts<\/a> and <a href="\/usage\/">the usage doc<\/a>\./);
+    }
+
+    assert.equal(isRawMarkdownFilenameLabel("USAGE.md"), true);
+    assert.equal(isRawMarkdownFilenameLabel("../USAGE.md"), true);
+    assert.equal(isRawMarkdownFilenameLabel("`API.md`"), true);
+    assert.equal(isRawMarkdownFilenameLabel("docs/benchmarks/writes/RESULTS.md"), true);
+    assert.equal(isRawMarkdownFilenameLabel("the usage guide"), false);
+    assert.equal(isRawMarkdownFilenameLabel("see API.md for details"), false);
+  });
+
+  test("BENCHMARKING.md is published at /benchmarks/methodology/ and linked internally", () => {
+    const methodology = DOC_PAGES.find((p) => p.id === "benchmarks/methodology");
+    assert.ok(methodology, "benchmarks/methodology must be listed in docs-manifest.ts");
+    assert.equal(methodology.label, "Methodology");
+    assert.deepEqual(methodology.sources, ["BENCHMARKING.md"]);
+    assert.equal(routeOf(methodology.id), "/benchmarks/methodology/");
+    assert.ok(methodology.description && methodology.description.length > 0);
+
+    assert.equal(
+      docsSite.resolveLink("BENCHMARKING.md", path.join(DOCS_DIR, "BENCHMARKS.md")),
+      "/benchmarks/methodology/",
+    );
+    assert.equal(
+      docsSite.resolveLink("../../BENCHMARKING.md#choosing-a-host", path.join(DOCS_DIR, "benchmarks/writes/README.md")),
+      "/benchmarks/methodology/#choosing-a-host",
+    );
+    assert.equal(docsSite.resolveLink("ROADMAP.md", path.join(DOCS_DIR, "BENCHMARKS.md")), null);
+
+    const overview = docsSite.preparePage(DOC_PAGES.find((p) => p.id === "benchmarks/index") as DocPage);
+    assert.match(overview.render, /\[Methodology\]\(\/benchmarks\/methodology\/\)/);
+    assert.doesNotMatch(overview.render, /github\.com\/kclejeune\/sparkles\/[^)\s"]+\.md/i);
   });
 });
 

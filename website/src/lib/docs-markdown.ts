@@ -19,7 +19,11 @@ import type { HastPluginDefinition } from "@cloudflare/nimbus-docs/markdown";
 import { DOC_ASSETS_PREFIX, docsSite } from "./docs-source.ts";
 
 const TITLE_REMOVED = "sparkles:docs-title-removed";
-const NON_RESULT_BENCHMARK_PAGES = new Set(["benchmarks/workloads", "benchmarks/reference"]);
+const NON_RESULT_BENCHMARK_PAGES = new Set([
+  "benchmarks/methodology",
+  "benchmarks/workloads",
+  "benchmarks/reference",
+]);
 
 type HastNode = {
   type: string;

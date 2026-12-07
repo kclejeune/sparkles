@@ -59,9 +59,11 @@ export function docsLoader(site: DocsSite = docsSite): Loader {
         }
         const { body, data: authored } = await entryType!.getEntryInfo({ contents, fileUrl });
         const sidebar = typeof authored.sidebar === "object" && authored.sidebar !== null ? authored.sidebar : {};
+        const description = authored.description ?? page.description;
         const withTitle: EntryData = {
           ...authored,
           title: page.title ?? authored.title ?? titleFromFile(prepared.filePath, page.id),
+          ...(description !== undefined ? { description } : {}),
           sidebar: { ...sidebar, label: page.label },
         };
         const parsed = await parseData({ id: page.id, data: withTitle, filePath: prepared.filePath });

@@ -102,6 +102,7 @@ describe("benchmark-charts extraction", () => {
 
   test("returns undefined for non-benchmark pages", () => {
     assert.equal(getBenchmarkCharts("features"), undefined);
+    assert.equal(getBenchmarkCharts("benchmarks/methodology"), undefined);
     assert.equal(getBenchmarkCharts("benchmarks/workloads"), undefined);
     assert.equal(getBenchmarkCharts("benchmarks/reference"), undefined);
   });

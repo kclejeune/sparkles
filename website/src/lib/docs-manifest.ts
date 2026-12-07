@@ -27,6 +27,8 @@ export interface DocPage {
   readonly sources: readonly [string] | readonly [string, string];
   /** Page title when the first heading of the first source does not suit the site. */
   readonly title?: string;
+  /** Fallback page description when the first source has no frontmatter description. */
+  readonly description?: string;
 }
 
 /** A sidebar group of pages, optionally with nested groups after its pages. */
@@ -38,8 +40,21 @@ export interface DocSection {
   readonly groups?: readonly DocSection[];
 }
 
-const page = (id: string, label: string, source: string, title?: string): DocPage =>
-  title === undefined ? { id, label, sources: [source] } : { id, label, sources: [source], title };
+const page = (
+  id: string,
+  label: string,
+  source: string,
+  options?: string | { title?: string; description?: string },
+): DocPage => {
+  const opts = typeof options === "string" ? { title: options } : options;
+  return {
+    id,
+    label,
+    sources: [source],
+    ...(opts?.title !== undefined ? { title: opts.title } : {}),
+    ...(opts?.description !== undefined ? { description: opts.description } : {}),
+  };
+};
 
 /** A benchmark workload: its methodology and results joined into one page. */
 const workload = (dir: string, label: string): DocPage => ({
@@ -88,7 +103,11 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     label: "Benchmarks",
     icon: "ph:chart-bar",
     pages: [
-      page("benchmarks/index", "Overview", "BENCHMARKS.md"),
+      page("benchmarks/index", "Overview", "BENCHMARKS.md", { title: "Benchmarks" }),
+      page("benchmarks/methodology", "Methodology", "BENCHMARKING.md", {
+        description:
+          "How to measure Sparkles: host selection, pinned comparison engines, release build settings, benchmark harnesses, and record verification.",
+      }),
       page("benchmarks/workloads", "Workloads Index", "benchmarks/README.md", "Benchmark workloads"),
       // The shared setup has no measurements of its own. Its RESULTS.md only
       // points back at the workload index, so the page is the README alone.
