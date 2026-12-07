@@ -792,8 +792,10 @@ full-text search read stored triples. Updates write to the stored graphs, as in 
 an RDF body, which is stored with the dataset. `GET` reports it and `DELETE` removes it.
 `serve --rdfs NAME=FILE` sets it at startup, like Fuseki's `--rdfs`, and
 `sparkles query --rdfs FILE` applies it to one local query. The setting of a persistent
-dataset is kept in `rdfs.json`. A schema graph is read again after each commit, when a
-query needs it. Schema terms that are blank nodes cannot be constants of the rewritten
+dataset is kept in `rdfs.json`. A schema graph is read again after a commit that changes
+a subclass, subproperty, domain or range triple in it, when a query needs it. A commit
+that changes none of them reuses the schema, as
+[Memory and caches](../USAGE.md#memory-and-caches) describes. Schema terms that are blank nodes cannot be constants of the rewritten
 query, so they are left out with a warning. Everyone who may query the dataset sees the
 consequences of the schema, whatever graphs they may read.
 

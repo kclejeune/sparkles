@@ -26,11 +26,14 @@ pub struct Entry {
     sorted: Vec<String>,
     cols: Arc<Vec<Vec<Id>>>,
     len: usize,
+    /// how a later commit can reuse the entry, for a subtree with a footprint computed
+    /// on a plain snapshot
+    reuse: Option<Reuse>,
 }
 
 impl Entry {
     fn bytes(&self) -> u64 {
-        (self.len * self.cols.len() * 8 + 64) as u64
+        (self.len * self.cols.len() * 8 + 64) as u64 + self.reuse.as_ref().map_or(0, Reuse::bytes)
     }
 }
 
@@ -189,11 +192,11 @@ impl ResultCache {
 
     /// Look up a cached result. The request's row and memory budgets apply before the
     /// columns are copied, exactly as they would to recomputing the result.
-    pub fn get(&self, key: &CacheKey, ctx: &Ctx) -> crate::error::Result<Option<Table>> {
+    pub fn get(&self, key: &CacheKey, n: &Node, ctx: &Ctx) -> crate::error::Result<Option<Table>> {
         if self.store.cache.is_none() {
             return Ok(None);
         }
-        Ok(match self.lookup(key, ctx)? {
+        Ok(match self.lookup(key, n, ctx)? {
             Some(e) => {
                 ctx.check_output(e.len, e.cols.len())?;
                 self.hits.fetch_add(1, Ordering::Relaxed);
@@ -218,6 +221,7 @@ impl ResultCache {
     pub(super) fn get_owned<'ctx>(
         &self,
         key: &CacheKey,
+        n: &Node,
         ctx: &'ctx Ctx,
     ) -> crate::error::Result<Option<super::table::Materialized<'ctx>>> {
         use super::table::Materialized;
@@ -226,7 +230,7 @@ impl ResultCache {
         if self.store.cache.is_none() {
             return Ok(None);
         }
-        let Some(e) = self.lookup(key, ctx)? else {
+        let Some(e) = self.lookup(key, n, ctx)? else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
@@ -260,8 +264,10 @@ impl ResultCache {
         Ok(Some(out))
     }
 
-    /// Cache a result unless it holds query-local terms or is too large.
-    pub fn put(&self, key: CacheKey, t: &Table, ctx: &Ctx) {
+    /// Cache a result of the subtree `n` unless it holds query-local terms or is too
+    /// large. A result of a subtree with a footprint on a plain snapshot keeps that
+    /// snapshot's pin in its entry, and the view notes where later commits find it.
+    pub fn put(&self, mut key: CacheKey, n: &Node, t: &Table, ctx: &Ctx) {
         let Some(c) = &self.store.cache else { return };
         let bytes = (t.len() * t.width() * 8) as u64;
         if bytes > self.store.max_entry_bytes {
@@ -274,35 +280,57 @@ impl ResultCache {
         if local {
             return;
         }
+        let mut anchor = None;
+        let reuse = key.stable.take().and_then(|stable| {
+            stable.footprint(n)?;
+            let pin = Pin::of(&ctx.snap)?;
+            let footprint = stable.footprint.into_inner().flatten()?;
+            anchor = Some((stable.prefix, pin.generation()));
+            Some(Reuse {
+                footprint,
+                state: Mutex::new(ReuseState {
+                    pin,
+                    failed: u64::MAX,
+                }),
+            })
+        });
         let store = |v: &VarId| key.canonical(&ctx.var_name(*v));
+        let entry = Arc::new(Entry {
+            vars: t.vars.iter().map(store).collect(),
+            sorted: t.sorted.iter().map(store).collect(),
+            cols: Arc::new(t.cols.clone()),
+            len: t.len(),
+            reuse,
+        });
+        let rest = anchor.map(|(prefix, generation)| {
+            (
+                key.key[prefix..].to_owned(),
+                Arc::<str>::from(key.key.as_str()),
+                generation,
+            )
+        });
         c.insert(
             NsKey {
                 ns: self.ns,
-                key: key.key.clone(),
+                key: key.key,
             },
-            Arc::new(Entry {
-                vars: t.vars.iter().map(store).collect(),
-                sorted: t.sorted.iter().map(store).collect(),
-                cols: Arc::new(t.cols.clone()),
-                len: t.len(),
-            }),
+            entry,
         );
-        if let Some(stable) = &key.stable
-            && let Some(pin) = Pin::of(&ctx.snap)
-        {
-            self.anchors.lock().insert(
-                key.key[stable.prefix..].to_owned(),
-                stable.footprint.clone(),
-                pin,
-                key.key.clone(),
-            );
+        if let Some((rest, stored, generation)) = rest {
+            self.anchors.lock().insert(rest, stored, generation);
         }
     }
 
     /// The entry stored under `key`, or the entry of an anchor with the same key at
     /// another commit when a proof shows that no quad its subtree reads changed since.
-    /// A proven anchor moves to this snapshot's state, so the next proof starts there.
-    fn lookup(&self, key: &CacheKey, ctx: &Ctx) -> crate::error::Result<Option<Arc<Entry>>> {
+    /// A proven entry moves to this snapshot's state, so the next proof starts there.
+    /// The footprint of `n` is built only when such an anchor exists.
+    fn lookup(
+        &self,
+        key: &CacheKey,
+        n: &Node,
+        ctx: &Ctx,
+    ) -> crate::error::Result<Option<Arc<Entry>>> {
         let Some(c) = self.store.cache.as_ref() else {
             return Ok(None);
         };
@@ -317,16 +345,6 @@ impl ResultCache {
         let Some(anchor) = self.anchors.lock().map.get(rest).cloned() else {
             return Ok(None);
         };
-        let commit = ctx.snap.commit;
-        if anchor.footprint != stable.footprint || anchor.failed.load(Ordering::Relaxed) == commit {
-            return Ok(None);
-        }
-        if !unchanged(&anchor.pin, &ctx.snap, &anchor.footprint, &mut || {
-            ctx.check()
-        })? {
-            anchor.failed.store(commit, Ordering::Relaxed);
-            return Ok(None);
-        }
         let Some(e) = get(&anchor.stored) else {
             let mut anchors = self.anchors.lock();
             if anchors
@@ -338,20 +356,31 @@ impl ResultCache {
             }
             return Ok(None);
         };
-        if !anchor.pin.same_state(&ctx.snap)
-            && let Some(pin) = Pin::of(&ctx.snap)
+        let Some(reuse) = &e.reuse else {
+            return Ok(None);
+        };
+        let commit = ctx.snap.commit;
+        let pin = {
+            let state = reuse.state.lock();
+            if state.failed == commit {
+                return Ok(None);
+            }
+            state.pin.clone()
+        };
+        if stable.footprint(n) != Some(&reuse.footprint) {
+            return Ok(None);
+        }
+        if !unchanged(&pin, &ctx.snap, &reuse.footprint, &mut || ctx.check())? {
+            reuse.state.lock().failed = commit;
+            return Ok(None);
+        }
+        if !pin.same_state(&ctx.snap)
+            && let Some(next) = Pin::of(&ctx.snap)
         {
-            let mut anchors = self.anchors.lock();
-            if let Some(slot) = anchors.map.get_mut(rest)
-                && Arc::ptr_eq(slot, &anchor)
-            {
-                *slot = Arc::new(Anchor {
-                    footprint: anchor.footprint.clone(),
-                    pin,
-                    stored: anchor.stored.clone(),
-                    failed: AtomicU64::new(u64::MAX),
-                    seq: anchor.seq,
-                });
+            let mut state = reuse.state.lock();
+            if state.pin.same_pin(&pin) {
+                state.pin = next;
+                state.failed = u64::MAX;
             }
         }
         Ok(Some(e))
@@ -434,16 +463,23 @@ fn timeless(e: &Expr) -> bool {
 pub struct CacheKey {
     pub key: String,
     anon: Vec<String>,
-    /// how a later commit can reuse the entry, for a subtree with a footprint on a plain
-    /// snapshot
-    stable: Option<Box<Stable>>,
+    /// how a later commit can reuse the entry, for a key of a plain snapshot
+    stable: Option<Stable>,
 }
 
-/// The part of a cache key that does not name the commit, and the subtree's footprint.
+/// The part of a cache key that does not name the commit, and the subtree's footprint,
+/// built when a reuse proof or an insertion first needs it.
 struct Stable {
     /// where the key continues after its generation and commit
     prefix: usize,
-    footprint: Footprint,
+    footprint: std::cell::OnceCell<Option<Footprint>>,
+}
+
+impl Stable {
+    /// The footprint of `n`, the subtree this key describes.
+    fn footprint(&self, n: &Node) -> Option<&Footprint> {
+        self.footprint.get_or_init(|| footprint_of(n)).as_ref()
+    }
 }
 
 impl CacheKey {
@@ -521,10 +557,10 @@ pub fn key(n: &Node, ctx: &Ctx) -> Option<CacheKey> {
     let stable = (!ctx.calls_extensions && plain(&ctx.snap))
         .then(|| {
             let prefix = key.match_indices('|').nth(1)?.0 + 1;
-            Some(Box::new(Stable {
+            Some(Stable {
                 prefix,
-                footprint: footprint_of(n)?,
-            }))
+                footprint: std::cell::OnceCell::new(),
+            })
         })
         .flatten();
     Some(CacheKey { key, anon, stable })
@@ -1012,6 +1048,10 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
 // symmetric difference of their deltas, restricted to the graphs the value reads, and
 // gives up after a bounded number of steps. The RDFS schema reader, the query result
 // cache and the algorithm projection cache share it.
+//
+// The state a value was last proven for (a [`Pin`]) lives with the value itself: in the
+// result cache's entry, in the projection cache's entry and in the RDFS reader, so it is
+// released when the cache evicts or clears the value or never admits it.
 
 /// The most differing quads in the walked graphs that a reuse proof reads before it
 /// gives up.
@@ -1028,22 +1068,36 @@ pub(crate) enum Graphs {
     All,
     Default,
     Named,
-    /// sorted graph ids
-    Set(Box<[u64]>),
+    /// sorted graph ids, shared by the atoms of one graph scope
+    Set(Arc<[u64]>),
 }
 
 impl Graphs {
+    /// The graphs of `filter`. A graph set is copied once; clones share it.
     pub(crate) fn of(filter: &GraphFilter) -> Graphs {
         match filter {
             GraphFilter::All => Graphs::All,
             GraphFilter::Default => Graphs::Default,
             GraphFilter::Named => Graphs::Named,
-            GraphFilter::One(g) => Graphs::Set(Box::new([*g])),
+            GraphFilter::One(g) => Graphs::Set(Arc::from([*g])),
             GraphFilter::Set(_) | GraphFilter::PreparedSet(_) => {
                 let mut ids = filter.set_ids().unwrap_or_default().to_vec();
                 ids.sort_unstable();
                 ids.dedup();
-                Graphs::Set(ids.into_boxed_slice())
+                Graphs::Set(ids.into())
+            }
+        }
+    }
+
+    /// The heap bytes [`of`](Self::of) allocates for `filter`, before it does.
+    pub(crate) fn bytes_of(filter: &GraphFilter) -> u64 {
+        match filter {
+            GraphFilter::All | GraphFilter::Default | GraphFilter::Named => 0,
+            GraphFilter::One(_) => (2 * size_of::<usize>() + size_of::<u64>()) as u64,
+            GraphFilter::Set(_) | GraphFilter::PreparedSet(_) => {
+                let n = filter.set_ids().map_or(0, <[u64]>::len) as u64;
+                // the sorted copy, then the shared slice it becomes
+                2 * n * size_of::<u64>() as u64 + 2 * size_of::<usize>() as u64
             }
         }
     }
@@ -1067,14 +1121,14 @@ impl Atom {
         Some(Atom { quad, graphs })
     }
 
-    /// The atom of a scan of `perm` with the constant key prefix `prefix` in `filter`.
-    pub(crate) fn scan(perm: Perm, prefix: &[u64], filter: &GraphFilter) -> Option<Atom> {
+    /// The atom of a scan of `perm` with the constant key prefix `prefix` in `graphs`.
+    pub(crate) fn scan(perm: Perm, prefix: &[u64], graphs: Graphs) -> Option<Atom> {
         let order = perm.order();
         let mut quad = [None; 4];
         for (i, &c) in prefix.iter().enumerate().take(4) {
             quad[order[i]] = Some(c);
         }
-        Atom::new(quad, Graphs::of(filter))
+        Atom::new(quad, graphs)
     }
 
     /// Whether `q` can be a quad this atom reads. A freshly interned term may be the
@@ -1091,16 +1145,35 @@ impl Atom {
             }
     }
 
-    /// The graphs this atom can read, or `None` for every graph.
-    fn graph_ids(&self) -> Option<Vec<u64>> {
+    /// Add the graph id intervals this atom can read to `spans`, and say whether a
+    /// freshly interned graph can be one of them only because it may be a constant the
+    /// plan did not resolve. The ids of a graph set in `seen` are already there.
+    fn spans<'a>(&'a self, spans: &mut Vec<(u64, u64)>, seen: &mut Vec<&'a Arc<[u64]>>) -> bool {
+        let default = Id::DEFAULT_GRAPH.0;
         if let Some(g) = self.quad[3] {
-            return Some(vec![g]);
+            spans.push((g, g));
+            return true;
         }
         match &self.graphs {
-            Graphs::All | Graphs::Named => None,
-            Graphs::Default => Some(vec![Id::DEFAULT_GRAPH.0]),
-            Graphs::Set(ids) => Some(ids.to_vec()),
+            Graphs::All => spans.push((0, u64::MAX)),
+            Graphs::Default => spans.push((default, default)),
+            Graphs::Named => {
+                if default > 0 {
+                    spans.push((0, default - 1));
+                }
+                if default < u64::MAX {
+                    spans.push((default + 1, u64::MAX));
+                }
+            }
+            Graphs::Set(ids) => {
+                if !seen.iter().any(|s| Arc::ptr_eq(s, ids)) {
+                    seen.push(ids);
+                    spans.extend(ids.iter().map(|&g| (g, g)));
+                }
+                return true;
+            }
         }
+        false
     }
 }
 
@@ -1115,6 +1188,14 @@ pub(crate) struct Footprint {
 }
 
 impl Footprint {
+    /// A footprint with room for `atoms` atoms.
+    pub(crate) fn with_capacity(atoms: usize) -> Footprint {
+        Footprint {
+            atoms: Vec::with_capacity(atoms),
+            resolved: false,
+        }
+    }
+
     /// A footprint whose caller checks the resolution of every term it depends on.
     pub(crate) fn resolved() -> Footprint {
         Footprint {
@@ -1134,31 +1215,75 @@ impl Footprint {
         true
     }
 
-    /// The GSPO key ranges a proof walks: the graphs the atoms read and the graphs
-    /// interned after `dvocab_len`, or everything when an atom reads every graph.
-    fn ranges(&self, dvocab_len: u64) -> Vec<(Key, Key)> {
-        let mut graphs = Vec::new();
+    /// The heap bytes of a footprint of `atoms` atoms, without their graph sets.
+    pub(crate) fn bytes_for(atoms: usize) -> u64 {
+        (atoms * size_of::<Atom>()) as u64
+    }
+
+    /// The heap bytes the footprint holds, counting each shared graph set once.
+    pub(crate) fn bytes(&self) -> u64 {
+        let mut sets: Vec<&Arc<[u64]>> = Vec::new();
+        let mut bytes = Footprint::bytes_for(self.atoms.capacity());
         for a in &self.atoms {
-            match a.graph_ids() {
-                Some(ids) => graphs.extend(ids),
-                None => return vec![([0; 4], [u64::MAX; 4])],
+            if let Graphs::Set(ids) = &a.graphs
+                && !sets.iter().any(|s| Arc::ptr_eq(s, ids))
+            {
+                sets.push(ids);
+                bytes += (ids.len() * size_of::<u64>() + 2 * size_of::<usize>()) as u64;
             }
         }
-        graphs.sort_unstable();
-        graphs.dedup();
-        let mut ranges: Vec<(Key, Key)> = graphs
-            .into_iter()
-            .map(|g| ([g, 0, 0, 0], [g, u64::MAX, u64::MAX, u64::MAX]))
-            .collect();
-        let first_fresh = Id::delta(dvocab_len).0;
-        let last_fresh = Id::delta(crate::id::PAYLOAD_MASK).0;
-        if !self.resolved && dvocab_len <= crate::id::PAYLOAD_MASK {
-            ranges.push((
-                [first_fresh, 0, 0, 0],
-                [last_fresh, u64::MAX, u64::MAX, u64::MAX],
+        bytes
+    }
+
+    /// The most heap bytes a proof of this footprint allocates for its ranges.
+    pub(crate) fn proof_bytes(&self) -> u64 {
+        let mut sets: Vec<&Arc<[u64]>> = Vec::new();
+        let mut spans = 1usize;
+        for a in &self.atoms {
+            spans += match &a.graphs {
+                Graphs::Set(ids) if a.quad[3].is_none() => {
+                    if sets.iter().any(|s| Arc::ptr_eq(s, ids)) {
+                        0
+                    } else {
+                        sets.push(ids);
+                        ids.len()
+                    }
+                }
+                _ => 2,
+            };
+        }
+        let per = 2 * size_of::<(u64, u64)>() + size_of::<(Key, Key)>() + size_of::<usize>();
+        (spans * per + self.atoms.len() * size_of::<usize>()) as u64
+    }
+
+    /// The disjoint GSPO key ranges a proof walks: the graphs the atoms can read, and the
+    /// graphs interned after `dvocab_len` when one of them can stand for a graph constant
+    /// that did not resolve.
+    fn ranges(&self, dvocab_len: u64) -> Vec<(Key, Key)> {
+        let mut spans = Vec::new();
+        let mut seen = Vec::new();
+        let mut fresh = false;
+        for a in &self.atoms {
+            fresh |= a.spans(&mut spans, &mut seen);
+        }
+        if fresh && !self.resolved && dvocab_len <= crate::id::PAYLOAD_MASK {
+            spans.push((
+                Id::delta(dvocab_len).0,
+                Id::delta(crate::id::PAYLOAD_MASK).0,
             ));
         }
-        ranges
+        spans.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+        for (lo, hi) in spans {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(lo, hi)| ([lo, 0, 0, 0], [hi, u64::MAX, u64::MAX, u64::MAX]))
+            .collect()
     }
 }
 
@@ -1176,9 +1301,45 @@ pub(crate) fn plain(snap: &Snapshot) -> bool {
         && snap.generation.link.is_none()
 }
 
+#[cfg(test)]
+static LIVE_PINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The pins that exist in this process.
+#[cfg(test)]
+pub(crate) fn live_pins() -> usize {
+    LIVE_PINS.load(Ordering::SeqCst)
+}
+
+/// Counts the live pins, for tests that check that pins are released.
+#[cfg(test)]
+struct Live;
+
+#[cfg(test)]
+impl Live {
+    fn new() -> Live {
+        LIVE_PINS.fetch_add(1, Ordering::SeqCst);
+        Live
+    }
+}
+
+#[cfg(test)]
+impl Clone for Live {
+    fn clone(&self) -> Live {
+        Live::new()
+    }
+}
+
+#[cfg(test)]
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE_PINS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The state of a plain snapshot that a cached value was computed at, or last proven
-/// for. It keeps the snapshot's delta, which shares its nodes with later deltas of the
-/// generation, so holding it costs the nodes that later writes copied.
+/// for. It keeps the snapshot's GSPO insert and delete key sets, the two a proof reads,
+/// which share their nodes with later deltas of the generation, so holding them costs
+/// the nodes that later writes copied.
 #[derive(Clone)]
 pub(crate) struct Pin {
     dataset: uuid::Uuid,
@@ -1186,19 +1347,26 @@ pub(crate) struct Pin {
     generation: u64,
     pub(crate) commit: u64,
     dvocab_len: u64,
-    delta: crate::store::Delta,
+    ins: crate::store::KeySet,
+    del: crate::store::KeySet,
+    #[cfg(test)]
+    _live: Live,
 }
 
 impl Pin {
     /// The pin of `snap`, when it is plain.
     pub(crate) fn of(snap: &Snapshot) -> Option<Pin> {
+        let [ins, del] = snap.delta.change_keys();
         plain(snap).then(|| Pin {
             dataset: snap.dataset_id,
             branch: snap.branch_id,
             generation: snap.generation.uid,
             commit: snap.commit,
             dvocab_len: snap.dvocab_len,
-            delta: snap.delta.clone(),
+            ins: ins.clone(),
+            del: del.clone(),
+            #[cfg(test)]
+            _live: Live::new(),
         })
     }
 
@@ -1217,6 +1385,15 @@ impl Pin {
         self.comparable(snap) && self.commit == snap.commit && self.dvocab_len == snap.dvocab_len
     }
 
+    /// Whether `other` pins the same state as this pin.
+    pub(crate) fn same_pin(&self, other: &Pin) -> bool {
+        self.dataset == other.dataset
+            && self.branch == other.branch
+            && self.generation == other.generation
+            && self.commit == other.commit
+            && self.dvocab_len == other.dvocab_len
+    }
+
     /// The generation the pin's state belongs to.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
@@ -1227,7 +1404,7 @@ impl Pin {
 /// `fp` reads. `Ok(false)` when that is not so, when `snap` is not comparable with the
 /// pin, or when the proof needs more than [`PROOF_MAX_QUADS`] differing quads or
 /// [`PROOF_MAX_POLLS`] polls. `check` is the caller's request check, polled during the
-/// walk.
+/// walk, and its error is returned as it is.
 pub(crate) fn unchanged(
     pin: &Pin,
     snap: &Snapshot,
@@ -1262,8 +1439,7 @@ pub(crate) fn unchanged(
         }
     };
     let [ins, del] = snap.delta.change_keys();
-    let [pins, pdel] = pin.delta.change_keys();
-    for (a, b) in [(ins, pins), (del, pdel)] {
+    for (a, b) in [(ins, &pin.ins), (del, &pin.del)] {
         for (lo, hi) in &ranges {
             let whole = a.symmetric_difference_range_cancellable(b, lo, hi, &cancel, |k| {
                 quads.set(quads.get() + 1);
@@ -1284,15 +1460,30 @@ pub(crate) fn unchanged(
     Ok(true)
 }
 
-/// A cached result that later commits may still answer: the footprint of its subtree,
-/// the state it was last proven for and the key it is stored under.
-struct Anchor {
+/// The footprint of a cached result and the state it was computed at or last proven
+/// for, kept in its cache entry so the cache releases the pin with the entry.
+struct Reuse {
     footprint: Footprint,
+    state: Mutex<ReuseState>,
+}
+
+struct ReuseState {
     pin: Pin,
-    /// the key the entry is stored under, of the commit it was computed at
-    stored: String,
     /// the last commit a proof failed for
-    failed: AtomicU64,
+    failed: u64,
+}
+
+impl Reuse {
+    fn bytes(&self) -> u64 {
+        self.footprint.bytes() + size_of::<Reuse>() as u64
+    }
+}
+
+/// Where a cached result that later commits may still answer is stored: the key of the
+/// commit it was computed at. The entry holds the footprint and the pin.
+struct Anchor {
+    stored: Arc<str>,
+    generation: u64,
     /// insertion order, for eviction
     seq: u64,
 }
@@ -1319,16 +1510,15 @@ impl Anchors {
         }
     }
 
-    fn insert(&mut self, rest: String, footprint: Footprint, pin: Pin, stored: String) {
+    fn insert(&mut self, rest: String, stored: Arc<str>, generation: u64) {
         let size = rest.len() + stored.len();
         if rest.len() > MAX_ANCHOR_KEY || stored.len() > MAX_ANCHOR_KEY {
             self.remove(&rest);
             return;
         }
-        // anchors of another generation pin that generation's delta and never prove again
-        let generation = pin.generation;
-        if self.map.values().any(|a| a.pin.generation != generation) {
-            self.map.retain(|_, a| a.pin.generation == generation);
+        // anchors of another generation never prove again
+        if self.map.values().any(|a| a.generation != generation) {
+            self.map.retain(|_, a| a.generation == generation);
             self.bytes = self.map.iter().map(|(k, a)| k.len() + a.stored.len()).sum();
         }
         self.remove(&rest);
@@ -1348,10 +1538,8 @@ impl Anchors {
         self.map.insert(
             rest,
             Arc::new(Anchor {
-                footprint,
-                pin,
                 stored,
-                failed: AtomicU64::new(u64::MAX),
+                generation,
                 seq: self.seq,
             }),
         );
@@ -1390,8 +1578,32 @@ fn closed(e: &Expr) -> bool {
 fn footprint_of(n: &Node) -> Option<Footprint> {
     use spargebra::algebra::AggregateFunction;
     let mut fp = Footprint::default();
-    fn scan(fp: &mut Footprint, spec: &super::plan::ScanSpec) -> bool {
-        Atom::scan(spec.perm, &spec.prefix, &spec.graph).is_some_and(|a| fp.push(a))
+    // the graph scopes seen so far, so the atoms of one scope share its graph set
+    let mut scopes: Vec<(&GraphFilter, Graphs)> = Vec::new();
+    fn graphs<'n>(scopes: &mut Vec<(&'n GraphFilter, Graphs)>, filter: &'n GraphFilter) -> Graphs {
+        if let Some((_, g)) = scopes.iter().find(|(f, _)| {
+            std::ptr::eq(*f, filter)
+                || match (f.set_ids(), filter.set_ids()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                }
+        }) {
+            return g.clone();
+        }
+        let g = Graphs::of(filter);
+        if matches!(g, Graphs::Set(_)) {
+            scopes.push((filter, g.clone()));
+        }
+        g
+    }
+    fn push<'n>(
+        fp: &mut Footprint,
+        scopes: &mut Vec<(&'n GraphFilter, Graphs)>,
+        perm: Perm,
+        prefix: &[u64],
+        filter: &'n GraphFilter,
+    ) -> bool {
+        Atom::scan(perm, prefix, graphs(scopes, filter)).is_some_and(|a| fp.push(a))
     }
     let mut todo = vec![n];
     while let Some(n) = todo.pop() {
@@ -1399,23 +1611,37 @@ fn footprint_of(n: &Node) -> Option<Footprint> {
             Kind::Scan(spec)
             | Kind::CountScan { spec, .. }
             | Kind::CountDistinctScan { spec, .. }
-            | Kind::GroupCountScan { spec, .. } => scan(&mut fp, spec),
-            Kind::RangeScan(spec, range) => scan(&mut fp, spec) && range.filter.iter().all(closed),
+            | Kind::GroupCountScan { spec, .. } => {
+                push(&mut fp, &mut scopes, spec.perm, &spec.prefix, &spec.graph)
+            }
+            Kind::RangeScan(spec, range) => {
+                push(&mut fp, &mut scopes, spec.perm, &spec.prefix, &spec.graph)
+                    && range.filter.iter().all(closed)
+            }
             Kind::CountFilterScan { spec, filter, .. } => {
-                scan(&mut fp, spec) && filter.iter().all(closed)
+                push(&mut fp, &mut scopes, spec.perm, &spec.prefix, &spec.graph)
+                    && filter.iter().all(closed)
             }
             Kind::IndexJoin(j) => j.probes.iter().all(|p| {
-                scan(&mut fp, &p.scan)
-                    && p.filter.iter().all(closed)
+                push(
+                    &mut fp,
+                    &mut scopes,
+                    p.scan.perm,
+                    &p.scan.prefix,
+                    &p.scan.graph,
+                ) && p.filter.iter().all(closed)
                     && p.star.as_ref().is_none_or(|st| {
-                        Atom::new([None, Some(st.p), st.o, None], Graphs::of(&st.graph))
-                            .is_some_and(|a| fp.push(a))
+                        Atom::new(
+                            [None, Some(st.p), st.o, None],
+                            graphs(&mut scopes, &st.graph),
+                        )
+                        .is_some_and(|a| fp.push(a))
                     })
             }),
             Kind::MultiwayJoin(spec) => spec
                 .atoms
                 .iter()
-                .all(|a| Atom::scan(a.perm, &a.prefix, &a.graph).is_some_and(|a| fp.push(a))),
+                .all(|a| push(&mut fp, &mut scopes, a.perm, &a.prefix, &a.graph)),
             Kind::Join { .. }
             | Kind::Union
             | Kind::Minus { .. }
@@ -1550,6 +1776,7 @@ mod shard_tests {
                 sorted: vec![],
                 cols: Arc::new(vec![vec![Id(0); rows]]),
                 len: rows,
+                reuse: None,
             });
             c.insert(key.clone(), entry);
             assert!(

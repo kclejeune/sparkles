@@ -442,6 +442,21 @@ pub mod cache {
         };
         sparkles_graph::cache::put_owner(key, bytes, graph);
     }
+
+    /// The value of type `T` cached under `key`.
+    pub(crate) fn get_owner<T: Send + Sync + 'static>(key: &str) -> Option<Arc<T>> {
+        sparkles_graph::cache::get_owner::<T>(key)
+    }
+
+    /// Keep `owner`, of `bytes`, under `key`, and say whether the cache admitted it. A
+    /// value it does not admit is dropped.
+    pub(crate) fn put_owner<T: Send + Sync + 'static>(
+        key: String,
+        bytes: u64,
+        owner: Arc<T>,
+    ) -> bool {
+        sparkles_graph::cache::put_owner(key, bytes, owner)
+    }
 }
 
 pub mod betweenness {

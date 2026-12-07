@@ -1140,9 +1140,9 @@ fn execute_owned_with_diagnostics<'ctx>(
     if let Some(k) = &key {
         let start = Instant::now();
         let hit = if algorithm {
-            results.get_owned(k, ctx)?
+            results.get_owned(k, n, ctx)?
         } else {
-            results.get(k, ctx)?.map(Materialized::plain)
+            results.get(k, n, ctx)?.map(Materialized::plain)
         };
         if let Some(t) = hit {
             ctx.produced(t.table.len())?;
@@ -1167,7 +1167,7 @@ fn execute_owned_with_diagnostics<'ctx>(
     if let Some(k) = key {
         // only worth caching when recomputation is not trivially cheap
         if info.time_ms >= results.min_ms {
-            results.put(k, &t.table, ctx);
+            results.put(k, n, &t.table, ctx);
         }
     }
     Ok((t, info))

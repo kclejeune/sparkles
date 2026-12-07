@@ -57,7 +57,7 @@ use spargebra::algebra::{
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -338,8 +338,9 @@ impl std::fmt::Debug for Anchor {
 /// reuses the schema of an earlier plain state when the graph and the predicates resolve
 /// to the same ids and a bounded walk of the deltas between the two states finds no
 /// changed quad of those predicates in that graph (see [`super::cache::unchanged`]).
-/// Readers that miss build one at a time, so concurrent readers of a new state build its
-/// schema once.
+/// Concurrent readers of one state that miss build its schema once: the first registers
+/// the build under the state's key, and the others wait for that build's schema while
+/// they poll their own controls. Readers of other states build theirs at the same time.
 #[derive(Debug)]
 pub struct RdfsOnRead {
     pub source: SchemaSource,
@@ -348,10 +349,51 @@ pub struct RdfsOnRead {
     /// the schema of the last plain state read or proven, which later plain states may
     /// reuse
     anchor: Mutex<Option<Anchor>>,
-    /// held while a schema is built
-    build: Mutex<()>,
+    /// the schemas being built, by the state they are built for
+    building: Mutex<HashMap<StateKey, Arc<Flight>>>,
     /// the times the schema graph was read
     builds: AtomicU64,
+}
+
+/// A schema build that readers of the same state wait for.
+#[derive(Debug, Default)]
+struct Flight {
+    /// the built schema, or `None` when the build failed and a waiter must build again
+    done: Mutex<Option<Option<Arc<RdfsSchema>>>>,
+    ready: parking_lot::Condvar,
+}
+
+impl Flight {
+    fn finish(&self, schema: Option<Arc<RdfsSchema>>) {
+        let mut done = self.done.lock();
+        if done.is_none() {
+            *done = Some(schema);
+        }
+        self.ready.notify_all();
+    }
+}
+
+/// Removes a build from the map of builds when its builder returns, and wakes the
+/// waiters with the schema or with the failure.
+struct Building<'a> {
+    reader: &'a RdfsOnRead,
+    key: StateKey,
+    flight: Arc<Flight>,
+}
+
+impl Drop for Building<'_> {
+    fn drop(&mut self) {
+        {
+            let mut building = self.reader.building.lock();
+            if building
+                .get(&self.key)
+                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+            {
+                building.remove(&self.key);
+            }
+        }
+        self.flight.finish(None);
+    }
 }
 
 impl RdfsOnRead {
@@ -360,7 +402,7 @@ impl RdfsOnRead {
             source,
             last: Mutex::new(None),
             anchor: Mutex::new(None),
-            build: Mutex::new(()),
+            building: Mutex::new(HashMap::new()),
             builds: AtomicU64::new(0),
         }
     }
@@ -369,6 +411,12 @@ impl RdfsOnRead {
     #[cfg(test)]
     pub(crate) fn builds(&self) -> u64 {
         self.builds.load(Ordering::Relaxed)
+    }
+
+    /// The schema builds in progress.
+    #[cfg(test)]
+    pub(crate) fn building(&self) -> usize {
+        self.building.lock().len()
     }
 
     /// A fixed schema.
@@ -458,30 +506,57 @@ impl RdfsOnRead {
             snap.commit,
             snap.mask.as_ref().map_or(0, |m| m.id),
         );
-        if let Some(s) = self.cached(snap, key, graph.as_deref(), check)? {
-            return Ok(s);
-        }
-        // One reader builds; the others wait for it, polling their own controls, and
-        // then find its schema.
-        let _build = loop {
-            check()?;
-            if let Some(guard) = self.build.try_lock_for(std::time::Duration::from_millis(2)) {
-                break guard;
+        loop {
+            if let Some(s) = self.cached(snap, key, graph.as_deref(), check)? {
+                return Ok(s);
             }
-        };
-        if let Some(s) = self.cached(snap, key, graph.as_deref(), check)? {
+            // The first reader of this state builds its schema; the others wait for that
+            // build, polling their own controls, and take its schema. A failed build
+            // leaves them to try again.
+            let (flight, leader) = {
+                let mut building = self.building.lock();
+                match building.get(&key) {
+                    Some(f) => (f.clone(), false),
+                    None => {
+                        let f = Arc::new(Flight::default());
+                        building.insert(key, f.clone());
+                        (f, true)
+                    }
+                }
+            };
+            if !leader {
+                let mut done = flight.done.lock();
+                loop {
+                    if let Some(result) = &*done {
+                        match result {
+                            Some(s) => return Ok(s.clone()),
+                            None => break,
+                        }
+                    }
+                    parking_lot::MutexGuard::unlocked(&mut done, &mut *check)?;
+                    flight
+                        .ready
+                        .wait_for(&mut done, std::time::Duration::from_millis(2));
+                }
+                continue;
+            }
+            let build = Building {
+                reader: self,
+                key,
+                flight,
+            };
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            let s = Arc::new(schema_of_graph_with(snap, graph.as_deref(), check, decode)?);
+            *self.last.lock() = Some((key, s.clone()));
+            if let Some(reuse) = Reuse::of(snap, graph.as_deref()) {
+                *self.anchor.lock() = Some(Anchor {
+                    schema: s.clone(),
+                    reuse,
+                });
+            }
+            build.flight.finish(Some(s.clone()));
             return Ok(s);
         }
-        self.builds.fetch_add(1, Ordering::Relaxed);
-        let s = Arc::new(schema_of_graph_with(snap, graph.as_deref(), check, decode)?);
-        *self.last.lock() = Some((key, s.clone()));
-        if let Some(reuse) = Reuse::of(snap, graph.as_deref()) {
-            *self.anchor.lock() = Some(Anchor {
-                schema: s.clone(),
-                reuse,
-            });
-        }
-        Ok(s)
     }
 
     /// The schema of the state last read, when `snap` is that state, or of the anchor,

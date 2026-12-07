@@ -177,7 +177,9 @@ PUT /$/algo/{ds}/projections/{name}
 ```
 
 The cache is a bounded LRU charged to the server's cache memory. A call at a new commit
-builds a new projection, and an older one is evicted when no call uses it. `GET
+reuses the cached projection when a bounded walk of the delta shows that no quad the
+projection reads changed, as [Memory and caches](../USAGE.md#memory-and-caches)
+describes, and otherwise builds a new one. An older build is evicted when no call uses it. `GET
 /$/algo/{ds}/projections` lists definitions with their cached builds, node and edge
 counts and bytes. Defining a projection needs the dataset's `admin` grant, and using one
 needs `read`.

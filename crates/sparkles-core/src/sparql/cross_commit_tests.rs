@@ -210,12 +210,88 @@ fn concurrent_readers_of_a_new_state_build_its_schema_once() {
     assert!(schemas.iter().all(|x| Arc::ptr_eq(x, &schemas[0])));
 }
 
+#[test]
+fn rdfs_builds_wait_only_for_a_build_of_their_own_state() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let s = store();
+    run(&s, &format!("INSERT DATA {{ <urn:A> <{SUB}> <urn:B> }}"));
+    // a state that the anchor of a later state cannot answer: its historical view
+    let mut old = (*s.snapshot()).clone();
+    old.historical = true;
+    let old = Arc::new(old);
+    run(&s, &format!("INSERT DATA {{ <urn:B> <{SUB}> <urn:C> }}"));
+    let live = s.snapshot();
+    let r = RdfsOnRead::new(SchemaSource::Graph(None));
+    let release = AtomicBool::new(false);
+    let waits = AtomicUsize::new(0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    std::thread::scope(|scope| {
+        // a slow build of the old state, held inside its build until released
+        let slow = scope.spawn(|| {
+            r.schema_controlled(&old, &mut || {
+                while r.building() > 0 && !release.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < deadline, "never released");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            })
+            .unwrap()
+        });
+        while r.building() == 0 {
+            assert!(Instant::now() < deadline, "the slow build never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // a reader of the same state waits for that build, polling its own controls
+        let waiter = scope.spawn(|| {
+            r.schema_controlled(&old, &mut || {
+                waits.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap()
+        });
+        // and one whose request is cancelled while it waits gets its own error
+        let mut polls = 0;
+        let err = r
+            .schema_controlled(&old, &mut || {
+                polls += 1;
+                if polls == 5 {
+                    return Err(crate::error::Error::invalid("waiter cancelled"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::error::Error::Invalid(m) if m.contains("waiter cancelled")),
+            "{err}"
+        );
+        // a reader of another state builds its own schema meanwhile
+        let schema = r.schema(&live).unwrap();
+        assert_eq!(*schema, schema_of_graph(&live, None).unwrap());
+        assert!(!release.load(Ordering::SeqCst));
+        assert_eq!(r.builds(), 2);
+        while waits.load(Ordering::SeqCst) < 3 {
+            assert!(Instant::now() < deadline, "the waiter never waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        release.store(true, Ordering::SeqCst);
+        let built = slow.join().unwrap();
+        // the waiter receives that build's schema, though the live build came after it
+        let waited = waiter.join().unwrap();
+        assert!(Arc::ptr_eq(&built, &waited));
+        assert_eq!(*built, schema_of_graph(&old, None).unwrap());
+        assert_ne!(*built, *schema);
+    });
+    assert_eq!(r.builds(), 2);
+    assert_eq!(r.building(), 0);
+}
+
 // ------------------------------------------------------------- the proof itself ------
 
 fn footprint(p: Id, g: Id) -> Footprint {
     let mut fp = Footprint::default();
     assert!(
-        fp.push(Atom::new([None, Some(p.0), None, None], Graphs::Set(Box::new([g.0]))).unwrap())
+        fp.push(Atom::new([None, Some(p.0), None, None], Graphs::Set(Arc::from([g.0]))).unwrap())
     );
     fp
 }
@@ -243,14 +319,155 @@ fn proof_walks_only_the_graphs_it_reads_and_gives_up_past_its_bound() {
     // more unrelated changes in the graph read than the bound: no proof
     run(&s, &format!("INSERT DATA {{ GRAPH <urn:A> {{ {rows} }} }}"));
     assert!(!cache::unchanged(&pin, &s.snapshot(), &fp, &mut || Ok(())).unwrap());
-    // a cancelled request stops the walk with its error
-    let err = cache::unchanged(&pin, &s.snapshot(), &fp, &mut || {
-        Err(crate::error::Error::invalid("stop"))
-    });
-    assert!(err.is_err());
     // a masked view is never comparable
     assert!(Pin::of(&masked(&s)).is_none());
     assert!(!cache::unchanged(&pin, &masked(&s), &fp, &mut || Ok(())).unwrap());
+}
+
+/// A store with `<urn:s> <urn:p> <urn:o>` in graph A, a pin of that state, the footprint
+/// of `urn:p` in A, and then `n` quads of another predicate in A, which the walk of the
+/// graph visits and none of which can change the footprint.
+fn walked(n: usize) -> (Store, Pin, Footprint) {
+    let s = store();
+    // `urn:q` is known before the pin, so its quads cannot stand for `urn:p`
+    run(
+        &s,
+        "INSERT DATA { GRAPH <urn:A> { <urn:s> <urn:p> <urn:o> } GRAPH <urn:B> { <urn:s> <urn:q> <urn:o> } }",
+    );
+    let snap = s.snapshot();
+    let fp = footprint(
+        snap.lookup_iri("urn:p").unwrap(),
+        snap.lookup_iri("urn:A").unwrap(),
+    );
+    let pin = Pin::of(&snap).unwrap();
+    let rows: String = (0..n)
+        .map(|i| format!("<urn:s{i}> <urn:q> <urn:o{i}> . "))
+        .collect();
+    run(
+        &s,
+        &format!("INSERT DATA {{ GRAPH <urn:A> {{ <urn:s> <urn:q> <urn:o> . {rows} }} }}"),
+    );
+    (s, pin, fp)
+}
+
+#[test]
+fn proof_returns_a_cancellation_from_the_middle_of_its_walk() {
+    let (s, pin, fp) = walked(3000);
+    let snap = s.snapshot();
+    // a whole walk polls the request many times
+    let mut polls = 0;
+    assert!(
+        cache::unchanged(&pin, &snap, &fp, &mut || {
+            polls += 1;
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert!(polls > 16, "the walk polled {polls} times");
+    // the request is cancelled after the walk started: its error, not a miss, comes back
+    let fail_at = polls / 2;
+    let mut n = 0;
+    let err = cache::unchanged(&pin, &snap, &fp, &mut || {
+        n += 1;
+        if n == fail_at {
+            return Err(crate::error::Error::invalid("cancelled in the walk"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(n, fail_at, "the walk polled again after the cancellation");
+    assert!(
+        matches!(&err, crate::error::Error::Invalid(m) if m.contains("cancelled in the walk")),
+        "{err}"
+    );
+}
+
+#[test]
+fn rdfs_schema_returns_a_cancellation_from_the_middle_of_its_proof() {
+    let s = store();
+    run(
+        &s,
+        &format!("INSERT DATA {{ GRAPH <urn:schema> {{ <urn:A> <{SUB}> <urn:B> }} }}"),
+    );
+    let before = s.snapshot();
+    let rows: String = (0..3000)
+        .map(|i| format!("<urn:n{i}> <urn:label> \"l{i}\" . "))
+        .collect();
+    run(
+        &s,
+        &format!("INSERT DATA {{ GRAPH <urn:schema> {{ {rows} }} }}"),
+    );
+    let after = s.snapshot();
+    // how often a reuse of the schema polls the request
+    let probe = RdfsOnRead::new(SchemaSource::Graph(Some("urn:schema".into())));
+    probe.schema(&before).unwrap();
+    let mut polls = 0;
+    probe
+        .schema_controlled(&after, &mut || {
+            polls += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(probe.builds(), 1);
+    assert!(polls > 16, "the reuse polled {polls} times");
+    let r = RdfsOnRead::new(SchemaSource::Graph(Some("urn:schema".into())));
+    let first = r.schema(&before).unwrap();
+    let fail_at = polls / 2;
+    let mut n = 0;
+    let err = r
+        .schema_controlled(&after, &mut || {
+            n += 1;
+            if n == fail_at {
+                return Err(crate::error::Error::invalid("cancelled in the proof"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(n, fail_at);
+    assert!(
+        matches!(&err, crate::error::Error::Invalid(m) if m.contains("cancelled in the proof")),
+        "{err}"
+    );
+    // the cancellation neither built a schema nor left a build behind, and the next
+    // reader reuses the anchor
+    assert_eq!(r.builds(), 1);
+    assert_eq!(r.building(), 0);
+    assert!(Arc::ptr_eq(&first, &r.schema(&after).unwrap()));
+    assert_eq!(r.builds(), 1);
+}
+
+#[test]
+fn proof_walks_only_the_graphs_in_scope() {
+    let s = store();
+    run(
+        &s,
+        "INSERT DATA { GRAPH <urn:A> { <urn:s> <urn:p> <urn:o> } <urn:s> <urn:p> <urn:o> }",
+    );
+    let snap = s.snapshot();
+    let p = snap.lookup_iri("urn:p").unwrap();
+    let atom = |graphs| {
+        let mut fp = Footprint::default();
+        assert!(fp.push(Atom::new([None, Some(p.0), None, None], graphs).unwrap()));
+        fp
+    };
+    let (named, default) = (atom(Graphs::Named), atom(Graphs::Default));
+    let pin = Pin::of(&snap).unwrap();
+    // more changed quads of the predicate in the default graph than the bound: a read of
+    // the named graphs does not walk them
+    let rows: String = (0..2 * PROOF_MAX_QUADS)
+        .map(|i| format!("<urn:d{i}> <urn:p> <urn:o{i}> . "))
+        .collect();
+    run(&s, &format!("INSERT DATA {{ {rows} }}"));
+    assert!(cache::unchanged(&pin, &s.snapshot(), &named, &mut || Ok(())).unwrap());
+    assert!(!cache::unchanged(&pin, &s.snapshot(), &default, &mut || Ok(())).unwrap());
+    // as many in a graph first used now: a read of the default graph does not walk it
+    let pin = Pin::of(&s.snapshot()).unwrap();
+    run(
+        &s,
+        &format!("INSERT DATA {{ GRAPH <urn:New> {{ {rows} }} }}"),
+    );
+    assert!(cache::unchanged(&pin, &s.snapshot(), &default, &mut || Ok(())).unwrap());
+    assert!(!cache::unchanged(&pin, &s.snapshot(), &named, &mut || Ok(())).unwrap());
 }
 
 #[test]
@@ -376,6 +593,27 @@ fn query_results_are_reused_across_writes_to_other_graphs_and_predicates() {
     let (deleted, hit) = rows(&s, COUNT_A, false);
     assert!(!hit);
     assert_eq!(deleted, rows(&s, COUNT_A, true).0);
+}
+
+#[test]
+fn named_graph_results_are_reused_across_large_default_graph_writes() {
+    let s = fixture();
+    let text = "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s <urn:p> ?o . ?o <urn:q> ?z } }";
+    let (first, hit) = rows(&s, text, false);
+    assert!(!hit);
+    // more changed quads of the read predicates than the proof's bound, all in the default
+    // graph, which a read of the named graphs cannot see
+    let data: String = (0..PROOF_MAX_QUADS + 100)
+        .map(|i| format!("<urn:d{i}> <urn:p> <urn:o{i}> . <urn:o{i}> <urn:q> <urn:z{i}> . "))
+        .collect();
+    run(&s, &format!("INSERT DATA {{ {data} }}"));
+    let (again, hit) = rows(&s, text, false);
+    assert!(
+        hit,
+        "default-graph writes invalidated a read of the named graphs"
+    );
+    assert_eq!(again, first);
+    assert_eq!(again, rows(&s, text, true).0);
 }
 
 #[test]
@@ -567,6 +805,41 @@ fn projections_follow_class_and_weight_dependencies() {
 }
 
 #[test]
+fn projections_follow_a_reifier_link_alone() {
+    let s = Store::in_memory(StoreOptions::default());
+    run(
+        &s,
+        "INSERT DATA { GRAPH <urn:A> { <urn:n0> <urn:p> <urn:n1> {| <urn:w> 5 |} . <urn:n1> <urn:p> <urn:n2> } }",
+    );
+    let text = "PREFIX algo:<urn:x-sparkles:algo#> SELECT ?n ?d WHERE { GRAPH <urn:A> { SERVICE algo:sssp { [] algo:source <urn:n0> ; algo:predicate <urn:p> ; algo:weight <urn:w> ; algo:concurrency 1 ; algo:node ?n ; algo:distance ?d } } }";
+    let (read, first) = edges_read(&s, text);
+    assert!(read > 0);
+    assert_eq!(first, fresh_rows(&s, text));
+    assert_eq!(edges_read(&s, text).0, 0);
+    // the reifier no longer reifies the edge; the edge and the weight quad stay
+    run(
+        &s,
+        "DELETE WHERE { GRAPH <urn:A> { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t } }",
+    );
+    let count = |q: &str| rows(&s, q, true).0.len();
+    assert_eq!(
+        count("SELECT * WHERE { GRAPH <urn:A> { <urn:n0> <urn:p> <urn:n1> } }"),
+        1
+    );
+    assert_eq!(
+        count("SELECT ?r WHERE { GRAPH <urn:A> { ?r <urn:w> 5 } }"),
+        1
+    );
+    let (read, changed) = edges_read(&s, text);
+    assert!(
+        read > 0,
+        "a removed reifier link reused the weighted projection"
+    );
+    assert_ne!(changed, first);
+    assert_eq!(changed, fresh_rows(&s, text));
+}
+
+#[test]
 fn projections_are_not_reused_for_masked_or_historical_views() {
     let s = Store::in_memory(StoreOptions::default());
     run(
@@ -600,4 +873,99 @@ fn projections_are_not_reused_for_masked_or_historical_views() {
     let mut past = (*s.snapshot()).clone();
     past.historical = true;
     assert!(probe(Arc::new(past)) > 0);
+}
+
+// ------------------------------------------------------------- pin lifetimes ------
+
+/// Set in the process that [`pins_live_only_with_admitted_cache_entries`] starts.
+const ALONE: &str = "SPARKLES_CROSS_COMMIT_PINS_ALONE";
+
+/// A pin lives only in an entry that a cache admitted: none is kept while the caches are
+/// off, and evicting or clearing an entry releases its pin. The check counts every pin of
+/// the process and turns the process-wide projection cache off, so it runs in a process
+/// of its own.
+#[test]
+fn pins_live_only_with_admitted_cache_entries() {
+    use crate::algo;
+    use crate::sparql::algosvc::projection_anchors;
+    if std::env::var_os(ALONE).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sparql::cache::cross_commit_tests::pins_live_only_with_admitted_cache_entries",
+                "--test-threads",
+                "1",
+            ])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(" 1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let load = |s: &Store| {
+        let mut data = String::new();
+        for i in 0..50 {
+            data.push_str(&format!(
+                "<urn:s{i}> <urn:p> <urn:o{i}> . <urn:o{i}> <urn:q> <urn:z{i}> . "
+            ));
+        }
+        run(
+            s,
+            &format!("INSERT DATA {{ GRAPH <urn:A> {{ {data} }} GRAPH <urn:B> {{ {data} }} }}"),
+        );
+    };
+    assert_eq!(cache::live_pins(), 0);
+    // both caches off: no pin and no anchor, however often the values are computed
+    algo::cache::set_limit(0);
+    let s = Store::in_memory(StoreOptions {
+        result_cache_bytes: 0,
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
+    load(&s);
+    for i in 0..3 {
+        rows(&s, COUNT_A, false);
+        assert!(edges_read(&s, WCC).0 > 0);
+        run(
+            &s,
+            &format!("INSERT DATA {{ GRAPH <urn:B> {{ <urn:b{i}> <urn:p> <urn:o0> }} }}"),
+        );
+    }
+    assert_eq!(cache::live_pins(), 0);
+    assert_eq!(projection_anchors(), 0);
+    drop(s);
+    // both caches on: each admitted reusable entry holds one pin
+    algo::cache::set_limit(256 << 20);
+    let s = store();
+    load(&s);
+    let (_, hit) = rows(&s, COUNT_A, false);
+    assert!(!hit);
+    let results = cache::live_pins();
+    assert!(results > 0);
+    assert!(edges_read(&s, WCC).0 > 0);
+    let both = cache::live_pins();
+    assert!(both > results);
+    assert_eq!(projection_anchors(), 1);
+    // reuse moves the pins to the new state without adding any
+    for i in 0..3 {
+        run(
+            &s,
+            &format!("INSERT DATA {{ GRAPH <urn:B> {{ <urn:c{i}> <urn:p> <urn:o0> }} }}"),
+        );
+        assert!(rows(&s, COUNT_A, false).1);
+        assert_eq!(edges_read(&s, WCC).0, 0);
+        assert_eq!(cache::live_pins(), both);
+    }
+    // evicting the projections releases their pins
+    algo::cache::set_limit(0);
+    assert_eq!(cache::live_pins(), results);
+    // and clearing the results releases theirs
+    s.result_cache().clear();
+    assert_eq!(cache::live_pins(), 0);
+    algo::cache::set_limit(256 << 20);
 }
