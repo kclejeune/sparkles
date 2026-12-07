@@ -176,10 +176,18 @@ spec:
             - --backup-config
             - /etc/sparkles/backup/{{ .Values.backup.key }}
             {{- end }}
+            {{- $hasWatchArg := false }}
+            {{- range .Values.server.extraArgs }}
+            {{- if or (hasPrefix "--watch-config" .) (hasPrefix "--no-watch-config" .) }}
+            {{- $hasWatchArg = true }}
+            {{- end }}
+            {{- end }}
+            {{- if not $hasWatchArg }}
             {{- if not .Values.server.watchConfig }}
             - --no-watch-config
             {{- else if $watched }}
             - --watch-config
+            {{- end }}
             {{- end }}
             {{- if eq $delivery "download" }}
             {{- if $modelsVolume }}

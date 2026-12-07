@@ -223,34 +223,33 @@ fn cgroup_memory_limit(
 ) -> Option<u64> {
     let cgroup = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
     let cgroup = cgroup.trim().trim_end_matches('/');
-    // the mount's directory and the group's path below the mount's root
-    let (mountpoint, mut path) = match mountinfo {
-        None => ("/sys/fs/cgroup".to_string(), cgroup.to_string()),
+    // every matching mount's directory and the group's path below that mount's root
+    let mounts: Vec<(String, String)> = match mountinfo {
+        None => vec![("/sys/fs/cgroup".to_string(), cgroup.to_string())],
         Some(info) => info
             .lines()
             .filter_map(cgroup2_mount)
             .filter_map(|(root, mountpoint)| {
                 let root = root.trim_end_matches('/');
                 let below = cgroup.strip_prefix(root)?;
-                (below.is_empty() || below.starts_with('/'))
-                    .then(|| (root.len(), mountpoint, below.to_string()))
+                (below.is_empty() || below.starts_with('/')).then(|| (mountpoint, below.to_string()))
             })
-            // the mount whose root lies deepest holds the group most closely
-            .max_by_key(|(depth, _, _)| *depth)
-            .map(|(_, mountpoint, below)| (mountpoint, below))?,
+            .collect(),
     };
     let mut limit = None;
-    // the group and its ancestors up to the mount's root, nearest first
-    loop {
-        let file = std::path::PathBuf::from(format!("{mountpoint}{path}/memory.max"));
-        if let Some(v) = read(&file)
-            && let Ok(n) = v.trim().parse::<u64>()
-        {
-            limit = Some(limit.map_or(n, |l: u64| l.min(n)));
-        }
-        match path.rfind('/') {
-            Some(i) => path.truncate(i),
-            None => break,
+    // take the strictest limit across every matching mount and its ancestors up to the mount root
+    for (mountpoint, mut path) in mounts {
+        loop {
+            let file = std::path::PathBuf::from(format!("{mountpoint}{path}/memory.max"));
+            if let Some(v) = read(&file)
+                && let Ok(n) = v.trim().parse::<u64>()
+            {
+                limit = Some(limit.map_or(n, |l: u64| l.min(n)));
+            }
+            match path.rfind('/') {
+                Some(i) => path.truncate(i),
+                None => break,
+            }
         }
     }
     limit
