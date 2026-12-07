@@ -336,6 +336,10 @@ interface NativeDlData {
   readonly hornRatio4: number;
   readonly hornSpeedup1: number;
   readonly hornSpeedup4: number;
+  readonly hornGeomeanSp1Ms: number;
+  readonly hornGeomeanKon1Ms: number;
+  readonly hornGeomeanSp4Ms: number;
+  readonly hornGeomeanKon4Ms: number;
   readonly ore16744: HornKoncludeRow;
   readonly ore8737: HornKoncludeRow;
   readonly ore3914: HornKoncludeRow;
@@ -373,6 +377,27 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
   }
   const hornRatio1 = Number(geomeanMatch[1]);
   const hornRatio4 = Number(geomeanMatch[2]);
+
+  const hornRecordPath = path.join(
+    docsDir,
+    "benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json",
+  );
+  const hornRecord = JSON.parse(fs.readFileSync(hornRecordPath, "utf8")) as {
+    results: Record<
+      string,
+      {
+        t1: { sparkles_ms: number; konclude_ms: number };
+        t4: { sparkles_ms: number; konclude_ms: number };
+      }
+    >;
+  };
+  const hornEntries = Object.values(hornRecord.results);
+  const gmean = (vals: readonly number[]): number =>
+    Math.exp(vals.reduce((acc, v) => acc + Math.log(v), 0) / vals.length);
+  const hornGeomeanSp1Ms = gmean(hornEntries.map((e) => e.t1.sparkles_ms));
+  const hornGeomeanKon1Ms = gmean(hornEntries.map((e) => e.t1.konclude_ms));
+  const hornGeomeanSp4Ms = gmean(hornEntries.map((e) => e.t4.sparkles_ms));
+  const hornGeomeanKon4Ms = gmean(hornEntries.map((e) => e.t4.konclude_ms));
 
   const hornTable = requireTable(
     tables,
@@ -438,6 +463,10 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
     hornRatio4,
     hornSpeedup1: 1 / hornRatio1,
     hornSpeedup4: 1 / hornRatio4,
+    hornGeomeanSp1Ms,
+    hornGeomeanKon1Ms,
+    hornGeomeanSp4Ms,
+    hornGeomeanKon4Ms,
     ore16744: hornRow("ore_ont_16744"),
     ore8737: hornRow("ore_ont_8737"),
     ore3914: hornRow("ore_ont_3914"),
@@ -692,15 +721,19 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "overview-dl-horn-konclude",
             title: "OWL 2 DL · ORE Horn vs Konclude (47 files)",
-            subtitle: "Higher is better · geomean speedup · Intel atlas",
-            direction: "higher",
-            headline: fmtRatio(dlData.hornSpeedup4),
+            subtitle: "Lower is better · geomean latency · Intel atlas",
+            direction: "lower",
+            headline: fmtMs(dlData.hornGeomeanSp4Ms),
             badge: `${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} vs Konclude`,
-            bars: [
-              { label: "Sparkles (4T)", value: dlData.hornSpeedup4, display: fmtRatio(dlData.hornSpeedup4), highlight: true },
-              { label: "Sparkles (1T)", value: dlData.hornSpeedup1, display: fmtRatio(dlData.hornSpeedup1), highlight: true },
-              { label: "Konclude 0.7.0", value: 1, display: "1.0×", note: "baseline" },
-            ],
+            bars: sortBars(
+              [
+                { label: "Sparkles (4T)", value: dlData.hornGeomeanSp4Ms, display: fmtMs(dlData.hornGeomeanSp4Ms), highlight: true },
+                { label: "Sparkles (1T)", value: dlData.hornGeomeanSp1Ms, display: fmtMs(dlData.hornGeomeanSp1Ms), highlight: true },
+                { label: "Konclude (4T)", value: dlData.hornGeomeanKon4Ms, display: fmtMs(dlData.hornGeomeanKon4Ms) },
+                { label: "Konclude (1T)", value: dlData.hornGeomeanKon1Ms, display: fmtMs(dlData.hornGeomeanKon1Ms) },
+              ],
+              "lower",
+            ),
             caption: `Faster on all 47 files · Phase 8 ORE DL: ${dlData.phase8.koncludeExact} Konclude & ${dlData.phase8.hermitExact} HermiT exact`,
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
@@ -1420,15 +1453,19 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "dl-horn-geomean",
             title: "ORE Horn-with-individuals · 47-file geomean",
-            subtitle: "Higher is better · speedup vs Konclude 0.7.0 · Intel atlas",
-            direction: "higher",
-            headline: fmtRatio(dlData.hornSpeedup4),
+            subtitle: "Lower is better · geomean latency · Intel atlas",
+            direction: "lower",
+            headline: fmtMs(dlData.hornGeomeanSp4Ms),
             badge: `${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} vs Konclude`,
-            bars: [
-              { label: "Sparkles (4T)", value: dlData.hornSpeedup4, display: fmtRatio(dlData.hornSpeedup4), highlight: true },
-              { label: "Sparkles (1T)", value: dlData.hornSpeedup1, display: fmtRatio(dlData.hornSpeedup1), highlight: true },
-              { label: "Konclude 0.7.0", value: 1, display: "1.0×", note: "baseline" },
-            ],
+            bars: sortBars(
+              [
+                { label: "Sparkles (4T)", value: dlData.hornGeomeanSp4Ms, display: fmtMs(dlData.hornGeomeanSp4Ms), highlight: true },
+                { label: "Sparkles (1T)", value: dlData.hornGeomeanSp1Ms, display: fmtMs(dlData.hornGeomeanSp1Ms), highlight: true },
+                { label: "Konclude (4T)", value: dlData.hornGeomeanKon4Ms, display: fmtMs(dlData.hornGeomeanKon4Ms) },
+                { label: "Konclude (1T)", value: dlData.hornGeomeanKon1Ms, display: fmtMs(dlData.hornGeomeanKon1Ms) },
+              ],
+              "lower",
+            ),
             caption: "Faster on all 47 files in every round · 44/44 HermiT exact & 3/3 Konclude exact · 0 axioms left out",
           },
           makeHornKoncludeChart(
@@ -1530,17 +1567,23 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "dl-kept-restart",
             title: "Kept-classification restart reload (8T)",
-            subtitle: "Higher is better · speedup vs cold classify (Intel atlas)",
-            direction: "higher",
-            headline: `${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)}`,
-            badge: `${fmtMs(dlData.restartGo.reloadMs)} GO · ${fmtMs(dlData.restartSnomed.reloadMs)} 370k`,
-            bars: [
-              { label: "GO (52k classes)", value: dlData.restartGo.speedup, display: fmtRatio(dlData.restartGo.speedup), highlight: true, note: fmtMs(dlData.restartGo.reloadMs) },
-              { label: "SNOMED-scale (370k)", value: dlData.restartSnomed.speedup, display: fmtRatio(dlData.restartSnomed.speedup), highlight: true, note: fmtMs(dlData.restartSnomed.reloadMs) },
-              { label: "ChEBI lite (238k)", value: dlData.restartChebi.speedup, display: fmtRatio(dlData.restartChebi.speedup), highlight: true, note: fmtMs(dlData.restartChebi.reloadMs) },
-              { label: "Cold classify", value: 1, display: "1.0×", note: "baseline" },
-            ],
-            caption: `SPKCLSF v1 reload with SHA-256 verification · ChEBI lite ${fmtMs(dlData.restartChebi.reloadMs)} vs ${fmtMs(dlData.restartChebi.coldMs)} cold`,
+            subtitle: "Lower is better · log scale · reload vs cold classify (Intel atlas)",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(dlData.restartGo.reloadMs),
+            badge: `${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)} vs cold`,
+            bars: sortBars(
+              [
+                { label: "GO reload (52k)", value: dlData.restartGo.reloadMs, display: fmtMs(dlData.restartGo.reloadMs), highlight: true },
+                { label: "ChEBI reload (238k)", value: dlData.restartChebi.reloadMs, display: fmtMs(dlData.restartChebi.reloadMs), highlight: true },
+                { label: "SNOMED reload (370k)", value: dlData.restartSnomed.reloadMs, display: fmtMs(dlData.restartSnomed.reloadMs), highlight: true },
+                { label: "GO cold classify", value: dlData.restartGo.coldMs, display: fmtMs(dlData.restartGo.coldMs) },
+                { label: "ChEBI cold classify", value: dlData.restartChebi.coldMs, display: fmtMs(dlData.restartChebi.coldMs) },
+                { label: "SNOMED cold classify", value: dlData.restartSnomed.coldMs, display: fmtMs(dlData.restartSnomed.coldMs) },
+              ],
+              "lower",
+            ),
+            caption: `SPKCLSF v1 reload with SHA-256 verification · ${fmtRatio(dlData.restartGo.speedup)} GO, ${fmtRatio(dlData.restartSnomed.speedup)} SNOMED, ${fmtRatio(dlData.restartChebi.speedup)} ChEBI`,
           },
         ],
       },

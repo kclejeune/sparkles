@@ -90,10 +90,11 @@ describe("benchmark-charts extraction", () => {
     assert.equal(goElk.bars.find((b) => b.label === "ELK 0.6.0")!.value, 579);
 
     const dlOverviewHorn = allOverview.find((c) => c.id === "overview-dl-horn-konclude")!;
-    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (4T)")!.value - 1 / 0.084) < 1e-9);
-    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (1T)")!.value - 1 / 0.087) < 1e-9);
-    assert.equal(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (4T)")!.display, "11.9×");
-    assert.equal(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (1T)")!.display, "11.5×");
+    assert.equal(dlOverviewHorn.direction, "lower");
+    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (4T)")!.value - 12.09) < 0.05);
+    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Sparkles (1T)")!.value - 12.89) < 0.05);
+    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Konclude (4T)")!.value - 144.79) < 0.1);
+    assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "Konclude (1T)")!.value - 148.42) < 0.1);
 
     const dlOverviewIncr = allOverview.find((c) => c.id === "overview-dl-incremental")!;
     assert.equal(dlOverviewIncr.bars.find((b) => b.label === "Kept edit (1T)")!.value, 57.43);
@@ -119,9 +120,10 @@ describe("benchmark-charts extraction", () => {
     const allElCharts = elSection.tabs!.flatMap((t) => t.charts);
 
     const geomean = allElCharts.find((c) => c.id === "dl-horn-geomean")!;
-    assert.equal(geomean.headline, "11.9×");
-    assert.equal(geomean.bars.find((b) => b.label === "Sparkles (1T)")!.display, "11.5×");
-    assert.equal(geomean.bars.find((b) => b.label === "Konclude 0.7.0")!.value, 1);
+    assert.equal(geomean.direction, "lower");
+    assert.equal(geomean.headline, "12.1 ms");
+    assert.equal(geomean.bars.find((b) => b.label === "Sparkles (1T)")!.display, "12.9 ms");
+    assert.equal(geomean.bars.find((b) => b.label === "Konclude (4T)")!.display, "144.8 ms");
 
     const ore16744 = allElCharts.find((c) => c.id === "dl-horn-ore16744")!;
     assert.equal(ore16744.bars.find((b) => b.label === "Sparkles (4T)")!.value, 1790);
@@ -158,9 +160,10 @@ describe("benchmark-charts extraction", () => {
     assert.equal(incrCounting.bars.find((b) => b.label === "Tier D fresh")!.value, 9.91);
 
     const keptRestart = allElCharts.find((c) => c.id === "dl-kept-restart")!;
-    assert.equal(keptRestart.bars.find((b) => b.label === "GO (52k classes)")!.value, 50.3);
-    assert.equal(keptRestart.bars.find((b) => b.label === "SNOMED-scale (370k)")!.value, 40.9);
-    assert.equal(keptRestart.bars.find((b) => b.label === "ChEBI lite (238k)")!.value, 36.2);
+    assert.equal(keptRestart.direction, "lower");
+    assert.ok(keptRestart.bars.find((b) => b.label === "GO reload (52k)")!.value < keptRestart.bars.find((b) => b.label === "GO cold classify")!.value);
+    assert.ok(keptRestart.bars.find((b) => b.label === "ChEBI reload (238k)")!.value < keptRestart.bars.find((b) => b.label === "ChEBI cold classify")!.value);
+    assert.ok(keptRestart.bars.find((b) => b.label === "SNOMED reload (370k)")!.value < keptRestart.bars.find((b) => b.label === "SNOMED cold classify")!.value);
   });
 
   test("returns undefined for non-benchmark pages", () => {
