@@ -5703,6 +5703,8 @@ mod joinorder_tests;
 #[cfg(test)]
 mod keyprobe_tests;
 #[cfg(test)]
+mod keyset_count_tests;
+#[cfg(test)]
 mod opt_tests;
 #[cfg(test)]
 mod page_ownership_tests;

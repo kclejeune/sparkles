@@ -5879,19 +5879,32 @@ impl Operator {
     }
 
     fn count_input(&mut self, ctx: &Arc<Ctx>, options: &CursorOptions) -> Result<Option<u64>> {
-        let State::Merge(merge) = &mut self.state else {
-            return Ok(None);
-        };
-        if !merge.supports_count() {
-            return Ok(None);
-        }
         let began = Instant::now();
-        let count = merge.count(
-            ctx,
-            &mut self.children,
-            options,
-            self.count_pairs != Some(false),
-        )?;
+        let count = match &mut self.state {
+            State::Merge(merge) if merge.supports_count() => merge.count(
+                ctx,
+                &mut self.children,
+                options,
+                self.count_pairs != Some(false),
+            )?,
+            State::Binary(binary) if binary.counts_rows(ctx) => {
+                let count = if binary.counts_by_key_set(ctx, &self.children) {
+                    binary.count_by_key_set(ctx, &mut self.children, options, &self.vars)?
+                } else {
+                    binary.count(ctx, &mut self.children, options, &self.vars)?
+                };
+                // the plan's counters reach the cursor's plan; its description does not
+                let mut counters = self.info.counters.take().unwrap_or_default();
+                counters.insert("countedByKey".into(), true.into());
+                if let Some(spill) = &binary.spill {
+                    counters.insert("spilledBytes".into(), spill.stats.written.into());
+                    counters.insert("spillPartitions".into(), spill.stats.partitions.into());
+                }
+                self.info.counters = Some(counters);
+                count
+            }
+            _ => return Ok(None),
+        };
         self.info.time_ms += began.elapsed().as_secs_f64() * 1000.0;
         self.rows =
             usize::try_from(count).map_err(|_| Error::invalid("cursor row count overflow"))?;

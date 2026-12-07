@@ -18,7 +18,7 @@ authoritative whenever an operator or its cost model changes.
 |---|---|
 | Cardinality & planning | `sampled_filters`, `characteristic_sets`, `set_remainders`, `node_sets`, `key_backoff`, `domain_estimates`, `probed_keys` |
 | Filters & scans | `count_filter_runs`, `filter_scan_runs`, `expr_cache`, `range_pushdown`, `point_patterns` |
-| Joins & stars | `anti_join`, `merge_left_join`, `merge_pair_conditions`, `probed_optional`, `keyed_join`, `keyed_left_join`, `batched_join`, `gallop_index_join`, `star_fusion`, `fused_star_costs` |
+| Joins & stars | `anti_join`, `keyset_half_count`, `merge_left_join`, `merge_pair_conditions`, `probed_optional`, `keyed_join`, `keyed_left_join`, `batched_join`, `gallop_index_join`, `star_fusion`, `fused_star_costs` |
 | Aggregation & top-k | `metadata_counts`, `topk_heap`, `topk_first_key`, `bound_order_keys` |
 | Streaming | `predicate_patterns`, `charset_answers`, `grow_input` |
 
@@ -358,6 +358,20 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   variable, matching left rows are removed by merge (if both inputs are sorted) or via an
   ID hash set (`EXPLAIN` notes `[anti-join on ?p by merge]`). Other shapes keep generic
   compatibility testing.
+* **Key-set half-join counts** (`keyset_half_count`). `COUNT(*)` over a semi-join or
+  anti-join on one variable, such as a decorrelated `FILTER EXISTS`, counts the left rows
+  whose key a set of the right input's keys holds, when the inputs are not both sorted on
+  the key. The eager kernel counts the left key column in parallel pieces and forms
+  neither row lists nor a verdict per row (`EXPLAIN` notes `[count semi-join on ?a by key
+  set]`). A cursor reads the right input into the set, charged at its table size, and
+  counts each streamed left batch against it without forming the join's rows (the plan's
+  `countedByKey` counter). In a query that may spill, a set that outgrows half of the
+  memory room hands its distinct keys to the partitioned join, whose rows are then
+  counted. A row that leaves the key unbound is compatible with every row of the other
+  side. The eager kernel leaves a right input with unbound keys to the hash kernel. In
+  local measurements at 10.5M triples, `exists-join` takes about 82 million user-space
+  instructions per query in either executor, against 128 million (eager) and 122 million
+  (cursor) with the switch off.
 * **Merge left joins** (`merge_left_join`). An `OPTIONAL` sharing one always-bound variable
   with both sides sorted on it runs as a branch-free zipper merge, preserving left-side sort
   order for upstream operators and evaluating inner FILTERs on matched pairs before falling

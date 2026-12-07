@@ -611,6 +611,189 @@ impl Binary {
         self.spill = None;
     }
 
+    /// Whether a count over this join counts the probe rows that pass instead of forming
+    /// its rows ([`Self::count`]): a semi-join or anti-join without a condition that has
+    /// read nothing yet.
+    pub(super) fn counts_rows(&self, ctx: &Ctx) -> bool {
+        ctx.opt.keyset_half_count
+            && matches!(self.mode, Mode::Semi | Mode::Anti)
+            && self.expression.is_none()
+            && self.equality.is_none()
+            && self.range.is_none()
+            && !self.deferred
+            && self.build.is_none()
+            && self.probe.is_none()
+            && self.spill.is_none()
+    }
+
+    /// The rows of this semi-join or anti-join, counted without forming them. The build
+    /// input is read and indexed on its keys as [`Self::next`] does, after the first probe
+    /// batch, and may spill the same way. Each probe batch is then filtered against the
+    /// index, which decides unbound keys on either side as the join does, and only the
+    /// number of passing rows is kept: no output batch is gathered and no row reaches the
+    /// count above. A join that spilled counts the rows its partitions form.
+    pub(super) fn count(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        children: &mut [Operator],
+        options: &CursorOptions,
+        vars: &[VarId],
+    ) -> Result<u64> {
+        debug_assert!(self.counts_rows(ctx));
+        let cap = options.batch_rows.max(1);
+        if !self.ensure_probe(ctx, children, options, cap)? {
+            return Ok(0);
+        }
+        self.build(ctx, children, options)?;
+        let mut count = 0u64;
+        if self.spill.is_some() {
+            while let Some(batch) = self.next(ctx, children, options, vars, cap)? {
+                count += batch.table.len as u64;
+            }
+            return Ok(count);
+        }
+        let _rows = ctx.charge(cap as u64 * 4 + 256)?;
+        let mut lp: Vec<u32> = Vec::with_capacity(cap);
+        while self.ensure_probe(ctx, children, options, cap)? {
+            ctx.check()?;
+            lp.clear();
+            self.filter(ctx, usize::MAX, &mut lp)?;
+            count += lp.len() as u64;
+        }
+        self.release_working_sets();
+        Ok(count)
+    }
+
+    /// Whether [`Self::count_by_key_set`] counts this join: [`Self::counts_rows`], on one
+    /// shared variable that is the build input's only column, with the probe input
+    /// streamed.
+    pub(super) fn counts_by_key_set(&self, ctx: &Ctx, children: &[Operator]) -> bool {
+        self.counts_rows(ctx)
+            && self.probe_side == 0
+            && self.shared.len() == 1
+            && children[1].vars.len() == 1
+            && children[1].vars[0] == self.build_vars[self.shared[0].1]
+    }
+
+    /// The rows of this semi-join or anti-join, counted against a set of the build
+    /// input's keys without an index of build rows. The set is charged at its table size
+    /// before it grows, and in a query that may spill it keeps to the half of the room
+    /// that [`Self::build`] keeps to. A build input that outgrows that room hands the
+    /// keys read so far, one row per distinct key, and the batch that did not fit to the
+    /// partitioned join, whose rows are then counted, which is exact since a semi-join or
+    /// anti-join decides a probe row by whether any build row matches it. A probe row
+    /// passes a semi-join when the set holds its key, or when its key is unbound or some
+    /// build row leaves the key unbound, since such rows are compatible with every row of
+    /// the other side, and an anti-join keeps the other probe rows. As in [`Self::next`],
+    /// the build input is read only once the probe input has a row.
+    pub(super) fn count_by_key_set(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        children: &mut [Operator],
+        options: &CursorOptions,
+        vars: &[VarId],
+    ) -> Result<u64> {
+        debug_assert!(self.counts_by_key_set(ctx, children));
+        let cap = options.batch_rows.max(1);
+        if !self.ensure_probe(ctx, children, options, cap)? {
+            return Ok(0);
+        }
+        let build_var = children[1].vars[0];
+        let probe_var = self.probe_vars[self.shared[0].0];
+        let threshold = ctx
+            .spill
+            .is_some()
+            .then(|| (ctx.memory_room() / 2).max(super::joinspill::MIN_BUDGET));
+        let mut charge = crate::sparql::ctx::OwnedCharge::new(ctx, 1024)?;
+        let mut set: rustc_hash::FxHashSet<u64> = Default::default();
+        let mut build_rows = 0usize;
+        let mut unbound = false;
+        while let Some(batch) = children[1].next(ctx, options, options.batch_rows)? {
+            ctx.check()?;
+            let t = &batch.table;
+            build_rows = build_rows.saturating_add(t.len);
+            ctx.check_rows(build_rows)?;
+            let want = 1024 + map_bytes(set.len() + t.len, 8);
+            let grown = match threshold {
+                Some(threshold) if want > threshold && !set.is_empty() => {
+                    Err(ctx.memory_exceeded(threshold))
+                }
+                _ => charge.resize(want),
+            };
+            if let Err(error) = grown {
+                if !spills(ctx, &error) {
+                    return Err(error);
+                }
+                // the distinct keys so far, and an unbound row when one was read
+                let n = set.len() + usize::from(unbound);
+                let mut keys = Table::new(vec![build_var]);
+                keys.cols[0].reserve_exact(n);
+                keys.cols[0].extend(set.iter().map(|&k| Id(k)));
+                if unbound {
+                    keys.cols[0].push(Id::UNDEF);
+                }
+                keys.len = n;
+                drop(set);
+                drop(charge);
+                let mut build = Buffer::new(ctx, &[build_var], 0)?;
+                merge::append(ctx, &mut build, &keys, 0..n)?;
+                drop(keys);
+                self.start_spill(ctx, children, options, build, Some(batch), error)?;
+                let mut count = 0u64;
+                while let Some(out) = self.next(ctx, children, options, vars, cap)? {
+                    count += out.table.len as u64;
+                }
+                return Ok(count);
+            }
+            let Some(c) = t.col_of(build_var) else {
+                unbound |= t.len > 0;
+                continue;
+            };
+            set.reserve(t.len);
+            for (i, k) in t.cols[c][..t.len].iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                if k.is_undef() {
+                    unbound = true;
+                } else {
+                    set.insert(k.0);
+                }
+            }
+        }
+        let (mut rows, mut matched) = (0u64, 0u64);
+        while self.ensure_probe(ctx, children, options, cap)? {
+            ctx.check()?;
+            let t = &self.probe.as_ref().expect("available probe").table;
+            let at = self.row;
+            let n = (t.len - at) as u64;
+            rows += n;
+            matched += if build_rows == 0 {
+                0
+            } else if unbound {
+                n
+            } else {
+                match t.col_of(probe_var) {
+                    // every probe row leaves the key unbound
+                    None => n,
+                    Some(c) => t.cols[c][at..t.len]
+                        .iter()
+                        .filter(|k| k.is_undef() || set.contains(&k.0))
+                        .count() as u64,
+                }
+            };
+            self.row = t.len;
+        }
+        drop(set);
+        drop(charge);
+        self.release_working_sets();
+        Ok(if self.mode == Mode::Anti {
+            rows - matched
+        } else {
+            matched
+        })
+    }
+
     pub(super) fn next(
         &mut self,
         ctx: &Arc<Ctx>,
