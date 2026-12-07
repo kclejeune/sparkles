@@ -1300,8 +1300,9 @@ configuration form and the `422` results table were completed later, as recorded
   separate, less settled draft.
 - **F3 refined.** A changed `(s, rdfs:subClassOf, o)` is replaced by changed `rdf:type`
   edges of the instances of `s` and of its subclasses, in both states. Those instances are
-  the only nodes whose class membership the change can alter. The fallback remains when
-  there are more than `max_visit` (100,000) of them.
+  the only nodes whose class membership the change can alter. An instance of several
+  changed classes gets one edge for each, so `max_visit` (100,000) counts the
+  `(instance, changed class)` pairs, and the fallback remains when there are more of them.
 - **The `unvalidated` flag.** A commit whose guard check was bypassed carries
   `unvalidated: true` in `/$/commits`, receipts and `sparkles log` (`[unvalidated]`). So
   does a write of a library store opened with `unvalidated_writes` on a database that

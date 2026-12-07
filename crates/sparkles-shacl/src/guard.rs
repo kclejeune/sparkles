@@ -939,10 +939,12 @@ impl GuardEngine for ShaclEngine {
 /// have the instances of `s` (and of its subclasses) as instances, and nothing else that
 /// `sh:class` and class targets read. Those instances, in the states before and after
 /// the write, are returned as changed `rdf:type` edges `(x, rdf:type, s)`, so the
-/// shapes that read their types validate them; `None` when there are more than the
-/// tuning's `max_visit`. An instance of several changed classes gets an edge for each:
-/// the dispatch reaches the class targets above `s` alone, so an edge for one changed
-/// class does not stand for another.
+/// shapes that read their types validate them. An instance of several changed classes
+/// gets an edge for each: the dispatch reaches the class targets above `s` alone, so an
+/// edge for one changed class does not stand for another. The tuning's `max_visit`
+/// therefore bounds the `(instance, changed class)` pairs rather than the distinct
+/// instances, so the expansion stays bounded however many changed classes an instance
+/// has, and `None` is returned past it.
 fn class_changes(
     view: &Snapshot,
     states: [Option<&State>; 2],

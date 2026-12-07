@@ -250,17 +250,29 @@ impl Dispatch {
 /// write reaches are never materialized per group.
 struct Changed<'a> {
     changes: &'a [[Id; 3]],
-    /// predicate → the distinct subjects of its changed triples
+    /// predicate → the distinct subjects of its changed triples (with a dispatch index,
+    /// only for the predicates some group reads at their subject)
     subjects: FxHashMap<NamedNode, Vec<Id>>,
-    /// predicate → the distinct objects of its changed triples
+    /// predicate → the distinct objects of its changed triples (with a dispatch index,
+    /// only for the predicates some group reads at their object)
     objects: FxHashMap<NamedNode, Vec<Id>>,
     /// changed `rdf:type` class → the distinct subjects typed with it (only for a
     /// dispatch with class targets)
     types: FxHashMap<Id, Vec<Id>>,
-    /// target class index → the changed `rdf:type` classes at or below it; `None` when
-    /// the classes were too many to look up, and every class target then reads every
-    /// changed `rdf:type` subject
-    class_types: Option<FxHashMap<usize, Vec<Id>>>,
+    /// target class index → the changed `rdf:type` classes at or below it whose
+    /// superclasses were looked up
+    class_types: FxHashMap<usize, Vec<Id>>,
+    /// the distinct subjects of the changed `rdf:type` classes whose superclasses were
+    /// too many to look up: every class target reads them, and only them, so the
+    /// classes that were looked up still reach their own targets alone
+    overflow: Vec<Id>,
+}
+
+/// The buckets of one changed predicate that some group reads.
+struct Bucket {
+    name: NamedNode,
+    subjects: Option<Vec<Id>>,
+    objects: Option<Vec<Id>>,
 }
 
 impl<'a> Changed<'a> {
@@ -271,23 +283,54 @@ impl<'a> Changed<'a> {
         states: [Option<&DataGraph>; 2],
         max_visit: usize,
     ) -> anyhow::Result<Changed<'a>> {
-        let mut names: FxHashMap<Id, Option<NamedNode>> = FxHashMap::default();
-        let mut subjects: FxHashMap<NamedNode, Vec<Id>> = FxHashMap::default();
-        let mut objects: FxHashMap<NamedNode, Vec<Id>> = FxHashMap::default();
+        // per distinct predicate: the sides some group reads, decided once. Without a
+        // dispatch index every group is visited, so every side is kept.
+        let mut buckets: FxHashMap<Id, Option<Bucket>> = FxHashMap::default();
         let mut types: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
         let classes = dispatch.filter(|d| !d.class_groups.is_empty());
         let ty = classes.and_then(|_| view.lookup_iri(rdf::TYPE.as_str()));
         for &[s, p, o] in changes {
-            let name = names.entry(p).or_insert_with(|| match view.term(p) {
-                Some(Term::NamedNode(n)) => Some(n),
-                _ => None,
+            let bucket = buckets.entry(p).or_insert_with(|| {
+                let Some(Term::NamedNode(name)) = view.term(p) else {
+                    return None;
+                };
+                let (out, inn) = match dispatch {
+                    Some(d) => (d.out.contains_key(&name), d.inn.contains_key(&name)),
+                    None => (true, true),
+                };
+                (out || inn).then(|| Bucket {
+                    name,
+                    subjects: out.then(Vec::new),
+                    objects: inn.then(Vec::new),
+                })
             });
-            if let Some(n) = name {
-                subjects.entry(n.clone()).or_default().push(s);
-                objects.entry(n.clone()).or_default().push(o);
+            if let Some(b) = bucket {
+                if let Some(v) = &mut b.subjects {
+                    v.push(s);
+                }
+                if let Some(v) = &mut b.objects {
+                    v.push(o);
+                }
             }
             if ty == Some(p) {
                 types.entry(o).or_default().push(s);
+            }
+        }
+        let mut subjects: FxHashMap<NamedNode, Vec<Id>> = FxHashMap::default();
+        let mut objects: FxHashMap<NamedNode, Vec<Id>> = FxHashMap::default();
+        for b in buckets.into_values().flatten() {
+            match (b.subjects, b.objects) {
+                (Some(xs), Some(ys)) => {
+                    objects.insert(b.name.clone(), ys);
+                    subjects.insert(b.name, xs);
+                }
+                (Some(xs), None) => {
+                    subjects.insert(b.name, xs);
+                }
+                (None, Some(ys)) => {
+                    objects.insert(b.name, ys);
+                }
+                (None, None) => {}
             }
         }
         for v in subjects
@@ -298,30 +341,33 @@ impl<'a> Changed<'a> {
             v.sort_unstable();
             v.dedup();
         }
-        let mut class_types: Option<FxHashMap<usize, Vec<Id>>> = Some(FxHashMap::default());
+        let mut class_types: FxHashMap<usize, Vec<Id>> = FxHashMap::default();
+        let mut overflow = Vec::new();
         if let Some(d) = classes {
-            // the entries of `class_types` are bounded like the reverse walks
+            // the entries of `class_types` are bounded like the reverse walks; a class
+            // past either limit adds its subjects to the shared overflow bucket instead
             let mut entries = 0usize;
-            for &o in types.keys() {
-                let Some(m) = &mut class_types else {
-                    break;
-                };
-                let Some(cs) = superclasses(states, o, max_visit)? else {
-                    class_types = None;
-                    break;
-                };
-                for c in cs {
-                    if let Some(Term::NamedNode(n)) = view.term(c)
-                        && let Some(&ci) = d.class_index.get(&n)
-                    {
-                        m.entry(ci).or_default().push(o);
-                        entries += 1;
+            for (&o, xs) in &types {
+                let found = superclasses(states, o, max_visit)?.map(|cs| {
+                    cs.into_iter()
+                        .filter_map(|c| match view.term(c) {
+                            Some(Term::NamedNode(n)) => d.class_index.get(&n).copied(),
+                            _ => None,
+                        })
+                        .collect::<Vec<usize>>()
+                });
+                match found {
+                    Some(cis) if entries + cis.len() <= max_visit => {
+                        entries += cis.len();
+                        for ci in cis {
+                            class_types.entry(ci).or_default().push(o);
+                        }
                     }
-                }
-                if entries > max_visit {
-                    class_types = None;
+                    _ => overflow.extend_from_slice(xs),
                 }
             }
+            overflow.sort_unstable();
+            overflow.dedup();
         }
         Ok(Changed {
             changes,
@@ -329,6 +375,7 @@ impl<'a> Changed<'a> {
             objects,
             types,
             class_types,
+            overflow,
         })
     }
 
@@ -345,16 +392,12 @@ impl<'a> Changed<'a> {
         if !self.changes.is_empty() {
             out.extend(d.any_out.iter().chain(&d.any_in).copied());
         }
-        match &self.class_types {
-            Some(m) => {
-                for &ci in m.keys() {
-                    out.extend(d.class_groups[ci].iter().copied());
-                }
+        if self.overflow.is_empty() {
+            for &ci in self.class_types.keys() {
+                out.extend(d.class_groups[ci].iter().copied());
             }
-            None if !self.types.is_empty() => {
-                out.extend(d.class_groups.iter().flatten().copied());
-            }
-            None => {}
+        } else {
+            out.extend(d.class_groups.iter().flatten().copied());
         }
         out
     }
@@ -410,25 +453,17 @@ impl<'a> Changed<'a> {
             }
         }
         if let Some(cs) = classes {
-            match &self.class_types {
-                Some(m) => {
-                    for ci in cs {
-                        for o in m.get(ci).into_iter().flatten() {
-                            if let Some(v) = self.types.get(o)
-                                && !all(v, f)?
-                            {
-                                return Ok(false);
-                            }
-                        }
+            for ci in cs {
+                for o in self.class_types.get(ci).into_iter().flatten() {
+                    if let Some(v) = self.types.get(o)
+                        && !all(v, f)?
+                    {
+                        return Ok(false);
                     }
                 }
-                None => {
-                    for v in self.types.values() {
-                        if !all(v, f)? {
-                            return Ok(false);
-                        }
-                    }
-                }
+            }
+            if !all(&self.overflow, f)? {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -1328,18 +1363,18 @@ impl Model {
                         return Ok(true);
                     }
                     for data in states.iter().flatten() {
-                        // the budget is enforced while the reverse path is walked, so a
-                        // node with many readers stops it as soon as it is spent
+                        // both budgets are enforced while the reverse path is walked: a
+                        // node with many readers stops it as soon as the visits are spent,
+                        // or at the first focus node past the focus budget, before the
+                        // rest of its readers are read
                         let left = tuning.max_visit.saturating_sub(visited);
-                        let Some(fs) = rev.eval_bounded(data, x, left)? else {
+                        let Some(n) = rev.stream_bounded(data, x, left, &mut |f| {
+                            !(nodes.insert(f) && over(nodes.len()))
+                        })?
+                        else {
                             return Ok(false);
                         };
-                        visited += fs.len();
-                        for f in fs {
-                            if nodes.insert(f) && over(nodes.len()) {
-                                return Ok(false);
-                            }
-                        }
+                        visited += n;
                     }
                     Ok(true)
                 })?;
@@ -1850,6 +1885,212 @@ mod tests {
             .unwrap();
         assert_eq!(a[shape("http://ex.org/A")], Some(vec![change[0]]));
         assert_eq!(a[shape("http://ex.org/B")], Some(vec![]));
+    }
+
+    /// Many class targets, one changed type with too many superclasses to look up, and
+    /// many unrelated changed types: only the overflowing type's subject reaches every
+    /// class target, once per shape, and the types that were looked up still reach
+    /// their own targets alone.
+    #[test]
+    fn superclass_overflow_reaches_every_target_with_its_own_subjects_only() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let n = 300;
+        let mut ttl = String::new();
+        for i in 0..n {
+            ttl.push_str(&format!(
+                "ex:S{i} a sh:NodeShape ; sh:targetClass ex:C{i} ;
+                   sh:property [ sh:path ex:p{i} ; sh:minCount 1 ] .\n"
+            ));
+        }
+        let (s, m) = model(&ttl);
+        let store = Store::in_memory(StoreOptions::default());
+        let mut data = String::from(
+            "PREFIX ex: <http://ex.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA { ex:x a ex:Wide . ex:y a ex:Sub . ex:Sub rdfs:subClassOf ex:C7 .
+               ex:n3 a ex:C3 .",
+        );
+        for j in 0..20 {
+            data.push_str(&format!(" ex:Wide rdfs:subClassOf ex:Sup{j} ."));
+        }
+        for j in 0..n {
+            data.push_str(&format!(" ex:u{j} a ex:U{j} ."));
+        }
+        data.push_str(" }");
+        update(&store, &data, &QueryOptions::default()).unwrap();
+        let snap = store.snapshot();
+        let (graph, _) = DataGraph::new(snap.clone(), None, &[], &[], &s).unwrap();
+        let ty = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        let mut changes = vec![
+            ids(&snap, ["x", ty, "Wide"]),
+            ids(&snap, ["y", ty, "Sub"]),
+            ids(&snap, ["n3", ty, "C3"]),
+        ];
+        for j in 0..n {
+            changes.push(ids(
+                &snap,
+                [format!("u{j}").as_str(), ty, format!("U{j}").as_str()],
+            ));
+        }
+        let [x, y, n3] = [changes[0][0], changes[1][0], changes[2][0]];
+        let shape = |i: usize| {
+            let node = Term::NamedNode(NamedNode::new(format!("http://ex.org/S{i}")).unwrap());
+            s.shapes.iter().position(|x| x.node == node).unwrap()
+        };
+        let small = Tuning {
+            max_visit: 10,
+            ..Tuning::default()
+        };
+        take_nodes_read();
+        take_groups_visited();
+        let a = m
+            .affected(&snap, [Some(&graph), None], &changes, &small, &[])
+            .unwrap()
+            .unwrap();
+        // one read of x per class target, and one of each looked-up subject: not every
+        // changed type for every shape
+        assert_eq!(take_groups_visited(), n);
+        assert_eq!(take_nodes_read(), n + 2);
+        for i in 0..n {
+            let mut want = vec![x];
+            match i {
+                3 => want.push(n3),
+                7 => want.push(y),
+                _ => {}
+            }
+            want.sort_unstable();
+            assert_eq!(a[shape(i)], Some(want), "S{i}");
+        }
+        // within the limit ex:Wide reaches no target, and the result above is the
+        // precise one with x added to every class target
+        let precise = m
+            .affected(
+                &snap,
+                [Some(&graph), None],
+                &changes,
+                &Tuning::default(),
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        for i in 0..n {
+            let want = match i {
+                3 => vec![n3],
+                7 => vec![y],
+                _ => vec![],
+            };
+            assert_eq!(precise[shape(i)], Some(want), "S{i}");
+        }
+        // and both are within what checking every group against every change finds,
+        // which pairs every shape with every changed type and so needs a focus budget
+        // past the default one
+        let mut scan = m.clone();
+        scan.dispatch = None;
+        let unbounded = Tuning {
+            max_focus: usize::MAX,
+            ..small
+        };
+        take_nodes_read();
+        let all = scan
+            .affected(&snap, [Some(&graph), None], &changes, &unbounded, &[])
+            .unwrap()
+            .unwrap();
+        assert!(take_nodes_read() >= n * (n + 3));
+        for (x, y) in a.iter().zip(&all) {
+            let (x, y) = (x.as_deref().unwrap_or(&[]), y.as_deref().unwrap_or(&[]));
+            assert!(x.iter().all(|i| y.contains(i)));
+        }
+    }
+
+    /// The changed predicates no group reads, or reads on one side only, get no bucket
+    /// for the side no group reads.
+    #[test]
+    fn unread_predicates_get_no_buckets() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let (_s, m) = model(
+            "ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+               sh:property [ sh:path ex:p ; sh:minCount 1 ] ;
+               sh:property [ sh:path [ sh:inversePath ex:b ] ; sh:minCount 1 ] .",
+        );
+        let store = Store::in_memory(StoreOptions::default());
+        update(
+            &store,
+            "PREFIX ex: <http://ex.org/>
+             INSERT DATA { ex:a ex:p ex:v ; ex:unread ex:v ; ex:q ex:z . ex:v ex:b ex:a }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let snap = store.snapshot();
+        let changes = [
+            ids(&snap, ["a", "p", "v"]),
+            ids(&snap, ["v", "b", "a"]),
+            ids(&snap, ["a", "unread", "v"]),
+            ids(&snap, ["a", "q", "z"]),
+        ];
+        let keys = |m: &FxHashMap<NamedNode, Vec<Id>>| {
+            let mut k: Vec<String> = m.keys().map(|n| n.as_str().to_string()).collect();
+            k.sort();
+            k
+        };
+        let d = m.dispatch.as_ref().unwrap();
+        let c = Changed::new(&snap, &changes, Some(d), [None, None], 100).unwrap();
+        assert_eq!(keys(&c.subjects), ["http://ex.org/p"]);
+        assert_eq!(keys(&c.objects), ["http://ex.org/b"]);
+        assert!(c.types.is_empty() && c.class_types.is_empty() && c.overflow.is_empty());
+        // without a dispatch index every group is visited, so every bucket is kept
+        let c = Changed::new(&snap, &changes, None, [None, None], 100).unwrap();
+        assert_eq!(c.subjects.len(), 4);
+        assert_eq!(c.objects.len(), 4);
+    }
+
+    /// A changed hub with 5,000 reverse readers and a focus budget of ten: the reverse
+    /// walk stops at the eleventh reader, inside the index scan, rather than reading
+    /// every reader the visit limit allows before the focus budget is checked.
+    #[test]
+    fn the_focus_budget_stops_reverse_walks_inside_the_scan() {
+        use sparkles_core::sparql::{QueryOptions, update::update};
+        use sparkles_core::store::{Store, StoreOptions};
+        let (s, m) = model(
+            "ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:link ;
+               sh:property [ sh:path ( ex:link ex:value ) ; sh:maxCount 1 ] .",
+        );
+        let n = 5000;
+        let store = Store::in_memory(StoreOptions::default());
+        let mut data =
+            String::from("PREFIX ex: <http://ex.org/> INSERT DATA { ex:hub ex:value ex:v .");
+        for i in 0..n {
+            data.push_str(&format!(" ex:s{i} ex:link ex:hub ."));
+        }
+        data.push_str(" }");
+        update(&store, &data, &QueryOptions::default()).unwrap();
+        let snap = store.snapshot();
+        let (graph, _) = DataGraph::new(snap.clone(), None, &[], &[], &s).unwrap();
+        let change = ids(&snap, ["hub", "value", "v"]);
+        let tight = Tuning {
+            max_focus: 10,
+            max_visit: n,
+            ..Tuning::default()
+        };
+        crate::data::take_rows_streamed();
+        let r = m
+            .affected(&snap, [Some(&graph), None], &[change], &tight, &[])
+            .unwrap();
+        assert_eq!(r, Err(Fallback::Budget));
+        assert_eq!(crate::data::take_rows_streamed(), tight.max_focus + 1);
+        // with room for every reader, the walk reads each once and finds them all
+        let wide = Tuning {
+            max_visit: n,
+            ..Tuning::default()
+        };
+        let a = m
+            .affected(&snap, [Some(&graph), None], &[change], &wide, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(crate::data::take_rows_streamed(), n);
+        let node = Term::NamedNode(NamedNode::new("http://ex.org/S").unwrap());
+        let si = s.shapes.iter().position(|x| x.node == node).unwrap();
+        assert_eq!(a[si].as_ref().map(Vec::len), Some(n));
     }
 
     /// An analysis under admission control builds no dispatch index, so it copies no

@@ -297,6 +297,7 @@ impl CPath {
     /// last step of a sequence emits as it scans, so a node with many incoming or
     /// outgoing edges stops the walk once the limit is passed instead of reading every
     /// edge first. The steps before the last one of a sequence are still collected.
+    #[cfg(test)]
     pub fn eval_bounded(
         &self,
         data: &DataGraph,
@@ -304,14 +305,31 @@ impl CPath {
         limit: usize,
     ) -> anyhow::Result<Option<Vec<Id>>> {
         let mut out = Vec::new();
+        let n = self.stream_bounded(data, node, limit, &mut |v| {
+            out.push(v);
+            true
+        })?;
+        Ok(n.map(|_| out))
+    }
+
+    /// Stream the distinct value nodes reachable from `node` to `f` as the walk finds
+    /// them, and `f` returns `false` to stop the walk. Returns how many there were, or
+    /// `None` when `f` stopped the walk or there were more than `limit` of them. The
+    /// predicate steps stream their index scans and the last step of a sequence emits
+    /// as it scans, so the edges after the stopping value are not read. The steps
+    /// before the last one of a sequence are still collected.
+    pub fn stream_bounded(
+        &self,
+        data: &DataGraph,
+        node: Id,
+        limit: usize,
+        f: &mut dyn FnMut(Id) -> bool,
+    ) -> anyhow::Result<Option<usize>> {
         let mut seen = FxHashSet::default();
         let done = self.walk(data, node, false, &mut |v| {
-            if seen.insert(v) {
-                out.push(v);
-            }
-            out.len() <= limit
+            !seen.insert(v) || (seen.len() <= limit && f(v))
         })?;
-        Ok(done.then_some(out))
+        Ok(done.then_some(seen.len()))
     }
 
     /// Stream the value nodes reachable from `node` to `emit`, which returns `false` to
