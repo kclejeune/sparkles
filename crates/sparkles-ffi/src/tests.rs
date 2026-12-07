@@ -1384,7 +1384,13 @@ fn apply_with_repeats_writes_what_apply_in_full_writes() {
     let mut ops: Vec<Op> = Vec::new();
     for i in 0..40 {
         ops.push((true, None, iri(&format!("s{}", i % 7)), iri("p"), n(i % 5)));
-        ops.push((true, Some(g.clone()), x.clone(), iri("q"), lit(&format!("v{}", i % 3))));
+        ops.push((
+            true,
+            Some(g.clone()),
+            x.clone(),
+            iri("q"),
+            lit(&format!("v{}", i % 3)),
+        ));
     }
     ops.push((true, None, y.clone(), iri("knows"), x.clone()));
     ops.push((true, Some(x.clone()), iri("s0"), iri("p"), tt.clone()));
@@ -1404,7 +1410,12 @@ fn apply_with_repeats_writes_what_apply_in_full_writes() {
         let w = ds.begin_write(None, true).unwrap().unwrap();
         let st = apply_ops_batch(&w, &ops, repeats);
         w.commit().unwrap();
-        results.push((st.inserted, st.deleted, canonical_quads(&ds), ds.label_count()));
+        results.push((
+            st.inserted,
+            st.deleted,
+            canonical_quads(&ds),
+            ds.label_count(),
+        ));
     }
     assert_eq!(results[0], results[1]);
     let (inserted, deleted, quads, labels) = &results[0];
@@ -1468,12 +1479,16 @@ fn apply_links_a_quads_labels_before_interning_its_terms() {
         let st = apply_ops_batch(&w, &ops, repeats);
         assert_eq!(st.inserted, 3);
         let r = rows(
-            &w.find(pattern(G::Any, None, Some(&iri("r")), None), 10).unwrap().batch,
+            &w.find(pattern(G::Any, None, Some(&iri("r")), None), 10)
+                .unwrap()
+                .batch,
             &mut Vec::new(),
         );
         assert_eq!(r[0][1], Some(Term::from(a.clone())));
         let links = rows(
-            &w.find(pattern(G::Any, None, None, None), 100).unwrap().batch,
+            &w.find(pattern(G::Any, None, None, None), 100)
+                .unwrap()
+                .batch,
             &mut Vec::new(),
         );
         let link = links

@@ -69,7 +69,7 @@ use encode::{Indexed, Reader};
 use labels::{LabelTable, Labels};
 use oxrdf::{NamedNode, NamedOrBlankNode, Term};
 use parking_lot::{Mutex, RwLock};
-use read::{SnapReader, Slot};
+use read::{Slot, SnapReader};
 use sparkles::Dataset;
 use sparkles::embed::TxnWorker;
 use sparkles::id::Id;
@@ -814,8 +814,7 @@ fn apply_ops(
                             for_each_term_label(&terms[i], &mut |l| {
                                 if let Some(b) = tx.blank_node(l)
                                     && b.as_str() != l
-                                    && let Some(id) =
-                                        sparkles::store::parse_bnode_label(b.as_str())
+                                    && let Some(id) = sparkles::store::parse_bnode_label(b.as_str())
                                 {
                                     made.push((l.to_string(), id));
                                 }
@@ -831,9 +830,7 @@ fn apply_ops(
             for (k, slot) in slots.iter().enumerate() {
                 let Slot::Term(i) = *slot else { continue };
                 let id = match &terms[i] {
-                    Term::BlankNode(_) => {
-                        interned[i].or_else(|| tx.removal_id(terms[i].as_ref()))
-                    }
+                    Term::BlankNode(_) => interned[i].or_else(|| tx.removal_id(terms[i].as_ref())),
                     t => found[i].or_else(|| {
                         let id = tx.removal_id(t.as_ref());
                         found[i] = id;
