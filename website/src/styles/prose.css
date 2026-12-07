@@ -56,9 +56,15 @@
 }
 
 .docs-content :where(blockquote:not([class])) {
-  padding-inline-start: 1rem;
-  border-inline-start: 2px solid var(--nb-border-strong);
+  padding: 0.875rem 1.125rem;
+  border-inline-start: 3px solid var(--nb-brand);
+  border-radius: 0 var(--nb-radius) var(--nb-radius) 0;
+  background: var(--nb-muted);
   color: var(--nb-muted-foreground);
+}
+
+.docs-content :where(blockquote:not([class])) > :where(:first-child) {
+  margin-top: 0;
 }
 
 .docs-content :where(hr:not([class])) {
@@ -92,6 +98,11 @@
   margin-top: 3rem;
 }
 
+.docs-content > :where(h2:not([class]):not(:first-child)) {
+  padding-top: 2rem;
+  border-top: 1px solid var(--nb-border);
+}
+
 .docs-content :where(h3:not([class])) {
   font-size: var(--nb-h3-size);
   line-height: var(--nb-h3-leading);
@@ -105,8 +116,13 @@
   margin-top: 1.75rem;
 }
 
-.docs-content > :where(h2:not([class]), h3:not([class]), h4:not([class])) + *,
-.docs-content :where([data-nb-tabs-content]) > :where(h2:not([class]), h3:not([class]), h4:not([class])) + * {
+.docs-content > :where(h2:not([class])) + *,
+.docs-content :where([data-nb-tabs-content]) > :where(h2:not([class])) + * {
+  margin-top: 0.75rem;
+}
+
+.docs-content > :where(h3:not([class]), h4:not([class])) + *,
+.docs-content :where([data-nb-tabs-content]) > :where(h3:not([class]), h4:not([class])) + * {
   margin-top: 0.5rem;
 }
 
@@ -217,7 +233,7 @@
   border-radius: 0;
 }
 
-/* Tables: 14/20 cells on a 41px row, an unfilled header in secondary text,
+/* Tables: 14/20 cells on a clean row, subtle tinted header, hover affordance,
    and lines only between rows. Fills its column; scroll is owned by the
    `.nb-table-scroll` wrapper (injected by the tableScroll() hast plugin),
    since `overflow` is ignored on a table. */
@@ -230,19 +246,22 @@
   border-spacing: 0;
   border-radius: var(--nb-radius);
   border: 1px solid var(--nb-border);
+  background: var(--nb-card);
   table-layout: auto;
   font-size: 0.875rem;
-  line-height: 1.25rem;
+  line-height: 1.375rem;
 }
 
 /* Wide tables scroll within this box at all widths instead of overflowing the
    page; short tables still fill it via the inner `width: 100%`. */
 .docs-content :where(.nb-table-scroll) {
   max-width: 100%;
+  margin: 1.5rem 0;
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
+  border-radius: var(--nb-radius);
 }
 
 .docs-content :where(th:not([class])),
@@ -254,8 +273,27 @@
 }
 
 .docs-content :where(th:not([class])) {
-  font-weight: 500;
-  color: var(--nb-muted-foreground);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--nb-foreground);
+  background: color-mix(in oklch, var(--nb-muted) 85%, transparent);
+  white-space: nowrap;
+}
+
+.docs-content :where(thead:not([class]) tr:first-child th:first-child) {
+  border-top-left-radius: calc(var(--nb-radius) - 1px);
+}
+
+.docs-content :where(thead:not([class]) tr:first-child th:last-child) {
+  border-top-right-radius: calc(var(--nb-radius) - 1px);
+}
+
+.docs-content :where(tbody:not([class]) tr:not([class]):hover td:not([class])) {
+  background: color-mix(in oklch, var(--nb-muted) 65%, transparent);
+}
+
+.docs-content :where(td[align="right"]:not([class]), td[style*="text-align:right"]:not([class]), td[style*="text-align: right"]:not([class])) {
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -267,6 +305,123 @@
 
 .docs-content :where(tbody:not([class]) tr:not([class]):last-child td:not([class])) {
   border-bottom: none;
+}
+
+/* Expandable detailed benchmark tables wrapped by benchmarkTables() in
+   src/lib/docs-markdown.ts. Uses native <details> so Cmd+F and Pagefind
+   keep full visibility without client JS. */
+.docs-content .sp-table-disclosure {
+  margin: 1.5rem 0;
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius);
+  background: var(--nb-card);
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+
+.docs-content .sp-table-disclosure:hover {
+  border-color: var(--nb-border-strong);
+}
+
+.docs-content .sp-table-disclosure-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  background: color-mix(in oklch, var(--nb-muted) 75%, transparent);
+  color: var(--nb-foreground);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  transition: background-color 0.15s ease;
+}
+
+.docs-content .sp-table-disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+
+.docs-content .sp-table-disclosure-summary:hover {
+  background: var(--nb-accent);
+}
+
+.docs-content .sp-table-disclosure-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.docs-content .sp-table-disclosure-label::before {
+  content: "";
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 9999px;
+  background: var(--nb-brand);
+  flex-shrink: 0;
+}
+
+.docs-content .sp-table-disclosure-meta {
+  margin-inline-start: auto;
+  padding: 0.125rem 0.5rem;
+  border-radius: 9999px;
+  border: 1px solid var(--nb-border);
+  background: var(--nb-card);
+  color: var(--nb-muted-foreground);
+  font-family: var(--nb-font-mono);
+  font-size: 0.6875rem;
+  line-height: 1rem;
+  white-space: nowrap;
+}
+
+.docs-content .sp-table-disclosure-summary::after {
+  content: "";
+  flex-shrink: 0;
+  width: 0.45rem;
+  height: 0.45rem;
+  margin-inline-start: 0.25rem;
+  border-right: 1.5px solid var(--nb-muted-foreground);
+  border-bottom: 1.5px solid var(--nb-muted-foreground);
+  transform: rotate(45deg) translateY(-0.1rem);
+  transition: transform 0.2s cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.docs-content .sp-table-disclosure[open] > .sp-table-disclosure-summary {
+  border-bottom: 1px solid var(--nb-border);
+}
+
+.docs-content .sp-table-disclosure[open] > .sp-table-disclosure-summary::after {
+  transform: rotate(-135deg) translateY(-0.1rem);
+}
+
+.docs-content .sp-table-disclosure:not([open]) .sp-table-disclosure-action-open {
+  display: none;
+}
+
+.docs-content .sp-table-disclosure[open] .sp-table-disclosure-action-closed {
+  display: none;
+}
+
+.docs-content .sp-table-disclosure-body {
+  padding: 0;
+}
+
+.docs-content .sp-table-disclosure-body > .nb-table-scroll {
+  margin: 0;
+  border-radius: 0;
+}
+
+.docs-content .sp-table-disclosure-body :where(table:not([class])) {
+  border: 0;
+  border-radius: 0;
+}
+
+.docs-content .sp-table-disclosure-body :where(thead:not([class]) tr:first-child th:first-child),
+.docs-content .sp-table-disclosure-body :where(thead:not([class]) tr:first-child th:last-child) {
+  border-radius: 0;
 }
 
 .docs-content :where(a:not([class])) {

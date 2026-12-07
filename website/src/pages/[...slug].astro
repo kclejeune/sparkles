@@ -13,6 +13,8 @@ import {
   stripBase,
 } from "@cloudflare/nimbus-docs/runtime";
 import { components } from "../components";
+import BenchmarkSection from "../components/BenchmarkSection.astro";
+import { getBenchmarkCharts } from "../lib/benchmark-charts";
 
 export const getStaticPaths = getDocsStaticPaths;
 
@@ -48,6 +50,7 @@ const lastUpdated = entry.data.lastUpdated ??
 const tocConfig = entry.data.tableOfContents;
 const toc = tocOn && tocConfig !== false ? getTOC(headings, tocConfig) : false;
 const socialImage = entry.data.socialImage ?? ogImageUrl;
+const benchmarkCharts = getBenchmarkCharts(entry.id);
 ---
 
 <DocsLayout
@@ -71,5 +74,8 @@ const socialImage = entry.data.socialImage ?? ogImageUrl;
   collection={entry.collection}
   entryId={entry.id}
 >
+  {benchmarkCharts && (
+    <BenchmarkSection slot="above-content" section={benchmarkCharts} pageId={entry.id} />
+  )}
   <Content components={components} />
 </DocsLayout>

@@ -1,0 +1,84 @@
+---
+/**
+ * BenchmarkSection — visual-first benchmark summary deck rendered above the
+ * prose and expandable raw result tables on `/benchmarks/` and every
+ * `/benchmarks/<workload>` page.
+ */
+import BenchmarkChart from "./BenchmarkChart.astro";
+import { Tabs, TabItem } from "@/components/ui/tabs";
+import type { BenchmarkChartSection } from "@/lib/benchmark-charts";
+
+interface Props {
+  section: BenchmarkChartSection;
+  pageId: string;
+}
+
+const { section, pageId } = Astro.props;
+const tabSyncKey = `sparkles-bench-${pageId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+---
+
+<section
+  class="sp-bench-deck not-prose mb-10 rounded-2xl border border-border bg-muted/55 p-5 sm:p-6"
+  aria-label={section.heading}
+  data-slot="benchmark-deck"
+>
+  <div class="mb-5">
+    <p class="sp-bench-eyebrow m-0 font-mono text-xs font-medium uppercase tracking-[0.06em] text-brand">
+      {section.eyebrow}
+    </p>
+    <h2 class="sp-bench-heading mt-1.5 mb-0 text-lg font-semibold leading-snug tracking-tight text-foreground sm:text-xl">
+      {section.heading}
+    </h2>
+    <p class="mt-1.5 mb-0 max-w-3xl text-sm leading-6 text-muted-foreground">
+      {section.summary}
+    </p>
+  </div>
+
+  {section.tabs && section.tabs.length > 0 ? (
+    <div class="sp-bench-tabs">
+      <Tabs syncKey={tabSyncKey}>
+        {section.tabs.map((tab) => (
+          <TabItem label={tab.label}>
+            <div class="sp-bench-grid grid gap-4">
+              {tab.charts.map((chart) => (
+                <BenchmarkChart chart={chart} wide={tab.charts.length === 1} />
+              ))}
+            </div>
+          </TabItem>
+        ))}
+      </Tabs>
+    </div>
+  ) : section.charts && section.charts.length > 0 ? (
+    <div class="sp-bench-grid grid gap-4">
+      {section.charts.map((chart) => (
+        <BenchmarkChart chart={chart} wide={section.charts!.length === 1} />
+      ))}
+    </div>
+  ) : null}
+
+  {section.footnote && (
+    <p class="mt-4 mb-0 text-xs leading-5 text-muted-foreground">
+      {section.footnote}
+    </p>
+  )}
+</section>
+
+<style>
+  .sp-bench-deck {
+    container-type: inline-size;
+  }
+  .sp-bench-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  @container (min-width: 44rem) {
+    .sp-bench-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .sp-bench-grid :global(.sp-chart-wide) {
+      grid-column: 1 / -1;
+    }
+  }
+  .sp-bench-tabs :global([data-nb-tabs-content]) {
+    margin-top: 0;
+  }
+</style>

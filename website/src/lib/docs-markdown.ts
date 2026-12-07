@@ -19,6 +19,144 @@ import type { HastPluginDefinition } from "@cloudflare/nimbus-docs/markdown";
 import { DOC_ASSETS_PREFIX, docsSite } from "./docs-source.ts";
 
 const TITLE_REMOVED = "sparkles:docs-title-removed";
+const NON_RESULT_BENCHMARK_PAGES = new Set(["benchmarks/workloads", "benchmarks/reference"]);
+
+type HastNode = {
+  type: string;
+  tagName?: string;
+  value?: string;
+  properties?: Record<string, unknown>;
+  children?: HastNode[];
+};
+
+function classNames(node: HastNode): string[] {
+  const cn = node.properties?.className;
+  if (Array.isArray(cn)) return cn.map(String);
+  if (typeof cn === "string") return cn.split(/\s+/).filter(Boolean);
+  return [];
+}
+
+function findDirectChild(node: HastNode, tagName: string): HastNode | undefined {
+  return (node.children ?? []).find((c) => c.type === "element" && c.tagName === tagName);
+}
+
+function countTableDimensions(table: HastNode): { rows: number; cols: number } {
+  const tbody = findDirectChild(table, "tbody");
+  const thead = findDirectChild(table, "thead");
+  const bodyRows = tbody
+    ? (tbody.children ?? []).filter((c) => c.type === "element" && c.tagName === "tr")
+    : (table.children ?? []).filter((c) => c.type === "element" && c.tagName === "tr").slice(1);
+  const headerRow = thead
+    ? findDirectChild(thead, "tr")
+    : findDirectChild(table, "tr");
+  const cols = headerRow
+    ? (headerRow.children ?? []).filter((c) => c.type === "element" && (c.tagName === "th" || c.tagName === "td")).length
+    : 0;
+  return { rows: bodyRows.length, cols };
+}
+
+/** Whether `filePath` is a benchmark overview or workload results page. */
+export function isBenchmarkResultFile(filePath: string): boolean {
+  const entry = docsSite.sourceOf(filePath);
+  if (!entry) return false;
+  const id = entry.page.id;
+  return id.startsWith("benchmarks/") && !NON_RESULT_BENCHMARK_PAGES.has(id);
+}
+
+export interface BenchmarkTablesOptions {
+  /** Minimum data rows required to collapse a table. Default 4. */
+  minRows?: number;
+  /** Override file matcher (defaults to benchmark result pages in docs-manifest). */
+  matchFile?: (filePath: string) => boolean;
+}
+
+/**
+ * Sätteri HTML plugin that wraps dense Markdown result tables on benchmark
+ * pages inside an accessible native `<details>` disclosure. Must run after
+ * `tableScroll()` so the inner `.nb-table-scroll` region stays intact when
+ * expanded. Markdown exports (`index.md`, `llms-full.txt`) are untouched.
+ */
+export function benchmarkTables(options: BenchmarkTablesOptions = {}): HastPluginDefinition {
+  const minRows = options.minRows ?? 4;
+  const matchFile = options.matchFile ?? isBenchmarkResultFile;
+
+  return {
+    name: "sparkles:benchmark-tables",
+    element: {
+      filter: ["div"],
+      visit(node, ctx) {
+        if (!ctx.fileURL) return;
+        const filePath = fileURLToPath(ctx.fileURL);
+        if (!matchFile(filePath)) return;
+
+        const el = node as HastNode;
+        if (!classNames(el).includes("nb-table-scroll")) return;
+        const table = findDirectChild(el, "table");
+        if (!table) return;
+
+        const { rows, cols } = countTableDimensions(table);
+        if (rows < minRows) return;
+
+        const rowLabel = rows === 1 ? "1 row" : `${rows} rows`;
+        const colLabel = cols === 1 ? "1 column" : `${cols} columns`;
+
+        return {
+          type: "element",
+          tagName: "details",
+          properties: {
+            className: ["sp-table-disclosure"],
+            dataSpTableRows: String(rows),
+          },
+          children: [
+            {
+              type: "element",
+              tagName: "summary",
+              properties: { className: ["sp-table-disclosure-summary"] },
+              children: [
+                {
+                  type: "element",
+                  tagName: "span",
+                  properties: { className: ["sp-table-disclosure-label"] },
+                  children: [
+                    {
+                      type: "element",
+                      tagName: "span",
+                      properties: { className: ["sp-table-disclosure-action-closed"] },
+                      children: [{ type: "text", value: "Show" }],
+                    },
+                    {
+                      type: "element",
+                      tagName: "span",
+                      properties: { className: ["sp-table-disclosure-action-open"] },
+                      children: [{ type: "text", value: "Hide" }],
+                    },
+                    { type: "text", value: ` detailed results table — ${rowLabel}` },
+                  ],
+                },
+                ...(cols > 0
+                  ? [
+                      {
+                        type: "element",
+                        tagName: "span",
+                        properties: { className: ["sp-table-disclosure-meta"] },
+                        children: [{ type: "text", value: colLabel }],
+                      },
+                    ]
+                  : []),
+              ],
+            },
+            {
+              type: "element",
+              tagName: "div",
+              properties: { className: ["sp-table-disclosure-body"] },
+              children: [el],
+            },
+          ],
+        } as never;
+      },
+    },
+  };
+}
 
 export function docsPages(): HastPluginDefinition {
   return {
