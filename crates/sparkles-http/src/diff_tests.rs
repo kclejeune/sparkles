@@ -568,6 +568,263 @@ async fn the_change_feed_reads_the_change_log_across_a_compaction() {
     assert_eq!(ev[0].0, "5");
 }
 
+/// The raw bytes of an event stream up to and including its `n`th `commit` event,
+/// keep-alive comments left out.
+async fn raw_events(body: &mut axum::body::BodyDataStream, buf: &mut Vec<u8>, n: usize) -> Vec<u8> {
+    use futures_util::StreamExt;
+    let mut out = Vec::new();
+    let mut seen = 0;
+    while seen < n {
+        if let Some(end) = buf.windows(2).position(|w| w == b"\n\n") {
+            let ev: Vec<u8> = buf.drain(..end + 2).collect();
+            if ev.starts_with(b":") {
+                continue;
+            }
+            if ev.starts_with(b"event: commit\n") {
+                seen += 1;
+            }
+            out.extend_from_slice(&ev);
+            continue;
+        }
+        let chunk = tokio::time::timeout(Duration::from_secs(10), body.next())
+            .await
+            .expect("an event within 10 s")
+            .expect("the stream is open")
+            .unwrap();
+        buf.extend_from_slice(&chunk);
+    }
+    out
+}
+
+async fn open_feed(app: &Router, uri: &str) -> axum::body::BodyDataStream {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header("accept", "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "text/event-stream");
+    assert_eq!(res.headers()["cache-control"], "no-cache");
+    res.into_body().into_data_stream()
+}
+
+#[tokio::test]
+async fn equivalent_event_streams_share_their_pages() {
+    use crate::changes::share_tests::reads;
+    let s = server(|_| {}).await;
+    let ds = s.state.get("h").unwrap();
+    const N: usize = 6;
+    let before = reads(&ds, 2);
+    // streams on the same page and format read it once, and send the same bytes
+    let mut streams = Vec::new();
+    for i in 0..2 * N {
+        let uri = if i % 2 == 0 {
+            "/h/changes?after=2"
+        } else {
+            "/h/changes?after=2&format=patch"
+        };
+        streams.push(open_feed(&s.app, uri).await);
+    }
+    let mut tasks = Vec::new();
+    for mut body in streams {
+        tasks.push(tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let first = raw_events(&mut body, &mut buf, 2).await;
+            (body, buf, first)
+        }));
+    }
+    let mut out = Vec::new();
+    for t in tasks {
+        out.push(t.await.unwrap());
+    }
+    // one read for the json streams and one for the patch streams
+    assert_eq!(reads(&ds, 2) - before, 2);
+    let (json, patch): (Vec<_>, Vec<_>) = out.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+    for (_, (_, _, b)) in &json[1..] {
+        assert_eq!(b, &json[0].1.2);
+    }
+    for (_, (_, _, b)) in &patch[1..] {
+        assert_eq!(b, &patch[0].1.2);
+    }
+    let text = String::from_utf8(json[0].1.2.clone()).unwrap();
+    assert!(text.starts_with("event: commit\nid: 3\ndata: {"), "{text}");
+    assert!(text.contains("\n\nevent: commit\nid: 4\ndata: {"), "{text}");
+    let text = String::from_utf8(patch[0].1.2.clone()).unwrap();
+    assert!(
+        text.starts_with("event: commit\nid: 3\ndata: H id <urn:uuid:"),
+        "{text}"
+    );
+    assert!(text.contains("\ndata: TC .\n\n"), "{text}");
+    // new commits reach every stream, again as the same bytes per format
+    let before = reads(&ds, 4);
+    update(&s.app, "h", "INSERT DATA { <urn:d> <urn:p> 4 }").await;
+    let mut tasks = Vec::new();
+    for (mut body, mut buf, _) in out {
+        tasks.push(tokio::spawn(async move {
+            raw_events(&mut body, &mut buf, 1).await
+        }));
+    }
+    let mut next = Vec::new();
+    for t in tasks {
+        next.push(t.await.unwrap());
+    }
+    for (i, b) in next.iter().enumerate() {
+        assert_eq!(b, &next[i % 2], "stream {i}");
+        assert!(b.starts_with(b"event: commit\nid: 5\n"));
+    }
+    assert_ne!(next[0], next[1]);
+    // fewer reads than streams, however the wake-ups interleave
+    let live = reads(&ds, 4) - before;
+    assert!((2..2 * N).contains(&live), "{live}");
+}
+
+#[tokio::test]
+async fn shared_pages_follow_the_ask() {
+    use crate::changes::share_tests::page;
+    use sparkles::access::{GraphAccess, GraphRule, Graphs};
+    let s = server(|_| {}).await;
+    let ds = s.state.get("h").unwrap();
+    let shared = parking_lot::Mutex::new(crate::changes::Shared::new(
+        64,
+        1 << 20,
+        1 << 20,
+        Duration::from_secs(3600),
+    ));
+    let ok = |o: crate::changes::Outcome| o.unwrap_or_else(|e| panic!("{e:?}"));
+    // asked together, or after while the head stays, a page is the same allocation
+    let (a, b) = tokio::join!(
+        page(&shared, &ds, 0, 100, false, None),
+        page(&shared, &ds, 0, 100, false, None)
+    );
+    let (a, b) = (ok(a), ok(b));
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(a.frames().map(|(s, _)| s).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    let c = ok(page(&shared, &ds, 0, 100, false, None).await);
+    assert!(Arc::ptr_eq(&a, &c));
+    // another limit, format or graph view is another page
+    let limited = ok(page(&shared, &ds, 0, 2, false, None).await);
+    assert!(!Arc::ptr_eq(&a, &limited));
+    assert_eq!(limited.frames().count(), 2);
+    let patch = ok(page(&shared, &ds, 0, 100, true, None).await);
+    assert!(!Arc::ptr_eq(&a, &patch));
+    let view = |graphs: &[&str]| {
+        Some(Arc::new(GraphAccess {
+            read: Graphs::Only(GraphRule::new(graphs, &[])),
+            write: Graphs::Only(GraphRule::new(graphs, &[])),
+            ..GraphAccess::all()
+        }))
+    };
+    let g1 = ok(page(&shared, &ds, 0, 100, false, view(&["urn:g1"])).await);
+    let g2 = ok(page(&shared, &ds, 0, 100, false, view(&["urn:g2"])).await);
+    assert!(!Arc::ptr_eq(&a, &g1) && !Arc::ptr_eq(&g1, &g2));
+    let text = |p: &crate::changes::Prepared| {
+        p.frames()
+            .map(|(_, b)| String::from_utf8(b.to_vec()).unwrap())
+            .collect::<String>()
+    };
+    assert!(text(&g1).contains("urn:b") && !text(&g1).contains("urn:c"));
+    assert!(!text(&g2).contains("urn:b") && !text(&g2).contains("urn:c"));
+    assert!(text(&a).contains("urn:b") && text(&a).contains("urn:c"));
+    // an equal view, built apart, shares
+    let g1b = ok(page(&shared, &ds, 0, 100, false, view(&["urn:g1"])).await);
+    assert!(Arc::ptr_eq(&g1, &g1b));
+    // a new commit moves the head: later asks read again
+    update(&s.app, "h", "INSERT DATA { <urn:d> <urn:p> 4 }").await;
+    let d = ok(page(&shared, &ds, 0, 100, false, None).await);
+    assert!(!Arc::ptr_eq(&a, &d));
+    assert_eq!(d.frames().count(), 5);
+    // an empty page is never kept
+    let head = ds.store.snapshot().commit;
+    let e = ok(page(&shared, &ds, head, 100, false, None).await);
+    assert_eq!(e.frames().count(), 0);
+    let e2 = ok(page(&shared, &ds, head, 100, false, None).await);
+    assert!(!Arc::ptr_eq(&e, &e2));
+    // nor an error, such as a commit past the head
+    let err = page(&shared, &ds, head + 10, 100, false, None).await;
+    let err = String::from_utf8(err.err().unwrap().to_vec()).unwrap();
+    assert!(err.starts_with("event: error\ndata: {"), "{err}");
+    let (reading, _) = shared.lock().slots(&ds);
+    assert_eq!(reading, 0);
+}
+
+#[tokio::test]
+async fn shared_pages_stay_bounded() {
+    use crate::changes::Shared;
+    use crate::changes::share_tests::{keep, page};
+    let s = server(|_| {}).await;
+    let ds = s.state.get("h").unwrap();
+    // bytes: the oldest kept page goes first, and a page too large is not kept
+    let mut sh = Shared::new(8, 100, 60, Duration::from_secs(3600));
+    keep(&mut sh, &ds, 0, 40);
+    keep(&mut sh, &ds, 1, 40);
+    assert_eq!((sh.slots(&ds), sh.bytes()), ((0, 2), 80));
+    keep(&mut sh, &ds, 2, 40);
+    assert_eq!((sh.slots(&ds), sh.bytes()), ((0, 2), 80));
+    keep(&mut sh, &ds, 3, 70);
+    assert_eq!((sh.slots(&ds), sh.bytes()), ((0, 2), 80));
+    // slots: a page asked when every slot is taken is not kept
+    let mut sh = Shared::new(2, 1 << 20, 1 << 20, Duration::from_secs(3600));
+    for after in 0..4 {
+        keep(&mut sh, &ds, after, 10);
+    }
+    assert_eq!((sh.slots(&ds), sh.bytes()), ((0, 2), 20));
+    // time: a kept page goes once its time is up
+    let mut sh = Shared::new(8, 1 << 20, 1 << 20, Duration::ZERO);
+    keep(&mut sh, &ds, 0, 10);
+    assert_eq!((sh.slots(&ds), sh.bytes()), ((0, 0), 0));
+    // a dropped dataset's pages go with it
+    let mut sh = Shared::new(8, 1 << 20, 1 << 20, Duration::from_secs(3600));
+    let other = {
+        let dir = tempfile::tempdir().unwrap();
+        let st =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        st.attach("o", DbType::Mem, None).unwrap();
+        st.get("o").unwrap()
+    };
+    keep(&mut sh, &other, 0, 10);
+    keep(&mut sh, &ds, 0, 10);
+    assert_eq!((sh.slots(&other), sh.bytes()), ((0, 1), 20));
+    drop(other);
+    assert_eq!((sh.slots(&ds), sh.bytes()), ((0, 1), 10));
+
+    // a subscriber dropped during its read leaves no slot behind
+    let shared = parking_lot::Mutex::new(Shared::new(8, 1 << 20, 1 << 20, Duration::ZERO));
+    let mut first = Box::pin(page(&shared, &ds, 0, 100, false, None));
+    let started = tokio::time::timeout(Duration::ZERO, &mut first)
+        .await
+        .is_err();
+    if started {
+        assert_eq!(shared.lock().slots(&ds), (1, 0));
+        // and one that waits on the same read takes it over
+        let mut second = Box::pin(page(&shared, &ds, 0, 100, false, None));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut second)
+                .await
+                .is_err()
+        );
+        drop(first);
+        assert_eq!(shared.lock().slots(&ds), (1, 0));
+        let p = second.await.unwrap();
+        assert_eq!(p.frames().count(), 4);
+    } else {
+        drop(first);
+    }
+    assert_eq!(shared.lock().slots(&ds), (0, 0));
+    let mut third = Box::pin(page(&shared, &ds, 0, 100, false, None));
+    if tokio::time::timeout(Duration::ZERO, &mut third)
+        .await
+        .is_err()
+    {
+        drop(third);
+        assert_eq!(shared.lock().slots(&ds), (0, 0));
+    }
+}
+
 #[cfg(feature = "text")]
 #[tokio::test]
 async fn indexed_snapshot_text_stays_searchable_after_live_disable() {
