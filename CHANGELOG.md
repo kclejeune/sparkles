@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Cache reuse across unrelated commits
+
+The query result cache, the algorithm projection cache and RDFS on read with a graph
+schema now reuse a value of an earlier commit when a bounded walk of the delta between the
+two commits shows that no quad the value reads changed. A read of graph A that follows a
+write to graph B, or to a predicate the read does not use, no longer recomputes its cached
+subtrees, rebuilds its projection or reads the schema graph again. Concurrent readers of a
+new state now build its RDFS schema once. A transaction's uncommitted view no longer reads
+or fills the RDFS schema cache, which before could return or keep the schema of the
+committed state under the same version. [Memory and caches](docs/USAGE.md#memory-and-caches)
+describes the conditions and the memory each reusable entry keeps.
+
 ### Deleting a dataset that failed to open
 
 `DELETE /$/datasets/{ds}` and `Catalog::delete` now delete a persistent dataset that the

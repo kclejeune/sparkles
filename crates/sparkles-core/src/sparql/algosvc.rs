@@ -20,6 +20,7 @@
 //! The projection is read from the permutations of the query's snapshot, so it holds
 //! what the caller may read: the graphs of the view and the masked triples.
 
+use super::cache::{Atom, Footprint, Graphs, Pin};
 use super::ctx::Ctx;
 use super::plan::{ActiveGraph, GraphFilter, Kind, Node, PT, PathEnd, Planner};
 use super::table::{Materialized, Table, VarId};
@@ -2442,23 +2443,183 @@ fn projection_in_graph(
     } else {
         None
     };
-    if let Some(k) = &key
-        && let Some(g) = algo::cache::get(std::str::from_utf8(&k.bytes).expect("formatted UTF8"))
-    {
-        ctl.charge(g.base_bytes()?)?;
-        return Ok((g, true));
+    let footprint = key
+        .as_ref()
+        .and_then(|_| projection_footprint(&spec.proj, filter));
+    if let Some(k) = &key {
+        let text = std::str::from_utf8(&k.bytes).expect("formatted UTF8");
+        let hit = match algo::cache::get(text) {
+            Some(g) => Some(g),
+            None => match &footprint {
+                Some(fp) => reuse_projection(ctx, text, fp, ctl)?,
+                None => None,
+            },
+        };
+        if let Some(g) = hit {
+            ctl.charge(g.base_bytes()?)?;
+            return Ok((g, true));
+        }
     }
     let g = std::sync::Arc::new(build_graph_in_graph(ctx, spec, edges, par, ctl, filter)?);
     if let Some(key) = key {
         let bytes = key.bytes.capacity() as u64;
-        algo::cache::put(
-            String::from_utf8(key.bytes.into_output()).expect("formatted UTF8"),
-            g.clone(),
-        );
+        let key = String::from_utf8(key.bytes.into_output()).expect("formatted UTF8");
+        if let Some(fp) = footprint {
+            anchor_projection(ctx, &key, fp);
+        }
+        algo::cache::put(key, g.clone());
         // Ownership moved to the independently budgeted plain cache key.
         ctl.release(bytes);
     }
     Ok((g, false))
+}
+
+/// The quads a projection from the store reads: those of its listed predicates, of
+/// `rdf:type` with its node classes and of its weight property with `rdf:reifies`, in
+/// the graphs of `filter`. `None` for a projection that reads every predicate or a
+/// nested pattern, or that names a weight property or the class of its nodes the store
+/// did not have when it was planned.
+fn projection_footprint(proj: &ProjectionSpec, filter: &GraphFilter) -> Option<Footprint> {
+    if proj.pattern.is_some() {
+        return None;
+    }
+    let graphs = Graphs::of(filter);
+    let mut fp = Footprint::default();
+    let add = |fp: &mut Footprint, p: u64, o: Option<u64>| {
+        Atom::new([None, Some(p), o, None], graphs.clone()).is_some_and(|a| fp.push(a))
+    };
+    for &(p, _) in proj.predicates.as_ref()? {
+        if !add(&mut fp, p, None) {
+            return None;
+        }
+    }
+    if !proj.node_class_names.is_empty() {
+        let ty = proj.rdf_type?;
+        if proj.node_classes.len() != proj.node_class_names.len() {
+            return None;
+        }
+        for &c in &proj.node_classes {
+            if !add(&mut fp, ty, Some(c)) {
+                return None;
+            }
+        }
+    }
+    if let Some(weight) = proj.weight {
+        // a weight property the store did not have, or weights without reifiers
+        let (Some(w), Some(reifies)) = (weight, proj.reifies) else {
+            return None;
+        };
+        if !add(&mut fp, w, None) || !add(&mut fp, reifies, None) {
+            return None;
+        }
+    }
+    Some(fp)
+}
+
+/// A cached projection that later commits may still use: its footprint, the state it
+/// was built at or last proven for, and the key it is cached under.
+struct ProjectionAnchor {
+    /// the key without its generation and commit
+    rest: String,
+    footprint: Footprint,
+    pin: Pin,
+    stored: String,
+    /// the last commit a proof failed for
+    failed: std::sync::atomic::AtomicU64,
+}
+
+/// The most projection anchors kept, and the longest key one is kept for.
+const PROJECTION_ANCHORS: usize = 64;
+const PROJECTION_ANCHOR_KEY: usize = 16 * 1024;
+
+static PROJECTION_ANCHORS_HELD: parking_lot::Mutex<
+    std::collections::VecDeque<std::sync::Arc<ProjectionAnchor>>,
+> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+/// Where a projection key continues after its generation and commit, when `ctx` reads
+/// a plain state.
+fn projection_rest<'k>(ctx: &Ctx, key: &'k str) -> Option<&'k str> {
+    if !super::cache::plain(&ctx.snap) {
+        return None;
+    }
+    let prefix = format!("g{}|c{}|", ctx.snap.generation.uid, ctx.snap.commit);
+    key.strip_prefix(prefix.as_str())
+}
+
+/// Keep the projection just cached under `key` as the anchor of its key without the
+/// commit.
+fn anchor_projection(ctx: &Ctx, key: &str, footprint: Footprint) {
+    let (Some(rest), Some(pin)) = (projection_rest(ctx, key), Pin::of(&ctx.snap)) else {
+        return;
+    };
+    let generation = pin.generation();
+    let mut held = PROJECTION_ANCHORS_HELD.lock();
+    held.retain(|a| a.rest != rest || a.pin.generation() != generation);
+    if key.len() > PROJECTION_ANCHOR_KEY {
+        return;
+    }
+    if held.len() >= PROJECTION_ANCHORS {
+        held.pop_front();
+    }
+    held.push_back(std::sync::Arc::new(ProjectionAnchor {
+        rest: rest.to_owned(),
+        footprint,
+        pin,
+        stored: key.to_owned(),
+        failed: std::sync::atomic::AtomicU64::new(u64::MAX),
+    }));
+}
+
+/// The projection cached for the same call at another commit, when a proof shows that
+/// none of the quads it reads changed since. The anchor moves to this state.
+fn reuse_projection(
+    ctx: &Ctx,
+    key: &str,
+    footprint: &Footprint,
+    ctl: &Control,
+) -> Result<Option<std::sync::Arc<Graph>>> {
+    use std::sync::atomic::Ordering;
+    let Some(rest) = projection_rest(ctx, key) else {
+        return Ok(None);
+    };
+    let generation = ctx.snap.generation.uid;
+    let Some(anchor) = PROJECTION_ANCHORS_HELD
+        .lock()
+        .iter()
+        .find(|a| a.rest == rest && a.pin.generation() == generation)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let commit = ctx.snap.commit;
+    if anchor.footprint != *footprint || anchor.failed.load(Ordering::Relaxed) == commit {
+        return Ok(None);
+    }
+    if !super::cache::unchanged(&anchor.pin, &ctx.snap, footprint, &mut || ctl.check())? {
+        anchor.failed.store(commit, Ordering::Relaxed);
+        return Ok(None);
+    }
+    let Some(g) = algo::cache::get(&anchor.stored) else {
+        PROJECTION_ANCHORS_HELD
+            .lock()
+            .retain(|a| !std::sync::Arc::ptr_eq(a, &anchor));
+        return Ok(None);
+    };
+    if !anchor.pin.same_state(&ctx.snap)
+        && let Some(pin) = Pin::of(&ctx.snap)
+    {
+        let mut held = PROJECTION_ANCHORS_HELD.lock();
+        if let Some(slot) = held.iter_mut().find(|a| std::sync::Arc::ptr_eq(a, &anchor)) {
+            *slot = std::sync::Arc::new(ProjectionAnchor {
+                rest: anchor.rest.clone(),
+                footprint: anchor.footprint.clone(),
+                pin,
+                stored: anchor.stored.clone(),
+                failed: std::sync::atomic::AtomicU64::new(u64::MAX),
+            });
+        }
+    }
+    Ok(Some(g))
 }
 
 /// Build the projection of a call from the store, or from the rows of a nested pattern.

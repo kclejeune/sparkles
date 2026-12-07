@@ -8,10 +8,13 @@
 
 use super::ctx::Ctx;
 use super::expr::{Expr, Func};
-use super::plan::{Kind, Node};
+use super::plan::{GraphFilter, Kind, Node};
 use super::svccache::{NsKey, NsKeyRef, ServiceStore};
 use super::table::{Table, VarId};
 use crate::id::{Id, Tag};
+use crate::index::{Key, Perm};
+use crate::store::Snapshot;
+use parking_lot::Mutex;
 use spargebra::algebra::Function;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -114,6 +117,9 @@ pub struct ResultCache {
     pub min_ms: f64,
     hits: AtomicU64,
     misses: AtomicU64,
+    /// the cached results that later commits may still answer, by key without its view
+    /// prefix
+    anchors: Mutex<Anchors>,
 }
 
 impl ResultCache {
@@ -138,6 +144,7 @@ impl ResultCache {
             min_ms,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            anchors: Mutex::new(Anchors::default()),
         }
     }
 
@@ -163,6 +170,7 @@ impl ResultCache {
             min_ms,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            anchors: Mutex::new(Anchors::default()),
         }
     }
 
@@ -182,14 +190,10 @@ impl ResultCache {
     /// Look up a cached result. The request's row and memory budgets apply before the
     /// columns are copied, exactly as they would to recomputing the result.
     pub fn get(&self, key: &CacheKey, ctx: &Ctx) -> crate::error::Result<Option<Table>> {
-        let Some(c) = self.store.cache.as_ref() else {
+        if self.store.cache.is_none() {
             return Ok(None);
-        };
-        let lookup = NsKeyRef {
-            ns: self.ns,
-            key: &key.key,
-        };
-        Ok(match c.get(&lookup) {
+        }
+        Ok(match self.lookup(key, ctx)? {
             Some(e) => {
                 ctx.check_output(e.len, e.cols.len())?;
                 self.hits.fetch_add(1, Ordering::Relaxed);
@@ -219,14 +223,10 @@ impl ResultCache {
         use super::table::Materialized;
         use crate::algo::memory;
         use crate::id::Id;
-        let Some(c) = self.store.cache.as_ref() else {
+        if self.store.cache.is_none() {
             return Ok(None);
-        };
-        let lookup = NsKeyRef {
-            ns: self.ns,
-            key: &key.key,
-        };
-        let Some(e) = c.get(&lookup) else {
+        }
+        let Some(e) = self.lookup(key, ctx)? else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
@@ -287,10 +287,79 @@ impl ResultCache {
                 len: t.len(),
             }),
         );
+        if let Some(stable) = &key.stable
+            && let Some(pin) = Pin::of(&ctx.snap)
+        {
+            self.anchors.lock().insert(
+                key.key[stable.prefix..].to_owned(),
+                stable.footprint.clone(),
+                pin,
+                key.key.clone(),
+            );
+        }
+    }
+
+    /// The entry stored under `key`, or the entry of an anchor with the same key at
+    /// another commit when a proof shows that no quad its subtree reads changed since.
+    /// A proven anchor moves to this snapshot's state, so the next proof starts there.
+    fn lookup(&self, key: &CacheKey, ctx: &Ctx) -> crate::error::Result<Option<Arc<Entry>>> {
+        let Some(c) = self.store.cache.as_ref() else {
+            return Ok(None);
+        };
+        let get = |key: &str| c.get(&NsKeyRef { ns: self.ns, key });
+        if let Some(e) = get(&key.key) {
+            return Ok(Some(e));
+        }
+        let Some(stable) = &key.stable else {
+            return Ok(None);
+        };
+        let rest = &key.key[stable.prefix..];
+        let Some(anchor) = self.anchors.lock().map.get(rest).cloned() else {
+            return Ok(None);
+        };
+        let commit = ctx.snap.commit;
+        if anchor.footprint != stable.footprint || anchor.failed.load(Ordering::Relaxed) == commit {
+            return Ok(None);
+        }
+        if !unchanged(&anchor.pin, &ctx.snap, &anchor.footprint, &mut || {
+            ctx.check()
+        })? {
+            anchor.failed.store(commit, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let Some(e) = get(&anchor.stored) else {
+            let mut anchors = self.anchors.lock();
+            if anchors
+                .map
+                .get(rest)
+                .is_some_and(|a| Arc::ptr_eq(a, &anchor))
+            {
+                anchors.remove(rest);
+            }
+            return Ok(None);
+        };
+        if !anchor.pin.same_state(&ctx.snap)
+            && let Some(pin) = Pin::of(&ctx.snap)
+        {
+            let mut anchors = self.anchors.lock();
+            if let Some(slot) = anchors.map.get_mut(rest)
+                && Arc::ptr_eq(slot, &anchor)
+            {
+                *slot = Arc::new(Anchor {
+                    footprint: anchor.footprint.clone(),
+                    pin,
+                    stored: anchor.stored.clone(),
+                    failed: AtomicU64::new(u64::MAX),
+                    seq: anchor.seq,
+                });
+            }
+        }
+        Ok(Some(e))
     }
 
     /// Drop this view's entries. Another namespace's stay.
     pub fn clear(&self) {
+        *self.anchors.lock() = Anchors::default();
         let Some(c) = &self.store.cache else { return };
         if self.shared {
             let ns = self.ns;
@@ -365,6 +434,16 @@ fn timeless(e: &Expr) -> bool {
 pub struct CacheKey {
     pub key: String,
     anon: Vec<String>,
+    /// how a later commit can reuse the entry, for a subtree with a footprint on a plain
+    /// snapshot
+    stable: Option<Box<Stable>>,
+}
+
+/// The part of a cache key that does not name the commit, and the subtree's footprint.
+struct Stable {
+    /// where the key continues after its generation and commit
+    prefix: usize,
+    footprint: Footprint,
 }
 
 impl CacheKey {
@@ -438,7 +517,17 @@ pub fn key(n: &Node, ctx: &Ctx) -> Option<CacheKey> {
             }
         })
     });
-    Some(CacheKey { key, anon })
+    // the view key starts `g{generation}|c{commit}|`, and the rest does not name the commit
+    let stable = (!ctx.calls_extensions && plain(&ctx.snap))
+        .then(|| {
+            let prefix = key.match_indices('|').nth(1)?.0 + 1;
+            Some(Box::new(Stable {
+                prefix,
+                footprint: footprint_of(n)?,
+            }))
+        })
+        .flatten();
+    Some(CacheKey { key, anon, stable })
 }
 
 /// `raw` with each generated variable name that [`anon_regex`] matches and `index` knows
@@ -914,6 +1003,459 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
     s.push(')');
     true
 }
+
+// ------------------------------------------------------------ reuse across commits ------
+//
+// A cached value keyed by a commit is still the answer at a later commit when no quad
+// that differs between the two states can be one the value reads. The proof below
+// establishes that for plain committed snapshots of one generation by walking the
+// symmetric difference of their deltas, restricted to the graphs the value reads, and
+// gives up after a bounded number of steps. The RDFS schema reader, the query result
+// cache and the algorithm projection cache share it.
+
+/// The most differing quads in the walked graphs that a reuse proof reads before it
+/// gives up.
+pub(crate) const PROOF_MAX_QUADS: u64 = 4096;
+/// The most cancellation polls a reuse proof makes before it gives up. The delta walk
+/// polls once per 64 leaf or key steps, so this bounds the walk at 262,144 steps.
+pub(crate) const PROOF_MAX_POLLS: u64 = 4096;
+/// The most quad patterns a footprint holds. A larger one is not worth proving.
+pub(crate) const FOOTPRINT_MAX_ATOMS: usize = 64;
+
+/// The graphs a footprint atom reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Graphs {
+    All,
+    Default,
+    Named,
+    /// sorted graph ids
+    Set(Box<[u64]>),
+}
+
+impl Graphs {
+    pub(crate) fn of(filter: &GraphFilter) -> Graphs {
+        match filter {
+            GraphFilter::All => Graphs::All,
+            GraphFilter::Default => Graphs::Default,
+            GraphFilter::Named => Graphs::Named,
+            GraphFilter::One(g) => Graphs::Set(Box::new([*g])),
+            GraphFilter::Set(_) | GraphFilter::PreparedSet(_) => {
+                let mut ids = filter.set_ids().unwrap_or_default().to_vec();
+                ids.sort_unstable();
+                ids.dedup();
+                Graphs::Set(ids.into_boxed_slice())
+            }
+        }
+    }
+}
+
+/// A quad pattern with a constant predicate: every quad a cached value reads matches
+/// one atom of its footprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Atom {
+    /// constants by quad position (subject, predicate, object, graph)
+    quad: [Option<u64>; 4],
+    graphs: Graphs,
+}
+
+impl Atom {
+    /// The atom of `quad` in `graphs`, or `None` when the predicate is not a constant.
+    /// `u64::MAX`, which a GSPO prefix uses for any graph, is no constant.
+    pub(crate) fn new(quad: [Option<u64>; 4], graphs: Graphs) -> Option<Atom> {
+        let quad = quad.map(|c| c.filter(|&c| c != u64::MAX));
+        quad[1]?;
+        Some(Atom { quad, graphs })
+    }
+
+    /// The atom of a scan of `perm` with the constant key prefix `prefix` in `filter`.
+    pub(crate) fn scan(perm: Perm, prefix: &[u64], filter: &GraphFilter) -> Option<Atom> {
+        let order = perm.order();
+        let mut quad = [None; 4];
+        for (i, &c) in prefix.iter().enumerate().take(4) {
+            quad[order[i]] = Some(c);
+        }
+        Atom::new(quad, Graphs::of(filter))
+    }
+
+    /// Whether `q` can be a quad this atom reads. A freshly interned term may be the
+    /// term a constant of the plan did not resolve to when the value was computed, so
+    /// it matches any constant.
+    fn matches(&self, q: &[Id; 4], fresh: &dyn Fn(Id) -> bool) -> bool {
+        let fixed = (0..4).all(|i| self.quad[i].is_none_or(|c| q[i].0 == c || fresh(q[i])));
+        fixed
+            && match &self.graphs {
+                Graphs::All => true,
+                Graphs::Default => q[3] == Id::DEFAULT_GRAPH,
+                Graphs::Named => q[3] != Id::DEFAULT_GRAPH,
+                Graphs::Set(ids) => ids.binary_search(&q[3].0).is_ok() || fresh(q[3]),
+            }
+    }
+
+    /// The graphs this atom can read, or `None` for every graph.
+    fn graph_ids(&self) -> Option<Vec<u64>> {
+        if let Some(g) = self.quad[3] {
+            return Some(vec![g]);
+        }
+        match &self.graphs {
+            Graphs::All | Graphs::Named => None,
+            Graphs::Default => Some(vec![Id::DEFAULT_GRAPH.0]),
+            Graphs::Set(ids) => Some(ids.to_vec()),
+        }
+    }
+}
+
+/// The quads a cached value is a function of, as quad patterns with constant
+/// predicates. A value whose reads cannot be bounded this way has no footprint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Footprint {
+    atoms: Vec<Atom>,
+    /// The caller checks that every term the value depends on resolves to the same id in
+    /// both states, so a freshly interned term matches no constant.
+    resolved: bool,
+}
+
+impl Footprint {
+    /// A footprint whose caller checks the resolution of every term it depends on.
+    pub(crate) fn resolved() -> Footprint {
+        Footprint {
+            atoms: Vec::new(),
+            resolved: true,
+        }
+    }
+
+    /// Add `atom`, or say that the footprint grew too large.
+    pub(crate) fn push(&mut self, atom: Atom) -> bool {
+        if !self.atoms.contains(&atom) {
+            if self.atoms.len() >= FOOTPRINT_MAX_ATOMS {
+                return false;
+            }
+            self.atoms.push(atom);
+        }
+        true
+    }
+
+    /// The GSPO key ranges a proof walks: the graphs the atoms read and the graphs
+    /// interned after `dvocab_len`, or everything when an atom reads every graph.
+    fn ranges(&self, dvocab_len: u64) -> Vec<(Key, Key)> {
+        let mut graphs = Vec::new();
+        for a in &self.atoms {
+            match a.graph_ids() {
+                Some(ids) => graphs.extend(ids),
+                None => return vec![([0; 4], [u64::MAX; 4])],
+            }
+        }
+        graphs.sort_unstable();
+        graphs.dedup();
+        let mut ranges: Vec<(Key, Key)> = graphs
+            .into_iter()
+            .map(|g| ([g, 0, 0, 0], [g, u64::MAX, u64::MAX, u64::MAX]))
+            .collect();
+        let first_fresh = Id::delta(dvocab_len).0;
+        let last_fresh = Id::delta(crate::id::PAYLOAD_MASK).0;
+        if !self.resolved && dvocab_len <= crate::id::PAYLOAD_MASK {
+            ranges.push((
+                [first_fresh, 0, 0, 0],
+                [last_fresh, u64::MAX, u64::MAX, u64::MAX],
+            ));
+        }
+        ranges
+    }
+}
+
+/// Whether `snap` is a committed state that a reuse proof can compare: the live data of
+/// a branch at a commit, with no hidden triples, attached overlay, pinned evidence
+/// configuration or linked upstream generation, and not a past state.
+pub(crate) fn plain(snap: &Snapshot) -> bool {
+    snap.cacheable
+        && !snap.historical
+        && snap.mask.is_none()
+        && snap.overlay_holds.is_none()
+        && !snap.restored_base
+        && snap.pinned_evidence.is_none()
+        && snap.history_charge.is_none()
+        && snap.generation.link.is_none()
+}
+
+/// The state of a plain snapshot that a cached value was computed at, or last proven
+/// for. It keeps the snapshot's delta, which shares its nodes with later deltas of the
+/// generation, so holding it costs the nodes that later writes copied.
+#[derive(Clone)]
+pub(crate) struct Pin {
+    dataset: uuid::Uuid,
+    branch: uuid::Uuid,
+    generation: u64,
+    pub(crate) commit: u64,
+    dvocab_len: u64,
+    delta: crate::store::Delta,
+}
+
+impl Pin {
+    /// The pin of `snap`, when it is plain.
+    pub(crate) fn of(snap: &Snapshot) -> Option<Pin> {
+        plain(snap).then(|| Pin {
+            dataset: snap.dataset_id,
+            branch: snap.branch_id,
+            generation: snap.generation.uid,
+            commit: snap.commit,
+            dvocab_len: snap.dvocab_len,
+            delta: snap.delta.clone(),
+        })
+    }
+
+    /// Whether `snap` is a plain state of this pin's branch and generation whose terms
+    /// include the pin's.
+    fn comparable(&self, snap: &Snapshot) -> bool {
+        plain(snap)
+            && self.dataset == snap.dataset_id
+            && self.branch == snap.branch_id
+            && self.generation == snap.generation.uid
+            && snap.dvocab_len >= self.dvocab_len
+    }
+
+    /// Whether `snap` is this pin's state.
+    pub(crate) fn same_state(&self, snap: &Snapshot) -> bool {
+        self.comparable(snap) && self.commit == snap.commit && self.dvocab_len == snap.dvocab_len
+    }
+
+    /// The generation the pin's state belongs to.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// Whether no quad that differs between the pinned state and `snap` can be one that
+/// `fp` reads. `Ok(false)` when that is not so, when `snap` is not comparable with the
+/// pin, or when the proof needs more than [`PROOF_MAX_QUADS`] differing quads or
+/// [`PROOF_MAX_POLLS`] polls. `check` is the caller's request check, polled during the
+/// walk.
+pub(crate) fn unchanged(
+    pin: &Pin,
+    snap: &Snapshot,
+    fp: &Footprint,
+    check: &mut dyn FnMut() -> crate::error::Result<()>,
+) -> crate::error::Result<bool> {
+    if !pin.comparable(snap) {
+        return Ok(false);
+    }
+    if pin.commit == snap.commit && pin.dvocab_len == snap.dvocab_len {
+        return Ok(true);
+    }
+    check()?;
+    let fresh_from = pin.dvocab_len;
+    let fresh = |id: Id| !fp.resolved && id.tag() == Tag::Delta && id.payload() >= fresh_from;
+    let ranges = fp.ranges(fresh_from);
+    let quads = std::cell::Cell::new(0u64);
+    let polls = std::cell::Cell::new(0u64);
+    let failed: std::cell::RefCell<Option<crate::error::Error>> = Default::default();
+    let check = std::cell::RefCell::new(check);
+    let cancel = || {
+        polls.set(polls.get() + 1);
+        if polls.get() > PROOF_MAX_POLLS {
+            return true;
+        }
+        match (check.borrow_mut())() {
+            Ok(()) => false,
+            Err(e) => {
+                *failed.borrow_mut() = Some(e);
+                true
+            }
+        }
+    };
+    let [ins, del] = snap.delta.change_keys();
+    let [pins, pdel] = pin.delta.change_keys();
+    for (a, b) in [(ins, pins), (del, pdel)] {
+        for (lo, hi) in &ranges {
+            let whole = a.symmetric_difference_range_cancellable(b, lo, hi, &cancel, |k| {
+                quads.set(quads.get() + 1);
+                if quads.get() > PROOF_MAX_QUADS {
+                    return false;
+                }
+                let q = Perm::Gspo.to_quad(k);
+                !fp.atoms.iter().any(|atom| atom.matches(&q, &fresh))
+            });
+            if let Some(e) = failed.borrow_mut().take() {
+                return Err(e);
+            }
+            if !whole {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A cached result that later commits may still answer: the footprint of its subtree,
+/// the state it was last proven for and the key it is stored under.
+struct Anchor {
+    footprint: Footprint,
+    pin: Pin,
+    /// the key the entry is stored under, of the commit it was computed at
+    stored: String,
+    /// the last commit a proof failed for
+    failed: AtomicU64,
+    /// insertion order, for eviction
+    seq: u64,
+}
+
+/// The most anchors a result cache view keeps.
+const MAX_ANCHORS: usize = 256;
+/// The longest key an anchor is kept for, and the most key bytes the anchors of a view
+/// hold.
+const MAX_ANCHOR_KEY: usize = 16 * 1024;
+const MAX_ANCHOR_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct Anchors {
+    /// by the key without its view prefix
+    map: std::collections::HashMap<String, Arc<Anchor>>,
+    bytes: usize,
+    seq: u64,
+}
+
+impl Anchors {
+    fn remove(&mut self, rest: &str) {
+        if let Some((k, a)) = self.map.remove_entry(rest) {
+            self.bytes = self.bytes.saturating_sub(k.len() + a.stored.len());
+        }
+    }
+
+    fn insert(&mut self, rest: String, footprint: Footprint, pin: Pin, stored: String) {
+        let size = rest.len() + stored.len();
+        if rest.len() > MAX_ANCHOR_KEY || stored.len() > MAX_ANCHOR_KEY {
+            self.remove(&rest);
+            return;
+        }
+        // anchors of another generation pin that generation's delta and never prove again
+        let generation = pin.generation;
+        if self.map.values().any(|a| a.pin.generation != generation) {
+            self.map.retain(|_, a| a.pin.generation == generation);
+            self.bytes = self.map.iter().map(|(k, a)| k.len() + a.stored.len()).sum();
+        }
+        self.remove(&rest);
+        while !self.map.is_empty()
+            && (self.map.len() >= MAX_ANCHORS || self.bytes + size > MAX_ANCHOR_BYTES)
+        {
+            let oldest = self
+                .map
+                .iter()
+                .min_by_key(|(_, a)| a.seq)
+                .map(|(k, _)| k.clone())
+                .expect("not empty");
+            self.remove(&oldest);
+        }
+        self.seq += 1;
+        self.bytes += size;
+        self.map.insert(
+            rest,
+            Arc::new(Anchor {
+                footprint,
+                pin,
+                stored,
+                failed: AtomicU64::new(u64::MAX),
+                seq: self.seq,
+            }),
+        );
+    }
+}
+
+/// Whether `e` is a function of the row alone: no EXISTS, no registered or extension
+/// function (a registry can change without a commit) and nothing that reads the clock
+/// or is random.
+fn closed(e: &Expr) -> bool {
+    if !deterministic(e) {
+        return false;
+    }
+    fn walk(e: &Expr) -> bool {
+        match e {
+            Expr::Call(Func::Ext(_) | Func::Registered(_), _) => false,
+            Expr::Call(_, l) | Expr::Coalesce(l) => l.iter().all(walk),
+            Expr::Or(a, b)
+            | Expr::And(a, b)
+            | Expr::Eq(a, b)
+            | Expr::SameTerm(a, b)
+            | Expr::Cmp(a, b, _)
+            | Expr::Arith(a, b, _) => walk(a) && walk(b),
+            Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => walk(a),
+            Expr::In(a, l, _) => walk(a) && l.iter().all(walk),
+            Expr::If(a, b, c) => walk(a) && walk(b) && walk(c),
+            Expr::Exists(_) => false,
+            Expr::Const(_) | Expr::Lit(..) | Expr::Var(_) | Expr::Bound(_) => true,
+        }
+    }
+    walk(e)
+}
+
+/// The footprint of a subtree whose every operator reads only quads of scans with a
+/// constant predicate and combines their rows with closed expressions, or `None`.
+fn footprint_of(n: &Node) -> Option<Footprint> {
+    use spargebra::algebra::AggregateFunction;
+    let mut fp = Footprint::default();
+    fn scan(fp: &mut Footprint, spec: &super::plan::ScanSpec) -> bool {
+        Atom::scan(spec.perm, &spec.prefix, &spec.graph).is_some_and(|a| fp.push(a))
+    }
+    let mut todo = vec![n];
+    while let Some(n) = todo.pop() {
+        let ok = match &n.kind {
+            Kind::Scan(spec)
+            | Kind::CountScan { spec, .. }
+            | Kind::CountDistinctScan { spec, .. }
+            | Kind::GroupCountScan { spec, .. } => scan(&mut fp, spec),
+            Kind::RangeScan(spec, range) => scan(&mut fp, spec) && range.filter.iter().all(closed),
+            Kind::CountFilterScan { spec, filter, .. } => {
+                scan(&mut fp, spec) && filter.iter().all(closed)
+            }
+            Kind::IndexJoin(j) => j.probes.iter().all(|p| {
+                scan(&mut fp, &p.scan)
+                    && p.filter.iter().all(closed)
+                    && p.star.as_ref().is_none_or(|st| {
+                        Atom::new([None, Some(st.p), st.o, None], Graphs::of(&st.graph))
+                            .is_some_and(|a| fp.push(a))
+                    })
+            }),
+            Kind::MultiwayJoin(spec) => spec
+                .atoms
+                .iter()
+                .all(|a| Atom::scan(a.perm, &a.prefix, &a.graph).is_some_and(|a| fp.push(a))),
+            Kind::Join { .. }
+            | Kind::Union
+            | Kind::Minus { .. }
+            | Kind::HalfJoin { .. }
+            | Kind::Sort(_)
+            | Kind::Project(_)
+            | Kind::Distinct
+            | Kind::Slice { .. }
+            | Kind::CountJoin { .. }
+            | Kind::CountHalfJoin { .. }
+            | Kind::CountJoinRuns { .. }
+            | Kind::Empty => true,
+            Kind::Values(t) => !t.cols.iter().flatten().any(|id| id.tag() == Tag::Local),
+            Kind::Filter(es) => es.iter().all(closed),
+            Kind::Extend(_, e) | Kind::Assign(_, e) => closed(e),
+            Kind::LeftJoin { expr } => expr.as_ref().is_none_or(closed),
+            Kind::KeyedLeftJoin { expr, .. }
+            | Kind::KeyedJoin { expr, .. }
+            | Kind::RangeLeftJoin { expr, .. }
+            | Kind::RangeJoin { expr, .. } => closed(expr),
+            Kind::OrderBy { keys, .. } => keys.iter().all(|(e, _)| closed(e)),
+            Kind::Group { aggs, .. } => aggs.iter().all(|(_, a)| {
+                a.registered.is_none()
+                    && a.fold.is_none()
+                    && !matches!(a.func, AggregateFunction::Custom(_))
+                    && a.expr.as_ref().is_none_or(closed)
+            }),
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+        todo.extend(&n.children);
+    }
+    Some(fp)
+}
+
+#[cfg(test)]
+#[path = "cross_commit_tests.rs"]
+mod cross_commit_tests;
 
 #[cfg(test)]
 mod tests {
