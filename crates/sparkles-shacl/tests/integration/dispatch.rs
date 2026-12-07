@@ -429,6 +429,41 @@ ex:Typed a sh:NodeShape ; sh:targetNode ex:x ;
     check("subclass", shapes, &data, &writes, None);
 }
 
+/// One write that puts two classes of one node under two new superclasses: each
+/// changed branch reaches the class targets above it, though the node is an instance of
+/// both changed classes.
+#[test]
+fn subclass_changes_on_two_branches_of_one_node() {
+    let shapes = r#"
+ex:CShape a sh:NodeShape ; sh:targetClass ex:C ;
+  sh:property [ sh:path ex:c ; sh:minCount 1 ] .
+ex:DShape a sh:NodeShape ; sh:targetClass ex:D ;
+  sh:property [ sh:path ex:d ; sh:minCount 1 ] .
+"#;
+    let data = vec![
+        format!("{} {RDF_TYPE} {}", ex("x"), ex("A")),
+        format!("{} {RDF_TYPE} {}", ex("x"), ex("B")),
+        format!("{} {RDF_TYPE} {}", ex("y"), ex("B")),
+    ];
+    let both = [
+        format!("{} {SUB} {}", ex("A"), ex("C")),
+        format!("{} {SUB} {}", ex("B"), ex("D")),
+    ];
+    // the same, with the changed classes in the other order of their ids
+    let swapped = [
+        format!("{} {SUB} {}", ex("B"), ex("C")),
+        format!("{} {SUB} {}", ex("A"), ex("D")),
+    ];
+    let writes = [
+        write(&[], &both).expect(Strategy::Incremental, None),
+        write(&both, &[]).expect(Strategy::Incremental, None),
+        write(&[], &swapped).expect(Strategy::Incremental, None),
+        write(&swapped, &both).expect(Strategy::Incremental, None),
+        write(&both, &[]).expect(Strategy::Incremental, None),
+    ];
+    check("two-branches", shapes, &data, &writes, None);
+}
+
 /// A recursive shape is validated in full; the local shapes beside it stay
 /// incremental.
 #[test]

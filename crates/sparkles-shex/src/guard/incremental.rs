@@ -230,36 +230,44 @@ pub(super) fn associations(
     nodes: &[(Id, Term)],
 ) -> sparkles_core::Result<ShapeMap> {
     let mut out = Vec::new();
-    let mut seen: FxHashSet<(Term, crate::ShapeLabel)> = FxHashSet::default();
+    // borrowed pairs: a pair is cloned once, however many selectors select it
+    let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
     let mut here = Vec::new();
     for (id, term) in nodes {
         here.clear();
         node_associations(map, view, data, *id, term, &mut here)?;
-        for a in here.drain(..) {
-            if seen.insert(a.clone()) {
-                out.push(a);
+        for &i in &here {
+            let pair = association(map, i, term);
+            if seen.insert(pair) {
+                out.push(Association {
+                    node: NodeSelector::Term(pair.0.clone()),
+                    shape: pair.1.clone(),
+                });
             }
         }
     }
-    Ok(ShapeMap(
-        out.into_iter()
-            .map(|(node, shape)| Association {
-                node: NodeSelector::Term(node),
-                shape,
-            })
-            .collect(),
-    ))
+    Ok(ShapeMap(out))
 }
 
-/// The associations of `map` at one node `id` (`term`), as `(node, shape)` in map
-/// order, before the associations of different nodes are merged.
+/// The pair association `i` of `map` gives at a node `term` it selects: the node as the
+/// full expansion names it (a term selector's own term) and the shape.
+fn association<'a>(map: &'a ShapeMap, i: u32, term: &'a Term) -> (&'a Term, &'a crate::ShapeLabel) {
+    let a = &map.0[i as usize];
+    match &a.node {
+        NodeSelector::Term(t) => (t, &a.shape),
+        _ => (term, &a.shape),
+    }
+}
+
+/// The associations of `map` that select one node `id` (`term`), as their indices in
+/// `map`, in map order and without two that give the same pair.
 fn node_associations(
     map: &ShapeMap,
     view: &Snapshot,
     data: Option<&DataGraph>,
     id: Id,
     term: &Term,
-    out: &mut Vec<(Term, crate::ShapeLabel)>,
+    out: &mut Vec<u32>,
 ) -> sparkles_core::Result<()> {
     let fixed = |t: &Option<Term>| -> Option<Option<Id>> {
         match t {
@@ -267,14 +275,10 @@ fn node_associations(
             Some(t) => view.lookup_term(t).map(Some),
         }
     };
-    for a in &map.0 {
-        // the node as the full expansion names it: a term selector's own term
-        let mut node = term;
+    let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
+    for (i, a) in map.0.iter().enumerate() {
         let selects = match &a.node {
-            NodeSelector::Term(t) => {
-                node = t;
-                t == term || view.lookup_term(t) == Some(id)
-            }
+            NodeSelector::Term(t) => t == term || view.lookup_term(t) == Some(id),
             NodeSelector::Focus {
                 subject,
                 predicate,
@@ -302,17 +306,25 @@ fn node_associations(
             NodeSelector::Sparql(_) => false,
         };
         if selects {
-            out.push((node.clone(), a.shape.clone()));
+            let i = u32::try_from(i).map_err(|_| {
+                sparkles_core::Error::invalid("the shape map has too many associations")
+            })?;
+            if seen.insert(association(map, i, term)) {
+                out.push(i);
+            }
         }
     }
     Ok(())
 }
 
-/// A decoded region member: its term and its associations, as `(node, shape)`.
-type Member = (Term, Vec<(Term, crate::ShapeLabel)>);
+/// A decoded region member: its term and the indices of the associations of the map
+/// that select it, one for each distinct pair.
+type Member = (Term, Vec<u32>);
 
 /// The members of a propagation region, each decoded and associated with the shape map
-/// once, when it joins, and reused by every later round of typing.
+/// once, when it joins, and reused by every later round of typing. A member keeps the
+/// indices of its associations, not copies of their terms and labels, so overlapping
+/// selectors cost one index per distinct pair.
 pub(super) struct Region {
     /// member id → its term and its associations in the state after the write (`None`:
     /// an id without a term, which is left out)
@@ -353,6 +365,8 @@ impl Region {
             };
             self.members.insert(id, member);
         }
+        #[cfg(test)]
+        observe_cached(self.cached());
         Ok(())
     }
 
@@ -364,20 +378,29 @@ impl Region {
             .collect()
     }
 
-    /// The associations of the members in the state they were joined in, in the order
-    /// [`associations`] gives over [`Self::nodes`].
-    pub fn map(&self) -> ShapeMap {
+    /// The associations of `map` the members joined with, in the state they were joined
+    /// in, in the order [`associations`] gives over [`Self::nodes`].
+    pub fn map(&self, map: &ShapeMap) -> ShapeMap {
         let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
         let mut out = Vec::new();
-        for (node, shape) in self.members.values().flatten().flat_map(|(_, a)| a) {
-            if seen.insert((node, shape)) {
-                out.push(Association {
-                    node: NodeSelector::Term(node.clone()),
-                    shape: shape.clone(),
-                });
+        for (term, assoc) in self.members.values().flatten() {
+            for &i in assoc {
+                let pair = association(map, i, term);
+                if seen.insert(pair) {
+                    out.push(Association {
+                        node: NodeSelector::Term(pair.0.clone()),
+                        shape: pair.1.clone(),
+                    });
+                }
             }
         }
         ShapeMap(out)
+    }
+
+    /// The association indices the members keep.
+    #[cfg(test)]
+    pub fn cached(&self) -> usize {
+        self.members.values().flatten().map(|(_, a)| a.len()).sum()
     }
 }
 
@@ -402,4 +425,21 @@ fn observe_join() {
 #[cfg(test)]
 pub(super) fn take_decoded() -> (usize, usize) {
     DECODED.with(|d| d.replace((0, 0)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// the most association indices a region kept on this thread
+    static CACHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn observe_cached(n: usize) {
+    CACHED.with(|c| c.set(c.get().max(n)));
+}
+
+/// The most association indices a region kept on this thread since the last call.
+#[cfg(test)]
+pub(super) fn take_cached() -> usize {
+    CACHED.with(|c| c.replace(0))
 }

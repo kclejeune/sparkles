@@ -712,7 +712,7 @@ impl ShexEngine {
                     seeds.extend(ks.iter().map(|&k| (n, k)));
                 }
             }
-            let map = members.map();
+            let map = members.map(&m.map);
             // outside the region: what conformed, and what fails whatever it reads
             let fixed = |n: Id, k: PairKind| -> Option<bool> {
                 if region.contains(&n) {

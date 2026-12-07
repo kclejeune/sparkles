@@ -938,8 +938,11 @@ impl GuardEngine for ShaclEngine {
 /// A changed `rdfs:subClassOf` edge `(s, rdfs:subClassOf, o)` changes which classes
 /// have the instances of `s` (and of its subclasses) as instances, and nothing else that
 /// `sh:class` and class targets read. Those instances, in the states before and after
-/// the write, are returned as changed `rdf:type` edges, so the shapes that read their
-/// types validate them; `None` when there are more than the tuning's `max_visit`.
+/// the write, are returned as changed `rdf:type` edges `(x, rdf:type, s)`, so the
+/// shapes that read their types validate them; `None` when there are more than the
+/// tuning's `max_visit`. An instance of several changed classes gets an edge for each:
+/// the dispatch reaches the class targets above `s` alone, so an edge for one changed
+/// class does not stand for another.
 fn class_changes(
     view: &Snapshot,
     states: [Option<&State>; 2],
@@ -960,7 +963,7 @@ fn class_changes(
         }
         for st in states.iter().flatten() {
             for x in st.data.instances(s).map_err(engine_error)? {
-                if seen.insert(x) {
+                if seen.insert((x, s)) {
                     out.push([x, ty, s]);
                     if out.len() > tuning.max_visit {
                         return Ok(None);

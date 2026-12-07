@@ -331,9 +331,9 @@ impl CPath {
                     go
                 };
                 if inverse {
-                    data.scan_subjects(*p, node, f)?;
+                    data.stream_subjects(*p, node, f)?;
                 } else {
-                    data.scan_objects(node, *p, f)?;
+                    data.stream_objects(node, *p, f)?;
                 }
                 Ok(go)
             }
@@ -3156,6 +3156,7 @@ mod bounded_walk_tests {
             &data,
             &PropertyPath::Inverse(Box::new(PropertyPath::Sequence(vec![pred("link")]))),
         );
+        crate::data::take_rows_streamed();
         let mut seen = 0usize;
         let done = star
             .walk(&data, hub, false, &mut |_| {
@@ -3165,7 +3166,16 @@ mod bounded_walk_tests {
             .unwrap();
         assert!(!done);
         assert_eq!(seen, 11, "the walk stops at the first value past the limit");
+        // the rows the index scan read, not the values the walk passed on: a walk that
+        // collected the hub's edges before emitting would read all of them
+        assert_eq!(
+            crate::data::take_rows_streamed(),
+            11,
+            "the scan stops at the first row past the limit"
+        );
         assert_eq!(star.eval_bounded(&data, hub, 10).unwrap(), None);
+        assert_eq!(crate::data::take_rows_streamed(), 11);
         assert_eq!(star.eval_bounded(&data, hub, n).unwrap().unwrap().len(), n);
+        assert_eq!(crate::data::take_rows_streamed(), n);
     }
 }

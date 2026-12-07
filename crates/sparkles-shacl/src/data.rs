@@ -326,6 +326,36 @@ impl DataGraph {
         Ok(found)
     }
 
+    /// Stream the distinct objects of `(s, p, ?)` from the index scan; `f` returns
+    /// `false` to stop the scan, so the rows after it are not read.
+    pub(crate) fn stream_objects(
+        &self,
+        s: Id,
+        p: Id,
+        mut f: impl FnMut(Id) -> bool,
+    ) -> sparkles_core::Result<()> {
+        self.graph.scan_objects(s, p, |v| {
+            #[cfg(test)]
+            observe_row();
+            f(v)
+        })
+    }
+
+    /// Stream the distinct subjects of `(?, p, o)` from the index scan; `f` returns
+    /// `false` to stop the scan, so the rows after it are not read.
+    pub(crate) fn stream_subjects(
+        &self,
+        p: Id,
+        o: Id,
+        mut f: impl FnMut(Id) -> bool,
+    ) -> sparkles_core::Result<()> {
+        self.graph.scan_subjects(p, o, |v| {
+            #[cfg(test)]
+            observe_row();
+            f(v)
+        })
+    }
+
     /// Collect distinct objects of `(s, p, ?)` into a caller-reused buffer, polling `check`.
     pub(crate) fn collect_objects_into(
         &self,
@@ -656,6 +686,24 @@ pub(crate) fn observe_mapping_with(flag: Option<Arc<std::sync::atomic::AtomicBoo
 #[cfg(test)]
 pub(crate) fn mapped_terms() -> usize {
     SETUP_MAPPING.with(|state| state.borrow().0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// rows the streaming scans of this thread have read
+    static ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn observe_row() {
+    ROWS.with(|r| r.set(r.get() + 1));
+}
+
+/// The rows [`DataGraph::stream_objects`] and [`DataGraph::stream_subjects`] have read
+/// on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_rows_streamed() -> usize {
+    ROWS.with(|r| r.replace(0))
 }
 
 #[cfg(test)]
