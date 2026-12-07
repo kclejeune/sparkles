@@ -93,6 +93,8 @@ mod load_plan;
 mod managed_tests;
 mod mem_history;
 #[cfg(test)]
+mod mem_history_tests;
+#[cfg(test)]
 mod memory_branch_tests;
 mod merge;
 #[cfg(test)]

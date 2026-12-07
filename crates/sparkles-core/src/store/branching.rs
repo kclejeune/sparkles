@@ -900,6 +900,18 @@ pub(crate) struct OpenCtx {
 
 type MemoryBases = HashMap<(uuid::Uuid, u64), (CommitInfo, Arc<Snapshot>)>;
 
+/// A fork's hold of the upstream commit it captured, released when dropped.
+struct ForkBaseHold {
+    history: Arc<Mutex<crate::history::MemHistory>>,
+    seq: u64,
+}
+
+impl Drop for ForkBaseHold {
+    fn drop(&mut self) {
+        self.history.lock().release_fork_base(self.seq);
+    }
+}
+
 pub(super) struct Opening {
     pub(super) store: Weak<Store>,
     pub(super) complete: Weak<()>,
@@ -2385,6 +2397,30 @@ impl Store {
         Ok(store)
     }
 
+    /// Hold commit `commit` of this in-memory store, which a fork has just captured,
+    /// so that it keeps its original configuration binding until the fork installs it
+    /// as a branch base or fails. The fork fails with `410 history-gone` when the
+    /// state already left this store's history after the capture, since its binding
+    /// may have gone with it.
+    fn hold_fork_base(&self, commit: &CommitInfo) -> Result<Option<ForkBaseHold>> {
+        let Some(mem) = &self.mem_history else {
+            return Ok(None);
+        };
+        let seq = commit.seq;
+        let mut m = mem.lock();
+        // under the history lock, which a publication holds while it swaps the snapshot
+        let live = self.snapshot();
+        if live.commit != seq && !m.keeps(seq) {
+            drop(m);
+            return Err(self.mem_gone(seq, live.commit, None, Some(*commit)));
+        }
+        m.hold_fork_base(seq);
+        Ok(Some(ForkBaseHold {
+            history: mem.clone(),
+            seq,
+        }))
+    }
+
     /// Put the holds that `set`'s table places on this store into its history state.
     pub(crate) fn install_branch_holds(&self, set: &BranchSet) {
         if let Some(mem) = &self.mem_history {
@@ -2398,11 +2434,12 @@ impl Store {
                 .collect();
             let bases = set.memory_bases.lock();
             let mut mem = mem.lock();
-            mem.branch_bases = bases
+            let kept = bases
                 .iter()
                 .filter(|((id, seq), _)| *id == self.dataset_id() && needed.contains(seq))
                 .map(|((_, seq), b)| (*seq, b.clone()))
                 .collect();
+            mem.set_branch_bases(kept);
             return;
         }
         let Some(h) = &self.history else { return };
@@ -3984,6 +4021,10 @@ impl Store {
             self.branch_snapshot_at(&o.from, &captured_at, &Default::default())?;
         let (_, owner_id) = self.branch_resolve(&o.from, &At::Commit(resolved.commit.seq))?;
         let up = self.branch_by_id(owner_id)?;
+        // The captured commit keeps its original binding on the upstream until the
+        // branch base that replaces this hold is installed below, even when the pin or
+        // window that kept it goes while the branch initializes.
+        let _base_hold = up.hold_fork_base(&resolved.commit)?;
         let admit = |t: &TableFile, ordinal: bool| {
             if t.by_name(name).is_some() {
                 return Err(branch::conflict(
@@ -4805,7 +4846,7 @@ impl Store {
                 let _fence = store.branching.sidecar_fence.write();
             }
             if let Some(mem) = &store.mem_history {
-                mem.lock().branch_bases.clear();
+                mem.lock().set_branch_bases(Default::default());
             }
             store.request_writer_cleanup();
         }
