@@ -17,7 +17,7 @@ optional_dependency("mypy")
 
 def test_stubtest(tmp_path: Path) -> None:
     env = dict(os.environ, MYPY_CACHE_DIR=str(tmp_path / "mypy-cache"))
-    # runtime names the stubs leave out on purpose: the unpickling helper, and the
+    # runtime names the stubs leave out on purpose: the unpickling helper and the
     # module's generated __all__
     allowlist = tmp_path / "allowlist.txt"
     allowlist.write_text("sparkles._sparkles._literal\nsparkles._sparkles.__all__\n")

@@ -662,6 +662,70 @@ impl std::fmt::Debug for OwnedTerm {
     }
 }
 
+/// A copy of one term charged to a query's memory account through a lease on the
+/// account alone. Unlike [`OwnedTerm`], it keeps neither the query's context nor its
+/// snapshot, query-local vocabulary or caches alive, so a consumer that keeps a large
+/// term after the rest of its result is gone retains only the term and its charge.
+/// Clones share the copy and its charge, which returns when the last clone drops.
+#[derive(Clone)]
+pub struct DetachedTerm {
+    inner: Arc<DetachedBacking>,
+}
+
+// Payload first, account lease last.
+struct DetachedBacking {
+    term: Option<Term>,
+    nesting: usize,
+    _lease: super::query_memory::QueryMemoryLease,
+}
+
+impl Drop for DetachedBacking {
+    fn drop(&mut self) {
+        let term = self.term.take();
+        depth::with_stack(self.nesting, || drop(term));
+    }
+}
+
+impl DetachedTerm {
+    pub fn as_term(&self) -> &Term {
+        self.inner.term.as_ref().expect("detached term")
+    }
+
+    /// The bytes charged for the copy: its payload estimate, its backing and the
+    /// backing's reference counts.
+    pub fn charged_bytes(term: &Term) -> Option<u64> {
+        let backing = std::mem::size_of::<DetachedBacking>() + 2 * std::mem::size_of::<usize>();
+        term_bytes(term)?.checked_add(u64::try_from(backing).ok()?)
+    }
+}
+
+impl std::fmt::Debug for DetachedTerm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        depth::with_stack(self.inner.nesting, || self.as_term().fmt(f))
+    }
+}
+
+impl OutputBudget {
+    /// Copy `term` under this query's memory budget into a [`DetachedTerm`], which
+    /// keeps the query's memory account but not its context. The copy is admitted
+    /// before it is made. An eager query whose account is still the lock-free fast one
+    /// moves it to the shared ledger, which a lease draws on.
+    pub fn copy_detached(&self, term: &Term) -> Result<DetachedTerm> {
+        self.ctx.check()?;
+        let bytes = DetachedTerm::charged_bytes(term).ok_or_else(|| self.overflow())?;
+        let lease = self.ctx.memory_lease(bytes)?;
+        let nesting = term_depth(term);
+        let term = depth::with_stack(nesting, || term.clone());
+        Ok(DetachedTerm {
+            inner: Arc::new(DetachedBacking {
+                term: Some(term),
+                nesting,
+                _lease: lease,
+            }),
+        })
+    }
+}
+
 /// A shallow row handle. Accessors borrow values; they cannot detach its Vec.
 #[derive(Clone)]
 pub struct OwnedRow {

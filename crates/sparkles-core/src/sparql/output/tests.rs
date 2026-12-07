@@ -44,6 +44,46 @@ fn last_cell_keeps_payload_context_and_real_credit_after_result_drop() {
 }
 
 #[test]
+fn detached_copy_keeps_its_charge_but_not_the_context_or_snapshot() {
+    let budget = budget(1 << 20);
+    let term = budget.decode(literal(&budget, 128 << 10)).unwrap().unwrap();
+    let charged = DetachedTerm::charged_bytes(term.as_term()).unwrap();
+    let before = budget.ctx.live_bytes();
+    let copy = budget.copy_detached(term.as_term()).unwrap();
+    assert_eq!(budget.ctx.live_bytes(), before + charged);
+    let ledger = budget.ctx.memory().clone();
+    let ctx = Arc::downgrade(&budget.ctx);
+    let snap = Arc::downgrade(&budget.ctx.snap);
+    drop(term);
+    drop(budget);
+    assert!(ctx.upgrade().is_none(), "the copy keeps no query context");
+    assert!(snap.upgrade().is_none(), "the copy keeps no snapshot");
+    assert!(matches!(copy.as_term(), Term::Literal(v) if v.value().len() == 128 << 10));
+    // The copy's charge stays on the account until its last clone drops, and then
+    // exactly that charge returns.
+    let live = || ledger.live.load(std::sync::atomic::Ordering::Relaxed);
+    let held = live();
+    assert!(held >= charged);
+    let clone = copy.clone();
+    drop(copy);
+    assert_eq!(live(), held);
+    drop(clone);
+    assert_eq!(live(), held - charged);
+}
+
+#[test]
+fn detached_copy_is_refused_before_it_is_made() {
+    let source = budget(1 << 20);
+    let term = source.decode(literal(&source, 64 << 10)).unwrap().unwrap();
+    let receiver = budget(32 << 10);
+    assert!(matches!(
+        receiver.copy_detached(term.as_term()),
+        Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+    ));
+    assert_eq!(receiver.ctx.live_bytes(), 0);
+}
+
+#[test]
 fn copies_pay_destination_overlap_and_refusal_changes_neither_owner() {
     let source = budget(1 << 20);
     let term = source.decode(literal(&source, 16 << 10)).unwrap().unwrap();

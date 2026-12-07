@@ -259,15 +259,14 @@ impl PyRdflibNodes {
         py: Python<'py>,
         solutions: &PyQuerySolutions,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
-        let batch = solutions.take_batch(py)?;
-        if batch.is_empty() {
+        let Some(batch) = solutions.take_batch(py)? else {
             return Ok(None);
-        }
+        };
         let mut rows = Vec::with_capacity(batch.len());
-        for row in &batch {
-            let mut nodes = Vec::with_capacity(row.len());
-            for t in row {
-                nodes.push(match t {
+        for row in 0..batch.len() {
+            let mut nodes = Vec::with_capacity(batch.width());
+            for column in 0..batch.width() {
+                nodes.push(match batch.term(row, column) {
                     Some(t) => self.node(py, t)?,
                     None => py.None(),
                 });

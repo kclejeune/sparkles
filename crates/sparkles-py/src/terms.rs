@@ -574,7 +574,7 @@ pub fn subject_to_py<'py>(py: Python<'py>, s: &NamedOrBlankNode) -> PyResult<Bou
 
 pub fn graph_to_py<'py>(py: Python<'py>, g: &GraphName) -> PyResult<Bound<'py, PyAny>> {
     Ok(match g {
-        GraphName::DefaultGraph => PyDefaultGraph.into_pyobject(py)?.into_any(),
+        GraphName::DefaultGraph => default_graph(py)?,
         GraphName::NamedNode(n) => PyNamedNode { inner: n.clone() }
             .into_pyobject(py)?
             .into_any(),
@@ -582,6 +582,17 @@ pub fn graph_to_py<'py>(py: Python<'py>, g: &GraphName) -> PyResult<Bound<'py, P
             .into_pyobject(py)?
             .into_any(),
     })
+}
+
+/// The one `DefaultGraph` that every conversion of the default graph hands out. A
+/// `DefaultGraph` has no state, so sharing one object saves an allocation per quad.
+fn default_graph(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    static DEFAULT_GRAPH: PyOnceLock<Py<PyDefaultGraph>> = PyOnceLock::new();
+    Ok(DEFAULT_GRAPH
+        .get_or_try_init(py, || Py::new(py, PyDefaultGraph))?
+        .bind(py)
+        .clone()
+        .into_any())
 }
 
 pub fn quad_to_py(py: Python<'_>, q: Quad) -> PyResult<Bound<'_, PyAny>> {
@@ -594,25 +605,48 @@ pub fn triple_to_py(py: Python<'_>, t: Triple) -> PyResult<Bound<'_, PyAny>> {
 
 // ------------------------------------------------------------------ Python → Rust ----
 
-/// The rdflib term class of `ob` (`URIRef`, `BNode`, `Literal` or `Variable`), found by
-/// name in its type's MRO so that rdflib need not be imported.
-fn rdflib_kind(ob: &Bound<'_, PyAny>) -> Option<&'static str> {
-    let mro = ob.get_type().mro();
-    for cls in mro.iter() {
+/// An rdflib term class, as `rdflib_kind` finds it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RdflibKind {
+    UriRef,
+    BNode,
+    Literal,
+    Variable,
+}
+
+/// The rdflib term class of a type, found by the names in its MRO so that rdflib need
+/// not be imported.
+fn rdflib_kind_of_type(ty: &Bound<'_, pyo3::types::PyType>) -> Option<RdflibKind> {
+    for cls in ty.mro().iter() {
         let module = cls.getattr("__module__").ok()?;
         if module.extract::<&str>().ok()? != "rdflib.term" {
             continue;
         }
         let name = cls.getattr("__name__").ok()?;
         match name.extract::<&str>().ok()? {
-            "URIRef" => return Some("URIRef"),
-            "BNode" => return Some("BNode"),
-            "Literal" => return Some("Literal"),
-            "Variable" => return Some("Variable"),
+            "URIRef" => return Some(RdflibKind::UriRef),
+            "BNode" => return Some(RdflibKind::BNode),
+            "Literal" => return Some(RdflibKind::Literal),
+            "Variable" => return Some(RdflibKind::Variable),
             _ => {}
         }
     }
     None
+}
+
+/// The rdflib term class of `ob` (`URIRef`, `BNode`, `Literal` or `Variable`). A plain
+/// `str`, the common IRI, is answered without a lookup, since `str` cannot be changed and
+/// is no rdflib class.
+///
+/// Other types are classified from their current MRO on every call. A class can change
+/// its `__module__`, `__name__` and `__bases__` after it is created, so no answer is kept
+/// by type, and no class is held beyond the call. For an rdflib term class itself, the
+/// common case, the first entry of the MRO answers.
+fn rdflib_kind(ob: &Bound<'_, PyAny>) -> Option<RdflibKind> {
+    if ob.is_exact_instance_of::<PyString>() {
+        return None;
+    }
+    rdflib_kind_of_type(&ob.get_type())
 }
 
 fn type_error(ob: &Bound<'_, PyAny>, want: &str) -> PyErr {
@@ -654,7 +688,7 @@ pub fn iri_from_py(ob: &Bound<'_, PyAny>) -> PyResult<NamedNode> {
     if let Ok(n) = ob.cast::<PyNamedNode>() {
         return Ok(n.get().inner.clone());
     }
-    if rdflib_kind(ob) == Some("URIRef") {
+    if rdflib_kind(ob) == Some(RdflibKind::UriRef) {
         return rdflib_named(ob);
     }
     if let Ok(s) = ob.cast::<PyString>() {
@@ -681,8 +715,8 @@ pub fn subject_from_py(ob: &Bound<'_, PyAny>) -> PyResult<NamedOrBlankNode> {
         return Ok(b.get().inner.clone().into());
     }
     match rdflib_kind(ob) {
-        Some("URIRef") => Ok(rdflib_named(ob)?.into()),
-        Some("BNode") => Ok(rdflib_blank(ob)?.into()),
+        Some(RdflibKind::UriRef) => Ok(rdflib_named(ob)?.into()),
+        Some(RdflibKind::BNode) => Ok(rdflib_blank(ob)?.into()),
         _ => Err(type_error(ob, "NamedNode or BlankNode")),
     }
 }
@@ -701,9 +735,9 @@ pub fn term_from_py(ob: &Bound<'_, PyAny>) -> PyResult<Term> {
         return Ok(t.get().inner.clone().into());
     }
     match rdflib_kind(ob) {
-        Some("URIRef") => Ok(rdflib_named(ob)?.into()),
-        Some("BNode") => Ok(rdflib_blank(ob)?.into()),
-        Some("Literal") => Ok(rdflib_literal(ob)?.into()),
+        Some(RdflibKind::UriRef) => Ok(rdflib_named(ob)?.into()),
+        Some(RdflibKind::BNode) => Ok(rdflib_blank(ob)?.into()),
+        Some(RdflibKind::Literal) => Ok(rdflib_literal(ob)?.into()),
         _ => Err(type_error(ob, "NamedNode, BlankNode, Literal or Triple")),
     }
 }
@@ -717,7 +751,7 @@ pub fn graph_from_py(ob: &Bound<'_, PyAny>) -> PyResult<GraphName> {
     if let Ok(b) = ob.cast::<PyBlankNode>() {
         return Ok(b.get().inner.clone().into());
     }
-    if rdflib_kind(ob) == Some("BNode") {
+    if rdflib_kind(ob) == Some(RdflibKind::BNode) {
         return Ok(rdflib_blank(ob)?.into());
     }
     iri_from_py(ob).map(GraphName::from).map_err(|e| {

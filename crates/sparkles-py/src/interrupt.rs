@@ -9,6 +9,9 @@ use crate::errors::EngineResult;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use sparkles::embed::{WORKER_SPIN, recv_spin};
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -162,7 +165,11 @@ fn recv_spin_timeout<T>(
     rx.recv_timeout(timeout)
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+/// A request for the helper thread: the work, and where its answer goes.
+struct Job {
+    run: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+    answer: Answer,
+}
 
 /// The helper thread that runs the main thread's requests, started on first use.
 static HELPER: Mutex<Option<Sender<Job>>> = Mutex::new(None);
@@ -181,8 +188,19 @@ fn submit(job: Job) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("sparkles-request".into())
         .spawn(move || {
-            while let Ok(job) = recv_spin(&rx, WORKER_SPIN) {
-                job();
+            while let Ok(Job { run, answer }) = recv_spin(&rx, WORKER_SPIN) {
+                match std::panic::catch_unwind(AssertUnwindSafe(run)) {
+                    Ok(reply) => answer.send(reply),
+                    Err(_) => {
+                        // The queue closes before the panic is answered, so a request
+                        // posted once the caller hears of it starts a new helper thread
+                        // instead of waiting on this one. Requests already queued here
+                        // answer `None` as they drop.
+                        drop(rx);
+                        drop(answer);
+                        return;
+                    }
+                }
             }
         })?;
     let _ = tx.send(job);
@@ -190,20 +208,56 @@ fn submit(job: Job) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Python's main thread id, and `_thread.get_ident`.
-static MAIN: PyOnceLock<(u64, Py<PyAny>)> = PyOnceLock::new();
+thread_local! {
+    /// Whether this thread is Python's main thread, once a request has asked. A thread
+    /// stays the main thread or not for its whole life, so the answer is kept and later
+    /// requests compare nothing.
+    static ON_MAIN: Cell<Option<bool>> = const { Cell::new(None) };
+    /// The channel on which the helper thread answers this thread's requests, kept
+    /// between requests. A request takes it for its duration, so a signal handler that
+    /// runs a query while one waits makes a channel of its own.
+    static REPLIES: RefCell<Option<(Sender<Reply>, Receiver<Reply>)>> =
+        const { RefCell::new(None) };
+}
 
 /// Whether this is Python's main thread, the only one that runs signal handlers.
 fn on_main_thread(py: Python<'_>) -> PyResult<bool> {
-    let (main, get_ident) = MAIN.get_or_try_init(py, || -> PyResult<_> {
-        let threading = py.import("threading")?;
-        let main: u64 = threading
-            .call_method0("main_thread")?
-            .getattr("ident")?
-            .extract()?;
-        Ok((main, py.import("_thread")?.getattr("get_ident")?.unbind()))
-    })?;
-    Ok(get_ident.bind(py).call0()?.extract::<u64>()? == *main)
+    if let Some(main) = ON_MAIN.get() {
+        return Ok(main);
+    }
+    let threading = py.import("threading")?;
+    let main: u64 = threading
+        .call_method0("main_thread")?
+        .getattr("ident")?
+        .extract()?;
+    let this: u64 = py.import("_thread")?.call_method0("get_ident")?.extract()?;
+    ON_MAIN.set(Some(this == main));
+    Ok(this == main)
+}
+
+/// The answer of a request run on the helper thread, or `None` when the request ended
+/// without one, as when it panicked.
+type Reply = Option<Box<dyn Any + Send>>;
+
+/// Where a request on the helper thread answers. Dropped unanswered, as when the request
+/// panics, it answers `None`, so that the waiting thread does not wait forever on its
+/// channel, which outlives the request.
+struct Answer(Option<Sender<Reply>>);
+
+impl Answer {
+    fn send(mut self, reply: Box<dyn Any + Send>) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(Some(reply));
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(None);
+        }
+    }
 }
 
 /// Run a request without the GIL. On Python's main thread it runs on a helper thread
@@ -218,17 +272,44 @@ pub fn run<T: Send + 'static>(
     if !on_main_thread(py)? {
         return py.detach(f).py(py);
     }
-    let (tx, rx) = channel();
-    submit(Box::new(move || {
-        let _ = tx.send(f());
-    }))?;
-    match wait(py, cancel, rx).1? {
-        Some(r) => r.py(py),
-        None => Err(crate::errors::new_err(
-            py,
-            "SparklesError",
-            "the request's thread ended without an answer",
-        )),
+    let (tx, rx) = REPLIES
+        .with_borrow_mut(Option::take)
+        .unwrap_or_else(channel);
+    // When the request cannot be submitted, the channel is dropped with it, since the
+    // unsent request answers `None` on it.
+    post(&tx, f)?;
+    // `wait` returns once the request has answered, whether or not a signal handler
+    // raised, so the channel is empty again and is kept for the next request.
+    let (rx, reply) = wait(py, cancel, rx);
+    REPLIES.with_borrow_mut(|slot| *slot = Some((tx, rx)));
+    match answer::<T>(reply?) {
+        Ok(r) => r.py(py),
+        Err(message) => Err(crate::errors::new_err(py, "SparklesError", message)),
+    }
+}
+
+/// Submit `f` to the helper thread, which answers on `tx`, with `None` when `f` panics.
+fn post<T: Send + 'static>(
+    tx: &Sender<Reply>,
+    f: impl FnOnce() -> sparkles::Result<T> + Send + 'static,
+) -> std::io::Result<()> {
+    submit(Job {
+        run: Box::new(move || {
+            let r: sparkles::Result<T> = f();
+            Box::new(r)
+        }),
+        answer: Answer(Some(tx.clone())),
+    })
+}
+
+/// The result a request answered, or why it has none. `None` means the channel closed.
+fn answer<T: 'static>(reply: Option<Reply>) -> Result<sparkles::Result<T>, &'static str> {
+    match reply {
+        Some(Some(r)) => match r.downcast::<sparkles::Result<T>>() {
+            Ok(r) => Ok(*r),
+            Err(_) => Err("the request's thread answered with the wrong type"),
+        },
+        _ => Err("the request's thread ended without an answer"),
     }
 }
 
@@ -739,5 +820,59 @@ fn controlled_inner<T: Send + 'static>(
     match error {
         Some(e) => Err(e),
         None => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request that panics on the helper thread still answers, with no result, and the
+    /// next requests, which answer other types on the same kept channel, succeed on a
+    /// helper thread started in place of the one that panicked. The dying helper closes
+    /// its queue before it answers the panic, so a request posted as soon as the answer
+    /// arrives never lands on that helper.
+    #[test]
+    fn a_panicking_request_answers_and_the_channel_is_reused() {
+        let (tx, rx) = channel::<Reply>();
+        let reply = || {
+            rx.recv_timeout(Duration::from_secs(60))
+                .expect("the request answered")
+        };
+        post(&tx, || Ok(42u64)).unwrap();
+        assert_eq!(answer::<u64>(Some(reply())).unwrap().unwrap(), 42);
+        for round in 0..8 {
+            post(&tx, || -> sparkles::Result<()> {
+                panic!("a test request panicked on purpose")
+            })
+            .unwrap();
+            assert_eq!(
+                answer::<()>(Some(reply())).unwrap_err(),
+                "the request's thread ended without an answer"
+            );
+            // The panicking helper's queue is already closed when its answer arrives.
+            let probe = Job {
+                run: Box::new(|| Box::new(())),
+                answer: Answer(None),
+            };
+            let helper = HELPER.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                helper.as_ref().unwrap().send(probe).is_err(),
+                "round {round}: the dying helper still accepts requests"
+            );
+            drop(helper);
+            post(&tx, move || Ok(format!("ok {round}"))).unwrap();
+            assert_eq!(
+                answer::<String>(Some(reply())).unwrap().unwrap(),
+                format!("ok {round}")
+            );
+        }
+        post(&tx, || Ok(7u64)).unwrap();
+        assert_eq!(
+            answer::<String>(Some(reply())).unwrap_err(),
+            "the request's thread answered with the wrong type"
+        );
+        post(&tx, || Ok(42u64)).unwrap();
+        assert_eq!(answer::<u64>(Some(reply())).unwrap().unwrap(), 42);
     }
 }

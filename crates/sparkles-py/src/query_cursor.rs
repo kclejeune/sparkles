@@ -3,7 +3,7 @@ use crate::admin;
 use crate::errors::{EngineResult, invalid};
 use crate::interrupt;
 use crate::io::{Output, output_from_py, write_to};
-use crate::results::PyQuerySolution;
+use crate::results::{PyQuerySolution, Vars};
 use crate::terms::PyVariable;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
@@ -306,14 +306,14 @@ fn failed(stats: &CursorStats) -> sparkles::Error {
 
 #[pyclass(module = "sparkles", name = "QueryCursor")]
 pub struct PyQueryCursor {
-    vars: Arc<[String]>,
+    vars: Arc<Vars>,
     state: Arc<Mutex<State>>,
     cancel: Arc<AtomicBool>,
 }
 
 impl PyQueryCursor {
     pub(crate) fn new(cursor: QueryCursor, cancel: Arc<AtomicBool>) -> sparkles::Result<Self> {
-        let vars = cursor.variables().to_vec().into();
+        let vars = Vars::new(cursor.variables());
         let stats = cursor.stats();
         let plan = cursor.plan_json()?;
         Ok(Self {
@@ -338,6 +338,7 @@ impl PyQueryCursor {
     #[getter]
     fn variables(&self) -> Vec<PyVariable> {
         self.vars
+            .names()
             .iter()
             .map(|name| PyVariable { name: name.clone() })
             .collect()
