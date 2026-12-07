@@ -1429,7 +1429,7 @@ export class Dataset extends Queryable {
             void chunks.return?.(undefined).catch(() => {});
             // a Node stream that has not ended is closed, since its iterator's return
             // queues behind a read that a stalled source never answers
-            if (!inputEnded && input instanceof Readable) input.destroy();
+            if (!inputEnded && input instanceof Readable && !input.readableEnded) input.destroy();
           }
         },
         true,
