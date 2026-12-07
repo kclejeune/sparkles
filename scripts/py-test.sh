@@ -34,8 +34,8 @@ status=0
 # The Rust unit tests cover code that runs without Python, such as the request thread's
 # answer to a panic. Without PYO3_BUILD_EXTENSION_MODULE, PyO3 links libpython, which the
 # test binary needs. A failure fails the run after the other suites.
-cargo test --manifest-path "$crate/Cargo.toml" --target-dir target --profile "$profile" \
-  --lib || status=$?
+env -u PYO3_BUILD_EXTENSION_MODULE cargo test --manifest-path "$crate/Cargo.toml" \
+  --target-dir target --profile "$profile" --lib || status=$?
 
 lib="target/$dir/lib_sparkles.so"
 [ -e "$lib" ] || lib="target/$dir/lib_sparkles.dylib"

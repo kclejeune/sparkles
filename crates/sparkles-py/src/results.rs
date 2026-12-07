@@ -699,7 +699,10 @@ fn fill_solutions(st: &mut SolState, rowwise: bool) -> sparkles::Result<()> {
             if id.is_undef() {
                 continue;
             }
-            if index.len() == room && room < cells && !index.contains_key(&id) {
+            if index.contains_key(&id) {
+                continue;
+            }
+            if index.len() == room && room < cells {
                 // Full and the id is new: admit twice the room before it is added. The
                 // old tables stay allocated while each moves to its new one, and the
                 // admission falls to the new tables as soon as both have moved.
@@ -718,10 +721,9 @@ fn fill_solutions(st: &mut SolState, rowwise: bool) -> sparkles::Result<()> {
                     scratch.grow_to(live)?;
                 }
             }
-            index.entry(id).or_insert_with(|| {
-                distinct.push(id);
-                distinct.len() - 1
-            });
+            let pos = distinct.len();
+            distinct.push(id);
+            index.insert(id, pos);
         }
     }
     let decoded = r.decode_ids(&distinct)?;
