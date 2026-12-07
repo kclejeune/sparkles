@@ -171,12 +171,51 @@ fn help_and_unknown_option_exit_codes() {
         );
         assert!(help.contains("convert (riot)"), "{help}");
         assert!(help.contains("compare (rdfcompare, rdfdiff)"), "{help}");
-        assert!(help.contains("--cache-mb"), "{help}");
+        // the store and engine options are listed where a database is opened
+        assert!(!help.contains("--cache-mb"), "{help}");
+        assert!(help.contains("store and engine options"), "{help}");
         assert!(!help.contains("Other commands:"), "{help}");
         let (groups, _) = help.split_once("\nOptions:\n").unwrap();
         assert!(groups.lines().all(|line| line.len() <= 80), "{groups}");
     }
     assert_eq!(run(&["--item60-unknown-option"]).status.code(), Some(2));
+    let serve = out(&run(&["serve", "--help"]));
+    let (_, store) = serve
+        .split_once("Store and engine options:\n")
+        .expect(&serve);
+    assert!(store.contains("--cache-mb"), "{serve}");
+    assert!(!serve.contains("--wal-prealloc-kb"), "{serve}");
+    assert!(!serve.contains("--outbound-block-private"), "{serve}");
+    assert!(!serve.contains("--auto-compact-ratio"), "{serve}");
+    assert!(serve.contains("--no-auto-compact"), "{serve}");
+    for command in ["ping", "fmt", "openapi"] {
+        let help = run(&[command, "--help"]);
+        if help.status.success() {
+            let help = out(&help);
+            assert!(!help.contains("--cache-mb"), "{command}: {help}");
+            assert!(!help.contains("--algo-threads"), "{command}: {help}");
+            assert!(!help.contains("--branch"), "{command}: {help}");
+        }
+    }
+    // the flattened file tools and the nested repository commands, too
+    let mut nested: Vec<&[&str]> = vec![&["convert"], &["compare"]];
+    if cfg!(feature = "backup") {
+        nested.extend([&["backup", "repo", "list"][..], &["repo", "list"]]);
+    }
+    for path in nested {
+        let help = out(&run(&[path, &["--help"]].concat()));
+        assert!(!help.contains("--cache-mb"), "{path:?}: {help}");
+        assert!(
+            !help.contains("Store and engine options"),
+            "{path:?}: {help}"
+        );
+    }
+    // `backup` itself opens a database, and lists them
+    let backup = out(&run(&["backup", "--help"]));
+    assert!(backup.contains("Store and engine options"), "{backup}");
+    // a hidden flag still parses where it is ignored
+    assert_eq!(run(&["openapi", "--cache-mb", "64"]).status.code(), Some(0));
+    assert!(out(&run(&["query", "--help"])).contains("--outbound-block-private"));
 }
 
 #[test]

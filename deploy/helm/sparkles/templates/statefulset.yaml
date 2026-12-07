@@ -176,7 +176,9 @@ spec:
             - --backup-config
             - /etc/sparkles/backup/{{ .Values.backup.key }}
             {{- end }}
-            {{- if and .Values.server.watchConfig $watched }}
+            {{- if not .Values.server.watchConfig }}
+            - --no-watch-config
+            {{- else if $watched }}
             - --watch-config
             {{- end }}
             {{- if eq $delivery "download" }}

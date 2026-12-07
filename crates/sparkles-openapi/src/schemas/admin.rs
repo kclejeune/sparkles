@@ -408,9 +408,9 @@ fn indexes(put: &mut dyn FnMut(&str, J)) {
         "maxRetries": int(),
         "timeoutSecs": num(),
     };
-    put_obj! { put, "VectorIndexConfig", "A vector index's configuration.", "vector-indexes" => {
+    put_obj! { put, "VectorIndexConfig", "A vector index's configuration. Without a dimension, the index takes that of the loaded local embedding model it names, else that of the vectors its predicate already holds.", "vector-indexes" => {
         *"predicate": string(),
-        *"dimension": int(),
+        "dimension": int(),
         "metric": string_enum(&["cosine", "dot", "euclidean"]),
         "model": string(),
         "hnsw": one_of([const_val(false), obj_schema! { "m": int(), "efConstruction": int(), "efSearch": int() }]),

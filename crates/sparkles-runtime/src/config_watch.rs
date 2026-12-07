@@ -1,4 +1,5 @@
-//! `serve --watch-config`: reload the configuration files when they change.
+//! `serve --watch-config`: reload the configuration files when they change. It is on by
+//! default on Unix whenever `serve` is given a file that a SIGHUP reads again.
 //!
 //! Kubernetes updates a mounted ConfigMap or Secret by writing a new directory of files
 //! and swapping the `..data` symlink to it, and it sends the process no signal. Editors
@@ -11,7 +12,8 @@
 //! least [`SETTLE`], so that several files written one after another, or a file written
 //! in pieces, give one reload. The reload is the one SIGHUP runs: the watcher raises
 //! SIGHUP in its own process, which every reloadable part (the settings file, the model
-//! configuration, auth, backup and rate limits, and the TLS files) already listens for.
+//! configuration, auth, backup, rate limits and replication, and the TLS files) already
+//! listens for.
 //! Each part logs whether its file loaded, and a file that does not load leaves that
 //! part's previous configuration in place, exactly as with `kill -HUP`.
 
@@ -161,7 +163,8 @@ pub fn start(paths: Vec<PathBuf>) -> anyhow::Result<()> {
         tracing::warn!(
             target: "sparkles::config_watch",
             "--watch-config has nothing to watch: none of --settings, --model-config, \
-             --auth-config, --backup-config or --rate-limit-config is given"
+             --auth-config, --backup-config, --rate-limit-config, --replication-config \
+             or --peer-roster-file is given"
         );
         return Ok(());
     }

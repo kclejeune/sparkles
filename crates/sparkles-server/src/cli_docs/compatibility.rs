@@ -1,6 +1,6 @@
 //! Test-only capture of the actual clap definition. No installed CLI export is added.
 
-use clap::{Command, CommandFactory};
+use clap::Command;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,10 @@ fn walk_command(command: &Command, depth: usize, budget: &mut WalkBudget) -> Val
     budget.deepest = budget.deepest.max(depth);
     let mut flags = BTreeMap::new();
     let mut positionals = BTreeMap::new();
-    for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+    // A hidden flag still parses, so it stays in the contract, marked hidden: hiding a
+    // visible flag keeps the command lines that pass it working, and removing it later
+    // is still a removal.
+    for arg in command.get_arguments() {
         let range = arg.get_num_args().unwrap_or_default();
         let mut choices: Vec<_> = arg
             .get_value_parser()
@@ -58,17 +61,23 @@ fn walk_command(command: &Command, depth: usize, budget: &mut WalkBudget) -> Val
             .map(|value| value.get_name().to_owned())
             .collect();
         choices.sort();
-        let contract = json!({
+        let mut contract = json!({
             "required": arg.is_required_set(),
             "action": format!("{:?}", arg.get_action()),
             "arity": [range.min_values(), range.max_values()],
             "choices": choices,
         });
         if let Some(index) = arg.get_index() {
+            if arg.is_hide_set() {
+                continue;
+            }
             let mut positional = contract.clone();
             positional["id"] = json!(arg.get_id().as_str());
             positional["index"] = json!(index);
             positionals.insert(index, positional);
+        }
+        if arg.is_hide_set() {
+            contract["hidden"] = json!(true);
         }
         for long in arg.get_long_and_visible_aliases().unwrap_or_default() {
             flags.insert(format!("--{long}"), contract.clone());
@@ -77,9 +86,9 @@ fn walk_command(command: &Command, depth: usize, budget: &mut WalkBudget) -> Val
             flags.insert(format!("-{short}"), contract.clone());
         }
     }
+    // A hidden command still runs, as a hidden flag still parses.
     let commands: BTreeMap<_, _> = command
         .get_subcommands()
-        .filter(|command| !command.is_hide_set())
         .map(|command| {
             (
                 command.get_name().to_owned(),
@@ -89,13 +98,17 @@ fn walk_command(command: &Command, depth: usize, budget: &mut WalkBudget) -> Val
         .collect();
     let mut aliases: Vec<_> = command.get_visible_aliases().collect();
     aliases.sort_unstable();
-    json!({
+    let mut node = json!({
         "name": command.get_name(),
         "aliases": aliases,
         "flags": flags,
         "positionals": positionals.into_values().collect::<Vec<_>>(),
         "commands": commands,
-    })
+    });
+    if command.is_hide_set() {
+        node["hidden"] = json!(true);
+    }
+    node
 }
 
 fn tree() -> Value {
@@ -106,9 +119,8 @@ fn tree() -> Value {
         .stack_size(crate::THREAD_STACK)
         .spawn(|| {
             eprintln!("API CLI stage: constructing real definition");
-            let mut command = crate::Cli::command();
             eprintln!("API CLI stage: building real definition");
-            command.build();
+            let command = crate::cli::command();
             eprintln!("API CLI stage: walking built definition");
             json!({"schema_version": 1, "profile": "standard", "command": command_contract(&command)})
         })
@@ -216,7 +228,7 @@ fn capture_standard_cli_contract() {
 }
 
 #[test]
-fn serializer_preserves_visible_contract_and_ignores_prose_hidden_flags() {
+fn serializer_preserves_visible_contract_and_marks_hidden_flags() {
     let mut command = Command::new("tool")
         .arg(
             clap::Arg::new("global")
@@ -234,7 +246,8 @@ fn serializer_preserves_visible_contract_and_ignores_prose_hidden_flags() {
     let a = command_contract(&command);
     assert!(a["flags"]["--global"].is_object());
     assert!(a["flags"]["--alias"].is_object());
-    assert!(a["flags"].get("--private").is_none());
+    assert!(a["flags"]["--global"].get("hidden").is_none());
+    assert_eq!(a["flags"]["--private"]["hidden"], true);
     assert_eq!(a["commands"]["read"]["aliases"], json!(["r"]));
     assert_eq!(a["commands"]["read"]["positionals"][0]["required"], true);
     assert_eq!(a["commands"]["read"]["positionals"][0]["id"], "input");

@@ -199,12 +199,12 @@ async fn clone_names_conflict_and_are_validated() {
     std::fs::create_dir(dir.path().join("databases/ghost")).unwrap();
     let (r, _) = post(&app, "/$/datasets/prod/clone?name=ghost").await;
     assert_eq!(r.status, StatusCode::CONFLICT);
-    assert!(
-        r.json()["error"]
-            .as_str()
-            .unwrap()
-            .contains("exists but is not a registered dataset")
-    );
+    // a code and a message for the client, without the server's directory layout
+    let body = r.json();
+    assert_eq!(body["code"], "dataset-files-exist", "{body}");
+    let message = body["error"].as_str().unwrap();
+    assert!(message.contains("/ghost cannot be created"), "{message}");
+    assert!(!message.contains("databases/"), "{message}");
 
     // JSON body
     let r = send(

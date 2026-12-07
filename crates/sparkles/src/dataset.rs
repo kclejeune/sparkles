@@ -576,6 +576,19 @@ impl Dataset {
         Dataset::try_from_store_with(store, opts)
     }
 
+    /// [`open_with`](Self::open_with) for a database directory that must exist: one
+    /// that does not, or that lost its `CURRENT` file, is an error, and nothing is
+    /// created. The check is made again under the directory's lock
+    /// ([`Store::open_existing`]), so a database removed meanwhile is not recreated.
+    pub fn open_existing_with(
+        path: impl AsRef<Path>,
+        opts: impl Into<DatasetOptions>,
+    ) -> Result<Dataset> {
+        let opts = opts.into();
+        let store = Store::open_existing(path.as_ref(), opts.store.clone(), None)?;
+        Dataset::try_from_store_with(store, opts)
+    }
+
     /// The dataset of an open store, with the state its directory configures.
     pub fn from_store(store: Store) -> Dataset {
         Dataset::from_store_with(store, DatasetOptions::default())

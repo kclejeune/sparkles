@@ -436,6 +436,13 @@ impl VectorIndexes {
         self.ds.store().embed_until_idle(timeout)
     }
 
+    /// The dimension of the vectors that `predicate` has at the head, read from its
+    /// first rows, or `None` when they hold no valid vector literal. A configuration
+    /// without a dimension can take it from here.
+    pub fn dimension_of(&self, predicate: &str) -> Result<Option<usize>> {
+        self.ds.store().vector_dimension_of(predicate)
+    }
+
     /// Block until every index's build ends, and return their statuses.
     pub fn wait_all(&self) -> Vec<VectorIndexStatus> {
         self.ds.store().wait_vector_indexes()

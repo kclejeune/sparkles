@@ -653,12 +653,16 @@ def compare_cli(old, new):
             out.add(Diagnostic('cli', path, at, rule))
         for alias in set(a.get('aliases', [])) - set(b.get('aliases', [])) - {b['name']}:
             add(pointer('/aliases', alias), 'command-alias-removed')
+        # A hidden flag still parses, so hiding a visible flag keeps command lines
+        # that pass it working. Only its removal, or a change to how it parses, counts.
+        def parsing(contract):
+            return {k: v for k, v in contract.items() if k != 'hidden'}
         af, bf = a.get('flags', {}), b.get('flags', {})
         for flag, previous in af.items():
             at = pointer('/flags', flag)
             if flag not in bf:
                 add(at, 'flag-removed')
-            elif previous != bf[flag]:
+            elif parsing(previous) != parsing(bf[flag]):
                 add(at, 'argument-changed')
         for flag in bf.keys() - af.keys():
             if bf[flag].get('required', False):

@@ -1206,10 +1206,11 @@ async fn restore_backup(
     let reservation = if req.replace {
         None
     } else {
-        Some(
-            st.reserve(&target, &id)
-                .map_err(|m| Fail::from(BackupError::new(Code::DatasetExists, m)))?,
-        )
+        Some(st.reserve(&target, &id).map_err(|m| {
+            // the catalog's message without the server's paths
+            let m = crate::http::errors::catalog_conflict(&m).map_or(m, |(_, msg)| msg);
+            Fail::from(BackupError::new(Code::DatasetExists, m))
+        })?)
     };
     tracing::info!(
         target: "sparkles::audit",

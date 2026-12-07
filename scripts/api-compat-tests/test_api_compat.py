@@ -940,6 +940,20 @@ class CliContracts(unittest.TestCase):
         del self.new['command']['flags']['--cache']
         self.assertIn('flag-removed', self.rules())
 
+    def test_hidden_flag_still_parses(self):
+        self.new['command']['flags']['--cache']['hidden'] = True
+        self.assertEqual(self.rules(), set())
+
+    def test_hidden_flag_removed_later(self):
+        self.old['command']['flags']['--cache']['hidden'] = True
+        del self.new['command']['flags']['--cache']
+        self.assertIn('flag-removed', self.rules())
+
+    def test_hidden_flag_contract_change(self):
+        self.new['command']['flags']['--cache']['hidden'] = True
+        self.new['command']['flags']['--cache']['required'] = True
+        self.assertIn('argument-changed', self.rules())
+
     def test_removed_subcommand(self):
         self.new['command']['commands'] = {}
         self.assertIn('command-removed', self.rules())

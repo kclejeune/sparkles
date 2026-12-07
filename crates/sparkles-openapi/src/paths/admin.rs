@@ -211,10 +211,12 @@ pub(super) fn datasets(p: &mut Paths) {
             .ok("The datasets.", "DatasetList");
 
         POST "/$/datasets" => "createDataset", "Create a dataset"
-            .doc("The form or JSON body has `dbName` and `dbType`, which may also be query parameters. A body in an RDF syntax is a Fuseki service description (an assembler).")
+            .doc("The form or JSON body has `dbName` and `dbType`, which may also be query parameters. `name` and `type` are accepted in their place. A body in an RDF syntax is a Fuseki service description (an assembler).")
             .see("datasets-admin")
             .q_str("dbName", "The dataset name.")
             .q_str("dbType", "`persistent` (or `tdb2`, `tdb`) or `mem`.")
+            .q_str("name", "The dataset name, as `dbName`.")
+            .q_str("type", "The kind of dataset, as `dbType`.")
             .body(false, "The dataset to create.", media_content([
                 ("application/json", sref("CreateDataset")),
                 ("application/x-www-form-urlencoded", sref("CreateDataset")),

@@ -75,8 +75,18 @@ fn points_of_lat_long_pairs() {
     let ds = crate::store::Store::in_memory(opts());
     ds.load_str(DATA, RdfFormat::TriG).unwrap();
     ds.compact().unwrap();
-    // off by default
-    ds.enable_geo(GeoConfig::default()).unwrap();
+    // on by default for a new configuration, and off when the configuration says so
+    assert!(GeoConfig::default().wgs84);
+    assert!(
+        GeoConfig::from_request(serde_json::json!({}))
+            .unwrap()
+            .wgs84
+    );
+    ds.enable_geo(GeoConfig {
+        wgs84: false,
+        ..GeoConfig::default()
+    })
+    .unwrap();
     assert!(features(ds.snapshot(), WORLD_BOX).is_empty());
     let s = ds.enable_geo(cfg()).unwrap();
     assert_eq!(s.state, "ready");

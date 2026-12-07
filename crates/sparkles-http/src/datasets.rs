@@ -242,6 +242,23 @@ pub(super) async fn create_dataset(
     result
 }
 
+/// A field of a create request under its Fuseki name or its short alias (`dbName` or
+/// `name`, `dbType` or `type`). Both may be given only with the same value.
+fn aliased<'a>(
+    fuseki: &str,
+    alias: &str,
+    a: Option<&'a str>,
+    b: Option<&'a str>,
+) -> ApiResult<Option<&'a str>> {
+    match (a, b) {
+        (Some(x), Some(y)) if x != y => Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("{fuseki} '{x}' and {alias} '{y}' differ; give one of them"),
+        )),
+        (x, y) => Ok(x.or(y)),
+    }
+}
+
 async fn create_dataset_inner(
     st: Arc<AppState>,
     uri: Uri,
@@ -259,7 +276,7 @@ async fn create_dataset_inner(
     // Fuseki: parameters first, then a service description (an assembler) in an RDF
     // syntax; Sparkles also takes JSON
     let assembler = match ct.as_str() {
-        _ if params.has("dbName") => None,
+        _ if params.has("dbName") || params.has("name") => None,
         "" | "application/json" | "application/x-www-form-urlencoded" => None,
         "multipart/form-data" => {
             return Err(err(
@@ -290,8 +307,12 @@ async fn create_dataset_inner(
         let v: J = serde_json::from_slice(&body)
             .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
         (
-            v["dbName"].as_str().unwrap_or_default().to_string(),
-            v["dbType"].as_str().unwrap_or("persistent").to_string(),
+            aliased("dbName", "name", v["dbName"].as_str(), v["name"].as_str())?
+                .unwrap_or_default()
+                .to_string(),
+            aliased("dbType", "type", v["dbType"].as_str(), v["type"].as_str())?
+                .unwrap_or("persistent")
+                .to_string(),
             sparkles_runtime::geo::create_option(&v["geo"])?,
             text_create_option(&v["text"])?,
         )
@@ -308,13 +329,23 @@ async fn create_dataset_inner(
         };
         let (geo, text) = (flag("geo")?, flag("text")?);
         (
-            params.get("dbName").unwrap_or_default().to_string(),
-            params.get("dbType").unwrap_or("persistent").to_string(),
+            aliased("dbName", "name", params.get("dbName"), params.get("name"))?
+                .unwrap_or_default()
+                .to_string(),
+            aliased("dbType", "type", params.get("dbType"), params.get("type"))?
+                .unwrap_or("persistent")
+                .to_string(),
             sparkles_runtime::geo::create_option(&geo)?,
             text_create_option(&text)?,
         )
     };
     let name = name.trim_start_matches('/').to_string();
+    if name.is_empty() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "the dataset name is missing: give dbName (or name)",
+        ));
+    }
     let kind = match kind.as_str() {
         "mem" => DbType::Mem,
         "persistent" | "tdb" | "tdb2" => DbType::Persistent,
@@ -540,7 +571,7 @@ async fn clone_dataset_inner(
     let id = st.next_task_id();
     let reservation = st
         .reserve(&name, &id)
-        .map_err(|m| err(StatusCode::CONFLICT, m))?;
+        .map_err(sparkles_runtime::http::errors::conflict)?;
     let st2 = st.clone();
     let target = name.clone();
     let mut audit = sparkles_runtime::audit::PendingClone::new(actor.clone(), name.clone());

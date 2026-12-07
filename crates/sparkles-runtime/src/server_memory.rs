@@ -67,30 +67,100 @@ pub struct CacheFlags {
     pub service_cache_mb: Option<u64>,
     pub history_cache_mb: Option<u64>,
     #[cfg(feature = "reasoning")]
-    pub derived_table_cache_mb: u64,
+    pub derived_table_cache_mb: Option<u64>,
 }
 
-/// The cache sizes: each flag, else the profile's value.
-pub fn cache_sizes(cli: &CacheFlags) -> CacheSizes {
-    let p = cli.memory_profile.caches();
-    let mib = |flag: Option<u64>, profile: u64| flag.map_or(profile, |m| m << 20);
-    CacheSizes {
-        blocks: mib(cli.cache_mb, p.blocks),
-        results: mib(cli.result_cache_mb, p.results),
-        service: mib(cli.service_cache_mb, p.service),
-        history: mib(cli.history_cache_mb, p.history),
+/// The derived reasoning table cache of the `default` profile, in bytes.
+const DERIVED_TABLES_DEFAULT: u64 = 256 << 20;
+/// The derived reasoning table cache of the `small` profile, in bytes.
+const DERIVED_TABLES_SMALL: u64 = 64 << 20;
+
+/// The share of the process's memory that the `default` profile's caches may take
+/// together (one part in `CACHE_SHARE`). On a host or in a container with less memory
+/// than `CACHE_SHARE` times their built-in total (about 8.3 GiB, or 7.3 GiB in a build
+/// without the derived table cache of reasoning), the caches that no
+/// flag sizes shrink in proportion, down to the `small` profile's sizes.
+const CACHE_SHARE: u64 = 4;
+
+/// The factor, as (numerator, denominator), that the `default` profile's caches are
+/// scaled by for a process with `available` bytes of memory: 1 when they fit in
+/// [`CACHE_SHARE`] of it, or when the memory is unknown.
+fn scale(profile: Profile, available: Option<u64>) -> (u64, u64) {
+    let Some(available) = available.filter(|_| profile == Profile::Default) else {
+        return (1, 1);
+    };
+    let c = CacheSizes::default();
+    // the derived table cache counts only where it is built
+    let derived = if cfg!(feature = "reasoning") {
+        DERIVED_TABLES_DEFAULT
+    } else {
+        0
+    };
+    let total = [c.blocks, c.results, c.service, c.history, derived]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+    let budget = available / CACHE_SHARE;
+    if budget >= total {
+        (1, 1)
+    } else {
+        (budget, total)
     }
 }
 
-/// The separate process-wide table cache, when query-time reasoning is built.
+/// `default` scaled by `factor`, rounded down to whole MiB, and no smaller than `floor`.
+fn scaled(default: u64, floor: u64, (num, den): (u64, u64)) -> u64 {
+    let v = (default as u128 * num as u128 / den.max(1) as u128) as u64;
+    ((v >> 20) << 20).max(floor)
+}
+
+/// The cache sizes: each flag, else the profile's value. The `default` profile's
+/// values shrink on a host with little memory (see [`CACHE_SHARE`]).
+pub fn cache_sizes(cli: &CacheFlags) -> CacheSizes {
+    cache_sizes_for(cli, available_memory())
+}
+
+/// [`cache_sizes`] for a process with `available` bytes of memory.
+pub fn cache_sizes_for(cli: &CacheFlags, available: Option<u64>) -> CacheSizes {
+    let p = cli.memory_profile.caches();
+    let small = CacheSizes::small();
+    let f = scale(cli.memory_profile, available);
+    let mib = |flag: Option<u64>, profile: u64, floor: u64| {
+        flag.map_or_else(|| scaled(profile, floor.min(profile), f), |m| m << 20)
+    };
+    CacheSizes {
+        blocks: mib(cli.cache_mb, p.blocks, small.blocks),
+        results: mib(cli.result_cache_mb, p.results, small.results),
+        service: mib(cli.service_cache_mb, p.service, small.service),
+        history: mib(cli.history_cache_mb, p.history, small.history),
+    }
+}
+
+/// The separate process-wide table cache, when query-time reasoning is built: the flag,
+/// else the profile's size (256 MiB, `small`: 64 MiB), which the `default` profile
+/// shrinks on a host with little memory as it does the other caches.
 pub fn derived_table_cache_bytes(cli: &CacheFlags) -> u64 {
+    derived_table_cache_bytes_for(cli, available_memory())
+}
+
+/// [`derived_table_cache_bytes`] for a process with `available` bytes of memory.
+pub fn derived_table_cache_bytes_for(cli: &CacheFlags, available: Option<u64>) -> u64 {
     #[cfg(feature = "reasoning")]
     {
-        cli.derived_table_cache_mb << 20
+        if let Some(mb) = cli.derived_table_cache_mb {
+            return mb << 20;
+        }
+        match cli.memory_profile {
+            Profile::Small => DERIVED_TABLES_SMALL,
+            Profile::Default => scaled(
+                DERIVED_TABLES_DEFAULT,
+                DERIVED_TABLES_SMALL,
+                scale(Profile::Default, available),
+            ),
+        }
     }
     #[cfg(not(feature = "reasoning"))]
     {
-        let _ = cli;
+        let _ = (cli, available, DERIVED_TABLES_DEFAULT, DERIVED_TABLES_SMALL);
         0
     }
 }
@@ -122,28 +192,12 @@ const MIN_POOL: u64 = 256 << 20;
 /// The memory the process may use: the cgroup v2 limit of its cgroup when one is set,
 /// otherwise the physical memory. `None` when neither is known (not Linux).
 pub fn available_memory() -> Option<u64> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("0::").map(str::to_string))
-        })
-        .unwrap_or_default();
-    let mut limit = None;
-    // the process's own cgroup and its ancestors, nearest first
-    let mut path = cgroup.trim().trim_end_matches('/').to_string();
-    loop {
-        let file = format!("/sys/fs/cgroup{path}/memory.max");
-        if let Ok(v) = std::fs::read_to_string(&file)
-            && let Ok(n) = v.trim().parse::<u64>()
-        {
-            limit = Some(limit.map_or(n, |l: u64| l.min(n)));
-        }
-        match path.rfind('/') {
-            Some(i) => path.truncate(i),
-            None => break,
-        }
-    }
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).ok();
+    let limit = cgroup_memory_limit(
+        &read("/proc/self/cgroup".as_ref()).unwrap_or_default(),
+        read("/proc/self/mountinfo".as_ref()).as_deref(),
+        read,
+    );
     let physical = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
         s.lines()
             .find_map(|l| l.strip_prefix("MemTotal:"))
@@ -154,6 +208,86 @@ pub fn available_memory() -> Option<u64> {
         (Some(l), Some(p)) => Some(l.min(p)),
         (l, p) => l.or(p),
     }
+}
+
+/// The smallest `memory.max` of the cgroup v2 group that `proc_cgroup` (the text of
+/// `/proc/self/cgroup`) names and of its ancestors that the process can see. The group's
+/// directory is found through the cgroup2 mount of `mountinfo` (`/proc/self/mountinfo`)
+/// whose root holds it, since a container can mount a subtree of the hierarchy, whose
+/// root is then the mount's root and not the hierarchy's. Without a mountinfo the
+/// hierarchy is taken to be mounted whole at `/sys/fs/cgroup`. `read` reads a file.
+fn cgroup_memory_limit(
+    proc_cgroup: &str,
+    mountinfo: Option<&str>,
+    read: impl Fn(&std::path::Path) -> Option<String>,
+) -> Option<u64> {
+    let cgroup = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let cgroup = cgroup.trim().trim_end_matches('/');
+    // the mount's directory and the group's path below the mount's root
+    let (mountpoint, mut path) = match mountinfo {
+        None => ("/sys/fs/cgroup".to_string(), cgroup.to_string()),
+        Some(info) => info
+            .lines()
+            .filter_map(cgroup2_mount)
+            .filter_map(|(root, mountpoint)| {
+                let root = root.trim_end_matches('/');
+                let below = cgroup.strip_prefix(root)?;
+                (below.is_empty() || below.starts_with('/'))
+                    .then(|| (root.len(), mountpoint, below.to_string()))
+            })
+            // the mount whose root lies deepest holds the group most closely
+            .max_by_key(|(depth, _, _)| *depth)
+            .map(|(_, mountpoint, below)| (mountpoint, below))?,
+    };
+    let mut limit = None;
+    // the group and its ancestors up to the mount's root, nearest first
+    loop {
+        let file = std::path::PathBuf::from(format!("{mountpoint}{path}/memory.max"));
+        if let Some(v) = read(&file)
+            && let Ok(n) = v.trim().parse::<u64>()
+        {
+            limit = Some(limit.map_or(n, |l: u64| l.min(n)));
+        }
+        match path.rfind('/') {
+            Some(i) => path.truncate(i),
+            None => break,
+        }
+    }
+    limit
+}
+
+/// The root and mount point of a cgroup2 line of `/proc/self/mountinfo`, unescaped.
+fn cgroup2_mount(line: &str) -> Option<(String, String)> {
+    let (head, tail) = line.split_once(" - ")?;
+    if tail.split_whitespace().next()? != "cgroup2" {
+        return None;
+    }
+    let mut fields = head.split_whitespace().skip(3);
+    let root = unescape_mountinfo(fields.next()?);
+    let mountpoint = unescape_mountinfo(fields.next()?);
+    Some((root, mountpoint.trim_end_matches('/').to_string()))
+}
+
+/// A mountinfo field with its octal escapes (`\040` for a space) decoded.
+fn unescape_mountinfo(field: &str) -> String {
+    let b = field.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let octal = b
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)) && d[0] <= b'3');
+        if b[i] == b'\\'
+            && let Some(d) = octal
+        {
+            out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The pool's capacity in bytes, or `None` for no pool. `flag` is
@@ -735,6 +869,136 @@ pub fn render_prometheus(st: &AppState, o: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_caches_shrink_on_small_hosts_only() {
+        let flags = CacheFlags::default();
+        // plenty of memory, or none known: the built-in sizes
+        assert_eq!(
+            cache_sizes_for(&flags, Some(64 << 30)),
+            CacheSizes::default()
+        );
+        assert_eq!(cache_sizes_for(&flags, None), CacheSizes::default());
+        // a 4 GiB container: a quarter of it for the caches, in proportion
+        let c = cache_sizes_for(&flags, Some(4 << 30));
+        let total = c.blocks + c.results + c.service + c.history;
+        assert!(total <= 1 << 30, "{c:?}");
+        // 1,024 MiB of 2,112 MiB with the derived table cache, of 1,856 MiB without
+        let blocks = if cfg!(feature = "reasoning") {
+            496
+        } else {
+            564
+        };
+        assert_eq!(c.blocks, blocks << 20, "{c:?}");
+        assert!(c.blocks < CacheSizes::default().blocks && c.blocks > CacheSizes::small().blocks);
+        // a tiny one: never below the small profile
+        assert_eq!(
+            cache_sizes_for(&flags, Some(256 << 20)),
+            CacheSizes::small()
+        );
+        // a flag wins over the scaling, and the small profile is fixed
+        let flagged = CacheFlags {
+            cache_mb: Some(2048),
+            ..CacheFlags::default()
+        };
+        assert_eq!(cache_sizes_for(&flagged, Some(1 << 30)).blocks, 2048 << 20);
+        let small = CacheFlags {
+            memory_profile: Profile::Small,
+            ..CacheFlags::default()
+        };
+        assert_eq!(cache_sizes_for(&small, Some(64 << 30)), CacheSizes::small());
+    }
+
+    /// An 8 GiB container fits the four store caches in its quarter. The derived table
+    /// cache, which only a build with reasoning has, tips them over.
+    #[test]
+    fn the_derived_table_cache_counts_only_where_it_is_built() {
+        let c = cache_sizes_for(&CacheFlags::default(), Some(8 << 30));
+        if cfg!(feature = "reasoning") {
+            assert!(c.blocks < CacheSizes::default().blocks, "{c:?}");
+        } else {
+            assert_eq!(c, CacheSizes::default());
+        }
+    }
+
+    /// The cgroup's `memory.max` files are found below the cgroup2 mount whose root
+    /// holds the group, for the whole hierarchy mounted and for a subtree of it.
+    #[test]
+    fn cgroup_limit_follows_the_mount_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |rel: &str, v: &str| {
+            let d = dir.path().join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("memory.max"), v).unwrap();
+        };
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).ok();
+        let mnt = dir.path().to_str().unwrap();
+        let line = |root: &str| {
+            format!(
+                "30 25 0:26 {root} {mnt} rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw\n\
+                 31 25 0:27 / /proc rw - proc proc rw\n"
+            )
+        };
+        // the whole hierarchy: the group's path below the mount, and its ancestors
+        at("", "max");
+        at("kubepods", "9000");
+        at("kubepods/pod", "max");
+        at("kubepods/pod/c", "7000");
+        let cgroup = "0::/kubepods/pod/c\n";
+        assert_eq!(
+            cgroup_memory_limit(cgroup, Some(&line("/")), read),
+            Some(7000)
+        );
+        let none = "0::/kubepods/pod\n";
+        assert_eq!(
+            cgroup_memory_limit(none, Some(&line("/")), read),
+            Some(9000)
+        );
+
+        // a subtree: the mount's root is the pod's group, so the container's group is
+        // the mount's `c`, and nothing above the pod is visible
+        let sub = tempfile::tempdir().unwrap();
+        let mnt = sub.path().to_str().unwrap();
+        std::fs::write(sub.path().join("memory.max"), "max").unwrap();
+        std::fs::create_dir(sub.path().join("c")).unwrap();
+        std::fs::write(sub.path().join("c/memory.max"), "3000\n").unwrap();
+        let info = format!("30 25 0:26 /kubepods/pod {mnt} rw - cgroup2 cgroup2 rw\n");
+        assert_eq!(cgroup_memory_limit(cgroup, Some(&info), read), Some(3000));
+        // the whole path appended to the mount point, as before, finds nothing there
+        assert_eq!(read(&sub.path().join("kubepods/pod/c/memory.max")), None);
+        // a group outside every cgroup2 mount has no visible limit
+        assert_eq!(cgroup_memory_limit("0::/other\n", Some(&info), read), None);
+        // escapes in mount points
+        assert_eq!(unescape_mountinfo("/a\\040b"), "/a b");
+    }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn derived_table_cache_follows_the_profile() {
+        let flags = CacheFlags::default();
+        assert_eq!(
+            derived_table_cache_bytes_for(&flags, Some(64 << 30)),
+            256 << 20
+        );
+        assert_eq!(
+            derived_table_cache_bytes_for(&flags, Some(256 << 20)),
+            64 << 20
+        );
+        let small = CacheFlags {
+            memory_profile: Profile::Small,
+            ..CacheFlags::default()
+        };
+        assert_eq!(
+            derived_table_cache_bytes_for(&small, Some(64 << 30)),
+            64 << 20
+        );
+        let flagged = CacheFlags {
+            memory_profile: Profile::Small,
+            derived_table_cache_mb: Some(0),
+            ..CacheFlags::default()
+        };
+        assert_eq!(derived_table_cache_bytes_for(&flagged, None), 0);
+    }
 
     fn pooled_call_fixture() -> AppState {
         let options = sparkles::store::StoreOptions::default();

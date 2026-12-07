@@ -36,7 +36,7 @@ and an open server (`server.allowOpenNetwork=true`).
 | `server.allowOpenNetwork` | `false` | Serve without authentication (`SPARKLES_ALLOW_OPEN_NETWORK=1`). |
 | `server.publicHosts` | `[]` | More `--public-host` names. The Service names and the Ingress and HTTPRoute hosts are added on their own. |
 | `server.clusterDomain` | `cluster.local` | The DNS domain of the Service names. |
-| `server.watchConfig` | `true` | `--watch-config`, which reloads the configuration files when Kubernetes updates their volumes. |
+| `server.watchConfig` | `true` | `--watch-config`, which reloads the configuration files when Kubernetes updates their volumes. `false` passes `--no-watch-config`. |
 | `server.extraArgs` | `[]` | More `serve` arguments. |
 | `server.extraEnv`, `server.extraEnvFrom` | `[]` | More environment for the server and the `pull` init container. |
 | `terminationGracePeriodSeconds` | `40` | Must be longer than `server.shutdownGrace`. |

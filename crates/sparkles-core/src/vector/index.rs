@@ -555,6 +555,42 @@ struct Packed {
 /// Literals parsed per batch while packing.
 const PARSE_BATCH: usize = 1 << 15;
 
+/// The dimension of the vectors that `predicate` has as objects in `snap`: that of the
+/// first valid vector literal among the predicate's first [`FIRST_DIMENSION_ROWS`] live
+/// rows, or `None` when there is none. The scan merges the base index with the delta,
+/// so vectors inserted since the last compaction count and deleted ones do not. A new
+/// index configuration without a `dimension` takes it from here.
+pub(crate) fn first_dimension(snap: &Snapshot, predicate: &str) -> Result<Option<usize>> {
+    let Some(p) = snap.lookup_iri(predicate) else {
+        return Ok(None);
+    };
+    let (mut rows, mut found) = (0usize, None);
+    let mut checked = rustc_hash::FxHashSet::<u64>::default();
+    // whether to read on after the row with object `o`
+    let mut visit = |o: u64| {
+        rows += 1;
+        if checked.insert(o)
+            && let Some(key) = snap.key(Id(o))
+            && super::is_vector_key(&key)
+            && let Some(v) = from_key(&key)
+        {
+            found = Some(v.len());
+            return false;
+        }
+        rows < FIRST_DIMENSION_ROWS
+    };
+    snap.scan(Perm::Pso, &[p.0], |c| {
+        Ok(match c {
+            crate::store::Chunk::Block(b, lo, hi) => (lo..hi).all(|i| visit(b.key(i)[2])),
+            crate::store::Chunk::Row(k) => visit(k[2]),
+        })
+    })?;
+    Ok(found)
+}
+
+/// The live rows of a predicate that [`first_dimension`] reads at most.
+const FIRST_DIMENSION_ROWS: usize = 4096;
+
 /// Pack the base rows of predicate `p`: every dimension, or only `only`. The rows whose
 /// pair the previous generation's index `known` holds take their vector from it instead
 /// of parsing the literal again.
@@ -2073,6 +2109,49 @@ mod tests {
     use crate::vector::HnswConfig;
     use oxrdfio::RdfFormat;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The dimension a configuration without one takes comes from the live head: a
+    /// vector inserted since the last compaction counts, and a deleted base vector
+    /// does not.
+    #[test]
+    fn vector_first_dimension_reads_the_merged_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let lit = |v: &[f32]| {
+            format!(
+                "\"{}\"^^<urn:x-sparkles:vector>",
+                crate::vector::canonical(v)
+            )
+        };
+        let dim = |store: &Store| first_dimension(&store.snapshot(), "urn:emb").unwrap();
+        assert_eq!(dim(&store), None);
+        // a literal that is no vector is skipped
+        store
+            .update("INSERT DATA { <urn:t> <urn:emb> \"text\" }")
+            .unwrap();
+        assert_eq!(dim(&store), None);
+        // an insert that no compaction has folded into the base
+        let three = lit(&[1.0, 2.0, 3.0]);
+        store
+            .update(&format!("INSERT DATA {{ <urn:a> <urn:emb> {three} }}"))
+            .unwrap();
+        assert_eq!(dim(&store), Some(3));
+        store.compact().unwrap();
+        assert_eq!(dim(&store), Some(3));
+        // the base vector is deleted and another dimension inserted, uncompacted
+        let two = lit(&[1.0, 2.0]);
+        store
+            .update(&format!(
+                "DELETE DATA {{ <urn:a> <urn:emb> {three} }} ; INSERT DATA {{ <urn:b> <urn:emb> {two} }}"
+            ))
+            .unwrap();
+        assert_eq!(dim(&store), Some(2));
+        // with every vector deleted, the base row alone gives no dimension
+        store
+            .update(&format!("DELETE DATA {{ <urn:b> <urn:emb> {two} }}"))
+            .unwrap();
+        assert_eq!(dim(&store), None);
+    }
 
     #[test]
     fn sq8_build_cancellation_propagates_on_fresh_and_mapped_paths() {

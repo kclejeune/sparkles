@@ -272,6 +272,12 @@ impl Store {
         self.vector_indexes()
     }
 
+    /// The dimension of the vectors that `predicate` has at the head, from its first
+    /// rows, or `None` when they hold no valid vector literal.
+    pub fn vector_dimension_of(&self, predicate: &str) -> Result<Option<usize>> {
+        crate::vector::first_dimension(&self.snapshot(), predicate)
+    }
+
     /// Status of every configured index, by name.
     pub fn vector_indexes(&self) -> Vec<VectorIndexStatus> {
         let snap = self.snapshot();
