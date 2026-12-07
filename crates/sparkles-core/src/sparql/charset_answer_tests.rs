@@ -479,13 +479,22 @@ fn cursors_answer_from_the_sets() {
     }
 }
 
-/// The result cache keys the class and the measures apart.
+fn has_cached(p: &PlanInfo) -> bool {
+    p.cached || p.children.iter().any(has_cached)
+}
+
+/// The result cache keys the class and the measures apart, and a repeated query is
+/// answered from it.
 #[test]
 fn the_result_cache_keeps_classes_apart() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
     load(&s, &films(200), RdfFormat::Turtle);
     let cached = QueryOptions::default();
     let a = run_on(&s.snapshot(), EXACT[2], &cached);
+    assert!(has_desc(a.plan(), MARK), "{:#?}", a.plan());
     let b = run_on(
         &s.snapshot(),
         &EXACT[2].replace("ex:Film", "ex:Work"),
@@ -502,6 +511,126 @@ fn the_result_cache_keeps_classes_apart() {
         let slow = run_on(&s.snapshot(), &q, &opts(Optimizations::NONE));
         assert_eq!(solutions(r), solutions(&slow), "{q}");
     }
+    let again = run_on(&s.snapshot(), EXACT[2], &cached);
+    assert_eq!(solutions(&again), solutions(&a));
+    assert!(has_cached(again.plan()), "{:#?}", again.plan());
+    assert!(s.result_cache().hits() > 0);
+}
+
+/// Two classes whose IRIs repeat the name of the query's subject variable: the cache
+/// renames the generated-looking name inside the IRIs as well as in variable positions,
+/// so the plans' texts are one, and the count's key names the class by its id.
+#[test]
+fn the_result_cache_keeps_classes_with_variable_names_apart() {
+    let s = Store::in_memory(StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
+    let (a, b) = ("aaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbb");
+    let mut ttl = String::new();
+    for i in 0..20 {
+        ttl.push_str(&format!("<urn:a{i}> a <urn:class?{a}> ; <urn:pa> {i} .\n"));
+    }
+    for i in 0..30 {
+        ttl.push_str(&format!(
+            "<urn:b{i}> a <urn:class?{b}> ; <urn:pb> {i} ; <urn:pc> {i}, {} .\n",
+            i + 100
+        ));
+    }
+    load(&s, &ttl, RdfFormat::Turtle);
+    let text = |v: &str| {
+        format!(
+            "SELECT ?p (COUNT(?{v}) AS ?c) WHERE {{ ?{v} a <urn:class?{v}> . ?{v} ?p ?o }} GROUP BY ?p"
+        )
+    };
+    let cached = QueryOptions::default();
+    let first = run_on(&s.snapshot(), &text(a), &cached);
+    assert!(has_desc(first.plan(), MARK), "{:#?}", first.plan());
+    let other = run_on(&s.snapshot(), &text(b), &cached);
+    assert!(has_desc(other.plan(), MARK), "{:#?}", other.plan());
+    assert_ne!(solutions(&first), solutions(&other));
+    for (v, r) in [(a, &first), (b, &other)] {
+        let slow = run_on(&s.snapshot(), &text(v), &opts(Optimizations::NONE));
+        assert_eq!(solutions(r), solutions(&slow), "{v}");
+    }
+    let again = run_on(&s.snapshot(), &text(a), &cached);
+    assert_eq!(solutions(&again), solutions(&first));
+    assert!(has_cached(again.plan()), "{:#?}", again.plan());
+}
+
+/// An application callback registered for `rdf:type` computes the solutions of the
+/// class pattern, so the sets do not answer in its place: a callback that refuses every
+/// call finds no instance.
+#[test]
+fn a_callback_for_rdf_type_is_not_answered_by_the_sets() {
+    use super::extensions::{
+        ArgumentShape, ExtensionRegistry, PropertyContext, PropertyDescriptor, PropertyFunction,
+        PropertyInput, PropertyPosition, PropertyStream, ScalarError,
+    };
+    struct Refuses;
+    impl PropertyFunction for Refuses {
+        fn open<'q>(
+            &self,
+            _: PropertyContext<'q>,
+            _: PropertyInput,
+        ) -> std::result::Result<Box<dyn PropertyStream + 'q>, ScalarError> {
+            Err(ScalarError::Expression)
+        }
+    }
+    let s = Store::in_memory(StoreOptions::default());
+    load(&s, &films(60), RdfFormat::Turtle);
+    let snap = s.snapshot();
+    same_on(&snap, EXACT[0], true);
+    let mut r = ExtensionRegistry::builder();
+    r.register_property(
+        PropertyDescriptor::new(
+            oxrdf::vocab::rdf::TYPE.as_str(),
+            ArgumentShape::Term,
+            ArgumentShape::Term,
+            vec![PropertyPosition::Object(0)],
+            vec![PropertyPosition::Subject(0)],
+            Refuses,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let o = QueryOptions {
+        extensions: Some(r.build()),
+        ..opts(Optimizations::ALL)
+    };
+    for q in EXACT {
+        let r = run_on(&snap, q, &o);
+        assert!(!has_desc(r.plan(), MARK), "{q}: {:#?}", r.plan());
+        assert!(
+            has_op(r.plan(), "RegisteredPropertyFunction"),
+            "{q}: {:#?}",
+            r.plan()
+        );
+        // the callback refuses every call, so no instance is found
+        assert!(solutions(&r).iter().all(|row| !row.contains("http")), "{q}");
+    }
+}
+
+/// A class with one instance among many characteristic sets is planned generically: the
+/// sets would be searched once per set for one instance's predicates. A subject with
+/// many classes keeps them all in one set, whose class items the sum does not read.
+#[test]
+fn a_selective_class_among_many_sets_is_planned_generically() {
+    let s = Store::in_memory(StoreOptions::default());
+    let mut ttl = films(400);
+    ttl.push_str("ex:one ex:p0 1 ; ex:p1 2");
+    for c in 0..3000 {
+        ttl.push_str(&format!(" ; a ex:C{c}"));
+    }
+    ttl.push_str(" .\n");
+    load(&s, &ttl, RdfFormat::Turtle);
+    let snap = s.snapshot();
+    assert!(snap.generation.stats.charsets.len() > 16);
+    for q in EXACT.iter().filter(|q| q.contains("ex:Film")) {
+        same_on(&snap, &q.replace("ex:Film", "ex:C7"), false);
+    }
+    // the films still are answered from the sets, alongside the one large set
+    same_on(&snap, EXACT[2], true);
 }
 
 /// The class sets answer without reading the instances: on a store whose class has many

@@ -3768,8 +3768,12 @@ impl<'a> Planner<'a> {
             .iter()
             .map(|(v, m)| (self.ctx.var(v.as_str()), *m))
             .collect();
-        // `?s rdf:type <C> . ?s ?p ?o`: the exact characteristic sets of the class
+        // `?s rdf:type <C> . ?s ?p ?o`: the exact characteristic sets of the class. An
+        // application callback registered for `rdf:type` computes the input's solutions
+        // instead of the stored triples, so the sets do not answer it.
         if let [t] = shape.rest.as_slice()
+            && !super::propertyext::has_calls(self.ctx, &shape.rest)
+            && !super::arqpf::has_calls(&shape.rest)
             && matches!(&t.subject, TermPattern::Variable(v) if *v == shape.s)
             && matches!(&t.predicate, NamedNodePattern::NamedNode(n) if n.as_str() == oxrdf::vocab::rdf::TYPE.as_str())
             && let TermPattern::NamedNode(_) = &t.object

@@ -1365,6 +1365,16 @@ struct Buffer {
     charge: OwnedCharge,
 }
 
+/// The rows of one batch an operator of `width` variables makes for a request of `want`:
+/// within the cursor's row and byte caps, and leaving the query's memory headroom for
+/// layouts and unary scratch. Allocation itself still checks.
+fn batch_cap(ctx: &Ctx, options: &CursorOptions, want: usize, width: usize) -> usize {
+    let row_bytes = width.max(1).saturating_mul(8);
+    want.min(options.batch_rows)
+        .min((options.batch_bytes / row_bytes).max(1))
+        .min(ctx.rows_within_budget(width).max(1))
+}
+
 fn capacity_bytes(table: &Table) -> u64 {
     let columns = table
         .cols
@@ -5888,14 +5898,19 @@ impl Operator {
                 self.count_pairs != Some(false),
             )?,
             State::Binary(binary) if binary.counts_rows(ctx) => {
-                let count = if binary.counts_by_key_set(ctx, &self.children) {
-                    binary.count_by_key_set(ctx, &mut self.children, options, &self.vars)?
+                // the batches of a spilled join are bounded as the join's own are
+                let cap = batch_cap(ctx, options, options.batch_rows, self.vars.len());
+                let keyed = binary.counts_by_key_set(ctx, &self.children);
+                let count = if keyed {
+                    binary.count_by_key_set(ctx, &mut self.children, options, &self.vars, cap)?
                 } else {
-                    binary.count(ctx, &mut self.children, options, &self.vars)?
+                    binary.count(ctx, &mut self.children, options, &self.vars, cap)?
                 };
                 // the plan's counters reach the cursor's plan; its description does not
                 let mut counters = self.info.counters.take().unwrap_or_default();
-                counters.insert("countedByKey".into(), true.into());
+                if keyed {
+                    counters.insert("countedByKey".into(), true.into());
+                }
                 if let Some(spill) = &binary.spill {
                     counters.insert("spilledBytes".into(), spill.stats.written.into());
                     counters.insert("spillPartitions".into(), spill.stats.partitions.into());
@@ -6027,12 +6042,7 @@ impl Operator {
         }
         ctx.check()?;
         let began = Instant::now();
-        let row_bytes = self.vars.len().max(1).saturating_mul(8);
-        let cap = want
-            .min(options.batch_rows)
-            .min((options.batch_bytes / row_bytes).max(1));
-        // Leave headroom for layouts and unary scratch; allocation itself still checks.
-        let cap = cap.min(ctx.rows_within_budget(self.vars.len()).max(1));
+        let cap = batch_cap(ctx, options, want, self.vars.len());
         let result = (|| {
             let result = self.next_inner(ctx, options, cap);
             self.info.time_ms += began.elapsed().as_secs_f64() * 1000.0;

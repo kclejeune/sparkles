@@ -363,11 +363,14 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   whose key a set of the right input's keys holds, when the inputs are not both sorted on
   the key. The eager kernel counts the left key column in parallel pieces and forms
   neither row lists nor a verdict per row (`EXPLAIN` notes `[count semi-join on ?a by key
-  set]`). A cursor reads the right input into the set, charged at its table size, and
-  counts each streamed left batch against it without forming the join's rows (the plan's
-  `countedByKey` counter). In a query that may spill, a set that outgrows half of the
-  memory room hands its distinct keys to the partitioned join, whose rows are then
-  counted. A row that leaves the key unbound is compatible with every row of the other
+  set]`). A cursor reads the right input into the set, charged by its allocation with
+  both tables admitted while it grows, and counts each streamed left batch against it in
+  chunks of 1,024 keys without forming the join's rows (the plan's `countedByKey`
+  counter). In a query that may spill, a set that outgrows half of the memory room hands
+  its distinct keys to the partitioned join in charged chunks of 4,096 keys, and the
+  partitioned join's rows are then counted in batches within the cursor's caps. A count
+  over a half-join on several variables filters each probe batch through the join's
+  index with scratch sized from the batch. A row that leaves the key unbound is compatible with every row of the other
   side. The eager kernel leaves a right input with unbound keys to the hash kernel. In
   local measurements at 10.5M triples, `exists-join` takes about 82 million user-space
   instructions per query in either executor, against 128 million (eager) and 122 million
@@ -556,8 +559,14 @@ are outside the page cache, such as on the first queries after a restart.
   view, the sets hold every subject and every quad with an empty remainder, their
   instances of `C` equal the class statistics, and the query's graphs select every graph
   that holds a quad. Counts of rows and triples further need all quads in one graph.
-  Class items are never returned as predicates. Otherwise the query falls back to the
-  pattern table or the generic operators. In local measurements at 10.5M triples,
+  Class items are never returned as predicates. A registered property function for
+  `rdf:type` computes the class pattern itself, and a class with fewer than one instance
+  per 16 characteristic sets is cheaper to read than to find among the sets, so both run
+  generically. Whether the sets cover the generation, and a copy of the class statistics
+  sorted by class, are computed once per generation and kept with it. The sums per
+  predicate are charged to the query while the plan is made, and the result cache keys a
+  count by the class's id. Otherwise the query falls back to the pattern table or the
+  generic operators. In local measurements at 10.5M triples,
   `class-predicates` and `class-predicate-list` take under 0.05 ms against about 15 ms
   with the switch off, which reads the class's 300,000 instances.
 * **Growing filter and top-k inputs** (`grow_input`). A cursor filter starts by asking

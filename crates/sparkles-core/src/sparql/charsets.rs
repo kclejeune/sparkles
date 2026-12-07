@@ -96,6 +96,12 @@ pub struct CharIndex {
     subject: Family,
     /// the node sets, when the statistics have them
     node: Option<Family>,
+    /// whether the kept subject sets count every subject and every quad of the
+    /// generation exactly, found on first use (see [`subject_sets_cover`])
+    cover: std::sync::OnceLock<bool>,
+    /// the classes of the statistics with their instances, by class id, made on first use
+    /// (see [`class_instances`]); it holds as many bytes as the statistics' own list
+    classes: std::sync::OnceLock<Vec<(u64, u64)>>,
 }
 
 /// Which sets estimate the joins on a variable.
@@ -249,6 +255,8 @@ impl CharIndex {
             rdf_type,
             subject: Family::new(&stats.charsets),
             node: stats.correlations.get().map(|c| Family::new(&c.node_sets)),
+            cover: Default::default(),
+            classes: Default::default(),
         }
     }
 
@@ -421,6 +429,56 @@ pub(super) fn rdf_type(ctx: &Ctx) -> Option<u64> {
         .charsets
         .get_or_init(|| CharIndex::new(generation))
         .rdf_type
+}
+
+/// Whether the kept subject sets of the generation count every subject and every quad
+/// exactly: each set lists the triples of each of its items, the sets' subjects sum to
+/// the distinct subjects and their predicates' triples sum to the quads. It reads every
+/// item of every set once per generation and is kept with the generation, so a plan that
+/// answers from the sets does not read the sets it does not use.
+pub(super) fn subject_sets_cover(generation: &Generation) -> bool {
+    *generation
+        .charsets
+        .get_or_init(|| CharIndex::new(generation))
+        .cover
+        .get_or_init(|| {
+            let stats = &generation.stats;
+            let mut subjects = 0u64;
+            let mut triples = 0u64;
+            for set in &stats.charsets {
+                if set.triples.len() != set.preds.len() {
+                    return false;
+                }
+                subjects = subjects.saturating_add(set.subjects);
+                for (&p, &t) in set.preds.iter().zip(&set.triples) {
+                    // class items sort after every predicate
+                    if crate::builder::item_class(p).is_some() {
+                        break;
+                    }
+                    triples = triples.saturating_add(t);
+                }
+            }
+            subjects == stats.distinct_subjects && triples == generation.meta.quads
+        })
+}
+
+/// The instances of `class` that the generation's class statistics count, found by a
+/// binary search of a copy of the statistics' list sorted by class, which is made once
+/// per generation.
+pub(super) fn class_instances(generation: &Generation, class: u64) -> Option<u64> {
+    let classes = generation
+        .charsets
+        .get_or_init(|| CharIndex::new(generation))
+        .classes
+        .get_or_init(|| {
+            let mut c = generation.stats.classes.clone();
+            c.sort_unstable_by_key(|&(c, _)| c);
+            c
+        });
+    classes
+        .binary_search_by_key(&class, |&(c, _)| c)
+        .ok()
+        .map(|i| classes[i].1)
 }
 
 /// Whether incoming items are registered: node sets are on and the statistics have them.

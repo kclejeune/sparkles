@@ -30,15 +30,19 @@
 //! triple stored in two graphs cannot count twice. Otherwise the plan falls back to the
 //! pattern table or the generic operators.
 
+use super::charged::Charged;
+use super::ctx::Charge;
 use super::ctx::Ctx;
 use super::plan::{GraphFilter, PathEnd};
 use super::table::{Table, VarId};
 use crate::builder::{class_item, item_class};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
 use crate::patterns::{Correction, PairCursor, PatternFile, Scope};
+use rustc_hash::FxBuildHasher;
 use spargebra::algebra::{AggregateExpression, AggregateFunction, Expression, GraphPattern};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern, Variable};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 /// `spk:hasPredicate`: `?s spk:hasPredicate ?p` holds when `?s` is the subject of a
@@ -128,12 +132,35 @@ pub enum CountSource {
 /// The counts per predicate of the instances of one class, summed from the exact
 /// characteristic sets of the generation (see [`class_sets`]).
 pub struct ClassSets {
+    /// the class
+    pub class: u64,
     /// (predicate, subjects, triples), in predicate order, without class items
     pub rows: Vec<(u64, u64, u64)>,
     /// the sets that hold the class
     pub sets: usize,
     /// the instances of the class
     pub subjects: u64,
+}
+
+impl PatternCountSpec {
+    /// What the result cache keys the count by beside the plan's text, which names the
+    /// class by its IRI: the source, the class's id for the class sets, and the measures
+    /// in order. The cache renames variable names inside IRIs too, so two classes whose
+    /// IRIs differ only where they repeat a variable's name share a text.
+    pub(super) fn cache_key(&self) -> String {
+        let mut key = match &self.source {
+            CountSource::Patterns(u) => format!("patterns {:?}", u.scope),
+            CountSource::ClassSets(c) => format!("class sets {:x}", c.class),
+        };
+        for (_, m) in &self.counts {
+            key.push_str(match m {
+                Measure::Subjects => " s",
+                Measure::Rows => " r",
+                Measure::Triples => " t",
+            });
+        }
+        key
+    }
 }
 
 impl ClassSets {
@@ -398,6 +425,11 @@ fn class_table(ctx: &Ctx, spec: &PatternCountSpec, c: &ClassSets, vars: &[VarId]
     Ok(out)
 }
 
+/// The most characteristic sets of the generation per instance of a class that the class
+/// sets are read for: finding the sets of a class costs a binary search of each set, about
+/// as much as a few steps of an index, and the generic plan reads a row per instance.
+const SETS_PER_INSTANCE: u64 = 16;
+
 /// The counts per predicate of the instances of `class` from the generation's
 /// characteristic sets, when they are exactly the answer of `?s rdf:type <class> . ?s ?p
 /// ?o` over the graphs `gf` selects on this snapshot and view, with the `counts` asked.
@@ -461,58 +493,80 @@ pub fn class_sets(
     if graphs > 1 && counts.iter().any(|m| *m != Measure::Subjects) {
         return Ok(None);
     }
-    let Some(&(_, instances)) = stats.classes.iter().find(|(c, _)| *c == class.0) else {
+    if !super::charsets::subject_sets_cover(generation) {
+        return Ok(None);
+    }
+    let Some(instances) = super::charsets::class_instances(generation, class.0) else {
         return Ok(None);
     };
-    let mut subjects = 0u64;
-    let mut triples = 0u64;
+    // Finding the sets of the class reads each set once, by a binary search for the class
+    // item. The generic plan reads at least one row of the input per instance, so a class
+    // with few instances among many sets is planned generically. The predicates of the
+    // sets that hold the class are read up to the first class item, and each of those
+    // sets' subjects has every one of them, which the generic plan reads too.
+    if stats.charsets.len() as u64 > instances.saturating_mul(SETS_PER_INSTANCE) {
+        return Ok(None);
+    }
+    let hash = |p: u64| FxBuildHasher.hash_one(p);
+    // The counts per predicate, summed in a table charged by its allocation, so a class
+    // spread over many sets holds one entry per predicate and not one per set and
+    // predicate. A budget that cannot hold it sends the query to the generic operators.
+    let mut sums: Charged<hashbrown::HashTable<(u64, u64, u64)>, Charge<'_>> =
+        match Charged::empty(ctx.charge(0)?) {
+            Ok(t) => t,
+            Err(Error::BudgetExceeded(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
     let mut of_class = 0u64;
     let mut sets = 0usize;
-    let mut rows: Vec<(u64, u64, u64)> = Vec::new();
     for (i, set) in stats.charsets.iter().enumerate() {
         if i % 1024 == 0 {
             ctx.check()?;
         }
-        if set.triples.len() != set.preds.len() {
-            return Ok(None);
+        if set.preds.binary_search(&item).is_err() {
+            continue;
         }
-        subjects = subjects.saturating_add(set.subjects);
-        let holds = set.preds.contains(&item);
-        if holds {
-            of_class = of_class.saturating_add(set.subjects);
-            sets += 1;
-        }
+        of_class = of_class.saturating_add(set.subjects);
+        sets += 1;
         for (&p, &t) in set.preds.iter().zip(&set.triples) {
+            // class items sort after every predicate
             if item_class(p).is_some() {
+                break;
+            }
+            if let Some(e) = sums.find_mut(hash(p), |e| e.0 == p) {
+                e.1 = e.1.saturating_add(set.subjects);
+                e.2 = e.2.saturating_add(t);
                 continue;
             }
-            triples = triples.saturating_add(t);
-            if holds {
-                rows.push((p, set.subjects, t));
+            match sums.reserve(1, |e| hash(e.0)) {
+                Ok(()) => {}
+                Err(Error::BudgetExceeded(_)) => return Ok(None),
+                Err(e) => return Err(e),
             }
+            sums.insert_reserved(hash(p), (p, set.subjects, t), |e| hash(e.0));
         }
     }
-    // the sets hold every subject, every quad and every instance of the class
-    if subjects != stats.distinct_subjects
-        || triples != quads
-        || of_class != instances
-        || instances == 0
-    {
+    // the sets hold every instance of the class
+    if of_class != instances || instances == 0 {
         return Ok(None);
     }
+    // The plan keeps the sums: they are admitted before they are allocated, while the
+    // table is still held, and the plan's layout charges them from then on.
+    let n = sums.len();
+    let _rows = match ctx
+        .charge((n as u64).saturating_mul(std::mem::size_of::<(u64, u64, u64)>() as u64))
+    {
+        Ok(c) => c,
+        Err(Error::BudgetExceeded(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut rows: Vec<(u64, u64, u64)> = Vec::with_capacity(n);
+    rows.extend(sums.iter().copied());
+    drop(sums);
     rows.sort_unstable_by_key(|r| r.0);
-    let mut merged: Vec<(u64, u64, u64)> = Vec::new();
-    for (p, n, t) in rows {
-        match merged.last_mut() {
-            Some((q, m, u)) if *q == p => {
-                *m = m.saturating_add(n);
-                *u = u.saturating_add(t);
-            }
-            _ => merged.push((p, n, t)),
-        }
-    }
     Ok(Some(ClassSets {
-        rows: merged,
+        class: class.0,
+        rows,
         sets,
         subjects: instances,
     }))

@@ -50,6 +50,29 @@ fn streamed(snap: &Arc<Snapshot>, text: &str, o: &QueryOptions) -> (Vec<String>,
     (out, cur.plan_json().unwrap())
 }
 
+/// Whether one node of a cursor's plan, in its JSON form, counted by key set and spilled.
+fn keyed_and_spilled(plan: &str) -> bool {
+    use serde_json::Value;
+    fn walk(v: &Value) -> bool {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::Object(c)) = m.get("counters")
+                    && c.get("countedByKey") == Some(&Value::Bool(true))
+                    && c.get("spilledBytes")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n > 0)
+                {
+                    return true;
+                }
+                m.values().any(walk)
+            }
+            Value::Array(l) => l.iter().any(walk),
+            _ => false,
+        }
+    }
+    walk(&serde_json::from_str(plan).unwrap())
+}
+
 /// Every executor and switch gives one answer; returns it with whether the eager and
 /// the cursor plan counted by key.
 fn same(snap: &Arc<Snapshot>, text: &str) -> (Vec<String>, bool, bool) {
@@ -274,7 +297,7 @@ fn cursor_counts_with_spill() {
         for q in QUERIES[..5].iter().chain(&wide) {
             let (expected, _) = streamed(&snap, q, &opts(Optimizations::NONE));
             let (fast, plan) = streamed(&snap, q, &spilling(Optimizations::ALL));
-            spilled |= plan.contains("countedByKey") && plan.contains("spilledBytes");
+            spilled |= keyed_and_spilled(&plan);
             let (old, _) = streamed(&snap, q, &spilling(without()));
             assert_eq!(fast, expected, "{q} under {budget:?}");
             assert_eq!(old, expected, "{q} under {budget:?}");
@@ -284,4 +307,64 @@ fn cursor_counts_with_spill() {
         spilled,
         "no key-set count handed its keys to the partitioned join"
     );
+}
+
+/// A count over a streamed half-join keeps to the cursor's batch caps: with a large row
+/// cap and a small byte cap, its scratch is sized from the probe batches it reads, and a
+/// spilled join's batches from the byte cap, so a budget smaller than the row cap's
+/// scratch still counts. Joins on two variables count through the join's index, and
+/// only a count by key set reports `countedByKey`.
+#[test]
+fn counts_keep_to_the_cursor_caps() {
+    let s = Store::in_memory(StoreOptions::default());
+    load(&s, &campus(3000), RdfFormat::Turtle);
+    let snap = s.snapshot();
+    let tmp = tempfile::tempdir().unwrap();
+    let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+        dir: tmp.path().to_path_buf(),
+        max_bytes: 1 << 28,
+        query_bytes: 1 << 28,
+        min_free_bytes: 0,
+        encrypted: false,
+    })
+    .unwrap();
+    let two = [
+        "SELECT (COUNT(*) AS ?c) WHERE { ?s ex:advisor ?a FILTER EXISTS { ?s ex:advisor ?a . ?a ex:worksFor ?o } }",
+        "SELECT (COUNT(*) AS ?c) WHERE { ?s ex:advisor ?a FILTER NOT EXISTS { ?s ex:advisor ?a . ?a ex:worksFor ?o } }",
+    ];
+    let capped = CursorOptions {
+        batch_rows: 1_000_000,
+        batch_bytes: 4096,
+        fallback: FallbackPolicy::AllowMaterialization,
+    };
+    let run = |q: &str, o: &QueryOptions| -> (Vec<String>, String) {
+        let text = format!("{PREFIXES}{q}");
+        let mut cur = select_cursor(snap.clone(), &text, o, &capped)
+            .unwrap_or_else(|e| panic!("{text}: {e}"));
+        let mut out = Vec::new();
+        while let Some(b) = cur.next_batch().unwrap_or_else(|e| panic!("{text}: {e}")) {
+            for i in 0..b.len() {
+                out.push(format!("{:?}", b.row(i).unwrap()));
+            }
+        }
+        out.sort();
+        (out, cur.plan_json().unwrap())
+    };
+    for q in two.iter().chain(&QUERIES[..5]) {
+        let (expected, _) = streamed(&snap, q, &opts(Optimizations::NONE));
+        for budget in [None, Some(2 << 20)] {
+            for spill in [None, Some(spill.clone())] {
+                let o = QueryOptions {
+                    max_memory_bytes: budget,
+                    spill,
+                    ..opts(Optimizations::ALL)
+                };
+                let (got, plan) = run(q, &o);
+                assert_eq!(got, expected, "{q} under {budget:?}: {plan}");
+                if two.contains(q) {
+                    assert!(!plan.contains("countedByKey"), "{q}: {plan}");
+                }
+            }
+        }
+    }
 }
