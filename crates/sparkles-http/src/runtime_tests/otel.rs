@@ -379,8 +379,14 @@ async fn updates_record_their_commit() {
     assert_eq!(commit.parent_span_id, server.span_context.span_id());
     assert_eq!(attr(commit, "seq"), Some(&Value::I64(seq)));
     assert_eq!(attr_str(commit, "kind"), "update");
-    named(&spans, "sparql.parse");
-    named(&spans, "sparql.execute");
+    // the parse ends before execution starts, and both lie inside the request
+    let parse = named(&spans, "sparql.parse");
+    let execute = named(&spans, "sparql.execute");
+    assert!(server.start_time <= parse.start_time);
+    assert!(parse.start_time <= parse.end_time);
+    assert!(parse.end_time <= execute.start_time);
+    assert!(execute.start_time <= execute.end_time);
+    assert!(execute.end_time <= server.end_time);
 }
 
 #[tokio::test]

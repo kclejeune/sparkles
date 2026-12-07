@@ -301,14 +301,19 @@ pub fn cursor_done(
     let _ = (t0, kind, stats, serialize_ms);
 }
 
-/// Phase spans and counts of an executed update.
-pub fn update_done(t0: Option<SystemTime>, stats: &sparkles::sparql::update::UpdateStats) {
+/// Phase spans and counts of an update that just finished executing. `parse` is the
+/// interval its parse took, which [`start`] and a reading of the clock after the parse
+/// give, and the execution span ends now.
+pub fn update_done(
+    parse: Option<(SystemTime, SystemTime)>,
+    stats: &sparkles::sparql::update::UpdateStats,
+) {
     #[cfg(feature = "otel")]
-    if let Some(t0) = t0 {
-        sdk::update_done(&Span::current(), t0, stats);
+    if let Some((start, end)) = parse {
+        sdk::update_done(&Span::current(), start, end, stats);
     }
     #[cfg(not(feature = "otel"))]
-    let _ = (t0, stats);
+    let _ = (parse, stats);
 }
 
 /// The commit a write produced, on the current span.

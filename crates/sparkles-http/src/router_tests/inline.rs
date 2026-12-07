@@ -171,6 +171,36 @@ async fn a_failing_quick_query_reports_its_error_and_runs_on_the_pool_next() {
     assert_eq!(ok.text(), first.text());
 }
 
+/// Runs of the SPARQL Update parser on the text `u` so far, by every request of every
+/// test, whether to classify the update or to run it.
+fn parses(u: &str) -> u64 {
+    sparkles::sparql::update::update_parses_for_test(u)
+}
+
+/// A small update is parsed once, whether it runs in place, on the blocking pool after a
+/// busy writer, or on the blocking pool because it evaluates a pattern, and a malformed
+/// one is refused from that one parse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_update_is_parsed_once() {
+    let s = server();
+    let data = "INSERT DATA { <urn:parsed-once> <urn:p> 1 }";
+    let (r, _) = sparql_update(&s.app, data, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(parses(data), 1);
+    let pattern = "DELETE WHERE { <urn:parsed-once> ?p ?o }";
+    let (r, _) = sparql_update(&s.app, pattern, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(parses(pattern), 1);
+    let broken = "INSERT DATA { <urn:parsed-once> <urn:p> ";
+    let (r, _) = sparql_update(&s.app, broken, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(parses(broken), 1);
+    assert_eq!(
+        select_rows(&s.app, "SELECT * WHERE { <urn:parsed-once> ?p ?o }").await,
+        0
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn small_data_updates_run_in_place() {
     let s = server();
@@ -220,9 +250,9 @@ async fn a_data_update_waits_for_a_busy_writer_on_the_blocking_pool() {
     });
     held.wait();
     let app = s.app.clone();
-    let update = tokio::spawn(async move {
-        sparql_update(&app, "INSERT DATA { <urn:w> <urn:p> 1 }", None).await
-    });
+    let text = "INSERT DATA { <urn:w> <urn:p> 1 }";
+    let in_place = ran();
+    let update = tokio::spawn(async move { sparql_update(&app, text, None).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         !update.is_finished(),
@@ -233,6 +263,13 @@ async fn a_data_update_waits_for_a_busy_writer_on_the_blocking_pool() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(commit_header(&h), 2);
     holder.join().unwrap();
+    // the attempt in place found the writer busy, and the blocking pool ran the same parse
+    assert!(ran() > in_place, "the update tried in place first");
+    assert_eq!(parses(text), 1);
+    assert_eq!(
+        select_rows(&s.app, "SELECT * WHERE { <urn:w> <urn:p> 1 }").await,
+        1
+    );
 }
 
 /// Automatic execution streams a scan of a few thousand rows on its first run. A streamed

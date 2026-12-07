@@ -747,21 +747,30 @@ fn plan_tree(
     }
 }
 
-pub fn update_done(span: &Span, t0: SystemTime, s: &sparkles::sparql::update::UpdateStats) {
+pub fn update_done(
+    span: &Span,
+    parse_start: SystemTime,
+    parse_end: SystemTime,
+    s: &sparkles::sparql::update::UpdateStats,
+) {
     let Some((tracer, cx)) = sampled(span) else {
         return;
     };
     span.set_attribute("sparkles.update.operations", s.operations as i64);
     span.set_attribute("sparkles.update.inserted", s.inserted as i64);
     span.set_attribute("sparkles.update.deleted", s.deleted as i64);
-    let parse_end = t0 + ms(s.timing.parse_ms);
-    child(tracer, &cx, "sparql.parse", t0, parse_end, vec![]);
+    child(tracer, &cx, "sparql.parse", parse_start, parse_end, vec![]);
+    // execution ended just now. A run that waited for a busy writer starts after a gap
+    let exec_end = SystemTime::now().max(parse_end);
+    let exec_start = exec_end
+        .checked_sub(ms(s.timing.exec_ms))
+        .map_or(parse_end, |t| t.max(parse_end));
     child(
         tracer,
         &cx,
         "sparql.execute",
-        parse_end,
-        parse_end + ms(s.timing.exec_ms),
+        exec_start,
+        exec_end,
         vec![
             KeyValue::new("sparkles.update.inserted", s.inserted as i64),
             KeyValue::new("sparkles.update.deleted", s.deleted as i64),

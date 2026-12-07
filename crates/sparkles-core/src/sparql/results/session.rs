@@ -425,23 +425,29 @@ impl SelectWriter {
                 }) = self.pending.take()
                 {
                     let decoded = cache.map(|c| DecodedBatch::new(&batch, c));
-                    let wire_decoded = wire.map(|w| WireDecodedBatch::new(&batch, w));
+                    let mut wire_decoded = wire.map(|w| WireDecodedBatch::new(&batch, w));
+                    let rendered = wire_decoded.as_mut().and_then(|w| w.take_rendered());
+                    let had_rendered = rendered.is_some();
                     let mut rows = if let Some(w) = wire_decoded.as_ref() {
                         match CursorRows::new_wire(
                             &self.cursor,
                             &batch,
                             Some(w),
+                            rendered,
                             &mut row_charge,
                             end_row,
                         ) {
                             Ok(rows) => rows,
+                            // the rendered rows went with the refused rows
                             Err(error)
-                                if is_memory_budget(&error) && self.state.release_cache() =>
+                                if is_memory_budget(&error)
+                                    && (had_rendered || self.state.release_cache()) =>
                             {
                                 CursorRows::new_wire(
                                     &self.cursor,
                                     &batch,
                                     Some(w),
+                                    None,
                                     &mut row_charge,
                                     end_row,
                                 )?
@@ -495,23 +501,30 @@ impl SelectWriter {
                         self.cursor.for_each_wire_decoded(
                             send_left,
                             fmt,
-                            |cursor, batch, wire| {
+                            |cursor, batch, mut wire| {
                                 let len = batch.len().min(left);
+                                let rendered = wire.as_mut().and_then(|w| w.take_rendered());
+                                let had_rendered = rendered.is_some();
+                                let wire = wire.map(|w| &*w);
                                 let mut rows = match CursorRows::new_wire(
                                     cursor,
                                     batch,
                                     wire,
+                                    rendered,
                                     &mut row_charge,
                                     len,
                                 ) {
                                     Ok(rows) => rows,
+                                    // the rendered rows went with the refused rows
                                     Err(error)
-                                        if is_memory_budget(&error) && state.release_cache() =>
+                                        if is_memory_budget(&error)
+                                            && (had_rendered || state.release_cache()) =>
                                     {
                                         CursorRows::new_wire(
                                             cursor,
                                             batch,
                                             wire,
+                                            None,
                                             &mut row_charge,
                                             len,
                                         )?
@@ -640,10 +653,12 @@ impl SelectWriter {
         let decoded = cache.map(|c| DecodedBatch::new(&batch, c));
         let wire_decoded = wire.map(|w| WireDecodedBatch::new(&batch, w));
         let mut rows = if let Some(w) = wire_decoded.as_ref() {
-            match CursorRows::new_wire(&self.cursor, &batch, Some(w), row_charge, end_row) {
+            // this path writes each row from its cells, and the rendered rows stay with
+            // the batch for the rest of it
+            match CursorRows::new_wire(&self.cursor, &batch, Some(w), None, row_charge, end_row) {
                 Ok(rows) => rows,
                 Err(error) if is_memory_budget(&error) && self.state.release_cache() => {
-                    CursorRows::new_wire(&self.cursor, &batch, Some(w), row_charge, end_row)?
+                    CursorRows::new_wire(&self.cursor, &batch, Some(w), None, row_charge, end_row)?
                 }
                 Err(error) => return Err(error),
             }
@@ -1138,34 +1153,86 @@ fn write_batch_select_row(
     out: &mut Explicit<'_, '_>,
     width: usize,
 ) -> Result<()> {
-    let mut retried = false;
+    if state.wire_format().is_some() && write_rendered_select_row(state, rows, i, out)? {
+        return Ok(());
+    }
+    // A refusal of memory gives back the batch's rendered rows first and then the format
+    // cache, and retries the row after each.
+    let release = |state: &mut SelectState, rows: &mut CursorRows<'_>| {
+        rows.release_rendered() || state.release_cache()
+    };
     loop {
         let row = match state.cache() {
             Some(cache) => match rows.row_cached(i, cache) {
                 Ok(row) => row,
-                Err(error) if !retried && is_memory_budget(&error) && state.release_cache() => {
-                    retried = true;
-                    continue;
+                Err(error) => {
+                    if is_memory_budget(&error) && release(state, rows) {
+                        continue;
+                    }
+                    return Err(error);
                 }
-                Err(error) => return Err(error),
             },
-            None => rows.row(i)?,
+            None => match rows.row(i) {
+                Ok(row) => row,
+                Err(error) => {
+                    if is_memory_budget(&error) && release(state, rows) {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            },
         };
         match write_select_row(state, out, row, width) {
             Ok(()) => return Ok(()),
             Err(error)
-                if !retried
-                    && state.has_cache_charge()
+                if (rows.has_rendered() || state.has_cache_charge())
                     && (is_memory_budget(&error) || out.recover_memory_refusal()) =>
             {
                 let _ = out.recover_memory_refusal();
-                state.release_cache();
-                retried = true;
+                release(state, rows);
                 continue;
             }
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Write row `i` of a batch from the bytes the cursor rendered for it, when it rendered
+/// them. A refusal of memory gives back the batch's rendered rows and leaves the row to
+/// the encoder's own path, which retries it as it retries any row.
+#[inline]
+fn write_rendered_select_row(
+    state: &mut SelectState,
+    rows: &mut CursorRows<'_>,
+    i: usize,
+    out: &mut Explicit<'_, '_>,
+) -> Result<bool> {
+    let Some(bytes) = rows.rendered(i)? else {
+        return Ok(false);
+    };
+    if let Err(error) = out.begin_row() {
+        if is_memory_budget(&error) {
+            rows.release_rendered();
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    let skip = match state {
+        SelectState::Json(enc) => enc.rendered_skip(),
+        _ => 0,
+    };
+    if let Err(err) = out.write_all(&bytes[skip..]) {
+        if out.recover_memory_refusal() {
+            rows.release_rendered();
+            return Ok(false);
+        }
+        return Err(io(err));
+    }
+    out.end_row(1).map_err(io)?;
+    if let SelectState::Json(enc) = state {
+        enc.rendered_written();
+    }
+    Ok(true)
 }
 
 fn write_select_row(

@@ -89,6 +89,54 @@ fn update_as_with_hook(
     super::depth::with_stack(depth, || run_update(store, &parsed, opts, kind, t0, hook))
 }
 
+/// An update request parsed under the options it runs with and checked for nesting depth,
+/// so that a caller can classify it ([`ParsedUpdate::data_only`]) and run it, even twice
+/// when a first attempt finds the writer busy, from one parse of its text. The options it
+/// runs with must give the same base IRI, prefixes, list bindings and protocol dataset as
+/// the options it was parsed with.
+pub struct ParsedUpdate {
+    parsed: spargebra::Update,
+    depth: usize,
+    /// how long the parse and the depth check took, counted into each run's parse time
+    parse: std::time::Duration,
+}
+
+impl ParsedUpdate {
+    /// Parse `u` as [`update_as`] does, with the base IRI, prefixes, list bindings and
+    /// protocol dataset of `opts`, and refuse an update nested too deeply to run.
+    pub fn parse(u: &str, opts: &QueryOptions) -> Result<Self> {
+        let t0 = Instant::now();
+        let (parsed, depth) = super::depth::checked_update(parse_update(u, opts)?)?;
+        Ok(Self {
+            parsed,
+            depth,
+            parse: t0.elapsed(),
+        })
+    }
+
+    /// Whether the update only inserts or deletes data, as [`data_only`] tells from its
+    /// text.
+    pub fn data_only(&self) -> bool {
+        is_data_only(&self.parsed)
+    }
+}
+
+/// [`update_as`] for an update parsed already. Each run counts the parse into its parse
+/// time and starts its timeout from the parse, as a run that parses the text itself does.
+pub fn update_parsed_as(
+    store: &Store,
+    u: &ParsedUpdate,
+    opts: &QueryOptions,
+    kind: crate::commit::CommitKind,
+) -> Result<UpdateStats> {
+    let t0 = Instant::now()
+        .checked_sub(u.parse)
+        .unwrap_or_else(Instant::now);
+    super::depth::with_stack(u.depth, || {
+        run_update(store, &u.parsed, opts, kind, t0, None)
+    })
+}
+
 /// Run a SPARQL Update request inside an open write transaction without committing it.
 /// The operations see the transaction's earlier changes, and the transaction commits or
 /// discards them with the rest of its work. The request's timeout and cancellation apply
@@ -170,9 +218,35 @@ pub fn parse_update(u: &str, opts: &QueryOptions) -> Result<spargebra::Update> {
     if !opts.list_bindings.is_empty() {
         p = p.with_leading_values(super::list_values(&opts.list_bindings)?);
     }
+    count_parse(u);
     let mut parsed = p.parse_update(u)?;
     protocol_dataset(&mut parsed, opts)?;
     Ok(parsed)
+}
+
+/// Runs of the SPARQL Update parser on each text (for other crates' tests), so that a test
+/// counts the parses of its own text while other tests run in parallel.
+#[cfg(feature = "failpoints")]
+static UPDATE_PARSES: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Count a run of the SPARQL Update parser on `u` when built for other crates' tests.
+#[inline]
+fn count_parse(u: &str) {
+    #[cfg(feature = "failpoints")]
+    {
+        *UPDATE_PARSES.lock().entry(u.to_string()).or_default() += 1;
+    }
+    let _ = u;
+}
+
+/// How many times the SPARQL Update parser has run on `u` in this process, whether to
+/// classify it ([`data_only`]) or to run it.
+#[doc(hidden)]
+#[cfg(feature = "failpoints")]
+pub fn update_parses_for_test(u: &str) -> u64 {
+    UPDATE_PARSES.lock().get(u).copied().unwrap_or(0)
 }
 
 /// Malformed geometry constants fail before anything is written.
@@ -238,16 +312,18 @@ pub fn data_only(u: &str, opts: &QueryOptions) -> bool {
             Err(_) => return false,
         }
     }
-    p.parse_update(u).is_ok_and(|parsed| {
-        !parsed.operations.is_empty()
-            && parsed.operations.iter().all(|op| {
-                matches!(
-                    op,
-                    GraphUpdateOperation::InsertData { .. }
-                        | GraphUpdateOperation::DeleteData { .. }
-                )
-            })
-    })
+    count_parse(u);
+    p.parse_update(u).is_ok_and(|parsed| is_data_only(&parsed))
+}
+
+fn is_data_only(parsed: &spargebra::Update) -> bool {
+    !parsed.operations.is_empty()
+        && parsed.operations.iter().all(|op| {
+            matches!(
+                op,
+                GraphUpdateOperation::InsertData { .. } | GraphUpdateOperation::DeleteData { .. }
+            )
+        })
 }
 
 fn run_update(
@@ -3406,6 +3482,75 @@ mod tests {
         assert!(!data_only("CLEAR ALL", &o));
         assert!(!data_only("INSERT DATA { <urn:a> <urn:p> ", &o));
         assert!(!data_only("", &o));
+    }
+
+    #[test]
+    fn parsed_updates_classify_as_their_text_does() {
+        let o = QueryOptions::default();
+        for u in [
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+            "PREFIX ex: <urn:> DELETE DATA { ex:a ex:p 1 } ; INSERT DATA { ex:a ex:p 2 }",
+            "DELETE WHERE { ?s ?p ?o }",
+            "INSERT { <urn:a> <urn:p> ?o } WHERE { ?s <urn:q> ?o }",
+            "LOAD <http://example.org/data.ttl>",
+            "CLEAR ALL",
+        ] {
+            let parsed = ParsedUpdate::parse(u, &o).unwrap();
+            assert_eq!(parsed.data_only(), data_only(u, &o), "{u}");
+        }
+        assert!(ParsedUpdate::parse("INSERT DATA { <urn:a> <urn:p> ", &o).is_err());
+        // the request's prefixes and protocol dataset apply to the one parse
+        let prefixed = QueryOptions {
+            prefixes: vec![("ex".into(), "urn:".into())],
+            ..Default::default()
+        };
+        assert!(ParsedUpdate::parse("INSERT DATA { ex:a ex:p 1 }", &o).is_err());
+        assert!(
+            ParsedUpdate::parse("INSERT DATA { ex:a ex:p 1 }", &prefixed)
+                .unwrap()
+                .data_only()
+        );
+        let using = QueryOptions {
+            default_graph_uris: vec!["urn:g".into()],
+            ..Default::default()
+        };
+        let e = ParsedUpdate::parse(
+            "WITH <urn:g> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
+            &using,
+        );
+        assert!(matches!(e, Err(Error::Invalid(_))), "{:?}", e.err());
+    }
+
+    /// One parse serves an attempt that finds the writer busy and the run after it, as the
+    /// HTTP layer runs a small data update in place first and on the blocking pool after.
+    #[test]
+    fn a_parsed_update_runs_again_after_a_busy_writer() {
+        let store = Store::in_memory(crate::store::StoreOptions::default());
+        let opts = QueryOptions::default();
+        let parsed = ParsedUpdate::parse(
+            "INSERT DATA { <urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 }",
+            &opts,
+        )
+        .unwrap();
+        let mut now = opts.clone();
+        now.write.no_wait = true;
+        let held = store.write();
+        let busy = update_parsed_as(&store, &parsed, &now, crate::commit::CommitKind::Update);
+        assert!(matches!(busy, Err(Error::WriterBusy)), "{busy:?}");
+        drop(held);
+        let stats =
+            update_parsed_as(&store, &parsed, &opts, crate::commit::CommitKind::Update).unwrap();
+        assert_eq!(stats.inserted, 2);
+        assert_eq!(stats.operations, 1);
+        assert!(stats.timing.parse_ms >= 0.0);
+        let n = crate::sparql::query(
+            store.snapshot(),
+            "SELECT * WHERE { ?s <urn:p> ?o }",
+            &QueryOptions::default(),
+        )
+        .unwrap()
+        .len();
+        assert_eq!(n, 2);
     }
 }
 

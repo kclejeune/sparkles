@@ -4,6 +4,8 @@ use super::*;
 
 pub(crate) mod parse_cache;
 
+use sparkles::sparql::update::ParsedUpdate;
+
 pub(super) async fn dataset_root(
     st: St,
     Path(name): Path<String>,
@@ -880,35 +882,67 @@ pub async fn execute_update(
                 .map_err(|e| write_error(e, restricted))
                 .map(|stats| update_response(ds, stats, wanted, restricted)),
         };
-    let run = |ds: &Dataset, update: &str, opts: &QueryOptions| {
-        let t0 = sparkles_runtime::otel::start();
-        let stats = sparkles::sparql::update::update_as(
+    // `parsed` carries the parse's own interval for the trace, so that a run on the
+    // blocking pool after a busy writer does not move the parse span to the run
+    let run = |ds: &Dataset, parsed: &Parsed, opts: &QueryOptions| {
+        let stats = sparkles::sparql::update::update_parsed_as(
             &ds.store,
-            update,
+            &parsed.update,
             opts,
             sparkles::commit::CommitKind::Update,
         )?;
-        sparkles_runtime::otel::update_done(t0, &stats);
+        sparkles_runtime::otel::update_done(parsed.span, &stats);
         Ok(stats)
+    };
+    // A small update is parsed here, once: the parse tells whether it only inserts or
+    // deletes data, and the same parse runs in place and, when the writer is busy, on the
+    // blocking pool. A larger update, and a stored update whose list bindings the parse
+    // expands into each operation, is parsed on the blocking pool.
+    if update.len() > inline::QUICK_UPDATE_BYTES
+        || !opts.list_bindings.is_empty()
+        || !inline::available()
+    {
+        return blocking(move || {
+            let r = Parsed::parse(&update, &opts).and_then(|parsed| run(&ds, &parsed, &opts));
+            finish(&ds, r)
+        })
+        .await
+        .map_err(|e| with_timeout(e, timeout));
+    }
+    let parsed = match Parsed::parse(&update, &opts) {
+        Ok(parsed) => parsed,
+        Err(e) => return finish(&ds, Err(e)).map_err(|e| with_timeout(e, timeout)),
     };
     // a small update that only inserts or deletes data runs in place (see `inline`),
     // unless it would wait for another write or for write-time validation
-    if update.len() <= inline::QUICK_UPDATE_BYTES
-        && inline::available()
-        && ds.store.guard().is_none()
-        && sparkles::sparql::update::data_only(&update, &opts)
-    {
+    if parsed.update.data_only() && ds.store.guard().is_none() {
         let mut now = opts.clone();
         now.write.no_wait = true;
-        match inline::run(|| run(&ds, &update, &now)) {
+        match inline::run(|| run(&ds, &parsed, &now)) {
             Ok(Err(Error::WriterBusy)) => {}
             Ok(r) => return finish(&ds, r).map_err(|e| with_timeout(e, timeout)),
             Err(e) => return Err(e),
         }
     }
-    blocking(move || finish(&ds, run(&ds, &update, &opts)))
+    blocking(move || finish(&ds, run(&ds, &parsed, &opts)))
         .await
         .map_err(|e| with_timeout(e, timeout))
+}
+
+/// A SPARQL Update request parsed under the options it runs with, and when the request is
+/// traced, the interval the parse took.
+struct Parsed {
+    update: ParsedUpdate,
+    span: Option<(std::time::SystemTime, std::time::SystemTime)>,
+}
+
+impl Parsed {
+    fn parse(update: &str, opts: &QueryOptions) -> Result<Self, Error> {
+        let t0 = sparkles_runtime::otel::start();
+        let update = ParsedUpdate::parse(update, opts)?;
+        let span = t0.map(|t0| (t0, std::time::SystemTime::now()));
+        Ok(Self { update, span })
+    }
 }
 
 /// The response to a SPARQL Update: its statistics, and the receipt when `wanted`.

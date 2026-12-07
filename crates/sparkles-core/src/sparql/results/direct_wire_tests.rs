@@ -866,3 +866,151 @@ fn cursor_parallel_wire_batch_cache_parity_and_fallbacks() {
         "expected Error::Cancelled, got {err:?}"
     );
 }
+
+/// An eager answer of fewer rows than a chunk but at least `WIRE_CHUNK_MIN_ROWS` is decoded
+/// a chunk at a time, and its rows reuse one row's cell slots. Every format matches
+/// `sparesults` byte for byte, the terms of the delta vocabulary that a row owns release
+/// their reservation row by row, and the query's memory returns to where it was.
+#[test]
+fn eager_mid_size_answers_decode_one_chunk_with_reused_rows() {
+    let mut ttl = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..5_000usize {
+        ttl.push_str(&format!("ex:s{i} ex:k \"value {}\" .\n", i % 1_700));
+        if i % 11 == 0 {
+            ttl.push_str(&format!("ex:s{i} ex:v _:b{i} .\n"));
+        } else if i % 2 == 0 {
+            ttl.push_str(&format!("ex:s{i} ex:v {i} .\n"));
+        }
+    }
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[IoSource::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    store.compact().unwrap();
+    // terms that only the uncompacted delta vocabulary holds
+    let mut insert = String::from("PREFIX ex: <http://example.org/> INSERT DATA { ");
+    for i in 0..400usize {
+        insert.push_str(&format!("ex:d{i} ex:k \"delta {i}\" . "));
+    }
+    insert.push('}');
+    crate::sparql::update::update(&store, &insert, &QueryOptions::default()).unwrap();
+
+    let q = "PREFIX ex: <http://example.org/> \
+             SELECT ?s ?k ?v WHERE { ?s ex:k ?k OPTIONAL { ?s ex:v ?v } }";
+    let opts = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(64 << 20),
+        ..Default::default()
+    };
+    let r = query(store.snapshot(), q, &opts).unwrap();
+    assert_eq!(r.len(), 5_400);
+    assert!(r.len() >= super::WIRE_CHUNK_MIN_ROWS && r.len() < DECODE_ROWS);
+    assert!(
+        (0..r.len()).any(|i| r.inner.table.get(i, 1).tag() == Tag::Delta),
+        "the answer holds terms of the delta vocabulary"
+    );
+    let baseline = r.inner.ctx.live_bytes();
+    for fmt in FORMATS {
+        let oracle = sparesults_oracle(&r, fmt);
+        let mut out = Vec::new();
+        write_solutions(&r, fmt, &mut out, None).unwrap();
+        assert_eq!(out, oracle, "{fmt:?}");
+        assert_eq!(r.inner.ctx.live_bytes(), baseline, "{fmt:?}");
+        // and a part of it
+        let mut part = Vec::new();
+        write_solutions(&r, fmt, &mut part, Some(4_500)).unwrap();
+        let mut sent = Vec::new();
+        let vars: Vec<oxrdf::Variable> = r
+            .variables()
+            .iter()
+            .map(oxrdf::Variable::new_unchecked)
+            .collect();
+        let qfmt = match fmt {
+            SolutionsFormat::Json => QueryResultsFormat::Json,
+            SolutionsFormat::Xml => QueryResultsFormat::Xml,
+            SolutionsFormat::Tsv => QueryResultsFormat::Tsv,
+            SolutionsFormat::Csv => QueryResultsFormat::Csv,
+            SolutionsFormat::Sparkles => unreachable!(),
+        };
+        let mut writer = QueryResultsSerializer::from_format(qfmt)
+            .serialize_solutions_to_writer(&mut sent, vars.clone())
+            .unwrap();
+        for row in r.test_application_rows().iter().take(4_500) {
+            writer
+                .serialize(
+                    vars.iter()
+                        .zip(row.iter())
+                        .filter_map(|(v, t)| t.as_ref().map(|t| (v.as_ref(), t.as_ref()))),
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        assert_eq!(part, sent, "{fmt:?} send");
+    }
+    // a cancelled query stops within a few rows of the chunk
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancelled = query(
+        store.snapshot(),
+        q,
+        &QueryOptions {
+            cancel: Some(cancel.clone()),
+            ..opts.clone()
+        },
+    )
+    .unwrap();
+    cancel.store(true, Ordering::SeqCst);
+    let err = write_solutions(&cancelled, SolutionsFormat::Tsv, Vec::new(), None)
+        .expect_err("a cancelled answer is not written");
+    assert!(matches!(err, Error::Cancelled), "{err:?}");
+}
+
+/// An answer of one chunk whose chunk tables the memory budget refuses before a row is
+/// written is written row by row, as answers of its size were before they took chunks,
+/// in every format and byte for byte.
+#[test]
+fn eager_one_chunk_answer_is_written_row_by_row_when_its_chunk_is_refused() {
+    // every row repeats one object, which the row-by-row writer formats once
+    let mut ttl = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..6_000usize {
+        ttl.push_str(&format!("ex:s{i} ex:p ex:o .\n"));
+    }
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[IoSource::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    store.compact().unwrap();
+    let q = "PREFIX ex: <http://example.org/> SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+    let opts = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(64 << 20),
+        ..Default::default()
+    };
+    let r = query(store.snapshot(), q, &opts).unwrap();
+    assert_eq!(r.len(), 6_000);
+    assert!(r.len() >= super::WIRE_CHUNK_MIN_ROWS && r.len() <= DECODE_ROWS);
+    let ctx = &r.inner.ctx;
+    // the chunk's (id, cell) pairs alone take 16 bytes for each of its 18,000 cells,
+    // 288,000 bytes, and the row-by-row writer fits in less than this
+    let room = 256 << 10;
+    for fmt in FORMATS {
+        let oracle = sparesults_oracle(&r, fmt);
+        let pressure = ctx.charge(ctx.memory_remaining() - room).unwrap();
+        let refused = super::Cells::try_new(&r, 0..r.len(), true).err();
+        assert!(
+            matches!(&refused, Some(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+            "{refused:?}"
+        );
+        let mut out = Vec::new();
+        write_solutions(&r, fmt, &mut out, None).unwrap();
+        assert_eq!(out, oracle, "{fmt:?}");
+        drop(pressure);
+    }
+}
