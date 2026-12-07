@@ -1110,6 +1110,53 @@ fn typing_changes_propagate_along_references() {
     );
 }
 
+/// A change that propagates over several rounds of typing decodes and associates each
+/// member of the region once, not once per round, and gives the counts a full
+/// validation gives.
+#[test]
+fn propagation_rounds_reuse_decoded_region_members() {
+    let s = Store::in_memory(StoreOptions::default());
+    let n = 200;
+    s.load(&[Source::from_bytes(
+        ring(n).into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let (g, sum) = installed(set_config(&s, Some(cfg("warn", SCHEMA, MAP)), &NoImports).unwrap());
+    assert_eq!((sum.blocking, sum.total), (0, n));
+    incremental::take_decoded();
+    // p3 knows a nameless person: p3's typing changes in the first round, and every
+    // person, who reaches p3, joins for a second one
+    let v = summary(
+        &upd(
+            &s,
+            "INSERT DATA { ex:bad a ex:Person . ex:p3 foaf:knows ex:bad }",
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        (v.strategy, v.focus_nodes, v.blocking, v.total),
+        (Strategy::Incremental, Some(n + 1), n + 1, n + 1)
+    );
+    let (decoded, rounds) = incremental::take_decoded();
+    assert!(rounds >= 2, "{rounds} rounds");
+    assert_eq!(decoded, n as usize + 1, "each member decoded once");
+    // the counts are a full validation's
+    let snap = s.snapshot();
+    let full = nonconformant(&verdicts(&g, &snap));
+    assert_eq!(full.len() as u64, v.blocking);
+    // naming bad fixes everyone, again over two rounds
+    let v = summary(&upd(&s, "INSERT DATA { ex:bad foaf:name \"B\" }").unwrap());
+    assert_eq!(
+        (v.strategy, v.focus_nodes, v.blocking),
+        (Strategy::Incremental, Some(n + 1), 0)
+    );
+    let (decoded, rounds) = incremental::take_decoded();
+    assert!(rounds >= 2, "{rounds} rounds");
+    assert_eq!(decoded, n as usize + 1, "each member decoded once");
+}
+
 /// A ring of `n` people, each knowing the next, as Turtle.
 fn ring(n: u64) -> String {
     let mut data = String::from(

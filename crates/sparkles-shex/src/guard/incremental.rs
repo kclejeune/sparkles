@@ -34,6 +34,7 @@ use rustc_hash::FxHashSet;
 use sparkles_core::id::Id;
 use sparkles_core::store::Snapshot;
 use sparkles_core::validation::DataGraph;
+use std::collections::BTreeMap;
 
 /// The static part of the analysis: what a validation reads and follows.
 #[derive(Clone, Debug, Default)]
@@ -229,55 +230,176 @@ pub(super) fn associations(
     nodes: &[(Id, Term)],
 ) -> sparkles_core::Result<ShapeMap> {
     let mut out = Vec::new();
-    let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
+    let mut seen: FxHashSet<(Term, crate::ShapeLabel)> = FxHashSet::default();
+    let mut here = Vec::new();
+    for (id, term) in nodes {
+        here.clear();
+        node_associations(map, view, data, *id, term, &mut here)?;
+        for a in here.drain(..) {
+            if seen.insert(a.clone()) {
+                out.push(a);
+            }
+        }
+    }
+    Ok(ShapeMap(
+        out.into_iter()
+            .map(|(node, shape)| Association {
+                node: NodeSelector::Term(node),
+                shape,
+            })
+            .collect(),
+    ))
+}
+
+/// The associations of `map` at one node `id` (`term`), as `(node, shape)` in map
+/// order, before the associations of different nodes are merged.
+fn node_associations(
+    map: &ShapeMap,
+    view: &Snapshot,
+    data: Option<&DataGraph>,
+    id: Id,
+    term: &Term,
+    out: &mut Vec<(Term, crate::ShapeLabel)>,
+) -> sparkles_core::Result<()> {
     let fixed = |t: &Option<Term>| -> Option<Option<Id>> {
         match t {
             None => Some(None),
             Some(t) => view.lookup_term(t).map(Some),
         }
     };
-    for (id, term) in nodes {
-        for a in &map.0 {
-            // the node as the full expansion names it: a term selector's own term
-            let mut node = term;
-            let selects = match &a.node {
-                NodeSelector::Term(t) => {
-                    node = t;
-                    t == term || view.lookup_term(t) == Some(*id)
-                }
-                NodeSelector::Focus {
-                    subject,
-                    predicate,
-                    object,
-                    focus_is_subject,
-                } => {
-                    let (Some(data), Some(p)) = (data, view.lookup_iri(predicate.as_str())) else {
-                        continue;
-                    };
-                    if *focus_is_subject {
-                        match fixed(object) {
-                            None => false,
-                            Some(Some(o)) => data.objects(*id, p)?.contains(&o),
-                            Some(None) => !data.objects(*id, p)?.is_empty(),
-                        }
-                    } else {
-                        match fixed(subject) {
-                            None => false,
-                            Some(Some(s)) => data.subjects(p, *id)?.contains(&s),
-                            Some(None) => !data.subjects(p, *id)?.is_empty(),
-                        }
+    for a in &map.0 {
+        // the node as the full expansion names it: a term selector's own term
+        let mut node = term;
+        let selects = match &a.node {
+            NodeSelector::Term(t) => {
+                node = t;
+                t == term || view.lookup_term(t) == Some(id)
+            }
+            NodeSelector::Focus {
+                subject,
+                predicate,
+                object,
+                focus_is_subject,
+            } => {
+                let (Some(data), Some(p)) = (data, view.lookup_iri(predicate.as_str())) else {
+                    continue;
+                };
+                if *focus_is_subject {
+                    match fixed(object) {
+                        None => false,
+                        Some(Some(o)) => data.objects(id, p)?.contains(&o),
+                        Some(None) => !data.objects(id, p)?.is_empty(),
+                    }
+                } else {
+                    match fixed(subject) {
+                        None => false,
+                        Some(Some(s)) => data.subjects(p, id)?.contains(&s),
+                        Some(None) => !data.subjects(p, id)?.is_empty(),
                     }
                 }
-                // a map with a SPARQL selector is not validated incrementally
-                NodeSelector::Sparql(_) => false,
+            }
+            // a map with a SPARQL selector is not validated incrementally
+            NodeSelector::Sparql(_) => false,
+        };
+        if selects {
+            out.push((node.clone(), a.shape.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// A decoded region member: its term and its associations, as `(node, shape)`.
+type Member = (Term, Vec<(Term, crate::ShapeLabel)>);
+
+/// The members of a propagation region, each decoded and associated with the shape map
+/// once, when it joins, and reused by every later round of typing.
+pub(super) struct Region {
+    /// member id → its term and its associations in the state after the write (`None`:
+    /// an id without a term, which is left out)
+    members: BTreeMap<Id, Option<Member>>,
+}
+
+impl Region {
+    pub fn new() -> Region {
+        Region {
+            members: BTreeMap::new(),
+        }
+    }
+
+    /// Decode and associate the new members `ids` (ids of `view`), over the state `data`
+    /// reads. Members already known are skipped.
+    pub fn join(
+        &mut self,
+        map: &ShapeMap,
+        view: &Snapshot,
+        data: &DataGraph,
+        ids: impl IntoIterator<Item = Id>,
+    ) -> sparkles_core::Result<()> {
+        #[cfg(test)]
+        observe_join();
+        for id in ids {
+            if self.members.contains_key(&id) {
+                continue;
+            }
+            #[cfg(test)]
+            observe_decode();
+            let member = match view.term(id) {
+                Some(term) => {
+                    let mut assoc = Vec::new();
+                    node_associations(map, view, Some(data), id, &term, &mut assoc)?;
+                    Some((term, assoc))
+                }
+                None => None,
             };
-            if selects && seen.insert((node, &a.shape)) {
+            self.members.insert(id, member);
+        }
+        Ok(())
+    }
+
+    /// The decoded members in id order.
+    pub fn nodes(&self) -> Vec<(Id, Term)> {
+        self.members
+            .iter()
+            .filter_map(|(&id, m)| m.as_ref().map(|(t, _)| (id, t.clone())))
+            .collect()
+    }
+
+    /// The associations of the members in the state they were joined in, in the order
+    /// [`associations`] gives over [`Self::nodes`].
+    pub fn map(&self) -> ShapeMap {
+        let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
+        let mut out = Vec::new();
+        for (node, shape) in self.members.values().flatten().flat_map(|(_, a)| a) {
+            if seen.insert((node, shape)) {
                 out.push(Association {
                     node: NodeSelector::Term(node.clone()),
-                    shape: a.shape.clone(),
+                    shape: shape.clone(),
                 });
             }
         }
+        ShapeMap(out)
     }
-    Ok(ShapeMap(out))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (members decoded, rounds joined) on this thread
+    static DECODED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+fn observe_decode() {
+    DECODED.with(|d| d.set((d.get().0 + 1, d.get().1)));
+}
+
+#[cfg(test)]
+fn observe_join() {
+    DECODED.with(|d| d.set((d.get().0, d.get().1 + 1)));
+}
+
+/// The region members decoded and the rounds that joined members on this thread since
+/// the last call.
+#[cfg(test)]
+pub(super) fn take_decoded() -> (usize, usize) {
+    DECODED.with(|d| d.replace((0, 0)))
 }
