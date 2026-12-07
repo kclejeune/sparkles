@@ -497,8 +497,9 @@ passed to a term constructor raises `ValueError`, and a wrong argument type rais
   ids and decodes each distinct bound id of the batch once, without the GIL. The query's
   controls are checked before a batch is read and every 64 rows while it is read. The
   result's memory budget admits the batch's ids before they are allocated, and admits
-  its distinct ids and their index each time they grow, counting the old and new
-  allocations of a growth together. A row's cells are converted from the batch's
+  its distinct ids and their index each time they must grow for a new id, counting the
+  old and new allocations of a growth together until the old ones are freed, before the
+  batch's terms are decoded. A row's cells are converted from the batch's
   decoded terms without copying them. Each `QuerySolution` that the iterator hands out
   holds the Python objects of its own cells and nothing else of its batch, so a kept
   row keeps only its own terms. The objects come from a cache of the iterator by id, so
@@ -508,11 +509,19 @@ passed to a term constructor raises `ValueError`, and a wrong argument type rais
   a later row gets a new, equal object. Only the iterator holds the cache, so the cache
   is freed with the iterator even while rows are kept. A live iterator can therefore
   hold up to about 8 MiB of Python objects beyond the rows the program keeps, which is
-  the memory that the shared objects cost. A term over 64 KiB is never cached. The batch
-  copies it once under the result's memory budget, the rows that bind it share that
-  copy, and each row converts it to a Python object on the first read of its cell, so
-  a large cell that the program never reads is never converted. A kept row with an
-  unread large cell keeps that copy, and a read replaces it with the row's object.
+  the memory that the shared objects cost. A term over 64 KiB is never cached. A batch
+  that the iterator hands out row by row copies it once under the result's memory
+  budget, the rows that bind it share that copy, and each row converts it to a Python
+  object on the first read of its cell, so a large cell that the program never reads is
+  never converted. The copy holds a lease on the query's memory account and not the
+  query's context, so a kept row with an unread large cell keeps that copy and its
+  charge but not the snapshot, query-local terms or caches of the query, and a read
+  replaces the copy with the row's object. The lease moves an eager query's account to
+  the shared ledger, whose charges take a lock, the first time a batch has a large term.
+  A `QuerySolution` keeps 8 bytes per cell for its objects, with `None` for an unbound
+  or large cell, and its large cells in a separate list that only a row with one has.
+  The batches that `sparkles.rdflib` reads whole copy no large term, since it reads
+  every term where the batch decoded it.
 * **CONSTRUCT and DESCRIBE.** The engine returns the triples as a vector of terms.
   `QueryTriples` creates the Python objects one at a time.
 * **Quad patterns.** `quads_for_pattern` picks the index permutation with the longest

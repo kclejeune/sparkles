@@ -11,6 +11,7 @@ use pyo3::sync::PyOnceLock;
 use sparkles::embed::{WORKER_SPIN, recv_spin};
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -164,7 +165,11 @@ fn recv_spin_timeout<T>(
     rx.recv_timeout(timeout)
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+/// A request for the helper thread: the work, and where its answer goes.
+struct Job {
+    run: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+    answer: Answer,
+}
 
 /// The helper thread that runs the main thread's requests, started on first use.
 static HELPER: Mutex<Option<Sender<Job>>> = Mutex::new(None);
@@ -183,8 +188,19 @@ fn submit(job: Job) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("sparkles-request".into())
         .spawn(move || {
-            while let Ok(job) = recv_spin(&rx, WORKER_SPIN) {
-                job();
+            while let Ok(Job { run, answer }) = recv_spin(&rx, WORKER_SPIN) {
+                match std::panic::catch_unwind(AssertUnwindSafe(run)) {
+                    Ok(reply) => answer.send(reply),
+                    Err(_) => {
+                        // The queue closes before the panic is answered, so a request
+                        // posted once the caller hears of it starts a new helper thread
+                        // instead of waiting on this one. Requests already queued here
+                        // answer `None` as they drop.
+                        drop(rx);
+                        drop(answer);
+                        return;
+                    }
+                }
             }
         })?;
     let _ = tx.send(job);
@@ -277,11 +293,13 @@ fn post<T: Send + 'static>(
     tx: &Sender<Reply>,
     f: impl FnOnce() -> sparkles::Result<T> + Send + 'static,
 ) -> std::io::Result<()> {
-    let answer = Answer(Some(tx.clone()));
-    submit(Box::new(move || {
-        let r: sparkles::Result<T> = f();
-        answer.send(Box::new(r));
-    }))
+    submit(Job {
+        run: Box::new(move || {
+            let r: sparkles::Result<T> = f();
+            Box::new(r)
+        }),
+        answer: Answer(Some(tx.clone())),
+    })
 }
 
 /// The result a request answered, or why it has none. `None` means the channel closed.
@@ -811,7 +829,9 @@ mod tests {
 
     /// A request that panics on the helper thread still answers, with no result, and the
     /// next requests, which answer other types on the same kept channel, succeed on a
-    /// helper thread started in place of the one that panicked.
+    /// helper thread started in place of the one that panicked. The dying helper closes
+    /// its queue before it answers the panic, so a request posted as soon as the answer
+    /// arrives never lands on that helper.
     #[test]
     fn a_panicking_request_answers_and_the_channel_is_reused() {
         let (tx, rx) = channel::<Reply>();
@@ -821,16 +841,32 @@ mod tests {
         };
         post(&tx, || Ok(42u64)).unwrap();
         assert_eq!(answer::<u64>(Some(reply())).unwrap().unwrap(), 42);
-        post(&tx, || -> sparkles::Result<()> {
-            panic!("a test request panicked on purpose")
-        })
-        .unwrap();
-        assert_eq!(
-            answer::<()>(Some(reply())).unwrap_err(),
-            "the request's thread ended without an answer"
-        );
-        post(&tx, || Ok(String::from("ok"))).unwrap();
-        assert_eq!(answer::<String>(Some(reply())).unwrap().unwrap(), "ok");
+        for round in 0..8 {
+            post(&tx, || -> sparkles::Result<()> {
+                panic!("a test request panicked on purpose")
+            })
+            .unwrap();
+            assert_eq!(
+                answer::<()>(Some(reply())).unwrap_err(),
+                "the request's thread ended without an answer"
+            );
+            // The panicking helper's queue is already closed when its answer arrives.
+            let probe = Job {
+                run: Box::new(|| Box::new(())),
+                answer: Answer(None),
+            };
+            let helper = HELPER.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                helper.as_ref().unwrap().send(probe).is_err(),
+                "round {round}: the dying helper still accepts requests"
+            );
+            drop(helper);
+            post(&tx, move || Ok(format!("ok {round}"))).unwrap();
+            assert_eq!(
+                answer::<String>(Some(reply())).unwrap().unwrap(),
+                format!("ok {round}")
+            );
+        }
         post(&tx, || Ok(7u64)).unwrap();
         assert_eq!(
             answer::<String>(Some(reply())).unwrap_err(),

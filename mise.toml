@@ -646,7 +646,7 @@ run = "mbx sparkles-task -- python3 scripts/py-sdist.py target/wheels"
 [tasks."py:test"]
 sources = ["@group:binding-deps", "@group:py", "scripts/py-test.sh"]
 outputs = []
-description = "Build the Python extension and run its pytest suite (python3 from PATH, with pytest from the dev shell or a venv in target/py-venv); extra args go to pytest"
+description = "Build the Python extension and run its Rust unit tests and pytest suite (python3 from PATH, with pytest from the dev shell or a venv in target/py-venv); extra args go to pytest"
 run = "mbx sparkles-task -- scripts/py-test.sh"
 
 [tasks."py:wheel-test"]

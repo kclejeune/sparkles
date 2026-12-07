@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use sparkles::QuadIter;
 use sparkles::id::Id;
 use sparkles::sparql::QueryResult;
-use sparkles::sparql::output::{OutputReservation, OwnedRow, OwnedRows, term_bytes};
+use sparkles::sparql::output::{DetachedTerm, OutputReservation, OwnedRows, term_bytes};
 use sparkles::sparql::results::SolutionsFormat;
 use sparkles::store::Snapshot;
 use std::collections::{BTreeMap, VecDeque};
@@ -283,8 +283,9 @@ impl Vars {
 /// while solutions are kept. The cache holds at most [`TERM_CACHE_MAX`] terms and
 /// [`TERM_CACHE_BYTES`] of estimated term payload, and is cleared when either would be
 /// passed. A term larger than [`TERM_CACHE_TERM_MAX`] is never cached. A row keeps such
-/// a term as a shared native handle and makes its Python object on the first read of
-/// the cell, so an unread large cell costs no conversion.
+/// a term as a shared native copy, charged to the result's memory account without
+/// keeping the query's snapshot, and makes its Python object on the first read of the
+/// cell, so an unread large cell costs no conversion.
 struct TermCache(Mutex<CachedTerms>);
 
 #[derive(Default)]
@@ -341,7 +342,7 @@ const ID_BYTES: u64 = std::mem::size_of::<Id>() as u64;
 /// Bytes charged per bucket of a hash table keyed by id, with its control byte and slack.
 const SLOT_BYTES: u64 = 24;
 /// Bytes of an entry of [`SolBatch::large`].
-const LARGE_BYTES: u64 = std::mem::size_of::<(usize, OwnedRow)>() as u64;
+const LARGE_BYTES: u64 = std::mem::size_of::<(usize, DetachedTerm)>() as u64;
 /// The distinct ids a batch first makes room for.
 const MIN_DISTINCT: usize = 16;
 
@@ -375,8 +376,12 @@ struct SolBatch {
     decoded: OwnedRows,
     /// the rows of `decoded` whose terms are too large for the cache, in order, each with
     /// a charged copy of its own that the rows binding it share, so that a solution
-    /// keeping an unread large term keeps no other term of the batch
-    large: Vec<(usize, OwnedRow)>,
+    /// keeping an unread large term keeps no other term of the batch and not the query's
+    /// snapshot. Only a batch handed out row by row makes them, since `sparkles.rdflib`
+    /// reads every term of its batches in `decoded`.
+    large: Vec<(usize, DetachedTerm)>,
+    /// whether the batch is handed out row by row and made `large`
+    rowwise: bool,
     /// the admission of `ids`, `index` and `large`, released after them
     _scratch: OutputReservation,
 }
@@ -387,7 +392,7 @@ enum Cell {
     /// a term of the batch's `decoded` rows, by its id and row there
     Small(Id, usize),
     /// a large term, as its own copy
-    Large(OwnedRow),
+    Large(DetachedTerm),
 }
 
 /// The cells of one row, with a handle on the batch's decoded terms that the small cells
@@ -470,6 +475,10 @@ impl SolState {
     /// row, apart from the decoded terms that the row's cells still borrow.
     fn pop(&mut self) -> Option<RowCells> {
         let batch = self.batch.as_ref()?;
+        debug_assert!(
+            batch.rowwise,
+            "a batch handed out whole has no large copies"
+        );
         if self.next == batch.rows {
             self.batch = None;
             return None;
@@ -509,7 +518,7 @@ impl PyQuerySolutions {
         }
         py.detach(|| {
             let mut st = self.state.lock().unwrap();
-            fill_solutions(&mut st)?;
+            fill_solutions(&mut st, false)?;
             Ok(st.drain())
         })
         .py(py)
@@ -541,25 +550,32 @@ impl PyQuerySolutions {
         cache: &TermCache,
     ) -> PyResult<PyQuerySolution> {
         let RowCells { decoded, cells } = row;
-        let slots = cells
-            .into_vec()
-            .into_iter()
-            .map(|cell| {
-                Ok(match cell {
-                    Cell::Unbound => Slot::Unbound,
-                    Cell::Small(id, at) => {
-                        match decoded.row(at).ok().and_then(|r| r.values()[0].as_ref()) {
-                            Some(t) => Slot::Object(cache.get(py, id, t)?.unbind()),
-                            None => Slot::Unbound,
-                        }
+        let mut objects = Vec::with_capacity(cells.len());
+        let mut large = Vec::new();
+        for (column, cell) in cells.into_vec().into_iter().enumerate() {
+            objects.push(match cell {
+                Cell::Unbound => None,
+                Cell::Small(id, at) => {
+                    match decoded.row(at).ok().and_then(|r| r.values()[0].as_ref()) {
+                        Some(t) => Some(cache.get(py, id, t)?.unbind()),
+                        None => None,
                     }
-                    Cell::Large(term) => Slot::Large(Mutex::new(LargeCell::Term(term))),
-                })
-            })
-            .collect::<PyResult<_>>()?;
+                }
+                Cell::Large(term) => {
+                    large.push(LargeSlot {
+                        column,
+                        cell: Mutex::new(LargeCell::Term(term)),
+                    });
+                    None
+                }
+            });
+        }
         Ok(PyQuerySolution {
             vars: self.vars.clone(),
-            values: Values::Objects(slots),
+            values: Values::Objects {
+                cells: objects.into_boxed_slice(),
+                large: (!large.is_empty()).then(|| large.into_boxed_slice()),
+            },
         })
     }
 }
@@ -589,7 +605,7 @@ impl PyQuerySolutions {
             None => py
                 .detach(|| {
                     let mut st = self.state.lock().unwrap();
-                    fill_solutions(&mut st)?;
+                    fill_solutions(&mut st, true)?;
                     Ok(pop(&mut st))
                 })
                 .py(py)?,
@@ -642,10 +658,11 @@ const POLL_ROWS: usize = 64;
 /// each distinct bound id of it once. The query's controls are checked before anything
 /// is allocated and while the ids are read. The result's memory budget admits the ids
 /// before they are read, and the distinct ids and their index before each time they
-/// grow, with the old and new allocations of a growth both counted. The terms are
-/// decoded under that budget, which can refuse, and each term too large for the cache
-/// is copied once under it, so that the rows binding it share a copy of their own.
-fn fill_solutions(st: &mut SolState) -> sparkles::Result<()> {
+/// grow for a new id, with the old and new allocations of a growth both counted until
+/// the old ones are freed. The terms are decoded under that budget, which can refuse.
+/// For a batch handed out row by row (`rowwise`), each term too large for the cache is
+/// copied once under it, so that the rows binding it share a copy of their own.
+fn fill_solutions(st: &mut SolState, rowwise: bool) -> sparkles::Result<()> {
     if st.batch.as_ref().is_some_and(|b| st.next < b.rows) {
         return Ok(());
     }
@@ -666,7 +683,6 @@ fn fill_solutions(st: &mut SolState) -> sparkles::Result<()> {
     let cells = rows * width;
     let fixed = cells as u64 * ID_BYTES;
     let mut scratch = budget.reserve(fixed)?;
-    let columns: Vec<&[Id]> = table.columns().collect();
     let mut ids = Vec::with_capacity(cells);
     let mut distinct: Vec<Id> = Vec::new();
     let mut index: FxHashMap<Id, usize> = FxHashMap::default();
@@ -676,15 +692,17 @@ fn fill_solutions(st: &mut SolState) -> sparkles::Result<()> {
         if (row - st.row) % POLL_ROWS == POLL_ROWS - 1 {
             budget.check()?;
         }
-        for column in &columns {
+        // the table's columns are walked in place, with no list of them to admit
+        for column in table.columns() {
             let id = column[row];
             ids.push(id);
             if id.is_undef() {
                 continue;
             }
-            if index.len() == room && room < cells {
-                // Full: admit twice the room before the id may be new. The old tables
-                // stay allocated while each moves to its new one.
+            if index.len() == room && room < cells && !index.contains_key(&id) {
+                // Full and the id is new: admit twice the room before it is added. The
+                // old tables stay allocated while each moves to its new one, and the
+                // admission falls to the new tables as soon as both have moved.
                 room = (room * 2).max(MIN_DISTINCT).min(cells);
                 scratch.grow_to(
                     fixed
@@ -693,6 +711,12 @@ fn fill_solutions(st: &mut SolState) -> sparkles::Result<()> {
                 )?;
                 distinct.reserve_exact(room - distinct.len());
                 index.reserve(room - index.len());
+                let live = fixed + distinct_bytes(distinct.capacity(), index.capacity());
+                if live <= scratch.bytes() {
+                    scratch.release_to(live)?;
+                } else {
+                    scratch.grow_to(live)?;
+                }
             }
             index.entry(id).or_insert_with(|| {
                 distinct.push(id);
@@ -704,13 +728,20 @@ fn fill_solutions(st: &mut SolState) -> sparkles::Result<()> {
     drop(distinct);
     // keep the ids and the index, and admit the list of large terms before it is made
     let mut keep = fixed + buckets(index.capacity()) * SLOT_BYTES;
-    let count = (0..decoded.len())
-        .filter(|&at| {
-            decoded
-                .row(at)
-                .is_ok_and(|r| r.values()[0].as_ref().is_some_and(is_large))
-        })
-        .count();
+    let large_term = |at: usize| {
+        decoded
+            .row(at)
+            .ok()
+            .and_then(|r| r.values()[0].as_ref())
+            .filter(|t| is_large(t))
+    };
+    let count = if rowwise {
+        (0..decoded.len())
+            .filter(|&at| large_term(at).is_some())
+            .count()
+    } else {
+        0
+    };
     keep += count as u64 * LARGE_BYTES;
     if keep <= scratch.bytes() {
         scratch.release_to(keep)?;
@@ -720,9 +751,8 @@ fn fill_solutions(st: &mut SolState) -> sparkles::Result<()> {
     let mut large = Vec::with_capacity(count);
     if count > 0 {
         for at in 0..decoded.len() {
-            let row = decoded.row_handle(at)?;
-            if row.values()[0].as_ref().is_some_and(is_large) {
-                large.push((at, row.try_copy_in(&budget)?));
+            if let Some(t) = large_term(at) {
+                large.push((at, budget.copy_detached(t)?));
             }
         }
     }
@@ -733,6 +763,7 @@ fn fill_solutions(st: &mut SolState) -> sparkles::Result<()> {
         index,
         decoded,
         large,
+        rowwise,
         _scratch: scratch,
     });
     st.row = end;
@@ -743,55 +774,57 @@ fn fill_solutions(st: &mut SolState) -> sparkles::Result<()> {
 /// row of `QuerySolutions`, whose Python objects may be shared with other rows.
 enum Values {
     Terms(Vec<Option<Term>>),
-    Objects(Box<[Slot]>),
+    Objects {
+        /// the object of each small cell, and `None` for an unbound or large one, at one
+        /// pointer a cell
+        cells: Box<[Option<Py<PyAny>>]>,
+        /// the large cells, by column, made only for a row that has one
+        large: Option<Box<[LargeSlot]>>,
+    },
 }
 
-/// A cell of a row of `QuerySolutions`.
-enum Slot {
-    Unbound,
-    Object(Py<PyAny>),
-    /// a term too large for the cache, converted on its first read
-    Large(Mutex<LargeCell>),
+/// A cell of a row of `QuerySolutions` whose term is too large for the cache, converted
+/// on its first read.
+struct LargeSlot {
+    column: usize,
+    cell: Mutex<LargeCell>,
 }
 
 enum LargeCell {
     /// not read yet: a copy of the term that the rows of its batch share
-    Term(OwnedRow),
+    Term(DetachedTerm),
     /// read: its Python object, which replaced the copy
     Object(Py<PyAny>),
 }
 
-impl Slot {
-    fn is_bound(&self) -> bool {
-        !matches!(self, Slot::Unbound)
-    }
+fn large_slot(large: &Option<Box<[LargeSlot]>>, column: usize) -> Option<&LargeSlot> {
+    let large = large.as_deref()?;
+    large
+        .binary_search_by_key(&column, |slot| slot.column)
+        .ok()
+        .map(|i| &large[i])
+}
 
-    fn value<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let cell = match self {
-            Slot::Unbound => return Ok(None),
-            Slot::Object(ob) => return Ok(Some(ob.bind(py).clone())),
-            Slot::Large(cell) => cell,
-        };
+impl LargeSlot {
+    fn value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         // the lock is not held while the object is made, which can run Python code
-        let term = match &*cell.lock().unwrap() {
-            LargeCell::Object(ob) => return Ok(Some(ob.bind(py).clone())),
+        let term = match &*self.cell.lock().unwrap() {
+            LargeCell::Object(ob) => return Ok(ob.bind(py).clone()),
             LargeCell::Term(term) => term.clone(),
         };
-        let Some(t) = term.values()[0].as_ref() else {
-            return Ok(None);
-        };
-        let ob = term_to_py(py, t)?;
+        let ob = term_to_py(py, term.as_term())?;
         let replaced = {
-            let mut c = cell.lock().unwrap();
+            let mut c = self.cell.lock().unwrap();
             if let LargeCell::Object(first) = &*c {
                 // another thread read the cell first: its object is the cell's
-                return Ok(Some(first.bind(py).clone()));
+                return Ok(first.bind(py).clone());
             }
             std::mem::replace(&mut *c, LargeCell::Object(ob.clone().unbind()))
         };
         // the copy is released with the lock free
         drop(replaced);
-        Ok(Some(ob))
+        drop(term);
+        Ok(ob)
     }
 }
 
@@ -814,14 +847,16 @@ impl PyQuerySolution {
     fn width(&self) -> usize {
         match &self.values {
             Values::Terms(v) => v.len(),
-            Values::Objects(v) => v.len(),
+            Values::Objects { cells, .. } => cells.len(),
         }
     }
 
     fn is_bound(&self, i: usize) -> bool {
         match &self.values {
             Values::Terms(v) => v[i].is_some(),
-            Values::Objects(v) => v[i].is_bound(),
+            Values::Objects { cells, large } => {
+                cells[i].is_some() || large_slot(large, i).is_some()
+            }
         }
     }
 
@@ -855,7 +890,10 @@ impl PyQuerySolution {
     fn value<'py>(&self, py: Python<'py>, i: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
         match &self.values {
             Values::Terms(v) => v[i].as_ref().map(|t| term_to_py(py, t)).transpose(),
-            Values::Objects(v) => v[i].value(py),
+            Values::Objects { cells, large } => match &cells[i] {
+                Some(ob) => Ok(Some(ob.bind(py).clone())),
+                None => large_slot(large, i).map(|slot| slot.value(py)).transpose(),
+            },
         }
     }
 }
@@ -1112,4 +1150,110 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyUpdateStats>()?;
     m.add_class::<PyPatchStats>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkles::io::Source;
+    use sparkles::store::{Store, StoreOptions};
+
+    fn store(turtle: String) -> Store {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                turtle.into_bytes(),
+                oxrdfio::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        store
+    }
+
+    fn state(result: QueryResult) -> SolState {
+        SolState {
+            result: Some(result),
+            row: 0,
+            batch: None,
+            next: 0,
+            cache: Arc::new(TermCache(Mutex::new(CachedTerms::default()))),
+        }
+    }
+
+    const LARGE: usize = 200_000;
+
+    fn large_result() -> (std::sync::Weak<Snapshot>, QueryResult) {
+        let store = store(format!(
+            "<urn:a> <urn:p> \"{0}\" . <urn:b> <urn:p> \"{0}\" .",
+            "x".repeat(LARGE)
+        ));
+        let snap = store.snapshot();
+        let weak = Arc::downgrade(&snap);
+        let result = sparkles::sparql::query(
+            snap,
+            "SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY ?s",
+            &Default::default(),
+        )
+        .unwrap();
+        (weak, result)
+    }
+
+    /// A row kept with an unread large cell keeps its copy of the term and its charge,
+    /// but not the query's context, so the snapshot and the store it read go once the
+    /// result and the dataset do.
+    #[test]
+    fn an_unread_large_cell_keeps_no_snapshot() {
+        let (snap, result) = large_result();
+        let mut st = state(result);
+        fill_solutions(&mut st, true).unwrap();
+        let RowCells { decoded, cells } = st.pop().unwrap();
+        assert_eq!(st.batch.as_ref().unwrap().large.len(), 1);
+        // a solution drops the batch's decoded terms once its small cells are objects
+        drop(decoded);
+        drop(st);
+        assert!(
+            snap.upgrade().is_none(),
+            "the large cell keeps the snapshot"
+        );
+        let Cell::Large(term) = &cells[1] else {
+            panic!("the object is a large cell");
+        };
+        assert!(matches!(term.as_term(), Term::Literal(l) if l.value().len() == LARGE));
+    }
+
+    /// A batch read whole for `sparkles.rdflib` reads its terms where they were decoded
+    /// and copies none.
+    #[test]
+    fn a_batch_read_whole_copies_no_large_term() {
+        let (_, result) = large_result();
+        let mut st = state(result);
+        fill_solutions(&mut st, false).unwrap();
+        let rows = st.drain().unwrap();
+        assert!(rows.batch.large.is_empty());
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows.term(1, 1), Some(Term::Literal(l)) if l.value().len() == LARGE));
+    }
+
+    /// A page whose later rows repeat the ids of its first ones grows its distinct ids
+    /// only for new ones.
+    #[test]
+    fn repeated_ids_do_not_grow_the_distinct_ids() {
+        let turtle: String = (0..512)
+            .map(|i| format!("<urn:s{i:03}> <urn:p> \"v{i}\" .\n"))
+            .collect();
+        let store = store(turtle);
+        let result = sparkles::sparql::query(
+            store.snapshot(),
+            "SELECT ?o WHERE { VALUES ?k { 1 2 } ?s <urn:p> ?o } ORDER BY ?k ?s",
+            &Default::default(),
+        )
+        .unwrap();
+        let mut st = state(result);
+        fill_solutions(&mut st, true).unwrap();
+        let batch = st.batch.as_ref().unwrap();
+        assert_eq!(batch.rows, 1024);
+        assert_eq!(batch.index.len(), 512);
+        // room for 512 ids, not the 1,024 a growth at the first repeat would admit
+        assert!(batch.index.capacity() < 1024, "{}", batch.index.capacity());
+    }
 }

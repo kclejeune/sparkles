@@ -206,13 +206,20 @@ def test_solution_large_cells_convert_on_first_read() -> None:
     for i in range(1500):
         d.add(Quad(ex(f"s{i:04}"), ex("p"), large))
     it = d.query("SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o } ORDER BY ?s")
+    # Each live instance of a class holds a reference to its type, so the type's count
+    # of references counts the Literal objects alive.
+    gc.collect()
+    literals = sys.getrefcount(Literal)
     # only the subjects are read while iterating, and every row is kept
     rows = [sol for sol in it if sol["s"] is not None]
     del it
     gc.collect()
     assert len(rows) == 1500
+    # no unread large cell has become a Literal
+    assert sys.getrefcount(Literal) - literals < 10
     # a large cell read after the iterator is gone still converts, once per row
     first = rows[0]["o"]
+    assert sys.getrefcount(Literal) - literals < 11
     assert first == large
     assert rows[0]["o"] is first
     assert rows[0].get("o") is first
@@ -221,6 +228,9 @@ def test_solution_large_cells_convert_on_first_read() -> None:
     assert "o" in rows[1]
     assert rows[1].as_dict()["o"] == large
     assert tuple(rows[2])[1] == large
+    # reading every row's cell makes one Literal a row, which the count sees
+    assert all(row["o"] == large for row in rows)
+    assert sys.getrefcount(Literal) - literals >= 1500
 
 
 def test_wide_repeated_page_fits_a_small_budget() -> None:

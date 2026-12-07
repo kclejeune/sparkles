@@ -18,7 +18,7 @@ publish = false
 name = "_sparkles"
 crate-type = ["cdylib"]
 # Most tests are the pytest suite. The unit tests cover code that runs without Python,
-# and their binary links libpython.
+# and their binary links libpython. `mise run py:test` runs both.
 doctest = false
 
 [dependencies]

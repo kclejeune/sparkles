@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the Python extension (crates/sparkles-py) with cargo, assemble the `sparkles`
-# package in target/py, and run the pytest suite on it (`mise run py:test`).
+# package in target/py, and run the pytest suite on it (`mise run py:test`). The
+# binding's Rust unit tests run first, in a test binary that links libpython.
 #
 # The build shares the root target directory, so it reuses the workspace's compiled
 # dependencies. The tests run with the `python3` on PATH when it has the pinned versions
@@ -15,7 +16,7 @@
 #
 # Usage: scripts/py-test.sh [pytest args]
 # PY_PROFILE=release tests a release build. The pytest args apply to the full suite and
-# not to the stub test on the oldest Python.
+# not to the stub test on the oldest Python or the Rust unit tests.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -28,6 +29,13 @@ dir=debug
 # maturin sets this for its builds; with it, PyO3 links like an extension module
 PYO3_BUILD_EXTENSION_MODULE=1 cargo build --manifest-path "$crate/Cargo.toml" \
   --target-dir target --profile "$profile"
+
+status=0
+# The Rust unit tests cover code that runs without Python, such as the request thread's
+# answer to a panic. Without PYO3_BUILD_EXTENSION_MODULE, PyO3 links libpython, which the
+# test binary needs. A failure fails the run after the other suites.
+cargo test --manifest-path "$crate/Cargo.toml" --target-dir target --profile "$profile" \
+  --lib || status=$?
 
 lib="target/$dir/lib_sparkles.so"
 [ -e "$lib" ] || lib="target/$dir/lib_sparkles.dylib"
@@ -104,7 +112,6 @@ stubtest_oldest() {
 }
 
 # no bytecode or pytest cache in the source tree
-status=0
 SPARKLES_PY_TEST_DEPS=required PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/$out" "$python" -m pytest -p no:cacheprovider "$crate/tests" "$@" || status=$?
 stubtest_oldest || status=$?
 exit "$status"
