@@ -985,8 +985,28 @@ fn a_pass_retried_after_a_refused_publication_evaluates_the_query_again() {
         .unwrap();
         let d = DeltaSet::read(&store, c.applied, &Control::none());
         assert!(d.complete && d.added.is_empty() && d.removed.is_empty());
+        // a cancelled evaluation keeps the rebuild pending and the last version
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let res = c.advance(&d, &Control::with_cancel(cancel));
+        assert!(
+            matches!(res, Err(Error::Cancelled)),
+            "{:?}",
+            res.map(|_| ())
+        );
+        assert!(c.rebuild_pending && c.version_stale);
+        assert!(Arc::ptr_eq(&version(&c), &v0));
+        assert_eq!(c.applied, applied);
+        // the changes since the restored commit are still empty, and the retry
+        // evaluates the query again instead of skipping to an empty result
+        let d = DeltaSet::read(&store, c.applied, &Control::none());
+        assert!(d.complete && d.added.is_empty() && d.removed.is_empty());
         let advance = c.advance(&d, &Control::none()).unwrap();
-        assert!(matches!(advance, Advance::Reset(_)));
+        // compared with the last published version, which never held the refused row,
+        // the evaluation changes nothing
+        match advance {
+            Advance::Reset(diff) => assert!(diff.is_empty(), "{} spurious changes", diff.len()),
+            _ => panic!("the retry evaluates the query again"),
+        }
         assert!(!c.rebuild_pending && !c.version_stale);
         let v1 = version(&c);
         assert_eq!(v1.commit, store.snapshot().commit);
@@ -1060,6 +1080,49 @@ fn a_short_last_page_that_starts_alike_does_not_skip_the_pages_before_it() {
         ]
     );
     for p in 0..v0.table.pages().len() {
+        assert!(
+            v1.table
+                .pages()
+                .iter()
+                .any(|q| Arc::ptr_eq(&v0.table.pages()[p], q)),
+            "page {p} is reused"
+        );
+    }
+    assert_eq!(copied(&v0.table, &v1.table), 1);
+    check_fresh(&store, &c, text);
+}
+
+#[test]
+fn a_changed_first_row_keeps_the_pages_that_match_in_full() {
+    // pages 0, 2, 4 and 6 start with the value 0 and differ from their second row on
+    let pages = 8;
+    let rows = pages * VIEW_PAGE_ROWS;
+    let value = |i: usize| {
+        if i.is_multiple_of(2 * VIEW_PAGE_ROWS) {
+            0
+        } else {
+            i
+        }
+    };
+    let store = store_of((0..rows).map(|i| (format!("s{i:05}"), value(i))));
+    let text = "SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?s LIMIT 100000";
+    let mut c = circuit(&store, text, None);
+    assert!(c.ordered());
+    let v0 = version(&c);
+    assert_eq!(v0.table.pages().len(), pages);
+    // the first row of page 0 changes, so the rows after page 1 start like page 0
+    run(
+        &store,
+        &mut c,
+        &format!(
+            "DELETE DATA {{ <urn:s00000> <urn:p> \"0\"^^<{XSD_INT}> }} ; \
+             INSERT DATA {{ <urn:s00000> <urn:p> \"{rows}\"^^<{XSD_INT}> }}"
+        ),
+    )
+    .unwrap();
+    let v1 = version(&c);
+    assert_eq!(v1.table.len(), rows);
+    for p in 1..pages {
         assert!(
             v1.table
                 .pages()

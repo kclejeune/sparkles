@@ -1680,7 +1680,25 @@ impl Circuit {
         result
     }
 
+    /// Evaluate the query at `snap`. A failure leaves the state empty, and a circuit that
+    /// a failed pass left waiting for a rebuild still waits for one, so that the next
+    /// pass evaluates the query again instead of applying changes to the empty state.
     fn build_inner(
+        &mut self,
+        snap: Arc<Snapshot>,
+        control: &Control,
+        read_checks: Option<super::pass::BuildChecks<'_>>,
+    ) -> Result<()> {
+        let pending = self.rebuild_pending;
+        let result = self.build_state(snap, control, read_checks);
+        match &result {
+            Ok(()) => self.rebuild_pending = false,
+            Err(_) => self.rebuild_pending = pending,
+        }
+        result
+    }
+
+    fn build_state(
         &mut self,
         snap: Arc<Snapshot>,
         control: &Control,
@@ -1694,7 +1712,6 @@ impl Circuit {
         self.facts.clear();
         self.version = None;
         self.slots = None;
-        self.rebuild_pending = false;
         self.publication_installed();
         // the schema may have changed in changes no pass saw
         self.resolved = None;
@@ -1969,6 +1986,9 @@ impl Circuit {
             self.build_inner(snap, control, None)?;
             return Ok((Vec::new(), self.budget.scratch_lease()));
         }
+        if self.rebuild_pending {
+            return self.rebuild_against_published(snap, control);
+        }
         // the old result in the new id space, to compare with
         if let Some(prev) = self.snap.clone()
             && (prev.generation.uid != snap.generation.uid || !self.terms.is_empty())
@@ -2042,6 +2062,116 @@ impl Circuit {
             return Err(e);
         }
         Ok((diff, diff_lease))
+    }
+
+    /// Evaluate the query again after a failed pass, and compare the new result with the
+    /// last version a pass published. A failed pass leaves changes in the result that no
+    /// version holds, so the result cannot be compared with. The published version stays
+    /// with the circuit until the evaluation and the comparison succeed, so that a
+    /// failure, such as a cancelled evaluation, leaves the rebuild pending and readers on
+    /// the last version, and the next attempt compares with the same version.
+    fn rebuild_against_published(
+        &mut self,
+        snap: Arc<Snapshot>,
+        control: &Control,
+    ) -> Result<(Changes, super::budget::ScratchLease)> {
+        self.budget.set_local_limit(self.max_memory_bytes);
+        // the version's charge follows it out of the state while the evaluation runs
+        let held_bytes = if self.budget.backs_publication() && self.version_pool.is_some() {
+            0
+        } else {
+            self.version_bytes()
+        };
+        let mut held_lease = self.budget.move_state_to_scratch(held_bytes)?;
+        let applied = self.applied;
+        let published = self.version.take();
+        self.slots = None;
+        self.publication_installed();
+        if let Err(e) = self.build_inner(snap.clone(), control, None) {
+            self.restore_published(published, applied, &mut held_lease);
+            return Err(e);
+        }
+        let diff = self.minus_published(published.as_deref(), &snap);
+        match diff {
+            Ok(diff) => {
+                drop(published);
+                drop(held_lease);
+                Ok(diff)
+            }
+            Err(e) => {
+                self.restore_published(published, applied, &mut held_lease);
+                Err(e)
+            }
+        }
+    }
+
+    /// The new result minus the rows of `published`, whose ids are moved to the new id
+    /// space: its local ids, and after a new generation its store ids, go through their
+    /// terms.
+    fn minus_published(
+        &mut self,
+        published: Option<&ViewVersion>,
+        snap: &Arc<Snapshot>,
+    ) -> Result<(Changes, super::budget::ScratchLease)> {
+        use sparkles_core::id::Tag;
+        let width = self.root.schema.len();
+        let mut before_lease = self.budget.scratch_lease();
+        let mut before = ZSet::new();
+        if let Some(v) = published {
+            let same_generation = v.snap.generation.uid == snap.generation.uid;
+            for (idx, (r, w)) in v.table.iter().enumerate() {
+                let row: Row = r
+                    .iter()
+                    .map(|&i| match i.tag() {
+                        Tag::Local => v
+                            .terms
+                            .term(&v.snap, i)
+                            .map_or(Id::UNDEF, |t| self.terms.intern(snap, &t)),
+                        Tag::Vocab | Tag::Delta if !same_generation => v
+                            .terms
+                            .term(&v.snap, i)
+                            .map_or(Id::UNDEF, |t| self.terms.intern(snap, &t)),
+                        _ => i,
+                    })
+                    .collect();
+                let next_bytes =
+                    (before.len() as u64 + 1).saturating_mul(super::zset::row_bytes(width));
+                if next_bytes > before_lease.bytes() {
+                    before_lease.try_set(next_bytes)?;
+                }
+                before.add(row, w);
+                if idx % 1024 == 1023 {
+                    self.budget.try_set_state(self.accounted_bytes())?;
+                }
+            }
+        }
+        self.budget.try_set_state(self.accounted_bytes())?;
+        let mut diff_lease = self.budget.scratch_lease();
+        let diff = Self::minus_budgeted(&self.result, &before, width, &mut diff_lease)?;
+        drop(before);
+        drop(before_lease);
+        Ok((diff, diff_lease))
+    }
+
+    /// Put back the version that a rebuild after a failed pass compared with, when the
+    /// rebuild failed: readers keep reading it, the next pass evaluates the query again,
+    /// and the version it publishes is made from every row.
+    fn restore_published(
+        &mut self,
+        published: Option<Arc<ViewVersion>>,
+        applied: u64,
+        held_lease: &mut super::budget::ScratchLease,
+    ) {
+        self.applied = applied;
+        self.version = published;
+        self.slots = None;
+        self.version_stale = true;
+        self.rebuild_pending = true;
+        self.publication_installed();
+        // the version's charge returns to the state with it
+        let bytes = held_lease.bytes();
+        self.budget.handle().move_scratch_to_pass(held_lease, bytes);
+        self.budget.abort_pass(self.accounted_bytes());
     }
 
     fn minus_budgeted(

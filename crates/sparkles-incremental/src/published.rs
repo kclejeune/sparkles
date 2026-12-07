@@ -18,9 +18,11 @@
 //! next table is planned by reading the window in order against the current pages and
 //! reusing each page whose rows recur unchanged and in sequence, so a change in the middle
 //! of the window copies the pages around it and shares the pages before and after it.
-//! A page that matches past the next expected page is reused only once the next row
-//! starts none of the pages it would skip, so a repeated first row does not give up the
-//! unchanged pages between.
+//! A page that matches past the next expected page waits for the next row. When that row
+//! starts a page the match would skip, the skipped page is matched instead only once all
+//! of its rows recur, and otherwise the waiting page is reused and the rows read since
+//! are planned again after it. A repeated first row then neither gives up the unchanged
+//! pages between nor a page that matched in full.
 //! Pages of such a table hold up to [`VIEW_PAGE_ROWS`] rows each.
 //!
 //! Every plan computes the bytes it will allocate before it allocates them, so that the
@@ -550,15 +552,38 @@ pub(crate) struct OrderedPlanner<'t> {
     /// a matched page past `next_old` whose reuse waits for the next row, which may
     /// start one of the pages it would skip
     pending: Option<usize>,
+    /// a waiting page `j`, and a page `i` before it that it would skip whose first `k`
+    /// rows the latest rows repeat: `i` replaces `j` only once all its rows recur
+    contest: Option<Contest>,
+    /// rows to plan again, each the first rows of a current page that lost a contest,
+    /// latest on top
+    replay: Vec<Replay>,
+}
+
+#[derive(Clone, Copy)]
+struct Contest {
+    waiting: usize,
+    earlier: usize,
+    matched: usize,
+}
+
+/// Rows `next..end` of current page `page`, which go through the planner again.
+#[derive(Clone, Copy)]
+struct Replay {
+    page: usize,
+    next: usize,
+    end: usize,
 }
 
 /// The scratch bytes an ordered plan over a table of `pages` pages uses at most: the
 /// first-row map and chain while planning, and the reused pages and runs, of which there
 /// are at most one per current page and one between each two of them.
 pub(crate) fn ordered_plan_scratch(pages: usize) -> u64 {
+    // every lost contest advances `next_old`, so at most one replay per page is pending
     (table_bytes_for::<(u64, usize)>(table_capacity(pages))
         + pages * std::mem::size_of::<usize>()
-        + (2 * pages + 1) * std::mem::size_of::<OutPage>()) as u64
+        + (2 * pages + 1) * std::mem::size_of::<OutPage>()
+        + pages * std::mem::size_of::<Replay>()) as u64
 }
 
 impl<'t> OrderedPlanner<'t> {
@@ -581,6 +606,8 @@ impl<'t> OrderedPlanner<'t> {
             cand: None,
             next_old: 0,
             pending: None,
+            contest: None,
+            replay: Vec::new(),
         }
     }
 
@@ -589,16 +616,83 @@ impl<'t> OrderedPlanner<'t> {
     }
 
     pub(crate) fn push(&mut self, ids: &[Id], w: i64) {
+        loop {
+            self.drain_replay();
+            if self.step(ids, w) {
+                return;
+            }
+        }
+    }
+
+    /// Plan the rows of lost contests again, the latest first.
+    fn drain_replay(&mut self) {
+        let old = self.old;
+        while let Some(top) = self.replay.len().checked_sub(1) {
+            let Replay { page, next, end } = self.replay[top];
+            if next == end {
+                self.replay.pop();
+                continue;
+            }
+            self.replay[top].next += 1;
+            let (ids, w) = old.pages()[page].row(old.width, next);
+            if !self.step(ids, w) {
+                // a contest this row ended queued its rows above, which come first
+                self.replay[top].next -= 1;
+            }
+        }
+    }
+
+    /// Give the waiting page of a lost contest its place, and queue the rows the
+    /// contest read for planning after it.
+    fn lose_contest(&mut self, c: Contest) {
+        self.take_page(c.waiting);
+        if c.matched > 0 {
+            if self.replay.len() == self.replay.capacity() {
+                self.replay.reserve_exact(1);
+            }
+            self.replay.push(Replay {
+                page: c.earlier,
+                next: 0,
+                end: c.matched,
+            });
+        }
+    }
+
+    /// Plan one row, or return `false` when it ended a contest whose rows go first.
+    fn step(&mut self, ids: &[Id], w: i64) -> bool {
+        if let Some(c) = self.contest.take() {
+            let earlier = &self.old.pages()[c.earlier];
+            if earlier.row(self.old.width, c.matched) == (ids, w) {
+                if c.matched + 1 == earlier.len() {
+                    // the earlier page recurs in full, so the waiting page's rows are
+                    // copied
+                    self.fresh += self.page_len(c.waiting);
+                    self.reuse(c.earlier);
+                } else {
+                    self.contest = Some(Contest {
+                        matched: c.matched + 1,
+                        ..c
+                    });
+                }
+                return true;
+            }
+            self.lose_contest(c);
+            return false;
+        }
         if let Some(j) = self.pending.take() {
             // A page past `next_old` matched, which would give up the pages between. When
-            // the next row starts one of them that is at least as long, the match was
+            // the next row starts one of them that is at least as long, the match may be
             // ambiguous, such as a short last page that starts with a value the rows
-            // repeat, so its rows are copied and the earlier page is matched instead.
+            // repeat, so the earlier page is matched against the rows that follow and
+            // replaces the waiting page only if all its rows recur.
             match self.starting_page(ids, w) {
                 Some(i) if i < j && self.page_len(i) >= self.page_len(j) => {
-                    self.fresh += self.page_len(j);
-                    self.start(i);
-                    return;
+                    self.contest = Some(Contest {
+                        waiting: j,
+                        earlier: i,
+                        matched: 0,
+                    });
+                    return self.step(ids, w);
                 }
                 _ => self.take_page(j),
             }
@@ -610,15 +704,16 @@ impl<'t> OrderedPlanner<'t> {
                 } else {
                     self.cand = Some((j, k + 1));
                 }
-                return;
+                return true;
             }
             self.fresh += k;
         }
         if let Some(j) = self.starting_page(ids, w) {
             self.start(j);
-            return;
+            return true;
         }
         self.fresh += 1;
+        true
     }
 
     /// Begin matching page `j` at its first row, which the latest row repeats.
@@ -696,6 +791,11 @@ impl<'t> OrderedPlanner<'t> {
     }
 
     pub(crate) fn finish(mut self, old: &Arc<ViewTable>) -> OrderedPlan {
+        // the rows ended before the earlier page of a contest recurred in full
+        while let Some(c) = self.contest.take() {
+            self.lose_contest(c);
+            self.drain_replay();
+        }
         if let Some(j) = self.pending.take() {
             self.take_page(j);
         }
