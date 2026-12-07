@@ -639,7 +639,7 @@ fn search_with_admit_and_budget(
                         // row and scanning the exact base (or subject candidates).
                         info.reason = Some("the graph found fewer than k rows");
                         drop(inserted);
-                        deleted.materialize(0, check, admit)?;
+                        deleted.materialize(dimension_bytes(&ins_dims), check, admit)?;
                         let (ins, _, pend) = inserted_rows_charged(
                             snap,
                             q,
