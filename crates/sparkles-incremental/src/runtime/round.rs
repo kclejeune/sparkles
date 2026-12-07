@@ -938,10 +938,9 @@ impl Runtime {
                 };
                 // Decide every view of the cell before suspending any, in catalog order,
                 // and keep the others for a later entry of the same cell.
-                let (names, keep): (Vec<(String, u64)>, Vec<(String, u64)>) =
-                    std::mem::take(group)
-                        .into_iter()
-                        .partition(|(_, limit)| *bytes > *limit || pooled_over);
+                let (names, keep): (Vec<_>, Vec<_>) = std::mem::take(group)
+                    .into_iter()
+                    .partition(|(_, limit)| *bytes > *limit || pooled_over);
                 *group = keep;
                 for (n, _) in names {
                     let e = reg.views.get_mut(&n).expect("listed");

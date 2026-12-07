@@ -232,7 +232,8 @@ fn cgroup_memory_limit(
             .filter_map(|(root, mountpoint)| {
                 let root = root.trim_end_matches('/');
                 let below = cgroup.strip_prefix(root)?;
-                (below.is_empty() || below.starts_with('/')).then(|| (mountpoint, below.to_string()))
+                (below.is_empty() || below.starts_with('/'))
+                    .then(|| (mountpoint, below.to_string()))
             })
             .collect(),
     };
