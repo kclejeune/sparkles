@@ -20,7 +20,7 @@ flowchart LR
 | [Server and protocols](#server-and-protocols) | SPARQL, Graph Store, Fuseki admin routes, OpenAPI, GraphQL, stored queries, catalog, and linked data. |
 | [Access control and security](#access-control-and-security) | Authentication methods, OAuth for MCP, TLS, graph and triple protections, rate limits, and view preparation. |
 | [Configuration and usage](#configuration-and-usage) | Direct links to protocol, auth, GraphQL, stored query, and catalog guides. |
-| [Known gaps](#known-gaps) | Missing ARQ/Fuseki items, GraphQL and catalog limits, and single-node or encryption boundaries. |
+| [Known gaps](#known-gaps) | Missing ARQ/Fuseki items, GraphQL and catalog limits, and replication or encryption boundaries. |
 
 ## Server and protocols
 
@@ -141,7 +141,7 @@ Base-snapshot deduplication tables hold only non-owning weak references, separat
 
 Guard providers implement `GuardDecision::exempt_controlled` over a scoped `GuardSnapshot` so physical snapshots cannot escape preparation, defaulting to `Unsupported` rather than running legacy callbacks. The built-in GraphRAG disclosure guard reads compatible indexes in place or builds a temporary local index, charging only returned exemptions and skipping repeated `(graph, footprint)` rows.
 
-Arbitrary protection-pattern planning and unresolved providers nested inside triple rules or protection graph definitions remain outside the bounded helper, while static nested guards work. Evidence resolution uses controlled preparation, whereas guarded `Dataset` queries, C25 exact references, and U02 readers remain tracked under roadmap [item 395](../ROADMAP.md). Release diagnostics live in the [C29 Outcome](../specs/C29-bounded-view-preparation/SPEC.md#outcome).
+Arbitrary protection-pattern planning and unresolved providers nested inside triple rules or protection graph definitions remain outside the bounded helper, while static nested guards work. Evidence resolution and C25 exact references use controlled preparation, whereas guarded `Dataset` queries and U02 readers remain tracked under roadmap [item 395](../ROADMAP.md). Release diagnostics live in the [C29 Outcome](../specs/C29-bounded-view-preparation/SPEC.md#outcome).
 
 ## Configuration and usage
 
@@ -164,12 +164,12 @@ Each limit below cites the [central roadmap](../ROADMAP.md) item tracking it.
 | Missing ARQ extensions | `js:`, `afn:context`, `lfn:`, `JSON` query form, `EXISTS { … }` group element, multi-argument `AGG`, no-op `afn:print`/`afn:execTime`, and code-point `afn:collation` are unsupported. | [Item 69](../ROADMAP.md) |
 | Access control limits | Change feeds refuse callers with data-dependent triple protections. Protections hide triples rather than IRIs referenced inside visible triples. | [Item 75](../ROADMAP.md) |
 | GraphQL limits | GraphQL lacks mutations, subscriptions, persisted queries, `persistedOnly`, and a web UI page. Nested lists lack connections, nested `first` slices late, and blank-node parents expand into `UNION` branches. | [Item 37](../ROADMAP.md) |
-| Stored query limits | `sparkles queries` operates on a database directory only, the UI merges private and shared lists, and the JVM binding omits list parameters and stored updates. | [Item 1355](../ROADMAP.md) |
+| Stored query limits | `sparkles queries` operates on a database directory only, the UI merges private and shared lists, Python omits stored updates, and the JVM binding omits list parameters and stored updates. | [Item 1355](../ROADMAP.md) |
 | Resource catalog and mirrors | Content-addressed storage, mirrors, and update monitoring remain open. Catalog access stays restricted to server administrators, and Croissant export remains planned. | [Items 458, 526](../ROADMAP.md) |
 | Catalog licences and downloads | Licence gates for catalog search, OLS4 discovery, and offline repository copies remain open alongside interrupted-download resume and pruned-commit attribution. | [Items 1390, 1391, 1470, 1471](../ROADMAP.md) |
 | Git sync and gate suites | Git sync route ownership, storage roots, import memory, leases, and webhook limits remain open. Gate suites run SHACL, ShEx, diagnostics, and queries without lint or general merge proposals. | [Items 1138, 1139, 1600–1604](../ROADMAP.md) |
 | Hybrid-core scheduling | Performance-core pinning covers only Linux kernels exposing `/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus`, tuned on one Intel processor. Other hybrid CPUs and macOS are uncovered. | [Item 576](../ROADMAP.md) |
-| Single-node and live encryption | Sparkles runs on a single node on local disk without clustering or general read-write replicas. Live RDF files on local disk remain unencrypted. | [Items 65, 66](../ROADMAP.md) |
+| Replication and live encryption | Sparkles uses a single primary writer on local disk with single-dataset [asynchronous read replicas](../operations/README.md#replication) on `main`, without clustering, branch-family replication, synchronous quorum, or read-write replicas. Live RDF files on local disk remain unencrypted. | [Items 65, 66](../ROADMAP.md) |
 | Backup scope and key management | Backups run per dataset without whole-server capture, retained-history capture, KMS/Vault key management, or age-recipient repositories. Default runtime secrets use a generated data-directory key. | [Items 61, 65](../ROADMAP.md) |
 
 In-memory datasets cap retained catalog manifests at 128 entries and 16 MiB total, and GraphQL passes parent ids as terms rather than engine ids. An I/O failure while persisting a manifest requires reopening the dataset before further writes, and an unreadable retained manifest sidecar logs a warning and fails closed on unresolved visible data.
@@ -178,4 +178,4 @@ In-memory datasets cap retained catalog manifests at 128 entries and 16 MiB tota
 
 Core design specifications for this area are [C09](../specs/C09-dataset-access-control.md), [C12](../specs/C12-graph-access-control.md), [C12b](../specs/C12b-triple-access-control.md), [C29](../specs/C29-bounded-view-preparation/README.md), [C30](../specs/C30-resource-catalog/README.md), [C32](../specs/C32-linked-data-publishing/README.md), [G08](../specs/G08-fuseki-configuration.md), and [X03](../specs/X03-openapi-and-completions.md).
 
-The central [roadmap](../ROADMAP.md) owns priorities and dependencies, and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) cover items 37, 51, 61, 65, 66, 69, 75, 76, 395, 458, 526, and 576.
+The central [roadmap](../ROADMAP.md) owns priorities and dependencies, and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) cover items 37, 51, 61, 65, 66, 69, 75, 76, 395, 458, 526, 576, 1138, 1139, 1355, 1390, 1391, 1470, 1471, and 1600–1604.
