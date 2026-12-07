@@ -146,10 +146,16 @@
 	--nb-shadow-lg: 0 4px 12px oklch(0 0 0 / 0.08), 0 2px 4px oklch(0 0 0 / 0.04);
 }
 
-/* Wider content area on large displays (e.g. MacBook Pro 16″) */
+/* Wider content area on desktop displays so charts, diagrams and tables breathe. */
+@media (min-width: 1280px) {
+	:root {
+		--nb-content-max: 47rem;
+	}
+}
+
 @media (min-width: 1536px) {
 	:root {
-		--nb-content-max: 52rem;
+		--nb-content-max: 54rem;
 	}
 }
 

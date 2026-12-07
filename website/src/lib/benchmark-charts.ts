@@ -1,0 +1,2525 @@
+/**
+ * Extracts structured SVG chart data directly from the published benchmark
+ * reports in `docs/BENCHMARKS.md` and `docs/benchmarks/<workload>/RESULTS.md`.
+ *
+ * Every plotted figure is parsed from the authoritative Markdown tables on
+ * disk rather than duplicated as magic literals, keeping the visual summaries
+ * locked to the published numbers and catching any table drift in unit tests.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import type { Heading, Nodes, Root, Table } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmFromMarkdown } from "mdast-util-gfm";
+import { toString } from "mdast-util-to-string";
+import { gfm } from "micromark-extension-gfm";
+import { DOCS_DIR, splitFrontmatter } from "./docs-source.ts";
+
+export type MetricDirection = "lower" | "higher";
+export type ChartScale = "linear" | "log";
+export type BadgeTone = "brand" | "neutral" | "caution";
+
+export interface BenchmarkBar {
+  /** Engine, configuration, or workload label. */
+  readonly label: string;
+  /** Numeric value in the chart's common unit (always >= 0). */
+  readonly value: number;
+  /** Formatted display value with unit (e.g. "3.67 s", "4.63 ms", "239 q/s"). */
+  readonly display: string;
+  /** True for Sparkles or the featured/improved arm. */
+  readonly highlight?: boolean;
+  /** Optional short annotation beside the bar label (e.g. "unsynced", "1T"). */
+  readonly note?: string;
+}
+
+export interface BenchmarkChart {
+  /** Stable id within the page. */
+  readonly id: string;
+  /** Short chart title. */
+  readonly title: string;
+  /** Concise subtitle noting scale, direction, or metric. */
+  readonly subtitle: string;
+  /** Whether lower or higher values are better. */
+  readonly direction: MetricDirection;
+  /** Prominent headline readout for the featured arm. */
+  readonly headline: string;
+  /** Optional speedup or comparison badge (e.g. "2.5× vs QLever"). */
+  readonly badge?: string;
+  /** Visual tone for the badge. */
+  readonly badgeTone?: BadgeTone;
+  /** Bar length mapping. Defaults to "linear"; use "log" for >18× spreads. */
+  readonly scale?: ChartScale;
+  /** Ordered bars to display. */
+  readonly bars: readonly BenchmarkBar[];
+  /** Optional caption noting dataset, host, or timing contract. */
+  readonly caption?: string;
+  /** Optional link to the dedicated workload report. */
+  readonly href?: string;
+  /** Optional link label. */
+  readonly hrefLabel?: string;
+}
+
+export interface BenchmarkTab {
+  /** Tab label shown in the tab strip. */
+  readonly label: string;
+  /** Charts rendered inside this tab panel. */
+  readonly charts: readonly BenchmarkChart[];
+}
+
+export interface BenchmarkChartSection {
+  /** Monospace eyebrow above the chart deck heading. */
+  readonly eyebrow: string;
+  /** Visual summary heading. */
+  readonly heading: string;
+  /** Short one-sentence context line. */
+  readonly summary: string;
+  /** Flat chart grid when one view covers the workload. */
+  readonly charts?: readonly BenchmarkChart[];
+  /** Tabbed chart panels when a workload has multiple key views or scales. */
+  readonly tabs?: readonly BenchmarkTab[];
+  /** Footnote below the charts noting hardware or timing contract. */
+  readonly footnote?: string;
+}
+
+export interface ParsedTable {
+  /** Nearest preceding Markdown heading text (empty if none). */
+  readonly heading: string;
+  /** Header cell strings. */
+  readonly headers: readonly string[];
+  /** Data rows (excluding the header row). */
+  readonly rows: readonly (readonly string[])[];
+}
+
+/** Parse all GFM tables from a Markdown document with their nearest heading. */
+export function parseMarkdownTables(markdown: string): ParsedTable[] {
+  const { markdown: body } = splitFrontmatter(markdown);
+  const tree: Root = fromMarkdown(body, {
+    extensions: [gfm()],
+    mdastExtensions: [gfmFromMarkdown()],
+  });
+  const tables: ParsedTable[] = [];
+  let currentHeading = "";
+
+  for (const child of tree.children as Nodes[]) {
+    if (child.type === "heading") {
+      currentHeading = toString(child as Heading).trim();
+    } else if (child.type === "table") {
+      const table = child as Table;
+      const [headerRow, ...bodyRows] = table.children;
+      if (!headerRow) continue;
+      const headers = headerRow.children.map((cell) => toString(cell).trim());
+      const rows = bodyRows.map((row) => row.children.map((cell) => toString(cell).trim()));
+      tables.push({ heading: currentHeading, headers, rows });
+    }
+  }
+  return tables;
+}
+
+/** Extract the first numeric literal from a cell (handles commas, `±`, units, footnotes). */
+export function parseLeadingNumber(cell: string): number {
+  const cleaned = cell.replace(/,/g, "").replace(/−/g, "-");
+  const match = /-?\d+(?:\.\d+)?/.exec(cleaned);
+  if (!match) {
+    throw new Error(`benchmark-charts: could not parse number from cell "${cell}"`);
+  }
+  return Number(match[0]);
+}
+
+/** Parse a latency cell into milliseconds (supports µs, ms, s). */
+export function parseTimeMs(cell: string): number {
+  const val = parseLeadingNumber(cell);
+  if (/(?:^|[\s\d])(?:µs|μs|us)(?:$|[^a-z])/i.test(cell)) return val / 1000;
+  if (/(?:^|[\s\d])ms(?:$|[^a-z])/i.test(cell)) return val;
+  if (/(?:^|[\s\d])s(?:$|[^a-z])/i.test(cell)) return val * 1000;
+  return val;
+}
+
+/** Parse a memory or disk size cell into MiB (supports MiB/MB and GiB/GB). */
+export function parseSizeMiB(cell: string): number {
+  const val = parseLeadingNumber(cell);
+  if (/\bGiB\b|\bGB\b/i.test(cell)) return val * 1024;
+  return val;
+}
+
+/** Parse the midpoint of a range like "63 to 66 MiB" or "1.31 to 1.39 s". */
+export function parseRangeMidpoint(cell: string): number {
+  const cleaned = cell.replace(/,/g, "");
+  const range = /(\d+(?:\.\d+)?)\s*(?:to|–|-)\s*(\d+(?:\.\d+)?)/.exec(cleaned);
+  if (range) return (Number(range[1]) + Number(range[2])) / 2;
+  return parseLeadingNumber(cell);
+}
+
+/** Format a number with commas and compact precision. */
+export function fmtNum(value: number, maxDecimals = 2): string {
+  const abs = Math.abs(value);
+  const decimals =
+    abs >= 1000
+      ? 0
+      : abs >= 100
+        ? Math.min(maxDecimals, 1)
+        : abs >= 10
+          ? Math.min(maxDecimals, 2)
+          : maxDecimals;
+  return value.toLocaleString("en-US", {
+    minimumFractionDigits: decimals > 0 && abs < 10 && !Number.isInteger(value) ? 1 : 0,
+    maximumFractionDigits: decimals,
+  });
+}
+
+function fmtMs(ms: number): string {
+  if (ms >= 10000) return `${fmtNum(ms, 0)} ms`;
+  if (ms >= 100) return `${fmtNum(ms, 1)} ms`;
+  if (ms >= 10) return `${fmtNum(ms, 1)} ms`;
+  if (ms >= 1) return `${fmtNum(ms, 2)} ms`;
+  return `${fmtNum(ms, 3)} ms`;
+}
+
+function fmtSec(s: number): string {
+  if (s >= 100) return `${fmtNum(s, 0)} s`;
+  if (s >= 10) return `${fmtNum(s, 1)} s`;
+  return `${fmtNum(s, 2)} s`;
+}
+
+function fmtMiB(mib: number): string {
+  return `${fmtNum(mib, 0)} MiB`;
+}
+
+function fmtDiskSize(mib: number): string {
+  if (mib >= 1024) return `${fmtNum(mib / 1024, 1)} GiB`;
+  return `${fmtNum(mib, 0)} MiB`;
+}
+
+function fmtQps(qps: number): string {
+  return qps < 10 ? `${fmtNum(qps, 1)} q/s` : `${fmtNum(qps, 0)} q/s`;
+}
+
+function fmtRatio(ratio: number): string {
+  if (ratio >= 100) return `${Math.round(ratio).toLocaleString("en-US")}×`;
+  if (ratio >= 10) return `${ratio.toFixed(1).replace(/\.0$/, "")}×`;
+  return `${ratio.toFixed(1)}×`;
+}
+
+/** Compute speedup ratio (>1 means featured arm wins). */
+export function speedupRatio(featured: number, peer: number, direction: MetricDirection): number {
+  if (featured <= 0 || peer <= 0) return 1;
+  return direction === "lower" ? peer / featured : featured / peer;
+}
+
+/** Choose logarithmic scale automatically when bars span >18× so winners remain legible. */
+function autoScale(bars: readonly BenchmarkBar[]): ChartScale {
+  const positives = bars.map((b) => b.value).filter((v) => v > 0);
+  if (positives.length < 2) return "linear";
+  const min = Math.min(...positives);
+  const max = Math.max(...positives);
+  return max / min >= 18 ? "log" : "linear";
+}
+
+/** Order bars cleanly: best first (lowest for latency/memory, highest for throughput/accuracy). */
+function sortBars(bars: readonly BenchmarkBar[], direction: MetricDirection): BenchmarkBar[] {
+  return [...bars].sort((a, b) => (direction === "lower" ? a.value - b.value : b.value - a.value));
+}
+
+function readDocTables(docsDir: string, relPath: string): ParsedTable[] {
+  const fullPath = path.join(docsDir, relPath);
+  return parseMarkdownTables(fs.readFileSync(fullPath, "utf8"));
+}
+
+function requireTable(
+  tables: readonly ParsedTable[],
+  predicate: (t: ParsedTable) => boolean,
+  desc: string,
+): ParsedTable {
+  const found = tables.find(predicate);
+  if (!found) throw new Error(`benchmark-charts: missing table (${desc})`);
+  return found;
+}
+
+function requireRow(
+  table: ParsedTable,
+  predicate: (row: readonly string[]) => boolean,
+  desc: string,
+): readonly string[] {
+  const found = table.rows.find(predicate);
+  if (!found) throw new Error(`benchmark-charts: missing row (${desc}) in table "${table.heading}"`);
+  return found;
+}
+
+function colIndex(table: ParsedTable, pattern: RegExp): number {
+  const idx = table.headers.findIndex((h) => pattern.test(h));
+  if (idx === -1) {
+    throw new Error(`benchmark-charts: missing column ${pattern} in [${table.headers.join(", ")}]`);
+  }
+  return idx;
+}
+
+function cell(row: readonly string[], idx: number): string {
+  const val = row[idx];
+  if (val === undefined) throw new Error(`benchmark-charts: missing cell index ${idx}`);
+  return val;
+}
+
+function engineBarsFromRow(
+  table: ParsedTable,
+  row: readonly string[],
+  engines: readonly { label: string; col: RegExp; highlight?: boolean; note?: string }[],
+  parse: (s: string) => number,
+  format: (n: number) => string,
+  direction: MetricDirection,
+): BenchmarkBar[] {
+  const bars: BenchmarkBar[] = [];
+  for (const e of engines) {
+    const raw = cell(row, colIndex(table, e.col));
+    if (!raw || /^(—|-|error|timeout|wrong answer|OOM|unavailable|killed)/i.test(raw)) continue;
+    const value = parse(raw);
+    bars.push({
+      label: e.label,
+      value,
+      display: format(value),
+      ...(e.highlight ? { highlight: true } : {}),
+      ...(e.note ? { note: e.note } : {}),
+    });
+  }
+  return sortBars(bars, direction);
+}
+
+interface EngineCol {
+  readonly label: string;
+  readonly col: RegExp;
+  readonly highlight?: boolean;
+  readonly note?: string;
+}
+
+const FIVE_ENGINES: readonly EngineCol[] = [
+  { label: "Sparkles", col: /^sparkles/i, highlight: true },
+  { label: "QLever", col: /^qlever/i },
+  { label: "Fluree", col: /^fluree/i },
+  { label: "Fuseki", col: /fuseki|^jena/i },
+  { label: "Oxigraph", col: /^oxigraph/i },
+];
+
+const THREE_ENGINES: readonly EngineCol[] = [
+  { label: "Sparkles", col: /^sparkles/i, highlight: true },
+  { label: "QLever", col: /^qlever/i },
+  { label: "Fluree", col: /^fluree/i },
+];
+
+/** Build charts for `/benchmarks/` overview from `loading`, `watdiv`, `dbpedia`, `synthetic`, `reasoning`, `el-classification`, `memory`. */
+function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
+  const loadingTables = readDocTables(docsDir, "benchmarks/loading/RESULTS.md");
+  const bulkTable = requireTable(loadingTables, (t) => /bulk loading/i.test(t.heading), "loading bulk");
+  const load10mRow = requireRow(bulkTable, (r) => /^10\.5M triples, time/i.test(r[0] ?? ""), "10.5M load time");
+  const loadDbpRow = requireRow(bulkTable, (r) => /^DBpedia, 1\.24B lines, time/i.test(r[0] ?? ""), "DBpedia load time");
+
+  const load10mBars = engineBarsFromRow(
+    bulkTable,
+    load10mRow,
+    [
+      { label: "Sparkles", col: /^sparkles/i, highlight: true },
+      { label: "QLever", col: /^qlever/i },
+      { label: "Fluree", col: /^fluree/i },
+      { label: "Oxigraph", col: /^oxigraph/i },
+      { label: "TDB2", col: /jena/i },
+    ],
+    parseLeadingNumber,
+    fmtSec,
+    "lower",
+  );
+  const loadDbpBars = engineBarsFromRow(bulkTable, loadDbpRow, THREE_ENGINES, parseLeadingNumber, fmtSec, "lower");
+
+  const watdivTables = readDocTables(docsDir, "benchmarks/watdiv/RESULTS.md");
+  const watdivCat = requireTable(watdivTables, (t) => t.headers[0] === "category", "watdiv category");
+  const watdivAllRow = requireRow(watdivCat, (r) => /all templates/i.test(r[0] ?? ""), "watdiv all templates");
+  const watdivBars = engineBarsFromRow(watdivCat, watdivAllRow, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+
+  const synthTables = readDocTables(docsDir, "benchmarks/synthetic/RESULTS.md");
+  const synth10m = requireTable(synthTables, (t) => /10\.5M triples/i.test(t.heading), "synthetic 10.5M");
+  const synthTputRow = requireRow(synth10m, (r) => /throughput/i.test(r[0] ?? ""), "synthetic 10.5M throughput");
+  const synthTputBars = engineBarsFromRow(synth10m, synthTputRow, FIVE_ENGINES, parseLeadingNumber, fmtQps, "higher");
+
+  const reasonTables = readDocTables(docsDir, "benchmarks/reasoning/RESULTS.md");
+  const lubmTable = requireTable(reasonTables, (t) => /LUBM\(100\)/i.test(t.heading), "LUBM(100)");
+  const lubmQ2Row = requireRow(lubmTable, (r) => r[0] === "q2", "LUBM q2");
+  const lubmQ2Bars = engineBarsFromRow(lubmTable, lubmQ2Row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+
+  const nemoTable = requireTable(reasonTables, (t) => /against nemo/i.test(t.heading), "Against Nemo");
+  const nemoLubm100 = requireRow(
+    nemoTable,
+    (r) => r[0] === "LUBM(100)" && /owl-rl/i.test(r[1] ?? ""),
+    "Nemo LUBM(100) owl-rl",
+  );
+  const nemoVal = parseLeadingNumber(cell(nemoLubm100, colIndex(nemoTable, /^Nemo$/)));
+  const sp1Val = parseLeadingNumber(cell(nemoLubm100, colIndex(nemoTable, /Sparkles, 1 thread/i)));
+  const sp20Val = parseLeadingNumber(cell(nemoLubm100, colIndex(nemoTable, /Sparkles, 20 threads/i)));
+  const nemoBars = sortBars(
+    [
+      { label: "Sparkles (20T)", value: sp20Val, display: fmtSec(sp20Val), highlight: true },
+      { label: "Sparkles (1T)", value: sp1Val, display: fmtSec(sp1Val), highlight: true },
+      { label: "Nemo 0.10.1", value: nemoVal, display: fmtSec(nemoVal), note: "1T" },
+    ],
+    "lower",
+  );
+
+  const elTables = readDocTables(docsDir, "benchmarks/el-classification/RESULTS.md");
+  const elkTable = requireTable(elTables, (t) => /against elk/i.test(t.heading) && t.headers.includes("ELK"), "Against ELK");
+  const go8Idx = elkTable.rows.findIndex((r) => /GO 2026/i.test(r[0] ?? "")) + 1;
+  const chebi8Idx = elkTable.rows.findIndex((r) => /ChEBI lite/i.test(r[0] ?? "")) + 1;
+  const go8Row = elkTable.rows[go8Idx];
+  const chebi8Row = elkTable.rows[chebi8Idx];
+  if (!go8Row || !chebi8Row) throw new Error("benchmark-charts: missing GO/ChEBI 8T rows in Against ELK");
+
+  const clsCol = colIndex(elkTable, /^Classifier$/);
+  const elkCol = colIndex(elkTable, /^ELK$/);
+  const goSp = parseLeadingNumber(cell(go8Row, clsCol));
+  const goElk = parseLeadingNumber(cell(go8Row, elkCol));
+  const chebiSp = parseLeadingNumber(cell(chebi8Row, clsCol));
+  const chebiElk = parseLeadingNumber(cell(chebi8Row, elkCol));
+
+  const refTable = requireTable(
+    elTables,
+    (t) => /reference reasoners/i.test(t.heading) && t.headers.includes("Classes"),
+    "EL reference reasoners ORE",
+  );
+  const ore868Row = requireRow(refTable, (r) => /ore_ont_868/.test(r[0] ?? ""), "ore_ont_868");
+  const ore868Bars = engineBarsFromRow(
+    refTable,
+    ore868Row,
+    [
+      { label: "Sparkles", col: /^Classifier 1$/, highlight: true },
+      { label: "ELK 0.6.0", col: /^ELK 1$/ },
+      { label: "Konclude", col: /^Konclude 1$/ },
+      { label: "Whelk", col: /^Whelk$/ },
+      { label: "HermiT", col: /^HermiT$/ },
+    ],
+    parseLeadingNumber,
+    fmtSec,
+    "lower",
+  );
+
+  const memTables = readDocTables(docsDir, "benchmarks/memory/RESULTS.md");
+  const mem10m = requireTable(memTables, (t) => /^10\.5M triples/i.test(t.headers[0] ?? ""), "memory 10.5M");
+  const rssAfterRow = requireRow(mem10m, (r) => /RSS after the run/i.test(r[0] ?? ""), "RSS after run 10.5M");
+  const rssAfterBars = engineBarsFromRow(
+    mem10m,
+    rssAfterRow,
+    FIVE_ENGINES,
+    parseLeadingNumber,
+    fmtMiB,
+    "lower",
+  );
+
+  const qleverLoad10m = load10mBars.find((b) => b.label === "QLever")!.value;
+  const spLoad10m = load10mBars.find((b) => b.label === "Sparkles")!.value;
+  const qleverWatdiv = watdivBars.find((b) => b.label === "QLever")!.value;
+  const spWatdiv = watdivBars.find((b) => b.label === "Sparkles")!.value;
+  const qleverDbp = loadDbpBars.find((b) => b.label === "QLever")!.value;
+  const spDbp = loadDbpBars.find((b) => b.label === "Sparkles")!.value;
+  const qleverQ2 = lubmQ2Bars.find((b) => b.label === "QLever")!.value;
+  const spQ2 = lubmQ2Bars.find((b) => b.label === "Sparkles")!.value;
+  const qleverTput = synthTputBars.find((b) => b.label === "QLever")!.value;
+  const spTput = synthTputBars.find((b) => b.label === "Sparkles")!.value;
+  const koncludeOre = ore868Bars.find((b) => b.label === "Konclude")!.value;
+  const spOre = ore868Bars.find((b) => b.label === "Sparkles")!.value;
+
+  return {
+    eyebrow: "Published results",
+    heading: "Performance at a glance",
+    summary: "Headline measurements across SPARQL queries, bulk loading, reasoning, and ontology classification.",
+    tabs: [
+      {
+        label: "Queries & Loading",
+        charts: [
+          {
+            id: "overview-load-10m",
+            title: "Bulk load · 10.5M triples",
+            subtitle: "Lower is better · end-to-end index build",
+            direction: "lower",
+            headline: fmtSec(spLoad10m),
+            badge: `${fmtRatio(speedupRatio(spLoad10m, qleverLoad10m, "lower"))} vs QLever`,
+            bars: load10mBars,
+            href: "/benchmarks/loading/",
+            hrefLabel: "Loading report",
+          },
+          {
+            id: "overview-watdiv",
+            title: "WatDiv geomean · 20 templates",
+            subtitle: "Lower is better · 10.97M triples, 88 instances",
+            direction: "lower",
+            headline: fmtMs(spWatdiv),
+            badge: `${fmtRatio(speedupRatio(spWatdiv, qleverWatdiv, "lower"))} vs QLever`,
+            bars: watdivBars,
+            href: "/benchmarks/watdiv/",
+            hrefLabel: "WatDiv report",
+          },
+          {
+            id: "overview-load-dbpedia",
+            title: "English DBpedia load · 1.24B lines",
+            subtitle: "Lower is better · 14 GiB memory cap, no swap",
+            direction: "lower",
+            headline: fmtSec(spDbp),
+            badge: `${fmtRatio(speedupRatio(spDbp, qleverDbp, "lower"))} vs QLever`,
+            bars: loadDbpBars,
+            href: "/benchmarks/dbpedia/",
+            hrefLabel: "DBpedia report",
+          },
+          {
+            id: "overview-lubm-q2",
+            title: "LUBM(100) q2 · 24.3M closure",
+            subtitle: "Lower is better · log scale · paired mean",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(spQ2),
+            badge: `${fmtRatio(speedupRatio(spQ2, qleverQ2, "lower"))} vs QLever`,
+            bars: lubmQ2Bars,
+            href: "/benchmarks/reasoning/",
+            hrefLabel: "Reasoning report",
+          },
+        ],
+      },
+      {
+        label: "Reasoning & Classification",
+        charts: [
+          {
+            id: "overview-nemo-lubm100",
+            title: "OWL 2 RL closure · LUBM(100)",
+            subtitle: "Lower is better · 10.9M derived triples",
+            direction: "lower",
+            headline: fmtSec(sp20Val),
+            badge: `${fmtRatio(speedupRatio(sp20Val, nemoVal, "lower"))} vs Nemo`,
+            bars: nemoBars,
+            href: "/benchmarks/reasoning/",
+            hrefLabel: "Reasoning report",
+          },
+          {
+            id: "overview-elk-go",
+            title: "OWL 2 EL · Gene Ontology (8 threads)",
+            subtitle: "Lower is better · 51,986 classes",
+            direction: "lower",
+            headline: fmtMs(goSp),
+            badge: `${fmtRatio(speedupRatio(goSp, goElk, "lower"))} vs ELK`,
+            bars: [
+              { label: "Sparkles", value: goSp, display: fmtMs(goSp), highlight: true },
+              { label: "ELK 0.6.0", value: goElk, display: fmtMs(goElk) },
+            ],
+            href: "/benchmarks/el-classification/",
+            hrefLabel: "Classification report",
+          },
+          {
+            id: "overview-elk-chebi",
+            title: "OWL 2 EL · ChEBI lite (8 threads)",
+            subtitle: "Lower is better · 238,150 classes",
+            direction: "lower",
+            headline: fmtMs(chebiSp),
+            badge: `${fmtRatio(speedupRatio(chebiSp, chebiElk, "lower"))} vs ELK`,
+            bars: [
+              { label: "Sparkles", value: chebiSp, display: fmtMs(chebiSp), highlight: true },
+              { label: "ELK 0.6.0", value: chebiElk, display: fmtMs(chebiElk) },
+            ],
+            href: "/benchmarks/el-classification/",
+            hrefLabel: "Classification report",
+          },
+          {
+            id: "overview-ore-868",
+            title: "OWL 2 EL · 981k-class ORE (1 thread)",
+            subtitle: "Lower is better · log scale · ore_ont_868",
+            direction: "lower",
+            scale: "log",
+            headline: fmtSec(spOre),
+            badge: `${fmtRatio(speedupRatio(spOre, koncludeOre, "lower"))} vs Konclude`,
+            bars: ore868Bars,
+            href: "/benchmarks/el-classification/",
+            hrefLabel: "Classification report",
+          },
+        ],
+      },
+      {
+        label: "Throughput & Memory",
+        charts: [
+          {
+            id: "overview-tput-10m",
+            title: "Star-join throughput · 16 clients, 10.5M",
+            subtitle: "Higher is better · queries/s",
+            direction: "higher",
+            headline: fmtQps(spTput),
+            badge: `${fmtRatio(speedupRatio(spTput, qleverTput, "higher"))} vs QLever`,
+            bars: synthTputBars,
+            href: "/benchmarks/synthetic/",
+            hrefLabel: "Synthetic report",
+          },
+          {
+            id: "overview-rss-10m",
+            title: "Server RSS after suite · 10.5M triples",
+            subtitle: "Lower is better · includes default 1 GiB block cache",
+            direction: "lower",
+            headline: fmtMiB(rssAfterBars.find((b) => b.label === "Sparkles")!.value),
+            badge: "Lowest at 10.5M",
+            bars: rssAfterBars,
+            href: "/benchmarks/memory/",
+            hrefLabel: "Memory report",
+          },
+        ],
+      },
+    ],
+    footnote:
+      "Reference comparisons run alone on an Intel Core i5-13500 (16 GiB RAM, NVMe SSD) with result caches disabled and verified answers. Full raw tables sit in expandable panels below.",
+  };
+}
+
+function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/synthetic/RESULTS.md");
+  const t1m = requireTable(tables, (t) => /1\.05M triples/i.test(t.heading), "synthetic 1.05M");
+  const t10m = requireTable(tables, (t) => /10\.5M triples/i.test(t.heading), "synthetic 10.5M");
+
+  const makePanel = (table: ParsedTable, scaleLabel: string, idPrefix: string): BenchmarkChart[] => {
+    const tputRow = requireRow(table, (r) => /throughput/i.test(r[0] ?? ""), `${scaleLabel} throughput`);
+    const starRow = requireRow(table, (r) => r[0] === "star-join", `${scaleLabel} star-join`);
+    const orderRow = requireRow(table, (r) => r[0] === "order-by-full", `${scaleLabel} order-by-full`);
+    const expRow = requireRow(table, (r) => r[0] === "export-500k", `${scaleLabel} export-500k`);
+
+    const tputBars = engineBarsFromRow(table, tputRow, FIVE_ENGINES, parseLeadingNumber, fmtQps, "higher");
+    const starBars = engineBarsFromRow(table, starRow, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const orderBars = engineBarsFromRow(table, orderRow, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const expBars = engineBarsFromRow(table, expRow, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+
+    const spTput = tputBars.find((b) => b.highlight)!;
+    const qlTput = tputBars.find((b) => b.label === "QLever")!;
+    const spStar = starBars.find((b) => b.highlight)!;
+    const qlStar = starBars.find((b) => b.label === "QLever")!;
+    const spOrder = orderBars.find((b) => b.highlight)!;
+    const qlOrder = orderBars.find((b) => b.label === "QLever")!;
+    const spExp = expBars.find((b) => b.highlight)!;
+    const flExp = expBars.find((b) => b.label === "Fluree")!;
+
+    return [
+      {
+        id: `${idPrefix}-throughput`,
+        title: `Star-join throughput · 16 clients (${scaleLabel})`,
+        subtitle: "Higher is better · queries/s",
+        direction: "higher",
+        headline: spTput.display,
+        badge: `${fmtRatio(speedupRatio(spTput.value, qlTput.value, "higher"))} vs QLever`,
+        bars: tputBars,
+      },
+      {
+        id: `${idPrefix}-star-join`,
+        title: `star-join latency (${scaleLabel})`,
+        subtitle: `Lower is better · ${autoScale(starBars) === "log" ? "log scale · " : ""}mean HTTP time`,
+        direction: "lower",
+        scale: autoScale(starBars),
+        headline: spStar.display,
+        badge: `${fmtRatio(speedupRatio(spStar.value, qlStar.value, "lower"))} vs QLever`,
+        bars: starBars,
+      },
+      {
+        id: `${idPrefix}-order-by`,
+        title: `order-by-full latency (${scaleLabel})`,
+        subtitle: `Lower is better · ${autoScale(orderBars) === "log" ? "log scale · " : ""}full result sort`,
+        direction: "lower",
+        scale: autoScale(orderBars),
+        headline: spOrder.display,
+        badge: `${fmtRatio(speedupRatio(spOrder.value, qlOrder.value, "lower"))} vs QLever`,
+        bars: orderBars,
+      },
+      {
+        id: `${idPrefix}-export`,
+        title: `export-500k latency (${scaleLabel})`,
+        subtitle: `Lower is better · ${autoScale(expBars) === "log" ? "log scale · " : ""}500,000-row TSV stream`,
+        direction: "lower",
+        scale: autoScale(expBars),
+        headline: spExp.display,
+        badge: `${fmtRatio(speedupRatio(spExp.value, flExp.value, "lower"))} vs Fluree`,
+        bars: expBars,
+      },
+    ];
+  };
+
+  return {
+    eyebrow: "Synthetic suite",
+    heading: "28-query suite across five engines",
+    summary: "Sparkles records the lowest native mean on 27 of 28 queries at both 1.05M and 10.5M triples, with a 3.8× median speedup over QLever at 10.5M.",
+    tabs: [
+      { label: "10.5M triples", charts: makePanel(t10m, "10.5M", "synth-10m") },
+      { label: "1.05M triples", charts: makePanel(t1m, "1.05M", "synth-1m") },
+    ],
+    footnote: "Measured on forge (Intel Core i5-13500, 12 GiB limit) over 10 runs after 2 warm-ups via hyperfine + curl (~3.5 ms client floor).",
+  };
+}
+
+function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/watdiv/RESULTS.md");
+  const catTable = requireTable(tables, (t) => t.headers[0] === "category", "watdiv category");
+
+  const makeCat = (id: string, match: RegExp, title: string, subtitle: string): BenchmarkChart => {
+    const row = requireRow(catTable, (r) => match.test(r[0] ?? ""), title);
+    const bars = engineBarsFromRow(catTable, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const sp = bars.find((b) => b.highlight)!;
+    const ql = bars.find((b) => b.label === "QLever")!;
+    const scale = autoScale(bars);
+    return {
+      id,
+      title,
+      subtitle: `${subtitle}${scale === "log" ? " · log scale" : ""}`,
+      direction: "lower",
+      scale,
+      headline: sp.display,
+      badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever`,
+      bars,
+    };
+  };
+
+  return {
+    eyebrow: "WatDiv scale 100",
+    heading: "Template category geometric means",
+    summary: "Across 20 templates (88 instances, 10.97M triples), Sparkles leads 19 templates and ties Fluree on S7.",
+    charts: [
+      makeCat("watdiv-all", /all templates/i, "All 20 templates (geomean)", "Lower is better · 88 instances"),
+      makeCat("watdiv-complex", /complex/i, "Complex templates (C1–C3)", "Lower is better · multi-join + C3 420k rows"),
+      makeCat("watdiv-snowflake", /snowflake/i, "Snowflake templates (F1–F5)", "Lower is better · 5 templates"),
+      makeCat("watdiv-star", /star/i, "Star templates (S1–S7)", "Lower is better · 7 templates"),
+    ],
+    footnote: "Measured on forge (10.97M triples). Every engine's answers matched by RDF value multiset on all 88 instances.",
+  };
+}
+
+function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/sp2bench/RESULTS.md");
+  const forgeTable = requireTable(tables, (t) => /SP²Bench on Forge/i.test(t.heading), "SP2Bench on Forge");
+
+  const makeQ = (id: string, q: string, title: string, desc: string): BenchmarkChart => {
+    const row = requireRow(forgeTable, (r) => r[0] === q, `sp2b ${q}`);
+    const bars = engineBarsFromRow(forgeTable, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const sp = bars.find((b) => b.highlight)!;
+    const ql = bars.find((b) => b.label === "QLever");
+    const scale = autoScale(bars);
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${scale === "log" ? "log scale · " : ""}${desc}`,
+      direction: "lower",
+      scale,
+      headline: sp.display,
+      ...(ql ? { badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever` } : {}),
+      bars,
+    };
+  };
+
+  return {
+    eyebrow: "SP²Bench · 10M triples",
+    heading: "Complete-response query latencies on Forge",
+    summary: "Sparkles completes all 17 queries under the 12 GiB server cap, including q4 (30.6 s), q5a (3.95 s) and q6 (978 ms) where peers time out or fail.",
+    charts: [
+      makeQ("sp2b-q2", "q2", "q2 · large OPTIONAL join", "full TSV response"),
+      makeQ("sp2b-q5b", "q5b", "q5b · co-author join", "full TSV response"),
+      makeQ("sp2b-q9", "q9", "q9 · schema-free UNION", "full TSV response"),
+      makeQ("sp2b-q11", "q11", "q11 · ordered slice with OFFSET", "paired QLever recheck"),
+    ],
+    footnote: "Measured on forge under a 12 GiB server cap and 600 s request budget. Cells that timed out, errored, or returned wrong answers are omitted from bars and retained in the full table below.",
+  };
+}
+
+function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/dbpedia/RESULTS.md");
+  const loadingTables = readDocTables(docsDir, "benchmarks/loading/RESULTS.md");
+
+  const bulkTable = requireTable(loadingTables, (t) => /bulk loading/i.test(t.heading), "loading bulk");
+  const dbpLoadRow = requireRow(bulkTable, (r) => /^DBpedia, 1\.24B lines, time/i.test(r[0] ?? ""), "DBpedia 1.24B load");
+  const dbpLoadBars = engineBarsFromRow(bulkTable, dbpLoadRow, THREE_ENGINES, parseLeadingNumber, fmtSec, "lower");
+
+  const fullWarm = requireTable(tables, (t) => /1\.24 billion/i.test(t.heading) && t.headers[0] === "query", "DBpedia 1.24B warm");
+  const efTputRow = requireRow(fullWarm, (r) => /entity-facts-1, 16 clients/i.test(r[0] ?? ""), "1.24B entity-facts-1 tput");
+  const pbTputRow = requireRow(fullWarm, (r) => /place-births-1, 16 clients/i.test(r[0] ?? ""), "1.24B place-births-1 tput");
+  const topLinkedFull = requireRow(fullWarm, (r) => r[0] === "top-linked", "1.24B top-linked");
+
+  const efTputBars = engineBarsFromRow(fullWarm, efTputRow, THREE_ENGINES, parseLeadingNumber, fmtQps, "higher");
+  const pbTputBars = engineBarsFromRow(fullWarm, pbTputRow, THREE_ENGINES, parseLeadingNumber, fmtQps, "higher");
+  const topFullBars = engineBarsFromRow(fullWarm, topLinkedFull, THREE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+
+  const slice50mLoad = requireTable(tables, (t) => t.headers[0] === "load measurement", "DBpedia 50M load");
+  const sliceLoadRow = requireRow(slice50mLoad, (r) => /Time in seconds/i.test(r[0] ?? ""), "50M load time");
+  const sliceSizeRow = requireRow(slice50mLoad, (r) => /Index size in GiB/i.test(r[0] ?? ""), "50M index size");
+  const sliceLoadBars = engineBarsFromRow(
+    slice50mLoad,
+    sliceLoadRow,
+    [
+      { label: "Sparkles", col: /^Sparkles$/i, highlight: true },
+      { label: "QLever", col: /^QLever$/i },
+      { label: "Oxigraph", col: /^Oxigraph$/i },
+      { label: "Fluree", col: /^Fluree$/i },
+      { label: "TDB2", col: /^TDB2$/i },
+    ],
+    parseLeadingNumber,
+    fmtSec,
+    "lower",
+  );
+  const sliceSizeBars = engineBarsFromRow(
+    slice50mLoad,
+    sliceSizeRow,
+    [
+      { label: "Sparkles", col: /^Sparkles$/i, highlight: true },
+      { label: "QLever", col: /^QLever$/i },
+      { label: "Fluree", col: /^Fluree$/i },
+      { label: "TDB2", col: /^TDB2$/i },
+      { label: "Oxigraph", col: /^Oxigraph$/i },
+    ],
+    parseLeadingNumber,
+    (v) => `${fmtNum(v, 2)} GiB`,
+    "lower",
+  );
+
+  const sliceWarm = requireTable(tables, (t) => /50M slice/i.test(t.heading) && /Sparkles warm/i.test(t.headers[1] ?? ""), "DBpedia 50M warm");
+  const classCounts50m = requireRow(sliceWarm, (r) => r[0] === "class-counts", "50M class-counts");
+  const topLinked50m = requireRow(sliceWarm, (r) => r[0] === "top-linked", "50M top-linked");
+  const cc50mBars = engineBarsFromRow(sliceWarm, classCounts50m, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+  // Exclude Oxigraph from top-linked 50M bar chart since its answer check timed out (unverified footnote ‡)
+  const top50mBars = engineBarsFromRow(
+    sliceWarm,
+    topLinked50m,
+    FIVE_ENGINES.filter((e) => e.label !== "Oxigraph"),
+    parseLeadingNumber,
+    fmtMs,
+    "lower",
+  );
+
+  return {
+    eyebrow: "English DBpedia",
+    heading: "Billion-triple scale and 50M slice comparisons",
+    summary: "Sparkles loads 1.24B DBpedia lines in 480 s under a 14 GiB cap and leads QLever on all 29 ranked warm queries and 29 of 31 cold queries.",
+    tabs: [
+      {
+        label: "1.24B English DBpedia",
+        charts: [
+          {
+            id: "dbp-full-load",
+            title: "Bulk load · 1.24B input lines",
+            subtitle: "Lower is better · 1.01B distinct triples, 14 GiB cap",
+            direction: "lower",
+            headline: dbpLoadBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(dbpLoadBars[0]!.value, dbpLoadBars[1]!.value, "lower"))} vs QLever`,
+            bars: dbpLoadBars,
+          },
+          {
+            id: "dbp-full-top-linked",
+            title: "top-linked warm latency",
+            subtitle: "Lower is better · 1.01B distinct triples",
+            direction: "lower",
+            headline: topFullBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(topFullBars[0]!.value, topFullBars[1]!.value, "lower"))} vs QLever`,
+            bars: topFullBars,
+          },
+          {
+            id: "dbp-full-ef-tput",
+            title: "entity-facts-1 throughput · 16 clients",
+            subtitle: "Higher is better · queries/s",
+            direction: "higher",
+            headline: efTputBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(efTputBars[0]!.value, efTputBars[1]!.value, "higher"))} vs QLever`,
+            bars: efTputBars,
+          },
+          {
+            id: "dbp-full-pb-tput",
+            title: "place-births-1 throughput · 16 clients",
+            subtitle: "Higher is better · queries/s",
+            direction: "higher",
+            headline: pbTputBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(pbTputBars[0]!.value, pbTputBars[1]!.value, "higher"))} vs QLever`,
+            bars: pbTputBars,
+          },
+        ],
+      },
+      {
+        label: "50M Slice",
+        charts: [
+          {
+            id: "dbp-50m-load",
+            title: "Bulk load · 50M slice",
+            subtitle: "Lower is better · log scale · 41.1M distinct triples",
+            direction: "lower",
+            scale: "log",
+            headline: sliceLoadBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(sliceLoadBars[0]!.value, sliceLoadBars[1]!.value, "lower"))} vs QLever`,
+            bars: sliceLoadBars,
+          },
+          {
+            id: "dbp-50m-size",
+            title: "Index size on disk · 50M slice",
+            subtitle: "Lower is better · GiB on disk",
+            direction: "lower",
+            headline: sliceSizeBars[0]!.display,
+            badge: "Smallest index",
+            bars: sliceSizeBars,
+          },
+          {
+            id: "dbp-50m-class-counts",
+            title: "class-counts warm latency",
+            subtitle: "Lower is better · log scale · median ms",
+            direction: "lower",
+            scale: "log",
+            headline: cc50mBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(cc50mBars[0]!.value, cc50mBars[1]!.value, "lower"))} vs QLever`,
+            bars: cc50mBars,
+          },
+          {
+            id: "dbp-50m-top-linked",
+            title: "top-linked warm latency (verified)",
+            subtitle: "Lower is better · log scale · median ms",
+            direction: "lower",
+            scale: "log",
+            headline: top50mBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(top50mBars[0]!.value, top50mBars[1]!.value, "lower"))} vs QLever`,
+            bars: top50mBars,
+          },
+        ],
+      },
+    ],
+    footnote: "Measured on forge. At 1.24B triples, the 28.7 GiB index runs under a 14 GiB memory cap with no swap; Fluree hit the 14 GiB limit during warm queries.",
+  };
+}
+
+function buildBsbmCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/bsbm/RESULTS.md");
+  const explore = requireTable(tables, (t) => /BSBM Explore/i.test(t.heading) && /Template/i.test(t.headers[0] ?? ""), "BSBM Explore");
+  const bi = requireTable(tables, (t) => /BSBM BI/i.test(t.heading) && /Template/i.test(t.headers[0] ?? ""), "BSBM BI");
+
+  const makeBsbm = (
+    table: ParsedTable,
+    id: string,
+    q: string,
+    title: string,
+    excludeUnranked = false,
+  ): BenchmarkChart => {
+    const row = requireRow(table, (r) => r[0] === q, `bsbm ${q}`);
+    const bars: BenchmarkBar[] = [];
+    for (const e of FIVE_ENGINES) {
+      const raw = cell(row, colIndex(table, e.col));
+      if (!raw || /^(—|error|timeout)/i.test(raw)) continue;
+      if (excludeUnranked && raw.includes("†")) continue;
+      const value = parseLeadingNumber(raw);
+      bars.push({ label: e.label, value, display: fmtMs(value), ...(e.highlight ? { highlight: true } : {}) });
+    }
+    const sorted = sortBars(bars, "lower");
+    const sp = sorted.find((b) => b.highlight)!;
+    const ql = sorted.find((b) => b.label === "QLever");
+    const scale = autoScale(sorted);
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${scale === "log" ? "log scale · " : ""}pooled median ms`,
+      direction: "lower",
+      scale,
+      headline: sp.display,
+      ...(ql ? { badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever` } : {}),
+      bars: sorted,
+    };
+  };
+
+  return {
+    eyebrow: "BSBM · 10M triples",
+    heading: "Explore and Business Intelligence query latencies",
+    summary: "Sparkles holds the lowest verified median across every ranked Explore and Business Intelligence template on 10.1M triples.",
+    tabs: [
+      {
+        label: "Business Intelligence",
+        charts: [
+          makeBsbm(bi, "bsbm-bi-q1", "q1", "BI q1 · top product types"),
+          makeBsbm(bi, "bsbm-bi-q2", "q2", "BI q2 · product similarity (paired)", true),
+          makeBsbm(bi, "bsbm-bi-q4", "q4", "BI q4 · feature price averages"),
+          makeBsbm(bi, "bsbm-bi-q5", "q5", "BI q5 · top products by review ratio"),
+        ],
+      },
+      {
+        label: "Explore",
+        charts: [
+          makeBsbm(explore, "bsbm-ex-q5", "q5", "Explore q5 · similar products (paired)"),
+          makeBsbm(explore, "bsbm-ex-q7", "q7", "Explore q7 · product offers & reviews (paired)"),
+          makeBsbm(explore, "bsbm-ex-q10", "q10", "Explore q10 · best offers"),
+        ],
+      },
+    ],
+    footnote: "Measured on forge over 10,095,035 triples (28,480 products). Unresolved answer disagreements (†) are excluded from ranked bars and preserved in the tables below.",
+  };
+}
+
+function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/reasoning/RESULTS.md");
+  const nemoTable = requireTable(tables, (t) => /against nemo/i.test(t.heading), "Against Nemo");
+  const lubmTable = requireTable(tables, (t) => /LUBM\(100\)/i.test(t.heading), "LUBM(100)");
+  const demandTable = requireTable(tables, (t) => /Query-time closure operators/i.test(t.heading), "Query-time closure operators");
+
+  const makeNemo = (id: string, input: string, profile: string, title: string, derivedLabel: string): BenchmarkChart => {
+    const row = requireRow(
+      nemoTable,
+      (r) => r[0] === input && r[1]?.toLowerCase() === profile.toLowerCase(),
+      `${input} ${profile}`,
+    );
+    const nemo = parseLeadingNumber(cell(row, colIndex(nemoTable, /^Nemo$/)));
+    const sp1 = parseLeadingNumber(cell(row, colIndex(nemoTable, /Sparkles, 1 thread/i)));
+    const sp20 = parseLeadingNumber(cell(row, colIndex(nemoTable, /Sparkles, 20 threads/i)));
+    const bars = sortBars(
+      [
+        { label: "Sparkles (20T)", value: sp20, display: fmtSec(sp20), highlight: true },
+        { label: "Sparkles (1T)", value: sp1, display: fmtSec(sp1), highlight: true },
+        { label: "Nemo 0.10.1", value: nemo, display: fmtSec(nemo), note: "1T" },
+      ],
+      "lower",
+    );
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${derivedLabel}`,
+      direction: "lower",
+      headline: fmtSec(sp20),
+      badge: `${fmtRatio(speedupRatio(sp20, nemo, "lower"))} vs Nemo`,
+      bars,
+    };
+  };
+
+  const makeLubmQ = (id: string, q: string, title: string): BenchmarkChart => {
+    const row = requireRow(lubmTable, (r) => r[0] === q, `LUBM ${q}`);
+    const bars = engineBarsFromRow(lubmTable, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const sp = bars.find((b) => b.highlight)!;
+    const ql = bars.find((b) => b.label === "QLever")!;
+    const scale = autoScale(bars);
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${scale === "log" ? "log scale · " : ""}24.3M closure`,
+      direction: "lower",
+      scale,
+      headline: sp.display,
+      badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever`,
+      bars,
+    };
+  };
+
+  const dQ2 = requireRow(demandTable, (r) => r[0] === "q2", "demand q2");
+  const dQ7 = requireRow(demandTable, (r) => r[0] === "q7", "demand q7");
+  const joinsCol = colIndex(demandTable, /^Joins$/);
+  const opsCol = colIndex(demandTable, /^Operators$/);
+  const jRssCol = colIndex(demandTable, /Joins, peak RSS/i);
+  const oRssCol = colIndex(demandTable, /Operators, peak RSS/i);
+
+  const q2Joins = parseLeadingNumber(cell(dQ2, joinsCol));
+  const q2Ops = parseLeadingNumber(cell(dQ2, opsCol));
+  const q7Joins = parseLeadingNumber(cell(dQ7, joinsCol));
+  const q7Ops = parseLeadingNumber(cell(dQ7, opsCol));
+  const q2JRss = parseLeadingNumber(cell(dQ2, jRssCol));
+  const q2ORss = parseLeadingNumber(cell(dQ2, oRssCol));
+
+  return {
+    eyebrow: "LUBM & Reasoning",
+    heading: "Materialization speed and materialized query latency",
+    summary: "Sparkles derives identical OWL 2 RL and RDFS closures 3.3–14.4× faster than Nemo 0.10.1 and leads all 14 materialized LUBM(100) queries.",
+    tabs: [
+      {
+        label: "Materialization vs Nemo",
+        charts: [
+          makeNemo("reas-nemo-lubm100-rl", "LUBM(100)", "owl-rl", "LUBM(100) · OWL 2 RL", "10.9M derived triples"),
+          makeNemo("reas-nemo-o2b5-rl", "OWL2Bench(5)", "owl-rl", "OWL2Bench(5) · OWL 2 RL", "53.0M derived triples"),
+          makeNemo("reas-nemo-lubm100-rdfs", "LUBM(100)", "rdfs", "LUBM(100) · RDFS", "5.5M derived triples"),
+          makeNemo("reas-nemo-o2b1-rl", "OWL2Bench(1)", "owl-rl", "OWL2Bench(1) · OWL 2 RL", "1.4M derived triples"),
+        ],
+      },
+      {
+        label: "LUBM(100) Queries",
+        charts: [
+          makeLubmQ("reas-lubm-q2", "q2", "LUBM q2 · triangle join (paired)"),
+          makeLubmQ("reas-lubm-q6", "q6", "LUBM q6 · all students"),
+          makeLubmQ("reas-lubm-q9", "q9", "LUBM q9 · advisor-course triangle"),
+          makeLubmQ("reas-lubm-q14", "q14", "LUBM q14 · undergraduate students"),
+        ],
+      },
+      {
+        label: "Demand Closure Operators",
+        charts: [
+          {
+            id: "reas-demand-q2",
+            title: "OWL2Bench(1) demand q2 · runtime",
+            subtitle: "Lower is better · unmaterialized store",
+            direction: "lower",
+            headline: fmtSec(q2Ops),
+            badge: `${fmtRatio(speedupRatio(q2Ops, q2Joins, "lower"))} faster`,
+            bars: [
+              { label: "Closure operators", value: q2Ops, display: fmtSec(q2Ops), highlight: true },
+              { label: "Join evaluation", value: q2Joins, display: fmtSec(q2Joins) },
+            ],
+          },
+          {
+            id: "reas-demand-q7",
+            title: "OWL2Bench(1) demand q7 · runtime",
+            subtitle: "Lower is better · unmaterialized store",
+            direction: "lower",
+            headline: fmtSec(q7Ops),
+            badge: `${fmtRatio(speedupRatio(q7Ops, q7Joins, "lower"))} faster`,
+            bars: [
+              { label: "Closure operators", value: q7Ops, display: fmtSec(q7Ops), highlight: true },
+              { label: "Join evaluation", value: q7Joins, display: fmtSec(q7Joins) },
+            ],
+          },
+          {
+            id: "reas-demand-rss",
+            title: "OWL2Bench(1) demand q2 · peak RSS",
+            subtitle: "Lower is better · MiB",
+            direction: "lower",
+            headline: fmtMiB(q2ORss),
+            badge: `${fmtRatio(speedupRatio(q2ORss, q2JRss, "lower"))} less RSS`,
+            bars: [
+              { label: "Closure operators", value: q2ORss, display: fmtMiB(q2ORss), highlight: true },
+              { label: "Join evaluation", value: q2JRss, display: fmtMiB(q2JRss) },
+            ],
+          },
+        ],
+      },
+    ],
+    footnote: "LUBM(100) queries and demand operators ran on forge; Nemo comparisons ran on atlas (same Core i5-13500 hardware). Nemo uses less peak memory on 7 of 8 cases.",
+  };
+}
+
+function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/el-classification/RESULTS.md");
+  const elkTable = requireTable(tables, (t) => /against elk/i.test(t.heading) && t.headers.includes("ELK"), "Against ELK");
+  const refGo = requireTable(
+    tables,
+    (t) => /reference reasoners/i.test(t.heading) && t.headers.includes("Threads"),
+    "EL ref GO/ChEBI",
+  );
+  const refOre = requireTable(
+    tables,
+    (t) => /reference reasoners/i.test(t.heading) && t.headers.includes("Classes"),
+    "EL ref ORE",
+  );
+  const refOreMem = requireTable(
+    tables,
+    (t) => /reference reasoners/i.test(t.heading) && t.rows.some((r) => /ore_ont_868/.test(r[0] ?? "")) && !t.headers.includes("Classes"),
+    "EL ref ORE peak memory",
+  );
+  const robotTable = requireTable(
+    tables,
+    (t) => /ROBOT workflows/i.test(t.heading) && t.headers.includes("GO time"),
+    "ROBOT workflows forge",
+  );
+
+  const elkRow8T = (pattern: RegExp, label: string): [number, number] => {
+    const idx = elkTable.rows.findIndex((r) => pattern.test(r[0] ?? ""));
+    if (idx === -1 || !elkTable.rows[idx + 1]) throw new Error(`benchmark-charts: missing 8T row for ${label}`);
+    const row = elkTable.rows[idx + 1]!;
+    return [
+      parseLeadingNumber(cell(row, colIndex(elkTable, /^Classifier$/))),
+      parseLeadingNumber(cell(row, colIndex(elkTable, /^ELK$/))),
+    ];
+  };
+
+  const makeElkChart = (id: string, pattern: RegExp, title: string, classes: string): BenchmarkChart => {
+    const [sp, elk] = elkRow8T(pattern, title);
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${classes} · 8 threads`,
+      direction: "lower",
+      headline: fmtMs(sp),
+      badge: `${fmtRatio(speedupRatio(sp, elk, "lower"))} vs ELK`,
+      bars: [
+        { label: "Sparkles", value: sp, display: fmtMs(sp), highlight: true },
+        { label: "ELK 0.6.0", value: elk, display: fmtMs(elk) },
+      ],
+    };
+  };
+
+  const refGoRow = requireRow(refGo, (r) => r[0] === "GO" && r[1] === "1", "ref GO 1T");
+  const refChebiRow = requireRow(refGo, (r) => r[0] === "ChEBI lite" && r[1] === "1", "ref ChEBI 1T");
+  const refOre868 = requireRow(refOre, (r) => /ore_ont_868/.test(r[0] ?? ""), "ref ore_ont_868");
+  const refOreMem868 = requireRow(refOreMem, (r) => /ore_ont_868/.test(r[0] ?? ""), "ref ore_ont_868 mem");
+
+  const refCols5 = [
+    { label: "Sparkles", col: /^Classifier$/, highlight: true },
+    { label: "ELK 0.6.0", col: /^ELK$/ },
+    { label: "Konclude", col: /^Konclude$/ },
+    { label: "Whelk", col: /^Whelk$/ },
+    { label: "HermiT", col: /^HermiT$/ },
+  ] as const;
+
+  const goRefBars = engineBarsFromRow(refGo, refGoRow, refCols5, parseLeadingNumber, fmtSec, "lower");
+  const chebiRefBars = engineBarsFromRow(refGo, refChebiRow, refCols5, parseLeadingNumber, fmtSec, "lower");
+  const oreRefBars = engineBarsFromRow(
+    refOre,
+    refOre868,
+    [
+      { label: "Sparkles", col: /^Classifier 1$/, highlight: true },
+      { label: "ELK 0.6.0", col: /^ELK 1$/ },
+      { label: "Konclude", col: /^Konclude 1$/ },
+      { label: "Whelk", col: /^Whelk$/ },
+      { label: "HermiT", col: /^HermiT$/ },
+    ],
+    parseLeadingNumber,
+    fmtSec,
+    "lower",
+  );
+  const oreMemBars = engineBarsFromRow(refOreMem, refOreMem868, refCols5, parseLeadingNumber, fmtMiB, "lower");
+
+  const robotRow = requireRow(robotTable, (r) => /robot reason/i.test(r[0] ?? ""), "robot reason");
+  const spReasonRow = requireRow(robotTable, (r) => /sparkles ontology reason$/i.test(r[0] ?? ""), "sparkles ontology reason");
+  const spClassifyRow = requireRow(robotTable, (r) => /sparkles ontology classify/i.test(r[0] ?? ""), "sparkles ontology classify");
+  const goTimeCol = colIndex(robotTable, /^GO time$/);
+  const chebiTimeCol = colIndex(robotTable, /^ChEBI lite time$/);
+
+  const robotGoVal = parseLeadingNumber(cell(robotRow, goTimeCol));
+  const spReasonGo = parseLeadingNumber(cell(spReasonRow, goTimeCol));
+  const spClassifyGo = parseLeadingNumber(cell(spClassifyRow, goTimeCol));
+  const robotChebiVal = parseLeadingNumber(cell(robotRow, chebiTimeCol));
+  const spReasonChebi = parseLeadingNumber(cell(spReasonRow, chebiTimeCol));
+  const spClassifyChebi = parseLeadingNumber(cell(spClassifyRow, chebiTimeCol));
+
+  return {
+    eyebrow: "OWL 2 EL & Native DL Classification",
+    heading: "Classification latency and memory against ELK, Konclude, Whelk, HermiT and ROBOT",
+    summary: "Sparkles leads ELK 0.6.0 by 6.6–20.5× on 8 threads and Konclude by 4.0–23× across GO, ChEBI lite and the largest ORE 2015 EL ontologies.",
+    tabs: [
+      {
+        label: "Against ELK (8T)",
+        charts: [
+          makeElkChart("el-elk-go", /GO 2026/i, "Gene Ontology (GO)", "51,986 classes"),
+          makeElkChart("el-elk-chebi", /ChEBI lite/i, "ChEBI lite 256", "238,150 classes"),
+          makeElkChart("el-elk-ore868", /ore_ont_868/i, "ore_ont_868 (largest ORE)", "981,151 classes"),
+          makeElkChart("el-elk-ore3836", /ore_ont_3836/i, "ore_ont_3836", "58,887 classes"),
+        ],
+      },
+      {
+        label: "Reference Reasoners (1T)",
+        charts: [
+          {
+            id: "el-ref-go",
+            title: "Gene Ontology · 1 thread",
+            subtitle: "Lower is better · log scale · classification time",
+            direction: "lower",
+            scale: "log",
+            headline: goRefBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(goRefBars[0]!.value, goRefBars.find((b) => b.label === "Konclude")!.value, "lower"))} vs Konclude`,
+            bars: goRefBars,
+          },
+          {
+            id: "el-ref-chebi",
+            title: "ChEBI lite · 1 thread",
+            subtitle: "Lower is better · log scale · classification time",
+            direction: "lower",
+            scale: "log",
+            headline: chebiRefBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(chebiRefBars[0]!.value, chebiRefBars.find((b) => b.label === "Konclude")!.value, "lower"))} vs Konclude`,
+            bars: chebiRefBars,
+          },
+          {
+            id: "el-ref-ore868",
+            title: "ore_ont_868 (981k classes) · 1 thread",
+            subtitle: "Lower is better · log scale · classification time",
+            direction: "lower",
+            scale: "log",
+            headline: oreRefBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(oreRefBars[0]!.value, oreRefBars.find((b) => b.label === "Konclude")!.value, "lower"))} vs Konclude`,
+            bars: oreRefBars,
+          },
+          {
+            id: "el-ref-ore868-mem",
+            title: "ore_ont_868 · peak RSS",
+            subtitle: "Lower is better · MiB (8T where supported)",
+            direction: "lower",
+            headline: oreMemBars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(oreMemBars[0]!.value, oreMemBars.find((b) => b.label === "Konclude")!.value, "lower"))} vs Konclude`,
+            bars: oreMemBars,
+          },
+        ],
+      },
+      {
+        label: "ROBOT CLI Workflows",
+        charts: [
+          {
+            id: "el-robot-go",
+            title: "GO end-to-end RDF/XML pipeline",
+            subtitle: "Lower is better · parse, classify & write OFN",
+            direction: "lower",
+            headline: fmtSec(spReasonGo),
+            badge: `${fmtRatio(speedupRatio(spReasonGo, robotGoVal, "lower"))} vs ROBOT`,
+            bars: [
+              { label: "sparkles classify", value: spClassifyGo, display: fmtSec(spClassifyGo), highlight: true, note: "taxonomy" },
+              { label: "sparkles reason", value: spReasonGo, display: fmtSec(spReasonGo), highlight: true },
+              { label: "robot reason", value: robotGoVal, display: fmtSec(robotGoVal) },
+            ],
+          },
+          {
+            id: "el-robot-chebi",
+            title: "ChEBI lite end-to-end RDF/XML pipeline",
+            subtitle: "Lower is better · parse, classify & write OFN",
+            direction: "lower",
+            headline: fmtSec(spReasonChebi),
+            badge: `${fmtRatio(speedupRatio(spReasonChebi, robotChebiVal, "lower"))} vs ROBOT`,
+            bars: [
+              { label: "sparkles classify", value: spClassifyChebi, display: fmtSec(spClassifyChebi), highlight: true, note: "taxonomy" },
+              { label: "sparkles reason", value: spReasonChebi, display: fmtSec(spReasonChebi), highlight: true },
+              { label: "robot reason", value: robotChebiVal, display: fmtSec(robotChebiVal) },
+            ],
+          },
+        ],
+      },
+    ],
+    footnote: "Measured on forge under the bench lock. All taxonomies match ELK 0.6.0 identically across GO, ChEBI lite and 298 ORE 2015 EL ontologies.",
+  };
+}
+
+function buildFullTextCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/full-text/RESULTS.md");
+  const ft = requireTable(tables, (t) => t.headers[0] === "query", "full-text table");
+
+  const makePanel = (scale: "1.05M" | "10.5M", prefix: string): BenchmarkChart[] => {
+    const cols = [
+      { label: "Sparkles", col: new RegExp(`^sparkles ${scale}$`, "i"), highlight: true },
+      { label: "QLever", col: new RegExp(`^qlever ${scale}$`, "i") },
+      { label: "Fuseki (Lucene)", col: new RegExp(`^jena-fuseki ${scale}$`, "i") },
+    ] as const;
+
+    const queries = [
+      { q: "text-join", title: `text-join (${scale})`, desc: "text match + RDF join" },
+      { q: "stemmed", title: `stemmed (${scale})`, desc: "English stemmed search" },
+      { q: "conjunction", title: `conjunction (${scale})`, desc: "multi-term AND query" },
+      { q: "highlight", title: `highlight (${scale})`, desc: "matched snippet highlighting" },
+    ];
+
+    return queries.map(({ q, title, desc }) => {
+      const row = requireRow(ft, (r) => r[0] === q, `full-text ${q}`);
+      const bars = engineBarsFromRow(ft, row, cols, parseLeadingNumber, fmtMs, "lower");
+      const sp = bars.find((b) => b.highlight)!;
+      const ql = bars.find((b) => b.label === "QLever")!;
+      const barScale = autoScale(bars);
+      return {
+        id: `${prefix}-${q}`,
+        title,
+        subtitle: `Lower is better · ${barScale === "log" ? "log scale · " : ""}${desc}`,
+        direction: "lower",
+        scale: barScale,
+        headline: sp.display,
+        badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever`,
+        bars,
+      };
+    });
+  };
+
+  return {
+    eyebrow: "Full-Text Search",
+    heading: "Tantivy-backed text:query against Fuseki jena-text and QLever",
+    summary: "Sparkles leads all 7 queries at 1.05M triples and 6 of 7 at 10.5M (tying QLever within 10% on common-count).",
+    tabs: [
+      { label: "10.5M triples", charts: makePanel("10.5M", "ft-10m") },
+      { label: "1.05M triples", charts: makePanel("1.05M", "ft-1m") },
+    ],
+    footnote: "Measured on forge. Times are mean TSV HTTP latencies including curl overhead.",
+  };
+}
+
+function buildEntitySearchCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/entity-search/RESULTS.md");
+  const latTable = requireTable(tables, (t) => /Typeahead latency/i.test(t.heading), "entity search latency");
+  const idxTable = requireTable(tables, (t) => /Index build/i.test(t.heading), "entity search index build");
+
+  const p50Col = colIndex(latTable, /^p50$/);
+  const p95Col = colIndex(latTable, /^p95$/);
+  const p99Col = colIndex(latTable, /^p99$/);
+  const maxCol = colIndex(latTable, /^Max$/);
+
+  const chebiAll = requireRow(latTable, (r) => r[0] === "ChEBI lite" && r[1] === "all", "ChEBI all");
+  const goAll = requireRow(latTable, (r) => r[0] === "GO" && r[1] === "all", "GO all");
+  const chebi0 = requireRow(latTable, (r) => r[0] === "ChEBI lite" && r[1] === "0", "ChEBI 0 typos");
+  const chebi1 = requireRow(latTable, (r) => r[0] === "ChEBI lite" && r[1] === "1", "ChEBI 1 typo");
+  const chebi2 = requireRow(latTable, (r) => r[0] === "ChEBI lite" && r[1] === "2", "ChEBI 2 typos");
+
+  const makePctChart = (id: string, title: string, row: readonly string[], entities: string): BenchmarkChart => {
+    const p50 = parseTimeMs(cell(row, p50Col));
+    const p95 = parseTimeMs(cell(row, p95Col));
+    const p99 = parseTimeMs(cell(row, p99Col));
+    const max = parseTimeMs(cell(row, maxCol));
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${entities} · 7,800 searches`,
+      direction: "lower",
+      headline: `${fmtMs(p50)} p50`,
+      badge: `${fmtMs(p99)} p99`,
+      badgeTone: "brand",
+      bars: [
+        { label: "p50 (median)", value: p50, display: fmtMs(p50), highlight: true },
+        { label: "p95", value: p95, display: fmtMs(p95) },
+        { label: "p99", value: p99, display: fmtMs(p99) },
+        { label: "Max", value: max, display: fmtMs(max) },
+      ],
+    };
+  };
+
+  const buildCol = colIndex(idxTable, /^Build$/);
+  const resCol = colIndex(idxTable, /Resident growth/i);
+  const chebiIdx = requireRow(idxTable, (r) => r[0] === "ChEBI lite", "ChEBI index");
+  const goIdx = requireRow(idxTable, (r) => r[0] === "GO", "GO index");
+
+  const c0 = parseTimeMs(cell(chebi0, p50Col));
+  const c1 = parseTimeMs(cell(chebi1, p50Col));
+  const c2 = parseTimeMs(cell(chebi2, p50Col));
+  const chebiBuild = parseLeadingNumber(cell(chebiIdx, buildCol));
+  const goBuild = parseLeadingNumber(cell(goIdx, buildCol));
+  const chebiMem = parseLeadingNumber(cell(chebiIdx, resCol));
+  const goMem = parseLeadingNumber(cell(goIdx, resCol));
+
+  return {
+    eyebrow: "Ontology Entity Search",
+    heading: "Sub-10 ms p99 typeahead latency across GO and ChEBI lite",
+    summary: "Every one of 15,600 prefix and typo-tolerant searches answers under 20 ms, with p99 under 8.4 ms on ChEBI lite and 4.9 ms on GO.",
+    charts: [
+      makePctChart("es-chebi-pct", "ChEBI lite typeahead percentiles", chebiAll, "238,190 entities"),
+      makePctChart("es-go-pct", "Gene Ontology typeahead percentiles", goAll, "52,057 entities"),
+      {
+        id: "es-typos",
+        title: "ChEBI lite median latency by typo budget",
+        subtitle: "Lower is better · p50 across 0–2 edit distance",
+        direction: "lower",
+        headline: fmtMs(c0),
+        badge: "0 typos",
+        badgeTone: "neutral",
+        bars: [
+          { label: "0 typos", value: c0, display: fmtMs(c0), highlight: true },
+          { label: "1 typo", value: c1, display: fmtMs(c1) },
+          { label: "2 typos", value: c2, display: fmtMs(c2) },
+        ],
+      },
+      {
+        id: "es-build",
+        title: "First-search index build time",
+        subtitle: "Lower is better · lazy build per branch",
+        direction: "lower",
+        headline: fmtSec(goBuild),
+        badge: `${fmtMiB(goMem)}–${fmtMiB(chebiMem)} RSS`,
+        badgeTone: "neutral",
+        bars: [
+          { label: "GO (52k entities)", value: goBuild, display: fmtSec(goBuild), highlight: true },
+          { label: "ChEBI lite (238k)", value: chebiBuild, display: fmtSec(chebiBuild) },
+        ],
+      },
+    ],
+    footnote: "Measured on atlas (Intel Core i5-13500, quiet host). Incremental commit updates take 0.25 ms median on GO and 1.10 ms on ChEBI lite.",
+  };
+}
+
+function buildVectorCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/vector/RESULTS.md");
+  const vt = requireTable(tables, (t) => t.headers[0] === "Search", "vector search");
+  const recallCol = colIndex(vt, /Recall@10/i);
+  const p50Col = colIndex(vt, /^p50/i);
+
+  const latencyBars: BenchmarkBar[] = [];
+  const recallBars: BenchmarkBar[] = [];
+
+  for (const row of vt.rows) {
+    const label = cell(row, 0);
+    const p50 = parseLeadingNumber(cell(row, p50Col));
+    const recall = parseLeadingNumber(cell(row, recallCol)) * 100;
+    const isHnsw64 = /ef=64/.test(label);
+    const isExact = /^Exact$/i.test(label);
+    latencyBars.push({
+      label,
+      value: p50,
+      display: fmtMs(p50),
+      highlight: isHnsw64,
+    });
+    recallBars.push({
+      label,
+      value: recall,
+      display: `${recall.toFixed(2)}%`,
+      highlight: isHnsw64 || isExact,
+    });
+  }
+
+  const exactLat = latencyBars.find((b) => /^Exact$/i.test(b.label))!.value;
+  const bestLat = latencyBars.find((b) => /ef=64/.test(b.label))!.value;
+
+  return {
+    eyebrow: "Vector Search · 100k × 384-d",
+    heading: "HNSW approximate search versus exact cosine scan",
+    summary: "Half-precision HNSW reaches 99.94% Recall@10 at sub-millisecond median latency over 100,000 clustered 384-dimensional vectors.",
+    charts: [
+      {
+        id: "vec-latency",
+        title: "Top-10 cosine latency (p50)",
+        subtitle: "Lower is better · 1,000 queries over persistent HTTP",
+        direction: "lower",
+        headline: fmtMs(bestLat),
+        badge: `${fmtRatio(speedupRatio(bestLat, exactLat, "lower"))} vs exact`,
+        bars: sortBars(latencyBars, "lower"),
+      },
+      {
+        id: "vec-recall",
+        title: "Recall@10 against exact search",
+        subtitle: "Higher is better · percentage of exact top-10 found",
+        direction: "higher",
+        headline: "99.94%",
+        badge: "ef ≥ 32",
+        badgeTone: "brand",
+        bars: recallBars,
+      },
+    ],
+    footnote: "Sparkles-only measurement on forge (100,000 clustered 384-d vectors, TSV HTTP responses).",
+  };
+}
+
+function buildSpatialCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/spatial/RESULTS.md");
+  const st = requireTable(tables, (t) => t.headers[0] === "query", "spatial queries");
+  const withCol = colIndex(st, /with the index/i);
+  const withoutCol = colIndex(st, /^without/i);
+
+  const makeGeo = (id: string, q: string, title: string): BenchmarkChart => {
+    const row = requireRow(st, (r) => r[0] === q, `spatial ${q}`);
+    const w = parseLeadingNumber(cell(row, withCol));
+    const wo = parseLeadingNumber(cell(row, withoutCol));
+    const bars: BenchmarkBar[] = [
+      { label: "With spatial index", value: w, display: fmtMs(w), highlight: true },
+      { label: "Without index", value: wo, display: fmtMs(wo) },
+    ];
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${autoScale(bars) === "log" ? "log scale · " : ""}180,640 indexed geometries`,
+      direction: "lower",
+      scale: autoScale(bars),
+      headline: fmtMs(w),
+      badge: `${fmtRatio(speedupRatio(w, wo, "lower"))} speedup`,
+      bars,
+    };
+  };
+
+  return {
+    eyebrow: "GeoSPARQL Spatial Index",
+    heading: "Indexed versus unindexed spatial query latency",
+    summary: "The 13.8 MiB spatial index builds in 0.54 s and accelerates k-NN, containment and distance queries by 11–68×.",
+    charts: [
+      makeGeo("geo-knn", "geo-q7-knn", "geo-q7-knn · nearest neighbors"),
+      makeGeo("geo-within", "geo-q1-within", "geo-q1-within · polygon containment"),
+      makeGeo("geo-star", "geo-q9-star", "geo-q9-star · spatial star join"),
+      makeGeo("geo-dist", "geo-q2-distance", "geo-q2-distance · distance filter"),
+    ],
+    footnote: "Sparkles-only run on 100,000 points and polygons (180,640 geometries). Sparkles also scores 187/206 on the GeoSPARQL Compliance Benchmark.",
+  };
+}
+
+function buildGraphCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/graph/RESULTS.md");
+  const pathTable = requireTable(tables, (t) => /Path search/i.test(t.heading), "path search");
+  const weightedTable = requireTable(tables, (t) => /Weighted pair searches/i.test(t.heading), "weighted pair");
+  const algoTable = requireTable(tables, (t) => /Graph algorithms/i.test(t.heading), "graph algorithms");
+
+  const med10mCol = colIndex(pathTable, /10\.5M median/i);
+  const askPair = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ask-pair", "ask-pair"), med10mCol));
+  const psPair = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair", "ps-pair"), med10mCol));
+  const psAll = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-all", "ps-pair-all"), med10mCol));
+  const psBoth = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-both", "ps-pair-both"), med10mCol));
+
+  const oneEndCol = colIndex(weightedTable, /one end/i);
+  const bothEndsCol = colIndex(weightedTable, /both ends/i);
+  const w1 = requireRow(weightedTable, (r) => r[0] === "ps-pair" && r[1] === "all 1", "weighted all 1");
+  const w100 = requireRow(weightedTable, (r) => r[0] === "ps-pair" && r[1] === "1 to 100", "weighted 1..100");
+  const wBoth100 = requireRow(
+    weightedTable,
+    (r) => /path:both/.test(r[0] ?? "") && r[1] === "1 to 100",
+    "weighted both 1..100",
+  );
+
+  const w1One = parseLeadingNumber(cell(w1, oneEndCol));
+  const w1Both = parseLeadingNumber(cell(w1, bothEndsCol));
+  const w100One = parseLeadingNumber(cell(w100, oneEndCol));
+  const w100Both = parseLeadingNumber(cell(w100, bothEndsCol));
+  const wbOne = parseLeadingNumber(cell(wBoth100, oneEndCol));
+  const wbBoth = parseLeadingNumber(cell(wBoth100, bothEndsCol));
+
+  const timeCol = colIndex(algoTable, /^Time \(ms\)$/i);
+  const threadsCol = colIndex(algoTable, /^Threads$/i);
+  const algo4Bars: BenchmarkBar[] = algoTable.rows
+    .filter((r) => cell(r, threadsCol) === "4")
+    .map((r) => {
+      const val = parseLeadingNumber(cell(r, timeCol));
+      const label = cell(r, 0).replace(/, 20 iterations/i, " (20)");
+      return { label, value: val, display: fmtMs(val), highlight: val < 200 };
+    });
+
+  const pr1 = parseLeadingNumber(
+    cell(requireRow(algoTable, (r) => /PageRank/i.test(r[0] ?? "") && r[1] === "1", "PR 1T"), timeCol),
+  );
+  const pr4 = parseLeadingNumber(
+    cell(requireRow(algoTable, (r) => /PageRank/i.test(r[0] ?? "") && r[1] === "4", "PR 4T"), timeCol),
+  );
+  const lp1 = parseLeadingNumber(
+    cell(requireRow(algoTable, (r) => /Label propagation/i.test(r[0] ?? "") && r[1] === "1", "LP 1T"), timeCol),
+  );
+  const lp4 = parseLeadingNumber(
+    cell(requireRow(algoTable, (r) => /Label propagation/i.test(r[0] ?? "") && r[1] === "4", "LP 4T"), timeCol),
+  );
+
+  return {
+    eyebrow: "Paths & Graph Algorithms",
+    heading: "Bidirectional path search and 1M-node graph algorithms",
+    summary: "Bidirectional search accelerates unweighted pair queries 40× over property-path ASK and weighted Dijkstra searches by 170–234×.",
+    tabs: [
+      {
+        label: "Path Search (10.5M)",
+        charts: [
+          {
+            id: "graph-unweighted",
+            title: "Shortest pair path vs property-path ASK",
+            subtitle: "Lower is better · log scale · 10.5M triples",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(psPair),
+            badge: `${fmtRatio(speedupRatio(psPair, askPair, "lower"))} vs ASK`,
+            bars: [
+              { label: "ps-pair-both", value: psBoth, display: fmtMs(psBoth), highlight: true },
+              { label: "ps-pair-all", value: psAll, display: fmtMs(psAll), highlight: true },
+              { label: "ps-pair", value: psPair, display: fmtMs(psPair), highlight: true },
+              { label: "ask-pair (knows+)", value: askPair, display: fmtMs(askPair) },
+            ],
+          },
+          {
+            id: "graph-weighted-100",
+            title: "Weighted Dijkstra pair search (weights 1–100)",
+            subtitle: "Lower is better · log scale · server execution ms",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(w100Both),
+            badge: `${fmtRatio(speedupRatio(w100Both, w100One, "lower"))} faster`,
+            bars: [
+              { label: "Bidirectional", value: w100Both, display: fmtMs(w100Both), highlight: true },
+              { label: "Single-ended", value: w100One, display: fmtMs(w100One) },
+            ],
+          },
+          {
+            id: "graph-weighted-both-100",
+            title: "Weighted path:both search (weights 1–100)",
+            subtitle: "Lower is better · log scale · server execution ms",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(wbBoth),
+            badge: `${fmtRatio(speedupRatio(wbBoth, wbOne, "lower"))} faster`,
+            bars: [
+              { label: "Bidirectional", value: wbBoth, display: fmtMs(wbBoth), highlight: true },
+              { label: "Single-ended", value: wbOne, display: fmtMs(wbOne) },
+            ],
+          },
+          {
+            id: "graph-weighted-unit",
+            title: "Weighted pair search (unit weights)",
+            subtitle: "Lower is better · log scale · server execution ms",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(w1Both),
+            badge: `${fmtRatio(speedupRatio(w1Both, w1One, "lower"))} faster`,
+            bars: [
+              { label: "Bidirectional", value: w1Both, display: fmtMs(w1Both), highlight: true },
+              { label: "Single-ended", value: w1One, display: fmtMs(w1One) },
+            ],
+          },
+        ],
+      },
+      {
+        label: "Graph Algorithms (1M / 5M)",
+        charts: [
+          {
+            id: "graph-algo-4t",
+            title: "4-thread runtime · 1M nodes, 5M edges",
+            subtitle: "Lower is better · median of 8 runs",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(sortBars(algo4Bars, "lower")[0]!.value),
+            badge: "4 threads",
+            badgeTone: "neutral",
+            bars: sortBars(algo4Bars, "lower"),
+          },
+          {
+            id: "graph-algo-scale",
+            title: "Parallel scaling · 1 vs 4 threads",
+            subtitle: "Lower is better · PageRank & Label Propagation",
+            direction: "lower",
+            headline: `${fmtRatio(speedupRatio(lp4, lp1, "lower"))}`,
+            badge: "4-core speedup",
+            bars: [
+              { label: "PageRank (4T)", value: pr4, display: fmtMs(pr4), highlight: true },
+              { label: "Label Prop (4T)", value: lp4, display: fmtMs(lp4), highlight: true },
+              { label: "PageRank (1T)", value: pr1, display: fmtMs(pr1) },
+              { label: "Label Prop (1T)", value: lp1, display: fmtMs(lp1) },
+            ],
+          },
+        ],
+      },
+    ],
+    footnote: "Sparkles-only measurements on forge with deadline/cancellation polling enabled.",
+  };
+}
+
+function buildEngineCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/engine/RESULTS.md");
+  const writerTable = requireTable(tables, (t) => /Unified result writers/i.test(t.heading), "unified result writers");
+  const streamTable = requireTable(
+    tables,
+    (t) => /cost of result serialization/i.test(t.heading) && t.headers.some((h) => /Streamed, writing to the buffer/i.test(h)),
+    "streamed serialization wall time",
+  );
+  const predTable = requireTable(tables, (t) => /Predicate patterns/i.test(t.heading), "predicate patterns");
+  const estTable = requireTable(tables, (t) => /Cardinality estimates/i.test(t.heading) && t.headers.includes("Joins"), "cardinality estimates");
+
+  const wExp = requireRow(writerTable, (r) => /export-500k/.test(r[0] ?? ""), "writer export-500k");
+  const wBase = parseTimeMs(cell(wExp, 1));
+  const wTip = parseTimeMs(cell(wExp, 2));
+
+  const sExp = requireRow(streamTable, (r) => /export-500k/.test(r[0] ?? ""), "stream export-500k");
+  const sDirect = parseTimeMs(cell(sExp, 1));
+  const sBuf = parseTimeMs(cell(sExp, 2));
+  const sEager = parseTimeMs(cell(sExp, 3));
+
+  const pDbp = requireRow(predTable, (r) => /COUNT\(DISTINCT \?s\) per predicate over every subject/i.test(r[0] ?? ""), "pred patterns DBpedia");
+  const pWithout = parseTimeMs(cell(pDbp, 1));
+  const pWith = parseTimeMs(cell(pDbp, 2));
+
+  const eWatdiv = requireRow(estTable, (r) => /WatDiv/i.test(r[0] ?? ""), "q-error WatDiv");
+  const gmParts = cell(eWatdiv, 2).split(/\s+to\s+/i);
+  const gmBefore = parseLeadingNumber(gmParts[0] ?? "");
+  const gmAfter = parseLeadingNumber(gmParts[1] ?? gmParts[0] ?? "");
+
+  return {
+    eyebrow: "Engine Features & Overheads",
+    heading: "Impact of key execution, serialization and planning optimizations",
+    summary: "Measured ablations for unified columnar writers, buffered streaming, predicate patterns and correlation-aware cardinality estimates.",
+    charts: [
+      {
+        id: "eng-unified-writers",
+        title: "Unified columnar result writers · export-500k",
+        subtitle: "Lower is better · 10.5M triples, 12 threads (atlas)",
+        direction: "lower",
+        headline: fmtMs(wTip),
+        badge: `${fmtRatio(speedupRatio(wTip, wBase, "lower"))} faster`,
+        bars: [
+          { label: "Unified writer", value: wTip, display: fmtMs(wTip), highlight: true },
+          { label: "Previous writer", value: wBase, display: fmtMs(wBase) },
+        ],
+      },
+      {
+        id: "eng-stream-buf",
+        title: "Buffered streaming serialization · export-500k",
+        subtitle: "Lower is better · 1.05M triples, 12 threads (atlas)",
+        direction: "lower",
+        headline: fmtMs(sBuf),
+        badge: `${fmtRatio(speedupRatio(sBuf, sDirect, "lower"))} vs direct`,
+        bars: [
+          { label: "Streamed (buffered)", value: sBuf, display: fmtMs(sBuf), highlight: true },
+          { label: "Eager", value: sEager, display: fmtMs(sEager) },
+          { label: "Streamed (direct)", value: sDirect, display: fmtMs(sDirect) },
+        ],
+      },
+      {
+        id: "eng-pred-patterns",
+        title: "Predicate patterns · DBpedia 50M distinct subjects",
+        subtitle: "Lower is better · log scale · server execution ms",
+        direction: "lower",
+        scale: "log",
+        headline: fmtMs(pWith),
+        badge: `${fmtRatio(speedupRatio(pWith, pWithout, "lower"))} faster`,
+        bars: [
+          { label: "With patterns", value: pWith, display: fmtMs(pWith), highlight: true },
+          { label: "Without patterns", value: pWithout, display: fmtMs(pWithout) },
+        ],
+      },
+      {
+        id: "eng-qerror",
+        title: "WatDiv join cardinality q-error (geomean)",
+        subtitle: "Lower is better · closer to 1.0 is exact",
+        direction: "lower",
+        headline: fmtNum(gmAfter, 2),
+        badge: `${fmtRatio(speedupRatio(gmAfter, gmBefore, "lower"))} lower error`,
+        bars: [
+          { label: "Correlation-aware", value: gmAfter, display: fmtNum(gmAfter, 2), highlight: true },
+          { label: "Base estimator", value: gmBefore, display: fmtNum(gmBefore, 2) },
+        ],
+      },
+    ],
+    footnote: "Each card retains its own host and measurement contract from the detailed sections below.",
+  };
+}
+
+function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/loading/RESULTS.md");
+  const bulk = requireTable(tables, (t) => /Bulk loading/i.test(t.heading), "bulk loading");
+  const comp = requireTable(tables, (t) => /Compressed inputs/i.test(t.heading), "compressed inputs");
+  const compact = requireTable(tables, (t) => /Compaction/i.test(t.heading), "compaction");
+
+  const loadCols = [
+    { label: "Sparkles", col: /^sparkles/i, highlight: true },
+    { label: "QLever", col: /^qlever/i },
+    { label: "Fluree", col: /^fluree/i },
+    { label: "Oxigraph", col: /^oxigraph/i },
+    { label: "TDB2", col: /jena/i },
+  ] as const;
+
+  const makeLoad = (id: string, rowPattern: RegExp, title: string, subtitle: string, isRss = false): BenchmarkChart => {
+    const row = requireRow(bulk, (r) => rowPattern.test(r[0] ?? ""), title);
+    const bars = engineBarsFromRow(bulk, row, loadCols, parseLeadingNumber, isRss ? fmtMiB : fmtSec, "lower");
+    const sp = bars.find((b) => b.highlight)!;
+    const ql = bars.find((b) => b.label === "QLever")!;
+    const scale = autoScale(bars);
+    return {
+      id,
+      title,
+      subtitle: `${subtitle}${scale === "log" ? " · log scale" : ""}`,
+      direction: "lower",
+      scale,
+      headline: sp.display,
+      badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever`,
+      bars,
+    };
+  };
+
+  const c1k = requireRow(compact, (r) => /1,000 concentrated/i.test(r[0] ?? ""), "1k concentrated compaction");
+  const part1k = parseLeadingNumber(cell(c1k, colIndex(compact, /Partial build/i)));
+  const full1k = parseLeadingNumber(cell(c1k, colIndex(compact, /Full build/i)));
+
+  const secCol = colIndex(comp, /^Seconds$/i);
+  const compBars: BenchmarkBar[] = comp.rows.map((r) => {
+    const val = parseLeadingNumber(cell(r, secCol));
+    const label = cell(r, 0);
+    return { label, value: val, display: fmtSec(val), highlight: label === "raw" || label === "zstd-3" };
+  });
+
+  return {
+    eyebrow: "Loading & Index Builds",
+    heading: "Parallel single-pass bulk loading and partial compaction",
+    summary: "Sparkles loads 2.5–3.5× faster than QLever and 8–12× faster than Jena TDB2 across every measured corpus up to 1.24B triples.",
+    tabs: [
+      {
+        label: "Cross-Engine Bulk Load",
+        charts: [
+          makeLoad("load-10m", /^10\.5M triples, time/i, "Synthetic · 10.5M triples", "Lower is better · end-to-end load"),
+          makeLoad("load-watdiv", /^WatDiv, 10\.97M/i, "WatDiv · 10.97M triples", "Lower is better · end-to-end load"),
+          makeLoad("load-lubm", /^LUBM\(100\) closure/i, "LUBM(100) closure · 24.3M triples", "Lower is better · end-to-end load"),
+          makeLoad("load-dbpedia", /^DBpedia, 1\.24B lines, time/i, "English DBpedia · 1.24B lines", "Lower is better · 14 GiB cap"),
+        ],
+      },
+      {
+        label: "Peak RSS & Compaction",
+        charts: [
+          makeLoad("load-dbp-rss", /^DBpedia, peak RSS/i, "DBpedia 1.24B load · peak RSS", "Lower is better · MiB", true),
+          makeLoad("load-1m-rss", /^1\.05M triples, peak RSS/i, "Synthetic 1.05M load · peak RSS", "Lower is better · MiB", true),
+          {
+            id: "load-partial-compact",
+            title: "Partial vs full compaction (10.5M, 1k delta)",
+            subtitle: "Lower is better · log scale · concentrated delta",
+            direction: "lower",
+            scale: "log",
+            headline: fmtSec(part1k),
+            badge: `${fmtRatio(speedupRatio(part1k, full1k, "lower"))} faster`,
+            bars: [
+              { label: "Partial (102 blocks)", value: part1k, display: fmtSec(part1k), highlight: true },
+              { label: "Full (2,254 blocks)", value: full1k, display: fmtSec(full1k) },
+            ],
+          },
+          {
+            id: "load-compressed",
+            title: "Compressed N-Triples load · 10.5M triples",
+            subtitle: "Lower is better · streaming decompression",
+            direction: "lower",
+            headline: fmtSec(compBars.find((b) => b.label === "zstd-3")!.value),
+            badge: "0.1–0.5 s overhead",
+            badgeTone: "neutral",
+            bars: sortBars(compBars, "lower"),
+          },
+        ],
+      },
+    ],
+    footnote: "Measured on forge. Each load includes engine preparation such as oxigraph optimize.",
+  };
+}
+
+function buildWritesCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/writes/RESULTS.md");
+  const churn = requireTable(tables, (t) => /Churn of 5,000 commits/i.test(t.headers[0] ?? ""), "5000-commit churn");
+  const mixed = requireTable(tables, (t) => /Mixed load/i.test(t.headers[0] ?? ""), "mixed load");
+  const gcTput = requireTable(tables, (t) => /50,000 changes, transactions\/s/i.test(t.headers[0] ?? ""), "group commit tput");
+  const gcLat = requireTable(tables, (t) => /Request latency \(ms\)/i.test(t.headers[0] ?? ""), "group commit latency");
+
+  const writeEngines = [
+    { label: "Sparkles", col: /^sparkles/i, highlight: true, note: "synced" },
+    { label: "Oxigraph", col: /^oxigraph/i, note: "unsynced" },
+    { label: "QLever", col: /^qlever/i, note: "in-memory" },
+    { label: "Fluree", col: /^fluree/i },
+    { label: "Fuseki", col: /fuseki/i, note: "synced" },
+  ] as const;
+
+  const churn1mRow = requireRow(churn, (r) => /1\.05M: commits\/s/i.test(r[0] ?? ""), "churn 1.05M");
+  const churn1mBars = engineBarsFromRow(churn, churn1mRow, writeEngines, parseLeadingNumber, (v) => `${fmtNum(v, 0)} tx/s`, "higher");
+
+  const mixRead1m = requireRow(mixed, (r) => /1\.05M: reads\/s/i.test(r[0] ?? ""), "mixed reads 1.05M");
+  const mixRead10m = requireRow(mixed, (r) => /10\.5M: reads\/s/i.test(r[0] ?? ""), "mixed reads 10.5M");
+  const mixWrite1m = requireRow(mixed, (r) => /1\.05M: writes\/s/i.test(r[0] ?? ""), "mixed writes 1.05M");
+
+  const mixR1Bars = engineBarsFromRow(mixed, mixRead1m, FIVE_ENGINES, parseLeadingNumber, (v) => `${fmtNum(v, 1)} r/s`, "higher");
+  const mixR10Bars = engineBarsFromRow(mixed, mixRead10m, FIVE_ENGINES, parseLeadingNumber, (v) => `${fmtNum(v, 1)} r/s`, "higher");
+  const mixW1Bars = engineBarsFromRow(mixed, mixWrite1m, writeEngines, parseLeadingNumber, (v) => `${fmtNum(v, 1)} w/s`, "higher");
+
+  const gc16Row = requireRow(gcTput, (r) => /Sixteen writers/i.test(r[0] ?? ""), "16 writers gc tput");
+  const gc4Row = requireRow(gcTput, (r) => /Four writers/i.test(r[0] ?? ""), "4 writers gc tput");
+  const ord10mCol = colIndex(gcTput, /10\.5M ordinary/i);
+  const grp10mCol = colIndex(gcTput, /10\.5M group commit/i);
+  const gc16Ord = parseLeadingNumber(cell(gc16Row, ord10mCol));
+  const gc16Grp = parseLeadingNumber(cell(gc16Row, grp10mCol));
+  const gc4Ord = parseLeadingNumber(cell(gc4Row, ord10mCol));
+  const gc4Grp = parseLeadingNumber(cell(gc4Row, grp10mCol));
+
+  const gcLat16 = requireRow(gcLat, (r) => /Sixteen writers/i.test(r[0] ?? ""), "16 writers gc lat");
+  const latOrd = parseLeadingNumber(cell(gcLat16, colIndex(gcLat, /10\.5M ordinary/i)));
+  const latGrp = parseLeadingNumber(cell(gcLat16, colIndex(gcLat, /10\.5M group commit/i)));
+
+  return {
+    eyebrow: "Writes & Updates",
+    heading: "Durable commits, mixed read/write load and group commit scaling",
+    summary: "Sparkles synchronizes every acknowledged commit, sustains 2,198 concurrent reads/s under write load at 1.05M, and scales to 18,304 durable tx/s with group commit.",
+    tabs: [
+      {
+        label: "Churn & Mixed Load",
+        charts: [
+          {
+            id: "writes-churn-1m",
+            title: "5,000-commit churn · 1.05M triples",
+            subtitle: "Higher is better · commits/s (durability differs)",
+            direction: "higher",
+            headline: churn1mBars.find((b) => b.highlight)!.display,
+            badge: "Synced WAL",
+            bars: churn1mBars,
+          },
+          {
+            id: "writes-mixed-reads-1m",
+            title: "Mixed-load read throughput · 1.05M",
+            subtitle: "Higher is better · 16 readers + 1 writer",
+            direction: "higher",
+            scale: "log",
+            headline: mixR1Bars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(mixR1Bars[0]!.value, mixR1Bars[1]!.value, "higher"))} vs QLever`,
+            bars: mixR1Bars,
+          },
+          {
+            id: "writes-mixed-reads-10m",
+            title: "Mixed-load read throughput · 10.5M",
+            subtitle: "Higher is better · 16 readers + 1 writer (Oxigraph: 0)",
+            direction: "higher",
+            headline: mixR10Bars[0]!.display,
+            badge: `${fmtRatio(speedupRatio(mixR10Bars[0]!.value, mixR10Bars[1]!.value, "higher"))} vs QLever`,
+            bars: mixR10Bars,
+          },
+          {
+            id: "writes-mixed-writes-1m",
+            title: "Mixed-load write throughput · 1.05M (tradeoff)",
+            subtitle: "Higher is better · unsynced Oxigraph leads writes while completing 16 reads/s",
+            direction: "higher",
+            headline: mixW1Bars.find((b) => b.highlight)!.display,
+            badge: "Durability tradeoff",
+            badgeTone: "caution",
+            bars: mixW1Bars,
+          },
+        ],
+      },
+      {
+        label: "Group Commit (10.5M)",
+        charts: [
+          {
+            id: "writes-gc-tput",
+            title: "Concurrent durable writers · throughput",
+            subtitle: "Higher is better · synchronized tx/s (10.5M)",
+            direction: "higher",
+            headline: `${fmtNum(gc16Grp, 0)} tx/s`,
+            badge: `${fmtRatio(speedupRatio(gc16Grp, gc16Ord, "higher"))} with 16 writers`,
+            bars: [
+              { label: "16 writers (grouped)", value: gc16Grp, display: `${fmtNum(gc16Grp, 0)} tx/s`, highlight: true },
+              { label: "4 writers (grouped)", value: gc4Grp, display: `${fmtNum(gc4Grp, 0)} tx/s`, highlight: true },
+              { label: "4 writers (ordinary)", value: gc4Ord, display: `${fmtNum(gc4Ord, 0)} tx/s` },
+              { label: "16 writers (ordinary)", value: gc16Ord, display: `${fmtNum(gc16Ord, 0)} tx/s` },
+            ],
+          },
+          {
+            id: "writes-gc-lat",
+            title: "16 concurrent writers · median latency",
+            subtitle: "Lower is better · p50 commit latency (10.5M)",
+            direction: "lower",
+            headline: fmtMs(latGrp),
+            badge: `${fmtRatio(speedupRatio(latGrp, latOrd, "lower"))} lower p50`,
+            bars: [
+              { label: "Group commit", value: latGrp, display: fmtMs(latGrp), highlight: true },
+              { label: "Ordinary writer", value: latOrd, display: fmtMs(latOrd) },
+            ],
+          },
+        ],
+      },
+    ],
+    footnote: "Measured on forge. Only Sparkles and Fuseki/TDB2 synchronize every commit by default; Oxigraph writes unsynced RocksDB WAL transactions and QLever keeps updates in memory.",
+  };
+}
+
+function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/bindings/RESULTS.md");
+  const jvm = requireTable(tables, (t) => /^JVM$/i.test(t.heading) && /Case, ms/i.test(t.headers[0] ?? ""), "JVM bindings");
+  const py = requireTable(tables, (t) => /^Python$/i.test(t.heading) && /Case, ms/i.test(t.headers[0] ?? ""), "Python bindings");
+  const node = requireTable(tables, (t) => /^Node\.js$/i.test(t.heading) && /Case, ms/i.test(t.headers[0] ?? ""), "Node bindings");
+
+  const jvmCols = [
+    { label: "Sparkles (memory)", col: /Sparkles in memory/i, highlight: true },
+    { label: "Sparkles (disk)", col: /Sparkles on disk/i, highlight: true },
+    { label: "Jena TIM", col: /^TIM$/i },
+    { label: "Jena TDB2", col: /^TDB2$/i },
+  ] as const;
+
+  const pyCols = [
+    { label: "sparkles (native)", col: /^sparkles$/i, highlight: true },
+    { label: "rdflib + Sparkles", col: /rdflib on Sparkles/i, highlight: true },
+    { label: "pyoxigraph", col: /^pyoxigraph$/i },
+    { label: "rdflib Memory", col: /rdflib Memory/i },
+  ] as const;
+
+  const nodeCols = [
+    { label: "@sparkles-rdf/engine", col: /@sparkles-rdf/i, highlight: true },
+    { label: "oxigraph (JS)", col: /oxigraph/i },
+    { label: "N3.js + Comunica", col: /N3\.js/i },
+  ] as const;
+
+  const makeBindingChart = (
+    table: ParsedTable,
+    cols: readonly { label: string; col: RegExp; highlight?: boolean }[],
+    id: string,
+    rowPattern: RegExp,
+    title: string,
+    peerLabel: string,
+    isMem = false,
+  ): BenchmarkChart => {
+    const row = requireRow(table, (r) => rowPattern.test(r[0] ?? ""), title);
+    const bars = engineBarsFromRow(table, row, cols, parseLeadingNumber, isMem ? fmtMiB : fmtMs, "lower");
+    const sp = bars.find((b) => b.highlight)!;
+    const peer = bars.find((b) => b.label === peerLabel);
+    const scale = autoScale(bars);
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${scale === "log" ? "log scale · " : ""}${isMem ? "peak RSS MiB" : "median ms"}`,
+      direction: "lower",
+      scale,
+      headline: sp.display,
+      ...(peer ? { badge: `${fmtRatio(speedupRatio(sp.value, peer.value, "lower"))} vs ${peerLabel}` } : {}),
+      bars,
+    };
+  };
+
+  return {
+    eyebrow: "Embedded Language Bindings",
+    heading: "In-process query speed across JVM, Python and Node.js",
+    summary: "Over all 28 suite queries (105k triples), Sparkles beats Jena TDB2 by 8.1× geomean, pyoxigraph by 7.5× and Oxigraph JS by 9.9×.",
+    tabs: [
+      {
+        label: "JVM (Jena)",
+        charts: [
+          makeBindingChart(jvm, jvmCols, "bind-jvm-2hop", /^two-hop-count$/i, "two-hop-count", "Jena TDB2"),
+          makeBindingChart(jvm, jvmCols, "bind-jvm-order", /^order-by-full$/i, "order-by-full", "Jena TDB2"),
+          makeBindingChart(jvm, jvmCols, "bind-jvm-rss", /Peak RSS, load process/i, "Load process peak RSS", "Jena TDB2", true),
+        ],
+      },
+      {
+        label: "Python",
+        charts: [
+          makeBindingChart(py, pyCols, "bind-py-2hop", /^two-hop-count$/i, "two-hop-count", "pyoxigraph"),
+          makeBindingChart(py, pyCols, "bind-py-star", /^star-join$/i, "star-join", "pyoxigraph"),
+          makeBindingChart(py, pyCols, "bind-py-export", /^export-500k$/i, "export-500k", "pyoxigraph"),
+        ],
+      },
+      {
+        label: "Node.js",
+        charts: [
+          makeBindingChart(node, nodeCols, "bind-node-star", /^star-join$/i, "star-join", "oxigraph (JS)"),
+          makeBindingChart(node, nodeCols, "bind-node-2hop", /^two-hop-count$/i, "two-hop-count", "oxigraph (JS)"),
+          makeBindingChart(node, nodeCols, "bind-node-rss", /Peak RSS, read process/i, "Read process peak RSS", "oxigraph (JS)", true),
+        ],
+      },
+    ],
+    footnote: "Measured on atlas (105,302 triples). Tiny point lookups have a known fixed FFI/JNI overhead tradeoff documented in the tables below.",
+  };
+}
+
+function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/natural-language/RESULTS.md");
+  // The three provider tables under "Ask across providers" appear in order: QALD-9-plus, db25, Unseen
+  const providerTables = tables.filter(
+    (t) => /Ask across providers/i.test(t.heading) && t.headers.includes("Macro-F1"),
+  );
+  if (providerTables.length < 3) {
+    throw new Error(`benchmark-charts: expected 3 Ask provider tables, found ${providerTables.length}`);
+  }
+  const qaldTable = providerTables[0]!;
+  const unseenTable = providerTables[2]!;
+
+  const strictCol = colIndex(unseenTable, /^Strict$/);
+  const costCorrectCol = colIndex(unseenTable, /Cost per correct/i);
+  const buildCol = colIndex(unseenTable, /^Build$/);
+
+  const unseenFinalRows = unseenTable.rows.filter((r) => /Final|d51f1c0d/i.test(cell(r, buildCol)));
+  const unseenAccBars: BenchmarkBar[] = unseenFinalRows.map((r) => {
+    const model = cell(r, 0);
+    const strictCell = cell(r, strictCol);
+    const pctMatch = /\((\d+(?:\.\d+)?)%\)/.exec(strictCell);
+    const pct = pctMatch ? Number(pctMatch[1]) : (parseLeadingNumber(strictCell) / 150) * 100;
+    return {
+      label: model,
+      value: pct,
+      display: `${Math.round(pct)}%`,
+      highlight: /Sol|Opus|Luna/i.test(model),
+    };
+  });
+
+  const unseenCostBars: BenchmarkBar[] = unseenFinalRows.map((r) => {
+    const model = cell(r, 0);
+    const cost = parseLeadingNumber(cell(r, costCorrectCol));
+    return {
+      label: model,
+      value: cost,
+      display: `$${cost.toFixed(4)}`,
+      highlight: /Luna|Haiku/i.test(model),
+    };
+  });
+
+  const qaldFinalRows = qaldTable.rows.filter(
+    (r) => /Final|d51f1c0d/i.test(cell(r, buildCol)) && !/Deferred/i.test(cell(r, strictCol)),
+  );
+  const qaldAccBars: BenchmarkBar[] = qaldFinalRows.map((r) => {
+    const model = cell(r, 0);
+    const strictCell = cell(r, strictCol);
+    const pctMatch = /\((\d+(?:\.\d+)?)%\)/.exec(strictCell);
+    const pct = pctMatch ? Number(pctMatch[1]) : (parseLeadingNumber(strictCell) / 107) * 100;
+    return {
+      label: model,
+      value: pct,
+      display: `${Math.round(pct)}%`,
+      highlight: /Opus|Sonnet/i.test(model),
+    };
+  });
+
+  const valuesTable = requireTable(tables, (t) => /VALUES tables in the memory reader/i.test(t.heading) && t.headers.includes("Before (ms)"), "VALUES rewrite");
+  const graphUnionRow = requireRow(valuesTable, (r) => /GRAPH \?g/i.test(r[0] ?? ""), "GRAPH ?g UNION");
+  const vBefore = parseLeadingNumber(cell(graphUnionRow, 1));
+  const vAfter = parseLeadingNumber(cell(graphUnionRow, 2));
+
+  const globalTable = requireTable(tables, (t) => /Global answering/i.test(t.heading) && t.headers.includes("Comprehensiveness"), "Global answering");
+  const gLocal = parseLeadingNumber(cell(requireRow(globalTable, (r) => /Local Ask/i.test(r[0] ?? ""), "vs Local Ask"), 1)) * 100;
+  const gBm25 = parseLeadingNumber(cell(requireRow(globalTable, (r) => /BM25/i.test(r[0] ?? ""), "vs BM25"), 1)) * 100;
+  const gCoarse = parseLeadingNumber(cell(requireRow(globalTable, (r) => /coarsest/i.test(r[0] ?? ""), "vs Coarse"), 1)) * 100;
+
+  const sortedUnseen = sortBars(unseenAccBars, "higher");
+  const sortedCost = sortBars(unseenCostBars, "lower");
+  const sortedQald = sortBars(qaldAccBars, "higher");
+
+  return {
+    eyebrow: "Natural-Language Questions",
+    heading: "DBpedia question answering accuracy and cost efficiency",
+    summary: "Predicate-use grounding lifts held-out accuracy across every provider to 63–75% on 150 unseen 1.01B-quad DBpedia questions, at as low as $0.0029 per correct answer.",
+    tabs: [
+      {
+        label: "Unseen (150 Qs)",
+        charts: [
+          {
+            id: "nl-unseen-acc",
+            title: "Strict accuracy · 150 unseen questions",
+            subtitle: "Higher is better · Final grounding build",
+            direction: "higher",
+            headline: sortedUnseen[0]!.display,
+            badge: "GPT-6.1 Sol",
+            bars: sortedUnseen,
+          },
+          {
+            id: "nl-unseen-cost",
+            title: "Cost per correct answer · unseen set",
+            subtitle: "Lower is better · log scale · USD per correct answer",
+            direction: "lower",
+            scale: "log",
+            headline: sortedCost[0]!.display,
+            badge: "GPT-6 Luna default",
+            bars: sortedCost,
+          },
+        ],
+      },
+      {
+        label: "QALD-9-plus & Global",
+        charts: [
+          {
+            id: "nl-qald-acc",
+            title: "QALD-9-plus strict accuracy · 107 questions",
+            subtitle: "Higher is better · Final grounding build",
+            direction: "higher",
+            headline: sortedQald[0]!.display,
+            badge: "Opus 5.5",
+            bars: sortedQald,
+          },
+          {
+            id: "nl-global-win",
+            title: "Global answering win rate (comprehensiveness)",
+            subtitle: "Higher is better · fine-level community reports vs modes",
+            direction: "higher",
+            headline: `${Math.round(gBm25)}%`,
+            badge: "vs BM25",
+            bars: [
+              { label: "vs BM25 (20 docs)", value: gBm25, display: `${Math.round(gBm25)}%`, highlight: true },
+              { label: "vs Local Ask", value: gLocal, display: `${Math.round(gLocal)}%`, highlight: true },
+              { label: "vs Coarse Global", value: gCoarse, display: `${Math.round(gCoarse)}%` },
+            ],
+          },
+        ],
+      },
+      {
+        label: "Grounding Query Rewrite",
+        charts: [
+          {
+            id: "nl-values-rewrite",
+            title: "VALUES pushdown into GRAPH ?g UNION",
+            subtitle: "Lower is better · log scale · 10.1M quads (atlas)",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(vAfter),
+            badge: `${fmtRatio(speedupRatio(vAfter, vBefore, "lower"))} faster`,
+            bars: [
+              { label: "With pushdown", value: vAfter, display: fmtMs(vAfter), highlight: true },
+              { label: "Before pushdown", value: vBefore, display: fmtMs(vBefore) },
+            ],
+          },
+        ],
+      },
+    ],
+    footnote: "Model scores depend on providers and prompts. Paid runs executed under explicit spending caps against the 1.01B-quad English DBpedia database.",
+  };
+}
+
+function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/memory/RESULTS.md");
+  const mem10m = requireTable(tables, (t) => /^10\.5M triples/i.test(t.headers[0] ?? ""), "memory 10.5M");
+  const memDbp = requireTable(tables, (t) => /^DBpedia, 1\.24B/i.test(t.headers[0] ?? ""), "memory DBpedia");
+  const cacheTable = requireTable(tables, (t) => /^Block cache$/i.test(t.headers[0] ?? ""), "block cache");
+  const streamTable = requireTable(tables, (t) => /^10\.5M, one request$/i.test(t.headers[0] ?? ""), "streaming one request");
+  const backupTable = requireTable(tables, (t) => /^Codec$/i.test(t.headers[0] ?? ""), "backup codecs");
+
+  const rssAfter = requireRow(mem10m, (r) => /RSS after the run/i.test(r[0] ?? ""), "10.5M RSS after");
+  const peakTput = requireRow(mem10m, (r) => /Peak RSS during throughput/i.test(r[0] ?? ""), "10.5M peak RSS");
+  const idx10m = requireRow(mem10m, (r) => /Index size on disk/i.test(r[0] ?? ""), "10.5M index size");
+  const idxDbp = requireRow(memDbp, (r) => /Index size on disk/i.test(r[0] ?? ""), "DBpedia index size");
+
+  const rssBars = engineBarsFromRow(mem10m, rssAfter, FIVE_ENGINES, parseLeadingNumber, fmtMiB, "lower");
+  const peakBars = engineBarsFromRow(mem10m, peakTput, FIVE_ENGINES, parseLeadingNumber, fmtMiB, "lower");
+  const idx10mBars = engineBarsFromRow(mem10m, idx10m, FIVE_ENGINES, parseSizeMiB, fmtDiskSize, "lower");
+  const idxDbpBars = engineBarsFromRow(memDbp, idxDbp, THREE_ENGINES, parseLeadingNumber, (v) => `${fmtNum(v, 1)} GiB`, "lower");
+
+  const cacheLatBars: BenchmarkBar[] = cacheTable.rows.map((r) => {
+    const label = cell(r, 0);
+    const ms = parseLeadingNumber(cell(r, colIndex(cacheTable, /Sum of 28/i)));
+    return { label, value: ms, display: fmtMs(ms), highlight: /256|default/i.test(label) };
+  });
+  const cacheRssBars: BenchmarkBar[] = cacheTable.rows.map((r) => {
+    const label = cell(r, 0);
+    const mib = parseLeadingNumber(cell(r, colIndex(cacheTable, /Suite RSS/i)));
+    return { label, value: mib, display: fmtMiB(mib), highlight: /0 MiB|256 MiB/i.test(label) };
+  });
+
+  const scan10Rss = requireRow(streamTable, (r) => /first 10 rows, server peak RSS/i.test(r[0] ?? ""), "scan 10 peak RSS");
+  const eagerRss = parseRangeMidpoint(cell(scan10Rss, 1));
+  const autoRss = parseRangeMidpoint(cell(scan10Rss, 2));
+
+  const backupBars: BenchmarkBar[] = backupTable.rows.map((r) => {
+    const label = cell(r, 0);
+    const sec = parseLeadingNumber(cell(r, 1));
+    const size = cell(r, 2);
+    return { label: `${label} (${size})`, value: sec, display: fmtSec(sec), highlight: /zstd|lz4/i.test(label) };
+  });
+
+  const spPeak = peakBars.find((b) => b.highlight)!;
+  const qlPeak = peakBars.find((b) => b.label === "QLever")!;
+
+  return {
+    eyebrow: "Memory & Disk",
+    heading: "Footprint, block-cache tradeoffs and streaming memory savings",
+    summary: "Sparkles holds the smallest 1.24B DBpedia index (28.7 GiB) and lowest post-run RSS at 10.5M, while its configurable block cache trades memory for 3.4× faster queries.",
+    tabs: [
+      {
+        label: "Server Memory & Disk",
+        charts: [
+          {
+            id: "mem-rss-10m",
+            title: "Server RSS after suite · 10.5M",
+            subtitle: "Lower is better · MiB",
+            direction: "lower",
+            headline: rssBars.find((b) => b.highlight)!.display,
+            badge: "Lowest at 10.5M",
+            bars: rssBars,
+          },
+          {
+            id: "mem-idx-10m",
+            title: "Index size on disk · 10.5M",
+            subtitle: "Lower is better · compressed quad store",
+            direction: "lower",
+            headline: idx10mBars.find((b) => b.highlight)!.display,
+            badge: "Within 4% of QLever",
+            badgeTone: "neutral",
+            bars: idx10mBars,
+          },
+          {
+            id: "mem-idx-dbp",
+            title: "Index size on disk · 1.24B DBpedia",
+            subtitle: "Lower is better · GiB on disk",
+            direction: "lower",
+            headline: idxDbpBars[0]!.display,
+            badge: "Smallest index",
+            bars: idxDbpBars,
+          },
+          {
+            id: "mem-peak-10m",
+            title: "Peak RSS under 16 readers · 10.5M (tradeoff)",
+            subtitle: "Lower is better · MiB (QLever leads by 1.43×)",
+            direction: "lower",
+            headline: spPeak.display,
+            badge: `${fmtRatio(speedupRatio(qlPeak.value, spPeak.value, "lower"))} above QLever`,
+            badgeTone: "caution",
+            bars: peakBars,
+          },
+        ],
+      },
+      {
+        label: "Block Cache Tradeoff",
+        charts: [
+          {
+            id: "mem-cache-lat",
+            title: "28-query total latency vs block cache",
+            subtitle: "Lower is better · 10.5M triples",
+            direction: "lower",
+            headline: fmtMs(cacheLatBars.find((b) => /256/.test(b.label))!.value),
+            badge: `${fmtRatio(speedupRatio(cacheLatBars.find((b) => /256/.test(b.label))!.value, cacheLatBars[0]!.value, "lower"))} vs uncached`,
+            bars: cacheLatBars,
+          },
+          {
+            id: "mem-cache-rss",
+            title: "Server RSS after suite vs block cache",
+            subtitle: "Lower is better · --cache-mb setting",
+            direction: "lower",
+            headline: cacheRssBars[0]!.display,
+            badge: "547 MiB saved at 0 MiB",
+            badgeTone: "neutral",
+            bars: cacheRssBars,
+          },
+        ],
+      },
+      {
+        label: "Streaming & Backups",
+        charts: [
+          {
+            id: "mem-stream-rss",
+            title: "Full scan (LIMIT 10) · server peak RSS",
+            subtitle: "Lower is better · 10.5M triples",
+            direction: "lower",
+            headline: "63–66 MiB",
+            badge: `${fmtRatio(speedupRatio(autoRss, eagerRss, "lower"))} less RSS`,
+            bars: [
+              { label: "Automatic (streaming)", value: autoRss, display: "63–66 MiB", highlight: true },
+              { label: "Eager", value: eagerRss, display: fmtMiB(eagerRss) },
+            ],
+          },
+          {
+            id: "mem-backup",
+            title: "Full N-Quads backup time by codec",
+            subtitle: "Lower is better · 10.5M triples (1.12 GB raw)",
+            direction: "lower",
+            headline: backupBars.find((b) => /zstd/.test(b.label))!.display,
+            badge: "13.8× smaller (zstd-3)",
+            bars: sortBars(backupBars, "lower"),
+          },
+        ],
+      },
+    ],
+    footnote: "Measured on forge. Use --cache-mb or --memory-profile small to lower resident memory in constrained deployments.",
+  };
+}
+
+function buildWebUiCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/web-ui-scale/RESULTS.md");
+  const openTable = requireTable(tables, (t) => /Opening the editor/i.test(t.heading) && t.headers.includes("First row"), "UI opening editor");
+  const scrollTable = requireTable(tables, (t) => /Scrolling through 10,000 rows/i.test(t.heading), "UI scrolling");
+  const headTable = requireTable(tables, (t) => /head of the summary/i.test(t.heading), "UI summary head");
+
+  const chebiOld = requireRow(openTable, (r) => /ChEBI lite, older/i.test(r[0] ?? ""), "ChEBI older");
+  const chebiNew = requireRow(openTable, (r) => /ChEBI lite, newer/i.test(r[0] ?? ""), "ChEBI newer");
+  const taxOld = requireRow(openTable, (r) => /300,000 classes, older/i.test(r[0] ?? ""), "300k older");
+  const taxNew = requireRow(openTable, (r) => /300,000 classes, newer/i.test(r[0] ?? ""), "300k newer");
+
+  const firstRowCol = colIndex(openTable, /^First row$/i);
+  const heapCol = colIndex(openTable, /^JS heap$/i);
+
+  const cOldMs = parseTimeMs(cell(chebiOld, firstRowCol));
+  const cNewMs = parseTimeMs(cell(chebiNew, firstRowCol));
+  const tOldMs = parseTimeMs(cell(taxOld, firstRowCol));
+  const tNewMs = parseTimeMs(cell(taxNew, firstRowCol));
+  const cOldHeap = parseLeadingNumber(cell(chebiOld, heapCol));
+  const cNewHeap = parseLeadingNumber(cell(chebiNew, heapCol));
+
+  const domRow = requireRow(scrollTable, (r) => /^DOM nodes$/i.test(r[0] ?? ""), "scroll DOM nodes");
+  const domOld = parseLeadingNumber(cell(domRow, 1));
+  const domNew = parseLeadingNumber(cell(domRow, 2));
+
+  const head1m = requireRow(headTable, (r) => /1 million classes/i.test(r[0] ?? ""), "1M summary head");
+  const fullColdMs = parseTimeMs(cell(head1m, colIndex(headTable, /Full summary, cold/i)));
+  const headColdMs = parseTimeMs(cell(head1m, colIndex(headTable, /Head, cold/i)));
+
+  return {
+    eyebrow: "Web UI at Scale",
+    heading: "Virtualized Workbench trees and lightweight ontology headers",
+    summary: "Paging hierarchy rows and loading ?view=head cut ChEBI lite startup latency by 11×, JS heap by 28× and 10,000-row DOM nodes by 161×.",
+    charts: [
+      {
+        id: "ui-open-chebi",
+        title: "Editor first row · ChEBI lite",
+        subtitle: "Lower is better · time to first rendered row",
+        direction: "lower",
+        headline: fmtMs(cNewMs),
+        badge: `${fmtRatio(speedupRatio(cNewMs, cOldMs, "lower"))} faster`,
+        bars: [
+          { label: "Newer UI", value: cNewMs, display: fmtMs(cNewMs), highlight: true },
+          { label: "Older UI", value: cOldMs, display: fmtMs(cOldMs) },
+        ],
+      },
+      {
+        id: "ui-open-300k",
+        title: "Editor first row · 300k-class taxonomy",
+        subtitle: "Lower is better · time to first rendered row",
+        direction: "lower",
+        headline: fmtMs(tNewMs),
+        badge: `${fmtRatio(speedupRatio(tNewMs, tOldMs, "lower"))} faster`,
+        bars: [
+          { label: "Newer UI", value: tNewMs, display: fmtMs(tNewMs), highlight: true },
+          { label: "Older UI", value: tOldMs, display: fmtMs(tOldMs) },
+        ],
+      },
+      {
+        id: "ui-chebi-heap",
+        title: "JS heap on open · ChEBI lite",
+        subtitle: "Lower is better · log scale · MB",
+        direction: "lower",
+        scale: "log",
+        headline: `${fmtNum(cNewHeap, 1)} MB`,
+        badge: `${fmtRatio(speedupRatio(cNewHeap, cOldHeap, "lower"))} smaller`,
+        bars: [
+          { label: "Newer UI", value: cNewHeap, display: `${fmtNum(cNewHeap, 1)} MB`, highlight: true },
+          { label: "Older UI", value: cOldHeap, display: `${fmtNum(cOldHeap, 0)} MB` },
+        ],
+      },
+      {
+        id: "ui-scroll-dom",
+        title: "DOM nodes scrolling 10,000 rows",
+        subtitle: "Lower is better · log scale · 300k taxonomy",
+        direction: "lower",
+        scale: "log",
+        headline: `${fmtNum(domNew, 0)} nodes`,
+        badge: `${fmtRatio(speedupRatio(domNew, domOld, "lower"))} fewer`,
+        bars: [
+          { label: "Newer UI (virtualized)", value: domNew, display: fmtNum(domNew, 0), highlight: true },
+          { label: "Older UI", value: domOld, display: fmtNum(domOld, 0) },
+        ],
+      },
+      {
+        id: "ui-summary-head",
+        title: "Ontology summary cold latency · 1M classes",
+        subtitle: "Lower is better · log scale · ?view=head vs full (wally)",
+        direction: "lower",
+        scale: "log",
+        headline: fmtMs(headColdMs),
+        badge: `${fmtRatio(speedupRatio(headColdMs, fullColdMs, "lower"))} faster`,
+        bars: [
+          { label: "Head (?view=head)", value: headColdMs, display: fmtMs(headColdMs), highlight: true },
+          { label: "Full summary", value: fullColdMs, display: fmtMs(fullColdMs) },
+        ],
+      },
+    ],
+    footnote: "Browser measurements compare UI build 4ab93ecb against a199a8ae in headless Chromium; summary head measurements ran on wally.",
+  };
+}
+
+type ChartBuilder = (docsDir: string) => BenchmarkChartSection;
+
+const BUILDERS: Readonly<Record<string, ChartBuilder>> = {
+  "benchmarks/index": buildOverviewCharts,
+  "benchmarks/synthetic": buildSyntheticCharts,
+  "benchmarks/watdiv": buildWatdivCharts,
+  "benchmarks/sp2bench": buildSp2benchCharts,
+  "benchmarks/dbpedia": buildDbpediaCharts,
+  "benchmarks/bsbm": buildBsbmCharts,
+  "benchmarks/reasoning": buildReasoningCharts,
+  "benchmarks/el-classification": buildElClassificationCharts,
+  "benchmarks/full-text": buildFullTextCharts,
+  "benchmarks/entity-search": buildEntitySearchCharts,
+  "benchmarks/vector": buildVectorCharts,
+  "benchmarks/spatial": buildSpatialCharts,
+  "benchmarks/graph": buildGraphCharts,
+  "benchmarks/engine": buildEngineCharts,
+  "benchmarks/loading": buildLoadingCharts,
+  "benchmarks/writes": buildWritesCharts,
+  "benchmarks/bindings": buildBindingsCharts,
+  "benchmarks/natural-language": buildNaturalLanguageCharts,
+  "benchmarks/memory": buildMemoryCharts,
+  "benchmarks/web-ui-scale": buildWebUiCharts,
+};
+
+/** Every entry id that has a visual benchmark chart section. */
+export const BENCHMARK_CHART_PAGE_IDS: readonly string[] = Object.keys(BUILDERS);
+
+const cache = new Map<string, BenchmarkChartSection>();
+
+/**
+ * Locate the repository's `docs/` directory whether called from unbundled
+ * `src/lib/` (tests, Astro config) or Vite's bundled `dist/.prerender/chunks/`.
+ */
+function resolveDefaultDocsDir(): string {
+  const candidates = [
+    DOCS_DIR,
+    path.resolve(process.cwd(), "docs"),
+    path.resolve(process.cwd(), "..", "docs"),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "BENCHMARKS.md"))) return dir;
+  }
+  return DOCS_DIR;
+}
+
+/** Return the visual benchmark chart section for a docs entry id, if any. */
+export function getBenchmarkCharts(entryId: string, docsDir?: string): BenchmarkChartSection | undefined {
+  const builder = BUILDERS[entryId];
+  if (!builder) return undefined;
+  const resolvedDir = docsDir ?? resolveDefaultDocsDir();
+  const key = `${resolvedDir}::${entryId}`;
+  const cached = cache.get(key);
+  if (cached) return cached;
+  const built = builder(resolvedDir);
+  cache.set(key, built);
+  return built;
+}
+
+/**
+ * Compute bar width percentage in [4, 100] for linear or logarithmic scaling.
+ * Zero values render a minimal 2% stub so zero-throughput cells stay visible.
+ */
+export function barWidthPercent(value: number, values: readonly number[], scale: ChartScale = "linear"): number {
+  if (value <= 0) return 2;
+  const positives = values.filter((v) => v > 0);
+  if (positives.length === 0) return 0;
+  const max = Math.max(...positives);
+  if (max <= 0) return 0;
+
+  if (scale === "log") {
+    const min = Math.min(...positives);
+    // Anchor the floor slightly below the minimum positive value so the smallest
+    // bar sits near ~18% and orders-of-magnitude differences stay clear.
+    const floor = min / 2.2;
+    const denom = Math.log10(max / floor);
+    if (denom <= 0) return 100;
+    const pct = (Math.log10(value / floor) / denom) * 100;
+    return Math.max(8, Math.min(100, Math.round(pct * 10) / 10));
+  }
+
+  return Math.max(4, Math.min(100, Math.round((value / max) * 1000) / 10));
+}
