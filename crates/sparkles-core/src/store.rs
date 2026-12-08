@@ -9113,13 +9113,7 @@ impl Store {
                         if txn.is_none() {
                             // A quad whose borrowed terms already take the batch past the
                             // byte cap is not prepared, so its terms are not copied.
-                            let prepared = (staged.bytes() + staged::quad_bytes_at_least(&q)
-                                <= staged::MAX_STAGED_BYTES)
-                                .then(|| staged.prepare(&q))
-                                .filter(|p| {
-                                    staged.bytes() + staged::quad_bytes(p)
-                                        <= staged::MAX_STAGED_BYTES
-                                });
+                            let prepared = staged.prepare_within_cap(&q);
                             if let Some(prepared) = prepared {
                                 staged.push_prepared(prepared);
                                 staged_sources.push(n);
@@ -13323,6 +13317,9 @@ impl LeadFlight {
     /// the flight table's lock: when another thread holds it, the settled flight stays in
     /// the table, and the next reader of the commit or the next collection retires it
     /// and releases the generation (see [`crate::history::Flights::prune_settled`]).
+    /// Such a flight holds its state only weakly, so the table never keeps an uncached
+    /// state alive, and memory the shared history budget does not see, after its leader
+    /// and readers let it go.
     fn settle(&mut self, outcome: crate::history::FlightOutcome) {
         if self.settled {
             return;
@@ -13333,10 +13330,14 @@ impl LeadFlight {
         } else {
             Some(self.flights.lock())
         };
-        if let Some(mut f) = table {
-            f.retire(self.key, &self.flight);
-        }
-        self.flight.settle(outcome);
+        let retained = match table {
+            Some(mut f) => {
+                f.retire(self.key, &self.flight);
+                false
+            }
+            None => true,
+        };
+        self.flight.settle(outcome, retained);
     }
 }
 

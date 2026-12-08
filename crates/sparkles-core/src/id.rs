@@ -602,8 +602,9 @@ pub fn write_literal_key(l: &Literal, out: &mut Vec<u8>) {
     write_literal_ref_key(l.as_ref(), out)
 }
 
-/// [`write_literal_key`] for a borrowed literal, so that a lookup need not own its term.
-pub fn write_literal_ref_key(l: oxrdf::LiteralRef<'_>, out: &mut Vec<u8>) {
+/// The length of the vocabulary key of a literal, its language tag, direction or
+/// datatype IRI included, computed without writing it.
+pub fn literal_key_len(l: oxrdf::LiteralRef<'_>) -> usize {
     let suffix = if let Some(lang) = l.language() {
         1 + lang.len() + if l.direction().is_some() { 5 } else { 0 }
     } else if l.datatype() != xsd::STRING {
@@ -611,7 +612,12 @@ pub fn write_literal_ref_key(l: oxrdf::LiteralRef<'_>, out: &mut Vec<u8>) {
     } else {
         0
     };
-    let needed = 2 + l.value().len() + suffix;
+    2 + l.value().len() + suffix
+}
+
+/// [`write_literal_key`] for a borrowed literal, so that a lookup need not own its term.
+pub fn write_literal_ref_key(l: oxrdf::LiteralRef<'_>, out: &mut Vec<u8>) {
+    let needed = literal_key_len(l);
     if out.capacity() == 0 {
         out.reserve_exact(needed);
     } else {

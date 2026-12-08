@@ -678,6 +678,7 @@ impl Drop for Run<'_> {
         if !self.published && self.started {
             self.active.store(false, Ordering::Release);
             s.request_writer_cleanup();
+            s.failpoint("compact-unpublished-cleanup");
             if let Some(dir) = &self.dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -688,6 +689,38 @@ impl Drop for Run<'_> {
             s.quota.exclude(s.dataset_id(), None);
         }
         s.compaction.running.store(false, Ordering::Release);
+    }
+}
+
+/// The `commit.json` of a compaction's generation from when it is written until
+/// `CURRENT` switches to the generation, under the writer lock throughout. When the
+/// compaction stops before the switch, this removes the record durably before the lock
+/// is released. The generation directory itself goes later, when [`Run`] drops after
+/// the lock, and a staged load or a rebuild that takes the lock in between publishes
+/// above the reserved number. Without its record, the directory is never read as a
+/// committed generation, whether the cleanup runs or a crash comes first.
+struct UnswitchedRecord(Option<PathBuf>);
+
+impl Drop for UnswitchedRecord {
+    fn drop(&mut self) {
+        let Some(file) = self.0.take() else {
+            return;
+        };
+        let removed = match std::fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::from(e)),
+        }
+        .and_then(|()| file.parent().map_or(Ok(()), sync_dir));
+        if let Err(e) = removed {
+            // a publication above it settles the directory instead (see
+            // `Store::place_staged`)
+            tracing::warn!(
+                target: "sparkles::store",
+                "could not remove {}, the commit record of a compaction that did not switch: {e}",
+                file.display()
+            );
+        }
     }
 }
 
@@ -1459,10 +1492,14 @@ impl Store {
         }
         w.next_bnode = w.next_bnode.max(cu.next_bnode);
         let new_no = commit::generation_number(&name);
+        // Declared after the writer lock, so that it drops first: a switch that fails
+        // takes the commit record back while the lock is still held.
+        let mut record = UnswitchedRecord(None);
         if let Some(root) = &self.root {
             // the new generation's files, its log and its base commit are durable before
             // CURRENT names it; a crash before the switch leaves the old one current
             std::fs::remove_file(dir.join(BUILDING_FILE))?;
+            record.0 = Some(dir.join("commit.json"));
             write_synced(
                 &dir.join("commit.json"),
                 &commit::gen_commit_bytes_for(
@@ -1503,11 +1540,14 @@ impl Store {
         if let Some(root) = &self.root {
             if let Err(f) = self.switch_generation(&mut w, root, &name) {
                 if f.maybe_switched {
+                    // CURRENT may name it: its record stays
+                    record.0 = None;
                     w.tap = None;
                     run.published = true;
                 }
                 return Err(f.error);
             }
+            record.0 = None;
             run.published = true;
             if relink.is_some() {
                 self.failpoint("relink-current");

@@ -37,11 +37,6 @@ thread_local! {
     pub(crate) static PREPARED_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The longest lexical form an inline literal can have. Numbers, booleans and dates are
-/// inlined only in their canonical form, which is far shorter, so a literal whose lexical
-/// form is longer always keeps its lexical form when prepared.
-const MAX_INLINE_LEXICAL: usize = 64;
-
 /// The bytes a prepared term holds, beyond its slot in the quad.
 fn term_bytes(t: &StagedTerm) -> usize {
     match t {
@@ -76,28 +71,68 @@ pub(crate) fn quad_bytes(q: &[StagedTerm; 4]) -> usize {
     std::mem::size_of::<[StagedTerm; 4]>() + q.iter().map(term_bytes).sum::<usize>()
 }
 
-/// At most the bytes [`quad_bytes`] counts for `q` once prepared, from its borrowed terms
-/// and without copying them. A quad whose lower bound would take a batch past
-/// [`MAX_STAGED_BYTES`] is never prepared, so one large literal is not copied outside the
+/// How [`StagedQuads::prepare`] keeps an object term, decided from the borrowed term
+/// alone. Sizing and preparation share it, so a quad is sized as it will be prepared.
+enum ObjectClass {
+    /// interned under the lock with the write's blank node labels
+    Scoped,
+    /// an inline value
+    Inline(Id),
+    /// a vocabulary key: an IRI or a literal that is not inline
+    Key,
+    /// interned under the lock without labels
+    Plain,
+}
+
+fn object_class(t: &Term) -> ObjectClass {
+    match t {
+        Term::BlankNode(_) | Term::Triple(_) => ObjectClass::Scoped,
+        Term::Literal(l) if crate::sparql::cdt::may_name_bnodes(l) => ObjectClass::Scoped,
+        t => match id::inline_id(t) {
+            Some(id) => ObjectClass::Inline(id),
+            // `intern` keys these as `term_key` does: no blank node can occur
+            None if matches!(t, Term::NamedNode(_) | Term::Literal(_)) => ObjectClass::Key,
+            None => ObjectClass::Plain,
+        },
+    }
+}
+
+/// The length of the vocabulary key of an IRI: `<` and the IRI.
+fn iri_key_len(iri: &str) -> usize {
+    iri.len() + 1
+}
+
+/// The bytes the prepared object of class `class` holds, from the borrowed term.
+fn object_bytes(t: &Term, class: &ObjectClass) -> usize {
+    match (class, t) {
+        (ObjectClass::Inline(_), _) => 0,
+        (ObjectClass::Key, Term::NamedNode(n)) => iri_key_len(n.as_str()),
+        (ObjectClass::Key, Term::Literal(l)) => id::literal_key_len(l.as_ref()),
+        _ => term_size(t),
+    }
+}
+
+/// The bytes [`quad_bytes`] counts for `q` once prepared, from its borrowed terms and
+/// without copying them: the keys' lengths, their datatype IRIs and language tags
+/// included, and nothing for an inline object. A key's allocation may round up, so
+/// this is a lower bound. A quad whose size would take a batch past
+/// [`MAX_STAGED_BYTES`] is never prepared, so one large term is not copied outside the
 /// writer lock only to be refused there.
+#[cfg(test)]
 pub(crate) fn quad_bytes_at_least(q: &Quad) -> usize {
-    // a vocabulary key holds `<` and the IRI
-    let named = |iri: &str| iri.len() + 1;
+    quad_bytes_classified(q, &object_class(&q.object))
+}
+
+fn quad_bytes_classified(q: &Quad, object: &ObjectClass) -> usize {
     let s = match &q.subject {
-        NamedOrBlankNode::NamedNode(n) => named(n.as_str()),
+        NamedOrBlankNode::NamedNode(n) => iri_key_len(n.as_str()),
         NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
     };
-    let p = named(q.predicate.as_str());
-    let o = match &q.object {
-        Term::NamedNode(n) => named(n.as_str()),
-        // as a key or a term, the lexical form is held whole
-        Term::Literal(l) if l.value().len() > MAX_INLINE_LEXICAL => l.value().len(),
-        Term::Literal(_) => 0,
-        t => term_size(t),
-    };
+    let p = iri_key_len(q.predicate.as_str());
+    let o = object_bytes(&q.object, object);
     let g = match &q.graph_name {
         GraphName::DefaultGraph => 0,
-        GraphName::NamedNode(n) => named(n.as_str()),
+        GraphName::NamedNode(n) => iri_key_len(n.as_str()),
         GraphName::BlankNode(b) => b.as_str().len(),
     };
     std::mem::size_of::<[StagedTerm; 4]>() + s + p + o + g
@@ -136,11 +171,6 @@ impl StagedQuads {
         }
     }
 
-    /// The bytes the prepared quads hold.
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.quads.len()
     }
@@ -171,6 +201,22 @@ impl StagedQuads {
 
     /// The prepared form of `q`, term by term as [`WriteTxn::encode_quad`] reads it.
     pub(crate) fn prepare(&self, q: &Quad) -> [StagedTerm; 4] {
+        self.prepare_classified(q, object_class(&q.object))
+    }
+
+    /// The prepared form of `q` when this batch's prepared terms stay within
+    /// [`MAX_STAGED_BYTES`] with it, sized before anything is copied. `None`, with
+    /// nothing allocated for its terms, when they would not.
+    pub(crate) fn prepare_within_cap(&self, q: &Quad) -> Option<[StagedTerm; 4]> {
+        let class = object_class(&q.object);
+        if self.bytes + quad_bytes_classified(q, &class) > MAX_STAGED_BYTES {
+            return None;
+        }
+        Some(self.prepare_classified(q, class))
+            .filter(|p| self.bytes + quad_bytes(p) <= MAX_STAGED_BYTES)
+    }
+
+    fn prepare_classified(&self, q: &Quad, object: ObjectClass) -> [StagedTerm; 4] {
         #[cfg(test)]
         PREPARED_FOR_TEST.with(|c| c.set(c.get() + 1));
         let s = match &q.subject {
@@ -178,19 +224,11 @@ impl StagedQuads {
             NamedOrBlankNode::BlankNode(b) => StagedTerm::Scoped(Term::BlankNode(b.clone())),
         };
         let p = self.key(id::iri_key(q.predicate.as_str()));
-        let o = match &q.object {
-            t @ (Term::BlankNode(_) | Term::Triple(_)) => StagedTerm::Scoped(t.clone()),
-            Term::Literal(l) if crate::sparql::cdt::may_name_bnodes(l) => {
-                StagedTerm::Scoped(q.object.clone())
-            }
-            t => match id::inline_id(t) {
-                Some(id) => StagedTerm::Id(id),
-                None => match t {
-                    // `intern` keys these as `term_key` does: no blank node can occur
-                    Term::NamedNode(_) | Term::Literal(_) => self.key(id::term_key(t)),
-                    _ => StagedTerm::Plain(t.clone()),
-                },
-            },
+        let o = match object {
+            ObjectClass::Scoped => StagedTerm::Scoped(q.object.clone()),
+            ObjectClass::Inline(id) => StagedTerm::Id(id),
+            ObjectClass::Key => self.key(id::term_key(&q.object)),
+            ObjectClass::Plain => StagedTerm::Plain(q.object.clone()),
         };
         let g = match &q.graph_name {
             GraphName::DefaultGraph => StagedTerm::Id(Id::DEFAULT_GRAPH),
@@ -335,6 +373,52 @@ mod tests {
                 "{q}"
             );
         }
+    }
+
+    /// A literal is sized whole, its datatype IRI and language tag included, before its
+    /// key is made: a short literal whose datatype IRI alone passes the byte cap is never
+    /// prepared, and an inline double with a long canonical form counts nothing.
+    #[test]
+    fn a_literal_is_sized_whole_before_its_key_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        let staged = StagedQuads::new(&store);
+        let iri = |s: &str| NamedNode::new(s).unwrap();
+        let quad = |o: Literal| Quad::new(iri("urn:a"), iri("urn:p"), o, GraphName::DefaultGraph);
+        let datatype = format!("urn:{}", "d".repeat(MAX_STAGED_BYTES));
+        let typed = quad(Literal::new_typed_literal("x", iri(&datatype)));
+        assert!(quad_bytes_at_least(&typed) > MAX_STAGED_BYTES);
+        PREPARED_FOR_TEST.with(|c| c.set(0));
+        assert!(staged.prepare_within_cap(&typed).is_none());
+        assert_eq!(
+            PREPARED_FOR_TEST.with(|c| c.get()),
+            0,
+            "the oversized key was never made"
+        );
+        let tag = format!("en-{}", "abcdefgh-".repeat(64))
+            .trim_end_matches('-')
+            .to_string();
+        if let Ok(tagged) = Literal::new_language_tagged_literal("x", tag.as_str()) {
+            let tagged = quad(tagged);
+            assert!(quad_bytes_at_least(&tagged) >= tag.len());
+            assert!(quad_bytes_at_least(&tagged) <= quad_bytes(&staged.prepare(&tagged)));
+        }
+        // a canonical double longer than any heuristic limit is still inline
+        let lex = 2f64.powi(256).to_string();
+        assert!(lex.len() > 64, "{lex}");
+        let double = Literal::new_typed_literal(
+            lex.as_str(),
+            iri("http://www.w3.org/2001/XMLSchema#double"),
+        );
+        assert!(
+            id::inline_id(&Term::Literal(double.clone())).is_some(),
+            "{lex}"
+        );
+        let double = quad(double);
+        let prepared = staged.prepare(&double);
+        assert!(matches!(prepared[2], StagedTerm::Id(_)));
+        assert!(quad_bytes_at_least(&double) <= quad_bytes(&prepared));
+        assert!(staged.prepare_within_cap(&double).is_some());
     }
 
     /// Staged encoding gives the ids that direct encoding gives, before and after the

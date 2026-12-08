@@ -494,12 +494,15 @@ fn a_no_wait_reader_does_not_park_on_the_flight_table() {
             .get(&f.inflight.keys().next().copied().expect("left registered"))
             .cloned()
             .unwrap();
+        // The leader settled its flight without the table and returned its error, so
+        // no one holds the state it built: the flight left in the table holds only a
+        // completion record, not the uncached state.
         assert!(
             matches!(
                 flight.settled(),
-                Some(crate::history::FlightOutcome::Built(_))
+                Some(crate::history::FlightOutcome::Failed)
             ),
-            "the leader settled its flight without the table"
+            "the table keeps no state that its leader let go"
         );
         assert_eq!(f.reading.values().sum::<usize>(), 1);
     }
@@ -508,8 +511,8 @@ fn a_no_wait_reader_does_not_park_on_the_flight_table() {
     assert_eq!(quads(&snap), 8);
     assert_eq!(
         materializations(&store),
-        before,
-        "the next reader takes the settled state"
+        before + 1,
+        "the next reader retires the settled flight and builds the state again"
     );
     settled(&store);
 }

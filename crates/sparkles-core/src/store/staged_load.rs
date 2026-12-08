@@ -16,18 +16,23 @@
 //! `branches/` directory for the others. Either is on the filesystem of the branch's
 //! directory and outside it and the `gen-*` names. A forced deletion of the branch while
 //! the stage builds therefore never sees its directory made again, and a staging
-//! directory is never mistaken for a generation. The stage writes a marker naming the
-//! dataset ([`STAGE_MARKER`]) as soon as it makes its directory, and the open that next
-//! holds the dataset's lock removes the marked stages a crash left and nothing else. The
-//! quota skips staging directories in its walk, as it skips a compaction's build, while
-//! the free-space reserve still sees them. Only under the writer lock, once the load is
-//! ready to publish, does the stage take the next generation number above the live head
-//! and any reservation, and its directory is renamed to that name. A generation above the
-//! live head that no compaction reserved is a rebuild that failed before `CURRENT`
-//! switched to it, and it is removed or set aside before the rename, so that it never
-//! sits below `CURRENT` as if it were committed history. When the rename fails because
-//! the stage is on another filesystem after all, the stage is removed and the load runs
-//! the unstaged path.
+//! directory is never mistaken for a generation. The stage writes a versioned marker
+//! naming the dataset ([`STAGE_MARKER`]) as soon as it makes its directory, and syncs it
+//! and the directory's name before any build file is written. The open that next holds
+//! the dataset's lock removes the stages a crash left whose marker is a small regular
+//! file of the version this build knows naming the dataset, and nothing else. A stage is
+//! removed with its marker last, so a crash part way leaves what the next open reclaims.
+//! The quota skips staging directories in its walk, as it skips a compaction's build,
+//! while the free-space reserve still sees them. Only under the writer lock, once the
+//! load is ready to publish, does the stage take the next generation number above the
+//! live head and any reservation, and its directory is renamed to that name. A
+//! generation above the live head is a rebuild that failed before `CURRENT` switched to
+//! it, unless it is the directory a running compaction reserved and has no
+//! `commit.json`, and it is removed or set aside before the rename, so that it never sits
+//! below `CURRENT` as if it were committed history. A publication that cannot settle one
+//! is refused. A branch whose directory is on another device than `branches/` is never
+//! staged, and when the rename fails because the stage is on another filesystem after
+//! all, the stage is removed and the load runs the unstaged path.
 //!
 //! The writer lock is then taken to reconcile. When the head is still the one the stage
 //! read (same commit, generation and blank node counter), the built generation is
@@ -57,6 +62,117 @@ pub(crate) const STAGE_PREFIX: &str = crate::formats::LOAD_STAGE_PREFIX;
 /// the dataset. Only a directory with this marker is ever reclaimed as a stage.
 pub(crate) const STAGE_MARKER: &str = ".sparkles-load-stage";
 
+/// The first word of a [`STAGE_MARKER`], before its version and the dataset id.
+const MARKER_MAGIC: &str = "sparkles-load-stage";
+
+/// The version of the [`STAGE_MARKER`] format this build writes and reclaims. A marker
+/// of any other version is left alone with its directory.
+pub(crate) const MARKER_VERSION: u32 = 1;
+
+/// The most bytes a [`STAGE_MARKER`] of any version may hold. A larger file is not a
+/// marker, and only this many bytes are ever read.
+const MARKER_MAX_BYTES: u64 = 256;
+
+/// The contents of the marker of a stage of `dataset`: the magic word and the format
+/// version on the first line, the dataset id on the second.
+pub(crate) fn marker_bytes(dataset: uuid::Uuid) -> Vec<u8> {
+    format!("{MARKER_MAGIC} {MARKER_VERSION}\n{dataset}\n").into_bytes()
+}
+
+/// The dataset the stage marker in `dir` names, or why the directory is not a stage that
+/// this build reclaims. The marker must be a regular file of at most
+/// [`MARKER_MAX_BYTES`], opened without following a symbolic link and without blocking
+/// on a FIFO, and of [`MARKER_VERSION`].
+fn read_marker(dir: &Path) -> std::result::Result<uuid::Uuid, String> {
+    use std::io::Read;
+    let path = dir.join(STAGE_MARKER);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err("its marker is not a regular file".into()),
+        Err(e) => return Err(format!("its marker cannot be read: {e}")),
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open
+        .open(&path)
+        .map_err(|e| format!("its marker cannot be opened: {e}"))?;
+    // the file opened, not the name looked up before: it may have been replaced since
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("its marker cannot be read: {e}"))?;
+    if !meta.is_file() {
+        return Err("its marker is not a regular file".into());
+    }
+    if meta.len() > MARKER_MAX_BYTES {
+        return Err(format!(
+            "its marker is larger than {MARKER_MAX_BYTES} bytes"
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MARKER_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("its marker cannot be read: {e}"))?;
+    if bytes.len() as u64 > MARKER_MAX_BYTES {
+        return Err(format!(
+            "its marker is larger than {MARKER_MAX_BYTES} bytes"
+        ));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "its marker is not text".to_string())?;
+    let mut lines = text.lines();
+    let version = lines
+        .next()
+        .and_then(|l| l.strip_prefix(MARKER_MAGIC))
+        .and_then(|v| v.strip_prefix(' '))
+        .ok_or_else(|| "its marker is not a staged load's".to_string())?;
+    let version: u32 = version
+        .trim()
+        .parse()
+        .map_err(|_| "its marker has no version".to_string())?;
+    if version != MARKER_VERSION {
+        return Err(format!(
+            "its marker is of version {version}, which this build does not know"
+        ));
+    }
+    lines
+        .next()
+        .and_then(|l| uuid::Uuid::try_parse(l.trim()).ok())
+        .ok_or_else(|| "its marker names no dataset".to_string())
+}
+
+/// Remove the stage directory `path`, its marker last: everything else goes and the
+/// directory is synced first, so a crash part way leaves the marker with what remains,
+/// and the next open reclaims it.
+fn remove_stage_dir(path: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for e in entries {
+        let e = e?;
+        if e.file_name() == STAGE_MARKER {
+            continue;
+        }
+        if e.file_type()?.is_dir() {
+            std::fs::remove_dir_all(e.path())?;
+        } else {
+            std::fs::remove_file(e.path())?;
+        }
+    }
+    sync_dir(path).map_err(std::io::Error::other)?;
+    match std::fs::remove_file(path.join(STAGE_MARKER)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::remove_dir(path)
+}
+
 /// Whether `name` is a staging directory's name: [`STAGE_PREFIX`] and a UUID.
 fn stage_name(name: &str) -> bool {
     name.strip_prefix(STAGE_PREFIX)
@@ -79,15 +195,56 @@ fn stage_parent(root: &Path, branch: bool) -> Result<PathBuf> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Make this thread's stage parents read as on another device than their branches.
+    pub(super) static OTHER_DEVICE_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether `a` and `b` are known to be on the same filesystem. `false` when they are on
+/// different devices or either cannot be read. Other platforms assume they are, and the
+/// rename that moves a stage into place still falls back when they are not.
+fn same_device(a: &Path, b: &Path) -> bool {
+    #[cfg(test)]
+    if OTHER_DEVICE_FOR_TEST.with(|c| c.get()) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
 /// Remove the staging directories that a crash or a power loss left in the dataset
 /// directory `root` and its `branches/` directory (see the module's notes). A directory
-/// is reclaimed only when its name is [`STAGE_PREFIX`] and a UUID and it holds the
-/// [`STAGE_MARKER`] naming `dataset_id`, so a directory of another origin that happens
-/// to share the prefix is left alone. Only the open that holds the dataset's exclusive
-/// lock calls this, before any of its stores can stage a load.
+/// is reclaimed only when its name is [`STAGE_PREFIX`] and a UUID and it holds a
+/// [`STAGE_MARKER`] of [`MARKER_VERSION`] naming `dataset_id`, so a directory of another
+/// origin that happens to share the prefix is left alone. The `branches/` directory is
+/// read only when it is a real directory, not a symbolic link, so the reclamation never
+/// reaches outside the dataset before the branch set's own validation refuses the link.
+/// Only the open that holds the dataset's exclusive lock calls this, before any of its
+/// stores can stage a load.
 pub(super) fn reclaim_stages(root: &Path, dataset_id: uuid::Uuid) {
-    for dir in [root.to_path_buf(), root.join(branching::BRANCHES_DIR)] {
-        reclaim_stages_in(&dir, dataset_id);
+    reclaim_stages_in(root, dataset_id);
+    let branches = root.join(branching::BRANCHES_DIR);
+    match std::fs::symlink_metadata(&branches) {
+        Ok(m) if m.is_dir() => reclaim_stages_in(&branches, dataset_id),
+        Ok(_) => tracing::warn!(
+            target: "sparkles::store",
+            "{}: not a directory; its staged loads are left alone",
+            branches.display()
+        ),
+        Err(_) => {}
     }
 }
 
@@ -101,17 +258,26 @@ fn reclaim_stages_in(parent: &Path, dataset_id: uuid::Uuid) {
             continue;
         }
         let path = e.path();
-        let ours = std::fs::read_to_string(path.join(STAGE_MARKER))
-            .is_ok_and(|m| m.trim() == dataset_id.to_string());
-        if !ours {
-            tracing::warn!(
-                target: "sparkles::store",
-                "{}: not a staged load of this dataset; left alone",
-                path.display()
-            );
-            continue;
+        match read_marker(&path) {
+            Ok(id) if id == dataset_id => {}
+            Ok(id) => {
+                tracing::warn!(
+                    target: "sparkles::store",
+                    "{}: a staged load of dataset {id}, not this one; left alone",
+                    path.display()
+                );
+                continue;
+            }
+            Err(why) => {
+                tracing::warn!(
+                    target: "sparkles::store",
+                    "{}: not a staged load of this dataset, since {why}; left alone",
+                    path.display()
+                );
+                continue;
+            }
         }
-        match std::fs::remove_dir_all(&path) {
+        match remove_stage_dir(&path) {
             Ok(()) => tracing::warn!(
                 target: "sparkles::store",
                 "removed {}, the build of a staged load that a crash interrupted",
@@ -160,13 +326,25 @@ impl<'a> StageDir<'a> {
             tmp: None,
             armed: true,
         };
-        // the marker that lets a later open reclaim it; a failure removes it again
+        // The marker that lets a later open reclaim it, durable with the directory's
+        // name before any build file is written, so that a power loss never keeps synced
+        // build files without it. A failure removes the directory again.
         let dataset = store
             .branching
             .ident
             .as_ref()
             .map_or_else(|| store.dataset_id(), |i| i.dataset_id);
-        std::fs::write(dir.path.join(STAGE_MARKER), dataset.to_string().as_bytes())?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.path.join(STAGE_MARKER))?;
+            f.write_all(&marker_bytes(dataset))?;
+            f.sync_all()?;
+        }
+        sync_dir(&dir.path)?;
+        sync_dir(&parent)?;
         Ok(dir)
     }
 
@@ -212,7 +390,7 @@ thread_local! {
 fn rename_stage(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if CROSS_DEVICE_FOR_TEST.with(|c| c.get()) {
-        return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+        return Err(std::io::ErrorKind::CrossesDevices.into());
     }
     std::fs::rename(from, to)
 }
@@ -630,6 +808,19 @@ impl Store {
         {
             return Ok(false);
         }
+        // A branch's stage is made in `branches/`, which can be another mount than the
+        // branch's directory: the stage would not move into place, and its build would
+        // spend the free space of the wrong filesystem.
+        if let Some(root) = &self.root
+            && self.branching.ident.is_some()
+            && !same_device(&stage_parent(root, true)?, root)
+        {
+            tracing::debug!(
+                target: "sparkles::store",
+                "the branch's directory is on another filesystem than its stages; the load runs without a stage"
+            );
+            return Ok(false);
+        }
         Ok(self.capture_managed_admission(None)?.fence()?.is_none())
     }
 
@@ -863,7 +1054,14 @@ impl Store {
     /// Remove the staging directory `dir` and count it in the quota again.
     fn remove_stage(&self, dir: &Path) {
         if self.root.is_some() {
-            let _ = std::fs::remove_dir_all(dir);
+            if let Err(e) = remove_stage_dir(dir) {
+                // its marker stays, so the next open reclaims what is left
+                tracing::warn!(
+                    target: "sparkles::store",
+                    "could not remove {}, the build of a staged load that was not published: {e}",
+                    dir.display()
+                );
+            }
             self.quota.unstage(dir);
         }
         self.quota.invalidate();
@@ -898,13 +1096,22 @@ impl Store {
         }
         let live = commit::generation_number(&self.snapshot().generation.name);
         let reserved = self.compaction.reserved.load(Ordering::Relaxed);
+        // The directory a running compaction builds in stays. A compaction writes its
+        // `commit.json` only under the writer lock, which this load holds, and removes it
+        // before it releases the lock when the switch fails, so a reserved directory that
+        // still has one is a compaction that failed with its metadata in place, whose
+        // cleanup has not run yet. It is settled as any failed rebuild is, so that no
+        // crash before that cleanup leaves it below the generation published here.
+        let keep = (reserved > live)
+            .then(|| format!("gen-{reserved:04}"))
+            .filter(|name| std::fs::symlink_metadata(root.join(name).join("commit.json")).is_err());
         crate::history::settle_unpublished_generations(
             root,
             self.dataset_id(),
             live,
             head,
-            reserved,
-        );
+            keep.as_deref(),
+        )?;
         let n = live.max(reserved) + 1;
         let name = format!("gen-{n:04}");
         let dest = root.join(&name);
@@ -917,7 +1124,7 @@ impl Store {
         }
         match rename_stage(&built.dir, &dest) {
             Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => return Ok(false),
             Err(e) => return Err(e.into()),
         }
         self.quota.unstage(&built.dir);

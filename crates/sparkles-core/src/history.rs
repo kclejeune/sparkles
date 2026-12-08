@@ -980,9 +980,16 @@ pub(crate) struct Cached {
 /// the log outside the history lock, and other readers of the same state wait on the
 /// flight instead of replaying the log again. Readers of other states, and the writers
 /// and collectors that take the history lock, do not wait for it.
+///
+/// The outcome is set once and read without a lock, so a `no_wait` reader that finds a
+/// flight in the table, and a leader that settles one, never park on a waiter. Waiters
+/// sleep on `gate`, which the settling thread only tries to take before it wakes them:
+/// when a waiter holds it between its check and its sleep, that waiter misses the wake
+/// and finds the outcome at its next timed check, at most 10 ms later.
 #[derive(Default)]
 pub(crate) struct Flight {
-    outcome: parking_lot::Mutex<FlightOutcome>,
+    outcome: std::sync::OnceLock<Settled>,
+    gate: parking_lot::Mutex<()>,
     done: parking_lot::Condvar,
 }
 
@@ -1000,39 +1007,63 @@ pub(crate) enum FlightOutcome {
     Failed,
 }
 
+/// How a [`Flight`] settled.
+enum Settled {
+    /// the reconstructed state, held by the flight
+    Built(Arc<Snapshot>),
+    /// The reconstructed state of a flight that its leader could not retire from the
+    /// table. The table keeps such a flight until a later reader or collection finds it,
+    /// so the flight holds the state only weakly: it is shared while its leader or
+    /// another reader still holds it, and otherwise each waiter builds it again.
+    Shared(std::sync::Weak<Snapshot>),
+    Failed,
+}
+
 impl Flight {
     /// Settle the flight and wake every waiter. A flight settles once, so a later call
-    /// changes nothing.
-    pub(crate) fn settle(&self, outcome: FlightOutcome) {
-        let mut held = self.outcome.lock();
-        if matches!(*held, FlightOutcome::Pending) {
-            *held = outcome;
-        }
-        drop(held);
+    /// changes nothing. With `retained`, the flight stays in the table after this, so a
+    /// built state is held only weakly (see [`Settled::Shared`]). This never blocks.
+    pub(crate) fn settle(&self, outcome: FlightOutcome, retained: bool) {
+        let settled = match outcome {
+            FlightOutcome::Pending => return,
+            FlightOutcome::Built(snap) if retained => Settled::Shared(Arc::downgrade(&snap)),
+            FlightOutcome::Built(snap) => Settled::Built(snap),
+            FlightOutcome::Failed => Settled::Failed,
+        };
+        let _ = self.outcome.set(settled);
+        // A waiter that holds the gate is between its check and its sleep, and finds the
+        // outcome at its next timed check.
+        let gate = self.gate.try_lock();
         self.done.notify_all();
+        drop(gate);
     }
 
-    /// The outcome once the flight settled, `None` while it runs.
+    /// The outcome once the flight settled, `None` while it runs. This never blocks.
     pub(crate) fn settled(&self) -> Option<FlightOutcome> {
-        let held = self.outcome.lock();
-        (!matches!(*held, FlightOutcome::Pending)).then(|| held.clone())
+        self.outcome.get().map(|s| match s {
+            Settled::Built(snap) => FlightOutcome::Built(snap.clone()),
+            Settled::Shared(weak) => weak
+                .upgrade()
+                .map_or(FlightOutcome::Failed, FlightOutcome::Built),
+            Settled::Failed => FlightOutcome::Failed,
+        })
     }
 
     /// Wait until the flight settles. `check` runs between waits of at most 10 ms, so
     /// the waiter's own cancellation and deadline end the wait, and the flight is left
     /// as it is.
     pub(crate) fn wait(&self, mut check: impl FnMut() -> Result<()>) -> Result<FlightOutcome> {
-        let mut held = self.outcome.lock();
         loop {
-            if !matches!(*held, FlightOutcome::Pending) {
-                return Ok(held.clone());
+            if let Some(outcome) = self.settled() {
+                return Ok(outcome);
             }
-            parking_lot::MutexGuard::unlocked(&mut held, &mut check)?;
-            if !matches!(*held, FlightOutcome::Pending) {
-                return Ok(held.clone());
+            check()?;
+            let mut gate = self.gate.lock();
+            if let Some(outcome) = self.settled() {
+                return Ok(outcome);
             }
             self.done
-                .wait_for(&mut held, std::time::Duration::from_millis(10));
+                .wait_for(&mut gate, std::time::Duration::from_millis(10));
         }
     }
 }
@@ -2151,70 +2182,117 @@ pub(crate) fn settle_newer_generations(
     head: u64,
     modern: bool,
 ) -> Vec<Newer> {
-    settle_newer_generations_except(root, dataset_id, current, head, modern, None)
+    settle_newer_generations_except(root, dataset_id, current, head, modern, None, false)
+        .unwrap_or_default()
 }
 
 /// [`settle_newer_generations`] for a store that is open, with its writer lock held so
-/// that no rebuild is writing a generation, except the one numbered `keep`, which a
+/// that no rebuild is writing a generation, except the directory named `keep`, which a
 /// running compaction reserved and may still be building. Every other generation above
 /// `current` is a rebuild that failed before `CURRENT` switched to it, and a publication
 /// that takes a higher number settles it first: a `commit.json` it wrote must never sit
 /// below `CURRENT`, where the next open would read it as a committed historical
 /// generation. The current generation has a `commit.json` once the store is open.
+///
+/// Unlike the open's settlement, this one fails when it cannot list the dataset
+/// directory or one of its entries, or when a generation above `current` can be neither
+/// removed nor set aside. Every spelling of a number counts (`gen-0002` and `gen-00002`
+/// are both generation 2), so the publisher refuses rather than leave one below the
+/// generation it publishes.
 pub(crate) fn settle_unpublished_generations(
     root: &Path,
     dataset_id: uuid::Uuid,
     current: u32,
     head: u64,
-    keep: u32,
-) -> Vec<Newer> {
-    settle_newer_generations_except(root, dataset_id, current, head, true, Some(keep))
+    keep: Option<&str>,
+) -> Result<Vec<Newer>> {
+    settle_newer_generations_except(root, dataset_id, current, head, true, keep, true)
 }
 
+/// The settlement both callers share. With `strict`, the first failure to enumerate or
+/// to move a generation out of the way is returned; without it, each is logged and the
+/// rest are settled.
 fn settle_newer_generations_except(
     root: &Path,
     dataset_id: uuid::Uuid,
     current: u32,
     head: u64,
     modern: bool,
-    keep: Option<u32>,
-) -> Vec<Newer> {
+    keep: Option<&str>,
+    strict: bool,
+) -> Result<Vec<Newer>> {
     let mut out = Vec::new();
     if current == 0 {
-        return out;
+        return Ok(out);
     }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return out;
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if strict => return Err(e.into()),
+        Err(_) => return Ok(out),
     };
-    let mut newer: Vec<(u32, String)> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            let num = name.strip_prefix("gen-")?;
-            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let no: u32 = num.parse().ok()?;
-            (no > current && Some(no) != keep).then_some((no, name))
-        })
-        .collect();
+    let mut newer: Vec<(u32, String)> = Vec::new();
+    for e in entries {
+        let e = match e {
+            Ok(e) => e,
+            Err(e) if strict => return Err(e.into()),
+            Err(_) => continue,
+        };
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        let Some(num) = name.strip_prefix("gen-") else {
+            continue;
+        };
+        if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) if strict => return Err(e.into()),
+            Err(_) => continue,
+        }
+        // a number too large for a generation is not one that a publication can take
+        let Ok(no) = num.parse::<u32>() else {
+            continue;
+        };
+        if no > current && Some(name.as_str()) != keep {
+            newer.push((no, name));
+        }
+    }
     newer.sort();
     for (_, name) in newer {
         let dir = root.join(&name);
         match unfinished(&dir, dataset_id, modern, head) {
-            Ok(()) => match delete_generation(root, &dir) {
-                Ok(()) => {
+            Ok(()) => match retire_generation(root, &dir) {
+                Ok(doomed) => {
+                    if let Some(doomed) = doomed
+                        && let Err(e) = std::fs::remove_dir_all(&doomed)
+                    {
+                        // renamed out of the generation names: the next open finishes it
+                        tracing::warn!(
+                            target: "sparkles::store",
+                            "could not finish removing {}: {e}",
+                            doomed.display()
+                        );
+                    }
                     tracing::warn!(
                         target: "sparkles::store",
                         "removed {name}, an unfinished rebuild above the current generation that a crash interrupted"
                     );
                     out.push(Newer::Removed(name));
                 }
-                Err(e) => tracing::warn!(
-                    target: "sparkles::store",
-                    "could not remove {name}, an unfinished rebuild above the current generation: {e}"
-                ),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "sparkles::store",
+                        "could not remove {name}, an unfinished rebuild above the current generation: {e}"
+                    );
+                    if strict {
+                        return Err(Error::Conflict(format!(
+                            "{name} is an unpublished generation that could not be removed: {e}"
+                        )));
+                    }
+                }
             },
             Err(why) => {
                 let aside = format!("{name}{SET_ASIDE}{}", commit::now_ms());
@@ -2229,15 +2307,22 @@ fn settle_newer_generations_except(
                         );
                         out.push(Newer::SetAside(name, aside));
                     }
-                    Err(e) => tracing::warn!(
-                        target: "sparkles::store",
-                        "{name} is above the generation CURRENT names, but {why}, and it could not be set aside: {e}"
-                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "sparkles::store",
+                            "{name} is above the generation CURRENT names, but {why}, and it could not be set aside: {e}"
+                        );
+                        if strict {
+                            return Err(Error::Conflict(format!(
+                                "{name} is an unpublished generation that could not be set aside: {e}"
+                            )));
+                        }
+                    }
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The temporary files of the atomic replacements (`write_atomic`) that the store makes
@@ -2275,16 +2360,8 @@ pub(crate) fn remove_temp_files(root: &Path) -> Vec<String> {
     removed
 }
 
-/// Remove a generation directory crash-safely: rename, sync the parent, delete.
-pub(crate) fn delete_generation(root: &Path, dir: &Path) -> Result<()> {
-    if let Some(doomed) = retire_generation(root, dir)? {
-        std::fs::remove_dir_all(&doomed)?;
-    }
-    Ok(())
-}
-
-/// The first half of [`delete_generation`]: rename the directory to `*.deleting` and
-/// sync the parent. The caller deletes the returned directory, perhaps later, and an
+/// Retire a generation directory crash-safely: rename it to `*.deleting` and sync the
+/// parent. The caller deletes the returned directory, perhaps later, and an
 /// open finishes the deletion after a crash.
 pub(crate) fn retire_generation(root: &Path, dir: &Path) -> Result<Option<PathBuf>> {
     let Some(name) = dir.file_name() else {
@@ -2739,5 +2816,73 @@ mod tests {
             Err(Error::Timeout)
         ));
         assert_eq!(timed_out.used(), 0);
+    }
+
+    /// A no-wait reader reads a flight's outcome, and its leader settles it, while a
+    /// waiter holds the flight's gate between its check and its sleep: neither parks.
+    #[test]
+    fn a_flight_settles_and_reads_without_waiting_for_its_waiters() {
+        let flight = Arc::new(Flight::default());
+        let held = flight.gate.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let f = flight.clone();
+            scope.spawn(move || {
+                let before = f.settled().is_none();
+                f.settle(FlightOutcome::Failed, false);
+                let after = matches!(f.settled(), Some(FlightOutcome::Failed));
+                let _ = tx.send((before, after));
+            });
+            let (before, after) = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("settling and reading never wait for the gate");
+            assert!(before && after);
+            drop(held);
+        });
+        // a waiter sleeping on the flight wakes once it settles
+        let flight = Arc::new(Flight::default());
+        std::thread::scope(|scope| {
+            let f = flight.clone();
+            let waiter = scope.spawn(move || f.wait(|| Ok(())));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            flight.settle(FlightOutcome::Failed, false);
+            assert!(matches!(
+                waiter.join().unwrap().unwrap(),
+                FlightOutcome::Failed
+            ));
+        });
+    }
+
+    /// A flight that stays in the table after it settled holds its state only weakly:
+    /// it is shared while someone holds it, and the table keeps nothing alive after.
+    #[test]
+    fn a_retained_flight_keeps_only_a_completion_record() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let snap = store.snapshot();
+        let strong = Arc::strong_count(&snap);
+        let flight = Flight::default();
+        flight.settle(FlightOutcome::Built(snap.clone()), true);
+        assert_eq!(
+            Arc::strong_count(&snap),
+            strong,
+            "the flight holds no strong reference"
+        );
+        match flight.settled() {
+            Some(FlightOutcome::Built(s)) => assert!(Arc::ptr_eq(&s, &snap)),
+            _ => panic!("shared while held"),
+        }
+        drop(snap);
+        drop(store);
+        assert!(matches!(flight.settled(), Some(FlightOutcome::Failed)));
+        // a flight retired from the table holds its state for the waiters that hold it
+        let store = crate::store::Store::in_memory(Default::default());
+        let snap = store.snapshot();
+        let flight = Flight::default();
+        flight.settle(FlightOutcome::Built(snap.clone()), false);
+        let weak = Arc::downgrade(&snap);
+        drop(snap);
+        drop(store);
+        assert!(weak.upgrade().is_some());
+        assert!(matches!(flight.settled(), Some(FlightOutcome::Built(_))));
     }
 }

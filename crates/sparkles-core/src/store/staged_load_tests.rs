@@ -585,7 +585,7 @@ fn an_unfinished_stage_is_reclaimed_on_open_whatever_the_current_generation() {
     std::fs::create_dir_all(left.join("tmp")).unwrap();
     std::fs::write(
         left.join(staged_load::STAGE_MARKER),
-        reopened_id(dir.path()).to_string(),
+        staged_load::marker_bytes(reopened_id(dir.path())),
     )
     .unwrap();
     std::fs::write(left.join("spo.idx"), vec![7u8; 64 << 10]).unwrap();
@@ -941,7 +941,7 @@ fn only_marked_stages_of_the_dataset_are_reclaimed_on_open() {
     let expected = dump(&main);
     drop(main);
     let branches = root.join(branching::BRANCHES_DIR);
-    let stage = |parent: &Path, name: &str, marker: Option<String>| {
+    let stage = |parent: &Path, name: &str, marker: Option<Vec<u8>>| {
         let p = parent.join(name);
         std::fs::create_dir_all(&p).unwrap();
         std::fs::write(p.join("spo.idx"), b"data").unwrap();
@@ -952,18 +952,31 @@ fn only_marked_stages_of_the_dataset_are_reclaimed_on_open() {
     };
     let uuid = || format!("{}{}", staged_load::STAGE_PREFIX, uuid::Uuid::new_v4());
     // not a stage's name, even with the marker
-    let backup = stage(&root, ".load-stage-backup", Some(id.to_string()));
+    let marker = staged_load::marker_bytes;
+    let backup = stage(&root, ".load-stage-backup", Some(marker(id)));
     // a stage's name without the marker, or with another dataset's
     let unmarked = stage(&root, &uuid(), None);
-    let foreign = stage(&root, &uuid(), Some(uuid::Uuid::new_v4().to_string()));
+    let foreign = stage(&root, &uuid(), Some(marker(uuid::Uuid::new_v4())));
+    // a marker of a version this build does not know, and one without a version
+    let newer = stage(
+        &root,
+        &uuid(),
+        Some(format!("sparkles-load-stage 2\n{id}\n").into_bytes()),
+    );
+    let bare = stage(&root, &uuid(), Some(id.to_string().into_bytes()));
     // stages of this dataset, the main branch's and another branch's
-    let ours = stage(&root, &uuid(), Some(id.to_string()));
-    let branch = stage(&branches, &uuid(), Some(id.to_string()));
+    let ours = stage(&root, &uuid(), Some(marker(id)));
+    let branch = stage(&branches, &uuid(), Some(marker(id)));
     let branch_backup = stage(&branches, ".load-stage-old", None);
     let reopened = Store::open(&root, options()).unwrap();
     assert!(backup.exists(), "a directory of another origin stays");
     assert!(unmarked.exists(), "an unmarked directory stays");
     assert!(foreign.exists(), "another dataset's stage stays");
+    assert!(
+        newer.join("spo.idx").exists(),
+        "a marker of an unknown version stays"
+    );
+    assert!(bare.join("spo.idx").exists(), "an unversioned marker stays");
     assert!(branch_backup.exists());
     assert!(!ours.exists(), "the dataset's stage is reclaimed");
     assert!(!branch.exists(), "a branch's stage is reclaimed");
@@ -998,4 +1011,348 @@ fn a_stage_on_another_filesystem_falls_back_to_the_unstaged_load() {
     let expected = dump(&store);
     drop(store);
     assert_eq!(dump(&Store::open(dir.path(), options()).unwrap()), expected);
+}
+
+/// The dataset id and live generation number of a seeded store.
+fn live_number(store: &Store) -> u32 {
+    commit::generation_number(&store.snapshot().generation.name)
+}
+
+/// A compaction that failed after it wrote its generation's `commit.json`, and released
+/// the writer lock before its cleanup removed the directory and the reservation: a
+/// staged load that publishes in that gap settles the reserved directory rather than
+/// leaving it below CURRENT, and the directory a compaction still builds in stays.
+#[test]
+fn a_reserved_compaction_with_its_commit_record_never_stays_below_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let live = live_number(&store);
+    // a whole generation of the dataset, kept for the second case
+    let saved = tempfile::tempdir().unwrap();
+    let live_dir = saved.path().join("gen");
+    compaction_tests::copy_dir(
+        &dir.path().join(&store.snapshot().generation.name),
+        &live_dir,
+    );
+    // a compaction still building: its directory has no commit record, and stays
+    let reserved = live + 1;
+    let building = dir.path().join(format!("gen-{reserved:04}"));
+    std::fs::create_dir_all(&building).unwrap();
+    std::fs::write(building.join("compacting"), store.dataset_id().to_string()).unwrap();
+    store.compaction.reserved.store(reserved, Ordering::Relaxed);
+    last_staged();
+    store
+        .load_as(&[source(&load_text())], CommitKind::Load)
+        .unwrap();
+    assert!(last_staged().is_some(), "the load was staged");
+    assert!(
+        building.join("compacting").exists(),
+        "the running build stays"
+    );
+    assert_eq!(live_number(&store), reserved + 1);
+    store.compaction.reserved.store(0, Ordering::Relaxed);
+    std::fs::remove_dir_all(&building).unwrap();
+    // a failed compaction that left its commit record: a whole generation of the
+    // dataset at a commit the head already passed
+    let live = live_number(&store);
+    let reserved = live + 1;
+    let failed = dir.path().join(format!("gen-{reserved:04}"));
+    compaction_tests::copy_dir(&live_dir, &failed);
+    assert!(commit::read_gen_commit(&failed).unwrap().is_some());
+    store.compaction.reserved.store(reserved, Ordering::Relaxed);
+    update(&store, "INSERT DATA { <urn:between> <urn:p> 1 }");
+    last_staged();
+    store
+        .load_as(
+            &[source(&load_text().replace("urn:n", "urn:k"))],
+            CommitKind::Load,
+        )
+        .unwrap();
+    assert!(last_staged().is_some(), "the load was staged");
+    store.compaction.reserved.store(0, Ordering::Relaxed);
+    assert_eq!(live_number(&store), reserved + 1);
+    assert!(
+        !failed.exists(),
+        "the failed compaction's generation was settled before the publication"
+    );
+    let expected = dump(&store);
+    drop(store);
+    let reopened = Store::open(dir.path(), options()).unwrap();
+    assert_eq!(dump(&reopened), expected);
+    assert!(
+        !generations(dir.path()).contains(&format!("gen-{reserved:04}")),
+        "{:?}",
+        generations(dir.path())
+    );
+}
+
+/// A compaction that stops after writing its commit record takes the record back
+/// before it releases the writer lock, so the cleanup that runs after the lock never
+/// leaves a gap in which the directory reads as a committed generation.
+#[test]
+fn a_failed_compaction_removes_its_commit_record_before_releasing_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let reserved = live_number(&store) + 1;
+    let record = dir
+        .path()
+        .join(format!("gen-{reserved:04}"))
+        .join("commit.json");
+    let seen: Arc<Mutex<Option<(bool, bool)>>> = Default::default();
+    let at_cleanup = seen.clone();
+    let path = record.clone();
+    store.set_failpoint(
+        "compact-before-current",
+        Some(Arc::new(move |_: &Store| {
+            assert!(path.exists(), "the record is written before the switch");
+            panic!("the switch fails");
+        })),
+    );
+    store.set_failpoint(
+        "compact-unpublished-cleanup",
+        Some(Arc::new(move |s: &Store| {
+            // the writer lock is released here, and the record is already gone
+            let unlocked = s.writer.try_lock().is_some();
+            let gone = !record.exists();
+            *at_cleanup.lock() = Some((unlocked, gone));
+        })),
+    );
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.compact()));
+    store.set_failpoint("compact-before-current", None);
+    store.set_failpoint("compact-unpublished-cleanup", None);
+    assert!(r.is_err(), "the compaction failed");
+    let (unlocked, gone) = seen.lock().take().expect("the cleanup ran");
+    assert!(
+        unlocked,
+        "the cleanup runs after the writer lock is released"
+    );
+    assert!(gone, "the commit record went before the lock was released");
+    assert_eq!(store.compaction.reserved.load(Ordering::Relaxed), 0);
+    store.compact().unwrap();
+}
+
+/// A generation above CURRENT that a publication cannot move out of the way, spelled
+/// with more digits than the publication's own name, refuses the publication instead
+/// of being left below the new CURRENT.
+#[test]
+fn a_publication_that_cannot_settle_an_unpublished_generation_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let live = live_number(&store);
+    let before = current_generation(dir.path());
+    let alias = dir.path().join(format!("gen-{:06}", live + 1));
+    std::fs::create_dir_all(&alias).unwrap();
+    std::fs::write(alias.join("spo.idx"), b"partial").unwrap();
+    // the name it would be retired to is taken by a directory that is not empty
+    let blocker = dir.path().join(format!("gen-{:06}.deleting", live + 1));
+    std::fs::create_dir_all(&blocker).unwrap();
+    std::fs::write(blocker.join("x"), b"x").unwrap();
+    last_staged();
+    let err = store
+        .load_as(&[source(&load_text())], CommitKind::Load)
+        .expect_err("the publication is refused");
+    assert!(err.to_string().contains("could not be removed"), "{err}");
+    assert!(alias.join("spo.idx").exists());
+    assert_eq!(current_generation(dir.path()), before);
+    assert_eq!(live_number(&store), live);
+    assert!(stages(dir.path()).is_empty(), "the stage was removed");
+    std::fs::remove_dir_all(&blocker).unwrap();
+    store
+        .load_as(&[source(&load_text())], CommitKind::Load)
+        .unwrap();
+    assert!(!alias.exists(), "settled once it can be");
+    assert!(live_number(&store) > live);
+}
+
+/// A dataset whose `branches/` is a symbolic link: the open's stage reclamation never
+/// follows it, and the open refuses the link.
+#[cfg(unix)]
+#[test]
+fn stage_reclamation_never_follows_a_symlinked_branches_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let store = seeded(&root);
+    let id = store.dataset_id();
+    drop(store);
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let outside = elsewhere.join(format!(
+        "{}{}",
+        staged_load::STAGE_PREFIX,
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(
+        outside.join(staged_load::STAGE_MARKER),
+        staged_load::marker_bytes(id),
+    )
+    .unwrap();
+    std::fs::write(outside.join("spo.idx"), b"data").unwrap();
+    let branches = root.join(branching::BRANCHES_DIR);
+    let _ = std::fs::remove_dir_all(&branches);
+    std::os::unix::fs::symlink(&elsewhere, &branches).unwrap();
+    staged_load::reclaim_stages(&root, id);
+    assert!(
+        outside.join("spo.idx").exists(),
+        "the link was not followed"
+    );
+    assert!(Store::open(&root, options()).is_err());
+    assert!(outside.join("spo.idx").exists());
+}
+
+/// A stage marker is read only when it is a small regular file: a symbolic link to a
+/// valid marker, a FIFO and an oversized file are not markers, and their stages stay.
+/// The open never blocks on the FIFO.
+#[cfg(unix)]
+#[test]
+fn a_stage_marker_must_be_a_small_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let store = seeded(&root);
+    let id = store.dataset_id();
+    drop(store);
+    let stage = |what: &str| {
+        let p = root.join(format!(
+            "{}{}",
+            staged_load::STAGE_PREFIX,
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("spo.idx"), what).unwrap();
+        p
+    };
+    let valid = dir.path().join("valid-marker");
+    std::fs::write(&valid, staged_load::marker_bytes(id)).unwrap();
+    let linked = stage("linked");
+    std::os::unix::fs::symlink(&valid, linked.join(staged_load::STAGE_MARKER)).unwrap();
+    let fifo = stage("fifo");
+    let c = std::ffi::CString::new(
+        fifo.join(staged_load::STAGE_MARKER)
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .unwrap();
+    // SAFETY: `c` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let large = stage("large");
+    let mut big = staged_load::marker_bytes(id);
+    big.extend(std::iter::repeat_n(b'\n', 1 << 20));
+    std::fs::write(large.join(staged_load::STAGE_MARKER), big).unwrap();
+    for p in [&linked, &fifo, &large] {
+        assert!(staged_load::read_marker(p).is_err(), "{}", p.display());
+    }
+    let ours = stage("ours");
+    std::fs::write(
+        ours.join(staged_load::STAGE_MARKER),
+        staged_load::marker_bytes(id),
+    )
+    .unwrap();
+    assert_eq!(staged_load::read_marker(&ours), Ok(id));
+    let (tx, rx) = mpsc::channel();
+    let r = root.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(Store::open(&r, options()).map(drop).is_ok());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("the open does not block on a FIFO marker"),
+        "the open succeeds"
+    );
+    for p in [&linked, &fifo, &large] {
+        assert!(p.join("spo.idx").exists(), "{} stays", p.display());
+    }
+    assert!(!ours.exists(), "the stage with a valid marker is reclaimed");
+}
+
+/// A stage's own marker is versioned and in place before the build writes anything,
+/// and the cleanup removes it last: a removal that fails part way leaves the marker
+/// with what is left, for the next open.
+#[cfg(unix)]
+#[test]
+fn a_stage_keeps_its_marker_until_its_build_files_are_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let id = store.dataset_id();
+    let seen: Arc<Mutex<Option<std::result::Result<uuid::Uuid, String>>>> = Default::default();
+    let found = seen.clone();
+    let root = dir.path().to_path_buf();
+    store.set_failpoint(
+        "staged-load-dir-created",
+        Some(Arc::new(move |_: &Store| {
+            let stage = stages(&root).pop().expect("the stage exists");
+            *found.lock() = Some(staged_load::read_marker(&root.join(stage)));
+        })),
+    );
+    store
+        .load_as(&[source(&load_text())], CommitKind::Load)
+        .unwrap();
+    store.set_failpoint("staged-load-dir-created", None);
+    assert_eq!(seen.lock().take(), Some(Ok(id)));
+    // a removal that cannot finish keeps the marker
+    let p = dir.path().join(format!(
+        "{}{}",
+        staged_load::STAGE_PREFIX,
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(p.join("locked")).unwrap();
+    std::fs::write(p.join("locked/run.0"), b"scratch").unwrap();
+    std::fs::write(p.join("spo.idx"), b"data").unwrap();
+    std::fs::write(
+        p.join(staged_load::STAGE_MARKER),
+        staged_load::marker_bytes(id),
+    )
+    .unwrap();
+    std::fs::set_permissions(p.join("locked"), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let r = staged_load::remove_stage_dir(&p);
+    std::fs::set_permissions(p.join("locked"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    if r.is_err() {
+        assert!(
+            p.join(staged_load::STAGE_MARKER).exists(),
+            "the marker stays while build files remain"
+        );
+        staged_load::remove_stage_dir(&p).unwrap();
+    }
+    assert!(!p.exists());
+}
+
+/// A branch whose directory is on another device than `branches/` is loaded without a
+/// stage, before anything is built in the wrong filesystem.
+#[test]
+fn a_branch_on_another_device_is_loaded_without_a_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let main = seeded(&root);
+    main.create_branch("dev", &crate::branch::BranchOptions::default())
+        .unwrap();
+    let dev = main.branch("dev").unwrap().shared().unwrap();
+    dev.load_as(&[source("<urn:dev> <urn:p> \"1\" .\n")], CommitKind::Load)
+        .unwrap();
+    dev.compact().unwrap();
+    let branches = root.join(branching::BRANCHES_DIR);
+    let made: Arc<AtomicBool> = Default::default();
+    let flag = made.clone();
+    dev.set_failpoint(
+        "staged-load-dir-created",
+        Some(Arc::new(move |_: &Store| {
+            flag.store(true, Ordering::Relaxed)
+        })),
+    );
+    last_staged();
+    staged_load::OTHER_DEVICE_FOR_TEST.with(|c| c.set(true));
+    let r = dev.load_as(&[source(&load_text())], CommitKind::Load);
+    staged_load::OTHER_DEVICE_FOR_TEST.with(|c| c.set(false));
+    dev.set_failpoint("staged-load-dir-created", None);
+    r.unwrap();
+    assert!(last_staged().is_none(), "the load was not staged");
+    assert!(!made.load(Ordering::Relaxed), "no stage was made");
+    assert!(stages(&branches).is_empty());
+    assert!(has_subject(&dev.snapshot(), "urn:n0"));
+    // on one device, the branch's loads are staged
+    dev.load_as(
+        &[source(&load_text().replace("urn:n", "urn:m"))],
+        CommitKind::Load,
+    )
+    .unwrap();
+    assert!(last_staged().is_some());
 }
