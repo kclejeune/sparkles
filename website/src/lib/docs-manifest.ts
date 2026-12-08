@@ -69,7 +69,6 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     icon: "ph:rocket-launch",
     pages: [
       page("getting-started", "Quickstart", "GETTING-STARTED.md"),
-      page("concepts", "Core Concepts", "CONCEPTS.md"),
       page("features", "Features", "FEATURES.md"),
       page("comparison", "Comparison", "COMPARISON.md"),
     ],
@@ -145,6 +144,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     label: "Architecture",
     icon: "ph:cpu",
     pages: [
+      page("concepts", "Core Concepts", "CONCEPTS.md"),
       page("architecture", "System Design", "ARCHITECTURE.md"),
       page("internals/optimizations", "Query Optimizations", "internals/OPTIMIZATIONS.md"),
     ],
