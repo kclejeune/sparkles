@@ -319,6 +319,11 @@ class JniCallsTest {
                 val churn = ByteArray(1 shl 18)
                 if (churn[0] == 1.toByte()) break
                 System.gc()
+                try {
+                    Thread.sleep(5)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
         }.apply {
             name = "jni-gc-stressor"
