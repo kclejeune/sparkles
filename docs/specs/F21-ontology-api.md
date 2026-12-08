@@ -273,7 +273,9 @@ it.
 The import resolution of [U12](U12-ontology-workbench/SPEC.md#import-resolution) adds two
 sources of dataset graphs before and after the graph named by an import's IRI. The
 dataset's import map comes first, and a C30 vocabulary resource whose namespace matches
-the import comes last. Reads still fetch nothing.
+the import comes last. Reads fetch nothing unless the summary or the check asks for
+`imports=fetch`, as the [decisions below](#decisions-and-departures-from-the-design)
+describe.
 
 ### 4.4 Blank nodes
 
@@ -571,11 +573,20 @@ capabilities and remaining work are described by the spec status and Outcome.
   [XML 1.0 §§2.5, 3.3.3 and 4.1](https://www.w3.org/TR/xml/) and
   [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986#appendix-A).
   RDF 1.1 Concepts §5.3 is non-normative and does not replace OWL 2's normative
-  linkage here. Namespace conformance is a necessary condition. Full canonical
-  lexical and value semantics remain in item 663. The existing `oxiri` dependency
-  validates borrowed URI references after an ASCII check, without resolving or
-  rewriting namespace values. No ontology library implementation source was read
-  or copied.
+  linkage here. Namespace conformance is a necessary condition. The existing `oxiri`
+  dependency validates borrowed URI references after an ASCII check, without
+  resolving or rewriting namespace values. No ontology library implementation source
+  was read or copied.
+- **XML literal canonical form (item 663):** written on 2026-12-08 from
+  [RDF Concepts 2004 §5.1](https://www.w3.org/TR/2004/REC-rdf-concepts-20040210/#section-XMLLiteral),
+  [Exclusive XML Canonicalization 1.0 §§1.1 and 3](https://www.w3.org/TR/xml-exc-c14n/)
+  and [Canonical XML 1.0 §§1.1, 2.2 and 2.3](https://www.w3.org/TR/2001/REC-xml-c14n-20010315),
+  fetched that day. The lexical space holds only content whose UTF-8 encoding is
+  exclusive canonical XML with comments and an empty InclusiveNamespaces PrefixList,
+  and the lexical-to-value mapping is one-to-one onto XML values that are disjoint
+  from strings and from every XML Schema value space. The canonicalizer and the
+  recognizer of canonical spellings were written from these recommendations, and no
+  canonicalization library source was read or copied.
 - **Implementation (Phase 1):** written from the W3C OWL 2 Structural Specification,
   Mapping to RDF Graphs and Profiles recommendations (second edition), re-read for the
   implementation, and checked against the W3C OWL 2 test cases, the approved export
@@ -904,9 +915,19 @@ and unique expanded attribute names. Namespace values undergo XML attribute-valu
 normalization, with character references and the five predefined entities. A nonempty
 normalized namespace name must be an RFC 3986 URI reference. Relative and
 same-document references remain accepted, and names retain their case and percent
-spelling for comparison. The check retains noncanonical fragment spellings. It does not establish the full canonical
-lexical space required by OWL 2 §4.8 through RDF Concepts 2004 §5.1, or compare XML
-canonical values, which remains part of item 663. Each pair of a datatype restriction
+spelling for comparison. The value of an accepted literal is its exclusive canonical
+form with comments, as RDF Concepts 2004 §5.1 defines the value space that OWL 2 §4.8
+takes (item 663). Its empty elements become start and end tag pairs, and its start tags
+put one space before each namespace declaration and attribute, with double-quoted
+values. Declarations come first, the default one first, and attributes follow in
+namespace URI and local name order. A declaration stays only on an element whose name or
+attribute uses its prefix, when the nearest output ancestor that uses the prefix does not
+already bind it to the same value. Text and attribute values use only the character
+references canonical XML writes, CDATA sections become text and line breaks are
+normalized. `"<a/>"^^rdf:XMLLiteral` and `"<a></a>"^^rdf:XMLLiteral` are therefore one
+value, and a leading line break makes a different value. A canonical form that would
+take more than four times its spelling's bytes plus 1,024 bytes is not computed, and the
+classifiers treat that literal as one they cannot compare. Each pair of a datatype restriction
 must be in the facet space of its datatype (§7.5), so the facet must be one of the datatype's normative facets and its
 value must be in the value space the facet ranges over. The value is judged by its data
 value, so `"3.0"^^xsd:decimal` is a valid length and an `xsd:token` is a valid pattern.
@@ -966,6 +987,16 @@ reverting it instead.
 
 ### Decisions and departures from the design
 
+**Noncanonical XML literals.** RDF Concepts 2004 §5.1 admits only exclusive canonical
+XML in the lexical space of `rdf:XMLLiteral`. The RDF/XML reader writes the content of
+`rdf:parseType="Literal"` with every namespace declaration in scope and the source's
+attribute order, so a strict lexical space would make WebOnt-miscellaneous-202, 203 and
+204 ill-typed although the W3C suite places them in OWL 2 DL. The lexical check therefore
+stays the namespace check, and every accepted spelling is compared by its canonical form,
+so no literal that conformed before item 663 becomes ill-typed. Canonicalizing
+`rdf:parseType="Literal"` content where the loaders read it is roadmap item 1740, and the
+strict lexical space waits for it.
+
 **Shared expressions in strict mode.** The first design made a blank node structure used
 more than once unmapped in a strict read. The W3C test case Restriction-002 shares a
 restriction and is in OWL 2 DL, so §4.2 and A4 now accept a shared class expression, data
@@ -1004,9 +1035,45 @@ describes.
 can read. The server's reads add the dataset's import map and the resource catalog's
 vocabularies as sources of those graphs, as U12's
 [import resolution](U12-ontology-workbench/SPEC.md#import-resolution) describes, and the
-summary lists the closure. Fetching is refused, because a read route would otherwise make
-outbound requests. The editor's explicit fetch stores a remote import as a graph, and
-roadmap item 559 adds fetching during a read through the outbound policy.
+summary lists the closure. The editor's explicit fetch stores a remote import as a graph.
+
+Item 559 lets `GET /$/ontology/{ds}` and `POST /$/ontology/{ds}/check` take
+`imports=fetch`. Such a read first fetches the imports of its closure that resolve to no
+graph, as the explicit fetch does, through the dataset's outbound policy with its
+destination, redirect, timeout and size rules. Only the imports the closure admits are
+fetched, not the edges past its 100-import bound that it lists for their diagnostics.
+Each document comes from the import map's location or else the import's IRI, and is
+stored in its own commit as a graph with an import-map entry. The read resolves its
+closure again after each fetch, so a fetched graph's own imports are fetched in turn and
+an import that an earlier fetch resolved, such as a second import the map sends to the
+same graph, is not fetched again, up to 100 attempts per read. Each write checks under
+the dataset's write lock that the import's graph still holds no triple, and writes
+nothing when another write filled it after the read found the import unresolved. The
+read then follows the imports to graphs of the dataset and answers `fetchedImports` and
+`fetchWarnings` beside its usual body.
+
+Every request of the read draws on one outbound request budget, which bounds the bytes
+and time of all its fetches together, and the earlier of the read's and the write's
+deadlines and the client's cancellation bound everything from the wait for the
+import-map lock to the dispatch, the reads of each body, each parse and each write. The
+outbound client checks a cancellation between these steps, so a server that stalls holds
+the download under way until the policy's time for one request or the deadline, and the
+read then fetches nothing more. A document that cannot be retrieved, because its location is not an http or https URL,
+its server answers an error, its connection fails or its own request times out, or
+that does not parse, is a warning and leaves its import unresolved. A refused
+destination, a spent byte budget, a spent time budget (`504` with
+`outbound-time-budget`), the read's deadline or cancellation, a write that fails or
+that a guard refuses, such as a SHACL rejection, and a map that cannot be written fail
+the read with their own answer.
+
+Since the fetch writes, the read needs a writable server, admin access to the dataset
+as the explicit fetch does, an unprotected branch and the head, and it answers without
+an entity tag. With authentication on, the summary with `imports=fetch` passes the
+origin check and, for a session or proxy caller, the CSRF token check of
+[C09 §5.3](C09-dataset-access-control.md#53-csrf), as a write does, although it is a
+`GET`, and a `HEAD` with `imports=fetch` is refused with `400` instead of fetching. The
+check is a `POST` and passes both gates anyway. The library handle and the other reads
+keep refusing `imports=fetch`, and roadmap item 559 tracks them.
 
 **Caching.** The handle keeps the last four reads of up to two million triples each. An
 entry is keyed by commit, graphs, imports and mode, so any commit replaces it, and only

@@ -2248,6 +2248,22 @@ expression other than a class is an object with its `type` and members such as
   "annotations": [{ "property": "http://www.w3.org/2000/01/rdf-schema#comment", "value": { "@value": "every professor teaches" } }] }
 ```
 
+`GET /$/ontology/{ds}` and `POST /$/ontology/{ds}/check` also take `imports=fetch`. The
+read then first fetches each import of its closure that resolves to no graph, as
+`POST /$/ontology/{ds}/imports/fetch` does, through the outbound policy into a graph and
+an import-map entry in its own commit, and answers `fetchedImports` and `fetchWarnings`.
+It needs a writable server, admin access to the dataset, an unprotected branch and the
+head, and has no entity tag. With authentication on, the summary passes the origin and
+CSRF token checks as a write does, and `HEAD` with `imports=fetch` is refused with `400`.
+All of a read's fetches draw on one outbound request budget and stop at the read's
+deadline or cancellation. A cancellation is checked between the steps of a download, so
+a stalled download ends at the policy's time for one request or the deadline. A refused destination, a spent byte or time budget (`504`
+`outbound-time-budget`), the deadline, a cancellation or a refused write fails the read,
+and a document that cannot be retrieved, because of an error status, a failed
+connection or its own request's timeout, or that does not parse, is a warning. A fetch
+writes nothing into a graph that another write filled meanwhile. The other ontology
+routes refuse `imports=fetch`.
+
 `POST /$/ontology/{ds}/check` takes `graph`, `imports`, `mode`, `profiles` (`el`, `ql`,
 `rl`, `dl` or `all`, with `dl` by default), `assertions` and `maxViolations`, and answers
 one report per profile. A report says whether the ontology conforms and lists at most
@@ -2356,8 +2372,10 @@ slot. Use the producing run's selectors for a dedicated read of its pinned resul
 Its named-class capabilities are direct parent and child
 equivalence groups, roots, equivalent named classes and unsatisfiability. The entity and
 axiom routes read the terminology-only kept result with `classification=kept`, and
-`GET /$/ontology/{ds}/axioms?classification=kept` refuses `assertions=true`. Property
-and individual entailments and classification justifications remain separate work.
+`GET /$/ontology/{ds}/axioms?classification=kept` refuses `assertions=true`. A result
+also keeps the named object and data property hierarchies of its run and, from an
+assertion-inclusive classification, the direct named types of its named individuals.
+Classification justifications remain separate work.
 
 The response has `commit`, `status`, nullable `reason`, `result`, `outcome`, `entity`,
 `activity`, `page` and `staleCommit`. `available` describes an immutable completed result
@@ -2373,7 +2391,16 @@ bypasses commit-only conditional 304, since availability can change at the same 
 An available `result` carries `resultId`, `classifiedCommit`, store and family identities,
 input, content and source fingerprints, normalized imports and mode, the actual producer's
 assertions, EL-only, partial-request and expansion options, source counts, finite
-capabilities and `justifications: "unavailable"`. Producer-only partial/expansion choices
+capabilities and `justifications: "unavailable"`. `entailments` reports
+`objectProperties`, `dataProperties` and `individuals` as `available`, `unavailable`,
+`tooLarge` or `notRequested`, with `propertyBasis: "roleClosure"` and their counts, and
+the capabilities add `objectPropertyHierarchy`, `dataPropertyHierarchy` and
+`namedIndividualTypes` when the result holds them. The property hierarchies close the
+told subproperty, equivalence and inverse axioms, so every edge is entailed, while a
+subsumption that only a property's emptiness or a chain through a reflexive property
+entails can be missing. A result reloaded from its sidecar after a restart keeps the
+class taxonomy and reports the entailments `unavailable`, and a classification of the same
+commit reuses it, so the entailments return with the result of a later commit. Producer-only partial/expansion choices
 are reported as originally used, rather than replaced by a later compatible caller's
 options. A DL query may advance the mutable saturation without relabeling a previously
 published result. `outcome` gives the actual tier, consistency, partial and completeness flags
@@ -2387,7 +2414,15 @@ unmapped triples could affect it.
 
 `part` is `status` by default, or `parents`, `children`, `roots`, `equivalents`, `sources`
 or `excluded`. `about` is an absolute named-class IRI, required for parents, children and
-equivalents, optional for status and refused for roots, sources or excluded. Roots omit
+equivalents, optional for status and refused for roots, sources or excluded. The property
+parts `objectRoots`, `objectParents`, `objectChildren` and `objectEquivalents`, and the
+same four with `data`, page the property hierarchies in the same form, with `about` a
+property IRI for all but the roots and an `empty` flag on each row whose property is
+under the bottom property. With `assertions=true`, `types` lists the direct named types
+of the individual `about`, and `members` lists the named individuals whose direct types
+include the class `about`. These parts answer no class `entity`, and a part the result
+does not hold, as after a reload from its sidecar, is refused with `422`
+`entailments-unavailable` instead of an empty page. Roots omit
 a trivial top group and include a nontrivial unsatisfiable group. Hierarchy rows report
 child and parent counts and one representative per equivalence group. `offset` defaults to zero and `limit`
 to 100, with limits from 1 to 1,000. A page has `part`, `about`, `offset`, `limit`,
@@ -2915,8 +2950,10 @@ It downloads the location, which defaults to the entry's location and then to th
 must be `http` or `https`, through the server's outbound policy, makes the graph hold the
 document in one commit and writes the entry with its location, branch, commit, ETag,
 SHA-256 digest and time. A document without blank nodes that equals the graph makes no
-commit. A destination the policy refuses is `403`, and a document that does not parse is
-`422`. Both actions follow the branch's write rules and take `If-Match` with the branch's
+commit. A destination the policy refuses is `403`, a document that does not parse is
+`422`, a spent outbound byte budget is `507`, a spent outbound time budget is `504`
+(`outbound-time-budget`), the request's deadline is `408` and a cancellation is `503`.
+Both actions follow the branch's write rules and take `If-Match` with the branch's
 head, and if the map cannot be written after the commit, the `500` answer
 (`import-map-unwritten`) carries the commit and the entries to `PATCH`.
 

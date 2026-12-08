@@ -414,6 +414,7 @@ impl Nf {
             DVal::Bool(b) => self.boolean & (1 << u8::from(*b)) != 0,
             DVal::Time(q, Some(_)) => self.toff.contains(q),
             DVal::Time(q, None) => self.tloc.contains(q),
+            DVal::Xml(_) => self.xml,
         }
     }
 
@@ -1249,6 +1250,24 @@ thread_local! {
     static RANGES_NEW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The bytes that converting literal `l` to a value and keeping it as a point may hold
+/// before the point is interned, `extra` included: its spelling and language tag, and
+/// for an XML literal the scratch of building its canonical form, as the lattice of the
+/// EL data checks admits it, with the copy of that form the point keeps.
+fn literal_est(l: &Literal, extra: usize) -> usize {
+    let base = l
+        .value()
+        .len()
+        .saturating_add(l.language().map_or(0, str::len))
+        .saturating_add(extra);
+    if l.language().is_none() && l.datatype() == vocab::RDF_XML_LITERAL {
+        base.saturating_add(datatypes::xml_value_scratch(l.value()))
+            .saturating_add(datatypes::xml_canonical_cap(l.value()))
+    } else {
+        base
+    }
+}
+
 impl Ranges {
     pub const EMPTY: Rid = 0;
     pub const FULL: Rid = 1;
@@ -1520,9 +1539,7 @@ impl Ranges {
         l: &Literal,
         admit: &dyn Fn(usize) -> bool,
     ) -> Result<Rid, Fail> {
-        let est =
-            l.value().len() + l.language().map_or(0, str::len) + std::mem::size_of::<Nf>() + 64;
-        if !admit(est) {
+        if !admit(literal_est(l, std::mem::size_of::<Nf>() + 64)) {
             return Err(Fail::Memory);
         }
         let v = value::of_literal(l)?;
@@ -1652,11 +1669,7 @@ impl Ranges {
                     if stop() {
                         return Err(Fail::Stopped);
                     }
-                    let est = l.value().len()
-                        + l.language().map_or(0, str::len)
-                        + std::mem::size_of::<DVal>()
-                        + 32;
-                    if !admit(est) {
+                    if !admit(literal_est(l, std::mem::size_of::<DVal>() + 32)) {
                         return Err(Fail::Memory);
                     }
                     let v = value::of_literal(l)?;

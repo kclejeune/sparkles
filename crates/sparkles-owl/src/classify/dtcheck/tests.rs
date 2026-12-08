@@ -403,9 +403,18 @@ fn date_times() {
 fn opaque_and_complement() {
     let mut t = T::new();
     assert_eq!(of_literal(&lit("x", "integer")), Err(Unsupported::IllTyped));
+    // an XML literal's value is its canonical form, whatever its spelling
     assert_eq!(
         of_literal(&Literal::typed("<a/>", vocab::RDF_XML_LITERAL)),
-        Err(Unsupported::XmlLiteral)
+        Ok(DVal::Xml("<a></a>".into()))
+    );
+    assert_eq!(
+        of_literal(&Literal::typed("<a>", vocab::RDF_XML_LITERAL)),
+        Err(Unsupported::IllTyped)
+    );
+    assert_eq!(
+        of_literal(&Literal::typed("<a></a>", vocab::RDF_XML_LITERAL)),
+        Ok(DVal::Xml("<a></a>".into()))
     );
     let p = restr("string", &[("pattern", lit("a+", "string"))]);
     assert_eq!(t.r.of(&p), Err(Unsupported::Pattern));
@@ -1666,6 +1675,43 @@ mod units_rule {
         assert!(admitted.get() <= cap);
         // Refusal precedes interning, so no partial OneOf prefix was retained in Ranges.
         assert_eq!(r.bytes(), Ranges::new().bytes());
+    }
+
+    /// An XML literal's canonical form and the scratch of building it are admitted before
+    /// the literal is converted, in an enumeration and as a point, as the EL lattice
+    /// admits them: a cap that covers the spelling but not that scratch refuses first.
+    #[test]
+    fn xml_literals_admit_their_canonical_scratch_before_conversion() {
+        let spelling = format!(
+            "<a xmlns=\"urn:x\" b=\"1\" c=\"2\">{}</a>",
+            "t".repeat(4000)
+        );
+        let l = Literal::typed(spelling.clone(), vocab::RDF_XML_LITERAL);
+        assert!(of_literal(&l).is_ok());
+        let cap = spelling.len() + 4096;
+        let admitted = std::cell::Cell::new(0usize);
+        let admit = |bytes: usize| {
+            let next = admitted.get().saturating_add(bytes);
+            if next > cap {
+                false
+            } else {
+                admitted.set(next);
+                true
+            }
+        };
+        let mut r = Ranges::new();
+        let mut defs = super::super::range::Defs::default();
+        let range = DataRange::OneOf([l.clone()].into_iter().collect());
+        let got = r.of_defined_bounded(&range, &mut defs, &|| false, &admit);
+        assert_eq!(got, Err(Fail::Memory));
+        assert_eq!(admitted.get(), 0);
+        assert_eq!(r.bytes(), Ranges::new().bytes());
+        assert_eq!(r.literal_bounded(&l, &admit), Err(Fail::Memory));
+        assert_eq!(admitted.get(), 0);
+        assert_eq!(r.bytes(), Ranges::new().bytes());
+        // the same literal converts once the cap covers the scratch
+        let mut r = Ranges::new();
+        assert!(r.literal_bounded(&l, &|_| true).is_ok());
     }
 
     #[test]

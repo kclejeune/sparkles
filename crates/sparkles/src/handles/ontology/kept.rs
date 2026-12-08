@@ -285,6 +285,7 @@ pub(super) fn cache_parent(
     }
 }
 
+pub(super) mod entailments;
 pub(super) mod persist;
 pub(super) use persist::{LoadOutcome, SlotKey, SnapshotPin};
 
@@ -323,6 +324,8 @@ pub(super) struct KeptClassification {
     pub classification: Arc<Classification>,
     pub excluded: Arc<ClassifiedExclusions>,
     pub content_fingerprint: String,
+    /// the property hierarchies and individual types of the same run (item 1380)
+    pub entailments: entailments::KeptEntailments,
     pub(super) auxiliary_bytes: usize,
     /// Pool reservation for `auxiliary_bytes` (provenance, exclusions, incomplete list, etc.).
     memory: Option<crate::reasoning::memory::Memory>,
@@ -332,12 +335,14 @@ pub(super) struct KeptClassification {
     _lease: Option<Arc<sparkles_budget::MemoryLease>>,
 }
 impl KeptClassification {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn capture(
         h: &Ontologies,
         req: &OntologyRequest,
         c: &ClassifyRequest,
         o: &Opened,
         answer: (Classification, Vec<Excluded>),
+        entailments: entailments::KeptEntailments,
         opts: &QueryOptions,
         working: &super::classify::Working,
     ) -> Result<Self> {
@@ -362,7 +367,8 @@ impl KeptClassification {
             .saturating_add(excluded_bytes)
             .saturating_add(classification.incomplete_bytes())
             .saturating_add(super::classify::unmapped_bytes(&classification.unmapped))
-            .saturating_add(content_fingerprint.capacity());
+            .saturating_add(content_fingerprint.capacity())
+            .saturating_add(entailments.bytes());
         let already_leased = classification.taxonomy.has_shared_memory();
         let taxonomy_memory = if already_leased {
             None
@@ -377,6 +383,7 @@ impl KeptClassification {
             classification: Arc::new(classification),
             excluded: Arc::new(ClassifiedExclusions::new(excluded)),
             content_fingerprint,
+            entailments,
             auxiliary_bytes,
             memory: Some(memory),
             taxonomy_memory,
@@ -813,6 +820,76 @@ pub enum Part {
     Equivalents,
     Sources,
     Excluded,
+    /// the roots of the kept object property hierarchy (item 1380)
+    #[serde(rename = "objectRoots")]
+    ObjectRoots,
+    /// the direct superproperties of the object property `about`
+    #[serde(rename = "objectParents")]
+    ObjectParents,
+    /// the direct subproperties of the object property `about`
+    #[serde(rename = "objectChildren")]
+    ObjectChildren,
+    /// the object properties equivalent to `about`
+    #[serde(rename = "objectEquivalents")]
+    ObjectEquivalents,
+    #[serde(rename = "dataRoots")]
+    DataRoots,
+    #[serde(rename = "dataParents")]
+    DataParents,
+    #[serde(rename = "dataChildren")]
+    DataChildren,
+    #[serde(rename = "dataEquivalents")]
+    DataEquivalents,
+    /// the direct named types of the named individual `about`, from a result of
+    /// classification with assertions
+    Types,
+    /// the named individuals whose direct types include the class `about`
+    Members,
+}
+
+impl Part {
+    /// Whether the part reads a property hierarchy, and then whether the object one.
+    fn property(self) -> Option<bool> {
+        match self {
+            Part::ObjectRoots
+            | Part::ObjectParents
+            | Part::ObjectChildren
+            | Part::ObjectEquivalents => Some(true),
+            Part::DataRoots | Part::DataParents | Part::DataChildren | Part::DataEquivalents => {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+    /// The entailments a part reads: `Some(Some(object))` for a property hierarchy,
+    /// `Some(None)` for the individual types, and `None` for a class part.
+    fn entailment(self) -> Option<Option<bool>> {
+        match self {
+            Part::Types | Part::Members => Some(None),
+            p => p.property().map(Some),
+        }
+    }
+    /// Whether `about` names a class: for the class parts and `members`.
+    fn names_a_class(self) -> bool {
+        self.property().is_none() && self != Part::Types
+    }
+    /// Whether the part pages the relatives of the entity `about`.
+    fn needs_about(self) -> bool {
+        matches!(
+            self,
+            Part::Parents
+                | Part::Children
+                | Part::Equivalents
+                | Part::ObjectParents
+                | Part::ObjectChildren
+                | Part::ObjectEquivalents
+                | Part::DataParents
+                | Part::DataChildren
+                | Part::DataEquivalents
+                | Part::Types
+                | Part::Members
+        )
+    }
 }
 #[derive(Clone, Debug)]
 pub struct KeptQuery {
@@ -861,16 +938,22 @@ impl KeptQuery {
             oxrdf::NamedNode::new(iri)
                 .map_err(|_| Error::invalid("about must be an absolute named IRI"))?;
         }
+        if self.part.needs_about() && self.about.is_none() {
+            return Err(Error::invalid(
+                "parents/children/equivalents, their property forms, types and members require about",
+            ));
+        }
         if matches!(
             self.part,
-            Part::Parents | Part::Children | Part::Equivalents
-        ) && self.about.is_none()
-        {
-            return Err(Error::invalid("parents/children/equivalents require about"));
-        }
-        if matches!(self.part, Part::Sources | Part::Excluded | Part::Roots) && self.about.is_some()
+            Part::Sources | Part::Excluded | Part::Roots | Part::ObjectRoots | Part::DataRoots
+        ) && self.about.is_some()
         {
             return Err(Error::invalid("sources/excluded/roots do not take about"));
+        }
+        if matches!(self.part, Part::Types | Part::Members) && !self.assertions {
+            return Err(Error::invalid(
+                "types and members read a classification with assertions: add assertions=true",
+            ));
         }
         if self.part == Part::Status && self.offset != 0 {
             return Err(Error::invalid("status has no offset"));
@@ -928,8 +1011,25 @@ pub struct ResultMetadata {
     pub partial_requested: bool,
     pub expansion: &'static str,
     pub source_counts: SourceCounts,
-    pub capabilities: [&'static str; 5],
+    pub capabilities: Vec<&'static str>,
     pub justifications: &'static str,
+    /// what the result keeps of the entailments beyond the class taxonomy (item 1380)
+    pub entailments: EntailmentsMetadata,
+}
+/// What a kept result says of its property hierarchies and individual types.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntailmentsMetadata {
+    pub object_properties: &'static str,
+    pub data_properties: &'static str,
+    pub individuals: &'static str,
+    /// how the property hierarchies were derived: the closure of the told subproperty,
+    /// equivalence and inverse axioms in the classifier's role table, every edge of
+    /// which is entailed
+    pub property_basis: &'static str,
+    pub object_property_count: usize,
+    pub data_property_count: usize,
+    pub individual_count: usize,
 }
 impl KeptClassification {
     pub fn metadata(&self) -> ResultMetadata {
@@ -954,14 +1054,43 @@ impl KeptClassification {
                 imports: p.imports.len(),
                 warnings: p.warnings.len(),
             },
-            capabilities: [
-                "namedClassDirectParents",
-                "namedClassDirectChildren",
-                "namedClassRoots",
-                "namedClassEquivalents",
-                "namedClassUnsatisfiability",
-            ],
+            capabilities: {
+                let mut c = vec![
+                    "namedClassDirectParents",
+                    "namedClassDirectChildren",
+                    "namedClassRoots",
+                    "namedClassEquivalents",
+                    "namedClassUnsatisfiability",
+                ];
+                if self.entailments.object.is_some() {
+                    c.push("objectPropertyHierarchy");
+                }
+                if self.entailments.data.is_some() {
+                    c.push("dataPropertyHierarchy");
+                }
+                if self.entailments.individuals.is_some() {
+                    c.push("namedIndividualTypes");
+                }
+                c
+            },
             justifications: "unavailable",
+            entailments: EntailmentsMetadata {
+                object_properties: self.entailments.object_kept.as_str(),
+                data_properties: self.entailments.data_kept.as_str(),
+                individuals: self.entailments.individuals_kept.as_str(),
+                property_basis: "roleClosure",
+                object_property_count: self
+                    .entailments
+                    .object
+                    .as_ref()
+                    .map_or(0, |t| t.names.len()),
+                data_property_count: self.entailments.data.as_ref().map_or(0, |t| t.names.len()),
+                individual_count: self
+                    .entailments
+                    .individuals
+                    .as_ref()
+                    .map_or(0, |i| i.individuals.len()),
+            },
         }
     }
     pub fn outcome(&self) -> Outcome {
@@ -1031,6 +1160,28 @@ pub struct KeptRead {
     pub activity: Option<Activity>,
     pub page: Option<Page>,
     pub stale_commit: Option<u64>,
+}
+/// The refusal of an entailment part that a kept result does not hold (roadmap item
+/// 1380): a result reloaded from disk, a capture past its bounds or its memory, or a run
+/// without saturated state.
+fn entailments_unavailable(part: Part, status: entailments::Kept) -> Error {
+    let what = match part.entailment() {
+        Some(Some(true)) => "object property hierarchy",
+        Some(Some(false)) => "data property hierarchy",
+        _ => "individual types",
+    };
+    let why = match status {
+        entailments::Kept::TooLarge => "passed the bounds of a kept result",
+        entailments::Kept::NotRequested => "were not classified with the assertions",
+        _ => {
+            "are not held, because keeping them ran out of the request's memory or time or the result was reloaded from disk; classify again after the next commit"
+        }
+    };
+    Error::Component(Box::new(crate::error::ComponentError::new(
+        "classifier",
+        "entailments-unavailable",
+        format!("the kept result's {what} {why}"),
+    )))
 }
 impl KeptRead {
     fn unavailable(commit: u64, reason: &'static str) -> Self {
@@ -1310,8 +1461,19 @@ impl Ontologies {
         let Some(p) = selected else {
             return Ok(reply);
         };
-        if let Some(iri) = &query.about {
+        // the status of a class: a property or an individual part names no class
+        if let Some(iri) = &query.about
+            && query.part.names_a_class()
+        {
             reply.entity = Some(entity_status(&p, iri));
+        }
+        // an entailment part the result does not hold is refused, not read as empty, so
+        // that a continuation of a result reloaded without its entailments says so
+        if let Some(kind) = query.part.entailment() {
+            let status = p.entailments.status(kind);
+            if status != entailments::Kept::Available {
+                return Err(entailments_unavailable(query.part, status));
+            }
         }
         if query.part != Part::Status {
             reply.page = Some(Self::kept_page(req, query, &snapshot, &p, &opts)?);
@@ -1791,6 +1953,160 @@ impl Ontologies {
                     }
                 }
             }
+            Part::ObjectRoots
+            | Part::ObjectParents
+            | Part::ObjectChildren
+            | Part::DataRoots
+            | Part::DataParents
+            | Part::DataChildren => {
+                let object = q.part.property().expect("a property part");
+                if let Some(t) = p.entailments.properties(object) {
+                    let groups: &[u32] = match q.part {
+                        Part::ObjectRoots | Part::DataRoots => &t.roots,
+                        _ => {
+                            let about = q.about.as_deref().expect("validated about");
+                            match t.group_of(about) {
+                                Some(g)
+                                    if matches!(
+                                        q.part,
+                                        Part::ObjectParents | Part::DataParents
+                                    ) =>
+                                {
+                                    &t.groups[g as usize].parents
+                                }
+                                Some(g) => &t.groups[g as usize].children,
+                                None => &[],
+                            }
+                        }
+                    };
+                    page.total = groups.len();
+                    let ids: Vec<u32> = groups
+                        .iter()
+                        .copied()
+                        .skip(q.offset)
+                        .take(q.limit)
+                        .collect();
+                    let mut iris = Vec::with_capacity(ids.len());
+                    for &g in &ids {
+                        check(opts)?;
+                        iris.push(t.representative(g).to_string());
+                    }
+                    let names = Self::kept_names_at(
+                        req,
+                        snapshot.clone(),
+                        &iris,
+                        &q.languages,
+                        opts.clone(),
+                    )?;
+                    for (g, n) in ids.into_iter().zip(names) {
+                        let group = &t.groups[g as usize];
+                        page.items.push(json!({
+                            "iri":n.iri,"label":n.label,"labelLang":n.label_lang,
+                            "equivalenceCount":group.properties.len(),
+                            "children":group.children.len(),"parents":group.parents.len(),
+                            "empty":t.is_empty_property(group.properties[0]),
+                        }));
+                    }
+                }
+            }
+            Part::ObjectEquivalents | Part::DataEquivalents => {
+                let object = q.part.property().expect("a property part");
+                let about = q.about.as_deref().expect("validated about");
+                if let Some(t) = p.entailments.properties(object)
+                    && let Some(g) = t.group_of(about)
+                {
+                    let others: Vec<&String> = t.groups[g as usize]
+                        .properties
+                        .iter()
+                        .map(|&i| &t.names[i as usize])
+                        .filter(|p| p.as_str() != about)
+                        .collect();
+                    page.total = others.len();
+                    let iris: Vec<String> = others
+                        .into_iter()
+                        .skip(q.offset)
+                        .take(q.limit)
+                        .cloned()
+                        .collect();
+                    let names = Self::kept_names_at(
+                        req,
+                        snapshot.clone(),
+                        &iris,
+                        &q.languages,
+                        opts.clone(),
+                    )?;
+                    for n in names {
+                        page.items
+                            .push(json!({"iri":n.iri,"label":n.label,"labelLang":n.label_lang}));
+                    }
+                }
+            }
+            Part::Types => {
+                let about = q.about.as_deref().expect("validated about");
+                let t = &p.classification.taxonomy;
+                if let Some(types) = p
+                    .entailments
+                    .individuals
+                    .as_ref()
+                    .and_then(|i| i.types_of(about))
+                {
+                    page.total = types.len();
+                    // a type is named as the taxonomy names its node: a class equivalent
+                    // to owl:Thing names the top node
+                    let nodes: Vec<usize> = types
+                        .iter()
+                        .skip(q.offset)
+                        .take(q.limit)
+                        .map(|&n| n as usize)
+                        .collect();
+                    let mut iris = Vec::with_capacity(nodes.len());
+                    for &n in &nodes {
+                        check(opts)?;
+                        let class = entailments::type_name(t.node(n)).expect("a named type");
+                        iris.push(class.as_str().to_string());
+                    }
+                    let names = Self::kept_names_at(
+                        req,
+                        snapshot.clone(),
+                        &iris,
+                        &q.languages,
+                        opts.clone(),
+                    )?;
+                    for (n, name) in nodes.into_iter().zip(names) {
+                        page.items.push(json!({
+                            "iri":name.iri,"label":name.label,"labelLang":name.label_lang,
+                            "equivalenceCount":t.node(n).classes.len(),
+                        }));
+                    }
+                }
+            }
+            Part::Members => {
+                let about = q.about.as_deref().expect("validated about");
+                let t = &p.classification.taxonomy;
+                // a class reads the members of its taxonomy node, which every class of
+                // its equivalence group names
+                let node = t.node_of_iri(about);
+                if let (Some(i), Some(node)) = (p.entailments.individuals.as_ref(), node) {
+                    let members = i.members_of(node);
+                    page.total = members.len();
+                    let mut iris = Vec::with_capacity(q.limit.min(members.len()));
+                    for (_, k) in members.iter().skip(q.offset).take(q.limit) {
+                        check(opts)?;
+                        iris.push(i.individuals[*k as usize].clone());
+                    }
+                    let names = Self::kept_names_at(
+                        req,
+                        snapshot.clone(),
+                        &iris,
+                        &q.languages,
+                        opts.clone(),
+                    )?;
+                    for n in names {
+                        page.items
+                            .push(json!({"iri":n.iri,"label":n.label,"labelLang":n.label_lang}));
+                    }
+                }
+            }
         }
         page.next_offset = (end < page.total).then_some(end);
         check(opts)?;
@@ -2085,6 +2401,8 @@ fn ordered_classes(classes: &[sparkles_owl::Class]) -> impl Iterator<Item = &spa
     })
 }
 
+#[cfg(test)]
+mod entailments_tests;
 #[cfg(test)]
 mod persist_tests;
 #[cfg(test)]

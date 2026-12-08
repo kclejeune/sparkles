@@ -350,3 +350,117 @@ async fn one_owner_cannot_log_everyone_out() {
     let now = s.auth().now();
     assert_eq!(s.auth().sessions.active(now), MAX_SESSIONS_PER_OWNER + 1);
 }
+
+/// A summary read with `imports=fetch` commits the imports it fetches, so it passes the
+/// origin and synchronizer-token gates as a write does, and needs admin access (spec C09
+/// §5.3, roadmap item 559). A plain read stays free of both.
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn an_ontology_read_that_fetches_imports_passes_the_write_gates() {
+    let s = auth_server();
+    let session = |user: &'static str| {
+        let s = &s;
+        async move {
+            let body = format!(r#"{{"user":"{user}","password":"{user}-pw"}}"#);
+            let r = login(s, &body, "http://localhost:3030").await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+            let cookie = r.cookie("sparkles_session").unwrap();
+            let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+                .await
+                .json();
+            (cookie, who["csrfToken"].as_str().unwrap().to_string())
+        }
+    };
+    let (cookie, csrf) = session("carol").await;
+    let fetch = "/$/ontology/wiki?imports=fetch";
+    // a plain read needs no token
+    let r = call(
+        &s.app,
+        "GET",
+        "/$/ontology/wiki",
+        &[("cookie", &cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // a fetching read without the token is refused, also when the parameter repeats or
+    // is percent-encoded, which the gate decodes as the handler does
+    for uri in [
+        fetch,
+        "/$/ontology/wiki?imports=dataset&imports=fetch",
+        "/$/ontology/wiki?imports=fe%74ch",
+        "/$/ontology/wiki?%69mports=fetch",
+    ] {
+        let r = call(&s.app, "GET", uri, &[("cookie", &cookie)], "").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.text());
+        assert_eq!(r.json()["error"], "CSRF token missing or invalid");
+    }
+    // another case is no fetch at all, and the handler refuses it
+    for uri in [
+        "/$/ontology/wiki?imports=FETCH",
+        "/$/ontology/wiki?imports=Fetch",
+    ] {
+        let r = call(&s.app, "GET", uri, &[("cookie", &cookie)], "").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text());
+    }
+    // from another site it is refused even with the token
+    let r = call(
+        &s.app,
+        "GET",
+        fetch,
+        &[
+            ("cookie", &cookie),
+            ("x-sparkles-csrf", &csrf),
+            ("origin", "https://evil.example"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(r.json()["error"], "cross-origin request refused");
+    // the server's own page with the token reads, fetching what is missing
+    let r = call(
+        &s.app,
+        "GET",
+        fetch,
+        &[("cookie", &cookie), ("x-sparkles-csrf", &csrf)],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["fetchedImports"], json!([]));
+    // a HEAD never fetches
+    let r = call(
+        &s.app,
+        "HEAD",
+        fetch,
+        &[("cookie", &cookie), ("x-sparkles-csrf", &csrf)],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // the fetching check is a POST, which both gates cover
+    let r = call(
+        &s.app,
+        "POST",
+        "/$/ontology/wiki/check",
+        &[("cookie", &cookie), ("content-type", "application/json")],
+        r#"{"imports":"fetch"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(r.json()["error"], "CSRF token missing or invalid");
+    // a writer without admin access cannot fetch, with or without the token
+    let (cookie, csrf) = session("bob").await;
+    for uri in [fetch, "/$/ontology/wiki?imports=fe%74ch"] {
+        let r = call(
+            &s.app,
+            "GET",
+            uri,
+            &[("cookie", &cookie), ("x-sparkles-csrf", &csrf)],
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.text());
+    }
+}

@@ -20,8 +20,6 @@ use num_traits::Num;
 pub enum Unsupported {
     /// a literal whose lexical form is outside its datatype's lexical space (§5.7)
     IllTyped,
-    /// an XML literal, whose values the checker keeps opaque
-    XmlLiteral,
     /// a datatype outside the OWL 2 datatype map
     Datatype(String),
     /// the `xsd:pattern` facet, which needs an automaton
@@ -69,6 +67,9 @@ pub enum DVal {
     /// a date-time: the seconds of its instant on the time line, or of its local time
     /// read as if it were UTC when it has no offset, and its offset in minutes
     Time(Rat, Option<i16>),
+    /// an XML value of `rdf:XMLLiteral`, by its exclusive canonical form, which RDF
+    /// Concepts 2004 §5.1 maps one-to-one onto the XML values
+    Xml(String),
 }
 
 impl DVal {
@@ -76,7 +77,7 @@ impl DVal {
         size_of::<DVal>()
             + match self {
                 DVal::Real(q) | DVal::Time(q, _) => q.bytes(),
-                DVal::Str(s) | DVal::Uri(s) => s.len(),
+                DVal::Str(s) | DVal::Uri(s) | DVal::Xml(s) => s.len(),
                 DVal::Lang(s, t) => s.len() + t.len(),
                 DVal::Hex(b) | DVal::B64(b) => b.len(),
                 _ => 0,
@@ -232,7 +233,13 @@ pub fn of_literal(l: &Literal) -> Result<DVal, Unsupported> {
         return Err(Unsupported::Large);
     }
     if dt == vocab::RDF_XML_LITERAL {
-        return Err(Unsupported::XmlLiteral);
+        // the value is the exclusive canonical form (RDF Concepts 2004 §5.1)
+        if datatypes::lexical(dt, lex) != Some(true) {
+            return Err(Unsupported::IllTyped);
+        }
+        return datatypes::xml_literal_value(lex)
+            .map(|form| DVal::Xml(form.into_owned()))
+            .ok_or(Unsupported::Large);
     }
     let local = dt.strip_prefix(vocab::XSD).unwrap_or("");
     if matches!(local, "dateTime" | "dateTimeStamp") {

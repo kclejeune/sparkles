@@ -509,7 +509,12 @@ impl Taxonomy {
 
     /// The node of a class of the signature, `owl:Thing` or `owl:Nothing`.
     pub fn node_of(&self, c: &Class) -> Option<usize> {
-        match c.as_str() {
+        self.node_of_iri(c.as_str())
+    }
+
+    /// [`node_of`](Self::node_of) by the class's IRI, without making a [`Class`].
+    pub fn node_of_iri(&self, c: &str) -> Option<usize> {
+        match c {
             vocab::OWL_THING if self.inner.nodes[TOP_NODE].classes.is_empty() => Some(BOTTOM_NODE),
             vocab::OWL_THING => Some(TOP_NODE),
             vocab::OWL_NOTHING => Some(BOTTOM_NODE),

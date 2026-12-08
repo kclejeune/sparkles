@@ -1384,6 +1384,120 @@ pub fn fetch_document(
     })
 }
 
+/// Why [`fetch_document_until`] returned no document, typed so that a caller can tell a
+/// document that could not be retrieved from a limit of its own request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocumentFailure {
+    /// the outbound policy refused the destination
+    Refused(String),
+    /// the request's outbound byte budget is spent
+    Budget(crate::error::Budget),
+    /// the request's outbound time budget is spent
+    OutOfTime(String),
+    /// the caller's deadline passed
+    Deadline,
+    /// the caller cancelled
+    Cancelled,
+    /// the document could not be retrieved: an error status, a failed connection, the
+    /// policy's timeout of one request, or a response past the policy's ceiling
+    Unretrievable(String),
+}
+
+impl fmt::Display for DocumentFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DocumentFailure::Refused(m)
+            | DocumentFailure::OutOfTime(m)
+            | DocumentFailure::Unretrievable(m) => f.write_str(m),
+            DocumentFailure::Budget(b) => write!(f, "{b}"),
+            DocumentFailure::Deadline => f.write_str("the request's deadline passed"),
+            DocumentFailure::Cancelled => f.write_str("the request was cancelled"),
+        }
+    }
+}
+
+/// [`fetch_document`] bounded by the caller's `deadline` and `abort` as well as the
+/// policy and `budget`: the deadline bounds the dispatch and every read of the body, and
+/// `abort` is polled before the dispatch, during the name lookup and between the reads of
+/// the body. A failure says which limit stopped the request ([`DocumentFailure`]).
+pub fn fetch_document_until(
+    policy: &OutboundPolicy,
+    budget: &Arc<RequestBudget>,
+    url: &str,
+    accept: &str,
+    deadline: Option<Instant>,
+    abort: Option<AbortCheck>,
+) -> Result<Document, DocumentFailure> {
+    let unretrievable = |m: String| DocumentFailure::Unretrievable(format!("GET {url}: {m}"));
+    // a request that ran out of time ran out of the caller's, of the request's budget,
+    // or of the policy's for one request, which the document's server is answerable for
+    let late = |m: String| -> DocumentFailure {
+        match abort.as_deref().and_then(|f| f()) {
+            Some(true) => DocumentFailure::Cancelled,
+            _ if budget.remaining_time().is_zero() => DocumentFailure::OutOfTime(m),
+            Some(false) => DocumentFailure::Deadline,
+            None if deadline.is_some_and(|d| Instant::now() >= d) => DocumentFailure::Deadline,
+            None => unretrievable(m),
+        }
+    };
+    let until = deadline.unwrap_or_else(|| Instant::now() + policy.timeout);
+    let resp = policy
+        .send_classified_until_with_abort(budget, url, until, abort.clone(), |client, u| {
+            client.get(u).header("Accept", accept)
+        })
+        .map_err(|e| match e {
+            InnerSendFailure::CancelledBeforeSend => DocumentFailure::Cancelled,
+            InnerSendFailure::TimedOutBeforeSend(m) => late(m),
+            InnerSendFailure::Send(SendFailure::Refused(m)) => {
+                DocumentFailure::Refused(format!("GET <{url}>: {m}"))
+            }
+            InnerSendFailure::Send(SendFailure::Budget(b)) => DocumentFailure::Budget(b),
+            InnerSendFailure::Send(SendFailure::Limit(LimitError::Timeout(m))) => late(m),
+            InnerSendFailure::Send(SendFailure::Limit(l)) => unretrievable(l.to_string()),
+            InnerSendFailure::Send(SendFailure::Failed(m)) => unretrievable(m),
+        })?;
+    if !resp.status.is_success() {
+        return Err(unretrievable(resp.status.to_string()));
+    }
+    let content_type = resp.content_type.clone();
+    let etag = resp.etag.clone();
+    let mut bytes = Vec::new();
+    let mut body = resp.body;
+    let mut chunk = vec![0u8; 64 * 1024];
+    // the body counts its time in the budget when it is dropped, so a failure of the
+    // body drops it before `late` reads what is left of the budget
+    loop {
+        match abort.as_deref().and_then(|f| f()) {
+            Some(true) => return Err(DocumentFailure::Cancelled),
+            Some(false) => {
+                drop(body);
+                return Err(late("the request's deadline passed".into()));
+            }
+            None => {}
+        }
+        match body.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                drop(body);
+                return Err(match crate::codec::io_error(e) {
+                    crate::Error::BudgetExceeded(b) => DocumentFailure::Budget(b),
+                    crate::Error::Io(e) if e.kind() == io::ErrorKind::TimedOut => {
+                        late(e.to_string())
+                    }
+                    e => unretrievable(e.to_string()),
+                });
+            }
+        }
+    }
+    Ok(Document {
+        bytes,
+        content_type,
+        etag,
+    })
+}
+
 /// GET `url` through `policy` with `headers` and return the status with the body as a
 /// stream, under the policy's response ceiling and `timeout` (at most the policy's). Any
 /// status is an answer; a refused destination or a network failure is a [`Failure`].
@@ -1570,14 +1684,17 @@ impl Read for Body {
             }
         };
         self.read += n as u64;
+        // the bytes are the request's whatever becomes of this response, so a response
+        // past the policy's ceiling is charged before it is refused: repeated oversized
+        // responses spend the shared budget rather than slip past it
+        if let Some(b) = &self.budget {
+            b.spend_bytes(n as u64)
+                .map_err(|b| io::Error::other(crate::Error::BudgetExceeded(b)))?;
+        }
         if self.read > self.limit {
             return Err(io::Error::other(LimitError::ResponseTooLarge(too_large(
                 self.limit,
             ))));
-        }
-        if let Some(b) = &self.budget {
-            b.spend_bytes(n as u64)
-                .map_err(|b| io::Error::other(crate::Error::BudgetExceeded(b)))?;
         }
         Ok(n)
     }
@@ -2173,6 +2290,60 @@ mod tests {
             ..base
         };
         assert!(p.check_host("partner.test").is_ok());
+    }
+
+    /// A response past the policy's ceiling is charged to the request's byte budget for
+    /// the bytes read before it is refused, so repeated oversized responses spend the
+    /// shared budget and the budget then refuses the request.
+    #[test]
+    fn oversized_responses_spend_the_shared_byte_budget() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut c) = conn else { continue };
+                let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = c.read(&mut [0u8; 4096]);
+                // chunked, with no Content-Length, so only the read finds it too large
+                let chunk = "x".repeat(512);
+                let mut out = String::from(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                );
+                for _ in 0..8 {
+                    out.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+                }
+                out.push_str("0\r\n\r\n");
+                let _ = c.write_all(out.as_bytes());
+                let _ = c.flush();
+            }
+        });
+        let policy = OutboundPolicy {
+            allow_private: true,
+            max_response_bytes: 1024,
+            max_request_bytes: 3000,
+            ..Default::default()
+        };
+        let budget = RequestBudget::new(&policy);
+        let url = format!("http://127.0.0.1:{port}/big");
+        let first = fetch_document_until(&policy, &budget, &url, "text/turtle", None, None);
+        assert!(
+            matches!(first, Err(DocumentFailure::Unretrievable(_))),
+            "{first:?}"
+        );
+        let spent = budget.bytes();
+        assert!(
+            spent > 1024,
+            "the oversized body's bytes are charged: {spent}"
+        );
+        // two oversized responses pass the budget, where uncharged overflow took three
+        let second = fetch_document_until(&policy, &budget, &url, "text/turtle", None, None);
+        assert!(
+            matches!(second, Err(DocumentFailure::Budget(_))),
+            "{second:?}"
+        );
+        assert!(budget.bytes() > policy.max_request_bytes);
     }
 
     #[test]

@@ -3105,9 +3105,21 @@ pub fn kept_query_of(a: &Map<String, J>) -> Result<super::kept::KeptQuery> {
         "equivalents" => Part::Equivalents,
         "sources" => Part::Sources,
         "excluded" => Part::Excluded,
+        "objectRoots" => Part::ObjectRoots,
+        "objectParents" => Part::ObjectParents,
+        "objectChildren" => Part::ObjectChildren,
+        "objectEquivalents" => Part::ObjectEquivalents,
+        "dataRoots" => Part::DataRoots,
+        "dataParents" => Part::DataParents,
+        "dataChildren" => Part::DataChildren,
+        "dataEquivalents" => Part::DataEquivalents,
+        "types" => Part::Types,
+        "members" => Part::Members,
         _ => {
             return Err(bad(
-                "part must be status, roots, parents, children, equivalents, sources or excluded",
+                "part must be status, roots, parents, children, equivalents, sources, excluded, \
+                 objectRoots, objectParents, objectChildren, objectEquivalents, dataRoots, \
+                 dataParents, dataChildren, dataEquivalents, types or members",
             ));
         }
     };

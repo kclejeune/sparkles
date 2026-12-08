@@ -2771,10 +2771,14 @@ async fn inferred_browse_rejects_ambiguous_and_non_json_selectors_before_reading
 
 /// A server whose outbound policy may reach loopback addresses, for the fetch tests.
 fn server_with_outbound(allow_private: bool) -> Server {
+    server_with_policy(|p| p.allow_private = allow_private)
+}
+
+fn server_with_policy(policy: impl FnOnce(&mut sparkles::outbound::OutboundPolicy)) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let mut state =
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    state.outbound.allow_private = allow_private;
+    policy(&mut state.outbound);
     let state = Arc::new(state);
     let ds = state.attach("t", DbType::Mem, None).unwrap();
     ds.store
@@ -5117,4 +5121,688 @@ async fn classify_is_rooted_by_default() {
             .contains(&json!("http://ex.org/Ans")),
         "{j}"
     );
+}
+
+/// A read with `imports=fetch` fetches an import that resolves to no graph, through the
+/// outbound policy, before it reads, and a later read finds the graph (roadmap item 559).
+#[tokio::test]
+async fn a_read_with_imports_fetch_fetches_missing_imports_first() {
+    let port = serve_turtle(
+        "<http://ex.org/Far> a <http://www.w3.org/2002/07/owl#Class> .",
+        "\"v1\"",
+    );
+    let s = server_with_outbound(true);
+    let far = format!("http://127.0.0.1:{port}/far.ttl");
+    update(
+        &s.app,
+        "t",
+        &format!(
+            "INSERT DATA {{ <http://ex.org/o> <http://www.w3.org/2002/07/owl#imports> <{far}> }}"
+        ),
+    )
+    .await;
+    // a plain read leaves the import unresolved
+    let plain = get(&s.app, "/$/ontology/t").await.json();
+    assert_eq!(edge(&plain, &far)["graphs"], json!([]));
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["fetchedImports"], json!([far]));
+    assert_eq!(j["fetchWarnings"], json!([]));
+    assert_eq!(edge(&j, &far)["graphs"], json!([far]));
+    assert!(j["commit"].as_u64() > plain["commit"].as_u64());
+    // the fetch is recorded in the import map, so the next read fetches nothing
+    let again = get(&s.app, "/$/ontology/t?imports=fetch&view=head")
+        .await
+        .json();
+    assert_eq!(again["fetchedImports"], json!([]));
+    assert_eq!(again["commit"], j["commit"]);
+    let entries = get(&s.app, "/$/ontology/t/imports").await.json();
+    assert_eq!(entries["entries"][0]["iri"], far);
+    // the check read takes it too
+    let r = post(
+        &s.app,
+        "/$/ontology/t/check",
+        json!({"imports": "fetch", "profiles": ["el"]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["fetchedImports"], json!([]));
+}
+
+#[tokio::test]
+async fn a_read_with_imports_fetch_keeps_the_fetch_guards() {
+    let port = serve_turtle("<urn:a> <urn:b> <urn:c> .", "\"v1\"");
+    let far = format!("http://127.0.0.1:{port}/x.ttl");
+    // the outbound policy refuses the destination, and nothing changes
+    let s = server_with_outbound(false);
+    update(
+        &s.app,
+        "t",
+        &format!(
+            "INSERT DATA {{ <http://ex.org/o> <http://www.w3.org/2002/07/owl#imports> <{far}> }}"
+        ),
+    )
+    .await;
+    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    // a past state cannot fetch, since the fetch writes the head
+    let r = get(&s.app, "/$/ontology/t?imports=fetch&at=commit:1").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    // the other reads follow imports to graphs of the dataset only
+    let r = get(&s.app, "/$/ontology/t/axioms?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    // a document that does not parse is a warning, and the read goes on
+    let bad = serve_turtle("this is not turtle <", "\"v1\"");
+    let s = server_with_outbound(true);
+    let broken = format!("http://127.0.0.1:{bad}/broken.ttl");
+    update(
+        &s.app,
+        "t",
+        &format!(
+            "INSERT DATA {{ <http://ex.org/o> <http://www.w3.org/2002/07/owl#imports> <{broken}> }}"
+        ),
+    )
+    .await;
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["fetchedImports"], json!([]));
+    assert_eq!(j["fetchWarnings"].as_array().unwrap().len(), 1, "{j}");
+}
+
+/// An import whose server cannot be reached is a warning, and the read goes on, while
+/// every fetch of one read draws on one outbound request budget (roadmap item 559).
+#[tokio::test]
+async fn a_read_with_imports_fetch_warns_on_a_dead_import_and_shares_one_budget() {
+    // a port with no listener: the connection fails
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let s = server_with_outbound(true);
+    let gone = format!("http://127.0.0.1:{dead}/gone.ttl");
+    update(
+        &s.app,
+        "t",
+        &format!(
+            "INSERT DATA {{ <http://ex.org/o> <http://www.w3.org/2002/07/owl#imports> <{gone}> }}"
+        ),
+    )
+    .await;
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["fetchedImports"], json!([]));
+    assert_eq!(j["fetchWarnings"].as_array().unwrap().len(), 1, "{j}");
+    assert_eq!(edge(&j, &gone)["graphs"], json!([]));
+
+    // two documents that each fit the request budget, but not together
+    const DOC: &str = "<http://ex.org/Far> a <http://www.w3.org/2002/07/owl#Class> .";
+    let (a, b) = (serve_turtle(DOC, "\"a\""), serve_turtle(DOC, "\"b\""));
+    let limit = DOC.len() as u64 + DOC.len() as u64 / 2;
+    let s = server_with_policy(|p| {
+        p.allow_private = true;
+        p.max_request_bytes = limit;
+    });
+    let (a, b) = (
+        format!("http://127.0.0.1:{a}/a.ttl"),
+        format!("http://127.0.0.1:{b}/b.ttl"),
+    );
+    update(
+        &s.app,
+        "t",
+        &format!(
+            "INSERT DATA {{ <http://ex.org/o> <http://www.w3.org/2002/07/owl#imports> <{a}>, <{b}> }}"
+        ),
+    )
+    .await;
+    // each alone fits: the explicit fetch has a budget of its own
+    for iri in [&a, &b] {
+        let r = post(&s.app, "/$/ontology/t/imports/fetch", json!({ "iri": iri })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    let s = server_with_policy(|p| {
+        p.allow_private = true;
+        p.max_request_bytes = limit;
+    });
+    update(
+        &s.app,
+        "t",
+        &format!(
+            "INSERT DATA {{ <http://ex.org/o> <http://www.w3.org/2002/07/owl#imports> <{a}>, <{b}> }}"
+        ),
+    )
+    .await;
+    // one read spends the budget on the first and fails on the second
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert!(
+        !r.status.is_success() && r.status != StatusCode::BAD_REQUEST,
+        "{} {}",
+        r.status,
+        r.text()
+    );
+}
+
+/// A read with `imports=fetch` on a dataset that refuses writes is refused before it
+/// fetches, with the replication fence's answer.
+#[tokio::test]
+async fn a_read_with_imports_fetch_is_fenced_on_a_demoted_dataset() {
+    let s = server_with_outbound(true);
+    s._state.create("r", DbType::Persistent).unwrap();
+    let ds = s._state.get("r").unwrap();
+    update(
+        &s.app,
+        "r",
+        "INSERT DATA { <http://ex.org/o> <http://www.w3.org/2002/07/owl#imports> <http://127.0.0.1:9/x.ttl> }",
+    )
+    .await;
+    ds.store
+        .set_role(sparkles::replication::Role::Demoted)
+        .unwrap();
+    let r = get(&s.app, "/$/ontology/r?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(r.json()["code"], "demoted", "{}", r.text());
+    // a plain read still answers
+    let r = get(&s.app, "/$/ontology/r").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+/// A server answering `body` as Turtle after `hook` runs and `delay` passes, as a slow
+/// server or another writer between a read's resolution and its fetch.
+fn serve_after(
+    body: &'static str,
+    delay: Duration,
+    hook: impl Fn() + Send + Sync + 'static,
+) -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = c.read(&mut [0u8; 4096]);
+            hook();
+            std::thread::sleep(delay);
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+const FAR: &str = "<http://ex.org/Far> a <http://www.w3.org/2002/07/owl#Class> .";
+
+async fn import(s: &Server, ds: &str, iris: &[&str]) {
+    let objects: Vec<String> = iris.iter().map(|i| format!("<{i}>")).collect();
+    update(
+        &s.app,
+        ds,
+        &format!(
+            "INSERT DATA {{ <http://ex.org/o> <http://www.w3.org/2002/07/owl#imports> {} }}",
+            objects.join(", ")
+        ),
+    )
+    .await;
+}
+
+/// The automatic fetch of a read checks under the dataset's write lock that the graph it
+/// fills still holds nothing: a write that filled it after the read resolved the import
+/// is kept, and the fetch writes nothing (roadmap item 559).
+#[tokio::test]
+async fn a_read_with_imports_fetch_never_replaces_a_graph_filled_meanwhile() {
+    let s = server_with_outbound(true);
+    let ds = s._state.get("t").unwrap();
+    let slot = Arc::new(std::sync::OnceLock::<String>::new());
+    let port = {
+        let (ds, slot) = (ds.clone(), slot.clone());
+        serve_after(FAR, Duration::ZERO, move || {
+            // another writer fills the import's graph while the document is on its way
+            let g = slot.get().unwrap();
+            ds.dataset
+                .transaction(|tx| {
+                    tx.insert(
+                        oxrdf::Quad::new(
+                            oxrdf::NamedNode::new("http://ex.org/kept").unwrap(),
+                            oxrdf::NamedNode::new("http://ex.org/p").unwrap(),
+                            oxrdf::NamedNode::new("http://ex.org/v").unwrap(),
+                            oxrdf::NamedNode::new(g.as_str()).unwrap(),
+                        )
+                        .as_ref(),
+                    )
+                })
+                .unwrap();
+        })
+    };
+    let far = format!("http://127.0.0.1:{port}/far.ttl");
+    slot.set(far.clone()).unwrap();
+    import(&s, "t", &[&far]).await;
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["fetchedImports"], json!([]), "{j}");
+    assert_eq!(j["fetchWarnings"], json!([]), "{j}");
+    // the concurrent write's triple is there and the document's is not
+    let ask = |q: String| {
+        let app = s.app.clone();
+        async move {
+            send(
+                &app,
+                "GET",
+                &format!("/t?query={}", enc(&q)),
+                &[("accept", "application/sparql-results+json")],
+                "",
+            )
+            .await
+            .json()["boolean"]
+                .clone()
+        }
+    };
+    assert_eq!(
+        ask(format!(
+            "ASK {{ GRAPH <{far}> {{ <http://ex.org/kept> ?p ?o }} }}"
+        ))
+        .await,
+        true
+    );
+    assert_eq!(
+        ask(format!(
+            "ASK {{ GRAPH <{far}> {{ <http://ex.org/Far> ?p ?o }} }}"
+        ))
+        .await,
+        false
+    );
+    // and the map records no fetch
+    let entries = get(&s.app, "/$/ontology/t/imports").await.json();
+    assert_eq!(entries["entries"], json!([]), "{entries}");
+}
+
+/// Two imports the map sends to one graph: the read fetches the first, after which the
+/// second resolves to the graph, so it is not fetched over it.
+#[tokio::test]
+async fn a_read_with_imports_fetch_resolves_again_after_each_fetch() {
+    let s = server_with_outbound(true);
+    let (a, b) = (
+        serve_turtle(FAR, "\"a\""),
+        serve_turtle("<urn:b> <urn:b> <urn:b> .", "\"b\""),
+    );
+    let (a, b) = (
+        format!("http://127.0.0.1:{a}/a.ttl"),
+        format!("http://127.0.0.1:{b}/b.ttl"),
+    );
+    import(&s, "t", &[&a, &b]).await;
+    let rev = get(&s.app, "/$/ontology/t/imports").await.headers[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let patch = json!({"set": {a.clone(): "urn:shared", b.clone(): "urn:shared"}}).to_string();
+    let r = send(
+        &s.app,
+        "PATCH",
+        "/$/ontology/t/imports",
+        &[("content-type", "application/json"), ("if-match", &rev)],
+        &patch,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    // the first in IRI order is fetched, after which the other resolves to its graph
+    let first = std::cmp::min(&a, &b).clone();
+    assert_eq!(j["fetchedImports"], json!([first]), "{j}");
+    let ask = |q: &str| {
+        let (app, q) = (s.app.clone(), enc(q));
+        async move {
+            let r = send(
+                &app,
+                "GET",
+                &format!("/t?query={q}"),
+                &[("accept", "application/sparql-results+json")],
+                "",
+            )
+            .await;
+            r.json()["boolean"].clone()
+        }
+    };
+    let (kept, other) = if first == a {
+        ("<http://ex.org/Far> ?p ?o", "<urn:b> ?p ?o")
+    } else {
+        ("<urn:b> ?p ?o", "<http://ex.org/Far> ?p ?o")
+    };
+    assert_eq!(
+        ask(&format!("ASK {{ GRAPH <urn:shared> {{ {kept} }} }}")).await,
+        true
+    );
+    assert_eq!(
+        ask(&format!("ASK {{ GRAPH <urn:shared> {{ {other} }} }}")).await,
+        false
+    );
+}
+
+/// Only the imports the closure admits are fetched: the edges past the closure's bound,
+/// listed for their diagnostics, are not (roadmap item 559).
+#[tokio::test]
+async fn a_read_with_imports_fetch_fetches_only_admitted_imports() {
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let s = server_with_outbound(true);
+    let n = sparkles_reasoner::inputs::MAX_IMPORTS + 3;
+    let iris: Vec<String> = (0..n)
+        .map(|i| format!("http://127.0.0.1:{dead}/i{i:03}.ttl"))
+        .collect();
+    let refs: Vec<&str> = iris.iter().map(String::as_str).collect();
+    import(&s, "t", &refs).await;
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let warnings = r.json()["fetchWarnings"].as_array().unwrap().clone();
+    // one warning for each admitted import that could not be fetched, none for the rest
+    assert_eq!(
+        warnings.len(),
+        sparkles_reasoner::inputs::MAX_IMPORTS,
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w.as_str().unwrap().contains("could not be fetched")),
+        "{warnings:?}"
+    );
+}
+
+/// A refused write and a spent outbound time budget fail the read instead of turning
+/// into warnings, while a document that times out on its own is a warning.
+#[tokio::test]
+async fn a_read_with_imports_fetch_fails_on_a_spent_time_budget() {
+    let slow = serve_after(FAR, Duration::from_millis(800), || {});
+    let far = format!("http://127.0.0.1:{slow}/far.ttl");
+    // the request's total outbound time runs out before the document comes
+    let s = server_with_policy(|p| {
+        p.allow_private = true;
+        p.request_timeout = Duration::from_millis(100);
+        p.timeout = Duration::from_secs(20);
+    });
+    import(&s, "t", &[&far]).await;
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text());
+    assert_eq!(r.json()["code"], "outbound-time-budget", "{}", r.text());
+    // one request's own timeout is the document's server's, so the read warns
+    let s = server_with_policy(|p| {
+        p.allow_private = true;
+        p.timeout = Duration::from_millis(100);
+        p.request_timeout = Duration::from_secs(20);
+    });
+    import(&s, "t", &[&far]).await;
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(
+        r.json()["fetchWarnings"].as_array().unwrap().len(),
+        1,
+        "{}",
+        r.text()
+    );
+}
+
+#[cfg(feature = "shacl")]
+#[tokio::test]
+async fn a_read_with_imports_fetch_fails_on_a_refused_write() {
+    let port = serve_turtle(FAR, "\"v1\"");
+    let far = format!("http://127.0.0.1:{port}/far.ttl");
+    // a union default graph, so that the guard validates the named graph the fetch writes
+    let dir = tempfile::tempdir().unwrap();
+    let opts = StoreOptions {
+        union_default_graph: true,
+        ..StoreOptions::default()
+    };
+    let mut state = AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap();
+    state.outbound.allow_private = true;
+    let state = Arc::new(state);
+    state.attach("g", DbType::Persistent, None).unwrap();
+    let s = Server {
+        _dir: dir,
+        _state: state.clone(),
+        app: router(state),
+    };
+    import(&s, "g", &[&far]).await;
+    // every class needs a label, which the fetched document does not give
+    let shapes = r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+<urn:ClassShape> a sh:NodeShape ; sh:targetClass <http://www.w3.org/2002/07/owl#Class> ;
+  sh:property [ sh:path <http://www.w3.org/2000/01/rdf-schema#label> ; sh:minCount 1 ] ."#;
+    let cfg = json!({ "mode": "reject", "shapes": { "inline": shapes, "format": "text/turtle" } });
+    let r = send(
+        &s.app,
+        "PUT",
+        "/$/validation/g",
+        &[("content-type", "application/json")],
+        &cfg.to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let commit = get(&s.app, "/$/ontology/g").await.json()["commit"].clone();
+    let r = get(&s.app, "/$/ontology/g?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    assert_eq!(get(&s.app, "/$/ontology/g").await.json()["commit"], commit);
+}
+
+/// A HEAD request never fetches: it answers a GET's headers, and a GET is the request
+/// that writes.
+#[tokio::test]
+async fn a_head_request_never_fetches_imports() {
+    let port = serve_turtle(FAR, "\"v1\"");
+    let far = format!("http://127.0.0.1:{port}/far.ttl");
+    let s = server_with_outbound(true);
+    import(&s, "t", &[&far]).await;
+    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
+    let r = send(&s.app, "HEAD", "/$/ontology/t?imports=fetch", &[], "").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    // a plain HEAD still answers
+    let r = send(&s.app, "HEAD", "/$/ontology/t", &[], "").await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+/// A read with `imports=fetch` holds its `If-Match` and `If-None-Match` as a write does,
+/// before it fetches: a stale `If-Match` or a current `If-None-Match` is refused with 412
+/// and leaves the dataset and the import map as they were.
+#[tokio::test]
+async fn a_fetching_read_checks_its_preconditions_before_it_fetches() {
+    let port = serve_turtle(FAR, "\"v1\"");
+    let far = format!("http://127.0.0.1:{port}/far.ttl");
+    let s = server_with_outbound(true);
+    let stale = get(&s.app, "/$/ontology/t").await.headers[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
+    import(&s, "t", &[&far]).await;
+    let r = get(&s.app, "/$/ontology/t").await;
+    let current = r.headers[header::ETAG].to_str().unwrap().to_string();
+    let commit = r.json()["commit"].clone();
+    for (h, tag) in [("if-match", &stale), ("if-none-match", &current)] {
+        for uri in [
+            "/$/ontology/t?imports=fetch",
+            "/$/ontology/t?imports=fetch&view=head",
+        ] {
+            let r = send(&s.app, "GET", uri, &[(h, tag)], "").await;
+            assert_eq!(
+                r.status,
+                StatusCode::PRECONDITION_FAILED,
+                "{h} {uri}: {}",
+                r.text()
+            );
+        }
+        let r = send(
+            &s.app,
+            "POST",
+            "/$/ontology/t/check",
+            &[(h, tag), ("content-type", "application/json")],
+            r#"{"imports": "fetch", "profiles": ["el"]}"#,
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "{h} check: {}",
+            r.text()
+        );
+    }
+    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    assert_eq!(
+        get(&s.app, "/$/ontology/t/imports").await.json()["entries"],
+        json!([])
+    );
+    // the current tag lets the read fetch
+    let r = send(
+        &s.app,
+        "GET",
+        "/$/ontology/t?imports=fetch",
+        &[("if-match", &current)],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["fetchedImports"], json!([far]));
+}
+
+/// A server that sends the headers and part of the body of `body`, then stalls before
+/// the rest, as a server whose body is slower than the request's time budget.
+fn serve_stalling_body(body: &'static str, stall: Duration) -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = c.read(&mut [0u8; 4096]);
+            let (head, tail) = body.split_at(body.len() / 2);
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}",
+                body.len()
+            );
+            let _ = c.flush();
+            std::thread::sleep(stall);
+            let _ = c.write_all(tail.as_bytes());
+        }
+    });
+    port
+}
+
+/// A server that reads a request, answers nothing for `stall`, and sends its port with
+/// `true` when a request arrives and `false` when its client hangs up before `stall`.
+fn serve_until_hangup(stall: Duration, events: std::sync::mpsc::Sender<(u16, bool)>) -> u16 {
+    use std::io::Read;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = c.read(&mut [0u8; 4096]);
+            let _ = events.send((port, true));
+            let _ = c.set_read_timeout(Some(stall));
+            if matches!(c.read(&mut [0u8; 1]), Ok(0)) {
+                let _ = events.send((port, false));
+            }
+        }
+    });
+    port
+}
+
+/// A read whose client goes away stops fetching. The download under way ends at the
+/// policy's time for one request, as the outbound client checks a cancellation only
+/// between its steps, and no later import is fetched or committed.
+#[tokio::test]
+async fn a_read_with_imports_fetch_stops_when_its_client_goes_away() {
+    let (tx, events) = std::sync::mpsc::channel();
+    let a = serve_until_hangup(Duration::from_secs(10), tx.clone());
+    let b = serve_until_hangup(Duration::from_secs(10), tx);
+    let (a, b) = (
+        format!("http://127.0.0.1:{a}/a.ttl"),
+        format!("http://127.0.0.1:{b}/b.ttl"),
+    );
+    let s = server_with_policy(|p| {
+        p.allow_private = true;
+        p.request_timeout = Duration::from_secs(1);
+        p.timeout = Duration::from_secs(20);
+    });
+    import(&s, "t", &[&a, &b]).await;
+    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
+    // the client goes away once the first download has reached its server
+    let mut read = Box::pin(get(&s.app, "/$/ontology/t?imports=fetch"));
+    let first = tokio::task::spawn_blocking(move || {
+        let first = events.recv_timeout(Duration::from_secs(20));
+        (first, events)
+    });
+    let (first, events) = tokio::select! {
+        r = &mut read => panic!("the read answered before its client went away: {}", r.text()),
+        f = first => f.unwrap(),
+    };
+    drop(read);
+    let (port, contacted) = first.expect("no download reached its server");
+    assert!(contacted);
+    // that download ends, and the other import is never contacted, as it would be if the
+    // first one's timeout counted as an unretrievable import
+    let seen = tokio::task::spawn_blocking(move || {
+        let mut seen = Vec::new();
+        while let Ok(e) = events.recv_timeout(Duration::from_secs(4)) {
+            seen.push(e);
+        }
+        seen
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen, [(port, false)]);
+    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    let entries = get(&s.app, "/$/ontology/t/imports").await.json();
+    assert_eq!(entries["entries"], json!([]), "{entries}");
+}
+
+/// A body that outlasts the request's outbound time budget fails the read, as a
+/// dispatch that does: the body's time is counted before the failure is classified.
+#[tokio::test]
+async fn a_read_with_imports_fetch_fails_when_a_body_spends_the_time_budget() {
+    let port = serve_stalling_body(FAR, Duration::from_millis(1500));
+    let far = format!("http://127.0.0.1:{port}/far.ttl");
+    let s = server_with_policy(|p| {
+        p.allow_private = true;
+        p.request_timeout = Duration::from_millis(300);
+        p.timeout = Duration::from_secs(20);
+    });
+    import(&s, "t", &[&far]).await;
+    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
+    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text());
+    assert_eq!(r.json()["code"], "outbound-time-budget", "{}", r.text());
+    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+}
+
+/// The read's own deadline bounds its fetches: a document slower than the read's
+/// `timeout` ends the read with `408` before anything is committed.
+#[tokio::test]
+async fn a_read_with_imports_fetch_stops_at_the_read_deadline() {
+    let slow = serve_after(FAR, Duration::from_secs(3), || {});
+    let far = format!("http://127.0.0.1:{slow}/far.ttl");
+    let s = server_with_outbound(true);
+    import(&s, "t", &[&far]).await;
+    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
+    let started = std::time::Instant::now();
+    let r = get(&s.app, "/$/ontology/t?imports=fetch&timeout=0.3").await;
+    assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    let entries = get(&s.app, "/$/ontology/t/imports").await.json();
+    assert_eq!(entries["entries"], json!([]), "{entries}");
 }

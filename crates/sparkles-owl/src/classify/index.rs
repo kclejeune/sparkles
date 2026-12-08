@@ -1136,6 +1136,9 @@ impl Interner {
 
     /// The id of a data range.
     pub fn val(&mut self, v: DataVal) -> u32 {
+        // the admission of an XML literal's canonical form lasts until the value is
+        // charged below, or found already kept
+        let _pending = self.ranges.take_pending();
         match self.val_ids.get(&v) {
             Some(&id) => id,
             None => {
@@ -1207,11 +1210,19 @@ impl Interner {
         } else {
             0
         };
+        // the value is kept twice, as the vector's copy and the map's key, so the opaque
+        // atoms and an XML value's canonical form are charged at the capacity of the one
+        // and the length of the other's clone
+        let xml = v
+            .known
+            .xml()
+            .map_or(Some(0), |s| s.capacity().checked_add(s.len()))?;
         let opaque = v
             .opaque
             .capacity()
             .checked_add(v.opaque.len())?
-            .checked_mul(std::mem::size_of::<u32>())?;
+            .checked_mul(std::mem::size_of::<u32>())?
+            .checked_add(xml)?;
         self.val_opaque_bytes.checked_add(opaque)?;
         Some(ValueInsertionPlan {
             vector_capacity,

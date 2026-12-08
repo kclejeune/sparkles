@@ -41,7 +41,11 @@ fn imports_of(v: &str) -> ApiResult<ImportMode> {
     match v {
         "true" | "dataset" => Ok(ImportMode::Dataset),
         "false" | "none" => Ok(ImportMode::None),
-        v => Err(bad(format!("imports must be true or false, not '{v}'"))),
+        // fetching writes, so only the summary and check reads take it (item 559)
+        "fetch" => Ok(ImportMode::Fetch),
+        v => Err(bad(format!(
+            "imports must be true, false or fetch, not '{v}'"
+        ))),
     }
 }
 
@@ -102,6 +106,46 @@ pub(super) use coedit::{
     presence_delete as coedit_presence_delete, presence_get as coedit_presence_get,
     presence_post as coedit_presence_post, stream as coedit_stream,
 };
+
+/// The write options and outbound policy of a read with `imports=fetch`, which fetches
+/// the imports that resolve to no graph before it reads (roadmap item 559), with the
+/// guard that cancels the fetch when the client goes away, or `None` for a read that
+/// fetches nothing. The policy is the update endpoint's, as for the explicit fetch.
+fn read_fetch(
+    st: &AppState,
+    ds: &Arc<Dataset>,
+    p: &Principal,
+    req: &OntologyRequest,
+    params: &Params,
+    headers: &HeaderMap,
+) -> ApiResult<Option<(imports::ReadFetchOptions, CancelOnDrop)>> {
+    if req.imports != ImportMode::Fetch {
+        return Ok(None);
+    }
+    imports::check_read_fetch(st, ds, p, req)?;
+    let (wopts, guard) = body_write_options(st, params, headers, Some(p))?;
+    let (mut wopts, _) = wopts.start();
+    if wopts.message.is_none() {
+        wopts.message = Some("Fetch the imports of an ontology read".into());
+    }
+    let outbound = CallerContext::for_caller(st, ds, p)
+        .options(params, Endpoint::Update)
+        .outbound;
+    let cancel = guard.0.clone();
+    // the read's `If-Match` and `If-None-Match` hold of the dataset as of a write's do,
+    // so a stale tag refuses the read before anything is fetched or committed
+    let precondition =
+        conditional::write_precondition(headers, ds.store.dataset_id(), &Target::Dataset);
+    Ok(Some((
+        imports::ReadFetchOptions {
+            wopts,
+            outbound,
+            cancel,
+            precondition,
+        },
+        guard,
+    )))
+}
 
 /// The ontology the query parameters name, with the import map and the vocabulary
 /// resources its imports may resolve through (spec U12, import resolution).
@@ -254,12 +298,20 @@ pub(super) async fn summary(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
-    let req = request_of(&st, &ds, &params)?;
+    let mut req = request_of(&st, &ds, &params)?;
+    // a HEAD answers what a GET would without its body, and never writes
+    if method == axum::http::Method::HEAD && req.imports == ImportMode::Fetch {
+        return Err(bad(
+            "imports=fetch fetches and commits the missing imports: send it with GET, not HEAD",
+        ));
+    }
+    let fetch = read_fetch(&st, &ds, &p, &req, &params, &headers)?;
     let metrics = match params.get("metrics") {
         None | Some("false") => false,
         Some("true") => true,
@@ -269,7 +321,12 @@ pub(super) async fn summary(
     if view == SummaryView::Head && metrics {
         return Err(bad("metrics needs the full view"));
     }
-    let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    let (fetch, _cancel_on_drop) = fetch.unzip();
+    // a read that fetches stops with its fetches when the client goes away
+    if let Some(f) = &fetch {
+        opts.cancel.get_or_insert_with(|| f.cancel.clone());
+    }
     blocking(move || {
         // one deadline for the read and everything after it
         let opts = ds
@@ -277,14 +334,22 @@ pub(super) async fn summary(
             .ontology()
             .anchored(&opts)
             .map_err(ontology_error)?;
+        let fetched = match &fetch {
+            Some(f) => Some(imports::fetch_for_read(&st, &ds, &mut req, f, &opts)?),
+            None => None,
+        };
         if view == SummaryView::Head {
             let h = ds
                 .dataset
                 .ontology()
                 .head(&req, &opts)
                 .map_err(ontology_error)?;
-            let j = head_body(&ds.name, &h, &req, &renderer(&ds));
+            let mut j = head_body(&ds.name, &h, &req, &renderer(&ds));
             let seq = h.commit;
+            if let Some(f) = &fetched {
+                f.annotate(&mut j);
+                return Ok(with_commit(Json(j).into_response(), &ds, seq));
+            }
             let tag = conditional::etag(ds.store.dataset_id(), seq, &tag_format("owl-head", &req));
             let resp = match conditional::check_read(&headers, ds.store.dataset_id(), seq, &tag)? {
                 conditional::ReadOutcome::NotModified => conditional::not_modified(&tag),
@@ -305,6 +370,11 @@ pub(super) async fn summary(
                 .map_err(ontology_error)?;
         }
         let seq = o.snapshot.commit;
+        if let Some(f) = &fetched {
+            // a fetching read writes, so it answers in full and is not cached
+            f.annotate(&mut j);
+            return Ok(with_commit(Json(j).into_response(), &ds, seq));
+        }
         let tag = conditional::etag(
             ds.store.dataset_id(),
             seq,
@@ -658,6 +728,7 @@ pub(super) async fn check(
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
     uri: Uri,
+    headers: HeaderMap,
     bytes: Bytes,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
@@ -674,7 +745,8 @@ pub(super) async fn check(
             "maxViolations",
         ],
     )?;
-    let req = request_body(&o, request_of(&st, &ds, &params)?)?;
+    let mut req = request_body(&o, request_of(&st, &ds, &params)?)?;
+    let fetch = read_fetch(&st, &ds, &p, &req, &params, &headers)?;
     let mut check = CheckRequest::default();
     if let Some(v) = params.get("profiles") {
         check.profiles = onto::parse_profiles(v).map_err(|e| bad(e.to_string()))?;
@@ -714,7 +786,12 @@ pub(super) async fn check(
                 as usize;
         }
     }
-    let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    let (fetch, _cancel_on_drop) = fetch.unzip();
+    // a check that fetches stops with its fetches when the client goes away
+    if let Some(f) = &fetch {
+        opts.cancel.get_or_insert_with(|| f.cancel.clone());
+    }
     blocking(move || {
         // one deadline for the read and everything after it
         let opts = ds
@@ -722,13 +799,17 @@ pub(super) async fn check(
             .ontology()
             .anchored(&opts)
             .map_err(ontology_error)?;
+        let fetched = match &fetch {
+            Some(f) => Some(imports::fetch_for_read(&st, &ds, &mut req, f, &opts)?),
+            None => None,
+        };
         let o = ds
             .dataset
             .ontology()
             .open(&req, &opts)
             .map_err(ontology_error)?;
         let reports = onto::check_opened(&o, &check, &opts).map_err(ontology_error)?;
-        let j = check_body(
+        let mut j = check_body(
             &ds.name,
             &o,
             &req,
@@ -736,6 +817,9 @@ pub(super) async fn check(
             &reports,
             check.assertions,
         );
+        if let Some(f) = &fetched {
+            f.annotate(&mut j);
+        }
         Ok(with_commit(Json(j).into_response(), &ds, o.snapshot.commit))
     })
     .await

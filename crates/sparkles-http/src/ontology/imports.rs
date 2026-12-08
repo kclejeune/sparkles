@@ -163,6 +163,21 @@ fn lock(ds: &Arc<Dataset>) -> Arc<parking_lot::Mutex<()>> {
         .clone()
 }
 
+/// Refuse a change of the import map, which every branch of the dataset shares, unless
+/// the caller administers every branch: a grant limited to some branches passes the
+/// route's check on the branch it names, but must not change what the others resolve.
+fn check_map_admin(p: &Principal, ds: &Dataset) -> ApiResult<()> {
+    let main = ds.main();
+    if p.admin_every_branch(main.as_deref().map_or(&ds.name, |m| &m.name)) {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "the import map is shared by every branch of the dataset: changing it needs admin access on every branch",
+        ))
+    }
+}
+
 /// Where the imports of a read of `ds` may resolve besides the graphs their IRIs name:
 /// the map's entries and the graphs of the vocabulary resources in this dataset, by
 /// namespace (and by namespace without its final `#` or `/`), in the order of the
@@ -352,6 +367,7 @@ pub(crate) async fn patch_map(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
+    check_map_admin(&p, &ds)?;
     let params = Params::from_query(&uri);
     let o = body_object(&bytes, &["set", "remove"])?;
     let mut set: Vec<(String, Entry)> = Vec::new();
@@ -886,6 +902,7 @@ pub(crate) async fn catalog(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
+    check_map_admin(&p, &ds)?;
     let params = Params::from_query(&uri);
     history::reject_at(&params)?;
     if content_type(&headers) != "multipart/form-data" {
@@ -989,6 +1006,426 @@ pub(crate) async fn catalog(
     .map_err(|e| with_timeout(e, timeout))
 }
 
+/// How fetching one import ended without a commit.
+enum FetchFailure {
+    /// The import's document could not be retrieved, because its location is no http or
+    /// https URL, its server answered an error, the connection failed or the policy's
+    /// timeout of one request passed, or it does not parse. A read with `imports=fetch`
+    /// warns of it and goes on.
+    Document(ApiError),
+    /// A limit or a write stopped the fetch: a refused destination, a spent byte or time
+    /// budget, the request's deadline or cancellation, a write that failed or that a
+    /// guard refused, or a map that could not be written. It fails the request.
+    Fatal(ApiError),
+}
+
+impl From<FetchFailure> for ApiError {
+    fn from(f: FetchFailure) -> ApiError {
+        match f {
+            FetchFailure::Document(e) | FetchFailure::Fatal(e) => e,
+        }
+    }
+}
+
+/// The limits of one request's fetches: its outbound policy and budget, its deadline
+/// and the check of its cancellation and deadline.
+struct FetchControls<'a> {
+    policy: &'a sparkles::outbound::OutboundPolicy,
+    budget: &'a Arc<sparkles::outbound::RequestBudget>,
+    deadline: Option<std::time::Instant>,
+    abort: sparkles::outbound::AbortCheck,
+}
+
+impl FetchControls<'_> {
+    /// The failure of a request its controls stopped, or `None` while it may go on.
+    fn stopped(&self) -> Option<ApiError> {
+        match (self.abort)() {
+            Some(true) => Some(sparkles::Error::Cancelled.into()),
+            Some(false) => Some(sparkles::Error::Timeout.into()),
+            None => None,
+        }
+    }
+}
+
+/// The check of a request's cancellation flags and deadline for its outbound fetches:
+/// `Some(true)` once cancelled, `Some(false)` once past the deadline.
+fn abort_check(
+    cancel: Vec<Arc<std::sync::atomic::AtomicBool>>,
+    cancellation: Option<sparkles::task::Cancellation>,
+    deadline: Option<std::time::Instant>,
+) -> sparkles::outbound::AbortCheck {
+    Arc::new(move || {
+        if cancel
+            .iter()
+            .any(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            || cancellation.as_ref().is_some_and(|c| c.check().is_err())
+        {
+            Some(true)
+        } else if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
+/// The failure of a document request in the words of the explicit fetch: a document that
+/// cannot be retrieved is a 400, a limit of the request its own answer.
+fn document_failure(f: sparkles::outbound::DocumentFailure) -> FetchFailure {
+    use sparkles::outbound::DocumentFailure as D;
+    match f {
+        D::Unretrievable(m) => {
+            FetchFailure::Document(err_code(StatusCode::BAD_REQUEST, "import-unretrievable", m))
+        }
+        D::Refused(m) => FetchFailure::Fatal(sparkles::Error::NotPermitted(m).into()),
+        D::Budget(b) => FetchFailure::Fatal(sparkles::Error::BudgetExceeded(b).into()),
+        D::OutOfTime(m) => FetchFailure::Fatal(err_code(
+            StatusCode::GATEWAY_TIMEOUT,
+            "outbound-time-budget",
+            m,
+        )),
+        D::Deadline => FetchFailure::Fatal(sparkles::Error::Timeout.into()),
+        D::Cancelled => FetchFailure::Fatal(sparkles::Error::Cancelled.into()),
+    }
+}
+
+/// What a fetch of one import did.
+enum Fetched {
+    /// the document was stored in its graph, in its own commit, and the map records it
+    Stored(Box<Entry>, usize, sparkles::commit::Receipt),
+    /// the import's graph held triples by the time the write held the dataset, so the
+    /// automatic fetch of a read wrote nothing
+    Skipped,
+}
+
+/// Fetch the import `iri` from `location` (the map's location or the IRI) into `graph`
+/// (the map's graph or the IRI) under `controls`, in its own commit, and record it in the
+/// map `m`. The caller holds the dataset's import-map lock. The explicit fetch replaces
+/// the graph (`replace`); the automatic fetch of a read checks under the dataset's write
+/// lock that the graph and the graph the import's IRI names hold no triple, since another
+/// write may have filled them since the read found the import unresolved, and else
+/// writes nothing.
+#[allow(clippy::too_many_arguments)]
+fn fetch_locked(
+    st: &AppState,
+    ds: &Arc<Dataset>,
+    m: &mut MapFile,
+    iri: &str,
+    location: Option<String>,
+    graph: Option<String>,
+    wopts: sparkles::guard::WriteOptions,
+    controls: &FetchControls<'_>,
+    replace: bool,
+) -> Result<Fetched, FetchFailure> {
+    let old = m.map.get(iri).cloned();
+    let location = location
+        .or_else(|| old.as_ref().and_then(|e| e.location.clone()))
+        .unwrap_or_else(|| iri.to_string());
+    if !(location.starts_with("http://") || location.starts_with("https://"))
+        || NamedNode::new(&location).is_err()
+    {
+        return Err(FetchFailure::Document(bad(format!(
+            "the location <{location}> is not an http or https URL"
+        ))));
+    }
+    let graph = graph
+        .or_else(|| old.as_ref().map(|e| e.graph.clone()))
+        .unwrap_or_else(|| iri.to_string());
+    check_iri("the graph", &graph).map_err(|e| FetchFailure::Fatal(bad(e)))?;
+    let mut entry = Entry {
+        graph: graph.clone(),
+        source: Source::Fetch,
+        file: None,
+        location: Some(location.clone()),
+        branch: Some(branch_name()),
+        commit: None,
+        etag: None,
+        digest: None,
+        fetched: Some(now()),
+    };
+    let mut next = m.clone();
+    next.map.insert(iri.to_string(), entry.clone());
+    next.check().map_err(|e| FetchFailure::Fatal(bad(e)))?;
+    if let Some(e) = controls.stopped() {
+        return Err(FetchFailure::Fatal(e));
+    }
+    let doc = sparkles::outbound::fetch_document_until(
+        controls.policy,
+        controls.budget,
+        &location,
+        ACCEPT,
+        controls.deadline,
+        Some(controls.abort.clone()),
+    )
+    .map_err(document_failure)?;
+    // the parse is bounded by the policy's response ceiling; the controls are checked on
+    // each side of it
+    if let Some(e) = controls.stopped() {
+        return Err(FetchFailure::Fatal(e));
+    }
+    let quads = parse_document(
+        &doc.bytes,
+        syntax_of(Some(&doc.content_type), &location),
+        Some(&location),
+        &graph,
+        "f",
+    )
+    .map_err(|e| {
+        FetchFailure::Document(err_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "import-unparsed",
+            format!("<{location}> does not parse: {e}"),
+        ))
+    })?;
+    if let Some(e) = controls.stopped() {
+        return Err(FetchFailure::Fatal(e));
+    }
+    let populated = std::cell::Cell::new(false);
+    let written = ds.dataset.transaction_receipt_with(wopts, |tx| {
+        if !replace {
+            for g in [graph.as_str(), iri] {
+                let g = NamedNode::new(g).map_err(|e| Error::invalid(e.to_string()))?;
+                let held = tx.find(Some(GraphNameRef::NamedNode(g.as_ref())), None, None, None)?;
+                if !held.is_empty() {
+                    populated.set(true);
+                    return Err(Error::Conflict("the import's graph holds triples".into()));
+                }
+            }
+        }
+        replace_graph(tx, &graph, &quads)
+    });
+    let (_, receipt) = match written {
+        Ok(w) => w,
+        Err(_) if populated.get() => return Ok(Fetched::Skipped),
+        Err(e) => return Err(FetchFailure::Fatal(write_error(e, false))),
+    };
+    entry.etag = doc.etag.clone();
+    entry.digest = Some(sha256(&doc.bytes));
+    entry.commit = Some(receipt.commit.seq);
+    next.map.insert(iri.to_string(), entry.clone());
+    write_map(st, ds, &next)
+        .map_err(|e| FetchFailure::Fatal(map_failed(e, &receipt, vec![entry_json(iri, &entry)])))?;
+    *m = next;
+    Ok(Fetched::Stored(Box::new(entry), quads.len(), receipt))
+}
+
+/// Takes the dataset's import-map lock, waiting no longer than `controls` allow.
+fn lock_until<'a>(
+    l: &'a parking_lot::Mutex<()>,
+    controls: &FetchControls<'_>,
+) -> ApiResult<parking_lot::MutexGuard<'a, ()>> {
+    loop {
+        if let Some(e) = controls.stopped() {
+            return Err(e);
+        }
+        let wait = std::time::Duration::from_millis(50);
+        let wait = controls.deadline.map_or(wait, |d| {
+            wait.min(d.saturating_duration_since(std::time::Instant::now()))
+        });
+        if let Some(held) = l.try_lock_for(wait) {
+            return Ok(held);
+        }
+    }
+}
+
+/// What a read with `imports=fetch` fetched before it read (roadmap item 559).
+#[derive(Debug, Default)]
+pub(crate) struct ReadFetch {
+    /// the imports fetched, each into its own graph and commit
+    pub fetched: Vec<String>,
+    /// the imports that could not be fetched, which the read leaves unresolved
+    pub warnings: Vec<String>,
+}
+
+impl ReadFetch {
+    /// Adds the report to a read's answer.
+    pub(crate) fn annotate(&self, j: &mut J) {
+        j["fetchedImports"] = json!(self.fetched);
+        j["fetchWarnings"] = json!(self.warnings);
+    }
+}
+
+/// The checks of a read with `imports=fetch` that need no I/O: the server writes, the
+/// caller administers the dataset as the explicit fetch requires, and the read is of
+/// the head, which the fetch writes.
+pub(crate) fn check_read_fetch(
+    st: &AppState,
+    ds: &Dataset,
+    p: &Principal,
+    req: &OntologyRequest,
+) -> ApiResult<()> {
+    if st.read_only {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "server is read-only: imports=fetch writes the fetched imports",
+        ));
+    }
+    if !(p.can(&ds.name, sparkles_runtime::auth::Level::Admin)
+        && p.can_at(
+            &ds.name,
+            Endpoint::Update,
+            sparkles_runtime::auth::Level::Admin,
+        ))
+    {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "imports=fetch stores each fetched import as a graph and needs admin access to the dataset",
+        ));
+    }
+    // each fetch records its entry in the import map that every branch shares
+    check_map_admin(p, ds)?;
+    if req.at.is_some() {
+        return Err(bad(
+            "imports=fetch reads the head, which the fetch writes: leave out 'at'",
+        ));
+    }
+    // a replica, demoted or fenced dataset refuses the writes before anything is fetched,
+    // with the answer the replication fence gives a write route
+    if let Some(fenced) = sparkles_runtime::replication::admin::check_write_fenced(st, &ds.name) {
+        let body = fenced
+            .extensions()
+            .get::<sparkles_runtime::http::ErrorJson>()
+            .map(|e| e.0.clone())
+            .unwrap_or_else(|| serde_json::json!({ "error": "the dataset refuses writes" }));
+        return Err(sparkles_runtime::http::ApiError(fenced.status(), body));
+    }
+    refuse_protected(ds)
+}
+
+/// The write options, the update endpoint's outbound policy and the cancellation of a
+/// read's fetch.
+pub(crate) struct ReadFetchOptions {
+    pub(crate) wopts: sparkles::guard::WriteOptions,
+    pub(crate) outbound: sparkles::outbound::OutboundPolicy,
+    /// set when the client goes away, for the read and its fetches
+    pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// the read's `If-Match` and `If-None-Match`, checked on the head before anything is
+    /// fetched and again by the first commit
+    pub(crate) precondition: Option<sparkles::guard::Precondition>,
+}
+
+/// Fetches the `owl:imports` of the closure of `req` that resolve to no graph of the
+/// dataset, as the explicit fetch of `POST .../imports/fetch` does: through the outbound
+/// policy of `fetch`, each into its own graph and commit with an import-map entry, from
+/// the map's location or else the import's IRI. Only the imports the closure admits are
+/// fetched, not the edges past [`MAX_IMPORTS`](sparkles_reasoner::inputs::MAX_IMPORTS)
+/// that it lists for their diagnostics. The closure is resolved again after each fetch,
+/// so a fetched graph's own imports are fetched in turn and an import another fetch
+/// resolved is not fetched, up to `MAX_IMPORTS` attempts, all drawing on one request
+/// budget and bounded by the earlier of the read's and the write's deadlines and by the
+/// client's cancellation, from the wait for the import-map lock to the last write. A
+/// document that cannot be retrieved or parsed is a warning; a limit or a write that
+/// fails ends the read with its error ([`FetchFailure`]). `req` then reads the imports
+/// from the dataset with the updated map.
+pub(crate) fn fetch_for_read(
+    st: &AppState,
+    ds: &Arc<Dataset>,
+    req: &mut OntologyRequest,
+    fetch: &ReadFetchOptions,
+    qopts: &sparkles::sparql::QueryOptions,
+) -> ApiResult<ReadFetch> {
+    let ReadFetchOptions {
+        wopts,
+        outbound,
+        cancel,
+        precondition,
+    } = fetch;
+    // one budget for every request of the read, as for the requests of one SPARQL request
+    let budget = sparkles::outbound::RequestBudget::new(outbound);
+    let deadline = match (qopts.deadline, wopts.deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let mut flags = vec![cancel.clone()];
+    flags.extend(qopts.cancel.iter().chain(wopts.cancel.iter()).cloned());
+    let controls = FetchControls {
+        policy: outbound,
+        budget: &budget,
+        deadline,
+        abort: abort_check(flags, qopts.cancellation.clone(), deadline),
+    };
+    let mut wopts = wopts.clone();
+    wopts.deadline = deadline;
+    let mut out = ReadFetch::default();
+    req.imports = ImportMode::Dataset;
+    let l = lock(ds);
+    let _held = lock_until(&l, &controls)?;
+    let mut m = read_map(st, ds).map_err(internal)?;
+    // a stale `If-Match` or a matching `If-None-Match` refuses the read before anything
+    // is fetched; the first commit checks it again, for a write that lands meanwhile,
+    // and the commits after it follow from this read's own
+    let mut pending = precondition.clone();
+    if let Some(pre) = &pending {
+        pre.check(&ds.dataset.snapshot())
+            .map_err(super::ontology_error)?;
+    }
+    let mut attempted: BTreeSet<String> = BTreeSet::new();
+    loop {
+        req.import_targets = targets(st, ds);
+        let head = ds
+            .dataset
+            .ontology()
+            .head(req, qopts)
+            .map_err(super::ontology_error)?;
+        // the first import the closure admits and that resolves to no graph
+        let Some(iri) = head
+            .imports
+            .iter()
+            .filter(|i| i.graph.is_none() && !attempted.contains(&i.iri))
+            .map(|i| i.iri.clone())
+            .min()
+        else {
+            break;
+        };
+        if attempted.len() >= sparkles_reasoner::inputs::MAX_IMPORTS {
+            out.warnings.push(format!(
+                "owl:imports <{iri}> was not fetched: a read fetches at most {} imports",
+                sparkles_reasoner::inputs::MAX_IMPORTS
+            ));
+            break;
+        }
+        attempted.insert(iri.clone());
+        if check_iri("the import", &iri).is_err() {
+            out.warnings
+                .push(format!("owl:imports <{iri}> is not an IRI the map takes"));
+            continue;
+        }
+        let mut w = wopts.clone();
+        if let Some(pre) = &pending {
+            w.precondition = Some(match w.precondition.take() {
+                Some(own) => {
+                    let pre = pre.clone();
+                    sparkles::guard::Precondition::new(move |h| {
+                        own.check(h)?;
+                        pre.check(h)
+                    })
+                }
+                None => pre.clone(),
+            });
+        }
+        match fetch_locked(st, ds, &mut m, &iri, None, None, w, &controls, false) {
+            Ok(Fetched::Stored(..)) => {
+                pending = None;
+                out.fetched.push(iri)
+            }
+            Ok(Fetched::Skipped) => {}
+            Err(FetchFailure::Document(ApiError(_, body))) => {
+                let message = body
+                    .get("message")
+                    .or_else(|| body.get("error"))
+                    .and_then(J::as_str)
+                    .map_or_else(|| body.to_string(), str::to_string);
+                out.warnings.push(format!(
+                    "owl:imports <{iri}> could not be fetched: {message}"
+                ));
+            }
+            Err(FetchFailure::Fatal(e)) => return Err(e),
+        }
+    }
+    req.import_targets = targets(st, ds);
+    Ok(out)
+}
+
 /// `POST /$/ontology/{ds}/imports/fetch`: `{"iri", "location"?, "graph"?}`. Fetch the
 /// import's document through the outbound policy into its graph, and record the entry.
 pub(crate) async fn fetch(
@@ -1003,6 +1440,7 @@ pub(crate) async fn fetch(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
+    check_map_admin(&p, &ds)?;
     let params = Params::from_query(&uri);
     history::reject_at(&params)?;
     let o = body_object(&bytes, &["iri", "location", "graph"])?;
@@ -1029,70 +1467,29 @@ pub(crate) async fn fetch(
     }
     blocking(move || {
         refuse_protected(&ds)?;
-        let l = lock(&ds);
-        let _held = l.lock();
-        let mut m = read_map(&st, &ds).map_err(internal)?;
-        let old = m.map.get(&iri).cloned();
-        let location = location
-            .or_else(|| old.as_ref().and_then(|e| e.location.clone()))
-            .unwrap_or_else(|| iri.clone());
-        if !(location.starts_with("http://") || location.starts_with("https://"))
-            || NamedNode::new(&location).is_err()
-        {
-            return Err(bad(format!(
-                "the location <{location}> is not an http or https URL"
-            )));
-        }
-        let graph = graph
-            .or_else(|| old.as_ref().map(|e| e.graph.clone()))
-            .unwrap_or_else(|| iri.clone());
-        check_iri("the graph", &graph).map_err(bad)?;
-        let mut entry = Entry {
-            graph: graph.clone(),
-            source: Source::Fetch,
-            file: None,
-            location: Some(location.clone()),
-            branch: Some(branch_name()),
-            commit: None,
-            etag: None,
-            digest: None,
-            fetched: Some(now()),
+        let budget = sparkles::outbound::RequestBudget::new(&qopts.outbound);
+        let controls = FetchControls {
+            policy: &qopts.outbound,
+            budget: &budget,
+            deadline: wopts.deadline,
+            abort: abort_check(
+                wopts.cancel.iter().cloned().collect(),
+                wopts.cancellation.clone(),
+                wopts.deadline,
+            ),
         };
-        let mut next = m.clone();
-        next.map.insert(iri.clone(), entry.clone());
-        next.check().map_err(bad)?;
-        let policy = &qopts.outbound;
-        let budget = sparkles::outbound::RequestBudget::new(policy);
-        let doc = sparkles::outbound::fetch_document(policy, &budget, &location, ACCEPT)
-            .map_err(ApiError::from)?;
-        let quads = parse_document(
-            &doc.bytes,
-            syntax_of(Some(&doc.content_type), &location),
-            Some(&location),
-            &graph,
-            "f",
-        )
-        .map_err(|e| {
-            err_code(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "import-unparsed",
-                format!("<{location}> does not parse: {e}"),
-            )
-        })?;
-        let (_, receipt) = ds
-            .dataset
-            .transaction_receipt_with(wopts, |tx| replace_graph(tx, &graph, &quads))
-            .map_err(|e| write_error(e, false))?;
-        entry.etag = doc.etag.clone();
-        entry.digest = Some(sha256(&doc.bytes));
-        entry.commit = Some(receipt.commit.seq);
-        next.map.insert(iri.clone(), entry.clone());
-        write_map(&st, &ds, &next)
-            .map_err(|e| map_failed(e, &receipt, vec![entry_json(&iri, &entry)]))?;
-        m = next;
+        let l = lock(&ds);
+        let _held = lock_until(&l, &controls)?;
+        let mut m = read_map(&st, &ds).map_err(internal)?;
+        let Fetched::Stored(entry, triples, receipt) = fetch_locked(
+            &st, &ds, &mut m, &iri, location, graph, wopts, &controls, true,
+        )?
+        else {
+            unreachable!("an explicit fetch replaces the graph")
+        };
         let body = json!({
             "entry": entry_json(&iri, &entry),
-            "triples": quads.len(),
+            "triples": triples,
             "changed": receipt.committed,
             "revision": m.etag(),
         });

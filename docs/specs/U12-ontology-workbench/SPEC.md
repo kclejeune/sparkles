@@ -74,7 +74,12 @@ The ontology-editing exclusions of U02 §1 and U07 §1 are lifted for this spec.
 
 Item 624 resolves `owl:imports` within the dataset. Imported content is always an
 ordinary named graph of the dataset, so history, exports, backups, grants and protected
-branches treat it like any other graph, and no read fetches anything.
+branches treat it like any other graph, and a read fetches nothing by default. The two
+exceptions are the ontology summary and the profile check with `imports=fetch`, which
+first fetch the unresolved imports of their closure as the explicit fetch below does and
+then resolve every import as this section describes. F21's
+[decisions](../F21-ontology-api.md#decisions-and-departures-from-the-design) give their
+rules.
 
 ### Import map
 
@@ -1221,9 +1226,11 @@ kind in place of a table, with hidden labels behind their toggle. Identifiers sa
 page already has for them, and keep the exact value as their title. Typed literals show their exact value with a datatype chip,
 and copied Manchester text keeps its syntax. A phone puts Metadata and Hierarchy before Axioms.
 
-**Remaining work.** Items 609 and 622 depend on item 1380 for kept property and
-individual entailments. Individual reads need retained classification with assertions
-from item 590. Explanation links depend on item 1381 and F24 justifications for the
+**Remaining work.** Item 1380 now keeps property hierarchies and direct individual
+types in each kept result, which `GET /$/ontology/{ds}/classification` pages under the
+result pin as [F24's Outcome](../F24-owl-classification/SPEC.md#kept-property-and-individual-entailments-item-1380)
+describes. The trees and frames of items 609 and 622 do not read these parts, and
+item 1380 tracks that wiring. Explanation links depend on item 1381 and F24 justifications for the
 selected axiom and result. Search at a past state remains in item 658 and other servers'
 term pages in item 461.
 

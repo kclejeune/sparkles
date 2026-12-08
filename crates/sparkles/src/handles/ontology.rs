@@ -85,7 +85,9 @@ pub struct OntologyRequest {
     /// the graphs read (the default graph when empty); the first one takes edits
     pub graphs: Vec<GraphRef>,
     /// follow `owl:imports` to graphs of the dataset ([`ImportMode::Dataset`], the
-    /// default) or not ([`ImportMode::None`]); fetching is refused
+    /// default) or not ([`ImportMode::None`]); the handle refuses
+    /// [`ImportMode::Fetch`], which the server's summary and check reads take by fetching
+    /// the missing imports into graphs before they read (roadmap item 559)
     pub imports: ImportMode,
     pub mode: Mode,
     /// the state read (`None`: the head); edits always start from the head
@@ -117,7 +119,7 @@ impl OntologyRequest {
     fn validate(&self) -> Result<()> {
         if self.imports == ImportMode::Fetch {
             return Err(Error::invalid(
-                "an ontology reads the imports that resolve to graphs of the dataset; imports=fetch is not supported",
+                "an ontology reads the imports that resolve to graphs of the dataset; the server's summary and check reads take imports=fetch and fetch the missing imports first",
             ));
         }
         Ok(())

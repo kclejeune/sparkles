@@ -1402,3 +1402,76 @@ async fn gated_dry_runs_return_their_verdict() {
     );
     assert_eq!(gate_head(app, "main").await, before, "a dry run merged");
 }
+
+/// The ontology import map is shared by every branch of a dataset, so an administrator
+/// whose grant covers only some branches can read it but cannot change it, by a patch,
+/// a catalog, an explicit fetch or a read with `imports=fetch` on a branch it covers.
+#[tokio::test]
+async fn a_branch_scoped_admin_cannot_change_the_shared_import_map() {
+    let s = br_server(&format!(
+        r#"
+[[users]]
+name = "devadmin"
+password = "{pw}"
+[[users.grants]]
+dataset = "br"
+level = "admin"
+branches = ["dev*"]
+"#,
+        pw = user_pw("devadmin"),
+    ));
+    let app = &s.app;
+    create_branches(app, &["dev"]).await;
+    let owner = b("owner");
+    let devadmin = b("devadmin");
+    let before = get_as(app, "/$/ontology/br/imports", Some(&owner)).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.text());
+    let revision = before.json()["revision"].as_str().unwrap().to_string();
+    // the grant covers dev, so the route admits it there and reads the map
+    let r = get_as(app, "/$/ontology/br/imports?branch=dev", Some(&devadmin)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = call(
+        app,
+        "PATCH",
+        "/$/ontology/br/imports?branch=dev",
+        &[
+            ("authorization", &devadmin),
+            ("content-type", "application/json"),
+            ("if-match", &revision),
+        ],
+        r#"{"set": {"http://ex/x": "http://ex/g"}}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    for uri in [
+        "/$/ontology/br/imports/fetch?branch=dev",
+        "/$/ontology/br/imports/catalog?branch=dev",
+    ] {
+        let r = post_json(app, "devadmin", uri, r#"{"iri": "http://ex/far"}"#).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.text());
+    }
+    let r = get_as(
+        app,
+        "/$/ontology/br?branch=dev&imports=fetch",
+        Some(&devadmin),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let after = get_as(app, "/$/ontology/br/imports", Some(&owner)).await;
+    assert_eq!(after.json()["entries"], serde_json::json!([]));
+    assert_eq!(after.json()["revision"], before.json()["revision"]);
+    // an administrator of every branch changes it from a branch
+    let r = call(
+        app,
+        "PATCH",
+        "/$/ontology/br/imports?branch=dev",
+        &[
+            ("authorization", &owner),
+            ("content-type", "application/json"),
+            ("if-match", &revision),
+        ],
+        r#"{"set": {"http://ex/x": "http://ex/g"}}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}

@@ -2064,6 +2064,7 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
     let tax_mem = mem.split(taxonomy_memory as u64)?;
     check(opts)?;
 
+    let assertions = source.assertions;
     Ok(LoadOutcome::Loaded(Box::new(KeptClassification {
         id: result_id,
         source,
@@ -2071,6 +2072,9 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
         classification: Arc::new(classification),
         excluded: Arc::new(ClassifiedExclusions::new(excluded)),
         content_fingerprint,
+        // the file keeps the class taxonomy alone, so a reloaded result reads its
+        // property hierarchies and individual types as unavailable until it is replaced
+        entailments: super::entailments::KeptEntailments::unavailable(assertions),
         auxiliary_bytes,
         memory: Some(mem),
         taxonomy_memory: Some(tax_mem),

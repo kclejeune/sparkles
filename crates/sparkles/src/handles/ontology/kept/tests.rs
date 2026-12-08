@@ -438,6 +438,7 @@ fn retention_counts_auxiliary_bytes_once_and_taxonomy_eviction_releases_owners()
                 classification: p.classification.clone(),
                 excluded: p.excluded.clone(),
                 content_fingerprint: p.content_fingerprint.clone(),
+                entailments: p.entailments.clone(),
                 auxiliary_bytes: CACHE_MAX_BYTES - base,
                 memory: None,
                 taxonomy_memory: None,
@@ -1713,6 +1714,7 @@ fn isolated_names_never_redecide_graph_guards_after_triple_masking() {
             },
             &c.opened,
             ((*c.classification).clone(), (*c.excluded).clone()),
+            super::entailments::KeptEntailments::unavailable(false),
             &c.read_options,
             &super::super::classify::working(&c.read_options, &c.opened),
         )

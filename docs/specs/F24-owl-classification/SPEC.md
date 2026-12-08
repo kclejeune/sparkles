@@ -414,8 +414,9 @@ stays within OWL 2 EL without datatype-checker components, under a 4,096-row bou
 classifier's memory budget and shared-world teardown refund ordering under pooled paid
 admission. Explicit EL-only mode (`Limits::el_only`, `ClassifyRequest::el_only` and
 `--reasoner ELK`) and rooted runs are unchanged, and the chain axioms remain reported as
-used in part. General composition through the top object property, canonical XML values,
-ill-typed literal semantics and datatypes outside the supported map remain in item 663.
+used in part. General composition through the top object property, ill-typed literal
+semantics and datatypes outside the supported map remain in item 663, and
+[XML literal values](#xml-literal-values-item-663) are compared by their canonical forms.
 Item 692 runs the Horn
 rules on ontologies with individuals, functional data properties and top properties, as
 [The Horn rules with individuals](#the-horn-rules-with-individuals) describes. Item 885
@@ -4164,6 +4165,107 @@ authentication and pool-admission refusals, strict selectors, and pool admission
 covers pinned views and read transactions after a later commit and the refusal in a write
 transaction without a flush. The Python and Node.js bindings do not take the selector
 and are item 1339.
+
+### XML literal values (item 663)
+
+OWL 2 §4.8 takes the lexical and value spaces of `rdf:XMLLiteral` from RDF Concepts
+2004 §5.1, which maps exclusive canonical XML with comments one-to-one onto XML values
+that are disjoint from strings and from every XML Schema value space. The lexical check
+stays the namespace check of [F21](../F21-ontology-api.md#outcome), and
+`sparkles_owl::datatypes::xml_literal_value` gives the value of every accepted spelling
+as its exclusive canonical form. A canonical spelling is borrowed as it is, and another
+spelling is canonicalized. `"<a/>"` and `"<a></a>"` are one value, while a leading line
+break makes another. The F21
+[decisions](../F21-ontology-api.md#decisions-and-departures-from-the-design) explain why
+noncanonical spellings stay well-typed, and item 1740 makes the lexical space strict
+once the loaders canonicalize.
+
+A canonical form is computed only up to four times its spelling's bytes plus 1,024
+bytes, since declarations that the source shares through an ancestor are repeated on
+each element that uses them. A literal past that bound is treated as one the classifiers
+cannot compare. The scratch bound of a literal check that the coverage pass admits now
+covers the canonical form and its working state, which raises the bound of an XML
+literal to about twelve times its spelling's bytes plus state for each tag and
+attribute. That memory buys exact comparison of XML values.
+
+Both classifiers compare XML values by their canonical forms. The EL lattice has an XML
+value beside the datatype `rdf:XMLLiteral`, so a one-literal enumeration of an XML
+literal meets the datatype, and two different XML values, or an XML value and a string,
+have an empty meet. The datatype checker of the disjunctive rules represents an XML
+value in its ranges' included and excluded values and counts the datatype as infinite,
+so cardinalities and functional data properties count XML values. An axiom with an
+accepted XML literal is no longer used in part on that account. Unit tests cover every
+canonical rule against the fetched recommendations, the agreement of the canonicalizer
+with the recognizer of canonical spellings, the idempotence of the form, the size bound
+and the WebOnt-miscellaneous 202 to 204 spellings. Integration tests show that a
+functional data property with two spellings of one XML value is consistent and with two
+different values is not, in the EL-only and the default runs.
+
+### Kept property and individual entailments (item 1380)
+
+A kept result now holds, beside its class taxonomy, the named object and data property
+hierarchies of the run and, for a result of classification with assertions (item 590),
+the direct named types of each named individual. `Saturation::visit_property_hierarchy`
+streams each named property's named superproperties from the role table, and
+`Saturation::visit_realization` streams the individuals' types, both without copying a
+name. The kept path captures both from the saturation that produced the class taxonomy
+before it publishes the result, and never reads the live saturation for them again.
+
+The capture counts the streamed rows before it allocates anything, and admits every
+buffer it then allocates on the run's working memory first, with the realization's
+query scratch, which the saturation's description estimate bounds. A hierarchy of more
+than 100,000 properties of one kind or 4,000,000 superproperty entries, or a realization
+of more than 1,000,000 individuals or 16,000,000 type entries, is left out and reported
+as `tooLarge`. Each reduction to direct edges counts its steps against 64,000,000 and
+polls the request's cancellation and deadline, so a part that cannot finish within them
+is left out as `tooLarge` or `unavailable`. A refused admission leaves the part
+`unavailable`. Each of these keeps the class taxonomy. What the capture keeps stays
+charged on the working memory until the result's retention takes the charge over, so
+no moment leaves it uncharged. Counting first means the capture streams the rows
+three times, to count them, to copy the names and to read the types, so it trades
+the CPU of reading each individual's named subsumers three times for admitting every
+buffer before it exists.
+
+The properties are those the role table holds that the ontology types as object or
+data properties, and every property the ontology declares or types so, so that a
+property no axiom relates is a root of its hierarchy and counts in its metadata. Each
+hierarchy is reduced to groups of equivalent properties with their direct parents and
+children. The reduction visits a group's supergroups closest first and marks the
+supergroups above each direct parent, so it never compares two supergroups pairwise.
+The types of an individual are reduced to the most specific class taxonomy nodes by
+marking each type's ancestors once. A named class equivalent to `owl:Thing` makes the
+top node a type, named by that class, and only the built-in `owl:Thing` alone is left
+out. A members index maps each node to its individuals, so every class of an
+equivalence group reads the same members. The result keeps the names once, with flat
+index lists, and the entailments' bytes join its auxiliary retention, which the 1 GiB
+cap covers with the taxonomy. This is the memory traded for reading property trees and
+individual types without classifying again, and it grows with the number of
+properties, individuals and direct types.
+
+Every listed property subsumption is entailed, since the role table closes the told
+subproperty, equivalence and inverse axioms. The table is that told closure, which the
+result's `entailments.propertyBasis` names as `roleClosure`, so a subsumption that only
+follows from a property's emptiness through an unsatisfiable domain or range, or from a
+chain through a reflexive property, can be missing. Properties the table puts under the
+bottom property are marked `empty`.
+
+`GET /$/ontology/{ds}/classification` and the wire operation `keptClassification` take
+the new parts `objectRoots`, `objectParents`, `objectChildren`, `objectEquivalents`,
+their `data` forms, `types` and `members`, which page one immutable result like the
+class parts do, at the selected authorized revision, with the same result pin,
+continuation rule, labels and limits. `types` and `members` need `assertions=true`. The
+result metadata lists the new capabilities that the result holds and reports each part
+as `available`, `unavailable`, `tooLarge` or `notRequested`, with its counts. A part the
+result does not hold is refused with `422` and the code `entailments-unavailable`, on the
+first page as on a continuation, instead of answering an empty page. The property and
+individual parts answer no class `entity` status, which the class parts and `members`
+keep. A result reloaded from an `SPKCLSF` version 1 file keeps its class taxonomy only
+and reports the entailments unavailable. A classification of the same commit reuses that
+result, so the entailments return once the slot holds a result of a later commit. Unit
+tests cover the group and edge reduction, declared properties without axioms, a long
+chain within its admission, and the step bound, controls and refused admission, and
+handle tests cover both hierarchies, direct types, a class equivalent to `owl:Thing`,
+members, selector validation, the refusal after a reload and a stale result pin.
 
 ### Diagonal role atoms in Tier D
 
