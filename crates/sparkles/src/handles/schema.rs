@@ -263,8 +263,20 @@ fn fnv(s: &str) -> u64 {
 }
 
 /// The hash of what selects a report: the graphs, the declarations, the inferences, the
-/// caller's view and the details. A kept report and a cursor apply to one selection.
+/// caller's view and the details. A kept report applies to one selection.
 fn selection(opts: &SchemaOptions) -> u64 {
+    selection_with(opts, true)
+}
+
+/// The hash of the selection a cursor carries: [`selection`], leaving out the inferred
+/// graph when it is the standard one that every HTTP request names, so that a cursor
+/// issued before the inferred graph was part of the selection stays valid (spec C02).
+/// A non-standard inferred graph is part of it.
+fn cursor_selection(opts: &SchemaOptions) -> u64 {
+    selection_with(opts, false)
+}
+
+fn selection_with(opts: &SchemaOptions, standard_inferred: bool) -> u64 {
     let declared = opts.declared_graph.as_ref().unwrap_or(&opts.graph).name();
     let view = opts.graphs.as_ref().map_or(String::new(), |g| g.read_key());
     let mut s = format!(
@@ -280,7 +292,9 @@ fn selection(opts: &SchemaOptions) -> u64 {
         s.push_str(&format!("\nstatisticsAbove={n}"));
     }
     // the inferred graph decides which graphs the observed and declared selections hold
-    if let Some(g) = &opts.inferred_graph {
+    if let Some(g) = &opts.inferred_graph
+        && (standard_inferred || g != crate::reasoning::INFERRED_GRAPH)
+    {
         s.push_str(&format!("\ninferredGraph={g}"));
     }
     fnv(&s)
@@ -309,6 +323,7 @@ impl Schema {
         // a state is its commit: a restart and a compaction keep it
         let current = snap.commit;
         let selection = selection(&req.options);
+        let cursor_hash = cursor_selection(&req.options);
         let cursor = req
             .cursor
             .as_deref()
@@ -316,7 +331,7 @@ impl Schema {
             .map(|c| Cursor::decode(c).ok_or_else(|| Error::invalid("malformed cursor")))
             .transpose()?;
         let wanted = match &cursor {
-            Some(c) if c.h != selection => {
+            Some(c) if c.h != cursor_hash => {
                 return Err(Error::invalid(
                     "the cursor belongs to different graph/declaredGraph/reasoning/declared/detail parameters",
                 ));
@@ -333,7 +348,7 @@ impl Schema {
             report,
             computed,
             snapshot: snap,
-            selection,
+            selection: cursor_hash,
             limit: req.limit,
             after: cursor.as_ref().map(|c| c.a.clone()),
         };
@@ -794,5 +809,31 @@ pub fn schema_error_of(e: &Error) -> Option<&SchemaError> {
             c.source.as_ref()?.downcast_ref::<SchemaError>()
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cursor issued before the inferred graph was part of the selection stays valid
+    /// for a request that names the standard inferred graph, while the kept reports of
+    /// the two selections stay apart, and a non-standard inferred graph is part of both.
+    #[test]
+    fn schema_cursor_selection_leaves_out_the_standard_inferred_graph() {
+        let plain = SchemaOptions::default();
+        let standard = SchemaOptions {
+            inferred_graph: Some(crate::reasoning::INFERRED_GRAPH.to_string()),
+            ..SchemaOptions::default()
+        };
+        let other = SchemaOptions {
+            inferred_graph: Some("urn:example:inferred".to_string()),
+            ..SchemaOptions::default()
+        };
+        assert_eq!(cursor_selection(&standard), cursor_selection(&plain));
+        assert_ne!(cursor_selection(&other), cursor_selection(&plain));
+        assert_ne!(selection(&standard), selection(&plain));
+        assert_ne!(selection(&standard), selection(&other));
+        assert_eq!(selection(&plain), cursor_selection(&plain));
     }
 }

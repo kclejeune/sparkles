@@ -1030,10 +1030,35 @@ pub(crate) type KeptPreds = FxHashMap<Vec<u8>, (u64, Arc<PredAcc>)>;
 /// same scan.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DeclaredScans {
-    pub(crate) rels: FxHashMap<&'static str, Arc<Vec<(u64, u64)>>>,
-    pub(crate) typed: FxHashMap<&'static str, Arc<Vec<u64>>>,
-    /// the bytes the kept scans hold
+    pub(crate) rels: FxHashMap<&'static str, Arc<[(u64, u64)]>>,
+    pub(crate) typed: FxHashMap<&'static str, Arc<[u64]>>,
+    /// the bytes the kept scans hold: each scan's allocation ([`retained_bytes`])
     pub(crate) bytes: usize,
+}
+
+/// The bytes a kept scan holds: its slice and the `Arc`'s two counts, which share one
+/// exactly sized allocation. An empty scan is the shared empty slice and holds none.
+pub(crate) fn retained_bytes<T>(scan: &Arc<[T]>) -> usize {
+    if scan.is_empty() {
+        0
+    } else {
+        std::mem::size_of_val::<[T]>(scan) + 2 * std::mem::size_of::<usize>()
+    }
+}
+
+/// The empty scans every report shares.
+static NO_PAIRS: std::sync::LazyLock<Arc<[(u64, u64)]>> =
+    std::sync::LazyLock::new(|| Arc::from(Vec::new()));
+static NO_SUBJECTS: std::sync::LazyLock<Arc<[u64]>> =
+    std::sync::LazyLock::new(|| Arc::from(Vec::new()));
+
+/// A scan as a report keeps it: an exactly sized slice, or the shared empty one.
+fn kept_scan<T>(scan: Vec<T>, empty: &Arc<[T]>) -> Arc<[T]> {
+    if scan.is_empty() {
+        empty.clone()
+    } else {
+        Arc::from(scan)
+    }
 }
 
 /// The most bytes of declaration scans one report keeps for [`update`]: 16 MiB, a
@@ -1071,15 +1096,15 @@ impl DeclaredScans {
     }
 
     /// Keep the pairs of declaration predicate `iri`, when they fit.
-    fn keep_rels(&mut self, iri: &'static str, pairs: Arc<Vec<(u64, u64)>>) {
-        if self.admit(std::mem::size_of_val(pairs.as_slice())) {
+    fn keep_rels(&mut self, iri: &'static str, pairs: Arc<[(u64, u64)]>) {
+        if self.admit(retained_bytes(&pairs)) {
             self.rels.insert(iri, pairs);
         }
     }
 
     /// Keep the subjects of declaration type `iri`, when they fit.
-    fn keep_typed(&mut self, iri: &'static str, subjects: Arc<Vec<u64>>) {
-        if self.admit(std::mem::size_of_val(subjects.as_slice())) {
+    fn keep_typed(&mut self, iri: &'static str, subjects: Arc<[u64]>) {
+        if self.admit(retained_bytes(&subjects)) {
             self.typed.insert(iri, subjects);
         }
     }
@@ -1420,7 +1445,7 @@ struct Reuse<'a> {
 
 impl Reuse<'_> {
     /// The kept pairs of declaration predicate `iri`, when the changes did not touch it.
-    fn rels(&self, iri: &'static str) -> Option<Arc<Vec<(u64, u64)>>> {
+    fn rels(&self, iri: &'static str) -> Option<Arc<[(u64, u64)]>> {
         if self.touched.contains(iri) {
             return None;
         }
@@ -1428,7 +1453,7 @@ impl Reuse<'_> {
     }
 
     /// The kept subjects of declaration type `iri`, when the changes did not touch it.
-    fn typed(&self, iri: &'static str) -> Option<Arc<Vec<u64>>> {
+    fn typed(&self, iri: &'static str) -> Option<Arc<[u64]>> {
         if self.touched.contains(iri) {
             return None;
         }
@@ -1599,12 +1624,12 @@ fn assemble(
     // -- declarations ---------------------------------------------------------------
     let decl_phase = || "reading declarations".to_string();
     let mut anon_exprs: FxHashSet<u64> = FxHashSet::default();
-    let triples_of = |iri: &'static str| -> Result<Arc<Vec<(u64, u64)>>, SchemaError> {
+    let triples_of = |iri: &'static str| -> Result<Arc<[(u64, u64)]>, SchemaError> {
         if let Some(kept) = reuse.and_then(|r| r.rels(iri)) {
             return Ok(kept);
         }
         let Some(p) = snap.lookup_iri(iri) else {
-            return Ok(Arc::default());
+            return Ok(NO_PAIRS.clone());
         };
         let mut out: Vec<(u64, u64)> = Vec::new();
         in_phase(
@@ -1617,7 +1642,7 @@ fn assemble(
             }),
             decl_phase,
         )?;
-        Ok(Arc::new(out))
+        Ok(kept_scan(out, &NO_PAIRS))
     };
     for (iri, rel) in CLASS_RELS {
         let pairs = triples_of(iri)?;
@@ -1691,12 +1716,12 @@ fn assemble(
         }
         scans.keep_rels(iri, pairs);
     }
-    let typed = |iri: &'static str| -> Result<Arc<Vec<u64>>, SchemaError> {
+    let typed = |iri: &'static str| -> Result<Arc<[u64]>, SchemaError> {
         if let Some(kept) = reuse.and_then(|r| r.typed(iri)) {
             return Ok(kept);
         }
         let (Some(ty), Some(t)) = (rdf_type, snap.lookup_iri(iri)) else {
-            return Ok(Arc::default());
+            return Ok(NO_SUBJECTS.clone());
         };
         let mut out: Vec<u64> = Vec::new();
         in_phase(
@@ -1707,7 +1732,7 @@ fn assemble(
             }),
             decl_phase,
         )?;
-        Ok(Arc::new(out))
+        Ok(kept_scan(out, &NO_SUBJECTS))
     };
     for t in CLASS_TYPES {
         let subjects = typed(t)?;

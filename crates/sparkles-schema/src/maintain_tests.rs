@@ -558,7 +558,10 @@ fn updates_share_what_the_changes_did_not_touch() {
         snap.generation.uid
     );
     assert!(Arc::ptr_eq(&pred(&old, Q), &pred(&r, Q)));
-    assert!(!Arc::ptr_eq(&rels(&old, DOMAIN), &rels(&r, DOMAIN)));
+    // an empty scan is the shared empty slice, so a scan read again shows on one that
+    // holds pairs
+    assert!(!rels(&old, SUB).is_empty());
+    assert!(!Arc::ptr_eq(&rels(&old, SUB), &rels(&r, SUB)));
     old = r;
 
     // a label edit in that generation shares the scans again
@@ -672,15 +675,32 @@ fn kept_declaration_scans_are_bounded() {
     let d = declared(&old);
     assert_eq!(d.rels[SUB].len(), 2);
     assert_eq!(d.rels[DOMAIN].len(), 1);
-    let pairs: usize = d.rels.values().map(|v| v.len() * 16).sum();
-    let subjects: usize = d.typed.values().map(|v| v.len() * 8).sum();
-    assert_eq!(d.bytes, pairs + subjects);
+    // the charge is the allocation each kept scan holds: an exactly sized slice and
+    // the Arc's counts, or nothing for the shared empty slice
+    let allocated = |d: &crate::DeclaredScans| -> usize {
+        let header = 2 * std::mem::size_of::<usize>();
+        let pairs: usize = (d.rels.values())
+            .filter(|v| !v.is_empty())
+            .map(|v| std::mem::size_of_val::<[(u64, u64)]>(v) + header)
+            .sum();
+        let subjects: usize = (d.typed.values())
+            .filter(|v| !v.is_empty())
+            .map(|v| std::mem::size_of_val::<[u64]>(v) + header)
+            .sum();
+        pairs + subjects
+    };
+    assert_eq!(d.bytes, allocated(&d));
+    assert!(d.bytes <= KEPT_SCAN_BYTES);
+    assert_eq!(crate::retained_bytes(&d.rels[SUB]), 2 * 16 + 16);
+    assert_eq!(crate::retained_bytes(&d.rels[DOMAIN]), 16 + 16);
 
     // a budget that holds the domain pairs but not the subclass pairs as well
-    KEPT_SCAN_BUDGET.with(|b| b.set(16));
+    KEPT_SCAN_BUDGET.with(|b| b.set(32));
     let old = discover(&store.snapshot(), &opts).unwrap();
     let d = declared(&old);
-    assert!(d.bytes <= 16);
+    assert!(d.bytes <= 32);
+    assert_eq!(d.bytes, allocated(&d));
+    assert!(d.rels.contains_key(DOMAIN));
     assert!(!d.rels.contains_key(SUB));
     up("INSERT DATA { ex:x ex:q 1 }");
     let r = next(&old);
@@ -689,6 +709,7 @@ fn kept_declaration_scans_are_bounded() {
     let r = next(&r);
     up("DELETE DATA { ex:A rdfs:subClassOf ex:B }");
     let r = next(&r);
-    assert!(declared(&r).bytes <= 16);
+    assert!(declared(&r).bytes <= 32);
+    assert_eq!(declared(&r).bytes, allocated(&declared(&r)));
     KEPT_SCAN_BUDGET.with(|b| b.set(KEPT_SCAN_BYTES));
 }
