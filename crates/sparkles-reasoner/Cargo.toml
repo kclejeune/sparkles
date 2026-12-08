@@ -18,6 +18,7 @@ sparkles-owl.workspace = true
 spargebra.workspace = true
 sparkles-budget.workspace = true
 oxrdf.workspace = true
+oxilangtag.workspace = true
 oxsdatatypes.workspace = true
 oxttl.workspace = true
 rayon.workspace = true

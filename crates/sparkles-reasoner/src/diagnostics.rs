@@ -2471,6 +2471,11 @@ fn integer_bounds(local: &str) -> Option<(Option<i128>, Option<i128>)> {
     })
 }
 
+/// Whether `local` is xsd:integer or a type derived from it.
+pub(crate) fn integer_type(local: &str) -> bool {
+    integer_bounds(local).is_some()
+}
+
 pub(crate) const STRING_TYPES: &[&str] = &[
     "string",
     "normalizedString",
@@ -2522,16 +2527,28 @@ impl Exact<'_> {
 
     /// The order of an integral number and an integer bound, compared by sign and then
     /// by the length and the digits of the magnitudes.
+    /// The digits of the bound are written to the stack, so a comparison allocates
+    /// nothing.
     fn cmp_bound(&self, bound: i128) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        let mag = bound.unsigned_abs().to_string();
-        let mag = mag.trim_start_matches('0');
-        let by_mag = |a: &str, b: &str| a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+        // u128::MAX has 39 digits
+        let mut buf = [0u8; 40];
+        let mut start = buf.len();
+        let mut m = bound.unsigned_abs();
+        while m > 0 {
+            start -= 1;
+            buf[start] = b'0' + (m % 10) as u8;
+            m /= 10;
+        }
+        // without leading zeros, so zero has no digits, as `int` has none
+        let mag = &buf[start..];
+        let int = self.int.as_bytes();
+        let by_mag = |a: &[u8], b: &[u8]| a.len().cmp(&b.len()).then_with(|| a.cmp(b));
         match (self.neg, bound < 0) {
             (false, true) => Ordering::Greater,
             (true, false) => Ordering::Less,
-            (false, false) => by_mag(self.int, mag),
-            (true, true) => by_mag(mag, self.int),
+            (false, false) => by_mag(int, mag),
+            (true, true) => by_mag(mag, int),
         }
     }
 
@@ -2601,15 +2618,16 @@ pub(crate) fn has_timezone(lex: &str) -> bool {
 }
 
 /// Whether a literal of `local` (an XSD local name) is well typed, for the datatypes of
-/// the last row of the check's table, or `None` for the others.
+/// the last row of the check's table, or `None` for the others and for a date-time whose
+/// year the reasoner does not read (see [`crate::datavalue::date_time_lexical`]).
 pub(crate) fn well_typed_other(lex: &str, local: &str) -> Option<bool> {
     let lex_t = lex.trim();
     Some(match local {
         "boolean" => matches!(lex_t, "true" | "false" | "1" | "0"),
-        "dateTime" => matches!(
-            sparkles_core::sparql::value::Value::from_typed(lex_t, &format!("{XSD}dateTime")),
-            sparkles_core::sparql::value::Value::DateTime(_)
-        ),
+        // read as the reasoner reads it, with every digit of its fraction of a second, so
+        // that a date-time the reasoner reads is never ill-typed here; a year beyond what
+        // it reads leaves the answer open
+        "dateTime" => crate::datavalue::date_time_lexical(lex_t)?,
         "dateTimeStamp" => well_typed_other(lex_t, "dateTime")? && has_timezone(lex_t),
         "anyURI" => true,
         "hexBinary" => {

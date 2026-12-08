@@ -724,14 +724,23 @@ is ill-typed. An `xsd:anyURI` value is its string with every character, so a non
 space differs from a space. A language tag, of a language-tagged literal or of an
 explicitly typed `rdf:PlainLiteral`, must be a well-formed BCP 47 tag, and `en-a` is not
 one. Date-times are read with the exact parser of `sparkles_owl::datatypes`, so a
-fraction of a second keeps every digit past the eighteen that `oxsdatatypes` holds.
+fraction of a second keeps every digit past the eighteen that `oxsdatatypes` holds, and
+`literal-not-in-datatype` reads them with the same parser, so it never reports a
+date-time that the reasoner reads. A date-time whose year, or the year of the same
+instant in UTC, has more than fifteen digits has no value here and is undecided for
+`isDType` and the datatype check, so a canonical date-time is always one that the parser
+reads back.
 
 The `canonicalValue(?l, ?c)` builtin binds `?c` to the canonical literal of `?l`'s value
 when that is another term, reading the term from the dictionary. Inline integers,
 doubles and booleans are canonical by construction and cost one tag test. The builtin
 decodes the literal under the run's memory budget and admits the scratch of its
 canonicalization, at most four times the lexical form, before allocating it, so a large
-stored literal is refused within `max_memory`. A bound `?c`, such as one that a demand's
+stored literal is refused within `max_memory`. An `xsd:double` or `xsd:float` admits
+twice the bound on formatting a double besides, since a subnormal such as `5e-324`
+formats to more than 325 bytes and the lookup of the canonical literal's inline id
+formats it again while the literal is live. `isDType` reads membership from the literal
+in place and allocates no canonical copy. A bound `?c`, such as one that a demand's
 magic fact binds, matches the canonical term alone and not another term that SPARQL
 compares equal to it, so a demand for `"1"^^xsd:double` derives nothing from
 `"01"^^xsd:int`, as a materialization does. Four rules of
@@ -763,10 +772,18 @@ the pairs of distinct literal terms and the checker keeps the pairs whose values
 decides are different, so two forms of one value give no finding. The checker reads the
 candidate pairs in pages in a total order of the query's variables, as it reads the
 candidates of `literal-not-in-datatype`, and stops at the limit on findings, so pairs of
-one value never fill the limit and hide a conflict. `same-as-literal-conflict` reaches
-both literals through `owl:sameAs` in either direction, so it reports every term of a
-class with two values, and `max-cardinality-literal-conflict` reports `cls-maxqc4` for
-the qualified restriction and `cls-maxc2` for the other.
+one value never fill the limit and hide a conflict. The pages also stop after 262,144
+candidate rows, a cap separate from the limit on findings, and the check is then reported
+`truncated`. One subject with 1,000 lexical forms of one integer gives 499,500 pairs of
+equal values, which can reach the cap before a conflict of a later subject, so a truncated
+report with no findings does not establish that the data are consistent.
+`same-as-literal-conflict` starts from the literal objects of `owl:sameAs` statements and
+walks `owl:sameAs` in either direction to the terms of their classes, so it reports every
+term of a class with two values, whichever terms its statements start from, and a class
+without literals costs no walk. `max-cardinality-literal-conflict` reports `cls-maxqc4`
+for the qualified restriction and `cls-maxc2` for the other, and matches the
+restriction's cardinality predicate rather than binding it, so a finding counts as
+asserted only when the asserted data state the rule it names.
 `tests/integration/owl_rl_literal_values.rs` checks keys, inverse functional
 properties, `owl:hasValue`, literal types and the three checks across numbers, strings,
 language tags, date-times and binary values, and `src/query_closure_tests.rs` checks that

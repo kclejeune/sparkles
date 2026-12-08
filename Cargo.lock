@@ -6234,6 +6234,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hashbrown 0.16.1",
+ "oxilangtag",
  "oxrdf",
  "oxsdatatypes",
  "oxttl",

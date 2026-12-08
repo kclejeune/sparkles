@@ -6,8 +6,10 @@
 # The query finds the pairs of distinct literal terms, and the checker reports a pair only
 # when the data values of the OWL 2 datatype map decide that its values differ
 # (datavalue.rs), as for functional-literal-conflict. The cardinality is compared by
-# value, and ?q names the restriction's property, from which the checker reports
-# cls-maxc2 or cls-maxqc4. {TYPE} is replaced by `rdf:type` (closure=none) or
+# value, and ?q is the predicate of the restriction's cardinality statement, from which
+# the checker reports cls-maxc2 or cls-maxqc4. ?q is matched as that predicate rather
+# than bound, so the check of a finding against the asserted data, which binds ?q, holds
+# only when the asserted data state the rule that the finding names. {TYPE} is replaced by `rdf:type` (closure=none) or
 # `rdf:type/rdfs:subClassOf*` (closure=subclass). The checker reads the candidates in
 # pages in the order of its variables and stops at the limit on findings.
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
@@ -15,10 +17,9 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX owl: <http://www.w3.org/2002/07/owl#>
 
 SELECT DISTINCT ?r ?q ?x ?p ?v1 ?v2 WHERE {
-  { ?r owl:maxCardinality ?n BIND(owl:maxCardinality AS ?q) }
+  { VALUES ?q { owl:maxCardinality } ?r ?q ?n }
   UNION
-  { ?r owl:maxQualifiedCardinality ?n ; owl:onClass owl:Thing
-    BIND(owl:maxQualifiedCardinality AS ?q) }
+  { VALUES ?q { owl:maxQualifiedCardinality } ?r ?q ?n ; owl:onClass owl:Thing }
   FILTER(isNumeric(?n) && ?n = 1)
   ?r owl:onProperty ?p .
   ?x {TYPE} ?r .

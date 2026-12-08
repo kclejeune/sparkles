@@ -1,19 +1,20 @@
 # same-as-literal-conflict: a term that is owl:sameAs two literals whose data values
 # differ (OWL 2 RL dt-diff and eq-diff1, with eq-sym and eq-trans).
 #
-# The query finds, for each term with an owl:sameAs statement, the pairs of distinct
-# literals that its owl:sameAs class holds, both reached through owl:sameAs in either
-# direction, so every such term is reported whatever the order of the literals and
-# without the inferences. The checker reports a pair only when the data values of the
-# OWL 2 datatype map decide that its values differ (datavalue.rs). The checker reads the
-# candidates in pages in the order of its variables and stops at the limit on findings,
-# so pairs of equal values never hide a conflict.
+# The query starts from the literals that are objects of owl:sameAs statements, which
+# every literal of an owl:sameAs class is, and walks owl:sameAs in either direction from
+# each to the terms of its class and on to the class's other literals. Every term of a
+# class that holds two literals is reported, whichever terms its statements start from,
+# and a class without literals costs no walk. The checker reports a pair only when the
+# data values of the OWL 2 datatype map decide that its values differ (datavalue.rs).
+# The checker reads the candidates in pages in the order of its variables and stops at
+# the limit on findings, so pairs of equal values never hide a conflict.
 PREFIX owl: <http://www.w3.org/2002/07/owl#>
 
 SELECT DISTINCT ?x ?v1 ?v2 WHERE {
-  { SELECT DISTINCT ?x WHERE { ?x owl:sameAs ?y . FILTER(!isLiteral(?x)) } }
-  ?x (owl:sameAs|^owl:sameAs)+ ?v1 .
-  FILTER(isLiteral(?v1))
+  { SELECT DISTINCT ?v1 WHERE { ?s owl:sameAs ?v1 . FILTER(isLiteral(?v1)) } }
+  ?v1 (owl:sameAs|^owl:sameAs)+ ?x .
+  FILTER(!isLiteral(?x))
   ?x (owl:sameAs|^owl:sameAs)+ ?v2 .
   FILTER(isLiteral(?v2) && STR(?v1) <= STR(?v2) && !sameTerm(?v1, ?v2))
 }

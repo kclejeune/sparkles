@@ -404,12 +404,17 @@ fn base64_padding_bits_must_be_zero() {
 /// the query finds before a real conflict, neither fill it nor mark the check truncated.
 #[test]
 fn equal_value_pairs_do_not_fill_the_finding_limit() {
-    let s = asserted(
-        r#"ex:p a owl:FunctionalProperty .
-        ex:a ex:p 1, "01"^^xsd:int, "+1"^^xsd:integer, "001"^^xsd:long, "1.0"^^xsd:decimal,
-            "1"^^xsd:short .
-        ex:z ex:p 2, 3 ."#,
-    );
+    // 24 spellings of one integer make 276 pairs, more than the first page of 256 rows,
+    // so the conflict of `ex:z` is on a later page
+    let ones: Vec<String> = (0..24)
+        .map(|k| format!("\"{}1\"^^xsd:integer", "0".repeat(k)))
+        .collect();
+    let s = asserted(&format!(
+        "ex:p a owl:FunctionalProperty .\nex:a ex:p {} .\nex:z ex:p 2, 3 .",
+        ones.join(", ")
+    ));
+    let all = report(&s, "functional-literal-conflict", false, 100);
+    assert_eq!(all["findings"].as_array().unwrap().len(), 1, "{all:#}");
     let r = report(&s, "functional-literal-conflict", false, 1);
     let f = r["findings"].as_array().unwrap();
     assert_eq!(focus(f), ["http://ex.org/z"], "{r:#}");
@@ -429,6 +434,61 @@ fn same_as_conflicts_report_every_term_of_the_class() {
     let r = report(&s, "same-as-literal-conflict", false, 100);
     let f = r["findings"].as_array().unwrap();
     assert_eq!(focus(f), ["http://ex.org/a", "http://ex.org/b"], "{r:#}");
+}
+
+/// Every term of an `owl:sameAs` class with two different literal values is reported,
+/// also one with no statement of its own, which only its class's literals lead to.
+#[test]
+fn same_as_conflicts_start_from_the_literals() {
+    let s = asserted(
+        r#"ex:a owl:sameAs ex:b, 1, 2 .
+        ex:c owl:sameAs ex:d .
+        ex:d owl:sameAs ex:e ."#,
+    );
+    let r = report(&s, "same-as-literal-conflict", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(focus(f), ["http://ex.org/a", "http://ex.org/b"], "{r:#}");
+}
+
+/// A finding is asserted only when the asserted data state the rule it names: a
+/// restriction whose asserted statement is `owl:maxQualifiedCardinality 1` on
+/// `owl:Thing`, and whose `owl:maxCardinality 1` is only inferred, is reported as
+/// `cls-maxc2` on the inferences, and as `cls-maxqc4` on the asserted data.
+#[test]
+fn cardinality_findings_hold_asserted_for_their_own_rule() {
+    let s = Store::in_memory(StoreOptions::default());
+    let trig = format!(
+        "{PREFIXES}
+        ex:R owl:maxQualifiedCardinality 1 ; owl:onClass owl:Thing ; owl:onProperty ex:p .
+        ex:x a ex:R ; ex:p 1, 2 .
+        <{INFERRED_GRAPH}> {{ ex:R owl:maxCardinality 1 . }}"
+    );
+    s.load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+    let r = report(&s, "max-cardinality-literal-conflict", true, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(f.len(), 1, "{r:#}");
+    assert_eq!(f[0]["rule"], "cls-maxc2", "{r:#}");
+    assert_eq!(f[0]["basis"], "uses-inferences", "{r:#}");
+    let r = report(&s, "max-cardinality-literal-conflict", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(f.len(), 1, "{r:#}");
+    assert_eq!(f[0]["rule"], "cls-maxqc4", "{r:#}");
+    assert_eq!(f[0]["basis"], "asserted", "{r:#}");
+}
+
+/// The datatype check reads date-times as the reasoner does, with every digit of their
+/// fractions of a second, so a date-time that the reasoner reads is not ill-typed.
+#[test]
+fn date_times_the_reasoner_reads_are_well_typed() {
+    let s = asserted(
+        r#"ex:a ex:at "2000-01-01T00:00:00.0000000000000000001Z"^^xsd:dateTime,
+            "2000-01-01T00:00:00.0000000000000000001Z"^^xsd:dateTimeStamp .
+        ex:b ex:at "2000-13-01T00:00:00Z"^^xsd:dateTime ."#,
+    );
+    let r = report(&s, "literal-not-in-datatype", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(focus(f), ["http://ex.org/b"], "{r:#}");
 }
 
 /// Why-not rules out a `canonicalValue` rule whose head binds the builtin's output to an

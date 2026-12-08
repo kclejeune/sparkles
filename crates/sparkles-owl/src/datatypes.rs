@@ -75,15 +75,11 @@ pub fn lexical(datatype: &str, lex: &str) -> Option<bool> {
 }
 
 /// An upper bound on the heap bytes that [`lexical`] holds at once while it checks `lex`
-/// against `datatype`, found without allocating. Only the base64 and XML literal checks
-/// allocate, and every other datatype's check holds nothing.
+/// against `datatype`, found without allocating. Only the XML literal check allocates,
+/// and every other datatype's check holds nothing.
 pub(crate) fn lexical_scratch(datatype: &str, lex: &str) -> usize {
     if datatype == vocab::RDF_XML_LITERAL {
         return xml_content_scratch(lex);
-    }
-    if local(datatype) == Some("base64Binary") {
-        // the characters without their spaces, which a collect grows by doubling
-        return vec_scratch::<u8>(lex.len());
     }
     0
 }
@@ -720,17 +716,19 @@ fn base64(s: &str) -> bool {
     if s.starts_with(' ') || s.ends_with(' ') || s.contains("  ") {
         return false;
     }
-    let cs: Vec<u8> = s.bytes().filter(|b| *b != b' ').collect();
-    if !cs.len().is_multiple_of(4) {
+    // the characters without their spaces, read in place
+    let cs = || s.bytes().filter(|b| *b != b' ');
+    let n = cs().count();
+    if !n.is_multiple_of(4) {
         return false;
     }
     let alpha = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-    let pad = cs.iter().rev().take_while(|b| **b == b'=').count();
-    if pad > 2 || !cs[..cs.len() - pad].iter().all(|b| alpha(*b)) {
+    let pad = cs().rev().take_while(|b| *b == b'=').count();
+    if pad > 2 || !cs().take(n - pad).all(alpha) {
         return false;
     }
     // the character before the padding carries no bits the padding drops
-    match (pad, cs.len().checked_sub(pad + 1).map(|i| cs[i])) {
+    match (pad, n.checked_sub(pad + 1).and_then(|i| cs().nth(i))) {
         (1, Some(b)) => b"AEIMQUYcgkosw048".contains(&b),
         (2, Some(b)) => b"AQgw".contains(&b),
         _ => true,
@@ -850,8 +848,8 @@ pub fn date_time_parts(lex: &str) -> Result<DateTimeParts<'_>, DateTimeError> {
     } else {
         (rest, None)
     };
-    let tp: Vec<&str> = time.splitn(3, ':').collect();
-    let [hs, ms, ss] = tp[..] else {
+    let mut tp = time.splitn(3, ':');
+    let (Some(hs), Some(ms), Some(ss)) = (tp.next(), tp.next(), tp.next()) else {
         return Err(bad);
     };
     let h = two(hs).ok_or(bad)?;
