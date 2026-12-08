@@ -240,16 +240,20 @@ def render(root):
         label = f'Synthetic {record["scale"]} warm queries'
         name = selection["chart"]
         outputs[chart_path] = chart(rows, engines, label)
+        host_cell = (f'`{manifest["host"]["name"]}` ({manifest["host"]["cpu"]}, '
+                     f'kernel `{manifest["host"]["kernel"]}`, '
+                     f'memory limit `{manifest.get("memory_limit", "unknown")}`)')
+        build_cell = (f'Sparkles `{sparkles["binary_commit"]}`, harness `{sparkles["scripts_commit"]}`, '
+                      f'timer `{record["settings"]["timer"]}`, '
+                      f'{record["settings"]["warmup"]} warm-ups / {record["settings"]["runs"]} runs, '
+                      f'{selection["clients"]} client, result cache off')
+        record_cell = f'[{path.name}]({selection["path"]}) (`{selection["run_id"]}`)'
         text += [f'## {record["scale"]}', '', f'![{label}](figures/{name})', '',
-                 f'Raw record: [{path.name}]({selection["path"]}).', '',
-                 f'Run ID: `{selection["run_id"]}`.', '',
-                 f'Host `{manifest["host"]["name"]}`, {manifest["host"]["cpu"]}, kernel',
-                 f'`{manifest["host"]["kernel"]}`. Memory limit `{manifest.get("memory_limit", "unknown")}`.',
-                 f'Sparkles binary revision `{sparkles["binary_commit"]}`, harness revision',
-                 f'`{sparkles["scripts_commit"]}`. Timer `{record["settings"]["timer"]}`,',
-                 f'{record["settings"]["warmup"]} warm-ups and {record["settings"]["runs"]} measured requests,',
-                 f'{selection["clients"]} client, result cache off. The source manifest carries',
-                 'the dataset checksums and full binary identities.', '',
+                 '### Run environment', '',
+                 '| Run | Host | Commit / Build | Record |',
+                 '|---|---|---|---|',
+                 f'| {label} | {host_cell} | {build_cell} | {record_cell} |', '',
+                 'The source manifest carries the dataset checksums and full binary identities.', '',
                  '| Engine | Version | Measurement origin |', '|---|---|---|']
         for engine in engines:
             provenance = sparkles if engine == "sparkles" else manifest["engines"][engine]

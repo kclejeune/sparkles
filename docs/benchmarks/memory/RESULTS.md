@@ -34,8 +34,7 @@ the synthetic suite. Lower is better.
 | Peak RSS during throughput (MiB) | 1339 | 4930 | **939** | 2445 | 2074 |
 | Index size on disk | 287 MiB | 1.3 GiB | **276 MiB** | 398 MiB | 1.4 GiB |
 
-*Sparkles was measured on forge on 2026-10-23 at commit 6699f27d, and the other engines on
-2026-10-18 and 2026-10-19.*
+*Measured on Forge; commit revisions and run dates appear in [Run environment](#run-environment).*
 
 Fluree has no reading after the 10.5M answer check, because its server had been killed at
 the memory limit. Of Sparkles' 408 and 780 MiB after the run, 63 and 379 MiB are the block
@@ -135,7 +134,7 @@ by eager time at 10.5M, where under 1 means streaming is faster
 | Substring filter, rows only | 1.45 | 1.02 |
 | Regular expression filter, rows only | 1.50 | 1.07 |
 
-*Measured on forge on 2026-10-17.*
+*Measured on Forge (see [Run environment](#run-environment)).*
 
 Small scans stream faster too, which is why automatic execution streams scans from an
 estimated thousand rows. The scans read `foaf:name` with `LIMIT` and `ex:city`, which has
@@ -193,7 +192,7 @@ of three to five rounds, where under 1 means streaming is faster.
 | `regex-iri` | 1.26 | 1.26 | 1.30 |
 | `order-by-full`, a sort of 1.02M rows | 1.01 | **0.69** | **0.82** |
 
-*Measured on an 8-vCPU AMD EPYC Namespace instance on 2026-10-17.*
+*Measured on a Namespace instance (see [Run environment](#run-environment)).*
 
 Every grouped query streamed faster at every size and thread count, so automatic
 execution streams groupings from an estimated 20,000 input rows, counts over OPTIONAL
@@ -209,7 +208,7 @@ whole input with decoded keys, 580 MB in the ledger against 31 MB eagerly.
 
 DISTINCT keeps its set in `Charged` buffers, which take their charge from their own
 allocations ([X19](../../specs/X19-charged-buffers/SPEC.md#distinct)). This comparison
-ran the build before that change, 74f229b9, as A against 62f72e53 as B on `forge`, at
+ran the build before that change as A against the charged-buffer build as B on `forge`, at
 1.05M quads with one Rayon thread and no budget that binds. Each mode ran 8 rounds of
 A, B, B, A with a fresh pinned server per process and 20 timed requests per query, both
 passes were valid with a same-binary spread of 1.9% and 2.8%, and both builds returned
@@ -232,9 +231,8 @@ longer, and [roadmap item 1237](../../ROADMAP.md) holds both costs with their re
 In the streamed `distinct-two-wide` pass the processes of B took 32.2 to 33.8 ms by
 median and those of A 31.0 to 33.6 ms, with no trend across the run. The same query
 under automatic execution shows no difference. `distinct-obj` and `predicate-subjects`
-take 4 to 9 µs, below what this harness resolves, and showed no slowdown. The
-[run record](records/charged-distinct-2026-11-20/README.md) holds the samples, the
-answers and the host's frequency and memory readings.
+take 4 to 9 µs, below what this harness resolves, and showed no slowdown. See
+[Run environment](#run-environment) for the revisions and sample record.
 
 <a id="automatic-exists"></a>
 
@@ -253,7 +251,7 @@ by that of eager execution.
 | `exists-join`, the bench query | 1.01, eager at this size | **0.98** |
 | `exists-group`, a grouped COUNT over FILTER EXISTS, top 10 | 1.01 | 0.99 |
 
-*Measured on an 8-vCPU AMD EPYC Namespace instance on 2026-10-23.*
+*Measured on a Namespace instance (see [Run environment](#run-environment)).*
 
 At 1.05M `not-exists` and `exists-join` filter fewer than 20,000 estimated rows and stay
 eager, so their ratios compare a mode with itself.
@@ -261,9 +259,8 @@ eager, so their ratios compare a mode with itself.
 Both executors also answer an EXISTS that is a BIND expression or an OPTIONAL condition
 from the key set of its pattern, and automatic execution streams the BIND. The next table
 gives median server times at 10.5M with one Rayon thread and three A, B, B, A rounds. The
-first two columns are automatic execution before and after that change, 4bd70845 and
-ec6cd326, and the last two are eager and streamed execution of ec6cd326. All runs
-returned the same answers.
+first two columns are automatic execution before and after that change, and the last two
+are eager and streamed execution of the after build. All runs returned the same answers.
 
 | 10.5M, ms | Automatic, before | Automatic, after | Eager | Streamed |
 |---|---:|---:|---:|---:|
@@ -273,19 +270,17 @@ returned the same answers.
 | `optional-filter`, the same OPTIONAL with a plain FILTER condition | 41.3 | 40.8 | **12.3** | 45.9 |
 | `exists-if`, an EXISTS inside IF, evaluated per key | 4,354 | 4,364 | **4,245** | 4,982 |
 
-*Measured on 8-vCPU AMD EPYC Namespace instances on 2026-11-01.*
+*Measured on Namespace instances (see [Run environment](#run-environment)).*
 
 The cursor's conditional OPTIONAL hashed when these were measured. It now merges, and
 the table of conditional OPTIONALs below measures it.
 
 Both executors also answer an EXISTS inside a larger expression, such as IF, OR, an
 aggregate argument or an ORDER BY key, from the key set of its pattern, and automatic
-execution streams such plans. The next table compares the base 8baa5686 as A with
-c092dddf as B on `atlas`, a 13th-generation Intel Core i5-13500 benchmark worker, at
-10.5M quads with one Rayon thread, three A, B, B, A rounds and seven timed requests in
-each mode. It gives median server execution times, and both builds returned the same
-answers in both modes. The [run record](records/exists-nested-2026-11-18/README.md)
-holds the samples.
+execution streams such plans. The next table compares the baseline build as A with the
+nested-EXISTS build as B on `atlas` at 10.5M quads with one Rayon thread, three A, B, B, A
+rounds and seven timed requests in each mode. It gives median server execution times, and
+both builds returned the same answers in both modes.
 
 | 10.5M, ms | Eager, A | Eager, B | Streamed, A | Streamed, B |
 |---|---:|---:|---:|---:|
@@ -296,7 +291,7 @@ holds the samples.
 | `exists-union`, a COUNT over FILTER EXISTS of a UNION, which has no key set | 2,134 | 2,125 | 2,173 | 2,174 |
 | `exists-union-bind`, a grouping by BIND(EXISTS) of a UNION | 1,549 | 1,538 | 1,521 | 1,545 |
 
-*Measured on `atlas` on 2026-11-18.*
+*Measured on `atlas` (see [Run environment](#run-environment)).*
 
 The medians of the short queries spread from 10 to 18 ms between rounds, so their
 differences between builds are within noise. The UNION shapes are evaluated once per
@@ -310,13 +305,10 @@ every row is probed and the key set is built whether or not the expression reach
 EXISTS. Item 1080 covers that cost.
 
 The cursor merges an OPTIONAL with a condition over two inputs sorted on their shared
-variable and tests the condition on each batch's pairs. The next table compares
-bc647108 as A, which hashed every conditional OPTIONAL in the cursor, with ca1532ba as
-B on `atlas` at 10.5M quads with one Rayon thread, three A, B, B, A rounds and seven
-timed requests in each mode. It gives median server execution times, and both builds
-returned the same answers in both modes. The
-[run record](records/exists-optional-2026-11-19/README.md) holds the samples and the
-plans.
+variable and tests the condition on each batch's pairs. The next table compares the
+hashing baseline as A with the conditional-merge build as B on `atlas` at 10.5M quads with
+one Rayon thread, three A, B, B, A rounds and seven timed requests in each mode. It gives
+median server execution times, and both builds returned the same answers in both modes.
 
 | 10.5M, ms | Eager, A | Eager, B | Streamed, A | Streamed, B |
 |---|---:|---:|---:|---:|
@@ -329,7 +321,7 @@ plans.
 | `class-fail`, a conditional OPTIONAL that hashes in both modes | 82.4 | 83.0 | 78.1 | **77.7** |
 | `class-exists`, the same with FILTER EXISTS | 36.2 | 38.5 | 36.7 | **32.5** |
 
-*Measured on `atlas` on 2026-11-19.*
+*Measured on `atlas` (see [Run environment](#run-environment)).*
 
 Where a left row had about one pair, B streamed in 0.71 to 1.04 times its eager time. A
 person knew about 2.5 others, and over those pairs B streamed in 1.18 to 1.36 times its
@@ -348,13 +340,11 @@ With `merge_pair_conditions` on by default, an eligible single-key conditional m
 OPTIONAL in the cursor tests its condition on the pairs decided by the loaded right batch
 before copying output rows. A quiet comparison on `atlas` measured forced streaming at
 10.5M quads with one Rayon thread, `--result-cache-mb 0`, six A, B, B, A rounds and twelve
-timed requests per query per process, comparing preceding base `fc7b0bb9` against the
-integrated candidate merging `445a7f11` into `fc7b0bb9` (tree `40c5aaaf`), comparing the
-candidate with `merge_pair_conditions` off against on, and checking `fc7b0bb9` against
-itself. All five queries agreed across all three arms across 4,320 timings and 360 answer
-checks, with four distinct answer digests because `class-exists` and `class-fail` return
-the same answer. The [run record](records/conditional-merge-atlas-445a7f11/README.md)
-holds the samples, answers, queries and scripts.
+timed requests per query per process, comparing the preceding baseline against the
+integrated pair-condition candidate, comparing the candidate with `merge_pair_conditions`
+off against on, and checking the baseline against itself. All five queries agreed across
+all three arms across 4,320 timings and 360 answer checks, with four distinct answer
+digests because `class-exists` and `class-fail` return the same answer.
 
 | Forced streaming, 10.5M quads, one Rayon thread | Base (ms) | Cand (ms) | Cand / base | Off (ms) | On (ms) | On / off |
 |---|---:|---:|---:|---:|---:|---:|
@@ -367,9 +357,9 @@ holds the samples, answers, queries and scripts.
 *Measured on `atlas`.*
 
 All three `knows-*` queries improved in every round of both comparisons. The same-binary
-check of `fc7b0bb9` against itself ranged from 0.9991 to 1.0008 across all five queries
+check of the baseline against itself ranged from 0.9991 to 1.0008 across all five queries
 with every round-paired 95% interval containing 1, and `class-exists` included 1 in both
-comparisons. Streamed `class-fail` rose by 0.59 ms or 0.78% against `fc7b0bb9`, with a
+comparisons. Streamed `class-fail` rose by 0.59 ms or 0.78% against the baseline, with a
 round-paired 95% ratio interval of 1.0060 to 1.0112, while its switch on/off ratio was
 1.0005 with an interval of 0.9976 to 1.0074; item 1143 holds that binary-level cost.
 
@@ -377,14 +367,11 @@ A quiet comparison on `forge` then qualified forced streaming and automatic exec
 against eager execution on the same 10.5M-quad store with one Rayon thread,
 `--result-cache-mb 0`, server pinned to performance CPU 2 and client pinned to performance
 CPU 4, six A, B, B, A rounds and twelve timed requests per query per process (144 timed
-samples per mode, query and arm). Release binaries were built on `wally` with
-`rustc 1.99.1` and `mbx 1.31.0` and executed on `forge`. Both the `92db6953` baseline and
-the candidate enabling automatic admission for eligible single-key merge `OPTIONAL`
-conditions holding `EXISTS` stayed below the `1.10` threshold in every round across all
-three `knows-*` queries, with identical checked answer digests across all 360 answer checks.
-The [run record](records/conditional-merge-forge-2026-12-01/README.md) holds the raw
-samples, answer digests, executed `--time` plans, host logs and scripts. Each arm timed
-its own interleaved eager denominator, so the forced-streaming and automatic-mode arms are
+samples per mode, query and arm). Both the baseline and the candidate enabling automatic
+admission for eligible single-key merge `OPTIONAL` conditions holding `EXISTS` stayed
+below the `1.10` threshold in every round across all three `knows-*` queries, with
+identical checked answer digests across all 360 answer checks. Each arm timed its own
+interleaved eager denominator, so the forced-streaming and automatic-mode arms are
 reported separately below.
 
 | Forced streaming vs. eager (`forge`, 10.5M quads, 1 thread) | Base eager (ms) | Base stream (ms) | Base stream / eager (round range) | Cand eager (ms) | Cand stream (ms) | Cand stream / eager (round range) |
@@ -403,7 +390,7 @@ reported separately below.
 | `class-exists` (hash control) | 26.60 | 26.55 | **0.9983** (0.9953–1.0000) | 0.9965–0.9995 | eager `[flat hash table]` |
 | `class-fail` (hash control) | 79.76 | 81.72 | 1.0246 (1.0228–1.0258) | 1.0234–1.0256 | cursor `[hash join]` |
 
-*Measured on `forge` on 2026-12-01.*
+*Measured on `forge` (see [Run environment](#run-environment)).*
 
 Executed plans archived under `cand-plans/` confirm that automatic execution routes
 `knows-exists`, `knows-mixed` and `knows-fail` through the native streaming conditional
@@ -423,7 +410,7 @@ Spill was measured with the cursor under a 64 MiB budget and the eager run unlim
 | GROUP BY person, 833,177 groups | **127** | 195 | **124** | 205 |
 | DISTINCT over a UNION, 986,333 rows | 56 | **51** | 69 | **56** |
 
-*Measured on an 8-vCPU AMD EPYC Namespace instance on 2026-10-17.*
+*Measured on a Namespace instance (see [Run environment](#run-environment)).*
 
 The spilling sorts held 45 to 54 MB in the ledger, where the in-memory cursor sort held 580
 to 708 MB and the eager sort reported 31 MB. The merge runs on one thread, so a spilling
@@ -447,25 +434,26 @@ spill directory was on the local disk.
 | `optional`, OPTIONAL with a filter, 490,540 rows | **134** | 159 | 201 | 359 | 21.7 MB |
 | `minus`, MINUS with a filter, 76,559 rows | **13** | 31 | 41 | 108 | 6.0 MB |
 
-*Measured on forge at 8ca35daa. The eager column is from the unlimited runs.*
+*Measured on Forge; the eager column is from the unlimited runs (see
+[Run environment](#run-environment)).*
 
 The unlimited cursors held 366 MB for `ordered-join`, 980 MB for `distinct-order`,
 185 MB for `optional` and 54 MB for `minus`. Every spilled run stayed within its
 budget, closed with no reserved spill bytes and left its spill directory empty, and
-the cursor's rows matched the eager rows in all 88 runs. The base, d65eaf40, took
+the cursor's rows matched the eager rows in all 88 runs. The earlier baseline took
 16,370 ms and wrote 444 MB for `ordered-join` under 4 MiB, because each scan kept a
 decoded block charged after it ended and the grouping then ran one group per pass.
 Releasing the finished operators took 1,498 ms and 101 MB. A DISTINCT over input
 ordered on its first column, `SELECT DISTINCT ?s ?o { ?s ?p ?o }` over 10,527,312 rows,
 took 174 ms and 1.2 MB in the cursor where the base cursor took 800 ms and 479 MB and
 the eager plan 959 ms. `--spill encrypted` added 0% to 7% to the bytes written and
-1% to 11% to the times of the cells under 4 and 16 MiB. On the Namespace instance on
-2026-10-18 a join of 29.2M rows where one key holds nine tenths of each input took
-681 ms under 1 MiB as a block nested loop, against 487 ms for the unlimited cursor, which
-held 34.3 MB, and 631 ms eagerly.
+1% to 11% to the times of the cells under 4 and 16 MiB. In the Namespace skew check,
+a join of 29.2M rows where one key holds nine tenths of each input took 681 ms under
+1 MiB as a block nested loop, against 487 ms for the unlimited cursor, which held
+34.3 MB, and 631 ms eagerly.
 
 Spill is on in `serve`. A comparison of `serve --spill on` and `serve --spill off` on one
-build, 890c60ef, with one Rayon thread, eight rounds of 20 requests per query in the order A, B,
+build, with one Rayon thread, eight rounds of 20 requests per query in the order A, B,
 B, A and the sides swapped in a second run, returned the same answers to all 30 queries of
 the synthetic suite at 10.5M. Spill on over spill off had server geometric means of 0.991
 and 0.995 and client geometric means of 1.000 in both runs. No query of 1 ms or more
@@ -488,7 +476,7 @@ seven rounds, reading every row.
 | STRSTARTS on names, 49,837 rows | **0.94** | **0.90** |
 | LANGMATCHES on titles, 500,000 rows | **0.95** | **0.88** |
 
-*Measured on an 8-vCPU AMD EPYC Namespace instance on 2026-10-18.*
+*Measured on a Namespace instance (see [Run environment](#run-environment)).*
 
 The cursor's ledger peaked at 13.5 MB for the CONTAINS filter with eight threads, against
 15.6 MB eagerly, and at 6.2 MB with one thread, since each worker holds its own morsel
@@ -569,3 +557,21 @@ file, medians of 3 runs:
 | zstd-3 | 9.70 | 81.5 MB |
 | brotli-5 | 17.69 | 119.0 MB |
 | lz4 | 6.12 | 161.9 MB |
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Server memory and index size (1.05M and 10.5M) | `forge` | Sparkles `6699f27d` (2026-10-23); peers 2026-10-18 to 2026-10-19 | [Synthetic results](../synthetic/RESULTS.md) |
+| Streaming vs. eager probe (10.5M) | `forge` | 2026-10-17 | [X05 streaming parity](../../specs/X05-streaming-query-execution.md#streaming-parity-2026-10-17) |
+| Batch kernels and 64 MiB spill (1.05M and 10.5M) | 8-vCPU AMD EPYC Namespace instance | 2026-10-17 | Inline probe output |
+| Skewed 29.2M join spill and parallel cursor filters | 8-vCPU AMD EPYC Namespace instance | 2026-10-18 | [X05 parallel cursor filters](../../specs/X05-streaming-query-execution.md#parallel-cursor-filters-2026-10-18) |
+| DISTINCT on charged buffers (1.05M) | `forge` (1 Rayon thread) | Base `74f229b9` vs. charged `62f72e53`, 2026-11-20 | [charged-distinct-2026-11-20](records/charged-distinct-2026-11-20/README.md) |
+| Groupings with EXISTS (1.05M and 10.5M) | 8-vCPU AMD EPYC Namespace instance | 2026-10-23 | Inline A/B output |
+| BIND/OPTIONAL EXISTS key set (10.5M) | 8-vCPU AMD EPYC Namespace instances | Before `4bd70845` vs. after `ec6cd326`, 2026-11-01 | Inline A/B output |
+| Nested EXISTS in expressions (10.5M) | `atlas` (13th-gen Intel Core i5-13500, 1 Rayon thread) | Base `8baa5686` vs. nested `c092dddf`, 2026-11-18 | [exists-nested-2026-11-18](records/exists-nested-2026-11-18/README.md) |
+| Conditional merge OPTIONAL (10.5M) | `atlas` (1 Rayon thread) | Hashing base `bc647108` vs. merge `ca1532ba`, 2026-11-19 | [exists-optional-2026-11-19](records/exists-optional-2026-11-19/README.md) |
+| `merge_pair_conditions` A/B (10.5M) | `atlas` (quiet, 1 Rayon thread) | Base `fc7b0bb9` vs. merged candidate (`445a7f11` into `fc7b0bb9`, tree `40c5aaaf`) | [conditional-merge-atlas-445a7f11](records/conditional-merge-atlas-445a7f11/README.md) |
+| Conditional merge automatic admission (10.5M) | `forge` (quiet, CPU 2/4 pinned, binaries built on `wally`) | Base `92db6953` vs. candidate (`rustc 1.99.1`, `mbx 1.31.0`), 2026-12-01 | [conditional-merge-forge-2026-12-01](records/conditional-merge-forge-2026-12-01/README.md) |
+| Bounded spill probe (4 MiB and 16 MiB) | `forge` (8 threads) | Base `d65eaf40` vs. release-on-finish `8ca35daa` | Inline probe output |
+| `serve --spill on` vs. `--spill off` (10.5M) | `forge` (1 Rayon thread) | Sparkles `890c60ef` | Inline A/B output |

@@ -19,17 +19,13 @@ No speedup, winner count or significance claim is inferred from these tables.
 
 ![Synthetic 1.05m warm queries](figures/1.05m-warm.svg)
 
-Raw record: [2026-10-23-synthetic-1.05m-forge.json](../2026-10-23-synthetic-1.05m-forge.json).
+### Run environment
 
-Run ID: `sha256-ff48d84d4653c833e71917dfcde32c0e3ce4bfc6ffffb03d9783f259dfea5884`.
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Synthetic 1.05m warm queries | `forge` (13th Gen Intel(R) Core(TM) i5-13500, kernel `6.18.53`, memory limit `12G`) | Sparkles `6699f27d`, harness `e133a8069f69d64f75d6468dbcef46832a9d7389`, timer `hyperfine+curl`, 2 warm-ups / 10 runs, 1 client, result cache off | [2026-10-23-synthetic-1.05m-forge.json](../2026-10-23-synthetic-1.05m-forge.json) (`sha256-ff48d84d4653c833e71917dfcde32c0e3ce4bfc6ffffb03d9783f259dfea5884`) |
 
-Host `forge`, 13th Gen Intel(R) Core(TM) i5-13500, kernel
-`6.18.53`. Memory limit `12G`.
-Sparkles binary revision `6699f27d`, harness revision
-`e133a8069f69d64f75d6468dbcef46832a9d7389`. Timer `hyperfine+curl`,
-2 warm-ups and 10 measured requests,
-1 client, result cache off. The source manifest carries
-the dataset checksums and full binary identities.
+The source manifest carries the dataset checksums and full binary identities.
 
 | Engine | Version | Measurement origin |
 |---|---|---|
@@ -78,17 +74,13 @@ synchronization contract.
 
 ![Synthetic 10.5m warm queries](figures/10.5m-warm.svg)
 
-Raw record: [2026-10-23-synthetic-10.5m-forge.json](../2026-10-23-synthetic-10.5m-forge.json).
+### Run environment
 
-Run ID: `sha256-814597a4e8520ffa9ca5101f6e365135a8b2b3dd2d26199454d019802dbf3a18`.
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Synthetic 10.5m warm queries | `forge` (13th Gen Intel(R) Core(TM) i5-13500, kernel `6.18.53`, memory limit `12G`) | Sparkles `6699f27d`, harness `e133a8069f69d64f75d6468dbcef46832a9d7389`, timer `hyperfine+curl`, 2 warm-ups / 10 runs, 1 client, result cache off | [2026-10-23-synthetic-10.5m-forge.json](../2026-10-23-synthetic-10.5m-forge.json) (`sha256-814597a4e8520ffa9ca5101f6e365135a8b2b3dd2d26199454d019802dbf3a18`) |
 
-Host `forge`, 13th Gen Intel(R) Core(TM) i5-13500, kernel
-`6.18.53`. Memory limit `12G`.
-Sparkles binary revision `6699f27d`, harness revision
-`e133a8069f69d64f75d6468dbcef46832a9d7389`. Timer `hyperfine+curl`,
-2 warm-ups and 10 measured requests,
-1 client, result cache off. The source manifest carries
-the dataset checksums and full binary identities.
+The source manifest carries the dataset checksums and full binary identities.
 
 | Engine | Version | Measurement origin |
 |---|---|---|

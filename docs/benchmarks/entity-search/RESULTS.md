@@ -11,12 +11,10 @@ This report is a manual import of the retained run record. Read the
 
 ## Typeahead latency
 
-The record [2026-11-03-chebi-go-atlas-e3056dda](runs/2026-11-03-chebi-go-atlas-e3056dda/record.json)
-ran on atlas, an Intel Core i5-13500 with 20 logical CPUs and 15 GiB of memory, with
-nothing else running. Each ontology had 1,560 queries, 60 for each prefix length and
-typo count, each timed five times. Every search answered within 20 ms, and the 99th
-percentile stayed under 11 ms in every bucket of ChEBI lite and under 7 ms in every
-bucket of GO.
+The typeahead benchmark ran on a quiet Atlas host. Each ontology had 1,560 queries, 60 for
+each prefix length and typo count, each timed five times. Every search answered within
+20 ms, and the 99th percentile stayed under 11 ms in every bucket of ChEBI lite and under
+7 ms in every bucket of GO.
 
 | Ontology | Typos | Searches | p50 | p95 | p99 | Max |
 |---|---|---|---|---|---|---|
@@ -36,11 +34,10 @@ many words within their edits. ChEBI lite's maximum is one of five rounds of
 characters take no typo and answered within 1 ms at the 99th percentile on both
 ontologies.
 
-The earlier record
-[2026-11-03-chebi-go-atlas-d48c4d74](runs/2026-11-03-chebi-go-atlas-d48c4d74/record.json),
-taken before the review fixes that bound the ranker's candidates and check SKOS-XL forms'
-graphs, gave 8.42 ms and 4.94 ms at the 99th percentile, so the fixes left the latency
-unchanged within the run-to-run spread.
+An earlier run taken before the review fixes that bound the ranker's candidates and check
+SKOS-XL forms' graphs gave 8.42 ms and 4.94 ms at the 99th percentile, so the fixes left
+the latency unchanged within the run-to-run spread (see
+[Run environment](#run-environment) for revisions and records).
 
 <a id="index-build-and-memory"></a>
 
@@ -66,3 +63,10 @@ with no full build after the first. The search after a commit took 1.10 ms at th
 median and 2.19 ms at most on ChEBI lite, and 0.25 ms and 1.39 ms on GO, including the
 update. Commits do not wait for the index, which reads their changes only at the next
 search.
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Typeahead latency, index build and commit maintenance | `atlas` (Intel Core i5-13500, 20 logical CPUs, 15 GiB RAM, quiet) | Sparkles `e3056dda`, 2026-11-03 | [2026-11-03-chebi-go-atlas-e3056dda](runs/2026-11-03-chebi-go-atlas-e3056dda/record.json) |
+| Pre-review baseline (before candidate bound and SKOS-XL graph checks) | `atlas` (Intel Core i5-13500, 20 logical CPUs, 15 GiB RAM, quiet) | Sparkles `d48c4d74`, 2026-11-03 | [2026-11-03-chebi-go-atlas-d48c4d74](runs/2026-11-03-chebi-go-atlas-d48c4d74/record.json) |
