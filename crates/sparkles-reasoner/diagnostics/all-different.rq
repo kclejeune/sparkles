@@ -4,6 +4,8 @@
 # value in their owl:sameAs classes (dt-eq).
 #
 # The members are matched by list position, so an individual listed twice is reported.
+# Both branches pair two different cells, so a cell whose rdf:rest leads back to itself
+# is never paired with itself.
 # The first branch joins the owl:sameAs classes by term and leaves ?v1 and ?v2 unbound.
 # The second pairs the members at two positions of one list whose classes hold literals:
 # a member that is itself a literal, or a member of a class reached from a literal that
@@ -29,6 +31,7 @@ SELECT DISTINCT ?d ?m ?x ?y ?v1 ?v2 WHERE {
     ?n1 rdf:first ?x ;
         rdf:rest+ ?n2 .
     ?n2 rdf:first ?y .
+    FILTER(!sameTerm(?n1, ?n2))
     ?x (owl:sameAs|^owl:sameAs)* ?y .
   }
   UNION

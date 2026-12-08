@@ -916,3 +916,58 @@ fn different_individuals_reach_values_on_both_sides() {
         "{r:#}"
     );
 }
+
+/// An `owl:AllDifferent` axiom whose `owl:members` list the asserted data hold and
+/// whose `owl:distinctMembers` list only the inferences state, with one pair of members
+/// in either order, is one finding. It is asserted, and it names the rule of the list
+/// that the asserted data hold, although the inferred list's row sorts first.
+#[test]
+fn all_different_basis_reads_both_list_properties() {
+    let s = with_inferred(
+        r#"ex:D a owl:AllDifferent ; owl:members ( ex:z ex:a ) . ex:a owl:sameAs ex:z ."#,
+        r#"ex:D owl:distinctMembers ( ex:a ex:z ) ."#,
+    );
+    let r = report(&s, "all-different", true, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(f.len(), 1, "{r:#}");
+    assert_eq!(f[0]["basis"], "asserted", "{r:#}");
+    assert_eq!(f[0]["rule"], "eq-diff2", "{r:#}");
+    let r = report(&s, "all-different", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(f.len(), 1, "{r:#}");
+    assert_eq!(f[0]["rule"], "eq-diff2", "{r:#}");
+}
+
+/// A list cell whose `rdf:rest` is the cell itself is never paired with itself, by term
+/// or by value, so a one-cell cyclic list of an `owl:AllDifferent` axiom is no conflict.
+#[test]
+fn all_different_cyclic_cells_are_not_paired_with_themselves() {
+    let s = asserted(
+        r#"ex:D1 a owl:AllDifferent ; owl:members _:l1 .
+        _:l1 rdf:first ex:a ; rdf:rest _:l1 .
+        ex:D2 a owl:AllDifferent ; owl:distinctMembers _:l2 .
+        _:l2 rdf:first 1 ; rdf:rest _:l2 ."#,
+    );
+    let r = report(&s, "all-different", false, 100);
+    assert!(r["findings"].as_array().unwrap().is_empty(), "{r:#}");
+    assert_eq!(r["status"], "none-found", "{r:#}");
+}
+
+/// Members that are literals of one form differing only in their base direction are
+/// different terms and different values. Each pairs only with the individual that is
+/// the same as it.
+#[test]
+fn all_different_directional_literals_are_different_members() {
+    let s = asserted(
+        r#"ex:D a owl:AllDifferent ; owl:members ( "text"@en--ltr "text"@en--rtl ex:x ) .
+        ex:x owl:sameAs "text"@en--ltr ."#,
+    );
+    let r = report(&s, "all-different", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(f.len(), 1, "{r:#}");
+    let message = f[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("--ltr") && !message.contains("--rtl"),
+        "{r:#}"
+    );
+}

@@ -842,7 +842,9 @@ pub fn diagnose_for_gate(
         max_report_bytes,
     };
     // The retained findings are held to `max_report_bytes`, and the scratch of the
-    // literals that the checks compare to the gate's memory limit and pool.
+    // literals that the checks compare to the gate's memory pool. The scratch and the
+    // live page of candidates that holds the literals share the gate's one memory limit
+    // (`Run::same_value`).
     let scratch = crate::budget::Budget::with_parent(
         controls
             .max_memory
@@ -1089,7 +1091,8 @@ struct Run<'a> {
     report_bytes: Option<&'a sparkles_core::validation::ReportBytes>,
     report_held: Option<&'a std::cell::RefCell<crate::budget::Held>>,
     /// Where the scratch of a comparison of literals is charged when there is no
-    /// `report_held`: a gate's memory limit and pool, apart from its report.
+    /// `report_held`: a gate's memory pool, apart from its report. Its local limit is
+    /// shared with the page of candidates that holds the literals.
     scratch_held: Option<&'a std::cell::RefCell<crate::budget::Held>>,
 }
 
@@ -1435,23 +1438,53 @@ fn candidates_max() -> usize {
 /// a row, and the rows of one finding are adjacent.
 const CANDIDATE_ORDER: &str = "ORDER BY ?x ?p ?range STR(?lit) DATATYPE(?lit) LANG(?lit) ?via";
 
-/// An expression whose value is a string that identifies the RDF term bound to `?v`:
-/// its kind, then the label of a blank node, the IRI, or the language tag, datatype and
-/// lexical form of a literal. Neither a language tag nor an IRI holds `@` or `"`, so no
-/// two terms share a string.
-fn term_key(v: &str) -> String {
-    format!(
-        "IF(isBlank(?{v}), CONCAT(\"_\", <http://jena.apache.org/ARQ/function#bnode>(?{v})), \
-         IF(isIRI(?{v}), CONCAT(\"<\", STR(?{v})), \
-         CONCAT(\"\\\"\", LANG(?{v}), \"@\", STR(DATATYPE(?{v})), \"\\\"\", STR(?{v}))))"
-    )
+/// How deep [`term_key`] reads triple terms nested in the object of a triple term.
+const TERM_KEY_TRIPLE_DEPTH: usize = 3;
+
+/// An expression whose value is a string that identifies the RDF term of `e`: its kind,
+/// then the label of a blank node, the IRI, the language tag, base direction, datatype,
+/// length and lexical form of a literal, or the keys of the subject, predicate and
+/// object of a triple term. Each key ends where its own text says it ends, since a
+/// blank node label holds no space, an IRI holds no `>`, a language tag and a base
+/// direction hold no `@`, a datatype IRI holds no `"` and the lexical form is as long as
+/// its stated length, so the keys of the parts of a triple term never run together and
+/// no two terms share a key. These are the terms that the N-Triples form of
+/// [`Run::key`] distinguishes. A triple term nested more than
+/// [`TERM_KEY_TRIPLE_DEPTH`] deep in the object of another has no key, and such rows
+/// fall back to the order of the other keys.
+fn term_key(e: &str) -> String {
+    term_key_at(e, TERM_KEY_TRIPLE_DEPTH)
+}
+
+fn term_key_at(e: &str, depth: usize) -> String {
+    let node = |e: &str| {
+        format!(
+            "IF(isBlank({e}), CONCAT(\"_\", <http://jena.apache.org/ARQ/function#bnode>({e}), \" \"), \
+             CONCAT(\"<\", STR({e}), \">\"))"
+        )
+    };
+    let literal = format!(
+        "CONCAT(\"\\\"\", LANG({e}), \"@\", LANGDIR({e}), \"@\", STR(DATATYPE({e})), \"\\\"\", \
+         STR(STRLEN(STR({e}))), \":\", STR({e}))"
+    );
+    let rest = if depth == 0 {
+        literal
+    } else {
+        format!(
+            "IF(isTRIPLE({e}), CONCAT(\"~\", {}, {}, {}), {literal})",
+            node(&format!("SUBJECT({e})")),
+            node(&format!("PREDICATE({e})")),
+            term_key_at(&format!("OBJECT({e})"), depth - 1)
+        )
+    };
+    format!("IF(isBlank({e}) || isIRI({e}), {}, {rest})", node(e))
 }
 
 /// The keys of an order that puts the two orders of the pair of terms `?a` and `?b`
 /// together: the lesser of their [`term_key`]s, the greater, then the rows that match
 /// by term before those that match by value (`?bound` unbound first), then `?a`'s key.
 fn unordered_pair_order(a: &str, b: &str, bound: &str) -> String {
-    let (ka, kb) = (term_key(a), term_key(b));
+    let (ka, kb) = (term_key(&format!("?{a}")), term_key(&format!("?{b}")));
     format!(
         "(IF({ka} <= {kb}, {ka}, {kb})) (IF({ka} <= {kb}, {kb}, {ka})) (BOUND(?{bound})) ({ka})"
     )
@@ -1983,15 +2016,18 @@ impl Run<'_> {
     /// The position of a row of the finding of `rows` that holds in the asserted data,
     /// or `None` when the finding uses the inferences. The rows of a check that joins by
     /// value are its term match and its forms of one value, and the first of the first
-    /// [`BASIS_PROBES`] of them that names the rule of the first row and holds in the
-    /// asserted data makes the finding asserted. The other checks read the first row,
+    /// [`BASIS_PROBES`] of them that holds in the asserted data makes the finding
+    /// asserted. A row of `negative-property-assertion` must also name the rule of the
+    /// first row. The rows of an `all-different` finding can come from `owl:members` and
+    /// from `owl:distinctMembers`, which [`Run::key`] counts as one finding, so its probes
+    /// read both and the finding takes its rule from the row that holds. The other checks
+    /// read the first row,
     /// since their rows can name different rules, and a finding is asserted only when
     /// the asserted data state the rule it names.
     fn asserted_row(&self, rows: &[Row]) -> sparkles_core::Result<Option<usize>> {
         let rule = match self.check.id {
             "negative-property-assertion" => Some("t"),
-            "all-different" => Some("m"),
-            "same-different" => None,
+            "same-different" | "all-different" => None,
             _ => return Ok(self.holds_asserted(&rows[0])?.then_some(0)),
         };
         let first = rule.and_then(|v| rows[0].get(v));
@@ -2020,7 +2056,7 @@ impl Run<'_> {
         };
         match (row.get(a), row.get(b)) {
             (_, None) => Ok(true),
-            (Some(x), Some(y)) => Ok(self.same_value(x, y)? == Some(true)),
+            (Some(x), Some(y)) => Ok(self.same_value(row, x, y)? == Some(true)),
             (None, Some(_)) => Ok(false),
         }
     }
@@ -2031,8 +2067,10 @@ impl Run<'_> {
     /// when it is not a literal. The scratch of the two canonical literals is admitted to
     /// the report's memory, or to a gate's scratch budget, before it is allocated and
     /// released after, so that a large literal is refused within `max_memory` and the
-    /// memory pool.
-    fn same_value(&self, a: &Term, b: &Term) -> sparkles_core::Result<Option<bool>> {
+    /// memory pool. In a gate the scratch also shares `max_memory` with the live bytes of
+    /// the query account of `row`, the page of candidates that holds the literals, so
+    /// the two together never pass the one limit.
+    fn same_value(&self, row: &Row, a: &Term, b: &Term) -> sparkles_core::Result<Option<bool>> {
         let (Term::Literal(a), Term::Literal(b)) = (a, b) else {
             return Ok(None);
         };
@@ -2041,15 +2079,28 @@ impl Run<'_> {
         };
         let scratch = crate::datavalue::canonical_scratch(a)
             .saturating_add(crate::datavalue::canonical_scratch(b));
-        held.borrow_mut().try_grow(scratch).map_err(|e| {
-            e.core_error().unwrap_or_else(|| {
-                let limit = self.max_memory.unwrap_or(u64::MAX);
-                Error::BudgetExceeded(sparkles_core::Budget {
-                    kind: sparkles_core::BudgetKind::Memory,
-                    limit,
-                    requested: limit.saturating_add(1),
-                })
+        let refused = |requested: u64| {
+            let limit = self.max_memory.unwrap_or(u64::MAX);
+            Error::BudgetExceeded(sparkles_core::Budget {
+                kind: sparkles_core::BudgetKind::Memory,
+                limit,
+                requested,
             })
+        };
+        if self.report_held.is_none()
+            && let Some(limit) = self.max_memory
+        {
+            let together = row
+                .result
+                .live_memory_bytes()
+                .saturating_add(scratch as u64);
+            if together > limit {
+                return Err(refused(together));
+            }
+        }
+        held.borrow_mut().try_grow(scratch).map_err(|e| {
+            e.core_error()
+                .unwrap_or_else(|| refused(self.max_memory.unwrap_or(u64::MAX).saturating_add(1)))
         })?;
         let same = crate::datavalue::same_value(a, b);
         held.borrow_mut().shrink(scratch);
@@ -2059,8 +2110,8 @@ impl Run<'_> {
     /// Whether two terms are literals whose data values differ (OWL 2 RL `dt-diff`), as
     /// the OWL 2 datatype map decides it, with the scratch admitted as for
     /// [`Run::same_value`].
-    fn different_values(&self, a: &Term, b: &Term) -> sparkles_core::Result<bool> {
-        Ok(self.same_value(a, b)? == Some(false))
+    fn different_values(&self, row: &Row, a: &Term, b: &Term) -> sparkles_core::Result<bool> {
+        Ok(self.same_value(row, a, b)? == Some(false))
     }
 
     /// Identity of the finding a row belongs to (unordered pairs are one finding).
@@ -2229,7 +2280,7 @@ impl Run<'_> {
                 else {
                     return Ok(None);
                 };
-                if !self.different_values(&v1, &v2)? {
+                if !self.different_values(row, &v1, &v2)? {
                     return Ok(None);
                 }
                 let v = sorted(v1, v2);
@@ -2255,7 +2306,7 @@ impl Run<'_> {
                 else {
                     return Ok(None);
                 };
-                if !self.different_values(&v1, &v2)? {
+                if !self.different_values(row, &v1, &v2)? {
                     return Ok(None);
                 }
                 if get("q").is_some_and(|q| is(&q, OWL_MAX_QUALIFIED_CARDINALITY)) {
@@ -2284,7 +2335,7 @@ impl Run<'_> {
                 let (Some(x), Some(v1), Some(v2)) = (get("x"), get("v1"), get("v2")) else {
                     return Ok(None);
                 };
-                if !self.different_values(&v1, &v2)? {
+                if !self.different_values(row, &v1, &v2)? {
                     return Ok(None);
                 }
                 let v = sorted(v1, v2);
