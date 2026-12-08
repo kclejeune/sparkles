@@ -11,8 +11,8 @@ use crate::vector::config::VectorIndexConfig;
 use crate::vector::embed::client::{self, CallError, Waits};
 use crate::vector::embed::scope::QueryScope;
 use crate::vector::embed::worker::{
-    Dirty, Embedded, FollowUp, Item, Node, Pair, Pass, Prepared, RunningPass, Work, inputs_hash,
-    pair_hash,
+    Dirty, Embedded, InputsSummary, Item, Node, Pair, Pass, Prepared, RunningPass, Work,
+    inputs_hash, pair_hash, summarize,
 };
 use crate::vector::embed::{
     Batch, EmbeddingConfig, EmbeddingMetrics, EmbeddingScan, EmbeddingStatus, Environment,
@@ -67,6 +67,13 @@ impl<'a> Source<'a> {
             rdf_type: snap.lookup_iri(RDF_TYPE),
             target: snap.lookup_iri(target),
         }
+    }
+
+    /// Whether a change of quad `q` can change the inputs of its pair: a quad of one of
+    /// the predicates, or a type of one of the classes.
+    fn reads(&self, q: &[Id; 4]) -> bool {
+        self.preds.contains(&Some(q[1]))
+            || (Some(q[1]) == self.rdf_type && self.classes.contains(&q[2]))
     }
 }
 
@@ -324,7 +331,8 @@ enum QueryChange {
 /// the query selects `?g` from `GRAPH ?g` and in the default graph otherwise. Without a
 /// locality, or past [`MAX_QUERY_PAIRS`] pairs, it asks for a full pass. The flag is
 /// whether a changed quad is inside the footprint, so that the inputs of some pair can
-/// have changed.
+/// have changed. Once a full pass is decided, the rest of the log is only looked at for
+/// that flag, so that a batch out still reads its inputs again at write time.
 fn query_change(
     snap: &Snapshot,
     scope: Option<&QueryScope>,
@@ -334,33 +342,40 @@ fn query_change(
     let Some(scope) = scope else {
         return (QueryChange::Full, !log.is_empty());
     };
+    let footprint = Footprint::of(snap, scope);
     let ids = |set: &BTreeSet<String>| -> FxHashSet<Id> {
         set.iter().filter_map(|i| snap.lookup_iri(i)).collect()
     };
     let target = snap.lookup_iri(target);
-    let preds = scope.preds.as_ref().map(ids);
-    let graphs = scope.graphs.as_ref().map(ids);
     let local = scope
         .local
         .as_ref()
         .map(|l| (ids(&l.subject_of), ids(&l.object_of), l));
     let mut pairs: FxHashSet<(Id, Id)> = FxHashSet::default();
     let mut inputs = false;
+    let mut full = false;
     for (_, q) in log {
+        let reads = footprint.reads(q);
+        inputs |= reads;
+        if full {
+            if inputs {
+                break;
+            }
+            continue;
+        }
         if Some(q[1]) == target {
             pairs.insert((q[0], q[3]));
         }
-        let reads = preds.as_ref().is_none_or(|p| p.contains(&q[1]))
-            && graphs.as_ref().is_none_or(|g| g.contains(&q[3]));
         if reads {
-            inputs = true;
             let Some((subject_of, object_of, l)) = &local else {
-                return (QueryChange::Full, true);
+                full = true;
+                continue;
             };
             let sub = l.any_subject || subject_of.contains(&q[1]);
             let obj = l.any_object || object_of.contains(&q[1]);
             if !sub && !obj {
-                return (QueryChange::Full, true);
+                full = true;
+                continue;
             }
             let g = if l.graph_scoped {
                 q[3]
@@ -375,15 +390,56 @@ fn query_change(
             }
         }
         if pairs.len() > MAX_QUERY_PAIRS {
-            return (QueryChange::Full, inputs);
+            // the pairs are no longer needed, but the inputs flag still is
+            full = true;
+            pairs = FxHashSet::default();
         }
     }
-    let change = if pairs.is_empty() {
+    let change = if full {
+        QueryChange::Full
+    } else if pairs.is_empty() {
         QueryChange::Nothing
     } else {
         QueryChange::Pairs(pairs)
     };
     (change, inputs)
+}
+
+/// The predicates and graphs a query source's query reads, as ids of one snapshot
+/// (`None`: any).
+struct Footprint {
+    preds: Option<FxHashSet<Id>>,
+    graphs: Option<FxHashSet<Id>>,
+}
+
+impl Footprint {
+    fn of(snap: &Snapshot, scope: &QueryScope) -> Footprint {
+        let ids = |set: &BTreeSet<String>| -> FxHashSet<Id> {
+            set.iter().filter_map(|i| snap.lookup_iri(i)).collect()
+        };
+        Footprint {
+            preds: scope.preds.as_ref().map(ids),
+            graphs: scope.graphs.as_ref().map(ids),
+        }
+    }
+
+    /// Whether a change of quad `q` can change the query's solutions.
+    fn reads(&self, q: &[Id; 4]) -> bool {
+        self.preds.as_ref().is_none_or(|p| p.contains(&q[1]))
+            && self.graphs.as_ref().is_none_or(|g| g.contains(&q[3]))
+    }
+}
+
+/// Whether the changes `log` can change the inputs of some pair of a query source with
+/// `scope` (`None`: an unknown footprint, which any change can reach).
+fn query_reads(snap: &Snapshot, scope: Option<&QueryScope>, log: &[(u8, [Id; 4])]) -> bool {
+    match scope {
+        None => !log.is_empty(),
+        Some(scope) => {
+            let footprint = Footprint::of(snap, scope);
+            log.iter().any(|(_, q)| footprint.reads(q))
+        }
+    }
 }
 
 /// Whether `id` is an IRI or a blank node, the terms a query source's `?s` may hold.
@@ -397,11 +453,16 @@ fn is_node(snap: &Snapshot, id: Id) -> bool {
     }
 }
 
-/// The pairs of a full pass, sorted, and the inputs a query source gave each.
-type Listed = (Vec<(u64, u64)>, Option<FxHashMap<(u64, u64), Vec<String>>>);
+/// The pairs of a full pass, sorted, and the summary of the inputs a query source gave
+/// each.
+type Listed = (
+    Vec<(u64, u64)>,
+    Option<FxHashMap<(u64, u64), InputsSummary>>,
+);
 
 /// List the pairs of a full pass of a source `emb` with vectors under `predicate`, from
-/// `snap`.
+/// `snap`. A query source's rows are summarized per pair as soon as the query ends, so
+/// that the running pass holds a hash and a count per pair and no text.
 fn list_pass(snap: &Arc<Snapshot>, emb: &EmbeddingConfig, predicate: &str) -> Result<Listed> {
     let src = Source::of(snap, emb, predicate);
     let mut set: FxHashSet<(u64, u64)> = FxHashSet::default();
@@ -412,7 +473,7 @@ fn list_pass(snap: &Arc<Snapshot>, emb: &EmbeddingConfig, predicate: &str) -> Re
         let mut m = FxHashMap::default();
         for (k, texts) in rows {
             set.insert(k);
-            m.insert(k, make_inputs(emb, texts));
+            m.insert(k, summarize(&make_inputs(emb, texts)));
         }
         qi = Some(m);
     } else {
@@ -513,7 +574,9 @@ impl Store {
 
     /// Note the pairs commit `seq`'s changes (`log`) scheduled, in the published
     /// snapshot `snap`. A commit of the worker (kind `embed`) schedules nothing, but
-    /// still marks the inputs it can change.
+    /// still marks the inputs it can change for an index with a batch out, the only
+    /// one whose write compares them: any later batch is prepared from a snapshot that
+    /// holds the commit.
     pub(super) fn embed_noted(
         &self,
         snap: &Snapshot,
@@ -528,14 +591,26 @@ impl Store {
         }
         let mut any = false;
         for w in works.values_mut() {
+            if embed {
+                if w.in_flight.is_none() {
+                    continue;
+                }
+                let inputs = if w.emb.query.is_some() {
+                    query_reads(snap, w.query_scope.as_ref(), log)
+                } else {
+                    let src = Source::of(snap, &w.emb, &w.predicate);
+                    log.iter().any(|(_, q)| src.reads(q))
+                };
+                if inputs {
+                    w.inputs_seq = seq;
+                }
+                continue;
+            }
             if w.emb.query.is_some() {
                 let (change, inputs) =
                     query_change(snap, w.query_scope.as_ref(), &w.predicate, log);
                 if inputs {
                     w.inputs_seq = seq;
-                }
-                if embed {
-                    continue;
                 }
                 match change {
                     QueryChange::Nothing => {}
@@ -566,13 +641,10 @@ impl Store {
                 continue;
             }
             let src = Source::of(snap, &w.emb, &w.predicate);
-            let preds: FxHashSet<Id> = src.preds.iter().flatten().copied().collect();
-            let classes: FxHashSet<Id> = src.classes.iter().copied().collect();
             let mut pairs: FxHashSet<(Id, Id)> = FxHashSet::default();
             let mut overflow = false;
             for (_, q) in log {
-                if preds.contains(&q[1]) || (Some(q[1]) == src.rdf_type && classes.contains(&q[2]))
-                {
+                if src.reads(q) {
                     pairs.insert((q[0], q[3]));
                     if pairs.len() > MAX_SCHEDULED {
                         overflow = true;
@@ -582,9 +654,6 @@ impl Store {
             }
             if !pairs.is_empty() {
                 w.inputs_seq = seq;
-            }
-            if embed {
-                continue;
             }
             if overflow {
                 w.schedule_pass(seq, seq, Duration::ZERO);
@@ -641,7 +710,7 @@ impl Store {
         w.failed.clear();
         // the pass takes over the batch out and any pass it replaces
         let oldest = w.oldest_pending().map_or(seq, |o| o.min(seq));
-        w.pass = Some(Pass::new(oldest, seq, Instant::now()));
+        w.pass = Some(Pass::new(oldest, seq, Instant::now(), Duration::ZERO));
         w.epoch += 1;
         w.in_flight = None;
         drop(works);
@@ -727,7 +796,7 @@ impl Store {
             Pass(
                 Arc<Snapshot>,
                 Vec<(u64, u64)>,
-                Option<FxHashMap<(u64, u64), Vec<String>>>,
+                Option<FxHashMap<(u64, u64), InputsSummary>>,
             ),
             Batch(Vec<(Pair, Dirty)>),
         }
@@ -764,11 +833,15 @@ impl Store {
                             let qi = r.query_inputs.as_ref().map(|m| {
                                 r.pairs[r.pos..end]
                                     .iter()
-                                    .filter_map(|k| m.get(k).map(|v| (*k, v.clone())))
+                                    .filter_map(|k| m.get(k).map(|v| (*k, *v)))
                                     .collect()
                             });
                             Some(Act::Pass(r.snap.clone(), r.pairs[r.pos..end].to_vec(), qi))
                         }
+                        // the output of the pass before drains first: a listing drops
+                        // it as covered, so passes that each follow the one before
+                        // would otherwise never let a batch out
+                        None if w.pass_backlog() > 0 => None,
                         None if p.not_before <= now => Some(Act::StartPass),
                         None => {
                             soon(p.not_before - now);
@@ -862,14 +935,13 @@ impl Store {
                 if let Some(o) = dropped {
                     p.seq = p.seq.min(o);
                 }
+                let now = Instant::now();
                 if p.upto > snap.commit {
                     // commits it must cover came while it listed its pairs, as a
-                    // promotion of the queue: another pass follows this one
-                    p.then = Some(FollowUp {
-                        seq: p.seq,
-                        upto: p.upto,
-                        not_before: Instant::now(),
-                    });
+                    // promotion of the queue: another pass follows this one, spaced
+                    // from this one's start by the gap those commits asked for
+                    let (seq, upto, gap) = (p.seq, p.upto, p.gap);
+                    p.follow(seq, upto, now + gap, gap);
                 }
                 p.running = Some(RunningPass {
                     snap,
@@ -877,7 +949,7 @@ impl Store {
                     pos: 0,
                     query_inputs: qi,
                 });
-                w.last_pass = Some(Instant::now());
+                w.last_pass = Some(now);
             }
             Err(e) => {
                 w.error(format!("full pass: {e}"), None);
@@ -896,7 +968,7 @@ impl Store {
         predicate: &str,
         snap: &Arc<Snapshot>,
         pairs: &[(u64, u64)],
-        qi: Option<FxHashMap<(u64, u64), Vec<String>>>,
+        qi: Option<FxHashMap<(u64, u64), InputsSummary>>,
     ) {
         let src = Source::of(snap, emb, predicate);
         // (pair, inputs hash or 0 without inputs, distinct inputs, vectors)
@@ -905,19 +977,14 @@ impl Store {
         for &(s, g) in pairs {
             let (s, g) = (Id(s), Id(g));
             let inputs = match &qi {
-                Some(m) => Ok(m.get(&(s.0, g.0)).cloned().unwrap_or_default()),
-                None => predicate_inputs(snap, &src, s, g),
+                Some(m) => Ok(m.get(&(s.0, g.0)).copied().unwrap_or((0, 0))),
+                None => predicate_inputs(snap, &src, s, g).map(|i| summarize(&i)),
             };
             let r = inputs.and_then(|i| Ok((i, vectors_of(snap, src.target, s, g)?)));
             match r {
-                Ok((inputs, vecs)) => {
+                Ok(((h, n_inputs), vecs)) => {
                     if let (Some(ns), Some(ng)) = (Node::of(snap, s), Node::of(snap, g)) {
-                        let h = if inputs.is_empty() {
-                            0
-                        } else {
-                            inputs_hash(&inputs)
-                        };
-                        seen.push(((ns, ng), h, inputs.len(), vecs.len()));
+                        seen.push(((ns, ng), h, n_inputs, vecs.len()));
                     }
                 }
                 Err(e) => {

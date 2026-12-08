@@ -693,7 +693,10 @@ the solutions of its own graph only.
   pairs a full pass queues do not count toward it, so that an ordinary commit during a
   large initial embedding or `reembed` neither drops a pass's output nor starts the pass
   over. A running pass looks at its next 2000 pairs only once fewer than 2000 of the
-  pairs it queued are waiting, which bounds its output.
+  pairs it queued are waiting, which bounds its output. A pass that is due waits until
+  the pairs the pass before it queued have drained, because its listing drops queued
+  pairs as covered, and passes that each follow the one before would otherwise starve
+  every batch.
 * **Reading a pair's inputs.** The engine substitutes a bound variable into the query,
   which keeps the query's meaning only when the locality is proven. In another query it
   can remove the variable a `MINUS` shares or reach into a subquery that does not select
@@ -701,11 +704,15 @@ the solutions of its own graph only.
   batch, and the check of a batch's inputs at write time, read their pairs from one run
   of the whole query, which streams from a cursor and keeps the rows of those pairs
   only. Before this change every batch of a query source bound `?s`, so a batch could
-  write a vector for a row that `MINUS` removes. The locality comes from the analysis
-  made when the index was configured, so neither a batch nor its write parses the query
-  again. The check at write time runs only when a commit since the batch was prepared
-  changed a quad in the footprint, or for a predicate source a quad of its predicates
-  or classes.
+  write a vector for a row that `MINUS` removes. A batch and the check at write time
+  reuse the locality analysis (`QueryScope`) made when the index was configured instead
+  of analysing the query again, although each run of the query still parses it when it
+  opens its cursor. The check at write time runs only when a commit since the batch was
+  prepared changed a quad in the footprint, or for a predicate source a quad of its
+  predicates or classes. A commit that names more than 1000 pairs still looks at the
+  rest of its changes for a quad in the footprint, so that a batch out reads its inputs
+  again. A commit of the worker marks the inputs it changes only for an index with a
+  batch out, since any later batch is prepared from a snapshot that holds the commit.
 * **What the analysis refuses.** The footprint is unknown, and every commit runs a full
   pass, for `SERVICE`, a property function or a predicate in an engine namespace, an
   unknown or volatile function (`NOW`, `RAND`, `UUID`, `STRUUID`, `BNODE` and the ARQ
@@ -724,8 +731,10 @@ the solutions of its own graph only.
   commit it must read. A pass asked for while another runs from an older snapshot, a
   promotion of the queue while a pass runs, which can drop pairs the running pass has
   already looked at, and a promotion that comes while a pass lists its pairs from an
-  older snapshot each leave a follow-up that starts when the running pass ends. The
-  running pass goes on, and no pair it cannot see is dropped. A pass that replaces the
+  older snapshot each leave a follow-up that starts when the running pass ends. A
+  follow-up keeps the largest gap the requests it covers asked for, counted from the
+  start of the pass it follows, so the passes of a query source stay a second apart.
+  The running pass goes on, and no pair it cannot see is dropped. A pass that replaces the
   queue, `reembed` and a new configuration take over the oldest commit of the work they
   replace. A pass that starts drops the queued pairs that no commit after its snapshot
   dirtied and takes over their oldest commit, so that `appliedSeq` does not pass a
@@ -739,9 +748,11 @@ the solutions of its own graph only.
   ran the same updates first and then embedded them in one full pass. It also checks
   `MINUS`, graphs and constant subjects that keep the full pass, the queue bound across
   commits, `appliedSeq` across a `reembed`, and a rejection that ends when its text is
-  deleted and inserted again. It covers a promotion while a pass lists its pairs, a
-  bulk commit after a queued change, commits during a pass larger than the backlog
-  limit, and the write-time check. `vector/embed/worker.rs` unit tests check the oldest
+  deleted and inserted again. It covers a promotion while a pass lists its pairs and the
+  gap of the follow-up it leaves, a bulk commit after a queued change, commits during a
+  pass larger than the backlog limit, passes that each follow the one before while
+  their output drains, a commit past the pair limit that also changes a text, and the
+  write-time check. `vector/embed/worker.rs` unit tests check the oldest
   commit of queued pairs and of passes, the follow-up pass, and the backlog limit on a
   promotion and on a failed batch.
 * **Performance.** A query source no longer runs its query over the whole dataset after
@@ -749,9 +760,16 @@ the solutions of its own graph only.
   subject-local commit runs the query once per pair it queues. A query without a
   locality runs the whole query once per batch, where it ran the query once per pair
   with `?s` bound before, which costs more on a large dataset with a small `batchSize`
-  and is the price of correct results. Its memory stays bounded by the batch, since the
-  rows of other pairs are dropped as they stream. No measurement was taken against a
-  hosted provider.
+  and is the price of correct results. The row collector keeps the texts of the batch's
+  pairs only, since the rows of other pairs are dropped as they stream. That bounds
+  what the collector retains, not the memory of the SPARQL executor, which an unbounded
+  `ORDER BY` or a grouping can hold in full, nor the number of texts the rows of one
+  pair give. A full pass of a query source holds every row's text while its query runs,
+  because the rows of one pair can arrive anywhere in the stream. When the query ends it
+  keeps only a hash and a count of each pair's inputs, about 40 bytes per pair with the
+  map, so a pass held back by its output or by the provider's backoff holds no text.
+  The tradeoff is that memory still grows with the number of pairs for the length of
+  the pass. No measurement was taken against a hosted provider.
 
 ### Roadmap follow-ups (2026-10-12)
 

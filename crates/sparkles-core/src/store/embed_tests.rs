@@ -616,10 +616,14 @@ fn a_pass_listed_before_a_promotion_is_followed_by_another() {
     h.s.embed_install_pass("docs", epoch, snap.clone(), listed);
     {
         let works = h.s.embed.works.lock();
-        let p = works["docs"].pass.as_ref().unwrap();
+        let w = &works["docs"];
+        let p = w.pass.as_ref().unwrap();
         assert!(Arc::ptr_eq(&p.running.as_ref().unwrap().snap, &snap));
         let f = p.then.as_ref().expect("a follow-up pass");
         assert_eq!(f.upto, first + 1);
+        // the follow-up keeps the gap those commits asked for, from this pass's start
+        assert_eq!(f.gap, QUERY_PASS_GAP);
+        assert_eq!(f.not_before, w.last_pass.unwrap() + QUERY_PASS_GAP);
     }
     assert!(h.s.embedding_status("docs").unwrap().applied_seq < first);
     let before = runs();
@@ -767,4 +771,115 @@ fn a_write_reads_inputs_again_only_after_a_commit_that_can_change_them() {
     assert_eq!(h.vectors("y"), 1);
     h.embed();
     assert_eq!(h.parity(), 6);
+}
+
+#[test]
+fn passes_that_follow_each_other_let_their_output_drain() {
+    // wide: every commit inside the footprint asks for a full pass
+    let mut h = Harness::new("SELECT ?s ?text WHERE { ?s ex:author ?a . ?a ex:name ?text }");
+    h.run(
+        "INSERT DATA { ex:a ex:author ex:p . ex:b ex:author ex:p . ex:c ex:author ex:q . \
+         ex:p ex:name \"Herbert\" . ex:q ex:name \"Austen\" }",
+    );
+    let _attached = h.s.embed.attach();
+    // a pass asked for may start at once, as one after a bulk load does
+    let ready = |h: &Harness| {
+        let mut works = h.s.embed.works.lock();
+        if let Some(p) = works.get_mut("docs").unwrap().pass.as_mut() {
+            p.not_before = Instant::now();
+            if let Some(f) = p.then.as_mut() {
+                f.not_before = Instant::now();
+            }
+        }
+    };
+    let (mut commits, mut steps) = (0, 0);
+    while ["a", "b", "c"].iter().any(|s| h.vectors(s) == 0) {
+        assert!(steps < 200, "no vector after {commits} commits");
+        ready(&h);
+        assert!(step(&h));
+        // a commit inside the footprint while each pass runs from an older snapshot,
+        // which changes no pair's text: another pass follows every one
+        if running(&h).is_some_and(|(_, pos)| pos == 0) {
+            h.run(&format!(
+                "INSERT DATA {{ ex:x{commits} ex:name \"unused\" }}"
+            ));
+            commits += 1;
+        }
+        steps += 1;
+    }
+    assert!(commits > 0);
+    h.embed();
+    assert_eq!(h.parity(), 3);
+}
+
+#[test]
+fn a_change_past_the_pair_limit_still_reports_its_inputs() {
+    let mut h = Harness::new("SELECT ?s ?text WHERE { ?s ex:title ?text }");
+    h.run("INSERT DATA { ex:a ex:title \"A\" }");
+    h.embed();
+    let snap = h.s.snapshot();
+    let works = h.s.embed.works.lock();
+    let scope = works["docs"].query_scope.as_ref();
+    let iri = |i: &str| snap.lookup_iri(i).unwrap();
+    let (emb, title, a) = (
+        iri(EMB),
+        iri("http://example.org/title"),
+        iri("http://example.org/a"),
+    );
+    // more vectors than the limit change first, then a text
+    let mut log: Vec<(u8, [Id; 4])> = (0..=MAX_QUERY_PAIRS as u64)
+        .map(|i| {
+            (
+                0,
+                [Id((1 << 40) | i), emb, Id((1 << 41) | i), Id::DEFAULT_GRAPH],
+            )
+        })
+        .collect();
+    assert_eq!(
+        query_change(&snap, scope, EMB, &log),
+        (QueryChange::Full, false)
+    );
+    log.push((1, [a, title, a, Id::DEFAULT_GRAPH]));
+    assert_eq!(
+        query_change(&snap, scope, EMB, &log),
+        (QueryChange::Full, true)
+    );
+}
+
+#[test]
+fn a_write_after_a_commit_past_the_pair_limit_reads_its_inputs_again() {
+    let mut h = Harness::new("SELECT ?s ?text WHERE { ?s ex:title ?text }");
+    // the subjects whose vectors go are interned before ex:zz, so that their quads come
+    // first in the commit's log
+    let data: String = (0..=MAX_QUERY_PAIRS)
+        .map(|i| format!("ex:v{i} ex:title \"t{i}\" . "))
+        .collect();
+    h.run(&format!("INSERT DATA {{ {data} }}"));
+    h.embed();
+    h.run("INSERT DATA { ex:zz ex:title \"A1\" }");
+    h.embed();
+    let vector_of_zz = |h: &Harness| -> Vec<String> {
+        Harness::dump(&h.s)
+            .into_iter()
+            .filter(|(_, s, _)| *s == ex("zz"))
+            .map(|(_, _, v)| v)
+            .collect()
+    };
+    let first = vector_of_zz(&h);
+    assert_eq!(first.len(), 1);
+    // a batch for ex:zz's text A2 goes out
+    h.run("DELETE DATA { ex:zz ex:title \"A1\" } ; INSERT DATA { ex:zz ex:title \"A2\" }");
+    let b = next_batch(&h);
+    // one commit drops more vectors than the limit and changes ex:zz's text again
+    h.run(&format!(
+        "DELETE {{ ?s <{EMB}> ?v }} WHERE {{ ?s <{EMB}> ?v ; ex:title ?t FILTER(STRSTARTS(?t, \"t\")) }} ; \
+         DELETE DATA {{ ex:zz ex:title \"A2\" }} ; INSERT DATA {{ ex:zz ex:title \"A3\" }}"
+    ));
+    assert!(h.pending().0);
+    // the write reads ex:zz's inputs again and leaves its vector alone
+    h.s.embed_apply(b.run(&|_| true));
+    assert_eq!(vector_of_zz(&h), first, "the vector of an obsolete text");
+    h.embed();
+    assert_ne!(vector_of_zz(&h), first);
+    assert_eq!(h.parity(), MAX_QUERY_PAIRS + 2);
 }

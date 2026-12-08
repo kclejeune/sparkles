@@ -240,6 +240,9 @@ pub(crate) struct Pass {
     pub upto: u64,
     /// not before (passes of query sources are spaced)
     pub not_before: Instant,
+    /// the least time between the start of this pass and that of a pass that follows
+    /// it: the largest gap any request it covers asked for
+    pub gap: Duration,
     /// the pairs to look at, read from `snap` when the pass started
     pub running: Option<RunningPass>,
     /// a pass asked for, while this one runs, for commits its snapshot does not hold;
@@ -247,19 +250,22 @@ pub(crate) struct Pass {
     pub then: Option<FollowUp>,
 }
 
-/// A pass that follows the running one: its oldest and newest commit, and its start.
+/// A pass that follows the running one: its oldest and newest commit, its start, and
+/// the gap it keeps to the pass after it.
 pub(crate) struct FollowUp {
     pub seq: u64,
     pub upto: u64,
     pub not_before: Instant,
+    pub gap: Duration,
 }
 
 impl Pass {
-    pub fn new(seq: u64, upto: u64, not_before: Instant) -> Pass {
+    pub fn new(seq: u64, upto: u64, not_before: Instant, gap: Duration) -> Pass {
         Pass {
             seq,
             upto,
             not_before,
+            gap,
             running: None,
             then: None,
         }
@@ -267,7 +273,8 @@ impl Pass {
 
     /// The pass that follows this one when it ends (`None`: none was asked for).
     pub fn next(self) -> Option<Pass> {
-        self.then.map(|f| Pass::new(f.seq, f.upto, f.not_before))
+        self.then
+            .map(|f| Pass::new(f.seq, f.upto, f.not_before, f.gap))
     }
 
     /// Start over (the running pass failed): the next listing reads a newer snapshot,
@@ -278,22 +285,26 @@ impl Pass {
             self.seq = self.seq.min(f.seq);
             self.upto = self.upto.max(f.upto);
             self.not_before = self.not_before.min(f.not_before);
+            self.gap = self.gap.max(f.gap);
         }
     }
 
-    /// Ask for a pass that follows this one, for commits `oldest` to `upto`.
-    pub fn follow(&mut self, oldest: u64, upto: u64, not_before: Instant) {
+    /// Ask for a pass that follows this one, for commits `oldest` to `upto`, not before
+    /// `not_before` and `gap` before the pass after it.
+    pub fn follow(&mut self, oldest: u64, upto: u64, not_before: Instant, gap: Duration) {
         match &mut self.then {
             Some(f) => {
                 f.seq = f.seq.min(oldest);
                 f.upto = f.upto.max(upto);
                 f.not_before = f.not_before.min(not_before);
+                f.gap = f.gap.max(gap);
             }
             None => {
                 self.then = Some(FollowUp {
                     seq: oldest,
                     upto,
                     not_before,
+                    gap,
                 })
             }
         }
@@ -309,8 +320,23 @@ pub(crate) struct RunningPass {
     pub snap: Arc<Snapshot>,
     pub pairs: Vec<(u64, u64)>,
     pub pos: usize,
-    /// the inputs a query source gave each pair
-    pub query_inputs: Option<FxHashMap<(u64, u64), Vec<String>>>,
+    /// what a query source gave each pair, summarized when the pass listed its pairs,
+    /// so that a pass held back by its output or a backoff keeps no texts
+    pub query_inputs: Option<FxHashMap<(u64, u64), InputsSummary>>,
+}
+
+/// The inputs of a pair, summarized: their hash (0 without inputs) and how many there
+/// are.
+pub(crate) type InputsSummary = (u64, usize);
+
+/// The summary of `inputs`.
+pub(crate) fn summarize(inputs: &[String]) -> InputsSummary {
+    let h = if inputs.is_empty() {
+        0
+    } else {
+        inputs_hash(inputs)
+    };
+    (h, inputs.len())
 }
 
 /// The commits that dirtied a queued pair, and who queued it.
@@ -430,7 +456,7 @@ impl Work {
             oldest: BTreeMap::new(),
             by_commits: 0,
             in_flight: None,
-            pass: Some(Pass::new(seq, seq, Instant::now())),
+            pass: Some(Pass::new(seq, seq, Instant::now(), Duration::ZERO)),
             last_pass: None,
             failed: FxHashMap::default(),
             stats: Stats::default(),
@@ -582,7 +608,7 @@ impl Work {
             // commits its snapshot holds (a batch that came back): a pass follows it
             let not_before = self.not_before(gap);
             if let Some(p) = &mut self.pass {
-                p.follow(o, n, not_before);
+                p.follow(o, n, not_before, gap);
             }
         } else {
             self.schedule_pass(o, n, gap);
@@ -618,13 +644,15 @@ impl Work {
     pub fn schedule_pass(&mut self, oldest: u64, upto: u64, gap: Duration) {
         let not_before = self.not_before(gap);
         match &mut self.pass {
-            None => self.pass = Some(Pass::new(oldest, upto, not_before)),
+            None => self.pass = Some(Pass::new(oldest, upto, not_before, gap)),
             // a pass that has not listed its pairs yet covers these commits too; one
-            // that lists them meanwhile from an older snapshot leaves a follow-up
+            // that lists them meanwhile from an older snapshot leaves a follow-up, which
+            // keeps the gap asked for here
             Some(p) if p.running.is_none() => {
                 p.seq = p.seq.min(oldest);
                 p.upto = p.upto.max(upto);
                 p.not_before = p.not_before.min(not_before);
+                p.gap = p.gap.max(gap);
             }
             Some(p) => {
                 let read = p.running.as_ref().map_or(0, |r| r.snap.commit);
@@ -634,7 +662,7 @@ impl Work {
                 } else {
                     // it read an older state: another pass follows it, and the running
                     // one goes on, so that commits during a long pass do not restart it
-                    p.follow(oldest, upto, not_before);
+                    p.follow(oldest, upto, not_before, gap);
                 }
             }
         }
@@ -1013,7 +1041,7 @@ mod tests {
         let mut w = work();
         let store = crate::store::Store::in_memory(Default::default());
         let snap = store.snapshot();
-        let mut p = Pass::new(snap.commit, snap.commit, Instant::now());
+        let mut p = Pass::new(snap.commit, snap.commit, Instant::now(), Duration::ZERO);
         p.running = Some(RunningPass {
             snap: snap.clone(),
             pairs: Vec::new(),
