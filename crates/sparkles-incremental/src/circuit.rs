@@ -9,6 +9,7 @@ use super::ops::{Node, Op, PlanNode};
 use super::pass::{Pass, PassStats, Vis};
 use super::persist::{Reader, Writer};
 use super::prov::{self, AChanges, AnnMap, Annotation, FactCache, FactKey, Provenance};
+use super::published::{self, OrderedPlan, OrderedPlanner, SlotIndex, SlotPlan};
 use super::terms::Terms;
 use super::zset::{Changes, Row, ZSet};
 use oxrdf::Term;
@@ -18,7 +19,9 @@ use sparkles_core::access::GraphAccess;
 use sparkles_core::error::{Error, Result};
 use sparkles_core::id::Id;
 use sparkles_core::sparql::pool::QueryPool;
-use sparkles_core::sparql::viewsvc::{PublishedBytes, ViewPatterns, ViewTable, ViewVersion};
+use sparkles_core::sparql::viewsvc::{
+    PublishedBytes, VIEW_PAGE_ROWS, ViewPage, ViewPatterns, ViewTable, ViewVersion,
+};
 use sparkles_core::store::{ChangesOptions, Snapshot, Store};
 use sparkles_core::task::Control;
 use std::borrow::Cow;
@@ -261,7 +264,9 @@ pub enum Advance {
     Skipped,
     /// the circuit's result changed by these rows (possibly none)
     Changed(Changes),
-    /// the circuit was evaluated again; its result changed by these rows
+    /// the circuit was evaluated again; its result changed by these rows, compared with
+    /// the result it held before, which after a failed pass may include that pass's
+    /// changes
     Reset(Changes),
 }
 
@@ -318,6 +323,18 @@ pub struct Circuit {
     /// result so streaming cursors read without holding the circuit's lock.
     pub(crate) version: Option<Arc<ViewVersion>>,
     pub(crate) version_pool: Option<Arc<AtomicU64>>,
+    /// where each row of an unordered version's table stands, so that a pass copies
+    /// only the pages its changes touch
+    pub(crate) slots: Option<SlotIndex>,
+    /// whether the published table may lack changes that the result holds, after a pass
+    /// that changed the result failed before its version was installed, so that the
+    /// next version is made from every row
+    pub(crate) version_stale: bool,
+    /// whether a pass changed the operators or the result and then failed before its
+    /// commit was applied, so that the next pass evaluates the query again at its
+    /// snapshot instead of applying changes from the restored commit to state that
+    /// already holds some of them
+    pub(crate) rebuild_pending: bool,
     /// the annotation the circuit keeps besides the weights (spec F13 §5)
     prov: Provenance,
     /// the annotations of the result's rows
@@ -342,6 +359,16 @@ pub struct Circuit {
     /// pass scratch, and nested SPARQL evaluation. Declared last so all payloads drop
     /// strictly before parent credit returns.
     budget: ViewBudget,
+}
+
+/// How the next published table is made.
+enum TablePlan<'a> {
+    /// every row copied into new pages
+    Fresh { rows: usize },
+    /// an unordered table's changed places, sharing the other pages
+    Slots(SlotPlan<'a>),
+    /// an ordered table's pages, reusing those the order kept
+    Ordered(OrderedPlan),
 }
 
 type LiveDiffRows = (
@@ -544,6 +571,9 @@ impl Circuit {
             keep_result: true,
             version: None,
             version_pool: None,
+            slots: None,
+            version_stale: false,
+            rebuild_pending: false,
             prov: Provenance::None,
             ann: AnnMap::default(),
             facts: FactCache::default(),
@@ -632,6 +662,8 @@ impl Circuit {
         self.schema_resolved = None;
         self.snap = None;
         self.version = None;
+        self.slots = None;
+        self.rebuild_pending = false;
         self.budget.clear_state();
     }
 
@@ -907,13 +939,39 @@ impl Circuit {
         self.root.plan(&self.vars)
     }
 
-    /// Approximate retained bytes of the published immutable view version (excluding
-    /// local term key bytes already accounted in [`Terms::bytes`]).
+    /// Approximate retained bytes of the published immutable view version. The local
+    /// term key backings it shares with the circuit's dictionary are left out, since
+    /// [`Terms::bytes`] accounts for them. A version that a rebuild left without such a
+    /// dictionary keeps them alive alone, so they count here until it drops.
     pub fn version_bytes(&self) -> u64 {
         self.version.as_ref().map_or(0, |v| {
-            v.retained_bytes()
-                .saturating_sub(v.terms.key_storage_bytes())
+            let shared = if self.shares_version_keys(v) {
+                v.terms.key_storage_bytes()
+            } else {
+                0
+            };
+            v.retained_bytes().saturating_sub(shared)
         })
+    }
+
+    /// Whether `version`'s term table shares its key backings with the circuit's
+    /// dictionary. A dictionary only appends keys, and a version freezes all of them, so
+    /// its first and last keys decide.
+    fn shares_version_keys(&self, version: &ViewVersion) -> bool {
+        let Some(last) = version.terms.len().checked_sub(1) else {
+            return true;
+        };
+        let same = |i: usize| match (version.terms.key_bytes(i), self.terms.key_bytes(i)) {
+            (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), b.as_ptr()),
+            _ => false,
+        };
+        same(0) && same(last)
+    }
+
+    /// Whether a new version may keep `prev`'s term table: it freezes every key of the
+    /// circuit's dictionary and shares their backings.
+    fn reuses_version_terms(&self, prev: &ViewVersion) -> bool {
+        prev.terms.len() == self.terms.key_count() && self.shares_version_keys(prev)
     }
 
     pub(crate) fn published_bytes(&self) -> u64 {
@@ -954,37 +1012,122 @@ impl Circuit {
             + self.version_bytes()
             + prov::map_bytes(&self.ann, self.root.schema.len())
             + self.facts.bytes()
+            + self.slots.as_ref().map_or(0, SlotIndex::bytes)
     }
 
+    /// The rows the next published table holds: the window's runs when the query
+    /// orders its result, or else the result's rows of positive weight.
     fn version_row_count(&self) -> usize {
         if let Some((w, _)) = self.root.result_window()
             && w.positions
         {
             w.row_count()
         } else {
-            self.result.len()
+            self.result.iter().filter(|&(_, w)| w > 0).count()
         }
     }
 
-    /// Projected new allocation bytes needed to publish a [`ViewVersion`] (matching
-    /// [`Self::version_bytes`] for newly allocated pieces), paired with the row count.
-    fn projected_version_alloc_bytes(&self, reuse_terms: bool) -> Result<(usize, u64)> {
+    /// The scratch bytes [`Self::for_each_published_row`] allocates to project away the
+    /// window's hidden sort keys.
+    fn projection_scratch(&self) -> u64 {
+        self.root
+            .result_window()
+            .filter(|(w, _)| w.positions)
+            .and_then(|(_, cols)| cols)
+            .map_or(0, |cols| (cols.len() * std::mem::size_of::<Id>()) as u64)
+    }
+
+    /// Visit the rows the published table holds, in window order when the query orders
+    /// its result.
+    fn for_each_published_row(&self, f: &mut dyn FnMut(&[Id], i64)) {
+        if let Some((w, cols)) = self.root.result_window()
+            && w.positions
+        {
+            let mut buf = Vec::with_capacity(cols.map_or(0, <[_]>::len));
+            let _ = w.for_each_row(
+                |r, n| -> std::result::Result<(), std::convert::Infallible> {
+                    if n > 0 {
+                        match cols {
+                            None => f(r, n),
+                            Some(cols) => {
+                                buf.clear();
+                                buf.extend(cols.iter().map(|c| c.map_or(Id::UNDEF, |i| r[i])));
+                                f(&buf, n);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            return;
+        }
+        for (r, w) in self.result.iter() {
+            if w > 0 {
+                f(r, w);
+            }
+        }
+    }
+
+    /// Choose how the next table is made. A pass's `changes` let it copy only the pages
+    /// they touch of the current version's table. Without them, or when the changes
+    /// reach a large share of the rows, every row goes to new pages. The plan's scratch
+    /// is charged to `scratch`.
+    fn plan_table<'a>(
+        &self,
+        changes: Option<&'a Changes>,
+        scratch: &mut super::budget::ScratchLease,
+    ) -> Result<TablePlan<'a>> {
+        let fresh = |this: &Self| TablePlan::Fresh {
+            rows: this.version_row_count(),
+        };
+        let (Some(changes), Some(prev)) = (changes, self.version.as_ref()) else {
+            return Ok(fresh(self));
+        };
+        let old = &prev.table;
+        if self.ordered() {
+            scratch.try_reserve(published::ordered_plan_scratch(old.pages().len()))?;
+            let mut planner = OrderedPlanner::new(old);
+            self.for_each_published_row(&mut |ids, n| planner.push(ids, n));
+            return Ok(TablePlan::Ordered(planner.finish(old)));
+        }
+        let Some(index) = self.slots.as_ref() else {
+            return Ok(fresh(self));
+        };
+        if changes.len() > (old.len() / 4).max(VIEW_PAGE_ROWS) {
+            return Ok(fresh(self));
+        }
+        scratch.try_reserve(published::slot_plan_scratch(changes.len()))?;
+        Ok(match SlotPlan::new(old, index, changes, &self.result) {
+            Some(plan) => TablePlan::Slots(plan),
+            None => fresh(self),
+        })
+    }
+
+    /// Projected new allocation bytes needed to publish a [`ViewVersion`] by `plan`
+    /// (matching [`Self::version_bytes`] for newly allocated pieces, and the slot index's
+    /// growth).
+    fn projected_version_alloc_bytes(
+        &self,
+        reuse_terms: bool,
+        plan: &TablePlan<'_>,
+    ) -> Result<u64> {
         let overflow = || super::budget::budget_error(sparkles_budget::ParentRefused::Overflow);
-        let row_count = self.version_row_count();
         let width = self.root.schema.len();
-        let rows_u64 = u64::try_from(row_count).map_err(|_| overflow())?;
         let width_u64 = u64::try_from(width).map_err(|_| overflow())?;
-        let ids_bytes = rows_u64
-            .checked_mul(width_u64)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<Id>() as u64))
-            .ok_or_else(overflow)?;
-        let weights_bytes = rows_u64
-            .checked_mul(std::mem::size_of::<i64>() as u64)
-            .ok_or_else(overflow)?;
-        let table_bytes = (std::mem::size_of::<ViewTable>() as u64)
-            .checked_add(ids_bytes)
-            .and_then(|n| n.checked_add(weights_bytes))
-            .ok_or_else(overflow)?;
+        let (table_bytes, index_bytes) = match plan {
+            TablePlan::Fresh { rows } => {
+                let pages = published::uniform_pages_bytes(width, *rows)?;
+                let spine = ViewTable::spine_bytes_for(published::uniform_page_count(*rows), false);
+                let index = if self.ordered() || !SlotIndex::worth(*rows) {
+                    0
+                } else {
+                    SlotIndex::bytes_for(*rows)
+                };
+                (pages.checked_add(spine).ok_or_else(overflow)?, index)
+            }
+            TablePlan::Slots(plan) => (plan.alloc_bytes()?, plan.index_alloc_bytes()),
+            TablePlan::Ordered(plan) => (plan.alloc_bytes()?, 0),
+        };
         let has_pool = self.version_pool.is_some();
         let table_total = if has_pool {
             table_bytes.checked_add(16).ok_or_else(overflow)?
@@ -1012,7 +1155,7 @@ impl Circuit {
         let reusing_terms = self
             .version
             .as_ref()
-            .is_some_and(|prev| reuse_terms && prev.terms.len() == self.terms.key_count());
+            .is_some_and(|prev| reuse_terms && self.reuses_version_terms(prev));
         let terms_bytes = if reusing_terms {
             0
         } else {
@@ -1024,74 +1167,31 @@ impl Circuit {
         } else {
             (std::mem::size_of::<ViewVersion>() + 64) as u64
         };
-        let total = version_hdr
+        version_hdr
             .checked_add(cols_bytes)
             .and_then(|n| n.checked_add(terms_bytes))
             .and_then(|n| n.checked_add(table_total))
-            .ok_or_else(overflow)?;
-        Ok((row_count, total))
-    }
-
-    /// Build a flat immutable [`ViewTable`] from the current result (in window order when
-    /// the query orders it) without materializing temporary window rows.
-    fn build_view_table(&self, row_count: usize) -> ViewTable {
-        let width = self.root.schema.len();
-        let mut ids = Vec::with_capacity(row_count * width);
-        let mut weights = Vec::with_capacity(row_count);
-        let mut total_rows = 0u64;
-        if let Some((w, cols)) = self.root.result_window()
-            && w.positions
-        {
-            let _ = w.for_each_row(
-                |r, n| -> std::result::Result<(), std::convert::Infallible> {
-                    if n > 0 {
-                        match cols {
-                            None => ids.extend_from_slice(r),
-                            Some(cols) => {
-                                ids.extend(cols.iter().map(|c| c.map_or(Id::UNDEF, |i| r[i])));
-                            }
-                        }
-                        weights.push(n);
-                        total_rows = total_rows.saturating_add(n as u64);
-                    }
-                    Ok(())
-                },
-            );
-            return ViewTable {
-                width,
-                ids,
-                weights,
-                total_rows,
-                published: None,
-            };
-        }
-        for (r, w) in self.result.iter() {
-            if w > 0 {
-                ids.extend_from_slice(r);
-                weights.push(w);
-                total_rows = total_rows.saturating_add(w as u64);
-            }
-        }
-        ViewTable {
-            width,
-            ids,
-            weights,
-            total_rows,
-            published: None,
-        }
+            .and_then(|n| n.checked_add(index_bytes))
+            .ok_or_else(overflow)
     }
 
     fn publish_fresh_version_budgeted(&mut self) -> Result<()> {
-        self.publish_version_budgeted(false)
+        self.publish_version_budgeted(false, None)
     }
 
-    fn publish_updated_version_budgeted(&mut self, remapped: bool) -> Result<()> {
-        self.publish_version_budgeted(!remapped)
+    fn publish_updated_version_budgeted(&mut self, remapped: bool, out: &Changes) -> Result<()> {
+        // A remap moved the state to other ids, so every row is published again.
+        self.publish_version_budgeted(!remapped, (!remapped).then_some(out))
     }
 
-    fn publish_version_budgeted(&mut self, reuse_terms: bool) -> Result<()> {
+    fn publish_version_budgeted(
+        &mut self,
+        reuse_terms: bool,
+        changes: Option<&Changes>,
+    ) -> Result<()> {
         if !self.keep_result || self.snap.is_none() {
             self.version = None;
+            self.slots = None;
             self.publication_installed();
             return Ok(());
         }
@@ -1099,20 +1199,28 @@ impl Circuit {
         {
             self.version_publish_attempts += 1;
         }
-        let (row_count, alloc_bytes) = self.projected_version_alloc_bytes(reuse_terms)?;
+        let mut scratch = self.budget.scratch_lease();
+        scratch.try_reserve(self.projection_scratch())?;
+        // a table that may lack the result's latest changes is made again from every row
+        let changes = changes.filter(|_| !self.version_stale);
+        let plan = self.plan_table(changes, &mut scratch)?;
+        let alloc_bytes = self.projected_version_alloc_bytes(reuse_terms, &plan)?;
         let target = self
             .accounted_bytes()
             .checked_add(alloc_bytes)
             .ok_or_else(|| super::budget::budget_error(sparkles_budget::ParentRefused::Overflow))?;
         self.budget.try_reserve_pass_to_cover(target)?;
-        self.publish_version_with_rows(reuse_terms, row_count);
+        self.publish_version_with_plan(reuse_terms, plan);
+        drop(scratch);
         self.publication_installed();
         Ok(())
     }
 
-    fn publish_version_with_rows(&mut self, reuse_terms: bool, row_count: usize) {
+    /// Make and install the next version by `plan`, whose bytes are admitted.
+    fn publish_version_with_plan(&mut self, reuse_terms: bool, plan: TablePlan<'_>) {
         let Some(snap) = self.snap.clone().filter(|_| self.keep_result) else {
             self.version = None;
+            self.slots = None;
             return;
         };
         #[cfg(test)]
@@ -1140,9 +1248,7 @@ impl Circuit {
             )
         };
         let terms = match self.version.as_ref() {
-            Some(prev) if reuse_terms && prev.terms.len() == self.terms.key_count() => {
-                prev.terms.clone()
-            }
+            Some(prev) if reuse_terms && self.reuses_version_terms(prev) => prev.terms.clone(),
             _ => {
                 let mut terms = self.terms.snapshot_in(pool, credit);
                 terms.published = pool.map(|p| {
@@ -1152,18 +1258,57 @@ impl Circuit {
                 Arc::new(terms)
             }
         };
-        let mut table = self.build_view_table(row_count);
-        table.published = pool.map(|p| {
-            let bytes = table.retained_bytes() + 16;
-            PublishedBytes::new(p, bytes, credit(bytes))
-        });
+        // Each new page carries its own charge, so a page that later versions share
+        // returns its bytes only when the last version holding it drops.
+        let seal = |mut page: ViewPage| {
+            page.published = pool.map(|p| {
+                let bytes = page.retained_bytes();
+                PublishedBytes::new(p, bytes, credit(bytes))
+            });
+            Arc::new(page)
+        };
+        let share = |mut table: ViewTable| {
+            table.published = pool.map(|p| {
+                let bytes = table.spine_bytes() + 16;
+                PublishedBytes::new(p, bytes, credit(bytes))
+            });
+            Arc::new(table)
+        };
+        let width = self.root.schema.len();
+        let (table, slots) = match plan {
+            TablePlan::Fresh { rows } => {
+                let table = share(published::fresh_table(
+                    width,
+                    rows,
+                    |f| self.for_each_published_row(f),
+                    seal,
+                ));
+                let slots = if self.ordered() || !SlotIndex::worth(rows) {
+                    None
+                } else {
+                    SlotIndex::build(&table)
+                };
+                (table, slots)
+            }
+            TablePlan::Slots(plan) => {
+                let mut slots = self.slots.take();
+                let table = plan.apply(&mut slots, seal, share);
+                (table, slots)
+            }
+            TablePlan::Ordered(plan) => {
+                let table = share(plan.apply(|f| self.for_each_published_row(f), seal));
+                (table, None)
+            }
+        };
         let published = self.version_charge();
+        self.slots = slots;
+        self.version_stale = false;
         self.version = Some(Arc::new(ViewVersion {
             columns,
             commit: self.applied,
             snap,
             terms,
-            table: Arc::new(table),
+            table,
             evaluated_under: None,
             published,
             published_columns,
@@ -1190,6 +1335,7 @@ impl Circuit {
         }
         self.version_pool = None;
         self.version = None;
+        self.slots = None;
         self.publication_installed();
         self.budget.abort_pass(self.accounted_bytes());
         Ok(())
@@ -1202,36 +1348,56 @@ impl Circuit {
     ) -> Result<()> {
         // A live-only circuit already has a version, so preserve it if new publication
         // admission fails when the first named view attaches.
+        // The old index stays allocated until the attach commits or fails, so its charge
+        // moves from the state to a lease that it keeps until then.
+        let mut old_slots_lease = self
+            .budget
+            .move_state_to_scratch(self.slots.as_ref().map_or(0, SlotIndex::bytes))?;
+        let mut scratch = self.budget.scratch_lease();
         let old_pool = self.version_pool.replace(pool);
         let old_bytes = self.version_bytes();
         let old_version = self.version.take();
+        let old_slots = self.slots.take();
         self.publication_installed();
         let publish = (|| {
             if self.snap.is_none() {
                 return Ok(());
             }
-            let (rows, bytes) = self.projected_version_alloc_bytes(false)?;
+            scratch.try_reserve(self.projection_scratch())?;
+            let plan = TablePlan::Fresh {
+                rows: self.version_row_count(),
+            };
+            let bytes = self.projected_version_alloc_bytes(false, &plan)?;
             let old_live_bytes = if old_pool.is_none() { old_bytes } else { 0 };
             let target = self
                 .accounted_bytes()
                 .saturating_add(old_live_bytes)
                 .saturating_add(bytes);
             self.budget.try_reserve_pass_to_cover(target).map(|()| {
-                self.publish_version_with_rows(false, rows);
+                self.publish_version_with_plan(false, plan);
                 self.publication_installed();
             })
         })();
         let committed = publish
             .and_then(|()| self.budget.commit_pass(self.accounted_bytes()))
             .and_then(|()| persist());
+        drop(scratch);
         if let Err(error) = committed {
             self.version_pool = old_pool;
             self.version = old_version;
+            self.slots = old_slots;
             self.publication_installed();
+            // the restored index's charge returns to the state with it
+            let bytes = old_slots_lease.bytes();
+            self.budget
+                .handle()
+                .move_scratch_to_pass(&mut old_slots_lease, bytes);
             self.budget.abort_pass(self.accounted_bytes());
             return Err(error);
         }
         drop(old_version);
+        drop(old_slots);
+        drop(old_slots_lease);
         Ok(())
     }
 
@@ -1242,6 +1408,9 @@ impl Circuit {
             self.version = None;
             self.publication_installed();
             return Ok(());
+        }
+        if self.version_stale {
+            return self.publish_fresh_version_budgeted();
         }
         if let Some(prev) = self.version.as_ref() {
             let hdr = if self.version_pool.is_some() {
@@ -1535,7 +1704,25 @@ impl Circuit {
         result
     }
 
+    /// Evaluate the query at `snap`. A failure leaves the state empty, and a circuit that
+    /// a failed pass left waiting for a rebuild still waits for one, so that the next
+    /// pass evaluates the query again instead of applying changes to the empty state.
     fn build_inner(
+        &mut self,
+        snap: Arc<Snapshot>,
+        control: &Control,
+        read_checks: Option<super::pass::BuildChecks<'_>>,
+    ) -> Result<()> {
+        let pending = self.rebuild_pending;
+        let result = self.build_state(snap, control, read_checks);
+        match &result {
+            Ok(()) => self.rebuild_pending = false,
+            Err(_) => self.rebuild_pending = pending,
+        }
+        result
+    }
+
+    fn build_state(
         &mut self,
         snap: Arc<Snapshot>,
         control: &Control,
@@ -1548,6 +1735,7 @@ impl Circuit {
         self.ann = AnnMap::default();
         self.facts.clear();
         self.version = None;
+        self.slots = None;
         self.publication_installed();
         // the schema may have changed in changes no pass saw
         self.resolved = None;
@@ -1763,6 +1951,8 @@ impl Circuit {
         self.ann = AnnMap::default();
         self.facts.clear();
         self.version = None;
+        self.slots = None;
+        self.rebuild_pending = false;
         self.publication_installed();
         self.budget.shrink_state_to(0);
         let budget_handle = self.budget.handle();
@@ -1820,6 +2010,9 @@ impl Circuit {
             self.build_inner(snap, control, None)?;
             return Ok((Vec::new(), self.budget.scratch_lease()));
         }
+        if self.rebuild_pending {
+            return self.rebuild_against_published(snap, control);
+        }
         // the old result in the new id space, to compare with
         if let Some(prev) = self.snap.clone()
             && (prev.generation.uid != snap.generation.uid || !self.terms.is_empty())
@@ -1846,7 +2039,13 @@ impl Circuit {
         self.build_inner(snap.clone(), control, None)?;
         let mut diff_lease = self.budget.scratch_lease();
         let diff = if old_terms.is_empty() {
-            let diff = Self::minus_budgeted(&self.result, &before, width, &mut diff_lease)?;
+            let diff = Self::minus_budgeted(
+                &self.result,
+                &before,
+                width,
+                &mut diff_lease,
+                &Control::none(),
+            )?;
             drop(old_terms);
             drop(before);
             drop(before_lease);
@@ -1882,7 +2081,13 @@ impl Circuit {
             drop(old_terms);
             drop(before);
             drop(before_lease);
-            let diff = Self::minus_budgeted(&self.result, &before_keys, width, &mut diff_lease)?;
+            let diff = Self::minus_budgeted(
+                &self.result,
+                &before_keys,
+                width,
+                &mut diff_lease,
+                &Control::none(),
+            )?;
             drop(before_keys);
             drop(remapped_lease);
             diff
@@ -1895,11 +2100,171 @@ impl Circuit {
         Ok((diff, diff_lease))
     }
 
+    /// Evaluate the query again after a failed pass, and compare the new result with the
+    /// last version a pass published. A failed pass leaves changes in the result that no
+    /// version holds, so the result cannot be compared with. The published version stays
+    /// with the circuit until the evaluation and the comparison succeed, so that a
+    /// failure, such as a cancelled evaluation or comparison, discards the rebuild's
+    /// state and leaves the rebuild pending and readers on the last version, and the next
+    /// attempt compares with the same version.
+    fn rebuild_against_published(
+        &mut self,
+        snap: Arc<Snapshot>,
+        control: &Control,
+    ) -> Result<(Changes, super::budget::ScratchLease)> {
+        self.budget.set_local_limit(self.max_memory_bytes);
+        // The version's charge follows it out of the state while the evaluation runs.
+        // Its key backings go with it, since the evaluation drops the dictionary that
+        // paid for them while the version keeps them alive.
+        let held_bytes = if self.budget.backs_publication() && self.version_pool.is_some() {
+            0
+        } else {
+            self.version.as_ref().map_or(0, |v| v.retained_bytes())
+        };
+        let mut held_lease = self.budget.move_state_to_scratch(held_bytes)?;
+        let applied = self.applied;
+        let published = self.version.take();
+        self.slots = None;
+        self.publication_installed();
+        if let Err(e) = self.build_inner(snap.clone(), control, None) {
+            self.restore_published(published, applied, &mut held_lease);
+            return Err(e);
+        }
+        let diff = self
+            .minus_published(published.as_deref(), &snap, control)
+            .and_then(|diff| control.check().map(|()| diff));
+        match diff {
+            Ok(diff) => {
+                drop(published);
+                drop(held_lease);
+                Ok(diff)
+            }
+            Err(e) => {
+                // the rebuilt state and the keys the comparison added go with the
+                // version the rebuild published
+                self.clear_state();
+                self.restore_published(published, applied, &mut held_lease);
+                Err(e)
+            }
+        }
+    }
+
+    /// The new result minus the rows of `published`, whose ids are moved to the new id
+    /// space: its local ids, and after a new generation its store ids, go through their
+    /// terms. Each decoded term and each key the new dictionary gains is admitted before
+    /// it is allocated, and `control` is checked as the rows are read.
+    fn minus_published(
+        &mut self,
+        published: Option<&ViewVersion>,
+        snap: &Arc<Snapshot>,
+        control: &Control,
+    ) -> Result<(Changes, super::budget::ScratchLease)> {
+        use sparkles_core::id::Tag;
+        let width = self.root.schema.len();
+        let mut before_lease = self.budget.scratch_lease();
+        // the dictionary's growth, which joins the state once every row is read
+        let mut keys_lease = self.budget.scratch_lease();
+        let mut decode_lease = self.budget.scratch_lease();
+        let mut temp_lease = self.budget.scratch_lease();
+        let mut before = ZSet::new();
+        if let Some(v) = published {
+            let same_generation = v.snap.generation.uid == snap.generation.uid;
+            let terms = &mut self.terms;
+            let mut remap = |i: Id| -> Result<Id> {
+                let through_term = match i.tag() {
+                    Tag::Local => true,
+                    Tag::Vocab | Tag::Delta => !same_generation,
+                    _ => false,
+                };
+                if !through_term {
+                    return Ok(i);
+                }
+                let term = v.terms.term_budgeted(&v.snap, i, &mut decode_lease)?;
+                let id = match &term {
+                    None => Ok(Id::UNDEF),
+                    Some(t) => terms.intern_budgeted(
+                        snap,
+                        t,
+                        |grow, n| {
+                            if grow {
+                                temp_lease.try_reserve(n as u64)
+                            } else {
+                                temp_lease.release(n as u64);
+                                Ok(())
+                            }
+                        },
+                        |grow, n| {
+                            if grow {
+                                keys_lease.try_reserve(n as u64)
+                            } else {
+                                keys_lease.release(n as u64);
+                                Ok(())
+                            }
+                        },
+                        || super::budget::budget_error(sparkles_budget::ParentRefused::Overflow),
+                    ),
+                };
+                drop(term);
+                decode_lease.release(decode_lease.bytes());
+                id
+            };
+            for (idx, (r, w)) in v.table.iter().enumerate() {
+                if idx % 1024 == 0 {
+                    #[cfg(test)]
+                    circuit_test_hook(CircuitTestPhase::CompareRows);
+                    control.check()?;
+                }
+                let next_bytes =
+                    (before.len() as u64 + 1).saturating_mul(super::zset::row_bytes(width));
+                if next_bytes > before_lease.bytes() {
+                    before_lease.try_set(next_bytes)?;
+                }
+                let row = r.iter().map(|&i| remap(i)).collect::<Result<Row>>()?;
+                before.add(row, w);
+            }
+        }
+        control.check()?;
+        let keys = keys_lease.bytes();
+        self.budget
+            .handle()
+            .move_scratch_to_pass(&mut keys_lease, keys);
+        self.budget.commit_pass(self.accounted_bytes())?;
+        let mut diff_lease = self.budget.scratch_lease();
+        let diff = Self::minus_budgeted(&self.result, &before, width, &mut diff_lease, control)?;
+        drop(before);
+        drop(before_lease);
+        Ok((diff, diff_lease))
+    }
+
+    /// Put back the version that a rebuild after a failed pass compared with, when the
+    /// rebuild failed: readers keep reading it, the next pass evaluates the query again,
+    /// and the version it publishes is made from every row. The version holds its key
+    /// backings alone, so [`Self::version_bytes`] keeps them charged until it drops.
+    fn restore_published(
+        &mut self,
+        published: Option<Arc<ViewVersion>>,
+        applied: u64,
+        held_lease: &mut super::budget::ScratchLease,
+    ) {
+        self.applied = applied;
+        self.version = published;
+        self.slots = None;
+        self.version_stale = true;
+        self.rebuild_pending = true;
+        self.publication_installed();
+        // the version's charge returns to the state with it
+        let bytes = held_lease.bytes();
+        self.budget.handle().move_scratch_to_pass(held_lease, bytes);
+        self.budget.abort_pass(self.accounted_bytes());
+    }
+
+    /// The rows of `now` minus the rows of `before`, checking `control` as they are read.
     fn minus_budgeted(
         now: &ZSet,
         before: &ZSet,
         width: usize,
         lease: &mut super::budget::ScratchLease,
+        control: &Control,
     ) -> Result<Changes> {
         let mut out = Changes::new();
         let row_sz = (width as u64) * 8;
@@ -1920,13 +2285,19 @@ impl Circuit {
             out.push((row.clone(), w));
             Ok(())
         };
-        for (r, w) in now.iter() {
+        for (idx, (r, w)) in now.iter().enumerate() {
+            if idx % 1024 == 0 {
+                control.check()?;
+            }
             let d = w - before.get(r);
             if d != 0 {
                 push(&mut out, r, d)?;
             }
         }
-        for (r, w) in before.iter() {
+        for (idx, (r, w)) in before.iter().enumerate() {
+            if idx % 1024 == 0 {
+                control.check()?;
+            }
             if now.get(r) == 0 {
                 push(&mut out, r, -w)?;
             }
@@ -1969,6 +2340,11 @@ impl Circuit {
             }
         };
         if let Err(e) = self.apply_result_budgeted(&out) {
+            // the operators and possibly part of the result hold the pass's changes, so
+            // the next pass evaluates the query again
+            self.slots = None;
+            self.version_stale = true;
+            self.rebuild_pending = true;
             drop(ann);
             drop(out);
             drop(out_lease);
@@ -1979,6 +2355,9 @@ impl Circuit {
             let res = self.absorb_budgeted(Some(a));
             drop(a_lease);
             if let Err(e) = res {
+                self.slots = None;
+                self.version_stale = true;
+                self.rebuild_pending = true;
                 drop(out);
                 drop(out_lease);
                 self.budget.abort_pass(self.accounted_bytes());
@@ -1995,15 +2374,24 @@ impl Circuit {
         // An unchanged bag proves an unordered table unchanged. An ordered table also
         // needs the window's own proof that no row entered, left or moved, since rows
         // can change places while the bag stays.
-        let published = if out.is_empty() && !remapped && (!self.ordered() || self.window_still()) {
+        let unchanged = out.is_empty() && !remapped && (!self.ordered() || self.window_still());
+        let published = if unchanged {
             self.bump_version_budgeted(commit, snap)
         } else {
-            self.publish_updated_version_budgeted(remapped)
+            self.publish_updated_version_budgeted(remapped, &out)
         };
         if let Err(e) = published {
             self.applied = prev_applied;
             self.snap = prev_snap;
             self.last = prev_last;
+            // The result and the operators keep the pass's changes. A retry from the
+            // restored commit reads the changes since that commit, which may net this
+            // pass's changes away or repeat them, so applying them to the state that
+            // already holds this pass would diverge. The next pass evaluates the query
+            // again at its own snapshot, and its version is made from every row.
+            self.slots = None;
+            self.version_stale = true;
+            self.rebuild_pending = true;
             drop(out);
             drop(out_lease);
             self.budget.abort_pass(self.accounted_bytes());
@@ -2055,7 +2443,9 @@ impl Circuit {
     ) -> Result<ChargedAdvance> {
         self.clear_moves();
         let snap = d.snapshot.clone();
-        if !d.complete {
+        // A failed pass left state that holds changes after `self.applied`, which no
+        // delta from `self.applied` describes, so the query is evaluated again.
+        if !d.complete || self.rebuild_pending {
             let (diff, lease) = self.reset_charged(d, control)?;
             return Ok(ChargedAdvance::Reset(diff, lease));
         }
@@ -2477,6 +2867,8 @@ impl Circuit {
 enum CircuitTestPhase {
     AfterBuildSample,
     AfterAdvanceSample,
+    /// before each batch of published rows a rebuild compares with
+    CompareRows,
 }
 
 #[cfg(test)]
@@ -2500,3 +2892,7 @@ fn circuit_test_hook(phase: CircuitTestPhase) {
 #[cfg(test)]
 #[path = "circuit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "published_tests.rs"]
+mod published_tests;

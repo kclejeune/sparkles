@@ -19,7 +19,7 @@ use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::plan::{Kind, Node};
 use crate::sparql::table::VarId;
 use crate::sparql::viewsvc::{
-    self, OpenedView, RewoundView, ViewOpen, ViewRebuild, ViewRows, ViewVersion,
+    self, OpenedView, RewoundView, ViewOpen, ViewPos, ViewRebuild, ViewRows, ViewVersion,
 };
 use oxrdf::Term;
 use std::sync::Arc;
@@ -59,13 +59,13 @@ enum Source {
     /// Shared (zero-copy) or query-owned immutable `ViewVersion`.
     Version {
         version: Arc<ViewVersion>,
-        at: usize,
+        at: ViewPos,
         remaining_rows: u64,
     },
     /// Shared `ViewVersion` rewound to an earlier commit using an admitted net delta.
     Rewound {
         rewound: RewoundView,
-        version_at: usize,
+        version_at: ViewPos,
         removed_at: usize,
     },
     /// Rebuilt `SELECT` view streamed directly from a child cursor charged to this query.
@@ -320,7 +320,7 @@ impl View {
                 if remaining_rows > 0 {
                     self.source = Some(Source::Version {
                         version,
-                        at: 0,
+                        at: ViewPos::default(),
                         remaining_rows,
                     });
                 } else {
@@ -338,7 +338,7 @@ impl View {
                 if !rewound.version.table.is_empty() || !rewound.removed.is_empty() {
                     self.source = Some(Source::Rewound {
                         rewound,
-                        version_at: 0,
+                        version_at: ViewPos::default(),
                         removed_at: 0,
                     });
                 } else {
@@ -627,10 +627,11 @@ impl View {
                 at,
                 remaining_rows,
             } => {
-                while b.table.len < cap && *at < version.table.len() {
+                while b.table.len < cap && !version.table.read_all(*at) {
                     ctx.check()?;
-                    let (row_ids, w) = version.table.row(*at);
-                    *at += 1;
+                    let Some((row_ids, w)) = version.table.next_row(at) else {
+                        break;
+                    };
                     let w = w.max(0) as u64;
                     if w == 0 {
                         continue;
@@ -640,7 +641,7 @@ impl View {
                     ctx.check()?;
                     self.emit_row_copies(ctx, b, cap, w)?;
                 }
-                Ok(*at >= version.table.len())
+                Ok(version.table.read_all(*at))
             }
             Source::Rewound {
                 rewound,
@@ -649,10 +650,11 @@ impl View {
             } => {
                 // Phase 1: stream the shared version, subtracting positive net deltas.
                 let version = rewound.version.clone();
-                while b.table.len < cap && *version_at < version.table.len() {
+                while b.table.len < cap && !version.table.read_all(*version_at) {
                     ctx.check()?;
-                    let (row_ids, w) = version.table.row(*version_at);
-                    *version_at += 1;
+                    let Some((row_ids, w)) = version.table.next_row(version_at) else {
+                        break;
+                    };
                     let w = w.max(0);
                     if w == 0 {
                         continue;
@@ -676,7 +678,7 @@ impl View {
                     self.emit_row_copies(ctx, b, cap, emit as u64)?;
                 }
                 // Release `added` hash map once Phase 1 finishes so its charge is freed early.
-                if (*version_at >= version.table.len() || rewound.added.is_empty())
+                if (version.table.read_all(*version_at) || rewound.added.is_empty())
                     && rewound.added.capacity() > 0
                 {
                     rewound.added = Default::default();
@@ -700,7 +702,7 @@ impl View {
                     ctx.check()?;
                     self.emit_row_copies(ctx, b, cap, w)?;
                 }
-                Ok(*version_at >= rewound.version.table.len()
+                Ok(rewound.version.table.read_all(*version_at)
                     && *removed_at >= rewound.removed.len())
             }
             Source::Rebuild {
