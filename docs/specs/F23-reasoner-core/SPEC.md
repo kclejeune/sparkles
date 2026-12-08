@@ -788,6 +788,34 @@ of the commit before it. The schema table a session caches keeps the relation ro
 those relations, with the tails they hold, which the session that reads the table
 interns again.
 
+A query session compiles the OWL 2 RL program in two parts. The reasoner splits the text
+once, when it is made, into its Jena rules and the few rules that name a relation. A session
+compiles the Jena rules as the profile path compiles any Jena text, and only the rules with
+relations through the frontend, which enters them into a program, stratifies, lowers and
+flattens it. It then merges the two lists in the text's order. The program has no negation
+and keeps Jena's order of list reads, so the merged rules are the ones the whole program
+lowers to, which a unit test checks rule by rule, and the cache keys do not change. A rule
+text whose relations are not exactly the OWL set compiles as one program. Each compile
+also resolves an IRI it has looked up once from a map, since the OWL text names `rdf:type`
+and the XSD datatypes many times, and the reasoner checks the text's includes and its OWL
+shape once instead of in every session.
+
+Without the split, every session took each Jena rule through the frontend too, and a
+cached `owl-rl` LUBM query cost a fixed 2 to 3 million instructions more than before the
+relations. With it, the `cached_probe` count on wally (one university, the release build,
+200 queries less none, three rounds) is 3.83 million instructions for q14 and 5.26
+million for q1, against 4.87 and 6.67 million at 9a1f72e9f, the commit before the
+relations. Without the table cache the counts are 20.94 and 22.58 million, against 21.11
+and 23.07 million. The map of IRIs gives most of the gain below the old cost, since the
+profile path pays for the same lookups. Two other designs were tried and not kept. One
+unfolded the datatype tables into one Jena rule per subtype or pair of ranges, so that a
+session of a store without chains or keys could skip the program, but the 39 unfolded
+rules pushed the demand programs of the random ontology tests past the limit of 50,000
+rules. The other left the tables out when the store's vocabulary holds no XSD type they
+name, which is not sound, since the datatype axioms of the rules name every XSD type and
+rules over statements about the built-in vocabulary can move such a term into the object
+of `rdfs:range`.
+
 Roadmap item 520 runs the approved OWL 2 RL cases of the W3C OWL 2 test cases in
 `tests/w3c_owl2_rl.rs`. The suite is the OWL Working Group's approved export, `all.rdf`,
 which `scripts/fetch-test-suites.sh` downloads from w3.org at a pinned SHA-256 under the

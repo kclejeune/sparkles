@@ -4,7 +4,7 @@
 
 use super::Slot;
 use super::{
-    BuiltinOut, CompileFailure, ConstantMode, FlatRule, compile_builtin, compile_credit,
+    BuiltinOut, CompileFailure, ConstantMode, Control, FlatRule, compile_builtin, compile_credit,
     compile_one, compiler_label, flatten, rule_slot, unsupported,
 };
 use crate::budget::{Budget, BudgetFailure, Held, WorkingWarnings};
@@ -52,7 +52,14 @@ pub(crate) fn compile(
     warnings: &mut WorkingWarnings,
     backward: bool,
 ) -> anyhow::Result<ProgramInfo> {
-    compile_with(rules, terms, warnings, backward, ConstantMode::Uncontrolled)
+    compile_with(
+        rules,
+        terms,
+        warnings,
+        backward,
+        None,
+        ConstantMode::new(Control::Uncontrolled),
+    )
 }
 
 /// [`compile`], admitting vocabulary reconstruction scratch on constant lookups
@@ -69,7 +76,48 @@ pub(crate) fn compile_controlled(
         terms,
         warnings,
         backward,
-        ConstantMode::Controlled(check),
+        None,
+        ConstantMode::controlled(check),
+    )
+}
+
+/// What a caller that compiles one rule text many times, such as a session per query,
+/// knows of the text already: it passed [`check_program_includes`] and whether it is an
+/// [`owl_program`]. Both depend only on the text.
+///
+/// [`check_program_includes`]: crate::parser::check_program_includes
+/// [`owl_program`]: crate::parser::owl_program
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Checked {
+    pub owl: bool,
+}
+
+impl Checked {
+    /// Check `rules` once, as each compile would.
+    pub(crate) fn of(rules: &[Rule]) -> anyhow::Result<Checked> {
+        crate::parser::check_program_includes(rules)?;
+        Ok(Checked {
+            owl: crate::parser::owl_program(rules),
+        })
+    }
+}
+
+/// [`compile_controlled`] for a rule text that `checked` describes.
+pub(crate) fn compile_checked(
+    rules: &[Rule],
+    checked: Checked,
+    terms: &Terms,
+    warnings: &mut WorkingWarnings,
+    backward: bool,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<ProgramInfo> {
+    compile_with(
+        rules,
+        terms,
+        warnings,
+        backward,
+        Some(checked),
+        ConstantMode::controlled(check),
     )
 }
 
@@ -78,10 +126,14 @@ fn compile_with(
     terms: &Terms,
     warnings: &mut WorkingWarnings,
     backward: bool,
+    checked: Option<Checked>,
     mut mode: ConstantMode<'_>,
 ) -> anyhow::Result<ProgramInfo> {
     mode.poll_anyhow()?;
-    crate::parser::check_program_includes(rules)?;
+    let checked = match checked {
+        Some(c) => c,
+        None => Checked::of(rules)?,
+    };
     let budget = terms.budget();
     let (bytes, emitted) =
         compile_credit::prewalk(rules, backward).map_err(|e| mode.fail_memory_anyhow(e))?;
@@ -231,15 +283,15 @@ fn compile_with(
     held.try_grow(lines.capacity() * size_of::<(usize, usize)>())
         .map_err(|e| mode.fail_memory_anyhow(e))?;
     working = held;
-    let vocab = match &mut mode {
-        ConstantMode::Uncontrolled => ir::Vocab::of(terms),
-        ConstantMode::Controlled(check) => ir::Vocab::try_of_controlled(terms, check)?,
+    let vocab = match mode.check() {
+        None => ir::Vocab::of(terms),
+        Some(check) => ir::Vocab::try_of_controlled(terms, check)?,
     };
     let mut program = ir::Program::new(relations, out, &vocab, &budget).map_err(|e| match e {
         ir::ProgramError::Memory(m) => mode.fail_memory_anyhow(m),
         e => anyhow::anyhow!("{e}"),
     })?;
-    program.ordered = !program.strata.has_negation && crate::parser::owl_program(rules);
+    program.ordered = !program.strata.has_negation && checked.owl;
     if includes.iter().any(Option::is_some) {
         program
             .set_includes(includes)

@@ -173,6 +173,16 @@ impl CompiledInfo {
     pub fn infos(&self) -> &[RuleInfo] {
         &self.infos
     }
+    /// The rules, their infos and the charges of both, for a caller that merges them
+    /// with the lowered rules of a program.
+    pub fn into_parts(self) -> (Vec<CRule>, Vec<RuleInfo>, (Held, Held)) {
+        let Self {
+            rules: CompiledRules { rules, _held },
+            infos,
+            _infos_held,
+        } = self;
+        (rules, infos, (_held, _infos_held))
+    }
     pub fn into_rules(self) -> CompiledRules {
         let Self {
             rules,
@@ -204,7 +214,13 @@ pub(crate) fn compile_info(
     warnings: &mut WorkingWarnings,
     backward: bool,
 ) -> Result<CompiledInfo, BudgetFailure> {
-    match compile_with(rules, terms, warnings, backward, ConstantMode::Uncontrolled) {
+    match compile_with(
+        rules,
+        terms,
+        warnings,
+        backward,
+        ConstantMode::new(Control::Uncontrolled),
+    ) {
         Ok(compiled) => Ok(compiled),
         Err(CompileError::Memory(error)) => Err(error),
         Err(CompileError::Control(_)) => {
@@ -227,7 +243,7 @@ pub(crate) fn compile_info_controlled(
         terms,
         warnings,
         backward,
-        ConstantMode::Controlled(check),
+        ConstantMode::controlled(check),
     ) {
         Ok(compiled) => Ok(compiled),
         Err(CompileError::Memory(error)) => Err(error.into()),
@@ -254,14 +270,47 @@ enum CompileError {
     Control(anyhow::Error),
 }
 
-enum ConstantMode<'a> {
+/// How one compile resolves the constants of its rules: with or without live controls,
+/// and with the ids of the IRIs it has resolved already, so that an IRI that many rules
+/// name, such as `rdf:type`, is looked up in the vocabulary once per compile.
+pub(super) struct ConstantMode<'a> {
+    control: Control<'a>,
+    /// the ids of the IRIs resolved so far, charged to the term table's budget; an IRI
+    /// that does not fit is looked up again the next time instead
+    memo: FxHashMap<oxrdf::NamedNode, u64>,
+    memo_held: Option<Held>,
+}
+
+pub(super) enum Control<'a> {
     Uncontrolled,
     Controlled(&'a mut dyn FnMut() -> anyhow::Result<()>),
 }
 
+impl<'a> ConstantMode<'a> {
+    pub(super) fn new(control: Control<'a>) -> ConstantMode<'a> {
+        ConstantMode {
+            control,
+            memo: FxHashMap::default(),
+            memo_held: None,
+        }
+    }
+
+    pub(super) fn controlled(check: &'a mut dyn FnMut() -> anyhow::Result<()>) -> ConstantMode<'a> {
+        ConstantMode::new(Control::Controlled(check))
+    }
+
+    /// The live controls, when the compile has them.
+    pub(super) fn check(&mut self) -> Option<&mut (dyn FnMut() -> anyhow::Result<()> + 'a)> {
+        match &mut self.control {
+            Control::Uncontrolled => None,
+            Control::Controlled(check) => Some(&mut **check),
+        }
+    }
+}
+
 impl ConstantMode<'_> {
     fn poll(&mut self) -> Result<(), CompileError> {
-        if let Self::Controlled(check) = self {
+        if let Control::Controlled(check) = &mut self.control {
             check().map_err(CompileError::Control)?;
         }
         Ok(())
@@ -275,7 +324,7 @@ impl ConstantMode<'_> {
     }
 
     fn poll_anyhow(&mut self) -> anyhow::Result<()> {
-        if let Self::Controlled(check) = self {
+        if let Control::Controlled(check) = &mut self.control {
             check()?;
         }
         Ok(())
@@ -289,17 +338,38 @@ impl ConstantMode<'_> {
     }
 
     fn lookup_rule(&mut self, terms: &Terms, term: &Term) -> Result<u64, CompileFailure> {
-        match self {
-            Self::Uncontrolled => terms.id_for_rule(term).map_err(CompileFailure::Memory),
-            Self::Controlled(check) => {
-                terms
+        if let Term::NamedNode(iri) = term
+            && let Some(&id) = self.memo.get(iri)
+        {
+            if let Control::Controlled(check) = &mut self.control {
+                check().map_err(CompileFailure::Control)?;
+            }
+            return Ok(id);
+        }
+        let id =
+            match &mut self.control {
+                Control::Uncontrolled => terms.id_for_rule(term).map_err(CompileFailure::Memory)?,
+                Control::Controlled(check) => terms
                     .try_id_for_rule_controlled(term, check)
                     .map_err(|error| match BudgetFailure::from_anyhow(&error) {
                         Some(memory) => CompileFailure::Memory(memory),
                         None => CompileFailure::Control(error),
-                    })
+                    })?,
+            };
+        if let Term::NamedNode(iri) = term {
+            // an entry holds the IRI's bytes, its id and the map's slot
+            let bytes = iri
+                .as_str()
+                .len()
+                .saturating_add(size_of::<(oxrdf::NamedNode, u64)>() + 8);
+            let held = self
+                .memo_held
+                .get_or_insert_with(|| Held::new(&terms.budget()));
+            if held.try_grow(bytes).is_ok() {
+                self.memo.insert(iri.clone(), id);
             }
         }
+        Ok(id)
     }
 }
 

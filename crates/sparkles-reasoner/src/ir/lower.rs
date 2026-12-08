@@ -80,7 +80,7 @@ impl Lowered {
 
 /// The first origin of the builtins that no compiled Jena rule gave an origin, above any
 /// that a compiled program numbers.
-const ORIGIN_BASE: usize = 1 << 40;
+pub(crate) const ORIGIN_BASE: usize = 1 << 40;
 
 /// Why a program cannot be lowered yet.
 #[derive(Debug)]

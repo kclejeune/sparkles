@@ -17,7 +17,10 @@ two properties. An XSD datatype range now entails the ranges of the datatypes th
 contain it, and two integer ranges entail the least integer types that contain their
 intersection, which the W3C cases `WebOnt-I5.8-006`, `-008` and `-009` check. The rule
 parser now resolves the relation declarations of an included rule set, and a rule text may
-include `owl-rl` beside Jena rules.
+include `owl-rl` beside Jena rules. A query session compiles the Jena rules of the OWL 2
+RL program as the profile path does and only its rules with relations as a program, and a
+compile resolves each IRI of the rules once, so a cached `owl-rl` LUBM query counts about
+21% fewer instructions than before the relations.
 
 ### The W3C OWL 2 RL test cases
 

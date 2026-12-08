@@ -321,6 +321,44 @@ fn datatype_ranges_entail_their_supertypes_and_intersections() {
     }
 }
 
+/// Without a chain or a key, a session evaluates the Jena rules of the program with the
+/// datatype tables unfolded, and answers datatype ranges, and the types that ranges give
+/// to IRIs, as the materialization does.
+#[test]
+fn demand_without_chains_or_keys_answers_datatype_ranges() {
+    let ttl = "ex:byteP rdfs:range xsd:byte .
+         ex:meetP rdfs:range xsd:short , xsd:unsignedInt .
+         ex:zeroP rdfs:range xsd:nonNegativeInteger , xsd:nonPositiveInteger .
+         ex:nameP rdfs:range xsd:NCName .
+         ex:sub rdfs:subPropertyOf ex:byteP .
+         ex:x ex:sub ex:y . ex:x ex:nameP \"n\"^^xsd:NCName . ex:x ex:zeroP 0 .";
+    let s = store(ttl);
+    let r = QueryReasoner::new(Profile::OwlRl, &Extras::default(), Inputs::default()).unwrap();
+    let on_demand = QueryOptions {
+        reasoning: Some(r.provider()),
+        ..Default::default()
+    };
+    let materialized = store(ttl);
+    materialize(&materialized, &Profile::OwlRl, &ReasonOptions::default()).unwrap();
+    let in_graph = QueryOptions {
+        default_graph_extra: vec![INFERRED_GRAPH.into()],
+        ..Default::default()
+    };
+    for q in [
+        "SELECT ?p ?d { ?p rdfs:range ?d }",
+        "SELECT ?d { ex:sub rdfs:range ?d }",
+        "SELECT ?p { ?p rdfs:range xsd:unsignedShort }",
+        "SELECT ?t { ex:y a ?t }",
+        "SELECT ?x { ?x a xsd:decimal }",
+    ] {
+        let q = format!("{SPARQL_PREFIXES}{q}");
+        let got = rows(&query(s.snapshot(), &q, &on_demand).unwrap_or_else(|e| panic!("{q}: {e}")));
+        let want = rows(&query(materialized.snapshot(), &q, &in_graph).unwrap());
+        assert!(!want.is_empty(), "{q}");
+        assert_eq!(got, want, "{q}");
+    }
+}
+
 /// The bounds of the integer types of OWL 2 RL, `None` for none (XML Schema 1.1 Part 2,
 /// §3.4).
 fn bounds(local: &str) -> (Option<i128>, Option<i128>) {
