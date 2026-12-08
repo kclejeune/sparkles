@@ -35,9 +35,6 @@ flowchart LR
   * [General](#general)
   * [Server defaults](#server-defaults)
   * [GeoSPARQL](#geosparql)
-  * [Out of scope for v1](#out-of-scope-for-v1)
-* [Optimizations adopted from QLever](#optimizations-adopted-from-qlever)
-* [Further scan and filter optimizations](#further-scan-and-filter-optimizations)
 
 ## Feature gaps by engine
 
@@ -199,14 +196,4 @@ Oxigraph omits reasoning, SHACL, full-text and vector search, path search, CSV i
 | `infer --vocab geosparql` derives geometry types (`sf:Polygon`, `gml:Polygon`) from literal keywords | Lets `?g a sf:Polygon` match WKT and GML literals directly without parsing coordinates. |
 | Spatial indexes are opt-in (`geo.json`); `geof:` works unindexed and refines every index hit exactly | Guarantees identical answers with or without an index, unlike Jena's startup-wide index and envelope-only box hits. |
 
-### Out of scope for v1
-
-The original v1 exclusions are recorded in [AUDIT.md](AUDIT.md#5-explicit-non-goals-for-v1), and Sparkles now implements several of them. Remaining [known gaps](FEATURES.md#known-gaps) include JavaScript functions, a native Jena `OntModel` without `jena-ontapi` (the JVM binding bridges to `jena-ontapi` through `SparklesOnt.model`), Lucene index-file compatibility and Shiro as an authentication runtime. Demand derivation supports Jena backward and hybrid rules within [documented limits](reasoning/README.md#reasoning), and `sparkles config import fuseki` translates supported Shiro users and URL rules into Sparkles auth configuration.
-
-## Optimizations adopted from QLever
-
-[ARCHITECTURE.md](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays) explains the storage and execution mechanisms adopted from QLever, including tagged IDs, sorted vocabularies, permutation blocks, MVCC overlays, columnar execution and join planning.
-
-## Further scan and filter optimizations
-
-The [query optimization reference](internals/OPTIMIZATIONS.md) records operator fast paths, applicability rules, switches and implementation measurements. [ARCHITECTURE.md](ARCHITECTURE.md#query-execution-and-where-optimizations-live) places them in the query pipeline, and [BENCHMARKS.md](BENCHMARKS.md) owns the performance comparisons.
+For storage and execution internals adopted from QLever, see [ARCHITECTURE.md](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays) and the [query optimization reference](internals/OPTIMIZATIONS.md). For remaining capability gaps, see [known gaps](FEATURES.md#known-gaps).
