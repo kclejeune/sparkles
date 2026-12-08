@@ -47,7 +47,7 @@ Each item has a number that stays fixed for its lifetime. Specs, FEATURES and co
 comments refer to items by these numbers, so a number is never reused or changed. The
 numbers are not a ranking, and a new item takes the next free number whatever its tier.
 
-Implementation status is recorded in the [capability matrix](FEATURES.md#capability-status).
+Implementation status is recorded in the [capability matrix](CAPABILITIES.md#capability-status).
 Complete means the stated scope is available. Partially complete means a usable subset
 is available with remaining work named. In progress means implementation has started
 but is not available on the main branch. Planned means implementation has not started.
@@ -656,7 +656,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 
 ### Scope decisions for partially complete capabilities
 
-These decisions fix what completes four capabilities in the [capability matrix](FEATURES.md#capability-status).
+These decisions fix what completes four capabilities in the [capability matrix](CAPABILITIES.md#capability-status).
 
 * Formatting, linting and command-line tools are complete. Item 55 is a follow-up
   outside that capability.

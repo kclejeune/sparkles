@@ -102,8 +102,9 @@ Sparkles is built around five engineering goals:
   [libraries and bindings](docs/integrations/README.md#libraries-and-bindings) and the
   [operations guide](docs/operations/README.md).
 
-See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability matrix and
-[known gaps](docs/FEATURES.md#known-gaps), including compatibility differences from Jena.
+See [docs/FEATURES.md](docs/FEATURES.md) for the feature overview and
+[docs/CAPABILITIES.md](docs/CAPABILITIES.md) for the complete capability matrix and
+[known gaps](docs/CAPABILITIES.md#known-gaps), including compatibility differences from Jena.
 
 ## Performance
 
@@ -245,7 +246,8 @@ are not published to package registries.
 | Document | Contents |
 |---|---|
 | [Getting started and operations](docs/GETTING-STARTED.md) | Installation, compatibility checks, securing a server, and planning backups. |
-| [Features](docs/FEATURES.md) | Capability matrix, category guides, and known gaps. |
+| [Features](docs/FEATURES.md) | Feature overview and links to category guides. |
+| [Capability matrix](docs/CAPABILITIES.md) | Delivery status, compatibility boundaries, and known gaps. |
 | [Benchmarks](docs/benchmarks/README.md) | Methodology, published results, charts, raw run catalogs, and measured losses. |
 | [Comparison](docs/COMPARISON.md) | Feature gaps and design tradeoffs against Jena, QLever, Fluree, and Oxigraph. |
 | [Architecture](docs/ARCHITECTURE.md) | Crate boundaries, storage layout, execution engine, and design decisions. |
@@ -292,7 +294,7 @@ and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full dependency licen
 
 ## Status and license
 
-Sparkles has no release. The [feature matrix](docs/FEATURES.md#capability-status)
+Sparkles has no release. The [capability matrix](docs/CAPABILITIES.md#capability-status)
 records the current status and remaining scope of each capability, and the
 [roadmap](docs/ROADMAP.md) tracks the remaining correctness, performance, recovery, and
 packaging work.

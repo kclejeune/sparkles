@@ -4,7 +4,7 @@ description: Compressed columnar permutation indexes, MVCC write-ahead log and g
 
 # Storage and history
 
-Sparkles stores RDF quads in sorted, compressed permutation files paired with an MVCC write-ahead log, durable group commit, online compaction, and dataset storage quotas. The [capability matrix](../FEATURES.md#capability-status) records delivery status, and [ARCHITECTURE.md](../ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays) details the internal design.
+Sparkles stores RDF quads in sorted, compressed permutation files paired with an MVCC write-ahead log, durable group commit, online compaction, and dataset storage quotas. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status, and [ARCHITECTURE.md](../ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays) details the internal design.
 
 Writes enter through transactional WAL commits or bulk generation builds, compact online into immutable permutation files, and feed the change log and WAL anchors that power [versioning, snapshots, and branches](versioning.md).
 

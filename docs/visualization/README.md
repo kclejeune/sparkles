@@ -4,7 +4,7 @@ description: Overview of the embedded Sparkles SvelteKit browser workbench at /u
 
 # Visualization and editing capabilities
 
-Sparkles embeds a SvelteKit browser workbench at `/ui/` that pairs ontology and vocabulary authoring with live OWL 2 classification, SHACL 1.2 validation, inference explanations, SPARQL querying, graph exploration, and Git-style branching. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area, and the [ontology curation walkthrough](../GETTING-STARTED.md#browse-and-curate-an-ontology) steps through loading an ontology, branching, running DL Query, and merging.
+Sparkles embeds a SvelteKit browser workbench at `/ui/` that pairs ontology and vocabulary authoring with live OWL 2 classification, SHACL 1.2 validation, inference explanations, SPARQL querying, graph exploration, and Git-style branching. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status for each area, and the [ontology curation walkthrough](../GETTING-STARTED.md#browse-and-curate-an-ontology) steps through loading an ontology, branching, running DL Query, and merging.
 
 | Guide | Focus |
 |---|---|

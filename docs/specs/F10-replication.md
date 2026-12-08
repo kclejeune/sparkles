@@ -3576,7 +3576,7 @@ questions 3, 13 and 4, which the Outcome above left at their designed defaults.
   dataset and the label has the stored form `b<hex>` (`Labels::get`); every other label
   is local to the request, so a second patch from another dataset or from Jena cannot
   delete or extend a blank node that its first patch created.
-  [FEATURES](../FEATURES.md#known-gaps) lists both, and "no patch logs". The `id`
+  [FEATURES](../CAPABILITIES.md#known-gaps) lists both, and "no patch logs". The `id`
   header is read and ignored, so no record ties a commit to the patch that made it.
 * **One commit per transaction.** `POST /{ds}/patch?transactions=each` (and
   `sparkles patch --each`, `Dataset::apply_patch_with` with

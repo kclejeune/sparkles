@@ -4,7 +4,7 @@ description: SPARQL 1.0–1.2 queries and updates, Jena ARQ extensions, federate
 
 # Querying
 
-Sparkles evaluates SPARQL 1.0, 1.1, and 1.2 queries and updates over compressed quad indexes alongside Apache Jena ARQ extensions, federated `SERVICE` clauses, automatic streaming execution with disk spill, incremental views, and formatting and linting tools. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
+Sparkles evaluates SPARQL 1.0, 1.1, and 1.2 queries and updates over compressed quad indexes alongside Apache Jena ARQ extensions, federated `SERVICE` clauses, automatic streaming execution with disk spill, incremental views, and formatting and linting tools. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status for each area.
 
 | Guide | Scope |
 |---|---|

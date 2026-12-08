@@ -13,7 +13,7 @@ The embedded Jena engine and typed administration surfaces, including branch rel
 ## User guides
 
 [Usage: JVM](../../USAGE.md#jvm-apache-jena) ·
-[Features](../../FEATURES.md#known-gaps) · [Development](../../DEVELOPMENT.md#jvm-bindings)
+[Features](../../CAPABILITIES.md#known-gaps) · [Development](../../DEVELOPMENT.md#jvm-bindings)
 
 The [roadmap](../../ROADMAP.md#completion-paths-for-partially-complete-specs)
 tracks remaining work. The delivery record preserves the detailed phase history.

@@ -1420,7 +1420,7 @@ and of SHACL-SPARQL constraints whose queries are not anchored at the focus node
   SHACL-SPARQL constraint or component whose query `crate::localize::reads` cannot
   anchor is planned as `Plan::Global(Fallback::Sparql)`; `localize.rs` refuses patterns
   not connected to `$this`, subqueries, `GRAPH`, `SERVICE`, `VALUES` and `MINUS`.
-  [FEATURES](../FEATURES.md#known-gaps) lists both under shapes. The Phase 3 Outcome
+  [FEATURES](../CAPABILITIES.md#known-gaps) lists both under shapes. The Phase 3 Outcome
   shows the cost of a full fallback: validating the benchmark's SHACL-SPARQL shape alone
   in full took about 0.8 s at 1.05M triples, which every write paid while that shape fell
   under F4, against 16 to 19 ms once it was localized.

@@ -4,7 +4,7 @@ description: Document ingestion for Markdown, HTML, PDF and Office files, Leiden
 
 # Document ingestion, GraphRAG, and evidence
 
-Sparkles converts documents into span-verified RDF facts and claim proposals, builds hierarchical Leiden GraphRAG community reports for global and local Ask, and provides versioned evidence, valid-time, entity-representation, and durable-job primitives. See the [AI and agents guide](README.md) for MCP, Ask, and agent memory, and the [capability matrix](../FEATURES.md#capability-status) for delivery status.
+Sparkles converts documents into span-verified RDF facts and claim proposals, builds hierarchical Leiden GraphRAG community reports for global and local Ask, and provides versioned evidence, valid-time, entity-representation, and durable-job primitives. See the [AI and agents guide](README.md) for MCP, Ask, and agent memory, and the [capability matrix](../CAPABILITIES.md#capability-status) for delivery status.
 
 ## Document ingestion
 

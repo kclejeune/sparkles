@@ -70,6 +70,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     pages: [
       page("getting-started", "Quickstart", "GETTING-STARTED.md"),
       page("features", "Features", "FEATURES.md"),
+      page("capabilities", "Capability Matrix", "CAPABILITIES.md"),
       page("comparison", "Comparison", "COMPARISON.md"),
     ],
   },

@@ -13,15 +13,25 @@ flowchart LR
     query --> explore["4. Explore · Web UI, MCP and Bindings"]
 ```
 
-## Choose your starting path
+## On this page
 
-| Audience and workflow | Focus | Start here |
+| Section | What it covers |
+|---|---|
+| [Install and try Sparkles](#install-and-try-sparkles) | Build the server and CLI from source, launch with Docker, Nix or Kubernetes, or locate the Rust, Python, JVM and Node.js bindings. |
+| [Quickstart](#quickstart) | Load a Turtle dataset, run an in-process SPARQL query, start the HTTP server and commit an update. |
+| [Browse and curate an ontology](#browse-and-curate-an-ontology) | Load an OWL 2 ontology or SKOS vocabulary, open a session branch, run DL Query and merge changes in `/ui/`. |
+| [Evaluate compatibility](#evaluate-compatibility) | Check capability maturity, engine differences and measured benchmark tradeoffs before migrating a workload. |
+| [Secure a server](#secure-a-server) and [Protect and recover data](#protect-and-recover-data) | Configure authentication, TLS, query budgets, encrypted backups, integrity checks and format upgrades. |
+
+## Deep-dive guides by track
+
+| Track | Focus | Guide |
 |---|---|---|
-| Ontologists, taxonomists, and curators | Edit OWL 2 ontologies, SKOS vocabularies, and SHACL shapes in `/ui/` with live classification, DL Query, branches, and explanations. | [Browse and curate an ontology](#browse-and-curate-an-ontology) |
-| AI and agent engineers | Wire scoped MCP tool profiles, cited agent memory, Leiden GraphRAG community reports, verified `ask`, and scratch-branch handoffs. | [AI and agents](ai/README.md) |
-| Semantic Web and enterprise RDF engineers | Run SPARQL 1.0–1.2, Fuseki endpoints, Apache Jena `DatasetGraph`, disk-spilling execution, and incremental RDFS or OWL reasoning. | [Quickstart](#quickstart) and [Querying](querying/README.md) |
-| Data, ML, search, and geospatial developers | Combine weighted path search, graph algorithms, BM25 full-text, quantized HNSW vectors, reciprocal rank fusion, and GeoSPARQL 1.1. | [Search and graph analysis](search/README.md) |
-| Platform and compliance engineers | Use immutable commits, `AS OF` time travel, Git-style branches, SSE change feeds, incremental views, access grants, and encrypted backups. | [Storage and history](storage/README.md#versioning-and-history) |
+| Ontology workbench | Edit OWL 2 ontologies, SKOS vocabularies and SHACL shapes in `/ui/` with live classification, DL Query, branches and explanations. | [Ontology workbench](visualization/ontology-workbench.md) |
+| AI agents and GraphRAG | Wire scoped MCP tool profiles, cited agent memory, Leiden GraphRAG community reports, verified `ask` and scratch-branch handoffs. | [AI and agents](ai/README.md) |
+| SPARQL and reasoning | Run SPARQL 1.0–1.2, Fuseki endpoints, Apache Jena `DatasetGraph`, disk-spilling execution and incremental RDFS or OWL reasoning. | [Querying](querying/README.md) and [Reasoning](reasoning/README.md) |
+| Search and spatial | Combine BM25 full-text search, quantized HNSW vectors, reciprocal rank fusion, weighted paths, graph algorithms and GeoSPARQL 1.1. | [Search and graph analysis](search/README.md) |
+| Versioning and branches | Use immutable commits, `AS OF` time travel, Git-style branches, SSE change feeds, diffs and Git exports. | [Versioning and branches](storage/versioning.md) |
 
 ## Install and try Sparkles
 
@@ -151,7 +161,7 @@ Check feature scope, engine differences and measured tradeoffs before migrating 
 
 | Reference | Scope covered |
 |---|---|
-| [Capability status](FEATURES.md#capability-status) | Separates shipped capabilities from partial and planned work, linking each category's known gaps. |
+| [Capability status](CAPABILITIES.md#capability-status) | Separates shipped capabilities from partial and planned work, linking each category's known gaps. |
 | [Sparkles compared](COMPARISON.md) | Details feature differences and intentional divergences against Apache Jena/Fuseki, QLever, Fluree and Oxigraph. |
 | [Benchmark summary](BENCHMARKS.md) | Reports measured query, load, write and memory performance alongside [measured losses](BENCHMARKS.md#known-tradeoffs) and scale limits. |
 

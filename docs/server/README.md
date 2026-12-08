@@ -4,7 +4,7 @@ description: Fuseki's HTTP protocols and admin API, GraphQL, stored queries, the
 
 # Server and security
 
-Sparkles serves Apache Jena Fuseki's HTTP protocols and administration API alongside read-only GraphQL, versioned stored queries, a DCAT 3 resource catalog, linked-data publishing, and layered access control over datasets, graphs, and triples. The [capability matrix](../FEATURES.md#capability-status) records delivery status.
+Sparkles serves Apache Jena Fuseki's HTTP protocols and administration API alongside read-only GraphQL, versioned stored queries, a DCAT 3 resource catalog, linked-data publishing, and layered access control over datasets, graphs, and triples. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status.
 
 ```mermaid
 flowchart LR

@@ -4,7 +4,7 @@ description: Numbered commits, point-in-time AS OF queries, retention and named 
 
 # Versioning and history
 
-Every committed write in Sparkles advances a gap-free commit sequence, keeping historical states, diffs, change feeds, zero-copy branches, and Git exports accessible. See the [storage guide](README.md) for columnar indexes, WAL durability, compaction, and quotas, and the [capability matrix](../FEATURES.md#capability-status) for delivery status.
+Every committed write in Sparkles advances a gap-free commit sequence, keeping historical states, diffs, change feeds, zero-copy branches, and Git exports accessible. See the [storage guide](README.md) for columnar indexes, WAL durability, compaction, and quotas, and the [capability matrix](../CAPABILITIES.md#capability-status) for delivery status.
 
 ## Commits
 

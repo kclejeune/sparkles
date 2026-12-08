@@ -4,7 +4,7 @@ description: Embedding Sparkles in Rust, Python, JVM and Node.js applications, t
 
 # Libraries and integrations
 
-Sparkles embeds directly inside Rust, Python, JVM (Apache Jena), and Node.js applications without a separate server, alongside native Rust (`sparkles-client`) and TypeScript (`@sparkles-rdf/client`) HTTP clients for remote endpoints. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area, and [ARCHITECTURE.md](../ARCHITECTURE.md#library-boundaries-and-entry-points) outlines the crate boundaries.
+Sparkles embeds directly inside Rust, Python, JVM (Apache Jena), and Node.js applications without a separate server, alongside native Rust (`sparkles-client`) and TypeScript (`@sparkles-rdf/client`) HTTP clients for remote endpoints. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status for each area, and [ARCHITECTURE.md](../ARCHITECTURE.md#library-boundaries-and-entry-points) outlines the crate boundaries.
 
 ```mermaid
 flowchart TD

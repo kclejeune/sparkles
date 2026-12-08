@@ -4,7 +4,7 @@ description: BM25 full-text search, HNSW vector search, hybrid ranking, ontology
 
 # Search and graph analysis
 
-Sparkles runs BM25 full-text search, HNSW vector search, hybrid reciprocal rank fusion, typo-tolerant ontology entity search, weighted path search, graph algorithms, and GeoSPARQL 1.1 queries inside SPARQL or dedicated HTTP endpoints. Every search and algorithm respects MVCC snapshots and caller access grants. The [capability matrix](../FEATURES.md#capability-status) records delivery status.
+Sparkles runs BM25 full-text search, HNSW vector search, hybrid reciprocal rank fusion, typo-tolerant ontology entity search, weighted path search, graph algorithms, and GeoSPARQL 1.1 queries inside SPARQL or dedicated HTTP endpoints. Every search and algorithm respects MVCC snapshots and caller access grants. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status.
 
 Specialized indexes and in-memory projections read from the same MVCC snapshot as the quad store and fuse back into SPARQL execution or dedicated HTTP responses under caller access controls.
 

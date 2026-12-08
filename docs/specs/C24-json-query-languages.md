@@ -38,7 +38,7 @@ and access control ([C12](C12-graph-access-control.md),
 
 ### 1.1 What the gap is
 
-[FEATURES.md](../FEATURES.md#known-gaps) lists "no JSON query language" under query
+[FEATURES.md](../CAPABILITIES.md#known-gaps) lists "no JSON query language" under query
 languages, and [COMPARISON.md](../COMPARISON.md#vs-fluree) explains it against Fluree:
 Fluree offers "a JSON-LD query and transaction language" besides SPARQL, while in
 Sparkles "JSON-LD is an RDF format". Sparkles takes queries as SPARQL text, Cypher text
