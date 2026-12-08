@@ -649,7 +649,8 @@ impl SameAsPlan {
             return Ok(None);
         }
         // Only activate when every builtin in the program is compatible with canonical
-        // IRI/BNode equivalence (no lexical/bnode-inspection builtins).
+        // IRI/BNode equivalence (no lexical/bnode-inspection builtins). `canonicalValue`
+        // reads literals alone, which a class never holds while compression is on.
         for r in rules {
             for b in &r.builtins {
                 if !matches!(
@@ -662,6 +663,7 @@ impl SameAsPlan {
                         | BuiltinKind::NotDType
                         | BuiltinKind::ListMember
                         | BuiltinKind::ListForAll
+                        | BuiltinKind::CanonicalValue
                 ) {
                     return Ok(None);
                 }

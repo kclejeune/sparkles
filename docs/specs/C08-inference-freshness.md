@@ -292,7 +292,7 @@ sparkles infer --loc DB --profile owl-rl --check    # materialize, then check
 | `disjoint-classes` | `cax-dw` | inconsistency | `c1 owl:disjointWith c2` in either direction, with `T(x,c1)` and `T(x,c2)`. Reported once per `x` and unordered `{c1,c2}`. | `classes: [c1, c2]` |
 | `all-disjoint-classes` | `cax-adc` | inconsistency | `d a owl:AllDisjointClasses ; owl:members/rdf:rest*/rdf:first c1, c2`, with `c1 ≠ c2`, `T(x,c1)` and `T(x,c2)` | `axiom: d`, `classes` |
 | `same-different` | `eq-diff1` (+`eq-ref`, `eq-sym`, `eq-trans`) | inconsistency | `x owl:differentFrom y` and `S(x, y)`. This includes `x owl:differentFrom x`. | `other: y` |
-| `functional-literal-conflict` | `prp-fp` + `dt-diff` + `eq-diff1` | inconsistency | `p a owl:FunctionalProperty`, `x p v1` and `x p v2`, where both values are literals and `v1 != v2` under SPARQL value comparison. Reported once per unordered pair. | `property: p`, `values: [v1, v2]` |
+| `functional-literal-conflict` | `prp-fp` + `dt-diff` + `eq-diff1` | inconsistency | `p a owl:FunctionalProperty`, `x p v1` and `x p v2`, where both values are literals whose data values differ under the OWL 2 datatype map (roadmap item 518). Reported once per unordered pair. | `property: p`, `values: [v1, v2]` |
 | `thing-empty` | OWL semantics (the domain is non-empty) | inconsistency | `owl:Thing rdfs:subClassOf owl:Nothing`, or `owl:Thing owl:equivalentClass owl:Nothing` in either direction | `axiom` |
 | `unsatisfiable-class` | lint | **warning** | `c rdfs:subClassOf+ owl:Nothing`, `c ≠ owl:Nothing`, and `c` has no members. A class with members is reported by `nothing-member`. | `path` |
 
@@ -311,10 +311,10 @@ graph contains.
 Two details of the functional-property check:
 
 - **Literal value comparison.** `30` and `"30"^^xsd:decimal` are the same value and give
-  no finding. `30` and `31` are different values and give a finding. An incomparable
-  pair, such as `"1"^^xsd:integer` and `"1"`, raises a SPARQL type error and is not
-  reported. Such a pair is inconsistent, but reporting it would need datatype reasoning.
-  Staying silent keeps the check sound.
+  no finding. `30` and `31` are different values and give a finding. Phase 1 compared
+  values with SPARQL and left out pairs such as `"1"^^xsd:integer` and `"1"`, which raise
+  a type error. Roadmap item 518 compares data values under the OWL 2 datatype map
+  instead, which reports such a pair, since the value spaces are disjoint.
 - **IRI values.** Two IRI values of a functional property only entail `owl:sameAs`.
   They are reported only by `same-different`, when they are also `owl:differentFrom`.
 

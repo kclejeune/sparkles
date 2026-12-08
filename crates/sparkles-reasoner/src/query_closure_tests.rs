@@ -447,6 +447,157 @@ fn eq_trans_engages_in_the_equality_stage() {
     assert!(s.full.pairs > 0, "{s:?}");
 }
 
+/// The equality stage closes `owl:sameAs` as an equivalence (item 521): the copies of
+/// `eq-sym` and `eq-trans` under the free adornment share one union-find operator, which
+/// closes each class in one pass, symmetric pairs included, where `eq-sym` was a join.
+#[test]
+fn eq_sym_and_eq_trans_close_as_one_equivalence() {
+    // a chain asserted in one direction, a cycle, two classes joined late and a
+    // singleton, each asked from a member and by the free key
+    let mut ttl: String = (0..30)
+        .map(|i| format!("ex:s{i} owl:sameAs ex:s{} .\n", i + 1))
+        .collect();
+    ttl += "ex:c0 owl:sameAs ex:c1 . ex:c1 owl:sameAs ex:c2 . ex:c2 owl:sameAs ex:c0 .\n";
+    ttl += "ex:d0 owl:sameAs ex:d1 . ex:e0 owl:sameAs ex:e1 . ex:e1 owl:sameAs ex:d1 .\n";
+    ttl += "ex:s0 a ex:C . ex:s30 ex:knows ex:t . ex:c2 ex:name \"c\" . ex:lone a ex:C .\n";
+    for demands in [
+        vec![demand("ex:s0", "owl:sameAs", "?")],
+        vec![demand("?", "owl:sameAs", "ex:s15")],
+        vec![demand("?", "owl:sameAs", "?")],
+        vec![demand("?", "rdf:type", "ex:C"), demand("ex:c0", "?", "?")],
+        vec![
+            demand("ex:e0", "owl:sameAs", "ex:d0"),
+            demand("ex:s30", "ex:knows", "?"),
+        ],
+    ] {
+        let (s, with) = compare(&ttl, &Profile::OwlRl, &demands);
+        assert!(s.equivalence.pairs > 0, "{demands:?}: {s:?}");
+        // the union-find closes the classes in its first step
+        assert!(s.equivalence.steps <= 2, "{demands:?}: {s:?}");
+        let (facts, _, _) = returned(&with);
+        let has = |t: &str| facts.contains(t);
+        let same = |a: &str, b: &str| {
+            format!(
+                "<http://ex.org/{a}> <http://www.w3.org/2002/07/owl#sameAs> <http://ex.org/{b}>"
+            )
+        };
+        // symmetric and transitive pairs, from either end of the chain
+        assert!(
+            has(&same("s30", "s0")) && has(&same("s0", "s30")),
+            "{demands:?}"
+        );
+        assert!(
+            has(&same("s7", "s22")) && has(&same("s22", "s7")),
+            "{demands:?}"
+        );
+        assert!(
+            has(&same("c1", "c0")) && has(&same("d0", "e0")),
+            "{demands:?}"
+        );
+        assert!(
+            !has(&same("s0", "s0")) && !has(&same("s0", "c0")),
+            "{demands:?}"
+        );
+    }
+}
+
+/// Operators on and off derive the same equality on random `owl:sameAs` graphs, whose
+/// classes the union-find closes in one pass. A class of two needs no operator, since
+/// `prp-symp` over `owl:sameAs`, a symmetric property, joins its reverse edge first.
+#[test]
+fn random_equality_graphs_close_as_the_joins_do() {
+    let mut r = Rng(0x5eed_0521);
+    let mut engaged = 0;
+    for _ in 0..12 {
+        let n = 4 + r.below(40);
+        let mut ttl = String::new();
+        for _ in 0..r.below(2 * n) + 1 {
+            ttl += &format!("ex:i{} owl:sameAs ex:i{} .\n", r.below(n), r.below(n));
+        }
+        ttl += &format!(
+            "ex:i{} a ex:C . ex:i{} ex:p ex:i{} .\n",
+            r.below(n),
+            r.below(n),
+            r.below(n)
+        );
+        let i = format!("ex:i{}", r.below(n));
+        let (s, _) = compare(
+            &ttl,
+            &Profile::OwlRl,
+            &[
+                demand(&i, "owl:sameAs", "?"),
+                demand("?", "rdf:type", "ex:C"),
+                demand("?", "ex:p", "?"),
+            ],
+        );
+        engaged += usize::from(s.equivalence.pairs > 0);
+    }
+    assert!(engaged > 0);
+}
+
+/// A chain of `owl:sameAs` closes in the steps of its equivalence operator, whose work
+/// grows with the class and not with the length of the chain times its walks: every
+/// demand of the session after the first reads the closed classes. The chain is short
+/// enough for the joins of the session without operators to stay under the limit of
+/// derived facts, which a chain of 400 passes.
+#[test]
+fn long_same_as_chains_close_in_one_pass() {
+    let ttl: String = (0..80)
+        .map(|i| format!("ex:s{i} owl:sameAs ex:s{} .\n", i + 1))
+        .collect::<String>()
+        + "ex:s0 a ex:C .\n";
+    let (s, with) = compare_calls(
+        &ttl,
+        &Profile::OwlRl,
+        &[
+            &[demand("ex:s40", "owl:sameAs", "?")],
+            &[demand("?", "rdf:type", "ex:C")],
+        ],
+    );
+    assert!(s.equivalence.steps <= 2, "{s:?}");
+    // every ordered pair of the class but the 80 edges and the reversed edges that
+    // `prp-symp` joins before the operator's first step
+    assert!(s.equivalence.pairs >= 81 * 80 - 160, "{s:?}");
+    let (facts, _, _) = returned(&with);
+    assert!(facts.contains(
+        "<http://ex.org/s80> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/C>"
+    ));
+}
+
+/// Keys, inverse functional properties and `owl:hasValue` compare literal values at
+/// query time as in a materialization (item 518).
+#[test]
+fn literal_values_join_under_demand() {
+    let ttl = r#"ex:K owl:hasKey ( ex:id ) .
+        ex:a a ex:K ; ex:id "01"^^xsd:integer .
+        ex:b a ex:K ; ex:id 1.0 .
+        ex:c a ex:K ; ex:id 2 .
+        ex:ssn a owl:InverseFunctionalProperty .
+        ex:d ex:ssn "007"^^xsd:int . ex:e ex:ssn 7 .
+        ex:R owl:hasValue 1 ; owl:onProperty ex:v . ex:u ex:v "+1"^^xsd:long ."#;
+    let (_, with) = compare(
+        ttl,
+        &Profile::OwlRl,
+        &[
+            demand("ex:a", "owl:sameAs", "?"),
+            demand("?", "owl:sameAs", "ex:e"),
+            demand("?", "rdf:type", "ex:R"),
+        ],
+    );
+    let (facts, _, _) = returned(&with);
+    for want in [
+        "<http://ex.org/a> <http://www.w3.org/2002/07/owl#sameAs> <http://ex.org/b>",
+        "<http://ex.org/d> <http://www.w3.org/2002/07/owl#sameAs> <http://ex.org/e>",
+        "<http://ex.org/u> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/R>",
+    ] {
+        assert!(facts.contains(want), "{want}\n{facts:#?}");
+    }
+    assert!(
+        !facts
+            .contains("<http://ex.org/a> <http://www.w3.org/2002/07/owl#sameAs> <http://ex.org/c>")
+    );
+}
+
 /// A session derives demands one after the other, so that later runs start from facts
 /// closed for the earlier ones: a bound key first and the free key later, and new values
 /// asked for under a key the session already holds.

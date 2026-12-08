@@ -726,6 +726,17 @@ impl Unfold<'_> {
                 .and_then(|i| i.builtins.get(j))
                 .map_or("builtin", String::as_str);
             let fail = match bi.kind {
+                // `canonicalValue` binds its output to a literal alone, so an instance
+                // whose output is an IRI is blocked whatever its missing input would be
+                BuiltinKind::CanonicalValue
+                    if args
+                        .get(1)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|k| terms.kind(k) == crate::terms::Kind::Iri) =>
+                {
+                    Some(None)
+                }
                 BuiltinKind::NoValue => {
                     // a variable no atom bound is a placeholder, which the test cannot read
                     let unbound = bi

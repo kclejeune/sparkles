@@ -147,6 +147,18 @@ pub const CHECKS: &[Check] = &[
         query: include_str!("../diagnostics/functional-literal-conflict.rq"),
     },
     Check {
+        id: "max-cardinality-literal-conflict",
+        rules: &["cls-maxc2", "cls-maxqc4", "dt-diff", "eq-diff1"],
+        severity: Severity::Inconsistency,
+        query: include_str!("../diagnostics/max-cardinality-literal-conflict.rq"),
+    },
+    Check {
+        id: "same-as-literal-conflict",
+        rules: &["dt-diff", "eq-diff1", "eq-sym", "eq-trans"],
+        severity: Severity::Inconsistency,
+        query: include_str!("../diagnostics/same-as-literal-conflict.rq"),
+    },
+    Check {
         id: "irreflexive-property",
         rules: &["prp-irp"],
         severity: Severity::Inconsistency,
@@ -1836,6 +1848,10 @@ impl Run<'_> {
             "functional-literal-conflict" => {
                 format!("{} {} {}", t("x")?, t("p")?, pair("v1", "v2")?)
             }
+            "max-cardinality-literal-conflict" => {
+                format!("{} {} {}", t("r")?, t("x")?, pair("v1", "v2")?)
+            }
+            "same-as-literal-conflict" => format!("{} {}", t("x")?, pair("v1", "v2")?),
             "thing-empty" => format!("{} {} {}", t("s")?, t("p")?, t("o")?),
             "unsatisfiable-class" => t("c")?,
             "complement-classes" => format!("{} {}", t("x")?, pair("c1", "c2")?),
@@ -1966,6 +1982,9 @@ impl Run<'_> {
                 else {
                     return Ok(None);
                 };
+                if !different_values(&v1, &v2) {
+                    return Ok(None);
+                }
                 let v = sorted(v1, v2);
                 let msg = format!(
                     "{} has two different values for the functional property {}: {} and {}",
@@ -1982,6 +2001,50 @@ impl Run<'_> {
                     ],
                     msg,
                 )
+            }
+            "max-cardinality-literal-conflict" => {
+                let (Some(r), Some(x), Some(p), Some(v1), Some(v2)) =
+                    (get("r"), get("x"), get("p"), get("v1"), get("v2"))
+                else {
+                    return Ok(None);
+                };
+                if !different_values(&v1, &v2) {
+                    return Ok(None);
+                }
+                let v = sorted(v1, v2);
+                let msg = format!(
+                    "{} has two different values for {}, but its type {} allows one: {} and {}",
+                    n(&x),
+                    n(&p),
+                    n(&r),
+                    n(&v[0]),
+                    n(&v[1])
+                );
+                (
+                    x,
+                    vec![
+                        ("restriction", Evidence::One(r)),
+                        ("property", Evidence::One(p)),
+                        ("values", Evidence::Many(v)),
+                    ],
+                    msg,
+                )
+            }
+            "same-as-literal-conflict" => {
+                let (Some(x), Some(v1), Some(v2)) = (get("x"), get("v1"), get("v2")) else {
+                    return Ok(None);
+                };
+                if !different_values(&v1, &v2) {
+                    return Ok(None);
+                }
+                let v = sorted(v1, v2);
+                let msg = format!(
+                    "{} is the same as {} and {} (owl:sameAs), which are different values",
+                    n(&x),
+                    n(&v[0]),
+                    n(&v[1])
+                );
+                (x, vec![("values", Evidence::Many(v))], msg)
             }
             "thing-empty" => {
                 let (Some(Term::NamedNode(s)), Some(Term::NamedNode(p)), Some(o)) =
@@ -2334,7 +2397,14 @@ impl Names {
     }
 }
 
-const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+/// Whether two terms are literals whose data values differ (OWL 2 RL `dt-diff`), as the
+/// OWL 2 datatype map decides it (see [`crate::datavalue::same_value`]).
+fn different_values(a: &Term, b: &Term) -> bool {
+    matches!((a, b), (Term::Literal(a), Term::Literal(b))
+        if crate::datavalue::same_value(a, b) == Some(false))
+}
+
+pub(crate) const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 const RDF_PLAIN_LITERAL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#PlainLiteral";
 
@@ -2358,7 +2428,7 @@ fn integer_bounds(local: &str) -> Option<(Option<i128>, Option<i128>)> {
     })
 }
 
-const STRING_TYPES: &[&str] = &[
+pub(crate) const STRING_TYPES: &[&str] = &[
     "string",
     "normalizedString",
     "token",
@@ -2371,7 +2441,7 @@ const STRING_TYPES: &[&str] = &[
 /// An exact number of the xsd:decimal value space, read from a lexical form: its sign,
 /// the digits of its integer part without leading zeros (empty for zero), and whether
 /// its fractional part is nonzero. Zero is never negative.
-struct Exact<'a> {
+pub(crate) struct Exact<'a> {
     neg: bool,
     int: &'a str,
     frac: bool,
@@ -2381,7 +2451,7 @@ impl Exact<'_> {
     /// The XSD 1.1 lexical space of xsd:decimal, `(\+|-)?([0-9]+(\.[0-9]*)?|\.[0-9]+)`, or
     /// with `integer` that of xsd:integer, `[\-+]?[0-9]+`. Any number of digits is read
     /// exactly.
-    fn parse(lex: &str, integer: bool) -> Option<Exact<'_>> {
+    pub(crate) fn parse(lex: &str, integer: bool) -> Option<Exact<'_>> {
         let (neg, body) = match lex.as_bytes().first() {
             Some(b'-') => (true, &lex[1..]),
             Some(b'+') => (false, &lex[1..]),
@@ -2423,7 +2493,7 @@ impl Exact<'_> {
     }
 
     /// Whether the number is an integer within the bounds of an xsd:integer type.
-    fn in_integer_type(&self, local: &str) -> bool {
+    pub(crate) fn in_integer_type(&self, local: &str) -> bool {
         let Some((lo, hi)) = integer_bounds(local) else {
             return false;
         };
@@ -2453,7 +2523,7 @@ fn name_char(c: char) -> bool {
 /// Whether a string lies in the value space of a string type: xsd:string or one derived
 /// from it by facets. The lexical form is used as it is, without the XML whitespace
 /// processing, since RDF maps lexical forms directly.
-fn string_in(v: &str, local: &str) -> bool {
+pub(crate) fn string_in(v: &str, local: &str) -> bool {
     let normalized = !v.contains(['\r', '\n', '\t']);
     let token = normalized && !v.starts_with(' ') && !v.ends_with(' ') && !v.contains("  ");
     match local {
@@ -2481,7 +2551,7 @@ fn string_in(v: &str, local: &str) -> bool {
 }
 
 /// Whether an xsd:dateTime lexical form ends with a timezone, `Z` or `±hh:mm`.
-fn has_timezone(lex: &str) -> bool {
+pub(crate) fn has_timezone(lex: &str) -> bool {
     let b = lex.as_bytes();
     lex.ends_with('Z')
         || (b.len() > 6 && matches!(b[b.len() - 6], b'+' | b'-') && b[b.len() - 3] == b':')
@@ -2489,7 +2559,7 @@ fn has_timezone(lex: &str) -> bool {
 
 /// Whether a literal of `local` (an XSD local name) is well typed, for the datatypes of
 /// the last row of the check's table, or `None` for the others.
-fn well_typed_other(lex: &str, local: &str) -> Option<bool> {
+pub(crate) fn well_typed_other(lex: &str, local: &str) -> Option<bool> {
     let lex_t = lex.trim();
     Some(match local {
         "boolean" => matches!(lex_t, "true" | "false" | "1" | "0"),

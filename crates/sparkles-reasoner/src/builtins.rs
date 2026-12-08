@@ -47,6 +47,10 @@ pub(crate) enum BuiltinKind {
     GeoSfType,
     /// Sparkles: the GML type (`gml:Polygon`, …) of a `geo:gmlLiteral`'s root element
     GeoGmlType,
+    /// Sparkles (item 518): `canonicalValue(?l, ?c)` binds `?c` to the canonical literal of
+    /// the OWL 2 data value of literal `?l` when that is another term, which is `dt-eq`
+    /// with `eq-rep-o` for one value: see [`crate::datavalue::canonical`]
+    CanonicalValue,
     /// Item 839: `(?h, key, c1 … cn)` binds or checks the columns of the tail with handle
     /// `?h` of the relation with that key. A lowered relation atom of arity 3 or more.
     RelTail,
@@ -102,6 +106,7 @@ impl BuiltinKind {
             ListForAll => "listForAll",
             GeoSfType => "geoSfType",
             GeoGmlType => "geoGmlType",
+            CanonicalValue => "canonicalValue",
             _ => "builtin",
         }
     }
@@ -145,6 +150,7 @@ impl BuiltinKind {
             "listForAll" => ListForAll,
             "geoSfType" => GeoSfType,
             "geoGmlType" => GeoGmlType,
+            "canonicalValue" => CanonicalValue,
             _ => return None,
         })
     }
@@ -153,7 +159,7 @@ impl BuiltinKind {
         match self {
             Equal | NotEqual | LessThan | GreaterThan | Le | Ge | IsDType | NotDType
             | ListMember | ListContains | ListNotContains | ListLength | AddOne | GeoSfType
-            | GeoGmlType => n == 2,
+            | GeoGmlType | CanonicalValue => n == 2,
             Sum | Difference | Product | Quotient | Min | Max | ListEntry | ListForAll => n == 3,
             IsLiteral | NotLiteral | IsBNode | NotBNode | IsFunctor | NotFunctor | Now => n == 1,
             NoValue => n == 2 || n == 3,
@@ -167,7 +173,9 @@ impl BuiltinKind {
     pub fn input_positions(self, n: usize) -> Vec<usize> {
         match self {
             Sum | Difference | Product | Quotient | Min | Max => vec![0, 1],
-            AddOne | ListMember | ListLength | GeoSfType | GeoGmlType => vec![0],
+            AddOne | ListMember | ListLength | GeoSfType | GeoGmlType | CanonicalValue => {
+                vec![0]
+            }
             ListEntry => vec![0, 1],
             StrConcat | UriConcat => (0..n.saturating_sub(1)).collect(),
             Regex => vec![0, 1],
@@ -182,7 +190,9 @@ impl BuiltinKind {
     pub fn output_positions(self, n: usize) -> Vec<usize> {
         match self {
             Sum | Difference | Product | Quotient | Min | Max | ListEntry => vec![2],
-            AddOne | ListMember | ListLength | GeoSfType | GeoGmlType => vec![1],
+            AddOne | ListMember | ListLength | GeoSfType | GeoGmlType | CanonicalValue => {
+                vec![1]
+            }
             StrConcat | UriConcat => vec![n - 1],
             Regex => (2..n).collect(),
             MakeTemp => (0..n).collect(),
@@ -330,6 +340,10 @@ fn is_dtype(t: &Terms, v: u64, dt: u64) -> bool {
     let (Some(Term::Literal(l)), Some(Term::NamedNode(d))) = (t.term(v), t.term(dt)) else {
         return false;
     };
+    // dt-type2 for the datatypes whose value spaces the data values decide
+    if let Some(member) = crate::datavalue::has_type(&l, &d) {
+        return member;
+    }
     let d = d.as_str();
     if d == "http://www.w3.org/2000/01/rdf-schema#Literal" || l.datatype().as_str() == d {
         return true;
@@ -355,6 +369,28 @@ fn is_dtype(t: &Terms, v: u64, dt: u64) -> bool {
             Value::Decimal(_) | Value::BigDecimal(_)
         )
     )
+}
+
+/// The id of the canonical literal of the data value of `v` (see
+/// [`crate::datavalue::canonical`]), `Ok(None)` when `v` is not a literal with a value or
+/// is its own canonical literal, or the error when a new term does not fit the run's
+/// memory.
+pub(crate) fn canonical_id(t: &Terms, v: u64) -> Result<Option<u64>, BudgetFailure> {
+    use sparkles_core::id::{Id, Tag};
+    // inline integers, doubles and booleans are canonical by construction
+    if matches!(Id(v).tag(), Tag::Int | Tag::Double | Tag::Bool) || t.kind(v) != Kind::Literal {
+        return Ok(None);
+    }
+    let Some(Term::Literal(l)) = t.term(v) else {
+        return Ok(None);
+    };
+    match crate::datavalue::canonical(&l) {
+        Some(c) if c != l => {
+            let id = t.try_id_for(&Term::Literal(c))?;
+            Ok((id != v).then_some(id))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn string_id(t: &Terms, s: String) -> Result<u64, BudgetFailure> {
@@ -495,6 +531,12 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
                     (_, None) => return,
                 };
                 ev.bind_and_continue(bi.args[2], r, k, b);
+            }
+            return;
+        }
+        CanonicalValue => {
+            if let Some(c) = charged!(ev, canonical_id(t, a(0))) {
+                ev.bind_and_continue(bi.args[1], c, k, b);
             }
             return;
         }

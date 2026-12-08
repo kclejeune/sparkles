@@ -1,0 +1,14 @@
+# same-as-literal-conflict: a term that is owl:sameAs two literals whose data values
+# differ (OWL 2 RL dt-diff and eq-diff1, with eq-sym and eq-trans).
+#
+# The query finds a literal that a term is the same as and the other literals of its
+# owl:sameAs class, and the checker reports a pair only when the data values of the OWL 2
+# datatype map decide that its values differ (datavalue.rs). The checker appends a LIMIT.
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+
+SELECT DISTINCT ?x ?v1 ?v2 WHERE {
+  ?x owl:sameAs ?v1 .
+  FILTER(isLiteral(?v1))
+  ?x (owl:sameAs|^owl:sameAs)* ?v2 .
+  FILTER(isLiteral(?v2) && STR(?v1) <= STR(?v2) && !sameTerm(?v1, ?v2))
+}

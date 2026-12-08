@@ -13,6 +13,7 @@ mod hybrid_rules;
 mod incremental;
 mod inputs;
 mod inspect;
+mod owl_rl_literal_values;
 mod owl_rl_rules;
 mod parse_identity;
 mod ql_rewrite;

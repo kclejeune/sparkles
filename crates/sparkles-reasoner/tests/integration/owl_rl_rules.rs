@@ -328,6 +328,21 @@ const ENTAILS: &[(&str, &str, &str)] = &[
          ex:p1 rdfs:subPropertyOf ex:p2 .",
         "ex:R2 rdfs:subClassOf ex:R1",
     ),
+    // dt-type2 through `isDType`, which reads the literal's value: a date-time with a
+    // timezone is in the value space of xsd:dateTimeStamp
+    (
+        "dt-type2",
+        "ex:R owl:someValuesFrom xsd:dateTimeStamp ; owl:onProperty ex:p .
+         ex:a ex:p \"2000-01-01T00:00:00Z\"^^xsd:dateTime .",
+        "ex:a a ex:R",
+    ),
+    // dt-eq through the key it serves: the two key values are one value
+    (
+        "dt-eq",
+        "ex:C owl:hasKey ( ex:id ) . ex:a a ex:C ; ex:id \"01\"^^xsd:integer .
+         ex:b a ex:C ; ex:id 1.0 .",
+        "ex:a owl:sameAs ex:b",
+    ),
     (
         "scm-int",
         "ex:C owl:intersectionOf ( ex:A ex:B ) .",
@@ -422,6 +437,12 @@ const CHECKS: &[(&str, &str, &str)] = &[
         "[] a owl:AllDisjointClasses ; owl:members ( ex:A ex:B ) . ex:x a ex:A , ex:B .",
         "all-disjoint-classes",
     ),
+    // dt-diff with eq-diff1: one term the same as two different values
+    (
+        "dt-diff",
+        "ex:a owl:sameAs 1 , 2 .",
+        "same-as-literal-conflict",
+    ),
     (
         "dt-not-type",
         "ex:a ex:p \"abc\"^^xsd:integer .",
@@ -429,12 +450,11 @@ const CHECKS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Rules the profile leaves out, each with what it would add: reflexive `owl:sameAs` for
-/// every term (eq-ref), a type for every literal (dt-type2), `owl:sameAs` between
-/// literals with equal values (dt-eq), and `owl:differentFrom` between literals with
-/// different values (dt-diff). The `owl-rl` profile evaluates literal types where
-/// a rule reads them, through `isDType` (cls-svf1 with a datatype above).
-const GAPS: &[&str] = &["eq-ref", "dt-type2", "dt-eq", "dt-diff"];
+/// Rules the profile leaves out, with what it would add: reflexive `owl:sameAs` for every
+/// term (eq-ref). The profile does not materialize `dt-type2`, `dt-eq` and `dt-diff` for
+/// every literal either, but decides them from literal values where a rule or a check
+/// reads them, and the tests above check them through those rules and checks.
+const GAPS: &[&str] = &["eq-ref"];
 
 fn store(ttl: &str) -> Store {
     let s = Store::in_memory(StoreOptions::default());

@@ -1,0 +1,26 @@
+# max-cardinality-literal-conflict: an instance of a restriction that allows one value
+# for a property, owl:maxCardinality 1 or owl:maxQualifiedCardinality 1 on owl:Thing,
+# with two literal values that are different data values (OWL 2 RL cls-maxc2 or
+# cls-maxqc4, with dt-diff and eq-diff1).
+#
+# The query finds the pairs of distinct literal terms, and the checker reports a pair only
+# when the data values of the OWL 2 datatype map decide that its values differ
+# (datavalue.rs), as for functional-literal-conflict. The cardinality is compared by
+# value. {TYPE} is replaced by `rdf:type` (closure=none) or `rdf:type/rdfs:subClassOf*`
+# (closure=subclass); the checker appends a LIMIT.
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+
+SELECT DISTINCT ?r ?x ?p ?v1 ?v2 WHERE {
+  { ?r owl:maxCardinality ?n }
+  UNION
+  { ?r owl:maxQualifiedCardinality ?n ; owl:onClass owl:Thing }
+  FILTER(isNumeric(?n) && ?n = 1)
+  ?r owl:onProperty ?p .
+  ?x {TYPE} ?r .
+  ?x ?p ?v1 .
+  FILTER(isLiteral(?v1))
+  ?x ?p ?v2 .
+  FILTER(isLiteral(?v2) && STR(?v1) <= STR(?v2) && !sameTerm(?v1, ?v2))
+}

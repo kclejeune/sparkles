@@ -24,6 +24,7 @@ mod closure;
 #[doc(hidden)]
 pub use closure::set_batch as set_closure_batch;
 pub mod contract;
+pub mod datavalue;
 mod demand;
 pub mod diagnostics;
 mod engine;

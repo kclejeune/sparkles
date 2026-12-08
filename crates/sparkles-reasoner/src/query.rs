@@ -2478,6 +2478,8 @@ impl Session {
 /// The compact plan cannot introduce new RDF terms or bypass negative/list
 /// strata or fresh generators. Positive list reads use the same evaluator as
 /// full materialization; explicit list-producing programs retain their stages.
+/// `canonicalValue` is no generator: a canonical literal is its own canonical
+/// form, so it adds at most one term for each literal of the closure.
 fn finite_positive(rules: &[CRule], terms: &Terms) -> bool {
     use crate::builtins::BuiltinKind::*;
     rules.iter().all(|rule| {
@@ -2508,6 +2510,7 @@ fn finite_positive(rules: &[CRule], terms: &Terms) -> bool {
                     | ListMember
                     | ListContains
                     | ListForAll
+                    | CanonicalValue
             )
         })
     })
