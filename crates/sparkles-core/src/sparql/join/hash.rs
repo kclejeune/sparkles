@@ -20,6 +20,7 @@ use crate::id::Id;
 use crate::sparql::ctx::{Ctx, RetainedCharge};
 use crate::sparql::eqkey::{EqKey, eq_key};
 use crate::sparql::exec;
+use crate::sparql::exists::Warmup;
 use crate::sparql::expr::Expr;
 use crate::sparql::table::{Table, VarId};
 use rayon::prelude::*;
@@ -91,8 +92,13 @@ impl HashIndex {
         Self::from_keys(ctx, &build.cols[column], probe)
     }
 
-    /// Index a column the build plan guarantees is bound on every row.
+    /// Index a column the build plan guarantees is bound on every row. Below
+    /// `PART_MIN`, group the build rows directly from their row numbers.
     pub(crate) fn from_bound(ctx: &Ctx, keys: &[Id], probe: usize) -> Result<Self> {
+        debug_assert!(
+            keys.iter().all(|key| !key.is_undef()),
+            "a bound hash key cannot be UNDEF"
+        );
         Self::build(ctx, keys, probe, true)
     }
 
@@ -628,6 +634,7 @@ impl Join<'_> {
         room: usize,
         lp: &mut Vec<u32>,
         rp: &mut Vec<u32>,
+        warmup: Option<&mut Warmup>,
     ) -> Result<usize> {
         u32::try_from(self.probe.len)
             .ok()
@@ -710,7 +717,7 @@ impl Join<'_> {
                 .map_err(|_| ctx.memory_exceeded(scratch_bytes))?;
         }
         gather(&mut merged, columns, self.probe, self.build, &cl, &cr);
-        let pass = exec::condition_mask(ctx, &merged, expression)?;
+        let pass = exec::condition_mask(ctx, &merged, expression, warmup)?;
         drop(merged);
         for (i, &(row, begin, complete)) in rows.iter().enumerate() {
             let end = rows.get(i + 1).map_or(cl.len() as u32, |next| next.1);
@@ -915,6 +922,34 @@ mod tests {
     use super::*;
     use crate::store::{Store, StoreOptions};
     use std::sync::Arc;
+
+    #[test]
+    fn bound_index_groups_build_rows_in_order() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let [a, b, missing] = [1, 2, 3].map(|n| Id::from_i64(n).unwrap());
+        let empty = HashIndex::from_bound(&ctx, &[], 2).unwrap();
+        assert_eq!(empty.keys(), 0);
+        assert!(empty.keyed(a).is_empty());
+        assert!(empty.unbound().is_empty());
+        let index = HashIndex::from_bound(&ctx, &[b, a, b, b, a], 2).unwrap();
+        assert_eq!(index.probe, 2);
+        assert_eq!(index.partitions(), 1);
+        assert_eq!(index.keys(), 2);
+        assert!(index.unbound().is_empty());
+        assert_eq!(index.keyed(a), &[1, 4]);
+        assert_eq!(index.keyed(b), &[0, 2, 3]);
+        assert!(index.keyed(missing).is_empty());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a bound hash key cannot be UNDEF")]
+    fn bound_index_asserts_that_every_key_is_bound() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let _ = HashIndex::from_bound(&ctx, &[Id::UNDEF], 0);
+    }
 
     #[test]
     fn equality_index_covers_loose_rows_across_vector_growth_boundaries() {

@@ -1282,10 +1282,10 @@ observable conditions in its output batch before it evaluates them. A regression
 checks both modes over a run larger than the eager candidate chunk and verifies eager
 admission under a budget that can hold only a fraction of the candidate pairs. Eager
 conditions accumulate distinct outer keys for EXISTS across chunks as a cursor does.
-A one-column warm-up set stores the IDs directly. An
-eager hash join, OPTIONAL, semi join, anti join or MINUS whose hash table does not fit
-the memory budget of a query that may spill runs again as the cursor's partitioned hash
-join over its two input tables, whose Grace partitioning wraps the same kernel, and its
+Each eager join releases its warm-up keys when it finishes. A one-column warm-up set
+stores the IDs directly. An eager hash join, OPTIONAL, semi join, anti join or MINUS
+whose hash table exceeds a spill-enabled query's memory budget retries as the cursor's
+partitioned hash join. The cursor's Grace partitioning wraps the same kernel, and the
 plan notes `[build did not fit: partitioned to disk]`. A keyed join partitions in neither
 mode, since its sides share no variable to partition on, which item 853 follows. The
 eager memory retry still covers the operators that do not spill.
@@ -1324,10 +1324,10 @@ EXISTS key-set warm-up, with recovery required before the item 453 executor merg
 * `knows-mixed` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0668` (`545.16` to `581.56 ms`, 95% round CI `1.0627–1.0684`, all 6 rounds slower); recovery in item 854 and item 1197 before item 453 merges.
 
 The cursor hash build can group a certainly bound column without first copying its
-row numbers. Hash gathering reads a certainly bound shared column from the probe
-alone. A merge OPTIONAL count takes one row per left row when the right keys in
-range are unique. If they repeat, the count uses the lower bounds and run lengths
-under one scratch reservation.
+row numbers when the build has fewer than `PART_MIN` rows. Hash gathering reads a
+certainly bound shared column from the probe alone. A merge OPTIONAL count takes one
+row per left row when the right keys in range are unique. If they repeat, the count
+uses the lower bounds and run lengths under one scratch reservation.
 
 Item 1105 shares the cursor's input-order rules and merge-key selection with admission.
 A cursor can merge an OPTIONAL when both input operators keep the same leading key

@@ -944,6 +944,7 @@ impl Merge {
                         &mut lrows,
                         &mut rrows,
                         None,
+                        None,
                     )?;
                 }
             } else if extend && done > 0 {
@@ -1289,7 +1290,7 @@ impl Merge {
             );
         }
         merged.len = pairs;
-        let mut verdicts = OptionalVerdicts::evaluate(ctx, &merged, condition, self.passed)?;
+        let mut verdicts = OptionalVerdicts::evaluate(ctx, &merged, condition, self.passed, None)?;
         drop(merged);
         let mut keep = Vec::with_capacity(rows);
         for m in marker.iter() {
@@ -4049,6 +4050,7 @@ mod tests {
             &mut lrows,
             &mut rrows,
             None,
+            None,
         );
         assert!(
             matches!(err, Err(Error::Cancelled)),
@@ -4068,6 +4070,7 @@ mod tests {
             (&left, &right, 0, 0),
             &mut lrows,
             &mut rrows,
+            None,
             None,
         )
         .unwrap();
@@ -4115,6 +4118,7 @@ mod tests {
             &mut lrows,
             &mut rrows,
             None,
+            None,
         );
         assert!(
             matches!(err, Err(Error::Timeout)),
@@ -4132,6 +4136,7 @@ mod tests {
             (&left, &right, 0, 0),
             &mut empty_l,
             &mut empty_r,
+            None,
             None,
         );
         assert!(
@@ -4151,6 +4156,7 @@ mod tests {
             &mut empty_l,
             &mut empty_r,
             None,
+            None,
         );
         assert!(matches!(err, Err(Error::Cancelled)));
 
@@ -4165,6 +4171,7 @@ mod tests {
             (&left, &right, 0, 0),
             &mut empty_l,
             &mut empty_r,
+            None,
             None,
         )
         .unwrap();
@@ -4252,7 +4259,7 @@ mod tests {
                 }
 
                 let before_eval = crate::sparql::ctx::CHECKS.with(|c| c.get());
-                let pass = exec::condition_mask(&ctx, &matched, &condition).unwrap();
+                let pass = exec::condition_mask(&ctx, &matched, &condition, None).unwrap();
                 let eval_checks = crate::sparql::ctx::CHECKS.with(|c| c.get()) - before_eval;
                 assert_eq!(pass.len(), total);
 
@@ -4265,6 +4272,7 @@ mod tests {
                     (&left, &right, 0, 0),
                     &mut lrows,
                     &mut rrows,
+                    None,
                     None,
                 )
                 .unwrap();
@@ -4375,6 +4383,7 @@ mod tests {
                 (lt, rt, 0, 0),
                 &mut tl,
                 &mut tr,
+                None,
                 None,
             )
             .unwrap();

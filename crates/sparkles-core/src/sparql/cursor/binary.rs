@@ -614,8 +614,17 @@ impl Binary {
     ) -> Result<()> {
         let mut at = self.at();
         let expression = self.expression.as_ref().expect("a join condition");
-        self.join()
-            .condition(ctx, &mut at, &self.columns, vars, expression, room, lp, rp)?;
+        self.join().condition(
+            ctx,
+            &mut at,
+            &self.columns,
+            vars,
+            expression,
+            room,
+            lp,
+            rp,
+            None,
+        )?;
         self.resume(at);
         Ok(())
     }
@@ -971,5 +980,73 @@ impl Binary {
         }
         output.reconcile()?;
         Ok((!output.table.is_empty()).then_some(output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    #[test]
+    fn hash_join_uses_build_certainty_and_gathers_bound_probe_columns() {
+        let store = Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let vars = vec![ctx.var("key"), ctx.var("shared")];
+        let [a, b, c] = [1, 2, 3].map(|n| Id::from_i64(n).unwrap());
+        let mut probe = Table::new(vars.clone());
+        probe.push_row(&[a, Id::UNDEF]);
+        probe.push_row(&[c, a]);
+        let mut build = Table::new(vars.clone());
+        build.push_row(&[a, b]);
+        build.push_row(&[b, Id::UNDEF]);
+        let mut left = Node::leaf(
+            Kind::Values(probe.clone()),
+            vars.clone(),
+            2.0,
+            String::new(),
+        );
+        left.certain = vec![vars[0]];
+        let mut right = Node::leaf(
+            Kind::Values(build.clone()),
+            vars.clone(),
+            2.0,
+            String::new(),
+        );
+        right.certain = vec![vars[0]];
+        let mut node = Node::leaf(
+            Kind::LeftJoin { expr: None },
+            vars.clone(),
+            2.0,
+            String::new(),
+        );
+        node.children = vec![left, right];
+        let mut binary = Binary::new(&ctx, &node, false).unwrap();
+
+        assert_eq!(binary.build_certain, [true, false]);
+        assert_eq!(binary.columns, [(Some(0), None), (Some(1), Some(1))]);
+        let key = binary.select_build_key(&ctx, &build).unwrap().unwrap();
+        assert_eq!(key, JoinKey::Single(0, 0));
+        binary.build_index(&ctx, &build, key).unwrap();
+        let index = binary.index.as_ref().unwrap();
+        assert_eq!(index.keyed(a), &[0]);
+        assert!(index.unbound().is_empty());
+
+        binary
+            .build_index(&ctx, &build, JoinKey::Single(1, 1))
+            .unwrap();
+        assert_eq!(binary.index.as_ref().unwrap().unbound(), &[1]);
+
+        let mut out = Table::new(vars);
+        gather(
+            &mut out,
+            &binary.columns,
+            &probe,
+            &build,
+            &[0, 1],
+            &[0, NO_ROW],
+        );
+        assert_eq!(out.row(0), [a, b]);
+        assert_eq!(out.row(1), [c, a]);
     }
 }

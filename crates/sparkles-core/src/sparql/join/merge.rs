@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::Ctx;
 use crate::sparql::exec::{self, run_end};
+use crate::sparql::exists::Warmup;
 use crate::sparql::expr::Expr;
 use crate::sparql::table::{Table, VarId};
 
@@ -157,6 +158,7 @@ pub(crate) fn decide_pairs(
     lrows: &mut Vec<u32>,
     rrows: &mut Vec<u32>,
     open: Option<(bool, &mut bool)>,
+    warmup: Option<&mut Warmup>,
 ) -> Result<()> {
     ctx.check()?;
     let mut pairs = 0usize;
@@ -210,7 +212,7 @@ pub(crate) fn decide_pairs(
     }
     matched.len = pairs;
     let passed = open.as_ref().is_some_and(|(_, passed)| **passed);
-    let mut verdicts = OptionalVerdicts::evaluate(ctx, &matched, condition, passed)?;
+    let mut verdicts = OptionalVerdicts::evaluate(ctx, &matched, condition, passed, warmup)?;
     drop(matched);
     ctx.check()?;
     let complete = open.as_ref().is_none_or(|(complete, _)| *complete);
@@ -253,19 +255,24 @@ pub(crate) struct OptionalVerdicts {
 }
 
 impl OptionalVerdicts {
-    pub(crate) fn evaluate(ctx: &Ctx, matched: &Table, expr: &Expr, passed: bool) -> Result<Self> {
+    pub(crate) fn evaluate(
+        ctx: &Ctx,
+        matched: &Table,
+        expr: &Expr,
+        passed: bool,
+        warmup: Option<&mut Warmup>,
+    ) -> Result<Self> {
         Ok(Self {
-            pairs: exec::condition_mask(ctx, matched, expr)?.into_iter(),
+            pairs: exec::condition_mask(ctx, matched, expr, warmup)?.into_iter(),
             passed,
         })
     }
 
     #[inline]
     pub(crate) fn pair(&mut self) -> bool {
-        let keep = self
-            .pairs
-            .next()
-            .expect("a verdict for each candidate pair");
+        let keep = self.pairs.next();
+        debug_assert!(keep.is_some(), "a verdict for each candidate pair");
+        let keep = keep.unwrap_or(false);
         self.passed |= keep;
         keep
     }
