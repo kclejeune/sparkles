@@ -2226,6 +2226,9 @@ fn prepare_query_input_policy(
         }
         None => None,
     };
+    if let Some(r) = &rewritten {
+        ctx.set_reasoning_inputs(&r.rewritten.inputs);
+    }
     let parsed = rewritten.as_ref().map_or(parsed, |r| &r.rewritten.query);
     let (pattern, _, _) = split(parsed);
     ctx.configure_extensions(pattern);
@@ -2630,6 +2633,9 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
             }
             None => None,
         };
+        if let Some(r) = &rewritten {
+            ctx.set_reasoning_inputs(&r.rewritten.inputs);
+        }
         let parsed = rewritten.as_ref().map_or(&parsed, |r| &r.rewritten.query);
         let (pattern, _, _) = split(parsed);
         ctx.configure_extensions(pattern);

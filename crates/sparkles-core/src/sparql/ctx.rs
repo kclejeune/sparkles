@@ -1357,6 +1357,10 @@ pub struct Ctx {
     /// the request's graph view when it does not read every graph: `dataset` is already
     /// limited to it (see [`DatasetSpec::restrict`]), and plans are redacted
     pub graphs: Option<Arc<crate::access::GraphAccess>>,
+    /// the named input graphs of query-time reasoning that a rewritten query reads with
+    /// the graph names of [`super::reasoning::INPUT_GRAPH_PREFIX`], by IRI and id: those
+    /// the rewriting listed that `graphs` reads (see [`Ctx::set_reasoning_inputs`])
+    pub(crate) reasoning_inputs: Vec<(String, Id)>,
     /// The query's `NOW()`, read from the clock on first use so that queries that never
     /// call it skip the clock and the calendar conversion. One value serves the whole
     /// query, as SPARQL requires (see [`Ctx::now`]).
@@ -2056,6 +2060,7 @@ impl Ctx {
             dataset: DatasetSpec::default(),
             selector_default_only: false,
             graphs: None,
+            reasoning_inputs: Vec::new(),
             now: initial_now(),
             base_iri: None,
             var_names: RwLock::new(Vec::new()),
@@ -3911,6 +3916,36 @@ impl Ctx {
                 Id::UNDEF
             }
         }
+    }
+
+    /// The named input graphs a rewritten query reads ([`Rewritten::inputs`]), each
+    /// when the request's graph view reads it and the snapshot holds its name.
+    ///
+    /// [`Rewritten::inputs`]: super::reasoning::Rewritten::inputs
+    pub(crate) fn set_reasoning_inputs(&mut self, inputs: &[oxrdf::NamedNode]) {
+        let readable = |iri: &str| {
+            self.graphs
+                .as_ref()
+                .is_none_or(|a| a.reads_all() || a.read.allows_named_iri(iri))
+        };
+        self.reasoning_inputs = inputs
+            .iter()
+            .filter(|n| readable(n.as_str()))
+            .filter_map(|n| {
+                let id = self.snap.lookup_iri(n.as_str())?;
+                Some((n.as_str().to_string(), id))
+            })
+            .collect();
+    }
+
+    /// The input graph that a `GRAPH` name of [`super::reasoning::INPUT_GRAPH_PREFIX`]
+    /// reads, when the rewriting listed it and the request may read it.
+    pub(crate) fn reasoning_input(&self, name: &str) -> Option<Id> {
+        let iri = name.strip_prefix(super::reasoning::INPUT_GRAPH_PREFIX)?;
+        self.reasoning_inputs
+            .iter()
+            .find(|(i, _)| i == iri)
+            .map(|&(_, id)| id)
     }
 
     /// Id for a graph name, mapping Jena's special default-graph IRI.

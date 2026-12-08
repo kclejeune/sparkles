@@ -499,6 +499,7 @@ fn public_rewritten_and_literal_typings_struct_literals_compile_and_work() {
                 derive: Vec::new(),
                 nodes: Vec::new(),
                 warnings: Vec::new(),
+                inputs: Vec::new(),
             }))
         }
         fn start(&self, _req: SessionRequest) -> sparkles::Result<Box<dyn ReasoningSession>> {

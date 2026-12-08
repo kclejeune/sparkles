@@ -1083,6 +1083,8 @@ impl Dataset {
             "outside": t.outside,
             "unused": t.unused,
             "unmapped": t.unmapped,
+            "untyped": t.untyped,
+            "checkedAt": t.checked_at,
         })))
     }
 
