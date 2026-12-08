@@ -485,7 +485,7 @@ const surfaces = [
               class="inline-flex items-center gap-2 rounded-full border border-border bg-card/70 px-3 py-1 text-xs font-medium text-muted-foreground no-underline transition-colors hover:border-border-strong hover:text-foreground"
             >
               <span class="size-1.5 rounded-full bg-brand" aria-hidden="true"></span>
-              Experimental · built from source · Apache-2.0
+              Open source · Apache-2.0
             </a>
             <h1 class="sp-title mt-6 text-foreground">
               Semantic Web, <span class="sp-gradient">made fabulous</span> ✨
@@ -548,36 +548,24 @@ const surfaces = [
         </div>
       </section>
 
-      {/* ---- Ontology & Vocabulary Workbench ---- */}
-      <section aria-labelledby="workbench-heading" class="border-b border-border bg-muted">
+      {/* ---- AI, Graph & Time Travel ---- */}
+      <section aria-labelledby="platform-heading" class="border-b border-border bg-muted">
         <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
-          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-            <div class="max-w-3xl">
-              <p class="sp-eyebrow">Ontology &amp; vocabulary workbench</p>
-              <h2 id="workbench-heading" class="sp-h2 mt-2">
-                Author ontologies, taxonomies, and shapes in the browser
-              </h2>
-              <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
-                Browse, edit, and validate OWL 2 ontologies, SKOS vocabularies, and SHACL shapes with live
-                classification and explanations, without desktop installs or offline reasoner runs.
-              </p>
-            </div>
-            <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
-              <a href={href("/getting-started/#browse-and-curate-an-ontology")} class="sp-link">
-                Curator quickstart →
-              </a>
-              <a href={href("/visualization/")} class="sp-link">
-                Web UI tour →
-              </a>
-              <a href={href("/reasoning/owl-classification/#owl-2-ontologies")} class="sp-link">
-                OWL 2 reasoning →
-              </a>
-            </div>
+          <div class="max-w-3xl">
+            <p class="sp-eyebrow">AI, Graph &amp; Time Travel</p>
+            <h2 id="platform-heading" class="sp-h2 mt-2">
+              Query, search, and trace every change
+            </h2>
+            <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
+              Ground AI agents with checked SPARQL, GraphRAG summaries, and cited memory alongside visual query
+              building, hybrid search, and GeoSPARQL maps. Inspect any retained commit with point-in-time queries,
+              visual diffs, and zero-copy branches.
+            </p>
           </div>
 
           <div class="sp-showcase mt-6 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6">
-            <Tabs syncKey="sparkles-workbench">
-              {workbenchTabs.map((tab, tabIndex) => (
+            <Tabs syncKey="sparkles-platform">
+              {platformTabs.map((tab, tabIndex) => (
                 <TabItem label={tab.label}>
                   <div class="pt-1">
                     <p class="text-sm leading-relaxed text-muted-foreground">{tab.summary}</p>
@@ -628,24 +616,36 @@ const surfaces = [
         </div>
       </section>
 
-      {/* ---- AI, Graph & Time Travel ---- */}
-      <section aria-labelledby="platform-heading" class="border-b border-border">
+      {/* ---- Ontology & Vocabulary Workbench ---- */}
+      <section aria-labelledby="workbench-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
-          <div class="max-w-3xl">
-            <p class="sp-eyebrow">AI, Graph &amp; Time Travel</p>
-            <h2 id="platform-heading" class="sp-h2 mt-2">
-              Query, search, and trace every change
-            </h2>
-            <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
-              Ground AI agents with checked SPARQL, GraphRAG summaries, and cited memory alongside visual query
-              building, hybrid search, and GeoSPARQL maps. Inspect any retained commit with point-in-time queries,
-              visual diffs, and zero-copy branches.
-            </p>
+          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+            <div class="max-w-3xl">
+              <p class="sp-eyebrow">Ontology &amp; vocabulary workbench</p>
+              <h2 id="workbench-heading" class="sp-h2 mt-2">
+                Author ontologies, taxonomies, and shapes in the browser
+              </h2>
+              <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
+                Browse, edit, and validate OWL 2 ontologies, SKOS vocabularies, and SHACL shapes with live
+                classification and explanations, without desktop installs or offline reasoner runs.
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
+              <a href={href("/getting-started/#browse-and-curate-an-ontology")} class="sp-link">
+                Curator quickstart →
+              </a>
+              <a href={href("/visualization/")} class="sp-link">
+                Web UI tour →
+              </a>
+              <a href={href("/reasoning/owl-classification/#owl-2-ontologies")} class="sp-link">
+                OWL 2 reasoning →
+              </a>
+            </div>
           </div>
 
           <div class="sp-showcase mt-6 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6">
-            <Tabs syncKey="sparkles-platform">
-              {platformTabs.map((tab) => (
+            <Tabs syncKey="sparkles-workbench">
+              {workbenchTabs.map((tab) => (
                 <TabItem label={tab.label}>
                   <div class="pt-1">
                     <p class="text-sm leading-relaxed text-muted-foreground">{tab.summary}</p>
