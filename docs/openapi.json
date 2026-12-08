@@ -26485,6 +26485,33 @@
             "description": "An earlier source whose facts are copied into this source's graph where their quotes occur in this text.",
             "type": "string"
           },
+          "reanchorSelection": {
+            "additionalProperties": false,
+            "description": "Select individual facts from an import graph by fingerprint. Registration refuses a matching citation missing from both lists.",
+            "properties": {
+              "approved": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "excluded": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "graphDigest": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "graphDigest",
+              "approved",
+              "excluded"
+            ],
+            "type": "object"
+          },
           "text": {
             "description": "The document as text or Markdown, at most 2 MiB.",
             "type": "string"

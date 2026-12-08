@@ -930,6 +930,21 @@ fn state_paths(conn: &Conn, principal: &str) -> (PathBuf, String) {
     )
 }
 
+/// The reports of a sync that found no file changed.
+fn unchanged_reports(scan: &sparkles_memory_import::Scan) -> Vec<sync::FileReport> {
+    scan.files
+        .iter()
+        .map(|f| sync::FileReport {
+            path: f.path.display().to_string(),
+            graph: f.graph.clone(),
+            harness: f.harness.segment().into(),
+            kind: f.kind.name().into(),
+            status: "unchanged".into(),
+            ..Default::default()
+        })
+        .collect()
+}
+
 /// `import` (`incremental` false) and `sync`. `quiet` is `Some` for `sync`.
 fn import(
     env: &Env,
@@ -1001,6 +1016,9 @@ fn import(
         None
     };
     let mut cache = Cache::load(&cache_path)?;
+    // A new redaction policy can give a memory another key, so no area counts as
+    // reconciled until a sync under this policy reconciles it again.
+    cache.apply_policy(&policy);
     let mut opts = SyncOpts {
         branch: env.common.branch.clone(),
         dry_run: flags.dry_run,
@@ -1012,26 +1030,39 @@ fn import(
     let mut runs = 0;
     loop {
         runs += 1;
-        let scan = sparkles_memory_import::scan_with_policy(&req, &policy);
-        if !flags.dry_run && cache.invalidate_incomplete(&scan) {
-            cache.save(&cache_path)?;
-        }
-        let skip = incremental && opts.only.is_none() && sync::unchanged_by_cache(&scan, &cache);
-        if !skip || runs > 1 {
-            reports = sync::sync(&conn, &scan, &mut cache, &opts)?;
+        // A first incremental run asks the cache before reading: a file whose identity
+        // still matches the one recorded from the read that gave its digest is not read,
+        // hashed or projected, and the full scan runs only when some file is new, changed
+        // or gone. The full scan reuses what the probe read.
+        let mut carried = None;
+        let probe = if incremental && opts.only.is_none() && runs == 1 {
+            let known = sync::known_unchanged(&cache);
+            let (probe, c) = sparkles_memory_import::scan_unchanged(&req, &policy, &known);
+            carried = Some(c);
+            probe.filter(|p| sync::unchanged_by_probe(p, &cache))
         } else {
-            reports = scan
-                .files
-                .iter()
-                .map(|f| sync::FileReport {
-                    path: f.path.display().to_string(),
-                    graph: f.graph.clone(),
-                    harness: f.harness.segment().into(),
-                    kind: f.kind.name().into(),
-                    status: "unchanged".into(),
-                    ..Default::default()
-                })
-                .collect();
+            None
+        };
+        if let Some(scan) = probe {
+            reports = unchanged_reports(&scan);
+        } else {
+            let scan = match carried {
+                Some(c) => sparkles_memory_import::scan_carried(&req, &policy, c),
+                None => sparkles_memory_import::scan_with_policy(&req, &policy),
+            };
+            if !flags.dry_run && cache.invalidate_incomplete(&scan) {
+                cache.save(&cache_path)?;
+            }
+            let skip =
+                incremental && opts.only.is_none() && sync::unchanged_by_cache(&scan, &cache);
+            if !skip || runs > 1 {
+                reports = sync::sync(&conn, &scan, &mut cache, &opts, &policy)?;
+            } else {
+                reports = unchanged_reports(&scan);
+                if !flags.dry_run {
+                    sync::refresh_identities(&scan, &mut cache);
+                }
+            }
         }
         if !flags.dry_run {
             let _ = cache.save(&cache_path);
@@ -1776,7 +1807,7 @@ fn status_graph_parts<'a>(
 }
 
 /// Match each stored source against the local scan of its project identity.
-fn status_files(
+pub(super) fn status_files(
     scan: &sparkles_memory_import::Scan,
     harness: Option<Harness>,
     listed: &std::collections::BTreeMap<String, sync::Listed>,
@@ -1816,12 +1847,21 @@ fn status_files(
             })
             .collect();
         if candidates.is_empty() {
-            // A project scan follows individual user imports, but never lists the whole user area.
-            let in_area = scan.areas.iter().any(|area| graph.starts_with(area));
+            // A project scan follows individual user imports, but never lists the whole user
+            // area, and lists only the Codex instruction files from the root down to the
+            // working directory, which a source's unredacted stored path can name
+            // even when the redaction policy moved its graph.
+            let in_area = scan.lists_source(&graph, stored_path, None);
             if !in_area && group.is_empty() && !scan.refused_instruction_graphs.contains(&graph) {
                 continue;
             }
-            if scan.absence_uncertain(&graph, stored_path) {
+            // A Codex file that cannot be read leaves only its area incomplete. A source
+            // that its stored path places in that area under a key the scan did not
+            // list, after a new redaction policy moved the file's key, may be that file.
+            let rekeyed = in_area && !scan.lists(&graph);
+            if scan.absence_uncertain(&graph, stored_path)
+                || (rekeyed && scan.in_incomplete_partial_area(&graph))
+            {
                 files.push(json!({"path": stored.file_path.as_deref().unwrap_or(source), "source": source, "status": "ambiguous"}));
             } else if in_area {
                 missing.push(
@@ -1880,7 +1920,7 @@ fn status(env: &Env, project: Option<PathBuf>, harness: Option<String>) -> Resul
         instructions_only: false,
         patterns: &policy.patterns,
     };
-    let (listed, _) = sync::list_sources(&conn, &prefix)?;
+    let (listed, _) = sync::list_sources(&conn, &prefix, None)?;
     let scan = sparkles_memory_import::scan_for_status(&req, &policy, keys.primary.clone());
     let segments = keys.segments();
     // Only the project segment of a source graph changes between the two identities.

@@ -14,6 +14,7 @@
 //! generated marker of the brief ([`MARKER`]).
 
 pub mod frontmatter;
+pub mod identity;
 pub mod ids;
 pub mod project;
 pub mod redact;
@@ -23,9 +24,10 @@ pub mod vocab;
 mod adapters;
 
 pub use adapters::{
-    Request, Roots, Scan, Skipped, norm_name, scan, scan_for_status, scan_with_policy,
-    scan_with_project_key,
+    Carried, Known, Request, Roots, Scan, Skipped, norm_name, scan, scan_carried, scan_for_status,
+    scan_unchanged, scan_with_policy, scan_with_project_key,
 };
+pub use identity::FileIdentity;
 pub use ids::Ctx;
 pub use project::Project;
 
@@ -299,6 +301,9 @@ pub struct FileImport {
     pub facts: Vec<Fact>,
     /// the file's text after redaction: the text `register_source` receives
     pub text: String,
+    /// the identity of the file from the read that gave `digest`, when that read was
+    /// stable ([`identity::read_stable`])
+    pub identity: Option<FileIdentity>,
 }
 
 /// The first line of a file that `sparkles memory export --sources` converted from

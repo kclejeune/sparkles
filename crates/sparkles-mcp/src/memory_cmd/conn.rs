@@ -272,6 +272,24 @@ impl Conn {
         })
     }
 
+    /// A connection whose requests `router` answers in this process, for tests that
+    /// stand in for the server.
+    #[cfg(test)]
+    pub(crate) fn with_router(dataset: &str, router: axum::Router) -> Conn {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        Conn {
+            kind: Kind::Local {
+                rt,
+                router,
+                loc: std::path::PathBuf::new(),
+            },
+            dataset: dataset.to_string(),
+        }
+    }
+
     /// The server's base URL or the database directory, for the cache's key and the
     /// configuration printed by `setup`.
     pub fn label(&self) -> String {
@@ -415,10 +433,18 @@ impl Conn {
 
     /// A SPARQL query of the dataset with JSON results.
     pub fn select(&self, q: &str) -> Result<Sel, CmdError> {
+        self.select_branch(q, None)
+    }
+
+    pub(super) fn select_branch(&self, q: &str, branch: Option<&str>) -> Result<Sel, CmdError> {
+        let mut path = format!("/{}/sparql", enc(&self.dataset));
+        if let Some(b) = branch {
+            path.push_str(&format!("?branch={}", enc(b)));
+        }
         let r = self
             .send(
                 "POST",
-                &format!("/{}/sparql", enc(&self.dataset)),
+                &path,
                 &[
                     ("content-type", "application/sparql-query"),
                     ("accept", "application/sparql-results+json"),

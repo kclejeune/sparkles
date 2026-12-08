@@ -20,12 +20,17 @@
 //!
 //! The declared layer is read again from the declared graphs, which are small next to
 //! the data, and labels, comments and version info are taken over from the old report
-//! for every entry whose subject's literals did not change. The result equals a report
-//! computed from scratch at the new commit, which `tests.rs` checks over random writes.
+//! for every entry whose subject's literals did not change. Within one generation, the
+//! scan of each declaration predicate or type whose triples the changes did not touch
+//! is taken over too, and so are the ids of the predicates and classes, so that only
+//! the accumulators the changes touch are copied and only new terms are looked up. The
+//! result equals a report computed from scratch at the new commit, which `tests.rs`
+//! checks over random writes.
 
 use super::{
-    Budget, Kind, Observed, PredAcc, RDF_TYPE, RDFS_COMMENT, RDFS_LABEL, Reuse, SchemaError,
-    SchemaOptions, SchemaReport, Selected, Src, assemble, in_phase, kind_of_key,
+    Budget, CLASS_RELS, CLASS_TYPES, KeptPreds, Kind, OWL_ONTOLOGY, Observed, PROP_RELS,
+    PROPERTY_TYPES, PredAcc, RDF_TYPE, RDFS_COMMENT, RDFS_LABEL, Reuse, SchemaError, SchemaOptions,
+    SchemaReport, Selected, Src, assemble, in_phase, kind_of_key,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::iri_key;
@@ -91,8 +96,9 @@ impl KeyFilter {
 /// Returns `Ok(None)` when it cannot, and the caller computes a new report: when `old`
 /// keeps no [`Maintenance`] or `diff` does not start at its commit, when the options ask
 /// for subject classes, distinct-term totals or a limited graph view, or when the counts
-/// of `old` do not hold the changes (which would mean they were wrong). `opts` must
-/// select the same graphs as the request that computed `old`.
+/// of `old` do not hold the changes (which would mean they were wrong), or when `opts`
+/// selects other graphs than the request that computed `old`, including through
+/// another inferred graph.
 pub fn update(
     old: &SchemaReport,
     snap: &Arc<Snapshot>,
@@ -127,6 +133,9 @@ pub fn update(
         || old.selection.declared_graph != declared_sel.name()
         || old.selection.reasoning != opts.include_inferred
         || (old.selection.declared == "all") != opts.declared_from_inferred
+        // the inferred graph decides which graphs both selections hold
+        || m.inferred_graph != opts.inferred_graph
+        || m.union_default != snap.union_default_graph
     {
         return Ok(None);
     }
@@ -145,16 +154,42 @@ pub fn update(
         iri_key(OWL_VERSION_INFO),
     ];
     let rdf_type = iri_key(RDF_TYPE);
+    // ids are those of one generation: a report of another is looked up again in full
+    let same_generation = m.generation == snap.generation.uid;
+    // the declaration predicates and types, by key, whose scans a change can touch
+    let decl_rels: FxHashMap<Vec<u8>, &'static str> = CLASS_RELS
+        .iter()
+        .map(|(i, _)| *i)
+        .chain(PROP_RELS.iter().map(|(i, _)| *i))
+        .map(|i| (iri_key(i), i))
+        .collect();
+    let decl_types: FxHashMap<Vec<u8>, &'static str> = CLASS_TYPES
+        .iter()
+        .chain(PROPERTY_TYPES.iter())
+        .chain([OWL_ONTOLOGY].iter())
+        .map(|i| (iri_key(i), *i))
+        .collect();
 
-    // the changes to each triple of the selection, and the subjects whose labels changed
+    // the changes to each triple of the selection, the subjects whose labels changed,
+    // and the declaration scans the changes touch
     type Triple<'d> = (&'d [u8], &'d [u8], &'d [u8]);
     let mut triples: FxHashMap<Triple, Vec<(bool, &[u8])>> = FxHashMap::default();
     let mut relabelled: FxHashSet<&[u8]> = FxHashSet::default();
+    let mut touched: FxHashSet<&'static str> = FxHashSet::default();
     for (op, [g, s, p, o]) in diff.keys() {
         let add = op == DiffOp::Add;
         let (g, s, p, o): (&[u8], &[u8], &[u8], &[u8]) = (g, s, p, o);
-        if decl_keys.accepts(g) && literal_preds.iter().any(|l| l.as_slice() == p) {
-            relabelled.insert(s);
+        if decl_keys.accepts(g) {
+            if literal_preds.iter().any(|l| l.as_slice() == p) {
+                relabelled.insert(s);
+            }
+            if let Some(i) = decl_rels.get(p) {
+                touched.insert(*i);
+            } else if p == rdf_type.as_slice()
+                && let Some(i) = decl_types.get(o)
+            {
+                touched.insert(*i);
+            }
         }
         if obs_keys.accepts(g) {
             triples.entry((s, p, o)).or_default().push((add, g));
@@ -198,7 +233,14 @@ pub fn update(
         *d_po.entry((p, o)).or_default() += delta;
     }
 
-    let mut preds: FxHashMap<Vec<u8>, PredAcc> = m.preds.clone();
+    // the accumulators by key, shared with `old` until a change touches one, with their
+    // ids when they hold in this generation
+    let mut preds: FxHashMap<Vec<u8>, (Option<u64>, Arc<PredAcc>)> = m
+        .preds
+        .iter()
+        .map(|(k, (id, a))| (k.clone(), (same_generation.then_some(*id), a.clone())))
+        .collect();
+    let mut changed_preds: FxHashSet<&[u8]> = FxHashSet::default();
     let mut d_class: FxHashMap<&[u8], i64> = FxHashMap::default();
     let src = Src::direct(snap);
     let phase = || "applying the changes".to_string();
@@ -211,7 +253,11 @@ pub fn update(
         };
     }
     for (p, d) in &d_pred {
-        let acc = preds.entry(p.to_vec()).or_default();
+        changed_preds.insert(*p);
+        let (_, acc) = preds
+            .entry(p.to_vec())
+            .or_insert_with(|| (None, Arc::default()));
+        let acc = Arc::make_mut(acc);
         acc.triples = held!(acc.triples.checked_add_signed(*d));
     }
     for ((p, s), d) in &d_ps {
@@ -230,7 +276,8 @@ pub fn update(
             )?;
         }
         let was = held!(n.checked_add_signed(-d));
-        let acc = held!(preds.get_mut(*p));
+        changed_preds.insert(*p);
+        let acc = Arc::make_mut(&mut held!(preds.get_mut(*p)).1);
         held!(acc.subject_run(was, true));
         held!(acc.subject_run(n, false));
         let dd = i64::from(n > 0) - i64::from(was > 0);
@@ -259,7 +306,8 @@ pub fn update(
             (n > 0, true)
         };
         let dd = i64::from(used) - i64::from(was_used);
-        let acc = held!(preds.get_mut(*p));
+        changed_preds.insert(*p);
+        let acc = Arc::make_mut(&mut held!(preds.get_mut(*p)).1);
         acc.distinct_objects = held!(acc.distinct_objects.checked_add_signed(dd));
         let kind = kind_of_key(o);
         if *p == rdf_type.as_slice() && matches!(kind, Kind::Iri) {
@@ -267,37 +315,65 @@ pub fn update(
         }
         held!(acc.object(kind, *d, dd));
     }
-    for acc in preds.values() {
-        if acc.triples == 0 && !acc.is_empty() {
-            return Ok(None);
+    // only a changed accumulator can have lost its last triple: the others are as `old`
+    // kept them, each with triples
+    for p in &changed_preds {
+        let Some((_, acc)) = preds.get(*p) else {
+            continue;
+        };
+        if acc.triples == 0 {
+            if !acc.is_empty() {
+                return Ok(None);
+            }
+            preds.remove(*p);
         }
     }
-    preds.retain(|_, a| a.triples > 0);
 
-    // the observed layer by the new state's ids
-    let mut by_id: FxHashMap<u64, PredAcc> = FxHashMap::default();
-    for (p, acc) in preds {
-        let id = held!(snap.lookup_key(&p));
-        by_id.insert(id.0, acc);
-    }
-    let mut instances: FxHashMap<Vec<u8>, u64> = old
-        .classes
-        .iter()
-        .filter(|c| c.observed.instances > 0)
-        .map(|c| (iri_key(&c.iri), c.observed.instances))
-        .collect();
-    for (c, d) in d_class {
-        let e = instances.entry(c.to_vec()).or_default();
-        *e = held!(e.checked_add_signed(d));
+    // the observed layer by the new state's ids: a predicate is looked up only when it
+    // is new or the generation changed
+    let mut by_id: FxHashMap<u64, Arc<PredAcc>> = FxHashMap::default();
+    let mut maintained: KeptPreds = FxHashMap::default();
+    maintained.reserve(preds.len());
+    for (p, (id, acc)) in preds {
+        let id = match id {
+            Some(id) => id,
+            None => held!(snap.lookup_key(&p)).0,
+        };
+        by_id.insert(id, acc.clone());
+        maintained.insert(p, (id, acc));
     }
     let mut class_instances: FxHashMap<u64, u64> = FxHashMap::default();
-    for (c, n) in instances {
-        if n > 0 {
-            class_instances.insert(held!(snap.lookup_key(&c)).0, n);
+    if same_generation {
+        // the kept counts by id, and the classes the changes moved looked up
+        class_instances.clone_from(&m.class_instances);
+        for (c, d) in d_class {
+            let id = held!(snap.lookup_key(c)).0;
+            let e = class_instances.entry(id).or_default();
+            *e = held!(e.checked_add_signed(d));
+            if *e == 0 {
+                class_instances.remove(&id);
+            }
+        }
+    } else {
+        let mut instances: FxHashMap<Vec<u8>, u64> = old
+            .classes
+            .iter()
+            .filter(|c| c.observed.instances > 0)
+            .map(|c| (iri_key(&c.iri), c.observed.instances))
+            .collect();
+        for (c, d) in d_class {
+            let e = instances.entry(c.to_vec()).or_default();
+            *e = held!(e.checked_add_signed(d));
+        }
+        for (c, n) in instances {
+            if n > 0 {
+                class_instances.insert(held!(snap.lookup_key(&c)).0, n);
+            }
         }
     }
     let obs = Observed {
         preds: by_id,
+        maintained: Some(maintained),
         class_instances,
         joins: None,
         term_totals: None,
@@ -308,6 +384,8 @@ pub fn update(
             .into_iter()
             .filter_map(|s| key_id(snap, s).map(|i| i.0))
             .collect(),
+        scans: same_generation.then_some(&m.declared),
+        touched,
     };
     assemble(&src, opts, &sel, &budget, obs, Some(&reuse)).map(Some)
 }

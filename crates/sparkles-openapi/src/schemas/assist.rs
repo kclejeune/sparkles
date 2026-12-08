@@ -753,6 +753,7 @@ fn imports(put: &mut dyn FnMut(&str, J)) {
         "original": string() => "The file's bytes in base64 when the text is their normalized form. They are kept so an export can write the file back unchanged, and their SHA-256 becomes the digest.",
         "reanchor": boolean() => "Give each fact that cites the previous rendition a span in the new text where its quote occurs once, and retract the others.",
         "reanchorFrom": string() => "An earlier source whose facts are copied into this source's graph where their quotes occur in this text.",
+        "reanchorSelection": closed_schema! { *"graphDigest": string(), *"approved": array(string()), *"excluded": array(string()) } => "Select individual facts from an import graph by fingerprint. Registration refuses a matching citation missing from both lists.",
         "timeoutSeconds": num(),
     }};
     put_obj! { put, "RegisterSourceResult", "What `register_source` stored.", a => {

@@ -233,12 +233,13 @@ fn an_internal_accumulator_counts_as_the_feed_counter_does() {
             assert!(counts.complete(), "{counts:?}");
             // the counts per subject, totalled per community as the counter does
             let counter = Counter::new(&st, &settings);
-            let mut got = vec![0usize; counter.communities.len()];
+            let mut got = vec![0usize; counter.index.communities.len()];
             for (key, n) in &counts.keys {
                 let Some(Term::NamedNode(sub)) = &key[0] else {
                     continue;
                 };
                 for &i in counter
+                    .index
                     .of
                     .get(sub.to_string().as_str())
                     .into_iter()
@@ -838,4 +839,177 @@ fn accumulator_query_exact_graph_cutoff_at_16_and_17() {
         counter.apply_counts(&counts);
         assert_eq!(counter.changed, vec![2], "{label}");
     }
+}
+
+/// A due check builds the membership index of a build once and reuses it while the
+/// build's communities stay the same, and builds it again for a build whose members,
+/// IRIs or fact digests differ, whatever its commit and time.
+#[test]
+fn a_due_check_reuses_the_membership_index_of_the_same_build() {
+    let mut w = Watch::default();
+    let st = state();
+    let first = w.membership(&st);
+    assert_eq!(w.membership_builds(), 1);
+    // the same build read again from disk: equal content, new allocations
+    let again = state();
+    assert!(Arc::ptr_eq(&first, &w.membership(&again)));
+    assert!(Arc::ptr_eq(&first, &w.membership(&again)));
+    assert_eq!(w.membership_builds(), 1);
+    // fields the index does not read leave it in place
+    let mut later = state();
+    {
+        let b = later.last_build.as_mut().unwrap();
+        b.finished_at = "2026-12-01T00:00:00Z".into();
+        b.tokens = 99;
+        b.pending = vec!["urn:x".into()];
+    }
+    assert!(Arc::ptr_eq(&first, &w.membership(&later)));
+    assert_eq!(w.membership_builds(), 1);
+    // a new build with a changed membership, IRI, digest count or community list,
+    // including one at the same commit and second, gets a new index
+    let edits: [fn(&mut BuildRecord); 6] = [
+        |b| b.communities[0].members.push("<http://ex/c>".into()),
+        |b| b.communities[0].members[1] = "<http://ex/z>".into(),
+        |b| b.communities[0].iri = "urn:d".into(),
+        |b| b.communities[0].facts.push(10),
+        |b| b.communities[0].facts.clear(),
+        |b| {
+            let mut c = b.communities[0].clone();
+            c.iri = "urn:e".into();
+            b.communities.push(c);
+        },
+    ];
+    let mut builds = 1;
+    for (i, edit) in edits.iter().enumerate() {
+        let mut changed = state();
+        edit(changed.last_build.as_mut().unwrap());
+        let m = w.membership(&changed);
+        builds += 1;
+        assert!(!Arc::ptr_eq(&first, &m), "edit {i}");
+        assert_eq!(w.membership_builds(), builds, "edit {i}");
+        assert!(Arc::ptr_eq(&m, &w.membership(&changed)), "edit {i}");
+        assert_eq!(w.membership_builds(), builds, "edit {i}");
+        // the counts over the kept index equal those over a new one
+        let fresh = MembershipIndex::new(&changed);
+        assert_eq!(m.communities, fresh.communities, "edit {i}");
+        assert_eq!(m.of, fresh.of, "edit {i}");
+    }
+    // no build at all
+    let none = BuildState::default();
+    let m = w.membership(&none);
+    assert!(m.communities.is_empty() && m.of.is_empty());
+    assert!(Arc::ptr_eq(&m, &w.membership(&none)));
+    assert!(!w.membership(&st).matches(&none));
+}
+
+/// A counter over a kept index starts at zero each time and totals as a new one does.
+#[test]
+fn a_kept_membership_index_counts_like_a_new_one() {
+    let st = state();
+    let mut w = Watch::default();
+    let a = NamedOrBlankNode::NamedNode(iri("http://ex/a"));
+    let lit = Term::Literal(oxrdf::Literal::new_simple_literal("x"));
+    for _ in 0..3 {
+        let mut kept = Counter::with_index(w.membership(&st), &GraphragSettings::default());
+        let mut fresh = Counter::new(&st, &GraphragSettings::default());
+        assert_eq!(kept.changed, vec![0]);
+        for c in [&mut kept, &mut fresh] {
+            c.change(&a, "<http://ex/name>", &lit);
+            c.change(&a, "<http://ex/name>", &lit);
+        }
+        assert_eq!(kept.changed, fresh.changed);
+        assert_eq!(kept.verdict(0.2), fresh.verdict(0.2));
+        assert!(kept.verdict(0.2).is_some());
+    }
+    assert_eq!(w.membership_builds(), 1);
+}
+
+/// The due checks of every dataset keep their membership indexes under one budget: a
+/// new index pushes out the least recently used one of another dataset, an index larger
+/// than the budget is built for one check and not kept, and a dropped watch frees its
+/// index.
+#[test]
+fn kept_membership_indexes_share_one_budget() {
+    let st = state();
+    let one = MembershipIndex::new(&st).bytes;
+    assert!(one > 0);
+    let cache = parking_lot::Mutex::new(MembershipCache::new(2 * one + one / 2));
+    let (mut a, mut b, mut c) = (Watch::default(), Watch::default(), Watch::default());
+    let ia = a.membership_in(&cache, &st);
+    let ib = b.membership_in(&cache, &st);
+    assert_eq!(cache.lock().used, 2 * one);
+    // `a` is used again, which leaves `b` the least recently used
+    assert!(Arc::ptr_eq(&ia, &a.membership_in(&cache, &st)));
+    c.membership_in(&cache, &st);
+    {
+        let k = cache.lock();
+        assert_eq!(k.entries.len(), 2);
+        assert_eq!(k.used, 2 * one);
+        assert!(!k.entries.contains_key(&b.membership.0));
+    }
+    // `b` builds its index again, which pushes out `a`
+    let builds = b.membership_builds();
+    let again = b.membership_in(&cache, &st);
+    assert!(!Arc::ptr_eq(&ib, &again));
+    assert_eq!(b.membership_builds(), builds + 1);
+    assert!(!cache.lock().entries.contains_key(&a.membership.0));
+    assert!(cache.lock().used <= 2 * one + one / 2);
+
+    // an index over the budget serves one check and is not kept
+    let tiny = parking_lot::Mutex::new(MembershipCache::new(one - 1));
+    let mut d = Watch::default();
+    let first = d.membership_in(&tiny, &st);
+    let second = d.membership_in(&tiny, &st);
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(d.membership_builds(), 2);
+    assert_eq!(tiny.lock().used, 0);
+    assert!(tiny.lock().entries.is_empty());
+    let fresh = MembershipIndex::new(&st);
+    assert_eq!(first.communities, fresh.communities);
+    assert_eq!(first.of, fresh.of);
+
+    // a dropped watch frees what it kept in the shared cache
+    let mut w = Watch::default();
+    w.membership(&st);
+    let owner = w.membership.0;
+    assert!(MEMBERSHIP.lock().entries.contains_key(&owner));
+    drop(w);
+    assert!(!MEMBERSHIP.lock().entries.contains_key(&owner));
+}
+
+/// The membership index's estimate counts the buckets its map allocates for its
+/// capacity, at least as many as the map's load factor needs, with the control bytes.
+#[test]
+fn the_membership_estimate_counts_the_map_buckets() {
+    assert_eq!(map_buckets(0), 0);
+    for c in [1usize, 3, 7, 8, 14, 28, 100, 1000, 1 << 20] {
+        let b = map_buckets(c);
+        assert!(b.is_power_of_two() && b * 7 / 8 >= c, "{c} -> {b}");
+    }
+    // A full table of `b` buckets reports `b * 7 / 8`, and that capacity maps back to
+    // exactly `b` buckets, while one entry more needs the next table.
+    for (c, b) in [
+        (3usize, 4usize),
+        (7, 8),
+        (14, 16),
+        (15, 32),
+        (28, 32),
+        (29, 64),
+        (917_504, 1 << 20),
+        (917_505, 1 << 21),
+    ] {
+        assert_eq!(map_buckets(c), b, "capacity {c}");
+    }
+    // The map's reported capacity maps back to the buckets it holds.
+    for n in [1usize, 4, 8, 14, 15, 100, 5000] {
+        let mut map: HashMap<u64, u64> = HashMap::new();
+        map.reserve(n);
+        let c = map.capacity();
+        let b = map_buckets(c);
+        assert!(b * 7 / 8 >= c && (b / 2) * 7 / 8 < c, "{n}: {c} -> {b}");
+    }
+    let st = state();
+    let m = MembershipIndex::new(&st);
+    let slot = std::mem::size_of::<(Arc<str>, Vec<usize>)>() + 1;
+    assert!(m.bytes >= map_buckets(m.of.capacity()) * slot + MAP_GROUP_BYTES);
 }

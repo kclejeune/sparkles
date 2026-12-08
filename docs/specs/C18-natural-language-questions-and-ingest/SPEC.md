@@ -2472,7 +2472,12 @@ one. It then retracts the old graph. When the name changed, the new memory gets
 through a query, and the old entity's facts are retracted as for a deletion. A rename
 that also changed the body is an ordinary deletion and addition.
 
-`reanchorFrom` needs `write` on both graphs, as a retraction in the old graph would.
+The import uses the selective form, `reanchorSelection`, to apply the current redaction
+policy to each citation before migration. It identifies the old graph by digest. The
+server copies approved citations and refuses registration if it finds a matching
+citation the client has not checked. A retry preserves the first copy's provenance.
+Both forms need `write` on both graphs. The replacement omits its link to the old
+source when the policy masks the old graph IRI or its stored file path.
 
 #### 8.10.7 Transcripts
 

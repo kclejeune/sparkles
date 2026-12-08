@@ -990,12 +990,178 @@ impl PredAcc {
 
 /// What a report keeps to be brought up to date from the changes after its commit
 /// ([`update`]): the accumulators of its predicates, by the predicate's vocabulary key,
-/// which every generation shares.
+/// which every generation shares, with the ids, class instances and declaration scans
+/// of the generation it was computed in, which a later state of that generation reuses.
+///
+/// Accumulators and scans sit behind `Arc`s, so a maintained report shares the ones the
+/// changes did not touch with the report it was brought up from, and copies only those
+/// they did. The declaration scans make a maintainable report hold the pairs of each
+/// declaration predicate with an IRI subject and the IRI subjects of each declaration
+/// type, which is memory a report did not hold before, to skip reading them again when
+/// nothing changed them. A report keeps at most [`KEPT_SCAN_BYTES`] of them, and a
+/// predicate or type whose scan does not fit is read again on every update.
 #[derive(Clone, Debug, Default)]
 pub struct Maintenance {
     /// the commit the report was computed at
     pub(crate) commit: u64,
-    pub(crate) preds: FxHashMap<Vec<u8>, PredAcc>,
+    /// the inferred graph of the request, which decides what both selections hold
+    pub(crate) inferred_graph: Option<String>,
+    /// whether the default graph was the union of the named graphs
+    pub(crate) union_default: bool,
+    /// the generation ([`sparkles_core::store::Generation::uid`]) whose ids this records
+    pub(crate) generation: u64,
+    /// by vocabulary key: the predicate's id in `generation`, and its accumulator
+    pub(crate) preds: KeptPreds,
+    /// the instances of each class that has any, by id in `generation`
+    pub(crate) class_instances: FxHashMap<u64, u64>,
+    /// the declaration scans, by ids in `generation`
+    pub(crate) declared: DeclaredScans,
+}
+
+/// A report's accumulators by the predicate's vocabulary key, with the predicate's id
+/// in the generation the report was computed in.
+pub(crate) type KeptPreds = FxHashMap<Vec<u8>, (u64, Arc<PredAcc>)>;
+
+/// What the declared layer read from the declared graphs, before the labels: the
+/// distinct `(subject, object)` pairs of each declaration predicate in `PSO` order, and
+/// the distinct IRI subjects of each declaration type in `POS` order. Each depends only
+/// on the triples of its predicate, or of `rdf:type` with its type, in the declared
+/// graphs, so a state of the same generation whose changes touch none of those has the
+/// same scan.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeclaredScans {
+    pub(crate) rels: FxHashMap<&'static str, Arc<[(u64, u64)]>>,
+    pub(crate) typed: FxHashMap<&'static str, Arc<[u64]>>,
+    /// the bytes the kept scans hold: each scan's allocation ([`retained_bytes`])
+    pub(crate) bytes: usize,
+}
+
+/// The bytes a kept scan holds: its slice and the `Arc`'s two counts, which share one
+/// exactly sized allocation. An empty scan is the shared empty slice and holds none.
+pub(crate) fn retained_bytes<T>(scan: &Arc<[T]>) -> usize {
+    if scan.is_empty() {
+        0
+    } else {
+        std::mem::size_of_val::<[T]>(scan) + 2 * std::mem::size_of::<usize>()
+    }
+}
+
+/// The empty scans every report shares.
+static NO_PAIRS: std::sync::LazyLock<Arc<[(u64, u64)]>> =
+    std::sync::LazyLock::new(|| Arc::from(Vec::new()));
+static NO_SUBJECTS: std::sync::LazyLock<Arc<[u64]>> =
+    std::sync::LazyLock::new(|| Arc::from(Vec::new()));
+
+/// A declaration scan before the report decides whether to keep it: a slice an earlier
+/// report kept, or a new scan still in the vector that read it. A new scan is copied
+/// into its exactly sized slice only once the retention budget admits it, so a scan too
+/// large to keep costs no second buffer or copy.
+#[derive(Debug)]
+pub(crate) enum Scan<T> {
+    Kept(Arc<[T]>),
+    New(Vec<T>),
+}
+
+impl<T> Scan<T> {
+    /// A scan just read, or the shared empty slice when it found nothing.
+    fn read(scan: Vec<T>, empty: &Arc<[T]>) -> Scan<T> {
+        if scan.is_empty() {
+            Scan::Kept(empty.clone())
+        } else {
+            Scan::New(scan)
+        }
+    }
+
+    /// The bytes the scan holds once kept, as [`retained_bytes`] counts its slice.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match self {
+            Scan::Kept(a) => retained_bytes(a),
+            Scan::New(v) if v.is_empty() => 0,
+            Scan::New(v) => std::mem::size_of_val::<[T]>(v) + 2 * std::mem::size_of::<usize>(),
+        }
+    }
+
+    /// The scan as a report keeps it: an exactly sized slice.
+    fn into_kept(self) -> Arc<[T]> {
+        match self {
+            Scan::Kept(a) => a,
+            Scan::New(v) => Arc::from(v),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Scan<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self {
+            Scan::Kept(a) => a,
+            Scan::New(v) => v,
+        }
+    }
+}
+
+/// The most bytes of declaration scans one report keeps for [`update`]: 16 MiB, a
+/// million pairs. The scans of an ordinary ontology are far smaller, and a larger one
+/// costs a read of its predicates on each update instead of memory for the report's
+/// lifetime.
+pub const KEPT_SCAN_BYTES: usize = 16 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// [`KEPT_SCAN_BYTES`] on this thread, which tests lower
+    pub(crate) static KEPT_SCAN_BUDGET: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(KEPT_SCAN_BYTES) };
+}
+
+#[cfg(test)]
+fn kept_scan_budget() -> usize {
+    KEPT_SCAN_BUDGET.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn kept_scan_budget() -> usize {
+    KEPT_SCAN_BYTES
+}
+
+impl DeclaredScans {
+    /// Whether `bytes` more fit the budget, which then counts them.
+    fn admit(&mut self, bytes: usize) -> bool {
+        let total = self.bytes.saturating_add(bytes);
+        let fits = total <= kept_scan_budget();
+        if fits {
+            self.bytes = total;
+        }
+        fits
+    }
+
+    /// The scan as kept, when it fits the budget, or the scan back when it does not.
+    /// A new scan is copied into its slice only after the budget admits it.
+    fn admit_scan<T>(&mut self, scan: Scan<T>) -> Result<Arc<[T]>, Scan<T>> {
+        if self.admit(scan.retained_bytes()) {
+            Ok(scan.into_kept())
+        } else {
+            Err(scan)
+        }
+    }
+
+    /// Keep the pairs of declaration predicate `iri`, when they fit.
+    fn keep_rels(&mut self, iri: &'static str, pairs: Scan<(u64, u64)>) {
+        if let Ok(kept) = self.admit_scan(pairs) {
+            self.rels.insert(iri, kept);
+        }
+    }
+
+    /// Keep the subjects of declaration type `iri`, when they fit, and hand the scan
+    /// back for a caller that reads it again.
+    fn keep_typed(&mut self, iri: &'static str, subjects: Scan<u64>) -> Scan<u64> {
+        match self.admit_scan(subjects) {
+            Ok(kept) => {
+                self.typed.insert(iri, kept.clone());
+                Scan::Kept(kept)
+            }
+            Err(scan) => scan,
+        }
+    }
 }
 
 /// Pass A over `PSO[p]`: triples, distinct subjects, objects per subject, and with
@@ -1308,7 +1474,10 @@ type Joins = FxHashMap<u64, (FxHashMap<u64, SubjectCount>, SubjectCount)>;
 /// The observed layer of a report, by id: the accumulator of every used predicate and
 /// the instances of every IRI class.
 struct Observed {
-    preds: FxHashMap<u64, PredAcc>,
+    preds: FxHashMap<u64, Arc<PredAcc>>,
+    /// the accumulators by vocabulary key and id when [`update`] already has them, which
+    /// the report's [`Maintenance`] takes as they are
+    maintained: Option<KeptPreds>,
     class_instances: FxHashMap<u64, u64>,
     /// the subject classes of each predicate by class id, named at the end
     joins: Option<Joins>,
@@ -1316,11 +1485,34 @@ struct Observed {
 }
 
 /// Labels a report may take from an earlier report of the same selection: those of
-/// entries whose subjects' labels, comments and version info did not change.
+/// entries whose subjects' labels, comments and version info did not change. With
+/// `scans`, the declaration scans of that report, in the same generation, which it may
+/// take for every declaration predicate and type not in `touched`.
 struct Reuse<'a> {
     old: &'a SchemaReport,
     /// ids of the subjects whose labels, comments or version info changed
     changed: FxHashSet<u64>,
+    scans: Option<&'a DeclaredScans>,
+    /// the declaration predicates and types whose triples in the declared graphs changed
+    touched: FxHashSet<&'static str>,
+}
+
+impl Reuse<'_> {
+    /// The kept pairs of declaration predicate `iri`, when the changes did not touch it.
+    fn rels(&self, iri: &'static str) -> Option<Arc<[(u64, u64)]>> {
+        if self.touched.contains(iri) {
+            return None;
+        }
+        self.scans?.rels.get(iri).cloned()
+    }
+
+    /// The kept subjects of declaration type `iri`, when the changes did not touch it.
+    fn typed(&self, iri: &'static str) -> Option<Arc<[u64]>> {
+        if self.touched.contains(iri) {
+            return None;
+        }
+        self.scans?.typed.get(iri).cloned()
+    }
 }
 
 /// `opts` with its view's undecided guards decided against `snap`, when it has any.
@@ -1383,7 +1575,7 @@ pub fn discover(snap: &Arc<Snapshot>, opts: &SchemaOptions) -> Result<SchemaRepo
     let preds = in_phase(src.distinct_first(Perm::Pso), || {
         "listing predicates".into()
     })?;
-    let mut accs: FxHashMap<u64, PredAcc> = FxHashMap::default();
+    let mut accs: FxHashMap<u64, Arc<PredAcc>> = FxHashMap::default();
     let mut class_instances: FxHashMap<u64, u64> = FxHashMap::default();
     let types = match rdf_type.filter(|_| opts.subject_classes) {
         Some(t) => in_phase(subject_types(&src, t, observed, &budget), || {
@@ -1408,7 +1600,7 @@ pub fn discover(snap: &Arc<Snapshot>, opts: &SchemaOptions) -> Result<SchemaRepo
         }
         let ci = (Some(p) == rdf_type).then_some(&mut class_instances);
         in_phase(object_pass(&src, p, observed, &budget, &mut acc, ci), phase)?;
-        accs.insert(p, acc);
+        accs.insert(p, Arc::new(acc));
     }
     let term_totals = if opts.term_totals {
         Some(in_phase(term_totals(&src, observed, &budget), || {
@@ -1419,6 +1611,7 @@ pub fn discover(snap: &Arc<Snapshot>, opts: &SchemaOptions) -> Result<SchemaRepo
     };
     let obs = Observed {
         preds: accs,
+        maintained: None,
         class_instances,
         joins: opts.subject_classes.then_some(joins),
         term_totals,
@@ -1433,7 +1626,7 @@ fn assemble(
     opts: &SchemaOptions,
     sel: &Selected,
     budget: &Budget,
-    obs: Observed,
+    mut obs: Observed,
     reuse: Option<&Reuse>,
 ) -> Result<SchemaReport, SchemaError> {
     let snap: &Snapshot = src;
@@ -1443,16 +1636,24 @@ fn assemble(
     let anon_types = rdf_type
         .and_then(|t| obs.preds.get(&t))
         .map_or(0, |a| a.blank.distinct);
-    let maintenance = (!opts.subject_classes).then(|| {
-        Arc::new(Maintenance {
-            commit: snap.commit,
-            preds: obs
-                .preds
-                .iter()
-                .filter_map(|(p, a)| Some((snap.key(Id(*p))?.into_owned(), a.clone())))
-                .collect(),
-        })
+    // what the report keeps for [`update`]: the accumulators are shared, not copied
+    let keep = !opts.subject_classes;
+    let kept_preds = keep.then(|| match obs.maintained.take() {
+        Some(m) => m,
+        None => obs
+            .preds
+            .iter()
+            .filter_map(|(p, a)| Some((snap.key(Id(*p))?.into_owned(), (*p, a.clone()))))
+            .collect(),
     });
+    let kept_instances = keep.then(|| {
+        obs.class_instances
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(c, n)| (*c, *n))
+            .collect::<FxHashMap<u64, u64>>()
+    });
+    let mut scans = DeclaredScans::default();
     let mut props: FxHashMap<u64, PropDecl> = FxHashMap::default();
     for (p, acc) in &obs.preds {
         if is_iri(snap, *p) {
@@ -1477,23 +1678,29 @@ fn assemble(
     // -- declarations ---------------------------------------------------------------
     let decl_phase = || "reading declarations".to_string();
     let mut anon_exprs: FxHashSet<u64> = FxHashSet::default();
-    let triples_of = |p: &str| -> Result<Vec<(u64, u64)>, SchemaError> {
-        let Some(p) = snap.lookup_iri(p) else {
-            return Ok(Vec::new());
+    let triples_of = |iri: &'static str| -> Result<Scan<(u64, u64)>, SchemaError> {
+        if let Some(kept) = reuse.and_then(|r| r.rels(iri)) {
+            return Ok(Scan::Kept(kept));
+        }
+        let Some(p) = snap.lookup_iri(iri) else {
+            return Ok(Scan::Kept(NO_PAIRS.clone()));
         };
         let mut out: Vec<(u64, u64)> = Vec::new();
         in_phase(
+            // only a pair with an IRI subject declares anything
             src.for_each_key(Perm::Pso, &[p.0], budget, |k| {
-                if declared.accepts(k[3]) && out.last() != Some(&(k[1], k[2])) {
+                if declared.accepts(k[3]) && out.last() != Some(&(k[1], k[2])) && is_iri(snap, k[1])
+                {
                     out.push((k[1], k[2]));
                 }
             }),
             decl_phase,
         )?;
-        Ok(out)
+        Ok(Scan::read(out, &NO_PAIRS))
     };
     for (iri, rel) in CLASS_RELS {
-        for (s, o) in triples_of(iri)? {
+        let pairs = triples_of(iri)?;
+        for &(s, o) in pairs.iter() {
             if !is_iri(snap, s) {
                 continue;
             }
@@ -1528,9 +1735,11 @@ fn assemble(
                 }
             }
         }
+        scans.keep_rels(iri, pairs);
     }
     for (iri, rel) in PROP_RELS {
-        for (s, o) in triples_of(iri)? {
+        let pairs = triples_of(iri)?;
+        for &(s, o) in pairs.iter() {
             if !is_iri(snap, s) {
                 continue;
             }
@@ -1559,10 +1768,14 @@ fn assemble(
                 PropRel::InverseOf => e.inverse.insert(o),
             };
         }
+        scans.keep_rels(iri, pairs);
     }
-    let typed = |t: &str| -> Result<Vec<u64>, SchemaError> {
-        let (Some(ty), Some(t)) = (rdf_type, snap.lookup_iri(t)) else {
-            return Ok(Vec::new());
+    let typed = |iri: &'static str| -> Result<Scan<u64>, SchemaError> {
+        if let Some(kept) = reuse.and_then(|r| r.typed(iri)) {
+            return Ok(Scan::Kept(kept));
+        }
+        let (Some(ty), Some(t)) = (rdf_type, snap.lookup_iri(iri)) else {
+            return Ok(Scan::Kept(NO_SUBJECTS.clone()));
         };
         let mut out: Vec<u64> = Vec::new();
         in_phase(
@@ -1573,19 +1786,23 @@ fn assemble(
             }),
             decl_phase,
         )?;
-        Ok(out)
+        Ok(Scan::read(out, &NO_SUBJECTS))
     };
     for t in CLASS_TYPES {
-        for s in typed(t)? {
+        let subjects = typed(t)?;
+        for &s in subjects.iter() {
             classes.entry(s).or_default().types.insert(t);
         }
+        scans.keep_typed(t, subjects);
     }
     for t in PROPERTY_TYPES {
-        for s in typed(t)? {
+        let subjects = typed(t)?;
+        for &s in subjects.iter() {
             props.entry(s).or_default().types.insert(t);
         }
+        scans.keep_typed(t, subjects);
     }
-    let ontologies = typed(OWL_ONTOLOGY)?;
+    let ontologies = scans.keep_typed(OWL_ONTOLOGY, typed(OWL_ONTOLOGY)?);
 
     for (kind, n) in [("classes", classes.len()), ("predicates", props.len())] {
         if n > opts.max_entries {
@@ -1702,7 +1919,7 @@ fn assemble(
     pred_list.sort_by(|a, b| a.iri.cmp(&b.iri));
 
     let mut ontology = Vec::new();
-    for id in ontologies {
+    for &id in ontologies.iter() {
         let Some(iri) = iris.get(id) else { continue };
         let old = kept(id).and_then(|o| {
             o.ontology
@@ -1723,6 +1940,19 @@ fn assemble(
     ontology.sort_by(|a, b| a.iri.cmp(&b.iri));
 
     let hierarchy = hierarchy(&class_list);
+    let maintenance = kept_preds
+        .zip(kept_instances)
+        .map(|(preds, class_instances)| {
+            Arc::new(Maintenance {
+                commit: snap.commit,
+                inferred_graph: opts.inferred_graph.clone(),
+                union_default: snap.union_default_graph,
+                generation: snap.generation.uid,
+                preds,
+                class_instances,
+                declared: scans,
+            })
+        });
     Ok(SchemaReport {
         schema_format: SCHEMA_FORMAT,
         basis: Basis::Exact,

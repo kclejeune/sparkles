@@ -144,6 +144,7 @@ impl ReportOutcome {
             total: items.len(),
             next: more.then(|| {
                 Cursor {
+                    f: CURSOR_VERSION,
                     d: self.snapshot.dataset_id.to_string(),
                     c: self.report.snapshot.commit,
                     h: self.selection,
@@ -231,10 +232,19 @@ pub struct ConstraintsRequest {
     pub graphs: Option<Arc<GraphAccess>>,
 }
 
+/// The version of the cursors this build issues. Version 1 carries the hash of the
+/// whole selection, the inferred graph included. A cursor without a version is an older
+/// one whose hash left the inferred graph out, which [`cursor_matches`] accepts through
+/// a compatibility path.
+const CURSOR_VERSION: u32 = 1;
+
 /// Continuation token of a paginated list: base64url JSON. It names the state of the
 /// report by dataset and commit, which a restart and a compaction keep.
 #[derive(Serialize, Deserialize)]
 struct Cursor {
+    /// the cursor's format version: 0 for a cursor issued before cursors had one
+    #[serde(default)]
+    f: u32,
     /// the dataset id
     d: String,
     /// the commit of the report
@@ -263,8 +273,32 @@ fn fnv(s: &str) -> u64 {
 }
 
 /// The hash of what selects a report: the graphs, the declarations, the inferences, the
-/// caller's view and the details. A kept report and a cursor apply to one selection.
+/// caller's view and the details. A kept report applies to one selection.
 fn selection(opts: &SchemaOptions) -> u64 {
+    selection_with(opts, true)
+}
+
+/// The hash of the selection an unversioned cursor carries: [`selection`], leaving out
+/// the inferred graph when it is the standard one that every HTTP request names. Older
+/// cursors were issued before the inferred graph was part of the selection, and this
+/// keeps them valid (spec C02). A non-standard inferred graph is part of it.
+fn legacy_cursor_selection(opts: &SchemaOptions) -> u64 {
+    selection_with(opts, false)
+}
+
+/// Whether `cursor` was issued for the selection of `opts`. A versioned cursor carries
+/// the whole selection, so a request that changes the inferred graph, even between none
+/// and the standard one, is a mismatch. An unversioned cursor is matched through
+/// [`legacy_cursor_selection`].
+fn cursor_matches(cursor: &Cursor, opts: &SchemaOptions) -> bool {
+    match cursor.f {
+        0 => cursor.h == legacy_cursor_selection(opts),
+        CURSOR_VERSION => cursor.h == selection(opts),
+        _ => false,
+    }
+}
+
+fn selection_with(opts: &SchemaOptions, standard_inferred: bool) -> u64 {
     let declared = opts.declared_graph.as_ref().unwrap_or(&opts.graph).name();
     let view = opts.graphs.as_ref().map_or(String::new(), |g| g.read_key());
     let mut s = format!(
@@ -278,6 +312,12 @@ fn selection(opts: &SchemaOptions) -> u64 {
     }
     if let Some(n) = opts.statistics_above {
         s.push_str(&format!("\nstatisticsAbove={n}"));
+    }
+    // the inferred graph decides which graphs the observed and declared selections hold
+    if let Some(g) = &opts.inferred_graph
+        && (standard_inferred || g != crate::reasoning::INFERRED_GRAPH)
+    {
+        s.push_str(&format!("\ninferredGraph={g}"));
     }
     fnv(&s)
 }
@@ -312,7 +352,12 @@ impl Schema {
             .map(|c| Cursor::decode(c).ok_or_else(|| Error::invalid("malformed cursor")))
             .transpose()?;
         let wanted = match &cursor {
-            Some(c) if c.h != selection => {
+            Some(c) if c.f > CURSOR_VERSION => {
+                return Err(Error::invalid(
+                    "the cursor comes from a newer server; restart from the first page",
+                ));
+            }
+            Some(c) if !cursor_matches(c, &req.options) => {
                 return Err(Error::invalid(
                     "the cursor belongs to different graph/declaredGraph/reasoning/declared/detail parameters",
                 ));
@@ -790,5 +835,70 @@ pub fn schema_error_of(e: &Error) -> Option<&SchemaError> {
             c.source.as_ref()?.downcast_ref::<SchemaError>()
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An unversioned cursor, issued before the inferred graph was part of the
+    /// selection, stays valid for a request that names the standard inferred graph,
+    /// while the kept reports of the two selections stay apart, and a non-standard
+    /// inferred graph is part of both. A versioned cursor carries the whole selection,
+    /// so switching between no inferred graph and the standard one is a mismatch.
+    #[test]
+    fn schema_cursor_selection_leaves_out_the_standard_inferred_graph() {
+        let plain = SchemaOptions::default();
+        let standard = SchemaOptions {
+            inferred_graph: Some(crate::reasoning::INFERRED_GRAPH.to_string()),
+            ..SchemaOptions::default()
+        };
+        let other = SchemaOptions {
+            inferred_graph: Some("urn:example:inferred".to_string()),
+            ..SchemaOptions::default()
+        };
+        assert_eq!(
+            legacy_cursor_selection(&standard),
+            legacy_cursor_selection(&plain)
+        );
+        assert_ne!(
+            legacy_cursor_selection(&other),
+            legacy_cursor_selection(&plain)
+        );
+        assert_ne!(selection(&standard), selection(&plain));
+        assert_ne!(selection(&standard), selection(&other));
+        assert_eq!(selection(&plain), legacy_cursor_selection(&plain));
+
+        let cursor = |f: u32, opts: &SchemaOptions| Cursor {
+            f,
+            d: "d".into(),
+            c: 1,
+            h: if f == 0 {
+                legacy_cursor_selection(opts)
+            } else {
+                selection(opts)
+            },
+            a: "urn:a".into(),
+        };
+        // a new cursor names its inferred graph: none and the standard one differ
+        let issued = cursor(CURSOR_VERSION, &plain);
+        assert!(cursor_matches(&issued, &plain));
+        assert!(!cursor_matches(&issued, &standard));
+        assert!(!cursor_matches(&cursor(CURSOR_VERSION, &standard), &plain));
+        assert!(!cursor_matches(&issued, &other));
+        // it round-trips with its version
+        let back = Cursor::decode(&issued.encode()).unwrap();
+        assert_eq!((back.f, back.h), (CURSOR_VERSION, issued.h));
+        // an older cursor carries no version and is matched by the legacy hash
+        let old = cursor(0, &plain);
+        let json = serde_json::json!({"d": old.d, "c": old.c, "h": old.h, "a": old.a});
+        let old = Cursor::decode(&URL_SAFE_NO_PAD.encode(json.to_string())).unwrap();
+        assert_eq!(old.f, 0);
+        assert!(cursor_matches(&old, &standard));
+        assert!(cursor_matches(&old, &plain));
+        assert!(!cursor_matches(&old, &other));
+        // a version this build does not know matches nothing
+        assert!(!cursor_matches(&cursor(CURSOR_VERSION + 1, &plain), &plain));
     }
 }

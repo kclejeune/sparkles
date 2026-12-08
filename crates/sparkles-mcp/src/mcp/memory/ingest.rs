@@ -857,6 +857,25 @@ struct RegisterArgs {
     reanchor: Option<bool>,
     /// C18 §8.10.6: an earlier source whose facts move to this one
     reanchor_from: Option<String>,
+    reanchor_selection: Option<CopySelection>,
+}
+
+/// A CLI redaction decision for each candidate in one import graph. Fingerprints
+/// cover the exact RDF terms that the server would write, including the old reifier.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct CopySelection {
+    pub graph_digest: String,
+    pub approved: BTreeSet<String>,
+    pub excluded: BTreeSet<String>,
+}
+
+/// The SHA-256 of the JSON array of four SPARQL result terms and the quote text.
+/// Sort object keys recursively so wire field order does not affect a decision.
+pub(crate) fn copy_fingerprint(r: &Value, s: &Value, p: &Value, o: &Value, quote: &str) -> String {
+    let mut record = json!([r, s, p, o, quote]);
+    record.sort_all_objects();
+    digest(&record.to_string())
 }
 
 #[derive(Deserialize)]
@@ -916,6 +935,7 @@ pub fn tool_defs(cfg: &McpConfig) -> [ToolDef; 4] {
                 .s("original", "The file's bytes in base64, at most 2 MiB, when the text is their normalized form: kept so an export can write the file back unchanged, and their SHA-256 becomes the digest")
                 .bd("reanchor", false, "For a changed text: in the same commit, give each fact that cites the previous rendition a second reifier at the one place its quote occurs in the new text, and retract the facts whose quote no longer occurs exactly once")
                 .s("reanchorFrom", "An earlier source, such as a renamed file's: each fact citing it whose quote occurs in this text is copied into this source's graph with a reifier derived from the old one. Needs write access to both graphs")
+                .p("reanchorSelection", obj_req("graphDigest approved excluded").strs("graphDigest").str_arrs("approved excluded"))
                 .with_timeout(cfg),
             obj_req("dataset graph source rendition digest length alreadyRegistered committed chunks prefixes")
                 .with_ds_commit()
@@ -1258,6 +1278,22 @@ impl Tools<'_> {
         let mut ropts = opts.clone();
         ropts.union_default_graph = Some(false);
         ropts.default_graph_extra.clear();
+        let predecessor = match (&a.reanchor_from, &a.reanchor_selection) {
+            (Some(_), Some(_)) => {
+                return Err(ToolError::bad_argument("choose one predecessor selection"));
+            }
+            (Some(iri), None) => Some(Predecessor::Source(iri_arg(
+                iri,
+                &prefix_map,
+                "reanchorFrom",
+            )?)),
+            (None, Some(selection)) => Some(Predecessor::Selected(selection)),
+            (None, None) => None,
+        };
+        let head = ds.store.snapshot();
+        // A concurrent registration must see the first one's copied reifiers before
+        // deciding whether it has anything to write.
+        let if_head = if_head.or_else(|| predecessor.as_ref().map(|_| head.commit));
         let precondition = if_head.map(|expected| {
             Precondition::new(move |head: &Snapshot| {
                 if head.commit != expected {
@@ -1269,7 +1305,6 @@ impl Tools<'_> {
                 Ok(())
             })
         });
-        let head = ds.store.snapshot();
         let conflict = |m| ToolError::new("conflict", 409, m);
         if let Some(p) = &precondition
             && let Err(Error::PreconditionFailed(m)) = p.check(&head)
@@ -1353,12 +1388,56 @@ impl Tools<'_> {
                 "rendition": rendition.to_string(),
             });
         }
-        // the same text: nothing to write unless the bytes behind it changed
+        // the same text: nothing to write unless the bytes behind it changed, or an
+        // earlier source's facts are to be copied, as when a sync published the text
+        // before it could copy the facts of the file's old source
         let same = current.contains(&rendition);
         let same_bytes = old_digests.len() == 1
             && old_digests.contains(&src_dig)
             && old_originals == original_term.iter().cloned().collect::<BTreeSet<_>>();
-        if same && same_bytes {
+        let now = now_ms();
+        let at = literal(&date_time(now), XSD_DATETIME);
+        let mut anchoring = Anchoring::default();
+        // §8.10.6: the re-anchoring of this source's facts and the copy of an earlier
+        // source's facts, in the same commit, even into a text registered before
+        let act = minted(
+            &dataset_id,
+            &format!("reanchor-activity\0{source}\0{rendition}\0{now}"),
+        );
+        let target = ReanchorTarget {
+            text: &text,
+            rendition: &rendition,
+            source: &source,
+            act: &act,
+            at: &at,
+            dataset_id: &dataset_id,
+        };
+        if let Some(predecessor) = &predecessor {
+            let writable = |g: &str| view.as_ref().is_none_or(|v| v.writable_iri(g));
+            reanchor_from_pass(&r, &writable, predecessor, &graph, &target, &mut anchoring)
+                .map_err(|e| match e {
+                    Pass::Engine(e) => ctx.engine(e),
+                    Pass::Tool(t) => t,
+                })?;
+        }
+        let same_copy_metadata = || {
+            let matches = |stored: &BTreeSet<String>, value: &str| {
+                stored.len() == 1
+                    && stored.contains(&Literal::new_simple_literal(value).to_string())
+            };
+            a.title
+                .as_deref()
+                .is_none_or(|title| matches(&old_titles, title))
+                && matches(&old_formats, &format)
+        };
+        if same
+            && same_bytes
+            && anchoring.copied == 0
+            && (predecessor.is_none() || same_copy_metadata())
+        {
+            if predecessor.is_some() {
+                out["copied"] = 0.into();
+            }
             out["alreadyRegistered"] = true.into();
             out["committed"] = false.into();
             out["head"] = r.commit().into();
@@ -1375,8 +1454,6 @@ impl Tools<'_> {
             None => 0,
         };
         // the update
-        let now = now_ms();
-        let at = literal(&date_time(now), XSD_DATETIME);
         let principal = match crate::http::author(p).or_else(|| p.caller().user.map(Into::into)) {
             Some(a) => a.to_string(),
             None => std::env::var("USER").unwrap_or_else(|_| "local".into()),
@@ -1422,7 +1499,6 @@ impl Tools<'_> {
                 Literal::new_simple_literal(t)
             );
         }
-        let mut anchoring = Anchoring::default();
         if !same {
             let _ = write!(
                 ins,
@@ -1452,46 +1528,20 @@ impl Tools<'_> {
                     );
                 }
             }
-            // §8.10.6: the re-anchoring of this source's facts, in the same commit
-            let act = minted(
-                &dataset_id,
-                &format!("reanchor-activity\0{source}\0{rendition}\0{now}"),
+        }
+        if a.reanchor.unwrap_or(false) && previous.is_some() {
+            let olds: BTreeSet<String> = current.iter().map(|n| n.as_str().to_string()).collect();
+            reanchor_pass(&r, &graph, &olds, &target, &mut anchoring).map_err(eng)?;
+        }
+        if !anchoring.ins.is_empty() {
+            let _ = writeln!(
+                ins,
+                "{act} a <{PROV}Activity> , <{SPK}Reanchoring> ; <{PROV}wasAssociatedWith> {} ; <{PROV}startedAtTime> {at} ; <{RDFS_LABEL}> {} .",
+                principal_iri(&principal),
+                Literal::new_simple_literal(format!("Re-anchor the facts of {}", source.as_str())),
             );
-            let target = ReanchorTarget {
-                text: &text,
-                rendition: &rendition,
-                source: &source,
-                act: &act,
-                at: &at,
-                dataset_id: &dataset_id,
-            };
-            if a.reanchor.unwrap_or(false) && previous.is_some() {
-                let olds: BTreeSet<String> =
-                    current.iter().map(|n| n.as_str().to_string()).collect();
-                reanchor_pass(&r, &graph, &olds, &target, &mut anchoring).map_err(eng)?;
-            }
-            if let Some(from) = &a.reanchor_from {
-                let from = iri_arg(from, &prefix_map, "reanchorFrom")?;
-                let writable = |g: &str| view.as_ref().is_none_or(|v| v.writable_iri(g));
-                reanchor_from_pass(&r, &writable, &ds.name, &from, &target, &mut anchoring)
-                    .map_err(|e| match e {
-                        Pass::Engine(e) => ctx.engine(e),
-                        Pass::Tool(t) => t,
-                    })?;
-            }
-            if !anchoring.ins.is_empty() {
-                let _ = writeln!(
-                    ins,
-                    "{act} a <{PROV}Activity> , <{SPK}Reanchoring> ; <{PROV}wasAssociatedWith> {} ; <{PROV}startedAtTime> {at} ; <{RDFS_LABEL}> {} .",
-                    principal_iri(&principal),
-                    Literal::new_simple_literal(format!(
-                        "Re-anchor the facts of {}",
-                        source.as_str()
-                    )),
-                );
-                ins.push_str(&anchoring.ins);
-                del.push_str(&anchoring.del);
-            }
+            ins.push_str(&anchoring.ins);
+            del.push_str(&anchoring.del);
         }
         out["reanchored"] = anchoring.reanchored.into();
         out["retracted"] = anchoring.retracted.into();
@@ -2172,6 +2222,14 @@ struct ReanchorTarget<'a> {
     dataset_id: &'a uuid::Uuid,
 }
 
+/// The identity of a citation migrated to this rendition.
+fn anchored_iri(target: &ReanchorTarget<'_>, old: &NamedNode) -> NamedNode {
+    minted(
+        target.dataset_id,
+        &format!("reanchor\0{}\0{}", old.as_str(), target.rendition.as_str()),
+    )
+}
+
 /// One new reifier of `t` at `[a, b)` of the new rendition, derived from `old`.
 fn anchored_reifier(
     out: &mut String,
@@ -2186,13 +2244,9 @@ fn anchored_reifier(
         source,
         act,
         at,
-        dataset_id,
         ..
     } = *target;
-    let rf = minted(
-        dataset_id,
-        &format!("reanchor\0{}\0{}", old.as_str(), rendition.as_str()),
-    );
+    let rf = anchored_iri(target, old);
     let span = span_iri(rendition.as_str(), a, b);
     let _ = writeln!(
         out,
@@ -2263,55 +2317,80 @@ fn reanchor_pass(
     Ok(())
 }
 
+enum Predecessor<'a> {
+    Source(NamedNode),
+    Selected(&'a CopySelection),
+}
+
 /// §8.10.6: the facts of the earlier source `from` whose quotes occur in `text` are
 /// copied into `g` with reifiers derived from the old ones. The import's own facts are
 /// not copied, since a sync writes them for the new file itself.
 fn reanchor_from_pass(
     r: &Reader,
     writable: &dyn Fn(&str) -> bool,
-    dataset: &str,
-    from: &NamedNode,
+    predecessor: &Predecessor,
+    graph: &NamedNode,
     target: &ReanchorTarget<'_>,
     out: &mut Anchoring,
 ) -> Result<(), Pass> {
     let text = target.text;
+    let (filter, binding) = match predecessor {
+        Predecessor::Selected(selection) => (
+            "FILTER(?src = ?g && CONCAT(\"sha256:\", SHA256(STR(?g))) = ?digest)",
+            (
+                "digest".into(),
+                Literal::new_simple_literal(&selection.graph_digest).into(),
+            ),
+        ),
+        Predecessor::Source(source) => ("", ("src".into(), source.clone().into())),
+    };
     let q = format!(
-        "SELECT DISTINCT ?g ?rend WHERE {{ {} }}",
+        "SELECT DISTINCT ?g ?rend WHERE {{ {} FILTER(isIRI(?rend)) {filter} }}",
         r.quads(&format!("?src <{SPK}rendition> ?rend"), &[])
     );
-    let mut found: Vec<(NamedNode, NamedNode)> = Vec::new();
-    for row in r.rows(&q, vec![("src".into(), from.clone().into())])? {
-        if let [Some(Term::NamedNode(og)), Some(Term::NamedNode(rend))] = row.as_slice() {
-            found.push((og.clone(), rend.clone()));
-        }
-    }
+    let found = r.rows(&q, vec![binding])?;
     if found.is_empty() {
         return Err(Pass::Tool(
             ToolError::new(
                 "unknown-source",
                 404,
-                format!(
-                    "<{}> is not a source you can read: reanchorFrom names a registered source",
-                    from.as_str()
-                ),
+                "the predecessor must be a registered source you can read",
             )
             .hint("list_sources lists the sources"),
         ));
     }
-    for (og, rend) in found {
+    // The deterministic reifier identifies a completed copy even if the target
+    // fact was subsequently invalidated. Retrying must preserve that history.
+    let q = format!("SELECT DISTINCT ?copy WHERE {{ {} }}",
+        r.quads(&format!("?copy <{RDF_REIFIES}> ?t ; <{PROV}wasDerivedFrom> ?span FILTER(isIRI(?span) && STRSTARTS(STR(?span), ?prefix))"), std::slice::from_ref(graph)));
+    let mut recorded: HashSet<NamedNode> = r
+        .rows(
+            &q,
+            vec![(
+                "prefix".into(),
+                Literal::new_simple_literal(format!("{}#char=", target.rendition.as_str())).into(),
+            )],
+        )?
+        .into_iter()
+        .filter_map(|mut row| match row.pop()? {
+            Some(Term::NamedNode(n)) => Some(n),
+            _ => None,
+        })
+        .collect();
+    for row in found {
+        let [Some(Term::NamedNode(og)), Some(Term::NamedNode(rend))] = row.as_slice() else {
+            continue;
+        };
         if !writable(og.as_str()) {
             return Err(Pass::Tool(ToolError::new(
                 "forbidden",
                 403,
-                format!(
-                    "reanchorFrom needs write access to graph <{}> of dataset {dataset}",
-                    og.as_str()
-                ),
+                "copying needs write access to the predecessor graph",
             )));
         }
         let olds: BTreeSet<String> = [rend.as_str().to_string()].into();
-        let imported = import_made(r, &og)?;
-        let cites = citing(r, &og, &olds)?;
+        let imported = import_made(r, og)?;
+        let cites = citing(r, og, &olds)?;
         let quotes = QuoteIndex::new(text, cites.iter().filter_map(|c| c.2.as_deref()));
         for (rf, t, q) in &cites {
             if imported.contains(&t.to_string()) {
@@ -2321,6 +2400,29 @@ fn reanchor_from_pass(
             let Some(span) = quotes.find(text, q, true) else {
                 continue;
             };
+            if let Predecessor::Selected(selection) = predecessor {
+                use sparkles::sparql::results::term_json;
+                let key = copy_fingerprint(
+                    &term_json(&rf.clone().into()),
+                    &term_json(&t.subject.clone().into()),
+                    &term_json(&t.predicate.clone().into()),
+                    &term_json(&t.object),
+                    q,
+                );
+                if selection.excluded.contains(&key) {
+                    continue;
+                }
+                if !selection.approved.contains(&key) {
+                    return Err(Pass::Tool(ToolError::new(
+                        "conflict",
+                        409,
+                        "the predecessor facts changed during redaction; repeat the sync",
+                    )));
+                }
+            }
+            if !recorded.insert(anchored_iri(target, rf)) {
+                continue;
+            }
             let _ = writeln!(out.ins, "{} .", triple_text(t));
             anchored_reifier(&mut out.ins, target, t, rf, span, q);
             out.copied += 1;
