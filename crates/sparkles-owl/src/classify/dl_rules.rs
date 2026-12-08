@@ -206,6 +206,7 @@ type LazyIx = (Option<Ex>, u32, Role, Box<[Ex]>);
 /// What Tier D reads in the index.
 #[derive(Default)]
 pub struct DlIx {
+    pub(super) theory: Option<std::sync::Arc<super::dl_data::Theory>>,
     /// the clauses with two or more disjuncts, by id: the body, where an empty one is
     /// `owl:Thing`, and the head
     pub clauses: Vec<AxClause>,
@@ -616,6 +617,14 @@ impl DlIx {
             }
             d.clauses
                 .push((b.into_boxed_slice(), h.clone().into_boxed_slice()));
+        }
+        if let Some(t) = &dl.theory {
+            // Only datatype premises have this final posting, immediately past the
+            // static clause table. Ordinary dispatch already bounds-checks each id.
+            let theory_id = u32::try_from(d.clauses.len()).expect("Tier D clause id");
+            for e in t.premises() {
+                d.by_body.entry(e).or_default().push(theory_id);
+            }
         }
         let mut roles: Vec<Role> = Vec::new();
         let n = ix.roles.sup.len();
@@ -1224,6 +1233,9 @@ impl DlIx {
     /// edits (roadmap item 753): any unrooted run (non-counting or counting, cautious
     /// or eager), since rooted runs rewrite and merge constants in a global root context.
     pub fn incremental_comparable(&self) -> bool {
+        if self.theory.is_some() {
+            return false;
+        }
         if self.counting {
             self.root.is_none() && self.consts.is_empty()
         } else {
@@ -1528,7 +1540,8 @@ impl DlIx {
     }
 
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
-        let mut total = table_bytes(self.hyp.capacity(), 8) * 2
+        let mut total = self.theory.as_ref().map_or(0, |t| t.bytes())
+            + table_bytes(self.hyp.capacity(), 8) * 2
             + self.reach.len()
             + std::mem::size_of_val(self.has_universal.as_ref())
             + self.quals.capacity() * 8
@@ -1609,10 +1622,12 @@ impl DlIx {
     }
 
     pub fn logical_bytes(&self) -> usize {
-        self.clauses
-            .iter()
-            .map(|(b, h)| 40 + (b.len() + h.len()) * 4)
-            .sum::<usize>()
+        self.theory.as_ref().map_or(0, |t| t.bytes())
+            + self
+                .clauses
+                .iter()
+                .map(|(b, h)| 40 + (b.len() + h.len()) * 4)
+                .sum::<usize>()
             + self
                 .by_body
                 .values()
@@ -8648,13 +8663,67 @@ fn disjoint(ix: &Index, a: &[(Ex, u32)], b: &[(Ex, u32)]) -> Option<(u32, u32)> 
     })
 }
 
-/// Hyper with a clause of case analysis, `id`, with `prem` as the premise of its body atom
+/// Visit the indexed clauses in order. Only the final posting of a datatype
+/// premise can request checker rows, after all its ordinary clauses.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn with_hyper_rows<S: Sink>(
+    ix: &Index,
+    st: &mut State,
+    ids: &[u32],
+    d: Ex,
+    u: Option<u32>,
+    found: &mut Found,
+    out: &mut Guard<'_, S>,
+    mut apply: impl FnMut(&mut State, &mut Guard<'_, S>, &mut Found, &[Ex], &[Ex]) -> bool,
+) -> bool {
+    let dx = dix(ix);
+    for &id in ids {
+        let Some((body, head)) = dx.clauses.get(id as usize) else {
+            debug_assert_eq!(id as usize, dx.clauses.len());
+            return dx
+                .theory
+                .as_ref()
+                .expect("datatype posting")
+                .with_rows(ix, d, u, st, out, found, apply);
+        };
+        if !apply(st, out, found, body, head) {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hyper_x<S: Sink>(
+    ix: &Index,
+    st: &mut State,
+    ids: &[u32],
+    d: Ex,
+    prem: &Side,
+    found: &mut Found,
+    out: &mut Guard<'_, S>,
+) -> bool {
+    with_hyper_rows(
+        ix,
+        st,
+        ids,
+        d,
+        None,
+        found,
+        out,
+        |st, out, found, body, head| hyper_clause(ix, st, body, head, d, prem, found, out),
+    )
+}
+
+/// Hyper with a clause of case analysis, with `prem` as the premise of its body atom
 /// `d`: the other atoms' premises, and the head as literals over x. Pre-admits `Found::prods`
 /// growth, `lists`/`base` payloads, and `prune` scratch before constructing any partner list.
+#[allow(clippy::too_many_arguments)]
 fn hyper_clause<S: Sink>(
     ix: &Index,
     st: &State,
-    id: u32,
+    body: &[Ex],
+    head: &[Ex],
     d: Ex,
     prem: &Side,
     found: &mut Found,
@@ -8662,7 +8731,6 @@ fn hyper_clause<S: Sink>(
 ) -> bool {
     found.rule = "hyper";
     let dx = dix(ix);
-    let (body, head) = &dx.clauses[id as usize];
     if dx.root.is_some() {
         let meter = Meter::checks();
         let mut stopped = false;
@@ -10052,13 +10120,11 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
     let mut found_guard = Guard::new(out);
     let mut found = Found::default();
     let unit = unit();
-    if let Some(ids) = dx.by_body.get(&d) {
-        for &id in ids {
-            if !hyper_clause(ix, st, id, d, &unit, &mut found, &mut found_guard) {
-                mark_interrupted(st);
-                return;
-            }
-        }
+    if let Some(ids) = dx.by_body.get(&d)
+        && !hyper_x(ix, st, ids, d, &unit, &mut found, &mut found_guard)
+    {
+        mark_interrupted(st);
+        return;
     }
     let h = ix.head(d);
     let meter = Meter::checks();
@@ -15552,13 +15618,11 @@ fn process<S: Sink>(
                         }
                     }
                 }
-                if let Some(ids) = dx.by_body.get(&d) {
-                    for &cl in ids {
-                        if !hyper_clause(ix, st, cl, d, &prem, &mut found, &mut found_guard) {
-                            mark_interrupted(st);
-                            return;
-                        }
-                    }
+                if let Some(ids) = dx.by_body.get(&d)
+                    && !hyper_x(ix, st, ids, d, &prem, &mut found, &mut found_guard)
+                {
+                    mark_interrupted(st);
+                    return;
                 }
                 // the universals d stands for, over the predecessor and the successors
                 found.rule = "all";

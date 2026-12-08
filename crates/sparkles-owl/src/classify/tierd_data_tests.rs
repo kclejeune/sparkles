@@ -693,6 +693,7 @@ fn edits(body: &str, o: Opts, steps: &[(&[&str], &[&str])]) -> Vec<(bool, Option
 
 #[test]
 fn a_decline_at_the_cap_after_a_valid_clause_answers_as_the_run_without_the_attempt() {
+    let _eager = EagerOnly::new();
     // the component of :d has one atom, whose conflict is a clause, and the one of :e has
     // four values of a functional property, whose pairs pass the cap before its clauses
     // are in
@@ -1699,6 +1700,7 @@ fn a_data_attempt_keeps_its_contexts_across_an_edit_neutral_to_the_tier() {
 /// pass's contexts (roadmap item 1387).
 #[test]
 fn a_component_decline_keeps_the_pass_without_the_attempt_across_neutral_edits() {
+    let _eager = EagerOnly::new();
     let body = format!(
         "FunctionalDataProperty(:e)\n\
          SubClassOf(:B1 DataHasValue(:e \"1\"^^xsd:integer))\n\
@@ -1797,6 +1799,7 @@ fn the_probe_that_asks_for_an_attempt_builds_no_index() {
 
 #[test]
 fn a_component_past_the_cap_declines_before_any_check() {
+    let _eager = EagerOnly::new();
     // 80 atoms of one property, which share no link, so the attempt takes them with one
     // check each, where every set of heads would pass any cap (roadmap item 1388)
     let mut body = String::new();
@@ -2321,6 +2324,306 @@ fn removing_a_deep_el_axiom_after_a_decline_lets_the_attempt_take_the_run() {
     assert!(holds(&got, "X", "W"), "{got:?}");
 }
 
+/// Exercise the previous eager cap and its incremental fallback.
+struct EagerOnly(bool);
+
+impl EagerOnly {
+    fn new() -> Self {
+        Self(super::dl_data::probe::EAGER_ONLY.with(|v| v.replace(true)))
+    }
+}
+
+impl Drop for EagerOnly {
+    fn drop(&mut self) {
+        super::dl_data::probe::EAGER_ONLY.with(|v| v.set(self.0));
+    }
+}
+
+#[test]
+fn lazy_boolean_cover_keeps_both_choices() {
+    let input = "SubClassOf(:X ObjectUnionOf(:Y :Z))
+         SubClassOf(:Source DataSomeValuesFrom(:d xsd:boolean))
+         SubClassOf(DataHasValue(:d \"true\"^^xsd:boolean) :Yes)
+         SubClassOf(DataHasValue(:d \"false\"^^xsd:boolean) :No)
+         SubClassOf(:Yes :Either)
+         SubClassOf(:No :Either)";
+    for threads in [1, 4] {
+        for (input, either) in [
+            (input.to_string(), true),
+            (input.replace("SubClassOf(:No :Either)", ""), false),
+        ] {
+            let (sat, got, stats) = run(
+                &input,
+                Opts {
+                    cap: Some(1),
+                    threads,
+                    ..counting()
+                },
+            );
+            assert!(
+                sat.dl_data_last && got.excluded.is_empty() && !stats.dl_over_budget,
+                "{got:?}"
+            );
+            assert!(got.consistent && !got.unsat.contains("Source"));
+            assert_eq!(holds(&got, "Source", "Either"), either);
+            assert!(!holds(&got, "Source", "No") && !holds(&got, "Source", "Yes"));
+        }
+    }
+}
+
+#[test]
+fn lazy_conflict_replays_another_premise_of_the_same_atom() {
+    let a = "SubClassOf(:Source ObjectUnionOf(:A DataHasValue(:d \"1\"^^xsd:int)))";
+    let b = "SubClassOf(:Source ObjectUnionOf(:B DataHasValue(:d \"1\"^^xsd:int)))";
+    for (first, last) in [(a, b), (b, a)] {
+        let input = format!(
+            "FunctionalDataProperty(:d)\n{first}\n{last}
+            SubClassOf(:Source ObjectUnionOf(:C DataHasValue(:d \"2\"^^xsd:int)))
+            SubClassOf(:A :AC) SubClassOf(:C :AC)
+            SubClassOf(:B :BC) SubClassOf(:C :BC)"
+        );
+        for threads in [1, 4] {
+            for functional in [true, false] {
+                let input = if functional {
+                    input.clone()
+                } else {
+                    input.replace("FunctionalDataProperty(:d)", "")
+                };
+                let (sat, got, _) = run(
+                    &input,
+                    Opts {
+                        cap: Some(1),
+                        threads,
+                        ..counting()
+                    },
+                );
+                assert!(
+                    sat.dl_data_last && got.consistent && got.excluded.is_empty(),
+                    "{got:?}"
+                );
+                for target in ["AC", "BC"] {
+                    assert_eq!(holds(&got, "Source", target), functional, "{got:?}");
+                }
+                for target in ["A", "B", "C"] {
+                    assert!(!holds(&got, "Source", target));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn lazy_checker_cache_replays_cold_work_at_the_counting_bound() {
+    // All subjects offer the same atom to the general checker. Its empty
+    // answer used to skip the entire checker charge on every cache hit.
+    let mut body = String::from(
+        r#"FunctionalDataProperty(:super)
+        SubDataPropertyOf(:d :super)
+        FunctionalObjectProperty(:s)
+        SubClassOf(:Count ObjectMinCardinality(2 :r))
+        SubClassOf(:Other DataHasValue(:d "b"))
+        SubClassOf(:P DataHasValue(:d "a"))
+        SubClassOf(:Q DataHasValue(:d "c"))
+        SubClassOf(:Choice ObjectUnionOf(:P :Q))"#,
+    );
+    for i in 0..24 {
+        body.push_str(&format!(" SubClassOf(:Subject{i} :P)"));
+    }
+    let ax = axioms(&body);
+    let all: Vec<_> = ax.iter().collect();
+    let classify = |threads, dl_work| {
+        let o = Opts {
+            cap: Some(1),
+            threads,
+            ..counting()
+        };
+        let mut sat = fresh(o);
+        let out = sat
+            .saturate(
+                &all,
+                None,
+                &Limits {
+                    dl_work,
+                    ..limits(o)
+                },
+            )
+            .unwrap();
+        (out.stats, sat.dl_counted)
+    };
+    let _probe = Probe::on(false);
+    super::dl_data::probe::NO_MEMO.with(|v| v.set(true));
+    let (cold, counted) = classify(1, None);
+    assert!(counted && !cold.dl_counting_over && cold.dl_work > 1);
+    super::dl_data::probe::NO_MEMO.with(|v| v.set(false));
+    for threads in [1, 4] {
+        let (full, counted) = classify(threads, Some(cold.dl_work));
+        assert!(counted && !full.dl_counting_over);
+        assert_eq!(full.dl_work, cold.dl_work);
+        let (tight, _) = classify(threads, Some(cold.dl_work - 1));
+        assert!(tight.dl_counting_over);
+    }
+}
+
+#[test]
+fn sparse_siblings_of_a_functional_property_keep_the_eager_rules() {
+    let mut body = String::from(
+        "FunctionalDataProperty(:f)
+        SubDataPropertyOf(:f :super)
+        SubClassOf(:Empty DataMinCardinality(2 :f))
+        SubClassOf(:Choice ObjectUnionOf(:P0 :P1))",
+    );
+    for i in 0..40 {
+        body.push_str(&format!(
+            " SubDataPropertyOf(:d{i} :super)
+            SubClassOf(:P{i} DataMinCardinality(2 :d{i}))"
+        ));
+    }
+    let (sat, ans, _) = run(
+        &body,
+        Opts {
+            cap: Some(700),
+            ..counting()
+        },
+    );
+    assert!(sat.dl_data_last && ans.excluded.is_empty());
+    assert!(ans.unsat.contains("Empty") && !ans.unsat.contains("P0"));
+    assert!(sat.index.unwrap().dl.unwrap().theory.is_none());
+}
+
+#[test]
+fn the_index_takes_the_normalized_theory_under_a_single_allocation_cap() {
+    let (mut sat, _, _) = run(
+        r#"FunctionalDataProperty(:d)
+           SubClassOf(:P DataHasValue(:d "a"))
+           SubClassOf(:Q DataHasValue(:d "b"))
+           SubClassOf(:Choice ObjectUnionOf(:P :Q))"#,
+        Opts {
+            cap: Some(1),
+            ..counting()
+        },
+    );
+    let theory = sat.index.take().unwrap().dl.unwrap().theory.unwrap();
+    let mut ax = index::Axioms {
+        dl: Some(Box::default()),
+        ..Default::default()
+    };
+    // Measure the ordinary buffers independently of where the build puts the
+    // theory. Its postings are present in this index even with its Arc removed.
+    ax.dl.as_mut().unwrap().theory = Some(theory.clone());
+    let mut ix = Index::build(&ax, &mut sat.interner, None, &|| false).unwrap();
+    ix.dl.as_mut().unwrap().theory.take();
+    let single = sat.interner.bytes() + ax.bytes() + ix.bytes();
+    drop(ix);
+    let cap = single + theory.bytes() / 2;
+    let budget = numeric::Budget::new(
+        &Limits {
+            max_memory: Some(cap),
+            ..Limits::default()
+        },
+        0,
+        None,
+    );
+    budget.baseline(sat.interner.bytes() + ax.bytes()).unwrap();
+    let ix = Index::build_counted(&mut ax, &mut sat.interner, Some(cap), &|| false, false).unwrap();
+    let retained = sat.interner.bytes() + ax.bytes() + ix.bytes();
+    budget.baseline(retained).unwrap();
+    assert_eq!(retained, single);
+    assert!(std::sync::Arc::ptr_eq(
+        ix.dl.unwrap().theory.as_ref().unwrap(),
+        &theory
+    ));
+}
+
+#[test]
+fn only_an_unconditional_nominal_premise_discharges_a_singleton_denial() {
+    let common = r#"FunctionalDataProperty(:d)
+        SubClassOf(:P DataHasValue(:d "1"^^xsd:int))
+        SubClassOf(:Q DataHasValue(:d "2"^^xsd:int))
+        SubClassOf(:R DataHasValue(:d "3"^^xsd:int))
+        SubClassOf(:S DataHasValue(:d "4"^^xsd:int))
+        DataPropertyRange(:bad xsd:anyURI)
+        SubClassOf(:Empty DataHasValue(:bad "text"^^xsd:string))
+        ClassAssertion(ObjectUnionOf(:Empty :Live) :a)
+        SubClassOf(:Count ObjectMinCardinality(2 :r))"#;
+    for asserted in [false, true] {
+        let mut input = common.to_string();
+        if asserted {
+            input.push_str(r#" DataPropertyAssertion(:bad :a "text"^^xsd:string)"#);
+        }
+        let o = Opts {
+            cap: Some(24),
+            rooted: true,
+            ..counting()
+        };
+        let answer = attempt(&input, o);
+        if asserted {
+            let ax = axioms(&input);
+            let all: Vec<_> = ax.iter().collect();
+            for threads in [1, 4] {
+                let mut sat = fresh(o);
+                let out = sat
+                    .classify(
+                        &all,
+                        None,
+                        &Limits {
+                            threads,
+                            dl_work: Some(2),
+                            ..limits(o)
+                        },
+                    )
+                    .unwrap();
+                assert!(!out.consistent && out.complete && sat.excluded().is_empty());
+                assert!(sat.dl_counted && !out.stats.dl_counting_over);
+            }
+        }
+        assert_eq!(answer.consistent, !asserted);
+        if !asserted {
+            assert!(answer.unsat.contains("Empty") && !answer.unsat.contains("Live"));
+        }
+    }
+}
+
+#[test]
+fn lazy_conflicts_above_65536_point_pairs_are_subject_local() {
+    use std::fmt::Write;
+    let mut input = String::from(
+        "FunctionalDataProperty(:super)
+        SubDataPropertyOf(:d :super)
+        FunctionalObjectProperty(:s)
+        SubClassOf(:Count ObjectMinCardinality(2 :r))
+        SubClassOf(:Both :P0) SubClassOf(:Both :P369)
+        SubClassOf(:Case ObjectUnionOf(:P0 :P369))\n",
+    );
+    for n in 0..370 {
+        writeln!(
+            input,
+            "SubClassOf(:P{n} DataHasValue(:d \"{n}\"^^xsd:integer))"
+        )
+        .unwrap();
+    }
+    for threads in [1, 4] {
+        let (sat, got, stats) = run(
+            &input,
+            Opts {
+                threads,
+                ..counting()
+            },
+        );
+        assert!(
+            sat.dl_data_last
+                && sat.dl_counted
+                && got.excluded.is_empty()
+                && !stats.dl_counting_over,
+            "{:?}",
+            sat.dl_data_why
+        );
+        assert!(got.consistent && got.unsat.contains("Both"));
+        assert!(
+            !got.unsat.contains("Case") && !got.unsat.contains("P0") && !got.unsat.contains("P369")
+        );
+    }
+}
+
 /// Resets the probe of the clauses' preparation and publication when a test ends.
 struct Probe;
 
@@ -2373,6 +2676,7 @@ fn scalar_answer(body: &str, o: Opts, force: Option<bool>, routes: usize) -> Ans
 
 #[test]
 fn scalar_wiring_at_stock_cap_preserves_the_point_domain_branch() {
+    let _eager = EagerOnly::new();
     use std::fmt::Write as _;
 
     let mut body = String::from(
@@ -2486,6 +2790,9 @@ fn scalar_rooted_clashes_are_local_and_replayed_after_equality() {
                 let eager = scalar_answer(&body, o, Some(false), 0);
                 let got = scalar_answer(&body, o, Some(true), 1);
                 assert_eq!(got, eager, "{body}");
+                let (sat, lazy, _) = run(&body, Opts { cap: Some(1), ..o });
+                assert!(sat.dl_data_last);
+                assert_eq!(lazy, eager, "{body}");
                 assert_eq!(got.consistent, consistent, "{body}");
             }
         }
@@ -2498,7 +2805,7 @@ fn scalar_rooted_clashes_are_local_and_replayed_after_equality() {
         let start = format!("{common}\nDataPropertyAssertion(:d :a \"p\")");
         let states = edits(
             &start,
-            o,
+            Opts { cap: Some(1), ..o },
             &[
                 (&[p], &[max]),
                 (&[max], &[]),
@@ -2517,6 +2824,7 @@ fn scalar_rooted_clashes_are_local_and_replayed_after_equality() {
 
 #[test]
 fn scalar_and_eager_components_share_the_attempt() {
+    let _eager = EagerOnly::new();
     use std::fmt::Write as _;
 
     let body = "DataPropertyRange(:d xsd:string)\n\
@@ -3910,6 +4218,7 @@ fn datatype_definition_backing_stays_in_the_installed_and_refreshed_baseline() {
 /// run (roadmap item 1387).
 #[test]
 fn a_component_decline_stays_across_successive_neutral_edits() {
+    let _eager = EagerOnly::new();
     let b3 = "SubClassOf(:B3 DataHasValue(:e \"3\"^^xsd:integer))";
     let b4 = "SubClassOf(:B4 DataHasValue(:e \"4\"^^xsd:integer))";
     let body = format!(
@@ -4301,13 +4610,16 @@ fn a_rooted_counting_run_merges_a_named_and_an_anonymous_successor() {
         rooted: true,
         ..Opts::default()
     };
-    let a = attempt(&body("2"), o);
-    assert!(!a.consistent, "{a:?}");
-    let a = attempt(&body("1"), o);
-    assert!(a.consistent, "{a:?}");
-    // without the functionality of r the successors stay apart
-    let a = attempt(&body("2").replace("FunctionalObjectProperty(:r)\n", ""), o);
-    assert!(a.consistent, "{a:?}");
+    for cap in [None, Some(1)] {
+        let o = Opts { cap, ..o };
+        let a = attempt(&body("2"), o);
+        assert!(!a.consistent, "{a:?}");
+        let a = attempt(&body("1"), o);
+        assert!(a.consistent, "{a:?}");
+        // Without the functionality of r the successors stay apart.
+        let a = attempt(&body("2").replace("FunctionalObjectProperty(:r)\n", ""), o);
+        assert!(a.consistent, "{a:?}");
+    }
 }
 
 #[test]

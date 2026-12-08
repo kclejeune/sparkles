@@ -540,14 +540,21 @@ that count. Item 1599 admits converted datatype definitions in rooted attempts. 
 remaining rooted cases are disjoint data properties and universal, maximum and exact data
 restrictions in negative positions.
 
-Item 1595 adds direct clause generation for large components of one data property
-with exact singleton values and an optional existence requirement or unqualified
-maximum of one. It recognizes supported integer and string values by checker identity.
-The resulting clauses use the existing indexes in the same order as the general
-enumeration. An explicit maximum may still produce quadratically many clauses.
-Generation observes the existing component and memory bounds. ORE 6446 now wires its
-datatype components and reaches the counting work bound during saturation, so the
-returned coverage still excludes one source axiom.
+Item 1595 keeps small components eager. A component that exceeds the 65,536
+enumeration cap supplies clauses during saturation. Large singleton components
+with functionality or an explicit maximum of one can take this path before
+enumeration. The checker considers the positive atoms offered at one subject and
+all negative tests of the component. Hyper resolves a conflict or cover against
+the actual premises and retains their conditions and other head literals.
+A new occurrence of an atom can therefore derive a different conclusion even
+when the checker has already answered for that set of atoms. A rooted run can
+also discharge a singleton denial against an unconditional assertion on a named
+individual. Both premises together establish a contradiction in every model.
+ORE 6446 takes all 15 outside-EL axioms in rooted counting saturation at the
+stock work limit. At one and four threads its inconsistency and named taxonomy
+agree with HermiT. Two consistent above-cap fixtures independently exercise the
+general and scalar rules. The [classification report](../../benchmarks/el-classification/RESULTS.md#datatype-components-above-the-eager-cap)
+records the inputs and comparison.
 
 Among the twelve development files of the ORE 2015 DL sample that the item's design
 selected, two that already ran in Tier D become complete there. An uncommitted
@@ -8500,17 +8507,23 @@ including after grounding or equality. The definition itself adds no atom or cla
 **Representation and incremental checking.** Normalization can intern a range when it
 converts an active datatype definition, including in an attempt that emits no data atoms.
 Saturation preparation builds checker jobs and clauses for components with data atoms.
-A runtime theory rule would keep processed clauses with a
-maximal data atom by the component of its property, with the cached answers of the checker
-for the sets it has asked about. The run would keep the cells of each component's ranges. A
-new maximal data atom is checked only with the atoms of its component, and the answers
-for the same sets of atoms are shared by every context through a run-level cache. The
-checks and the minimal pairs count toward the run's work bound and memory budget as the
-case analysis of an inference does.
+The runtime rule uses the ordinary processed-clause indexes for local and ground
+Hyper. A held conjunction of atoms from one component can supply its leaves at
+the conjunction's own position in the literal order. For each new premise, the
+general checker enumerates minimal conflicts and covers over the available atoms.
+A bounded per-component cache reuses the last checker answer across subjects
+and charges the same work as a fresh check, including for an empty answer.
+The premise clauses, branch conditions and choices of disjuncts come from the
+current context and subject on every inference. The scalar rule checks distinct
+singleton values against functionality or a maximum at the same subject.
+Checker calls and Hyper products run under the saturation budget. A required
+check that exceeds a bound prevents the attempt from reporting saturation.
+An edit builds a fresh descriptor and cache when it starts a new data attempt.
 
 **Cost without data.** A run without data atoms has no checker jobs or clauses in
-saturation. The run chooses its clause loop once, before saturation, so a run without
-data atoms executes no added test per processed clause. Phase 3 compares instruction counts of the
+saturation. The index appends a checker posting only to the premises of a lazy
+component. Hyper resolves every ordinary posting through its existing clause-table
+bounds check. Phase 3 compares instruction counts of the
 disjunctive fixtures with and without the change, and its timing A/B runs on a quiet
 Intel host.
 

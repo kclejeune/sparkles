@@ -1967,6 +1967,11 @@ impl<'a, S: Sink> Guard<'a, S> {
         Self { out, bytes: 0 }
     }
 
+    /// Access the underlying sink while this guard holds an independent scratch reservation.
+    pub(super) fn sink(&mut self) -> &mut S {
+        self.out
+    }
+
     #[inline]
     pub(super) fn bytes(&self) -> usize {
         self.bytes

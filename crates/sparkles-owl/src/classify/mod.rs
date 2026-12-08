@@ -12690,7 +12690,7 @@ impl Saturation {
                             p.state.flatten_subs(&mut ax.subs, limits)?;
                         }
                         Index::build_counted(
-                            &ax,
+                            &mut ax,
                             &mut self.interner,
                             limits.max_memory,
                             &stop,
@@ -12728,7 +12728,7 @@ impl Saturation {
                 #[cfg(test)]
                 let retainable = retainable && !retained_norm::OFF.with(|c| c.get());
                 Index::build_counted(
-                    &ax,
+                    &mut ax,
                     &mut self.interner,
                     limits.max_memory,
                     &stop,
@@ -15351,6 +15351,12 @@ impl Saturation {
                 }
             } else if self.dl_counted {
                 let bound = limits.dl_work.unwrap_or(DL_WORK_BOUND).max(1);
+                if ix.dl.as_ref().is_some_and(|dx| dx.theory.is_some()) && tierd_data_diag() {
+                    eprintln!(
+                        "tierd-data: counting with work limit {bound}, rooted {}",
+                        self.dl_rooted
+                    );
+                }
                 #[cfg(test)]
                 let bound = self.record_dl_work_phase(threads, bound);
                 d.set_work_limit(bound);

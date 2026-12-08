@@ -498,6 +498,32 @@ comparison on `atlas`. `ore_ont_6485` stays above item 896's bound of twice the 
 counting under an exception that the maintainer granted for its complete taxonomy, and
 item 1606 follows that cost.
 
+## Datatype components above the eager cap
+
+On stanley, release `el_classify` completed ORE 2015 DL file 6446 at the stock
+counting bound of 262,144 work units on one and four threads. Three of its 34
+datatype components used the local rule. The other components supplied 80
+eager clauses. An unconditional assertion on a named individual contradicts
+the range of its property. The resulting counting run used two work units,
+stored one clause and took all 15 outside-EL axioms. Sparkles and HermiT
+1.4.5.519 agreed on inconsistency and the full taxonomy of 35 classes,
+including the two built-ins.
+
+Two consistent ontologies each require 370 distinct singleton values on one
+property across different classes, with 68,265 possible value pairs. One has a
+functional superproperty and the other has an explicit maximum of one on the
+class that requires both endpoint values. Each includes a functional object
+property to activate counting and a class that can choose either endpoint. At one and four threads both
+classifications took every axiom. The general checker used 3,949 work units
+and the scalar rule used 951. The class requiring both values was unsatisfiable
+in each, and all 375 classes and their subsumptions matched HermiT.
+
+The input for ORE 6446 is `pool_sample/files/ore_ont_6446.owl` in
+`ore2015_sample.zip` from Zenodo record 18578. Its SHA-256 is
+`5bec1016e6e08740f1c442e2fa06ba47ad532ddd549f851bfd4ff89742faf55d`.
+The [run record](runs/2026-12-08-above-cap-stanley/README.md) gives the build settings,
+commands and fixture hashes for all three comparisons.
+
 ## Data attempts in counting classification
 
 The item 1386 development measurements use release `el_classify` binaries on a Boat worker.

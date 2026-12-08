@@ -3861,16 +3861,36 @@ impl Index {
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Index, Halt> {
-        Self::build_counted(ax, it, limit, stop, false)
+        let mut ix = Self::build_tables(ax, it, limit, stop, false)?;
+        if let (Some(d), Some(dx)) = (&ax.dl, &mut ix.dl) {
+            dx.theory = d.theory.clone();
+        }
+        Ok(ix)
     }
 
     /// [`Index::build`], which with `counted` also keeps the occurrence counts that let
     /// a kept OWL 2 EL run patch the index (roadmap item 1365), when the index has no
     /// rules of the Horn tier, Tier D or the datatype checker and no universal role.
+    pub fn build_counted(
+        ax: &mut Axioms,
+        it: &mut Interner,
+        limit: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        counted: bool,
+    ) -> Result<Index, Halt> {
+        // The normalized axioms pay for the theory during every build admission.
+        // Transfer it only after success so the returned index owns its charge.
+        let mut ix = Self::build_tables(ax, it, limit, stop, counted)?;
+        if let (Some(d), Some(dx)) = (&mut ax.dl, &mut ix.dl) {
+            dx.theory = d.theory.take();
+        }
+        Ok(ix)
+    }
+
     // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     #[inline(never)]
-    pub fn build_counted(
+    fn build_tables(
         ax: &Axioms,
         it: &mut Interner,
         limit: Option<usize>,
@@ -3910,6 +3930,11 @@ impl Index {
         }
         // the clauses of Tier D read their body atoms as the left sides of inclusions
         if let Some(d) = &ax.dl {
+            if let Some(t) = &d.theory {
+                for e in t.premises() {
+                    b.negative(e, it);
+                }
+            }
             for (body, _) in &d.clauses {
                 for &e in body {
                     b.negative(e, it);
@@ -3958,6 +3983,13 @@ impl Index {
             }
         }
         if let Some(d) = &ax.dl {
+            if let Some(t) = &d.theory {
+                for j in t.jobs() {
+                    for &e in &j.conclusions {
+                        b.positive(e, it, &mut ix);
+                    }
+                }
+            }
             for (_, head) in &d.clauses {
                 for &e in head {
                     b.positive(e, it, &mut ix);
@@ -8132,10 +8164,10 @@ mod full_build_guard_tests {
             (it, ax)
         };
 
-        let (mut it_sets, ax_sets) = make_disj();
+        let (mut it_sets, mut ax_sets) = make_disj();
         {
             let _guard = ResetSpanGuard::set(SpanGuard::DisjointSets, max);
-            let res_sets = Index::build_counted(&ax_sets, &mut it_sets, None, &|| false, true);
+            let res_sets = Index::build_counted(&mut ax_sets, &mut it_sets, None, &|| false, true);
             assert_eq!(
                 res_sets.err(),
                 Some(Halt::Memory(usize::MAX)),
@@ -8148,10 +8180,10 @@ mod full_build_guard_tests {
             );
         }
 
-        let (mut it_disj, ax_disj) = make_disj();
+        let (mut it_disj, mut ax_disj) = make_disj();
         {
             let _guard = ResetSpanGuard::set(SpanGuard::DisjointMembers, max);
-            let res_disj = Index::build_counted(&ax_disj, &mut it_disj, None, &|| false, true);
+            let res_disj = Index::build_counted(&mut ax_disj, &mut it_disj, None, &|| false, true);
             assert_eq!(
                 res_disj.err(),
                 Some(Halt::Memory(usize::MAX)),
@@ -8171,7 +8203,7 @@ mod full_build_guard_tests {
         ax_told.subs.push((c, d));
         {
             let _guard = ResetSpanGuard::set(SpanGuard::GroupTable, max);
-            let res_told = Index::build_counted(&ax_told, &mut it_told, None, &|| false, true);
+            let res_told = Index::build_counted(&mut ax_told, &mut it_told, None, &|| false, true);
             assert_eq!(
                 res_told.err(),
                 Some(Halt::Memory(usize::MAX)),
@@ -8207,8 +8239,8 @@ mod full_build_guard_tests {
 
         // First establish the uncancelled baseline to measure the roles-only size and
         // confirm the counted build records every reflexive-role range entry.
-        let (mut it_ok, ax_ok, n_ranged) = make();
-        let baseline = Index::build_counted(&ax_ok, &mut it_ok, None, &|| false, true)
+        let (mut it_ok, mut ax_ok, n_ranged) = make();
+        let baseline = Index::build_counted(&mut ax_ok, &mut it_ok, None, &|| false, true)
             .expect("uncancelled counted build succeeds");
         let counts = baseline.counts.as_deref().expect("baseline keeps counts");
         assert_eq!(counts.extra.len(), n_ranged);
@@ -8227,9 +8259,9 @@ mod full_build_guard_tests {
         );
 
         // Uncancelled build under the tight limit succeeds without optional counts.
-        let (mut it_refuse, ax_refuse, _) = make();
+        let (mut it_refuse, mut ax_refuse, _) = make();
         let refused = Index::build_counted(
-            &ax_refuse,
+            &mut ax_refuse,
             &mut it_refuse,
             Some(tight_limit),
             &|| false,
@@ -8240,14 +8272,14 @@ mod full_build_guard_tests {
 
         // Cancellation under the same tight limit must stop cooperatively during the
         // reflexive-role scan before finishing all roles or reaching count admission.
-        let (mut it, ax, _) = make();
+        let (mut it, mut ax, _) = make();
         let polls = Cell::new(0usize);
         let stop = || {
             let next = polls.get() + 1;
             polls.set(next);
             next >= 3
         };
-        let res = Index::build_counted(&ax, &mut it, Some(tight_limit), &stop, true);
+        let res = Index::build_counted(&mut ax, &mut it, Some(tight_limit), &stop, true);
         assert!(
             matches!(res, Err(Halt::Stopped)),
             "expected Halt::Stopped during reflexive-role scan under tight cap, got {:?}",
@@ -8295,21 +8327,21 @@ mod full_build_guard_tests {
             (it, ax)
         };
 
-        let (mut it_ok, ax_ok) = make();
-        let baseline = Index::build_counted(&ax_ok, &mut it_ok, None, &|| false, false)
+        let (mut it_ok, mut ax_ok) = make();
+        let baseline = Index::build_counted(&mut ax_ok, &mut it_ok, None, &|| false, false)
             .expect("uncancelled build succeeds");
         assert_eq!(baseline.disjoint.len(), 2 * n_sets);
 
         // With `counted = false` and no roles, cancellation during the disjointness
         // membership sizing pass is the only place `stop` is polled.
-        let (mut it, ax) = make();
+        let (mut it, mut ax) = make();
         let polls = Cell::new(0usize);
         let stop = || {
             let next = polls.get() + 1;
             polls.set(next);
             next >= 3
         };
-        let res = Index::build_counted(&ax, &mut it, None, &stop, false);
+        let res = Index::build_counted(&mut ax, &mut it, None, &stop, false);
         assert!(
             matches!(res, Err(Halt::Stopped)),
             "expected Halt::Stopped during disjointness sizing pass, got {:?}",
@@ -8323,7 +8355,7 @@ mod full_build_guard_tests {
 
         // With the membership overflow guard armed on a counted build, stopping mid-sizing
         // must return `Halt::Stopped` before the total check fires or memberships materialize.
-        let (mut it_ovf, ax_ovf) = make();
+        let (mut it_ovf, mut ax_ovf) = make();
         {
             let _guard = ResetSpanGuard::set(SpanGuard::DisjointMembers, u32::MAX as usize);
             let ovf_polls = Cell::new(0usize);
@@ -8332,7 +8364,7 @@ mod full_build_guard_tests {
                 ovf_polls.set(next);
                 next >= 3
             };
-            let res_ovf = Index::build_counted(&ax_ovf, &mut it_ovf, None, &ovf_stop, true);
+            let res_ovf = Index::build_counted(&mut ax_ovf, &mut it_ovf, None, &ovf_stop, true);
             assert!(
                 matches!(res_ovf, Err(Halt::Stopped)),
                 "cancellation must preempt the end-of-sizing membership overflow check, got {:?}",
