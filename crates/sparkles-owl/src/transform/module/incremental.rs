@@ -8,9 +8,13 @@
 //! positional swap-remove adjacency lists and running physical-capacity accounting, then
 //! computes the exact set of entities that can reach any trigger of a changed or toggled
 //! left-out axiom via backward traversal of the entity-to-trigger dependency graph,
-//! re-extracting only those affected classes. Whenever Layer 2 consistency, Layer 3 base,
-//! terminology mode, work-budget headroom, or affected closure threshold is exceeded, it
-//! falls back cleanly to recomputing on the patched index or a fresh deterministic pass.
+//! re-extracting only those affected classes. An edit that toggles no exclusion and only
+//! removes axioms, or only adds axioms with no base or clean trigger, keeps every clean
+//! class and re-extracts only the affected dirty ones, since bottom modules only grow
+//! with the ontology. Whenever Layer 2 consistency, Layer 3 base, terminology mode,
+//! work-budget headroom, or the affected closure threshold of the other edits is
+//! exceeded, it falls back cleanly to recomputing on the patched index or a fresh
+//! deterministic pass.
 
 use super::{
     CoverageRefs, Halt, Index, Lits, Meter, Mode, POLL_EVERY, Sig, Stopped, Work, assertion_or_key,
@@ -24,12 +28,27 @@ use rustc_hash::FxHashMap;
 use std::cell::Cell;
 use std::sync::Arc;
 
-/// Maximum fraction of entities (with floor) allowed in the backward affected closure
-/// before falling back to a full re-extraction pass on the retained index.
+/// Floor of the cap on the backward affected closure, a quarter of the entities, past
+/// which an edit that cannot keep the clean classes falls back to a full re-extraction
+/// pass on the retained index. An edit that keeps them walks the whole closure.
 const AFFECTED_FLOOR: usize = 4096;
 
 /// Sentinel for `Slot::empty_pos` when the slot is not in `empty_triggers`.
 const NO_EMPTY_POS: u32 = u32::MAX;
+
+#[cfg(test)]
+thread_local! {
+    /// The dirty classes on this thread whose charge the seed certificate of
+    /// [`RetainedCoverage::seed_certificate`] gave (roadmap item 955).
+    pub(crate) static CERTIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The patches on this thread that kept the status of every clean class because the
+    /// edit only removed axioms or only added axioms that no clean extension reaches
+    /// (roadmap item 955).
+    pub(crate) static NARROWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The entities on this thread that [`RetainedCoverage::seed_certificate`] read in the
+    /// alternatives and signatures of the seed lists' axioms (roadmap item 955).
+    pub(crate) static SEED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// One logical non-declaration axiom stored in [`RetainedCoverage`].
 struct Slot {
@@ -116,6 +135,21 @@ pub(crate) struct RetainedCoverage {
     stamp: u32,
     /// Per-entity cached status from the last pass: 0 = unknown, 1 = clean, 2 = dirty.
     status: Vec<u8>,
+    /// Per-entity share of `full_work_used` from the class passes: the bound on the cold
+    /// extension of a class the pass extended, and for each entity that a clean extension
+    /// found clean, the bound on that extension, which a later cold pass may need for the
+    /// entity's own class once the class that covered it is no longer clean. An edit
+    /// takes the shares of the entities it resets out of `full_work_used` before it
+    /// extends them again, so that the class shares of the bound follow the ontology
+    /// instead of growing with each edit. The part for the base passes still grows with
+    /// each added axiom (roadmap item 955).
+    charge: Vec<usize>,
+    /// Per-entity place of its class in the class order of the current pass, `u32::MAX`
+    /// for an entity that is no class of it. A dirty class stops a cold extension only
+    /// when its turn came before the extended class's, since the cold pass marks it dirty
+    /// at its own turn, while a patch keeps the status of a class that nothing affected
+    /// whatever its turn (roadmap item 955).
+    turn: Vec<u32>,
     /// Proven upper bound on work a fresh cold pass over the current ontology would perform.
     /// Warm status reuse is only permitted when `full_work_used <= budget` and incremental
     /// work fits within `budget - full_work_used`, preserving cold bounded results identically.
@@ -170,7 +204,9 @@ impl RetainedCoverage {
             .saturating_add(self.layer2_sig.capacity())
             .saturating_add(self.sig_stamp.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(self.mod_stamp.capacity().saturating_mul(size_of::<u32>()))
-            .saturating_add(self.status.capacity());
+            .saturating_add(self.status.capacity())
+            .saturating_add(self.charge.capacity().saturating_mul(size_of::<usize>()))
+            .saturating_add(self.turn.capacity().saturating_mul(size_of::<u32>()));
         for s in self.axioms.iter().flatten() {
             total = total.saturating_add(s.heap_bytes());
         }
@@ -739,6 +775,8 @@ impl RetainedCoverage {
             mod_stamp: Vec::new(),
             stamp: 1,
             status: Vec::new(),
+            charge: Vec::new(),
+            turn: Vec::new(),
             full_work_used: 0,
             bytes: size_of::<RetainedCoverage>(),
         };
@@ -874,6 +912,8 @@ impl RetainedCoverage {
             Self::drop_retained_vec(&mut self.base_mod, &mut self.bytes, meter);
             Self::drop_retained_vec(&mut self.layer2_sig, &mut self.bytes, meter);
             Self::drop_retained_vec(&mut self.status, &mut self.bytes, meter);
+            Self::drop_retained_vec(&mut self.charge, &mut self.bytes, meter);
+            Self::drop_retained_vec(&mut self.turn, &mut self.bytes, meter);
             self.full_work_used = 0;
             return Ok(Some(CoverageRefs {
                 consistency_known: false,
@@ -1026,6 +1066,8 @@ impl RetainedCoverage {
                 Self::drop_retained_vec(&mut self.base_mod, &mut self.bytes, meter);
                 Self::drop_retained_vec(&mut self.layer2_sig, &mut self.bytes, meter);
                 Self::drop_retained_vec(&mut self.status, &mut self.bytes, meter);
+                Self::drop_retained_vec(&mut self.charge, &mut self.bytes, meter);
+                Self::drop_retained_vec(&mut self.turn, &mut self.bytes, meter);
                 self.full_work_used = cold_upper;
                 if cold_upper > budget {
                     return Ok(None);
@@ -1089,6 +1131,8 @@ impl RetainedCoverage {
         Self::replace_retained(&mut self.base_mod, base.in_mod, &mut self.bytes, meter);
         if base_hit {
             Self::drop_retained_vec(&mut self.status, &mut self.bytes, meter);
+            Self::drop_retained_vec(&mut self.charge, &mut self.bytes, meter);
+            Self::drop_retained_vec(&mut self.turn, &mut self.bytes, meter);
             self.full_work_used = cold_upper;
             if cold_upper > budget {
                 return Ok(None);
@@ -1107,12 +1151,15 @@ impl RetainedCoverage {
         let n_names = self.names.len();
         self.status.clear();
         Self::resize_retained(&mut self.status, n_names, 0, &mut self.bytes, meter)?;
+        self.charge.clear();
+        Self::resize_retained(&mut self.charge, n_names, 0, &mut self.bytes, meter)?;
         for (e, &in_b) in self.base_sig.iter().enumerate() {
             if in_b {
                 self.status[e] = 1;
             }
         }
 
+        self.set_turns(classes, meter)?;
         let mut incomplete: Vec<&'c Class> = Vec::new();
         let mut added_ents: Vec<u32> = Vec::new();
         let mut queue: Vec<u32> = Vec::new();
@@ -1146,7 +1193,7 @@ impl RetainedCoverage {
                 _ => {}
             }
             let (dirty, popped_edges) =
-                self.extend_frozen_class(id, &work, &mut added_ents, &mut queue);
+                self.extend_frozen_class(id, i as u32, &work, &mut added_ents, &mut queue);
             if let Some(h) = work.halted.get()
                 && !dirty
             {
@@ -1163,8 +1210,9 @@ impl RetainedCoverage {
                 };
             } else if dirty {
                 self.status[id as usize] = 2;
-                cold_upper =
-                    cold_upper.saturating_add(mult.saturating_mul(self.total_trigger_edges));
+                let share = mult.saturating_mul(popped_edges);
+                self.charge[id as usize] = self.charge[id as usize].saturating_add(share);
+                cold_upper = cold_upper.saturating_add(share);
                 if !meter.push(&mut incomplete, c) {
                     meter.free(
                         added_ents
@@ -1188,8 +1236,16 @@ impl RetainedCoverage {
                     }
                     if self.status[e as usize] == 0 {
                         self.status[e as usize] = 1;
+                        self.charge[e as usize] = self.charge[e as usize]
+                            .saturating_add(mult.saturating_mul(popped_edges));
                         newly_clean += 1;
                     }
+                }
+                // each entity found clean holds the bound of this extension, and the class
+                // holds it when the extension found nothing new
+                if self.status[id as usize] == 0 || newly_clean == 0 {
+                    self.charge[id as usize] =
+                        self.charge[id as usize].saturating_add(mult.saturating_mul(popped_edges));
                 }
                 if self.status[id as usize] == 0 {
                     self.status[id as usize] = 1;
@@ -1276,7 +1332,6 @@ impl RetainedCoverage {
         let prev_terminology = self.terminology_mode;
         let prev_assertions = self.assertion_count;
         let prev_dups = self.duplicate_count;
-        let prev_trigger_edges = self.total_trigger_edges;
         let mut base_invalidated = !self.consistency_known || self.base_hit;
         let mut layer2_invalidated = false;
         let mut any_removed = false;
@@ -1382,6 +1437,10 @@ impl RetainedCoverage {
         // bottom-local for the base).
         let mut added_l2_trigger_edges = 0usize;
         let mut added_l3_trigger_edges = 0usize;
+        // whether every added axiom stays local for the base and every clean entity
+        // because none of its triggers is one of them, so that no clean extension takes
+        // it or pops a longer list (roadmap item 955)
+        let mut added_outside_clean = true;
         for (i, &slot_id) in newly_added_slots.iter().enumerate() {
             if polled(i, stop) {
                 meter.free(
@@ -1395,6 +1454,27 @@ impl RetainedCoverage {
             let Some(slot) = self.axioms[slot_id as usize].as_ref() else {
                 continue;
             };
+            if slot.has_empty_trigger()
+                || slot
+                    .triggers
+                    .iter()
+                    .any(|&t| self.status.get(t as usize).is_none_or(|&s| s == 1))
+            {
+                added_outside_clean = false;
+            } else {
+                debug_assert!(
+                    {
+                        let has = |iri: &str| {
+                            self.id(iri).is_some_and(|e| {
+                                self.base_sig.get(e as usize).copied().unwrap_or(false)
+                                    || self.status.get(e as usize) == Some(&1)
+                            })
+                        };
+                        bottom_local_with(&slot.kind, &Sig(&has), slot.lits)
+                    },
+                    "an added axiom with no base or clean trigger is local for every clean extension"
+                );
+            }
             let active_in_base = !prev_terminology || !slot.assertion_or_key;
             let mut local_for_base = true;
             if active_in_base {
@@ -1584,7 +1664,29 @@ impl RetainedCoverage {
 
         touched_triggers.sort_unstable();
         touched_triggers.dedup();
-        let cap = (self.names.len() / 4).max(AFFECTED_FLOOR);
+        // Bottom modules only grow with the ontology. An edit that only removes axioms
+        // and toggles no exclusion therefore leaves every clean class clean, and the
+        // share of a clean entity still bounds its cold extension, whose entities and
+        // lists only shrink. An edit that only adds axioms whose triggers are neither in
+        // the base nor clean leaves every clean extension as it was, since each added
+        // axiom is local for the signature of every clean extension, which holds only base
+        // and clean entities. Such an edit leaves every dirty class dirty, but its cold
+        // extension may grow, so the patch extends the affected dirty classes again, most
+        // of which the seed certificate decides. In both cases the patch keeps the status
+        // and the share of every clean entity and resets only the affected dirty classes
+        // (roadmap item 955).
+        let narrowed = !any_toggled
+            && ((any_removed && !any_added) || (any_added && !any_removed && added_outside_clean));
+        // A patch extends an affected class with the statuses that the classes nothing
+        // affected kept, whatever their turn, so a dirty class whose turn comes later does
+        // not stop the extension and the seed certificate holds less often than in a pass
+        // in class order. Past a quarter of the entities, the pass over every class costs
+        // less (roadmap item 955), unless the patch resets only dirty classes.
+        let cap = if narrowed {
+            usize::MAX
+        } else {
+            (self.names.len() / 4).max(AFFECTED_FLOOR)
+        };
         let affected = self.backward_can_reach(&touched_triggers, cap, &work)?;
         meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
         drop(touched_triggers);
@@ -1597,21 +1699,43 @@ impl RetainedCoverage {
             BackwardOutcome::Budget => return Ok(None),
         };
 
-        // Reset cached status ONLY for entities in `affected`.
+        // Reset cached status ONLY for entities in `affected`, and take their shares of the
+        // bound out of it, since the passes below charge them again. The cold extension of
+        // a class that nothing affected pops the same entities with the same lists and
+        // meets the same left-out axioms and dirty classes, which an entity it reaches
+        // would otherwise have made affected, so its share stays as it was.
+        let mut released = 0usize;
         for (i, &e) in affected.iter().enumerate() {
             if polled(i, stop) {
                 meter.free(affected.capacity().saturating_mul(size_of::<u32>()));
                 return Err(Stopped::Caller);
             }
-            if !self.base_sig[e as usize] {
+            if !self.base_sig[e as usize] && (!narrowed || self.status[e as usize] == 2) {
                 self.status[e as usize] = 0;
+                released = released.saturating_add(std::mem::take(&mut self.charge[e as usize]));
             }
         }
         meter.free(affected.capacity().saturating_mul(size_of::<u32>()));
         drop(affected);
+        #[cfg(test)]
+        if narrowed {
+            NARROWED.with(|c| c.set(c.get() + 1));
+        }
+        // The class order follows the taxonomy, so an edit may move a dirty class later or
+        // take it out of the order, and the classes after it then lose a class that
+        // stopped their cold extensions (roadmap item 955).
+        released = released.saturating_add(self.reset_reordered(&classes, stop, meter)?);
+        let base_cold_used = base_cold_used.saturating_sub(released);
+        // the extensions below may use the headroom that the release gave back
+        let work = Work {
+            done: Cell::new(work.done.get()),
+            budget: budget.saturating_sub(base_cold_used),
+            stop,
+            halted: Cell::new(work.halted.get()),
+            meter,
+        };
 
         // Re-extract ONLY classes whose status is 0 (affected or newly introduced).
-        let added_trigger_edges = self.total_trigger_edges.saturating_sub(prev_trigger_edges);
         let mut inc_cold_upper = 0usize;
         let mut incomplete: Vec<&'c Class> = Vec::new();
         let mut added_ents: Vec<u32> = Vec::new();
@@ -1632,17 +1756,6 @@ impl RetainedCoverage {
             match self.status[id as usize] {
                 1 => continue,
                 2 => {
-                    inc_cold_upper =
-                        inc_cold_upper.saturating_add(mult.saturating_mul(added_trigger_edges));
-                    if base_cold_used.saturating_add(inc_cold_upper) > budget {
-                        meter.free(
-                            added_ents
-                                .capacity()
-                                .saturating_add(queue.capacity())
-                                .saturating_mul(size_of::<u32>()),
-                        );
-                        return Ok(None);
-                    }
                     if !meter.push(&mut incomplete, c) {
                         meter.free(
                             added_ents
@@ -1657,7 +1770,7 @@ impl RetainedCoverage {
                 _ => {}
             }
             let (dirty, popped_edges) =
-                self.extend_frozen_class(id, &work, &mut added_ents, &mut queue);
+                self.extend_frozen_class(id, i as u32, &work, &mut added_ents, &mut queue);
             if let Some(h) = work.halted.get()
                 && !dirty
             {
@@ -1676,8 +1789,9 @@ impl RetainedCoverage {
             }
             if dirty {
                 self.status[id as usize] = 2;
-                inc_cold_upper =
-                    inc_cold_upper.saturating_add(mult.saturating_mul(self.total_trigger_edges));
+                let share = mult.saturating_mul(popped_edges);
+                self.charge[id as usize] = self.charge[id as usize].saturating_add(share);
+                inc_cold_upper = inc_cold_upper.saturating_add(share);
                 if !meter.push(&mut incomplete, c) {
                     meter.free(
                         added_ents
@@ -1701,8 +1815,16 @@ impl RetainedCoverage {
                     }
                     if self.status[e as usize] == 0 {
                         self.status[e as usize] = 1;
+                        self.charge[e as usize] = self.charge[e as usize]
+                            .saturating_add(mult.saturating_mul(popped_edges));
                         newly_clean += 1;
                     }
+                }
+                // each entity found clean holds the bound of this extension, and the class
+                // holds it when the extension found nothing new
+                if self.status[id as usize] == 0 || newly_clean == 0 {
+                    self.charge[id as usize] =
+                        self.charge[id as usize].saturating_add(mult.saturating_mul(popped_edges));
                 }
                 if self.status[id as usize] == 0 {
                     self.status[id as usize] = 1;
@@ -1864,6 +1986,12 @@ impl RetainedCoverage {
         }
         if self.status.len() < n_names {
             Self::resize_retained(&mut self.status, n_names, 0, &mut self.bytes, meter)?;
+        }
+        if self.charge.len() < n_names {
+            Self::resize_retained(&mut self.charge, n_names, 0, &mut self.bytes, meter)?;
+        }
+        if self.turn.len() < n_names {
+            Self::resize_retained(&mut self.turn, n_names, u32::MAX, &mut self.bytes, meter)?;
         }
         if self.sig_stamp.len() < n_names {
             Self::resize_retained(&mut self.sig_stamp, n_names, 0, &mut self.bytes, meter)?;
@@ -2034,14 +2162,206 @@ impl RetainedCoverage {
         true
     }
 
-    /// Extends the frozen base module with single class entity `seed_id`, stopping early
-    /// if a left-out axiom or an entity with `status == 2` is reached. Populates
+    /// Sets [`Self::turn`] to the class order of a pass over `classes`.
+    fn set_turns(&mut self, classes: &[&Class], meter: &Meter<'_>) -> Result<(), Stopped> {
+        let n_names = self.names.len();
+        if self.turn.len() < n_names {
+            Self::resize_retained(&mut self.turn, n_names, u32::MAX, &mut self.bytes, meter)?;
+        }
+        self.turn.fill(u32::MAX);
+        for (i, c) in classes.iter().enumerate() {
+            if let Some(id) = self.id(c.as_str()) {
+                let t = &mut self.turn[id as usize];
+                *t = (*t).min(u32::try_from(i).unwrap_or(u32::MAX));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets [`Self::turn`] to the class order of a patch over `classes` and resets each
+    /// dirty class that a dirty class before it in the last pass's order no longer
+    /// precedes, together with each dirty class that the last pass did not order, and
+    /// returns their shares. The share of a dirty class bounds a cold extension that
+    /// stops at the dirty classes before it, so it holds while each of them stays dirty
+    /// and before it. A class the edit affects has its share released already, and a
+    /// dirty class before a class that nothing affected stays dirty, since that class
+    /// reaches it and would otherwise be affected too. A dirty class that the new order
+    /// moves earlier only stops the cold extension sooner. The patch extends the reset
+    /// classes again in the new order (roadmap item 955).
+    fn reset_reordered(
+        &mut self,
+        classes: &[&Class],
+        stop: &dyn Fn() -> bool,
+        meter: &Meter<'_>,
+    ) -> Result<usize, Stopped> {
+        let mut released = 0usize;
+        let mut span = 0usize;
+        for e in 0..self.status.len() {
+            if polled(e, stop) {
+                return Err(Stopped::Caller);
+            }
+            if self.status[e] != 2 {
+                continue;
+            }
+            match self.turn.get(e).copied().unwrap_or(u32::MAX) {
+                u32::MAX => {
+                    self.status[e] = 0;
+                    released = released.saturating_add(std::mem::take(&mut self.charge[e]));
+                }
+                t => span = span.max(t as usize + 1),
+            }
+        }
+        // the dirty classes by their turn in the last pass, where distinct classes have
+        // distinct turns
+        let bytes = span.saturating_mul(size_of::<u32>());
+        if !meter.grow(bytes) {
+            return Err(Stopped::Memory);
+        }
+        let mut by_turn = vec![u32::MAX; span];
+        for e in 0..self.status.len() {
+            if polled(e, stop) {
+                meter.free(bytes);
+                return Err(Stopped::Caller);
+            }
+            if self.status[e] == 2 {
+                by_turn[self.turn[e] as usize] = e as u32;
+            }
+        }
+        if let Err(s) = self.set_turns(classes, meter) {
+            meter.free(bytes);
+            return Err(s);
+        }
+        // the latest new turn of the dirty classes before, `u32::MAX` once one has left
+        // the order
+        let mut latest: Option<u32> = None;
+        for (i, &e) in by_turn.iter().enumerate() {
+            if polled(i, stop) {
+                meter.free(bytes);
+                return Err(Stopped::Caller);
+            }
+            if e == u32::MAX {
+                continue;
+            }
+            let now = self.turn[e as usize];
+            if now == u32::MAX || latest.is_some_and(|l| l > now) {
+                self.status[e as usize] = 0;
+                released = released.saturating_add(std::mem::take(&mut self.charge[e as usize]));
+            }
+            latest = Some(latest.map_or(now, |l| l.max(now)));
+        }
+        meter.free(bytes);
+        drop(by_turn);
+        Ok(released)
+    }
+
+    /// Whether `x` is a dirty class whose turn came before the turn `cur`, which a cold
+    /// extension at turn `cur` meets as dirty.
+    fn dirty_before(&self, x: u32, cur: u32) -> bool {
+        self.status[x as usize] == 2 && self.turn.get(x as usize).is_some_and(|&t| t < cur)
+    }
+
+    /// Whether the list of `seed_id` holds an axiom that ends the cold extension of the
+    /// seed inside the scan of that list in every order of the list: outside the base
+    /// module, not left out of a terminology run as an assertion or key, not local for
+    /// the base signature and the seed alone (the signature that `stamp` marks when it is
+    /// called), and left out or naming an entity outside the base with `status == 2`.
+    /// `None` when the work of the pass halted.
+    ///
+    /// The scan counts each axiom of the list and each entity it reads as a step of the
+    /// pass, which polls the caller's stop, since the seeds of a wide conjunction each
+    /// read its whole signature.
+    fn seed_certificate(
+        &self,
+        seed_id: u32,
+        cur: u32,
+        stamp: u32,
+        work: &Work<'_>,
+    ) -> Option<bool> {
+        let terminology_only = self.terminology_mode;
+        let in_sig = |x: u32| self.base_sig[x as usize] || self.sig_stamp[x as usize] == stamp;
+        for &(j, _) in &self.by_trigger[seed_id as usize] {
+            if !work.step() {
+                return None;
+            }
+            let j = j as usize;
+            if self.base_mod[j] {
+                continue;
+            }
+            let Some(slot) = self.axioms[j].as_ref() else {
+                continue;
+            };
+            if terminology_only && slot.assertion_or_key {
+                continue;
+            }
+            // an axiom none of whose alternatives the base and the seed hold is local
+            if let Some(alts) = &slot.needs {
+                let mut held = false;
+                for set in alts.iter() {
+                    let mut all = true;
+                    for &x in set.iter() {
+                        if !work.step() {
+                            return None;
+                        }
+                        #[cfg(test)]
+                        SEED_READS.with(|c| c.set(c.get() + 1));
+                        if !in_sig(x) {
+                            all = false;
+                            break;
+                        }
+                    }
+                    if all {
+                        held = true;
+                        break;
+                    }
+                }
+                if !held {
+                    continue;
+                }
+            }
+            // a left-out axiom ends the extension whatever it names
+            if !slot.left {
+                let mut names_dirty = false;
+                for &x in slot.sig.iter() {
+                    if !work.step() {
+                        return None;
+                    }
+                    #[cfg(test)]
+                    SEED_READS.with(|c| c.set(c.get() + 1));
+                    if !self.base_sig[x as usize] && x != seed_id && self.dirty_before(x, cur) {
+                        names_dirty = true;
+                        break;
+                    }
+                }
+                if !names_dirty {
+                    continue;
+                }
+            }
+            let has = |iri: &str| self.ids.get(iri).is_some_and(|&x| in_sig(x));
+            if !bottom_local_with(&slot.kind, &Sig(&has), slot.lits) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Extends the frozen base module with single class entity `seed_id`. Populates
     /// `added_ents` with the non-base entities added during this extension. Returns
     /// `(dirty, popped_trigger_edges)` where `popped_trigger_edges` is the sum of
     /// `by_trigger[e].len()` across all entities popped from `queue`.
+    ///
+    /// The class is dirty when the extension reaches a left-out axiom or an entity with
+    /// `status == 2`, where the cold pass ([`super::coverage_refs`]) stops. A dirty
+    /// extension does not stop there. It goes on without the left-out axiom or the
+    /// entity, so that it pops every entity the cold extension of the class can pop in
+    /// any order of its lists before it stops, and `popped_trigger_edges` bounds the
+    /// cold extension's work by an amount that no order changes. The bound used to be
+    /// every trigger edge of the index for each dirty class, which passed the work
+    /// budget on the Gene Ontology after about 1,250 of its 18,605 dirty classes, so the
+    /// retained coverage was never kept there (roadmap item 955).
     fn extend_frozen_class(
         &mut self,
         seed_id: u32,
+        cur: u32,
         work: &Work<'_>,
         added_ents: &mut Vec<u32>,
         queue: &mut Vec<u32>,
@@ -2062,11 +2382,29 @@ impl RetainedCoverage {
         if self.status[seed_id as usize] == 2 {
             return (true, 0);
         }
+        let mut dirty = false;
         if !self.base_sig[seed_id as usize] {
             if !work.push(added_ents, seed_id) || !work.push(queue, seed_id) {
                 return (false, 0);
             }
             self.sig_stamp[seed_id as usize] = stamp;
+            // The cold extension pops the seed first and checks its whole list before it
+            // pops anything else. An axiom of the list outside the base module that is not
+            // local for the base and the seed alone stays not local however the cold
+            // extension grows the signature before it reaches the axiom, so the cold
+            // extension stops there at the latest when the axiom is left out or names an
+            // entity outside the base that a dirty class names. Its work is then at most
+            // the length of the seed's list in every order of the list, which is the
+            // charge, and the class is dirty without the closure below.
+            match self.seed_certificate(seed_id, cur, stamp, work) {
+                Some(true) => {
+                    #[cfg(test)]
+                    CERTIFIED.with(|c| c.set(c.get() + 1));
+                    return (true, self.by_trigger[seed_id as usize].len());
+                }
+                Some(false) => {}
+                None => return (false, 0),
+            }
         }
 
         let terminology_only = self.terminology_mode;
@@ -2126,7 +2464,10 @@ impl RetainedCoverage {
                     continue;
                 }
                 if slot.left {
-                    return (true, popped_edges);
+                    // the cold extension stops at this axiom, so it takes none of the
+                    // entities this one would add
+                    dirty = true;
+                    continue;
                 }
                 self.mod_stamp[j] = stamp;
                 for si in 0..slot.sig.len() {
@@ -2139,8 +2480,10 @@ impl RetainedCoverage {
                     if self.base_sig[x as usize] || self.sig_stamp[x as usize] == stamp {
                         continue;
                     }
-                    if self.status[x as usize] == 2 {
-                        return (true, popped_edges);
+                    if self.dirty_before(x, cur) {
+                        // the cold extension stops before it adds the entity
+                        dirty = true;
+                        continue;
                     }
                     if !work.push(added_ents, x) || !work.push(queue, x) {
                         return (false, popped_edges);
@@ -2149,7 +2492,7 @@ impl RetainedCoverage {
                 }
             }
         }
-        (false, popped_edges)
+        (dirty, popped_edges)
     }
 }
 

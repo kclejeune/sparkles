@@ -349,6 +349,24 @@ fn polled(i: usize, stop: &dyn Fn() -> bool) -> bool {
     i.saturating_add(1).is_multiple_of(POLL_EVERY) && stop()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The work of the last cold pass on this thread, which the tests of the retained
+    /// coverage's bound read (roadmap item 955).
+    pub(crate) static COLD_DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Records the work of a cold pass in [`COLD_DONE`] however the pass returns.
+#[cfg(test)]
+struct RecordDone<'w, 's>(&'w Work<'s>);
+
+#[cfg(test)]
+impl Drop for RecordDone<'_, '_> {
+    fn drop(&mut self) {
+        COLD_DONE.with(|c| c.set(self.0.done.get()));
+    }
+}
+
 /// [`coverage_refs`], whose state the meter still counts when it returns.
 fn coverage_pass<'c>(
     axioms: &[&AxiomKind],
@@ -431,6 +449,8 @@ fn coverage_pass<'c>(
         halted: std::cell::Cell::new(None),
         meter,
     };
+    #[cfg(test)]
+    let _done = RecordDone(&work);
     // the answer when the consistency is not known: every class incomplete
     let unknown = |over_budget| {
         Ok(CoverageRefs {
@@ -2034,6 +2054,8 @@ fn top_local_with(k: &AxiomKind, s: &Sig<'_>, lits: Lits) -> bool {
 
 mod incremental;
 pub(crate) use incremental::RetainedCoverage;
+#[cfg(test)]
+pub(crate) use incremental::{CERTIFIED, NARROWED, SEED_READS};
 
 #[cfg(test)]
 mod tests;

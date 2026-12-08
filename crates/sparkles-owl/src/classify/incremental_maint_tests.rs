@@ -2124,3 +2124,780 @@ fn cold_retained_norm_sheds_for_immediate_coverage_under_tight_budget() {
             .is_none()
     );
 }
+
+fn ofn(body: &str) -> Vec<Axiom> {
+    crate::ofn_read::parse(&format!("Prefix(:=<urn:inc-maint:>)\nOntology(\n{body}\n)"))
+        .expect("test ontology")
+        .axioms
+}
+
+/// A classification whose coverage is the cold pass, the oracle of the retained coverage.
+fn cold_coverage_classify(axioms: &[Axiom], limits: &Limits) -> Classification {
+    let was = retained_norm::OFF.with(|c| c.replace(true));
+    let out = fresh_classify(axioms, limits);
+    retained_norm::OFF.with(|c| c.set(was));
+    out
+}
+
+/// Checks the bound of the retained coverage of the kept classifier `k` against cold
+/// passes over shuffled copies of the held axioms, in the class order of the run's
+/// taxonomy, and the incomplete classes of `out` against theirs (roadmap item 955).
+fn check_cold_bound(
+    k: &Classifier,
+    held: &[Axiom],
+    out: &Classification,
+    seed: &mut u64,
+    label: &str,
+) {
+    use crate::transform::{COLD_DONE, Meter, coverage_refs};
+    let bound = k
+        .sat
+        .retained_coverage
+        .as_ref()
+        .expect("the kept run keeps its coverage")
+        .full_work_used();
+    let excluded = k.excluded();
+    let left: Vec<&AxiomKind> = excluded.iter().map(|e| &e.axiom).collect();
+    let meter = Meter::new(None);
+    let classes = by_depth(&out.taxonomy, &meter).expect("class order");
+    let want: BTreeSet<&Class> = out.incomplete.iter().collect();
+    for _ in 0..3 {
+        let mut order: Vec<&AxiomKind> = held.iter().map(|a| &a.kind).collect();
+        for i in (1..order.len()).rev() {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            order.swap(i, (*seed % (i as u64 + 1)) as usize);
+        }
+        COLD_DONE.with(|c| c.set(0));
+        let cold = coverage_refs(
+            &order,
+            &left,
+            true,
+            classes.clone(),
+            usize::MAX / 4,
+            &|| false,
+            &Meter::new(None),
+        )
+        .expect("cold pass");
+        let done = COLD_DONE.with(|c| c.get());
+        assert!(
+            done <= bound,
+            "{label}: cold work {done} passes the bound {bound}"
+        );
+        let got: BTreeSet<&Class> = cold.incomplete.iter().copied().collect();
+        assert_eq!(got, want, "{label}: incomplete classes of the cold pass");
+    }
+}
+
+/// Roadmap item 955: the retained coverage bounded the cold pass's work on a dirty class
+/// by every trigger edge of the index, so an ontology with more dirty classes than the
+/// budget's 1,024 steps per axiom allow never kept it, and every edit ran the cold pass.
+/// A chain of 1,300 classes under a class whose module holds a left-out axiom makes each
+/// class of the chain dirty, past that bound, and classes whose fillers lie deeper in
+/// the chain are dirty without a dirty told superclass, which the closure bounds.
+#[test]
+fn coverage_is_kept_past_the_bound_of_every_trigger_edge() {
+    let limits = Limits {
+        threads: 1,
+        el_only: true,
+        ..Limits::default()
+    };
+    let n = 1300;
+    let mut body = String::from("SubClassOf(:C0 ObjectUnionOf(:D :E))\n");
+    for i in 1..n {
+        body.push_str(&format!("SubClassOf(:C{i} :C{})\n", i - 1));
+    }
+    for i in 0..40 {
+        body.push_str(&format!(
+            "SubClassOf(:A{i} ObjectSomeValuesFrom(:r :B{i}))\nSubClassOf(:B{i} :C{})\n",
+            n - 1 - i
+        ));
+    }
+    let mut held = ofn(&body);
+    let builds = || retained_norm::COVERAGE_BUILDS.with(|c| c.get());
+    let certified = || crate::transform::CERTIFIED.with(|c| c.get());
+    let (b0, c0) = (builds(), certified());
+    let mut k = Classifier::of(&held);
+    let cold = k.classify(&limits).expect("cold run");
+    assert!(
+        !cold.complete,
+        "the left-out axiom leaves the chain incomplete"
+    );
+    assert!(
+        cold.incomplete.len() >= n,
+        "every class of the chain is dirty: {} incomplete, {:?} consistency, {} excluded, over {}",
+        cold.incomplete.len(),
+        cold.consistency,
+        k.excluded().len(),
+        cold.stats.coverage_over
+    );
+    assert_eq!(builds(), b0 + 1, "the cold run keeps the retained coverage");
+    assert!(certified() > c0, "the told superclasses certify the chain");
+    assert_exact_classification(&cold, &cold_coverage_classify(&held, &limits), "cold");
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    check_cold_bound(&k, &held, &cold, &mut seed, "cold");
+
+    let mid = ofn(&format!("SubClassOf(:C{} :C{})", n / 2, n / 2 - 1)).remove(0);
+    let filler = ofn("SubClassOf(:A3 ObjectSomeValuesFrom(:r :B3))").remove(0);
+    let new = ofn("SubClassOf(:N :C10)").remove(0);
+    let narrowed = || crate::transform::NARROWED.with(|c| c.get());
+    let narrowed_before = narrowed();
+    let steps: [(&Axiom, bool); 6] = [
+        (&mid, false),
+        (&mid, true),
+        (&filler, false),
+        (&filler, true),
+        (&new, true),
+        (&new, false),
+    ];
+    for (i, &(a, add)) in steps.iter().enumerate() {
+        if add {
+            add_one(&mut k, &mut held, a);
+        } else {
+            remove_one(&mut k, &mut held, a);
+        }
+        let before = cov_patches();
+        let out = k.classify(&limits).expect("kept run");
+        assert_eq!(
+            cov_patches(),
+            before + 1,
+            "step {i}: the coverage is patched"
+        );
+        let want = cold_coverage_classify(&held, &limits);
+        assert_exact_classification(&out, &want, &format!("step {i}"));
+        check_cold_bound(&k, &held, &out, &mut seed, &format!("step {i}"));
+    }
+    // The removals, the addition of the new class and the return of the filler keep
+    // every clean class. The filler's class is in no axiom once the filler goes, so its
+    // status stays unknown. The return of the middle link names a class that its removal
+    // left clean, so that patch extends every affected class again.
+    assert_eq!(
+        narrowed() - narrowed_before,
+        5,
+        "every step but the middle link's return keeps the clean classes"
+    );
+}
+
+/// The retained coverage's bound on the work of a cold pass holds in every order of the
+/// axioms, after the build and after each patch, and its incomplete classes are those of
+/// the cold pass (roadmap item 955). Random ontologies with told and existential
+/// inclusions, conjunctions on the left and random left-out axioms run the cold pass over
+/// shuffled lists and compare its work with the bound.
+#[test]
+fn retained_coverage_bound_covers_every_cold_order() {
+    let (checked, narrowed) = retained_coverage_bound_rounds(0x2545_F491_4F6C_DD1D, 30, 8);
+    assert!(checked > 60, "the bound was checked {checked} times");
+    assert!(
+        narrowed > 10,
+        "patches that kept every clean class: {narrowed} of {checked} checks"
+    );
+}
+
+/// [`retained_coverage_bound_covers_every_cold_order`] over more ontologies and longer
+/// edit sequences, most of whose patches keep every clean class (roadmap item 955).
+#[test]
+fn retained_coverage_narrowed_patches_match_cold_passes() {
+    let mut checked = 0;
+    let mut narrowed = 0;
+    for seed in [
+        0x9E37_79B9_7F4A_7C15u64,
+        0xD1B5_4A32_D192_ED03,
+        0x8CB9_2BA7_2F3D_8DD7,
+    ] {
+        let (c, n) = retained_coverage_bound_rounds(seed, 40, 16);
+        checked += c;
+        narrowed += n;
+    }
+    assert!(checked > 600, "the bound was checked {checked} times");
+    assert!(
+        narrowed > 150,
+        "patches that kept every clean class: {narrowed} of {checked} checks"
+    );
+}
+
+/// Runs `rounds` random ontologies with up to `edits` patches each and checks the
+/// retained coverage against cold passes in shuffled orders after the build and after
+/// each patch. Returns the checks and the patches that kept every clean class.
+fn retained_coverage_bound_rounds(seed: u64, rounds: usize, edits: usize) -> (usize, usize) {
+    use crate::transform::{COLD_DONE, Meter, NARROWED, RetainedCoverage, coverage_refs};
+    let narrowed = || NARROWED.with(|c| c.get());
+    let narrowed_before = narrowed();
+    let mut seed = seed;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let budget = usize::MAX / 4;
+    let classes: Vec<Class> = (0..24).map(|i| cls(&format!("X{i}"))).collect();
+    let mut checked = 0usize;
+    for _ in 0..rounds {
+        // The class order of a pass, which a patch may change as the taxonomy's depths
+        // change, and from which an edit may drop a class whose declaration goes.
+        let mut order: Vec<usize> = (0..classes.len()).collect();
+        let random_axiom = |next: &mut dyn FnMut() -> u64| -> AxiomKind {
+            let c = |next: &mut dyn FnMut() -> u64| ce(&format!("X{}", next() % 24));
+            let r = |next: &mut dyn FnMut() -> u64| {
+                prop(if next().is_multiple_of(2) { "r" } else { "s" })
+            };
+            match next() % 7 {
+                5 => AxiomKind::EquivalentClasses(
+                    [
+                        c(next),
+                        ClassExpression::ObjectSomeValuesFrom(r(next), Box::new(c(next))),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                6 => AxiomKind::DisjointClasses([c(next), c(next)].into_iter().collect()),
+                0 | 1 => AxiomKind::SubClassOf(c(next), c(next)),
+                2 => AxiomKind::SubClassOf(
+                    c(next),
+                    ClassExpression::ObjectSomeValuesFrom(r(next), Box::new(c(next))),
+                ),
+                3 => AxiomKind::SubClassOf(
+                    ClassExpression::ObjectSomeValuesFrom(r(next), Box::new(c(next))),
+                    c(next),
+                ),
+                _ => AxiomKind::SubClassOf(
+                    ClassExpression::ObjectIntersectionOf([c(next), c(next)].into_iter().collect()),
+                    c(next),
+                ),
+            }
+        };
+        let mut axioms: Vec<AxiomKind> = Vec::new();
+        for _ in 0..40 {
+            let a = random_axiom(&mut next);
+            if !axioms.contains(&a) {
+                axioms.push(a);
+            }
+        }
+        let mut left: Vec<AxiomKind> = axioms
+            .iter()
+            .filter(|_| next().is_multiple_of(9))
+            .cloned()
+            .collect();
+        if left.is_empty() {
+            left.push(axioms[0].clone());
+        }
+        let class_refs =
+            |order: &[usize]| order.iter().map(|&i| &classes[i]).collect::<Vec<&Class>>();
+        let check = |axioms: &[AxiomKind],
+                     left: &[AxiomKind],
+                     order_classes: &[usize],
+                     bound: usize,
+                     incomplete: &[&Class],
+                     next: &mut dyn FnMut() -> u64| {
+            let left_refs: Vec<&AxiomKind> = left.iter().collect();
+            for _ in 0..6 {
+                let mut order: Vec<&AxiomKind> = axioms.iter().collect();
+                for i in (1..order.len()).rev() {
+                    order.swap(i, (next() % (i as u64 + 1)) as usize);
+                }
+                COLD_DONE.with(|c| c.set(0));
+                let meter = Meter::new(None);
+                let cold = coverage_refs(
+                    &order,
+                    &left_refs,
+                    true,
+                    class_refs(order_classes),
+                    budget,
+                    &|| false,
+                    &meter,
+                )
+                .expect("cold pass");
+                let done = COLD_DONE.with(|c| c.get());
+                assert!(done <= bound, "cold work {done} passes the bound {bound}");
+                assert_eq!(cold.incomplete, incomplete, "incomplete classes");
+            }
+        };
+        let refs: Vec<&AxiomKind> = axioms.iter().collect();
+        let left_refs: Vec<&AxiomKind> = left.iter().collect();
+        let meter = Meter::new(None);
+        let Some((mut cov, out)) = RetainedCoverage::build_and_cover(
+            &refs,
+            &left_refs,
+            true,
+            class_refs(&order),
+            budget,
+            &|| false,
+            &meter,
+        )
+        .expect("build") else {
+            continue;
+        };
+        if !out.consistency_known {
+            continue;
+        }
+        check(
+            &axioms,
+            &left,
+            &order,
+            cov.full_work_used(),
+            &out.incomplete,
+            &mut next,
+        );
+        checked += 1;
+        for _ in 0..edits {
+            // move a class to another place, drop one or bring one back
+            match next() % 4 {
+                0 if order.len() > 1 => {
+                    let c = order.remove((next() % order.len() as u64) as usize);
+                    order.insert((next() % (order.len() as u64 + 1)) as usize, c);
+                }
+                1 if order.len() > 12 => {
+                    order.remove((next() % order.len() as u64) as usize);
+                }
+                2 if order.len() < classes.len() => {
+                    let missing: Vec<usize> =
+                        (0..classes.len()).filter(|i| !order.contains(i)).collect();
+                    let c = missing[(next() % missing.len() as u64) as usize];
+                    order.insert((next() % (order.len() as u64 + 1)) as usize, c);
+                }
+                _ => {}
+            }
+            let (added, removed): (Vec<AxiomKind>, Vec<AxiomKind>) =
+                if next().is_multiple_of(2) && axioms.len() > 4 {
+                    let a = axioms.remove((next() % axioms.len() as u64) as usize);
+                    left.retain(|x| x != &a);
+                    (Vec::new(), vec![a])
+                } else {
+                    let a = random_axiom(&mut next);
+                    if axioms.contains(&a) {
+                        continue;
+                    }
+                    axioms.push(a.clone());
+                    if next().is_multiple_of(6) {
+                        left.push(a.clone());
+                    }
+                    (vec![a], Vec::new())
+                };
+            if left.is_empty() {
+                break;
+            }
+            let added_refs: Vec<&AxiomKind> = added.iter().collect();
+            let removed_refs: Vec<&AxiomKind> = removed.iter().collect();
+            let left_refs: Vec<&AxiomKind> = left.iter().collect();
+            let meter = Meter::new_with_live(None, cov.bytes());
+            let res = cov
+                .patch_and_cover(
+                    &added_refs,
+                    &removed_refs,
+                    &left_refs,
+                    true,
+                    class_refs(&order),
+                    budget,
+                    &|| false,
+                    &meter,
+                )
+                .expect("patch");
+            let Some(out) = res else {
+                break;
+            };
+            if !out.consistency_known {
+                break;
+            }
+            check(
+                &axioms,
+                &left,
+                &order,
+                cov.full_work_used(),
+                &out.incomplete,
+                &mut next,
+            );
+            checked += 1;
+        }
+    }
+    (checked, narrowed() - narrowed_before)
+}
+
+/// Roadmap item 955, the first review of the narrowed coverage patches: a dirty class
+/// stops the cold extension of a later class at its turn, so the share of that class
+/// holds only while the dirty class stays before it. Removing `Declaration(Class(:r))`
+/// takes the class `:r` out of the class order, while `:r` stays a property and no
+/// logical axiom changes, and the cold extensions of the dirty classes after it then
+/// run on past `:r` along a chain of properties. The patch extends those classes again
+/// in the new order, so the bound still covers every cold order.
+#[test]
+fn coverage_shares_follow_a_dirty_class_that_leaves_the_class_order() {
+    let limits = Limits {
+        threads: 1,
+        el_only: true,
+        ..Limits::default()
+    };
+    let (n, m) = (60, 300);
+    let mut body =
+        String::from("Declaration(Class(:r))\nInverseObjectProperties(:r :q)\nSubClassOf(:W :V)\n");
+    for i in 0..n {
+        body.push_str(&format!(
+            "SubClassOf(:Z{i} :W)\n\
+             SubClassOf(:Z{i} ObjectSomeValuesFrom(:r owl:Thing))\n\
+             SubClassOf(:Z{i} ObjectSomeValuesFrom(:p0 owl:Thing))\n"
+        ));
+    }
+    for j in 0..m {
+        body.push_str(&format!("SubObjectPropertyOf(:p{j} :p{})\n", j + 1));
+    }
+    let mut held = ofn(&body);
+    let builds = || retained_norm::COVERAGE_BUILDS.with(|c| c.get());
+    let b0 = builds();
+    let mut k = Classifier::of(&held);
+    let cold = k.classify(&limits).expect("cold run");
+    assert!(
+        !cold.complete,
+        "the left-out axiom leaves the classes incomplete"
+    );
+    assert_eq!(builds(), b0 + 1, "the cold run keeps the retained coverage");
+    assert!(
+        cold.incomplete
+            .iter()
+            .any(|c| c.as_str() == "urn:inc-maint:r"),
+        "the class :r is dirty"
+    );
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    check_cold_bound(&k, &held, &cold, &mut seed, "cold");
+
+    let decl = ofn("Declaration(Class(:r))").remove(0);
+    for (i, add) in [false, true, false].into_iter().enumerate() {
+        if add {
+            add_one(&mut k, &mut held, &decl);
+        } else {
+            remove_one(&mut k, &mut held, &decl);
+        }
+        let before = cov_patches();
+        let out = k.classify(&limits).expect("kept run");
+        assert_eq!(
+            cov_patches(),
+            before + 1,
+            "step {i}: the coverage is patched"
+        );
+        assert_eq!(
+            out.incomplete
+                .iter()
+                .any(|c| c.as_str() == "urn:inc-maint:r"),
+            add,
+            "step {i}: :r is a class only while declared"
+        );
+        let want = cold_coverage_classify(&held, &limits);
+        assert_exact_classification(&out, &want, &format!("step {i}"));
+        check_cold_bound(&k, &held, &out, &mut seed, &format!("step {i}"));
+    }
+}
+
+/// [`coverage_shares_follow_a_dirty_class_that_leaves_the_class_order`] on the retained
+/// coverage alone, where an edit that changes no axiom moves the dirty class `:r` from
+/// the front of the class order to its end, so that it no longer stops the cold
+/// extensions of the classes before it, and then drops it.
+#[test]
+fn coverage_shares_follow_a_dirty_class_that_moves_later() {
+    use crate::transform::{COLD_DONE, Meter, RetainedCoverage, coverage_refs};
+    let (n, m) = (40, 200);
+    let mut body = String::from("InverseObjectProperties(:r :q)\n");
+    for i in 0..n {
+        body.push_str(&format!(
+            "SubClassOf(:Z{i} ObjectSomeValuesFrom(:r owl:Thing))\n\
+             SubClassOf(:Z{i} ObjectSomeValuesFrom(:p0 owl:Thing))\n"
+        ));
+    }
+    for j in 0..m {
+        body.push_str(&format!("SubObjectPropertyOf(:p{j} :p{})\n", j + 1));
+    }
+    let held = ofn(&body);
+    let axioms: Vec<&AxiomKind> = held.iter().map(|a| &a.kind).collect();
+    let left: Vec<&AxiomKind> = vec![axioms[0]];
+    let r = cls("r");
+    let zs: Vec<Class> = (0..n).map(|i| cls(&format!("Z{i}"))).collect();
+    let front: Vec<&Class> = std::iter::once(&r).chain(zs.iter()).collect();
+    let back: Vec<&Class> = zs.iter().chain(std::iter::once(&r)).collect();
+    let gone: Vec<&Class> = zs.iter().collect();
+    let budget = usize::MAX / 4;
+    let (mut cov, out) = RetainedCoverage::build_and_cover(
+        &axioms,
+        &left,
+        true,
+        front.clone(),
+        budget,
+        &|| false,
+        &Meter::new(None),
+    )
+    .expect("build")
+    .expect("the coverage is kept");
+    assert_eq!(out.incomplete.len(), n + 1, "every class is dirty");
+    let mut seed = 0xD1B5_4A32_D192_ED03u64;
+    let mut check = |classes: &[&Class], bound: usize, label: &str| {
+        for _ in 0..6 {
+            let mut order = axioms.clone();
+            for i in (1..order.len()).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                order.swap(i, (seed % (i as u64 + 1)) as usize);
+            }
+            COLD_DONE.with(|c| c.set(0));
+            coverage_refs(
+                &order,
+                &left,
+                true,
+                classes.to_vec(),
+                budget,
+                &|| false,
+                &Meter::new(None),
+            )
+            .expect("cold pass");
+            let done = COLD_DONE.with(|c| c.get());
+            assert!(
+                done <= bound,
+                "{label}: cold work {done} passes the bound {bound}"
+            );
+        }
+    };
+    check(&front, cov.full_work_used(), "build");
+    for (classes, label) in [(&back, "moved"), (&gone, "dropped"), (&front, "back")] {
+        let meter = Meter::new_with_live(None, cov.bytes());
+        let out = cov
+            .patch_and_cover(
+                &[],
+                &[],
+                &left,
+                true,
+                classes.clone(),
+                budget,
+                &|| false,
+                &meter,
+            )
+            .expect("patch")
+            .expect("the coverage is patched");
+        assert_eq!(
+            out.incomplete.len(),
+            classes.len(),
+            "{label}: every class is dirty"
+        );
+        check(classes, cov.full_work_used(), label);
+    }
+}
+
+/// Roadmap item 955, the first review of the seed list's certificate: the seed list of
+/// each operand of a wide conjunction on the left holds the same axiom, and the
+/// certificate read the whole signature of that axiom for each of them without counting
+/// the reads, `n * n` reads for `n` operands. It now reads the alternatives that make the
+/// axiom non-local first, which end at the first operand that neither the base nor the
+/// seed holds, and counts each read as a step of the pass.
+#[test]
+fn the_seed_certificate_reads_a_wide_conjunction_once_per_seed() {
+    use crate::transform::{Meter, RetainedCoverage, SEED_READS, coverage_refs};
+    let n = 2000;
+    let operands: Vec<String> = (0..n).map(|i| format!(":C{i}")).collect();
+    let held = ofn(&format!(
+        "InverseObjectProperties(:r :q)\nSubClassOf(ObjectIntersectionOf({}) :D)",
+        operands.join(" ")
+    ));
+    let axioms: Vec<&AxiomKind> = held.iter().map(|a| &a.kind).collect();
+    let left: Vec<&AxiomKind> = vec![axioms[0]];
+    let classes: Vec<Class> = (0..n)
+        .map(|i| cls(&format!("C{i}")))
+        .chain([cls("D")])
+        .collect();
+    let refs = || classes.iter().collect::<Vec<&Class>>();
+    let before = SEED_READS.with(|c| c.get());
+    let (_, out) = RetainedCoverage::build_and_cover(
+        &axioms,
+        &left,
+        true,
+        refs(),
+        usize::MAX / 4,
+        &|| false,
+        &Meter::new(None),
+    )
+    .expect("build")
+    .expect("the coverage is kept");
+    let reads = SEED_READS.with(|c| c.get()) - before;
+    assert!(
+        reads <= 3 * n,
+        "the certificate read {reads} entities for {n} operands"
+    );
+    let cold = coverage_refs(
+        &axioms,
+        &left,
+        true,
+        refs(),
+        usize::MAX / 4,
+        &|| false,
+        &Meter::new(None),
+    )
+    .expect("cold pass");
+    assert_eq!(out.incomplete, cold.incomplete, "incomplete classes");
+}
+
+/// Roadmap item 1365, the first review of the profile and checker memos: a kept run
+/// checks its edit's added axioms for the profile and for checker components before it
+/// leaves out those checks of every axiom, and the edit's checks ask the run's
+/// cancellation. A kept run cancelled at each of its about 300 asks in turn fails
+/// cleanly, and the next run gives a fresh classification's answer.
+#[test]
+fn kept_runs_cancelled_at_each_ask_start_again() {
+    let base = ofn("SubClassOf(:A :B)\nSubClassOf(:B ObjectSomeValuesFrom(:r :C))");
+    let mut body = String::new();
+    for i in 0..2100 {
+        body.push_str(&format!("SubClassOf(:N{i} :A)\n"));
+    }
+    let batch = ofn(&body);
+    let mut held = base.clone();
+    held.extend(batch.iter().cloned());
+    for el_only in [true, false] {
+        let plain = Limits {
+            threads: 1,
+            el_only,
+            ..Limits::default()
+        };
+        let want = fresh_classify(&held, &plain);
+        let kept = || {
+            let mut k = Classifier::of(&base);
+            k.classify(&plain).expect("cold run");
+            k.add(batch.iter());
+            k
+        };
+        // the asks of an uncancelled kept run
+        let asks = Arc::new(AtomicUsize::new(0));
+        let counted = asks.clone();
+        let counting = Limits {
+            cancelled: Some(Arc::new(move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                false
+            })),
+            ..plain.clone()
+        };
+        let mut k = kept();
+        let out = k.classify(&counting).expect("kept run");
+        assert_exact_classification(&out, &want, "uncancelled");
+        let n = asks.load(Ordering::Relaxed);
+        assert!(n >= 3, "el_only {el_only}: the kept run asks {n} times");
+        let mut cancelled = 0;
+        for at in 1..=n {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let stopping = Limits {
+                cancelled: Some(Arc::new(move || {
+                    seen.fetch_add(1, Ordering::Relaxed) + 1 >= at
+                })),
+                ..plain.clone()
+            };
+            let mut k = kept();
+            match k.classify(&stopping) {
+                Err(Error::Cancelled) => cancelled += 1,
+                Ok(_) => {}
+                Err(e) => panic!("el_only {el_only}: ask {at} of {n}: {e:?}"),
+            }
+            let out = k.classify(&plain).expect("the run after the cancelled one");
+            assert_exact_classification(&out, &want, &format!("el_only {el_only}, ask {at}"));
+        }
+        assert!(cancelled > 0, "el_only {el_only}: a run was cancelled");
+    }
+}
+
+/// Roadmap item 1365: a kept EL-only run over axioms inside OWL 2 EL whose edit adds none
+/// outside it leaves out the profile check of every axiom. A run whose list holds an
+/// axiom outside OWL 2 EL checks the next list again, and the run after an edit that
+/// removes that axiom finds the list inside OWL 2 EL again. Without `el_only` the rooted
+/// planner's scan decides the profile before the run.
+#[test]
+fn kept_runs_inside_el_leave_out_the_profile_check() {
+    let skipped = || retained_norm::PROFILE_SCANS_SKIPPED.with(|c| c.get());
+    let limits = Limits {
+        threads: 1,
+        el_only: true,
+        ..Limits::default()
+    };
+    let mut held = ofn("SubClassOf(:A :B)\n\
+         SubClassOf(:B ObjectSomeValuesFrom(:r :C))\n\
+         SubClassOf(ObjectSomeValuesFrom(:r :C) :D)\n\
+         EquivalentClasses(:E ObjectIntersectionOf(:A :D))");
+    let mut k = Classifier::of(&held);
+    let before = skipped();
+    k.classify(&limits).expect("cold run");
+    assert_eq!(skipped(), before, "the cold run checks the profile");
+    let inside = ofn("SubClassOf(:C :F)").remove(0);
+    let outside = ofn("SubClassOf(:F ObjectUnionOf(:A :G))").remove(0);
+    let steps: [(&Axiom, bool, bool); 5] = [
+        (&inside, true, true),
+        (&outside, true, false),
+        (&inside, false, false),
+        (&outside, false, false),
+        (&inside, true, true),
+    ];
+    for (i, &(a, add, skips)) in steps.iter().enumerate() {
+        if add {
+            add_one(&mut k, &mut held, a);
+        } else {
+            remove_one(&mut k, &mut held, a);
+        }
+        let before = skipped();
+        let out = k.classify(&limits).expect("kept run");
+        assert_eq!(
+            skipped() - before,
+            usize::from(skips),
+            "step {i}: whether the profile check is left out"
+        );
+        let want = fresh_classify(&held, &limits);
+        assert_exact_classification(&out, &want, &format!("step {i}"));
+    }
+}
+
+/// Roadmap item 1365: a kept run whose last axioms gave the datatype checker nothing,
+/// and whose edit adds nothing that may, leaves out that check of every axiom. A run
+/// over a list with an axiom that may give the checker a component checks the next list
+/// again.
+#[test]
+fn kept_runs_without_checker_data_leave_out_the_checker_check() {
+    let skipped = || retained_norm::DT_SCANS_SKIPPED.with(|c| c.get());
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut held = ofn("SubClassOf(:A :B)\n\
+         SubClassOf(:B ObjectSomeValuesFrom(:r :C))\n\
+         SubClassOf(ObjectSomeValuesFrom(:r :C) :D)\n\
+         SubClassOf(:D DataSomeValuesFrom(:d xsd:integer))");
+    let mut k = Classifier::of(&held);
+    let before = skipped();
+    k.classify(&limits).expect("cold run");
+    assert_eq!(skipped(), before, "the cold run checks every axiom");
+    let plain = ofn("SubClassOf(:C :F)").remove(0);
+    let checker = ofn("SubClassOf(:F DataSomeValuesFrom(:e rdf:langString))").remove(0);
+    assert!(
+        !dtcheck::comp::Comps::may_trigger(&[&plain.kind], &|| false).unwrap(),
+        "a plain inclusion gives the checker nothing"
+    );
+    assert!(
+        dtcheck::comp::Comps::may_trigger(&[&checker.kind], &|| false).unwrap(),
+        "rdf:langString may give the checker a component"
+    );
+    // (axiom, add, whether the run may leave out the check)
+    let steps: [(&Axiom, bool, bool); 5] = [
+        (&plain, true, true),
+        (&checker, true, false),
+        (&plain, false, false),
+        (&checker, false, false),
+        (&plain, true, true),
+    ];
+    let mut total = 0;
+    for (i, &(a, add, may_skip)) in steps.iter().enumerate() {
+        if add {
+            add_one(&mut k, &mut held, a);
+        } else {
+            remove_one(&mut k, &mut held, a);
+        }
+        let before = skipped();
+        let out = k.classify(&limits).expect("kept run");
+        let now = skipped() - before;
+        assert!(
+            may_skip || now == 0,
+            "step {i}: a run after a list with checker data checks every axiom"
+        );
+        total += now;
+        let want = fresh_classify(&held, &limits);
+        assert_exact_classification(&out, &want, &format!("step {i}"));
+    }
+    assert!(total >= 1, "a kept run left out the checker's check");
+}

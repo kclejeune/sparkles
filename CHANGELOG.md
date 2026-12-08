@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### Kept coverage of OWL 2 EL classifications that leave axioms out
+
+A kept classifier that leaves axioms out, such as an EL-only run of the Gene Ontology,
+keeps the coverage of its complete classes between edits. The retained coverage gives
+the cold pass's answer only while it holds a bound on the cold pass's work, and it
+charged each class whose module holds a left-out axiom every trigger edge of the
+ontology, so on the Gene Ontology the bound passed the work budget and every edit ran a
+failed retained build and then the cold pass. Such a class is now charged the length of
+its own trigger list when that list holds an axiom that ends the cold extension, and
+otherwise the trigger edges of the closure that the cold extension can reach in any
+order. Each entity holds its share of the bound, and an edit takes the shares of the
+entities it resets out of the bound before it extends their classes again, so the class
+shares of the bound no longer grow with each edit. An edit that moves a dirty class later
+in the class order, or takes it out of the order, extends again the dirty classes it
+stopped. The cold run keeps the coverage it builds, which raises the retained estimate
+of a classifier that covers each run as it ends, the library's default, for an EL-only
+Gene Ontology run from about 122 MB to about 209 MB at the same peak. Dataset slots cover
+after the run and keep no retained coverage.
+`incremental_classify` reports the coverage pass, the first edit and the shape of each
+edited axiom.
+
+An edit that changes no exclusion and either only removes axioms or only adds axioms
+whose triggers are neither in the base module's signature nor clean now keeps the status
+of every clean class, since bottom modules only grow with the ontology.
+Such a patch walks the whole affected closure, extends again only the affected classes
+whose modules reach a left-out axiom, and no longer falls back to a pass over every class
+when the closure passes a quarter of the entities. In a development measurement of 48
+EL-only Gene Ontology edits, 37 kept the clean classes and 6 still extended every class
+again, where 26 had before these changes. `incremental_classify --check` now also
+compares the incomplete classes with a fresh classifier's.
+
+### Fewer passes over every axiom in kept classifications
+
+A kept classification whose last axioms held none outside OWL 2 EL, or none that may give
+the datatype checker a component, and whose edit adds none, leaves out that pass over
+every axiom. The comparison of a kept index with the last one asks the run's deadline
+and cancellation after a share of the lists it reads instead of after a number of
+expressions, and compares a long list in parts with an ask between two parts.
+
 ### Deleting a dataset that failed to open
 
 `DELETE /$/datasets/{ds}` and `Catalog::delete` now delete a persistent dataset that the

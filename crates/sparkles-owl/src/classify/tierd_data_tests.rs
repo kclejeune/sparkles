@@ -4713,3 +4713,52 @@ fn a_memory_cap_stops_or_admits_a_counting_attempt_within_it() {
     }
     assert!(hit[1] > 0 && hit[3] > 0, "refusals by phase {hit:?}");
 }
+
+/// Roadmap item 1365, the first review of the checker memo: a data attempt puts every
+/// component on the checker, so its build runs no check of every axiom for components
+/// that may reach it, and the run's record of that check stays unknown, so that the
+/// next kept run checks every axiom again.
+#[test]
+fn data_attempts_leave_out_the_check_for_checker_components() {
+    let all_axioms = axioms(
+        "Declaration(Class(:A)) Declaration(Class(:B))
+         SubClassOf(:A :B)
+         SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))",
+    );
+    let all: Vec<&AxiomKind> = all_axioms.iter().collect();
+    let o = Opts::default();
+    let l = limits(o);
+    let scans = || super::retained_norm::DT_SCANS.with(|c| c.get());
+    let mut probe = fresh(o);
+    let before = scans();
+    probe
+        .build(
+            &all,
+            &Vec::new(),
+            None,
+            1,
+            0,
+            0,
+            &l,
+            AttemptProvenance::Ineligible,
+        )
+        .unwrap();
+    assert_eq!(
+        scans(),
+        before + 1,
+        "a build without a data attempt checks every axiom"
+    );
+    let mut attempt = fresh(o);
+    let before = scans();
+    build_data_attempt(&mut attempt, &all, &l).unwrap();
+    assert_eq!(
+        scans(),
+        before,
+        "a data attempt checks no axiom for checker components"
+    );
+    assert_eq!(
+        attempt.dt_free_run,
+        Some(false),
+        "a build that left the check out leaves no record for the next run"
+    );
+}

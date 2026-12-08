@@ -464,6 +464,32 @@ const SCOPE_BYTES: usize = 48;
 /// The expressions that [`Index::changed`] compares between two polls of its stop.
 pub(super) const POLL_CHANGED: usize = 4096;
 
+/// Whether two lists differ, compared [`POLL_CHANGED`] entries at a time with `poll`
+/// asked between two parts, so that one long list does not stretch the time between
+/// two asks of [`Index::changed_with_dt`] (roadmap item 954).
+fn differ_polled<T: PartialEq, E>(
+    x: &[T],
+    y: &[T],
+    poll: &impl Fn() -> Result<(), E>,
+) -> Result<bool, E> {
+    if x.len() != y.len() {
+        return Ok(true);
+    }
+    for (i, (x, y)) in x
+        .chunks(POLL_CHANGED)
+        .zip(y.chunks(POLL_CHANGED))
+        .enumerate()
+    {
+        if i > 0 {
+            poll()?;
+        }
+        if x != y {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[inline]
 pub(super) fn tick_changed(ticks: &mut usize, stop: &dyn Fn() -> bool) -> bool {
     *ticks += 1;
@@ -3520,23 +3546,42 @@ impl Index {
             );
         }
         let mut changed = vec![false; n];
+        // The comparison of an expression reads its lists in both indexes, so the run's
+        // deadline and cancellation are asked after a share of that work rather than of
+        // the expressions, which a few long lists would stretch, and a long list is
+        // compared in parts with an ask between two parts (roadmap item 954).
+        let mut work = 0usize;
         for (e, changed) in changed.iter_mut().enumerate() {
-            if e.is_multiple_of(POLL_CHANGED) {
+            if e == 0 || work >= POLL_CHANGED {
                 poll()?;
+                work = 0;
             }
             let (a, b) = (&old.heads[e], &self.heads[e]);
+            work = work
+                .saturating_add(1)
+                .saturating_add(old.told_of(a).len().min(self.told_of(b).len()))
+                .saturating_add(old.conj_of(a).len().min(self.conj_of(b).len()))
+                .saturating_add(old.exist_of(a).len().min(self.exist_of(b).len()))
+                .saturating_add(a.disj.len.min(b.disj.len) as usize);
             debug_assert_eq!(a.node, b.node);
             debug_assert!(old.told_of(a).is_sorted() && self.told_of(b).is_sorted());
             debug_assert!(old.conj_of(a).is_sorted() && self.conj_of(b).is_sorted());
             debug_assert!(old.exist_of(a).is_sorted() && self.exist_of(b).is_sorted());
-            let sets = |ix: &Index, h: &Head, sets: &[u32]| -> Vec<u32> {
-                let mut v: Vec<u32> = ix
-                    .disjoint_of(h)
-                    .iter()
-                    .map(|&s| sets[s as usize])
-                    .collect();
+            // The numbers of an expression's disjointness sets, sorted. The sort of one
+            // list runs between two asks, as the sorts of the coverage's lists do.
+            let sets = |ix: &Index, h: &Head, sets: &[u32]| -> Result<Vec<u32>, E> {
+                let mut v: Vec<u32> = Vec::with_capacity(ix.disjoint_of(h).len());
+                for chunk in ix.disjoint_of(h).chunks(POLL_CHANGED) {
+                    v.extend(chunk.iter().map(|&s| sets[s as usize]));
+                    if v.len() >= POLL_CHANGED {
+                        poll()?;
+                    }
+                }
                 v.sort_unstable();
-                v
+                if v.len() >= POLL_CHANGED {
+                    poll()?;
+                }
+                Ok(v)
             };
             let filler = match a.node {
                 Node::Forall(_, f) => flag(old, f as usize) != flag(self, f as usize),
@@ -3573,11 +3618,12 @@ impl Index {
                 || data_changed
                 || filler
                 || flag(old, e) != flag(self, e)
-                || old.told_of(a) != self.told_of(b)
-                || old.conj_of(a) != self.conj_of(b)
-                || old.exist_of(a) != self.exist_of(b)
+                || differ_polled(old.told_of(a), self.told_of(b), poll)?
+                || differ_polled(old.conj_of(a), self.conj_of(b), poll)?
+                || differ_polled(old.exist_of(a), self.exist_of(b), poll)?
                 || a.disj.len != b.disj.len
-                || (a.disj.len != 0 && sets(old, a, &old_sets) != sets(self, b, &new_sets));
+                || (a.disj.len != 0
+                    && differ_polled(&sets(old, a, &old_sets)?, &sets(self, b, &new_sets)?, poll)?);
         }
         if let (Some(old_dt), Some(new_dt), Some(align)) = (&old.dt, &self.dt, dt_align) {
             let mut ticks = 0usize;
