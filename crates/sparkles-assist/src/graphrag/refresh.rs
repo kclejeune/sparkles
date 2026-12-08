@@ -1681,6 +1681,20 @@ impl MembershipCache {
     }
 }
 
+/// The buckets a hash map with room for `capacity` entries allocates, or more: a load
+/// factor of seven eighths rounded up to a power of two, as the standard map's table
+/// allocates them.
+fn map_buckets(capacity: usize) -> usize {
+    if capacity == 0 {
+        0
+    } else {
+        (capacity.saturating_mul(8) / 7 + 1).next_power_of_two()
+    }
+}
+
+/// The control bytes a hash map's table allocates past one per bucket: one group.
+const MAP_GROUP_BYTES: usize = 16;
+
 /// The community membership of one build: what a due check totals changes onto. It
 /// depends only on each stored community's IRI, members and number of fact digests, so
 /// a due check keeps it in [`MEMBERSHIP`] and builds it again only when those change.
@@ -1695,7 +1709,7 @@ struct MembershipIndex {
     /// each stored community in build order: its position in `communities` when it has
     /// digests, and its members, exactly as the build stored them
     source: Vec<(Option<usize>, Vec<Arc<str>>)>,
-    /// about how many bytes the index holds
+    /// at least how many bytes the index holds ([`MembershipIndex::measure`])
     bytes: usize,
 }
 
@@ -1736,11 +1750,14 @@ impl MembershipIndex {
         m
     }
 
-    /// About how many bytes the index holds: its vectors and the map's buckets at their
-    /// capacity, and each interned string once.
+    /// At least how many bytes the index holds: its vectors at their capacity, the
+    /// map's buckets ([`map_buckets`]) with a control byte each and a group of control
+    /// bytes more, and each interned string once with its counts, rounded up to the
+    /// alignment of its allocation.
     fn measure(&self) -> usize {
-        use std::mem::size_of;
-        let interned = |s: &str| 2 * size_of::<usize>() + s.len();
+        use std::mem::{align_of, size_of};
+        let interned =
+            |s: &str| (2 * size_of::<usize>() + s.len()).next_multiple_of(align_of::<usize>());
         let mut n = size_of::<MembershipIndex>();
         n += self.communities.capacity() * size_of::<(Arc<str>, usize)>();
         n += self
@@ -1748,8 +1765,9 @@ impl MembershipIndex {
             .iter()
             .map(|(iri, _)| interned(iri))
             .sum::<usize>();
-        // a bucket and a control byte each
-        n += self.of.capacity() * (size_of::<(Arc<str>, Vec<usize>)>() + 1);
+        // a bucket and a control byte each, and one group of control bytes more
+        n += map_buckets(self.of.capacity()) * (size_of::<(Arc<str>, Vec<usize>)>() + 1)
+            + MAP_GROUP_BYTES;
         for (k, v) in &self.of {
             n += interned(k) + v.capacity() * size_of::<usize>();
         }

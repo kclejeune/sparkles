@@ -976,3 +976,18 @@ fn kept_membership_indexes_share_one_budget() {
     drop(w);
     assert!(!MEMBERSHIP.lock().entries.contains_key(&owner));
 }
+
+/// The membership index's estimate counts the buckets its map allocates for its
+/// capacity, at least as many as the map's load factor needs, with the control bytes.
+#[test]
+fn the_membership_estimate_counts_the_map_buckets() {
+    assert_eq!(map_buckets(0), 0);
+    for c in [1usize, 3, 7, 8, 14, 28, 100, 1000, 1 << 20] {
+        let b = map_buckets(c);
+        assert!(b.is_power_of_two() && b * 7 / 8 >= c, "{c} -> {b}");
+    }
+    let st = state();
+    let m = MembershipIndex::new(&st);
+    let slot = std::mem::size_of::<(Arc<str>, Vec<usize>)>() + 1;
+    assert!(m.bytes >= map_buckets(m.of.capacity()) * slot + MAP_GROUP_BYTES);
+}
