@@ -1242,6 +1242,8 @@ impl Ontologies {
                         let prepared = self.prepare_assertions(e, o, &inst_opts, &inst_work)?;
                         let extra = declared_kinds(&inst_work)?;
                         e.stage_input_assertions(o, &prepared, extra.len(), &inst_work)?;
+                        // a request cancelled while it prepared keeps the kept result
+                        check(&inst_opts)?;
                         flight.begin_mutation();
                         let e = flight.entry();
                         let (c, d, ex, memory) = e.run_over_assertions(
