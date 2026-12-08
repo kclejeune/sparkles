@@ -33,7 +33,7 @@ See the [Web UI highlights](#web-ui) below or browse every workflow in the
 
 ## Philosophy
 
-Sparkles is built around four engineering goals:
+Sparkles is built around five engineering goals:
 
 1. **Standards first, pragmatic interoperability.** Full W3C conformance across RDF 1.2,
    SPARQL 1.0–1.2, SHACL, ShEx, and GeoSPARQL 1.1 pairs with Apache Jena and Fuseki
