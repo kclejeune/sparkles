@@ -292,7 +292,7 @@ sparkles infer --loc DB --profile owl-rl --check    # materialize, then check
 | `disjoint-classes` | `cax-dw` | inconsistency | `c1 owl:disjointWith c2` in either direction, with `T(x,c1)` and `T(x,c2)`. Reported once per `x` and unordered `{c1,c2}`. | `classes: [c1, c2]` |
 | `all-disjoint-classes` | `cax-adc` | inconsistency | `d a owl:AllDisjointClasses ; owl:members/rdf:rest*/rdf:first c1, c2`, with `c1 ≠ c2`, `T(x,c1)` and `T(x,c2)` | `axiom: d`, `classes` |
 | `same-different` | `eq-diff1` (+`eq-ref`, `eq-sym`, `eq-trans`) | inconsistency | `x owl:differentFrom y` and `S(x, y)`. This includes `x owl:differentFrom x`. | `other: y` |
-| `functional-literal-conflict` | `prp-fp` + `dt-diff` + `eq-diff1` | inconsistency | `p a owl:FunctionalProperty`, `x p v1` and `x p v2`, where both values are literals and `v1 != v2` under SPARQL value comparison. Reported once per unordered pair. | `property: p`, `values: [v1, v2]` |
+| `functional-literal-conflict` | `prp-fp` + `dt-diff` + `eq-diff1` | inconsistency | `p a owl:FunctionalProperty`, `x p v1` and `x p v2`, where both values are numbers, `xsd:string`, `xsd:boolean` or language-tagged literals with different values in the OWL 2 datatype map. Reported once per unordered pair. | `property: p`, `values: [v1, v2]` |
 | `thing-empty` | OWL semantics (the domain is non-empty) | inconsistency | `owl:Thing rdfs:subClassOf owl:Nothing`, or `owl:Thing owl:equivalentClass owl:Nothing` in either direction | `axiom` |
 | `unsatisfiable-class` | lint | **warning** | `c rdfs:subClassOf+ owl:Nothing`, `c ≠ owl:Nothing`, and `c` has no members. A class with members is reported by `nothing-member`. | `path` |
 
@@ -310,11 +310,15 @@ graph contains.
 
 Two details of the functional-property check:
 
-- **Literal value comparison.** `30` and `"30"^^xsd:decimal` are the same value and give
-  no finding. `30` and `31` are different values and give a finding. An incomparable
-  pair, such as `"1"^^xsd:integer` and `"1"`, raises a SPARQL type error and is not
-  reported. Such a pair is inconsistent, but reporting it would need datatype reasoning.
-  Staying silent keeps the check sound.
+- **Literal value comparison.** The check compares numbers, `xsd:string`, `xsd:boolean`
+  and language-tagged literals. It leaves out literals of other datatypes, such as two
+  different `xsd:dateTime` values, so it can under-report but never reports a pair of
+  equal values. `30` and `"30"^^xsd:decimal` are the same value and give no finding.
+  `30` and `31` are different values and give a finding, and so do `"1"^^xsd:integer`
+  and `"1"`, whose value spaces are disjoint. Numbers are compared by the identity of
+  their values in the OWL 2 datatype map. The value spaces of `owl:real`, `xsd:float`
+  and `xsd:double` are pairwise disjoint, so `"30"^^xsd:float` and `"30"^^xsd:double`
+  give a finding, and +0 and -0 are different values of `xsd:float` and of `xsd:double`.
 - **IRI values.** Two IRI values of a functional property only entail `owl:sameAs`.
   They are reported only by `same-different`, when they are also `owl:differentFrom`.
 

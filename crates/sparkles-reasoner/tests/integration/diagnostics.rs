@@ -217,6 +217,36 @@ fn functional_literal_conflicts_compare_values() {
     }
 }
 
+/// Numbers are compared by the identity of their OWL 2 values, as the W3C OWL 2 RL case
+/// "Plus and Minus Zero are Distinct" requires: +0 and -0 are different floats, the
+/// values of owl:real, xsd:float and xsd:double are different, even an equal-looking
+/// float and double, and NaN is itself.
+#[test]
+fn functional_literal_conflicts_use_value_identity() {
+    let s = store(
+        r#"ex:age a owl:FunctionalProperty .
+        ex:zero ex:age "+0.0"^^xsd:float, "-0.0"^^xsd:float .
+        ex:dzero ex:age "0.0e0"^^xsd:double, "-0.0e0"^^xsd:double .
+        ex:same ex:age "1.0"^^xsd:float, "1"^^xsd:float .
+        ex:real ex:age "-0"^^xsd:integer, "0.0"^^xsd:decimal .
+        ex:nan ex:age "NaN"^^xsd:double .
+        ex:kinds ex:age 30, "30"^^xsd:float .
+        ex:widths ex:age "30"^^xsd:float, "30"^^xsd:double ."#,
+    );
+    let r = check(&s, &opts());
+    let mut focus: Vec<String> = findings(&r, "functional-literal-conflict")
+        .iter()
+        .map(|x| x["focus"]["value"].as_str().unwrap().to_string())
+        .collect();
+    focus.sort();
+    focus.dedup();
+    let want: Vec<String> = ["dzero", "kinds", "widths", "zero"]
+        .iter()
+        .map(|l| format!("http://ex.org/{l}"))
+        .collect();
+    assert_eq!(focus, want);
+}
+
 #[test]
 fn all_disjoint_classes_and_empty_thing() {
     let s = store(

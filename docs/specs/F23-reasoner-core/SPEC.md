@@ -664,9 +664,7 @@ union-find closure for `eq-sym` in query-time demand remains under item 521.
 annotation-property axioms of `prp-ap` and the `dt-type1` axioms for the RL datatypes.
 `tests/owl_rl_rules.rs` lists every rule of OWL 2 Profiles Tables 4 to 9 and checks each
 one through an entailment, or, for a rule whose conclusion is `false`, through the
-inconsistency check that reports it. The test cases follow the Profiles tables, because
-the OWL 2 test-case repository was not reachable, and roadmap item 520 vendors
-the official cases. `eq-ref`, `dt-type2`, `dt-eq` and `dt-diff` stay out of the
+inconsistency check that reports it. `eq-ref`, `dt-type2`, `dt-eq` and `dt-diff` stay out of the
 materialization, since each would derive a fact for every term or every pair of
 literals, and roadmap item 518 covers them with a value operator. Chains of more
 than 3 properties and keys of more than 2 would add thousands of rules to the demand
@@ -680,6 +678,51 @@ whole rule set in each oracle run, so a justification with about 3,000 checks be
 about 28% slower, a tradeoff that roadmap item 523 follows up. A work split
 tries up to four atom steps for one that gives enough items, which keeps `prp-key`'s
 first step from running on one thread.
+
+Roadmap item 520 runs the approved OWL 2 RL cases of the W3C OWL 2 test cases in
+`tests/w3c_owl2_rl.rs`. The suite is the OWL Working Group's approved export, `all.rdf`,
+which `scripts/fetch-test-suites.sh` downloads from w3.org at a pinned SHA-256 under the
+W3C Test Suite Licence, so the repository vendors no copy. Of its 355 approved cases, 70
+list the RL profile, and their test types give 56 consistency, 14 inconsistency, 28
+positive entailment and 4 negative entailment verdicts. Every verdict runs with the
+default closure operators and `owl:sameAs` compression and again with both turned off,
+as F16 §12 asks, and 94 of the 102 pass in both modes. The test pins the number of
+verdicts of each kind, so a verdict that the manifest stops selecting fails it.
+
+A consistency verdict reads the inconsistency findings of the diagnostics after
+materialization. A check of inconsistency severity that fails, times out or stops
+before it finds anything makes the verdict an error, which the known list cannot absorb. An entailment verdict names each class expression of the conclusion
+with a fresh IRI, adds the expression's triples to the premise and asks for the remaining
+triples, with the ontology header, declarations and, under the Direct Semantics alone,
+annotations left out. The rules derive no `owl:differentFrom`, `owl:AllDifferent`,
+complement membership or negative property assertion, so the test entails each one when
+the premise with the opposite assertion is inconsistent. It checks a transitive,
+symmetric, functional or inverse-functional property on fresh individuals, which is how
+`chain2trans1` shows that `p o p` below `p` makes `p` transitive. When those individuals
+make the premise inconsistent, as for a property whose domain is `owl:Nothing`, the
+property is empty and has the characteristic. An inconsistent premise entails every
+conclusion.
+
+The suite found one defect. `functional-literal-conflict` compared numbers with the
+numeric equality of SPARQL `!=`, so the case "Plus and Minus Zero are Distinct" was not
+reported, and a functional property with the single value `NaN` was reported as two
+different values. The check now compares numbers by the identity of their values in the
+OWL 2 datatype map, in which `+0` and `-0` are different floats and the values of
+`owl:real`, `xsd:float` and `xsd:double` are disjoint.
+
+The eight other verdicts are listed with their reasons, and four of them fail. `New-Feature-ReflexiveProperty-001`
+uses a reflexive property, which OWL 2 Profiles §4.2 excludes from OWL 2 RL, so the case's
+RL label is an error of the suite. `WebOnt-I5.8-006`, `-008` and `-009` conclude a range
+from the subsumption of two XSD datatypes or the intersection of two value spaces, and
+no OWL 2 RL/RDF rule relates two datatypes. Roadmap item 1740 covers them.
+
+The conclusions of the other four state no axiom to check, and the test counts them as
+unchecked rather than as passes. `WebOnt-I5.5-005` and `WebOnt-I5.26-010` conclude a
+class expression that occurs in no axiom. The Direct Semantics entails it trivially, and
+under the RDF-Based Semantics only the comprehension principles of OWL 2 Full entail
+that it exists, which OWL 2 RL does not have. `WebOnt-I4.6-005-Direct` and
+`WebOnt-equivalentClass-008-Direct` conclude only declarations and annotations, which
+the Direct Semantics ignores in an entailed ontology.
 
 ### Cost-based planning
 

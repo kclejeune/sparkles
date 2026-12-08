@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### The W3C OWL 2 RL test cases
+
+`crates/sparkles-reasoner/tests/w3c_owl2_rl.rs` runs the 70 approved OWL 2 RL cases of
+the W3C OWL 2 test cases against the `owl-rl` profile, with and without closure
+operators. Of their 102 consistency, inconsistency and entailment verdicts, 94 pass, and
+the test lists the other eight with their reasons. Four need a reflexive property, which
+OWL 2 RL excludes, or subsumption between XSD datatypes, which roadmap item 1740 covers.
+The conclusions of the other four state no axiom to check, since they hold a class
+expression outside any axiom or only annotations that the Direct Semantics ignores, and
+the test counts them as unchecked rather than as passes. A diagnostic check that fails,
+times out or stops before it finds anything makes a verdict an error, which the known
+list cannot absorb, and the test pins the number of verdicts of each kind in both modes.
+The suite found a defect in the `functional-literal-conflict` diagnostic, which compared
+numbers with SPARQL numeric equality. It now compares them by their OWL 2 values, so
+`+0.0` and `-0.0` of `xsd:float` are two values, `30` and `30.0e0` are values of disjoint
+value spaces, and a functional property whose single value is `NaN` is no longer
+reported as having two different values.
+
 ### Cache reuse across unrelated commits
 
 The query result cache, the algorithm projection cache and RDFS on read with a graph

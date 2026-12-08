@@ -4,9 +4,14 @@
 # Only literals whose value comparison is exact are considered: numbers, xsd:string,
 # xsd:boolean and language-tagged strings. `30` and `30.0` are the same value (no
 # finding); `30` and `31`, or `1` and "1" (disjoint value spaces), are different values.
-# A pair that `!=` cannot compare is a type error and is not reported, and literals of
-# other datatypes are left out, so the check can only under-report. IRI values only
-# entail owl:sameAs and are left to same-different.
+# Numbers are compared by the identity of their values in the OWL 2 datatype map (OWL 2
+# Structural Specification §4.2), not by the numeric equality of `!=`. The value spaces
+# of owl:real, xsd:float and xsd:double are pairwise disjoint, so `30` and `30.0e0` are
+# different values, and +0 and -0 are different values of xsd:float and of xsd:double.
+# A literal is the same value as itself, NaN included. A pair that `!=` cannot compare
+# is a type error and is not reported, and literals of other datatypes are left out, so
+# the check can only under-report. IRI values only entail owl:sameAs and are left to
+# same-different.
 #
 # The checker appends a LIMIT.
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
@@ -17,8 +22,15 @@ SELECT DISTINCT ?x ?p ?v1 ?v2 WHERE {
   ?p rdf:type owl:FunctionalProperty .
   ?x ?p ?v1 .
   ?x ?p ?v2 .
-  FILTER(isLiteral(?v1) && isLiteral(?v2))
+  FILTER(isLiteral(?v1) && isLiteral(?v2) && !sameTerm(?v1, ?v2))
   FILTER(isNumeric(?v1) || LANG(?v1) != "" || DATATYPE(?v1) IN (xsd:string, xsd:boolean))
   FILTER(isNumeric(?v2) || LANG(?v2) != "" || DATATYPE(?v2) IN (xsd:string, xsd:boolean))
-  FILTER(?v1 != ?v2)
+  # the value space of a number: 0 for owl:real, 1 for xsd:float and 2 for xsd:double
+  BIND(IF(DATATYPE(?v1) = xsd:float, 1, IF(DATATYPE(?v1) = xsd:double, 2, 0)) AS ?s1)
+  BIND(IF(DATATYPE(?v2) = xsd:float, 1, IF(DATATYPE(?v2) = xsd:double, 2, 0)) AS ?s2)
+  FILTER(IF(isNumeric(?v1) && isNumeric(?v2),
+            ?s1 != ?s2 || ?v1 != ?v2
+              || (?s1 != 0 && ?v1 = 0
+                  && STRSTARTS(STR(?v1), "-") != STRSTARTS(STR(?v2), "-")),
+            ?v1 != ?v2))
 }

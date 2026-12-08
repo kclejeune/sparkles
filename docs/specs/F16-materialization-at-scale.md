@@ -722,7 +722,9 @@ Item 1 ran its acceptance runs on 2026-10-23, and item 98 decided A1 at 1,000 un
 the same day, as "A1 at 1,000 universities" below records. A follow-up of item 9
 built §3.5 and §8's coverage on 2026-10-18, as recorded under "Kept closure without the
 explicit facts" and "`dt-not-type` coverage" below, with the fixes of its review under
-"Review of the follow-up". Phases 2, 3 and 4 are not built.
+"Review of the follow-up". Phases 2, 3 and 4 are not built. The W3C OWL 2 RL
+conformance tests of §12 run in both equality modes under roadmap item 520, and
+[F23](F23-reasoner-core/SPEC.md#owl-2-rl-rules) records their counts.
 
 * **Base tier.** `crates/sparkles-reasoner/src/facts.rs` reads the input graphs from the
   snapshot's permutations. A lookup with one input graph and a bound subject uses GSPO.
