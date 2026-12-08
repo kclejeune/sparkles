@@ -942,7 +942,7 @@ fn deletion_bounds_stop_maintenance() {
         let snap = txn.base().clone();
         let changes = h.changes(&kept.snap, &snap);
         assert!(
-            check(&kept, &snap, &h.cfg, &h.graphs, &changes)
+            check(&kept, &snap, &h.cfg, &h.graphs, &changes, &h.opts)
                 .unwrap()
                 .is_none()
         );
@@ -1099,8 +1099,8 @@ fn copy_bytes_cover_the_copy() {
     assert!(k.copy_bytes() > 200 * size_of::<[u64; 3]>());
 }
 
-/// The indexes of the inferred triples are admitted by an estimate that covers them when
-/// every triple has ends that no other triple has.
+/// The indexes of the inferred triples beside their table of owners are admitted by an
+/// estimate that covers them when every triple has ends that no other triple has.
 #[test]
 fn index_estimate_covers_disjoint_endpoints() {
     let mut ttl = String::from(
@@ -1116,13 +1116,117 @@ fn index_estimate_covers_disjoint_endpoints() {
     let k = h.kept.as_ref().unwrap();
     let n = k.inferred_len();
     assert_eq!(n, 500);
-    let indexes = table_bytes(k.owners.capacity(), size_of::<([u64; 3], u64)>())
-        + table_bytes(k.adj.capacity(), size_of::<(u64, Vec<[u64; 3]>)>())
+    let indexes = table_bytes(k.adj.capacity(), size_of::<(u64, Vec<[u64; 3]>)>())
         + k.adj_bytes
         + table_bytes(k.subclass.capacity(), size_of::<[u64; 3]>());
     assert!(
         Kept::index_estimate(n) >= indexes,
         "{} against {indexes}",
         Kept::index_estimate(n)
+    );
+}
+
+/// The table of owners is sized by the distinct inferred triples, not by the sum of what
+/// each group infers: two groups that infer the same triples make a table for one of
+/// them.
+#[test]
+fn owners_are_sized_by_distinct_triples() {
+    let mut ttl = String::new();
+    for order in 0..2 {
+        ttl.push_str(&format!(
+            "ex:S{order} a sh:NodeShape ; sh:targetSubjectsOf ex:p ;
+             sh:rule [ a sh:SPARQLRule ; sh:order {order} ; sh:construct '''
+                PREFIX ex: <http://ex.org/>
+                CONSTRUCT {{ ?o ex:q $this }} WHERE {{ $this ex:p ?o }}''' ] .\n"
+        ));
+    }
+    for i in 0..500 {
+        ttl.push_str(&format!("ex:s{i} ex:p ex:o{i} .\n"));
+    }
+    let h = Harness::new(&ttl, fixpoint());
+    let k = h.kept.as_ref().unwrap();
+    assert_eq!(k.groups.len(), 2);
+    assert!(k.groups.iter().all(|g| g.counts.len() == 500));
+    assert_eq!(k.inferred_len(), 500);
+    assert!(
+        k.owners.capacity() <= crate::budget::table_capacity(500),
+        "{}",
+        k.owners.capacity()
+    );
+    assert!(k.held.as_ref().is_some_and(|h| h.bytes() >= k.heap_bytes()));
+}
+
+/// The names of the shapes graphs and the input graphs a state keeps are charged, and so
+/// is their copy.
+#[test]
+fn copy_bytes_cover_the_configuration() {
+    let h = Harness::new(&format!("{TYPES} ex:a a ex:Person ."), fixpoint());
+    let mut k = h.kept.unwrap();
+    let before = (k.heap_bytes(), k.copy_bytes());
+    k.cfg.shapes.push("s".repeat(1 << 16));
+    k.graphs.extend((0..1000).map(Id));
+    let added = (1 << 16) + 1000 * size_of::<Id>();
+    assert!(k.heap_bytes() >= before.0 + added);
+    assert!(k.copy_bytes() >= before.1 + added);
+    let copy = k.duplicate().unwrap();
+    assert!(k.copy_bytes() >= copy.heap_bytes() - copy.program.heap_bytes());
+}
+
+/// The table of the triples whose presence a maintained run changed is part of the
+/// state's charge while the run keeps it, and keeps its charge once it is taken out.
+#[test]
+fn run_wide_changes_are_charged() {
+    let mut h = Harness::new(&format!("{ANCESTORS} ex:a ex:parent ex:b ."), fixpoint());
+    h.update("DELETE DATA { ex:a ex:parent ex:b } ; INSERT DATA { ex:c ex:parent ex:d . ex:d ex:parent ex:e }");
+    let kept = h.kept.take().unwrap();
+    let mut txn = h.store.write();
+    let snap = txn.base().clone();
+    let changes = h.changes(&kept.snap, &snap);
+    let (d, _, mut kept, _) = maintain(&mut txn, snap, kept, &h.cfg, &h.graphs, &changes, &h.opts)
+        .unwrap()
+        .unwrap();
+    let cap = kept.changed.as_ref().unwrap().capacity();
+    assert!(cap > 0);
+    let with = kept.heap_bytes();
+    assert!(kept.held.as_ref().unwrap().bytes() >= with);
+    let (changed, charge) = kept.take_changed_charged();
+    assert!(!changed.is_empty());
+    assert_eq!(
+        charge.unwrap().bytes(),
+        table_bytes(changed.capacity(), CHANGE)
+    );
+    assert_eq!(kept.heap_bytes() + table_bytes(cap, CHANGE), with);
+    drop(d);
+    txn.discard_terms().unwrap();
+}
+
+/// The check for generated blank nodes walks the key of a triple term in place: a
+/// node the rules made is found as a subject or an object at any depth, and a large
+/// literal beside it is never decoded.
+#[test]
+fn triple_term_keys_name_generated_blank_nodes() {
+    use oxrdf::{BlankNode, Literal};
+    let made = Id::bnode(0x2a);
+    let generated: FxHashSet<u64> = [made.0].into_iter().collect();
+    let node = BlankNode::new_unchecked(sparkles_core::id::bnode_label(0x2a));
+    let other = BlankNode::new_unchecked(sparkles_core::id::bnode_label(0x2b));
+    let p = NamedNode::new_unchecked("http://ex.org/p");
+    let big = Literal::new_simple_literal("x".repeat(1 << 16));
+    let nest = |s: NamedOrBlankNode, o: Term| Term::Triple(Box::new(Triple::new(s, p.clone(), o)));
+    let key = |t: &Term| sparkles_core::id::term_key(t);
+    let inner = nest(node.clone().into(), big.clone().into());
+    let deep = nest(
+        other.clone().into(),
+        nest(other.clone().into(), inner.clone()),
+    );
+    assert!(key_names_generated(&key(&inner), &generated));
+    assert!(key_names_generated(&key(&deep), &generated));
+    let object = nest(other.clone().into(), node.clone().into());
+    assert!(key_names_generated(&key(&object), &generated));
+    let none = nest(other.clone().into(), nest(other.into(), big.into()));
+    assert!(!key_names_generated(&key(&none), &generated));
+    assert!(
+        !key_names_generated(b"(\x05", &generated),
+        "a malformed key"
     );
 }

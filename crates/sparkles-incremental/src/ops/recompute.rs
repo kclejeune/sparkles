@@ -251,17 +251,6 @@ const MAX_ENUMERATED: usize = 4096;
 /// the node again, unless the node keeps more rows than a sixteenth of that.
 const MAX_JOIN_WORK: u64 = 1 << 20;
 
-/// Whether the predicate `iri` names a function the query engine computes, whose answers
-/// read triples the pattern does not name. The GeoSPARQL relations and metric properties
-/// count as computed whether or not the dataset rewrites them, since the classifier does not
-/// see the dataset's configuration and a pattern that is evaluated again is always correct.
-fn computed(iri: &str) -> bool {
-    super::super::compile::property_function(iri)
-        || iri == sparkles_core::sparql::patternplan::HAS_PREDICATE
-        || iri == sparkles_core::sparql::patternplan::QL_HAS_PREDICATE
-        || sparkles_core::sparql::georewrite::computed_predicate(iri, true)
-}
-
 /// A position of a triple pattern of an [`Entailed`] pattern.
 #[derive(Clone, Debug)]
 enum Slot {
@@ -334,7 +323,7 @@ impl Entailed {
             let o = slot(&tp.object)?;
             let p = match &tp.predicate {
                 NamedNodePattern::NamedNode(n) => {
-                    if computed(n.as_str()) {
+                    if super::super::compile::computed_predicate(n.as_str()) {
                         return None;
                     }
                     Slot::Const(Term::NamedNode(n.clone()))
@@ -651,7 +640,11 @@ impl Join<'_> {
         if !self.scratch.charge(level)? {
             return Ok(false);
         }
-        let mut found: Vec<[Id; 3]> = found.into_iter().collect();
+        // made at exactly the charged capacity: collecting the set would give a list of
+        // at least 4 slots, more than 1 to 3 triples were charged for
+        let mut list: Vec<[Id; 3]> = Vec::with_capacity(found.len());
+        list.extend(found);
+        let mut found = list;
         self.scratch.shrink(set_bytes);
         found.sort_unstable();
         done[j] = true;

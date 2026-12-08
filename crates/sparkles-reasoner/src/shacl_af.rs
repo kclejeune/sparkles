@@ -554,9 +554,7 @@ pub(crate) fn derive_for_cache(
             blank_bytes,
             ..
         } = interner;
-        // the indexes of the inferred triples are admitted before they are built
-        let n: usize = kept_groups.iter().map(|g| g.counts.len()).sum();
-        kept_held.try_grow(Kept::index_estimate(n))?;
+        // the indexes of the inferred triples are admitted as they are built
         let mut k = Kept::new(
             base_snap,
             sub_class_of_id(&snap),
@@ -568,6 +566,7 @@ pub(crate) fn derive_for_cache(
             blank_bytes,
             generated,
             &base,
+            &mut kept_held,
         )?;
         // the state stays charged to the run until the cache admits it
         kept_held.try_set(k.heap_bytes())?;
@@ -804,6 +803,9 @@ impl std::fmt::Debug for Kept {
 }
 
 impl Kept {
+    /// The state of a full run's groups, whose indexes are admitted to `held` before
+    /// they grow: the table of owners as each distinct triple arrives, and the other
+    /// indexes once the number of distinct triples is known.
     #[allow(clippy::too_many_arguments)]
     fn new(
         snap: Arc<Snapshot>,
@@ -816,18 +818,34 @@ impl Kept {
         blank_bytes: usize,
         generated: FxHashSet<u64>,
         base: &facts::Base,
+        held: &mut Held,
     ) -> Result<Kept> {
-        // the table of owners is made for every triple of every group at once, as
-        // [`Kept::index_estimate`] charges it
-        let n: usize = groups.iter().map(|g| g.counts.len()).sum();
+        const OWNER: usize = size_of::<([u64; 3], u64)>();
+        // the groups often infer the same triples, so the table of owners is made for the
+        // largest group, which it holds at least, and grows as distinct triples arrive,
+        // with the table it grows from held beside the new one
+        let first = groups.iter().map(|g| g.counts.len()).max().unwrap_or(0);
+        held.try_grow(table_bytes(crate::budget::table_capacity(first), OWNER))?;
+        let mut owners: FxHashMap<[u64; 3], u64> =
+            FxHashMap::with_capacity_and_hasher(first, Default::default());
+        for (i, g) in groups.iter().enumerate() {
+            for t in g.counts.keys() {
+                if !owners.contains_key(t) {
+                    crate::room_for_key(held, owners.capacity(), owners.len(), OWNER)?;
+                }
+                *owners.entry(*t).or_insert(0) |= 1 << i;
+            }
+        }
+        // the indexes by node and of the subclass triples, for the distinct triples
+        held.try_grow(Kept::index_estimate(owners.len()))?;
         let mut k = Kept {
             snap,
             cfg,
             graphs,
             program: Arc::new(program),
-            groups: Vec::new(),
+            groups,
             blanks,
-            owners: FxHashMap::with_capacity_and_hasher(n, Default::default()),
+            owners: FxHashMap::default(),
             adj: FxHashMap::default(),
             sub_class_of,
             subclass: FxHashSet::default(),
@@ -838,24 +856,26 @@ impl Kept {
             blank_bytes,
             held: None,
         };
-        for (i, g) in groups.iter().enumerate() {
-            for t in g.counts.keys() {
-                k.own(*t, i);
-            }
-        }
-        k.groups = groups;
         let mut derived = 0;
-        for t in k.owners.keys() {
+        for t in owners.keys() {
+            if Some(t[1]) == k.sub_class_of {
+                k.subclass.insert(*t);
+            }
+            k.adj_push(t[0], *t);
+            if t[2] != t[0] {
+                k.adj_push(t[2], *t);
+            }
             if !base.contains(t)? {
                 derived += 1;
             }
         }
+        k.owners = owners;
         k.derived = derived;
         Ok(k)
     }
 
-    /// The most heap the indexes of `n` inferred triples hold while [`Kept::new`] builds
-    /// them: the table of owners, made for `n` triples, the table of nodes and the set of
+    /// The most heap the indexes of `n` distinct inferred triples hold beside their table
+    /// of owners while [`Kept::new`] builds them: the table of nodes and the set of
     /// subclass triples, each with the table it grows from, and the vectors of the nodes.
     /// A node of `d` triples holds a vector of at most `max(4, 2d)` slots, with the one it
     /// grew from, which is at most `4d`, so the vectors hold at most 4 slots for each end
@@ -866,12 +886,7 @@ impl Kept {
             let b = table_bytes(crate::budget::table_capacity(items), elem);
             b + b / 2
         };
-        table_bytes(
-            crate::budget::table_capacity(n),
-            size_of::<([u64; 3], u64)>(),
-        ) + grown(2 * n, size_of::<(u64, Vec<[u64; 3]>)>())
-            + 8 * n * triple
-            + grown(n, triple)
+        grown(2 * n, size_of::<(u64, Vec<[u64; 3]>)>()) + 8 * n * triple + grown(n, triple)
     }
 
     /// The heap a [`Kept::duplicate`] of the state allocates: the state without the
@@ -933,8 +948,19 @@ impl Kept {
         self.changed.take().unwrap_or_default()
     }
 
+    /// [`Kept::take_changed`], with the charge of the table moved out of the state's
+    /// charge, so that the table stays charged while the caller holds it.
+    pub(crate) fn take_changed_charged(&mut self) -> (FxHashMap<[u64; 3], bool>, Option<Held>) {
+        let changed = self.take_changed();
+        let bytes = table_bytes(changed.capacity(), CHANGE);
+        let held = self.held.as_mut().map(|h| h.split(bytes));
+        (changed, held)
+    }
+
     /// The heap the state holds, by the capacities of its tables and the sizes the state
-    /// keeps of its vectors, with the parsed shapes and the blank nodes the rules made.
+    /// keeps of its vectors, with the parsed shapes, the blank nodes the rules made, the
+    /// changes of a maintained run while it runs, and the names of the shapes graphs and
+    /// the input graphs.
     /// It takes a step per group of rules, not per inferred triple.
     pub(crate) fn heap_bytes(&self) -> usize {
         let triple = size_of::<[u64; 3]>();
@@ -947,6 +973,12 @@ impl Kept {
             )
             + table_bytes(self.generated.capacity(), size_of::<u64>())
             + self.groups.capacity() * size_of::<GroupState>()
+            + self.changed.as_ref().map_or(0, |c| {
+                table_bytes(c.capacity(), size_of::<([u64; 3], bool)>())
+            })
+            + self.graphs.capacity() * size_of::<Id>()
+            + self.cfg.shapes.capacity() * size_of::<String>()
+            + self.cfg.shapes.iter().map(String::capacity).sum::<usize>()
             + self.adj_bytes
             + self.blank_bytes
             + self.program.heap_bytes();
@@ -1100,6 +1132,7 @@ pub(crate) fn check(
     cfg: &ShaclAf,
     graphs: &[Id],
     changes: &BaseChanges,
+    opts: &ReasonOptions,
 ) -> Result<Option<Fallback>> {
     let fallback = |m: &str| Ok(Some(Fallback::text(m)));
     if &kept.cfg != cfg {
@@ -1154,14 +1187,14 @@ pub(crate) fn check(
     {
         return fallback(GENERATED_BLANK);
     }
-    // and so is an input triple that names one inside an RDF 1.2 triple term, at any depth
+    // and so is an input triple that names one inside an RDF 1.2 triple term, at any
+    // depth, which the stored key of the triple term says without decoding it
     if !kept.generated.is_empty() {
+        let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
         for t in &changes.added {
             for &n in [t[0], t[2]].iter() {
                 if snap.generation.is_triple_term(Id(n))?
-                    && all
-                        .term(Id(n))
-                        .is_some_and(|term| names_generated(&term, &kept.generated))
+                    && triple_names_generated(&all, Id(n), &kept.generated, &budget, opts)?
                 {
                     return fallback(GENERATED_BLANK);
                 }
@@ -1171,18 +1204,114 @@ pub(crate) fn check(
     Ok(None)
 }
 
-/// Whether `term` is, or nests inside a triple term, a blank node of `generated`.
-fn names_generated(term: &Term, generated: &FxHashSet<u64>) -> bool {
-    match term {
-        Term::BlankNode(b) => {
-            parse_bnode_label(b.as_str()).is_some_and(|id| generated.contains(&id.0))
+/// Whether the stored triple term `id` names a blank node of `generated` as the subject
+/// or the object of a triple term at any depth. A key of the base vocabulary is rebuilt
+/// with its scratch charged to `budget` and cancellation checked, and every key is
+/// walked in place, so that a triple term holding a large literal is never decoded.
+fn triple_names_generated(
+    snap: &Snapshot,
+    id: Id,
+    generated: &FxHashSet<u64>,
+    budget: &Arc<Budget>,
+    opts: &ReasonOptions,
+) -> Result<bool> {
+    use sparkles_core::id::Tag;
+    let cancelled = || -> Result<()> {
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            bail!("reasoning cancelled");
         }
-        Term::Triple(t) => {
-            names_generated(&Term::from(t.subject.clone()), generated)
-                || names_generated(&t.object, generated)
+        Ok(())
+    };
+    match id.tag() {
+        Tag::Vocab => {
+            let scratch = std::cell::RefCell::new(Held::new(budget));
+            Ok(snap
+                .generation
+                .vocab
+                .get_with_controlled_capacity_checked(
+                    id.payload(),
+                    |old, new| -> Result<()> {
+                        scratch.borrow_mut().try_set(old.saturating_add(new))?;
+                        Ok(())
+                    },
+                    |capacity| -> Result<()> {
+                        scratch.borrow_mut().try_set(capacity)?;
+                        Ok(())
+                    },
+                    |_| cancelled(),
+                    |key| Ok(key_names_generated(key, generated)),
+                )?
+                .unwrap_or(false))
         }
-        _ => false,
+        Tag::Delta => Ok(snap.generation.dvocab.with(|v| {
+            v.get(id.payload())
+                .is_some_and(|key| key_names_generated(key, generated))
+        })),
+        _ => Ok(false),
     }
+}
+
+/// Whether the vocabulary key `key` is a stored blank node of `generated`, or a triple
+/// term whose subject or object is one at any depth, read from the key's bytes. A triple
+/// term's key is `'(' (varint length, key){3}` and a blank node's `'_'` and its id in 8
+/// big-endian bytes, as [`sparkles_core::id::key_to_term`] reads them. A subject that is
+/// not a blank node or an IRI, and a malformed key, name no blank node.
+fn key_names_generated(mut key: &[u8], generated: &FxHashSet<u64>) -> bool {
+    let blank = |k: &[u8]| -> bool {
+        let Some(bytes) = k
+            .strip_prefix(b"_")
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        else {
+            return false;
+        };
+        let payload = u64::from_be_bytes(bytes) & sparkles_core::id::PAYLOAD_MASK;
+        payload & Id::LOCAL_BNODE_BIT == 0 && generated.contains(&Id::bnode(payload).0)
+    };
+    // each nested object is shorter than the key that holds it, so the walk ends
+    loop {
+        if key.first() != Some(&b'(') {
+            return blank(key);
+        }
+        let Some([subject, _, object]) = triple_key_parts(key) else {
+            return false;
+        };
+        if blank(subject) {
+            return true;
+        }
+        key = object;
+    }
+}
+
+/// The keys of the subject, the predicate and the object of a triple term's key, or
+/// `None` when it is malformed.
+fn triple_key_parts(key: &[u8]) -> Option<[&[u8]; 3]> {
+    let mut pos = 1usize;
+    let mut part = || -> Option<&[u8]> {
+        let mut len = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = *key.get(pos)?;
+            pos += 1;
+            len |= u64::from(b & 0x7f).checked_shl(shift)?;
+            if b < 0x80 {
+                break;
+            }
+            shift += 7;
+            if shift >= 64 {
+                return None;
+            }
+        }
+        let end = pos.checked_add(usize::try_from(len).ok()?)?;
+        let p = key.get(pos..end)?;
+        pos = end;
+        Some(p)
+    };
+    let parts = [part()?, part()?, part()?];
+    (pos == key.len()).then_some(parts)
 }
 
 /// [`check`], then [`maintain_checked`] with the default deletion bounds.
@@ -1221,7 +1350,7 @@ pub(crate) fn maintain_bounded(
     opts: &ReasonOptions,
     bounds: DeletionBounds,
 ) -> Result<std::result::Result<Maintained, Fallback>> {
-    if let Some(f) = check(&kept, &snap, cfg, graphs, changes)? {
+    if let Some(f) = check(&kept, &snap, cfg, graphs, changes, opts)? {
         return Ok(Err(f));
     }
     let mut work = DeletionWork::default();
@@ -1326,6 +1455,7 @@ pub(crate) fn maintain_checked(
         work,
         max_visits,
         max_held,
+        kept_held: &mut kept_held,
     };
     debug_assert!(changes.added.is_sorted() && changes.removed.is_sorted());
     // the changes of the state the next group reads: the input graphs and the
@@ -1351,12 +1481,13 @@ pub(crate) fn maintain_checked(
         } else {
             cx.once(&mut interner, gi, gp, &ins, &del)?
         };
-        let (changed, rounds) = match r {
+        // the group's table of changes stays charged while the next changes are made
+        let (changed, rounds, _changed_held) = match r {
             Ok(r) => r,
             Err(f) => return Ok(Err(f)),
         };
         // the state grew or shrank with the group's inferences
-        kept_held.try_set(cx.kept.heap_bytes())?;
+        cx.kept_held.try_set(cx.kept.heap_bytes())?;
         if classes && changed.keys().any(|t| Some(t[1]) == sub_class_of) {
             return fallback("the rules changed the class hierarchy".into());
         }
@@ -1507,11 +1638,20 @@ struct Maint<'a, 'k> {
     max_visits: u64,
     /// the most scratch memory the deletions hold
     max_held: usize,
+    /// the charge of the state the run maintains, the table of its changes included
+    kept_held: &'k mut Held,
 }
 
 /// The inferred triples a group's run changed, with whether the group inferred each
-/// before the run, and the rounds it took.
-type GroupChange = (FxHashMap<[u64; 3], bool>, usize);
+/// before the run, the rounds it took, and the charge of the table.
+type GroupChange = (FxHashMap<[u64; 3], bool>, usize, Held);
+
+/// What [`Maint::replace`] calls with each triple whose presence it changes, and
+/// whether the group inferred it before.
+type OnChange<'c> = dyn FnMut(&Kept, [u64; 3], bool) -> Result<()> + 'c;
+
+/// The size of an entry of a table of changes.
+const CHANGE: usize = size_of::<([u64; 3], bool)>();
 
 /// The most heap a set of `n` triples holds.
 fn delta_set_bytes(n: usize) -> usize {
@@ -1682,16 +1822,36 @@ impl Maint<'_, '_> {
         Ok(Ok(outs))
     }
 
+    /// Admit to the state's charge the growth of the run's table of changes that
+    /// recording `t` makes, before [`Kept::own`] (`add`) or [`Kept::disown`] for group
+    /// `gi` records it.
+    fn admit_change(&mut self, t: &[u64; 3], gi: usize, add: bool) -> Result<()> {
+        let k = &mut *self.kept;
+        let Some(c) = k.changed.as_mut() else {
+            return Ok(());
+        };
+        let records = if add {
+            !k.owners.contains_key(t)
+        } else {
+            k.owners.get(t).is_some_and(|o| o & !(1u64 << gi) == 0)
+        };
+        if records && !c.contains_key(t) {
+            crate::room_for_key(self.kept_held, c.capacity(), c.len(), CHANGE)?;
+            c.reserve(1);
+        }
+        Ok(())
+    }
+
     /// Replace what rule `ri` infers at node `f` with `new`, and call `changed` with each
     /// triple whose count of inferring rules and nodes went from or to 0, before the
-    /// change.
+    /// change. The growth of the run's table of changes is admitted before it is made.
     fn replace(
         &mut self,
         gi: usize,
         key: (u32, u64),
         new: Vec<[u64; 3]>,
-        changed: &mut dyn FnMut(&Kept, [u64; 3], bool),
-    ) -> Box<[[u64; 3]]> {
+        changed: &mut OnChange<'_>,
+    ) -> Result<Box<[[u64; 3]]>> {
         let old = self.kept.groups[gi]
             .outputs
             .remove(&key)
@@ -1717,7 +1877,8 @@ impl Maint<'_, '_> {
                     *c -= 1;
                     if *c == 0 {
                         self.kept.groups[gi].counts.remove(&t);
-                        changed(self.kept, t, true);
+                        changed(self.kept, t, true)?;
+                        self.admit_change(&t, gi, false)?;
                         self.kept.disown(t, gi);
                     }
                 }
@@ -1727,7 +1888,8 @@ impl Maint<'_, '_> {
                     let c = self.kept.groups[gi].counts.entry(t).or_default();
                     *c += 1;
                     if *c == 1 {
-                        changed(self.kept, t, false);
+                        changed(self.kept, t, false)?;
+                        self.admit_change(&t, gi, true)?;
                         self.kept.own(t, gi);
                     }
                 }
@@ -1738,7 +1900,7 @@ impl Maint<'_, '_> {
                 .outputs
                 .insert(key, new.into_boxed_slice());
         }
-        old
+        Ok(old)
     }
 
     /// Maintain a group that does not read what it infers: evaluate it again, over what
@@ -1752,11 +1914,13 @@ impl Maint<'_, '_> {
         del: &FxHashSet<[u64; 3]>,
     ) -> Result<std::result::Result<GroupChange, Fallback>> {
         let mut changed: FxHashMap<[u64; 3], bool> = FxHashMap::default();
+        // the table of the group's changes, admitted as it grows
+        let mut changed_held = Held::new(self.budget);
         let mut focus: Vec<u64> = ins.iter().chain(del).flat_map(endpoints).collect();
         focus.sort_unstable();
         focus.dedup();
         if focus.is_empty() {
-            return Ok(Ok((changed, 0)));
+            return Ok(Ok((changed, 0, changed_held)));
         }
         let lower = (1u64 << gi) - 1;
         let outs = match self.eval(interner, gp, &focus, &|k, t| k.owned_by(t, lower))? {
@@ -1768,12 +1932,21 @@ impl Maint<'_, '_> {
             for &f in &focus {
                 let new = outs.remove(&(ri as u32, f)).unwrap_or_default();
                 self.replace(gi, (ri as u32, f), new, &mut |_, t, before| {
+                    if !changed.contains_key(&t) {
+                        crate::room_for_key(
+                            &mut changed_held,
+                            changed.capacity(),
+                            changed.len(),
+                            CHANGE,
+                        )?;
+                    }
                     changed.entry(t).or_insert(before);
-                });
+                    Ok(())
+                })?;
             }
         }
         changed.retain(|t, before| *before != self.kept.owned_by(t, 1 << gi));
-        Ok(Ok((changed, 1)))
+        Ok(Ok((changed, 1, changed_held)))
     }
 
     /// Maintain a group that reads what it infers, to its fixed point: delete what the
@@ -1849,9 +2022,12 @@ impl Maint<'_, '_> {
                 doubt.reserve(n);
                 changed.reserve(n);
                 sizes = DeletionScratch::of(&queue, &doubt, &dirty, &changed);
+                // the group's table of changes was admitted with the scratch above, and
+                // the run's is admitted to the state's charge as it grows
                 let old = self.replace(gi, key, Vec::new(), &mut |_, t, before| {
                     changed.entry(t).or_insert(before);
-                });
+                    Ok(())
+                })?;
                 for t in old.iter() {
                     if !doubt.contains(t) && !(self.in_base(t)? || self.kept.owned_by(t, lower)) {
                         doubt.insert(*t);
@@ -1893,9 +2069,20 @@ impl Maint<'_, '_> {
                 for &f in &focus {
                     let new = outs.remove(&(ri as u32, f)).unwrap_or_default();
                     self.replace(gi, (ri as u32, f), new, &mut |_, t, before| {
+                        // the scratch charge holds the table of changes, which grows
+                        // after the deletion too
+                        if !changed.contains_key(&t) {
+                            crate::room_for_key(
+                                &mut scratch,
+                                changed.capacity(),
+                                changed.len(),
+                                CHANGE,
+                            )?;
+                        }
                         changed.entry(t).or_insert(before);
                         moved.push(t);
-                    });
+                        Ok(())
+                    })?;
                 }
             }
             for t in moved {
@@ -1908,7 +2095,10 @@ impl Maint<'_, '_> {
             }
         }
         changed.retain(|t, before| *before != self.kept.owned_by(t, bit));
-        Ok(Ok((changed, rounds)))
+        // the scratch is freed, and its charge goes on for the table of changes
+        drop((doubt, queue));
+        scratch.try_set(table_bytes(changed.capacity(), CHANGE))?;
+        Ok(Ok((changed, rounds, scratch)))
     }
 }
 

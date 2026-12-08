@@ -2462,3 +2462,48 @@ fn materialized_inference_views_count_rows_of_other_graphs() {
         "the scan examined past the work bound"
     );
 }
+
+/// A view over a dataset's materialized inferences whose pattern names a metric property
+/// the dataset rewrites reads the geometries' `geo:asWKT` literals, which the pattern does
+/// not name. An edit of the geometry alone reaches the view, which evaluates again and
+/// reports the new metric length.
+#[test]
+fn materialized_inference_views_follow_geometry_edits_of_computed_geo_predicates() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let s = Store::in_memory(StoreOptions::default());
+    upd(
+        &s,
+        "PREFIX : <http://ex/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+         INSERT DATA { :g geo:asWKT \"LINESTRING(0 0, 0 1)\"^^geo:wktLiteral }",
+    )
+    .unwrap();
+    s.enable_geo(sparkles_core::geo::GeoConfig {
+        query_rewrite: true,
+        ..sparkles_core::geo::GeoConfig::default()
+    })
+    .expect("enable geo");
+    s.wait_geo();
+    let q = "SELECT ?len WHERE { :g <http://www.opengis.net/ont/geosparql#hasMetricLength> ?len }";
+    let mut c = inferred_circuit(&s, q, &inf);
+    let before = result(&c);
+    assert_eq!(before, inferred_oracle(&s, q, &c, &inf), "build");
+    assert_eq!(before.len(), 1, "the dataset computes the metric length");
+    upd(
+        &s,
+        "PREFIX : <http://ex/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+         DELETE { :g geo:asWKT ?w } INSERT { :g geo:asWKT \"LINESTRING(0 0, 0 2)\"^^geo:wktLiteral } \
+         WHERE { :g geo:asWKT ?w }",
+    )
+    .unwrap();
+    s.wait_geo();
+    step(&s, &mut c);
+    let after = result(&c);
+    assert_eq!(
+        after,
+        inferred_oracle(&s, q, &c, &inf),
+        "after the geometry edit"
+    );
+    assert_eq!(after.len(), 1);
+    assert_ne!(after, before, "the view follows the geometry's new length");
+    assert_eq!(enumerated(&c.root), 0, "{q} evaluates again");
+}

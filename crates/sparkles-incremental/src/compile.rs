@@ -202,6 +202,17 @@ pub(super) fn property_function(iri: &str) -> bool {
             .any(|f| f == iri)
 }
 
+/// Whether the predicate `iri` names a function the query engine computes, whose answers
+/// read triples the pattern does not name. The GeoSPARQL relations and metric properties
+/// count as computed whether or not the dataset rewrites them, since the classifier does not
+/// see the dataset's configuration and a pattern that is evaluated again is always correct.
+pub(crate) fn computed_predicate(iri: &str) -> bool {
+    property_function(iri)
+        || iri == sparkles_core::sparql::patternplan::HAS_PREDICATE
+        || iri == sparkles_core::sparql::patternplan::QL_HAS_PREDICATE
+        || sparkles_core::sparql::georewrite::computed_predicate(iri, true)
+}
+
 /// The search property functions, which read indexes built after the commit.
 fn search_function(iri: &str) -> Option<&'static str> {
     if iri == sparkles_core::sparql::textpf::TEXT_QUERY {
@@ -527,9 +538,11 @@ fn footprint_of(gp: &GP, scope: &Scope, fp: &mut Footprint) {
     match gp {
         GP::Bgp { patterns } => {
             for t in patterns {
-                // a property function reads triples its pattern does not name
+                // a property function, a GeoSPARQL relation or metric property and
+                // `ql:has-predicate` read triples their pattern does not name, such as the
+                // geometries' `geo:asWKT` literals
                 if let NamedNodePattern::NamedNode(n) = &t.predicate
-                    && property_function(n.as_str())
+                    && computed_predicate(n.as_str())
                 {
                     fp.all = true;
                 }
@@ -1295,7 +1308,7 @@ impl C {
                     let triple_term = matches!(t.subject, TermPattern::Triple(_))
                         || matches!(t.object, TermPattern::Triple(_));
                     let pf = match &t.predicate {
-                        NamedNodePattern::NamedNode(p) => property_function(p.as_str()),
+                        NamedNodePattern::NamedNode(p) => computed_predicate(p.as_str()),
                         NamedNodePattern::Variable(_) => false,
                     };
                     if triple_term || pf {

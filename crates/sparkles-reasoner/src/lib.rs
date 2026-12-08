@@ -2715,6 +2715,9 @@ fn materialize_admitted(
         // the kept state a strict run left whole, put back on any abort before the commit
         let mut shacl_guard = CacheRestoreGuard::new(inc.cache);
         let mut deletion = shacl_af::DeletionWork::default();
+        // the peak of a maintained run whose write's preparation fell back, whose budget
+        // goes with it
+        let mut attempted_peak = attempted_telemetry.peak_bytes;
         let capture_parity = controls
             .parity
             .as_ref()
@@ -2756,14 +2759,17 @@ fn materialize_admitted(
                     .and_then(|r| match r {
                         Ok(mut m) => {
                             shacl_guard.shacl = m.backup.take();
-                            prepare_maintained_shacl_af(
+                            if let Err(e) = prepare_maintained_shacl_af(
                                 exec,
                                 &txn,
                                 &snap,
                                 &mut m,
                                 opts,
                                 capture_parity,
-                            )?;
+                            ) {
+                                attempted_peak = attempted_peak.max(m.d.budget.peak() as u64);
+                                return Err(e);
+                            }
                             Ok(Ok(m))
                         }
                         Err(reason) => Ok(Err(reason)),
@@ -2779,7 +2785,9 @@ fn materialize_admitted(
                                 .downcast_ref::<budget::MemoryExceeded>()
                                 .filter(|_| controls.handle_memory_fallback)
                                 .map(|me| contract::FallbackReason::MemoryBoundExceeded {
-                                    held_bytes: me.limit.saturating_add(1),
+                                    held_bytes: usize::try_from(attempted_peak)
+                                        .unwrap_or(usize::MAX)
+                                        .max(me.limit.saturating_add(1)),
                                     limit_bytes: me.limit,
                                 });
                             if memory.is_none() {
@@ -2817,6 +2825,7 @@ fn materialize_admitted(
                     changes: ch,
                     held,
                     changed,
+                    changed_held,
                     prepared,
                     ..
                 }) => {
@@ -2832,6 +2841,7 @@ fn materialize_admitted(
                         source: "memory".to_string(),
                     };
                     drop(changed);
+                    drop(changed_held);
                     drop(ch);
                     drop(held);
                     (
@@ -2961,7 +2971,7 @@ fn materialize_admitted(
             deletion_held_limit_bytes: deletion.held_limit_bytes,
             delete_micros: 0,
             insert_micros: 0,
-            attempted_peak_bytes: 0,
+            attempted_peak_bytes: attempted_peak,
             parity: finished.parity,
             zset_unavailable_reason: finished.zset_unavailable_reason,
         });
@@ -3210,6 +3220,8 @@ struct MaintainedShaclAf {
     /// the inferred triples whose presence the run changed, with whether the rules
     /// inferred each before it, once the write is prepared
     changed: FxHashMap<[u64; 3], bool>,
+    /// the charge of `changed`, moved out of the state's charge
+    changed_held: Option<Held>,
     /// the write of the inferred graph, once it is prepared
     prepared: Option<PreparedChanges>,
     /// the state a strict run left as it was, which goes back to the cache unless the
@@ -3247,7 +3259,8 @@ fn prepare_maintained_shacl_af(
         }
         .into());
     }
-    m.changed = m.kept.take_changed();
+    // the table of changes stays charged while the write is prepared and made
+    (m.changed, m.changed_held) = m.kept.take_changed_charged();
     let (changed, ch, kept, d) = (&m.changed, &m.changes, &m.kept, &m.d);
     let candidates = || {
         changed
@@ -3390,7 +3403,7 @@ fn maintain_shacl_af(
     base.removed.sort_unstable();
     base.removed.dedup();
     // the options, the shapes, the class hierarchy and the blank nodes of the changes
-    match shacl_af::check(taken.kept(), snap, cfg, ids, &base) {
+    match shacl_af::check(taken.kept(), snap, cfg, ids, &base, opts) {
         Ok(None) => {}
         Ok(Some(f)) => {
             unchanged(taken);
@@ -3456,6 +3469,7 @@ fn maintain_shacl_af(
             changes,
             held,
             changed: FxHashMap::default(),
+            changed_held: None,
             prepared: None,
             backup,
         }),

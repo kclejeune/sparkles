@@ -149,6 +149,10 @@ impl Shapes {
             + self.source_graph.as_ref().map_or(0, String::capacity)
             + self.rule_error.as_ref().map_or(0, String::capacity)
             + self.rules.capacity() * size_of::<Rule>();
+        // the SPARQL-based components the shapes declare, each counted once however many
+        // constraints share it
+        let mut components: rustc_hash::FxHashSet<*const crate::sparql::SparqlComponent> =
+            Default::default();
         for sh in &self.shapes {
             n += term_heap(&sh.node)
                 + sh.path.as_ref().map_or(0, path_heap)
@@ -156,7 +160,10 @@ impl Shapes {
                 + sh.severity.as_str().len()
                 + literals_heap(&sh.messages)
                 + sh.constraints.capacity() * size_of::<crate::shapes::Constraint>()
-                + sh.constraints.iter().map(constraint_heap).sum::<usize>();
+                + sh.constraints
+                    .iter()
+                    .map(|c| constraint_heap(c, &mut components))
+                    .sum::<usize>();
             if let Some(info) = &sh.info {
                 n += size_of::<crate::shapes::ShapeInfo>()
                     + literals_heap(&info.names)
@@ -242,14 +249,23 @@ pub const PARSED_QUERY: usize = 4096;
 /// text.
 const QUERY_FACTOR: usize = 8;
 
-/// The heap a term owns beyond its inline size.
+/// The heap a term owns beyond its inline size. An RDF 1.2 triple term owns its boxed
+/// triple and what the triple's subject, predicate and object own, at any depth.
 fn term_heap(t: &Term) -> usize {
     match t {
         Term::NamedNode(n) => n.as_str().len(),
         Term::BlankNode(b) => b.as_str().len(),
         Term::Literal(l) => literal_heap(l),
-        #[allow(unreachable_patterns)]
-        _ => 64,
+        Term::Triple(tr) => {
+            let subject = match &tr.subject {
+                oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                oxrdf::NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+            };
+            std::mem::size_of::<oxrdf::Triple>()
+                + subject
+                + tr.predicate.as_str().len()
+                + term_heap(&tr.object)
+        }
     }
 }
 
@@ -277,8 +293,44 @@ fn path_heap(p: &crate::path::PropertyPath) -> usize {
     }
 }
 
-/// The heap a constraint owns beyond its inline size.
-fn constraint_heap(c: &crate::shapes::Constraint) -> usize {
+/// The heap a SPARQL-based component declaration owns, with its shared allocation: its
+/// IRI, its parameters, its validators with their texts, prefixes and messages, and its
+/// messages.
+fn component_heap(c: &crate::sparql::SparqlComponent) -> usize {
+    use std::mem::size_of;
+    let validator = |v: &crate::sparql::Validator| {
+        v.text.capacity()
+            + v.prefixes.capacity() * size_of::<(String, String)>()
+            + v.prefixes
+                .iter()
+                .map(|(p, n)| p.capacity() + n.capacity())
+                .sum::<usize>()
+            + literals_heap(&v.messages)
+    };
+    // the shared allocation holds the two reference counts beside the declaration
+    2 * size_of::<usize>()
+        + size_of::<crate::sparql::SparqlComponent>()
+        + c.iri.as_str().len()
+        + c.params.capacity() * size_of::<crate::sparql::Parameter>()
+        + c.params
+            .iter()
+            .map(|p| p.path.as_str().len() + p.var.capacity())
+            .sum::<usize>()
+        + [&c.validator, &c.node_validator, &c.property_validator]
+            .into_iter()
+            .flatten()
+            .map(validator)
+            .sum::<usize>()
+        + literals_heap(&c.messages)
+}
+
+/// The heap a constraint owns beyond its inline size. A SPARQL-based component that
+/// several constraints share is counted with the first of them, which `components`
+/// records.
+fn constraint_heap(
+    c: &crate::shapes::Constraint,
+    components: &mut rustc_hash::FxHashSet<*const crate::sparql::SparqlComponent>,
+) -> usize {
     use crate::shapes::{Constraint as C, Tid};
     use std::mem::size_of;
     match c {
@@ -316,8 +368,13 @@ fn constraint_heap(c: &crate::shapes::Constraint) -> usize {
                 + literals_heap(&q.messages)
         }
         C::Component(c) => {
-            // the component is shared by its instances, and each instance parses its own
-            // query from the component's validator
+            // the component is shared by its instances, and counted once, and each
+            // instance parses its own query from the component's validator
+            let declared = if components.insert(std::sync::Arc::as_ptr(&c.component)) {
+                component_heap(&c.component)
+            } else {
+                0
+            };
             let text = [
                 &c.component.validator,
                 &c.component.node_validator,
@@ -336,6 +393,7 @@ fn constraint_heap(c: &crate::shapes::Constraint) -> usize {
                     .sum::<usize>()
                 + (QUERY_FACTOR * text).max(PARSED_QUERY)
                 + literals_heap(&c.messages)
+                + declared
         }
         _ => 0,
     }
@@ -2218,5 +2276,70 @@ mod batch_tests {
         assert_eq!(emitted_vec.len(), expected.len());
         let got: FxHashSet<[Node; 3]> = emitted_vec.into_iter().collect();
         assert_eq!(got, expected);
+    }
+}
+
+#[cfg(test)]
+mod heap_tests {
+    use super::*;
+    use crate::vocab::SH_NS;
+    use sparkles_core::io::RdfFormat;
+
+    /// A retained RDF 1.2 triple term charges what its subject, predicate and object
+    /// own, at any depth, and not a flat size.
+    #[test]
+    fn triple_terms_charge_their_contents() {
+        let big = "x".repeat(1 << 16);
+        let inner = oxrdf::Triple::new(
+            oxrdf::NamedNode::new_unchecked("http://ex.org/s"),
+            oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
+            oxrdf::Literal::new_simple_literal(&big),
+        );
+        let outer = Term::Triple(Box::new(oxrdf::Triple::new(
+            oxrdf::BlankNode::new_unchecked("b1"),
+            oxrdf::NamedNode::new_unchecked("http://ex.org/q"),
+            Term::Triple(Box::new(inner)),
+        )));
+        assert!(term_heap(&outer) >= big.len() + 2 * size_of::<oxrdf::Triple>());
+    }
+
+    /// A SPARQL-based component that several shapes use is charged once with its
+    /// declaration, its validator's prefixes included, and each use charges its own
+    /// parsed query.
+    #[test]
+    fn shared_components_are_charged_once() {
+        let ns = format!("http://ex.org/{}#", "n".repeat(1 << 16));
+        let shapes = crate::Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> .
+                 @prefix ex: <http://ex.org/> .
+                 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+                 ex:Prefixes sh:declare [ sh:prefix \"long\" ;
+                     sh:namespace \"{ns}\"^^xsd:anyURI ] .
+                 ex:Comp a sh:ConstraintComponent ;
+                     sh:parameter [ sh:path ex:min ] ;
+                     sh:validator [ sh:prefixes ex:Prefixes ;
+                         sh:ask \"ASK {{ FILTER ($value >= $min) }}\" ] .
+                 ex:A a sh:NodeShape ; sh:targetNode ex:a ; ex:min 1 .
+                 ex:B a sh:NodeShape ; sh:targetNode ex:b ; ex:min 2 ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let uses: Vec<&crate::shapes::Constraint> = shapes
+            .shapes
+            .iter()
+            .flat_map(|s| &s.constraints)
+            .filter(|c| matches!(c, crate::shapes::Constraint::Component(_)))
+            .collect();
+        let [a, b] = uses[..] else {
+            panic!("two uses of the component: {uses:?}");
+        };
+        let mut seen = rustc_hash::FxHashSet::default();
+        let first = constraint_heap(a, &mut seen);
+        let second = constraint_heap(b, &mut seen);
+        assert!(first >= second + ns.len(), "{first} against {second}");
+        assert!(second >= PARSED_QUERY, "each use charges its parsed query");
     }
 }

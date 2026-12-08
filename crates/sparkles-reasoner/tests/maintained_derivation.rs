@@ -4127,10 +4127,12 @@ fn shacl_af_write_preparation_refusals_take_the_fallback_policy() {
         let _fault = WritePreparationFault::on();
         let rep = m.maintain(&store, &parity_request()).unwrap();
         assert_eq!(rep.executed_method, Method::Full);
+        // the reason carries the peak of the maintained run whose write fell back, not
+        // the limit of the refusal alone
         assert!(
             matches!(
                 rep.fallback_reason,
-                Some(FallbackReason::MemoryBoundExceeded { .. })
+                Some(FallbackReason::MemoryBoundExceeded { held_bytes, .. }) if held_bytes > 1
             ),
             "{:?}",
             rep.fallback_reason
