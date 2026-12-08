@@ -1353,12 +1353,14 @@ impl Tools<'_> {
                 "rendition": rendition.to_string(),
             });
         }
-        // the same text: nothing to write unless the bytes behind it changed
+        // the same text: nothing to write unless the bytes behind it changed, or an
+        // earlier source's facts are to be copied, as when a sync published the text
+        // before it could copy the facts of the file's old source
         let same = current.contains(&rendition);
         let same_bytes = old_digests.len() == 1
             && old_digests.contains(&src_dig)
             && old_originals == original_term.iter().cloned().collect::<BTreeSet<_>>();
-        if same && same_bytes {
+        if same && same_bytes && a.reanchor_from.is_none() {
             out["alreadyRegistered"] = true.into();
             out["committed"] = false.into();
             out["head"] = r.commit().into();
@@ -1452,46 +1454,44 @@ impl Tools<'_> {
                     );
                 }
             }
-            // §8.10.6: the re-anchoring of this source's facts, in the same commit
-            let act = minted(
-                &dataset_id,
-                &format!("reanchor-activity\0{source}\0{rendition}\0{now}"),
+        }
+        // §8.10.6: the re-anchoring of this source's facts and the copy of an earlier
+        // source's facts, in the same commit, even into a text registered before
+        let act = minted(
+            &dataset_id,
+            &format!("reanchor-activity\0{source}\0{rendition}\0{now}"),
+        );
+        let target = ReanchorTarget {
+            text: &text,
+            rendition: &rendition,
+            source: &source,
+            act: &act,
+            at: &at,
+            dataset_id: &dataset_id,
+        };
+        if a.reanchor.unwrap_or(false) && previous.is_some() {
+            let olds: BTreeSet<String> = current.iter().map(|n| n.as_str().to_string()).collect();
+            reanchor_pass(&r, &graph, &olds, &target, &mut anchoring).map_err(eng)?;
+        }
+        if let Some(from) = &a.reanchor_from {
+            let from = iri_arg(from, &prefix_map, "reanchorFrom")?;
+            let writable = |g: &str| view.as_ref().is_none_or(|v| v.writable_iri(g));
+            reanchor_from_pass(&r, &writable, &ds.name, &from, &target, &mut anchoring).map_err(
+                |e| match e {
+                    Pass::Engine(e) => ctx.engine(e),
+                    Pass::Tool(t) => t,
+                },
+            )?;
+        }
+        if !anchoring.ins.is_empty() {
+            let _ = writeln!(
+                ins,
+                "{act} a <{PROV}Activity> , <{SPK}Reanchoring> ; <{PROV}wasAssociatedWith> {} ; <{PROV}startedAtTime> {at} ; <{RDFS_LABEL}> {} .",
+                principal_iri(&principal),
+                Literal::new_simple_literal(format!("Re-anchor the facts of {}", source.as_str())),
             );
-            let target = ReanchorTarget {
-                text: &text,
-                rendition: &rendition,
-                source: &source,
-                act: &act,
-                at: &at,
-                dataset_id: &dataset_id,
-            };
-            if a.reanchor.unwrap_or(false) && previous.is_some() {
-                let olds: BTreeSet<String> =
-                    current.iter().map(|n| n.as_str().to_string()).collect();
-                reanchor_pass(&r, &graph, &olds, &target, &mut anchoring).map_err(eng)?;
-            }
-            if let Some(from) = &a.reanchor_from {
-                let from = iri_arg(from, &prefix_map, "reanchorFrom")?;
-                let writable = |g: &str| view.as_ref().is_none_or(|v| v.writable_iri(g));
-                reanchor_from_pass(&r, &writable, &ds.name, &from, &target, &mut anchoring)
-                    .map_err(|e| match e {
-                        Pass::Engine(e) => ctx.engine(e),
-                        Pass::Tool(t) => t,
-                    })?;
-            }
-            if !anchoring.ins.is_empty() {
-                let _ = writeln!(
-                    ins,
-                    "{act} a <{PROV}Activity> , <{SPK}Reanchoring> ; <{PROV}wasAssociatedWith> {} ; <{PROV}startedAtTime> {at} ; <{RDFS_LABEL}> {} .",
-                    principal_iri(&principal),
-                    Literal::new_simple_literal(format!(
-                        "Re-anchor the facts of {}",
-                        source.as_str()
-                    )),
-                );
-                ins.push_str(&anchoring.ins);
-                del.push_str(&anchoring.del);
-            }
+            ins.push_str(&anchoring.ins);
+            del.push_str(&anchoring.del);
         }
         out["reanchored"] = anchoring.reanchored.into();
         out["retracted"] = anchoring.retracted.into();

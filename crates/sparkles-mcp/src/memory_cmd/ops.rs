@@ -1056,7 +1056,7 @@ fn import(
             let skip =
                 incremental && opts.only.is_none() && sync::unchanged_by_cache(&scan, &cache);
             if !skip || runs > 1 {
-                reports = sync::sync(&conn, &scan, &mut cache, &opts)?;
+                reports = sync::sync(&conn, &scan, &mut cache, &opts, &policy)?;
             } else {
                 reports = unchanged_reports(&scan);
                 if !flags.dry_run {

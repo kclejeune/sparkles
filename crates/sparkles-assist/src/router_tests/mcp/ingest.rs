@@ -1266,6 +1266,35 @@ datasets = {{ mem = "read" }}
             ),
         );
         assert_eq!(moved.len(), 1, "{moved:?}");
+        // a text published before its old source's facts could be copied still takes
+        // them when it is registered again with `reanchorFrom`
+        let g3 = format!("{base}codex/app/instructions/AGENTS.md");
+        let r = http(
+            &s,
+            "agent-7",
+            "POST",
+            "/mem/sources",
+            Some(body(&g3, text2)),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let mut again = body(&g3, text2);
+        let r = http(&s, "agent-7", "POST", "/mem/sources", Some(again.clone())).await;
+        assert_eq!(r.json()["alreadyRegistered"], true, "{}", r.text());
+        assert_eq!(r.json()["committed"], false, "{}", r.text());
+        again["reanchorFrom"] = g1.clone().into();
+        let r = http(&s, "agent-7", "POST", "/mem/sources", Some(again)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.json()["alreadyRegistered"], true, "{}", r.text());
+        assert_eq!(r.json()["copied"], 1, "{}", r.text());
+        let moved = rows(
+            &s,
+            None,
+            &format!(
+                "SELECT ?d WHERE {{ GRAPH <{g3}> {{ ?r rdf:reifies <<( ex:ana org:memberOf ex:payments )>> ; prov:wasDerivedFrom ?d FILTER(CONTAINS(STR(?d), \"#char=\")) }} }}"
+            ),
+        );
+        assert_eq!(moved.len(), 1, "{moved:?}");
         // a reader may list but not register
         let r = http(&s, "reader", "POST", "/mem/sources", Some(body(&g1, "x"))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());

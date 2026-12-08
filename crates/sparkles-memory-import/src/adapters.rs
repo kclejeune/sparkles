@@ -251,8 +251,10 @@ impl Scan {
     /// The candidate file of an area listed in part that a source with `graph` names,
     /// even when a change of the redaction policy moved that file's graph within the
     /// area. The source's unredacted `stored_path` relative to the project's root names
-    /// it when the server has one. Only a source without a usable stored path is placed
-    /// by its file in the cache, `cached_file`, since the stored path records the file
+    /// it when the server has one. A source without a usable stored path is placed by
+    /// its key when that key is the digest of a candidate's path, as a policy that
+    /// masked the path gave it, and otherwise by its file in the cache, `cached_file`.
+    /// The cache never overrides a stored path, since the stored path records the file
     /// that published the graph last, and two paths such as `a.b/AGENTS.md` and
     /// `a/b/AGENTS.md` can share one graph.
     pub fn listed_file(
@@ -267,10 +269,22 @@ impl Scan {
         self.partial_paths
             .iter()
             .filter(|(area, _)| graph.starts_with(area.as_str()))
-            .find_map(|(_, (digests, files))| match &stored {
+            .find_map(|(area, (digests, files))| match &stored {
                 Some(d) => digests.get(d).map(PathBuf::as_path),
-                None => cached_file.and_then(|f| files.get(f)).map(PathBuf::as_path),
+                None => hashed_path_key(graph, area)
+                    .and_then(|d| digests.get(&d))
+                    .or_else(|| cached_file.and_then(|f| files.get(f)))
+                    .map(PathBuf::as_path),
             })
+    }
+
+    /// Whether `graph` lies in an area this scan listed in part, where a source's
+    /// stored path, its hashed key or its cached file can place it
+    /// ([`Self::listed_file`]).
+    pub fn in_partial_area(&self, graph: &str) -> bool {
+        self.partial_areas
+            .keys()
+            .any(|area| graph.starts_with(area.as_str()))
     }
 
     /// Whether `graph` lies in an area listed in part that this scan could not read in
@@ -621,6 +635,15 @@ fn rel(path: &Path, root: &Path) -> String {
 /// A path relative to its root as a key: `/` turned into `.`.
 fn path_key(rel: &str) -> String {
     rel.replace('/', ".")
+}
+
+/// The path digest that a key in `area` stands for when the key is the hex digest that
+/// a redaction policy gives a matching path ([`Scanner::path_key`]). A plain key
+/// always ends with an instruction file's name, so it is never such a digest.
+fn hashed_path_key(graph: &str, area: &str) -> Option<String> {
+    let key = graph.strip_prefix(area)?;
+    (key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| format!("sha256:{key}"))
 }
 
 /// A memory name as Claude Code names files: lower case, spaces turned into `-`.

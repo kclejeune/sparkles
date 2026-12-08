@@ -17,7 +17,12 @@
 //! - a file whose graph is gone but whose bytes match a source that lost its file is a
 //!   rename: the new source is registered with `reanchorFrom` the old one, which copies
 //!   the prose facts, the new graph is written with `dcterms:replaces` the old one, and
-//!   the old one is treated as deleted;
+//!   the old one is treated as deleted. Neither the link nor the copy carries a value
+//!   that the current redaction policy masks, so a policy that masks a file's name or
+//!   directory leaves the old IRI and the facts that show it out of the new graph;
+//! - a Codex instruction file whose key a new redaction policy moved takes over its old
+//!   graph in the same way, and the old graph is retracted only once the new one is
+//!   published and has copied the old one's facts, in this sync or a later one;
 //! - a source under a fully scanned area without a file is deleted: every live fact of
 //!   its graph is retracted and the source description stays, with
 //!   `prov:invalidatedAtTime`.
@@ -772,40 +777,72 @@ fn incomplete(scan: &Scan, area: &str) -> bool {
         .any(|a| a.starts_with(area) || area.starts_with(a))
 }
 
-/// The files `cache` recorded for each graph.
-fn cached_files(cache: &Cache) -> HashMap<&str, Vec<&Path>> {
-    let mut cached: HashMap<&str, Vec<&Path>> = HashMap::new();
-    for (p, e) in &cache.files {
-        cached
-            .entry(e.graph.as_str())
-            .or_default()
-            .push(Path::new(p));
+/// The files `cache` recorded for each graph, indexed on first use. Only a source in an
+/// area listed in part that neither its stored path nor its key places needs the index,
+/// so a sync without such a source never builds it.
+struct CachedFiles<'a> {
+    cache: &'a Cache,
+    index: std::cell::OnceCell<HashMap<&'a str, Vec<&'a Path>>>,
+}
+
+impl<'a> CachedFiles<'a> {
+    fn new(cache: &'a Cache) -> CachedFiles<'a> {
+        CachedFiles {
+            cache,
+            index: std::cell::OnceCell::new(),
+        }
     }
-    cached
+
+    /// The candidate file of `scan` that the cache recorded for `graph`, for a source
+    /// without a usable stored path ([`Scan::listed_file`]).
+    fn listed_file<'s>(
+        &self,
+        scan: &'s Scan,
+        graph: &str,
+        stored: Option<&str>,
+    ) -> Option<&'s Path> {
+        // a usable stored path decides alone, and only an area listed in part has
+        // candidate files
+        if stored.is_some_and(|p| !p.contains("[redacted:")) || !scan.in_partial_area(graph) {
+            return None;
+        }
+        let index = self.index.get_or_init(|| {
+            let mut index: HashMap<&str, Vec<&Path>> = HashMap::new();
+            for (p, e) in &self.cache.files {
+                index
+                    .entry(e.graph.as_str())
+                    .or_default()
+                    .push(Path::new(p));
+            }
+            index
+        });
+        index
+            .get(graph)?
+            .iter()
+            .find_map(|f| scan.listed_file(graph, stored, Some(f)))
+    }
 }
 
 /// The sources that lost their file: in a place the scan listed ([`Scan::lists_source`],
-/// by graph, by the stored path or, for a source without a usable stored path, by the
-/// file `cache` recorded for the graph), not in an incomplete area, and absent from the
-/// scan. A transcript stays when the harness deletes its file.
+/// by graph, by the stored path or, for a source without a usable stored path, by its
+/// hashed key or the file the cache recorded for the graph), not in an incomplete
+/// area, and absent from the scan. A transcript stays when the harness deletes its
+/// file.
 fn gone_sources(
     scan: &Scan,
     listed: &BTreeMap<String, Listed>,
     instructions_only: bool,
-    cache: &Cache,
+    cached: &CachedFiles,
 ) -> BTreeSet<String> {
     let scanned: HashSet<&str> = scan.files.iter().map(|f| f.graph.as_str()).collect();
-    let cached = cached_files(cache);
     let mut gone = BTreeSet::new();
     for (g, l) in listed {
         if l.deleted || scanned.contains(g.as_str()) || g.contains("/sessions/") {
             continue;
         }
         let stored = l.file_path.as_deref();
-        let in_place = scan.lists_source(g, stored, None)
-            || cached
-                .get(g.as_str())
-                .is_some_and(|files| files.iter().any(|f| scan.lists_source(g, stored, Some(f))));
+        let in_place =
+            scan.lists_source(g, stored, None) || cached.listed_file(scan, g, stored).is_some();
         if !in_place || (instructions_only && !g.contains("/instructions/")) {
             continue;
         }
@@ -822,41 +859,190 @@ fn gone_sources(
 /// The sources of `gone` that a scanned file still holds under another graph of the
 /// same area listed in part, because a new redaction policy moved the file's key: each
 /// old graph with the file's new graph. The source's stored path names the file
-/// ([`Scan::listed_file`]), or the file `cache` recorded for the graph when the source
-/// has no usable stored path. A sync copies the old graph's extracted facts to the new
-/// one and retracts the old graph only once the new one is published.
+/// ([`Scan::listed_file`]), or its hashed key or the file the cache recorded for the
+/// graph when the source has no usable stored path. The new graph must lie in the old
+/// graph's own area, since another adapter, such as the generic one given the same
+/// `AGENTS.md` with `--path`, imports the file into another area. A sync copies the
+/// old graph's extracted facts to the new one and retracts the old graph only once the
+/// new one is published and the copy is made.
 fn rekeyed_sources(
     scan: &Scan,
     listed: &BTreeMap<String, Listed>,
     gone: &BTreeSet<String>,
-    cache: &Cache,
+    cached: &CachedFiles,
 ) -> BTreeMap<String, String> {
-    let cached = cached_files(cache);
     let mut out = BTreeMap::new();
     for g in gone {
         let stored = listed[g].file_path.as_deref();
-        let file = scan.listed_file(g, stored, None).or_else(|| {
-            cached
-                .get(g.as_str())?
-                .iter()
-                .find_map(|f| scan.listed_file(g, stored, Some(f)))
-        });
+        let file = scan
+            .listed_file(g, stored, None)
+            .or_else(|| cached.listed_file(scan, g, stored));
         let Some(file) = file else {
             continue;
         };
-        if let Some(f) = scan.files.iter().find(|f| f.path == file && &f.graph != g) {
+        let same_area = |graph: &str| {
+            (scan.partial_areas.keys())
+                .any(|a| g.starts_with(a.as_str()) && graph.starts_with(a.as_str()))
+        };
+        if let Some(f) =
+            (scan.files.iter()).find(|f| f.path == file && &f.graph != g && same_area(&f.graph))
+        {
             out.insert(g.clone(), f.graph.clone());
         }
     }
     out
 }
 
-/// Run one sync. Returns a report per file, in path order.
+/// Whether `policy` masks something in `text`.
+fn exposes(policy: &Policy, text: &str) -> bool {
+    policy.first_match(text).is_some()
+}
+
+/// `text` with its percent escapes decoded, as an IRI's segments encode a key's text.
+fn percent_decoded(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && let (Some(h), Some(l)) = (
+                b.get(i + 1).copied().and_then(hex),
+                b.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether the IRI of a graph shows a value `policy` masks: in its text, with its
+/// percent escapes decoded, or with the dots of a path key read as the slashes of the
+/// path it stands for.
+fn iri_exposes(policy: &Policy, iri: &str) -> bool {
+    let decoded = percent_decoded(iri);
+    exposes(policy, iri) || exposes(policy, &decoded) || exposes(policy, &decoded.replace('.', "/"))
+}
+
+/// Whether a fact that `reanchorFrom` could copy out of the graph `old` shows a value
+/// `policy` masks. The server copies a live fact of `old` that cites a span and that
+/// the import did not write when its quote occurs in the new text, with a reifier that
+/// names the old one. Every such fact is checked, whatever its quote, in its subject,
+/// predicate, object, quote and reifier, unless the server minted the reifier.
+fn copy_exposes(conn: &Conn, old: &str, policy: &Policy) -> Result<bool, CmdError> {
+    const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
+    let q = format!(
+        "SELECT ?r ?s ?p ?o ?quote WHERE {{ GRAPH <{old}> {{ \
+         ?r <{RDF_REIFIES}> ?t ; <{PROV}wasDerivedFrom> ?span \
+         OPTIONAL {{ ?r <{SPK}quote> ?quote }} \
+         FILTER(isIRI(?span) && CONTAINS(STR(?span), \"#char=\")) \
+         FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?z }} \
+         FILTER NOT EXISTS {{ ?x <{RDF_REIFIES}> ?t ; <{PROV}wasGeneratedBy> ?act . \
+         ?act <{PROV}wasAssociatedWith> ?sa . ?sa <{RDFS_LABEL}> ?n \
+         FILTER(STRSTARTS(STR(?n), \"{IMPORT_AGENT}\")) }} \
+         BIND(SUBJECT(?t) AS ?s) BIND(PREDICATE(?t) AS ?p) BIND(OBJECT(?t) AS ?o) }} }}"
+    );
+    for row in &conn.select(&q)?.rows {
+        let minted = |r: &str| r.starts_with("urn:uuid:");
+        let terms = [
+            val(row, "s"),
+            val(row, "p"),
+            val(row, "o"),
+            val(row, "quote"),
+            val(row, "r").filter(|r| !minted(r)),
+        ];
+        if terms
+            .iter()
+            .flatten()
+            .any(|t| exposes(policy, t) || exposes(policy, &percent_decoded(t)))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// How a file takes over the graph of the source it replaces.
+struct Takeover {
+    /// the `reanchorFrom` of the registration, which copies the old graph's extracted
+    /// facts
+    from: Option<String>,
+    /// whether the new graph may name the old one with `dcterms:replaces`
+    link: bool,
+    /// why the old graph's extracted facts are not copied
+    reason: Option<&'static str>,
+}
+
+/// How the file `f` takes over `old`, whose source `l` lost its file, when `rekey` says
+/// that `old` is the file's own graph under an earlier redaction policy.
+///
+/// The new graph names `old` with `dcterms:replaces` only when neither `old`'s IRI nor
+/// its stored path shows a value the current policy masks. A rekey that masked the
+/// file's path always leaves the link out, since the old key spelled that path out. The
+/// facts are copied with `reanchorFrom` only when `old` has a rendition, which a source
+/// imported before renditions lacks and without which the server cannot copy, and when
+/// no fact the copy could take shows a masked value ([`copy_exposes`]).
+fn takeover(
+    conn: &Conn,
+    f: &FileImport,
+    old: &str,
+    l: &Listed,
+    policy: &Policy,
+    rekey: bool,
+) -> Result<Takeover, CmdError> {
+    let link = !iri_exposes(policy, old)
+        && !l.file_path.as_deref().is_some_and(|p| exposes(policy, p))
+        && !(rekey && f.rel_path.contains("[redacted:"));
+    let (from, reason) = if l.rendition.is_none() {
+        (None, None)
+    } else if copy_exposes(conn, old, policy)? {
+        (
+            None,
+            Some("extracted facts not copied: they show redacted values"),
+        )
+    } else {
+        (Some(old.to_string()), None)
+    };
+    Ok(Takeover { from, link, reason })
+}
+
+fn replaces_json(graph: &str, old: &str) -> Value {
+    json!({ "s": format!("<{graph}>"), "p": format!("<{}>", vocab::DCT_REPLACES), "o": format!("<{old}>") })
+}
+
+/// The stored path of the replaced source `old` for a report, else its graph.
+fn former_path(listed: &BTreeMap<String, Listed>, old: &str) -> Option<String> {
+    (listed.get(old).and_then(|l| l.file_path.clone())).or_else(|| Some(old.to_owned()))
+}
+
+/// Keep the cache entry of `path` while it names the file's old graph `old`, which is
+/// still live, so that it places that graph for the next sync, but let it vouch for the
+/// file no more. Any other entry of the path is dropped, as after a failed sync.
+fn unvouch(cache: &mut Cache, path: &str, old: &str) {
+    match cache.files.get_mut(path) {
+        Some(e) if e.graph == old => {
+            e.identity = None;
+            e.policy = None;
+        }
+        _ => {
+            cache.files.remove(path);
+        }
+    }
+}
+
+/// Run one sync under the redaction policy `policy` that gave `scan`. Returns a report
+/// per file, in path order.
 pub fn sync(
     conn: &Conn,
     scan: &Scan,
     cache: &mut Cache,
     opts: &SyncOpts,
+    policy: &Policy,
 ) -> Result<Vec<FileReport>, CmdError> {
     let (listed, head) = list_sources(conn, &opts.prefix)?;
     let mut reports = Vec::new();
@@ -864,13 +1050,18 @@ pub fn sync(
         .only
         .as_ref()
         .map(|p| sparkles_memory_import::project::absolute(p));
-    let gone = if only.is_none() {
-        gone_sources(scan, &listed, opts.instructions_only, cache)
-    } else {
-        BTreeSet::new()
+    // the sources that lost their file, and the old graphs that a scanned file still
+    // holds under a new key
+    let (gone, rekeyed) = {
+        let cached = CachedFiles::new(cache);
+        let gone = if only.is_none() {
+            gone_sources(scan, &listed, opts.instructions_only, &cached)
+        } else {
+            BTreeSet::new()
+        };
+        let rekeyed = rekeyed_sources(scan, &listed, &gone, &cached);
+        (gone, rekeyed)
     };
-    // the old graphs that a scanned file still holds under a new key, and the reverse
-    let rekeyed = rekeyed_sources(scan, &listed, &gone, cache);
     let mut rekeyed_to: HashMap<&str, &str> = HashMap::new();
     for (old, new) in &rekeyed {
         rekeyed_to.entry(new.as_str()).or_insert(old.as_str());
@@ -889,6 +1080,12 @@ pub fn sync(
     let mut renamed_away: BTreeSet<String> = BTreeSet::new();
     // the graphs whose file this sync published or found unchanged
     let mut published: HashSet<String> = HashSet::new();
+    // The old graphs of `rekeyed` whose new graph took over their extracted facts in
+    // this sync, whether the new graph was published now or before. Each old graph's
+    // file waits in `pending` for its cache entry until the old graph is retracted, so
+    // a failed retraction leaves the cache placing the old graph for the next sync.
+    let mut migrated: HashSet<String> = HashSet::new();
+    let mut pending: HashMap<String, (String, CacheEntry)> = HashMap::new();
     for s in scan.skipped.iter().filter(|_| only.is_none()) {
         reports.push(FileReport {
             path: s.path.display().to_string(),
@@ -937,9 +1134,13 @@ pub fn sync(
                 && l.digest == expected
                 && l.file_path.as_deref() == Some(f.rel_path.as_str())
         });
+        // the file's own graph under an earlier policy, which is still live
+        let rekeyed_from = rekeyed_to.get(f.graph.as_str()).copied();
         // An index also depends on the identities of its linked files. Diff its
-        // facts even when its own text and path match the stored source.
-        if unchanged && f.kind != FileKind::Index {
+        // facts even when its own text and path match the stored source. A graph that
+        // an earlier sync published before it could copy the facts of the file's old
+        // graph copies them now.
+        if unchanged && f.kind != FileKind::Index && rekeyed_from.is_none() {
             rep.status = "unchanged".into();
             published.insert(f.graph.clone());
             if !opts.dry_run {
@@ -965,18 +1166,26 @@ pub fn sync(
                     // edited, recreated after a deletion, or written before renditions
                     let fresh = l.rendition.is_none();
                     spans.rendition = l.rendition.clone();
-                    if fresh || l.deleted || l.digest != expected {
+                    // a graph published before the facts of the file's old graph were
+                    // copied registers its text again to copy them
+                    let take = match rekeyed_from {
+                        Some(o) => Some(takeover(conn, f, o, &listed[o], policy, true)?),
+                        None => None,
+                    };
+                    let from = take.as_ref().and_then(|t| t.from.as_deref());
+                    if fresh || l.deleted || l.digest != expected || from.is_some() {
                         let out = register(
                             conn,
                             f,
                             &spans.text,
                             !fresh && !l.deleted,
-                            None,
+                            from,
                             &message,
                             opts,
                         )?;
                         rep.reanchored = count(&out, "reanchored");
                         rep.retracted += count(&out, "retracted");
+                        rep.copied = count(&out, "copied");
                         spans.rendition = rendition_of(&out);
                         if out["committed"] == true {
                             rep.commit = out["head"].as_u64().or(out["commit"].as_u64());
@@ -986,12 +1195,27 @@ pub fn sync(
                         spans.rendition = None;
                     }
                     let current = current_facts(conn, &f.graph)?;
-                    let ch = diff(f, &current, fresh, Some(&spans));
-                    if unchanged && ch.adds.is_empty() && ch.retracts.is_empty() {
+                    let mut ch = diff(f, &current, fresh, Some(&spans));
+                    if let (Some(o), Some(t)) = (rekeyed_from, &take) {
+                        let link = (f.graph.clone(), vocab::DCT_REPLACES.to_string());
+                        if t.link && !current.contains(&(link.0, link.1, Obj::Iri(o.into()))) {
+                            ch.adds.push(replaces_json(&f.graph, o));
+                        }
+                        rep.renamed_from = former_path(&listed, o);
+                        rep.reason = t.reason.map(str::to_owned);
+                    }
+                    if unchanged && take.is_none() && ch.adds.is_empty() && ch.retracts.is_empty() {
                         rep.status = "unchanged".into();
                         return Ok(());
                     }
-                    rep.status = if l.deleted { "new" } else { "edited" }.into();
+                    rep.status = if take.is_some() {
+                        "renamed"
+                    } else if l.deleted {
+                        "new"
+                    } else {
+                        "edited"
+                    }
+                    .into();
                     rep.added = ch.adds.len() - ch.replaced;
                     rep.replaced = ch.replaced;
                     rep.retracted += ch.retracts.len();
@@ -1009,9 +1233,8 @@ pub fn sync(
                 }
                 None => {
                     // the file's own old graph, then a lost file with the same bytes or body
-                    let from = rekeyed_to
-                        .get(f.graph.as_str())
-                        .map(|g| g.to_string())
+                    let from = rekeyed_from
+                        .map(str::to_owned)
                         .or_else(|| {
                             by_digest
                                 .get(expected.as_str())
@@ -1020,8 +1243,15 @@ pub fn sync(
                         })
                         .or_else(|| by_body.get(&f.body_digest).cloned())
                         .filter(|g| !renamed_away.contains(g));
-                    let out =
-                        register(conn, f, &spans.text, false, from.as_deref(), &message, opts)?;
+                    let take = match &from {
+                        Some(o) => {
+                            let rekey = rekeyed_from.is_some();
+                            Some(takeover(conn, f, o, &listed[o], policy, rekey)?)
+                        }
+                        None => None,
+                    };
+                    let copy_from = take.as_ref().and_then(|t| t.from.as_deref());
+                    let out = register(conn, f, &spans.text, false, copy_from, &message, opts)?;
                     rep.copied = count(&out, "copied");
                     if !opts.dry_run {
                         spans.rendition = rendition_of(&out);
@@ -1041,18 +1271,19 @@ pub fn sync(
                                 && !l.deleted
                                 && !gone.contains(g)
                                 && l.digest == expected
+                                && !iri_exposes(policy, g)
                             {
                                 adds.push(json!({ "s": format!("<{}>", f.graph), "p": format!("<{}>", vocab::mem("copyOf")), "o": format!("<{g}>") }));
                             }
                         }
                     }
-                    if let Some(old) = &from {
-                        adds.push(json!({ "s": format!("<{}>", f.graph), "p": format!("<{}>", vocab::DCT_REPLACES), "o": format!("<{old}>") }));
+                    if let (Some(old), Some(t)) = (&from, &take) {
+                        if t.link {
+                            adds.push(replaces_json(&f.graph, old));
+                        }
                         rep.status = "renamed".into();
-                        rep.renamed_from = listed
-                            .get(old)
-                            .and_then(|l| l.file_path.clone())
-                            .or_else(|| Some(old.clone()));
+                        rep.renamed_from = former_path(&listed, old);
+                        rep.reason = t.reason.map(str::to_owned);
                         renamed_away.insert(old.clone());
                     }
                     rep.added = adds.len();
@@ -1073,7 +1304,15 @@ pub fn sync(
         match result {
             Ok(()) => {
                 published.insert(f.graph.clone());
-                if !opts.dry_run {
+                if let Some(old) = rekeyed_from {
+                    migrated.insert(old.to_owned());
+                }
+                if opts.dry_run {
+                } else if let Some(old) = rekeyed_from {
+                    // the old graph is still live: the entry waits for its retraction
+                    unvouch(cache, &path_key, old);
+                    pending.insert(old.to_owned(), (path_key, entry(cache, f)));
+                } else {
                     let e = entry(cache, f);
                     cache.files.insert(path_key, e);
                 }
@@ -1082,16 +1321,26 @@ pub fn sync(
             Err(e) => {
                 rep.status = "failed".into();
                 rep.error = Some(super::conn::err_json(&e));
-                cache.files.remove(&path_key);
+                match rekeyed_from {
+                    // the old graph stays live, and the entry that places it stays
+                    Some(old) => unvouch(cache, &path_key, old),
+                    None => {
+                        cache.files.remove(&path_key);
+                    }
+                }
             }
         }
         reports.push(rep);
     }
     // deletions, and the old graphs of renames
     for g in &gone {
-        // An old key's graph is retracted only once its file's new key is published,
-        // so a failed replacement leaves the file's live facts where they were.
-        if rekeyed.get(g).is_some_and(|new| !published.contains(new)) {
+        // An old key's graph is retracted only once its file's new key is published and
+        // has taken over its extracted facts, so a failed replacement leaves the file's
+        // live facts where they were.
+        if rekeyed
+            .get(g)
+            .is_some_and(|new| !published.contains(new) || !migrated.contains(g))
+        {
             continue;
         }
         let l = &listed[g];
@@ -1156,6 +1405,9 @@ pub fn sync(
             rep.error = Some(super::conn::err_json(&e));
         } else if !opts.dry_run {
             cache.files.retain(|_, e| &e.graph != g);
+            if let Some((path, e)) = pending.remove(g) {
+                cache.files.insert(path, e);
+            }
         }
         reports.push(rep);
     }
@@ -1592,7 +1844,7 @@ mod tests {
                     digest: f.digest.clone(),
                     file_path: Some(f.rel_path.clone()),
                     deleted: false,
-                    rendition: None,
+                    rendition: Some(format!("{}#rendition", f.graph)),
                 };
                 (f.graph.clone(), l)
             })
@@ -1627,7 +1879,7 @@ mod tests {
             assert_eq!(from_root.files.len(), 1);
             assert!(!from_root.lists(&sub_graph));
             assert!(from_root.lists(&from_root.files[0].graph));
-            assert!(gone_sources(&from_root, &listed, false, &cache).is_empty());
+            assert!(gone_sources(&from_root, &listed, false, &CachedFiles::new(&cache)).is_empty());
             assert!(fx.full_at(&codex(&fx.repo), &policy, &cache));
             assert_eq!(fx.probe_at(&codex(&fx.repo), &policy, &cache), cfg!(unix));
 
@@ -1636,7 +1888,7 @@ mod tests {
             let again = sparkles_memory_import::scan_with_policy(&codex(&sub), &policy);
             assert!(again.lists(&sub_graph));
             assert_eq!(
-                gone_sources(&again, &listed, false, &cache),
+                gone_sources(&again, &listed, false, &CachedFiles::new(&cache)),
                 [sub_graph].into()
             );
             assert!(!fx.full_at(&codex(&sub), &policy, &cache));
@@ -1671,7 +1923,7 @@ mod tests {
             // this machine syncs from the root first, and keeps the file below it
             let from_root = sparkles_memory_import::scan_with_policy(&codex(&fx.repo), &policy);
             let cache = fx.synced_at(&codex(&fx.repo), &policy);
-            assert!(gone_sources(&from_root, &listed, false, &cache).is_empty());
+            assert!(gone_sources(&from_root, &listed, false, &CachedFiles::new(&cache)).is_empty());
             assert!(
                 !cache
                     .reconciled_areas
@@ -1685,7 +1937,7 @@ mod tests {
             assert!(!fx.probe_at(&codex(&sub), &policy, &cache));
             let from_sub = sparkles_memory_import::scan_with_policy(&codex(&sub), &policy);
             assert_eq!(
-                gone_sources(&from_sub, &listed, false, &cache),
+                gone_sources(&from_sub, &listed, false, &CachedFiles::new(&cache)),
                 [sub_graph].into()
             );
         });
@@ -1722,31 +1974,46 @@ mod tests {
             assert!(!after.lists(&old_graph));
             // by the stored path
             assert_eq!(
-                gone_sources(&after, &listed, false, &Cache::default()),
+                gone_sources(&after, &listed, false, &CachedFiles::new(&Cache::default())),
                 [old_graph.clone()].into()
             );
             // by the cache's record of the file, when the stored path is unknown
             listed.get_mut(&old_graph).unwrap().file_path = None;
-            assert!(gone_sources(&after, &listed, false, &Cache::default()).is_empty());
+            assert!(
+                gone_sources(&after, &listed, false, &CachedFiles::new(&Cache::default()))
+                    .is_empty()
+            );
             let cache = fx.synced_at(&codex(&sub), &plain);
             assert_eq!(cache.files[&file.display().to_string()].graph, old_graph);
             assert_eq!(
-                gone_sources(&after, &listed, false, &cache),
+                gone_sources(&after, &listed, false, &CachedFiles::new(&cache)),
                 [old_graph.clone()].into()
             );
             // a redacted stored path establishes no ownership
             listed.get_mut(&old_graph).unwrap().file_path = Some("[redacted:dir]/AGENTS.md".into());
-            assert!(gone_sources(&after, &listed, false, &Cache::default()).is_empty());
+            assert!(
+                gone_sources(&after, &listed, false, &CachedFiles::new(&Cache::default()))
+                    .is_empty()
+            );
         });
     }
 
     /// The calls a [`fake_server`] received: each route with its arguments.
     type Calls = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>;
 
-    /// A stand-in for the server: it lists `listed` as the import graphs, each with a
+    /// A stand-in for the server: it lists `listed` as the import graphs, each with its
     /// rendition, answers every other query with no rows, records each `sources` and
-    /// `facts` call, and refuses a `sources` call for a graph in `refuse`.
+    /// `facts` call, and refuses a call for a graph in `refuse`.
     fn fake_server(listed: &BTreeMap<String, Listed>, refuse: &[&str]) -> (Conn, Calls) {
+        fake_server_with(listed, refuse, Vec::new())
+    }
+
+    /// [`fake_server`], answering the query of [`copy_exposes`] with `copyable`.
+    fn fake_server_with(
+        listed: &BTreeMap<String, Listed>,
+        refuse: &[&str],
+        copyable: Vec<Value>,
+    ) -> (Conn, Calls) {
         use axum::http::StatusCode;
         use axum::routing::post;
         let rows: Vec<Value> = listed
@@ -1755,8 +2022,10 @@ mod tests {
                 let mut row = json!({
                     "g": { "type": "uri", "value": g },
                     "d": { "type": "literal", "value": l.digest },
-                    "rend": { "type": "uri", "value": format!("{g}#rendition") },
                 });
+                if let Some(r) = &l.rendition {
+                    row["rend"] = json!({ "type": "uri", "value": r });
+                }
                 if let Some(p) = &l.file_path {
                     row["fp"] = json!({ "type": "literal", "value": p });
                 }
@@ -1774,7 +2043,7 @@ mod tests {
                 async move {
                     let graph = args["graph"].as_str().unwrap_or_default().to_string();
                     calls.lock().unwrap().push((route, args));
-                    if route == "sources" && refuse.contains(&graph) {
+                    if refuse.contains(&graph) {
                         let e = json!({ "error": "no write access", "code": "forbidden" });
                         return (StatusCode::FORBIDDEN, axum::Json(e));
                     }
@@ -1789,9 +2058,17 @@ mod tests {
         };
         let sparql = move |q: String| {
             let rows = rows.clone();
+            let copyable = copyable.clone();
             async move {
-                // only the listing of the import graphs asks for stored paths
-                let bindings = if q.contains("?fp") { rows } else { Vec::new() };
+                // only the listing of the import graphs asks for stored paths, and only
+                // the check of a copy for quotes
+                let bindings = if q.contains("?fp") {
+                    rows
+                } else if q.contains("?quote") {
+                    copyable
+                } else {
+                    Vec::new()
+                };
                 axum::Json(json!({ "head": { "vars": [] }, "results": { "bindings": bindings } }))
             }
         };
@@ -1812,36 +2089,82 @@ mod tests {
         }
     }
 
+    /// A Codex instruction file whose graph a change of the redaction policy moved.
+    struct Rekeyed {
+        /// the server's sources before the change
+        listed: BTreeMap<String, Listed>,
+        /// the scan after the change
+        scan: Scan,
+        old: String,
+        new: String,
+        /// the policy after the change
+        policy: Policy,
+        file: PathBuf,
+    }
+
+    /// A pattern that masks the directory `hiddendir`.
+    fn masking(fx: &Fixture) -> Policy {
+        let mut patterns = fx.patterns.clone();
+        patterns.push(sparkles_memory_import::redact::Pattern::new("dir", "hiddendir").unwrap());
+        Policy::from_patterns(patterns)
+    }
+
     /// A Codex instruction file under `hiddendir` imported under the built-in patterns,
-    /// and the scan after a pattern that masks `hiddendir` moved its graph: the server's
-    /// sources, the scan, and the old and new graphs.
-    fn rekeyed_codex_file(fx: &Fixture) -> (BTreeMap<String, Listed>, Scan, String, String) {
+    /// and the scan after a pattern that masks `hiddendir` moved its graph.
+    fn rekeyed_codex_file(fx: &Fixture) -> Rekeyed {
         let plain = Policy::from_patterns(fx.patterns.clone());
+        rekeyed_between(fx, &plain, masking(fx), vec![Adapter::Codex])
+    }
+
+    /// A Codex instruction file under `hiddendir` imported under `before`, and the scan
+    /// with `adapters` under `after`, which moved its graph.
+    fn rekeyed_between(
+        fx: &Fixture,
+        before: &Policy,
+        after: Policy,
+        adapters: Vec<Adapter>,
+    ) -> Rekeyed {
         let sub = fx.repo.join("hiddendir");
         std::fs::create_dir_all(&sub).unwrap();
         let file = sub.join("AGENTS.md");
         std::fs::write(fx.repo.join("AGENTS.md"), "Root rules.\n").unwrap();
         std::fs::write(&file, "Inner rules.\n").unwrap();
-        let codex = |cwd: &Path| fx.req_at(cwd, vec![Adapter::Codex], vec![]);
-        let before = sparkles_memory_import::scan_with_policy(&codex(&sub), &plain);
-        let old_graph = (before.files.iter().find(|f| f.path == file))
-            .unwrap()
-            .graph
-            .clone();
-        let mut patterns = fx.patterns.clone();
-        patterns.push(sparkles_memory_import::redact::Pattern::new("dir", "hiddendir").unwrap());
-        let strict = Policy::from_patterns(patterns);
-        let after = sparkles_memory_import::scan_with_policy(&codex(&sub), &strict);
-        let new_graph = (after.files.iter().find(|f| f.path == file))
-            .unwrap()
-            .graph
-            .clone();
-        assert_ne!(new_graph, old_graph);
-        (listed_of(&before), after, old_graph, new_graph)
+        let codex = fx.req_at(&sub, vec![Adapter::Codex], vec![]);
+        let earlier = sparkles_memory_import::scan_with_policy(&codex, before);
+        let codex_graph = |scan: &Scan| {
+            (scan.files.iter())
+                .find(|f| f.path == file && f.graph.contains("/codex/"))
+                .unwrap()
+                .graph
+                .clone()
+        };
+        let old = codex_graph(&earlier);
+        let paths = if adapters.contains(&Adapter::Generic) {
+            vec![file.clone()]
+        } else {
+            vec![]
+        };
+        let scan =
+            sparkles_memory_import::scan_with_policy(&fx.req_at(&sub, adapters, paths), &after);
+        let new = codex_graph(&scan);
+        assert_ne!(new, old);
+        Rekeyed {
+            listed: listed_of(&earlier),
+            scan,
+            old,
+            new,
+            policy: after,
+            file,
+        }
     }
 
     fn report_of<'a>(reports: &'a [FileReport], graph: &str) -> Option<&'a FileReport> {
         reports.iter().find(|r| r.graph == graph)
+    }
+
+    /// The position of the first call for `graph` on `route`, any route when `None`.
+    fn call_of(calls: &[(&str, Value)], route: Option<&str>, graph: &str) -> Option<usize> {
+        (calls.iter()).position(|(r, a)| route.is_none_or(|x| x == *r) && a["graph"] == graph)
     }
 
     /// When a new redaction pattern moves a Codex instruction file's graph and the new
@@ -1852,31 +2175,27 @@ mod tests {
     fn a_failed_codex_replacement_keeps_the_old_graph() {
         settled(|| {
             let fx = Fixture::new();
-            let (listed, after, old_graph, new_graph) = rekeyed_codex_file(&fx);
-            let (conn, calls) = fake_server(&listed, &[new_graph.as_str()]);
+            let r = rekeyed_codex_file(&fx);
+            let (conn, calls) = fake_server(&r.listed, &[r.new.as_str()]);
             let mut cache = Cache::default();
-            let reports = sync(&conn, &after, &mut cache, &sync_opts()).unwrap();
-            assert_eq!(report_of(&reports, &new_graph).unwrap().status, "failed");
-            assert!(report_of(&reports, &old_graph).is_none(), "{reports:#?}");
+            let reports = sync(&conn, &r.scan, &mut cache, &sync_opts(), &r.policy).unwrap();
+            assert_eq!(report_of(&reports, &r.new).unwrap().status, "failed");
+            assert!(report_of(&reports, &r.old).is_none(), "{reports:#?}");
             assert!(
-                (calls.lock().unwrap().iter()).all(|(_, a)| a["graph"] != old_graph.as_str()),
+                call_of(&calls.lock().unwrap(), None, &r.old).is_none(),
                 "{:#?}",
                 calls.lock().unwrap()
             );
 
-            let (conn, calls) = fake_server(&listed, &[]);
-            let reports = sync(&conn, &after, &mut cache, &sync_opts()).unwrap();
-            assert_eq!(report_of(&reports, &new_graph).unwrap().status, "renamed");
-            let old = report_of(&reports, &old_graph).unwrap();
+            let (conn, calls) = fake_server(&r.listed, &[]);
+            let reports = sync(&conn, &r.scan, &mut cache, &sync_opts(), &r.policy).unwrap();
+            assert_eq!(report_of(&reports, &r.new).unwrap().status, "renamed");
+            let old = report_of(&reports, &r.old).unwrap();
             assert_eq!(old.status, "deleted");
             assert_eq!(old.reason.as_deref(), Some("renamed"));
             let calls = calls.lock().unwrap();
-            let published = (calls.iter())
-                .position(|(r, a)| *r == "facts" && a["graph"] == new_graph.as_str())
-                .unwrap();
-            let retracted = (calls.iter())
-                .position(|(_, a)| a["graph"] == old_graph.as_str())
-                .unwrap();
+            let published = call_of(&calls, Some("facts"), &r.new).unwrap();
+            let retracted = call_of(&calls, None, &r.old).unwrap();
             assert!(published < retracted, "{calls:#?}");
         });
     }
@@ -1889,17 +2208,341 @@ mod tests {
     fn a_codex_rekey_carries_extracted_facts() {
         settled(|| {
             let fx = Fixture::new();
-            let (mut listed, after, old_graph, new_graph) = rekeyed_codex_file(&fx);
-            listed.get_mut(&old_graph).unwrap().digest = "sha256:masked-by-an-older-policy".into();
-            let (conn, calls) = fake_server(&listed, &[]);
+            let mut r = rekeyed_codex_file(&fx);
+            r.listed.get_mut(&r.old).unwrap().digest = "sha256:masked-by-an-older-policy".into();
+            let (conn, calls) = fake_server(&r.listed, &[]);
             let mut cache = Cache::default();
-            let reports = sync(&conn, &after, &mut cache, &sync_opts()).unwrap();
-            assert_eq!(report_of(&reports, &new_graph).unwrap().status, "renamed");
+            let reports = sync(&conn, &r.scan, &mut cache, &sync_opts(), &r.policy).unwrap();
+            assert_eq!(report_of(&reports, &r.new).unwrap().status, "renamed");
             let calls = calls.lock().unwrap();
-            let register = (calls.iter())
-                .find(|(r, a)| *r == "sources" && a["graph"] == new_graph.as_str())
+            let register = &calls[call_of(&calls, Some("sources"), &r.new).unwrap()];
+            assert_eq!(register.1["reanchorFrom"], r.old.as_str(), "{calls:#?}");
+        });
+    }
+
+    /// A pattern that masks a Codex file's directory keeps the directory's name out of
+    /// the replacement graph: the new graph does not name the old one, whose IRI spells
+    /// the name out, with `dcterms:replaces`, and the old graph's extracted facts are
+    /// copied only when none that the copy could take shows the name.
+    #[test]
+    fn a_masking_rekey_keeps_the_masked_name_out_of_the_new_graph() {
+        settled(|| {
+            let fx = Fixture::new();
+            let r = rekeyed_codex_file(&fx);
+            assert!(r.old.contains("hiddendir") && !r.new.contains("hiddendir"));
+            // everything the sync sends for the new graph, except the old source that a
+            // copy reads from
+            let sent_for_new = |calls: &[(&str, Value)]| -> String {
+                (calls.iter())
+                    .filter(|(_, a)| a["graph"] == r.new.as_str())
+                    .map(|(_, a)| {
+                        let mut a = a.clone();
+                        a.as_object_mut().unwrap().remove("reanchorFrom");
+                        a.to_string()
+                    })
+                    .collect()
+            };
+
+            // facts that do not show the name are copied
+            let (conn, calls) = fake_server(&r.listed, &[]);
+            let reports = sync(
+                &conn,
+                &r.scan,
+                &mut Cache::default(),
+                &sync_opts(),
+                &r.policy,
+            )
+            .unwrap();
+            assert_eq!(report_of(&reports, &r.new).unwrap().status, "renamed");
+            assert_eq!(report_of(&reports, &r.old).unwrap().status, "deleted");
+            let calls = calls.lock().unwrap();
+            let sent = sent_for_new(&calls);
+            assert!(!sent.contains("hiddendir"), "{sent}");
+            assert!(!sent.contains(vocab::DCT_REPLACES), "{sent}");
+            let register = &calls[call_of(&calls, Some("sources"), &r.new).unwrap()];
+            assert_eq!(register.1["reanchorFrom"], r.old.as_str());
+
+            // a fact that shows the name, in its subject or its object, is not
+            let uri = |v: &str| json!({ "type": "uri", "value": v });
+            let lit = |v: &str| json!({ "type": "literal", "value": v });
+            for row in [
+                json!({ "r": uri("urn:uuid:1"), "s": uri(&r.old), "p": uri("urn:x:p"),
+                        "o": lit("x"), "quote": lit("Inner rules.") }),
+                json!({ "r": uri("urn:uuid:2"), "s": uri("urn:x:s"), "p": uri("urn:x:p"),
+                        "o": lit("kept in hiddendir"), "quote": lit("Inner rules.") }),
+            ] {
+                let (conn, calls) = fake_server_with(&r.listed, &[], vec![row]);
+                let reports = sync(
+                    &conn,
+                    &r.scan,
+                    &mut Cache::default(),
+                    &sync_opts(),
+                    &r.policy,
+                )
                 .unwrap();
-            assert_eq!(register.1["reanchorFrom"], old_graph.as_str(), "{calls:#?}");
+                let new = report_of(&reports, &r.new).unwrap();
+                assert_eq!(new.status, "renamed");
+                assert!(new.reason.is_some(), "{new:?}");
+                assert_eq!(report_of(&reports, &r.old).unwrap().status, "deleted");
+                let calls = calls.lock().unwrap();
+                let register = &calls[call_of(&calls, Some("sources"), &r.new).unwrap()];
+                assert!(register.1.get("reanchorFrom").is_none(), "{register:?}");
+                let all: String = (calls.iter())
+                    .filter(|(_, a)| a["graph"] == r.new.as_str())
+                    .map(|(_, a)| a.to_string())
+                    .collect();
+                assert!(!all.contains("hiddendir"), "{all}");
+            }
+        });
+    }
+
+    /// A graph IRI shows a masked value in its text, with its percent escapes decoded,
+    /// or with the dots of a path key read as slashes.
+    #[test]
+    fn an_iri_exposes_masked_values_in_every_spelling() {
+        let p = |expr: &str| {
+            Policy::from_patterns(vec![
+                sparkles_memory_import::redact::Pattern::new("x", expr).unwrap(),
+            ])
+        };
+        let g = "https://e.org/m/ana/codex/p/instructions/";
+        assert!(iri_exposes(
+            &p("hiddendir"),
+            &format!("{g}hiddendir.AGENTS.md")
+        ));
+        assert!(iri_exposes(
+            &p("caf\u{e9}"),
+            &format!("{g}caf%C3%A9.AGENTS.md")
+        ));
+        assert!(iri_exposes(
+            &p("hidden/dir"),
+            &format!("{g}hidden.dir.AGENTS.md")
+        ));
+        assert!(!iri_exposes(
+            &p("hiddendir"),
+            &format!("{g}other.AGENTS.md")
+        ));
+        assert_eq!(percent_decoded("a%2Fb%zz%4"), "a/b%zz%4");
+    }
+
+    /// A sync given the same `AGENTS.md` for the generic adapter, before Codex, imports
+    /// the file twice. The replacement of the file's old Codex graph is its new Codex
+    /// graph, so a failure to publish that graph keeps the old one live even when the
+    /// generic graph is published.
+    #[test]
+    fn a_rekey_replacement_lies_in_the_old_graph_s_area() {
+        settled(|| {
+            let fx = Fixture::new();
+            let plain = Policy::from_patterns(fx.patterns.clone());
+            let r = rekeyed_between(
+                &fx,
+                &plain,
+                masking(&fx),
+                vec![Adapter::Generic, Adapter::Codex],
+            );
+            let generic = (r.scan.files.iter())
+                .position(|f| f.path == r.file && f.graph != r.new)
+                .expect("the generic adapter imports the file");
+            let codex = (r.scan.files.iter())
+                .position(|f| f.graph == r.new)
+                .unwrap();
+            assert!(generic < codex, "{:?}", r.scan.files);
+            let generic = r.scan.files[generic].graph.clone();
+            let cache = Cache::default();
+            let cached = CachedFiles::new(&cache);
+            let gone = gone_sources(&r.scan, &r.listed, false, &cached);
+            assert!(gone.contains(&r.old), "{gone:?}");
+            assert_eq!(
+                rekeyed_sources(&r.scan, &r.listed, &gone, &cached),
+                [(r.old.clone(), r.new.clone())].into()
+            );
+
+            let (conn, calls) = fake_server(&r.listed, &[r.new.as_str()]);
+            let reports = sync(
+                &conn,
+                &r.scan,
+                &mut Cache::default(),
+                &sync_opts(),
+                &r.policy,
+            )
+            .unwrap();
+            assert_eq!(report_of(&reports, &generic).unwrap().status, "new");
+            assert_eq!(report_of(&reports, &r.new).unwrap().status, "failed");
+            assert!(report_of(&reports, &r.old).is_none(), "{reports:#?}");
+            assert!(call_of(&calls.lock().unwrap(), None, &r.old).is_none());
+        });
+    }
+
+    /// A Codex graph that a sync published while the root's instruction file could not
+    /// be read, and so before the file's old graph was found, takes over the old graph's
+    /// facts in a later sync before the old graph is retracted, even though the new
+    /// graph is unchanged by then.
+    #[cfg(unix)]
+    #[test]
+    fn a_rekey_published_early_copies_the_facts_before_retiring() {
+        use std::os::unix::fs::PermissionsExt;
+        settled(|| {
+            let fx = Fixture::new();
+            let r = rekeyed_codex_file(&fx);
+            let root = fx.repo.join("AGENTS.md");
+            let mode = |m: u32| {
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+            };
+            mode(0o000);
+            if std::fs::read(&root).is_ok() {
+                // the permission does not bind this user, such as root
+                mode(0o644);
+                return;
+            }
+            let sub = r.file.parent().unwrap();
+            let req = fx.req_at(sub, vec![Adapter::Codex], vec![]);
+            let partial = sparkles_memory_import::scan_with_policy(&req, &r.policy);
+            mode(0o644);
+            assert!(!partial.incomplete_areas.is_empty());
+            let mut cache = Cache::default();
+            let (conn, calls) = fake_server(&r.listed, &[]);
+            let reports = sync(&conn, &partial, &mut cache, &sync_opts(), &r.policy).unwrap();
+            assert_eq!(report_of(&reports, &r.new).unwrap().status, "new");
+            assert!(call_of(&calls.lock().unwrap(), None, &r.old).is_none());
+
+            // the next sync finds the new graph unchanged
+            let f = r.scan.files.iter().find(|f| f.graph == r.new).unwrap();
+            let mut listed = r.listed.clone();
+            listed.insert(
+                r.new.clone(),
+                Listed {
+                    digest: source_digest(f),
+                    file_path: Some(f.rel_path.clone()),
+                    deleted: false,
+                    rendition: Some(format!("{}#rendition", r.new)),
+                },
+            );
+            let (conn, calls) = fake_server(&listed, &[]);
+            let reports = sync(&conn, &r.scan, &mut cache, &sync_opts(), &r.policy).unwrap();
+            assert_eq!(report_of(&reports, &r.new).unwrap().status, "renamed");
+            assert_eq!(report_of(&reports, &r.old).unwrap().status, "deleted");
+            let calls = calls.lock().unwrap();
+            let copied = call_of(&calls, Some("sources"), &r.new).unwrap();
+            assert_eq!(
+                calls[copied].1["reanchorFrom"],
+                r.old.as_str(),
+                "{calls:#?}"
+            );
+            assert!(
+                copied < call_of(&calls, None, &r.old).unwrap(),
+                "{calls:#?}"
+            );
+            assert_eq!(cache.files[&r.file.display().to_string()].graph, r.new);
+        });
+    }
+
+    /// A pattern removed from the policy unmasks a Codex file's path and moves its graph
+    /// from the hashed key back to the plain one. The old graph's stored path is
+    /// redacted, so its hashed key places it, and the cache keeps placing it until it
+    /// is retracted: when the new graph cannot be published, and when the old graph
+    /// cannot be retracted, a later sync still copies its facts and retracts it.
+    #[test]
+    fn an_unmasking_rekey_keeps_the_old_graph_placed_until_it_is_retired() {
+        settled(|| {
+            let fx = Fixture::new();
+            let plain = Policy::from_patterns(fx.patterns.clone());
+            let r = rekeyed_between(&fx, &masking(&fx), plain.clone(), vec![Adapter::Codex]);
+            let key = r.file.display().to_string();
+            assert!(
+                r.listed[&r.old]
+                    .file_path
+                    .as_deref()
+                    .unwrap()
+                    .contains("[redacted:")
+            );
+            let codex = fx.req_at(r.file.parent().unwrap(), vec![Adapter::Codex], vec![]);
+            let synced = fx.synced_at(&codex, &masking(&fx));
+            assert_eq!(synced.files[&key].graph, r.old);
+            // the hashed key places the old graph without the cache
+            let none = Cache::default();
+            let gone = gone_sources(&r.scan, &r.listed, false, &CachedFiles::new(&none));
+            assert_eq!(gone, [r.old.clone()].into());
+
+            for refuse in [r.new.as_str(), r.old.as_str()] {
+                let mut cache = Cache::default();
+                cache.apply_policy(&plain);
+                cache.files = synced.files.clone();
+                let (conn, _) = fake_server(&r.listed, &[refuse]);
+                let reports = sync(&conn, &r.scan, &mut cache, &sync_opts(), &plain).unwrap();
+                assert!(reports.iter().any(|x| x.status == "failed"), "{reports:#?}");
+                // the cache still places the old graph, and vouches for nothing
+                let e = &cache.files[&key];
+                assert_eq!(e.graph, r.old, "refused {refuse}");
+                assert!(e.identity.is_none() && e.policy.is_none());
+                let mut listed = r.listed.clone();
+                listed.get_mut(&r.old).unwrap().file_path = None;
+                let cached = CachedFiles::new(&cache);
+                assert!(gone_sources(&r.scan, &listed, false, &cached).contains(&r.old));
+
+                let (conn, calls) = fake_server(&r.listed, &[]);
+                let reports = sync(&conn, &r.scan, &mut cache, &sync_opts(), &plain).unwrap();
+                assert_eq!(report_of(&reports, &r.old).unwrap().status, "deleted");
+                let calls = calls.lock().unwrap();
+                let register = &calls[call_of(&calls, Some("sources"), &r.new).unwrap()];
+                assert_eq!(register.1["reanchorFrom"], r.old.as_str(), "{calls:#?}");
+                assert_eq!(cache.files[&key].graph, r.new);
+            }
+        });
+    }
+
+    /// A source imported before renditions has none, so the server could not copy its
+    /// facts: its replacement registers without `reanchorFrom` and is still published
+    /// before the old graph is retracted.
+    #[test]
+    fn a_legacy_source_is_replaced_without_reanchoring() {
+        settled(|| {
+            let fx = Fixture::new();
+            let mut r = rekeyed_codex_file(&fx);
+            r.listed.get_mut(&r.old).unwrap().rendition = None;
+            let (conn, calls) = fake_server(&r.listed, &[]);
+            let reports = sync(
+                &conn,
+                &r.scan,
+                &mut Cache::default(),
+                &sync_opts(),
+                &r.policy,
+            )
+            .unwrap();
+            assert_eq!(report_of(&reports, &r.new).unwrap().status, "renamed");
+            assert_eq!(report_of(&reports, &r.old).unwrap().status, "deleted");
+            let calls = calls.lock().unwrap();
+            let register = &calls[call_of(&calls, Some("sources"), &r.new).unwrap()];
+            assert!(register.1.get("reanchorFrom").is_none(), "{register:?}");
+            let published = call_of(&calls, Some("facts"), &r.new).unwrap();
+            assert!(
+                published < call_of(&calls, None, &r.old).unwrap(),
+                "{calls:#?}"
+            );
+        });
+    }
+
+    /// The index of the cache's files is built only for a source that neither its
+    /// stored path nor its key places in an area listed in part.
+    #[test]
+    fn the_cache_index_is_built_only_when_a_source_needs_it() {
+        settled(|| {
+            let fx = Fixture::new();
+            let mut r = rekeyed_codex_file(&fx);
+            let codex = fx.req_at(r.file.parent().unwrap(), vec![Adapter::Codex], vec![]);
+            let cache = fx.synced_at(&codex, &Policy::from_patterns(fx.patterns.clone()));
+            let cached = CachedFiles::new(&cache);
+            let gone = gone_sources(&r.scan, &r.listed, false, &cached);
+            assert_eq!(gone, [r.old.clone()].into());
+            assert_eq!(rekeyed_sources(&r.scan, &r.listed, &gone, &cached).len(), 1);
+            assert!(rekeyed_sources(&r.scan, &r.listed, &BTreeSet::new(), &cached).is_empty());
+            assert!(
+                cached.index.get().is_none(),
+                "the stored paths place every source"
+            );
+            // a source without a stored path needs the cache
+            r.listed.get_mut(&r.old).unwrap().file_path = None;
+            assert_eq!(gone_sources(&r.scan, &r.listed, false, &cached), gone);
+            assert!(cached.index.get().is_some());
         });
     }
 
@@ -1933,19 +2576,30 @@ mod tests {
             let after = sparkles_memory_import::scan_with_policy(&codex(&sub), &strict);
             assert!(after.files.iter().all(|f| f.graph != graph));
             // this checkout's own source is retracted once its new graph is published
-            let gone = gone_sources(&after, &listed, false, &cache);
+            let gone = gone_sources(&after, &listed, false, &CachedFiles::new(&cache));
             assert_eq!(gone, [graph.clone()].into());
-            assert_eq!(rekeyed_sources(&after, &listed, &gone, &cache).len(), 1);
+            assert_eq!(
+                rekeyed_sources(&after, &listed, &gone, &CachedFiles::new(&cache)).len(),
+                1
+            );
 
             // another checkout's file published last
             listed.get_mut(&graph).unwrap().file_path = Some("zq/v/AGENTS.md".into());
-            let gone = gone_sources(&after, &listed, false, &cache);
+            let gone = gone_sources(&after, &listed, false, &CachedFiles::new(&cache));
             assert!(gone.is_empty(), "{gone:?}");
-            assert!(rekeyed_sources(&after, &listed, &[graph.clone()].into(), &cache).is_empty());
+            assert!(
+                rekeyed_sources(
+                    &after,
+                    &listed,
+                    &[graph.clone()].into(),
+                    &CachedFiles::new(&cache)
+                )
+                .is_empty()
+            );
             // without a stored path, the cache places the source
             listed.get_mut(&graph).unwrap().file_path = None;
             assert_eq!(
-                gone_sources(&after, &listed, false, &cache),
+                gone_sources(&after, &listed, false, &CachedFiles::new(&cache)),
                 [graph.clone()].into()
             );
         });
@@ -1992,7 +2646,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         settled(|| {
             let fx = Fixture::new();
-            let (listed, _, old_graph, _) = rekeyed_codex_file(&fx);
+            let Rekeyed {
+                listed,
+                old: old_graph,
+                ..
+            } = rekeyed_codex_file(&fx);
             let sub = fx.repo.join("hiddendir");
             let file = sub.join("AGENTS.md");
             let mode = |m: u32| {
@@ -2019,7 +2677,15 @@ mod tests {
             let synced = sparkles_memory_import::scan_with_policy(&req, &strict);
             mode(0o644);
             assert!(!scan.lists(&old_graph));
-            assert!(gone_sources(&synced, &listed, false, &Cache::default()).is_empty());
+            assert!(
+                gone_sources(
+                    &synced,
+                    &listed,
+                    false,
+                    &CachedFiles::new(&Cache::default())
+                )
+                .is_empty()
+            );
             let (files, missing) =
                 super::super::ops::status_files(&scan, None, &listed, |g| Some(g.to_string()));
             assert!(
@@ -2077,7 +2743,10 @@ mod tests {
                 "{:?}",
                 scan.incomplete_areas
             );
-            assert!(!gone_sources(&scan, &listed, false, &Cache::default()).contains(&y_graph));
+            assert!(
+                !gone_sources(&scan, &listed, false, &CachedFiles::new(&Cache::default()))
+                    .contains(&y_graph)
+            );
             assert!(scan.absence_uncertain(&y_graph, Some("docs/y.md")));
         });
     }
@@ -2119,7 +2788,7 @@ mod tests {
                 let scan = sparkles_memory_import::scan_with_policy(&fx.req(), &policy);
                 assert_eq!(scan.files.len(), files, "{}", p.display());
                 assert!(!scan.incomplete_areas.is_empty(), "{}", p.display());
-                assert!(gone_sources(&scan, &listed, false, &cache).is_empty());
+                assert!(gone_sources(&scan, &listed, false, &CachedFiles::new(&cache)).is_empty());
                 assert!(!fx.probe(&policy, &cache), "{}", p.display());
                 assert!(!fx.full(&policy, &cache), "{}", p.display());
                 mode(p, if m == 0o000 && p == &a { 0o644 } else { 0o755 });
@@ -2128,7 +2797,10 @@ mod tests {
             std::fs::remove_file(&a).unwrap();
             let scan = sparkles_memory_import::scan_with_policy(&fx.req(), &policy);
             assert!(scan.incomplete_areas.is_empty());
-            assert_eq!(gone_sources(&scan, &listed, false, &cache).len(), 1);
+            assert_eq!(
+                gone_sources(&scan, &listed, false, &CachedFiles::new(&cache)).len(),
+                1
+            );
         });
     }
 
