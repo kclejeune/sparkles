@@ -16,6 +16,12 @@ import Code from "../components/ui/code/Code.astro";
 import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
 import { config } from "virtual:nimbus/config";
 import { withBase } from "@cloudflare/nimbus-docs/runtime";
+import {
+  barWidthPercent,
+  peerBadge,
+  type ChartScale,
+  type MetricDirection,
+} from "../lib/benchmark-charts";
 
 export const prerender = true;
 
@@ -62,8 +68,11 @@ for row in rows:
 interface HomepageResult {
   readonly label: string;
   readonly direction: string;
+  readonly metricDirection: MetricDirection;
   readonly headline: string;
   readonly report: string;
+  readonly scale?: ChartScale;
+  readonly includeSecondPeer?: boolean;
   readonly bars: readonly {
     readonly engine: string;
     readonly value: number;
@@ -77,6 +86,7 @@ const results: readonly HomepageResult[] = [
   {
     label: "Bulk load · 10.5M triples",
     direction: "Lower is better",
+    metricDirection: "lower",
     headline: "3.67 s",
     report: "/benchmarks/#loading-and-durable-writes",
     bars: [
@@ -89,8 +99,10 @@ const results: readonly HomepageResult[] = [
   {
     label: "WatDiv geomean · 20 templates",
     direction: "Lower is better",
+    metricDirection: "lower",
     headline: "4.63 ms",
     report: "/benchmarks/#sparql-queries",
+    includeSecondPeer: true,
     bars: [
       { engine: "Sparkles", value: 4.63, display: "4.63 ms", highlight: true },
       { engine: "Fluree", value: 6.97, display: "6.97 ms" },
@@ -101,6 +113,7 @@ const results: readonly HomepageResult[] = [
   {
     label: "Star-join throughput · 16 clients, 10.5M",
     direction: "Higher is better",
+    metricDirection: "higher",
     headline: "239 q/s",
     report: "/benchmarks/synthetic/#synthetic-suite",
     bars: [
@@ -114,6 +127,7 @@ const results: readonly HomepageResult[] = [
   {
     label: "English DBpedia load · 1.24B triples",
     direction: "Lower is better",
+    metricDirection: "lower",
     headline: "480 s",
     report: "/benchmarks/#loading-and-durable-writes",
     bars: [
@@ -125,8 +139,10 @@ const results: readonly HomepageResult[] = [
   {
     label: "OWL 2 EL · 981k-class ORE (8T)",
     direction: "Lower is better · ore_ont_868",
+    metricDirection: "lower",
     headline: "0.60 s",
     report: "/benchmarks/el-classification/",
+    includeSecondPeer: true,
     bars: [
       { engine: "Sparkles", value: 0.6, display: "0.60 s", highlight: true },
       { engine: "ELK 0.6.0", value: 5.53, display: "5.53 s" },
@@ -135,16 +151,20 @@ const results: readonly HomepageResult[] = [
     note: "GO in 77 ms & ChEBI lite in 393 ms vs ELK 0.6.0 · identical taxonomies across 298 ORE EL files",
   },
   {
-    label: "OWL 2 DL · ORE Horn vs Konclude",
-    direction: "Higher is better · 47-file geomean",
-    headline: "11.9×",
+    label: "OWL 2 DL · ORE Horn vs Konclude & HermiT",
+    direction: "Lower is better · log scale · 44-file geomean",
+    metricDirection: "lower",
+    headline: "9.48 ms",
     report: "/benchmarks/el-classification/",
+    scale: "log",
+    includeSecondPeer: true,
     bars: [
-      { engine: "Sparkles 4T", value: 11.9, display: "11.9×", highlight: true },
-      { engine: "Sparkles 1T", value: 11.5, display: "11.5×", highlight: true },
-      { engine: "Konclude", value: 1.0, display: "1.0×" },
+      { engine: "Sparkles 4T", value: 9.48, display: "9.48 ms", highlight: true },
+      { engine: "Sparkles 1T", value: 9.61, display: "9.61 ms", highlight: true },
+      { engine: "Konclude 4T", value: 116.6, display: "116.6 ms" },
+      { engine: "HermiT 1.4.5", value: 390.6, display: "390.6 ms" },
     ],
-    note: "Faster on all 47 files · Phase 8 ORE DL: 249/249 Konclude & 236/236 HermiT exact · up to 39× incremental",
+    note: "All 47 files vs Konclude: 11.5×–12.0× · Phase 8 ORE DL: 249/249 Konclude & 236/236 HermiT exact · up to 39× incremental",
   },
 ];
 
@@ -284,26 +304,44 @@ const surfaces = [
           </div>
           <div class="mt-8 grid gap-4 sm:grid-cols-2">
             {results.map((r) => {
-              const max = Math.max(...r.bars.map((b) => b.value));
+              const values = r.bars.map((b) => b.value);
+              const scale = r.scale ?? "linear";
+              const badge = peerBadge(
+                r.bars.map((b) => ({
+                  label: b.engine,
+                  value: b.value,
+                  display: b.display,
+                  ...(b.highlight ? { highlight: true } : {}),
+                })),
+                r.metricDirection,
+                { includeSecond: r.includeSecondPeer },
+              );
               return (
                 <a
                   href={href(r.report)}
                   class="group flex flex-col rounded-xl border border-border bg-card p-6 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
                 >
-                  <div class="flex items-baseline justify-between gap-3">
-                    <div>
+                  <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+                    <div class="min-w-[10rem] flex-1">
                       <h3 class="text-sm font-semibold text-foreground">{r.label}</h3>
                       <p class="mt-0.5 text-xs text-muted-foreground">{r.direction}</p>
                     </div>
-                    <span class="font-mono text-2xl font-semibold tracking-tight text-foreground tabular-nums">
-                      {r.headline}
-                    </span>
+                    <div class="flex shrink-0 flex-col items-end gap-1">
+                      <span class="font-mono text-2xl font-semibold tracking-tight text-foreground tabular-nums leading-none">
+                        {r.headline}
+                      </span>
+                      {badge && (
+                        <span class="sp-badge-brand inline-flex items-center rounded-full px-2 py-0.5 font-mono text-[0.6875rem] font-medium leading-4 whitespace-nowrap">
+                          {badge}
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <ul class="mt-5 space-y-2.5" aria-label={r.label}>
                     {r.bars.map((b) => {
-                      const pct = Math.max(3, Math.round((b.value / max) * 100));
+                      const pct = barWidthPercent(b.value, values, scale);
                       return (
-                        <li class="grid grid-cols-[5.75rem_1fr_4.5rem] items-center gap-3 text-xs">
+                        <li class="grid grid-cols-[6.25rem_1fr_4.75rem] items-center gap-3 text-xs">
                           <span class:list={["truncate", b.highlight ? "font-semibold text-foreground" : "text-muted-foreground"]}>
                             {b.engine}
                           </span>
@@ -500,6 +538,11 @@ const surfaces = [
   }
   .sp-link:hover {
     color: var(--nb-brand);
+  }
+  .sp-badge-brand {
+    background: var(--nb-brand-wash);
+    color: var(--nb-brand);
+    border: 1px solid color-mix(in oklch, var(--nb-brand) 22%, transparent);
   }
   /* The status partial renders as MDX, so its links are styled from here. */
   .sp-status :global(a) {

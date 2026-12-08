@@ -13,6 +13,8 @@ import {
   parseRangeMidpoint,
   parseSizeMiB,
   parseTimeMs,
+  peerBadge,
+  shortPeerName,
   speedupRatio,
 } from "../src/lib/benchmark-charts.ts";
 import { DOC_PAGES, routeOf } from "../src/lib/docs-manifest.ts";
@@ -169,6 +171,63 @@ describe("benchmark-charts extraction", () => {
     assert.ok(keptRestart.bars.find((b) => b.label === "SNOMED reload (370k)")!.value < keptRestart.bars.find((b) => b.label === "SNOMED cold classify")!.value);
   });
 
+  test("every multi-engine comparison chart cites its actual next-best performing peer in its badge", () => {
+    const NAMED_PEER_ENGINE_RE =
+      /\b(QLever|Fluree|Fuseki|TDB2|TIM|Oxigraph|pyoxigraph|rdflib|N3\.js|Comunica|GraphDB|Virtuoso|Blazegraph|Nemo|ELK|Konclude|Whelk|HermiT|ROBOT)\b/i;
+
+    let checkedMultiEngineCharts = 0;
+
+    for (const pageId of BENCHMARK_CHART_PAGE_IDS) {
+      const section = getBenchmarkCharts(pageId)!;
+      const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
+
+      for (const chart of charts) {
+        const highlighted = chart.bars.filter((b) => b.highlight && b.value > 0);
+        const namedPeers = chart.bars.filter(
+          (b) => !b.highlight && b.value > 0 && NAMED_PEER_ENGINE_RE.test(b.label),
+        );
+        if (highlighted.length === 0 || namedPeers.length === 0) continue;
+
+        checkedMultiEngineCharts += 1;
+        assert.ok(chart.badge && chart.badge.length > 0, `${pageId}/${chart.id} must have a badge`);
+
+        // Sort named peers best-first and deduplicate by canonical peer engine name.
+        const sortedPeers = [...namedPeers].sort((a, b) =>
+          chart.direction === "lower" ? a.value - b.value : b.value - a.value,
+        );
+        const distinctPeerNames: string[] = [];
+        const seen = new Set<string>();
+        for (const peer of sortedPeers) {
+          const name = shortPeerName(peer.label);
+          const key = name.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          distinctPeerNames.push(name);
+        }
+
+        const nextBestPeer = distinctPeerNames[0]!;
+        const segments = chart.badge.split("·").map((s) => s.trim());
+        assert.ok(
+          segments[0]!.toLowerCase().includes(nextBestPeer.toLowerCase()),
+          `${pageId}/${chart.id} badge "${chart.badge}" must lead with actual next-best peer "${nextBestPeer}" (ordered peers: ${distinctPeerNames.join(", ")})`,
+        );
+
+        if (segments.length >= 2 && distinctPeerNames.length >= 2) {
+          const secondBestPeer = distinctPeerNames[1]!;
+          assert.ok(
+            segments[1]!.toLowerCase().includes(secondBestPeer.toLowerCase()),
+            `${pageId}/${chart.id} badge "${chart.badge}" second segment must cite second-best distinct peer "${secondBestPeer}"`,
+          );
+        }
+      }
+    }
+
+    assert.ok(
+      checkedMultiEngineCharts >= 80,
+      `expected broad multi-engine badge coverage, checked ${checkedMultiEngineCharts}`,
+    );
+  });
+
   test("returns undefined for non-benchmark pages", () => {
     assert.equal(getBenchmarkCharts("features"), undefined);
     assert.equal(getBenchmarkCharts("benchmarks/methodology"), undefined);
@@ -201,5 +260,59 @@ describe("benchmark-charts parsing and scaling helpers", () => {
     const logMax = barWidthPercent(31619, [3.5, 31619], "log");
     assert.equal(logMax, 100);
     assert.ok(logMin >= 8 && logMin <= 30, `log bar for smallest value should stay legible: ${logMin}`);
+  });
+
+  test("shortPeerName and peerBadge pick the true next-best and second-best distinct peers", () => {
+    assert.equal(shortPeerName("ELK 0.6.0"), "ELK");
+    assert.equal(shortPeerName("Konclude (4T)"), "Konclude");
+    assert.equal(shortPeerName("Konclude 4T"), "Konclude");
+    assert.equal(shortPeerName("HermiT 1.4.5 (1T)"), "HermiT");
+    assert.equal(shortPeerName("Nemo 0.10.1"), "Nemo");
+    assert.equal(shortPeerName("Fuseki (Lucene)"), "Fuseki");
+    assert.equal(shortPeerName("robot reason"), "ROBOT");
+
+    const watdivBars = [
+      { label: "Sparkles", value: 4.63, display: "4.63 ms", highlight: true },
+      { label: "QLever", value: 17.9, display: "17.9 ms" },
+      { label: "Fluree", value: 6.97, display: "6.97 ms" },
+      { label: "Fuseki", value: 13.6, display: "13.6 ms" },
+    ];
+    assert.equal(peerBadge(watdivBars, "lower"), "1.5× vs Fluree");
+    assert.equal(peerBadge(watdivBars, "lower", { includeSecond: true }), "1.5× Fluree · 2.9× Fuseki");
+
+    // Deduplicates multi-thread peer variants and uses the faster peer bar (Konclude 1T < 4T).
+    const hornBars = [
+      { label: "Sparkles (4T)", value: 72.3, display: "72.3 ms", highlight: true },
+      { label: "Sparkles (1T)", value: 101, display: "101 ms", highlight: true },
+      { label: "Konclude (4T)", value: 2125, display: "2,125 ms" },
+      { label: "Konclude (1T)", value: 1319, display: "1,319 ms" },
+      { label: "HermiT (1T)", value: 3576.5, display: "3,577 ms" },
+    ];
+    assert.equal(peerBadge(hornBars, "lower"), "18.2× vs Konclude");
+    assert.equal(peerBadge(hornBars, "lower", { includeSecond: true }), "18.2× Konclude · 49.5× HermiT");
+
+    // Higher-is-better and tradeoff cases where a peer beats Sparkles.
+    const tradeoffLower = [
+      { label: "QLever", value: 939, display: "939 MiB" },
+      { label: "Sparkles", value: 1339, display: "1,339 MiB", highlight: true },
+      { label: "Oxigraph", value: 2074, display: "2,074 MiB" },
+    ];
+    assert.equal(peerBadge(tradeoffLower, "lower"), "1.4× above QLever");
+
+    const tradeoffHigher = [
+      { label: "Oxigraph", value: 1276.9, display: "1,277 w/s" },
+      { label: "Sparkles", value: 252, display: "252 w/s", highlight: true },
+      { label: "Fluree", value: 249.2, display: "249.2 w/s" },
+    ];
+    assert.equal(peerBadge(tradeoffHigher, "higher"), "5.1× below Oxigraph");
+
+    // Small winning margin stays informative instead of rounding down to 1.0×.
+    const smallMargin = [
+      { label: "Sparkles", value: 780, display: "780 MiB", highlight: true },
+      { label: "QLever", value: 795, display: "795 MiB" },
+      { label: "Oxigraph", value: 2074, display: "2,074 MiB" },
+    ];
+    assert.equal(peerBadge(smallMargin, "lower"), "1.02× vs QLever");
+    assert.equal(peerBadge(smallMargin, "lower", { includeSecond: true }), "1.02× QLever · 2.7× Oxigraph");
   });
 });
