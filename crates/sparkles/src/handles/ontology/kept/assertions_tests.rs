@@ -3,13 +3,15 @@ use crate::access::{GraphAccess, GraphRule, Graphs};
 use crate::branch::BranchOptions;
 use crate::handles::ontology::classify::{
     self, ASSERTION_DIFF_HITS, ASSERTION_SCAN_HITS, BEFORE_ADMIT, ClassifyRequest,
-    REFUSE_ADMISSION, RETAINED_PATCH_LOOP_RESIZES,
+    REFUSE_ADMISSION, RETAINED_PATCH_LOOP_RESIZES, RETYPED_REMAP_CANCEL,
+    RETYPED_REMAP_CANCEL_AFTER, RETYPED_REMAP_OFF, RETYPED_REMAPS,
 };
 use crate::handles::ontology::dl_query::{DlAnswers, DlQueryRequest, DlReasoning};
 use crate::store::Store;
 use crate::{Dataset, DatasetOptions};
 use sparkles_core::sparql::pool::QueryPool;
 use sparkles_owl::classify::{Consistency, Taxonomy};
+use sparkles_owl::read::Mode;
 use sparkles_owl::{Class, ClassExpression, Individual};
 use sparkles_reasoner::inputs::{GraphRef, ImportMode};
 use std::collections::BTreeSet;
@@ -2736,4 +2738,775 @@ fn durable_classify_job_preserves_item_589_with_incremental_horn_individuals() {
         fresh.classification.complete
     );
     assert_eq!(published.excluded.as_ref(), fresh.excluded.as_ref());
+}
+
+/// The kept and fresh answers of an instance query for each of `classes`, which a
+/// classification with assertions realizes from the same axioms. The query reads the
+/// slot of `el_only`, and the kept answer must come from that slot's kept realization.
+fn assert_realization_parity(
+    ds: &Dataset,
+    r: &OntologyRequest,
+    el_only: bool,
+    classes: &[&str],
+    step: &str,
+) {
+    let answer = |q: &DlQueryRequest, o: &QueryOptions| {
+        ds.ontology()
+            .dl_query(r, q, o)
+            .map(|a| {
+                let mut names: Vec<String> = a
+                    .instances
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|i| format!("{i:?}"))
+                    .collect();
+                names.sort();
+                (a.incremental, (a.consistent, a.satisfiable, names))
+            })
+            .map_err(|e| e.to_string())
+    };
+    for c in classes {
+        let mut q = DlQueryRequest::new(ClassExpression::Class(Class::new(*c)));
+        q.answers = DlAnswers {
+            instances: true,
+            ..DlAnswers::none()
+        };
+        q.threads = 1;
+        q.el_only = el_only;
+        let (incremental, kept) = answer(&q, &opts()).unwrap();
+        let (_, fresh) = answer(
+            &q,
+            &QueryOptions {
+                no_cache: true,
+                ..opts()
+            },
+        )
+        .unwrap();
+        assert!(
+            incremental,
+            "{step}: instances of <{c}> must come from the kept realization of el_only={el_only}"
+        );
+        assert_eq!(kept, fresh, "{step}: instances of <{c}> differ");
+    }
+}
+
+/// The counts of the three assertion paths this thread has taken: the log diff, the
+/// full scan and the remap of retyped triples.
+fn paths() -> (usize, usize, usize) {
+    (
+        ASSERTION_DIFF_HITS.with(|c| c.get()),
+        ASSERTION_SCAN_HITS.with(|c| c.get()),
+        RETYPED_REMAPS.with(|c| c.get()),
+    )
+}
+
+/// What one edit should make the kept assertion diff do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    /// patch in place, remapping the triples of the retyped IRIs
+    Remap,
+    /// patch in place, with or without a remap: lenient mode can infer the kind a
+    /// removed declaration gave, which leaves the typing as it was
+    Diff,
+    /// take the full scan
+    Scan,
+    /// take either path, the test checking parity alone
+    Any,
+}
+
+const DECLARATION_BASE: &str = "
+    :A a owl:Class . :B a owl:Class . :C a owl:Class .
+    :r a owl:ObjectProperty .
+    :A owl:disjointWith :B .
+    :C rdfs:subClassOf :A .
+    :i1 a :A . :i2 a :C .
+    :k :q :i1 .
+    :i1 :q :i2 .
+    :u1 a :U .
+    :j :r :i2 .
+";
+
+const DECLARATION_CLASSES: &[&str] = &[
+    "http://ex.org/A",
+    "http://ex.org/B",
+    "http://ex.org/C",
+    "http://ex.org/U",
+    "http://ex.org/M",
+    "http://www.w3.org/2002/07/owl#Thing",
+];
+
+/// Applies `update`, classifies through the kept state and checks every answer against
+/// a fresh classification, and the path the diff took against `expect`.
+fn declaration_step(
+    ds: &Dataset,
+    r: &OntologyRequest,
+    el_only: bool,
+    update: &str,
+    expect: Expect,
+    step: &str,
+) -> classify::Classified {
+    ds.update(&format!("{P} {update}")).unwrap();
+    let (diffs, scans, remaps) = paths();
+    let kept = assert_parity_with_fresh(ds, r, el_only, step);
+    let (diffs_after, scans_after, remaps_after) = paths();
+    assert!(
+        kept.retained,
+        "{step}: the kept classification must be retained"
+    );
+    // the fresh run of the parity check does not prepare kept assertions, so every
+    // count here is the kept run's
+    match expect {
+        Expect::Remap => {
+            assert_eq!(
+                (
+                    diffs_after - diffs,
+                    scans_after - scans,
+                    remaps_after - remaps
+                ),
+                (1, 0, 1),
+                "{step}: the declaration edit must patch its retyped triples in place"
+            );
+        }
+        Expect::Diff => {
+            assert_eq!(
+                (diffs_after - diffs, scans_after - scans),
+                (1, 0),
+                "{step}: the edit must patch the kept assertions in place"
+            );
+        }
+        Expect::Scan => {
+            assert_eq!(
+                (
+                    diffs_after - diffs,
+                    scans_after - scans,
+                    remaps_after - remaps
+                ),
+                (0, 1, 0),
+                "{step}: the edit must take the full scan"
+            );
+        }
+        Expect::Any => {}
+    }
+    assert_realization_parity(ds, r, el_only, DECLARATION_CLASSES, step);
+    kept
+}
+
+/// Declaration edits that retype IRIs used by unchanged assertions patch the kept
+/// assertions in place (roadmap item R4 B3-2). Forward edits, undo, mixed commits,
+/// structural edits and annotation-property declarations all answer as a fresh
+/// classification does, in lenient and strict mode, and the edits a patch cannot
+/// describe take the full scan.
+#[test]
+fn declaration_edits_remap_retyped_assertions_and_match_fresh() {
+    use Expect::{Any, Diff, Remap, Scan};
+    for mode in [Mode::Lenient, Mode::Strict] {
+        for el_only in [false, true] {
+            let (_dir, ds) = persistent(DECLARATION_BASE);
+            let r = OntologyRequest { mode, ..req() };
+            let lenient = mode == Mode::Lenient;
+            let step = |update: &str, expect: Expect, name: &str| {
+                let name = format!("{mode:?}/{name}");
+                declaration_step(&ds, &r, el_only, update, expect, &name)
+            };
+            let first = assert_parity_with_fresh(&ds, &r, el_only, "initial");
+            assert!(first.retained);
+
+            // a class declared without instances retypes nothing that is held
+            step(
+                "INSERT DATA { :N a owl:Class . }",
+                Remap,
+                "declare-unused-class",
+            );
+            step(
+                "DELETE DATA { :N a owl:Class . }",
+                Remap,
+                "undeclare-unused-class",
+            );
+
+            // punning an individual as a class makes lenient mode read its untyped
+            // property triples as annotations, which leave the logical axioms
+            let punned = step("INSERT DATA { :k a owl:Class . }", Remap, "pun-subject");
+            let unpunned = step("DELETE DATA { :k a owl:Class . }", Remap, "unpun-subject");
+            assert_eq!(
+                punned.classification.consistent,
+                unpunned.classification.consistent
+            );
+
+            // declaring the class of an assertion: lenient mode mapped it already, strict
+            // mode moves it out of the unmapped triples, which a patch cannot keep
+            step(
+                "INSERT DATA { :U a owl:Class . }",
+                if lenient { Remap } else { Scan },
+                "declare-used-class",
+            );
+            // declaring an untyped predicate as the object property lenient mode read it
+            // as, which strict mode left unmapped
+            step(
+                "INSERT DATA { :q a owl:ObjectProperty . }",
+                if lenient { Remap } else { Scan },
+                "declare-used-property",
+            );
+
+            // a declaration and assertions of the new class in one commit: the remap
+            // skips the triples the log added, which the diff mapped already
+            let clash = step(
+                "INSERT DATA { :M a owl:Class . :i3 a :M , :A , :B . }",
+                Remap,
+                "declare-with-assertions",
+            );
+            assert!(!clash.classification.consistent);
+            let recovered = step(
+                "DELETE DATA { :M a owl:Class . :i3 a :M , :A , :B . }",
+                Remap,
+                "undeclare-with-assertions",
+            );
+            assert!(recovered.classification.consistent);
+
+            // removing a declaration that assertions use: lenient mode still maps them,
+            // strict mode moves them into the unmapped triples
+            step(
+                "DELETE DATA { :A a owl:Class . }",
+                if lenient { Diff } else { Scan },
+                "undeclare-used-class",
+            );
+            step(
+                "INSERT DATA { :A a owl:Class . }",
+                if lenient { Diff } else { Scan },
+                "redeclare-used-class",
+            );
+
+            // an annotation property declaration changes which triples are terminology
+            step(
+                "INSERT DATA { :q2 a owl:AnnotationProperty . :i1 :q2 :i2 . }",
+                Scan,
+                "declare-annotation-property",
+            );
+            step(
+                "DELETE DATA { :q2 a owl:AnnotationProperty . :i1 :q2 :i2 . }",
+                Scan,
+                "undeclare-annotation-property",
+            );
+
+            // a structural edit with a declaration patches the assertions and leaves the
+            // terminology to the classifier's own diff
+            step(
+                "INSERT DATA { :D a owl:Class ; owl:equivalentClass
+                    [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :C ] . }",
+                Any,
+                "declare-defined-class",
+            );
+            // a class assertion of a class expression adds a class node, which the
+            // assertion stream filters
+            step(
+                "INSERT DATA { :j2 a [ a owl:Restriction ; owl:onProperty :r ;
+                    owl:someValuesFrom :C ] . }",
+                Scan,
+                "class-expression-assertion",
+            );
+            step(
+                "DELETE WHERE { :j2 a ?x . ?x ?p ?o . }",
+                Any,
+                "class-expression-assertion-removed",
+            );
+
+            // retyping an IRI between kinds in one commit, then back
+            step(
+                "DELETE DATA { :U a owl:Class . } ; INSERT DATA { :U a owl:NamedIndividual . }",
+                if lenient { Remap } else { Scan },
+                "retype-class-as-individual",
+            );
+            step(
+                "DELETE DATA { :U a owl:NamedIndividual . } ; INSERT DATA { :U a owl:Class . }",
+                if lenient { Remap } else { Scan },
+                "retype-individual-as-class",
+            );
+        }
+    }
+}
+
+/// A sequence of declaration and assertion edits applied forward and then undone in
+/// reverse keeps every step equal to a fresh classification, and ends where it began.
+#[test]
+fn declaration_edit_sequence_forward_and_undo_matches_fresh() {
+    let edits = [
+        ":N1 a owl:Class .",
+        ":k a owl:Class .",
+        ":i4 a :N1 , :C .",
+        ":q a owl:ObjectProperty .",
+        ":N1 rdfs:subClassOf :B .",
+        ":N2 a owl:Class . :i4 a :N2 .",
+        ":r2 a owl:ObjectProperty . :i1 :r2 :i4 .",
+        ":k a owl:NamedIndividual .",
+    ];
+    for el_only in [false, true] {
+        let (_dir, ds) = persistent(DECLARATION_BASE);
+        let r = req();
+        let first = assert_parity_with_fresh(&ds, &r, el_only, "initial");
+        // the paths of the kept classifications alone, since an instance query can
+        // prepare the assertions of another slot
+        let (mut scans, mut remaps) = (0, 0);
+        let mut classify_step = |update: String, name: String| {
+            ds.update(&format!("{P} {update}")).unwrap();
+            let (_, s, m) = paths();
+            assert_parity_with_fresh(&ds, &r, el_only, &name);
+            let (_, s_after, m_after) = paths();
+            scans += s_after - s;
+            remaps += m_after - m;
+            assert_realization_parity(&ds, &r, el_only, DECLARATION_CLASSES, &name);
+        };
+        for (i, edit) in edits.iter().enumerate() {
+            classify_step(format!("INSERT DATA {{ {edit} }}"), format!("forward {i}"));
+        }
+        for (i, edit) in edits.iter().enumerate().rev() {
+            classify_step(format!("DELETE DATA {{ {edit} }}"), format!("undo {i}"));
+        }
+        assert_eq!(scans, 0, "no step of the sequence needs a full scan");
+        assert!(remaps > 0, "the declaration edits remap in place");
+        let last = assert_parity_with_fresh(&ds, &r, el_only, "end");
+        assert_eq!(
+            last.publication.content_fingerprint,
+            first.publication.content_fingerprint
+        );
+    }
+}
+
+/// A declaration edit that retypes more IRIs than the remap takes falls back to the
+/// full scan and still answers as a fresh classification does.
+#[test]
+fn wide_declaration_edit_falls_back_to_full_scan() {
+    let (_dir, ds) = persistent(DECLARATION_BASE);
+    let r = req();
+    assert_parity_with_fresh(&ds, &r, false, "initial");
+    let mut wide = String::from("INSERT DATA {");
+    for i in 0..1100 {
+        wide.push_str(&format!(" :W{i} a owl:Class ."));
+    }
+    wide.push_str(" :i1 a :W0 . }");
+    declaration_step(&ds, &r, false, &wide, Expect::Scan, "wide-declaration");
+    declaration_step(
+        &ds,
+        &r,
+        false,
+        "INSERT DATA { :W2000 a owl:Class . }",
+        Expect::Remap,
+        "narrow-after-wide",
+    );
+}
+
+/// A remap that stops part way, by a cancellation or an expired deadline, leaves the
+/// kept classification as it was, and the next run patches the same edit in place.
+#[test]
+fn cancelled_remap_preserves_the_kept_classification() {
+    let (_dir, ds) = persistent(DECLARATION_BASE);
+    let r = req();
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let first = assert_parity_with_fresh(&ds, &r, false, "initial");
+    ds.update(&format!("{P} INSERT DATA {{ :k a owl:Class . }}"))
+        .unwrap();
+
+    RETYPED_REMAP_CANCEL.with(|f| f.set(true));
+    let err = ds.ontology().classify(&r, &c, &opts()).err().unwrap();
+    RETYPED_REMAP_CANCEL.with(|f| f.set(false));
+    assert!(matches!(err, Error::Cancelled), "{err:?}");
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        first.publication.id
+    );
+
+    let err = ds
+        .ontology()
+        .classify(
+            &r,
+            &c,
+            &QueryOptions {
+                deadline: Some(Instant::now() - Duration::from_secs(1)),
+                ..opts()
+            },
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::Timeout), "{err:?}");
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        first.publication.id
+    );
+
+    let (diffs, scans, remaps) = paths();
+    let after = assert_parity_with_fresh(&ds, &r, false, "after-cancel");
+    let (diffs_after, scans_after, remaps_after) = paths();
+    assert_eq!(
+        (
+            diffs_after - diffs,
+            scans_after - scans,
+            remaps_after - remaps
+        ),
+        (1, 0, 1)
+    );
+    assert_ne!(after.publication.id, first.publication.id);
+    assert_realization_parity(&ds, &r, false, DECLARATION_CLASSES, "after-cancel");
+}
+
+/// A cancellation that arrives after a remap that found nothing to patch, and after
+/// every poll of the remap itself, still stops the request before it mutates the kept
+/// state, through a classification and through an instance query alike.
+#[test]
+fn cancellation_after_an_empty_remap_preserves_the_kept_classification() {
+    let (_dir, ds) = persistent(DECLARATION_BASE);
+    let r = req();
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let first = assert_parity_with_fresh(&ds, &r, false, "initial");
+    // a class declared without instances retypes nothing that is held
+    ds.update(&format!("{P} INSERT DATA {{ :N a owl:Class . }}"))
+        .unwrap();
+    let cancellable = || QueryOptions {
+        cancel: Some(Arc::new(AtomicBool::new(false))),
+        ..opts()
+    };
+
+    let (_, _, remaps) = paths();
+    RETYPED_REMAP_CANCEL_AFTER.with(|f| f.set(true));
+    let err = ds.ontology().classify(&r, &c, &cancellable()).err();
+    RETYPED_REMAP_CANCEL_AFTER.with(|f| f.set(false));
+    assert!(matches!(err, Some(Error::Cancelled)), "{err:?}");
+    assert_eq!(paths().2 - remaps, 1, "the remap must have run");
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        first.publication.id
+    );
+
+    let mut q = DlQueryRequest::new(ClassExpression::Class(Class::new("http://ex.org/A")));
+    q.answers = DlAnswers {
+        instances: true,
+        ..DlAnswers::none()
+    };
+    q.threads = 1;
+    let (_, _, remaps) = paths();
+    RETYPED_REMAP_CANCEL_AFTER.with(|f| f.set(true));
+    let err = ds.ontology().dl_query(&r, &q, &cancellable()).err();
+    RETYPED_REMAP_CANCEL_AFTER.with(|f| f.set(false));
+    assert!(matches!(err, Some(Error::Cancelled)), "{err:?}");
+    assert_eq!(paths().2 - remaps, 1, "the remap must have run");
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        first.publication.id
+    );
+
+    let (diffs, scans, remaps) = paths();
+    let after = assert_parity_with_fresh(&ds, &r, false, "after-cancel");
+    let (diffs_after, scans_after, remaps_after) = paths();
+    assert_eq!(
+        (
+            diffs_after - diffs,
+            scans_after - scans,
+            remaps_after - remaps
+        ),
+        (1, 0, 1)
+    );
+    assert_ne!(after.publication.id, first.publication.id);
+    assert_realization_parity(&ds, &r, false, DECLARATION_CLASSES, "after-cancel");
+}
+
+/// The remap counts the rows of graphs outside the request against its limit, so a
+/// retyped IRI used widely in another graph takes the full scan before the remap reads
+/// its rows, and the answers still match a fresh classification.
+#[test]
+fn remap_counts_rows_of_excluded_graphs_against_its_limit() {
+    let (_dir, ds) = persistent(DECLARATION_BASE);
+    let r = OntologyRequest {
+        mode: Mode::Lenient,
+        ..req()
+    };
+    // more rows of :q in an excluded graph than the remap may read
+    let mut big = String::from("INSERT DATA { GRAPH <urn:big> {");
+    for i in 0..6000 {
+        big.push_str(&format!(" :z{i} :q :z{} .", i + 1));
+    }
+    big.push_str(" } }");
+    ds.update(&format!("{P} {big}")).unwrap();
+    assert_parity_with_fresh(&ds, &r, false, "initial");
+    // the same declaration remaps in place when the excluded graph is small
+    declaration_step(
+        &ds,
+        &r,
+        false,
+        "INSERT DATA { :N a owl:Class . }",
+        Expect::Remap,
+        "unused-declaration",
+    );
+    declaration_step(
+        &ds,
+        &r,
+        false,
+        "INSERT DATA { :q a owl:ObjectProperty . }",
+        Expect::Scan,
+        "declare-property-used-elsewhere",
+    );
+    declaration_step(
+        &ds,
+        &r,
+        false,
+        "DELETE DATA { :q a owl:ObjectProperty . }",
+        Expect::Scan,
+        "undeclare-property-used-elsewhere",
+    );
+}
+
+/// A remap whose buffer of quads does not fit a tight working-memory cap falls back to
+/// the streaming full scan, which fits it, instead of failing the classification.
+#[test]
+fn remap_buffer_refusal_falls_back_to_full_scan() {
+    // The same assertions of :q in 50 requested graphs fill the remap's buffer with
+    // 4,000 quads, while the full scan streams them into 80 kept axioms.
+    let graphs: Vec<String> = (0..50).map(|j| format!("urn:g{j}")).collect();
+    let mut data = format!(
+        "INSERT DATA {{ GRAPH <{}> {{ {DECLARATION_BASE} }}",
+        graphs[0]
+    );
+    for g in &graphs {
+        data.push_str(&format!(" GRAPH <{g}> {{"));
+        for i in 0..80 {
+            data.push_str(&format!(" :s{i} :q :o{i} ."));
+        }
+        data.push_str(" }");
+    }
+    data.push_str(" }");
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("db")).unwrap();
+    ds.update(&format!("{P} {data}")).unwrap();
+    let r = OntologyRequest {
+        mode: Mode::Lenient,
+        graphs: graphs.iter().map(|g| GraphRef::Named(g.clone())).collect(),
+        ..req()
+    };
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    assert_parity_with_fresh(&ds, &r, false, "initial");
+    // without a cap the declaration of the property that lenient mode inferred remaps
+    // in place
+    declaration_step(
+        &ds,
+        &r,
+        false,
+        "INSERT DATA { GRAPH <urn:g0> { :q a owl:ObjectProperty . } }",
+        Expect::Remap,
+        "declare",
+    );
+    let first = declaration_step(
+        &ds,
+        &r,
+        false,
+        "DELETE DATA { GRAPH <urn:g0> { :q a owl:ObjectProperty . } }",
+        Expect::Remap,
+        "undeclare",
+    );
+    ds.update(&format!(
+        "{P} INSERT DATA {{ GRAPH <urn:g0> {{ :q a owl:ObjectProperty . }} }}"
+    ))
+    .unwrap();
+    // open the edited ontology first, so the classifications below charge none of it
+    ds.ontology().open(&r, &opts()).unwrap();
+
+    // Raise the cap until the classification fits. The first attempt that gets past the
+    // preparation of the kept assertions, while the kept result is still the one before
+    // the edit, shows what the preparation does when the remap's buffer does not fit.
+    let mut prepared = None;
+    let mut fitted = None;
+    for kb in (4u64..=4096).step_by(4) {
+        let kept_before = result_slot(&ds, true, false).map(|p| p.id) == Some(first.publication.id);
+        let (diffs, scans, remaps) = paths();
+        let tight = QueryOptions {
+            max_memory_bytes: Some(kb * 1024),
+            ..opts()
+        };
+        let res = ds.ontology().classify(&r, &c, &tight);
+        let (diffs_after, scans_after, remaps_after) = paths();
+        let taken = (
+            diffs_after - diffs,
+            scans_after - scans,
+            remaps_after - remaps,
+        );
+        if prepared.is_none() && taken != (0, 0, 0) {
+            prepared = Some((kb, kept_before, taken));
+        }
+        match res {
+            Ok(out) => {
+                fitted = Some((kb, out));
+                break;
+            }
+            Err(Error::BudgetExceeded(b)) if b.kind == crate::error::BudgetKind::Memory => {}
+            Err(e) => panic!("unexpected error at {kb} KiB: {e:?}"),
+        }
+    }
+    let (kb, kept_before, taken) = prepared.expect("some cap fits the preparation");
+    assert!(
+        kept_before,
+        "at {kb} KiB the kept result must still be in place"
+    );
+    assert_eq!(
+        taken,
+        (0, 1, 0),
+        "at {kb} KiB the remap buffer is refused and the diff takes the full scan"
+    );
+    let (_, out) = fitted.expect("some cap fits the full scan");
+    assert!(out.retained);
+    let kept = assert_parity_with_fresh(&ds, &r, false, "after-fallback");
+    assert!(kept.reused);
+    assert_realization_parity(&ds, &r, false, DECLARATION_CLASSES, "after-fallback");
+}
+
+/// A dataset reopened after declaration edits answers as a fresh classification does,
+/// and a declaration edit after the reopen patches the rebuilt kept assertions.
+#[test]
+fn declaration_edits_across_reopen_match_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let remapped = {
+        let ds = Dataset::open(path.clone()).unwrap();
+        ds.update(&format!("{P} INSERT DATA {{ {DECLARATION_BASE} }}"))
+            .unwrap();
+        assert_parity_with_fresh(&ds, &req(), false, "initial");
+        declaration_step(
+            &ds,
+            &req(),
+            false,
+            "INSERT DATA { :k a owl:Class . }",
+            Expect::Remap,
+            "before-reopen",
+        )
+        .publication
+        .id
+    };
+    let ds = Dataset::open(path).unwrap();
+    // the reopened dataset serves the publication the remap made, unchanged, before
+    // any query can classify again
+    let reopened = ds
+        .ontology()
+        .classify(
+            &req(),
+            &ClassifyRequest {
+                assertions: true,
+                threads: 1,
+                ..Default::default()
+            },
+            &opts(),
+        )
+        .unwrap();
+    assert!(
+        reopened.reused,
+        "the reopened classification must be the kept one"
+    );
+    assert_eq!(reopened.publication.id, remapped);
+    assert_parity_with_fresh(&ds, &req(), false, "reopened");
+    assert_realization_parity(&ds, &req(), false, DECLARATION_CLASSES, "reopened");
+    declaration_step(
+        &ds,
+        &req(),
+        false,
+        "DELETE DATA { :k a owl:Class . }",
+        Expect::Any,
+        "first-edit-after-reopen",
+    );
+    declaration_step(
+        &ds,
+        &req(),
+        false,
+        "INSERT DATA { :N a owl:Class . }",
+        Expect::Remap,
+        "second-edit-after-reopen",
+    );
+}
+
+/// The time of one declaration edit's classification in a large ABox, patched in place
+/// and through the full scan the diff took before, on one binary. Run with
+/// `--ignored --nocapture` to read the ratio.
+#[test]
+#[ignore = "timing; run by hand"]
+fn declaration_edit_in_a_large_abox_timing() {
+    let individuals: usize = std::env::var("SPARKLES_DECL_ABOX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50_000);
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let run = |remap: bool| -> Vec<Duration> {
+        let (_dir, ds) = persistent(DECLARATION_BASE);
+        let mut batch = String::new();
+        for i in 0..individuals {
+            batch.push_str(&format!(":x{i} a :C ; :r :x{} . ", (i + 1) % individuals));
+            if (i + 1) % 10_000 == 0 || i + 1 == individuals {
+                ds.update(&format!("{P} INSERT DATA {{ {batch} }}"))
+                    .unwrap();
+                batch.clear();
+            }
+        }
+        ds.ontology().classify(&req(), &c, &opts()).unwrap();
+        RETYPED_REMAP_OFF.with(|f| f.set(!remap));
+        let mut times = Vec::new();
+        for i in 0..5 {
+            let update = if i % 2 == 0 {
+                "INSERT DATA { :N a owl:Class . }"
+            } else {
+                "DELETE DATA { :N a owl:Class . }"
+            };
+            ds.update(&format!("{P} {update}")).unwrap();
+            let start = Instant::now();
+            let out = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+            times.push(start.elapsed());
+            assert!(out.retained);
+            let s = &out.classification.stats;
+            println!(
+                "remap={remap} edit {i}: total {:?}, index {:?}, saturation {:?}, marking {:?}, taxonomy {:?}, coverage {:?}",
+                start.elapsed(),
+                s.index,
+                s.saturation,
+                s.marking,
+                s.taxonomy,
+                s.coverage
+            );
+        }
+        RETYPED_REMAP_OFF.with(|f| f.set(false));
+        let fresh = ds
+            .ontology()
+            .classify(
+                &req(),
+                &c,
+                &QueryOptions {
+                    no_cache: true,
+                    ..opts()
+                },
+            )
+            .unwrap();
+        let kept = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+        assert_eq!(
+            kept.publication.content_fingerprint,
+            fresh.publication.content_fingerprint
+        );
+        times.sort();
+        times
+    };
+    let remapped = run(true);
+    let scanned = run(false);
+    let median = |t: &[Duration]| t[t.len() / 2];
+    println!(
+        "declaration edit over {individuals} individuals: remap median {:?} {:?}, full scan median {:?} {:?}, ratio {:.1}",
+        median(&remapped),
+        remapped,
+        median(&scanned),
+        scanned,
+        median(&scanned).as_secs_f64() / median(&remapped).as_secs_f64()
+    );
 }

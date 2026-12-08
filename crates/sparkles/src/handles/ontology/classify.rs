@@ -1027,70 +1027,463 @@ fn same_set<T: Eq + std::hash::Hash>(
     Ok(true)
 }
 
-/// Whether two `Typing` maps produce identical `map_assertion` results on every unchanged
-/// triple in `o`'s graphs.
+/// The triple positions where a change to one IRI's typing can change what
+/// [`map_assertion`](sparkles_owl::read::Ontology::map_assertion) makes of a stored
+/// triple.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Retyped {
+    /// `?s rdf:type iri`, which maps to a class assertion only while `iri` is a class
+    /// (lenient mode maps it for every IRI outside the reserved vocabulary)
+    class: bool,
+    /// `?s iri ?o`, which maps by the property kinds of `iri`, and in lenient mode by
+    /// whether `iri` has any kind at all
+    predicate: bool,
+    /// `iri ?p ?o`, which lenient mode reads as an annotation when `?p` is untyped and
+    /// `iri` is a class, a datatype or a property
+    subject: bool,
+}
+
+/// The IRIs a typing change retyped, with the positions where each can remap a triple.
+type RetypedIris<'a> = Vec<(&'a str, Retyped)>;
+
+/// The most IRIs a typing change may retype before the diff takes the full scan.
+const RETYPED_MAX: usize = 1024;
+
+/// The IRIs whose kinds differ between `prev` and `now`, with the positions where the
+/// difference can change an assertion's mapping, or `None` when the typings differ in
+/// mode or in more than [`RETYPED_MAX`] IRIs.
 ///
-/// Any change to `Class`, `Datatype`, `ObjectProperty`, `DataProperty`, or
-/// `AnnotationProperty` kinds requires a full assertion scan. A change affecting only
-/// `NamedIndividual` kinds is compatible as long as none of those IRIs is used as a
-/// predicate anywhere in `o.snapshot` (O(log N) per changed individual).
-fn typing_compatible_for_assertions(
-    prev: &sparkles_owl::read::Typing,
-    now: &sparkles_owl::read::Typing,
-    o: &Opened,
+/// The positions follow [`map_assertion`](sparkles_owl::read::Ontology::map_assertion)
+/// exactly: a class assertion reads the class's kinds, a property assertion reads the
+/// predicate's kinds, and lenient mode's annotation reading reads the subject's kinds.
+/// `owl:sameAs` and `owl:differentFrom` read no kinds. The ontology nodes and the
+/// reification nodes that lenient mode also reads are compared by the caller.
+///
+/// The answer's vector and the set that removes repeated IRIs are charged on `work`
+/// before they grow. The set is released before the answer, and the answer carries the
+/// bytes still charged for the vector, which the caller releases after dropping it.
+/// Nothing stays charged when the answer is `None` or an error.
+fn typing_delta<'a>(
+    prev: &'a sparkles_owl::read::Typing,
+    now: &'a sparkles_owl::read::Typing,
     opts: &QueryOptions,
-) -> Result<bool> {
+    work: &Working,
+) -> Result<Option<(RetypedIris<'a>, usize)>> {
     if prev.mode != now.mode {
+        return Ok(None);
+    }
+    let lenient = now.mode == Mode::Lenient;
+    let entity_like = |k: sparkles_owl::read::Kinds| {
+        [
+            EntityKind::Class,
+            EntityKind::Datatype,
+            EntityKind::ObjectProperty,
+            EntityKind::DataProperty,
+            EntityKind::AnnotationProperty,
+        ]
+        .into_iter()
+        .any(|kind| k.has(kind))
+    };
+    let mut out: RetypedIris<'a> = Vec::new();
+    let mut out_charged = 0usize;
+    let mut seen: FxHashSet<&'a str> = FxHashSet::default();
+    let mut seen_charged = 0usize;
+    let found = (|| -> Result<bool> {
+        let keys = prev
+            .declared
+            .keys()
+            .chain(now.declared.keys())
+            .chain(prev.inferred.keys())
+            .chain(now.inferred.keys());
+        for (i, iri) in keys.enumerate() {
+            if i.is_multiple_of(4096) {
+                check(opts)?;
+            }
+            let (pk, nk) = (prev.kinds(iri), now.kinds(iri));
+            if pk == nk || !insert_charged(&mut seen, &mut seen_charged, iri.as_str(), work)? {
+                continue;
+            }
+            let class = pk.has(EntityKind::Class) != nk.has(EntityKind::Class)
+                && !(lenient && !vocab::is_reserved(iri));
+            let subject = lenient && entity_like(pk) != entity_like(nk);
+            push_charged(
+                &mut out,
+                &mut out_charged,
+                (
+                    iri.as_str(),
+                    Retyped {
+                        class,
+                        predicate: true,
+                        subject,
+                    },
+                ),
+                work,
+            )?;
+            if out.len() > RETYPED_MAX {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })();
+    drop(seen);
+    release_work(work, seen_charged as u64);
+    if let Ok(true) = found {
+        return Ok(Some((out, out_charged)));
+    }
+    drop(out);
+    release_work(work, out_charged as u64);
+    found.map(|_| None)
+}
+
+/// Whether `e` is a refusal of working memory, which an optional scratch answers by
+/// falling back to a path that needs less.
+fn memory_refused(e: &Error) -> bool {
+    matches!(e, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory)
+}
+
+/// Pushes `item` onto `v`, charging a new backing on `work` before it is allocated
+/// while the old backing is still live, and releasing the old backing's charge once
+/// it is freed. `charged` holds the bytes charged for `v`'s backing, which the caller
+/// releases after it drops `v`, on success and on error alike.
+fn push_charged<T>(v: &mut Vec<T>, charged: &mut usize, item: T, work: &Working) -> Result<()> {
+    if v.len() == v.capacity() {
+        let elem = size_of::<T>();
+        let grow = v.capacity().max(64);
+        let next = v.capacity().saturating_add(grow).saturating_mul(elem);
+        let grow_res = work.lock().grow(next as u64);
+        grow_res?;
+        v.reserve_exact(grow);
+        // the old backing is freed
+        release_work(work, *charged as u64);
+        *charged = next;
+        let actual = v.capacity().saturating_mul(elem);
+        if actual > next {
+            let extra_res = work.lock().grow((actual - next) as u64);
+            extra_res?;
+            *charged = actual;
+        }
+    }
+    v.push(item);
+    Ok(())
+}
+
+/// Inserts `item` into `set` and answers whether it was new, charging a grown table on
+/// `work` before it is allocated while the old table is still live. `charged` holds
+/// the bytes charged for the table, which the caller releases after it drops `set`.
+fn insert_charged<T: std::hash::Hash + Eq>(
+    set: &mut FxHashSet<T>,
+    charged: &mut usize,
+    item: T,
+    work: &Working,
+) -> Result<bool> {
+    if set.contains(&item) {
         return Ok(false);
     }
-    let only_named_individual_diff =
-        |a: sparkles_owl::read::Kinds, b: sparkles_owl::read::Kinds| -> bool {
-            EntityKind::ALL
-                .into_iter()
-                .filter(|&k| k != EntityKind::NamedIndividual)
-                .all(|k| a.has(k) == b.has(k))
-        };
-    let mut changed_individuals: FxHashSet<&str> = FxHashSet::default();
-    let mut checked = 0usize;
-    let keys = prev
-        .declared
-        .keys()
-        .chain(now.declared.keys())
-        .chain(prev.inferred.keys())
-        .chain(now.inferred.keys());
-    for iri in keys {
-        checked += 1;
-        if checked.is_multiple_of(4096) {
-            check(opts)?;
-        }
-        let pk = prev.kinds(iri);
-        let nk = now.kinds(iri);
-        if pk == nk {
-            continue;
-        }
-        if !only_named_individual_diff(pk, nk) {
-            return Ok(false);
-        }
-        changed_individuals.insert(iri.as_str());
-        if changed_individuals.len() > 1024 {
-            return Ok(false);
+    if set.len() == set.capacity() {
+        let next_cap = sparkles_budget::sizes::table_grown(set.capacity(), set.len(), 1);
+        let next = sparkles_budget::sizes::table_bytes_for::<T>(next_cap);
+        let grow_res = work.lock().grow(next as u64);
+        grow_res?;
+        set.reserve(1);
+        // the old table is freed
+        release_work(work, *charged as u64);
+        *charged = next;
+        let actual = sparkles_budget::sizes::table_bytes_for::<T>(set.capacity());
+        if actual > next {
+            let extra_res = work.lock().grow((actual - next) as u64);
+            extra_res?;
+            *charged = actual;
         }
     }
-    for iri in changed_individuals {
-        check(opts)?;
-        let Some(pid) = o.snapshot.lookup_iri(iri) else {
-            continue;
-        };
-        let mut used_as_predicate = false;
-        o.snapshot.scan(crate::index::Perm::Pso, &[pid.0], |_| {
-            used_as_predicate = true;
-            Ok(false)
-        })?;
-        if used_as_predicate {
-            return Ok(false);
-        }
-    }
+    set.insert(item);
     Ok(true)
+}
+
+/// Releases `bytes` of `work`'s charge.
+fn release_work(work: &Working, bytes: u64) {
+    let mut held = work.lock();
+    let target = held.bytes().saturating_sub(bytes);
+    held.shrink_to(target);
+}
+
+/// Adds `delta` to the count of `kind` in an assertion diff's `net`. `map_scratch` is
+/// charged on `work` for the mapped axiom: the key's copy and any table growth stay
+/// charged and the rest of the scratch is released. On an error the caller resets
+/// `work` to the diff's base.
+fn net_insert(
+    net: &mut FxHashMap<AxiomKind, i64>,
+    net_table_bytes: &mut usize,
+    kind: AxiomKind,
+    delta: i64,
+    map_scratch: u64,
+    work: &Working,
+) -> Result<()> {
+    if let Some(entry) = net.get_mut(&kind) {
+        *entry = entry.saturating_add(delta);
+        drop(kind);
+        release_work(work, map_scratch);
+        return Ok(());
+    }
+    let kb = sparkles_owl::classify::axiom_copy_bytes(&kind);
+    let resizing = net.len() == net.capacity();
+    let next_table = if resizing {
+        let next_cap = sparkles_budget::sizes::table_grown(net.capacity(), net.len(), 1);
+        sparkles_budget::sizes::table_bytes_for::<(AxiomKind, i64)>(next_cap)
+    } else {
+        0
+    };
+    // Keep `map_scratch` credited until `kind` is transferred into `net`, topping up
+    // when `kb + next_table` exceeds `map_scratch` so key credit never drops during
+    // transfer. Bind the result before matching so the mutex guard drops first.
+    let need = (kb as u64).saturating_add(next_table as u64);
+    if need > map_scratch {
+        let grow_res = work.lock().grow(need - map_scratch);
+        grow_res?;
+    }
+    net.insert(kind, delta);
+    if map_scratch > need {
+        release_work(work, map_scratch - need);
+    }
+    if resizing {
+        let old_table = *net_table_bytes;
+        let actual_table =
+            sparkles_budget::sizes::table_bytes_for::<(AxiomKind, i64)>(net.capacity());
+        *net_table_bytes = actual_table;
+        if actual_table > next_table {
+            let extra_res = work.lock().grow((actual_table - next_table) as u64);
+            extra_res?;
+            release_work(work, old_table as u64);
+        } else {
+            release_work(
+                work,
+                old_table.saturating_add(next_table - actual_table) as u64,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What [`remap_retyped`] reads.
+struct RemapInput<'a> {
+    /// the ontology the kept assertions were mapped against
+    prev: &'a sparkles_owl::read::Ontology,
+    o: &'a Opened,
+    retyped: &'a [(&'a str, Retyped)],
+    /// the log diff from the kept commit to `o`'s
+    id_changes: &'a [crate::store::IdChange],
+    /// the most quads the remap may read before it gives up
+    max_quads: u64,
+    opts: &'a QueryOptions,
+    work: &'a Working,
+}
+
+/// Maps again, under the kept typing and under `o`'s, every assertion triple held at
+/// both commits that a retyped IRI can map differently, and adds the difference to
+/// `net`. The answer is `false` when the diff must take the full scan instead: more
+/// rows to read than `max_quads`, counting the rows of graphs outside the request, a
+/// buffer of quads that working memory refuses, a quad that does not decode, or a
+/// triple whose mapping moves into or out of the unmapped triples, whose order a patch
+/// cannot keep.
+///
+/// The triples the log added are skipped, since the diff mapped them against `o`
+/// alone, and those it removed are no longer stored. Every IRI probe, quad, decoded
+/// triple and mapping is charged on `work` before it is allocated, and the scratch is
+/// released before the answer. Only the keys and table growth of `net` stay charged.
+/// The scans poll `opts` before each index block, at each row of the delta merge,
+/// including rows that deletions hide, and every 4096 rows read. The remap polls once
+/// more after them, so a cancelled request never answers with a patch.
+fn remap_retyped(
+    input: RemapInput<'_>,
+    net: &mut FxHashMap<AxiomKind, i64>,
+    net_table_bytes: &mut usize,
+) -> Result<bool> {
+    let RemapInput {
+        prev,
+        o,
+        retyped,
+        id_changes,
+        max_quads,
+        opts,
+        work,
+    } = input;
+    let quad_bytes = size_of::<[crate::id::Id; 4]>();
+    let added_len = id_changes.iter().filter(|(_, added)| *added).count();
+    let fixed = added_len.saturating_mul(quad_bytes);
+    work.lock().grow(fixed as u64)?;
+    // the bytes charged for the buffer of quads, which grows as the scans find them
+    let mut quads_charged = 0usize;
+    let out = (|| -> Result<bool> {
+        let mut added: Vec<[crate::id::Id; 4]> = Vec::with_capacity(added_len);
+        added.extend(id_changes.iter().filter(|(_, a)| *a).map(|(quad, _)| *quad));
+        added.sort_unstable();
+        let in_graphs = |g: crate::id::Id| o.inner.graph_ids.contains(&Some(g));
+        let rdf_type = lookup_iri_admitted(&o.snapshot, vocab::RDF_TYPE, opts, work)?;
+        let mut quads: Vec<[crate::id::Id; 4]> = Vec::new();
+        let mut read = 0u64;
+        for &(iri, r) in retyped {
+            #[cfg(test)]
+            if RETYPED_REMAP_CANCEL.with(|c| c.replace(false)) {
+                return Err(Error::Cancelled);
+            }
+            check(opts)?;
+            let Some(id) = lookup_iri_admitted(&o.snapshot, iri, opts, work)? else {
+                continue;
+            };
+            let mut prefixes: [Option<(crate::index::Perm, [u64; 2], usize)>; 3] = [None; 3];
+            if r.class
+                && let Some(t) = rdf_type
+            {
+                prefixes[0] = Some((crate::index::Perm::Pos, [t.0, id.0], 2));
+            }
+            if r.predicate {
+                prefixes[1] = Some((crate::index::Perm::Pso, [id.0, 0], 1));
+            }
+            if r.subject {
+                prefixes[2] = Some((crate::index::Perm::Spo, [id.0, 0], 1));
+            }
+            for (perm, prefix, len) in prefixes.into_iter().flatten() {
+                // why the scan stopped early, when it did
+                let mut over = false;
+                let mut refused = false;
+                let mut each = |q: [crate::id::Id; 4]| -> Result<bool> {
+                    // every row counts, those of other graphs too, so a retyped IRI
+                    // used widely outside the request stops the remap as early
+                    read += 1;
+                    if read > max_quads {
+                        over = true;
+                        return Ok(false);
+                    }
+                    if read.is_multiple_of(4096) {
+                        check(opts)?;
+                    }
+                    if !in_graphs(q[3]) {
+                        return Ok(true);
+                    }
+                    match push_charged(&mut quads, &mut quads_charged, q, work) {
+                        Ok(()) => Ok(true),
+                        // the buffer is optional: the full scan streams instead
+                        Err(e) if memory_refused(&e) => {
+                            refused = true;
+                            Ok(false)
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                o.snapshot.scan_checked(
+                    perm,
+                    &prefix[..len],
+                    || check(opts),
+                    |c| {
+                        match c {
+                            crate::store::Chunk::Block(b, s, e) => {
+                                for i in s..e {
+                                    if !each(perm.to_quad(&b.key(i)))? {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                            crate::store::Chunk::Row(k) => return each(perm.to_quad(&k)),
+                        }
+                        Ok(true)
+                    },
+                )?;
+                if over || refused {
+                    return Ok(false);
+                }
+            }
+        }
+        // a triple can sit at two positions, or name two retyped IRIs
+        quads.sort_unstable();
+        quads.dedup();
+        for (i, quad) in quads.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                check(opts)?;
+            }
+            if added.binary_search(quad).is_ok()
+                || o.inner.terminological.contains(&quad[1])
+                || o.inner.mains.contains(quad)
+            {
+                continue;
+            }
+            let triple_before = work.lock().bytes();
+            let triple = {
+                let mut held = work.lock();
+                super::triple_of_admitted(&o.snapshot, quad, opts, &mut held)?
+            };
+            let Some(t) = triple else {
+                work.lock().shrink_to(triple_before);
+                return Ok(false);
+            };
+            // the filter of the assertion stream, which reads these quads the same way
+            // at both commits, since the caller found their filtering tables equal
+            let skip_type = Some(quad[1]) == rdf_type
+                && match &t.object {
+                    Term::BlankNode(_) => o.inner.class_nodes.contains(&quad[2]),
+                    _ => sparkles_owl::read::is_terminological(&t, &|_| false),
+                };
+            if skip_type {
+                drop(t);
+                work.lock().shrink_to(triple_before);
+                continue;
+            }
+            let triple_charge = work.lock().bytes().saturating_sub(triple_before);
+            let map_scratch = 512 + sparkles_owl::read::triple_payload(&t) as u64 * 2;
+            let scratch_res = work.lock().grow(map_scratch.saturating_mul(2));
+            scratch_res?;
+            let before = classified(prev.map_assertion(&t), &t);
+            let after = classified(o.ontology.map_assertion(&t), &t);
+            drop(t);
+            release_work(work, triple_charge);
+            match (before, after) {
+                (None, None) => release_work(work, map_scratch.saturating_mul(2)),
+                (None, Some(_)) | (Some(_), None) => {
+                    release_work(work, map_scratch.saturating_mul(2));
+                    return Ok(false);
+                }
+                (Some(a), Some(b)) if a.kind == b.kind => {
+                    release_work(work, map_scratch.saturating_mul(2));
+                }
+                (Some(a), Some(b)) => {
+                    for (ax, delta) in [(a, -1i64), (b, 1i64)] {
+                        if logical(&ax.kind) {
+                            net_insert(net, net_table_bytes, ax.kind, delta, map_scratch, work)?;
+                        } else {
+                            release_work(work, map_scratch);
+                        }
+                    }
+                }
+            }
+        }
+        // a cancellation that arrived after the last row, or during scans that
+        // found nothing, stops the patch before the caller applies it
+        check(opts)?;
+        Ok(true)
+    })();
+    release_work(work, fixed.saturating_add(quads_charged) as u64);
+    out
+}
+
+/// The id of `iri` in `snap`, with the probe key charged on `work` while it is live
+/// and `opts` polled through the lookup.
+fn lookup_iri_admitted(
+    snap: &Snapshot,
+    iri: &str,
+    opts: &QueryOptions,
+    work: &Working,
+) -> Result<Option<crate::id::Id>> {
+    let mut probe = 0u64;
+    let found = {
+        let mut admit = |bytes: usize| -> Result<()> {
+            let grow_res = work.lock().grow(bytes as u64);
+            grow_res?;
+            probe = probe.saturating_add(bytes as u64);
+            Ok(())
+        };
+        let mut poll = || check(opts);
+        snap.lookup_iri_controlled(iri, &mut admit, &mut poll)
+    };
+    release_work(work, probe);
+    found
 }
 
 /// The logical axioms of an ontology, in its order.
@@ -1481,17 +1874,43 @@ impl Ontologies {
                     &prev_ont.reification_nodes,
                     &o.ontology.reification_nodes,
                     opts,
-                )?
-                || !typing_compatible_for_assertions(
-                    &prev_ont.typing,
-                    &o.ontology.typing,
-                    o,
-                    opts,
                 )?)
         {
             return Ok(None);
         }
+        // The IRIs whose typing a declaration edit changed, with the triple positions
+        // where the change can alter what an unchanged assertion triple maps to. A
+        // change that is too wide or crosses read modes takes the full scan.
+        let diff_base = work.lock().bytes();
+        let reset_work = || {
+            work.lock().shrink_to(diff_base);
+        };
+        // The vector of retyped IRIs is optional scratch like the remap's own, so a
+        // refusal to charge it takes the full scan.
+        let (retyped, retyped_bytes) = if same_terminology {
+            (Vec::new(), 0)
+        } else {
+            match typing_delta(&prev_ont.typing, &o.ontology.typing, opts, work) {
+                Ok(Some(delta)) => delta,
+                Ok(None) => return Ok(None),
+                Err(e) if memory_refused(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        };
+        #[cfg(test)]
+        if !retyped.is_empty() && RETYPED_REMAP_OFF.with(|c| c.get()) {
+            drop(retyped);
+            reset_work();
+            return Ok(None);
+        }
         if prev.commit == o.snapshot.commit {
+            // one commit holds one typing, so a typing change here is not an edit the
+            // log can describe
+            if !retyped.is_empty() {
+                drop(retyped);
+                reset_work();
+                return Ok(None);
+            }
             return Ok(Some(PreparedAssertions::Patch {
                 net: FxHashMap::default(),
                 new_keys: 0,
@@ -1507,10 +1926,6 @@ impl Ontologies {
             deadline: opts.deadline,
             graphs: None,
             ..Default::default()
-        };
-        let diff_base = work.lock().bytes();
-        let reset_work = || {
-            work.lock().shrink_to(diff_base);
         };
         let admit_diff = |bytes: u64| -> Result<()> { work.lock().grow(bytes) };
         let release_diff = |bytes: u64| {
@@ -1613,59 +2028,17 @@ impl Ontologies {
             match mapped {
                 Some(ax) if logical(&ax.kind) => {
                     let delta = if *added { 1i64 } else { -1i64 };
-                    if let Some(entry) = net.get_mut(&ax.kind) {
-                        *entry = entry.saturating_add(delta);
-                        drop(ax);
-                        release_diff(map_scratch);
-                    } else {
-                        let kb = sparkles_owl::classify::axiom_copy_bytes(&ax.kind);
-                        let resizing = net.len() == net.capacity();
-                        let next_table = if resizing {
-                            let next_cap =
-                                sparkles_budget::sizes::table_grown(net.capacity(), net.len(), 1);
-                            sparkles_budget::sizes::table_bytes_for::<(AxiomKind, i64)>(next_cap)
-                        } else {
-                            0
-                        };
-                        // Keep `map_scratch` credited until `ax.kind` is transferred into `net`,
-                        // topping up when `kb + next_table` exceeds `map_scratch` so key credit
-                        // never drops during transfer. Bind the result before matching so the
-                        // mutex guard drops before `reset_work`.
-                        let need = (kb as u64).saturating_add(next_table as u64);
-                        if need > map_scratch {
-                            let grow_res = work.lock().grow(need - map_scratch);
-                            if let Err(e) = grow_res {
-                                drop((ax, net, id_changes));
-                                reset_work();
-                                return Err(e);
-                            }
-                        }
-                        net.insert(ax.kind, delta);
-                        if map_scratch > need {
-                            release_diff(map_scratch - need);
-                        }
-                        if resizing {
-                            let old_table = net_table_bytes;
-                            let actual_table = sparkles_budget::sizes::table_bytes_for::<(
-                                AxiomKind,
-                                i64,
-                            )>(net.capacity());
-                            net_table_bytes = actual_table;
-                            if actual_table > next_table {
-                                let extra_res =
-                                    work.lock().grow((actual_table - next_table) as u64);
-                                if let Err(e) = extra_res {
-                                    drop((net, id_changes));
-                                    reset_work();
-                                    return Err(e);
-                                }
-                                release_diff(old_table as u64);
-                            } else {
-                                release_diff(
-                                    old_table.saturating_add(next_table - actual_table) as u64
-                                );
-                            }
-                        }
+                    if let Err(e) = net_insert(
+                        &mut net,
+                        &mut net_table_bytes,
+                        ax.kind,
+                        delta,
+                        map_scratch,
+                        work,
+                    ) {
+                        drop((net, id_changes));
+                        reset_work();
+                        return Err(e);
                     }
                 }
                 Some(ax) => {
@@ -1682,8 +2055,44 @@ impl Ontologies {
                 }
             }
         }
+        // A declaration edit also changes what some unchanged triples map to. Map those
+        // again under both typings and patch their difference into `net`.
+        if !fallback && !retyped.is_empty() {
+            let remapped = remap_retyped(
+                RemapInput {
+                    prev: prev_ont,
+                    o,
+                    retyped: &retyped,
+                    id_changes: &id_changes,
+                    max_quads,
+                    opts,
+                    work,
+                },
+                &mut net,
+                &mut net_table_bytes,
+            );
+            match remapped {
+                Ok(true) => {
+                    #[cfg(test)]
+                    RETYPED_REMAPS.with(|c| c.set(c.get() + 1));
+                    #[cfg(test)]
+                    if RETYPED_REMAP_CANCEL_AFTER.with(|c| c.replace(false))
+                        && let Some(c) = &opts.cancel
+                    {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(false) => fallback = true,
+                Err(e) => {
+                    drop((net, id_changes, retyped));
+                    reset_work();
+                    return Err(e);
+                }
+            }
+        }
+        drop(retyped);
         drop(id_changes);
-        release_diff(vec_bytes);
+        release_diff(vec_bytes.saturating_add(retyped_bytes as u64));
         if fallback {
             drop(net);
             reset_work();
@@ -1955,6 +2364,8 @@ impl Ontologies {
                         unread_ref.clone()
                     };
                     e.stage_input_assertions(o, &prepared, 0, &work)?;
+                    // a request cancelled while it prepared keeps the kept result
+                    check(opts)?;
                     flight.begin_mutation();
                     let e = flight.entry();
                     let seen = RefCell::new(None);
@@ -2430,6 +2841,16 @@ thread_local! {
     pub(super) static ASSERTION_DIFF_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Counts how often `prepare_assertions` fell back to a full assertion scan.
     pub(super) static ASSERTION_SCAN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The assertion diffs that patched a declaration edit's retyped triples in place.
+    pub(super) static RETYPED_REMAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Makes the next remap of retyped triples stop as a cancellation at its first poll.
+    pub(super) static RETYPED_REMAP_CANCEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes a diff with retyped IRIs take the full scan, as it did before the remap, so
+    /// that a test can compare the two on one binary.
+    /// Sets the request's cancel flag once a remap of retyped triples succeeds, after
+    /// every poll of the remap itself.
+    pub(super) static RETYPED_REMAP_CANCEL_AFTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static RETYPED_REMAP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Counts capacity changes inside the retained-map patch insertion loop.
     pub(super) static RETAINED_PATCH_LOOP_RESIZES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -1070,8 +1070,9 @@ commit, `Ontologies::prepare_assertions` first calls `Store::changed_ids_metered
 compute the exact assertion delta from the commit log, mapping removed quads with the
 previous ontology and added quads with the new ontology, and falls back to a full
 assertion scan whenever graph scopes, generations, `terminological`/`mains`/`class_nodes`
-tables, ontology or reification nodes, predicate typings, or unmapped assertion triples
-change, or when the log diff exceeds its row budget. `Ontologies::open_at` also checks the
+tables, ontology or reification nodes or the typing mode change, when a typing change
+cannot be remapped in place as the next paragraph describes, when unmapped assertion
+triples change, or when the log diff exceeds its row budget. `Ontologies::open_at` also checks the
 commit log against the previous cached terminology and reuses the `Arc<SharedOntology>`
 and `Arc<Inner>` in O(Δ) when every changed quad lies outside `read_store`'s terminology
 and reification selection. `CacheEntry::run_over_assertions` constructs a deduplicated
@@ -1087,6 +1088,41 @@ classification reads accept an `assertions` boolean selector. It defaults to fal
 Select true to read the result of classification with the default options.
 Durable and automatic `classify` jobs accept `assertions` in their payload and record it
 in their checkpoint.
+
+A declaration edit that changes the kinds of some IRIs while the filtering tables stay
+equal patches the kept assertions in place (roadmap item R4 B3-2). The diff compares the
+kept typing with the new one and lists each retyped IRI with the triple positions where
+its kinds can change what an unchanged triple maps to. These are the object of an
+`rdf:type` triple when the IRI gains or loses the class kind, the predicate of any
+triple, and in lenient mode the subject when the IRI gains or loses every entity kind,
+since lenient mode reads untyped properties of a class, datatype or property as
+annotations. The remap then reads the stored triples at those positions, skips the
+triples the log added, maps each remaining triple under both typings and adds the
+difference of their logical axioms to the patch. Declaring a class without instances,
+punning an individual as a class and undoing either edit all patch in place, and so does
+a declaration committed together with assertions of the new class.
+
+The full scan remains necessary when the two typings differ in mode or in more than
+1,024 IRIs, when the remap would read more rows than the diff's own row budget, when a
+triple's mapping moves into or out of the unmapped assertion triples, whose count and
+order a patch cannot keep, and when a quad does not decode. The row budget counts every
+row the remap visits, including rows of graphs outside the request, so a retyped IRI used
+widely in another graph takes the full scan before the remap reads those rows. Strict
+mode therefore takes the full scan when a declaration types the class or property of
+assertions it had left unmapped, and an annotation-property declaration that changes
+which triples are terminology takes it through the table comparison.
+
+The remap's working memory is bounded scratch charged on the request grant before it is
+allocated. The scratch holds the list of retyped IRIs and its deduplication set, the IRI
+probes, the quads added by the log, the buffer of quads that the remap reads, and one
+decoded triple and its two mappings at a time. It is released before the patch is
+applied, and only the patch's own keys stay charged. The buffer holds at most the row
+budget's quads, and a refusal to grow it or to charge the IRI list releases the scratch
+and takes the streaming full scan, which a tight cap may still fit. The remap's scans
+poll cancellation and the deadline before each index block, at each row of the delta
+merge, including rows hidden by deletions, and every 4,096 rows read. The remap polls
+once more after its scans and the request polls again before the kept slot is mutated, so a cancellation at any point
+of the preparation preserves the prior kept entry and publication.
 
 In approximate development measurements on Boat worker `bx_z8s55a5v` using the release
 `kept_assertions_bench` example (`crates` tree `d0ce0022`, Rust 1.99.1, Boxington 1.29.1;
