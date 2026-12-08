@@ -12,9 +12,14 @@
 //! §12).
 //!
 //! * A consistency test passes when the materialized premise has no finding of
-//!   inconsistency severity, and an inconsistency test when it has one.
+//!   inconsistency severity, and an inconsistency test when it has one. Every check of
+//!   inconsistency severity must finish: a check that fails, times out or stops before
+//!   it finds anything makes the verdict an error.
 //! * A positive entailment test passes when the premise entails the conclusion, and a
-//!   negative entailment test when it does not entail the non-conclusion.
+//!   negative entailment test when it does not entail the non-conclusion. A premise that
+//!   is inconsistent entails every conclusion.
+//! * A conclusion that leaves nothing to check, such as a class expression that occurs in
+//!   no axiom, gives neither a pass nor a failure, and `KNOWN` must list it.
 //!
 //! The premise is the RDF/XML ontology, or the functional-style one when the case has no
 //! RDF/XML form, read together with the ontologies it imports. A conclusion is checked in
@@ -36,19 +41,24 @@
 //! * A transitive, symmetric, functional or inverse-functional property is entailed
 //!   exactly when assertions of the property about fresh individuals entail what the
 //!   characteristic requires of them, such as `a p c` from `a p b` and `b p c`. No rule
-//!   concludes a property characteristic, so each one is checked in this frozen form.
+//!   concludes a property characteristic, so each one is checked in this frozen form. When
+//!   the assertions make the premise inconsistent, the property is empty and has every
+//!   characteristic.
 //! * Every other triple becomes a pattern of one ASK query over the asserted and inferred
 //!   triples, in which the remaining blank nodes are variables.
 //!
-//! `KNOWN` lists every verdict that differs from the suite, with the reason and the roadmap
-//! item that covers it. A listed verdict that starts to pass fails the test, so the list
-//! stays exact, and every RL case must be reached.
+//! `KNOWN` lists every verdict that differs from the suite or that the test cannot check,
+//! with the reason and the roadmap item that covers it. A listed verdict that starts to
+//! pass, or that differs in another way, fails the test, so the list stays exact. An error
+//! of the test itself, such as a document it cannot read, fails the test whether or not
+//! `KNOWN` lists the verdict. `ROSTER` pins the number of verdicts of each kind, which
+//! both modes must reach.
 
 use oxrdf::Term;
 use sparkles_core::io::{RdfFormat, RdfSyntax, Source};
 use sparkles_core::sparql::{QueryOptions, query};
 use sparkles_core::store::{Store, StoreOptions};
-use sparkles_reasoner::diagnostics::{DiagnoseOptions, Severity, diagnose};
+use sparkles_reasoner::diagnostics::{CheckStatus, DiagnoseOptions, Severity, diagnose};
 use sparkles_reasoner::{INFERRED_GRAPH, Profile, ReasonOptions, materialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -79,12 +89,83 @@ impl Kind {
     }
 }
 
-/// The verdicts that differ from the suite: (case, kind, reason). Each reason names the
-/// roadmap item that covers the difference, or why none applies.
-const KNOWN: &[(&str, Kind, &str)] = &[
+/// How a verdict departs from the suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Gap {
+    /// The verdict completes and disagrees with the suite.
+    Fails,
+    /// The conclusion leaves nothing to check, so the verdict neither passes nor fails.
+    Unchecked,
+}
+
+impl Gap {
+    fn name(self) -> &'static str {
+        match self {
+            Gap::Fails => "known",
+            Gap::Unchecked => "unchecked",
+        }
+    }
+}
+
+/// The number of verdicts of each kind that the 70 approved RL cases carry, which each
+/// mode must reach.
+const ROSTER: &[(Kind, usize)] = &[
+    (Kind::Consistency, 56),
+    (Kind::Inconsistency, 14),
+    (Kind::Positive, 28),
+    (Kind::Negative, 4),
+];
+
+/// The number of approved cases that list the RL profile.
+const RL_CASES: usize = 70;
+
+/// An RDF-Based conclusion that asserts only that a class expression exists.
+const EXISTENCE_ONLY: &str = "The conclusion is a class expression that occurs in no \
+    axiom, together with declarations. Under the Direct Semantics it states nothing and is \
+    entailed trivially. Under the RDF-Based Semantics it states that the expression exists, \
+    which the comprehension principles of OWL 2 Full entail and which no OWL 2 RL/RDF rule \
+    derives, so the test names the expression in the premise and leaves nothing to check. \
+    No roadmap item applies, since OWL 2 RL has no comprehension principles.";
+
+/// A Direct Semantics conclusion that holds only declarations and annotations.
+const ANNOTATIONS_ONLY: &str = "The case lists only the Direct Semantics, which ignores \
+    annotations in an entailed ontology, and its conclusion holds only declarations and \
+    annotations. The conclusion therefore states no axiom and is entailed trivially, which \
+    is the point of the case, and the engine has nothing to derive. No roadmap item \
+    applies.";
+
+/// The verdicts that differ from the suite or cannot be checked: (case, kind, gap,
+/// reason). Each reason names the roadmap item that covers the difference, or why none
+/// applies.
+const KNOWN: &[(&str, Kind, Gap, &str)] = &[
+    (
+        "WebOnt-I5.5-005",
+        Kind::Positive,
+        Gap::Unchecked,
+        EXISTENCE_ONLY,
+    ),
+    (
+        "WebOnt-I5.26-010",
+        Kind::Positive,
+        Gap::Unchecked,
+        EXISTENCE_ONLY,
+    ),
+    (
+        "WebOnt-I4.6-005-Direct",
+        Kind::Positive,
+        Gap::Unchecked,
+        ANNOTATIONS_ONLY,
+    ),
+    (
+        "WebOnt-equivalentClass-008-Direct",
+        Kind::Positive,
+        Gap::Unchecked,
+        ANNOTATIONS_ONLY,
+    ),
     (
         "New-Feature-ReflexiveProperty-001",
         Kind::Positive,
+        Gap::Fails,
         "OWL 2 Profiles §4.2 excludes ReflexiveObjectProperty from OWL 2 RL, so the \
          OWL 2 RL/RDF rules have no rule for it and the case's RL label is an error of the \
          suite. crates/sparkles-owl/tests/w3c_owl_known.txt lists the same case, and no \
@@ -93,6 +174,7 @@ const KNOWN: &[(&str, Kind, &str)] = &[
     (
         "WebOnt-I5.8-006",
         Kind::Positive,
+        Gap::Fails,
         "A range of xsd:byte entails a range of xsd:short only through the subsumption of \
          the two datatypes, and the OWL 2 RL/RDF rules relate no two datatypes. Roadmap \
          item 1740.",
@@ -100,6 +182,7 @@ const KNOWN: &[(&str, Kind, &str)] = &[
     (
         "WebOnt-I5.8-008",
         Kind::Positive,
+        Gap::Fails,
         "Ranges of xsd:short and xsd:unsignedInt entail a range of xsd:unsignedShort only \
          through the intersection of the two value spaces, which no OWL 2 RL/RDF rule \
          computes. Roadmap item 1740.",
@@ -107,6 +190,7 @@ const KNOWN: &[(&str, Kind, &str)] = &[
     (
         "WebOnt-I5.8-009",
         Kind::Positive,
+        Gap::Fails,
         "Ranges of xsd:nonNegativeInteger and xsd:nonPositiveInteger entail a range of \
          xsd:short only through the intersection of the two value spaces, which no OWL 2 \
          RL/RDF rule computes. Roadmap item 1740.",
@@ -255,7 +339,8 @@ fn triples(store: &Store) -> Result<Vec<[Term; 3]>, String> {
 }
 
 /// The premise, materialized under `owl-rl`, and whether it is inconsistent, with the
-/// checks that report it.
+/// checks that report it. A check of inconsistency severity that does not finish is an
+/// error, since its silence would otherwise read as consistency.
 fn reason(docs: &[Doc], opts: &ReasonOptions) -> Result<(Store, Vec<&'static str>), String> {
     let s = load(docs)?;
     materialize(&s, &Profile::OwlRl, opts).map_err(|e| format!("{e:#}"))?;
@@ -267,6 +352,7 @@ fn reason(docs: &[Doc], opts: &ReasonOptions) -> Result<(Store, Vec<&'static str
         },
     )
     .map_err(|e| format!("{e:#}"))?;
+    unfinished(&report.checks)?;
     let found = report
         .findings
         .iter()
@@ -274,6 +360,31 @@ fn reason(docs: &[Doc], opts: &ReasonOptions) -> Result<(Store, Vec<&'static str
         .map(|f| f.check)
         .collect();
     Ok((s, found))
+}
+
+/// An error naming the checks of inconsistency severity that failed, timed out or stopped
+/// before they found anything.
+fn unfinished(checks: &[sparkles_reasoner::diagnostics::CheckOutcome]) -> Result<(), String> {
+    let names: Vec<String> = checks
+        .iter()
+        .filter(|c| c.severity == Severity::Inconsistency)
+        .filter(|c| {
+            matches!(c.status, CheckStatus::Error | CheckStatus::Timeout)
+                || (c.status == CheckStatus::Truncated && c.findings == 0)
+        })
+        .map(|c| match &c.error {
+            Some(e) => format!("{} {}: {e}", c.id, c.status.name()),
+            None => format!("{} {}", c.id, c.status.name()),
+        })
+        .collect();
+    if names.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "inconsistency checks did not finish: {}",
+            names.join("; ")
+        ))
+    }
 }
 
 fn iri(t: &Term) -> Option<&str> {
@@ -493,12 +604,13 @@ fn plan(conclusion: &[[Term; 3]], direct_only: bool) -> Result<Plan, String> {
 }
 
 /// Whether the premise entails the conclusion, with a description of what was checked.
+/// `None` when the conclusion leaves nothing to check.
 fn entails(
     premise: &[Doc],
     conclusion: &str,
     direct_only: bool,
     opts: &ReasonOptions,
-) -> Result<(bool, String), String> {
+) -> Result<(Option<bool>, String), String> {
     let conclusion = triples(&load(&[Doc::RdfXml(conclusion.to_string())])?)?;
     let plan = plan(&conclusion, direct_only)?;
     let mut docs = premise.to_vec();
@@ -506,20 +618,25 @@ fn entails(
     let mut what = Vec::new();
     let mut holds = true;
     if !plan.patterns.is_empty() {
-        let (s, _) = reason(&docs, opts)?;
+        let (s, found) = reason(&docs, opts)?;
         let patterns = plan.patterns.join(" ");
-        let r = ask(&s, &patterns)?;
+        // an inconsistent premise entails every pattern
+        let r = !found.is_empty() || ask(&s, &patterns)?;
         holds &= r;
-        what.push(format!("ASK {{ {patterns} }} -> {r}"));
+        what.push(format!(
+            "inconsistent: {found:?}, ASK {{ {patterns} }} -> {r}"
+        ));
     }
     for (assertions, pattern) in &plan.frozen {
         let mut with = docs.clone();
         with.push(Doc::NTriples(assertions.clone()));
-        let (s, _) = reason(&with, opts)?;
-        let r = ask(&s, pattern)?;
+        let (s, found) = reason(&with, opts)?;
+        // assertions that make the premise inconsistent show that the property is empty,
+        // and an empty property has every characteristic
+        let r = !found.is_empty() || ask(&s, pattern)?;
         holds &= r;
         what.push(format!(
-            "with {} -> ASK {{ {pattern} }} -> {r}",
+            "with {} -> inconsistent: {found:?}, ASK {{ {pattern} }} -> {r}",
             assertions.trim_end().replace('\n', " ")
         ));
     }
@@ -534,9 +651,9 @@ fn entails(
         ));
     }
     if what.is_empty() {
-        what.push("no axiom to check".into());
+        return Ok((None, "no axiom to check".into()));
     }
-    Ok((holds, what.join("\n   ")))
+    Ok((Some(holds), what.join("\n   ")))
 }
 
 struct Case {
@@ -650,18 +767,19 @@ fn cases(path: &PathBuf) -> Vec<Case> {
     out
 }
 
-/// One verdict: whether the case's expectation holds, and what was checked.
-fn verdict(case: &Case, kind: Kind, opts: &ReasonOptions) -> Result<(bool, String), String> {
+/// One verdict: `None` when the case's expectation holds, or how it departs from the
+/// suite, and what was checked.
+fn verdict(case: &Case, kind: Kind, opts: &ReasonOptions) -> Result<(Option<Gap>, String), String> {
     let direct_only = !case.semantics.contains("RDF-BASED");
-    match kind {
+    let (holds, what) = match kind {
         Kind::Consistency | Kind::Inconsistency => {
             let (_, found) = reason(&case.premise, opts)?;
             let ok = found.is_empty() == (kind == Kind::Consistency);
-            Ok((ok, format!("inconsistency findings: {found:?}")))
+            (Some(ok), format!("inconsistency findings: {found:?}"))
         }
         Kind::Positive => {
             let c = case.conclusion.as_deref().ok_or("no RDF/XML conclusion")?;
-            entails(&case.premise, c, direct_only, opts)
+            entails(&case.premise, c, direct_only, opts)?
         }
         Kind::Negative => {
             let c = case
@@ -669,9 +787,15 @@ fn verdict(case: &Case, kind: Kind, opts: &ReasonOptions) -> Result<(bool, Strin
                 .as_deref()
                 .ok_or("no RDF/XML non-conclusion")?;
             let (holds, what) = entails(&case.premise, c, direct_only, opts)?;
-            Ok((!holds, what))
+            (holds.map(|h| !h), what)
         }
-    }
+    };
+    let gap = match holds {
+        Some(true) => None,
+        Some(false) => Some(Gap::Fails),
+        None => Some(Gap::Unchecked),
+    };
+    Ok((gap, what))
 }
 
 #[test]
@@ -695,46 +819,60 @@ fn owl2_rl_cases() {
         ("explicit rules", explicit),
     ];
     let mut counts: BTreeMap<(&str, Kind, &str), usize> = BTreeMap::new();
+    let mut ran: BTreeMap<(&str, Kind), usize> = BTreeMap::new();
+    let mut reached = BTreeSet::new();
     let mut failed = Vec::new();
-    let mut known_seen = BTreeSet::new();
     for (mode, opts) in &modes {
         for case in &cases {
             for &kind in &case.kinds {
-                let known = KNOWN.iter().find(|(id, k, _)| *id == case.id && *k == kind);
-                let result = verdict(case, kind, opts);
-                let ok = matches!(result, Ok((true, _)));
-                let what = match &result {
-                    Ok((_, w)) => w.clone(),
-                    Err(e) => format!("error: {e}"),
-                };
+                *ran.entry((mode, kind)).or_default() += 1;
+                reached.insert((case.id.as_str(), kind, *mode));
+                let known = KNOWN
+                    .iter()
+                    .find(|(id, k, ..)| *id == case.id && *k == kind)
+                    .map(|&(_, _, gap, reason)| (gap, reason));
                 let name = format!("{} ({}, {mode})", case.id, kind.name());
-                match (ok, known) {
-                    (true, None) => {
+                // an error of the test is never a known gap
+                let (gap, what) = match verdict(case, kind, opts) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("ERROR {name}: {e}");
+                        failed.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                };
+                match (gap, known) {
+                    (None, None) => {
                         *counts.entry((mode, kind, "passed")).or_default() += 1;
                         eprintln!("ok {name}");
                     }
-                    (false, Some((_, _, reason))) => {
-                        *counts.entry((mode, kind, "known")).or_default() += 1;
-                        known_seen.insert((case.id.as_str(), kind, *mode));
-                        eprintln!("known {name}: {reason}\n   {what}");
+                    (Some(gap), Some((listed, reason))) if gap == listed => {
+                        *counts.entry((mode, kind, gap.name())).or_default() += 1;
+                        eprintln!("{} {name}: {reason}\n   {what}", gap.name());
                     }
-                    (true, Some(_)) => {
+                    (None, Some(_)) => {
                         eprintln!("FIXED {name}: remove it from KNOWN\n   {what}");
                         failed.push(format!("{name} now passes"));
                     }
-                    (false, None) => {
-                        eprintln!("FAILED {name}\n   {what}");
-                        failed.push(name);
+                    (Some(gap), Some((listed, _))) => {
+                        eprintln!(
+                            "CHANGED {name}: {}, where KNOWN lists it as {}\n   {what}",
+                            gap.name(),
+                            listed.name()
+                        );
+                        failed.push(format!("{name} is {}", gap.name()));
+                    }
+                    (Some(gap), None) => {
+                        eprintln!("FAILED {name} ({})\n   {what}", gap.name());
+                        failed.push(format!("{name} is {}", gap.name()));
                     }
                 }
             }
         }
     }
-    for (id, kind, _) in KNOWN {
+    for (id, kind, ..) in KNOWN {
         for (mode, _) in &modes {
-            if !known_seen.contains(&(*id, *kind, *mode))
-                && !failed.iter().any(|f| f.starts_with(id))
-            {
+            if !reached.contains(&(*id, *kind, *mode)) {
                 failed.push(format!(
                     "KNOWN names {id} ({}), which is not an RL verdict",
                     kind.name()
@@ -746,10 +884,61 @@ fn owl2_rl_cases() {
         eprintln!("{mode}, {}: {n} {outcome}", kind.name());
     }
     eprintln!("{} OWL 2 RL cases", cases.len());
-    assert!(
-        cases.len() >= 70,
-        "only {} OWL 2 RL cases were found",
-        cases.len()
-    );
+    assert_eq!(cases.len(), RL_CASES, "the number of OWL 2 RL cases");
+    for (mode, _) in &modes {
+        let got: Vec<(Kind, usize)> = ROSTER
+            .iter()
+            .map(|&(kind, _)| (kind, ran.get(&(*mode, kind)).copied().unwrap_or(0)))
+            .collect();
+        assert_eq!(got, ROSTER, "the verdicts of each kind with {mode}");
+    }
     assert!(failed.is_empty(), "failed: {failed:#?}");
+}
+
+/// A property whose domain is `owl:Nothing` is empty, so it has every characteristic: the
+/// frozen assertions of each one make the premise inconsistent, and that contradiction
+/// counts as the entailment. A property without that domain has none of them.
+#[test]
+fn characteristics_of_an_empty_property() {
+    let premise = |domain: &str| {
+        Doc::RdfXml(format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF}" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+                xmlns:owl="{OWL}">
+              <owl:ObjectProperty rdf:about="http://example.org/p">
+                <rdfs:domain rdf:resource="{domain}"/>
+              </owl:ObjectProperty>
+            </rdf:RDF>"#
+        ))
+    };
+    let explicit = ReasonOptions {
+        closure_operators: false,
+        same_as_compression: false,
+        ..Default::default()
+    };
+    for characteristic in [
+        "TransitiveProperty",
+        "SymmetricProperty",
+        "FunctionalProperty",
+        "InverseFunctionalProperty",
+    ] {
+        let conclusion = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF}" xmlns:owl="{OWL}">
+              <owl:{characteristic} rdf:about="http://example.org/p"/>
+            </rdf:RDF>"#
+        );
+        for opts in [&ReasonOptions::default(), &explicit] {
+            let (holds, what) = entails(
+                &[premise(&format!("{OWL}Nothing"))],
+                &conclusion,
+                false,
+                opts,
+            )
+            .unwrap();
+            assert_eq!(holds, Some(true), "{characteristic}: {what}");
+            assert!(what.contains("nothing-member"), "{characteristic}: {what}");
+            let (holds, what) =
+                entails(&[premise("http://example.org/C")], &conclusion, false, opts).unwrap();
+            assert_eq!(holds, Some(false), "{characteristic}: {what}");
+        }
+    }
 }

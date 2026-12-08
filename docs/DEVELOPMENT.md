@@ -608,9 +608,12 @@ the OWL 2 RL profile against the `owl-rl` profile. It reads `SPARKLES_OWL2_TESTS
 file that `scripts/fetch-test-suites.sh` writes by default, and is skipped when neither
 exists. Each consistency, inconsistency, positive entailment and negative entailment test
 of a case is one verdict, and each verdict runs with the default closure operators and
-with every rule evaluated as written. Of the 102 verdicts, 98 pass in both modes. The
-test's `KNOWN` list gives the reason and roadmap item of the other four, and a listed
-verdict that starts to pass fails the test.
+with every rule evaluated as written. Of the 102 verdicts, 94 pass in both modes. The
+test's `KNOWN` list gives the reason and roadmap item of four that fail and of four whose
+conclusions state no axiom to check, and a listed verdict that starts to pass or changes
+its outcome fails the test. An error of the test, such as a diagnostic check that does
+not finish, fails it whether or not the verdict is listed, and the test pins the number
+of verdicts of each kind in both modes.
 
 ### Feature builds and cited paths
 

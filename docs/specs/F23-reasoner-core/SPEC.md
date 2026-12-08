@@ -686,17 +686,22 @@ W3C Test Suite Licence, so the repository vendors no copy. Of its 355 approved c
 list the RL profile, and their test types give 56 consistency, 14 inconsistency, 28
 positive entailment and 4 negative entailment verdicts. Every verdict runs with the
 default closure operators and `owl:sameAs` compression and again with both turned off,
-as F16 §12 asks, and 98 of the 102 pass in both modes.
+as F16 §12 asks, and 94 of the 102 pass in both modes. The test pins the number of
+verdicts of each kind, so a verdict that the manifest stops selecting fails it.
 
 A consistency verdict reads the inconsistency findings of the diagnostics after
-materialization. An entailment verdict names each class expression of the conclusion
+materialization. A check of inconsistency severity that fails, times out or stops
+before it finds anything makes the verdict an error, which the known list cannot absorb. An entailment verdict names each class expression of the conclusion
 with a fresh IRI, adds the expression's triples to the premise and asks for the remaining
 triples, with the ontology header, declarations and, under the Direct Semantics alone,
 annotations left out. The rules derive no `owl:differentFrom`, `owl:AllDifferent`,
 complement membership or negative property assertion, so the test entails each one when
 the premise with the opposite assertion is inconsistent. It checks a transitive,
 symmetric, functional or inverse-functional property on fresh individuals, which is how
-`chain2trans1` shows that `p o p` below `p` makes `p` transitive.
+`chain2trans1` shows that `p o p` below `p` makes `p` transitive. When those individuals
+make the premise inconsistent, as for a property whose domain is `owl:Nothing`, the
+property is empty and has the characteristic. An inconsistent premise entails every
+conclusion.
 
 The suite found one defect. `functional-literal-conflict` compared numbers with the
 numeric equality of SPARQL `!=`, so the case "Plus and Minus Zero are Distinct" was not
@@ -705,11 +710,19 @@ different values. The check now compares numbers by the identity of their values
 OWL 2 datatype map, in which `+0` and `-0` are different floats and the values of
 `owl:real`, `xsd:float` and `xsd:double` are disjoint.
 
-The four other verdicts are listed with their reasons. `New-Feature-ReflexiveProperty-001`
+The eight other verdicts are listed with their reasons, and four of them fail. `New-Feature-ReflexiveProperty-001`
 uses a reflexive property, which OWL 2 Profiles §4.2 excludes from OWL 2 RL, so the case's
 RL label is an error of the suite. `WebOnt-I5.8-006`, `-008` and `-009` conclude a range
 from the subsumption of two XSD datatypes or the intersection of two value spaces, and
 no OWL 2 RL/RDF rule relates two datatypes. Roadmap item 1740 covers them.
+
+The conclusions of the other four state no axiom to check, and the test counts them as
+unchecked rather than as passes. `WebOnt-I5.5-005` and `WebOnt-I5.26-010` conclude a
+class expression that occurs in no axiom. The Direct Semantics entails it trivially, and
+under the RDF-Based Semantics only the comprehension principles of OWL 2 Full entail
+that it exists, which OWL 2 RL does not have. `WebOnt-I4.6-005-Direct` and
+`WebOnt-equivalentClass-008-Direct` conclude only declarations and annotations, which
+the Direct Semantics ignores in an entailed ontology.
 
 ### Cost-based planning
 
