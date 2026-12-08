@@ -28,6 +28,8 @@ OWL 2 Functional-Style Syntax (`.ofn`, `text/owl-functional`) streams into tripl
 | **Horn-SHIQ** | Inverses, universals, positive `≤1` maxima, `2 ≤ n ≤ 64` simple-role object minima beside individuals, property characteristics, dualizable complements, and OWL 2 DL datatypes. | Active by default (64× input budget, 1 GiB floor). Overflow falls back to EL (`horn_over_budget`). |
 | **Disjunctive Tier D** | Unions, complements, left-hand universals, self restrictions, reflexive properties, data restrictions, functionality, datatype definitions, plus bounded counting and rooted runs for nominals, assertions, and keys. | Active by default under bounded work and width limits. Overflow falls back to Horn (`dl_over_budget`; roadmap [item 1011](../ROADMAP.md)). |
 
+Tier D checks large datatype components as their premises meet at one subject. Conflicts preserve premise conditions, and a cover can supply several alternative data values.
+
 Horn and disjunctive rules activate only when the ontology requires them. Any tier exceeding its budget falls back to the tier below and records overflow and omitted axioms in its coverage report.
 
 ```mermaid

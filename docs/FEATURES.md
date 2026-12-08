@@ -74,8 +74,8 @@ QL rewriting and cached demand derivation. Explanations produce derivation trees
 why-not hypotheses, entailment diffs and minimal supports.
 
 The native [OWL 2 ontology API and classifier](reasoning/owl-classification.md#owl-2-ontologies)
-reads, edits and classifies OWL 2 EL, Horn-SHIQ and bounded counting DL ontologies,
-including the OWL form of [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models).
+reads, edits and classifies OWL 2 EL, Horn-SHIQ and bounded counting DL ontologies.
+It checks large datatype components on demand and supports the OWL form of [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models).
 Validation covers [SHACL 1.2](reasoning/validation.md#shacl),
 [ShEx 2.2](reasoning/validation.md#shex), combined write guards and
 [schema discovery with drafted shapes](reasoning/validation.md#schema-discovery-and-drafted-shapes).

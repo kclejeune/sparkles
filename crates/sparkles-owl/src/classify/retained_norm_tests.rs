@@ -169,7 +169,7 @@ fn oracle(sat: &mut Saturation, now: &[AxiomKind]) {
     let ind_a = met_ids(&sat.interner.met_individuals);
     let kept = sat.retained_norm.take().expect("patch keeps the state");
     // every axiom normalized again over the same interner
-    let (ax_b, ix_b, _, out_b, vis_b) = sat
+    let (mut ax_b, ix_b, _, out_b, vis_b) = sat
         .build(
             &refs,
             &none,
@@ -213,7 +213,7 @@ fn oracle(sat: &mut Saturation, now: &[AxiomKind]) {
     );
     if let Some(ix) = orig.as_ref() {
         let nodes = sat.interner.len();
-        let built = Index::build_counted(&ax_b, &mut sat.interner, None, &|| false, true)
+        let built = Index::build_counted(&mut ax_b, &mut sat.interner, None, &|| false, true)
             .expect("counted build");
         assert_eq!(sat.interner.len(), nodes, "the build interns nothing new");
         ix.assert_patch_equivalent(&built);

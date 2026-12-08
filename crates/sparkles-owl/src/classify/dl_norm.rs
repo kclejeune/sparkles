@@ -41,6 +41,7 @@ pub type LazyAx = (Option<Ex>, u32, Role, Ex, Vec<Ex>);
 /// What the normalization of a Tier D run adds beside the normalized axioms.
 #[derive(Default)]
 pub struct DlAx {
+    pub(super) theory: Option<std::sync::Arc<super::dl_data::Theory>>,
     /// the clauses with two or more disjuncts: the body's expressions, which hold of x
     /// together, and the head's, of which one does; an empty body is `owl:Thing`
     pub clauses: Vec<(Vec<Ex>, Vec<Ex>)>,
@@ -102,7 +103,8 @@ impl DlAx {
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
         // every slot of a table is counted once at its capacity, and each slot's own
         // buffers in the walk, so that spare slots count as the allocation holds them
-        let mut total = super::saturate::table_bytes(self.hyp.capacity(), 8)
+        let mut total = self.theory.as_ref().map_or(0, |t| t.bytes())
+            + super::saturate::table_bytes(self.hyp.capacity(), 8)
             + self.clauses.capacity() * std::mem::size_of::<(Vec<Ex>, Vec<Ex>)>()
             + self.atmost.capacity() * 16
             + self.rdis.capacity() * 8
@@ -144,10 +146,12 @@ impl DlAx {
     }
 
     pub fn logical_bytes(&self) -> usize {
-        self.clauses
-            .iter()
-            .map(|(b, h)| 48 + (b.len() + h.len()) * 4)
-            .sum::<usize>()
+        self.theory.as_ref().map_or(0, |t| t.bytes())
+            + self
+                .clauses
+                .iter()
+                .map(|(b, h)| 48 + (b.len() + h.len()) * 4)
+                .sum::<usize>()
             + super::saturate::table_bytes(self.hyp.len(), 8)
             + self.atmost.len() * 16
             + self.rdis.len() * 8

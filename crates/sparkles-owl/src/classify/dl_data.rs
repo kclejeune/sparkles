@@ -2,8 +2,8 @@
 //! rules", roadmap items 768, 1385 and 1386).
 //!
 //! Tier D takes the data restrictions of a run, rooted or not and with counting or
-//! without it, as atoms of the datatype checker and decides them with static clauses
-//! instead of a theory rule in its saturation. A data atom holds of one element, so the
+//! without it, as atoms of the datatype checker. Small components supply static clauses,
+//! and large components supply clauses on demand to the same Hyper inferences. A data atom holds of one element, so the
 //! clauses hold wherever the rules bring an element's facts together, in a context, at a
 //! constant or in the successor that two equal successors become. A clause `⊓S ⊑ ⊔Q`
 //! relates a set `S` of the component's head atoms, those a context may hold, to a set
@@ -50,6 +50,11 @@ use super::dtcheck::solve::{self, Answer, Atom, Bounds, Problem, Prop, Why};
 use super::index::{Axioms, BOTTOM, Ex, Interner, Node, Role as IxRole, RoleName};
 use crate::vocab;
 use std::cell::Cell;
+use std::sync::Arc;
+
+mod lazy;
+pub(super) use lazy::Theory;
+use lazy::{LazyJob, Scalar, lazy_scalar};
 
 /// A data property of a component: the properties above it, closed and without itself,
 /// its ranges and whether it is functional.
@@ -212,6 +217,8 @@ pub(super) mod probe {
         pub static STOP: Cell<Option<usize>> = const { Cell::new(None) };
         pub static STOP_AS_TIMEOUT: Cell<bool> = const { Cell::new(false) };
         /// Force or disable the scalar route for tests of the same component.
+        pub static EAGER_ONLY: Cell<bool> = const { Cell::new(false) };
+        pub static NO_MEMO: Cell<bool> = const { Cell::new(false) };
         pub static SCALAR: Cell<Option<bool>> = const { Cell::new(None) };
         pub static PHASE: Cell<u8> = const { Cell::new(0) };
         pub static REFUSED_AT: Cell<usize> = const { Cell::new(0) };
@@ -243,6 +250,7 @@ pub(super) mod probe {
         STOP.with(|c| c.set(None));
         STOP_AS_TIMEOUT.with(|c| c.set(false));
         SCALAR.with(|c| c.set(None));
+        NO_MEMO.with(|c| c.set(false));
         SPARE.with(|c| c.set(0));
         PHASE.with(|c| c.set(0));
     }
@@ -1730,6 +1738,43 @@ fn reaches(c: &Component<'_>, from: usize, to: usize) -> bool {
     from == to || c.roles[from].supers.binary_search(&to).is_ok()
 }
 
+/// Preselect a dense clique only when its lower bounds meet at one functional role.
+/// The eager enumerator still enforces the full cap for every other component.
+fn large_functional(c: &Component<'_>, cap: usize, m: &Meter<'_>) -> Option<bool> {
+    let pairs = |n: usize| (n as u128) * (n.saturating_sub(1) as u128) / 2;
+    if pairs(c.heads.len()) <= cap as u128 {
+        return Some(false);
+    }
+    let bytes = c.roles.len() * size_of::<usize>();
+    if !m.grow(bytes) {
+        return None;
+    }
+    let result = (|| {
+        let mut counts = vec![0usize; c.roles.len()];
+        for &head in c.heads {
+            if m.tick() {
+                return None;
+            }
+            if let Atom::AtLeast(role, _, _) = head {
+                for p in std::iter::once(role).chain(c.roles[role].supers.iter().copied()) {
+                    if m.tick() {
+                        return None;
+                    }
+                    if c.roles[p].functional {
+                        counts[p] += 1;
+                        if pairs(counts[p]) > cap as u128 {
+                            return Some(true);
+                        }
+                    }
+                }
+            }
+        }
+        Some(false)
+    })();
+    m.release(bytes);
+    result
+}
+
 /// What [`wire`] did for a run.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wired {
@@ -2753,44 +2798,6 @@ pub fn wire(
     };
     let grow = |bytes: usize| m.grow(bytes);
     let stopper = || m.stopped();
-    let limits = Limits {
-        cap,
-        bounds: Bounds::default(),
-        stop: &stopper,
-        admit_ranges: &grow,
-        mem: &mem,
-        keep: &grow,
-    };
-    #[cfg(test)]
-    let scalar_limits = Limits {
-        keep: &|bytes| {
-            if probe::ON.with(Cell::get)
-                && let Some(budget) = &budget
-            {
-                let (base, scratch) = budget.retained_storage();
-                let current = probe::RowAdmission {
-                    base,
-                    scratch,
-                    ledger: budget.ledger().as_ref().map_or(0, |ledger| ledger.bytes()),
-                    peak: budget.peak(),
-                    bytes,
-                };
-                probe::update(|r| {
-                    if r.scalar_row_admission
-                        .is_none_or(|old| current.required() > old.required())
-                    {
-                        r.scalar_row_admission = Some(current);
-                    }
-                });
-            }
-            grow(bytes)
-        },
-        ..limits
-    };
-    #[cfg(not(test))]
-    let scalar_limits = &limits;
-    #[cfg(test)]
-    let scalar_limits = &scalar_limits;
     // The shared ranges, whose first table the guard admits at the bytes of a new table
     // before it is made. An attempt without jobs makes none.
     let made = jobs.is_empty()
@@ -2824,7 +2831,12 @@ pub fn wire(
     #[cfg(test)]
     probe::PHASE.with(|c| c.set(2));
     let (mut max_heads, mut max_body, mut scalar) = (0, 0, 0);
-    for (j, (heads, body)) in jobs.iter().zip(&prepared) {
+    let mut lazy = Vec::new();
+    #[cfg(test)]
+    let allow_lazy = !probe::EAGER_ONLY.with(Cell::get);
+    #[cfg(not(test))]
+    let allow_lazy = true;
+    for (i, (j, (heads, body))) in jobs.iter().zip(&prepared).enumerate() {
         max_heads = max_heads.max(heads.len());
         max_body = max_body.max(body.len());
         let c = Component {
@@ -2853,6 +2865,84 @@ pub fn wire(
             },
             _ => None,
         };
+        let scalar_shape = if allow_lazy && scalar_role.is_some() {
+            lazy_scalar(&c, ranges, &m, cap)
+        } else {
+            None
+        };
+        if m.latched.get().is_some() {
+            return latch(&mut it.dt_run, &m);
+        }
+        // A shared functional superproperty can connect every pair before any
+        // subject has both atoms. Select that job before building the eager graph.
+        let dense = if allow_lazy && scalar_shape.is_none() {
+            let Some(dense) = large_functional(&c, cap, &m) else {
+                return latch(&mut it.dt_run, &m);
+            };
+            dense
+        } else {
+            false
+        };
+        if scalar_shape.is_some() || dense {
+            if !m.grow(size_of::<(usize, Option<Scalar>)>() * (lazy.len() + 1)) {
+                return latch(&mut it.dt_run, &m);
+            }
+            lazy.reserve_exact(1);
+            lazy.push((
+                i,
+                scalar_shape.map(|(string_only, maximum)| Scalar {
+                    maximum: maximum.map(|k| node_of[j.heads[k] as usize].unwrap()),
+                    string_only,
+                }),
+            ));
+            found.push(Vec::new());
+            continue;
+        }
+        let kept_rows = Cell::new(0usize);
+        let limits = Limits {
+            cap,
+            bounds: Bounds::default(),
+            stop: &stopper,
+            admit_ranges: &grow,
+            mem: &mem,
+            keep: &|bytes| {
+                if !grow(bytes) {
+                    return false;
+                }
+                kept_rows.set(kept_rows.get() + bytes);
+                true
+            },
+        };
+        #[cfg(test)]
+        let scalar_limits = Limits {
+            keep: &|bytes| {
+                if probe::ON.with(Cell::get)
+                    && let Some(budget) = &budget
+                {
+                    let (base, scratch) = budget.retained_storage();
+                    let current = probe::RowAdmission {
+                        base,
+                        scratch,
+                        ledger: budget.ledger().as_ref().map_or(0, |ledger| ledger.bytes()),
+                        peak: budget.peak(),
+                        bytes,
+                    };
+                    probe::update(|r| {
+                        if r.scalar_row_admission
+                            .is_none_or(|old| current.required() > old.required())
+                        {
+                            r.scalar_row_admission = Some(current);
+                        }
+                    });
+                }
+                (limits.keep)(bytes)
+            },
+            ..limits
+        };
+        #[cfg(not(test))]
+        let scalar_limits = &limits;
+        #[cfg(test)]
+        let scalar_limits = &scalar_limits;
         let direct =
             scalar_role.and_then(|_| scalar_clauses(ranges, &c, positive_head, scalar_limits));
         let on_scalar = direct.is_some();
@@ -2878,6 +2968,16 @@ pub fn wire(
                 }
                 found.push(cs);
             }
+            Outcome::Declined(Declined::Cap) if allow_lazy => {
+                // Only the output was discarded. Interned ranges are still live.
+                m.release(kept_rows.get());
+                if !m.grow(size_of::<(usize, Option<Scalar>)>() * (lazy.len() + 1)) {
+                    return latch(&mut it.dt_run, &m);
+                }
+                lazy.reserve_exact(1);
+                lazy.push((i, None));
+                found.push(Vec::new());
+            }
             Outcome::Declined(d) => {
                 return Wired::Declined(format!(
                     "{d:?} in a component of {} properties, {} heads and {} body atoms{}",
@@ -2894,7 +2994,7 @@ pub fn wire(
             Outcome::Stopped => return latch(&mut it.dt_run, &m),
         }
     }
-    drop(prepared);
+
     if scalar > 0 && m.stopped() {
         return latch(&mut it.dt_run, &m);
     }
@@ -2907,10 +3007,152 @@ pub fn wire(
     let published = probe::phase(3, || publish(it, ax, &jobs, &found, &node_of, &m));
     #[cfg(test)]
     probe::update(|r| r.publish_ticks = m.ticks.get().wrapping_sub(ticks0));
-    drop(found);
     let Some(n_clauses) = published else {
         return latch(&mut it.dt_run, &m);
     };
+    let comps = jobs.len();
+    if !lazy.is_empty() {
+        // A denial of one checker atom also refutes the ontology if a named
+        // individual unconditionally has that atom. Discharge this instance at
+        // the existing individual, never at a hypothetical class or successor.
+        if ax.dl.as_ref().is_some_and(|d| d.root.is_some()) {
+            if !m.grow(n_atoms) {
+                return latch(&mut it.dt_run, &m);
+            }
+            let mut denied = vec![false; n_atoms];
+            for (job, rows) in jobs.iter().zip(&found) {
+                for row in rows {
+                    if m.tick() {
+                        return latch(&mut it.dt_run, &m);
+                    }
+                    if let [s] = row.s.as_slice()
+                        && row.q.is_empty()
+                    {
+                        denied[job.heads[*s as usize] as usize] = true;
+                    }
+                }
+            }
+            for &(a, b) in &ax.subs {
+                if m.tick() {
+                    return latch(&mut it.dt_run, &m);
+                }
+                if matches!(it.nodes[a as usize], Node::Nominal(_))
+                    && let Node::DtAtom(id) = it.nodes[b as usize]
+                    && denied[id as usize]
+                {
+                    if super::tierd_data_diag() {
+                        eprintln!("tierd-data: an asserted atom has a singleton denial");
+                    }
+                    if ax.subs.len() == ax.subs.capacity() {
+                        if !m.grow((ax.subs.len() + 1) * size_of::<(Ex, Ex)>()) {
+                            return latch(&mut it.dt_run, &m);
+                        }
+                        ax.subs.reserve_exact(1);
+                    }
+                    ax.subs.push((super::index::TOP, BOTTOM));
+                    break;
+                }
+            }
+        }
+        let ranges = it.dt.ranges().expect("lazy job ranges");
+        let base = size_of::<Theory>()
+            + 2 * size_of::<usize>()
+            + ranges.bytes()
+            + it.nodes.len() * size_of::<(u32, u32)>()
+            + lazy.len() * size_of::<LazyJob>();
+        if !m.grow(base) {
+            return latch(&mut it.dt_run, &m);
+        }
+        let mut output = Vec::with_capacity(lazy.len());
+        let mut posting = vec![(NO_KEY, NO_KEY); it.nodes.len()];
+        let mut bytes = base;
+        let mut selected = lazy.into_iter().peekable();
+        for (i, (job, (heads, body))) in jobs.into_iter().zip(prepared).enumerate() {
+            if selected.peek().is_none_or(|&(k, _)| k != i) {
+                continue;
+            }
+            let (_, scalar) = selected.next().unwrap();
+            let mut exprs = |ids: &[u32], register: bool| {
+                if !m.grow(std::mem::size_of_val(ids)) {
+                    return None;
+                }
+                let mut es = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    if m.tick() {
+                        return None;
+                    }
+                    if register {
+                        posting[node_of[id as usize].unwrap() as usize] =
+                            (output.len() as u32, es.len() as u32);
+                    }
+                    es.push(node_of[id as usize].unwrap());
+                }
+                Some(es)
+            };
+            let Some(premises) = exprs(&job.heads, true) else {
+                return latch(&mut it.dt_run, &m);
+            };
+            let Some(conclusions) = exprs(&job.body, false) else {
+                return latch(&mut it.dt_run, &m);
+            };
+            bytes += job.local.capacity() * size_of::<Role>()
+                + job.disjoint.capacity() * size_of::<(usize, usize)>()
+                + (heads.capacity() + body.capacity()) * size_of::<Atom>()
+                + (premises.capacity() + conclusions.capacity()) * size_of::<Ex>();
+            for role in &job.local {
+                if m.tick() {
+                    return latch(&mut it.dt_run, &m);
+                }
+                bytes += role.supers.capacity() * size_of::<usize>()
+                    + role.ranges.capacity() * size_of::<Rid>();
+            }
+            let memo_words = if scalar.is_none() {
+                lazy::MEMO_WORDS
+            } else {
+                0
+            };
+            #[cfg(test)]
+            let memo_words = if probe::NO_MEMO.with(Cell::get) {
+                0
+            } else {
+                memo_words
+            };
+            let memo_bytes = memo_words * size_of::<u32>();
+            if !m.grow(memo_bytes) {
+                return latch(&mut it.dt_run, &m);
+            }
+            bytes += memo_bytes;
+            let memo = parking_lot::RwLock::new(Vec::with_capacity(memo_words));
+            output.push(LazyJob {
+                memo,
+                roles: job.local,
+                disjoint: job.disjoint,
+                heads,
+                body,
+                premises,
+                conclusions,
+                scalar,
+            });
+        }
+        // An eager Horn row can resolve on a previously interned conjunction
+        // even if an alternative dominates both unfolded atoms. Register those
+        // expressions as individual premises at their original ranks.
+        if !Theory::prefixes(&it.nodes, &mut posting, || m.tick()) {
+            return latch(&mut it.dt_run, &m);
+        }
+        if super::tierd_data_diag() {
+            eprintln!(
+                "tierd-data: {} of {comps} components use local Hyper",
+                output.len()
+            );
+        }
+        ax.dl.as_mut().unwrap().theory = Some(Arc::new(Theory {
+            jobs: output,
+            posting,
+            ranges: ranges.clone(),
+            bytes,
+        }));
+    }
     // the bytes the axioms and the interner keep since the attempt began, with the
     // growth of the shared ranges, pass to the baseline
     let Some(after) = held_bytes(it, ax, stat, &m) else {
@@ -2930,7 +3172,7 @@ pub fn wire(
         return Wired::Stopped;
     }
     Wired::Added {
-        comps: jobs.len(),
+        comps,
         scalar,
         heads: max_heads,
         body: max_body,
@@ -4728,6 +4970,51 @@ mod tests {
             compared > 3500 && clauses_seen > 4000 && wide > 200,
             "{compared} {clauses_seen} {wide}"
         );
+    }
+
+    #[test]
+    fn local_signatures_return_exactly_the_enabled_exhaustive_conflicts_and_covers() {
+        let mut seed = 179u64;
+        let mut next = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m.max(1)
+        };
+        let mut checked = 0;
+        for i in 0..48 {
+            let c = if i % 2 == 0 {
+                cover_case(&mut next)
+            } else {
+                rich_case(&mut next)
+            };
+            let (mut r, roles, heads, body) = build(&c);
+            let full = scope(&c, &roles, &heads, &body);
+            let Outcome::Clauses(all) = clauses_exhaustive(&mut r, &full, &free()) else {
+                continue;
+            };
+            for mask in 1usize..1 << heads.len() {
+                let held: Vec<_> = (0..heads.len()).filter(|i| mask & (1 << i) != 0).collect();
+                let local: Vec<_> = held.iter().map(|&i| heads[i]).collect();
+                let expected: BTreeSet<_> = all
+                    .iter()
+                    .filter(|row| row.s.iter().all(|i| mask & (1 << i) != 0))
+                    .map(|row| (row.s.clone(), row.q.clone()))
+                    .collect();
+                let sub = scope(&c, &roles, &local, &body);
+                let Outcome::Clauses(mut got) = lazy::local_clauses(&r, &sub, &free()) else {
+                    panic!("local check declined for case {i}, mask {mask}");
+                };
+                for row in &mut got {
+                    for i in &mut row.s {
+                        *i = held[*i as usize] as u32;
+                    }
+                }
+                assert_eq!(clause_set(&got), expected, "case {i}, mask {mask}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 100);
     }
 
     /// A component with many properties and few atoms holds tables linear in its
