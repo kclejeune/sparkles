@@ -835,7 +835,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "overview-dl-horn-konclude",
-            title: "OWL 2 DL · ORE Horn vs Konclude & HermiT",
+            title: "OWL 2 DL · ORE Horn-with-individuals",
             subtitle: "Lower is better · log scale · 44-file geomean · Intel atlas",
             direction: "lower",
             scale: "log",
@@ -1348,7 +1348,7 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
     summary: "Sparkles derives identical OWL 2 RL and RDFS closures 3.3–14.4× faster than Nemo 0.10.1 and leads all 14 materialized LUBM(100) queries.",
     tabs: [
       {
-        label: "Materialization vs Nemo",
+        label: "OWL 2 RL Materialization",
         charts: [
           makeNemo("reas-nemo-lubm100-rl", "LUBM(100)", "owl-rl", "LUBM(100) · OWL 2 RL", "10.9M derived triples"),
           makeNemo("reas-nemo-o2b5-rl", "OWL2Bench(5)", "owl-rl", "OWL2Bench(5) · OWL 2 RL", "53.0M derived triples"),
@@ -1570,7 +1570,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
     summary: `Sparkles leads ELK 0.6.0 by 6.6–20.5× on OWL 2 EL (8T), beats Konclude by ${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} geomean across 47 ORE Horn-with-individuals ontologies on Intel atlas, reuses incremental DL state up to ${fmtRatio(tboxSpd1)} faster, and reloads kept classifications ${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)} faster.`,
     tabs: [
       {
-        label: "Against ELK (8T)",
+        label: "OWL 2 EL (8T)",
         charts: [
           makeElkChart("el-elk-go", /GO 2026/i, "Gene Ontology (GO)", "51,986 classes"),
           makeElkChart("el-elk-chebi", /ChEBI lite/i, "ChEBI lite 256", "238,150 classes"),
@@ -1579,7 +1579,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
       {
-        label: "Horn DL vs Konclude & HermiT",
+        label: "Horn DL (ORE)",
         charts: [
           {
             id: "dl-horn-geomean",

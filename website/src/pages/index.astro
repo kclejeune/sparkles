@@ -61,6 +61,30 @@ ds.load(path="data.ttl.gz")
 rows = ds.query("SELECT * { ?s ?p ?o } LIMIT 10")
 for row in rows:
     print(row["s"], row["o"])`,
+  node: `import { Dataset } from "@sparkles-rdf/sparkles";
+
+const ds = Dataset.open("mydb"); // or Dataset.memory()
+ds.loadFile("data.ttl.gz");
+
+for (const row of ds.query("SELECT ?s ?o { ?s ?p ?o } LIMIT 10")) {
+  console.log(row.s, row.o);
+}`,
+  java: `import io.sparkles.jena.SparklesDataset;
+import org.apache.jena.query.*;
+
+try (var ds = SparklesDataset.open("mydb")) {
+  ds.loadFile("data.ttl.gz");
+  try (var qe = QueryExecutionFactory.create(
+      "SELECT * { ?s ?p ?o } LIMIT 10", ds)) {
+    ResultSetFormatter.out(qe.execSelect());
+  }
+}`,
+  mcp: `# Expose a dataset to Claude, Codex or any MCP client
+sparkles serve --data ./data --loc books=./books --mcp
+
+# MCP endpoint (Streamable HTTP, scoped tool profiles)
+#   http://localhost:3030/$/mcp/books
+# Profiles: explore · memory · admin`,
 };
 
 // Representative published results. Each figure keeps its report's dataset,
@@ -151,7 +175,7 @@ const results: readonly HomepageResult[] = [
     note: "GO in 77 ms & ChEBI lite in 393 ms vs ELK 0.6.0 · identical taxonomies across 298 ORE EL files",
   },
   {
-    label: "OWL 2 DL · ORE Horn vs Konclude & HermiT",
+    label: "OWL 2 DL · ORE Horn-with-individuals",
     direction: "Lower is better · log scale · 44-file geomean",
     metricDirection: "lower",
     headline: "9.48 ms",
@@ -255,20 +279,35 @@ const surfaces = [
               hybrid search and Git-style branching run in one fast engine, built for knowledge graphs and grounded AI
               agents.
             </p>
-            <div class="mt-8 flex flex-wrap items-center gap-3">
-              <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>
+            <div class="mt-8 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
+              <LinkButton
+                href={href("/getting-started/#quickstart")}
+                variant="primary"
+                size="lg"
+                icon
+                class="w-full justify-center sm:w-auto"
+              >
                 Get started
               </LinkButton>
-              <LinkButton href={href("/features/")} variant="secondary" size="lg">
-                Features
-              </LinkButton>
-              <LinkButton href={href("/benchmarks/")} variant="secondary" size="lg">
-                Benchmarks
-              </LinkButton>
-              <LinkButton href={repo} variant="minimal" size="lg" target="_blank" rel="noopener">
-                <Icon name="ph:github-logo" class="h-4 w-4" />
-                GitHub
-              </LinkButton>
+              <div class="grid grid-cols-3 gap-2 sm:flex sm:items-center sm:gap-2.5">
+                <LinkButton href={href("/features/")} variant="secondary" size="lg" class="justify-center">
+                  Features
+                </LinkButton>
+                <LinkButton href={href("/benchmarks/")} variant="secondary" size="lg" class="justify-center">
+                  Benchmarks
+                </LinkButton>
+                <LinkButton
+                  href={repo}
+                  variant="secondary"
+                  size="lg"
+                  target="_blank"
+                  rel="noopener"
+                  class="justify-center"
+                >
+                  <Icon name="ph:github-logo" class="h-4 w-4" />
+                  GitHub
+                </LinkButton>
+              </div>
             </div>
           </div>
 
@@ -284,6 +323,9 @@ const surfaces = [
                 <TabItem label="Server"><Code code={quickstart.server} lang="sh" /></TabItem>
                 <TabItem label="Rust"><Code code={quickstart.rust} lang="rust" /></TabItem>
                 <TabItem label="Python"><Code code={quickstart.python} lang="python" /></TabItem>
+                <TabItem label="Node.js"><Code code={quickstart.node} lang="ts" /></TabItem>
+                <TabItem label="Java"><Code code={quickstart.java} lang="java" /></TabItem>
+                <TabItem label="MCP"><Code code={quickstart.mcp} lang="sh" /></TabItem>
               </Tabs>
             </div>
           </div>
