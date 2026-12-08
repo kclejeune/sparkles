@@ -336,6 +336,37 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   stay exact 64-bit integers until a non-inline-integer value arrives.
 * **Count joins from key runs.** `COUNT(*)` over two scans joined on one variable reads both
   sorted indexes as `(key, run length)` pairs and sums their products (`CountJoinFromRuns`).
+  The runs of the side the planner expects to be smaller are kept in the pieces their
+  blocks were read in, and the other side's blocks are read in parallel and add their
+  runs' products against them directly. Neither side's runs are copied into one list, and
+  the larger side's runs are never collected. A run that a block boundary splits adds up
+  in parts on the streamed side, since the sum is linear in each run. On the kept side such
+  a run is folded into the piece where it starts, so a key that spans many kept and
+  streamed pieces is found in one step per streamed piece. The kept pieces are charged to
+  the query's memory budget before they grow and stay charged until the sum is done.
+* **Deferred SUM and AVG under top-k.** `ORDER BY … LIMIT k` over a GROUP BY, read directly
+  or through BINDs that copy one variable, groups the rows without the SUM and AVG values
+  that no sort key reads. It keeps the first `k` rows and then groups the rows of the kept
+  groups alone for those values, which fold the same rows in the same order (`EXPLAIN`
+  notes `[SUM and AVG finished for the N of M groups the sort kept]`). The kept groups'
+  rows are handed to their aggregates in batches of 1,024 in input order, so only one
+  batch and the kept groups' state are held, even when one kept group holds most of the
+  input. An AVG whose quotient does not terminate needs exact decimal division and a new
+  term, which the groups that the sort drops no longer pay. The second pass reads the
+  input's rows again, so the planner must expect at least four groups per kept row, and a
+  grouping that would spill runs with every aggregate. The groups and the BINDs' rows
+  count against the work budget as their own operators' rows would.
+* **Grouped BIND counted per value.** A GROUP BY on one key that a BIND of a pure
+  one-variable expression computes, whose aggregates are all `COUNT(*)`, counts the rows
+  of each distinct input value in parallel pieces and evaluates the expression once per
+  value. The counts of the values with the same result add up, and the groups keep their
+  order of first appearance. No per-row result column or group lookup is formed (`EXPLAIN`
+  notes `[groups counted once per distinct BIND input]`). An error leaves the BIND unbound,
+  so its rows count in the unbound group. An input with more than 16,384 distinct values,
+  or more than three quarters distinct, is bound and grouped row by row, as is a counting
+  state whose growth the memory budget declines. The counting tables are admitted to the
+  budget before they grow, and the bound rows of that fallback count against the work
+  budget.
 * **Counts from statistics.** `GROUP BY ?class` over `?s a ?class` and `GROUP BY ?p` over
   `?s ?p ?o` read index statistics (`GroupCountFromMetadata`, part of `metadata_counts`) and
   adjust them at query time for delta quads and excluded graphs (distinct counts probe the
@@ -349,6 +380,18 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
 
 * **Batched path frontiers.** `p*` and `p+` traversals expand large BFS levels with one
   merged pass over the predicate's index rows instead of one seek per node.
+* **Fused reachability counts.** `COUNT(*)`, `COUNT(?x)` or `COUNT(DISTINCT ?x)` of a
+  transitive path from a constant end counts the nodes as the walk finds them instead of
+  collecting the reached nodes as rows (`EXPLAIN` notes `[reached nodes counted as the walk
+  found them]`). The visited nodes start in a hash set. Once the set's allocation is as
+  large as a bitmap over the whole base vocabulary would be, one bit per term for up to
+  2^31 terms, the base vocabulary ids move to that bitmap and the other ids, such as terms
+  added by updates and blank nodes, move to a new set sized for them. The old set is
+  freed, so the walk holds no more bytes after the move than before it, and a walk that
+  fits the memory budget on its set alone also fits with the bitmap. The bitmap is charged
+  to the query's memory budget before it is made, and a walk whose bitmap the budget
+  refuses, or whose other ids would make the bitmap and the new set larger than the old
+  set, continues on its set. A walk that reaches few nodes never allocates the bitmap.
 * **Selective column decoding.** Scans decode only the columns they read (variables, graph,
   repeated variables) into the block cache, reducing decode work and cache footprint.
 * **Decorrelated EXISTS.** `FILTER EXISTS { P }` and `FILTER NOT EXISTS { P }` (where `P`
