@@ -770,12 +770,8 @@ the Direct Semantics ignores in an entailed ontology.
 
 Roadmap item 518 decides `dt-type2`, `dt-eq` and `dt-diff` from the data values of
 literals where the rules for keys, inverse functional properties and `owl:hasValue`,
-`isDType` and the three literal checks below read them, so that no fact is stated for
-every literal or every pair of literals. The other checks that meet literal values still
-compare RDF terms. `negative-property-assertion` matches an `owl:targetValue` as the same
-term, and `same-different` and `all-different` join `owl:sameAs` classes by term, so a
-denied value or a class that holds another form of the same value gives no finding.
-Roadmap item 1742 follows these checks. `crates/sparkles-reasoner/src/datavalue.rs` maps a literal to
+`isDType` and the six diagnostics below read them, so that no fact is stated for
+every literal or every pair of literals. `crates/sparkles-reasoner/src/datavalue.rs` maps a literal to
 the canonical literal of its value under the OWL 2 datatype map, so that two literals
 have the same value exactly when their canonical literals are one term. A number of
 `owl:real` maps to an `xsd:integer` when it is integral and to an `xsd:decimal`
@@ -854,8 +850,37 @@ without literals costs no walk. `max-cardinality-literal-conflict` reports `cls-
 for the qualified restriction and `cls-maxc2` for the other, and matches the
 restriction's cardinality predicate rather than binding it, so a finding counts as
 asserted only when the asserted data state the rule it names.
+
+Roadmap item 1742 brings `dt-eq` to the three checks that joined literals by term.
+`negative-property-assertion` reports a value of the source individual's property that is
+the same value as a literal `owl:targetValue`, so a negative assertion that denies
+`:a :p 1` is violated by `:a :p "01"^^xsd:int` (`prp-npa2`). `same-different` reports two
+individuals declared different whose `owl:sameAs` classes hold two forms of one value,
+and a literal declared different is its own class's value (`eq-diff1`). `all-different`
+reports two members of an `owl:AllDifferent` axiom, at two positions of its list, whose
+classes hold two forms of one value, and a member that is a literal is its own class's
+value (`eq-diff2` and `eq-diff3`). Each query keeps its branch that matches by term and
+adds one that finds pairs of distinct literal terms, which the checker keeps only when
+the datatype map decides they are one value. The literal branches start from the literal
+objects of `owl:sameAs` statements, from a literal target or from the literal members of
+a list, so a graph whose classes, lists and targets hold no literal costs no walk beyond
+the term branch, and the pairs of `all-different` grow with the members that have
+literals rather than with the list. One step through a value is enough: two classes of
+one value are one class under `dt-eq`, and a class with two values is already reported
+by `same-as-literal-conflict`. The candidates are read in pages in a total order whose
+rows of one finding are adjacent, as for the three literal checks, so candidates of
+different values never fill the limit on findings. A finding lists the two values in
+`values`, or for `negative-property-assertion` the stated form in `value`, when it joins
+by value. A finding is asserted when one of its first eight rows holds over the asserted
+data alone. A row that matched by term is checked with its value variables bound to one
+term, which the literal branch refuses, so a literal of another value that the asserted
+data hold cannot make an inferred term match look asserted. The comparison of two
+literals admits the scratch of their canonical literals to the report's memory before it
+allocates them, for these checks and the three literal checks alike, and a row that
+matched by term decodes no value.
+
 `tests/integration/owl_rl_literal_values.rs` checks keys, inverse functional
-properties, `owl:hasValue`, literal types and the three checks across numbers, strings,
+properties, `owl:hasValue`, literal types and the six checks across numbers, strings,
 language tags, date-times and binary values, and `src/query_closure_tests.rs` checks that
 query-time reasoning derives what a materialization derives for them.
 

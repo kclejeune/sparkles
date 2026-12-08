@@ -1,19 +1,78 @@
 # all-different: two members of an owl:AllDifferent axiom that are the same individual
 # through owl:sameAs (OWL 2 RL eq-diff2 for owl:members, eq-diff3 for
-# owl:distinctMembers, with eq-ref, eq-sym and eq-trans).
+# owl:distinctMembers, with eq-ref, eq-sym and eq-trans), or through literals of one data
+# value in their owl:sameAs classes (dt-eq).
 #
 # The members are matched by list position, so an individual listed twice is reported.
-# The checker appends a LIMIT.
+# The first branch joins the owl:sameAs classes by term and leaves ?v1 and ?v2 unbound.
+# The second pairs the members at two positions of one list whose classes hold literals:
+# a member that is itself a literal, or a member of a class reached from a literal that
+# is the object of an owl:sameAs statement, so a class without literals costs no walk and
+# the pairs grow with the members that have literals rather than with the list. The
+# checker reports a candidate of the second branch only when the data values of the OWL 2
+# datatype map decide that ?v1 and ?v2 are one value (datavalue.rs). The checker reads
+# the candidates in pages in the order of its variables and stops at the limit on
+# findings, so pairs of different values never hide a conflict.
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX owl: <http://www.w3.org/2002/07/owl#>
 
-SELECT DISTINCT ?d ?m ?x ?y WHERE {
-  VALUES ?m { owl:members owl:distinctMembers }
-  ?d rdf:type owl:AllDifferent ;
-     ?m ?list .
-  ?list rdf:rest* ?n1 .
-  ?n1 rdf:first ?x ;
-      rdf:rest+ ?n2 .
-  ?n2 rdf:first ?y .
-  ?x (owl:sameAs|^owl:sameAs)* ?y .
+SELECT DISTINCT ?d ?m ?x ?y ?v1 ?v2 WHERE {
+  {
+    VALUES ?m { owl:members owl:distinctMembers }
+    ?d rdf:type owl:AllDifferent ;
+       ?m ?list .
+    ?list rdf:rest* ?n1 .
+    ?n1 rdf:first ?x ;
+        rdf:rest+ ?n2 .
+    ?n2 rdf:first ?y .
+    ?x (owl:sameAs|^owl:sameAs)* ?y .
+  }
+  UNION
+  {
+    {
+      SELECT DISTINCT ?d ?m ?n1 ?x ?v1 WHERE {
+        {
+          { SELECT DISTINCT ?v1 WHERE { ?s owl:sameAs ?v1 . FILTER(isLiteral(?v1)) } }
+          ?v1 (owl:sameAs|^owl:sameAs)+ ?x .
+          ?n1 rdf:first ?x .
+          ?l1 rdf:rest* ?n1 .
+          ?d ?m ?l1 .
+          FILTER(?m IN (owl:members, owl:distinctMembers))
+          ?d rdf:type owl:AllDifferent .
+        }
+        UNION
+        {
+          VALUES ?m { owl:members owl:distinctMembers }
+          ?d rdf:type owl:AllDifferent ;
+             ?m ?l1 .
+          ?l1 rdf:rest* ?n1 .
+          ?n1 rdf:first ?x , ?v1 .
+          FILTER(isLiteral(?v1) && sameTerm(?x, ?v1))
+        }
+      }
+    }
+    {
+      SELECT DISTINCT ?d ?m ?n2 ?y ?v2 WHERE {
+        {
+          { SELECT DISTINCT ?v2 WHERE { ?s owl:sameAs ?v2 . FILTER(isLiteral(?v2)) } }
+          ?v2 (owl:sameAs|^owl:sameAs)+ ?y .
+          ?n2 rdf:first ?y .
+          ?l2 rdf:rest* ?n2 .
+          ?d ?m ?l2 .
+          FILTER(?m IN (owl:members, owl:distinctMembers))
+          ?d rdf:type owl:AllDifferent .
+        }
+        UNION
+        {
+          VALUES ?m { owl:members owl:distinctMembers }
+          ?d rdf:type owl:AllDifferent ;
+             ?m ?l2 .
+          ?l2 rdf:rest* ?n2 .
+          ?n2 rdf:first ?y , ?v2 .
+          FILTER(isLiteral(?v2) && sameTerm(?y, ?v2))
+        }
+      }
+    }
+    FILTER(!sameTerm(?n1, ?n2) && !sameTerm(?v1, ?v2) && STR(?v1) <= STR(?v2))
+  }
 }

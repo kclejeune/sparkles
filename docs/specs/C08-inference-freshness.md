@@ -291,7 +291,7 @@ sparkles infer --loc DB --profile owl-rl --check    # materialize, then check
 | `nothing-member` | `cls-nothing2` (+`cax-sco`) | inconsistency | `T(x, owl:Nothing)` | `type`, the stated type |
 | `disjoint-classes` | `cax-dw` | inconsistency | `c1 owl:disjointWith c2` in either direction, with `T(x,c1)` and `T(x,c2)`. Reported once per `x` and unordered `{c1,c2}`. | `classes: [c1, c2]` |
 | `all-disjoint-classes` | `cax-adc` | inconsistency | `d a owl:AllDisjointClasses ; owl:members/rdf:rest*/rdf:first c1, c2`, with `c1 ≠ c2`, `T(x,c1)` and `T(x,c2)` | `axiom: d`, `classes` |
-| `same-different` | `eq-diff1` (+`eq-ref`, `eq-sym`, `eq-trans`) | inconsistency | `x owl:differentFrom y` and `S(x, y)`. This includes `x owl:differentFrom x`. | `other: y` |
+| `same-different` | `eq-diff1` (+`eq-ref`, `eq-sym`, `eq-trans`, `dt-eq`) | inconsistency | `x owl:differentFrom y` and `S(x, y)`, or `S(x, v1)` and `S(y, v2)` for literals of one data value (roadmap item 1742). This includes `x owl:differentFrom x`. | `other: y`, and `values: [v1, v2]` for a value |
 | `functional-literal-conflict` | `prp-fp` + `dt-diff` + `eq-diff1` | inconsistency | `p a owl:FunctionalProperty`, `x p v1` and `x p v2`, where both values are literals whose data values differ under the OWL 2 datatype map (roadmap item 518). Reported once per unordered pair. | `property: p`, `values: [v1, v2]` |
 | `thing-empty` | OWL semantics (the domain is non-empty) | inconsistency | `owl:Thing rdfs:subClassOf owl:Nothing`, or `owl:Thing owl:equivalentClass owl:Nothing` in either direction | `axiom` |
 | `unsatisfiable-class` | lint | **warning** | `c rdfs:subClassOf+ owl:Nothing`, `c ≠ owl:Nothing`, and `c` has no members. A class with members is reported by `nothing-member`. | `path` |
@@ -536,6 +536,9 @@ explicit.
 - `ex:c owl:differentFrom ex:c .` → one finding.
 - `ex:d owl:sameAs ex:e . ex:e owl:sameAs ex:f . ex:d owl:differentFrom ex:f .` → one
   finding, through the transitive path.
+- `ex:g owl:sameAs 1 . ex:h owl:sameAs "01"^^xsd:int . ex:g owl:differentFrom ex:h .` →
+  one finding, through two forms of one value. With `"1.0E0"^^xsd:double` in place of
+  `"01"^^xsd:int` there is none, since the value spaces are disjoint.
 
 **G. Functional literals:**
 
@@ -878,7 +881,13 @@ puts the reason in the task's error ([C10](C10-write-time-validation.md)).
   or `eq-diff3`, `max-qualified-cardinality-zero` reports `cls-maxqc1` or `cls-maxqc2`,
   and `negative-property-assertion` reports `prp-npa1` or `prp-npa2`. List members are
   matched by position, so a member listed twice counts as two members, as the rules
-  say. Cardinalities match the value 0 of any numeric datatype.
+  say. Cardinalities match the value 0 of any numeric datatype. Roadmap item 1742 later
+  made `same-different`, `all-different` and `negative-property-assertion` compare
+  literals by data value as well as by term, so two members whose `owl:sameAs` classes
+  hold `1` and `"01"^^xsd:int` are the same individual, and a target value of `1` is
+  denied by `"01"^^xsd:int`. Their candidates are read in pages that the limit on
+  findings does not cut, as [F23](F23-reasoner-core/SPEC.md#literal-value-equality)
+  describes.
 - **Turtle rendering.** `format=turtle`, or an `Accept` header that prefers Turtle,
   returns a `spk:DiagnosticsReport`. The prefix is `spk:` instead of `spx:`, because
   `urn:x-sparkles:` already has that prefix for the vector terms ([F04](F04-vector-search.md)).

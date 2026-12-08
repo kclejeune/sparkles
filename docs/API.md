@@ -9781,8 +9781,8 @@ establish OWL consistency.
 | `complement-classes` | `cls-com` (+`cax-sco`) | inconsistency | [complement-classes.rq](../crates/sparkles-reasoner/diagnostics/complement-classes.rq) |
 | `max-cardinality-zero` | `cls-maxc1` (+`cax-sco`) | inconsistency | [max-cardinality-zero.rq](../crates/sparkles-reasoner/diagnostics/max-cardinality-zero.rq) |
 | `max-qualified-cardinality-zero` | `cls-maxqc1`, `cls-maxqc2` (+`cax-sco`) | inconsistency | [max-qualified-cardinality-zero.rq](../crates/sparkles-reasoner/diagnostics/max-qualified-cardinality-zero.rq) |
-| `same-different` | `eq-diff1` (+`eq-ref`, `eq-sym`, `eq-trans`) | inconsistency | [same-different.rq](../crates/sparkles-reasoner/diagnostics/same-different.rq) |
-| `all-different` | `eq-diff2`, `eq-diff3` (+`eq-ref`, `eq-sym`, `eq-trans`) | inconsistency | [all-different.rq](../crates/sparkles-reasoner/diagnostics/all-different.rq) |
+| `same-different` | `eq-diff1` (+`eq-ref`, `eq-sym`, `eq-trans`, `dt-eq`) | inconsistency | [same-different.rq](../crates/sparkles-reasoner/diagnostics/same-different.rq) |
+| `all-different` | `eq-diff2`, `eq-diff3` (+`eq-ref`, `eq-sym`, `eq-trans`, `dt-eq`) | inconsistency | [all-different.rq](../crates/sparkles-reasoner/diagnostics/all-different.rq) |
 | `functional-literal-conflict` | `prp-fp`, `dt-diff`, `eq-diff1` | inconsistency | [functional-literal-conflict.rq](../crates/sparkles-reasoner/diagnostics/functional-literal-conflict.rq) |
 | `max-cardinality-literal-conflict` | `cls-maxc2`, `cls-maxqc4`, `dt-diff`, `eq-diff1` | inconsistency | [max-cardinality-literal-conflict.rq](../crates/sparkles-reasoner/diagnostics/max-cardinality-literal-conflict.rq) |
 | `same-as-literal-conflict` | `dt-diff`, `eq-diff1` (+`eq-sym`, `eq-trans`) | inconsistency | [same-as-literal-conflict.rq](../crates/sparkles-reasoner/diagnostics/same-as-literal-conflict.rq) |
@@ -9790,7 +9790,7 @@ establish OWL consistency.
 | `asymmetric-property` | `prp-asyp` | inconsistency | [asymmetric-property.rq](../crates/sparkles-reasoner/diagnostics/asymmetric-property.rq) |
 | `disjoint-properties` | `prp-pdw` | inconsistency | [disjoint-properties.rq](../crates/sparkles-reasoner/diagnostics/disjoint-properties.rq) |
 | `all-disjoint-properties` | `prp-adp` | inconsistency | [all-disjoint-properties.rq](../crates/sparkles-reasoner/diagnostics/all-disjoint-properties.rq) |
-| `negative-property-assertion` | `prp-npa1`, `prp-npa2` | inconsistency | [negative-property-assertion.rq](../crates/sparkles-reasoner/diagnostics/negative-property-assertion.rq) |
+| `negative-property-assertion` | `prp-npa1`, `prp-npa2` (+`dt-eq`) | inconsistency | [negative-property-assertion.rq](../crates/sparkles-reasoner/diagnostics/negative-property-assertion.rq) |
 | `thing-empty` | `thing-nonempty`: the domain is never empty | inconsistency | [thing-empty.rq](../crates/sparkles-reasoner/diagnostics/thing-empty.rq) |
 | `literal-not-in-datatype` | `dt-not-type`, through `dt-type2` or `prp-rng` | inconsistency | [datatype-range.rq](../crates/sparkles-reasoner/diagnostics/datatype-range.rq) |
 | `unsatisfiable-class` | `lint`: a class below `owl:Nothing` without members | warning | [unsatisfiable-class.rq](../crates/sparkles-reasoner/diagnostics/unsatisfiable-class.rq) |
@@ -9806,7 +9806,11 @@ values of a functional property, of an instance of a restriction to one value, o
 `owl:sameAs` class are reported when their values differ, so `1` and `"01"^^xsd:int` give
 no finding, while `1` and `"1"`, `1` and `"1.0E0"^^xsd:double`, or two date-times naming
 different instants do. A literal outside the datatype map or ill-typed for its datatype
-decides nothing.
+decides nothing. `same-different`, `all-different` and `negative-property-assertion`
+compare literals by value too. Two individuals whose `owl:sameAs` classes hold `1` and
+`"01"^^xsd:int` are the same individual, and a negative property assertion with the target
+value `1` denies `"01"^^xsd:int`. Such a finding lists the two values in `values`, or the
+stated form in `value`.
 
 `literal-not-in-datatype` reports a literal whose value is outside the value space of a
 datatype it has. The datatype is either the literal's own, so that `"abc"^^xsd:integer`
@@ -9836,9 +9840,7 @@ closure of an in-memory dataset, the closure is out of the cache and the report 
 typing findings.
 
 There is no unique name assumption. Two IRIs count as different individuals only through
-`owl:differentFrom` or `owl:AllDifferent`. Literal values of a functional property are compared with SPARQL
-`!=`, restricted to numbers, strings, language-tagged strings and booleans, so a pair it
-cannot compare is never reported. With inferences included, each finding is re-checked
+`owl:differentFrom` or `owl:AllDifferent`. With inferences included, each finding is re-checked
 with the same bindings over the asserted data alone. `basis` is `asserted` when the
 finding holds there and `uses-inferences` otherwise. With stale inferences, only
 `asserted` findings are certain for the current data.
