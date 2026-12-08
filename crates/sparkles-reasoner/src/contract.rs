@@ -516,14 +516,16 @@ pub enum FallbackReason {
     NoPriorState { since: u64, detail: String },
     /// The change stream between the prior commit and the head could not be read.
     DeltaUnavailable { reason: String },
-    /// The rules, vocabularies, provenance mode, or switches changed since the previous run.
+    /// The rules, vocabularies, provenance mode, or switches changed since the previous run,
+    /// or the SHACL shapes of a `shacl-af` run changed.
     ProgramChanged,
     /// The resolved input graphs, watched graphs, or default-graph policy changed.
     InputsChanged,
     /// The selected profile does not yet support incremental maintenance.
     UnsupportedProfile { profile: String, detail: String },
     /// A rule construct blocks incremental maintenance (for example `noValue`, `makeTemp`,
-    /// `makeSkolem`, blank-node head, or multi-stratum negation).
+    /// `makeSkolem`, blank-node head, or multi-stratum negation, or a SHACL rule that
+    /// reads past the edges of its focus node).
     RuleBlocker { detail: String },
     /// RDF list triples changed or were derived while the rules read lists.
     ListMutation { detail: String },
@@ -2920,8 +2922,8 @@ pub struct MaintenanceReport {
 }
 
 /// Shared interface for maintained derivation engines (exact-mode rule materialization,
-/// record-mode fixed-point programs, and future SHACL-AF, demand-table, view-circuit, and
-/// pinned-analysis maintainers).
+/// SHACL-AF rules, record-mode fixed-point programs, and future demand-table, view-circuit,
+/// and pinned-analysis maintainers).
 pub trait MaintainedDerivation {
     /// Current state identity, or `None` before the first derivation step.
     fn state(&self) -> Option<&DerivationStateId>;

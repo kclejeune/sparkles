@@ -371,6 +371,12 @@ impl Generation {
         .value)
     }
 
+    /// Whether `id` names a stored RDF 1.2 triple term, checked without reconstructing
+    /// base vocabulary keys.
+    pub fn is_triple_term(&self, id: Id) -> Result<bool> {
+        self.is_triple_term_with(id, &crate::budgeted::Unlimited, 0)
+    }
+
     /// Whether `id` names a stored triple term, checked cheaply without reconstructing
     /// base vocabulary keys.
     fn is_triple_term_with<C: crate::budgeted::Control>(

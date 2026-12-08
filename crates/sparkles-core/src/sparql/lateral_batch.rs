@@ -151,11 +151,7 @@ fn has_property_functions(ctx: &Ctx, patterns: &[TriplePattern]) -> bool {
                 | crate::vector::VECTOR_SEARCH
                 | super::hybrid::HYBRID_SEARCH
                 | super::svcfn::CACHE_LS
-                | super::georewrite::SPATIAL_EQUALS
-        ) || crate::geo::SpatialPfKind::from_iri(iri).is_some()
-            || (geo_rewrite
-                && (crate::geo::Relation::from_property(iri).is_some()
-                    || crate::geo::MetricProperty::from_property(iri).is_some()))
+        ) || super::georewrite::computed_predicate(iri, geo_rewrite)
     })
 }
 

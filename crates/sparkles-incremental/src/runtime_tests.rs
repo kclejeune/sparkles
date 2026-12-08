@@ -2482,6 +2482,150 @@ fn shared_exists_window_skips_old_compiler_checkpoint() {
     }
 }
 
+/// A materialized-inference view of a GeoSPARQL metric property that the previous
+/// compiler checkpointed with a stale length is refused on recovery and built again. The
+/// previous compiler did not read the geometries' `geo:asWKT` literals for the metric
+/// property, so a WKT-only edit left its state stale, and the checkpoint it wrote after
+/// that edit records the latest commit. Without the compiler bump the stale state loads
+/// with nothing to apply and stays published until another write arrives.
+#[test]
+fn computed_geo_view_skips_old_compiler_checkpoint() {
+    const INFERRED: &str = "urn:x-sparkles:inferred";
+    const QUERY: &str = "SELECT ?len WHERE { \
+        <http://ex/g> <http://www.opengis.net/ont/geosparql#hasMetricLength> ?len }";
+    struct Materialized;
+    impl Host for Materialized {
+        fn access(&self, _: Option<&str>) -> sparkles_core::Result<Option<Arc<GraphAccess>>> {
+            Ok(None)
+        }
+        fn stored_query(&self, _: &str) -> sparkles_core::Result<String> {
+            Err(sparkles_core::error::Error::NotFound("none".into()))
+        }
+        fn inference(&self) -> Option<super::Inference> {
+            super::Inference::new(None, vec![INFERRED.into()])
+        }
+    }
+    let open = |dir: &std::path::Path| {
+        let s = persistent(dir, true);
+        s.enable_geo(sparkles_core::geo::GeoConfig {
+            query_rewrite: true,
+            ..sparkles_core::geo::GeoConfig::default()
+        })
+        .expect("enable geo");
+        s.wait_geo();
+        s
+    };
+    let start = |s: &Store, dir: &std::path::Path| {
+        let rt = Runtime::open(
+            Some(dir.to_path_buf()),
+            s.dataset_id(),
+            RuntimeOptions::default(),
+        );
+        rt.set_host(Arc::new(Materialized));
+        rt
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let views = dir.path().join("views/geo_len/main");
+    let before = {
+        let s = open(dir.path());
+        upd(
+            &s,
+            "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+             INSERT DATA { :g geo:asWKT \"LINESTRING(0 0, 0 1)\"^^geo:wktLiteral }",
+        );
+        s.wait_geo();
+        let rt = start(&s, dir.path());
+        rt.put(&s, "geo_len", ViewDef::table(QUERY)).unwrap();
+        rt.round(&s);
+        let got = read(&rt, &s, "geo_len", None).unwrap();
+        assert_eq!(got, oracle(&s, QUERY, None));
+        assert_eq!(got.len(), 1, "the dataset computes the metric length");
+        rt.close(&s);
+        got
+    };
+    let files = super::persist::list(&views);
+    assert_eq!(files.len(), 1, "expected one checkpoint");
+    let raw = std::fs::read(&files[0].1).unwrap();
+    let (header, body) = super::persist::decode_as(super::persist::VIEW, &raw).unwrap();
+    let body = body.to_vec();
+
+    // a WKT-only edit the previous compiler did not apply to the view
+    let latest = {
+        let s = open(dir.path());
+        upd(
+            &s,
+            "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+             DELETE { :g geo:asWKT ?w } \
+             INSERT { :g geo:asWKT \"LINESTRING(0 0, 0 2)\"^^geo:wktLiteral } \
+             WHERE { :g geo:asWKT ?w }",
+        );
+        s.wait_geo();
+        let want = oracle(&s, QUERY, None);
+        assert_ne!(want, before, "the geometry edit changes the length");
+        s.snapshot().commit
+    };
+    assert!(latest > header.commit);
+
+    let parsed = spargebra::SparqlParser::new().parse_query(QUERY).unwrap();
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).unwrap();
+    let fp = |compiler: &str| {
+        super::runtime::checkpoint_fingerprint_for_compiler_with(
+            compiler,
+            &parsed,
+            QUERY,
+            Some(&inf),
+        )
+    };
+    assert_eq!(header.fingerprint, fp(super::runtime::COMPILER));
+    assert_ne!(fp("f13-phase2-7"), fp(super::runtime::COMPILER));
+    // the stale state at the latest commit, as the previous compiler checkpointed it
+    let plant = |fingerprint: u64| {
+        for (_, path) in super::persist::list(&views) {
+            std::fs::remove_file(path).unwrap();
+        }
+        let bytes = super::persist::encode_as(
+            super::persist::VIEW,
+            &super::persist::Header {
+                commit: latest,
+                fingerprint,
+                ..header
+            },
+            &body,
+        );
+        std::fs::write(views.join(super::persist::file_name(latest)), bytes).unwrap();
+    };
+
+    // the hazard: a stale state that the current compiler accepts loads and is published
+    plant(fp(super::runtime::COMPILER));
+    {
+        let s = open(dir.path());
+        let rt = start(&s, dir.path());
+        rt.round(&s);
+        assert_eq!(rt.stats(&s).loaded, 1);
+        assert_eq!(read(&rt, &s, "geo_len", None).unwrap(), before);
+        rt.close(&s);
+    }
+
+    // the previous compiler's checkpoint is skipped and the view is built again, with no
+    // write after the upgrade
+    plant(fp("f13-phase2-7"));
+    {
+        let s = open(dir.path());
+        let rt = start(&s, dir.path());
+        rt.round(&s);
+        assert_eq!(
+            rt.stats(&s).loaded,
+            0,
+            "the previous compiler's checkpoint must be skipped"
+        );
+        assert_eq!(s.snapshot().commit, latest, "no write after the upgrade");
+        let got = read(&rt, &s, "geo_len", None).unwrap();
+        assert_eq!(got, oracle(&s, QUERY, None));
+        assert_ne!(got, before, "the rebuilt view follows the geometry edit");
+        rt.close(&s);
+    }
+}
+
 /// Maintained SUM/AVG views with arbitrary-precision values checkpoint and recover across
 /// restarts and enforce caps only after cancellation and averaging.
 #[test]

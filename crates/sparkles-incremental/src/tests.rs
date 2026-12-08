@@ -2150,3 +2150,360 @@ fn standalone_circuit_releases_explicit_parent_credit_and_rolls_back_skipped_com
         assert_eq!(pool.granted(), 0);
     }
 }
+
+/// The graph a dataset's materialized inferences are written to.
+const INFERRED: &str = "urn:x-sparkles:inferred";
+
+/// The passes of `c`'s `recompute` nodes whose change was enumerated.
+fn enumerated(n: &super::ops::Node) -> u64 {
+    let own = match &n.op {
+        super::ops::Op::Recompute(r) => r.enumerated,
+        _ => 0,
+    };
+    own + n.children().into_iter().map(enumerated).sum::<u64>()
+}
+
+fn inferred_circuit(store: &Store, q: &str, inf: &super::Inference) -> Circuit {
+    let parsed = sparql::parse_query(&format!("{PREFIX}{q}"), None, &[]).expect("parse");
+    let mut c = Circuit::new(compile(&parsed, Some(inf.reason())).expect("compile"), None);
+    c.inference = Some(Arc::new(inf.clone()));
+    c.build(store.snapshot(), &Control::none()).expect("build");
+    c
+}
+
+fn inferred_oracle(store: &Store, q: &str, c: &Circuit, inf: &super::Inference) -> Vec<String> {
+    let r = sparql::query(
+        store.snapshot(),
+        &format!("{PREFIX}{q}"),
+        &QueryOptions {
+            no_cache: true,
+            rdfs: inf.rdfs.clone(),
+            default_graph_extra: inf.default_graph_extra.clone(),
+            ..Default::default()
+        },
+    )
+    .expect("oracle query");
+    let mut out: Vec<String> = match c.kind {
+        Kind::Ask => {
+            if r.boolean {
+                vec!["true".into()]
+            } else {
+                vec![]
+            }
+        }
+        Kind::Construct => r
+            .triples()
+            .iter()
+            .map(|t| {
+                let s = canon(&Some(Term::from(t.subject.clone())));
+                let o = canon(&Some(t.object.clone()));
+                format!("{s} {} {o}", t.predicate)
+            })
+            .collect(),
+        Kind::Select => {
+            let cols = c.columns();
+            let idx: Vec<usize> = cols
+                .iter()
+                .map(|c| r.variables().iter().position(|v| v == c).expect("column"))
+                .collect();
+            r.test_application_rows()
+                .iter()
+                .map(|row| {
+                    idx.iter()
+                        .map(|&i| canon(&row[i]))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        }
+    };
+    out.sort();
+    out
+}
+
+/// A view of a basic graph pattern over a dataset's materialized inferences follows each
+/// commit from the changed triples of the merged default graph, exactly as the query
+/// evaluated again, through triples stated in both graphs, joins across them, blank
+/// nodes of the pattern and deletions; a dataset clause and RDFS on read evaluate again.
+#[test]
+fn materialized_inference_views_enumerate_their_change() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let queries = [
+        "SELECT ?x ?n WHERE { ?x a :Person . ?x :name ?n }",
+        "SELECT ?x ?y WHERE { ?x :knows ?y . ?y :knows ?x }",
+        "SELECT ?x WHERE { ?x :knows [] }",
+        "SELECT * WHERE { ?s ?p ?o }",
+        "ASK { ?x :knows ?x }",
+        "CONSTRUCT { ?y :knownBy ?x } WHERE { ?x :knows ?y . ?y a :Person }",
+        "SELECT ?x WHERE { ?x :knows ?y . ?y :knows ?z . ?z :knows ?x }",
+    ];
+    let mut rng = StdRng::seed_from_u64(958);
+    for q in queries {
+        let s = store();
+        let mut c = inferred_circuit(&s, q, &inf);
+        assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf), "build: {q}");
+        for step_no in 0..60 {
+            let mut ops = Vec::new();
+            for _ in 0..rng.random_range(1..4) {
+                let a = rng.random_range(0..5);
+                let b = rng.random_range(0..5);
+                let triple = match rng.random_range(0..4) {
+                    0 => format!(":n{a} a :Person"),
+                    1 => format!(":n{a} :name \"n{b}\""),
+                    _ => format!(":n{a} :knows :n{b}"),
+                };
+                let graph = rng.random_range(0..3);
+                let body = if graph == 0 {
+                    format!("GRAPH <{INFERRED}> {{ {triple} }}")
+                } else {
+                    triple
+                };
+                let op = if rng.random_range(0..3) == 0 {
+                    "DELETE"
+                } else {
+                    "INSERT"
+                };
+                ops.push(format!("{op} DATA {{ {body} }}"));
+            }
+            upd(&s, &format!("{PREFIX}{}", ops.join(" ; "))).unwrap();
+            step(&s, &mut c);
+            assert_eq!(
+                result(&c),
+                inferred_oracle(&s, q, &c, &inf),
+                "step {step_no} of {q}: {ops:?}"
+            );
+        }
+        assert!(enumerated(&c.root) > 0, "{q} enumerates its change");
+    }
+    // a dataset clause and RDFS on read evaluate the query again
+    let rdfs = super::Inference::new(
+        Some(Arc::new(sparkles_core::sparql::rdfs::RdfsOnRead::fixed(
+            Default::default(),
+        ))),
+        vec![INFERRED.into()],
+    )
+    .expect("inference");
+    for (q, inf) in [
+        ("SELECT ?x WHERE { ?x :knows ?y }", &rdfs),
+        ("SELECT ?x FROM <http://ex/g> WHERE { ?x :knows ?y }", &inf),
+    ] {
+        let s = store();
+        let mut c = inferred_circuit(&s, q, inf);
+        upd(&s, &format!("{PREFIX} INSERT DATA {{ :n1 :knows :n2 }}")).unwrap();
+        step(&s, &mut c);
+        assert_eq!(result(&c), inferred_oracle(&s, q, &c, inf), "{q}");
+        assert_eq!(enumerated(&c.root), 0, "{q} evaluates again");
+    }
+}
+
+/// A view that calls a property function over a dataset's materialized inferences is
+/// evaluated again: `list:member` reads every cell of the list, which its pattern does
+/// not name, so a change of a later cell changes the view.
+#[test]
+fn materialized_inference_views_with_property_functions_evaluate_again() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let s = store();
+    upd(
+        &s,
+        &format!(
+            "{PREFIX} PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+             INSERT DATA {{ :head rdf:first :x ; rdf:rest :cell2 .
+                           :cell2 rdf:first :y ; rdf:rest rdf:nil }}"
+        ),
+    )
+    .unwrap();
+    let q = "SELECT ?v WHERE { :head <http://jena.apache.org/ARQ/list#member> ?v }";
+    let mut c = inferred_circuit(&s, q, &inf);
+    assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf), "build");
+    assert_eq!(result(&c).len(), 2);
+    for u in [
+        "DELETE DATA { :cell2 rdf:first :y } ; INSERT DATA { :cell2 rdf:first :z }",
+        "INSERT DATA { GRAPH <urn:x-sparkles:inferred> { :cell2 rdf:first :w } }",
+        "DELETE DATA { :cell2 rdf:first :z }",
+    ] {
+        upd(
+            &s,
+            &format!("{PREFIX} PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> {u}"),
+        )
+        .unwrap();
+        step(&s, &mut c);
+        assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf), "after {u}");
+    }
+    assert_eq!(enumerated(&c.root), 0, "the view evaluates again");
+}
+
+/// Set the join work bound of every enumerable node of `n`.
+fn bound_join_work(n: &mut super::ops::Node, w: u64) {
+    if let super::ops::Op::Recompute(r) = &mut n.op {
+        r.set_max_join_work(w);
+    }
+    for c in n.children_mut() {
+        bound_join_work(c, w);
+    }
+}
+
+/// One inserted triple that joins with many stored ones: the enumeration stops at its
+/// work bound or the circuit's memory bound before it holds the join, and the pass
+/// evaluates the view again or refuses cleanly.
+#[test]
+fn materialized_inference_views_bound_their_join_fan_out() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let fan_out = 3000;
+    let seed = |s: &Store| {
+        let mut body = String::new();
+        for i in 0..fan_out {
+            body.push_str(&format!(":hub :q :z{i} . "));
+        }
+        upd(s, &format!("{PREFIX} INSERT DATA {{ {body} }}")).unwrap();
+    };
+    let q = "SELECT ?x WHERE { ?x :p ?y . ?y :q ?z }";
+
+    // under the work bound the change is enumerated
+    let s = store();
+    seed(&s);
+    let mut c = inferred_circuit(&s, q, &inf);
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :a :p :hub }}")).unwrap();
+    step(&s, &mut c);
+    assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf));
+    assert_eq!(enumerated(&c.root), 1);
+
+    // past the work bound the view is evaluated again, with the same result
+    let s = store();
+    seed(&s);
+    let mut c = inferred_circuit(&s, q, &inf);
+    bound_join_work(&mut c.root, 100);
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :a :p :hub }}")).unwrap();
+    step(&s, &mut c);
+    assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf));
+    assert_eq!(enumerated(&c.root), 0, "the join passed its work bound");
+
+    // past the circuit's memory bound the enumeration gives way before it holds the
+    // join's triples, and the evaluation it falls back to fits or refuses cleanly
+    let s = store();
+    seed(&s);
+    let mut c = inferred_circuit(&s, q, &inf);
+    c.max_memory_bytes = Some(64 << 10);
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :a :p :hub }}")).unwrap();
+    let d = DeltaSet::read(&s, c.applied, &Control::none());
+    match c.advance(&d, &Control::none()) {
+        Ok(a) => {
+            assert!(!matches!(a, Advance::Reset(_)));
+            assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf));
+        }
+        Err(e) => assert!(
+            matches!(e, sparkles_core::error::Error::BudgetExceeded(_)),
+            "{e}"
+        ),
+    }
+    assert_eq!(enumerated(&c.root), 0, "the join passed the memory bound");
+}
+
+/// A view over a dataset's materialized inferences whose pattern names a computed
+/// GeoSPARQL predicate is evaluated again: the query engine computes the topological
+/// relations and `geo:hasMetricLength` from the geometries when the dataset rewrites
+/// GeoSPARQL properties, so the stored triples' change is not the view's. `spatial:equals`,
+/// which the engine always computes, is refused when the view compiles.
+#[test]
+fn materialized_inference_views_with_computed_geo_predicates_evaluate_again() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let spatial = sparql::parse_query(
+        &format!("{PREFIX}SELECT ?y WHERE {{ :A <http://jena.apache.org/spatial#equals> ?y }}"),
+        None,
+        &[],
+    )
+    .expect("parse");
+    assert!(compile(&spatial, Some(inf.reason())).is_err());
+    for (q, u) in [
+        (
+            "SELECT ?y WHERE { :A <http://www.opengis.net/ont/geosparql#sfEquals> ?y }",
+            "INSERT DATA { :A <http://www.opengis.net/ont/geosparql#sfEquals> :B }",
+        ),
+        (
+            "SELECT ?len WHERE { :A <http://www.opengis.net/ont/geosparql#hasMetricLength> ?len }",
+            "INSERT DATA { :A <http://www.opengis.net/ont/geosparql#hasMetricLength> 4.0 }",
+        ),
+    ] {
+        let s = store();
+        let mut c = inferred_circuit(&s, q, &inf);
+        assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf), "build {q}");
+        upd(&s, &format!("{PREFIX} {u}")).unwrap();
+        step(&s, &mut c);
+        assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf), "after {u}");
+        assert_eq!(enumerated(&c.root), 0, "{q} evaluates again");
+    }
+}
+
+/// The rows a join's scan examines count toward its work bound whether or not they are in
+/// the merged default graph: one inserted triple whose join reads many rows of an
+/// unrelated named graph passes the bound, and the view is evaluated again.
+#[test]
+fn materialized_inference_views_count_rows_of_other_graphs() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let s = store();
+    let mut body = String::new();
+    for i in 0..3000 {
+        body.push_str(&format!(":hub :q :z{i} . "));
+    }
+    upd(
+        &s,
+        &format!("{PREFIX} INSERT DATA {{ GRAPH <urn:x-test:other> {{ {body} }} }}"),
+    )
+    .unwrap();
+    let q = "SELECT ?x WHERE { ?x :p ?y . ?y :q ?z }";
+    let mut c = inferred_circuit(&s, q, &inf);
+    bound_join_work(&mut c.root, 100);
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :a :p :hub }}")).unwrap();
+    step(&s, &mut c);
+    assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf));
+    assert!(result(&c).is_empty());
+    assert_eq!(
+        enumerated(&c.root),
+        0,
+        "the scan examined past the work bound"
+    );
+}
+
+/// A view over a dataset's materialized inferences whose pattern names a metric property
+/// the dataset rewrites reads the geometries' `geo:asWKT` literals, which the pattern does
+/// not name. An edit of the geometry alone reaches the view, which evaluates again and
+/// reports the new metric length.
+#[test]
+fn materialized_inference_views_follow_geometry_edits_of_computed_geo_predicates() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let s = Store::in_memory(StoreOptions::default());
+    upd(
+        &s,
+        "PREFIX : <http://ex/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+         INSERT DATA { :g geo:asWKT \"LINESTRING(0 0, 0 1)\"^^geo:wktLiteral }",
+    )
+    .unwrap();
+    s.enable_geo(sparkles_core::geo::GeoConfig {
+        query_rewrite: true,
+        ..sparkles_core::geo::GeoConfig::default()
+    })
+    .expect("enable geo");
+    s.wait_geo();
+    let q = "SELECT ?len WHERE { :g <http://www.opengis.net/ont/geosparql#hasMetricLength> ?len }";
+    let mut c = inferred_circuit(&s, q, &inf);
+    let before = result(&c);
+    assert_eq!(before, inferred_oracle(&s, q, &c, &inf), "build");
+    assert_eq!(before.len(), 1, "the dataset computes the metric length");
+    upd(
+        &s,
+        "PREFIX : <http://ex/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+         DELETE { :g geo:asWKT ?w } INSERT { :g geo:asWKT \"LINESTRING(0 0, 0 2)\"^^geo:wktLiteral } \
+         WHERE { :g geo:asWKT ?w }",
+    )
+    .unwrap();
+    s.wait_geo();
+    step(&s, &mut c);
+    let after = result(&c);
+    assert_eq!(
+        after,
+        inferred_oracle(&s, q, &c, &inf),
+        "after the geometry edit"
+    );
+    assert_eq!(after.len(), 1);
+    assert_ne!(after, before, "the view follows the geometry's new length");
+    assert_eq!(enumerated(&c.root), 0, "{q} evaluates again");
+}

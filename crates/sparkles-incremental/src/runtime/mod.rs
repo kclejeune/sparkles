@@ -81,9 +81,22 @@ pub(crate) use key::COMPILER;
 pub use key::{access_fingerprint, covers, whole_reason};
 #[cfg(test)]
 pub(crate) fn checkpoint_fingerprint_for_compiler(compiler: &str, q: &Query, text: &str) -> u64 {
+    checkpoint_fingerprint_for_compiler_with(compiler, q, text, None)
+}
+/// [`checkpoint_fingerprint_for_compiler`] of a circuit built over `inference`.
+#[cfg(test)]
+pub(crate) fn checkpoint_fingerprint_for_compiler_with(
+    compiler: &str,
+    q: &Query,
+    text: &str,
+    inference: Option<&Inference>,
+) -> u64 {
     let key = key::key_with_compiler(compiler, q, text, None, None);
     let mut h = Sha256::new();
     h.update(key.to_le_bytes());
+    if let Some(i) = inference {
+        h.update(i.key().as_bytes());
+    }
     h.update(b"\0aggregate-errors\0");
     let errors = sparkles_core::sparql::AggregateErrors::default();
     h.update(errors.as_str().as_bytes());

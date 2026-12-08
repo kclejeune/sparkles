@@ -17,15 +17,15 @@ use sparkles_core::store::{Store, StoreOptions};
 use sparkles_reasoner::contract::{
     BudgetReport, DerivationEpoch, DerivationFreshness, DerivationKind, DerivationLimits,
     DerivationStateId, FallbackReason, FallbackRefused, MaintainedDerivation, MaintenanceMode,
-    MaintenanceRequest, ParityConfig, ParityLimits, ParityMode, ParityReport, ParityViolation,
-    ProgramIdentity, ProvenanceMode, ReasonerMaintainer, RuleProgramMaintainer, TermTripleDelta,
-    read_inferred_triples, read_inferred_triples_typed, verify_rdf_graph_parity,
+    MaintenanceReport, MaintenanceRequest, ParityConfig, ParityLimits, ParityMode, ParityReport,
+    ParityViolation, ProgramIdentity, ProvenanceMode, ReasonerMaintainer, RuleProgramMaintainer,
+    TermTripleDelta, read_inferred_triples, read_inferred_triples_typed, verify_rdf_graph_parity,
     verify_staged_txn_parity, verify_store_parity, verify_zset_transition,
 };
 use sparkles_reasoner::{
     Extras, GraphRef, INFERRED_GRAPH, InferredLimitExceeded, Inputs, MemoryLimitExceeded, Method,
     Profile, TestPostTranslationZSetFault, shacl_af, test_set_post_commit_hook,
-    test_set_post_translation_zset_fault,
+    test_set_post_translation_zset_fault, test_set_shacl_write_preparation_fault,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -471,7 +471,7 @@ fn pinned_full_recompute_and_incremental_only_modes() {
 }
 
 #[test]
-fn shacl_af_profile_reports_unsupported_profile_and_passes_parity() {
+fn shacl_af_profile_maintains_supported_rules_and_passes_parity() {
     let store = Store::in_memory(StoreOptions::default());
     load_ttl(
         &store,
@@ -495,8 +495,12 @@ fn shacl_af_profile_reports_unsupported_profile_and_passes_parity() {
     assert_eq!(first.executed_method, Method::Full);
     assert!(first.fallback_reason.is_none());
     assert!(first.parity.as_ref().expect("parity").passed);
+    assert_eq!(
+        m.cache().unwrap().shacl_kept(),
+        Some((1, first.current_state.epoch.commit))
+    );
 
-    // Subsequent step falls back with UnsupportedProfile(shacl-af) and still passes parity.
+    // The next step maintains the inferences, emits their change and passes parity.
     TermTripleDelta {
         added: vec![triple(
             &format!("{EX}bob"),
@@ -508,21 +512,437 @@ fn shacl_af_profile_reports_unsupported_profile_and_passes_parity() {
     .apply_to_graph(&store, &GraphRef::Default)
     .unwrap();
     let second = m.maintain(&store, &parity_request()).unwrap();
-    assert_eq!(second.executed_method, Method::Full);
-    assert!(matches!(
-        second.fallback_reason,
-        Some(FallbackReason::UnsupportedProfile { ref profile, .. }) if profile == "shacl-af"
-    ));
+    assert_eq!(second.executed_method, Method::Incremental);
+    assert_eq!(second.fallback_reason, None);
     assert!(second.parity.as_ref().expect("parity").passed);
+    assert_eq!(second.inferred_total, 2);
+    assert_eq!(second.delta.derived_added, 1);
+    assert_eq!(second.delta.derived_removed, 0);
+    assert_eq!(second.inferred_zset.as_ref().map(Vec::len), Some(1));
 
-    // IncrementalOnly refuses SHACL-AF cleanly.
+    // IncrementalOnly maintains as well.
+    TermTripleDelta {
+        added: vec![],
+        removed: vec![triple(
+            &format!("{EX}alice"),
+            &format!("{RDF}type"),
+            &format!("{EX}Person"),
+        )],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+    let mut inc_only = parity_request();
+    inc_only.mode = MaintenanceMode::IncrementalOnly;
+    let third = m.maintain(&store, &inc_only).unwrap();
+    assert_eq!(third.executed_method, Method::Incremental);
+    assert!(third.parity.as_ref().expect("parity").passed);
+    assert_eq!(third.inferred_total, 1);
+    assert_eq!(third.delta.derived_removed, 1);
+    assert_eq!(
+        m.cache().unwrap().shacl_kept(),
+        Some((1, third.current_state.epoch.commit))
+    );
+}
+
+const SHACL_UPDATE_PREFIXES: &str = "PREFIX ex: <http://ex.org/>
+PREFIX sh: <http://www.w3.org/ns/shacl#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+";
+
+fn sparql_update(store: &Store, u: &str) {
+    sparkles_core::sparql::update::update(
+        store,
+        &format!("{SHACL_UPDATE_PREFIXES}{u}"),
+        &sparkles_core::sparql::QueryOptions::default(),
+    )
+    .unwrap();
+}
+
+/// A `shacl-af` maintainer over `ttl` after its first, full run.
+fn shacl_af_after_full_run(ttl: &str, cfg: shacl_af::ShaclAf) -> (Store, ReasonerMaintainer) {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, ttl);
+    let mut m =
+        ReasonerMaintainer::new(Profile::ShaclAf(cfg), Extras::default(), Inputs::default());
+    let first = m.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(first.executed_method, Method::Full);
+    assert!(first.parity.as_ref().expect("parity").passed);
+    (store, m)
+}
+
+/// Apply the update `u` and maintain the inferences. The step's parity check compares the
+/// inferred graph with a full run over the same state, up to the names of the blank
+/// nodes the rules make, and the change the step emits with the graphs before and after
+/// it, and fails the step on any difference.
+fn shacl_af_step(store: &Store, m: &mut ReasonerMaintainer, u: &str) -> MaintenanceReport {
+    sparql_update(store, u);
+    let rep = m.maintain(store, &parity_request()).unwrap();
+    let parity = rep.parity.as_ref().expect("parity");
+    assert!(parity.passed, "after `{u}`: {parity:?}");
+    if rep.executed_method == Method::Incremental {
+        assert_eq!(
+            rep.inferred_zset.as_ref().map(Vec::len),
+            Some((rep.delta.derived_added + rep.delta.derived_removed) as usize),
+            "after `{u}`"
+        );
+    }
+    rep
+}
+
+/// Apply `u` and check that the step was maintained.
+fn shacl_af_maintained(store: &Store, m: &mut ReasonerMaintainer, u: &str) -> MaintenanceReport {
+    let rep = shacl_af_step(store, m, u);
+    assert_eq!(rep.executed_method, Method::Incremental, "after `{u}`");
+    assert_eq!(rep.fallback_reason, None, "after `{u}`");
+    rep
+}
+
+fn shacl_af_fixpoint() -> shacl_af::ShaclAf {
+    shacl_af::ShaclAf::default()
+}
+
+fn shacl_af_one_pass() -> shacl_af::ShaclAf {
+    shacl_af::ShaclAf {
+        one_pass: true,
+        ..shacl_af::ShaclAf::default()
+    }
+}
+
+const SHACL_TYPES: &str = "
+ex:PersonShape a sh:NodeShape ;
+    sh:targetClass ex:Person ;
+    sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate rdf:type ; sh:object ex:Agent ] .
+ex:AgentShape a sh:NodeShape ;
+    sh:targetClass ex:Agent ;
+    sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:isAgent ; sh:object true ] .
+ex:Student rdfs:subClassOf ex:Person .
+";
+
+#[test]
+fn shacl_af_maintained_inserts_and_deletes_match_full_runs() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!("{SHACL_TYPES} ex:a a ex:Person ."),
+        shacl_af_fixpoint(),
+    );
+    let rep = shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:b a ex:Person }");
+    assert_eq!(rep.inferred_total, 4);
+    // a class target reads the class hierarchy
+    let rep = shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:c a ex:Student }");
+    assert_eq!(rep.inferred_total, 6);
+    let rep = shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:a a ex:Person }");
+    assert_eq!(rep.inferred_total, 4);
+    // an inferred triple that is also stated leaves the inferred graph, and comes back
+    // when the statement goes
+    let rep = shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:b a ex:Agent }");
+    assert_eq!(rep.inferred_total, 3);
+    assert_eq!(rep.delta.derived_removed, 1);
+    let rep = shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:b a ex:Person }");
+    assert_eq!(rep.inferred_total, 3);
+    let rep = shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:b a ex:Agent }");
+    assert_eq!(rep.inferred_total, 2);
+    // a change that touches no focus node changes nothing
+    let rep = shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:z ex:label \"z\" }");
+    assert_eq!(rep.inferred_total, 2);
+    assert_eq!(rep.delta.derived_added + rep.delta.derived_removed, 0);
+    // a triple written to the inferred graph by hand is taken out again
+    sparql_update(
+        &store,
+        &format!("INSERT DATA {{ GRAPH <{INFERRED_GRAPH}> {{ ex:z ex:isAgent true }} }}"),
+    );
+    let rep = shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:y ex:label \"y\" }");
+    assert_eq!(rep.inferred_total, 2);
+    assert_eq!(rep.delta.derived_removed, 1);
+}
+
+const SHACL_PROOFS: &str = "
+ex:ParentProofShape a sh:NodeShape ;
+    sh:targetSubjectsOf ex:parent ;
+    sh:rule [ a sh:SPARQLRule ; sh:construct '''
+        PREFIX ex: <http://ex.org/>
+        CONSTRUCT { ?p ex:hasChild $this } WHERE { $this ex:parent ?p }''' ] .
+ex:ChildShape a sh:NodeShape ;
+    sh:targetSubjectsOf ex:child ;
+    sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:hasChild ;
+        sh:object [ sh:path ex:child ] ] .
+";
+
+#[test]
+fn shacl_af_maintained_two_proof_deletions_match_full_runs() {
+    for cfg in [shacl_af_fixpoint(), shacl_af_one_pass()] {
+        let (store, mut m) = shacl_af_after_full_run(
+            &format!("{SHACL_PROOFS} ex:a ex:parent ex:b . ex:b ex:child ex:a ."),
+            cfg,
+        );
+        let rep = shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:a ex:parent ex:b }");
+        assert_eq!(rep.inferred_total, 1, "the other proof keeps the triple");
+        assert_eq!(rep.delta.derived_added + rep.delta.derived_removed, 0);
+        shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:a ex:parent ex:b }");
+        let rep = shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:b ex:child ex:a }");
+        assert_eq!(rep.inferred_total, 1, "the first proof keeps the triple");
+        let rep = shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:a ex:parent ex:b }");
+        assert_eq!(rep.inferred_total, 0, "the last proof is gone");
+        assert_eq!(rep.delta.derived_removed, 1);
+    }
+}
+
+/// The transitive closure of `ex:parent` as `ex:ancestor`, by rules that read what they
+/// infer, and rules that make blank nodes.
+const SHACL_RECURSIVE: &str = "
+ex:ParentShape a sh:NodeShape ;
+    sh:targetSubjectsOf ex:parent ;
+    sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:ancestor ;
+        sh:object [ sh:path ex:parent ] ] .
+ex:MiddleShape a sh:NodeShape ;
+    sh:targetObjectsOf ex:ancestor ;
+    sh:rule [ a sh:SPARQLRule ; sh:construct '''
+        PREFIX ex: <http://ex.org/>
+        CONSTRUCT { ?c ex:ancestor ?a }
+        WHERE { ?c ex:ancestor $this . $this ex:ancestor ?a }''' ] .
+ex:CityShape a sh:NodeShape ;
+    sh:targetSubjectsOf ex:city ;
+    sh:rule [ a sh:SPARQLRule ; sh:construct '''
+        PREFIX ex: <http://ex.org/>
+        CONSTRUCT { $this ex:address _:a . _:a ex:inCity ?c . _:a a ex:Address }
+        WHERE { $this ex:city ?c }''' ] .
+ex:AddressShape a sh:NodeShape ;
+    sh:targetClass ex:Address ;
+    sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:checked ;
+        sh:object [ sh:path ex:inCity ] ] .
+";
+
+#[test]
+fn shacl_af_maintained_recursive_rules_and_blank_nodes_match_full_runs() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!(
+            "{SHACL_RECURSIVE} ex:a ex:parent ex:b . ex:b ex:parent ex:c . ex:c ex:parent ex:a .
+             ex:a ex:city \"Paris\" ."
+        ),
+        shacl_af_fixpoint(),
+    );
+    // the cycle supports itself only through the deleted edge
+    let rep = shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:c ex:parent ex:a }");
+    assert_eq!(rep.inferred_total, 3 + 4);
+    shacl_af_maintained(
+        &store,
+        &mut m,
+        "INSERT DATA { ex:c ex:parent ex:d . ex:d ex:parent ex:a }",
+    );
+    shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:a ex:city \"Lyon\" }");
+    shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:b ex:parent ex:c }");
+    shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:a ex:city \"Paris\" }");
+    shacl_af_maintained(
+        &store,
+        &mut m,
+        "INSERT DATA { ex:b ex:parent ex:c } ; DELETE DATA { ex:d ex:parent ex:a }",
+    );
+    shacl_af_maintained(&store, &mut m, "DELETE WHERE { ?x ex:parent ?y }");
+    let rep = shacl_af_maintained(&store, &mut m, "DELETE WHERE { ?x ex:city ?y }");
+    assert_eq!(rep.inferred_total, 0);
+}
+
+const SHACL_ORDERED: &str = "
+ex:FirstShape a sh:NodeShape ;
+    sh:targetClass ex:Person ;
+    sh:rule [ a sh:TripleRule ; sh:order 1 ; sh:subject sh:this ; sh:predicate rdf:type ;
+        sh:object ex:Agent ] .
+ex:SecondShape a sh:NodeShape ;
+    sh:targetClass ex:Agent ;
+    sh:rule [ a sh:TripleRule ; sh:order 2 ; sh:subject sh:this ; sh:predicate ex:status ;
+        sh:object ex:Active ] .
+ex:ThirdShape a sh:NodeShape ;
+    sh:targetClass ex:Agent ;
+    sh:rule [ a sh:TripleRule ; sh:order 0 ; sh:subject sh:this ; sh:predicate ex:early ;
+        sh:object true ] .
+";
+
+#[test]
+fn shacl_af_maintained_order_groups_match_full_runs() {
+    for cfg in [shacl_af_fixpoint(), shacl_af_one_pass()] {
+        let (store, mut m) =
+            shacl_af_after_full_run(&format!("{SHACL_ORDERED} ex:a a ex:Person ."), cfg);
+        let rep = shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:b a ex:Agent }");
+        // order 0 runs before ex:a's type is inferred
+        assert_eq!(rep.inferred_total, 4);
+        shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:b a ex:Person }");
+        shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:b a ex:Agent }");
+        shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:a a ex:Person }");
+        // changing a rule's order changes the shapes: the step runs in full, and the next
+        // is maintained again
+        let rep = shacl_af_step(
+            &store,
+            &mut m,
+            "DELETE { ?r sh:order 0 } INSERT { ?r sh:order 3 }
+             WHERE { ex:ThirdShape sh:rule ?r . ?r sh:order 0 }",
+        );
+        assert_eq!(rep.executed_method, Method::Full);
+        assert_eq!(rep.fallback_reason, Some(FallbackReason::ProgramChanged));
+        shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:c a ex:Agent }");
+        shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:c a ex:Agent }");
+    }
+}
+
+#[test]
+fn shacl_af_schema_changes_fall_back_and_maintenance_resumes() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!("{SHACL_TYPES} ex:a a ex:Person ."),
+        shacl_af_fixpoint(),
+    );
+    let rep = shacl_af_step(
+        &store,
+        &mut m,
+        "INSERT DATA { ex:PersonShape sh:targetClass ex:Robot }",
+    );
+    assert_eq!(rep.executed_method, Method::Full);
+    assert_eq!(rep.fallback_reason, Some(FallbackReason::ProgramChanged));
+    let rep = shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:r a ex:Robot }");
+    assert_eq!(rep.inferred_total, 4);
+    let rep = shacl_af_step(
+        &store,
+        &mut m,
+        "INSERT DATA { ex:Robot rdfs:subClassOf ex:Agent }",
+    );
+    assert_eq!(rep.executed_method, Method::Full);
+    assert_eq!(
+        rep.fallback_reason,
+        Some(FallbackReason::Other("the class hierarchy changed".into()))
+    );
+    shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:r a ex:Robot }");
+
+    // under IncrementalOnly a change of the shapes refuses, and the inferred graph stays
+    sparql_update(&store, "INSERT DATA { ex:New a sh:NodeShape }");
+    let before = read_inferred_triples(&store.snapshot()).unwrap();
     let mut inc_only = parity_request();
     inc_only.mode = MaintenanceMode::IncrementalOnly;
     let err = m.maintain(&store, &inc_only).unwrap_err();
-    assert!(matches!(
+    assert_eq!(
         err.downcast_ref::<FallbackRefused>(),
-        Some(FallbackRefused(FallbackReason::UnsupportedProfile { .. }))
-    ));
+        Some(&FallbackRefused(FallbackReason::ProgramChanged))
+    );
+    assert_eq!(read_inferred_triples(&store.snapshot()).unwrap(), before);
+}
+
+#[test]
+fn shacl_af_separate_shapes_graph_changes_fall_back() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "ex:a a ex:Person .");
+    let shapes = "http://ex.org/shapes";
+    store
+        .load(&[Source::from_bytes(
+            format!(
+                "@prefix ex: <{EX}> .
+                 @prefix rdf: <{RDF}> .
+                 @prefix rdfs: <{RDFS}> .
+                 @prefix sh: <http://www.w3.org/ns/shacl#> .
+                 {SHACL_TYPES}"
+            )
+            .into_bytes(),
+            RdfFormat::Turtle,
+            Some(iri(shapes)),
+        )])
+        .unwrap();
+    let cfg = shacl_af::ShaclAf {
+        shapes: vec![shapes.into()],
+        ..shacl_af::ShaclAf::default()
+    };
+    let mut m =
+        ReasonerMaintainer::new(Profile::ShaclAf(cfg), Extras::default(), Inputs::default());
+    let first = m.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(first.executed_method, Method::Full);
+    assert_eq!(first.inferred_total, 2);
+    let rep = shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:b a ex:Person }");
+    assert_eq!(rep.inferred_total, 4);
+    let rep = shacl_af_step(
+        &store,
+        &mut m,
+        &format!("INSERT DATA {{ GRAPH <{shapes}> {{ ex:AgentShape sh:targetClass ex:Robot }} }}"),
+    );
+    assert_eq!(rep.executed_method, Method::Full);
+    assert_eq!(rep.fallback_reason, Some(FallbackReason::ProgramChanged));
+    let rep = shacl_af_maintained(&store, &mut m, "INSERT DATA { ex:r a ex:Robot }");
+    assert_eq!(rep.inferred_total, 5);
+}
+
+#[test]
+fn shacl_af_unsupported_rules_fall_back_with_rule_blocker() {
+    let ttl = "ex:S a sh:NodeShape ; sh:targetClass ex:Person ;
+         sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:gp ;
+            sh:object [ sh:path ( ex:parent ex:parent ) ] ] .
+         ex:a a ex:Person ; ex:parent ex:b . ex:b ex:parent ex:c .";
+    let (store, mut m) = shacl_af_after_full_run(ttl, shacl_af_fixpoint());
+    assert_eq!(m.cache().unwrap().shacl_kept(), None);
+    let rep = shacl_af_step(
+        &store,
+        &mut m,
+        "INSERT DATA { ex:d a ex:Person ; ex:parent ex:a }",
+    );
+    assert_eq!(rep.executed_method, Method::Full);
+    assert_eq!(rep.inferred_total, 2);
+    assert!(
+        matches!(
+            &rep.fallback_reason,
+            Some(FallbackReason::RuleBlocker { detail }) if detail.contains("reads beyond the edges")
+        ),
+        "{:?}",
+        rep.fallback_reason
+    );
+
+    // IncrementalOnly refuses with the same reason, also on a retry, and writes nothing
+    sparql_update(&store, "DELETE DATA { ex:b ex:parent ex:c }");
+    let before = read_inferred_triples(&store.snapshot()).unwrap();
+    let mut inc_only = parity_request();
+    inc_only.mode = MaintenanceMode::IncrementalOnly;
+    for _ in 0..2 {
+        let err = m.maintain(&store, &inc_only).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<FallbackRefused>(),
+                Some(FallbackRefused(FallbackReason::RuleBlocker { .. }))
+            ),
+            "{err:#}"
+        );
+        assert_eq!(read_inferred_triples(&store.snapshot()).unwrap(), before);
+    }
+    let rep = m.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(rep.executed_method, Method::Full);
+    assert!(rep.parity.as_ref().expect("parity").passed);
+    assert_eq!(rep.inferred_total, 1);
+}
+
+#[test]
+fn shacl_af_without_a_cache_runs_in_full_with_its_reason() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, &format!("{SHACL_TYPES} ex:a a ex:Person ."));
+    let mut m = ReasonerMaintainer::new(
+        Profile::ShaclAf(shacl_af::ShaclAf::default()),
+        Extras::default(),
+        Inputs::default(),
+    )
+    .with_cache(None);
+    m.maintain(&store, &parity_request()).unwrap();
+    let rep = shacl_af_step(&store, &mut m, "INSERT DATA { ex:b a ex:Person }");
+    assert_eq!(rep.executed_method, Method::Full);
+    assert!(
+        matches!(
+            rep.fallback_reason,
+            Some(FallbackReason::NoPriorState { .. })
+        ),
+        "{:?}",
+        rep.fallback_reason
+    );
+    assert_eq!(rep.inferred_total, 4);
+
+    // pinned full recomputation keeps the state for the next maintained step
+    let mut m = ReasonerMaintainer::new(
+        Profile::ShaclAf(shacl_af::ShaclAf::default()),
+        Extras::default(),
+        Inputs::default(),
+    );
+    let mut pinned = parity_request();
+    pinned.mode = MaintenanceMode::PinnedFullRecompute;
+    let rep = m.maintain(&store, &pinned).unwrap();
+    assert_eq!(rep.executed_method, Method::Full);
+    shacl_af_maintained(&store, &mut m, "DELETE DATA { ex:b a ex:Person }");
 }
 
 #[test]
@@ -3493,4 +3913,309 @@ fn r4_p2_rollback_preserves_prior_cache_under_contended_shared_retained_parent()
     m.cache().unwrap().clear();
     assert_eq!(pool.domain_stats().retained_reserved, 0);
     assert_eq!(pool.granted(), 0);
+}
+
+fn incremental_only() -> MaintenanceRequest {
+    MaintenanceRequest {
+        mode: MaintenanceMode::IncrementalOnly,
+        ..parity_request()
+    }
+}
+
+/// A strict refusal before the rules run keeps the state of the previous run: a change
+/// of the shapes refuses, and once it is reverted the next strict step is maintained
+/// from the same state.
+#[test]
+fn shacl_af_strict_refusals_keep_the_state() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!("{SHACL_TYPES} ex:a a ex:Person ."),
+        shacl_af_fixpoint(),
+    );
+    let kept = m.cache().unwrap().shacl_kept();
+    assert!(kept.is_some());
+    sparql_update(&store, "INSERT DATA { ex:New a sh:NodeShape }");
+    let err = m.maintain(&store, &incremental_only()).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<FallbackRefused>(),
+        Some(&FallbackRefused(FallbackReason::ProgramChanged))
+    );
+    assert_eq!(m.cache().unwrap().shacl_kept(), kept);
+    sparql_update(&store, "DELETE DATA { ex:New a sh:NodeShape }");
+    sparql_update(&store, "INSERT DATA { ex:b a ex:Person }");
+    let rep = m.maintain(&store, &incremental_only()).unwrap();
+    assert_eq!(rep.executed_method, Method::Incremental);
+    assert!(rep.parity.as_ref().expect("parity").passed);
+    assert_eq!(rep.inferred_total, 4);
+}
+
+/// The deletion bounds of the request bound the deletions of rules that read what they
+/// infer: a strict step past them refuses with the typed reason, writes nothing and
+/// keeps the state, and the step within them is maintained.
+#[test]
+fn shacl_af_deletion_bounds_refuse_strict_steps() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!("{SHACL_RECURSIVE} ex:a ex:parent ex:b . ex:b ex:parent ex:c ."),
+        shacl_af_fixpoint(),
+    );
+    sparql_update(&store, "DELETE DATA { ex:a ex:parent ex:b }");
+    let before = read_inferred_triples(&store.snapshot()).unwrap();
+    let mut bounded = incremental_only();
+    bounded.limits.max_deletion_visits = Some(0);
+    let err = m.maintain(&store, &bounded).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<FallbackRefused>(),
+            Some(FallbackRefused(FallbackReason::VisitBoundExceeded {
+                limit: 0,
+                visited,
+                estimated: false,
+            })) if *visited > 0
+        ),
+        "{err:#}"
+    );
+    assert_eq!(read_inferred_triples(&store.snapshot()).unwrap(), before);
+    let rep = m.maintain(&store, &incremental_only()).unwrap();
+    assert_eq!(rep.executed_method, Method::Incremental);
+    assert!(rep.parity.as_ref().expect("parity").passed);
+    assert!(rep.budget.deletion_visits > 0);
+    assert!(rep.budget.deletion_visit_limit.is_some());
+    assert_eq!(rep.inferred_total, 1);
+}
+
+/// A SPARQL rule that calls `list:member` reads every cell of the list, so a change of
+/// a later cell runs in full with the rule's reason and matches a full run.
+#[test]
+fn shacl_af_property_function_rules_run_in_full() {
+    let (store, mut m) = shacl_af_after_full_run(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:head ;
+             sh:rule [ a sh:SPARQLRule ; sh:construct '''
+                PREFIX ex: <http://ex.org/>
+                PREFIX list: <http://jena.apache.org/ARQ/list#>
+                CONSTRUCT { $this ex:has ?v } WHERE { $this list:member ?v }''' ] .
+         ex:head rdf:first ex:x ; rdf:rest ex:cell2 . ex:cell2 rdf:first ex:y ; rdf:rest rdf:nil .",
+        shacl_af_fixpoint(),
+    );
+    let rep = shacl_af_step(
+        &store,
+        &mut m,
+        "DELETE DATA { ex:cell2 rdf:first ex:y } ; INSERT DATA { ex:cell2 rdf:first ex:z }",
+    );
+    assert_eq!(rep.executed_method, Method::Full);
+    assert!(
+        matches!(
+            &rep.fallback_reason,
+            Some(FallbackReason::RuleBlocker { detail }) if detail.contains("property function")
+        ),
+        "{:?}",
+        rep.fallback_reason
+    );
+    assert_eq!(rep.inferred_total, 2);
+}
+
+/// A rule that infers a subclass and a rule of the same order that targets the
+/// superclass run in full, and match a full run on an instance of the subclass.
+#[test]
+fn shacl_af_subclass_feedback_runs_in_full() {
+    let (store, mut m) = shacl_af_after_full_run(
+        "ex:S1 a sh:NodeShape ; sh:targetNode ex:Child ;
+             sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate rdfs:subClassOf ;
+                sh:object ex:Parent ] .
+         ex:S2 a sh:NodeShape ; sh:targetClass ex:Parent ;
+             sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:isParent ;
+                sh:object true ] .
+         ex:old a ex:Child .",
+        shacl_af_fixpoint(),
+    );
+    let rep = shacl_af_step(&store, &mut m, "INSERT DATA { ex:new a ex:Child }");
+    assert_eq!(rep.executed_method, Method::Full);
+    assert!(
+        matches!(
+            &rep.fallback_reason,
+            Some(FallbackReason::RuleBlocker { .. })
+        ),
+        "{:?}",
+        rep.fallback_reason
+    );
+    // the subclass and ex:isParent of both instances
+    assert_eq!(rep.inferred_total, 3);
+}
+
+/// Declaring a property a SPIN rule property is a change of the shapes.
+#[test]
+fn shacl_af_spin_rule_aliases_change_the_shapes() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!(
+            "{SHACL_TYPES} ex:a a ex:Person .
+             ex:Person ex:customRule ex:r1 .
+             ex:r1 a <http://spinrdf.org/sp#Construct> ;
+                <http://spinrdf.org/sp#text> '''
+                    PREFIX ex: <http://ex.org/>
+                    CONSTRUCT {{ ?this ex:spun true }} WHERE {{ ?this ex:label ?l }}''' .
+             ex:a ex:label \"a\" ."
+        ),
+        shacl_af_fixpoint(),
+    );
+    let rep = shacl_af_step(
+        &store,
+        &mut m,
+        "INSERT DATA { ex:customRule rdfs:subPropertyOf <http://spinrdf.org/spin#rule> }",
+    );
+    assert_eq!(rep.executed_method, Method::Full);
+    assert_eq!(rep.fallback_reason, Some(FallbackReason::ProgramChanged));
+}
+
+/// A property declared a SPIN rule property before the first run, and not used then,
+/// attaches a rule when a later commit uses it: the commit changes the shapes, and the
+/// full run it falls back to fires the new rule.
+#[test]
+fn shacl_af_unused_spin_rule_aliases_change_the_shapes_when_used() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!(
+            "{SHACL_TYPES} ex:a a ex:Person .
+             ex:customRule rdfs:subPropertyOf <http://spinrdf.org/spin#rule> .
+             ex:r a <http://spinrdf.org/sp#Construct> ;
+                <http://spinrdf.org/sp#text> '''
+                    PREFIX ex: <http://ex.org/>
+                    CONSTRUCT {{ ?this ex:spun true }} WHERE {{ ?this ex:label ?l }}''' .
+             ex:a ex:label \"a\" ."
+        ),
+        shacl_af_fixpoint(),
+    );
+    let before = read_inferred_triples(&store.snapshot()).unwrap().len();
+    let rep = shacl_af_step(
+        &store,
+        &mut m,
+        "INSERT DATA { ex:Person ex:customRule ex:r }",
+    );
+    assert_eq!(rep.executed_method, Method::Full);
+    assert_eq!(rep.fallback_reason, Some(FallbackReason::ProgramChanged));
+    let after = read_inferred_triples(&store.snapshot()).unwrap();
+    assert_eq!(after.len(), before + 1, "the new rule fires");
+    assert!(
+        after.iter().any(|t| t.contains(&format!("<{EX}spun>"))),
+        "{after:?}"
+    );
+}
+
+/// Resets the write preparation fault of this thread when a test ends.
+struct WritePreparationFault;
+
+impl WritePreparationFault {
+    fn on() -> WritePreparationFault {
+        test_set_shacl_write_preparation_fault(true);
+        WritePreparationFault
+    }
+}
+
+impl Drop for WritePreparationFault {
+    fn drop(&mut self) {
+        test_set_shacl_write_preparation_fault(false);
+    }
+}
+
+/// A refusal of the memory that the write of a maintained run prepares, after its rules
+/// ran, takes the run's fallback policy: a bounded run materializes in full, and a strict
+/// run refuses with the typed reason and keeps the cached state.
+#[test]
+fn shacl_af_write_preparation_refusals_take_the_fallback_policy() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!("{SHACL_TYPES} ex:a a ex:Person ."),
+        shacl_af_fixpoint(),
+    );
+    sparql_update(&store, "INSERT DATA { ex:b a ex:Person }");
+    {
+        let _fault = WritePreparationFault::on();
+        let rep = m.maintain(&store, &parity_request()).unwrap();
+        assert_eq!(rep.executed_method, Method::Full);
+        // the reason carries the peak of the maintained run whose write fell back, not
+        // the limit of the refusal alone
+        assert!(
+            matches!(
+                rep.fallback_reason,
+                Some(FallbackReason::MemoryBoundExceeded { held_bytes, .. }) if held_bytes > 1
+            ),
+            "{:?}",
+            rep.fallback_reason
+        );
+        assert!(rep.parity.as_ref().expect("parity").passed);
+    }
+    sparql_update(&store, "INSERT DATA { ex:c a ex:Person }");
+    let mut strict = parity_request();
+    strict.mode = MaintenanceMode::IncrementalOnly;
+    let before = read_inferred_triples(&store.snapshot()).unwrap();
+    {
+        let _fault = WritePreparationFault::on();
+        let err = m.maintain(&store, &strict).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<FallbackRefused>(),
+                Some(FallbackRefused(FallbackReason::MemoryBoundExceeded { .. }))
+            ),
+            "{err:#}"
+        );
+    }
+    assert_eq!(read_inferred_triples(&store.snapshot()).unwrap(), before);
+    // the refusal put the kept state back, and the same change is then maintained
+    let rep = m.maintain(&store, &strict).unwrap();
+    assert_eq!(rep.executed_method, Method::Incremental);
+    assert!(rep.parity.as_ref().expect("parity").passed);
+}
+
+/// A deletion that passes its visit bound in a bounded run falls back to a full run, and
+/// the report keeps the work the deletion did and its limit.
+#[test]
+fn shacl_af_deletion_telemetry_survives_fallback() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!(
+            "{SHACL_RECURSIVE} ex:a ex:parent ex:b . ex:b ex:parent ex:c . ex:c ex:parent ex:d ."
+        ),
+        shacl_af_fixpoint(),
+    );
+    sparql_update(&store, "DELETE DATA { ex:a ex:parent ex:b }");
+    let mut req = parity_request();
+    req.limits.max_deletion_visits = Some(1);
+    let rep = m.maintain(&store, &req).unwrap();
+    assert_eq!(rep.executed_method, Method::Full);
+    assert!(
+        matches!(
+            rep.fallback_reason,
+            Some(FallbackReason::VisitBoundExceeded { limit: 1, .. })
+        ),
+        "{:?}",
+        rep.fallback_reason
+    );
+    assert!(rep.budget.deletion_visits > 1, "{:?}", rep.budget);
+    assert_eq!(rep.budget.deletion_visit_limit, Some(1));
+    assert!(rep.budget.deletion_held_limit_bytes.is_some());
+    assert!(rep.parity.as_ref().expect("parity").passed);
+}
+
+/// A strict run whose memory limit cannot hold a copy of a large kept state refuses with
+/// the typed reason before it makes the copy, and keeps the cached state.
+#[test]
+fn shacl_af_strict_copy_is_admitted_before_it_is_made() {
+    let mut ttl = SHACL_TYPES.to_string();
+    for i in 0..4000 {
+        ttl.push_str(&format!("ex:p{i} a ex:Person .\n"));
+    }
+    let (store, mut m) = shacl_af_after_full_run(&ttl, shacl_af_fixpoint());
+    sparql_update(&store, "INSERT DATA { ex:new a ex:Person }");
+    let before = read_inferred_triples(&store.snapshot()).unwrap();
+    let mut strict = parity_request();
+    strict.mode = MaintenanceMode::IncrementalOnly;
+    let mut tight = strict.clone();
+    // far less than the proof tables and indexes of 8000 inferred triples
+    tight.limits.max_memory_bytes = Some(64 << 10);
+    let err = m.maintain(&store, &tight).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<FallbackRefused>(),
+            Some(FallbackRefused(FallbackReason::MemoryBoundExceeded { .. }))
+        ),
+        "{err:#}"
+    );
+    assert_eq!(read_inferred_triples(&store.snapshot()).unwrap(), before);
+    let rep = m.maintain(&store, &strict).unwrap();
+    assert_eq!(rep.executed_method, Method::Incremental);
+    assert!(rep.parity.as_ref().expect("parity").passed);
 }

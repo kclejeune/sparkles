@@ -23,7 +23,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-sparkles-core = { workspace = true, features = ["failpoints"] }
+sparkles-core = { workspace = true, features = ["failpoints", "geo"] }
 sparkles-alloc.workspace = true
 oxrdfio.workspace = true
 rand.workspace = true

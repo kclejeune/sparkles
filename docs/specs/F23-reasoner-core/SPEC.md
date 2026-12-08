@@ -460,8 +460,35 @@ semi-naive engine does not do for builtins, and because the computed terms of no
 expressions and SPARQL functions need store ids that the engine's local terms do not
 give the SHACL validator or the query engine. The general SPARQL bodies run in full
 materializations now, since only their maintenance needs the recompute stratum of Phase 4.
-An incremental run of the profile therefore materializes in full and says why, and item
-958 holds the compiled form and its maintenance. The SHACL-AF 2017 node expressions map
+Item 958 maintains the rules whose result at a focus node, and whether the node is one,
+depend only on the triples whose subject or object is that node, the shapes and the
+class hierarchy. That fragment is the triple rules whose node expressions are constants,
+the focus node, the values of one-step paths and their combinations and shape filters,
+and the SPARQL rules whose `WHERE` clause is a basic graph pattern anchored at `$this`
+with filters and bindings that read nothing else, under targets and conditions of the
+same kind. A full run with a cache keeps the inferences of each rule at each focus node
+by group, charged to its budget as each group ends and to the cache's retained budget
+with the parsed shapes after the commit. A maintained run evaluates each group again at
+the nodes whose edges changed, counting the rules and nodes that infer each triple, and a
+group that reads what it infers deletes what removed triples may support and derives it
+again (DRed) within the request's deletion visit and memory bounds. The run checks only
+the triples whose presence changed against the input graphs, and keeps the count of
+inferred triples from their transitions. Rules that call property functions or read
+GeoSPARQL relations or metric properties, a group of
+one order that infers `rdfs:subClassOf` and reads the class hierarchy, SPIN rules,
+recursive groups that are not monotonic and other reads beyond the focus node block
+maintenance with a `RuleBlocker` reason. A change of the shapes, including their named
+and blank RDF lists, `rdfs:subPropertyOf` and a use of a declared subproperty of
+`spin:rule` when the shapes are read from the input graphs, a change of the class
+hierarchy that rules read, and an input triple that names a blank node the rules made,
+directly or inside a triple term, run in full. Under `IncrementalOnly` the checks run before the
+kept state changes, and a strict run maintains a copy that shares the parsed shapes and
+is admitted to its budget before it is made, so that a refusal, a failure or an abort
+before the commit leaves the kept state for the next run. The deletion walk admits its
+scratch against its bound and the run's budget before it grows, a refusal of the memory
+that prepares the write takes the request's fallback policy, and the report keeps the
+deletion's work across a fallback. Item 958 holds the
+remaining cases. The SHACL-AF 2017 node expressions map
 onto the SHACL 1.2 expression tree, with a new `SparqlCall` node for `sh:SPARQLFunction`
 calls over the combinations of their arguments. TopBraid's seven rule tests pass and are
 vendored with their licence. SPIN rules require an outer `CONSTRUCT` query and run from

@@ -702,9 +702,10 @@ impl Probes {
         match gp {
             GP::Bgp { patterns } => {
                 for t in patterns {
-                    // a property function reads triples its pattern does not name
+                    // a property function or a computed GeoSPARQL predicate reads triples
+                    // its pattern does not name
                     if let NamedNodePattern::NamedNode(n) = &t.predicate
-                        && super::super::compile::property_function(n.as_str())
+                        && super::super::compile::computed_predicate(n.as_str())
                     {
                         self.unscoped = true;
                         continue;

@@ -229,8 +229,25 @@ pub fn has_rules(graph: &Graph) -> bool {
     rule_properties(graph, &mut budget).map_or(true, |props| !props.is_empty())
 }
 
+/// `spin:rule` and every property declared its subproperty (`rdfs:subPropertyOf*`), used
+/// or not. A triple with one of these predicates attaches a SPIN rule to a class. Reading
+/// the graph past its work limit yields `spin:rule` alone, and the run that translates the
+/// graph then fails on the same limit.
+pub fn rule_property_aliases(graph: &Graph) -> Vec<NamedNode> {
+    let mut budget = rdf::WorkBudget::new(rdf::MAX_NODES);
+    rule_property_closure(graph, &mut budget)
+        .unwrap_or_else(|_| vec![vocab::spin::RULE.into_owned()])
+}
+
 /// `spin:rule` and its subproperties (`rdfs:subPropertyOf*`).
 fn rule_properties(graph: &Graph, budget: &mut rdf::WorkBudget) -> Result<Vec<NamedNode>> {
+    let mut out = rule_property_closure(graph, budget)?;
+    out.retain(|p| graph.triples_for_predicate(p).next().is_some());
+    Ok(out)
+}
+
+/// `spin:rule` and the properties declared its subproperties, used or not.
+fn rule_property_closure(graph: &Graph, budget: &mut rdf::WorkBudget) -> Result<Vec<NamedNode>> {
     let mut out = vec![vocab::spin::RULE.into_owned()];
     let mut seen: FxHashSet<NamedNode> = FxHashSet::default();
     seen.insert(vocab::spin::RULE.into_owned());
@@ -249,7 +266,6 @@ fn rule_properties(graph: &Graph, budget: &mut rdf::WorkBudget) -> Result<Vec<Na
         }
         i += 1;
     }
-    out.retain(|p| graph.triples_for_predicate(p).next().is_some());
     Ok(out)
 }
 
