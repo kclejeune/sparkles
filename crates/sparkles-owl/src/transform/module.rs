@@ -93,6 +93,60 @@ pub fn bottom_module<'a>(
         .collect()
 }
 
+/// Extract one bottom module, borrowing its original rows. The caller supplies its
+/// small seed and scratch meter. An exhausted extraction produces no module.
+pub(crate) fn bottom_module_refs<'a>(
+    given: &[&'a AxiomKind],
+    seed: &[&Class],
+    stop: &dyn Fn() -> bool,
+    meter: &Meter<'_>,
+) -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
+    let mark = meter.mark();
+    let ix = Index::build(given, Some(meter), stop).map_err(|h| match h {
+        Halt::Stopped => Stopped::Caller,
+        _ => Stopped::Memory,
+    })?;
+    let work = Work {
+        done: Cell::new(0),
+        budget: given.len().saturating_mul(128),
+        stop,
+        halted: Cell::new(None),
+        meter,
+    };
+    let mut x = Extraction::new(&ix, Mode::Bottom, None, &work);
+    let mut ids = Vec::new();
+    for c in seed {
+        if let Some(id) = ix.id(c.as_str())
+            && !meter.push(&mut ids, id)
+        {
+            return Err(Stopped::Memory);
+        }
+    }
+    x.extend(&ids, &mut |_| Step::Go, &mut |_| Step::Go);
+    match work.halted.get() {
+        Some(Halt::Budget) => return Ok(None),
+        Some(Halt::Stopped) => return Err(Stopped::Caller),
+        Some(Halt::Memory) => return Err(Stopped::Memory),
+        None => {}
+    }
+    let mut out = Vec::new();
+    for (i, &ax) in given.iter().enumerate() {
+        if polled(i, stop) {
+            return Err(Stopped::Caller);
+        }
+        let declared = matches!(ax, AxiomKind::Declaration(e)
+            if ix.id(e.iri().as_str()).is_some_and(|id| x.has_id(id))
+            || seed.iter().any(|c| c.as_str() == e.iri().as_str()));
+        if (declared || ix.axiom_of(i).is_some_and(|j| x.in_module(j))) && !meter.push(&mut out, ax)
+        {
+            return Err(Stopped::Memory);
+        }
+    }
+    drop(x);
+    meter.settle(mark, 0, out.capacity() * size_of::<&AxiomKind>());
+    Ok(Some(out))
+}
+
 /// What a classification that left axioms out still answers in full.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Coverage {

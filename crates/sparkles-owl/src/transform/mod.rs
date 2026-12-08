@@ -27,7 +27,7 @@ pub use materialize::{MaterializeOptions, materialize};
 #[cfg(test)]
 pub(crate) use module::{CERTIFIED, COLD_DONE, NARROWED, SEED_READS};
 pub use module::{Coverage, Dropped, bottom_module};
-pub(crate) use module::{Meter, RetainedCoverage, Stopped, coverage_refs};
+pub(crate) use module::{Meter, RetainedCoverage, Stopped, bottom_module_refs, coverage_refs};
 pub use reason::{
     EquivalentClasses, Generator, NewOntology, ReasonOptions, Tautologies, is_tautology, reason,
 };

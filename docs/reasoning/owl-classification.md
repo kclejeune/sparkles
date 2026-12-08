@@ -32,6 +32,25 @@ Tier D checks large datatype components as their premises meet at one subject. C
 
 Horn and disjunctive rules activate only when the ontology requires them. Any tier exceeding its budget falls back to the tier below and records overflow and omitted axioms in its coverage report.
 
+A complete Horn run can also classify certain ontologies with finite enumerations
+and union domains or ranges. The classifier checks that the reduced ontology
+preserves named-class and instance answers, then reports coverage against the
+original axioms. The [F24 projection rules](../specs/F24-owl-classification/SPEC.md#item-1706-model-projection-and-universal-propagation)
+describe which occurrences allow this reduction.
+
+For nonrecursive unions of named classes combined with positive qualified
+counts of two, the classifier can certify a Horn taxonomy using countermodels.
+A bottom-locality module checks any remaining disputed subsumptions. The
+certificate shares the run’s memory allowance, deadline and cancellation
+callback. An inconclusive certificate returns control to ordinary classification.
+
+A complete rooted run without counting normally has an allowance of at least
+524,288 conclusions, or 32 per visible named class when larger. With a memory
+limit and the deterministic driver, it can use one conclusion per 256 configured
+bytes, up to 4,194,304, when that increases the allowance. Root-derivation and
+clause-queue guards bound the extension. An explicit `Limits::dl_work` takes
+precedence. Every allocation still needs memory admission.
+
 ```mermaid
 flowchart TD
     input["Ontology and assertions"] --> el["OWL 2 EL rules · always on"]

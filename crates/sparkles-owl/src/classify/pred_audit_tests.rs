@@ -452,7 +452,9 @@ SubClassOf(:D ObjectSomeValuesFrom(:s ObjectOneOf(:v)))";
 /// requested thread with both strategies and with counting on and off in a rooted run, the
 /// rule leaves clauses out, every context stays closed under Pred, and the run answers in
 /// full with the taxonomy of the run that replays every clause,
-/// `SPARKLES_COUNTING_LATE_EDGED=0`.
+/// `SPARKLES_COUNTING_LATE_EDGED=0`. The edges come from successors of existential
+/// restrictions that occur only negatively, which item 1705 leaves without a successor,
+/// so the check unfolds them as before.
 #[test]
 fn the_edged_replay_leaves_out_only_what_the_edge_gave() {
     const NAMES: [&str; 12] = [
@@ -462,8 +464,10 @@ fn the_edged_replay_leaves_out_only_what_the_edge_gave() {
         for eager in [false, true] {
             let at = format!("counting {counting}, eager {eager}");
             let _ = dl_rules::take_edged_skips();
-            let seen = dl_rules::with_late_unit_mode_override(2, || {
-                audited(EDGED, counting, true, 1, eager)
+            let seen = dl_rules::with_negative_exist_inert(false, || {
+                dl_rules::with_late_unit_mode_override(2, || {
+                    audited(EDGED, counting, true, 1, eager)
+                })
             });
             assert!(
                 dl_rules::take_edged_skips() > 0,

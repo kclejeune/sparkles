@@ -1,0 +1,4 @@
+1 True 0 1907104 406737453 {'classes': 145, 'onlyReference': 0, 'onlyOurs': 0, 'nodes': 145, 'edges': 143, 'unsatisfiable': 0, 'nodeDifferences': 0, 'unsatisfiableDifferences': 0, 'missingEdges': 0, 'extraEdges': 0, 'examples': {'onlyReference': [], 'onlyOurs': [], 'nodes': [], 'missing': [], 'extra': []}, 'agree': True}
+4 True 0 1907104 406737453 {'classes': 145, 'onlyReference': 0, 'onlyOurs': 0, 'nodes': 145, 'edges': 143, 'unsatisfiable': 0, 'nodeDifferences': 0, 'unsatisfiableDifferences': 0, 'missingEdges': 0, 'extraEdges': 0, 'examples': {'onlyReference': [], 'onlyOurs': [], 'nodes': [], 'missing': [], 'extra': []}, 'agree': True}
+13545 False 61 True True 60939310
+9890 False 87 True True 206116661

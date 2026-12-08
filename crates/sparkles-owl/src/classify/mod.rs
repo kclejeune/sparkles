@@ -87,6 +87,7 @@ mod dl_eq;
 mod dl_norm;
 pub use copy::copy_axiom_checked;
 mod dl_reduce;
+mod finite_cover;
 pub(crate) use dl_clause::{hash_table_bytes as hash_table_size, next_hash_table_bytes};
 pub(crate) use dl_reduce::{axiom_retained_heap_bytes, btree_map_bytes, btree_set_bytes};
 #[cfg(test)]
@@ -132,6 +133,8 @@ mod retained_norm;
 mod retained_norm_tests;
 #[cfg(test)]
 mod rooted_adaptive_tests;
+#[cfg(test)]
+mod rooted_bounds_tests;
 #[cfg(test)]
 mod rooted_count_dispatch_tests;
 #[cfg(test)]
@@ -252,6 +255,18 @@ const ROOTED_WORK_BOUND: usize = 1 << 19;
 /// class, so its work grows with the classes, and item 1061 found that ore_ont_15803 needs
 /// about 9.5 conclusions for each of its 398,583 classes, which a fixed bound refuses.
 const ROOTED_WORK_PER_CLASS: usize = 32;
+
+/// Work units are an allowance, independent of the byte admission of each
+/// actual allocation. A bounded caller may fund at most four million units.
+fn memory_work_policy(max: Option<usize>, floor: usize) -> Option<dl_rules::AdaptivePolicy> {
+    let ceiling = (max? / 256).min(1 << 22);
+    (ceiling > floor).then_some(dl_rules::AdaptivePolicy {
+        ceiling,
+        root_limit: floor,
+        warmup_work: floor.saturating_add(1),
+        ..dl_rules::AdaptivePolicy::PROVISIONAL
+    })
+}
 
 /// Whether the rooted work bound scales with the visible named classes (item 1061).
 fn rooted_bound_per_class() -> bool {
@@ -832,7 +847,10 @@ pub struct Limits {
     /// counting derives before the run starts again without the rooted rules. `None`
     /// takes [`DL_WORK_BOUND`] for a run that counts and the larger of
     /// [`ROOTED_WORK_BOUND`] and 32 conclusions per visible named class for a rooted run
-    /// without counting. Counting
+    /// without counting. When a full rooted run uses the deterministic driver and the
+    /// caller sets a memory limit, its default can grow to one conclusion per 256 bytes,
+    /// up to 4,194,304. Root derivations and a growing clause backlog can stop the
+    /// extension early. Allocation admission still checks the actual byte estimates. Counting
     /// also charges the restrictions that its Pred rule reads, 16 to a conclusion, so that
     /// a run whose clauses over predecessors derive nothing still reaches the bound. A run
     /// of Tier D with neither has the bound of
@@ -4613,6 +4631,11 @@ fn scan_chunk_for_planner(
             }
             continue;
         }
+        if !limits.partial && dl_reduce::projection_trigger(k) {
+            saw_trigger.store(true, Ordering::Relaxed);
+            abort.store(true, Ordering::Relaxed);
+            return;
+        }
         let scan = profiles::el_breaks_and_top_with_anonymous_polled(
             k,
             allow_data_keys,
@@ -5000,21 +5023,16 @@ pub(super) fn el_breaks_polled(ax: &AxiomKind, budget: &impl ScratchBudget) -> R
 }
 
 /// The bytes of scratch that [`interchangeable`] counts for each class assertion it
-/// reads: the entry of its label and, at most, that of its class.
+/// reads. This covers the borrowed rows, fixed flags, type slices, groups and image.
 const LABEL_BYTES: usize = 96;
 
-/// The axioms without the class assertions that another one stands for, or `None` when
-/// there are none (roadmap item 1281). A class assertion `C(_:x)` of a named class whose
-/// anonymous individual occurs in no other logical axiom, and only once in it, says that
-/// `C` has an instance and no more. Two of them with the same class are interchangeable,
-/// since an element that stands for one stands for the other, so the one whose
-/// individual has the least label stands for every other, which adds nothing. The answer
-/// depends on the axioms alone, whatever their order. A class assertion of a named class
-/// is an axiom of OWL 2 EL that every run takes in full, so the one that stands for the
-/// others is never left out and the report needs none of them. Ontologies that reify
-/// axioms or cross-references as anonymous individuals, such as those with `oboInOwl`
-/// annotations, have hundreds of thousands of such assertions, and the run then holds
-/// one individual for each class instead of one for each assertion.
+/// Projects the unary assertions of isolated anonymous individuals (items 1281 and 1706).
+/// A subject is eligible when every logical occurrence is a positive assertion of a
+/// named class. Among eligible subjects with identical asserted classes, keep the
+/// least label. Given a model of the remaining axioms, assigning each omitted label
+/// the element of its representative satisfies every omitted row. Named individuals,
+/// predicate interpretations and the domain retain their interpretations. All retained
+/// representative rows belong to OWL 2 EL and are admitted on every classifier tier.
 ///
 /// The scratch holds an entry for each such assertion's label and class and the list of
 /// the axioms the run reads. It is admitted against `max_memory`, beside the `held`
@@ -5023,10 +5041,20 @@ const LABEL_BYTES: usize = 96;
 /// the scan admitted, which the run draws on first when a pool granted it and counts in
 /// its peak in any case. Every pass over the
 /// axioms polls the deadline and cancellation.
+#[cfg(test)]
 fn interchangeable<'a>(
     axioms: &[&'a AxiomKind],
     held: usize,
     limits: &Limits,
+) -> Result<(Option<Vec<&'a AxiomKind>>, usize), Error> {
+    interchangeable_scan(axioms, held, limits, &mut false)
+}
+
+fn interchangeable_scan<'a>(
+    axioms: &[&'a AxiomKind],
+    held: usize,
+    limits: &Limits,
+    covers: &mut bool,
 ) -> Result<(Option<Vec<&'a AxiomKind>>, usize), Error> {
     fn candidate(k: &AxiomKind) -> Option<(&Class, &str)> {
         match k {
@@ -5045,6 +5073,10 @@ fn interchangeable<'a>(
         if i % POLL_AXIOMS == 0 {
             poll(limits)?;
         }
+        *covers |= matches!(
+            k,
+            AxiomKind::SubClassOf(_, ClassExpression::ObjectExactCardinality(2, _, Some(_)))
+        );
         n += candidate(k).is_some() as usize;
     }
     if n < 2 {
@@ -5064,44 +5096,77 @@ fn interchangeable<'a>(
     if limits.charge.as_ref().is_some_and(|f| !f(scratch)) {
         return Ok((None, 0));
     }
-    // how often the label of each candidate occurs in the logical axioms
-    let mut count: FxHashMap<&str, u32> = FxHashMap::default();
-    count.reserve(n);
+    // A subject can move only if every occurrence is one of its positive
+    // unary rows. Keep a sorted relation so equal profiles can be checked
+    // against actual rows without allocating a set per individual.
+    let mut rows = Vec::with_capacity(n);
     for (i, k) in axioms.iter().enumerate() {
         if i % POLL_AXIOMS == 0 {
             poll(limits)?;
         }
-        if let Some((_, l)) = candidate(k) {
-            count.insert(l, 0);
+        if let Some((c, l)) = candidate(k) {
+            rows.push((l, c));
         }
     }
+    let mut steps = 0;
+    let mut tick = |n| {
+        steps += n;
+        if steps >= POLL_AXIOMS {
+            steps = 0;
+            poll(limits)?;
+        }
+        Ok::<_, Error>(())
+    };
+    dl_rules::sort_polled(&mut rows, &mut tick)?;
+    rows.dedup();
+    let mut fixed = vec![false; rows.len()];
+    let start = |label: &str| rows.partition_point(|&(l, _)| l < label);
     for (i, k) in axioms.iter().enumerate() {
         if i % POLL_AXIOMS == 0 {
             poll(limits)?;
         }
-        if !logical(k) {
+        if candidate(k).is_some() || !logical(k) {
             continue;
         }
         for ind in profiles::individuals(k) {
-            if let Individual::Anonymous(a) = ind
-                && let Some(c) = count.get_mut(a.label())
-            {
-                *c = c.saturating_add(1);
+            if let Individual::Anonymous(a) = ind {
+                let j = start(a.label());
+                if rows.get(j).is_some_and(|&(l, _)| l == a.label()) {
+                    fixed[j] = true;
+                }
             }
         }
     }
-    // the label that stands for each class: the least among its lone assertions
-    let lone = |k: &'a AxiomKind| candidate(k).filter(|(_, l)| count.get(l) == Some(&1));
-    let mut first: FxHashMap<&Class, &str> = FxHashMap::default();
-    for (i, &k) in axioms.iter().enumerate() {
-        if i % POLL_AXIOMS == 0 {
-            poll(limits)?;
+
+    let classes: Vec<_> = rows.iter().map(|&(_, c)| c).collect();
+    let mut groups = Vec::with_capacity(rows.len());
+    let mut offset = 0;
+    for group in rows.chunk_by(|a, b| a.0 == b.0) {
+        tick(group.len())?;
+        let end = offset + group.len();
+        if !fixed[offset] {
+            groups.push((&classes[offset..end], offset));
         }
-        if let Some((c, l)) = lone(k) {
-            first.entry(c).and_modify(|f| *f = (*f).min(l)).or_insert(l);
+        offset = end;
+    }
+    drop(fixed);
+    // Sorting by the complete class tuple, then label order, chooses an image
+    // independently of axiom order. Distinct names never enter an equality axiom.
+    dl_rules::sort_polled(&mut groups, &mut tick)?;
+    let mut image: Vec<_> = (0..rows.len()).collect();
+    for group in groups.chunk_by(|a, b| a.0 == b.0) {
+        let representative = group[0].1;
+        for &(_, j) in &group[1..] {
+            tick(1)?;
+            image[j] = representative;
         }
     }
-    let redundant = |k: &'a AxiomKind| lone(k).is_some_and(|(c, l)| first.get(c) != Some(&l));
+    let redundant = |k: &AxiomKind| {
+        candidate(k).is_some_and(|(_, l)| {
+            let j = start(l);
+            image[j] != j
+        })
+    };
     let mut dropped = 0usize;
     for (i, &k) in axioms.iter().enumerate() {
         if i % POLL_AXIOMS == 0 {
@@ -6383,15 +6448,20 @@ impl Saturation {
         // the class assertions that another one stands for add nothing (roadmap item
         // 1281), and the run reads the other axioms, whose list it holds beside the
         // caller's
-        let (kept, scratch) =
-            match interchangeable(axioms, held_bytes.saturating_add(reused_credit), limits) {
-                Ok(k) => k,
-                Err(e) => {
-                    // the caller has applied its changes, which a later run must still read
-                    self.dirty = true;
-                    return Err(e);
-                }
-            };
+        let mut covers = false;
+        let (kept, scratch) = match interchangeable_scan(
+            axioms,
+            held_bytes.saturating_add(reused_credit),
+            limits,
+            &mut covers,
+        ) {
+            Ok(k) => k,
+            Err(e) => {
+                // the caller has applied its changes, which a later run must still read
+                self.dirty = true;
+                return Err(e);
+            }
+        };
         // Track exact bytes approved by the caller's pool callback across `interchangeable`,
         // retries, fallbacks, retained admission, and taxonomy build, so post-classification
         // coverage admission charges only genuine growth above the run's paid high-water mark.
@@ -6429,6 +6499,7 @@ impl Saturation {
                 reused_credit,
                 limits,
                 with_taxonomy,
+                covers,
             ),
             Some(kept) => {
                 let kept_bytes = kept.capacity() * std::mem::size_of::<&AxiomKind>();
@@ -6441,6 +6512,7 @@ impl Saturation {
                     reused_credit,
                     limits,
                     with_taxonomy,
+                    covers,
                 );
                 self.source_len = None;
                 r
@@ -9931,6 +10003,7 @@ impl Saturation {
         reused_credit: usize,
         limits: &Limits,
         with_taxonomy: bool,
+        covers: bool,
     ) -> Result<(bool, Option<Taxonomy>, Stats), Error> {
         // what a pool admitted for a run that may fall back or start again, so that the
         // later run charges only what it needs beyond that
@@ -9965,6 +10038,36 @@ impl Saturation {
         } else {
             AttemptProvenance::OriginalDefault
         };
+        let mut changes = changes;
+        if with_taxonomy
+            && covers
+            && !limits.el_only
+            && !limits.partial
+            && limits.counting()
+            && limits.rooted()
+        {
+            match finite_cover::classify(
+                self,
+                axioms,
+                held_bytes,
+                limits,
+                &admitted,
+                &mut call_peak,
+            ) {
+                Ok(Some((tax, stats))) => return Ok((true, Some(tax), stats)),
+                Ok(None) | Err(Error::Memory { .. }) => {
+                    if self.reduced {
+                        self.reset_empty();
+                        self.dirty = true;
+                        changes = None;
+                    }
+                }
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
         let pre_attempt_peak = call_peak;
         let mut r = self.run_attempt(
             axioms,
@@ -13294,6 +13397,9 @@ impl Saturation {
                     let mut declined = matches!(planned, dl_reduce::Plan::Declined);
                     match planned {
                         dl_reduce::Plan::NotNeeded | dl_reduce::Plan::Declined => {}
+                        // A projection certifies a complete answer only. If another
+                        // trigger reached the planner, keep partial runs on the originals.
+                        dl_reduce::Plan::Ready(red) if red.projection && limits.partial => {}
                         dl_reduce::Plan::Ready(mut red) => {
                             let all_bytes = red
                                 .all_len(axioms)
@@ -13378,9 +13484,13 @@ impl Saturation {
                                 let _chains = std::mem::take(&mut self.chain_ranged);
                                 match r {
                                     Some(Ok(ControlFlow::Continue(mut r)))
-                                        if self.dl_tried
-                                            || (r.2.tier != Tier::Disjunctive
-                                                && !self.rewritten_excluded) =>
+                                        if (!red.projection
+                                            || (self.excluded.is_empty()
+                                                && self.partial.is_none()
+                                                && r.2.tier != Tier::Disjunctive))
+                                            && (self.dl_tried
+                                                || (r.2.tier != Tier::Disjunctive
+                                                    && !self.rewritten_excluded)) =>
                                     {
                                         if red.data {
                                             self.kept = None;
@@ -15219,21 +15329,22 @@ impl Saturation {
             // only an attempt has a limit on the choices of a product
             d.set_width_limit(0);
             if self.dl_rooted && !self.dl_counted {
-                let (adaptive_on, diag_on) = if limits.dl_steps() {
-                    (
-                        limits.dl_work.is_none() && dl_rules::rooted_adaptive_bound(),
-                        dl_rules::rooted_adaptive_diag(),
-                    )
-                } else {
-                    (false, false)
-                };
-                let policy = if adaptive_on || diag_on {
-                    dl_rules::active_adaptive_policy()
-                } else {
-                    dl_rules::AdaptivePolicy::PROVISIONAL
-                };
                 let fallback_fixed =
                     rooted_work_bound(visible_named_classes, rooted_bound_per_class());
+                let budget_policy =
+                    if limits.dl_work.is_none() && limits.dl_steps() && !limits.partial {
+                        memory_work_policy(limits.max_memory, fallback_fixed)
+                    } else {
+                        None
+                    };
+                let experiment = limits.dl_steps() && dl_rules::rooted_adaptive_bound();
+                let diag_on = limits.dl_steps() && dl_rules::rooted_adaptive_diag();
+                let policy = if experiment || diag_on {
+                    dl_rules::active_adaptive_policy()
+                } else {
+                    budget_policy.unwrap_or(dl_rules::AdaptivePolicy::PROVISIONAL)
+                };
+                let adaptive_on = experiment || budget_policy.is_some();
                 let selected = select_rooted_bound(
                     limits.dl_work,
                     limits.dl_steps(),
@@ -15681,6 +15792,8 @@ impl Saturation {
         } else {
             &roots
         };
+        #[cfg(test)]
+        admission_test::hit(admission_test::Point::SaturationStart);
         let (sat_totals, sat_stop) = saturate::saturate_counted_tracked(
             &ix,
             &self.ctx,
@@ -20664,6 +20777,13 @@ impl Saturation {
         tick: &mut impl FnMut(usize) -> Result<(), E>,
     ) -> Result<usize, E> {
         let base = held_bytes
+            .saturating_add(self.last_roots.capacity().saturating_mul(size_of::<Ex>()))
+            .saturating_add(
+                self.retained_taxonomy
+                    .as_ref()
+                    .map_or(0, |t| t.unleased_bytes()),
+            )
+            .saturating_add(self.retained_coverage.as_ref().map_or(0, |c| c.bytes()))
             .saturating_add(excluded_copy_bytes_poll(&self.excluded, tick)?)
             .saturating_add(self.worlds_bytes_poll(tick)?)
             .saturating_add(self.el_deps.bytes_poll(tick)?);
@@ -23406,10 +23526,10 @@ impl ScratchBudget for PostRunScratch<'_> {
             limit,
             used: usize::MAX,
         })?;
-        *self.peak = (*self.peak).max(used);
         if !cover_memory(used, self.limits.max_memory, self.charge, self.paid) {
             return Err(Error::Memory { limit, used });
         }
+        *self.peak = (*self.peak).max(used);
         self.scratch = next;
         Ok(())
     }
@@ -29855,7 +29975,9 @@ Ontology(
         }
         assert_eq!(m.capacity(), 14);
         assert_eq!(scratch.scratch, old_map);
+        let accepted_peak = *scratch.peak;
         let refused = map_admit(&mut m, &mut scratch);
+        assert_eq!(peak, accepted_peak);
         assert!(
             matches!(refused, Err(Error::Memory { .. })),
             "expected resize overlap refusal under cap={mid_map}, got {refused:?}"

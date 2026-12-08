@@ -2766,6 +2766,7 @@ mod rule_cases {
                 lits: &run.lits,
                 inv: &inv,
                 ground_total,
+                total_named: false,
             };
             let mut max = Vec::new();
             clause(&[], &[Lit::y(b), ne_xy]).maximal_rooted(&order, &mut max);

@@ -2558,6 +2558,34 @@
     }
    },
    "metadata_note": "Item 793 300-case incremental EL parity gate and Atlas timing comparison against ELK 0.6.0."
+  },
+  {
+   "run_id": "sha256-dcf6b6248d0154f2b9058a394947a6f767154a63348699ab23042563544d345b",
+   "path": "runs/2026-12-08-ore-dl-wally-dad06c509/record.json",
+   "sha256": "dcf6b6248d0154f2b9058a394947a6f767154a63348699ab23042563544d345b",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "ORE 2015 DL 7914 and 14924",
+    "manifest": {
+     "commit": "dad06c509eb9e4697af544d1861f931cf2e782f8",
+     "binary": "el_classify",
+     "profile": "release",
+     "binary_sha256": "bde6bcb57248beca22218cad3a14e0b2a538ab3b6310f6036580cf0dfd8bc59f",
+     "inputs_sha256": {
+      "ore_ont_7914.owl": "bfd003b43e573acfbaf62d1456cdff714f26ace592287a0bc262910419113037",
+      "ore_ont_14924.owl": "deab7d475b7519019e2659a7afa8caad76a16984f71c821d182d120cbdce979b"
+     }
+    },
+    "settings": {
+     "expansion": "cautious",
+     "max_memory": 536870912
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "wally"
+    }
+   }
   }
  ]
 }

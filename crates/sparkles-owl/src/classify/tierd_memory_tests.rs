@@ -465,6 +465,7 @@ fn store_owned_bytes_matches_scan_bytes_across_mutations() {
         lits: &lits,
         inv: &inv,
         ground_total: true,
+        total_named: false,
     };
     let mut max = Vec::new();
     for _ in 0..64 {
@@ -968,6 +969,7 @@ fn store_add_parts_and_rooted_next_refuse_copy_and_maxima_scratch() {
         lits: &lits,
         inv: &inv,
         ground_total: true,
+        total_named: false,
     };
     let mut drain_unit = Vec::new();
     let unit_id = rooted_store
@@ -1508,6 +1510,7 @@ fn callback_panic_unwinds_and_releases_temporary_reservations() {
             lits: &run3.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let mut max = Vec::new();
         for i in 0..20u32 {
@@ -1728,6 +1731,7 @@ fn store_clone_preserves_owned_bytes_and_independent_byterm_scan() {
         lits: &lits,
         inv: &inv,
         ground_total: true,
+        total_named: false,
     };
     let mut max = Vec::new();
     for _ in 0..16 {
@@ -1775,6 +1779,7 @@ fn rooted_maxima_scratch_bound_covers_empty_realloc_overlap_and_warm_comparator(
         lits: &lits,
         inv: &inv,
         ground_total: true,
+        total_named: false,
     };
     let mut store = Store::default();
     assert!(store.add(Clause::new(Vec::new(), named)).is_some());
@@ -2356,6 +2361,7 @@ fn hyper_at_conj_admits_peak_and_refuses_without_uncharged_scratch() {
                 lits: &run.lits,
                 inv: &inv,
                 ground_total,
+                total_named: false,
             };
             let mut max = Vec::new();
             // Insert 513 live unselected partner clauses for P(u0), each with 8 head lits,
@@ -2635,6 +2641,7 @@ fn hyper_at_conj_then_hyper_roles_admits_peak_and_refuses_tight_cap() {
                 lits: &run.lits,
                 inv: &inv,
                 ground_total,
+                total_named: false,
             };
             let mut max = Vec::new();
             // 1. Insert 513 live unselected partner clauses for P(u0).
@@ -2886,6 +2893,7 @@ fn hyper_at_many_small_conj_batches_admits_peak_and_refuses_tight_cap() {
             lits: &run.lits,
             inv: &inv,
             ground_total,
+            total_named: false,
         };
         let mut max = Vec::new();
         for i in 0..N {
@@ -3280,6 +3288,7 @@ fn trace_shared_parts_zero_alloc_on_suppressed_batch() {
             lits: &run.lits,
             inv: &inv,
             ground_total,
+            total_named: false,
         };
         let mut max = Vec::new();
         let _ = x.store.add(Clause::new(Vec::new(), vec![lp]));
@@ -3465,6 +3474,7 @@ fn hyper_at_conj_then_ground_hyper_product_admits_peak_and_refuses_tight_cap() {
                 lits: &run.lits,
                 inv: &inv,
                 ground_total,
+                total_named: false,
             };
             let mut max = Vec::new();
             // 1. 513 live unselected partner clauses for P(u0) (conjunction batch -> Found::one).
@@ -3713,6 +3723,7 @@ fn pred_and_root_pred_refuse_first_product_before_materializing_premises() {
             lits: &run.lits,
             inv: &inv,
             ground_total,
+            total_named: false,
         };
         let mut max = Vec::new();
         let lf = Lit::f(exist_e, a_cls);
@@ -3842,6 +3853,7 @@ fn pred_and_root_pred_refuse_first_product_before_materializing_premises() {
             lits: &run.lits,
             inv: &inv,
             ground_total,
+            total_named: false,
         };
         let mut max = Vec::new();
         for i in 1..513usize {
@@ -4687,6 +4699,7 @@ fn wide_conditional_trigger_admits_working_side_in_ordinary_and_rooted_process()
             lits: &r_run.lits,
             inv: &inv,
             ground_total,
+            total_named: false,
         };
         let mut max = Vec::new();
         for i in 0..513usize {

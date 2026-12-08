@@ -230,6 +230,8 @@ pub struct DlIx {
     /// One bit per expression that can produce a row in `alls`. Unindexed ids
     /// are kept by the lookup, including the padding bits in the last word.
     has_universal: Box<[u64]>,
+    /// Shared reverse directory of (role, holder, filler) transitions for rooted joins.
+    pub(super) universal_rows: Vec<(Role, Ex, Ex)>,
     /// whether the run takes a number restriction, so that successor terms can be equal
     pub counting: bool,
     /// whether the index has a self restriction `∃r.Self` in any position, whose atoms and
@@ -352,7 +354,7 @@ pub(super) struct NomIx {
 
 /// In-place, zero-allocation heapsort that polls `tick` on every sift step so that
 /// large inputs observe cancellation or deadlines without waiting for the entire sort.
-fn sort_polled<T: Ord, E>(
+pub(super) fn sort_polled<T: Ord, E>(
     slice: &mut [T],
     tick: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -921,6 +923,43 @@ impl DlIx {
         } else {
             Ok(0)
         }
+    }
+
+    /// Build one shared reverse directory for role arrivals. The two passes reserve
+    /// the full directory before allocation and retain every inverse-existential row.
+    pub(super) fn build_universal_rows(
+        &mut self,
+        ix: &Index,
+        nodes: usize,
+        tick: &mut impl FnMut(usize) -> Result<(), super::index::Halt>,
+        admit: &mut impl FnMut(usize, bool) -> Result<(), super::index::Halt>,
+    ) -> Result<usize, super::index::Halt> {
+        let mut count = 0usize;
+        for d in 0..nodes as Ex {
+            tick(1)?;
+            for _ in universal_rows(ix, d) {
+                tick(1)?;
+                count = count
+                    .checked_add(1)
+                    .ok_or(super::index::Halt::Memory(usize::MAX))?;
+            }
+        }
+        let bytes = count
+            .checked_mul(size_of::<(Role, Ex, Ex)>())
+            .ok_or(super::index::Halt::Memory(usize::MAX))?;
+        admit(bytes, true)?;
+        let mut rows = Vec::with_capacity(count);
+        for d in 0..nodes as Ex {
+            tick(1)?;
+            for (r, b) in universal_rows(ix, d) {
+                tick(1)?;
+                rows.push((r, d, b));
+            }
+        }
+        sort_polled(&mut rows, tick)?;
+        rows.dedup();
+        self.universal_rows = rows;
+        Ok(bytes)
     }
 
     /// Populates `top_pure_univ`, `top_emit`, and `top_alls` for a rooted index under the
@@ -1533,7 +1572,7 @@ impl DlIx {
     }
 
     #[inline]
-    fn may_have_universal(&self, e: Ex) -> bool {
+    pub(super) fn may_have_universal(&self, e: Ex) -> bool {
         self.has_universal
             .get(e as usize / 64)
             .is_none_or(|word| word & (1 << (e % 64)) != 0)
@@ -1544,6 +1583,7 @@ impl DlIx {
             + table_bytes(self.hyp.capacity(), 8) * 2
             + self.reach.len()
             + std::mem::size_of_val(self.has_universal.as_ref())
+            + self.universal_rows.capacity() * size_of::<(Role, Ex, Ex)>()
             + self.quals.capacity() * 8
             + table_bytes(self.quals_of.capacity(), 32)
             + table_bytes(self.atmost.capacity(), 12)
@@ -1643,6 +1683,7 @@ impl DlIx {
                 .sum::<usize>()
             + self.reach.len()
             + std::mem::size_of_val(self.has_universal.as_ref())
+            + self.universal_rows.len() * size_of::<(Role, Ex, Ex)>()
             + self.below.iter().map(|v| 24 + v.len() * 4).sum::<usize>()
             + self.quals.len() * 8
             + table_bytes(self.quals_of.len(), 32)
@@ -5384,6 +5425,7 @@ pub(super) fn has_dominated_local_head<S: Sink + ?Sized>(
         lits,
         inv: &inv,
         ground_total: ground_total(),
+        total_named: false,
     };
     meter
         .scan(head, out, |&m| {
@@ -5427,6 +5469,7 @@ pub(super) fn has_dominated_local_head_scanning<S: Sink>(
             lits,
             inv: &inv,
             ground_total: gt,
+            total_named: false,
         };
         if lit_is_dominated(&ord, v_max, has_fc, m, without) {
             return Some(true);
@@ -7833,36 +7876,26 @@ pub(super) fn tr(ix: &Index, lits: &Lits, ls: &[Lit]) -> String {
 /// Visits each universal restriction `(t, c)` that `d` stands for (`d ⊑ ∀t.c`) without
 /// allocating a temporary vector, stopping early if `f` returns `false`.
 pub(super) fn for_each_all(ix: &Index, d: Ex, mut f: impl FnMut(Role, Ex) -> bool) -> bool {
-    let h = ix.head(d);
-    if let Node::Forall(t, c) = h.node
-        && !f(t, c)
-    {
-        return false;
-    }
-    for &(s, x) in ix.exist_of(h) {
-        if let Some(i) = ix.roles.inv(s)
-            && !f(i, x)
-        {
-            return false;
-        }
-    }
-    true
+    universal_rows(ix, d).all(|(r, c)| f(r, c))
 }
 
-/// The universal restrictions that a holder `d` stands for, as `(t, c)` for `d ⊑ ∀t.c`:
-/// from a universal node, and from the negative existential restrictions `∃s.d ⊑ c`,
-/// which are `d ⊑ ∀s⁻.c`.
+/// The direct universal and the inverse transitions of negative existential restrictions.
+fn universal_rows(ix: &Index, d: Ex) -> impl Iterator<Item = (Role, Ex)> + '_ {
+    let h = ix.head(d);
+    let direct = match h.node {
+        Node::Forall(r, c) => Some((r, c)),
+        _ => None,
+    };
+    direct.into_iter().chain(
+        ix.exist_of(h)
+            .iter()
+            .filter_map(|&(s, x)| ix.roles.inv(s).map(|inverse| (inverse, x))),
+    )
+}
+
 pub(super) fn alls(ix: &Index, d: Ex, out: &mut Vec<(Role, Ex)>) {
     out.clear();
-    let h = ix.head(d);
-    if let Node::Forall(t, c) = h.node {
-        out.push((t, c));
-    }
-    for &(s, x) in ix.exist_of(h) {
-        if let Some(i) = ix.roles.inv(s) {
-            out.push((i, x));
-        }
-    }
+    out.extend(universal_rows(ix, d));
 }
 
 /// Whether a head holds both `s ≈ t` and `s ≉ t`.
@@ -10487,6 +10520,78 @@ fn rooted_max<S: Sink>(
 /// are rewritten back over x as well (item 1070).
 fn query_of(ix: &Index, me: Ex) -> Option<Ex> {
     (me == TOP || matches!(ix.head(me).node, Node::Class(_))).then_some(me)
+}
+
+#[cfg(test)]
+thread_local! {
+    static NEG_EXIST_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`negative_exist_inert`] forced on or off on the current thread, for the
+/// comparisons of the tests.
+#[cfg(test)]
+pub(crate) fn with_negative_exist_inert<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NEG_EXIST_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = NEG_EXIST_TEST.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether a conditional clause in a rooted run skips unfolding an existential
+/// restriction with no positive occurrence (F24, item 1705).
+#[inline]
+fn negative_exist_inert() -> bool {
+    #[cfg(test)]
+    if let Some(v) = NEG_EXIST_TEST.with(|c| c.get()) {
+        return v;
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    static NAMED_TOTAL_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the order of [`named_total_order`] forced on or off for the contexts that
+/// are no query context, on the current thread, for the comparisons of the tests.
+#[cfg(test)]
+pub(crate) fn with_named_total<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NAMED_TOTAL_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = NAMED_TOTAL_TEST.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether context `me` of a rooted run ranks the named classes over x by id (F24, item
+/// 1705). A context answers a query of the taxonomy or of the realization when it is the
+/// context of a named class, of `owl:Thing` or of an individual's nominal, and there the
+/// named classes stay incomparable, as Condition C2 of the journal's Theorem 2 asks. Every
+/// other context, a hypothetical successor, the context of a fresh class or that of a
+/// conjunction, answers no query, and the journal's Definition 3 lets it take its own
+/// admissible order, in which a clause over several named classes has one maximal literal.
+fn named_total_order(ix: &Index, me: Ex) -> bool {
+    #[cfg(test)]
+    if let Some(v) = NAMED_TOTAL_TEST.with(|c| c.get()) {
+        return v && !named_query_context(ix, me);
+    }
+    !named_query_context(ix, me)
+}
+
+/// Whether context `me` answers a query of the taxonomy or the realization: the context of
+/// a named class, of `owl:Thing` or of a nominal.
+fn named_query_context(ix: &Index, me: Ex) -> bool {
+    me == TOP || matches!(ix.head(me).node, Node::Class(_) | Node::Nominal(_))
 }
 
 /// The rules of a rooted run on a new unit `d(x)`, as [`rooted_max`] has them, with the
@@ -14996,12 +15101,14 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S, budget: u
         if rooted {
             let inv = |r: Role| dx.inv(ix, r);
             let ground_total = super::dl_clause::ground_total();
+            let total_named = named_total_order(ix, me);
             let bound = {
                 let o = super::dl_clause::Rooted {
                     ix,
                     lits: &max_guard.dl().lits,
                     inv: &inv,
                     ground_total,
+                    total_named,
                 };
                 if query_of(ix, me).is_some() {
                     x.store.next_prepare_stage_id(&o, true, id, &mut max)
@@ -15026,6 +15133,7 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S, budget: u
                     lits: &max_guard.dl().lits,
                     inv: &inv,
                     ground_total,
+                    total_named,
                 };
                 x.store.next_commit(ix, Some(&o), id, &max, max_guard.dl())
             };
@@ -15367,6 +15475,12 @@ fn process<S: Sink>(
                             }
                         }
                     }
+                    // An existential restriction with no positive occurrence only stands
+                    // for what its links give, `r(x, y) ∧ F(y) → ∃r.F(x)`, so in a rooted
+                    // run this conditional clause needs no successor (F24, item 1705).
+                    // Shrinking the atom to `∃r.F` preserves the clauses without the
+                    // unfolding: each mentions it only in a body or as that link's head.
+                    Node::Exist(..) if rooted && !h.pos && negative_exist_inert() => {}
                     Node::Exist(r, _) => {
                         if let Some((r, v)) = into_nominal(ix, d) {
                             let inv = |r| dx.inv(ix, r);
@@ -16422,6 +16536,7 @@ mod tests {
                     lits: &lits,
                     inv: &|r| ix.roles.inv(r),
                     ground_total: true,
+                    total_named: false,
                 };
                 let mut max = Vec::new();
                 while store

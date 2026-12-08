@@ -203,6 +203,7 @@ pub(super) enum Point {
     DisjointMembersEnd,
     InvalidateFinalStart,
     InvalidateFinalEnd,
+    SaturationStart,
     KeptSaturationStart,
     KeptSaturationEnd {
         stopped_by_timeout: bool,
