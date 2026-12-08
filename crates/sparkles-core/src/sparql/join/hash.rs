@@ -20,6 +20,7 @@ use crate::id::Id;
 use crate::sparql::ctx::{Ctx, RetainedCharge};
 use crate::sparql::eqkey::{EqKey, eq_key};
 use crate::sparql::exec;
+use crate::sparql::exists::Warmup;
 use crate::sparql::expr::Expr;
 use crate::sparql::table::{Table, VarId};
 use rayon::prelude::*;
@@ -91,9 +92,23 @@ impl HashIndex {
         Self::from_keys(ctx, &build.cols[column], probe)
     }
 
+    /// Index a column the build plan guarantees is bound on every row. Below
+    /// `PART_MIN`, group the build rows directly from their row numbers.
+    pub(crate) fn from_bound(ctx: &Ctx, keys: &[Id], probe: usize) -> Result<Self> {
+        debug_assert!(
+            keys.iter().all(|key| !key.is_undef()),
+            "a bound hash key cannot be UNDEF"
+        );
+        Self::build(ctx, keys, probe, true)
+    }
+
     /// Index the build rows on the keys `keys`, one per row, which probe column `probe`
     /// is compared with unless the probe brings keys of its own ([`Join::probe_keys`]).
     pub(crate) fn from_keys(ctx: &Ctx, keys: &[Id], probe: usize) -> Result<Self> {
+        Self::build(ctx, keys, probe, false)
+    }
+
+    fn build(ctx: &Ctx, keys: &[Id], probe: usize, bound_keys: bool) -> Result<Self> {
         let rows = u32::try_from(keys.len())
             .ok()
             .filter(|&n| n < NO_ROW)
@@ -110,7 +125,9 @@ impl HashIndex {
         };
         let shift = 64 - bits;
         let mut unbound = Vec::new();
-        let parts = if bits == 0 {
+        let parts = if bits == 0 && bound_keys {
+            vec![Part::build(ctx, keys, 0..rows)?]
+        } else if bits == 0 {
             let mut bound = Vec::with_capacity(n);
             for (row, key) in keys.iter().enumerate() {
                 if row.is_multiple_of(1024) {
@@ -122,7 +139,7 @@ impl HashIndex {
                     bound.push(row as u32);
                 }
             }
-            vec![Part::build(keys, &bound)]
+            vec![Part::build(ctx, keys, bound.iter().copied())?]
         } else {
             // The bound rows of each partition, in row order (a counting sort on the
             // partition).
@@ -158,8 +175,11 @@ impl HashIndex {
             ctx.check()?;
             (0..count.len())
                 .into_par_iter()
-                .map(|p| Part::build(keys, &order[at[p] as usize..at[p + 1] as usize]))
-                .collect()
+                .map(|p| {
+                    let rows = &order[at[p] as usize..at[p + 1] as usize];
+                    Part::build(ctx, keys, rows.iter().copied())
+                })
+                .collect::<Result<_>>()?
         };
         unbound.shrink_to_fit();
         if let Some(charge) = &mut charge {
@@ -210,46 +230,50 @@ impl HashIndex {
 }
 
 impl Part {
-    /// The groups of the bound rows `rows` (in row order) of the keys `keys`.
-    fn build(keys: &[Id], rows: &[u32]) -> Part {
-        // First each key's slot and its count of rows, then where its rows start. Sized
-        // for a key per row, so that it never grows while it fills.
+    /// Group bound build rows in their original order.
+    fn build(
+        ctx: &Ctx,
+        keys: &[Id],
+        rows: impl ExactSizeIterator<Item = u32> + Clone,
+    ) -> Result<Part> {
         let mut slots: FxHashMap<Id, (u32, u32)> =
             FxHashMap::with_capacity_and_hasher(rows.len(), Default::default());
         let mut slot_of: Vec<u32> = Vec::with_capacity(rows.len());
-        let mut counts: Vec<u32> = Vec::new();
-        for &row in rows {
-            let next = counts.len() as u32;
+        // Slot zero is the start of the first group.
+        let mut ends = vec![0u32];
+        for (offset, row) in rows.clone().enumerate() {
+            if offset.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            let next = ends.len() as u32;
             let slot = slots.entry(keys[row as usize]).or_insert((next, 0)).0;
             if slot == next {
-                counts.push(0);
+                ends.push(0);
             }
-            counts[slot as usize] += 1;
+            ends[slot as usize] += 1;
             slot_of.push(slot);
         }
+        // Turn the counts into write offsets. After scattering, each offset is the
+        // end of its group, and the preceding offset is its start.
         let mut at = 0u32;
-        let mut fill = Vec::with_capacity(counts.len());
-        for &count in &counts {
-            fill.push(at);
-            at += count;
+        for count in &mut ends[1..] {
+            at += std::mem::replace(count, at);
         }
         let mut grouped = vec![0u32; at as usize];
-        for (&row, &slot) in rows.iter().zip(&slot_of) {
-            let next = &mut fill[slot as usize];
+        for (row, slot) in rows.zip(slot_of) {
+            let next = &mut ends[slot as usize];
             grouped[*next as usize] = row;
             *next += 1;
         }
-        // A key's entry holds where its rows start and how many there are, so that a
-        // probe finds them with one lookup.
-        for (slot, range) in slots.values_mut() {
-            let count = counts[*slot as usize];
-            *range = count;
-            *slot = fill[*slot as usize] - count;
+        for (slot, count) in slots.values_mut() {
+            let start = ends[*slot as usize - 1];
+            *count = ends[*slot as usize] - start;
+            *slot = start;
         }
-        Part {
+        Ok(Part {
             slots,
             rows: grouped,
-        }
+        })
     }
 }
 
@@ -610,6 +634,7 @@ impl Join<'_> {
         room: usize,
         lp: &mut Vec<u32>,
         rp: &mut Vec<u32>,
+        warmup: Option<&mut Warmup>,
     ) -> Result<usize> {
         u32::try_from(self.probe.len)
             .ok()
@@ -692,7 +717,7 @@ impl Join<'_> {
                 .map_err(|_| ctx.memory_exceeded(scratch_bytes))?;
         }
         gather(&mut merged, columns, self.probe, self.build, &cl, &cr);
-        let pass = exec::condition_mask(ctx, &merged, expression)?;
+        let pass = exec::condition_mask(ctx, &merged, expression, warmup)?;
         drop(merged);
         for (i, &(row, begin, complete)) in rows.iter().enumerate() {
             let end = rows.get(i + 1).map_or(cl.len() as u32, |next| next.1);
@@ -897,6 +922,34 @@ mod tests {
     use super::*;
     use crate::store::{Store, StoreOptions};
     use std::sync::Arc;
+
+    #[test]
+    fn bound_index_groups_build_rows_in_order() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let [a, b, missing] = [1, 2, 3].map(|n| Id::from_i64(n).unwrap());
+        let empty = HashIndex::from_bound(&ctx, &[], 2).unwrap();
+        assert_eq!(empty.keys(), 0);
+        assert!(empty.keyed(a).is_empty());
+        assert!(empty.unbound().is_empty());
+        let index = HashIndex::from_bound(&ctx, &[b, a, b, b, a], 2).unwrap();
+        assert_eq!(index.probe, 2);
+        assert_eq!(index.partitions(), 1);
+        assert_eq!(index.keys(), 2);
+        assert!(index.unbound().is_empty());
+        assert_eq!(index.keyed(a), &[1, 4]);
+        assert_eq!(index.keyed(b), &[0, 2, 3]);
+        assert!(index.keyed(missing).is_empty());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a bound hash key cannot be UNDEF")]
+    fn bound_index_asserts_that_every_key_is_bound() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let _ = HashIndex::from_bound(&ctx, &[Id::UNDEF], 0);
+    }
 
     #[test]
     fn equality_index_covers_loose_rows_across_vector_growth_boundaries() {

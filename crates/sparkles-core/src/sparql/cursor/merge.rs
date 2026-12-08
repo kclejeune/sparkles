@@ -14,6 +14,7 @@ use crate::sparql::join::{gallop, merge as kernel};
 use crate::sparql::plan::{JoinAlgo, Kind, Node};
 use crate::sparql::table::{Table, VarId};
 use crate::spill::{SpillKind, SpillReader, SpillRun, SpillWriter};
+use kernel::{DECIDE_POLL, OptionalVerdicts, decide_fixed, decide_pairs, decide_row};
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
@@ -588,115 +589,6 @@ enum Step {
     Full,
 }
 
-/// The scratch bytes that [`Merge::interior`] takes for each pair it may decide, for
-/// output rows of `width` variables without the marker: the lower bound of a left row
-/// and the two row numbers of the pair, and the pair's row of the table that the
-/// condition reads, with its verdict. The size of a batch and the charge both come from
-/// this expression, so the batch leaves the room that the charge takes.
-fn decide_row(width: usize) -> u64 {
-    12 + width as u64 * 8 + 1
-}
-
-/// The scratch bytes that deciding takes whatever the number of pairs: the slack of the
-/// bounds and pairs, the column headers and variables of the pair table, and the
-/// variable map that evaluating the condition builds.
-fn decide_fixed(ctx: &Ctx, width: usize) -> u64 {
-    128 + width as u64 * 28 + ctx.nvars() as u64 * 16 + 256
-}
-
-/// Candidates scanned between cancellation and deadline checks in the deciding path.
-const DECIDE_POLL: usize = 1024;
-
-/// Test the condition of an OPTIONAL on the pairs `lrows` and `rrows` that the merge
-/// kernel gave for whole left rows, before any output row is copied: the pairs that pass
-/// stay, and a left row none of whose pairs passed stays once with no right row, as in
-/// the eager merge OPTIONAL. The pairs are rows of `left` and `right` from `li` and
-/// `ri`, and `vars` are the output variables that `columns` fill, without the marker.
-/// The caller holds the charge for the scratch, [`decide_row`] for each pair and
-/// [`decide_fixed`].
-fn decide_pairs(
-    ctx: &Ctx,
-    condition: &Expr,
-    vars: &[VarId],
-    columns: &[(Option<usize>, Option<usize>)],
-    (left, right, li, ri): (&Table, &Table, usize, usize),
-    lrows: &mut Vec<u32>,
-    rrows: &mut Vec<u32>,
-) -> Result<()> {
-    ctx.check()?;
-    let mut pairs = 0usize;
-    for chunk in rrows.chunks(DECIDE_POLL) {
-        pairs += chunk.iter().filter(|j| **j != NO_ROW).count();
-        ctx.check()?;
-    }
-    if pairs == 0 {
-        ctx.check()?;
-        return Ok(());
-    }
-    let mut matched = Table::new(vars.to_vec());
-    for (to, &(l, r)) in matched.cols.iter_mut().zip(columns) {
-        to.reserve_exact(pairs);
-        match (l, r) {
-            (Some(c), _) => {
-                let source = &left.cols[c];
-                for (lc, rc) in lrows.chunks(DECIDE_POLL).zip(rrows.chunks(DECIDE_POLL)) {
-                    let rows = lc.iter().zip(rc.iter()).filter(|(_, j)| **j != NO_ROW);
-                    to.extend(rows.map(|(&i, _)| source[li + i as usize]));
-                    ctx.check()?;
-                }
-            }
-            (None, Some(c)) => {
-                let source = &right.cols[c];
-                for rc in rrows.chunks(DECIDE_POLL) {
-                    let rows = rc.iter().filter(|j| **j != NO_ROW);
-                    to.extend(rows.map(|&j| source[ri + j as usize]));
-                    ctx.check()?;
-                }
-            }
-            (None, None) => {
-                let mut left_pairs = pairs;
-                while left_pairs > 0 {
-                    let step = left_pairs.min(DECIDE_POLL);
-                    to.extend(std::iter::repeat_n(Id::UNDEF, step));
-                    left_pairs -= step;
-                    ctx.check()?;
-                }
-            }
-        }
-    }
-    matched.len = pairs;
-    let pass = super::super::exec::condition_mask(ctx, &matched, condition)?;
-    drop(matched);
-    ctx.check()?;
-    let mut verdicts = pass.into_iter();
-    // The rows kept are no more than the rows read, so they are written in place.
-    let (mut w, mut k) = (0, 0);
-    while k < lrows.len() {
-        let row = lrows[k];
-        let start = w;
-        while k < lrows.len() && lrows[k] == row {
-            if rrows[k] != NO_ROW && verdicts.next().unwrap_or(false) {
-                lrows[w] = row;
-                rrows[w] = rrows[k];
-                w += 1;
-            }
-            k += 1;
-            if k.is_multiple_of(DECIDE_POLL) {
-                ctx.check()?;
-            }
-        }
-        if w == start {
-            lrows[w] = row;
-            rrows[w] = NO_ROW;
-            w += 1;
-        }
-    }
-    lrows.truncate(w);
-    rrows.truncate(w);
-    ctx.check()?;
-    Ok(())
-}
-
 /// Append the rows of `src` whose `keep` is set to `out`, writing every row and
 /// advancing by the flag, which costs no branch per row.
 pub(super) fn compact(out: &mut Vec<Id>, src: &[Id], keep: &[bool]) {
@@ -1051,6 +943,8 @@ impl Merge {
                         sides,
                         &mut lrows,
                         &mut rrows,
+                        None,
+                        None,
                     )?;
                 }
             } else if extend && done > 0 {
@@ -1209,12 +1103,8 @@ impl Merge {
                     .ok_or_else(|| Error::invalid("join count overflow"))?;
                 input.at = input.table().len;
             } else {
-                // Count the left rows whose right run lies wholly inside the loaded right
-                // batch without a branch per row: their lower bounds come from the
-                // branch-free zipper, and each adds its run's length when the key is
-                // there and, in an OPTIONAL join, one when it is not. The branches of a
-                // compare per row mispredict when the two sides' keys interleave. Rows at
-                // the end of the right batch are left for the general step below.
+                // Rows below the last right key are complete, and the last key is
+                // complete too once the right input has ended.
                 let right_done = children[1].done;
                 let [left, right] = &mut self.inputs;
                 let (lc, rc) = (
@@ -1229,15 +1119,11 @@ impl Merge {
                     li + lc[li..].partition_point(|k| *k < last)
                 };
                 if covered > li {
-                    let rkeys = &rc[ri..];
-                    // the lower bounds; the kernel charges the run lengths it counts with
-                    let _scratch = ctx.charge((covered - li) as u64 * 4 + 128)?;
-                    let first = kernel::bounds(ctx, &lc[li..covered], rkeys)?;
-                    let n = kernel::count(ctx, &lc[li..covered], rkeys, &first, self.optional)?;
+                    let (n, next) = kernel::count(ctx, &lc[li..covered], &rc[ri..], self.optional)?;
                     count = count
                         .checked_add(n)
                         .ok_or_else(|| Error::invalid("join count overflow"))?;
-                    ri += first[first.len() - 1] as usize;
+                    ri += next;
                     li = covered;
                 }
                 if !right_done && li == covered && covered < lc.len() {
@@ -1404,20 +1290,17 @@ impl Merge {
             );
         }
         merged.len = pairs;
-        let pass = super::super::exec::condition_mask(ctx, &merged, condition)?;
+        let mut verdicts = OptionalVerdicts::evaluate(ctx, &merged, condition, self.passed, None)?;
         drop(merged);
         let mut keep = Vec::with_capacity(rows);
-        let mut verdicts = pass.into_iter();
         for m in marker.iter() {
-            if m.is_undef() {
-                keep.push(!self.passed);
-                self.passed = false;
+            keep.push(if m.is_undef() {
+                verdicts.extension()
             } else {
-                let pass = verdicts.next().unwrap_or(false);
-                self.passed |= pass;
-                keep.push(pass);
-            }
+                verdicts.pair()
+            });
         }
+        self.passed = verdicts.passed();
         for column in cols.iter_mut() {
             let mut w = 0;
             for i in 0..rows {
@@ -2324,6 +2207,61 @@ mod tests {
                     Operator::build(&ctx, node.clone(), FallbackPolicy::RejectMaterialization)
                         .unwrap();
                 assert_eq!(op.count_input(&ctx, &options).unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_merge_limits_candidates_to_one_chunk_and_keeps_left_rows_once() {
+        let left = values(
+            vec![0, 1],
+            &[vec![0, 10], vec![0, 5], vec![0, 12], vec![1, 0]],
+        );
+        let mut right = vec![vec![0, 0]; 2 * kernel::CONDITION_CHUNK + 11];
+        right[0][1] = 10;
+        right.last_mut().unwrap()[1] = 5;
+        let right = values(vec![0, 2], &right);
+        let condition = Expr::Eq(Box::new(Expr::Var(1)), Box::new(Expr::Var(2)));
+
+        let (Kind::Values(l), Kind::Values(r)) = (&left.kind, &right.kind) else {
+            unreachable!()
+        };
+        let eager = |limit| {
+            let store = Store::in_memory(StoreOptions::default());
+            let mut ctx = Ctx::new(store.snapshot());
+            for name in ["key", "left", "right"] {
+                ctx.var(name);
+            }
+            ctx.mem_limit = limit;
+            ctx.max_rows = 4;
+            let mut note = None;
+            let out = exec::left_join(&ctx, l, r, Some(&condition), &mut note);
+            assert_eq!(note.as_deref(), Some("[merge on ?key]"));
+            assert_eq!(ctx.live_bytes(), 0);
+            out
+        };
+
+        let id = |n| Id::from_i64(n).unwrap();
+        let mut expected = vec![
+            vec![id(0), id(10), id(10)],
+            vec![id(0), id(5), id(5)],
+            vec![id(0), id(12), Id::UNDEF],
+            vec![id(1), id(0), Id::UNDEF],
+        ];
+        expected.sort();
+        // The matched product exceeds both the output row limit and working memory.
+        assert_eq!(rows(&eager(96 << 10).unwrap()), expected);
+        assert!(matches!(eager(256), Err(Error::BudgetExceeded(_))));
+
+        let mut node = join(left, right);
+        node.kind = Kind::LeftJoin {
+            expr: Some(condition),
+        };
+        for pairs in [false, true] {
+            for cap in [127, kernel::CONDITION_CHUNK] {
+                let (mut actual, _) = conditional(&node, cap, 4 << 20, pairs, None).unwrap();
+                actual.sort();
+                assert_eq!(actual, expected, "cap {cap}, pair conditions {pairs}");
             }
         }
     }
@@ -4111,6 +4049,8 @@ mod tests {
             (&left, &right, 0, 0),
             &mut lrows,
             &mut rrows,
+            None,
+            None,
         );
         assert!(
             matches!(err, Err(Error::Cancelled)),
@@ -4130,6 +4070,8 @@ mod tests {
             (&left, &right, 0, 0),
             &mut lrows,
             &mut rrows,
+            None,
+            None,
         )
         .unwrap();
         let checks = crate::sparql::ctx::CHECKS.with(|c| c.get()) - before;
@@ -4175,6 +4117,8 @@ mod tests {
             (&left, &right, 0, 0),
             &mut lrows,
             &mut rrows,
+            None,
+            None,
         );
         assert!(
             matches!(err, Err(Error::Timeout)),
@@ -4192,6 +4136,8 @@ mod tests {
             (&left, &right, 0, 0),
             &mut empty_l,
             &mut empty_r,
+            None,
+            None,
         );
         assert!(
             matches!(err, Err(Error::Timeout)),
@@ -4209,6 +4155,8 @@ mod tests {
             (&left, &right, 0, 0),
             &mut empty_l,
             &mut empty_r,
+            None,
+            None,
         );
         assert!(matches!(err, Err(Error::Cancelled)));
 
@@ -4223,6 +4171,8 @@ mod tests {
             (&left, &right, 0, 0),
             &mut empty_l,
             &mut empty_r,
+            None,
+            None,
         )
         .unwrap();
         let checks = crate::sparql::ctx::CHECKS.with(|c| c.get()) - before;
@@ -4309,7 +4259,7 @@ mod tests {
                 }
 
                 let before_eval = crate::sparql::ctx::CHECKS.with(|c| c.get());
-                let pass = exec::condition_mask(&ctx, &matched, &condition).unwrap();
+                let pass = exec::condition_mask(&ctx, &matched, &condition, None).unwrap();
                 let eval_checks = crate::sparql::ctx::CHECKS.with(|c| c.get()) - before_eval;
                 assert_eq!(pass.len(), total);
 
@@ -4322,6 +4272,8 @@ mod tests {
                     (&left, &right, 0, 0),
                     &mut lrows,
                     &mut rrows,
+                    None,
+                    None,
                 )
                 .unwrap();
                 let decide_checks = crate::sparql::ctx::CHECKS.with(|c| c.get()) - before_decide;
@@ -4431,6 +4383,8 @@ mod tests {
                 (lt, rt, 0, 0),
                 &mut tl,
                 &mut tr,
+                None,
+                None,
             )
             .unwrap();
             let pre_checks = crate::sparql::ctx::CHECKS.with(|c| c.get()) - before_pre;

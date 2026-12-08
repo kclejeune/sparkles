@@ -17,7 +17,10 @@ use super::zipper::{
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::Ctx;
-use crate::sparql::exec::run_end;
+use crate::sparql::exec::{self, run_end};
+use crate::sparql::exists::Warmup;
+use crate::sparql::expr::Expr;
+use crate::sparql::table::{Table, VarId};
 
 /// The lower bound of every key of `lk` in `rk`, both sorted: the first right row whose
 /// key is not less than the left row's, or `rk.len()`.
@@ -115,6 +118,175 @@ pub(crate) fn expand(
     Ok(done)
 }
 
+/// The scratch bytes that an interior merge takes for each pair it may decide, for
+/// output rows of `width` variables without the marker: the lower bound of a left row
+/// and the two row numbers of the pair, and the pair's row of the table that the
+/// condition reads, with its verdict. The size of a batch and the charge both come from
+/// this expression, so the batch leaves the room that the charge takes.
+pub(crate) fn decide_row(width: usize) -> u64 {
+    12 + width as u64 * 8 + 1
+}
+
+/// The scratch bytes that deciding takes whatever the number of pairs: the slack of the
+/// bounds and pairs, the column headers and variables of the pair table, and the
+/// variable map that evaluating the condition builds.
+pub(crate) fn decide_fixed(ctx: &Ctx, width: usize) -> u64 {
+    128 + width as u64 * 28 + ctx.nvars() as u64 * 16 + 256
+}
+
+/// Candidate pairs an eager conditional merge tests together.
+pub(crate) const CONDITION_CHUNK: usize = 4096;
+
+/// Candidates scanned between cancellation and deadline checks in the deciding path.
+pub(crate) const DECIDE_POLL: usize = 1024;
+
+/// Test the condition of an OPTIONAL on the pairs `lrows` and `rrows` that the merge
+/// kernel gave for left rows, before any output row is copied: the pairs that pass
+/// stay, and a left row none of whose pairs passed stays once with no right row.
+/// The pairs are rows of `left` and `right` from `li` and
+/// `ri`, and `vars` are the output variables that `columns` fill, without the marker.
+/// The caller holds the charge for the scratch, [`decide_row`] for each pair and
+/// [`decide_fixed`]. `open` carries the verdict across chunks of a single left row's
+/// right run and states whether this chunk ends that row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_pairs(
+    ctx: &Ctx,
+    condition: &Expr,
+    vars: &[VarId],
+    columns: &[(Option<usize>, Option<usize>)],
+    (left, right, li, ri): (&Table, &Table, usize, usize),
+    lrows: &mut Vec<u32>,
+    rrows: &mut Vec<u32>,
+    open: Option<(bool, &mut bool)>,
+    warmup: Option<&mut Warmup>,
+) -> Result<()> {
+    ctx.check()?;
+    let mut pairs = 0usize;
+    for chunk in rrows.chunks(DECIDE_POLL) {
+        pairs += chunk.iter().filter(|j| **j != NO_ROW).count();
+        ctx.check()?;
+    }
+    if pairs == 0 {
+        ctx.check()?;
+        return Ok(());
+    }
+    let dense = pairs == rrows.len();
+    let mut matched = Table::new(vars.to_vec());
+    for (to, &(l, r)) in matched.cols.iter_mut().zip(columns) {
+        to.reserve_exact(pairs);
+        match (l, r) {
+            (Some(c), _) => {
+                let source = &left.cols[c];
+                for (lc, rc) in lrows.chunks(DECIDE_POLL).zip(rrows.chunks(DECIDE_POLL)) {
+                    if dense {
+                        to.extend(lc.iter().map(|&i| source[li + i as usize]));
+                    } else {
+                        let rows = lc.iter().zip(rc.iter()).filter(|(_, j)| **j != NO_ROW);
+                        to.extend(rows.map(|(&i, _)| source[li + i as usize]));
+                    }
+                    ctx.check()?;
+                }
+            }
+            (None, Some(c)) => {
+                let source = &right.cols[c];
+                for rc in rrows.chunks(DECIDE_POLL) {
+                    if dense {
+                        to.extend(rc.iter().map(|&j| source[ri + j as usize]));
+                    } else {
+                        let rows = rc.iter().filter(|j| **j != NO_ROW);
+                        to.extend(rows.map(|&j| source[ri + j as usize]));
+                    }
+                    ctx.check()?;
+                }
+            }
+            (None, None) => {
+                let mut left_pairs = pairs;
+                while left_pairs > 0 {
+                    let step = left_pairs.min(DECIDE_POLL);
+                    to.extend(std::iter::repeat_n(Id::UNDEF, step));
+                    left_pairs -= step;
+                    ctx.check()?;
+                }
+            }
+        }
+    }
+    matched.len = pairs;
+    let passed = open.as_ref().is_some_and(|(_, passed)| **passed);
+    let mut verdicts = OptionalVerdicts::evaluate(ctx, &matched, condition, passed, warmup)?;
+    drop(matched);
+    ctx.check()?;
+    let complete = open.as_ref().is_none_or(|(complete, _)| *complete);
+    // The rows kept are no more than the rows read, so they are written in place.
+    let (mut w, mut k) = (0, 0);
+    while k < lrows.len() {
+        let row = lrows[k];
+        while k < lrows.len() && lrows[k] == row {
+            if rrows[k] != NO_ROW && verdicts.pair() {
+                lrows[w] = row;
+                rrows[w] = rrows[k];
+                w += 1;
+            }
+            k += 1;
+            if k.is_multiple_of(DECIDE_POLL) {
+                ctx.check()?;
+            }
+        }
+        if complete && verdicts.extension() {
+            lrows[w] = row;
+            rrows[w] = NO_ROW;
+            w += 1;
+        }
+    }
+    if let Some((_, passed)) = open {
+        *passed = verdicts.passed;
+    }
+    lrows.truncate(w);
+    rrows.truncate(w);
+    ctx.check()?;
+    Ok(())
+}
+
+/// The verdict of an OPTIONAL condition for each candidate and each left row's
+/// extension. The extension survives only if no candidate passed, including candidates
+/// in earlier chunks.
+pub(crate) struct OptionalVerdicts {
+    pairs: std::vec::IntoIter<bool>,
+    passed: bool,
+}
+
+impl OptionalVerdicts {
+    pub(crate) fn evaluate(
+        ctx: &Ctx,
+        matched: &Table,
+        expr: &Expr,
+        passed: bool,
+        warmup: Option<&mut Warmup>,
+    ) -> Result<Self> {
+        Ok(Self {
+            pairs: exec::condition_mask(ctx, matched, expr, warmup)?.into_iter(),
+            passed,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn pair(&mut self) -> bool {
+        let keep = self.pairs.next();
+        debug_assert!(keep.is_some(), "a verdict for each candidate pair");
+        let keep = keep.unwrap_or(false);
+        self.passed |= keep;
+        keep
+    }
+
+    pub(crate) fn passed(&self) -> bool {
+        self.passed
+    }
+
+    #[inline]
+    pub(crate) fn extension(&mut self) -> bool {
+        !std::mem::take(&mut self.passed)
+    }
+}
+
 /// Candidates tested between two checks of cancellation and the deadline.
 const POLL: usize = 4096;
 
@@ -207,32 +379,67 @@ pub(crate) fn expand_run(
     Ok(end)
 }
 
-/// How many rows the join of `lk` and `rk` has, given the lower bounds `first` of the
-/// left keys in `rk`: each left row adds the length of its key's right run, and in an
-/// OPTIONAL join one when the right column lacks its key. The run lengths come from one
-/// pass over the right column, so no row is paired and no branch depends on a key.
-pub(crate) fn count(ctx: &Ctx, lk: &[Id], rk: &[Id], first: &[u32], optional: bool) -> Result<u64> {
-    // The length of the run of equal keys that starts at each right row.
-    let _scratch = ctx.charge(rk.len() as u64 * 4 + 64)?;
-    let mut runs = vec![1u32; rk.len() + 1];
-    runs[rk.len()] = 0;
-    for j in (0..rk.len().saturating_sub(1)).rev() {
-        runs[j] = 1 + u32::from(rk[j] == rk[j + 1]) * runs[j + 1];
+/// Count rows from ordered exact keys and return the lower bound of the last left
+/// key. The cursor uses that bound to resume in the right batch.
+pub(crate) fn count(ctx: &Ctx, lk: &[Id], rk: &[Id], optional: bool) -> Result<(u64, usize)> {
+    // Indices and run lengths fit in u32, and their product fits in u64.
+    if lk.len() > u32::MAX as usize || rk.len() > u32::MAX as usize {
+        return Err(Error::invalid("a merge count input has too many rows"));
     }
-    let unmatched = u64::from(optional);
-    let mut n = 0u64;
-    for (k, (&at, &key)) in first.iter().zip(lk).enumerate() {
-        if k.is_multiple_of(65536) {
+    let Some(last) = lk.last() else {
+        return Ok((0, 0));
+    };
+    ctx.check()?;
+    // Each left row contributes one when its right key is unique or missing.
+    // Examine only the right rows that could match the covered left rows.
+    if optional {
+        let end = rk.partition_point(|k| k <= last);
+        let keys = &rk[..end];
+        let mut unique = true;
+        for start in (0..keys.len().saturating_sub(1)).step_by(POLL) {
+            ctx.check()?;
+            let end = (start + POLL + 1).min(keys.len());
+            if keys[start..end].windows(2).any(|pair| pair[0] == pair[1]) {
+                unique = false;
+                break;
+            }
+        }
+        if unique {
+            return Ok((
+                lk.len() as u64,
+                end - usize::from(keys.last() == Some(last)),
+            ));
+        }
+    }
+    let _scratch = ctx.charge((lk.len() as u64 + rk.len() as u64) * 4 + 128)?;
+    let first = bounds(ctx, lk, rk)?;
+    // Only the prefix of left keys whose bounds are inside the right column can match.
+    let covered = first.partition_point(|&at| (at as usize) < rk.len());
+    let mut runs = vec![1u32; rk.len()];
+    let mut len = 1u32;
+    for (base, keys) in rk.windows(2).enumerate().rev() {
+        if base.is_multiple_of(ZIP_COUNT_POLL) {
             ctx.check()?;
         }
-        let at = at as usize;
-        let hit = at < rk.len() && rk[at.min(rk.len().saturating_sub(1))] == key;
-        n = n
-            .checked_add(u64::from(hit) * u64::from(runs[at]) + u64::from(!hit) * unmatched)
-            .ok_or_else(|| Error::invalid("join count overflow"))?;
+        len = 1 + u32::from(keys[0] == keys[1]) * len;
+        runs[base] = len;
     }
-    Ok(n)
+    let unmatched = u64::from(optional);
+    let mut count = unmatched * lk.len() as u64;
+    for (keys, positions) in lk[..covered]
+        .chunks(ZIP_COUNT_POLL)
+        .zip(first[..covered].chunks(ZIP_COUNT_POLL))
+    {
+        ctx.check()?;
+        for (&key, &at) in keys.iter().zip(positions) {
+            let at = at as usize;
+            count += u64::from(rk[at] == key) * (u64::from(runs[at]) - unmatched);
+        }
+    }
+    Ok((count, first[lk.len() - 1] as usize))
 }
+
+const ZIP_COUNT_POLL: usize = 65536;
 
 /// Which left rows pass a semi join (`keep_matched`) or an anti join or MINUS (not
 /// `keep_matched`) on the key, given the lower bounds `first` of the left keys in `rk`:
@@ -327,7 +534,7 @@ mod tests {
                 assert_eq!(got, want, "optional {optional} room {room}");
             }
             assert_eq!(
-                count(&ctx, &lk, &rk, &first, optional).unwrap(),
+                count(&ctx, &lk, &rk, optional).unwrap().0,
                 want.len() as u64,
                 "optional {optional}"
             );
@@ -594,8 +801,8 @@ mod tests {
         let ctx = Ctx::new(store.snapshot());
         let lk = ids(&[1, 2]);
         let first = bounds(&ctx, &lk, &[]).unwrap();
-        assert_eq!(count(&ctx, &lk, &[], &first, false).unwrap(), 0);
-        assert_eq!(count(&ctx, &lk, &[], &first, true).unwrap(), 2);
+        assert_eq!(count(&ctx, &lk, &[], false).unwrap(), (0, 0));
+        assert_eq!(count(&ctx, &lk, &[], true).unwrap(), (2, 0));
         assert_eq!(filter(&lk, &[], &first, false), vec![true, true]);
         let (mut l, mut r) = (Vec::new(), Vec::new());
         assert_eq!(
@@ -615,6 +822,25 @@ mod tests {
             2
         );
         assert_eq!((l, r), (vec![0, 1], vec![NO_ROW, NO_ROW]));
+    }
+
+    #[test]
+    fn optional_count_checks_duplicates_across_poll_boundaries() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        let mut right = ids(&(0..(POLL as i64 + 3)).collect::<Vec<_>>());
+        let left = ids(&[1, POLL as i64 - 1, POLL as i64 + 1]);
+        ctx.mem_limit = 1;
+        assert_eq!(count(&ctx, &left, &right, true).unwrap(), (3, POLL + 1));
+        // This pair straddles two checks of cancellation and the deadline.
+        right[POLL] = right[POLL - 1];
+        assert!(matches!(
+            count(&ctx, &left, &right, true),
+            Err(Error::BudgetExceeded(_))
+        ));
+        ctx.mem_limit = 1 << 20;
+        assert_eq!(count(&ctx, &left, &right, true).unwrap(), (4, POLL + 1));
+        assert_eq!(count(&ctx, &left, &right, false).unwrap(), (4, POLL + 1));
     }
 
     #[test]

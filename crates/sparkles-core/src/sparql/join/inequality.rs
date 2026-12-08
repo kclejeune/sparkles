@@ -866,7 +866,7 @@ pub(crate) fn run_eager(
             exec::left_join(ctx, l, r, Some(expr), note)
         } else {
             let mut t = exec::cross(ctx, l, r)?;
-            let keep = exec::condition_mask(ctx, &t, expr)?;
+            let keep = exec::condition_mask(ctx, &t, expr, None)?;
             t.filter_rows(&keep);
             Ok(t)
         }

@@ -1,6 +1,7 @@
 //! Physical operator execution (column-at-a-time, fully materialized results).
 
 use super::ctx::{Charge, Ctx, OwnedCharge};
+use super::exists::Warmup;
 use super::expr::{Expr, Row, Val, ebv, eval};
 use super::exprcache::Report as ExprReport;
 use super::join::hash::{
@@ -5757,6 +5758,7 @@ pub(super) fn hash_condition(
     let (mut lp, mut rp): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
     let mut pairs_lease = ctx.memory_lease(0)?;
     let mut candidates = 0u64;
+    let mut warmup = Warmup::default();
     while at.row < at.end {
         ctx.check()?;
         let room = usize::try_from(ctx.memory_room() / 4 / per_pair).unwrap_or(usize::MAX);
@@ -5783,36 +5785,56 @@ pub(super) fn hash_condition(
             cap,
             &mut chunk_lp,
             &mut chunk_rp,
+            Some(&mut warmup),
         )? as u64;
-        let added = chunk_lp.len();
-        if added > 0 {
-            let new_len = lp.len().saturating_add(added);
-            ctx.check_output(new_len, w)?;
-            if new_len > lp.capacity() {
-                let old_cap = lp.capacity();
-                let doubled = new_len.max(old_cap.saturating_mul(2));
-                // Peak during Vec reallocation holds old + new buffers for both lp and rp.
-                let doubled_peak = (old_cap.saturating_add(doubled) as u64).saturating_mul(8);
-                let target_cap = if pairs_lease.resize(ctx.mem_limit, doubled_peak).is_ok() {
-                    doubled
-                } else {
-                    let exact_peak = (old_cap.saturating_add(new_len) as u64).saturating_mul(8);
-                    pairs_lease.resize(ctx.mem_limit, exact_peak)?;
-                    new_len
-                };
-                let extra = target_cap - lp.len();
-                lp.try_reserve_exact(extra)
-                    .map_err(|_| ctx.memory_exceeded((target_cap as u64).saturating_mul(8)))?;
-                rp.try_reserve_exact(extra)
-                    .map_err(|_| ctx.memory_exceeded((target_cap as u64).saturating_mul(8)))?;
-            }
-            lp.extend_from_slice(&chunk_lp);
-            rp.extend_from_slice(&chunk_rp);
-            let live_bytes = (lp.capacity().saturating_add(rp.capacity()) as u64).saturating_mul(4);
-            pairs_lease.resize(ctx.mem_limit, live_bytes)?;
-        }
+        append_join_pairs(
+            ctx,
+            w,
+            (&mut lp, &mut rp),
+            (&chunk_lp, &chunk_rp),
+            &mut pairs_lease,
+        )?;
     }
     Ok((lp, rp, candidates, pairs_lease))
+}
+
+/// Append a decided chunk, charging the retained pairs and the old and new backing
+/// during growth.
+fn append_join_pairs(
+    ctx: &Ctx,
+    width: usize,
+    (lp, rp): (&mut Vec<u32>, &mut Vec<u32>),
+    (chunk_lp, chunk_rp): (&[u32], &[u32]),
+    pairs_lease: &mut super::query_memory::QueryMemoryLease,
+) -> Result<()> {
+    let added = chunk_lp.len();
+    if added > 0 {
+        let new_len = lp.len().saturating_add(added);
+        ctx.check_output(new_len, width)?;
+        if new_len > lp.capacity() {
+            let old_cap = lp.capacity();
+            let doubled = new_len.max(old_cap.saturating_mul(2));
+            // Peak during Vec reallocation holds old + new buffers for both lp and rp.
+            let doubled_peak = (old_cap.saturating_add(doubled) as u64).saturating_mul(8);
+            let target_cap = if pairs_lease.resize(ctx.mem_limit, doubled_peak).is_ok() {
+                doubled
+            } else {
+                let exact_peak = (old_cap.saturating_add(new_len) as u64).saturating_mul(8);
+                pairs_lease.resize(ctx.mem_limit, exact_peak)?;
+                new_len
+            };
+            let extra = target_cap - lp.len();
+            lp.try_reserve_exact(extra)
+                .map_err(|_| ctx.memory_exceeded((target_cap as u64).saturating_mul(8)))?;
+            rp.try_reserve_exact(extra)
+                .map_err(|_| ctx.memory_exceeded((target_cap as u64).saturating_mul(8)))?;
+        }
+        lp.extend_from_slice(chunk_lp);
+        rp.extend_from_slice(chunk_rp);
+        let live_bytes = (lp.capacity().saturating_add(rp.capacity()) as u64).saturating_mul(4);
+        pairs_lease.resize(ctx.mem_limit, live_bytes)?;
+    }
+    Ok(())
 }
 
 /// Which probe rows of `join`, a semi, anti or MINUS join, pass, found in parallel
@@ -6096,9 +6118,7 @@ pub(super) fn join_count(ctx: &Ctx, l: &Table, r: &Table, merge: bool) -> Result
         let rsorted = r.sorted.first().is_some_and(|v| r.col_of(*v) == Some(rk));
         if lsorted && rsorted && !has_undef(l, lk) && !has_undef(r, rk) {
             let (a, b) = (&l.cols[lk], &r.cols[rk]);
-            let _bounds = ctx.charge(a.len() as u64 * 4 + 64)?;
-            let first = merge::bounds(ctx, a, b)?;
-            return merge::count(ctx, a, b, &first, false);
+            return Ok(merge::count(ctx, a, b, false)?.0);
         }
     }
     Ok(join_pairs(ctx, l, r, &lay, merge, &mut None)?.0.len() as u64)
@@ -7029,7 +7049,7 @@ fn keyed_join(
             left_join(ctx, l, r, Some(expr), note)
         } else {
             let mut t = cross(ctx, l, r)?;
-            let keep = condition_mask(ctx, &t, expr)?;
+            let keep = condition_mask(ctx, &t, expr, None)?;
             t.filter_rows(&keep);
             Ok(t)
         }
@@ -7082,46 +7102,296 @@ fn merge_left_join(
 ) -> Result<Table> {
     let (a, b) = (&l.cols[lc], &r.cols[rc]);
     let w = lay.vars.len() + 1;
-    // each left row with the right rows of its key, or with none
-    let (mut li, mut rj) = merge_expand(ctx, a, b, true, w, |_, _| true)?;
-    if let Some(e) = expr {
-        // the FILTER is tested on the matched rows; a left row none of whose matches
-        // pass is kept alone
-        let (matched_l, matched_r): (Vec<u32>, Vec<u32>) = li
-            .iter()
-            .zip(&rj)
-            .filter(|(_, j)| **j != NO_ROW)
-            .map(|(&i, &j)| (i, j))
-            .unzip();
-        let joined = materialize(l, r, lay, &matched_l, &matched_r);
-        let mut keep = condition_mask(ctx, &joined, e)?.into_iter();
-        drop(joined);
-        let (mut li2, mut rj2) = (Vec::with_capacity(li.len()), Vec::with_capacity(li.len()));
-        let mut k = 0;
-        while k < li.len() {
-            let i = li[k];
-            let mut e = k;
-            let mut any = false;
-            while e < li.len() && li[e] == i {
-                if rj[e] != NO_ROW && keep.next().unwrap_or(false) {
-                    li2.push(i);
-                    rj2.push(rj[e]);
-                    any = true;
-                }
-                e += 1;
-            }
-            if !any {
-                li2.push(i);
-                rj2.push(NO_ROW);
-            }
-            k = e;
-        }
-        (li, rj) = (li2, rj2);
-    }
-    ctx.check_output(li.len(), w)?;
-    let mut t = materialize(l, r, lay, &li, &rj);
+    let mut t = if let Some(condition) = expr {
+        conditional_merge_left_join(ctx, l, r, lay, (a, b), condition)?
+    } else {
+        let (li, rj) = merge_expand(ctx, a, b, true, w, |_, _| true)?;
+        ctx.check_output(li.len(), w)?;
+        materialize(l, r, lay, &li, &rj)
+    };
     t.sorted = l.sorted.clone();
     Ok(t)
+}
+
+/// Keep only one chunk of candidates alongside the decided output pairs. A right run
+/// that exceeds the chunk continues at the next right row with its verdict carried.
+fn conditional_merge_left_join(
+    ctx: &Ctx,
+    l: &Table,
+    r: &Table,
+    lay: &JoinLayout,
+    (a, b): (&[Id], &[Id]),
+    condition: &Expr,
+) -> Result<Table> {
+    if a.len() >= NO_ROW as usize || b.len() >= NO_ROW as usize {
+        return Err(Error::invalid(
+            "a conditional merge join input has too many rows",
+        ));
+    }
+    let bounds_charge = ctx.charge(a.len() as u64 * 4 + 64)?;
+    let first = merge::bounds(ctx, a, b)?;
+    let width = lay.vars.len();
+    let columns = hash::columns(&lay.vars, &l.vars, &r.vars);
+    let fixed = merge::decide_fixed(ctx, width);
+    let per_pair = merge::decide_row(width);
+    let (mut li, mut rj) = (Vec::new(), Vec::new());
+    let mut pairs_lease = ctx.memory_lease(0)?;
+    let mut from = 0;
+    let mut run = 0..0;
+    let mut passed = false;
+    let mut warmup = Warmup::default();
+    while from < a.len() {
+        ctx.check()?;
+        let room = ctx.memory_room().saturating_sub(fixed) / per_pair / 4;
+        let cap = room.clamp(1, merge::CONDITION_CHUNK as u64) as usize;
+        let cap = cap.min((a.len() - from).saturating_mul(b.len().max(1)));
+        let bytes = fixed + cap as u64 * per_pair;
+        let _scratch = ctx.charge(bytes)?;
+        let (mut cl, mut cr) = (Vec::new(), Vec::new());
+        cl.try_reserve_exact(cap)
+            .map_err(|_| ctx.memory_exceeded(bytes))?;
+        cr.try_reserve_exact(cap)
+            .map_err(|_| ctx.memory_exceeded(bytes))?;
+        let done = if run.is_empty() {
+            merge::expand(
+                ctx,
+                a,
+                b,
+                &first,
+                from,
+                true,
+                cap,
+                |_, _| true,
+                &mut cl,
+                &mut cr,
+            )?
+        } else {
+            0
+        };
+        let open = if done == 0 {
+            if run.is_empty() {
+                let start = first[from] as usize;
+                run = start..run_end(b, start);
+                passed = false;
+            }
+            run.start =
+                merge::expand_run(ctx, from, run.clone(), cap, |_, _| true, &mut cl, &mut cr)?;
+            Some((run.is_empty(), &mut passed))
+        } else {
+            None
+        };
+        merge::decide_pairs(
+            ctx,
+            condition,
+            &lay.vars,
+            &columns,
+            (l, r, 0, 0),
+            &mut cl,
+            &mut cr,
+            open,
+            Some(&mut warmup),
+        )?;
+        from += done.max(usize::from(run.is_empty()));
+        append_join_pairs(ctx, width, (&mut li, &mut rj), (&cl, &cr), &mut pairs_lease)?;
+    }
+    drop(warmup);
+    drop(first);
+    drop(bounds_charge);
+    let _output = ctx.charge(materialize_bytes(li.len(), width))?;
+    Ok(materialize(l, r, lay, &li, &rj))
+}
+
+#[cfg(test)]
+mod conditional_merge_tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn id(n: i64) -> Id {
+        Id::from_i64(n).unwrap()
+    }
+
+    fn inputs(ctx: &Ctx) -> (Table, Table) {
+        let (key, left, right) = (ctx.var("key"), ctx.var("left"), ctx.var("right"));
+        let mut l = Table::new(vec![key, left]);
+        let mut r = Table::new(vec![key, right]);
+        l.sorted = vec![key];
+        r.sorted = vec![key];
+        (l, r)
+    }
+
+    fn optional(ctx: &Ctx, l: &Table, r: &Table, expr: &Expr) -> Result<Table> {
+        let mut note = None;
+        let result = left_join(ctx, l, r, Some(expr), &mut note);
+        assert_eq!(note.as_deref(), Some("[merge on ?key]"));
+        assert_eq!(ctx.live_bytes(), 0);
+        result
+    }
+
+    #[test]
+    fn empty_inputs_preserve_the_output_schema_and_unmatched_left_rows() {
+        let store = Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let (mut left, mut right) = inputs(&ctx);
+        let condition = Expr::Const(Id::from_bool(true));
+        right.push_row(&[id(1), id(2)]);
+        let out = optional(&ctx, &left, &right, &condition).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(out.vars, vec![left.vars[0], left.vars[1], right.vars[1]]);
+        assert_eq!(out.sorted, left.sorted);
+
+        left.push_row(&[id(1), id(3)]);
+        left.push_row(&[id(2), id(4)]);
+        let (_, empty_right) = inputs(&ctx);
+        let out = optional(&ctx, &left, &empty_right, &condition).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.row(0), [id(1), id(3), Id::UNDEF]);
+        assert_eq!(out.row(1), [id(2), id(4), Id::UNDEF]);
+        assert_eq!(out.sorted, left.sorted);
+    }
+
+    #[test]
+    fn run_ending_on_a_chunk_boundary_extends_only_the_row_with_no_match() {
+        let store = Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let (mut left, mut right) = inputs(&ctx);
+        for value in [10, 20, 30] {
+            left.push_row(&[id(1), id(value)]);
+        }
+        for row in 0..2 * merge::CONDITION_CHUNK {
+            let value = match row {
+                0 => 10,
+                row if row == 2 * merge::CONDITION_CHUNK - 1 => 20,
+                _ => 0,
+            };
+            right.push_row(&[id(1), id(value)]);
+        }
+        let condition = Expr::Eq(
+            Box::new(Expr::Var(left.vars[1])),
+            Box::new(Expr::Var(right.vars[1])),
+        );
+        let out = optional(&ctx, &left, &right, &condition).unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out.row(0), [id(1), id(10), id(10)]);
+        assert_eq!(out.row(1), [id(1), id(20), id(20)]);
+        assert_eq!(out.row(2), [id(1), id(30), Id::UNDEF]);
+    }
+
+    #[test]
+    fn division_by_zero_and_unbound_arguments_reject_only_the_candidate() {
+        use crate::sparql::expr::ArithOp;
+
+        let store = Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let (mut left, mut right) = inputs(&ctx);
+        left.push_row(&[id(1), id(10)]);
+        left.push_row(&[id(2), id(20)]);
+        for key in [1, 2] {
+            right.push_row(&[id(key), id(0)]);
+            right.push_row(&[id(key), Id::UNDEF]);
+        }
+        right.push_row(&[id(2), id(1)]);
+        let condition = Expr::Arith(
+            Box::new(Expr::Const(id(1))),
+            Box::new(Expr::Var(right.vars[1])),
+            ArithOp::Div,
+        );
+        let out = optional(&ctx, &left, &right, &condition).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.row(0), [id(1), id(10), Id::UNDEF]);
+        assert_eq!(out.row(1), [id(2), id(20), id(1)]);
+    }
+
+    #[test]
+    fn cancellation_during_the_second_chunk_releases_join_memory() {
+        use crate::sparql::expr::Func;
+        use crate::sparql::extensions::{ScalarContext, ScalarDescriptor, ScalarResult};
+        use std::sync::Arc;
+
+        let store = Store::in_memory(Default::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.calls_extensions = true;
+        ctx.extension_failure = Some(Default::default());
+        let (mut left, mut right) = inputs(&ctx);
+        left.push_row(&[id(1), id(2)]);
+        for _ in 0..2 * merge::CONDITION_CHUNK {
+            right.push_row(&[id(1), id(3)]);
+        }
+        let cancel = ctx.cancel.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let callback = ScalarDescriptor::new(
+            "urn:cancel",
+            0..=0,
+            move |_: &ScalarContext<'_>, _: &[oxrdf::Term]| -> ScalarResult {
+                if seen.fetch_add(1, AtomicOrdering::Relaxed) == merge::CONDITION_CHUNK {
+                    cancel.store(true, AtomicOrdering::Relaxed);
+                }
+                Ok(oxrdf::Literal::from(true).into())
+            },
+        )
+        .unwrap();
+        let condition = Expr::Call(Func::Registered(Arc::new(callback)), Vec::new());
+        assert!(matches!(
+            optional(&ctx, &left, &right, &condition),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(
+            calls.load(AtomicOrdering::Relaxed),
+            merge::CONDITION_CHUNK + 1
+        );
+    }
+
+    #[test]
+    fn eager_merge_optional_answers_exists_across_chunks() {
+        use crate::io::Source;
+        use crate::sparql::{QueryOptions, query};
+        use oxrdf::{NamedNode, Term};
+        use oxrdfio::RdfFormat;
+        use std::fmt::Write;
+
+        let store = Store::in_memory(Default::default());
+        let mut data = String::from(
+            "<urn:a> <urn:p> 1 .\n<urn:b> <urn:p> 2 .\n<urn:b> <urn:q> <urn:absent> .\n",
+        );
+        let last = merge::CONDITION_CHUNK * 2 - 1;
+        for row in 0..=last {
+            writeln!(data, "<urn:a> <urn:q> <urn:o{row:05}> .").unwrap();
+        }
+        for row in [0, last] {
+            writeln!(data, "<urn:o{row:05}> <urn:r> 1 .").unwrap();
+        }
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let result = query(
+            store.snapshot(),
+            "SELECT ?s ?o { ?s <urn:p> ?v OPTIONAL { ?s <urn:q> ?o FILTER EXISTS { ?o <urn:r> ?k } } }",
+            &QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = serde_json::to_string(result.plan()).unwrap();
+        assert!(plan.contains("[merge on ?s]"), "{plan}");
+        assert!(plan.contains("\"existsProbed\""), "{plan}");
+
+        let term = |iri: &str| Some(Term::from(NamedNode::new(iri).unwrap()));
+        let rows = result.test_application_rows();
+        let expected = [
+            vec![term("urn:a"), term("urn:o00000")],
+            vec![term("urn:a"), term(&format!("urn:o{last:05}"))],
+            vec![term("urn:b"), None],
+        ];
+        assert_eq!(rows.len(), expected.len(), "{rows:?}");
+        for row in expected {
+            assert!(rows.contains(&row), "missing {row:?} in {rows:?}");
+        }
+    }
 }
 
 /// ARQ's `LET (?v := e)` where ?v may be bound (`QueryIterAssign`): `col` holds the
@@ -7798,8 +8068,13 @@ pub(super) fn filter_mask(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Vec<bo
 /// conditions, such as `?o != <term>` or a comparison with a bound variable, are decided
 /// by the ids: decoding the terms of 300,000 candidate rows cost an OPTIONAL four times
 /// its run. A condition `EXISTS { P }` is answered from the key set of P.
-pub(super) fn condition_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Vec<bool>> {
-    if let Some(mask) = super::exists::mask(ctx, t, e)? {
+pub(super) fn condition_mask(
+    ctx: &Ctx,
+    t: &Table,
+    e: &Expr,
+    mut warmup: Option<&mut Warmup>,
+) -> Result<Vec<bool>> {
+    if let Some(mask) = super::exists::mask_batch(ctx, t, e, warmup.as_deref_mut())? {
         return Ok(mask);
     }
     if let Some(mask) = super::lateral_batch::exists_mask(ctx, t, e)? {
@@ -7808,7 +8083,7 @@ pub(super) fn condition_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Vec<bool>
     if let Some(keep) = super::colfilter::try_filter_mask(ctx, t, std::slice::from_ref(e))? {
         return Ok(keep);
     }
-    evaluate_mask(ctx, t, std::slice::from_ref(e), None)
+    evaluate_mask_batch(ctx, t, std::slice::from_ref(e), None, warmup)
 }
 
 #[cfg(test)]
@@ -7824,8 +8099,18 @@ fn evaluate_mask(
     exprs: &[Expr],
     dec: Option<&super::expr::DecodedCols>,
 ) -> Result<Vec<bool>> {
+    evaluate_mask_batch(ctx, t, exprs, dec, None)
+}
+
+fn evaluate_mask_batch(
+    ctx: &Ctx,
+    t: &Table,
+    exprs: &[Expr],
+    dec: Option<&super::expr::DecodedCols>,
+    warmup: Option<&mut Warmup>,
+) -> Result<Vec<bool>> {
     let t0 = Instant::now();
-    let nested = super::exists::nested(ctx, t, &exprs.iter().collect::<Vec<_>>())?;
+    let nested = super::exists::nested_batch(ctx, t, &exprs.iter().collect::<Vec<_>>(), warmup)?;
     let exists = nested.as_ref().map(|n| &n.answers);
     let var_map_len = ctx
         .nvars()

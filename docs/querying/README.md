@@ -118,6 +118,9 @@ flowchart TD
 
 Eager and streaming modes share join, grouping, and columnar wire-serialization kernels. Under `execution=streaming`, `ASK`, unordered `LIMIT`, non-`SILENT` `SERVICE`, full-text, history, GeoSPARQL, property paths, and `SERVICE path:search` pull batches under query memory credit and cancel on HTTP client disconnect ([X14](../specs/X14-unified-executor/SPEC.md#outcome)).
 
+In both modes, a merge OPTIONAL tests its condition on chunks of matched pairs. It
+keeps a left row with unbound right variables when none of its pairs pass.
+
 ![Query page Facets tab brushing join years to insert a triple pattern and FILTER](../images/query-facets.png)
 
 #### Disk spill
