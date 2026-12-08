@@ -1,12 +1,10 @@
 # Sparkles ✨
 
-Sparkles is a Rust RDF database that pairs [Apache Jena](https://jena.apache.org/) and
-Fuseki protocols with [QLever](https://github.com/ad-freiburg/qlever)-style compressed
-columnar indexes and query execution. It runs as a Fuseki-compatible HTTP server and CLI
-with an embedded web UI, or embeds directly into Rust, Python, Node.js, and JVM
-applications. The JVM binding implements Jena's `DatasetGraph`, so Java and Kotlin
-applications can use Sparkles through Jena's existing `Model`, RIOT, `Txn`, and
-`QueryExecution` APIs.
+Sparkles is a Rust RDF database and ontology workbench pairing [Apache Jena](https://jena.apache.org/)
+and Fuseki compatibility with [QLever](https://github.com/ad-freiburg/qlever)-style compressed
+columnar execution. It runs as a single-binary HTTP server, CLI, and embedded web UI, or embeds
+directly in Rust, Python, Node.js, and JVM (`DatasetGraph`) applications. Read the
+[documentation and benchmarks](https://sparkles.kclj.io/).
 
 > [!WARNING]
 > Sparkles is experimental and has no releases. The on-disk format, HTTP API, CLI, and
@@ -53,6 +51,10 @@ Sparkles is built around four engineering goals:
    conflict-checked merges, write-time shape validation, reasoning with derivations, and
    grant-checked AI/agent workflows live inside the database rather than in separate
    layers.
+5. **Software workflows for ontologies and curation.** Ontologies, SKOS vocabularies, and
+   SHACL shapes are authored like code—with browser-native editing, millisecond OWL 2
+   classification, isolated branches, semantic entailment diffs, and protected merges
+   rather than legacy desktop tools or unverified RAG.
 
 ## Highlights
 
@@ -115,6 +117,7 @@ running alone, result caches disabled, and answer checks qualifying the reported
 | Throughput, 16 clients (`star-join`, 10.5M) | **239 queries/s** | QLever 90, Fluree 22, Fuseki 12, Oxigraph 1.7 | [Synthetic](docs/benchmarks/synthetic/RESULTS.md) |
 | WatDiv v0.6, 10.97M triples (20 templates) | **4.63 ms geomean** | Fluree 6.97 ms, Fuseki 13.6 ms, Oxigraph 16.2 ms, QLever 17.9 ms | [WatDiv](docs/benchmarks/watdiv/RESULTS.md) |
 | English DBpedia load, 1.24B input triples | **480 s** (6,059 MiB peak RSS) | QLever 1,674 s (11,401 MiB), Fluree 2,919 s (12,366 MiB) | [DBpedia](docs/benchmarks/dbpedia/RESULTS.md) |
+| OWL 2 EL & DL classification | **77 ms** GO EL (8T); **9.48 ms** 44-file Horn DL geomean (4T) | ELK 579 ms on GO; Konclude 116.6 ms & HermiT 390.6 ms on 44-file Horn DL | [EL & DL classification](docs/benchmarks/el-classification/RESULTS.md) |
 
 * **Large-scale queries and reasoning.** On 1.24B-triple English DBpedia, Sparkles beats
   QLever on 29 qualified warm queries and 29 of 31 cold queries. On OWL 2 EL
