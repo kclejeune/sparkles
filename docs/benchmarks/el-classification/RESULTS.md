@@ -1127,14 +1127,33 @@ HermiT timed out or exhausted its heap on the original inputs.
 | Ablated `ore_ont_9654` | 327,903,609 |
 | `ore_ont_13928` | 136,199,713 |
 
-`ore_ont_7914` still exceeds the work limit and leaves out 41 axioms.
+The native certificate classified `ore_ont_7914` on wally with one thread,
+a 524,288-conclusion limit and 512 MiB of classifier memory. The strict
+Konclude comparison agreed on all 17,682 classes, 17,679 equivalence nodes,
+23,366 direct edges and three unsatisfiable classes. The locality module
+accounted for all 172,924 DL conclusions. A 512 MiB process group with swap
+disabled recorded a peak of 456,105,984 bytes for the borrowed input.
+The owned classifier also matched Konclude under the same process and
+classifier limits. It used 171,404 DL conclusions.
 
-The same release replayed the 384 hash-verified Phase 8 DL inputs on stanley
+On wally, runs of `ore_ont_14924` with one and four requested threads,
+512 MiB and the adaptive default each finished with 1,907,104 DL
+conclusions. The estimated peak in both runs was
+406,737,453 bytes. HermiT agreed on all 145 classes and 143 direct edges.
+Explicit limits of 524,288 and 1,048,576 left out two axioms each.
+At the adaptive default the counted wine ablations `ore_ont_13545` and
+`ore_ont_9890` still reached the work bounds, leaving out 61 and 87 axioms.
+
+The preceding Horn projection release replayed the 384 hash-verified Phase 8 DL inputs on stanley
 with four threads, default classifier settings and a 180-second timeout. It
 completed 131 of 197 held-out inputs and 126 of 187 final inputs. All 257
 complete taxonomies and consistency answers agreed with the archived Konclude
 references. HermiT had complete references for 236 and agreed on all 236.
 The 247 cases complete in both native sweeps retained identical taxonomies.
+Across those 384 archived inputs, two previously complete cases contained
+both a union and a qualified exact count of two. The finite-union release
+replayed both with the same four-thread settings. The serialized taxonomies
+of `ore_ont_10019` and `ore_ont_9054` retained their archived SHA-256 digests.
 
 Ten historical partial results became complete. Two historical complete
 results fell outside the replay. The unmodified development baseline and the

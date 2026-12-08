@@ -87,6 +87,7 @@ mod dl_eq;
 mod dl_norm;
 pub use copy::copy_axiom_checked;
 mod dl_reduce;
+mod finite_cover;
 pub(crate) use dl_clause::{hash_table_bytes as hash_table_size, next_hash_table_bytes};
 pub(crate) use dl_reduce::{axiom_retained_heap_bytes, btree_map_bytes, btree_set_bytes};
 #[cfg(test)]
@@ -252,6 +253,18 @@ const ROOTED_WORK_BOUND: usize = 1 << 19;
 /// class, so its work grows with the classes, and item 1061 found that ore_ont_15803 needs
 /// about 9.5 conclusions for each of its 398,583 classes, which a fixed bound refuses.
 const ROOTED_WORK_PER_CLASS: usize = 32;
+
+/// Work units are an allowance, independent of the byte admission of each
+/// actual allocation. A bounded caller may fund at most four million units.
+fn memory_work_policy(max: Option<usize>, floor: usize) -> Option<dl_rules::AdaptivePolicy> {
+    let ceiling = (max? / 256).min(1 << 22);
+    (ceiling > floor).then_some(dl_rules::AdaptivePolicy {
+        ceiling,
+        root_limit: floor,
+        warmup_work: floor.saturating_add(1),
+        ..dl_rules::AdaptivePolicy::PROVISIONAL
+    })
+}
 
 /// Whether the rooted work bound scales with the visible named classes (item 1061).
 fn rooted_bound_per_class() -> bool {
@@ -832,7 +845,10 @@ pub struct Limits {
     /// counting derives before the run starts again without the rooted rules. `None`
     /// takes [`DL_WORK_BOUND`] for a run that counts and the larger of
     /// [`ROOTED_WORK_BOUND`] and 32 conclusions per visible named class for a rooted run
-    /// without counting. Counting
+    /// without counting. When a full rooted run uses the deterministic driver and the
+    /// caller sets a memory limit, its default can grow to one conclusion per 256 bytes,
+    /// up to 4,194,304. Root derivations and a growing clause backlog can stop the
+    /// extension early. Allocation admission still checks the actual byte estimates. Counting
     /// also charges the restrictions that its Pred rule reads, 16 to a conclusion, so that
     /// a run whose clauses over predecessors derive nothing still reaches the bound. A run
     /// of Tier D with neither has the bound of
@@ -4996,10 +5012,20 @@ const LABEL_BYTES: usize = 96;
 /// the scan admitted, which the run draws on first when a pool granted it and counts in
 /// its peak in any case. Every pass over the
 /// axioms polls the deadline and cancellation.
+#[cfg(test)]
 fn interchangeable<'a>(
     axioms: &[&'a AxiomKind],
     held: usize,
     limits: &Limits,
+) -> Result<(Option<Vec<&'a AxiomKind>>, usize), Error> {
+    interchangeable_scan(axioms, held, limits, &mut false)
+}
+
+fn interchangeable_scan<'a>(
+    axioms: &[&'a AxiomKind],
+    held: usize,
+    limits: &Limits,
+    covers: &mut bool,
 ) -> Result<(Option<Vec<&'a AxiomKind>>, usize), Error> {
     fn candidate(k: &AxiomKind) -> Option<(&Class, &str)> {
         match k {
@@ -5018,6 +5044,10 @@ fn interchangeable<'a>(
         if i % POLL_AXIOMS == 0 {
             poll(limits)?;
         }
+        *covers |= matches!(
+            k,
+            AxiomKind::SubClassOf(_, ClassExpression::ObjectExactCardinality(2, _, Some(_)))
+        );
         n += candidate(k).is_some() as usize;
     }
     if n < 2 {
@@ -6385,15 +6415,20 @@ impl Saturation {
         // the class assertions that another one stands for add nothing (roadmap item
         // 1281), and the run reads the other axioms, whose list it holds beside the
         // caller's
-        let (kept, scratch) =
-            match interchangeable(axioms, held_bytes.saturating_add(reused_credit), limits) {
-                Ok(k) => k,
-                Err(e) => {
-                    // the caller has applied its changes, which a later run must still read
-                    self.dirty = true;
-                    return Err(e);
-                }
-            };
+        let mut covers = false;
+        let (kept, scratch) = match interchangeable_scan(
+            axioms,
+            held_bytes.saturating_add(reused_credit),
+            limits,
+            &mut covers,
+        ) {
+            Ok(k) => k,
+            Err(e) => {
+                // the caller has applied its changes, which a later run must still read
+                self.dirty = true;
+                return Err(e);
+            }
+        };
         // Track exact bytes approved by the caller's pool callback across `interchangeable`,
         // retries, fallbacks, retained admission, and taxonomy build, so post-classification
         // coverage admission charges only genuine growth above the run's paid high-water mark.
@@ -6431,6 +6466,7 @@ impl Saturation {
                 reused_credit,
                 limits,
                 with_taxonomy,
+                covers,
             ),
             Some(kept) => {
                 let kept_bytes = kept.capacity() * std::mem::size_of::<&AxiomKind>();
@@ -6443,6 +6479,7 @@ impl Saturation {
                     reused_credit,
                     limits,
                     with_taxonomy,
+                    covers,
                 );
                 self.source_len = None;
                 r
@@ -9933,6 +9970,7 @@ impl Saturation {
         reused_credit: usize,
         limits: &Limits,
         with_taxonomy: bool,
+        covers: bool,
     ) -> Result<(bool, Option<Taxonomy>, Stats), Error> {
         // what a pool admitted for a run that may fall back or start again, so that the
         // later run charges only what it needs beyond that
@@ -9967,6 +10005,36 @@ impl Saturation {
         } else {
             AttemptProvenance::OriginalDefault
         };
+        let mut changes = changes;
+        if covers && !limits.el_only && !limits.partial && limits.counting() && limits.rooted() {
+            match finite_cover::classify(
+                self,
+                axioms,
+                held_bytes,
+                limits,
+                &admitted,
+                &mut call_peak,
+            ) {
+                Ok(Some((tax, mut stats))) => {
+                    if !with_taxonomy {
+                        stats.memory = stats.memory.saturating_sub(stats.taxonomy_memory);
+                        stats.taxonomy_memory = 0;
+                    }
+                    return Ok((true, with_taxonomy.then_some(tax), stats));
+                }
+                Ok(None) | Err(Error::Memory { .. }) => {
+                    if self.reduced {
+                        self.reset_empty();
+                        self.dirty = true;
+                        changes = None;
+                    }
+                }
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
         let pre_attempt_peak = call_peak;
         let mut r = self.run_attempt(
             axioms,
@@ -15160,21 +15228,22 @@ impl Saturation {
             // only an attempt has a limit on the choices of a product
             d.set_width_limit(0);
             if self.dl_rooted && !self.dl_counted {
-                let (adaptive_on, diag_on) = if limits.dl_steps() {
-                    (
-                        limits.dl_work.is_none() && dl_rules::rooted_adaptive_bound(),
-                        dl_rules::rooted_adaptive_diag(),
-                    )
-                } else {
-                    (false, false)
-                };
-                let policy = if adaptive_on || diag_on {
-                    dl_rules::active_adaptive_policy()
-                } else {
-                    dl_rules::AdaptivePolicy::PROVISIONAL
-                };
                 let fallback_fixed =
                     rooted_work_bound(visible_named_classes, rooted_bound_per_class());
+                let budget_policy =
+                    if limits.dl_work.is_none() && limits.dl_steps() && !limits.partial {
+                        memory_work_policy(limits.max_memory, fallback_fixed)
+                    } else {
+                        None
+                    };
+                let experiment = limits.dl_steps() && dl_rules::rooted_adaptive_bound();
+                let diag_on = limits.dl_steps() && dl_rules::rooted_adaptive_diag();
+                let policy = if experiment || diag_on {
+                    dl_rules::active_adaptive_policy()
+                } else {
+                    budget_policy.unwrap_or(dl_rules::AdaptivePolicy::PROVISIONAL)
+                };
+                let adaptive_on = experiment || budget_policy.is_some();
                 let selected = select_rooted_bound(
                     limits.dl_work,
                     limits.dl_steps(),

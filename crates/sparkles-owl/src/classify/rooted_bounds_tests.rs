@@ -514,3 +514,88 @@ fn empty_role_projection_closes_inverses_subroles_and_chains() {
         }
     }
 }
+
+/// A favorite member cannot choose B and D together. Every upper taxonomy
+/// contains X below E, while the original admits an X belonging to B and D.
+/// The locality module must refute that last pair before publishing the lower run.
+const FINITE_COVER: &str = "
+    EquivalentClasses(:U ObjectUnionOf(:A :B))
+    EquivalentClasses(:V ObjectUnionOf(:C :D))
+    SubClassOf(:X :U)
+    SubClassOf(:X :V)
+    SubClassOf(:A :E)
+    SubClassOf(:C :E)
+    SubClassOf(:Counted ObjectExactCardinality(2 :r :F))
+    SubObjectPropertyOf(:s :r)
+    SubClassOf(:Counted ObjectSomeValuesFrom(:t :F))
+    TransitiveObjectProperty(:t)
+    SubClassOf(:F ObjectSomeValuesFrom(:t :G))
+    SubClassOf(ObjectSomeValuesFrom(:t :G) :Reach)
+    ClassAssertion(:X :i)
+";
+
+#[test]
+fn qualified_counts_and_named_covers_certify_only_the_exact_lower_taxonomy() {
+    let rows = axioms(FINITE_COVER);
+    let refs: Vec<_> = rows.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        threads: 1,
+        max_memory: Some(16 << 20),
+        dl_work: Some(8192),
+        ..Limits::default()
+    };
+    assert!(finite_cover::eligible_for_test(&refs));
+    let mut sat = Saturation::new();
+    let out = sat.classify(&refs, None, &limits).unwrap();
+    assert!(sat.reduced && out.complete && out.consistent);
+    assert!(out.stats.dl_work > 0 && out.stats.dl_work <= 8192);
+    assert!(out.stats.peak_memory <= limits.max_memory.unwrap());
+    assert!(!out.taxonomy.is_subclass(&class("X"), &class("E")));
+    assert!(out.taxonomy.is_subclass(&class("Counted"), &class("Reach")));
+    let mut direct = Saturation::new();
+    let expected = direct
+        .classify(
+            &refs,
+            None,
+            &Limits {
+                partial: true,
+                ..limits.clone()
+            },
+        )
+        .unwrap();
+    assert!(expected.complete);
+    assert_eq!(out.taxonomy, expected.taxonomy);
+    assert_eq!(sat.realization(), direct.realization());
+
+    let mut owned = Classifier::of(&rows);
+    let first = owned.classify(&limits).unwrap();
+    assert_eq!(first.taxonomy, expected.taxonomy);
+    let addition = axioms("SubClassOf(:X :E)");
+    owned.add(&addition);
+    let saturated = owned.saturate(&limits).unwrap();
+    assert!(saturated.consistent);
+    assert_eq!(saturated.stats.taxonomy_memory, 0);
+    assert!(
+        owned
+            .describe(&class("X"))
+            .unwrap()
+            .superclasses
+            .contains(&class("E"))
+    );
+}
+
+#[test]
+fn finite_cover_guards_reject_unliftable_roles_and_recursive_definitions() {
+    for extra in [
+        "FunctionalObjectProperty(:r)",
+        "SubObjectPropertyOf(:r :ordinary)",
+        "InverseObjectProperties(:r :ordinary)",
+        "ClassAssertion(:Other :i)",
+        "EquivalentClasses(:A ObjectUnionOf(:U :C))",
+        "SubClassOf(:Bad ObjectExactCardinality(2 :r :V))",
+    ] {
+        let rows = axioms(&format!("{FINITE_COVER}\n{extra}"));
+        let refs: Vec<_> = rows.iter().map(|a| &a.kind).collect();
+        assert!(!finite_cover::eligible_for_test(&refs), "{extra}");
+    }
+}

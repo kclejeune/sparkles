@@ -76,6 +76,7 @@ why-not hypotheses, entailment diffs and minimal supports.
 The native [OWL 2 ontology API and classifier](reasoning/owl-classification.md#owl-2-ontologies)
 reads, edits and classifies OWL 2 EL, Horn-SHIQ and bounded counting DL ontologies,
 including the OWL form of [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models).
+The classifier can certify named taxonomies for finite unions with qualified counts using Horn countermodels and a bounded locality module.
 Validation covers [SHACL 1.2](reasoning/validation.md#shacl),
 [ShEx 2.2](reasoning/validation.md#shex), combined write guards and
 [schema discovery with drafted shapes](reasoning/validation.md#schema-discovery-and-drafted-shapes).

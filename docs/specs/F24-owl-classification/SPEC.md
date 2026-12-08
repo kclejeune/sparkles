@@ -80,6 +80,8 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+Item 1706 completes bounded native classification on all five development inputs. The [model projection and universal propagation rules](#item-1706-model-projection-and-universal-propagation) cover the four Horn projections and the finite-union certificate.
+
 The [item 603 Phase 8 sweep](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8)
 recorded all 197 held-out and 187 final ORE 2015 DL inputs. Konclude agreed with
 all 249 complete results, 126 held-out and 123 final. HermiT agreed with all 236
@@ -271,7 +273,7 @@ describes.
 Items 1606 and 950 measure [the cost of the completing counting run](#counting-cost-on-ore_ont_6485)
 and the step driver on the development file `ore_ont_6485`.
 
-Item 1284 delivers three rooted redundancy reductions in [the rooted work bound on development files](#the-rooted-work-bound-on-development-files). It elides self- and partner-subsumed `Disj` and `Conj` conclusions, indexes pure top-universals in `DlIx` instead of storing per-constant ground universal units and skips held-head and body-head tautologies before conclusion admission. Unrooted runs and ordinary Horn coverage stay unchanged, tested taxonomies remain exact against HermiT, and item 603 Phase 8 records the held-out and final comparisons above. Items 1705, 1706, 1410 and 1666 track the residual development bottlenecks.
+Item 1284 delivers three rooted redundancy reductions in [the rooted work bound on development files](#the-rooted-work-bound-on-development-files). It elides self- and partner-subsumed `Disj` and `Conj` conclusions, indexes pure top-universals in `DlIx` instead of storing per-constant ground universal units and skips held-head and body-head tautologies before conclusion admission. Unrooted runs and ordinary Horn coverage stay unchanged, tested taxonomies remain exact against HermiT, and item 603 Phase 8 records the held-out and final comparisons above. Items 1705, 1410 and 1666 track the residual development bottlenecks.
 Item 1410 records the [shared root atom experiment](#the-shared-root-atom-experiment).
 The equality cut preserves the conclusions of the implemented calculus and polls
 for stops while scanning redundant partners. It remains opt-in while routing
@@ -9704,7 +9706,7 @@ the per-class bound in stock one-thread (4,679,658) and shared one- and
 four-thread eager runs (2,182,847 and 2,176,928, HermiT 0/0), and
 `ore_ont_16462` drops from 4,434,826 to 2,444,024 DL work units (HermiT 0/0).
 The [development results](../../benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
-record the full table and build provenance. Items 1705, 1706, 1410 and 1666 track the remaining development gaps.
+record the full table and build provenance. Items 1705, 1410 and 1666 track the remaining development gaps.
 The [Phase 8 report](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8) records the separate held-out and final sets.
 
 #### Item 1705: inert negative existentials and orders outside query contexts
@@ -9859,26 +9861,61 @@ heads and bodies and skips retired premises. A ground holder posting records its
 constant, clause and eligible pivot. The guarded top-universal rule retains its
 separate treatment of pure fillers.
 
-`ore_ont_7914` still exceeds the fixed work limit. Its partial answer leaves out
-27 qualified exact-cardinality restrictions and 14 unions of named classes.
-The assertion projection alone cannot close the case. HermiT has no completed
-full-input reference for any of these five files. Konclude agrees exactly on the
-four completed taxonomies. The
-[development results](../../benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
-record the bounded runs.
+The native classifier certifies the named taxonomy of `ore_ont_7914` with
+a Horn lower bound and a sequence of Horn countermodel tests. The lower
+ontology replaces each positive qualified exact count of two with an
+existential. For each nonrecursive definition of a named union it includes
+the inclusions from every member to the name and between unions related by
+set inclusion. All these inclusions follow from the original axioms.
 
-A separate experiment establishes the complete named taxonomy of `7914` within
-the resource limits. A Horn lower bound replaces each positive exact count of two
-with an existential. Thirteen upper runs choose members for positive uses of
-the named unions and use qualified counts of one. Duplicating the domain and
-lifting each edge of the two counted roles to both copies of its target restores
-the original counts. Each upper run supplies countermodels for the original
-input under the checked role and class occurrence restrictions. Two subsumption
-queries remain. A bottom-locality module of their three names refutes both.
-All Horn runs together use zero DL conclusions and the module uses 172,924.
-The final taxonomy agrees with Konclude. The whole experiment, including module
-extraction, peaks at 455,245,824 bytes under a 512 MiB limit with swap disabled.
-The ordinary classification entry points still lack this certificate procedure.
+Each upper ontology uses exact counts of one. It chooses a member at each
+positive occurrence of a union, retaining the placeholder in negative
+positions. The choices favor each distinct member in IRI order. In a model
+of an upper ontology, shrink each placeholder to the union of its members.
+The grammar admits intersections and existential restrictions in these
+positions. The counted fillers are named classes outside the union definitions.
+Duplicate the domain, lift each counted role edge to both copies of each
+endpoint, and preserve the copy coordinate for ordinary roles. Every counted
+successor now has two copies. The role checks require the doubled roles to
+be closed under inverses and inclusions whenever an antecedent can change
+coordinates. A functional role must preserve coordinates. The only individual
+axioms admitted are positive assertions of named classes. Named subjects share
+one asserted type, so any counterexample for that type also witnesses a
+non-membership for a name with that assertion.
+
+The classifier checks candidates in the intersection of the upper taxonomies
+against the lower taxonomy. An upper counterexample for a union member
+refutes the subsumption for the union. An unsatisfiable upper source supplies
+no counterexample. The classifier retains at most 4,096 disputed pairs and
+uses at most 32 different favorite members. Up to 32 remaining pairs can be
+checked together in one bottom-locality module. Every subrun must complete
+consistently with full coverage. Only the certified lower classification
+supplies retained answers. A change rebuilds the certificate. Partial requests
+follow the ordinary classifier path.
+
+On the original input the 13 upper runs leave two pairs. The native module
+refutes both in 172,924 DL conclusions. The lower and upper runs use zero DL
+conclusions. Konclude agrees on the full signature, equivalences, direct
+edges and unsatisfiable classes. The [development measurements](../../benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
+record the native replay.
+
+#### Budgeted work on deterministic rooted runs
+
+A full rooted run without counting can extend its default allowance when the
+caller sets a memory limit and uses the deterministic driver. The extension
+allows one work unit per 256 configured bytes, capped at 4,194,304 units. It
+applies only above the existing allowance of 524,288 units or 32 per visible
+named class, whichever is greater. An explicit work limit wins. The byte limit
+and the shared reservation callback continue to govern actual allocations.
+
+The fixed-order saturation samples every 65,536 work units. It stops if root
+derivations exceed the original allowance. Past that allowance it also stops
+if the resident clause queue exceeds 131,072 entries or contains more than
+30 percent of all entries ever pushed. The hard work ceiling also limits runs
+that repeatedly derive redundant conclusions while keeping their queue small.
+A stop takes the ordinary bounded fallback and reports its exclusions.
+`ore_ont_14924` completes in 1,907,104 units under 512 MiB and agrees with
+HermiT on all 145 classes and 143 direct edges.
 
 #### The shared root atom experiment
 

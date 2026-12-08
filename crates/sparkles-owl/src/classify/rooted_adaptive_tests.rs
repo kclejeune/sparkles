@@ -237,6 +237,57 @@ fn the_rooted_bound_scales_with_the_named_classes_by_default() {
     );
 }
 
+/// Production defaults admit productive work past the legacy floor, sample
+/// a branching queue after the floor, and cap even a fully draining queue.
+#[test]
+fn memory_budget_extends_only_bounded_rooted_work() {
+    let floor = ROOTED_WORK_BOUND;
+    assert!(memory_work_policy(None, floor).is_none());
+    assert!(memory_work_policy(Some(128 << 20), floor).is_none());
+    assert!(memory_work_policy(Some(usize::MAX), 1 << 23).is_none());
+    assert_eq!(
+        memory_work_policy(Some(usize::MAX), floor).unwrap().ceiling,
+        1 << 22
+    );
+    let p = memory_work_policy(Some(512 << 20), floor).unwrap();
+    assert_eq!(p.ceiling, 1 << 21);
+    assert_eq!(
+        select_rooted_bound(Some(73), true, true, p, floor).work_limit(),
+        73
+    );
+    let run = || {
+        let mut d = DlRun::new(false, Arc::new(AtomicBool::new(false)));
+        d.set_work_limit(p.ceiling);
+        d.enable_adaptive(p, true, false, make_meta("adaptive", p.ceiling));
+        d
+    };
+    let productive = run();
+    productive.on_queue_push();
+    productive.on_queue_pop(1);
+    productive.count(p.ceiling);
+    assert!(!productive.over_work());
+    productive.count(1);
+    assert!(productive.over_work());
+    assert_eq!(productive.stop_guard(), WorkStopGuard::TotalLimit);
+
+    let branching = run();
+    // Each processed entry produces two successors. The pending frontier
+    // doubles each round while the work counter advances.
+    branching.on_queue_push();
+    for depth in 0..10 {
+        let parents = 1 << depth;
+        branching.on_queue_pop(parents);
+        for _ in 0..2 * parents {
+            branching.on_queue_push();
+        }
+    }
+    branching.count(floor);
+    assert!(!branching.over_work());
+    branching.count(1 << p.sample_shift);
+    assert!(branching.over_work());
+    assert_eq!(branching.stop_guard(), WorkStopGuard::QueueRatio);
+}
+
 /// 2. Binding Decision #3: explicit `dl_work` wins, qualified adaptive keeps fixed ceiling
 ///    `2^25` even when a per-class fallback bound at >1,048,576 classes exceeds `2^25`,
 ///    and `dl_steps = false` falls through to the per-class fallback bound.
