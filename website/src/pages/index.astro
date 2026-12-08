@@ -31,6 +31,11 @@ import ontologyPreviewImg from "../../../docs/images/ontology-preview.png";
 import exploreWhyImg from "../../../docs/images/explore-why.png";
 import shapeEditorImg from "../../../docs/images/shape-editor.png";
 import formsBranchImg from "../../../docs/images/forms-branch.png";
+import askAnswerImg from "../../../docs/images/ask-answer.png";
+import patternImg from "../../../docs/images/pattern.png";
+import mapImg from "../../../docs/images/map.png";
+import diffGraphImg from "../../../docs/images/diff-graph.png";
+import timeSliderGraphImg from "../../../docs/images/time-slider-graph.png";
 
 export const prerender = true;
 
@@ -96,35 +101,37 @@ sparkles serve --data ./data --loc books=./books --mcp
 # Profiles: explore · memory · admin`,
 };
 
-interface WorkbenchShot {
+interface ShowcaseShot {
   readonly image: ImageMetadata;
   readonly alt: string;
   readonly caption: string;
   readonly fit?: "cover" | "contain";
 }
 
-interface WorkbenchTab {
+interface ShowcaseLink {
+  readonly href: string;
+  readonly label: string;
+}
+
+interface ShowcaseTab {
   readonly label: string;
   readonly summary: string;
   readonly highlights: readonly string[];
-  readonly guideHref: string;
-  readonly guideLabel: string;
-  readonly shots: readonly WorkbenchShot[];
+  readonly links: readonly ShowcaseLink[];
+  readonly shots: readonly ShowcaseShot[];
 }
 
-const workbenchTabs: readonly WorkbenchTab[] = [
+const workbenchTabs: readonly ShowcaseTab[] = [
   {
     label: "OWL 2 Editor & DL Query",
     summary:
-      "Author class, property, and individual frames in Manchester syntax beside side-by-side inferred hierarchies, live DL Query answers, imports trees, discussions, and bulk operations.",
+      "Edit Manchester-syntax class, property, and individual frames beside live inferred hierarchies and DL Query answers.",
     highlights: [
-      "Class, property, and individual frames with Manchester completion",
-      "Side-by-side asserted and OWL 2 EL/DL inferred hierarchies",
-      "Live DL Query reporting reasoning tier and completeness",
-      "OWL imports trees, WebProtégé-style discussions, and bulk edits",
+      "Manchester frames with live completion",
+      "Asserted and OWL 2 EL/DL inferred trees",
+      "Live DL Query, imports, discussions, and bulk edits",
     ],
-    guideHref: "/visualization/ontology-workbench/#ontology-editor",
-    guideLabel: "Ontology editor guide",
+    links: [{ href: "/visualization/ontology-workbench/#ontology-editor", label: "Ontology editor guide" }],
     shots: [
       {
         image: ontologyEditorImg,
@@ -143,15 +150,13 @@ const workbenchTabs: readonly WorkbenchTab[] = [
   {
     label: "SKOS Thesaurus & Browse",
     summary:
-      "Curate polyhierarchical SKOS vocabularies with drag-and-drop moves and automated Reference checks, paired with OLS-style term reference pages and branch-aware inline editing.",
+      "Curate polyhierarchical SKOS vocabularies with drag-and-drop moves beside OLS-style term pages and inline edits.",
     highlights: [
-      "Lazy polyhierarchical SKOS trees with broader-term badges",
-      "Drag-and-drop concept moves with cycle checks in one commit",
-      "Multilingual and SKOS-XL labels with built-in SHACL integrity checks",
-      "OLS-style term pages with definitions, synonyms, axioms, and inline edits",
+      "Polyhierarchical trees with broader-term badges",
+      "Cycle-checked concept moves and SKOS-XL labels",
+      "Term reference pages with definitions, axioms, and downloads",
     ],
-    guideHref: "/visualization/ontology-workbench/#thesaurus-editor",
-    guideLabel: "Thesaurus and Browse guide",
+    links: [{ href: "/visualization/ontology-workbench/#thesaurus-editor", label: "Thesaurus and Browse guide" }],
     shots: [
       {
         image: thesaurusEditorImg,
@@ -170,15 +175,13 @@ const workbenchTabs: readonly WorkbenchTab[] = [
   {
     label: "Branches, Diffs & Explanations",
     summary:
-      "Stage ontology and data edits on isolated branches, preview exact axiom and entailment diffs, trace Why and Why-not derivation trees, and gate merges with SHACL, ShEx, and SPARQL checks.",
+      "Stage edits on isolated branches, preview exact axiom and triple diffs, and trace Why derivation trees on the graph.",
     highlights: [
-      "Isolated session and named branches with conflict-checked merge previews",
-      "Dry-run commit previews listing exact OWL axioms and triple diffs",
-      "Entailment diffs and Why or Why-not derivation trees on the graph",
-      "Merge and commit gating through incremental SHACL, ShEx, and SPARQL checks",
+      "Dry-run previews of OWL axioms and triple diffs",
+      "Why and Why-not derivation trees on the graph",
+      "Merge gates backed by SHACL, ShEx, and SPARQL checks",
     ],
-    guideHref: "/visualization/explore-and-query/#history-and-time-travel",
-    guideLabel: "Branches, diffs, and explanations",
+    links: [{ href: "/visualization/explore-and-query/#history-and-time-travel", label: "Branches, diffs, and explanations" }],
     shots: [
       {
         image: ontologyPreviewImg,
@@ -197,15 +200,13 @@ const workbenchTabs: readonly WorkbenchTab[] = [
   {
     label: "SHACL Shapes & Data Forms",
     summary:
-      "Author SHACL 1.2 node and property shapes visually with live sample checks, and generate validated data-entry forms that guard writes and commit directly to branches.",
+      "Build SHACL node and property shapes visually with live sample checks, and generate validated data-entry forms.",
     highlights: [
-      "Visual tree and form editor for SHACL Core and SHACL 1.2 constraints",
-      "Live sample validation and commit-pinned RDF patch previews",
-      "Schema-driven forms supporting nested blank nodes, lists, and alternatives",
-      "Inline client and server write guards with session branches on protected main",
+      "Visual tree editor for SHACL Core and 1.2 constraints",
+      "Live sample validation and commit-pinned patch previews",
+      "Schema-driven forms with inline write guards",
     ],
-    guideHref: "/visualization/ontology-workbench/#visual-shacl-shape-editor",
-    guideLabel: "Shapes and editing forms guide",
+    links: [{ href: "/visualization/ontology-workbench/#visual-shacl-shape-editor", label: "Shapes and editing forms guide" }],
     shots: [
       {
         image: shapeEditorImg,
@@ -219,6 +220,84 @@ const workbenchTabs: readonly WorkbenchTab[] = [
         alt: "A SHACL-generated editing form on a session branch highlighting an inline minimum-age validation error before saving",
         caption:
           "Shape-driven editing form checking constraints inline and saving commits to a session branch for review and merge.",
+      },
+    ],
+  },
+];
+
+const platformTabs: readonly ShowcaseTab[] = [
+  {
+    label: "Grounded AI & GraphRAG",
+    summary:
+      "Answer questions with checked SPARQL, commit-pinned citations, GraphRAG community summaries, and derivation proofs.",
+    highlights: [
+      "Scoped MCP profiles, cited agent memory, and Leiden GraphRAG reports",
+      "Why derivation trees and scratch-branch handoffs with SHACL write guards",
+    ],
+    links: [{ href: "/ai/", label: "AI and GraphRAG guide" }],
+    shots: [
+      {
+        image: askAnswerImg,
+        alt: "The Ask workspace answering a question about the payments team with a checked SPARQL query, commit-pinned rows, inline citations, and quoted agent memory sources",
+        caption:
+          "Grounded Ask runs a checked SPARQL query, cites commit-pinned rows, and links supporting agent memory entries.",
+      },
+      {
+        image: exploreWhyImg,
+        alt: "Resource explorer with the Why panel tracing an inferred Person type through subclass rules and highlighting premises on the graph",
+        caption:
+          "Why derivation trees trace inferred relations back to asserted premises highlighted directly on the graph.",
+      },
+    ],
+  },
+  {
+    label: "Visual Query, Search & Maps",
+    summary:
+      "Build SPARQL patterns visually, combine BM25 full-text and HNSW vector search, and plot GeoSPARQL geometries on a map.",
+    highlights: [
+      "Visual pattern canvas synced live with SPARQL, execution plans, and facets",
+      "BM25 full-text, HNSW vectors with rank fusion, and GeoSPARQL 1.1 maps",
+    ],
+    links: [
+      { href: "/search/", label: "Search and graph guide" },
+      { href: "/visualization/explore-and-query/", label: "Explore and maps guide" },
+    ],
+    shots: [
+      {
+        image: patternImg,
+        alt: "The Sparkles query workspace pairing a SPARQL SELECT query with its live visual pattern graph, phase timing bar, and result table",
+        caption:
+          "Live visual pattern builder paired with SPARQL syntax, query phase timings, and tabular results.",
+      },
+      {
+        image: mapImg,
+        alt: "A GeoSPARQL query rendering European cities, rail links, and regions from WKT geometries on an interactive map",
+        caption:
+          "GeoSPARQL queries project WKT points, lines, and polygons onto an interactive map beside the result list.",
+      },
+    ],
+  },
+  {
+    label: "Time Travel & Diffs",
+    summary:
+      "Scrub across retained commits with AS OF queries, inspect graph diffs, and merge isolated branches with conflict previews.",
+    highlights: [
+      "Immutable commit log with AS OF time travel and zero-copy branches",
+      "Graph diffs and time-slider comparisons highlighting added and removed edges",
+    ],
+    links: [{ href: "/storage/versioning/", label: "Versioning and branches guide" }],
+    shots: [
+      {
+        image: diffGraphImg,
+        alt: "A single-commit diff graph showing newly added nodes and edges in green alongside removed triples as dashed red ghosts",
+        caption:
+          "Single-commit diff graphs mark added triples in green and removed assertions as dashed red ghosts.",
+      },
+      {
+        image: timeSliderGraphImg,
+        alt: "The Explore graph with the time slider comparing commit 2 to commit 4, highlighting added and removed team membership edges",
+        caption:
+          "Time-slider comparison replays graph state across retained commits and highlights edge changes inline.",
       },
     ],
   },
@@ -471,22 +550,19 @@ const surfaces = [
 
       {/* ---- Ontology & Vocabulary Workbench ---- */}
       <section aria-labelledby="workbench-heading" class="border-b border-border bg-muted">
-        <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
-          <div class="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
+        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
+          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
             <div class="max-w-3xl">
               <p class="sp-eyebrow">Ontology &amp; vocabulary workbench</p>
               <h2 id="workbench-heading" class="sp-h2 mt-2">
-                Author ontologies, taxonomies, and shapes in one branched engine
+                Author ontologies, taxonomies, and shapes in the browser
               </h2>
-              <p class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground">
-                Sparkles pairs its native OWL 2 classifier, SHACL 1.2 and ShEx 2.2 write guards, and Git-style
-                branching with an embedded browser workbench at <code class="sp-inline-code">/ui/</code>. Ontology and
-                vocabulary teams run live classification, branched editing, entailment diffs, and schema-driven
-                curation directly against the store instead of stitching together desktop editors, offline reasoner
-                runs, and manual file merges.
+              <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
+                Browse, edit, and validate OWL 2 ontologies, SKOS vocabularies, and SHACL shapes with live
+                classification and explanations, without desktop installs or offline reasoner runs.
               </p>
             </div>
-            <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm lg:shrink-0">
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
               <a href={href("/getting-started/#browse-and-curate-an-ontology")} class="sp-link">
                 Curator quickstart →
               </a>
@@ -499,26 +575,13 @@ const surfaces = [
             </div>
           </div>
 
-          <div class="sp-workbench mt-8 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6">
+          <div class="sp-showcase mt-6 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6">
             <Tabs syncKey="sparkles-workbench">
               {workbenchTabs.map((tab, tabIndex) => (
                 <TabItem label={tab.label}>
-                  <div class="pt-2">
-                    <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-                      <p class="max-w-2xl text-sm leading-relaxed text-muted-foreground">{tab.summary}</p>
-                      <a href={href(tab.guideHref)} class="sp-link shrink-0 text-sm">
-                        {tab.guideLabel} →
-                      </a>
-                    </div>
-                    <ul class="mt-4 grid gap-x-6 gap-y-2 text-xs leading-relaxed text-foreground sm:grid-cols-2">
-                      {tab.highlights.map((item) => (
-                        <li class="flex items-start gap-2">
-                          <Icon name="ph:check-circle" class="mt-0.5 size-3.5 shrink-0 text-brand" />
-                          <span>{item}</span>
-                        </li>
-                      ))}
-                    </ul>
-                    <div class="mt-5 grid gap-4 md:grid-cols-2">
+                  <div class="pt-1">
+                    <p class="text-sm leading-relaxed text-muted-foreground">{tab.summary}</p>
+                    <div class="mt-3.5 grid gap-4 md:grid-cols-2">
                       {tab.shots.map((shot, shotIndex) => (
                         <figure class="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-muted/60">
                           <div class="relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-[#13151b]">
@@ -540,6 +603,91 @@ const surfaces = [
                         </figure>
                       ))}
                     </div>
+                    <div class="mt-4 flex flex-col gap-3 border-t border-border/70 pt-3.5 lg:flex-row lg:items-center lg:justify-between">
+                      <ul class="flex flex-wrap gap-x-5 gap-y-1.5 text-xs leading-relaxed text-foreground">
+                        {tab.highlights.map((item) => (
+                          <li class="flex items-start gap-1.5">
+                            <Icon name="ph:check-circle" class="mt-0.5 size-3.5 shrink-0 text-brand" />
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                      <div class="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
+                        {tab.links.map((link) => (
+                          <a href={href(link.href)} class="sp-link">
+                            {link.label} →
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </TabItem>
+              ))}
+            </Tabs>
+          </div>
+        </div>
+      </section>
+
+      {/* ---- AI, Graph & Time Travel ---- */}
+      <section aria-labelledby="platform-heading" class="border-b border-border">
+        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
+          <div class="max-w-3xl">
+            <p class="sp-eyebrow">AI, Graph &amp; Time Travel</p>
+            <h2 id="platform-heading" class="sp-h2 mt-2">
+              Query, search, and trace every change
+            </h2>
+            <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
+              Ground AI agents with checked SPARQL, GraphRAG summaries, and cited memory alongside visual query
+              building, hybrid search, and GeoSPARQL maps. Inspect any retained commit with point-in-time queries,
+              visual diffs, and zero-copy branches.
+            </p>
+          </div>
+
+          <div class="sp-showcase mt-6 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6">
+            <Tabs syncKey="sparkles-platform">
+              {platformTabs.map((tab) => (
+                <TabItem label={tab.label}>
+                  <div class="pt-1">
+                    <p class="text-sm leading-relaxed text-muted-foreground">{tab.summary}</p>
+                    <div class="mt-3.5 grid gap-4 md:grid-cols-2">
+                      {tab.shots.map((shot) => (
+                        <figure class="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-muted/60">
+                          <div class="relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-[#13151b]">
+                            <Image
+                              src={shot.image}
+                              alt={shot.alt}
+                              width={1200}
+                              quality={85}
+                              loading="lazy"
+                              class:list={[
+                                "block h-full w-full",
+                                shot.fit === "contain" ? "object-contain" : "object-cover object-top",
+                              ]}
+                            />
+                          </div>
+                          <figcaption class="px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                            {shot.caption}
+                          </figcaption>
+                        </figure>
+                      ))}
+                    </div>
+                    <div class="mt-4 flex flex-col gap-3 border-t border-border/70 pt-3.5 lg:flex-row lg:items-center lg:justify-between">
+                      <ul class="flex flex-wrap gap-x-5 gap-y-1.5 text-xs leading-relaxed text-foreground">
+                        {tab.highlights.map((item) => (
+                          <li class="flex items-start gap-1.5">
+                            <Icon name="ph:check-circle" class="mt-0.5 size-3.5 shrink-0 text-brand" />
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                      <div class="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
+                        {tab.links.map((link) => (
+                          <a href={href(link.href)} class="sp-link">
+                            {link.label} →
+                          </a>
+                        ))}
+                      </div>
+                    </div>
                   </div>
                 </TabItem>
               ))}
@@ -549,7 +697,7 @@ const surfaces = [
       </section>
 
       {/* ---- Benchmark strip ---- */}
-      <section aria-labelledby="results-heading" class="border-b border-border">
+      <section aria-labelledby="results-heading" class="border-b border-border bg-muted">
         <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
           <div class="flex flex-wrap items-end justify-between gap-4">
             <div>
@@ -634,7 +782,7 @@ const surfaces = [
       </section>
 
       {/* ---- Capability cards ---- */}
-      <section aria-labelledby="capabilities-heading" class="border-b border-border bg-muted">
+      <section aria-labelledby="capabilities-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
           <p class="sp-eyebrow">Capabilities</p>
           <h2 id="capabilities-heading" class="sp-h2 mt-2 max-w-2xl">Ontologies, AI agents, SPARQL, search and versioned graphs in one engine</h2>
@@ -659,7 +807,7 @@ const surfaces = [
       </section>
 
       {/* ---- Conformance + surfaces ---- */}
-      <section aria-labelledby="conformance-heading" class="border-b border-border">
+      <section aria-labelledby="conformance-heading" class="border-b border-border bg-muted">
         <div class="mx-auto grid max-w-6xl gap-12 px-4 py-16 sm:px-6 lg:grid-cols-2">
           <div>
             <p class="sp-eyebrow">Conformance</p>
@@ -706,7 +854,7 @@ const surfaces = [
       </section>
 
       {/* ---- Status + closing CTA ---- */}
-      <section class="bg-muted">
+      <section>
         <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
           <div class="flex flex-col gap-6 rounded-2xl border border-border bg-card p-8 sm:p-10 lg:flex-row lg:items-center lg:justify-between">
             <div class="max-w-2xl">
@@ -725,7 +873,7 @@ const surfaces = [
       </section>
     </main>
 
-    <footer class="border-t border-border">
+    <footer class="border-t border-border bg-muted">
       <div class="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-10 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:px-6">
         <div class="flex items-center gap-2">
           <Logo class="h-4 w-5 text-brand" />
@@ -829,15 +977,7 @@ const surfaces = [
   .sp-snippets :global([data-nb-tabs-content]) {
     min-width: 0;
   }
-  .sp-workbench :global([data-nb-tabs-content]) {
+  .sp-showcase :global([data-nb-tabs-content]) {
     min-width: 0;
-  }
-  .sp-inline-code {
-    border-radius: var(--nb-radius-sm);
-    background: var(--nb-code-tint);
-    padding: 0.1rem 0.35rem;
-    font-family: var(--nb-font-mono);
-    font-size: 0.8125rem;
-    color: var(--nb-foreground);
   }
 </style>
