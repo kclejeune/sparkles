@@ -143,7 +143,8 @@ type Pat = [u64; 3];
 /// derivation needs.
 type Hyp = (Vec<Pat>, u32);
 type Combo = (Vec<Pat>, u64, u32);
-type CandidateInstance = (usize, Vec<u64>, Vec<(String, Option<Triple>)>);
+type Blockers = Vec<(String, Option<Triple>)>;
+type CandidateInstance = (usize, Vec<u64>, Blockers);
 
 /// One completion of an instance: its missing atoms as patterns (holes local to it).
 struct Completion {
@@ -599,6 +600,48 @@ impl Unfold<'_> {
         Some(b)
     }
 
+    /// The blockers of rule `ri` when its head bindings `b` alone show that no instance
+    /// derives the fact, or `None` when the body must be walked. `canonicalValue` binds
+    /// its output to a literal alone, so a head that binds that output to an IRI or a
+    /// blank node is blocked whatever the body would match. With `report`, the blocking
+    /// call is listed with its missing input as a placeholder.
+    fn impossible_head(
+        &mut self,
+        ri: usize,
+        b: &[u64],
+        report: bool,
+    ) -> anyhow::Result<Option<Blockers>> {
+        let r = &self.session.rules()[ri];
+        let terms = self.session.terms();
+        let val = |s: Slot| match s {
+            Slot::Const(c) => Some(c),
+            Slot::Var(v) if b[v] != 0 => Some(b[v]),
+            _ => None,
+        };
+        let Some(j) = r.builtins.iter().position(|bi| {
+            bi.kind == BuiltinKind::CanonicalValue
+                && bi
+                    .args
+                    .get(1)
+                    .and_then(|&s| val(s))
+                    .is_some_and(|k| terms.kind(k) != crate::terms::Kind::Literal)
+        }) else {
+            return Ok(None);
+        };
+        let mut blocked = Vec::new();
+        if report {
+            let args: Vec<Option<u64>> = r.builtins[j].args.iter().map(|&s| val(s)).collect();
+            let name = self
+                .session
+                .infos()
+                .get(ri)
+                .and_then(|i| i.builtins.get(j))
+                .map_or("builtin", String::as_str);
+            blocked.push((blocker_call(terms, name, &args, &mut self.work)?, None));
+        }
+        Ok(Some(blocked))
+    }
+
     /// The completions of rule `ri` from the head bindings `b`, and the builtins that
     /// blocked complete instances.
     fn completions(
@@ -727,13 +770,14 @@ impl Unfold<'_> {
                 .map_or("builtin", String::as_str);
             let fail = match bi.kind {
                 // `canonicalValue` binds its output to a literal alone, so an instance
-                // whose output is an IRI is blocked whatever its missing input would be
+                // whose output is not a literal is blocked whatever its missing input
+                // would be ([`Self::impossible_head`] rules out the head's bindings)
                 BuiltinKind::CanonicalValue
                     if args
                         .get(1)
                         .copied()
                         .flatten()
-                        .is_some_and(|k| terms.kind(k) == crate::terms::Kind::Iri) =>
+                        .is_some_and(|k| terms.kind(k) != crate::terms::Kind::Literal) =>
                 {
                     Some(None)
                 }
@@ -941,6 +985,15 @@ impl Unfold<'_> {
                 let Some(b) = Self::unify(r, hi, &t, self.session.terms()) else {
                     continue;
                 };
+                // a head binding that no instance can give rules the rule out before its
+                // body is walked, whose matches could otherwise exhaust the search's caps
+                if let Some(blocked) = self.impossible_head(ri, &b, candidates.is_some())? {
+                    if let Some(c) = candidates.as_deref_mut() {
+                        c.push((ri, b, blocked));
+                    }
+                    continue;
+                }
+                let r = &self.rules()[ri];
                 if self.makes_terms(r) {
                     if let Some(c) = candidates.as_deref_mut() {
                         c.push((ri, b, Vec::new()));

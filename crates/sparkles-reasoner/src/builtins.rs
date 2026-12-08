@@ -373,18 +373,28 @@ fn is_dtype(t: &Terms, v: u64, dt: u64) -> bool {
 
 /// The id of the canonical literal of the data value of `v` (see
 /// [`crate::datavalue::canonical`]), `Ok(None)` when `v` is not a literal with a value or
-/// is its own canonical literal, or the error when a new term does not fit the run's
-/// memory.
+/// is its own canonical literal, or the error when the decoded literal, the scratch of its
+/// canonicalization or a new term does not fit the run's memory. The literal is decoded
+/// under the run's budget, and the canonicalization's scratch is admitted to it before
+/// any of it is allocated, so a large stored literal is refused within `max_memory`.
 pub(crate) fn canonical_id(t: &Terms, v: u64) -> Result<Option<u64>, BudgetFailure> {
     use sparkles_core::id::{Id, Tag};
     // inline integers, doubles and booleans are canonical by construction
     if matches!(Id(v).tag(), Tag::Int | Tag::Double | Tag::Bool) || t.kind(v) != Kind::Literal {
         return Ok(None);
     }
-    let Some(Term::Literal(l)) = t.term(v) else {
+    let budget = t.budget();
+    let (term, mut held) = match t.term_admitted(v, &budget) {
+        Ok(decoded) => decoded,
+        // a key that does not decode has no value; a refusal stops the run
+        Err(e) => return BudgetFailure::from_anyhow(&e).map_or(Ok(None), Err),
+    };
+    let Some(Term::Literal(l)) = term else {
         return Ok(None);
     };
-    match crate::datavalue::canonical(&l) {
+    held.try_grow(crate::datavalue::canonical_scratch(&l))?;
+    let canonical = crate::datavalue::canonical(&l);
+    match canonical {
         Some(c) if c != l => {
             let id = t.try_id_for(&Term::Literal(c))?;
             Ok((id != v).then_some(id))
@@ -535,8 +545,10 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
             return;
         }
         CanonicalValue => {
+            // a bound output matches the canonical term alone, not another term with the
+            // same SPARQL value, which the builtin's output never is
             if let Some(c) = charged!(ev, canonical_id(t, a(0))) {
-                ev.bind_and_continue(bi.args[1], c, k, b);
+                ev.bind_term_and_continue(bi.args[1], c, k, b);
             }
             return;
         }

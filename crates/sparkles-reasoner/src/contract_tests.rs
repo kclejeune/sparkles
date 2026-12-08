@@ -1330,3 +1330,49 @@ fn r6_p1_cloned_one_key_rule_program_and_live_guard_follow_on() {
     drop((follow, prog, held));
     assert_eq!(live_budget.used(), 0);
 }
+
+/// `canonicalValue` decodes its literal under the run's budget and admits the scratch of
+/// its canonicalization before allocating any of it, so a stored literal larger than the
+/// run's memory is refused without a copy of it, and decides its value under an ample
+/// budget (item 518).
+#[test]
+fn canonical_value_refuses_a_large_literal_before_decoding_it() {
+    let store = Store::in_memory(StoreOptions::default());
+    let size = 1 << 20;
+    let lit = oxrdf::Literal::new_typed_literal(
+        format!("1.{}", "0".repeat(size)),
+        oxrdf::vocab::xsd::DECIMAL,
+    );
+    let id = {
+        let mut txn = store.write();
+        let mut labels = std::collections::HashMap::new();
+        let q = Quad::new(
+            NamedNode::new_unchecked("http://ex.org/s"),
+            NamedNode::new_unchecked("http://ex.org/p"),
+            Term::Literal(lit),
+            GraphName::DefaultGraph,
+        );
+        let enc = txn.encode_quad(&q, &mut labels).unwrap();
+        txn.insert(enc).unwrap();
+        txn.commit().unwrap();
+        enc[2]
+    };
+    let snap = store.snapshot();
+    let terms = crate::terms::Terms::new(snap.clone());
+    terms.set_budget(&Budget::new(Some(size / 2))).unwrap();
+    let (refused, peak, largest) =
+        crate::alloc_probe::peak_and_largest_of(|| crate::builtins::canonical_id(&terms, id.0));
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        peak < size / 4 && largest < size / 4,
+        "the literal must be refused before it is decoded (peak={peak}, largest={largest})"
+    );
+    let terms = crate::terms::Terms::new(snap);
+    let c = crate::builtins::canonical_id(&terms, id.0)
+        .unwrap()
+        .expect("a canonical integer");
+    assert_eq!(
+        terms.term(c),
+        Some(Term::Literal(oxrdf::Literal::from(1i64)))
+    );
+}

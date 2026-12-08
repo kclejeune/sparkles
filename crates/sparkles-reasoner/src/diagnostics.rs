@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 const OWL_NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
 const OWL_THING: &str = "http://www.w3.org/2002/07/owl#Thing";
 const OWL_MEMBERS: &str = "http://www.w3.org/2002/07/owl#members";
+const OWL_MAX_QUALIFIED_CARDINALITY: &str = "http://www.w3.org/2002/07/owl#maxQualifiedCardinality";
 const OWL_TARGET_INDIVIDUAL: &str = "http://www.w3.org/2002/07/owl#targetIndividual";
 
 /// The note every report carries.
@@ -978,6 +979,8 @@ fn diagnose_impl(
             .map_or(limit, |max| limit.min(max.saturating_sub(findings.len())));
         let found = if check.id == LITERAL_NOT_IN_DATATYPE {
             run.paged_findings(limit)
+        } else if let Some(order) = literal_conflict_order(check.id) {
+            run.paged_conflicts(limit, order)
         } else {
             run.findings(limit)
         };
@@ -1396,6 +1399,26 @@ fn candidates_max() -> usize {
 /// a row, and the rows of one finding are adjacent.
 const CANDIDATE_ORDER: &str = "ORDER BY ?x ?p ?range STR(?lit) DATATYPE(?lit) LANG(?lit) ?via";
 
+/// The total order in which [`Run::paged_conflicts`] reads the candidate pairs of a check
+/// that compares literal values, or `None` for the other checks. Such a check's query
+/// finds pairs of distinct literal terms, and only the pairs whose data values differ are
+/// findings, so a limit on rows could fill with pairs of one value and hide a conflict.
+fn literal_conflict_order(check: &str) -> Option<&'static str> {
+    Some(match check {
+        "functional-literal-conflict" => {
+            "ORDER BY ?x ?p STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) LANG(?v2)"
+        }
+        "max-cardinality-literal-conflict" => {
+            "ORDER BY ?r ?x ?q ?p STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) \
+             LANG(?v2)"
+        }
+        "same-as-literal-conflict" => {
+            "ORDER BY ?x STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) LANG(?v2)"
+        }
+        _ => return None,
+    })
+}
+
 impl Run<'_> {
     fn check(&self) -> sparkles_core::Result<()> {
         check_control(self.deadline, self.cancel.map(Arc::as_ref))?;
@@ -1574,12 +1597,31 @@ impl Run<'_> {
             if self.ill_typed_into(limit, &mut out, &mut seen)? {
                 return Ok(true);
             }
-            if self.paged_into(limit, &mut out, &mut seen)? {
+            if self.paged_into(limit, &mut out, &mut seen, CANDIDATE_ORDER)? {
                 return Ok(true);
             }
             self.typings_into(limit, &mut out)
         })();
         match r {
+            Ok(truncated) => Ok((out, truncated)),
+            Err(Error::Timeout) if !out.is_empty() => Ok((out, true)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The findings of a check that compares literal values, at most `limit`, and whether
+    /// more may exist. The candidate pairs are read in pages in the total order `order`
+    /// ([`Run::paged_into`]) and judged one by one, so the limit counts findings and not
+    /// the pairs whose values are the same. A deadline after at least one finding returns
+    /// the findings found, truncated.
+    fn paged_conflicts(
+        &self,
+        limit: usize,
+        order: &str,
+    ) -> sparkles_core::Result<(Vec<Finding>, bool)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        match self.paged_into(limit, &mut out, &mut seen, order) {
             Ok(truncated) => Ok((out, truncated)),
             Err(Error::Timeout) if !out.is_empty() => Ok((out, true)),
             Err(e) => Err(e),
@@ -1750,6 +1792,7 @@ impl Run<'_> {
         limit: usize,
         out: &mut Vec<Finding>,
         seen: &mut HashSet<String>,
+        order: &str,
     ) -> sparkles_core::Result<bool> {
         let mut offset = 0usize;
         let mut page = (2 * limit + 2).clamp(PAGE_FIRST, PAGE_MAX);
@@ -1763,10 +1806,7 @@ impl Run<'_> {
                 }
                 pages += 1;
             }
-            let text = format!(
-                "{}\n{CANDIDATE_ORDER}\nLIMIT {page} OFFSET {offset}",
-                self.text
-            );
+            let text = format!("{}\n{order}\nLIMIT {page} OFFSET {offset}", self.text);
             let rows = self.select(&text, self.inferences, Vec::new())?;
             let full = rows.len() >= page;
             let n = rows.len();
@@ -2010,6 +2050,9 @@ impl Run<'_> {
                 };
                 if !different_values(&v1, &v2) {
                     return Ok(None);
+                }
+                if get("q").is_some_and(|q| is(&q, OWL_MAX_QUALIFIED_CARDINALITY)) {
+                    rule = "cls-maxqc4";
                 }
                 let v = sorted(v1, v2);
                 let msg = format!(

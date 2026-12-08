@@ -8,7 +8,8 @@
 # outside the datatype map or ill-typed for its datatype decides nothing, so the check can
 # only under-report. IRI values only entail owl:sameAs and are left to same-different.
 #
-# The checker appends a LIMIT.
+# The checker reads the candidates in pages in the order of its variables and stops at
+# the limit on findings, so pairs of equal values never hide a conflict.
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX owl: <http://www.w3.org/2002/07/owl#>
 

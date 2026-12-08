@@ -71,7 +71,7 @@ The program follows these conventions, which Sparkles' rule set shares.
   Sparkles states the canonical form of each literal value of a key, an inverse
   functional property or a literal `owl:hasValue`, which is dt-eq followed by eq-rep-o,
   and an input with such a value in another form gives those facts on Sparkles' side
-  only, which roadmap [item 1740](../../ROADMAP.md) covers.
+  only, which roadmap [item 1741](../../ROADMAP.md) covers.
 - A list is read only when it ends at `rdf:nil`, as the LIST expansion of the
   recommendation requires. The rules whose conclusion is false check consistency and derive no
   triple, so they are left out too.

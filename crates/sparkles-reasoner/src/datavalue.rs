@@ -30,10 +30,11 @@
 //! outside the XSD namespace, `rdf:XMLLiteral` and literals that are ill-typed for their
 //! own datatype have no value here, and no conclusion is drawn about them.
 
-use crate::diagnostics::{Exact, STRING_TYPES, XSD, has_timezone, string_in, well_typed_other};
-use oxrdf::vocab::xsd;
+use crate::diagnostics::{STRING_TYPES, XSD, decidable_range, in_value_space};
+use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{Literal, NamedNode};
 use sparkles_core::sparql::value::Value;
+use sparkles_owl::datatypes::{self, civil_from_days, date_time_parts, days_from_civil};
 
 const RDF_PLAIN_LITERAL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#PlainLiteral";
 
@@ -41,11 +42,16 @@ const RDF_PLAIN_LITERAL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#Plai
 /// OWL 2 datatype map that this module implements. Two literals have the same value
 /// exactly when their canonical literals are equal.
 ///
+/// A lexical form is read as it is, as RDF 1.1 Concepts reads XML Schema and as the OWL 2
+/// DL check does ([`sparkles_owl::datatypes::lexical`]), so a number with surrounding
+/// whitespace is ill-typed and has no value, and an `xsd:anyURI` value is its string,
+/// every character of it significant. A language tag must be a well-formed BCP 47 tag.
+///
 /// The canonical literal of a number of `owl:real` is an `xsd:integer` when the number is
 /// integral and an `xsd:decimal` otherwise, each in its XSD canonical lexical form. That of
 /// a string is the simple literal, with a lowercase language tag when it has one, that of
-/// an `xsd:dateTime` with a timezone is the same instant in UTC, and the others keep their
-/// datatype with a canonical lexical form.
+/// an `xsd:dateTime` with a timezone is the same instant in UTC with every digit of its
+/// fraction of a second, and the others keep their datatype with a canonical lexical form.
 pub fn canonical(lit: &Literal) -> Option<Literal> {
     let lex = lit.value();
     if let Some(lang) = lit.language() {
@@ -53,85 +59,123 @@ pub fn canonical(lit: &Literal) -> Option<Literal> {
         if lit.direction().is_some() {
             return None;
         }
-        return Some(Literal::new_language_tagged_literal_unchecked(
-            lex,
-            lang.to_ascii_lowercase(),
-        ));
+        return tagged(lex, lang);
     }
     let dt = lit.datatype();
     let dt = dt.as_str();
     if dt == RDF_PLAIN_LITERAL {
-        let (text, lang) = lex.rsplit_once('@')?;
-        if lang.is_empty() {
-            return Some(Literal::new_simple_literal(text));
-        }
-        if !string_in(lang, "language") {
+        if datatypes::lexical(dt, lex) != Some(true) {
             return None;
         }
-        return Some(Literal::new_language_tagged_literal_unchecked(
-            text,
-            lang.to_ascii_lowercase(),
-        ));
+        let (text, lang) = lex.rsplit_once('@')?;
+        return if lang.is_empty() {
+            Some(Literal::new_simple_literal(text))
+        } else {
+            tagged(text, lang)
+        };
     }
     let local = dt.strip_prefix(XSD)?;
+    if matches!(local, "dateTime" | "dateTimeStamp") {
+        // read here, since `datatypes::lexical` refuses fractions past eighteen digits
+        return date_time(lex, local == "dateTimeStamp");
+    }
+    if datatypes::lexical(dt, lex) != Some(true) {
+        return None;
+    }
     match local {
-        "decimal" => real(lex.trim(), false),
-        "double" => match Value::from_typed(lex.trim(), xsd::DOUBLE.as_str()) {
+        "decimal" => real(lex, false),
+        "double" => match Value::from_typed(lex, xsd::DOUBLE.as_str()) {
             Value::Double(d) => Some(Literal::new_typed_literal(d.to_string(), xsd::DOUBLE)),
             _ => None,
         },
-        "float" => match Value::from_typed(lex.trim(), xsd::FLOAT.as_str()) {
+        "float" => match Value::from_typed(lex, xsd::FLOAT.as_str()) {
             Value::Float(f) => Some(Literal::new_typed_literal(f.to_string(), xsd::FLOAT)),
             _ => None,
         },
-        l if STRING_TYPES.contains(&l) => {
-            string_in(lex, l).then(|| Literal::new_simple_literal(lex))
-        }
-        "boolean" => match lex.trim() {
-            "true" | "1" => Some(Literal::from(true)),
-            "false" | "0" => Some(Literal::from(false)),
-            _ => None,
-        },
-        "dateTime" | "dateTimeStamp" => {
-            let lex = lex.trim();
-            if well_typed_other(lex, local) != Some(true) {
-                return None;
-            }
-            let d: oxsdatatypes::DateTime = lex.parse().ok()?;
-            let d = if has_timezone(lex) {
-                d.adjust(Some(oxsdatatypes::TimezoneOffset::UTC))?
-            } else {
-                d
-            };
-            Some(Literal::new_typed_literal(d.to_string(), xsd::DATE_TIME))
-        }
-        "anyURI" => Some(Literal::new_typed_literal(
-            lex.split_whitespace().collect::<Vec<_>>().join(" "),
-            xsd::ANY_URI,
+        l if STRING_TYPES.contains(&l) => Some(Literal::new_simple_literal(lex)),
+        "boolean" => Some(Literal::from(matches!(lex, "true" | "1"))),
+        "anyURI" => Some(Literal::new_typed_literal(lex, xsd::ANY_URI)),
+        "hexBinary" => Some(Literal::new_typed_literal(
+            lex.to_ascii_uppercase(),
+            xsd::HEX_BINARY,
         )),
-        "hexBinary" => {
-            let lex = lex.trim();
-            (well_typed_other(lex, local) == Some(true))
-                .then(|| Literal::new_typed_literal(lex.to_ascii_uppercase(), xsd::HEX_BINARY))
-        }
         "base64Binary" => {
-            let lex: String = lex.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-            (well_typed_other(&lex, local) == Some(true))
-                .then(|| Literal::new_typed_literal(lex, xsd::BASE_64_BINARY))
+            // the grammar allows single spaces between characters, which carry no bits
+            let mut s = String::with_capacity(lex.len());
+            s.extend(lex.chars().filter(|c| *c != ' '));
+            Some(Literal::new_typed_literal(s, xsd::BASE_64_BINARY))
         }
-        l => {
-            let exact = Exact::parse(lex.trim(), true)?;
-            exact.in_integer_type(l).then_some(())?;
-            real(lex.trim(), true)
-        }
+        // the integer types, whose lexical check also bounds the value
+        _ => real(lex, true),
     }
+}
+
+/// An upper bound on the heap bytes that [`canonical`] holds at once for `lit`, beyond
+/// the literal itself: the scratch of the lexical check (three times the form for
+/// `xsd:base64Binary`), the canonical literal's lexical form and tag, and a constant for
+/// the fields of a date-time and the formatting of a number.
+pub fn canonical_scratch(lit: &Literal) -> usize {
+    let lang = lit.language().map_or(0, str::len);
+    lit.value()
+        .len()
+        .saturating_add(lang)
+        .saturating_mul(4)
+        .saturating_add(256)
+}
+
+/// The canonical literal of a string with a language tag: `None` unless the string is of
+/// XML characters and the tag is a well-formed BCP 47 language tag, which the checked
+/// constructor decides.
+fn tagged(text: &str, lang: &str) -> Option<Literal> {
+    if datatypes::lexical(rdf::LANG_STRING.as_str(), text) != Some(true) {
+        return None;
+    }
+    Literal::new_language_tagged_literal(text, lang.to_ascii_lowercase()).ok()
+}
+
+/// The canonical literal of an `xsd:dateTime` or, with `stamp`, `xsd:dateTimeStamp`
+/// lexical form: the same instant in UTC when the form has a timezone, and the same local
+/// time otherwise, with `24:00:00` as midnight of the next day and the fraction of a
+/// second without trailing zeros. The fraction keeps every other digit, so two forms are
+/// one value exactly when they name the same instant.
+fn date_time(lex: &str, stamp: bool) -> Option<Literal> {
+    let p = date_time_parts(lex).ok()?;
+    if stamp && p.offset.is_none() {
+        return None;
+    }
+    let (whole, frac) = p.seconds.split_once('.').unwrap_or((p.seconds, ""));
+    let frac = frac.trim_end_matches('0');
+    // the offset is whole minutes, so only the minutes and above move
+    let minutes = days_from_civil(p.year, i64::from(p.month), i64::from(p.day)) * 1440
+        + i128::from(p.hour) * 60
+        + i128::from(p.minute)
+        - i128::from(p.offset.unwrap_or(0));
+    let (y, m, d) = civil_from_days(minutes.div_euclid(1440));
+    let rest = minutes.rem_euclid(1440);
+    let year = if y < 0 {
+        format!("-{:04}", -y)
+    } else {
+        format!("{y:04}")
+    };
+    let dot = if frac.is_empty() { "" } else { "." };
+    let zone = if p.offset.is_some() { "Z" } else { "" };
+    Some(Literal::new_typed_literal(
+        format!(
+            "{year}-{m:02}-{d:02}T{:02}:{:02}:{whole}{dot}{frac}{zone}",
+            rest / 60,
+            rest % 60
+        ),
+        xsd::DATE_TIME,
+    ))
 }
 
 /// The canonical literal of a number of `owl:real` read exactly from a decimal (or, with
 /// `integer`, an integer) lexical form: an `xsd:integer` when it is integral and an
 /// `xsd:decimal` otherwise.
 fn real(lex: &str, integer: bool) -> Option<Literal> {
-    Exact::parse(lex, integer)?;
+    if integer && lex.contains('.') {
+        return None;
+    }
     let (neg, body) = match lex.as_bytes().first() {
         Some(b'-') => (true, &lex[1..]),
         Some(b'+') => (false, &lex[1..]),
@@ -162,21 +206,36 @@ pub fn same_value(a: &Literal, b: &Literal) -> Option<bool> {
 
 /// `dt-type2` for a literal and a datatype of the OWL 2 RL datatype map: whether the
 /// literal's value is in the value space of `datatype`, or `None` when this is not
-/// decided. Unlike the datatype check, which treats `xsd:double` and `xsd:float` as one
-/// family so that it never reports a value it cannot place, a value of one of them is
-/// never in the other.
+/// decided. Membership is read from the same value as [`canonical`], so an explicitly
+/// typed `rdf:PlainLiteral` is a string or a language-tagged string, and a literal that
+/// [`canonical`] finds ill-typed is in no value space. Unlike the datatype check, which
+/// treats `xsd:double` and `xsd:float` as one family so that it never reports a value it
+/// cannot place, a value of one of them is never in the other.
 pub fn has_type(lit: &Literal, datatype: &NamedNode) -> Option<bool> {
     let float = |d: &str| d == xsd::DOUBLE.as_str() || d == xsd::FLOAT.as_str();
     let own = lit.datatype();
-    if lit.language().is_none()
-        && float(own.as_str())
-        && float(datatype.as_str())
-        && own.as_str() != datatype.as_str()
-    {
+    let range = datatype.as_str();
+    if !decidable_range(range) || !decidable_range(own.as_str()) {
+        return None;
+    }
+    if lit.language().is_none() && float(own.as_str()) && float(range) && own.as_str() != range {
         // well-typed or not, the value is not one of the other floating-point type
         return Some(false);
     }
-    crate::diagnostics::in_value_space(lit, datatype.as_str())
+    let Some(value) = canonical(lit) else {
+        // an ill-typed literal denotes no value, which is in no value space
+        return Some(false);
+    };
+    if value.language().is_none() && value.datatype() == xsd::DATE_TIME {
+        // decided here, since the datatype check reads date-times with a parser that
+        // refuses fractions past eighteen digits
+        return Some(match range.strip_prefix(XSD) {
+            Some("dateTime") => true,
+            Some("dateTimeStamp") => value.value().ends_with('Z'),
+            _ => false,
+        });
+    }
+    in_value_space(&value, range)
 }
 
 #[cfg(test)]
@@ -204,7 +263,6 @@ mod tests {
             typed("01.000", "decimal"),
             typed("1", "int"),
             typed("1", "unsignedByte"),
-            typed(" 1 ", "long"),
         ] {
             assert_eq!(same(&one, &other), Some(true), "{other}");
             assert_eq!(canonical(&other), Some(one.clone()), "{other}");
@@ -416,5 +474,158 @@ mod tests {
             ),
             Some(true)
         );
+    }
+
+    #[test]
+    fn surrounding_whitespace_makes_numbers_ill_typed() {
+        for lit in [
+            typed(" 1 ", "long"),
+            typed(" 1", "int"),
+            typed("1 ", "integer"),
+            typed("1.0 ", "decimal"),
+            typed(" 1E0", "double"),
+            typed("1 ", "float"),
+            typed(" true", "boolean"),
+            typed("0A ", "hexBinary"),
+            typed(" 2000-01-01T00:00:00Z", "dateTime"),
+        ] {
+            assert_eq!(canonical(&lit), None, "{lit}");
+            assert_eq!(same(&lit, &lit), None, "{lit}");
+        }
+    }
+
+    #[test]
+    fn any_uris_keep_every_character() {
+        let nbsp = typed("urn:a\u{A0}b", "anyURI");
+        let space = typed("urn:a b", "anyURI");
+        assert_eq!(same(&nbsp, &space), Some(false));
+        assert_eq!(same(&space, &typed("urn:a  b", "anyURI")), Some(false));
+        assert_eq!(same(&space, &typed(" urn:a b", "anyURI")), Some(false));
+        assert_eq!(same(&space, &typed("urn:a b", "anyURI")), Some(true));
+        assert_eq!(canonical(&nbsp), Some(nbsp.clone()));
+    }
+
+    #[test]
+    fn base64_padding_carries_no_bits() {
+        assert_eq!(canonical(&typed("AR==", "base64Binary")), None);
+        assert_eq!(canonical(&typed("AB=", "base64Binary")), None);
+        assert_eq!(
+            canonical(&typed("AQ==", "base64Binary")),
+            Some(typed("AQ==", "base64Binary"))
+        );
+        assert_eq!(
+            same(
+                &typed("AR==", "base64Binary"),
+                &typed("AQ==", "base64Binary")
+            ),
+            None
+        );
+        // single spaces between characters only
+        assert_eq!(
+            canonical(&typed("A Q==", "base64Binary")),
+            Some(typed("AQ==", "base64Binary"))
+        );
+        assert_eq!(canonical(&typed("A  Q==", "base64Binary")), None);
+        assert_eq!(canonical(&typed(" AQ==", "base64Binary")), None);
+    }
+
+    #[test]
+    fn date_times_keep_every_digit_of_their_fractions() {
+        let z = typed("2000-01-01T00:00:00.0000000000000000001Z", "dateTime");
+        let plus = typed("2000-01-01T01:00:00.0000000000000000001+01:00", "dateTime");
+        assert_eq!(same(&z, &plus), Some(true));
+        assert_eq!(canonical(&plus), Some(z.clone()));
+        assert_eq!(
+            same(
+                &z,
+                &typed("2000-01-01T00:00:00.00000000000000000010Z", "dateTimeStamp")
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            same(
+                &z,
+                &typed("2000-01-01T00:00:00.0000000000000000002Z", "dateTime")
+            ),
+            Some(false)
+        );
+        // the offset moves the date, and 24:00:00 is midnight of the next day
+        assert_eq!(
+            canonical(&typed("2000-03-01T00:30:00+01:00", "dateTime")),
+            Some(typed("2000-02-29T23:30:00Z", "dateTime"))
+        );
+        assert_eq!(
+            same(
+                &typed("1999-12-31T24:00:00Z", "dateTime"),
+                &typed("2000-01-01T00:00:00Z", "dateTime")
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            canonical(&typed("-0001-01-01T00:00:00-01:00", "dateTime")),
+            Some(typed("-0001-01-01T01:00:00Z", "dateTime"))
+        );
+        assert_eq!(
+            canonical(&typed("0000-01-01T00:00:00+00:01", "dateTime")),
+            Some(typed("-0001-12-31T23:59:00Z", "dateTime"))
+        );
+        assert_eq!(canonical(&typed("2000-02-30T00:00:00Z", "dateTime")), None);
+    }
+
+    #[test]
+    fn plain_literal_tags_are_well_formed_language_tags() {
+        let pl =
+            |s: &str| Literal::new_typed_literal(s, NamedNode::new_unchecked(RDF_PLAIN_LITERAL));
+        assert_eq!(canonical(&pl("abc@en-a")), None);
+        assert_eq!(
+            canonical(&pl("abc@en-a-bbb")).map(|l| l.language().map(str::to_string)),
+            Some(Some("en-a-bbb".into()))
+        );
+        assert_eq!(canonical(&pl("abc")), None);
+        assert_eq!(
+            canonical(&Literal::new_language_tagged_literal_unchecked(
+                "abc", "en-a"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn plain_literal_membership_reads_the_value() {
+        let dt = |l: &str| NamedNode::new_unchecked(format!("{XSD}{l}"));
+        let pl =
+            |s: &str| Literal::new_typed_literal(s, NamedNode::new_unchecked(RDF_PLAIN_LITERAL));
+        let plain = NamedNode::new_unchecked(RDF_PLAIN_LITERAL);
+        let lang = rdf::LANG_STRING.into_owned();
+        let untagged = pl("abc@");
+        let tagged = pl("abc@en");
+        assert_eq!(has_type(&untagged, &dt("token")), Some(true));
+        assert_eq!(has_type(&untagged, &dt("string")), Some(true));
+        assert_eq!(has_type(&untagged, &plain), Some(true));
+        assert_eq!(has_type(&untagged, &lang), Some(false));
+        assert_eq!(has_type(&pl(" abc@"), &dt("token")), Some(false));
+        assert_eq!(has_type(&tagged, &lang), Some(true));
+        assert_eq!(has_type(&tagged, &plain), Some(true));
+        assert_eq!(has_type(&tagged, &dt("string")), Some(false));
+        assert_eq!(has_type(&tagged, &dt("token")), Some(false));
+        assert_eq!(has_type(&pl("abc@en-a"), &plain), Some(false));
+        // membership and equality read one value
+        assert_eq!(has_type(&typed(" 1 ", "int"), &dt("int")), Some(false));
+        assert_eq!(
+            has_type(
+                &typed("2000-01-01T00:00:00.0000000000000000001Z", "dateTime"),
+                &dt("dateTimeStamp")
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            has_type(
+                &typed("2000-01-01T00:00:00.0000000000000000001", "dateTime"),
+                &dt("dateTimeStamp")
+            ),
+            Some(false)
+        );
+        assert_eq!(has_type(&typed("1", "integer"), &dt("date")), None);
+        assert_eq!(has_type(&typed("x", "date"), &dt("string")), None);
     }
 }

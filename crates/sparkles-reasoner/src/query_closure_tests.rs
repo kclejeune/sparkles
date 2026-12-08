@@ -598,6 +598,70 @@ fn literal_values_join_under_demand() {
     );
 }
 
+/// A demand that binds the output of `canonicalValue` matches the canonical term alone,
+/// as a materialization does (item 518): a key value, an inverse functional value or an
+/// `owl:hasValue` value asked for as a term of another value space, or as a form of the
+/// value that is not its canonical literal, is no output of the builtin, although SPARQL
+/// compares it equal to the canonical literal.
+#[test]
+fn bound_canonical_values_match_terms_not_sparql_values() {
+    let ttl = r#"ex:K owl:hasKey ( ex:id ) .
+        ex:a a ex:K ; ex:id "01"^^xsd:int .
+        ex:ssn a owl:InverseFunctionalProperty . ex:d ex:ssn "007"^^xsd:int .
+        ex:R owl:hasValue "1.0"^^xsd:decimal ; owl:onProperty ex:v . ex:u ex:v "+1"^^xsd:long ."#;
+    let xsd = |lex: &str, l: &str| format!("\"{lex}\"^^http://www.w3.org/2001/XMLSchema#{l}");
+    let demands = [
+        demand("ex:a", "ex:id", &xsd("1", "double")),
+        demand("ex:a", "ex:id", &xsd("1.0", "decimal")),
+        demand("ex:a", "ex:id", &xsd("1", "integer")),
+        demand("ex:d", "ex:ssn", &xsd("7", "float")),
+        demand("ex:u", "ex:v", &xsd("1", "double")),
+        demand("ex:R", "owl:hasValue", &xsd("1", "double")),
+        demand("ex:R", "owl:hasValue", &xsd("1", "integer")),
+    ];
+    let (_, with) = compare(ttl, &Profile::OwlRl, &demands);
+    let (facts, _, _) = returned(&with);
+    let (ts, _) = crate::infer(
+        store(ttl).snapshot(),
+        &Profile::OwlRl,
+        &ReasonOptions::default(),
+    )
+    .unwrap();
+    let ok = |x: &DemandTerm, v: &str| match x {
+        DemandTerm::Const(c) => c.to_string() == v,
+        _ => true,
+    };
+    for d in &demands {
+        let want = materialized(&ts, d);
+        let got: BTreeSet<String> = facts
+            .iter()
+            .filter(|f| {
+                let mut it = f.splitn(3, ' ');
+                let (s, p, o) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+                ok(&d.s, s) && ok(&d.p, p) && ok(&d.o, o)
+            })
+            .cloned()
+            .collect();
+        assert_eq!(got, want, "{d:?}");
+    }
+    // the canonical value is derived, and no other term of its SPARQL value
+    let int = |lex: &str| format!("\"{lex}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    assert!(
+        facts.contains(&format!(
+            "<http://ex.org/a> <http://ex.org/id> {}",
+            int("1")
+        )),
+        "{facts:#?}"
+    );
+    assert!(
+        !facts.iter().any(
+            |f| f.contains("\"^^<http://www.w3.org/2001/XMLSchema#double>")
+                || f.contains("\"^^<http://www.w3.org/2001/XMLSchema#float>")
+        ),
+        "{facts:#?}"
+    );
+}
+
 /// A session derives demands one after the other, so that later runs start from facts
 /// closed for the earlier ones: a bound key first and the free key later, and new values
 /// asked for under a key the session already holds.

@@ -699,8 +699,13 @@ first step from running on one thread.
 ### Literal value equality
 
 Roadmap item 518 decides `dt-type2`, `dt-eq` and `dt-diff` from the data values of
-literals where a rule or a check reads them, so that no fact is stated for every literal
-or every pair of literals. `crates/sparkles-reasoner/src/datavalue.rs` maps a literal to
+literals where the rules for keys, inverse functional properties and `owl:hasValue`,
+`isDType` and the three literal checks below read them, so that no fact is stated for
+every literal or every pair of literals. The other checks that meet literal values still
+compare RDF terms. `negative-property-assertion` matches an `owl:targetValue` as the same
+term, and `same-different` and `all-different` join `owl:sameAs` classes by term, so a
+denied value or a class that holds another form of the same value gives no finding.
+Roadmap item 1742 follows these checks. `crates/sparkles-reasoner/src/datavalue.rs` maps a literal to
 the canonical literal of its value under the OWL 2 datatype map, so that two literals
 have the same value exactly when their canonical literals are one term. A number of
 `owl:real` maps to an `xsd:integer` when it is integral and to an `xsd:decimal`
@@ -712,11 +717,24 @@ canonical lexical form. The value spaces of `owl:real`, `xsd:double` and `xsd:fl
 pairwise disjoint, so `1` and `"1.0E0"^^xsd:double` are different values, and
 floating-point values compare by identity, so `-0` and `0` differ and `NaN` equals
 itself. Literals outside the map, `rdf:XMLLiteral` and ill-typed literals have no value,
-and no conclusion is drawn from them.
+and no conclusion is drawn from them. A lexical form is read as it is, with the lexical
+spaces of `sparkles_owl::datatypes::lexical` that the OWL 2 DL check applies, so a number
+with surrounding whitespace or an `xsd:base64Binary` form whose padding drops nonzero bits
+is ill-typed. An `xsd:anyURI` value is its string with every character, so a nonbreaking
+space differs from a space. A language tag, of a language-tagged literal or of an
+explicitly typed `rdf:PlainLiteral`, must be a well-formed BCP 47 tag, and `en-a` is not
+one. Date-times are read with the exact parser of `sparkles_owl::datatypes`, so a
+fraction of a second keeps every digit past the eighteen that `oxsdatatypes` holds.
 
 The `canonicalValue(?l, ?c)` builtin binds `?c` to the canonical literal of `?l`'s value
 when that is another term, reading the term from the dictionary. Inline integers,
-doubles and booleans are canonical by construction and cost one tag test. Four rules of
+doubles and booleans are canonical by construction and cost one tag test. The builtin
+decodes the literal under the run's memory budget and admits the scratch of its
+canonicalization, at most four times the lexical form, before allocating it, so a large
+stored literal is refused within `max_memory`. A bound `?c`, such as one that a demand's
+magic fact binds, matches the canonical term alone and not another term that SPARQL
+compares equal to it, so a demand for `"1"^^xsd:double` derives nothing from
+`"01"^^xsd:int`, as a materialization does. Four rules of
 `rules/owl-rl.rules` apply `dt-eq` followed by `eq-rep-o` to the literal values that
 keys, inverse functional properties and `owl:hasValue` compare. `dt-eq-key` and
 `dt-eq-ifp` state each literal value of a key property or an inverse functional property
@@ -728,8 +746,10 @@ copies are facts that OWL 2 RL entails. The rules read only the facts of those
 properties, so a program whose ontology has no key, no inverse functional property and
 no literal `owl:hasValue` evaluates nothing more, and a literal without a value or
 already in canonical form adds no fact. The heads of these rules have a variable
-predicate, so a why-not answer would unify them with any missing triple. It passes over
-an instance whose `canonicalValue` output is an IRI, which no literal value gives.
+predicate, so a why-not answer would unify them with any missing triple. It rules out
+such a rule as soon as its head binds the `canonicalValue` output to an IRI or a blank
+node, which no literal value gives, before it walks the rule's body, so the literal
+values of the property do not exhaust the search's limit on matches.
 
 `isDType` reads `dt-type2` from the value, so `"2000-01-01T00:00:00Z"^^xsd:dateTime`
 belongs to `xsd:dateTimeStamp` and `"1"^^xsd:float` does not belong to `xsd:double`.
@@ -740,7 +760,13 @@ such values for an instance of `owl:maxCardinality 1` or of `owl:maxQualifiedCar
 on `owl:Thing` (`cls-maxc2` and `cls-maxqc4`), and `same-as-literal-conflict` reports a
 term that is `owl:sameAs` two literals with different values. Each check's query finds
 the pairs of distinct literal terms and the checker keeps the pairs whose values the map
-decides are different, so two forms of one value give no finding.
+decides are different, so two forms of one value give no finding. The checker reads the
+candidate pairs in pages in a total order of the query's variables, as it reads the
+candidates of `literal-not-in-datatype`, and stops at the limit on findings, so pairs of
+one value never fill the limit and hide a conflict. `same-as-literal-conflict` reaches
+both literals through `owl:sameAs` in either direction, so it reports every term of a
+class with two values, and `max-cardinality-literal-conflict` reports `cls-maxqc4` for
+the qualified restriction and `cls-maxc2` for the other.
 `tests/integration/owl_rl_literal_values.rs` checks keys, inverse functional
 properties, `owl:hasValue`, literal types and the three checks across numbers, strings,
 language tags, date-times and binary values, and `src/query_closure_tests.rs` checks that

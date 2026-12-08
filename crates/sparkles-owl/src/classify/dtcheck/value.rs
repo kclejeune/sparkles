@@ -153,100 +153,22 @@ fn special(lex: &str) -> Option<f64> {
     })
 }
 
-/// The days from 1970-01-01 to a date of the proleptic Gregorian calendar, with
-/// astronomical year numbering, so that year 0 is 1 BCE as in XML Schema 1.1.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i128 {
-    let y = i128::from(if m <= 2 { y - 1 } else { y });
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i128::from(m);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i128::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-fn two(s: &str) -> Option<i64> {
-    (s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
-}
-
-fn days_in_month(y: i64, m: i64) -> i64 {
-    match m {
-        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
 /// The value of an `xsd:dateTime` lexical form of XML Schema 1.1 §3.3.7,
 /// `-?yyyy-mm-ddThh:mm:ss(.s+)?(Z|(+|-)hh:mm)?`, with years of any length and seconds
 /// of any precision, or why it has none.
 pub fn date_time(lex: &str) -> Result<DVal, Unsupported> {
-    let bad = Unsupported::IllTyped;
-    // every form is ASCII, which also keeps the slices below on character boundaries
-    if !lex.is_ascii() {
-        return Err(bad);
-    }
-    let (neg, s) = match lex.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, lex),
-    };
-    let (date, rest) = s.split_once('T').ok_or(bad.clone())?;
-    let mut dp = date.splitn(3, '-');
-    let ys = dp.next().ok_or(bad.clone())?;
-    let month = dp.next().and_then(two).ok_or(bad.clone())?;
-    let day = dp.next().and_then(two).ok_or(bad.clone())?;
-    if ys.len() < 4
-        || !ys.bytes().all(|b| b.is_ascii_digit())
-        || (ys.len() > 4 && ys.starts_with('0'))
-    {
-        return Err(bad);
-    }
-    if ys.len() > 15 {
-        return Err(Unsupported::Large);
-    }
-    let year: i64 = ys.parse().map_err(|_| Unsupported::Large)?;
-    let year = if neg { -year } else { year };
-    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
-        return Err(bad);
-    }
-    let (time, offset) = if let Some(t) = rest.strip_suffix('Z') {
-        (t, Some(0i16))
-    } else if rest.len() > 6 && matches!(rest.as_bytes()[rest.len() - 6], b'+' | b'-') {
-        let (t, o) = rest.split_at(rest.len() - 6);
-        let sign = if o.starts_with('-') { -1 } else { 1 };
-        let h = two(&o[1..3]).ok_or(bad.clone())?;
-        let m = two(&o[4..6]).ok_or(bad.clone())?;
-        if &o[3..4] != ":" || m > 59 || h > 14 || (h == 14 && m != 0) {
-            return Err(bad);
-        }
-        (t, Some(sign * (h * 60 + m) as i16))
-    } else {
-        (rest, None)
-    };
-    let tp: Vec<&str> = time.splitn(3, ':').collect();
-    let [hs, ms, ss] = tp[..] else {
-        return Err(bad);
-    };
-    let h = two(hs).ok_or(bad.clone())?;
-    let mi = two(ms).ok_or(bad.clone())?;
-    let (whole, frac) = ss.split_once('.').unwrap_or((ss, ""));
-    let sec_whole = two(whole).ok_or(bad.clone())?;
-    if ss.contains('.') && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit())) {
-        return Err(bad);
-    }
-    let zero_frac = frac.bytes().all(|b| b == b'0');
-    if mi > 59 || sec_whole > 59 || h > 24 || (h == 24 && (mi != 0 || sec_whole != 0 || !zero_frac))
-    {
-        return Err(bad);
-    }
-    let sec = decimal(ss);
-    let base = days_from_civil(year, month, day) * 86400 + i128::from(h * 3600 + mi * 60);
+    let p = datatypes::date_time_parts(lex).map_err(|e| match e {
+        datatypes::DateTimeError::IllTyped => Unsupported::IllTyped,
+        datatypes::DateTimeError::Large => Unsupported::Large,
+    })?;
+    let sec = decimal(p.seconds);
+    let base = datatypes::days_from_civil(p.year, i64::from(p.month), i64::from(p.day)) * 86400
+        + i128::from(i64::from(p.hour) * 3600 + i64::from(p.minute) * 60);
     let mut at = Rat::int(base).add(&sec);
-    if let Some(o) = offset {
+    if let Some(o) = p.offset {
         at = at.plus(-i64::from(o) * 60);
     }
-    Ok(DVal::Time(at, offset))
+    Ok(DVal::Time(at, p.offset))
 }
 
 fn hex(lex: &str) -> Vec<u8> {
