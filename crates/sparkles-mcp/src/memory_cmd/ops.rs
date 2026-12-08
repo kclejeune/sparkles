@@ -1849,8 +1849,9 @@ fn status_files(
         if candidates.is_empty() {
             // A project scan follows individual user imports, but never lists the whole user
             // area, and lists only the Codex instruction files from the root down to the
-            // working directory.
-            let in_area = scan.lists(&graph);
+            // working directory, which a source's unredacted stored path can name
+            // even when the redaction policy moved its graph.
+            let in_area = scan.lists_source(&graph, stored_path, None);
             if !in_area && group.is_empty() && !scan.refused_instruction_graphs.contains(&graph) {
                 continue;
             }

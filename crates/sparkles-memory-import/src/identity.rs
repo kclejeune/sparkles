@@ -203,4 +203,52 @@ mod tests {
         };
         assert_eq!(id, FileIdentity::of_path(&p));
     }
+
+    /// The clock is asked before the file's first metadata sample: a clock that
+    /// rewrites the file when asked shows the new bytes and the new metadata in both
+    /// samples. A read that asked the clock after sampling the metadata or the bytes
+    /// would see the old length or bytes, and record no identity or the wrong bytes.
+    #[test]
+    fn the_clock_is_asked_before_the_first_sample() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.md");
+        std::fs::write(&p, "alpha").unwrap();
+        let start = SystemTime::now();
+        let calls = Cell::new(0);
+        let rewrite = |when: SystemTime| {
+            let calls = &calls;
+            let p = &p;
+            move || {
+                calls.set(calls.get() + 1);
+                std::fs::write(p, "bravo, longer").unwrap();
+                when
+            }
+        };
+        // a clock past the window: the rewritten file is settled and its identity kept
+        let Stable::Read(_, bytes, id) =
+            read_stable_at(&p, 100, rewrite(start + Duration::from_secs(3600)))
+        else {
+            panic!("read");
+        };
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            bytes, b"bravo, longer",
+            "the bytes are read after the clock"
+        );
+        if cfg!(unix) {
+            let now = FileIdentity::of_path(&p).unwrap();
+            assert_eq!(now.len, 13);
+            assert_eq!(id, Some(now), "the metadata is sampled after the clock");
+        } else {
+            assert!(id.is_none());
+        }
+        // a clock from before the rewrite: the rewrite falls within the window
+        std::fs::write(&p, "alpha").unwrap();
+        let Stable::Read(_, bytes, id) = read_stable_at(&p, 100, rewrite(start)) else {
+            panic!("read");
+        };
+        assert_eq!(calls.get(), 2);
+        assert_eq!(bytes, b"bravo, longer");
+        assert!(id.is_none(), "the rewrite is within the window");
+    }
 }

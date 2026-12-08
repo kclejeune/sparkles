@@ -986,6 +986,28 @@ fn the_membership_estimate_counts_the_map_buckets() {
         let b = map_buckets(c);
         assert!(b.is_power_of_two() && b * 7 / 8 >= c, "{c} -> {b}");
     }
+    // A full table of `b` buckets reports `b * 7 / 8`, and that capacity maps back to
+    // exactly `b` buckets, while one entry more needs the next table.
+    for (c, b) in [
+        (3usize, 4usize),
+        (7, 8),
+        (14, 16),
+        (15, 32),
+        (28, 32),
+        (29, 64),
+        (917_504, 1 << 20),
+        (917_505, 1 << 21),
+    ] {
+        assert_eq!(map_buckets(c), b, "capacity {c}");
+    }
+    // The map's reported capacity maps back to the buckets it holds.
+    for n in [1usize, 4, 8, 14, 15, 100, 5000] {
+        let mut map: HashMap<u64, u64> = HashMap::new();
+        map.reserve(n);
+        let c = map.capacity();
+        let b = map_buckets(c);
+        assert!(b * 7 / 8 >= c && (b / 2) * 7 / 8 < c, "{n}: {c} -> {b}");
+    }
     let st = state();
     let m = MembershipIndex::new(&st);
     let slot = std::mem::size_of::<(Arc<str>, Vec<usize>)>() + 1;

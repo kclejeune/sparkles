@@ -26,7 +26,8 @@
 //! `needsExtraction` rule leaves out. The diff reads back only the import's structural
 //! predicates, so facts an agent extracted are left to the re-anchoring.
 //!
-//! The local cache lets a sync skip the server when nothing changed. A file counts as
+//! The local cache lets a sync skip listing and reconciling the server's sources when
+//! nothing changed. A file counts as
 //! unchanged without a read only when its change-sensitive identity
 //! ([`sparkles_memory_import::FileIdentity`]) matches the one recorded from the stable
 //! read that gave its digest, and when the entry was recorded under the current
@@ -117,7 +118,9 @@ pub struct Cache {
     version: u64,
     #[serde(default)]
     pub files: BTreeMap<String, CacheEntry>,
-    /// Only a complete server reconciliation can certify absence in an area.
+    /// Only a complete server reconciliation can certify absence: the areas a sync
+    /// listed in full and reconciled, and the graphs it listed and reconciled in an area
+    /// it listed in part ([`Scan::reconciled_keys`]).
     #[serde(default)]
     reconciled_areas: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,16 +276,20 @@ impl Cache {
         .then_some(e)
     }
 
-    /// Version 2 added file identities and the policy fingerprint. A version 1 cache
-    /// loads without either, so its files are read again and its areas reconciled again.
+    /// Version 2 added file identities and the policy fingerprint. Version 3 leaves the
+    /// fingerprint out under a policy with known values and reconciles the Codex
+    /// instruction files graph by graph. An older cache loads without trusting any
+    /// shortcut it recorded: its reconciliations are dropped and its entries vouch for
+    /// no file, so its files are read again and its areas reconciled again. A newer
+    /// version is refused.
     pub fn load(path: &Path) -> Result<Cache, CmdError> {
-        const VERSION: u64 = 2;
+        const VERSION: u64 = 3;
         let value = std::fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or(Value::Null);
         if let Some(version) = value.get("version")
-            && !matches!(version.as_u64(), Some(1 | VERSION))
+            && !matches!(version.as_u64(), Some(1..=VERSION))
         {
             return Err(CmdError::error(
                 "unsupported-cache-version",
@@ -294,6 +301,12 @@ impl Cache {
         }
         // Legacy caches have no version or evidence of a complete listing.
         let mut cache: Cache = serde_json::from_value(value).unwrap_or_default();
+        if cache.version < VERSION {
+            cache.reconciled_areas.clear();
+            for e in cache.files.values_mut() {
+                e.policy = None;
+            }
+        }
         cache.version = VERSION;
         Ok(cache)
     }
@@ -759,21 +772,34 @@ fn incomplete(scan: &Scan, area: &str) -> bool {
         .any(|a| a.starts_with(area) || area.starts_with(a))
 }
 
-/// The sources that lost their file: in a place the scan listed ([`Scan::lists`]), not
-/// in an incomplete area, and absent from the scan. A transcript stays when the harness
+/// The sources that lost their file: in a place the scan listed ([`Scan::lists_source`],
+/// by graph, by the stored path or by the file `cache` recorded for the graph), not in
+/// an incomplete area, and absent from the scan. A transcript stays when the harness
 /// deletes its file.
 fn gone_sources(
     scan: &Scan,
     listed: &BTreeMap<String, Listed>,
     instructions_only: bool,
+    cache: &Cache,
 ) -> BTreeSet<String> {
     let scanned: HashSet<&str> = scan.files.iter().map(|f| f.graph.as_str()).collect();
+    let mut cached: HashMap<&str, Vec<&Path>> = HashMap::new();
+    for (p, e) in &cache.files {
+        cached
+            .entry(e.graph.as_str())
+            .or_default()
+            .push(Path::new(p));
+    }
     let mut gone = BTreeSet::new();
     for (g, l) in listed {
         if l.deleted || scanned.contains(g.as_str()) || g.contains("/sessions/") {
             continue;
         }
-        if !scan.lists(g) || (instructions_only && !g.contains("/instructions/")) {
+        let in_place = scan.lists_source(g, l.file_path.as_deref(), None)
+            || cached
+                .get(g.as_str())
+                .is_some_and(|files| files.iter().any(|f| scan.lists_source(g, None, Some(f))));
+        if !in_place || (instructions_only && !g.contains("/instructions/")) {
             continue;
         }
         // A refusal or an unreadable directory can obscure a source's old key, leave
@@ -800,7 +826,7 @@ pub fn sync(
         .as_ref()
         .map(|p| sparkles_memory_import::project::absolute(p));
     let gone = if only.is_none() {
-        gone_sources(scan, &listed, opts.instructions_only)
+        gone_sources(scan, &listed, opts.instructions_only, cache)
     } else {
         BTreeSet::new()
     };
@@ -1082,11 +1108,11 @@ pub fn sync(
                     .any(|a| a.starts_with(area) || area.starts_with(a))
             });
         } else if only.is_none() {
+            // a scan that listed an area in part reconciles only the graphs it listed
             cache.reconciled_areas.extend(
-                scan.areas
-                    .iter()
-                    .filter(|area| !incomplete(scan, area))
-                    .cloned(),
+                scan.reconciled_keys()
+                    .filter(|key| !incomplete(scan, key))
+                    .map(str::to_owned),
             );
         }
         cache.last_sync = Some(now_rfc3339());
@@ -1176,22 +1202,28 @@ pub fn unchanged_by_probe(probe: &Scan, cache: &Cache) -> bool {
         })
 }
 
-/// The checks of a scan's listing: its areas were reconciled before under the current
-/// redaction policy, none is incomplete, and the scan found every file the cache
-/// recorded in the places it listed ([`Scan::lists`]). A recorded file that is gone, or that discovery no longer
+/// The checks of a scan's listing: what it listed was reconciled before under the
+/// current redaction policy ([`Scan::reconciled_keys`]), none is incomplete, and the
+/// scan found every file the cache recorded in the places it listed
+/// ([`Scan::lists_source`]). A scan that reaches a Codex instruction file no earlier
+/// reconciliation listed needs the server, even when a scan from another directory
+/// reconciled the same area. A recorded file that is gone, or that discovery no longer
 /// lists, such as one replaced by a symbolic link, needs a sync. Transcripts are left
 /// out, as a sync keeps a transcript whose file is gone.
 fn listing_unchanged(scan: &Scan, cache: &Cache) -> bool {
     let found: HashSet<&Path> = scan.files.iter().map(|f| f.path.as_path()).collect();
     scan.incomplete_areas.is_empty()
-        && scan.areas.iter().all(|a| {
+        && scan.reconciled_keys().all(|k| {
             cache
                 .reconciled_areas
                 .iter()
-                .any(|known| a.starts_with(known))
+                .any(|known| k.starts_with(known.as_str()))
         })
         && cache.files.iter().all(|(p, e)| {
-            e.graph.contains("/sessions/") || !scan.lists(&e.graph) || found.contains(Path::new(p))
+            let p = Path::new(p);
+            e.graph.contains("/sessions/")
+                || !scan.lists_source(&e.graph, None, Some(p))
+                || found.contains(p)
         })
 }
 
@@ -1276,14 +1308,28 @@ mod tests {
         assert_eq!(cache.last_sync.as_deref(), Some("previous sync"));
         assert!(cache.reconciled_areas.is_empty());
         cache.save(&path).unwrap();
-        assert_eq!(Cache::load(&path).unwrap().version, 2);
+        assert_eq!(Cache::load(&path).unwrap().version, 3);
         // a version 1 cache has no identities, so its files are read again
         let v1 = r#"{"version":1,"files":{"/a.md":{"digest":"d","bodyDigest":"b","graph":"g","mtime":7,"len":3}},"reconciledAreas":["g"]}"#;
         std::fs::write(&path, v1).unwrap();
         let cache = Cache::load(&path).unwrap();
         assert!(cache.files["/a.md"].identity.is_none());
         assert!(known_unchanged(&cache)(Path::new("/a.md")).is_none());
-        let future = r#"{"version":3,"files":"future format"}"#;
+        // a version 2 cache loads without trusting its reconciliations or its entries
+        let v2 = r#"{"version":2,"files":{"/a.md":{"digest":"d","bodyDigest":"b","graph":"g","mtime":7,"len":3,"identity":{"dev":1,"ino":2,"len":3,"mtimeNs":7,"ctimeNs":7},"policy":"fp"}},"reconciledAreas":["g"],"policy":{"salt":"s","fingerprint":"fp"}}"#;
+        std::fs::write(&path, v2).unwrap();
+        let cache = Cache::load(&path).unwrap();
+        assert_eq!(cache.version, 3);
+        assert!(cache.reconciled_areas.is_empty());
+        assert!(cache.files["/a.md"].policy.is_none());
+        assert!(cache.files["/a.md"].identity.is_some());
+        // a version 3 cache keeps both
+        let v3 = v2.replace(r#""version":2"#, r#""version":3"#);
+        std::fs::write(&path, &v3).unwrap();
+        let cache = Cache::load(&path).unwrap();
+        assert!(cache.reconciled_areas.contains("g"));
+        assert_eq!(cache.files["/a.md"].policy.as_deref(), Some("fp"));
+        let future = r#"{"version":4,"files":"future format"}"#;
         std::fs::write(&path, future).unwrap();
         assert!(Cache::load(&path).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), future);
@@ -1429,7 +1475,9 @@ mod tests {
                 let e = entry(&cache, f);
                 cache.files.insert(f.path.display().to_string(), e);
             }
-            cache.reconciled_areas.extend(scan.areas.iter().cloned());
+            cache
+                .reconciled_areas
+                .extend(scan.reconciled_keys().map(str::to_owned));
             assert!(unchanged_by_cache(&scan, &cache));
             cache
         }
@@ -1510,7 +1558,7 @@ mod tests {
             assert_eq!(from_root.files.len(), 1);
             assert!(!from_root.lists(&sub_graph));
             assert!(from_root.lists(&from_root.files[0].graph));
-            assert!(gone_sources(&from_root, &listed, false).is_empty());
+            assert!(gone_sources(&from_root, &listed, false, &cache).is_empty());
             assert!(fx.full_at(&codex(&fx.repo), &policy, &cache));
             assert_eq!(fx.probe_at(&codex(&fx.repo), &policy, &cache), cfg!(unix));
 
@@ -1518,9 +1566,155 @@ mod tests {
             std::fs::remove_file(sub.join("AGENTS.md")).unwrap();
             let again = sparkles_memory_import::scan_with_policy(&codex(&sub), &policy);
             assert!(again.lists(&sub_graph));
-            assert_eq!(gone_sources(&again, &listed, false), [sub_graph].into());
+            assert_eq!(
+                gone_sources(&again, &listed, false, &cache),
+                [sub_graph].into()
+            );
             assert!(!fx.full_at(&codex(&sub), &policy, &cache));
             assert!(!fx.probe_at(&codex(&sub), &policy, &cache));
+        });
+    }
+
+    /// A sync from the root reconciles only the Codex instruction files it listed. A
+    /// file below the root that another machine imported and that was deleted since is
+    /// left alone by the root's sync, and a later sync from its directory, whose cache
+    /// knows nothing of it, still asks the server and finds it gone.
+    #[test]
+    fn a_root_sync_reconciles_only_the_codex_files_it_listed() {
+        settled(|| {
+            let fx = Fixture::new();
+            let policy = Policy::from_patterns(fx.patterns.clone());
+            let sub = fx.repo.join("subdir");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(fx.repo.join("AGENTS.md"), "Root rules.\n").unwrap();
+            std::fs::write(sub.join("AGENTS.md"), "Subdir rules.\n").unwrap();
+            let codex = |cwd: &Path| fx.req_at(cwd, vec![Adapter::Codex], vec![]);
+            // another machine imported both files
+            let elsewhere = sparkles_memory_import::scan_with_policy(&codex(&sub), &policy);
+            let listed = listed_of(&elsewhere);
+            let sub_graph = (elsewhere.files.iter())
+                .find(|f| f.path == sub.join("AGENTS.md"))
+                .unwrap()
+                .graph
+                .clone();
+            std::fs::remove_file(sub.join("AGENTS.md")).unwrap();
+
+            // this machine syncs from the root first, and keeps the file below it
+            let from_root = sparkles_memory_import::scan_with_policy(&codex(&fx.repo), &policy);
+            let cache = fx.synced_at(&codex(&fx.repo), &policy);
+            assert!(gone_sources(&from_root, &listed, false, &cache).is_empty());
+            assert!(
+                !cache
+                    .reconciled_areas
+                    .iter()
+                    .any(|k| sub_graph.starts_with(k))
+            );
+            assert!(fx.full_at(&codex(&fx.repo), &policy, &cache));
+
+            // a sync from the directory reaches a file no reconciliation listed
+            assert!(!fx.full_at(&codex(&sub), &policy, &cache));
+            assert!(!fx.probe_at(&codex(&sub), &policy, &cache));
+            let from_sub = sparkles_memory_import::scan_with_policy(&codex(&sub), &policy);
+            assert_eq!(
+                gone_sources(&from_sub, &listed, false, &cache),
+                [sub_graph].into()
+            );
+        });
+    }
+
+    /// A redaction pattern that masks the path of a Codex instruction file moves its
+    /// graph. The old graph, found by its unredacted stored path or by the file the
+    /// cache recorded for it, belongs to a directory the scan listed and is retracted,
+    /// while a source whose path is redacted and not in the cache is kept.
+    #[test]
+    fn a_masked_codex_path_retracts_its_old_graph() {
+        settled(|| {
+            let fx = Fixture::new();
+            let plain = Policy::from_patterns(fx.patterns.clone());
+            let sub = fx.repo.join("hiddendir");
+            std::fs::create_dir_all(&sub).unwrap();
+            let file = sub.join("AGENTS.md");
+            std::fs::write(fx.repo.join("AGENTS.md"), "Root rules.\n").unwrap();
+            std::fs::write(&file, "Inner rules.\n").unwrap();
+            let codex = |cwd: &Path| fx.req_at(cwd, vec![Adapter::Codex], vec![]);
+            let before = sparkles_memory_import::scan_with_policy(&codex(&sub), &plain);
+            let old = before.files.iter().find(|f| f.path == file).unwrap();
+            assert_eq!(old.rel_path, "hiddendir/AGENTS.md");
+            let old_graph = old.graph.clone();
+            let mut listed = listed_of(&before);
+
+            let mut patterns = fx.patterns.clone();
+            patterns
+                .push(sparkles_memory_import::redact::Pattern::new("dir", "hiddendir").unwrap());
+            let strict = Policy::from_patterns(patterns);
+            let after = sparkles_memory_import::scan_with_policy(&codex(&sub), &strict);
+            let new = after.files.iter().find(|f| f.path == file).unwrap();
+            assert_ne!(new.graph, old_graph, "the pattern moves the file's graph");
+            assert!(!after.lists(&old_graph));
+            // by the stored path
+            assert_eq!(
+                gone_sources(&after, &listed, false, &Cache::default()),
+                [old_graph.clone()].into()
+            );
+            // by the cache's record of the file, when the stored path is unknown
+            listed.get_mut(&old_graph).unwrap().file_path = None;
+            assert!(gone_sources(&after, &listed, false, &Cache::default()).is_empty());
+            let cache = fx.synced_at(&codex(&sub), &plain);
+            assert_eq!(cache.files[&file.display().to_string()].graph, old_graph);
+            assert_eq!(
+                gone_sources(&after, &listed, false, &cache),
+                [old_graph.clone()].into()
+            );
+            // a redacted stored path establishes no ownership
+            listed.get_mut(&old_graph).unwrap().file_path = Some("[redacted:dir]/AGENTS.md".into());
+            assert!(gone_sources(&after, &listed, false, &Cache::default()).is_empty());
+        });
+    }
+
+    /// A Claude instruction file that imports a file in the user's directory, which in
+    /// turn imports a project file: when the user file's directory cannot be searched,
+    /// both instruction scopes are incomplete, so the project file that only the user
+    /// file imports is not retracted.
+    #[cfg(unix)]
+    #[test]
+    fn a_hidden_user_import_keeps_both_instruction_scopes() {
+        use std::os::unix::fs::PermissionsExt;
+        settled(|| {
+            let fx = Fixture::new();
+            let policy = Policy::from_patterns(fx.patterns.clone());
+            let shared = fx.roots.home.join(".claude/shared");
+            std::fs::create_dir_all(&shared).unwrap();
+            std::fs::create_dir_all(fx.repo.join("docs")).unwrap();
+            std::fs::write(fx.repo.join("CLAUDE.md"), "@~/.claude/shared/x.md\n").unwrap();
+            let y = fx.repo.join("docs/y.md");
+            std::fs::write(shared.join("x.md"), format!("@{}\n", y.display())).unwrap();
+            std::fs::write(&y, "Project rules.\n").unwrap();
+            let full = sparkles_memory_import::scan_with_policy(&fx.req(), &policy);
+            let y_graph = (full.files.iter())
+                .find(|f| f.path == y)
+                .expect("the project file is imported through the user file")
+                .graph
+                .clone();
+            let listed = listed_of(&full);
+            let mode = |m: u32| {
+                std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(m)).unwrap();
+            };
+            mode(0o000);
+            if std::fs::metadata(shared.join("x.md")).is_ok() {
+                // the permission does not bind this user, such as root
+                mode(0o755);
+                return;
+            }
+            let scan = sparkles_memory_import::scan_with_policy(&fx.req(), &policy);
+            mode(0o755);
+            assert!(scan.files.iter().all(|f| f.path != y));
+            assert!(
+                scan.incomplete_areas.iter().any(|a| y_graph.starts_with(a)),
+                "{:?}",
+                scan.incomplete_areas
+            );
+            assert!(!gone_sources(&scan, &listed, false, &Cache::default()).contains(&y_graph));
+            assert!(scan.absence_uncertain(&y_graph, Some("docs/y.md")));
         });
     }
 
@@ -1561,7 +1755,7 @@ mod tests {
                 let scan = sparkles_memory_import::scan_with_policy(&fx.req(), &policy);
                 assert_eq!(scan.files.len(), files, "{}", p.display());
                 assert!(!scan.incomplete_areas.is_empty(), "{}", p.display());
-                assert!(gone_sources(&scan, &listed, false).is_empty());
+                assert!(gone_sources(&scan, &listed, false, &cache).is_empty());
                 assert!(!fx.probe(&policy, &cache), "{}", p.display());
                 assert!(!fx.full(&policy, &cache), "{}", p.display());
                 mode(p, if m == 0o000 && p == &a { 0o644 } else { 0o755 });
@@ -1570,7 +1764,7 @@ mod tests {
             std::fs::remove_file(&a).unwrap();
             let scan = sparkles_memory_import::scan_with_policy(&fx.req(), &policy);
             assert!(scan.incomplete_areas.is_empty());
-            assert_eq!(gone_sources(&scan, &listed, false).len(), 1);
+            assert_eq!(gone_sources(&scan, &listed, false, &cache).len(), 1);
         });
     }
 
@@ -1603,7 +1797,9 @@ mod tests {
                 let e = entry(&cache, f);
                 cache.files.insert(f.path.display().to_string(), e);
             }
-            cache.reconciled_areas.extend(scan.areas.iter().cloned());
+            cache
+                .reconciled_areas
+                .extend(scan.reconciled_keys().map(str::to_owned));
 
             let old = cache.files[&note.display().to_string()].graph.clone();
             let now = sparkles_memory_import::scan_with_policy(&with_note, &strict);
@@ -1626,7 +1822,7 @@ mod tests {
             let policy = Policy::from_patterns(fx.patterns.clone())
                 .with_known_values(["hunter2-very-secret-value"], "k");
             let mut cache = fx.synced(&policy);
-            cache.version = 2;
+            cache.version = 3;
             assert!(cache.files.values().all(|e| e.policy.is_none()));
             assert!(known_unchanged(&cache)(&fx.memdir.join("a.md")).is_none());
             assert!(!fx.probe(&policy, &cache));

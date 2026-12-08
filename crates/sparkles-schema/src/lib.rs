@@ -1052,12 +1052,51 @@ static NO_PAIRS: std::sync::LazyLock<Arc<[(u64, u64)]>> =
 static NO_SUBJECTS: std::sync::LazyLock<Arc<[u64]>> =
     std::sync::LazyLock::new(|| Arc::from(Vec::new()));
 
-/// A scan as a report keeps it: an exactly sized slice, or the shared empty one.
-fn kept_scan<T>(scan: Vec<T>, empty: &Arc<[T]>) -> Arc<[T]> {
-    if scan.is_empty() {
-        empty.clone()
-    } else {
-        Arc::from(scan)
+/// A declaration scan before the report decides whether to keep it: a slice an earlier
+/// report kept, or a new scan still in the vector that read it. A new scan is copied
+/// into its exactly sized slice only once the retention budget admits it, so a scan too
+/// large to keep costs no second buffer or copy.
+#[derive(Debug)]
+pub(crate) enum Scan<T> {
+    Kept(Arc<[T]>),
+    New(Vec<T>),
+}
+
+impl<T> Scan<T> {
+    /// A scan just read, or the shared empty slice when it found nothing.
+    fn read(scan: Vec<T>, empty: &Arc<[T]>) -> Scan<T> {
+        if scan.is_empty() {
+            Scan::Kept(empty.clone())
+        } else {
+            Scan::New(scan)
+        }
+    }
+
+    /// The bytes the scan holds once kept, as [`retained_bytes`] counts its slice.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match self {
+            Scan::Kept(a) => retained_bytes(a),
+            Scan::New(v) if v.is_empty() => 0,
+            Scan::New(v) => std::mem::size_of_val::<[T]>(v) + 2 * std::mem::size_of::<usize>(),
+        }
+    }
+
+    /// The scan as a report keeps it: an exactly sized slice.
+    fn into_kept(self) -> Arc<[T]> {
+        match self {
+            Scan::Kept(a) => a,
+            Scan::New(v) => Arc::from(v),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Scan<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self {
+            Scan::Kept(a) => a,
+            Scan::New(v) => v,
+        }
     }
 }
 
@@ -1095,17 +1134,32 @@ impl DeclaredScans {
         fits
     }
 
-    /// Keep the pairs of declaration predicate `iri`, when they fit.
-    fn keep_rels(&mut self, iri: &'static str, pairs: Arc<[(u64, u64)]>) {
-        if self.admit(retained_bytes(&pairs)) {
-            self.rels.insert(iri, pairs);
+    /// The scan as kept, when it fits the budget, or the scan back when it does not.
+    /// A new scan is copied into its slice only after the budget admits it.
+    fn admit_scan<T>(&mut self, scan: Scan<T>) -> Result<Arc<[T]>, Scan<T>> {
+        if self.admit(scan.retained_bytes()) {
+            Ok(scan.into_kept())
+        } else {
+            Err(scan)
         }
     }
 
-    /// Keep the subjects of declaration type `iri`, when they fit.
-    fn keep_typed(&mut self, iri: &'static str, subjects: Arc<[u64]>) {
-        if self.admit(retained_bytes(&subjects)) {
-            self.typed.insert(iri, subjects);
+    /// Keep the pairs of declaration predicate `iri`, when they fit.
+    fn keep_rels(&mut self, iri: &'static str, pairs: Scan<(u64, u64)>) {
+        if let Ok(kept) = self.admit_scan(pairs) {
+            self.rels.insert(iri, kept);
+        }
+    }
+
+    /// Keep the subjects of declaration type `iri`, when they fit, and hand the scan
+    /// back for a caller that reads it again.
+    fn keep_typed(&mut self, iri: &'static str, subjects: Scan<u64>) -> Scan<u64> {
+        match self.admit_scan(subjects) {
+            Ok(kept) => {
+                self.typed.insert(iri, kept.clone());
+                Scan::Kept(kept)
+            }
+            Err(scan) => scan,
         }
     }
 }
@@ -1624,12 +1678,12 @@ fn assemble(
     // -- declarations ---------------------------------------------------------------
     let decl_phase = || "reading declarations".to_string();
     let mut anon_exprs: FxHashSet<u64> = FxHashSet::default();
-    let triples_of = |iri: &'static str| -> Result<Arc<[(u64, u64)]>, SchemaError> {
+    let triples_of = |iri: &'static str| -> Result<Scan<(u64, u64)>, SchemaError> {
         if let Some(kept) = reuse.and_then(|r| r.rels(iri)) {
-            return Ok(kept);
+            return Ok(Scan::Kept(kept));
         }
         let Some(p) = snap.lookup_iri(iri) else {
-            return Ok(NO_PAIRS.clone());
+            return Ok(Scan::Kept(NO_PAIRS.clone()));
         };
         let mut out: Vec<(u64, u64)> = Vec::new();
         in_phase(
@@ -1642,7 +1696,7 @@ fn assemble(
             }),
             decl_phase,
         )?;
-        Ok(kept_scan(out, &NO_PAIRS))
+        Ok(Scan::read(out, &NO_PAIRS))
     };
     for (iri, rel) in CLASS_RELS {
         let pairs = triples_of(iri)?;
@@ -1716,12 +1770,12 @@ fn assemble(
         }
         scans.keep_rels(iri, pairs);
     }
-    let typed = |iri: &'static str| -> Result<Arc<[u64]>, SchemaError> {
+    let typed = |iri: &'static str| -> Result<Scan<u64>, SchemaError> {
         if let Some(kept) = reuse.and_then(|r| r.typed(iri)) {
-            return Ok(kept);
+            return Ok(Scan::Kept(kept));
         }
         let (Some(ty), Some(t)) = (rdf_type, snap.lookup_iri(iri)) else {
-            return Ok(NO_SUBJECTS.clone());
+            return Ok(Scan::Kept(NO_SUBJECTS.clone()));
         };
         let mut out: Vec<u64> = Vec::new();
         in_phase(
@@ -1732,7 +1786,7 @@ fn assemble(
             }),
             decl_phase,
         )?;
-        Ok(kept_scan(out, &NO_SUBJECTS))
+        Ok(Scan::read(out, &NO_SUBJECTS))
     };
     for t in CLASS_TYPES {
         let subjects = typed(t)?;
@@ -1748,8 +1802,7 @@ fn assemble(
         }
         scans.keep_typed(t, subjects);
     }
-    let ontologies = typed(OWL_ONTOLOGY)?;
-    scans.keep_typed(OWL_ONTOLOGY, ontologies.clone());
+    let ontologies = scans.keep_typed(OWL_ONTOLOGY, typed(OWL_ONTOLOGY)?);
 
     for (kind, n) in [("classes", classes.len()), ("predicates", props.len())] {
         if n > opts.max_entries {

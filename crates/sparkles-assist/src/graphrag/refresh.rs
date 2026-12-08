@@ -1681,14 +1681,19 @@ impl MembershipCache {
     }
 }
 
-/// The buckets a hash map with room for `capacity` entries allocates, or more: a load
-/// factor of seven eighths rounded up to a power of two, as the standard map's table
-/// allocates them.
+/// The buckets behind a hash map that reports room for `capacity` entries. The standard
+/// map's table reports seven eighths of its power-of-two bucket count, so this inverts
+/// that load limit with ceiling division and rounds up to a power of two, counting each
+/// bucket once. A table has at least four buckets.
 fn map_buckets(capacity: usize) -> usize {
     if capacity == 0 {
         0
     } else {
-        (capacity.saturating_mul(8) / 7 + 1).next_power_of_two()
+        capacity
+            .saturating_mul(8)
+            .div_ceil(7)
+            .next_power_of_two()
+            .max(4)
     }
 }
 

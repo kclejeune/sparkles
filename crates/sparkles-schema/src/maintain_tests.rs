@@ -713,3 +713,31 @@ fn kept_declaration_scans_are_bounded() {
     assert_eq!(declared(&r).bytes, allocated(&declared(&r)));
     KEPT_SCAN_BUDGET.with(|b| b.set(KEPT_SCAN_BYTES));
 }
+
+/// A new declaration scan is charged the bytes of the exact slice it would become, and
+/// stays in its vector when the budget refuses it, so a scan too large to keep is never
+/// copied. An admitted scan becomes its exactly sized slice.
+#[test]
+fn a_refused_scan_is_not_copied() {
+    let pairs: Vec<(u64, u64)> = (0..4).map(|i| (i, i + 1)).collect();
+    let ptr = pairs.as_ptr();
+    let scan = Scan::New(pairs);
+    assert_eq!(scan.retained_bytes(), 4 * 16 + 16);
+    KEPT_SCAN_BUDGET.with(|b| b.set(4 * 16 + 15));
+    let mut scans = DeclaredScans::default();
+    scans.keep_rels("p", Scan::New((0..4).map(|i| (i, i + 1)).collect()));
+    assert!(scans.rels.is_empty());
+    assert_eq!(scans.bytes, 0);
+    let back = scans.keep_typed("t", Scan::New(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+    assert!(matches!(&back, Scan::New(v) if v.len() == 10));
+    assert!(scans.typed.is_empty());
+    let Err(Scan::New(v)) = scans.admit_scan(scan) else {
+        panic!("a refused scan comes back in its vector")
+    };
+    assert_eq!(v.as_ptr(), ptr);
+    KEPT_SCAN_BUDGET.with(|b| b.set(4 * 16 + 16));
+    let kept = scans.admit_scan(Scan::New(v)).expect("the scan fits");
+    assert_eq!(crate::retained_bytes(&kept), 4 * 16 + 16);
+    assert_eq!(scans.bytes, 4 * 16 + 16);
+    KEPT_SCAN_BUDGET.with(|b| b.set(KEPT_SCAN_BYTES));
+}

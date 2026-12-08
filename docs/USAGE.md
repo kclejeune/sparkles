@@ -4680,10 +4680,10 @@ with its explicit project key. When a file exceeds the redaction budget, sync ke
 existing sources whose ownership or absence it cannot establish. The next complete
 sync checks the server again before recording deletions.
 
-A sync skips the server when nothing changed since the last one, and it decides this
-from a local cache under `$XDG_STATE_HOME/sparkles/memory`. The shortcut skips listing
-and reconciling unchanged notes with the server, while the sync still reads the memory
-settings and resolves the dataset's context. On Unix the cache records each
+A sync that finds nothing changed since the last one skips listing the sources on the
+server and reconciling them, and it decides this from a local cache under
+`$XDG_STATE_HOME/sparkles/memory`. The sync still connects to the server to read the
+memory settings and resolve the dataset's context, so the server must be reachable. On Unix the cache records each
 file's device, inode, length and modification and status-change times from the read
 that gave its digest, and a file whose metadata still matches is not read again. Any
 write, rename over the file or change of its modification time moves the status-change
@@ -4699,7 +4699,10 @@ reads every file and reconciles with the server. A directory or file the scan ca
 read keeps the sources under it, and a sync deletes them only after a scan that reads
 it. A Codex sync lists the `AGENTS.md` files from the repository root down to the
 working directory, so a sync from the root keeps the files that a sync from a
-subdirectory imported.
+subdirectory imported. Such a sync reconciles only the files it listed, so a later sync
+from a subdirectory reconciles that directory's files with the server. A source whose
+stored path names one of the listed files belongs to it even after a new redaction
+pattern moves the file's key, so the sync retracts the old key.
 
 A direct registration under the import base, or in any graph when
 `redaction.everywhere` is true, fails with `secret-detected` when the server detects a

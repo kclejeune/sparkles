@@ -116,12 +116,20 @@ impl Roots {
                     continue;
                 }
             };
-            for f in files.flatten().take(50) {
+            for f in files.take(50) {
+                let Ok(f) = f else {
+                    complete = false;
+                    continue;
+                };
                 let fp = f.path();
-                if fp.extension().is_some_and(|x| x == "jsonl")
-                    && transcript_cwd(&fp).is_some_and(|c| want.contains(&c))
-                {
-                    return (Some(dir), true);
+                if fp.extension().is_none_or(|x| x != "jsonl") {
+                    continue;
+                }
+                match transcript_cwd(&fp) {
+                    Ok(Some(c)) if want.contains(&c) => return (Some(dir), true),
+                    Ok(_) => {}
+                    // a transcript that could not be read may name the project
+                    Err(e) => complete &= absent(&e),
                 }
             }
         }
@@ -138,19 +146,23 @@ impl Roots {
     }
 }
 
-/// The `cwd` of the first lines of a transcript.
-fn transcript_cwd(p: &Path) -> Option<String> {
+/// The `cwd` of the first lines of a transcript, `None` when they name none, or the
+/// error that kept the transcript from being read, which leaves open whether it names
+/// the project.
+fn transcript_cwd(p: &Path) -> std::io::Result<Option<String>> {
     use std::io::BufRead;
-    let f = std::fs::File::open(p).ok()?;
+    let f = std::fs::File::open(p)?;
     for line in std::io::BufReader::new(f).lines().take(20) {
-        let line = line.ok()?;
+        let line = line?;
         if let Some(i) = line.find("\"cwd\":\"") {
             let rest = &line[i + 7..];
-            let end = rest.find('"')?;
-            return Some(rest[..end].replace("\\\\", "\\"));
+            let Some(end) = rest.find('"') else {
+                return Ok(None);
+            };
+            return Ok(Some(rest[..end].replace("\\\\", "\\")));
         }
     }
-    None
+    Ok(None)
 }
 
 /// What to scan.
@@ -201,6 +213,11 @@ pub struct Scan {
     /// list the files of the directories below it, which a scan from one of those
     /// imported into the same area.
     pub partial_areas: HashMap<String, HashSet<String>>,
+    /// The candidate files of each area in [`Self::partial_areas`]: the digests of their
+    /// paths relative to the project's root, and the files themselves. A source whose
+    /// stored path, or whose cached file, is one of these belongs to a directory the
+    /// scan listed even when the current redaction policy gives it another graph.
+    partial_paths: HashMap<String, (HashSet<String>, HashSet<PathBuf>)>,
 }
 
 impl Scan {
@@ -215,6 +232,48 @@ impl Scan {
                     .get(a)
                     .is_none_or(|listed| listed.contains(graph))
         })
+    }
+
+    /// Whether this scan listed the place of a source with `graph`, as [`Self::lists`]
+    /// decides, or by the source's own path in an area listed in part. A source there
+    /// whose unredacted `stored_path` relative to the project's root, or whose file in
+    /// the cache, `cached_file`, is one of the candidate files the scan listed belongs to
+    /// a listed directory, even when a change of the redaction policy moved that file's
+    /// graph. A source whose path is redacted or unknown keeps only [`Self::lists`].
+    pub fn lists_source(
+        &self,
+        graph: &str,
+        stored_path: Option<&str>,
+        cached_file: Option<&Path>,
+    ) -> bool {
+        if self.lists(graph) {
+            return true;
+        }
+        let stored = stored_path
+            .filter(|p| !p.contains("[redacted:"))
+            .map(|p| ids::digest(p.as_bytes()));
+        self.partial_paths.iter().any(|(area, (digests, files))| {
+            graph.starts_with(area.as_str())
+                && (stored.as_ref().is_some_and(|d| digests.contains(d))
+                    || cached_file.is_some_and(|f| files.contains(f)))
+        })
+    }
+
+    /// The keys this scan reconciles once a sync compares it with the server: each
+    /// area it listed in full, and each graph it listed in an area it listed in part. A
+    /// later scan whose keys a reconciliation covered may skip the server, and one that
+    /// reaches a graph no scan reconciled may not.
+    pub fn reconciled_keys(&self) -> impl Iterator<Item = &str> {
+        self.areas
+            .iter()
+            .flat_map(|a| match self.partial_areas.get(a) {
+                Some(listed) => {
+                    let mut v: Vec<&str> = listed.iter().map(String::as_str).collect();
+                    v.sort_unstable();
+                    v
+                }
+                None => vec![a.as_str()],
+            })
     }
 
     /// Whether a refusal could have hidden the owner of this graph at this path.
@@ -338,10 +397,12 @@ pub fn scan_carried(req: &Request, policy: &redact::Policy, carried: Carried) ->
 pub const CARRIED_BYTES: usize = 8 << 20;
 
 /// The files a probe of [`scan_unchanged`] read, each read once and redacted, for the
-/// full scan that follows it, up to [`CARRIED_BYTES`] of them.
+/// full scan that follows it, up to [`CARRIED_BYTES`] of them. The cap counts each kept
+/// path and map entry as well as the contents, so a probe that meets many skipped or
+/// refused files keeps no unbounded copy of the listing.
 pub struct Carried {
     reads: HashMap<PathBuf, Loaded>,
-    /// the bytes `reads` holds ([`Loaded::size`])
+    /// the bytes `reads` holds ([`Carried::cost`])
     bytes: usize,
     limit: usize,
 }
@@ -361,10 +422,16 @@ impl Carried {
         }
     }
 
+    /// The bytes keeping `loaded` at `path` costs: the read's heap copy
+    /// ([`Loaded::size`]), the path's key, and the map's slot with its control byte.
+    fn cost(path: &Path, loaded: &Loaded) -> usize {
+        loaded.size() + path.as_os_str().len() + std::mem::size_of::<(PathBuf, Loaded)>() + 1
+    }
+
     /// Keep a copy of what the probe read at `path` when it fits the cap. A read that
     /// does not fit is left for the full scan to read again.
     fn keep(&mut self, path: &Path, loaded: &Loaded) {
-        let size = loaded.size();
+        let size = Carried::cost(path, loaded);
         if self.bytes.saturating_add(size) > self.limit {
             return;
         }
@@ -1282,29 +1349,17 @@ impl Scanner<'_> {
                 continue;
             }
             let Some(read) = self.read(&path, &rel_path, &area) else {
-                // A refused file can hide imports in either instruction scope.
-                if self
-                    .out
-                    .skipped
-                    .last()
-                    .is_some_and(|s| s.reason == "redaction-too-large")
-                {
+                // A refused or unreadable file can hide imports in either instruction
+                // scope.
+                let reason = self.out.skipped.last().map(|s| s.reason.as_str());
+                let refused = reason == Some("redaction-too-large");
+                if refused && self.keep_collisions {
                     // Status can recognize an observed import outside its listed areas.
                     // Ownership still depends on the path because instruction keys can collide.
-                    if self.keep_collisions {
-                        self.out.refused_instruction_graphs.insert(graph);
-                    }
-                    if follow_imports {
-                        let other = if user {
-                            self.project_segment()
-                        } else {
-                            "user".to_string()
-                        };
-                        let other_area =
-                            self.ctx().graph(harness.segment(), &other, "instructions/");
-                        self.out.incomplete_areas.insert(other_area.clone());
-                        self.out.hidden_import_areas.extend([area, other_area]);
-                    }
+                    self.out.refused_instruction_graphs.insert(graph);
+                }
+                if follow_imports && (refused || reason == Some("unreadable")) {
+                    self.hide_imports(harness);
                 }
                 continue;
             };
@@ -1325,7 +1380,7 @@ impl Scanner<'_> {
                     if let Some((t, tscope, tuser, troot, tprefix)) =
                         self.resolve_import(&raw, &base_dir)
                         && depth < MAX_IMPORT_DEPTH
-                        && self.import_is_file(&t, harness, tuser)
+                        && self.import_is_file(&t, harness)
                     {
                         queue.push_back((t, tscope, tuser, troot, tprefix, depth + 1));
                     }
@@ -1388,7 +1443,7 @@ impl Scanner<'_> {
                                 self.project_key().unwrap_or("user").to_string()
                             };
                             let iri = self.ctx().instructions_iri(harness.segment(), &pk, &tkey);
-                            if depth < MAX_IMPORT_DEPTH && self.import_is_file(&t, harness, tuser) {
+                            if depth < MAX_IMPORT_DEPTH && self.import_is_file(&t, harness) {
                                 queue.push_back((t, tscope, tuser, troot, tprefix, depth + 1));
                             }
                             iri
@@ -1422,16 +1477,32 @@ impl Scanner<'_> {
         }
     }
 
-    /// Whether an import's target is a file, making its instruction area incomplete when
-    /// that cannot be told ([`Self::is_file`]).
-    fn import_is_file(&mut self, target: &Path, harness: Harness, user: bool) -> bool {
-        let segment = if user {
-            "user".to_string()
-        } else {
-            self.project_segment()
-        };
-        let area = self.instructions_area(harness, &segment);
-        self.is_file(target, &area)
+    /// Whether an import's target is a file. When that cannot be told, such as for a
+    /// target in a directory that cannot be searched, the target may import files of
+    /// either instruction scope, so both are incomplete ([`Self::hide_imports`]).
+    fn import_is_file(&mut self, target: &Path, harness: Harness) -> bool {
+        match std::fs::metadata(target) {
+            Ok(m) => m.is_file(),
+            Err(e) => {
+                if !absent(&e) {
+                    self.hide_imports(harness);
+                }
+                false
+            }
+        }
+    }
+
+    /// Mark both instruction scopes of `harness` incomplete and reachable from a file
+    /// whose imports could not be read. A file of either scope may import files of the
+    /// other, so a file that could not be found, read or redacted may hide the imports
+    /// of both, and no source of either counts as deleted.
+    fn hide_imports(&mut self, harness: Harness) {
+        let areas = [
+            self.instructions_area(harness, "user"),
+            self.instructions_area(harness, &self.project_segment()),
+        ];
+        self.out.incomplete_areas.extend(areas.iter().cloned());
+        self.out.hidden_import_areas.extend(areas);
     }
 
     /// Where an `@path` import leads, when it is inside the project or the harness's user
@@ -1606,10 +1677,16 @@ impl Scanner<'_> {
             // Only these directories are listed, so only their files' graphs are: a
             // scan from the root leaves alone the files a scan from below imported.
             let mut listed = HashSet::new();
+            let mut digests = HashSet::new();
+            let mut files = HashSet::new();
             for dir in &dirs {
                 for name in ["AGENTS.override.md", "AGENTS.md"] {
-                    let key = self.path_key(&rel(&dir.join(name), &project.root));
+                    let file = dir.join(name);
+                    let rel_path = rel(&file, &project.root);
+                    let key = self.path_key(&rel_path);
                     listed.insert(format!("{area}{}", ids::segment(&key)));
+                    digests.insert(ids::digest(rel_path.as_bytes()));
+                    files.insert(file);
                 }
             }
             self.out
@@ -1617,6 +1694,9 @@ impl Scanner<'_> {
                 .entry(area.clone())
                 .or_default()
                 .extend(listed);
+            let paths = self.out.partial_paths.entry(area.clone()).or_default();
+            paths.0.extend(digests);
+            paths.1.extend(files);
             for dir in dirs {
                 let f = [dir.join("AGENTS.override.md"), dir.join("AGENTS.md")]
                     .into_iter()
@@ -1810,6 +1890,48 @@ mod tests {
     fn write(p: &Path, text: &str) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
+    }
+
+    /// A project directory that only a transcript's `cwd` names: a transcript that
+    /// cannot be read leaves the search incomplete, since it may name the project.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_transcript_leaves_the_project_search_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("src/shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let roots = Roots {
+            claude: home.join(".claude"),
+            codex: home.join(".codex"),
+            gemini: home.join(".gemini"),
+            cursor: home.join(".cursor"),
+            copilot: home.join(".copilot"),
+            managed: dir.path().join("etc/claude-code"),
+            home: home.clone(),
+        };
+        let project = Project::of(&repo);
+        let pdir = roots.claude.join("projects/renamed-project");
+        let transcript = pdir.join("t.jsonl");
+        let cwd = serde_json::to_string(&project.dir.to_string_lossy()).unwrap();
+        write(&transcript, &format!("{{\"cwd\":{cwd}}}\n"));
+        assert_eq!(
+            roots.find_claude_project_dir(&project),
+            (Some(pdir.clone()), true)
+        );
+        std::fs::set_permissions(&transcript, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&transcript).is_ok() {
+            // the permission does not bind this user, such as root
+            return;
+        }
+        assert_eq!(roots.find_claude_project_dir(&project), (None, false));
+        std::fs::set_permissions(&transcript, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // a transcript of another project is a nonmatch, and the search is complete
+        write(&transcript, "{\"cwd\":\"/elsewhere\"}\n");
+        assert_eq!(roots.find_claude_project_dir(&project), (None, true));
+        assert!(matches!(transcript_cwd(&transcript), Ok(Some(c)) if c == "/elsewhere"));
+        assert!(transcript_cwd(&pdir.join("missing.jsonl")).is_err());
     }
 
     /// Each imported file's graph and metadata, as a caller records them.
@@ -2006,15 +2128,33 @@ mod tests {
                 identity: None,
             })
         };
-        let mut c = Carried::with_limit(100);
+        let entry = std::mem::size_of::<(PathBuf, Loaded)>() + 1;
+        assert_eq!(Carried::cost(Path::new("/a"), &read(30)), 60 + 2 + entry);
+        // room for /a and /c, not for /a and /b
+        let mut c = Carried::with_limit(94 + 2 * entry);
         c.keep(Path::new("/a"), &read(30));
         c.keep(Path::new("/b"), &read(30));
         c.keep(Path::new("/c"), &read(10));
-        assert_eq!(c.bytes, 80);
+        assert_eq!(c.bytes, 84 + 2 * entry);
         assert!(c.reads.contains_key(Path::new("/a")));
         assert!(!c.reads.contains_key(Path::new("/b")));
         assert!(c.reads.contains_key(Path::new("/c")));
         assert_eq!(Carried::default().limit, CARRIED_BYTES);
+        // skips and refusals hold no contents, but their paths and entries count
+        let mut c = Carried::with_limit(10 * entry);
+        for i in 0..1000 {
+            let p = PathBuf::from(format!("/generated/{i}.md"));
+            c.keep(
+                &p,
+                if i % 2 == 0 {
+                    &Loaded::Refused
+                } else {
+                    &Loaded::Skip("generated")
+                },
+            );
+        }
+        assert!(c.bytes <= 10 * entry);
+        assert!(c.reads.len() < 10, "{}", c.reads.len());
 
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
