@@ -1,5 +1,5 @@
 ---
-description: Build or deploy Sparkles, load and query a first dataset, check engine compatibility, secure a server and configure backups.
+description: Build or deploy Sparkles, load and query a dataset, curate an OWL 2 ontology or SKOS vocabulary in the web workbench, check engine compatibility, secure a server and configure backups.
 ---
 
 # Getting started and operations
@@ -100,6 +100,40 @@ Offline loading, dumping, compaction and inspection are covered in [command-line
 ![The SPARQL query editor showing a grouped SELECT query, execution phase timings and tabular results](images/query.png)
 
 ![The Explore resource view rendering Atlas Open Data Foundation as an interactive graph beside its properties and incoming references](images/explore.png)
+
+## Browse and curate an ontology
+
+Sparkles pairs live OWL 2 classification, SHACL 1.2 and ShEx 2.2 write guards and Git-style branching with an embedded browser workbench at `/ui/` for ontologists, taxonomists and vocabulary curators. This walkthrough loads an OWL 2 ontology or SKOS vocabulary, opens a branch, queries inferred superclasses with DL Query, previews an edit and merges back to `main`. It assumes `sparkles` is built with web UI assets (`pnpm -C ui install && pnpm -C ui build` before compiling `sparkles-server`, or launched through Docker or Nix).
+
+1. Load an OWL 2 ontology or SKOS vocabulary into a local store directory. `sparkles load` reads `.owl`, `.rdf`, `.ttl`, `.ofn`, `.nt`, `.nq`, `.trig` and `.jsonld` files across RDF/XML, Turtle, OWL 2 Functional-Style Syntax and JSON-LD, including OBO ontologies distributed in OWL or Functional-Style Syntax and SKOS concept schemes in Turtle.
+
+   ```sh
+   sparkles load --loc ./uni university.owl
+   ```
+
+   To enforce schema constraints on every commit, attach a SHACL or ShEx write guard before serving or enable the built-in SKOS Reference shapes from the Thesaurus editor later.
+
+   ```sh
+   sparkles settings validation set --loc ./uni --mode reject --shapes shapes.ttl
+   ```
+
+2. Start the server and open the embedded workbench in a browser. The Ontology editor lives at `http://localhost:3030/ui/workbench/ontology?ds=uni`, the read-focused OLS-style term browser lives at `http://localhost:3030/ui/browse?ds=uni` and the SKOS Thesaurus editor lives at `http://localhost:3030/ui/workbench/thesaurus?ds=uni`.
+
+   ```sh
+   sparkles serve --data ./data --loc uni=./uni
+   ```
+
+3. Open an isolated working branch so edits stay off `main` until reviewed. Select **Start session** in the top bar of the Ontology, Browse or Thesaurus editor to create a session branch, or create a named branch offline before serving with `sparkles branch create --loc ./uni review-faculty`.
+
+4. Inspect inferred superclasses and run a live DL Query. In the Ontology editor, toggle **Inferred** beside the class tree to compare asserted and classifier-inferred hierarchies computed by the native OWL 2 EL, Horn-SHIQ and bounded DL classifier. Open the **DL Query** tab and evaluate a Manchester class expression such as `Person and (teaches some Course)` to list equivalent classes, superclasses, subclasses and instances alongside the reasoning tier and completeness badge. The CLI exposes the same workflows through `sparkles ontology classify` and `sparkles ontology dl-query`.
+
+5. Edit a class axiom or SKOS concept on the branch. In **Ontology**, select a class to edit multilingual annotations, labels and Manchester-syntax `SubClassOf`, `EquivalentTo` or `DisjointWith` axioms on its frame, or switch to **Browse** and choose **Edit** for in-place term curation. For SKOS vocabularies, open **Thesaurus** to edit multilingual and SKOS-XL labels, drag concepts to move them across a polyhierarchical tree and run the **Validation** tab's built-in SKOS Reference checks.
+
+6. Preview the commit, entailment diff and validation checks. Every workbench edit opens a dry-run preview showing the exact OWL axioms and subject-grouped triples added or removed before writing a commit. Open the dataset **Merge** view and enable **Include reasoning changes** to review the branch's entailment diff, inspect inferred edges in **Explore** with the **Why?** derivation panel and run SHACL, ShEx or OWL 2 RL checks in the **Validate** panel.
+
+7. Merge the reviewed branch into `main`. Resolve any per-triple conflicts in the Merge preview and commit the merge atomically in the browser, or merge locally with `sparkles merge --loc ./uni review-faculty`.
+
+The [Web UI tour](visualization/README.md#web-ui-tour) documents the Ontology, Browse, Thesaurus, SHACL shape and form editors in detail, the [OWL 2 ontologies guide](reasoning/README.md#owl-2-ontologies) covers classification tiers, DL Query and ROBOT-compatible pipelines, [Write-time validation](reasoning/README.md#write-time-validation) documents SHACL and ShEx commit guards and [Branches and merges](USAGE.md#branches-and-merges) covers branch commands and conflict rules.
 
 ## Evaluate compatibility
 

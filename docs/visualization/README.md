@@ -1,10 +1,17 @@
 ---
-description: Tour of the embedded web UI, covering the query builder, graph explorer, maps, forms and ontology, SKOS and SHACL editors.
+description: Tour of the embedded browser workbench for OWL 2 ontology authoring, SKOS curation, SHACL shape and form editing, inference explanations, SPARQL querying and graph exploration.
 ---
 
 # Visualization and editing capabilities
 
-Sparkles embeds a SvelteKit web UI at `/ui/`. The sections below cover the [Web UI tour](#web-ui-tour), [capability notes](#web-ui), [known gaps](#known-gaps), [configuration and usage](#configuration-and-usage), and [roadmap](#roadmap) links. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
+Sparkles embeds a SvelteKit browser workbench at `/ui/` that pairs ontology and vocabulary authoring with live OWL 2 classification, SHACL 1.2 validation, inference explanations and Git-style branching. The sections below cover the [Web UI tour](#web-ui-tour), [capability notes](#web-ui), [known gaps](#known-gaps), [configuration and usage](#configuration-and-usage) and [roadmap](#roadmap) links. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area, and the [ontology curation walkthrough](../GETTING-STARTED.md#browse-and-curate-an-ontology) steps through loading an ontology, branching, running DL Query and merging.
+
+| Curator workflow | Embedded workspace | Direct section |
+|---|---|---|
+| OWL 2 ontology authoring | Edits asserted and inferred class trees, Manchester frames, live DL Query, imports, discussions and bulk changes. | [Ontology editor](#ontology-editor) |
+| SKOS thesauri and term browsing | Manages polyhierarchical SKOS trees, SKOS-XL labels, drag moves, Reference checks and OLS-style term pages. | [Thesaurus editor](#thesaurus-editor), [Ontology browser](#ontology-browser) |
+| SHACL 1.2 shapes and data forms | Authors node and property shapes with live sample checks beside schema-driven, branch-aware data forms. | [Visual SHACL shape editor](#visual-shacl-shape-editor), [Nested forms](#nested-forms-lists-and-alternatives) |
+| Branches, diffs and explanations | Stages edits on session branches with dry-run triple previews, conflict-checked merges and Why derivation trees. | [History and time travel](#history-and-time-travel), [Paths, validation, and derivation explanations](#paths-validation-and-derivation-explanations) |
 
 ```mermaid
 flowchart LR

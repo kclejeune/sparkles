@@ -6,6 +6,7 @@
  * from the published benchmark reports in the repository's docs/BENCHMARKS.md
  * and docs/benchmarks/, and each one links to its report.
  */
+import { Image } from "astro:assets";
 import BaseLayout from "../layouts/BaseLayout.astro";
 import Header from "../components/Header.astro";
 import Render from "../components/Render.astro";
@@ -22,6 +23,14 @@ import {
   type ChartScale,
   type MetricDirection,
 } from "../lib/benchmark-charts";
+import ontologyEditorImg from "../../../docs/images/ontology-editor.png";
+import ontologyDlQueryImg from "../../../docs/images/ontology-dl-query.png";
+import thesaurusEditorImg from "../../../docs/images/thesaurus-editor.png";
+import browseTermImg from "../../../docs/images/browse-term.png";
+import ontologyPreviewImg from "../../../docs/images/ontology-preview.png";
+import exploreWhyImg from "../../../docs/images/explore-why.png";
+import shapeEditorImg from "../../../docs/images/shape-editor.png";
+import formsBranchImg from "../../../docs/images/forms-branch.png";
 
 export const prerender = true;
 
@@ -86,6 +95,134 @@ sparkles serve --data ./data --loc books=./books --mcp
 #   http://localhost:3030/$/mcp/books
 # Profiles: explore · memory · admin`,
 };
+
+interface WorkbenchShot {
+  readonly image: ImageMetadata;
+  readonly alt: string;
+  readonly caption: string;
+  readonly fit?: "cover" | "contain";
+}
+
+interface WorkbenchTab {
+  readonly label: string;
+  readonly summary: string;
+  readonly highlights: readonly string[];
+  readonly guideHref: string;
+  readonly guideLabel: string;
+  readonly shots: readonly WorkbenchShot[];
+}
+
+const workbenchTabs: readonly WorkbenchTab[] = [
+  {
+    label: "OWL 2 Editor & DL Query",
+    summary:
+      "Author class, property, and individual frames in Manchester syntax beside side-by-side inferred hierarchies, live DL Query answers, imports trees, discussions, and bulk operations.",
+    highlights: [
+      "Class, property, and individual frames with Manchester completion",
+      "Side-by-side asserted and OWL 2 EL/DL inferred hierarchies",
+      "Live DL Query reporting reasoning tier and completeness",
+      "OWL imports trees, WebProtégé-style discussions, and bulk edits",
+    ],
+    guideHref: "/visualization/#ontology-editor",
+    guideLabel: "Ontology editor guide",
+    shots: [
+      {
+        image: ontologyEditorImg,
+        alt: "The Sparkles ontology editor showing the class tree of a university ontology beside the Manchester-syntax frame for Professor",
+        caption:
+          "Class, property, and individual trees paired with Manchester-syntax frames, multilingual labels, and usage tabs.",
+      },
+      {
+        image: ontologyDlQueryImg,
+        alt: "The DL Query tab evaluating Person and (teaches some Course) with the OWL 2 EL classifier beside the Professor frame",
+        caption:
+          "Live DL Query evaluates Manchester class expressions against the kept OWL 2 taxonomy and reports the reasoning tier.",
+      },
+    ],
+  },
+  {
+    label: "SKOS Thesaurus & Browse",
+    summary:
+      "Curate polyhierarchical SKOS vocabularies with drag-and-drop moves and automated Reference checks, paired with OLS-style term reference pages and branch-aware inline editing.",
+    highlights: [
+      "Lazy polyhierarchical SKOS trees with broader-term badges",
+      "Drag-and-drop concept moves with cycle checks in one commit",
+      "Multilingual and SKOS-XL labels with built-in SHACL integrity checks",
+      "OLS-style term pages with definitions, synonyms, axioms, and inline edits",
+    ],
+    guideHref: "/visualization/#thesaurus-editor",
+    guideLabel: "Thesaurus and Browse guide",
+    shots: [
+      {
+        image: thesaurusEditorImg,
+        alt: "The Sparkles thesaurus editor showing a polyhierarchical animals concept tree beside multilingual and SKOS-XL labels for Whales",
+        caption:
+          "Polyhierarchical SKOS concept tree with multi-parent badges beside multilingual and SKOS-XL label controls.",
+      },
+      {
+        image: browseTermImg,
+        alt: "The Browse reference page for mitochondrion showing definitions, synonyms, Manchester axioms, metadata, and hierarchy navigation",
+        caption:
+          "Read-focused term page displaying definitions, synonyms, linked axioms, RDF downloads, and local hierarchy.",
+      },
+    ],
+  },
+  {
+    label: "Branches, Diffs & Explanations",
+    summary:
+      "Stage ontology and data edits on isolated branches, preview exact axiom and entailment diffs, trace Why and Why-not derivation trees, and gate merges with SHACL, ShEx, and SPARQL checks.",
+    highlights: [
+      "Isolated session and named branches with conflict-checked merge previews",
+      "Dry-run commit previews listing exact OWL axioms and triple diffs",
+      "Entailment diffs and Why or Why-not derivation trees on the graph",
+      "Merge and commit gating through incremental SHACL, ShEx, and SPARQL checks",
+    ],
+    guideHref: "/visualization/#history-and-time-travel",
+    guideLabel: "Branches, diffs, and explanations",
+    shots: [
+      {
+        image: ontologyPreviewImg,
+        alt: "Dry-run commit preview creating the teaching assistant class, listing added OWL axioms, triples, and commit message",
+        caption:
+          "Dry-run edit preview showing every added or removed OWL axiom and subject-grouped triple before writing a commit.",
+      },
+      {
+        image: exploreWhyImg,
+        alt: "Resource explorer with the Why panel tracing an inferred Person type through subclass rules and highlighting premises on the graph",
+        caption:
+          "Why derivation tree explaining an inferred relation and highlighting every asserted premise directly on the graph.",
+      },
+    ],
+  },
+  {
+    label: "SHACL Shapes & Data Forms",
+    summary:
+      "Author SHACL 1.2 node and property shapes visually with live sample checks, and generate validated data-entry forms that guard writes and commit directly to branches.",
+    highlights: [
+      "Visual tree and form editor for SHACL Core and SHACL 1.2 constraints",
+      "Live sample validation and commit-pinned RDF patch previews",
+      "Schema-driven forms supporting nested blank nodes, lists, and alternatives",
+      "Inline client and server write guards with session branches on protected main",
+    ],
+    guideHref: "/visualization/#visual-shacl-shape-editor",
+    guideLabel: "Shapes and editing forms guide",
+    shots: [
+      {
+        image: shapeEditorImg,
+        alt: "The visual SHACL shape editor showing a Person node shape tree beside an Employer property shape with a sequence path",
+        caption:
+          "Visual SHACL shape tree and editor covering targets, sequence paths, constraints, sample checks, and Turtle export.",
+        fit: "contain",
+      },
+      {
+        image: formsBranchImg,
+        alt: "A SHACL-generated editing form on a session branch highlighting an inline minimum-age validation error before saving",
+        caption:
+          "Shape-driven editing form checking constraints inline and saving commits to a session branch for review and merge.",
+      },
+    ],
+  },
+];
 
 // Representative published results. Each figure keeps its report's dataset,
 // build and timing contract; the reports record the full method.
@@ -332,8 +469,87 @@ const surfaces = [
         </div>
       </section>
 
+      {/* ---- Ontology & Vocabulary Workbench ---- */}
+      <section aria-labelledby="workbench-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
+          <div class="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
+            <div class="max-w-3xl">
+              <p class="sp-eyebrow">Ontology &amp; vocabulary workbench</p>
+              <h2 id="workbench-heading" class="sp-h2 mt-2">
+                Author ontologies, taxonomies, and shapes in one branched engine
+              </h2>
+              <p class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground">
+                Sparkles pairs its native OWL 2 classifier, SHACL 1.2 and ShEx 2.2 write guards, and Git-style
+                branching with an embedded browser workbench at <code class="sp-inline-code">/ui/</code>. Ontology and
+                vocabulary teams run live classification, branched editing, entailment diffs, and schema-driven
+                curation directly against the store instead of stitching together desktop editors, offline reasoner
+                runs, and manual file merges.
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm lg:shrink-0">
+              <a href={href("/getting-started/#browse-and-curate-an-ontology")} class="sp-link">
+                Curator quickstart →
+              </a>
+              <a href={href("/visualization/")} class="sp-link">
+                Web UI tour →
+              </a>
+              <a href={href("/reasoning/#owl-2-ontologies")} class="sp-link">
+                OWL 2 reasoning →
+              </a>
+            </div>
+          </div>
+
+          <div class="sp-workbench mt-8 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6">
+            <Tabs syncKey="sparkles-workbench">
+              {workbenchTabs.map((tab, tabIndex) => (
+                <TabItem label={tab.label}>
+                  <div class="pt-2">
+                    <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+                      <p class="max-w-2xl text-sm leading-relaxed text-muted-foreground">{tab.summary}</p>
+                      <a href={href(tab.guideHref)} class="sp-link shrink-0 text-sm">
+                        {tab.guideLabel} →
+                      </a>
+                    </div>
+                    <ul class="mt-4 grid gap-x-6 gap-y-2 text-xs leading-relaxed text-foreground sm:grid-cols-2">
+                      {tab.highlights.map((item) => (
+                        <li class="flex items-start gap-2">
+                          <Icon name="ph:check-circle" class="mt-0.5 size-3.5 shrink-0 text-brand" />
+                          <span>{item}</span>
+                        </li>
+                      ))}
+                    </ul>
+                    <div class="mt-5 grid gap-4 md:grid-cols-2">
+                      {tab.shots.map((shot, shotIndex) => (
+                        <figure class="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-muted/60">
+                          <div class="relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-[#13151b]">
+                            <Image
+                              src={shot.image}
+                              alt={shot.alt}
+                              width={1200}
+                              quality={85}
+                              loading={tabIndex === 0 && shotIndex === 0 ? "eager" : "lazy"}
+                              class:list={[
+                                "block h-full w-full",
+                                shot.fit === "contain" ? "object-contain" : "object-cover object-top",
+                              ]}
+                            />
+                          </div>
+                          <figcaption class="px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                            {shot.caption}
+                          </figcaption>
+                        </figure>
+                      ))}
+                    </div>
+                  </div>
+                </TabItem>
+              ))}
+            </Tabs>
+          </div>
+        </div>
+      </section>
+
       {/* ---- Benchmark strip ---- */}
-      <section aria-labelledby="results-heading" class="border-b border-border bg-muted">
+      <section aria-labelledby="results-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
           <div class="flex flex-wrap items-end justify-between gap-4">
             <div>
@@ -418,7 +634,7 @@ const surfaces = [
       </section>
 
       {/* ---- Capability cards ---- */}
-      <section aria-labelledby="capabilities-heading" class="border-b border-border">
+      <section aria-labelledby="capabilities-heading" class="border-b border-border bg-muted">
         <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
           <p class="sp-eyebrow">Capabilities</p>
           <h2 id="capabilities-heading" class="sp-h2 mt-2 max-w-2xl">Querying, reasoning, search and versioned storage in one engine</h2>
@@ -443,7 +659,7 @@ const surfaces = [
       </section>
 
       {/* ---- Conformance + surfaces ---- */}
-      <section aria-labelledby="conformance-heading" class="border-b border-border bg-muted">
+      <section aria-labelledby="conformance-heading" class="border-b border-border">
         <div class="mx-auto grid max-w-6xl gap-12 px-4 py-16 sm:px-6 lg:grid-cols-2">
           <div>
             <p class="sp-eyebrow">Conformance</p>
@@ -490,18 +706,20 @@ const surfaces = [
       </section>
 
       {/* ---- Status + closing CTA ---- */}
-      <section class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
-        <div class="flex flex-col gap-6 rounded-2xl border border-border bg-card p-8 sm:p-10 lg:flex-row lg:items-center lg:justify-between">
-          <div class="max-w-2xl">
-            <h2 class="sp-h2">Start with a Turtle file and one query</h2>
-            {/* MDX partial (src/content/partials/status.mdx), so `nimbus-docs lint` checks its links into docs/. */}
-            <div class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground sp-status">
-              <Render file="status" />
+      <section class="bg-muted">
+        <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
+          <div class="flex flex-col gap-6 rounded-2xl border border-border bg-card p-8 sm:p-10 lg:flex-row lg:items-center lg:justify-between">
+            <div class="max-w-2xl">
+              <h2 class="sp-h2">Start with a Turtle file and one query</h2>
+              {/* MDX partial (src/content/partials/status.mdx), so `nimbus-docs lint` checks its links into docs/. */}
+              <div class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground sp-status">
+                <Render file="status" />
+              </div>
             </div>
-          </div>
-          <div class="flex shrink-0 flex-wrap gap-3">
-            <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>Quickstart</LinkButton>
-            <LinkButton href={href("/comparison/")} variant="secondary" size="lg">Compare engines</LinkButton>
+            <div class="flex shrink-0 flex-wrap gap-3">
+              <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>Quickstart</LinkButton>
+              <LinkButton href={href("/comparison/")} variant="secondary" size="lg">Compare engines</LinkButton>
+            </div>
           </div>
         </div>
       </section>
@@ -610,5 +828,16 @@ const surfaces = [
   }
   .sp-snippets :global([data-nb-tabs-content]) {
     min-width: 0;
+  }
+  .sp-workbench :global([data-nb-tabs-content]) {
+    min-width: 0;
+  }
+  .sp-inline-code {
+    border-radius: var(--nb-radius-sm);
+    background: var(--nb-code-tint);
+    padding: 0.1rem 0.35rem;
+    font-family: var(--nb-font-mono);
+    font-size: 0.8125rem;
+    color: var(--nb-foreground);
   }
 </style>
