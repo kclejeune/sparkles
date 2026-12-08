@@ -1336,7 +1336,8 @@ async fn change_feed_streams_share_pages_only_within_a_view() {
     }
     // The two unrestricted streams share one read. A restricted view carries the
     // server's disclosure guard, whose decider is equal only to itself, so no two
-    // restricted requests are proven to have the same view and each reads its own page.
+    // restricted requests are proven to have the same view: each reads its own page,
+    // outside the shared pages.
     assert_eq!(reads(&ds, 1) - before, 1 + 2 + 2);
     for (i, ev) in events.iter().enumerate() {
         assert!(ev.starts_with("event: commit\nid: 2\ndata: "), "{ev}");

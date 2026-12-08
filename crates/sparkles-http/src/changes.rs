@@ -14,10 +14,13 @@
 //! minutes, and when the server shuts down.
 //!
 //! Subscribers that ask for the same page share it. A page is read and rendered into
-//! its events once for every stream on the same dataset, head, cursor, page size,
-//! format and graph view, and each of them sends the same bytes. The pages shared are
-//! bounded in number and bytes, and a page is kept after its read for a second at most
-//! and only while the head has not moved.
+//! its events once for every stream on the same dataset, head, readable history,
+//! cursor, page size, format and graph view, and each of them sends the same bytes.
+//! The read belongs to the page's slot, so a subscriber that disconnects leaves it to
+//! the others. The pages shared are bounded in number and bytes, and a page is kept
+//! after its read for a second at most, only while the head and readable history have
+//! not changed, and never when it ends the stream with an error. A view that the
+//! disclosure guard decides for one request is not shared.
 
 use super::diff::{DiffFormat, selector};
 use super::*;
@@ -354,25 +357,44 @@ const KEEP_ALIVE: &[u8] = b":\n\n";
 
 /// One server-sent event as it goes on the wire, the bytes `axum`'s `Event` writes for
 /// `Event::default().event(event).id(id).data(data)`: each line of `data`, split at a
-/// line feed or a carriage return that stays with the line, is a `data:` field.
+/// line feed or a carriage return that stays with the line, is a `data:` field. The
+/// buffer is allocated at the event's exact length, so the bytes it holds are the
+/// bytes it costs.
 fn sse_frame(event: &str, id: Option<u64>, data: &str) -> Bytes {
-    let mut b = Vec::with_capacity(data.len() + event.len() + 40);
+    Bytes::from(sse_frame_vec(event, id, data))
+}
+
+fn sse_frame_vec(event: &str, id: Option<u64>, data: &str) -> Vec<u8> {
+    const DATA: &[u8] = b"data: ";
+    let data = data.as_bytes();
+    let id = id.map(|id| id.to_string());
+    let breaks = data.iter().filter(|c| **c == b'\n' || **c == b'\r').count();
+    let len = b"event: ".len()
+        + event.len()
+        + 1
+        + id.as_ref().map_or(0, |id| b"id: ".len() + id.len() + 1)
+        + if data.is_empty() {
+            0
+        } else {
+            (breaks + 1) * DATA.len() + data.len() + 1
+        }
+        + 1;
+    let mut b = Vec::with_capacity(len);
     b.extend_from_slice(b"event: ");
     b.extend_from_slice(event.as_bytes());
     b.push(b'\n');
     if let Some(id) = id {
         b.extend_from_slice(b"id: ");
-        b.extend_from_slice(id.to_string().as_bytes());
+        b.extend_from_slice(id.as_bytes());
         b.push(b'\n');
     }
     if !data.is_empty() {
-        let data = data.as_bytes();
-        b.extend_from_slice(b"data: ");
+        b.extend_from_slice(DATA);
         let mut last = 0;
         for (i, c) in data.iter().enumerate() {
             if *c == b'\n' || *c == b'\r' {
                 b.extend_from_slice(&data[last..=i]);
-                b.extend_from_slice(b"data: ");
+                b.extend_from_slice(DATA);
                 last = i + 1;
             }
         }
@@ -380,7 +402,8 @@ fn sse_frame(event: &str, id: Option<u64>, data: &str) -> Bytes {
         b.push(b'\n');
     }
     b.push(b'\n');
-    Bytes::from(b)
+    debug_assert_eq!(b.len(), len);
+    b
 }
 
 /// The `error` event that ends a stream whose caller's access changed.
@@ -406,20 +429,41 @@ struct Frame {
     last: bool,
 }
 
+/// What a frame costs beside its bytes: the frame itself, and the header that its
+/// `Bytes` allocates once it is shared.
+const FRAME_OVERHEAD: usize = std::mem::size_of::<Frame>() + 4 * std::mem::size_of::<usize>();
+
 /// A page of the feed read and rendered once. Every subscriber whose [`Key`] matches
 /// sends these frames, so equivalent subscribers share the store read, the rendering
 /// and the bytes on the wire.
 pub(super) struct Prepared {
     frames: Vec<Frame>,
-    /// the bytes the frames hold, which count against [`SHARE_BYTES`] while the page is
-    /// kept
+    /// the bytes the page holds, which count against [`SHARE_BYTES`] while it is kept
     bytes: usize,
 }
 
 impl Prepared {
+    fn new(frames: Vec<Frame>) -> Prepared {
+        let bytes = std::mem::size_of::<Prepared>()
+            + frames.capacity() * FRAME_OVERHEAD
+            + frames.iter().map(|f| f.bytes.len()).sum::<usize>();
+        Prepared { frames, bytes }
+    }
+
+    /// Whether a later subscriber may be sent the page: it lists commits, and does not
+    /// end the stream with an `error` event.
+    fn reusable(&self) -> bool {
+        self.frames.last().is_some_and(|f| !f.last)
+    }
+
     #[cfg(test)]
     pub(super) fn frames(&self) -> impl Iterator<Item = (u64, &Bytes)> {
         self.frames.iter().map(|f| (f.seq, &f.bytes))
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
     }
 }
 
@@ -428,6 +472,8 @@ pub(super) type Outcome = Result<Arc<Prepared>, Bytes>;
 
 /// Read and render the page `ask` names, on a blocking thread.
 fn prepare(ds: &Dataset, ask: &Ask, fmt: DiffFormat) -> ApiResult<Prepared> {
+    #[cfg(test)]
+    share_tests::started(ds, ask.after);
     let o = ChangesOptions {
         max_commits: ask.limit,
         max_quads: ask.max_quads,
@@ -471,9 +517,13 @@ fn prepare(ds: &Dataset, ask: &Ask, fmt: DiffFormat) -> ApiResult<Prepared> {
             last: false,
         });
     }
-    let bytes = frames.iter().map(|f| f.bytes.len()).sum::<usize>()
-        + frames.len() * std::mem::size_of::<Frame>();
-    Ok(Prepared { frames, bytes })
+    Ok(Prepared::new(frames))
+}
+
+/// The `error` event of a failed read.
+fn internal_error_frame(msg: String) -> Bytes {
+    let ApiError(_, body) = err(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    sse_frame("error", None, &body.to_string())
 }
 
 /// Read and render a page off the runtime's threads.
@@ -483,10 +533,7 @@ async fn read_page(ds: Arc<Dataset>, ask: Ask, fmt: DiffFormat) -> Outcome {
     let r = match tokio::task::spawn_blocking(move || prepare(&ds, &ask, fmt)).await {
         Ok(Ok(p)) => Ok(Arc::new(p)),
         Ok(Err(ApiError(_, body))) => Err(sse_frame("error", None, &body.to_string())),
-        Err(e) => {
-            let ApiError(_, body) = err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-            Err(sse_frame("error", None, &body.to_string()))
-        }
+        Err(e) => Err(internal_error_frame(e.to_string())),
     };
     #[cfg(test)]
     if r.as_ref().is_ok_and(|p| !p.frames.is_empty()) {
@@ -496,9 +543,9 @@ async fn read_page(ds: Arc<Dataset>, ask: Ask, fmt: DiffFormat) -> Outcome {
 }
 
 /// How long a page that was read stays shared with subscribers that ask for it later,
-/// while the dataset's head has not moved. Subscribers that a commit wakes together ask
-/// within this time. A commit annotated or a change-log setting changed in the meantime,
-/// which moves no head, reaches them as late as an ordinary read that raced it would.
+/// while the dataset's head and readable history have not changed. Subscribers that a
+/// commit wakes together ask within this time. A commit annotated in the meantime, which
+/// changes neither, reaches them as late as an ordinary read that raced it would.
 const SHARE_TTL: Duration = Duration::from_secs(1);
 /// The most pages read or kept at once: a page asked when every slot is taken is read
 /// for its subscriber alone.
@@ -510,18 +557,19 @@ const SHARE_BYTES: usize = 16 << 20;
 /// subscribers that ask while it is read.
 const SHARE_PAGE_BYTES: usize = 4 << 20;
 
-/// What makes two subscribers' pages the same: the dataset, its published head when the
-/// page is asked, the page and its format, and the caller's whole graph view. Views are
-/// compared by value, graph rules, triple protections and named view grants with their
-/// audit identity included, so callers share a page only when their views are equal. A
-/// guard decider is equal only to itself, so restricted views that the disclosure guard
-/// decides are shared within one request's view and not across requests, while callers
-/// that read every graph share across requests.
+/// What makes two subscribers' pages the same: the dataset, its published head and
+/// readable history when the page is asked, the page and its format, and the caller's
+/// whole graph view. Views are compared by value, graph rules, triple protections and
+/// named view grants with their audit identity included, so callers share a page only
+/// when their views are equal.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     /// the dataset's address, which its [`Slot`] keeps from being reused
     ds: usize,
     head: u64,
+    /// the commits the dataset can list, so a page is not sent once a compaction, a
+    /// trim or a change-log setting has made its commits unreadable
+    readable: sparkles::store::ChangesReadable,
     after: u64,
     limit: usize,
     max_quads: u64,
@@ -530,28 +578,59 @@ struct Key {
 }
 
 impl Key {
-    fn new(ds: &Arc<Dataset>, ask: &Ask, fmt: DiffFormat) -> Key {
-        Key {
+    /// The key of the page `ask` names, `None` when the page is read for its subscriber
+    /// alone: the caller's view is private to its request, or the dataset's readable
+    /// history cannot be read without waiting.
+    fn new(ds: &Arc<Dataset>, ask: &Ask, fmt: DiffFormat) -> Option<Key> {
+        if ask.graphs.as_deref().is_some_and(request_private) {
+            return None;
+        }
+        let head = ds.store.snapshot().commit;
+        Some(Key {
             ds: Arc::as_ptr(ds) as usize,
-            head: ds.store.snapshot().commit,
+            head,
+            readable: ds.store.changes_readable()?,
             after: ask.after,
             limit: ask.limit,
             max_quads: ask.max_quads,
             patch: fmt != DiffFormat::Json,
             graphs: ask.graphs.clone(),
-        }
+        })
     }
+}
+
+/// Whether a view is equal only to itself: a guard that the disclosure guard decides
+/// for one request, whose decider is compared by identity. No other request asks for its
+/// pages, so they are not shared, and take no slot from views that do share.
+fn request_private(g: &sparkles::access::GraphAccess) -> bool {
+    g.read.undecided()
+        || g.write.undecided()
+        || g.triples.as_ref().is_some_and(|t| {
+            t.rules
+                .iter()
+                .any(|r| r.read.undecided() || r.write.undecided())
+        })
+}
+
+/// Where a shared page stands.
+enum State {
+    /// read by the job `id`, which owns the read whether or not its subscribers stay,
+    /// and settles the slot when the read ends
+    Reading {
+        id: u64,
+        job: tokio::task::AbortHandle,
+    },
+    /// read and kept since `since`, counting `bytes` against the bound
+    Kept { since: Instant, bytes: usize },
 }
 
 /// A page being read, or read and kept.
 struct Slot {
     /// keeps the dataset's allocation, and so the address in the [`Key`], from reuse
     ds: std::sync::Weak<Dataset>,
-    cell: Arc<tokio::sync::OnceCell<Outcome>>,
-    /// when the page was asked, then when it was kept
-    since: Instant,
-    /// the bytes counted for a kept page (`None` while it is read)
-    kept: Option<usize>,
+    /// the page once its read ends, which every subscriber of the slot waits for
+    page: tokio::sync::watch::Receiver<Option<Outcome>>,
+    state: State,
 }
 
 /// The pages shared between subscribers, bounded in slots and bytes.
@@ -559,6 +638,10 @@ pub(super) struct Shared {
     slots: std::collections::HashMap<Key, Slot>,
     /// the bytes of the kept pages
     bytes: usize,
+    /// the id of the next read
+    next: u64,
+    /// the task that drops kept pages as their time runs out, while there are any
+    sweeper: Option<tokio::task::AbortHandle>,
     max_slots: usize,
     max_bytes: usize,
     max_page: usize,
@@ -586,6 +669,8 @@ impl Shared {
         Shared {
             slots: Default::default(),
             bytes: 0,
+            next: 0,
+            sweeper: None,
             max_slots,
             max_bytes,
             max_page,
@@ -593,119 +678,188 @@ impl Shared {
         }
     }
 
-    /// Drop the slots that no one may use again: kept pages past their time, reads that
-    /// every subscriber abandoned, and the slots of dropped datasets.
+    /// Drop the slots that no one may use again: kept pages past their time, the slots
+    /// of dropped datasets, and reads whose job ended without settling them, as when its
+    /// runtime stopped.
     fn purge(&mut self, now: Instant) {
         let (bytes, ttl) = (&mut self.bytes, self.ttl);
         self.slots.retain(|_, s| {
             let keep = s.ds.strong_count() > 0
-                && match s.kept {
-                    Some(_) => now.duration_since(s.since) < ttl,
-                    // a read some subscriber still waits on (or is about to settle)
-                    None => Arc::strong_count(&s.cell) > 1,
+                && match &s.state {
+                    State::Kept { since, .. } => now.duration_since(*since) < ttl,
+                    State::Reading { job, .. } => !job.is_finished(),
                 };
-            if !keep && let Some(n) = s.kept {
+            if !keep && let State::Kept { bytes: n, .. } = s.state {
                 *bytes -= n;
             }
             keep
         });
     }
 
-    /// The cell that holds the page of `key`, and whether it is shared: the read in
-    /// flight or the kept page when there is one, else a new read, shared unless every
-    /// slot is taken.
-    fn join(
-        &mut self,
-        ds: &Arc<Dataset>,
-        key: &Key,
-    ) -> (Arc<tokio::sync::OnceCell<Outcome>>, bool) {
-        self.purge(Instant::now());
-        if let Some(s) = self.slots.get(key) {
-            return (s.cell.clone(), true);
-        }
-        let cell = Arc::new(tokio::sync::OnceCell::new());
-        if self.slots.len() >= self.max_slots {
-            return (cell, false);
-        }
-        self.slots.insert(
-            key.clone(),
-            Slot {
-                ds: Arc::downgrade(ds),
-                cell: cell.clone(),
-                since: Instant::now(),
-                kept: None,
-            },
-        );
-        (cell, true)
+    /// When the next kept page's time runs out.
+    fn next_expiry(&self) -> Option<Instant> {
+        self.slots
+            .values()
+            .filter_map(|s| match s.state {
+                State::Kept { since, .. } => Some(since + self.ttl),
+                State::Reading { .. } => None,
+            })
+            .min()
     }
 
-    /// After a read: keep its page for later subscribers, or drop the slot when the page
-    /// is empty (a subscriber that finds none waits for a commit and asks again), an
-    /// error, or too large. Kept pages are evicted oldest first to stay within the byte
-    /// bound.
-    fn settle(&mut self, key: &Key, cell: &Arc<tokio::sync::OnceCell<Outcome>>) {
-        let Some(s) = self.slots.get_mut(key) else {
-            return;
-        };
-        if !Arc::ptr_eq(&s.cell, cell) || s.kept.is_some() {
-            return;
+    /// The page of `key`, which subscribers wait for: the read in flight or the kept
+    /// page when there is one, else a new read that a job of its own runs. `None` when
+    /// every slot is taken, and the subscriber reads the page alone.
+    fn join(
+        this: &'static parking_lot::Mutex<Shared>,
+        ds: &Arc<Dataset>,
+        key: Key,
+        ask: &Ask,
+        fmt: DiffFormat,
+    ) -> Option<tokio::sync::watch::Receiver<Option<Outcome>>> {
+        let mut s = this.lock();
+        s.purge(Instant::now());
+        if let Some(slot) = s.slots.get(&key) {
+            return Some(slot.page.clone());
         }
-        let keep = match cell.get() {
-            Some(Ok(p)) if !p.frames.is_empty() && p.bytes <= self.max_page => p.bytes,
-            Some(_) => {
-                self.slots.remove(key);
-                return;
+        if s.slots.len() >= s.max_slots {
+            return None;
+        }
+        let (tx, page) = tokio::sync::watch::channel(None);
+        let id = s.next;
+        s.next += 1;
+        let (read_ds, read_ask, read_key) = (ds.clone(), ask.clone(), key.clone());
+        // The job settles its slot under the lock held here, so it finds the slot
+        // inserted below.
+        let job = tokio::spawn(async move {
+            let out = read_page(read_ds, read_ask, fmt).await;
+            tx.send_replace(Some(out.clone()));
+            if this.lock().settle(&read_key, id, &out) {
+                Shared::sweep(this);
             }
-            None => return,
+        });
+        s.slots.insert(
+            key,
+            Slot {
+                ds: Arc::downgrade(ds),
+                page: page.clone(),
+                state: State::Reading {
+                    id,
+                    job: job.abort_handle(),
+                },
+            },
+        );
+        Some(page)
+    }
+
+    /// After read `id`: keep its page for later subscribers, or drop the slot when the
+    /// page is empty (a subscriber that finds none waits for a commit and asks again),
+    /// ends the stream with an `error` event, is an error, or is too large. Kept pages
+    /// are evicted oldest first to stay within the byte bound. `true` when the page is
+    /// kept.
+    fn settle(&mut self, key: &Key, id: u64, out: &Outcome) -> bool {
+        let Some(s) = self.slots.get_mut(key) else {
+            return false;
         };
-        s.kept = Some(keep);
-        s.since = Instant::now();
+        if !matches!(s.state, State::Reading { id: i, .. } if i == id) {
+            return false;
+        }
+        let keep = match out {
+            Ok(p) if p.reusable() && p.bytes <= self.max_page => p.bytes,
+            _ => {
+                self.slots.remove(key);
+                return false;
+            }
+        };
+        s.state = State::Kept {
+            since: Instant::now(),
+            bytes: keep,
+        };
         self.bytes += keep;
         while self.bytes > self.max_bytes {
             let Some(oldest) = self
                 .slots
                 .iter()
-                .filter(|(_, s)| s.kept.is_some())
-                .min_by_key(|(_, s)| s.since)
+                .filter_map(|(k, s)| match s.state {
+                    State::Kept { since, .. } => Some((k, since)),
+                    State::Reading { .. } => None,
+                })
+                .min_by_key(|(_, since)| *since)
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
-            if let Some(s) = self.slots.remove(&oldest) {
-                self.bytes -= s.kept.unwrap_or(0);
+            if let Some(Slot {
+                state: State::Kept { bytes, .. },
+                ..
+            }) = self.slots.remove(&oldest)
+            {
+                self.bytes -= bytes;
             }
         }
+        self.slots.contains_key(key)
+    }
+
+    /// Make sure a task drops the kept pages as their time runs out, so pages and the
+    /// views in their keys go also when no subscriber asks again. The task sleeps until
+    /// the next page's time is up and ends once no page is kept.
+    fn sweep(this: &'static parking_lot::Mutex<Shared>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut s = this.lock();
+        if s.sweeper.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        // The task's first look waits for the lock held here, so the handle is set
+        // before the task can clear it.
+        let task = rt.spawn(async move {
+            loop {
+                let next = {
+                    let mut s = this.lock();
+                    s.purge(Instant::now());
+                    let next = s.next_expiry();
+                    if next.is_none() {
+                        s.sweeper = None;
+                    }
+                    next
+                };
+                let Some(at) = next else {
+                    return;
+                };
+                tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+            }
+        });
+        s.sweeper = Some(task.abort_handle());
     }
 
     /// The page of `ask`, read once for every subscriber that asks for the same [`Key`]
-    /// while it is read or kept. A subscriber dropped while it reads leaves the read to
-    /// the next one waiting.
+    /// while it is read or kept. The read belongs to its slot, so a subscriber dropped
+    /// while it waits leaves the read running for the others, and no second read starts.
     async fn page(
-        this: &parking_lot::Mutex<Shared>,
+        this: &'static parking_lot::Mutex<Shared>,
         ds: &Arc<Dataset>,
         ask: &Ask,
         fmt: DiffFormat,
     ) -> Outcome {
-        let key = Key::new(ds, ask, fmt);
-        let (cell, shared) = this.lock().join(ds, &key);
-        let out = cell
-            .get_or_init(|| read_page(ds.clone(), ask.clone(), fmt))
-            .await
-            .clone();
-        if shared {
-            this.lock().settle(&key, &cell);
-        }
-        out
+        let joined = Key::new(ds, ask, fmt).and_then(|key| Shared::join(this, ds, key, ask, fmt));
+        let Some(mut page) = joined else {
+            return read_page(ds.clone(), ask.clone(), fmt).await;
+        };
+        let out = match page.wait_for(Option::is_some).await {
+            Ok(out) => out.clone(),
+            Err(_) => None,
+        };
+        out.unwrap_or_else(|| Err(internal_error_frame("the read of the page stopped".into())))
     }
 
     #[cfg(test)]
-    pub(super) fn slots(&mut self, ds: &Arc<Dataset>) -> (usize, usize) {
-        self.purge(Instant::now());
+    pub(super) fn slots(&self, ds: &Arc<Dataset>) -> (usize, usize) {
         let id = Arc::as_ptr(ds) as usize;
         let mine = self.slots.iter().filter(|(k, _)| k.ds == id);
-        mine.fold((0, 0), |(reading, kept), (_, s)| match s.kept {
-            None => (reading + 1, kept),
-            Some(_) => (reading, kept + 1),
+        mine.fold((0, 0), |(reading, kept), (_, s)| match s.state {
+            State::Reading { .. } => (reading + 1, kept),
+            State::Kept { .. } => (reading, kept + 1),
         })
     }
 
@@ -880,14 +1034,63 @@ fn event_stream(
 
 #[cfg(test)]
 pub(super) mod share_tests {
-    //! Test hooks of the shared pages: a count of the pages read, by dataset and the
-    //! commit they start after, and the feed's internals.
+    //! Test hooks of the shared pages: counts of the pages read, by dataset and the
+    //! commit they start after, a gate that holds a dataset's reads, and the feed's
+    //! internals.
     use super::*;
 
+    type Counts =
+        std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<(usize, u64), usize>>>;
+
     /// Pages with at least one commit read, by dataset address and `after`.
-    pub(crate) static READS: std::sync::LazyLock<
-        parking_lot::Mutex<std::collections::HashMap<(usize, u64), usize>>,
+    pub(crate) static READS: Counts = std::sync::LazyLock::new(Default::default);
+    /// Reads started on a blocking thread, by dataset address and `after`.
+    static STARTED: Counts = std::sync::LazyLock::new(Default::default);
+    /// The gates that hold the reads of a dataset, by its address.
+    static GATES: std::sync::LazyLock<
+        parking_lot::Mutex<std::collections::HashMap<usize, Arc<Gate>>>,
     > = std::sync::LazyLock::new(Default::default);
+
+    /// Holds the reads of one dataset until it is released.
+    pub(crate) struct Gate {
+        id: usize,
+        open: parking_lot::Mutex<bool>,
+        cv: parking_lot::Condvar,
+    }
+
+    impl Gate {
+        /// Let the held reads and every later one run.
+        pub(crate) fn release(&self) {
+            GATES.lock().remove(&self.id);
+            *self.open.lock() = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Hold the reads of `ds` until the gate is released.
+    pub(crate) fn hold(ds: &Arc<Dataset>) -> Arc<Gate> {
+        let id = Arc::as_ptr(ds) as usize;
+        let g = Arc::new(Gate {
+            id,
+            open: parking_lot::Mutex::new(false),
+            cv: parking_lot::Condvar::new(),
+        });
+        GATES.lock().insert(id, g.clone());
+        g
+    }
+
+    /// Count a read of `ds` started, and wait while a gate holds the dataset's reads.
+    pub(super) fn started(ds: &Dataset, after: u64) {
+        let id = ds as *const Dataset as usize;
+        *STARTED.lock().entry((id, after)).or_default() += 1;
+        let gate = GATES.lock().get(&id).cloned();
+        if let Some(g) = gate {
+            let mut open = g.open.lock();
+            while !*open {
+                g.cv.wait(&mut open);
+            }
+        }
+    }
 
     /// The pages with commits read so far for `ds` after `after`.
     pub(crate) fn reads(ds: &Arc<Dataset>, after: u64) -> usize {
@@ -898,20 +1101,55 @@ pub(super) mod share_tests {
             .unwrap_or(0)
     }
 
+    /// The reads started so far for `ds` after `after`, whatever they found.
+    pub(crate) fn starts(ds: &Arc<Dataset>, after: u64) -> usize {
+        STARTED
+            .lock()
+            .get(&(Arc::as_ptr(ds) as usize, after))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Shared pages of a test's own, which live as long as the process as the
+    /// process's own do.
+    pub(crate) fn shared(
+        max_slots: usize,
+        max_bytes: usize,
+        max_page: usize,
+        ttl: Duration,
+    ) -> &'static parking_lot::Mutex<Shared> {
+        Box::leak(Box::new(parking_lot::Mutex::new(Shared::new(
+            max_slots, max_bytes, max_page, ttl,
+        ))))
+    }
+
     /// The page of `ds` after `after` that a subscriber with `graphs` reads, from
     /// `shared`.
     pub(crate) async fn page(
-        shared: &parking_lot::Mutex<Shared>,
+        shared: &'static parking_lot::Mutex<Shared>,
         ds: &Arc<Dataset>,
         after: u64,
         limit: usize,
         patch: bool,
         graphs: Option<Arc<sparkles::access::GraphAccess>>,
     ) -> Outcome {
+        page_within(shared, ds, after, limit, patch, graphs, 0).await
+    }
+
+    /// [`page`] with at most `max_quads` changes listed (0: no limit).
+    pub(crate) async fn page_within(
+        shared: &'static parking_lot::Mutex<Shared>,
+        ds: &Arc<Dataset>,
+        after: u64,
+        limit: usize,
+        patch: bool,
+        graphs: Option<Arc<sparkles::access::GraphAccess>>,
+        max_quads: u64,
+    ) -> Outcome {
         let ask = Ask {
             after,
             limit,
-            max_quads: 0,
+            max_quads,
             graphs,
         };
         let fmt = if patch {
@@ -922,30 +1160,74 @@ pub(super) mod share_tests {
         Shared::page(shared, ds, &ask, fmt).await
     }
 
-    /// A kept page of `bytes` bytes for `key`, as a read would settle it.
-    pub(crate) fn keep(shared: &mut Shared, ds: &Arc<Dataset>, after: u64, bytes: usize) {
+    /// A kept page of `bytes` bytes for `ds` after `after`, as a read would settle it.
+    pub(crate) fn keep(
+        shared: &'static parking_lot::Mutex<Shared>,
+        ds: &Arc<Dataset>,
+        after: u64,
+        bytes: usize,
+    ) {
         let key = Key {
             ds: Arc::as_ptr(ds) as usize,
             head: 0,
+            readable: ds.store.changes_readable().unwrap(),
             after,
             limit: 1,
             max_quads: 0,
             patch: false,
             graphs: None,
         };
-        let (cell, shared_slot) = shared.join(ds, &key);
         let frame = Frame {
             seq: after + 1,
             bytes: Bytes::from(vec![b'x'; bytes]),
             last: false,
         };
-        let _ = cell.set(Ok(Arc::new(Prepared {
+        let out: Outcome = Ok(Arc::new(Prepared {
             frames: vec![frame],
             bytes,
-        })));
-        if shared_slot {
-            shared.settle(&key, &cell);
+        }));
+        // a job that never ends, whose read the page stands for
+        let job = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let kept = {
+            let mut s = shared.lock();
+            s.purge(Instant::now());
+            if s.slots.len() >= s.max_slots || s.slots.contains_key(&key) {
+                job.abort();
+                return;
+            }
+            let id = s.next;
+            s.next += 1;
+            let (_, page) = tokio::sync::watch::channel(Some(out.clone()));
+            let state = State::Reading {
+                id,
+                job: job.clone(),
+            };
+            s.slots.insert(
+                key.clone(),
+                Slot {
+                    ds: Arc::downgrade(ds),
+                    page,
+                    state,
+                },
+            );
+            s.settle(&key, id, &out)
+        };
+        job.abort();
+        if kept {
+            Shared::sweep(shared);
         }
+    }
+
+    /// The bytes a frame of an event holds: the buffer it is written into, allocated
+    /// at the event's length.
+    pub(crate) fn frame_capacity(event: &str, id: Option<u64>, data: &str) -> (usize, usize) {
+        let v = sse_frame_vec(event, id, data);
+        (v.len(), v.capacity())
+    }
+
+    /// What a page of `frames` frames of `bytes` bytes in all is charged.
+    pub(crate) fn charge(frames: usize, bytes: usize) -> usize {
+        std::mem::size_of::<Prepared>() + frames * FRAME_OVERHEAD + bytes
     }
 
     #[test]
@@ -988,5 +1270,24 @@ pub(super) mod share_tests {
         .into_body();
         let axum = rt.block_on(axum::body::to_bytes(body, usize::MAX)).unwrap();
         assert_eq!(&axum[..], KEEP_ALIVE);
+    }
+
+    #[test]
+    fn frames_hold_no_spare_capacity() {
+        let many = "A <urn:s> <urn:p> <urn:o> .\n".repeat(20_000);
+        let mixed = "a\r\nb\rc\n\n\nd".repeat(5_000);
+        let cases: [(&str, Option<u64>, &str); 6] = [
+            ("commit", Some(7), many.as_str()),
+            ("commit", Some(u64::MAX), mixed.as_str()),
+            ("commit", Some(0), "\n"),
+            ("error", None, ""),
+            ("error", None, r#"{"error":"x"}"#),
+            ("commit", Some(12), "no line breaks at all"),
+        ];
+        for (event, id, data) in cases {
+            let (len, cap) = frame_capacity(event, id, data);
+            assert_eq!(len, cap, "{event} {id:?}");
+            assert_eq!(sse_frame(event, id, data).len(), len);
+        }
     }
 }
