@@ -694,33 +694,54 @@ impl Drop for Run<'_> {
 
 /// The `commit.json` of a compaction's generation from when it is written until
 /// `CURRENT` switches to the generation, under the writer lock throughout. When the
-/// compaction stops before the switch, this removes the record durably before the lock
-/// is released. The generation directory itself goes later, when [`Run`] drops after
-/// the lock, and a staged load or a rebuild that takes the lock in between publishes
-/// above the reserved number. Without its record, the directory is never read as a
-/// committed generation, whether the cleanup runs or a crash comes first.
-struct UnswitchedRecord(Option<PathBuf>);
+/// compaction stops before the switch, the guard unlinks the record and syncs its
+/// directory before releasing the lock. If either step fails, the writer must durably
+/// retire the directory before another generation can publish.
+struct UnswitchedRecord<'a> {
+    writer: &'a mut WriterState,
+    dir: Option<PathBuf>,
+}
 
-impl Drop for UnswitchedRecord {
+impl Drop for UnswitchedRecord<'_> {
     fn drop(&mut self) {
-        let Some(file) = self.0.take() else {
+        let Some(dir) = self.dir.take() else {
             return;
         };
-        let removed = match std::fs::remove_file(&file) {
+        let removed = match std::fs::remove_file(dir.join("commit.json")) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::from(e)),
         }
-        .and_then(|()| file.parent().map_or(Ok(()), sync_dir));
+        .and_then(|()| sync_dir(&dir));
         if let Err(e) = removed {
-            // a publication above it settles the directory instead (see
-            // `Store::place_staged`)
             tracing::warn!(
                 target: "sparkles::store",
-                "could not remove {}, the commit record of a compaction that did not switch: {e}",
-                file.display()
+                "compaction cleanup in {} was not durable: {e}", dir.display()
             );
+            self.writer.pending_compaction_cleanup = Some(dir);
         }
+    }
+}
+
+impl WriterState {
+    /// Retire a failed build before its name can be reused or CURRENT can advance.
+    /// Run's off-lock cleanup may already have unlinked the directory. Even then,
+    /// sync its parent before forgetting the failure.
+    pub(super) fn settle_compaction_cleanup(&mut self, root: &Path) -> Result<()> {
+        if let Some(dir) = &self.pending_compaction_cleanup {
+            match std::fs::symlink_metadata(dir) {
+                Ok(_) => {
+                    if let Some(retired) = crate::history::retire_generation(root, dir)? {
+                        // The rename is durable. Open finishes any remaining deletion.
+                        let _ = std::fs::remove_dir_all(retired);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => sync_dir(root)?,
+                Err(e) => return Err(e.into()),
+            }
+            self.pending_compaction_cleanup = None;
+        }
+        Ok(())
     }
 }
 
@@ -1244,6 +1265,7 @@ impl Store {
             };
             let (dir, name, tmp) = match &self.root {
                 Some(root) => {
+                    w.settle_compaction_cleanup(root)?;
                     let cur = commit::generation_number(&snap.generation.name);
                     let n = cur.max(self.compaction.reserved.load(Ordering::Relaxed)) + 1;
                     self.compaction.reserved.store(n, Ordering::Relaxed);
@@ -1494,12 +1516,15 @@ impl Store {
         let new_no = commit::generation_number(&name);
         // Declared after the writer lock, so that it drops first: a switch that fails
         // takes the commit record back while the lock is still held.
-        let mut record = UnswitchedRecord(None);
+        let mut record = UnswitchedRecord {
+            writer: &mut w,
+            dir: None,
+        };
         if let Some(root) = &self.root {
             // the new generation's files, its log and its base commit are durable before
             // CURRENT names it; a crash before the switch leaves the old one current
             std::fs::remove_file(dir.join(BUILDING_FILE))?;
-            record.0 = Some(dir.join("commit.json"));
+            record.dir = Some(dir.clone());
             write_synced(
                 &dir.join("commit.json"),
                 &commit::gen_commit_bytes_for(
@@ -1513,7 +1538,7 @@ impl Store {
             sync_dir(&dir)?;
             sync_dir(root)?;
             self.failpoint("compact-before-current");
-            if let Some(why) = superseded(&w) {
+            if let Some(why) = superseded(record.writer) {
                 return Ok(abandoned(why));
             }
             if let Some((main, source)) = &relink {
@@ -1534,27 +1559,27 @@ impl Store {
         } else {
             None
         };
-        if let Some(why) = superseded(&w) {
+        if let Some(why) = superseded(record.writer) {
             return Ok(abandoned(why));
         }
         if let Some(root) = &self.root {
-            if let Err(f) = self.switch_generation(&mut w, root, &name) {
+            if let Err(f) = self.switch_generation(record.writer, root, &name) {
                 if f.maybe_switched {
                     // CURRENT may name it: its record stays
-                    record.0 = None;
-                    w.tap = None;
+                    record.dir = None;
+                    record.writer.tap = None;
                     run.published = true;
                 }
                 return Err(f.error);
             }
-            record.0 = None;
+            record.dir = None;
             run.published = true;
             if relink.is_some() {
                 self.failpoint("relink-current");
             }
             let index = std::mem::replace(&mut cu.index, wal::WalIndex::new(base.seq));
             self.adopt_generation_log(
-                &mut w,
+                record.writer,
                 &gen_,
                 NextLog {
                     wal: Arc::new(
@@ -1571,6 +1596,7 @@ impl Store {
                 },
             );
         }
+        drop(record);
         w.tap = None;
         run.published = true;
         if let Err(e) = self.add_prefixes_already_fenced(&meta.prefixes, &prefix_eval) {

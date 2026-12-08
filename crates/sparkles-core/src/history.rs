@@ -981,11 +981,9 @@ pub(crate) struct Cached {
 /// flight instead of replaying the log again. Readers of other states, and the writers
 /// and collectors that take the history lock, do not wait for it.
 ///
-/// The outcome is set once and read without a lock, so a `no_wait` reader that finds a
-/// flight in the table, and a leader that settles one, never park on a waiter. Waiters
-/// sleep on `gate`, which the settling thread only tries to take before it wakes them:
-/// when a waiter holds it between its check and its sleep, that waiter misses the wake
-/// and finds the outcome at its next timed check, at most 10 ms later.
+/// Readers observe the outcome without taking a lock. A no-wait leader skips the
+/// parking queue entirely. Other leaders notify sleeping waiters. Each waiter also
+/// checks the outcome at intervals of at most 10 ms to handle a missed notification.
 #[derive(Default)]
 pub(crate) struct Flight {
     outcome: std::sync::OnceLock<Settled>,
@@ -1020,10 +1018,11 @@ enum Settled {
 }
 
 impl Flight {
-    /// Settle the flight and wake every waiter. A flight settles once, so a later call
+    /// Publish the outcome to every waiter. A flight settles once, so a later call
     /// changes nothing. With `retained`, the flight stays in the table after this, so a
-    /// built state is held only weakly (see [`Settled::Shared`]). This never blocks.
-    pub(crate) fn settle(&self, outcome: FlightOutcome, retained: bool) {
+    /// built state is held only weakly (see [`Settled::Shared`]). A no-wait leader
+    /// leaves waiters to observe the outcome at their next timed check.
+    pub(crate) fn settle(&self, outcome: FlightOutcome, retained: bool, no_wait: bool) {
         let settled = match outcome {
             FlightOutcome::Pending => return,
             FlightOutcome::Built(snap) if retained => Settled::Shared(Arc::downgrade(&snap)),
@@ -1033,9 +1032,10 @@ impl Flight {
         let _ = self.outcome.set(settled);
         // A waiter that holds the gate is between its check and its sleep, and finds the
         // outcome at its next timed check.
-        let gate = self.gate.try_lock();
-        self.done.notify_all();
-        drop(gate);
+        if !no_wait {
+            let _gate = self.gate.try_lock();
+            self.done.notify_all();
+        }
     }
 
     /// The outcome once the flight settled, `None` while it runs. This never blocks.
@@ -2829,7 +2829,7 @@ mod tests {
             let f = flight.clone();
             scope.spawn(move || {
                 let before = f.settled().is_none();
-                f.settle(FlightOutcome::Failed, false);
+                f.settle(FlightOutcome::Failed, false, true);
                 let after = matches!(f.settled(), Some(FlightOutcome::Failed));
                 let _ = tx.send((before, after));
             });
@@ -2845,12 +2845,33 @@ mod tests {
             let f = flight.clone();
             let waiter = scope.spawn(move || f.wait(|| Ok(())));
             std::thread::sleep(std::time::Duration::from_millis(30));
-            flight.settle(FlightOutcome::Failed, false);
+            flight.settle(FlightOutcome::Failed, false, false);
             assert!(matches!(
                 waiter.join().unwrap().unwrap(),
                 FlightOutcome::Failed
             ));
         });
+    }
+
+    #[test]
+    fn only_waiting_history_leaders_notify_the_parking_queue() {
+        for no_wait in [true, false] {
+            let flight = Flight::default();
+            let (ready, registered) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut gate = flight.gate.lock();
+                    ready.send(()).unwrap();
+                    flight.done.wait(&mut gate);
+                });
+                registered.recv().unwrap();
+                // Acquiring the gate now proves the waiter entered the queue.
+                let _gate = flight.gate.lock();
+                flight.settle(FlightOutcome::Failed, false, no_wait);
+                assert!(matches!(flight.settled(), Some(FlightOutcome::Failed)));
+                assert_eq!(flight.done.notify_one(), no_wait);
+            });
+        }
     }
 
     /// A flight that stays in the table after it settled holds its state only weakly:
@@ -2861,7 +2882,7 @@ mod tests {
         let snap = store.snapshot();
         let strong = Arc::strong_count(&snap);
         let flight = Flight::default();
-        flight.settle(FlightOutcome::Built(snap.clone()), true);
+        flight.settle(FlightOutcome::Built(snap.clone()), true, true);
         assert_eq!(
             Arc::strong_count(&snap),
             strong,
@@ -2878,7 +2899,7 @@ mod tests {
         let store = crate::store::Store::in_memory(Default::default());
         let snap = store.snapshot();
         let flight = Flight::default();
-        flight.settle(FlightOutcome::Built(snap.clone()), false);
+        flight.settle(FlightOutcome::Built(snap.clone()), false, false);
         let weak = Arc::downgrade(&snap);
         drop(snap);
         drop(store);

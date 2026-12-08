@@ -79,29 +79,9 @@ pub(crate) fn marker_bytes(dataset: uuid::Uuid) -> Vec<u8> {
     format!("{MARKER_MAGIC} {MARKER_VERSION}\n{dataset}\n").into_bytes()
 }
 
-/// The dataset the stage marker in `dir` names, or why the directory is not a stage that
-/// this build reclaims. The marker must be a regular file of at most
-/// [`MARKER_MAX_BYTES`], opened without following a symbolic link and without blocking
-/// on a FIFO, and of [`MARKER_VERSION`].
-fn read_marker(dir: &Path) -> std::result::Result<uuid::Uuid, String> {
+/// Decode a bounded marker through the opened file.
+fn marker_dataset(file: File) -> std::result::Result<uuid::Uuid, String> {
     use std::io::Read;
-    let path = dir.join(STAGE_MARKER);
-    match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.is_file() => {}
-        Ok(_) => return Err("its marker is not a regular file".into()),
-        Err(e) => return Err(format!("its marker cannot be read: {e}")),
-    }
-    let mut open = std::fs::OpenOptions::new();
-    open.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = open
-        .open(&path)
-        .map_err(|e| format!("its marker cannot be opened: {e}"))?;
-    // the file opened, not the name looked up before: it may have been replaced since
     let meta = file
         .metadata()
         .map_err(|e| format!("its marker cannot be read: {e}"))?;
@@ -144,33 +124,15 @@ fn read_marker(dir: &Path) -> std::result::Result<uuid::Uuid, String> {
         .ok_or_else(|| "its marker names no dataset".to_string())
 }
 
-/// Remove the stage directory `path`, its marker last: everything else goes and the
-/// directory is synced first, so a crash part way leaves the marker with what remains,
-/// and the next open reclaims it.
-fn remove_stage_dir(path: &Path) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    for e in entries {
-        let e = e?;
-        if e.file_name() == STAGE_MARKER {
-            continue;
-        }
-        if e.file_type()?.is_dir() {
-            std::fs::remove_dir_all(e.path())?;
-        } else {
-            std::fs::remove_file(e.path())?;
-        }
-    }
-    sync_dir(path).map_err(std::io::Error::other)?;
-    match std::fs::remove_file(path.join(STAGE_MARKER)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    std::fs::remove_dir(path)
+#[path = "stage_cleanup.rs"]
+mod cleanup;
+use cleanup::remove_stage_dir;
+
+#[cfg(all(test, unix))]
+fn read_marker(path: &Path) -> std::result::Result<uuid::Uuid, String> {
+    cleanup::open_marker(path)
+        .map_err(|e| e.to_string())
+        .and_then(marker_dataset)
 }
 
 /// Whether `name` is a staging directory's name: [`STAGE_PREFIX`] and a UUID.
@@ -258,26 +220,7 @@ fn reclaim_stages_in(parent: &Path, dataset_id: uuid::Uuid) {
             continue;
         }
         let path = e.path();
-        match read_marker(&path) {
-            Ok(id) if id == dataset_id => {}
-            Ok(id) => {
-                tracing::warn!(
-                    target: "sparkles::store",
-                    "{}: a staged load of dataset {id}, not this one; left alone",
-                    path.display()
-                );
-                continue;
-            }
-            Err(why) => {
-                tracing::warn!(
-                    target: "sparkles::store",
-                    "{}: not a staged load of this dataset, since {why}; left alone",
-                    path.display()
-                );
-                continue;
-            }
-        }
-        match remove_stage_dir(&path) {
+        match remove_stage_dir(&path, Some(dataset_id)) {
             Ok(()) => tracing::warn!(
                 target: "sparkles::store",
                 "removed {}, the build of a staged load that a crash interrupted",
@@ -300,6 +243,7 @@ struct StageDir<'a> {
     /// the temporary directory of an in-memory store's build
     tmp: Option<tempfile::TempDir>,
     armed: bool,
+    marker_ready: bool,
 }
 
 impl<'a> StageDir<'a> {
@@ -312,6 +256,7 @@ impl<'a> StageDir<'a> {
                 path: t.path().to_path_buf(),
                 tmp: Some(t),
                 armed: true,
+                marker_ready: false,
             });
         };
         let parent = stage_parent(root, store.branching.ident.is_some())?;
@@ -320,11 +265,12 @@ impl<'a> StageDir<'a> {
         // `create_dir`, not `create_dir_all`: a dataset directory that is gone stays gone
         std::fs::create_dir(&path)?;
         store.quota.stage(&path);
-        let dir = StageDir {
+        let mut dir = StageDir {
             store,
             path,
             tmp: None,
             armed: true,
+            marker_ready: false,
         };
         // The marker that lets a later open reclaim it, durable with the directory's
         // name before any build file is written, so that a power loss never keeps synced
@@ -343,6 +289,7 @@ impl<'a> StageDir<'a> {
             f.write_all(&marker_bytes(dataset))?;
             f.sync_all()?;
         }
+        dir.marker_ready = true;
         sync_dir(&dir.path)?;
         sync_dir(&parent)?;
         Ok(dir)
@@ -360,7 +307,7 @@ impl Drop for StageDir<'_> {
     fn drop(&mut self) {
         if self.armed {
             drop(self.tmp.take());
-            self.store.remove_stage(&self.path);
+            self.store.remove_stage(&self.path, self.marker_ready);
         }
     }
 }
@@ -1052,9 +999,9 @@ impl Store {
     }
 
     /// Remove the staging directory `dir` and count it in the quota again.
-    fn remove_stage(&self, dir: &Path) {
+    fn remove_stage(&self, dir: &Path, marker_ready: bool) {
         if self.root.is_some() {
-            if let Err(e) = remove_stage_dir(dir) {
+            if let Err(e) = remove_stage_dir(dir, marker_ready.then(|| self.owner_dataset_id())) {
                 // its marker stays, so the next open reclaims what is left
                 tracing::warn!(
                     target: "sparkles::store",
@@ -1070,7 +1017,7 @@ impl Store {
     /// Remove a staged generation that will not be published.
     fn discard_staged(&self, built: BuiltGeneration) {
         drop(built.tmp);
-        self.remove_stage(&built.dir);
+        self.remove_stage(&built.dir, true);
     }
 
     /// Move the staged generation `built` into the generation namespace of the branch,
@@ -1085,7 +1032,7 @@ impl Store {
     /// again.
     /// `false`, with nothing moved, when the stage lies on another filesystem than the
     /// branch's directory.
-    fn place_staged(&self, built: &mut BuiltGeneration, head: u64) -> Result<bool> {
+    fn place_staged(&self, built: &mut BuiltGeneration, w: &mut WriterState) -> Result<bool> {
         let Some(root) = &self.root else {
             return Ok(true);
         };
@@ -1094,6 +1041,7 @@ impl Store {
         if !root.is_dir() {
             return Err(crate::branch::no_such_branch(&self.branch_name()));
         }
+        w.settle_compaction_cleanup(root)?;
         let live = commit::generation_number(&self.snapshot().generation.name);
         let reserved = self.compaction.reserved.load(Ordering::Relaxed);
         // The directory a running compaction builds in stays. A compaction writes its
@@ -1102,25 +1050,36 @@ impl Store {
         // still has one is a compaction that failed with its metadata in place, whose
         // cleanup has not run yet. It is settled as any failed rebuild is, so that no
         // crash before that cleanup leaves it below the generation published here.
-        let keep = (reserved > live)
-            .then(|| format!("gen-{reserved:04}"))
-            .filter(|name| std::fs::symlink_metadata(root.join(name).join("commit.json")).is_err());
+        let keep = if reserved > live {
+            let name = format!("gen-{reserved:04}");
+            match std::fs::symlink_metadata(root.join(&name).join("commit.json")) {
+                Ok(_) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(name),
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
         crate::history::settle_unpublished_generations(
             root,
             self.dataset_id(),
             live,
-            head,
+            w.head.seq,
             keep.as_deref(),
         )?;
         let n = live.max(reserved) + 1;
         let name = format!("gen-{n:04}");
         let dest = root.join(&name);
-        if std::fs::symlink_metadata(&dest).is_ok() {
-            // the failed rebuild could be neither removed nor set aside
-            return Err(Error::Conflict(format!(
-                "{} is an unpublished generation that could not be removed or set aside",
-                dest.display()
-            )));
+        match std::fs::symlink_metadata(&dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                // the failed rebuild could be neither removed nor set aside
+                return Err(Error::Conflict(format!(
+                    "{} is an unpublished generation that could not be removed or set aside",
+                    dest.display()
+                )));
+            }
         }
         match rename_stage(&built.dir, &dest) {
             Ok(()) => {}
@@ -1208,7 +1167,7 @@ impl Store {
         if let Err(e) = durable {
             return refuse(e, built);
         }
-        match self.place_staged(&mut built, w.head.seq) {
+        match self.place_staged(&mut built, w) {
             Ok(true) => {}
             Ok(false) => {
                 tracing::debug!(

@@ -24,6 +24,10 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
         } else {
             dir
         };
+        #[cfg(test)]
+        if FAIL_DIR_SYNC.with(|path| path.borrow().as_deref() == Some(dir)) {
+            return Err(io::Error::other("injected directory sync failure"));
+        }
         File::open(dir)?.sync_all()?;
         #[cfg(test)]
         let _ = DIR_SYNCS.try_with(|s| {
@@ -44,6 +48,8 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(unix)]
+    pub(crate) static FAIL_DIR_SYNC: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     /// The directories this thread synced, each with the names it held at the time, for
     /// tests of what a sync made durable. [`take_dir_syncs`] drains it.
     pub static DIR_SYNCS: std::cell::RefCell<Vec<(std::path::PathBuf, Vec<String>)>> =

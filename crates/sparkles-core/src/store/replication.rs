@@ -2457,8 +2457,11 @@ impl Store {
         self.catalog.lock().sync()?;
         self.sync_change_log()?;
 
+        w.settle_compaction_cleanup(root)?;
         // Pick the next unused local generation number (`gen-NNNN`).
-        let mut max_gen = commit::generation_number(&self.current.load().generation.name);
+        // The off-lock cleanup still owns its reserved name after retirement.
+        let mut max_gen = commit::generation_number(&self.current.load().generation.name)
+            .max(self.compaction.reserved.load(Ordering::Relaxed));
         if let Some(hist) = &self.history
             && let Some(&highest) = hist.lock().gens.keys().next_back()
         {
@@ -3495,6 +3498,40 @@ mod tests {
         ];
         tx.insert(ids).unwrap();
         tx.commit().unwrap();
+    }
+
+    #[test]
+    fn replica_adoption_preserves_a_failed_compaction_reservation() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("replica");
+        let stage = dir.path().join("stage");
+        let primary = Store::open(&dir.path().join("primary"), Default::default()).unwrap();
+        materialize_test_capture(&primary, &root);
+        let replica = Store::open(&root, Default::default()).unwrap();
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        insert_test_quad(&primary, &make_quad("s", "p", "v"), None);
+        materialize_test_capture(&primary, &stage);
+
+        let live = commit::generation_number(&replica.snapshot().generation.name);
+        let reserved = live + 1;
+        let failed = root.join(commit::generation_name(reserved));
+        std::fs::create_dir(&failed).unwrap();
+        replica
+            .compaction
+            .reserved
+            .store(reserved, Ordering::Relaxed);
+        replica.writer.lock().pending_compaction_cleanup = Some(failed.clone());
+        replica.adopt_generation(&stage).unwrap();
+        assert!(!failed.exists(), "unpublished generation was retired");
+        assert_eq!(
+            commit::generation_number(&replica.snapshot().generation.name),
+            reserved + 1
+        );
+        replica.compaction.reserved.store(0, Ordering::Relaxed);
     }
 
     #[test]

@@ -3050,6 +3050,8 @@ struct WriterState {
     head: CommitInfo,
     /// a WAL or generation write failed after a commit started: refuse further writes
     poisoned: bool,
+    /// A failed compaction whose commit record may return after a power loss.
+    pending_compaction_cleanup: Option<PathBuf>,
     /// Private speculative state: readers and receipts only see the synced prefix.
     staged: Option<Arc<Snapshot>>,
     /// the store is being dropped: a backup lease released later must not collect
@@ -4016,6 +4018,7 @@ impl Store {
             commit_stats: Default::default(),
             current,
             writer: Arc::new(Mutex::new(WriterState {
+                pending_compaction_cleanup: None,
                 wal: None,
                 wal_len: 0,
                 tail: wal::Tail::new(0, 0),
@@ -4771,6 +4774,7 @@ impl Store {
             commit_stats: Default::default(),
             current,
             writer: Arc::new(Mutex::new(WriterState {
+                pending_compaction_cleanup: None,
                 wal: Some(Arc::new(wal)),
                 wal_len,
                 tail: wal::Tail::new(wal_len, wal_len),
@@ -10291,7 +10295,7 @@ impl Store {
     /// generation is known to be published or previewed as a candidate commit.
     fn build_generation_classified(
         &self,
-        w: &WriterState,
+        w: &mut WriterState,
         snap: &Snapshot,
         input: GenerationInput<'_>,
     ) -> std::result::Result<BuiltGeneration, SparqlLoadError> {
@@ -10307,6 +10311,8 @@ impl Store {
         } = input;
         let (dir, name, tmp) = match &self.root {
             Some(root) => {
+                w.settle_compaction_cleanup(root)
+                    .map_err(SparqlLoadError::Store)?;
                 // above a number a background compaction is building in
                 let n: u32 = snap
                     .generation
@@ -10444,6 +10450,11 @@ impl Store {
         root: &Path,
         name: &str,
     ) -> std::result::Result<(), SwitchFailed> {
+        w.settle_compaction_cleanup(root)
+            .map_err(|error| SwitchFailed {
+                error,
+                maybe_switched: false,
+            })?;
         // In a store with a control keyspace the checkpoint comes first, since the old
         // log's frames go with its generation. On every persistent store, the writer stays
         // poisoned from the `CURRENT` switch until `self.current` is updated in
@@ -13337,7 +13348,7 @@ impl LeadFlight {
             }
             None => true,
         };
-        self.flight.settle(outcome, retained);
+        self.flight.settle(outcome, retained, self.no_wait);
     }
 }
 

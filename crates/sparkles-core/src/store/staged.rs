@@ -15,7 +15,7 @@
 use super::{Generation, Store, WriteTxn};
 use crate::error::Result;
 use crate::id::{self, Id};
-use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
+use oxrdf::{GraphNameRef, NamedNode, NamedOrBlankNode, Quad, Term};
 use std::sync::Arc;
 
 /// The most quads one write prepares outside the writer lock. A larger write prepares
@@ -33,7 +33,7 @@ pub(crate) const MAX_STAGED_BYTES: usize = 16 << 20;
 thread_local! {
     /// The most bytes a batch on this thread held (see [`StagedQuads::bytes`]).
     pub(crate) static PEAK_BYTES_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many quads [`StagedQuads::prepare`] prepared on this thread.
+    /// How many quads [`StagedQuads::prepare_classified`] prepared on this thread.
     pub(crate) static PREPARED_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -71,7 +71,7 @@ pub(crate) fn quad_bytes(q: &[StagedTerm; 4]) -> usize {
     std::mem::size_of::<[StagedTerm; 4]>() + q.iter().map(term_bytes).sum::<usize>()
 }
 
-/// How [`StagedQuads::prepare`] keeps an object term, decided from the borrowed term
+/// How staging keeps an object term, decided from the borrowed term
 /// alone. Sizing and preparation share it, so a quad is sized as it will be prepared.
 enum ObjectClass {
     /// interned under the lock with the write's blank node labels
@@ -112,6 +112,25 @@ fn object_bytes(t: &Term, class: &ObjectClass) -> usize {
     }
 }
 
+/// Both RDF sources and parsed INSERT DATA expose these terms by reference.
+struct QuadParts<'a> {
+    subject: &'a NamedOrBlankNode,
+    predicate: &'a NamedNode,
+    object: &'a Term,
+    graph_name: GraphNameRef<'a>,
+}
+
+impl<'a> From<&'a Quad> for QuadParts<'a> {
+    fn from(q: &'a Quad) -> Self {
+        Self {
+            subject: &q.subject,
+            predicate: &q.predicate,
+            object: &q.object,
+            graph_name: q.graph_name.as_ref(),
+        }
+    }
+}
+
 /// The bytes [`quad_bytes`] counts for `q` once prepared, from its borrowed terms and
 /// without copying them: the keys' lengths, their datatype IRIs and language tags
 /// included, and nothing for an inline object. A key's allocation may round up, so
@@ -120,20 +139,20 @@ fn object_bytes(t: &Term, class: &ObjectClass) -> usize {
 /// writer lock only to be refused there.
 #[cfg(test)]
 pub(crate) fn quad_bytes_at_least(q: &Quad) -> usize {
-    quad_bytes_classified(q, &object_class(&q.object))
+    quad_bytes_classified(&q.into(), &object_class(&q.object))
 }
 
-fn quad_bytes_classified(q: &Quad, object: &ObjectClass) -> usize {
-    let s = match &q.subject {
+fn quad_bytes_classified(q: &QuadParts<'_>, object: &ObjectClass) -> usize {
+    let s = match q.subject {
         NamedOrBlankNode::NamedNode(n) => iri_key_len(n.as_str()),
         NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
     };
     let p = iri_key_len(q.predicate.as_str());
-    let o = object_bytes(&q.object, object);
-    let g = match &q.graph_name {
-        GraphName::DefaultGraph => 0,
-        GraphName::NamedNode(n) => iri_key_len(n.as_str()),
-        GraphName::BlankNode(b) => b.as_str().len(),
+    let o = object_bytes(q.object, object);
+    let g = match q.graph_name {
+        GraphNameRef::DefaultGraph => 0,
+        GraphNameRef::NamedNode(n) => iri_key_len(n.as_str()),
+        GraphNameRef::BlankNode(b) => b.as_str().len(),
     };
     std::mem::size_of::<[StagedTerm; 4]>() + s + p + o + g
 }
@@ -158,7 +177,7 @@ pub(crate) struct StagedQuads {
     generation: Arc<Generation>,
     pub(crate) quads: Vec<[StagedTerm; 4]>,
     /// the bytes the prepared quads hold (see [`quad_bytes`])
-    bytes: usize,
+    pub(crate) bytes: usize,
 }
 
 impl StagedQuads {
@@ -180,12 +199,13 @@ impl StagedQuads {
     }
 
     /// Prepare `q` and keep it.
+    #[cfg(test)]
     pub(crate) fn push(&mut self, q: &Quad) {
         let staged = self.prepare(q);
         self.push_prepared(staged);
     }
 
-    /// Keep a quad [`prepare`](Self::prepare) gave.
+    /// Keep a quad whose terms have been prepared.
     pub(crate) fn push_prepared(&mut self, q: [StagedTerm; 4]) {
         self.bytes += quad_bytes(&q);
         self.quads.push(q);
@@ -200,26 +220,50 @@ impl StagedQuads {
     }
 
     /// The prepared form of `q`, term by term as [`WriteTxn::encode_quad`] reads it.
+    #[cfg(test)]
     pub(crate) fn prepare(&self, q: &Quad) -> [StagedTerm; 4] {
-        self.prepare_classified(q, object_class(&q.object))
+        self.prepare_classified(&q.into(), object_class(&q.object))
     }
 
     /// The prepared form of `q` when this batch's prepared terms stay within
     /// [`MAX_STAGED_BYTES`] with it, sized before anything is copied. `None`, with
     /// nothing allocated for its terms, when they would not.
     pub(crate) fn prepare_within_cap(&self, q: &Quad) -> Option<[StagedTerm; 4]> {
-        let class = object_class(&q.object);
-        if self.bytes + quad_bytes_classified(q, &class) > MAX_STAGED_BYTES {
-            return None;
-        }
-        Some(self.prepare_classified(q, class))
-            .filter(|p| self.bytes + quad_bytes(p) <= MAX_STAGED_BYTES)
+        self.prepare_capped(&q.into(), MAX_STAGED_BYTES)
     }
 
-    fn prepare_classified(&self, q: &Quad, object: ObjectClass) -> [StagedTerm; 4] {
+    /// Prepare directly from borrowed parser terms, charging the remaining request
+    /// budget before allocating any vocabulary key or cloning a scoped term.
+    pub(crate) fn push_insert_data(&mut self, q: &spargebra::term::Quad, cap: usize) -> bool {
+        let parts = QuadParts {
+            subject: &q.subject,
+            predicate: &q.predicate,
+            object: &q.object,
+            graph_name: match &q.graph_name {
+                spargebra::term::GraphName::DefaultGraph => GraphNameRef::DefaultGraph,
+                spargebra::term::GraphName::NamedNode(n) => GraphNameRef::NamedNode(n.as_ref()),
+            },
+        };
+        if let Some(prepared) = self.prepare_capped(&parts, cap) {
+            self.push_prepared(prepared);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prepare_capped(&self, q: &QuadParts<'_>, cap: usize) -> Option<[StagedTerm; 4]> {
+        let class = object_class(q.object);
+        if self.bytes + quad_bytes_classified(q, &class) > cap {
+            return None;
+        }
+        Some(self.prepare_classified(q, class)).filter(|p| self.bytes + quad_bytes(p) <= cap)
+    }
+
+    fn prepare_classified(&self, q: &QuadParts<'_>, object: ObjectClass) -> [StagedTerm; 4] {
         #[cfg(test)]
         PREPARED_FOR_TEST.with(|c| c.set(c.get() + 1));
-        let s = match &q.subject {
+        let s = match q.subject {
             NamedOrBlankNode::NamedNode(n) => self.key(id::iri_key(n.as_str())),
             NamedOrBlankNode::BlankNode(b) => StagedTerm::Scoped(Term::BlankNode(b.clone())),
         };
@@ -227,13 +271,13 @@ impl StagedQuads {
         let o = match object {
             ObjectClass::Scoped => StagedTerm::Scoped(q.object.clone()),
             ObjectClass::Inline(id) => StagedTerm::Id(id),
-            ObjectClass::Key => self.key(id::term_key(&q.object)),
+            ObjectClass::Key => self.key(id::term_key(q.object)),
             ObjectClass::Plain => StagedTerm::Plain(q.object.clone()),
         };
-        let g = match &q.graph_name {
-            GraphName::DefaultGraph => StagedTerm::Id(Id::DEFAULT_GRAPH),
-            GraphName::NamedNode(n) => self.key(id::iri_key(n.as_str())),
-            GraphName::BlankNode(b) => StagedTerm::Scoped(Term::BlankNode(b.clone())),
+        let g = match q.graph_name {
+            GraphNameRef::DefaultGraph => StagedTerm::Id(Id::DEFAULT_GRAPH),
+            GraphNameRef::NamedNode(n) => self.key(id::iri_key(n.as_str())),
+            GraphNameRef::BlankNode(b) => StagedTerm::Scoped(Term::BlankNode(b.into_owned())),
         };
         [s, p, o, g]
     }
@@ -305,7 +349,7 @@ impl WriteTxn<'_> {
 mod tests {
     use super::*;
     use crate::commit::CommitKind;
-    use oxrdf::{BlankNode, Literal, NamedNode};
+    use oxrdf::{BlankNode, GraphName, Literal, NamedNode};
 
     fn quads() -> Vec<Quad> {
         let iri = |s: &str| NamedNode::new(s).unwrap();

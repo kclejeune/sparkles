@@ -1131,6 +1131,71 @@ fn a_failed_compaction_removes_its_commit_record_before_releasing_the_lock() {
     store.compact().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_compaction_cleanup_sync_blocks_staged_and_unstaged_switches() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let before = current_generation(dir.path());
+    let name = format!("gen-{:04}", live_number(&store) + 1);
+    let failed = dir.path().join(&name);
+    let blocker = dir.path().join(format!("{name}.deleting"));
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("keep"), b"occupied").unwrap();
+    let path = failed.clone();
+    store.set_failpoint(
+        "compact-before-current",
+        Some(Arc::new(move |_| {
+            crate::fsutil::FAIL_DIR_SYNC.with(|p| p.replace(Some(path.clone())));
+            panic!("interrupt compaction after its record was synced");
+        })),
+    );
+    let (ready, ready_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    store.set_failpoint(
+        "compact-unpublished-cleanup",
+        Some(Arc::new(move |_| {
+            let _ = ready.send(());
+            let _ = release_rx.lock().recv_timeout(Duration::from_secs(30));
+        })),
+    );
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| store.compact());
+        ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(!failed.join("commit.json").exists());
+        assert_eq!(
+            store.writer.lock().pending_compaction_cleanup.as_ref(),
+            Some(&failed)
+        );
+        let load = || store.load_as(&[source(&load_text())], CommitKind::Load);
+        for result in [load(), unstaged(load)] {
+            assert!(
+                result.is_err(),
+                "an unsettled generation blocks publication"
+            );
+            assert_eq!(current_generation(dir.path()), before);
+        }
+        drop(release);
+        assert!(worker.join().is_err());
+    });
+    assert!(!failed.exists(), "off-lock cleanup removed the directory");
+    // Its disappearance needs a durable parent sync before the name can be reused.
+    crate::fsutil::FAIL_DIR_SYNC.with(|p| p.replace(Some(dir.path().to_owned())));
+    let refused = unstaged(|| store.load_as(&[source(&load_text())], CommitKind::Load));
+    crate::fsutil::FAIL_DIR_SYNC.with(|p| p.replace(None));
+    assert!(refused.is_err());
+    assert!(store.writer.lock().pending_compaction_cleanup.is_some());
+    assert_eq!(current_generation(dir.path()), before);
+    store
+        .load_as(&[source(&load_text())], CommitKind::Load)
+        .unwrap();
+    assert!(store.writer.lock().pending_compaction_cleanup.is_none());
+    let expected = dump(&store);
+    drop(store);
+    assert_eq!(dump(&Store::open(dir.path(), options()).unwrap()), expected);
+}
+
 /// A generation above CURRENT that a publication cannot move out of the way, spelled
 /// with more digits than the publication's own name, refuses the publication instead
 /// of being left below the new CURRENT.
@@ -1140,11 +1205,16 @@ fn a_publication_that_cannot_settle_an_unpublished_generation_is_refused() {
     let store = seeded(dir.path());
     let live = live_number(&store);
     let before = current_generation(dir.path());
-    let alias = dir.path().join(format!("gen-{:06}", live + 1));
+    let reserved = live + 1;
+    store.compaction.reserved.store(reserved, Ordering::Relaxed);
+    let building = dir.path().join(format!("gen-{reserved:04}"));
+    std::fs::create_dir(&building).unwrap();
+    std::fs::write(building.join("compacting"), store.dataset_id().to_string()).unwrap();
+    let alias = dir.path().join(format!("gen-{reserved:05}"));
     std::fs::create_dir_all(&alias).unwrap();
     std::fs::write(alias.join("spo.idx"), b"partial").unwrap();
     // the name it would be retired to is taken by a directory that is not empty
-    let blocker = dir.path().join(format!("gen-{:06}.deleting", live + 1));
+    let blocker = dir.path().join(format!("gen-{reserved:05}.deleting"));
     std::fs::create_dir_all(&blocker).unwrap();
     std::fs::write(blocker.join("x"), b"x").unwrap();
     last_staged();
@@ -1153,6 +1223,7 @@ fn a_publication_that_cannot_settle_an_unpublished_generation_is_refused() {
         .expect_err("the publication is refused");
     assert!(err.to_string().contains("could not be removed"), "{err}");
     assert!(alias.join("spo.idx").exists());
+    assert!(building.join("compacting").exists());
     assert_eq!(current_generation(dir.path()), before);
     assert_eq!(live_number(&store), live);
     assert!(stages(dir.path()).is_empty(), "the stage was removed");
@@ -1161,7 +1232,31 @@ fn a_publication_that_cannot_settle_an_unpublished_generation_is_refused() {
         .load_as(&[source(&load_text())], CommitKind::Load)
         .unwrap();
     assert!(!alias.exists(), "settled once it can be");
-    assert!(live_number(&store) > live);
+    assert_eq!(live_number(&store), reserved + 1);
+    assert!(building.join("compacting").exists());
+    store.compaction.reserved.store(0, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reserved_compaction_with_unreadable_record_metadata_refuses_a_staged_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let live = live_number(&store);
+    let reserved = live + 1;
+    let path = dir.path().join(format!("gen-{reserved:04}"));
+    // Looking up a child of this file fails with NotADirectory.
+    std::fs::write(&path, b"occupied").unwrap();
+    store.compaction.reserved.store(reserved, Ordering::Relaxed);
+    let before = current_generation(dir.path());
+    assert!(
+        store
+            .load_as(&[source(&load_text())], CommitKind::Load)
+            .is_err()
+    );
+    assert_eq!(current_generation(dir.path()), before);
+    assert_eq!(std::fs::read(path).unwrap(), b"occupied");
+    store.compaction.reserved.store(0, Ordering::Relaxed);
 }
 
 /// A dataset whose `branches/` is a symbolic link: the open's stage reclamation never
@@ -1264,24 +1359,67 @@ fn a_stage_marker_must_be_a_small_regular_file() {
     assert!(!ours.exists(), "the stage with a valid marker is reclaimed");
 }
 
+#[cfg(unix)]
+#[test]
+fn stage_swapped_for_a_symlink_after_marker_validation_cannot_redirect_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4();
+    let stage = root
+        .path()
+        .join(format!("{}{}", STAGE_PREFIX, uuid::Uuid::new_v4()));
+    std::fs::create_dir(&stage).unwrap();
+    for dir in [&*stage, outside.path()] {
+        std::fs::write(dir.join(STAGE_MARKER), marker_bytes(id)).unwrap();
+        std::fs::write(dir.join("spo.idx"), b"keep").unwrap();
+    }
+    let moved = root.path().join("original");
+    let target = outside.path().to_owned();
+    let path = stage.clone();
+    cleanup::BEFORE_CHILD.with(|hook| {
+        hook.set(Some(Box::new(move || {
+            std::fs::rename(&path, moved)?;
+            std::os::unix::fs::symlink(target, path)
+        })))
+    });
+    reclaim_stages(root.path(), id);
+    assert_eq!(
+        std::fs::read(outside.path().join("spo.idx")).unwrap(),
+        b"keep"
+    );
+    assert!(outside.path().join(STAGE_MARKER).is_file());
+    assert!(stage.is_symlink());
+}
+
 /// A stage's own marker is versioned and in place before the build writes anything,
 /// and the cleanup removes it last: a removal that fails part way leaves the marker
 /// with what is left, for the next open.
 #[cfg(unix)]
 #[test]
 fn a_stage_keeps_its_marker_until_its_build_files_are_gone() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let store = seeded(dir.path());
     let id = store.dataset_id();
     let seen: Arc<Mutex<Option<std::result::Result<uuid::Uuid, String>>>> = Default::default();
     let found = seen.clone();
     let root = dir.path().to_path_buf();
+    crate::fsutil::take_dir_syncs();
     store.set_failpoint(
         "staged-load-dir-created",
         Some(Arc::new(move |_: &Store| {
             let stage = stages(&root).pop().expect("the stage exists");
-            *found.lock() = Some(staged_load::read_marker(&root.join(stage)));
+            let path = root.join(&stage);
+            let syncs = crate::fsutil::take_dir_syncs();
+            assert!(
+                syncs.windows(2).any(|pair| {
+                    pair[0].0 == path
+                        && pair[0].1 == [STAGE_MARKER]
+                        && pair[1].0 == root
+                        && pair[1].1.contains(&stage)
+                }),
+                "stage and parent were synced in order before the build: {syncs:?}"
+            );
+            *found.lock() = Some(staged_load::read_marker(&path));
         })),
     );
     store
@@ -1303,16 +1441,16 @@ fn a_stage_keeps_its_marker_until_its_build_files_are_gone() {
         staged_load::marker_bytes(id),
     )
     .unwrap();
-    std::fs::set_permissions(p.join("locked"), std::fs::Permissions::from_mode(0o500)).unwrap();
-    let r = staged_load::remove_stage_dir(&p);
-    std::fs::set_permissions(p.join("locked"), std::fs::Permissions::from_mode(0o700)).unwrap();
-    if r.is_err() {
-        assert!(
-            p.join(staged_load::STAGE_MARKER).exists(),
-            "the marker stays while build files remain"
-        );
-        staged_load::remove_stage_dir(&p).unwrap();
-    }
+    cleanup::BEFORE_CHILD.with(|hook| {
+        hook.set(Some(Box::new(|| {
+            Err(std::io::Error::other("injected child removal failure"))
+        })))
+    });
+    let error = remove_stage_dir(&p, Some(id)).unwrap_err();
+    assert_eq!(error.to_string(), "injected child removal failure");
+    assert_eq!(read_marker(&p), Ok(id));
+    assert!(p.join("locked/run.0").exists());
+    remove_stage_dir(&p, Some(id)).unwrap();
     assert!(!p.exists());
 }
 
