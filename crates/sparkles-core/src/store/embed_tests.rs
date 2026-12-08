@@ -548,3 +548,223 @@ fn a_rejection_ends_when_its_inputs_change() {
     assert_eq!(h.vectors("a"), 1);
     assert_eq!(h.parity(), 2);
 }
+
+/// Step the worker until it hands out a batch.
+fn next_batch(h: &Harness) -> Box<Batch> {
+    for _ in 0..10_000 {
+        match h.s.embed_prepare() {
+            Prepared::Batch(b) => return b,
+            Prepared::Progress => {}
+            Prepared::Wait(d) => std::thread::sleep(d),
+            Prepared::Idle => panic!("no batch"),
+        }
+    }
+    panic!("no batch after many steps")
+}
+
+/// One step of the worker; `false` when it is idle.
+fn step(h: &Harness) -> bool {
+    match h.s.embed_prepare() {
+        Prepared::Batch(b) => {
+            let done = b.run(&|_| true);
+            h.s.embed_apply(done);
+        }
+        Prepared::Progress => {}
+        Prepared::Wait(d) => std::thread::sleep(d),
+        Prepared::Idle => return false,
+    }
+    true
+}
+
+/// The running pass of the index: the commit of its snapshot and its position.
+fn running(h: &Harness) -> Option<(u64, usize)> {
+    let works = h.s.embed.works.lock();
+    let p = works["docs"].pass.as_ref()?;
+    p.running.as_ref().map(|r| (r.snap.commit, r.pos))
+}
+
+#[test]
+fn a_pass_listed_before_a_promotion_is_followed_by_another() {
+    let mut h = Harness::new("SELECT ?s ?text WHERE { ?s ex:title ?text }");
+    h.run("INSERT DATA { ex:a ex:title \"A\" }");
+    h.embed();
+    // a pass is asked for and lists its pairs from snapshot `snap`
+    h.s.reembed("docs").unwrap();
+    let (epoch, emb) = {
+        let works = h.s.embed.works.lock();
+        (works["docs"].epoch, works["docs"].emb.clone())
+    };
+    let snap = h.s.snapshot();
+    let listed = list_pass(&snap, &emb, EMB);
+    // meanwhile two commits, each within the limit, pass it together
+    let first = snap.commit + 1;
+    for c in 0..2 {
+        let data: String = (0..600)
+            .map(|i| format!("ex:c{c}n{i} ex:title \"t{c} {i}\" . "))
+            .collect();
+        h.run(&format!("INSERT DATA {{ {data} }}"));
+    }
+    {
+        let works = h.s.embed.works.lock();
+        let w = &works["docs"];
+        assert_eq!(w.backlog(), 0);
+        let p = w.pass.as_ref().unwrap();
+        assert!(p.running.is_none());
+        assert_eq!(p.upto, first + 1);
+    }
+    // the pass installs the list it read before those commits: a follow-up covers them
+    h.s.embed_install_pass("docs", epoch, snap.clone(), listed);
+    {
+        let works = h.s.embed.works.lock();
+        let p = works["docs"].pass.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&p.running.as_ref().unwrap().snap, &snap));
+        let f = p.then.as_ref().expect("a follow-up pass");
+        assert_eq!(f.upto, first + 1);
+    }
+    assert!(h.s.embedding_status("docs").unwrap().applied_seq < first);
+    let before = runs();
+    h.embed();
+    assert_eq!(
+        runs()[0],
+        before[0] + 1,
+        "the follow-up pass listed its pairs"
+    );
+    assert_eq!(h.parity(), 1201);
+}
+
+#[test]
+fn a_pass_takes_over_the_oldest_commit_of_the_pairs_it_covers() {
+    let opts = StoreOptions {
+        bulk_threshold: 10,
+        ..Default::default()
+    };
+    let mut h = Harness::with("SELECT ?s ?text WHERE { ?s ex:title ?text }", opts, |e| {
+        e.batch_size = 4
+    });
+    h.run("INSERT DATA { ex:a ex:title \"old\" }");
+    h.embed();
+    let vector_of_a = |h: &Harness| -> Vec<String> {
+        Harness::dump(&h.s)
+            .into_iter()
+            .filter(|(_, s, _)| *s == ex("a"))
+            .map(|(_, _, v)| v)
+            .collect()
+    };
+    let stale = vector_of_a(&h);
+    // commit A queues a change of ex:a's text
+    h.run("DELETE DATA { ex:a ex:title \"old\" } ; INSERT DATA { ex:a ex:title \"new\" }");
+    let a = h.s.snapshot().commit;
+    assert_eq!(h.pending(), (false, vec![pair("a")]));
+    // bulk commit B asks for a full pass, whose start covers A's pair
+    let nt: String = (0..50)
+        .map(|i| format!("<http://example.org/n{i}> <http://example.org/title> \"text {i}\" .\n"))
+        .collect();
+    h.s.load(&[crate::io::Source::from_bytes(
+        nt.into_bytes(),
+        crate::io::RdfFormat::NTriples,
+        None,
+    )])
+    .unwrap();
+    assert!(h.s.snapshot().commit > a);
+    assert!(h.pending().0);
+    let _attached = h.s.embed.attach();
+    let mut seen = Vec::new();
+    for steps in 0.. {
+        assert!(steps < 1000);
+        let st = h.s.embedding_status("docs").unwrap();
+        seen.push((st.applied_seq, vector_of_a(&h)));
+        if st.state == "idle" || !step(&h) {
+            break;
+        }
+    }
+    let fresh = vector_of_a(&h);
+    assert_eq!(fresh.len(), 1);
+    assert_ne!(fresh, stale);
+    // `appliedSeq` reaches A only once A's vector is reconciled
+    for (applied, v) in seen {
+        if applied >= a {
+            assert_eq!(v, fresh, "applied {applied} with the vector of before {a}");
+        }
+    }
+    assert_eq!(Harness::dump(&h.s).len(), 51);
+}
+
+#[test]
+fn commits_during_a_large_pass_do_not_restart_it() {
+    let mut h = Harness::new("SELECT ?s ?text WHERE { ?s ex:title ?text }");
+    h.embed();
+    let data: String = (0..3000)
+        .map(|i| format!("ex:n{i} ex:title \"t{i}\" . "))
+        .collect();
+    h.run(&format!("INSERT DATA {{ {data} }}"));
+    assert!(h.pending().0);
+    let before = runs();
+    // the pass lists its pairs and queues those of its first step
+    while running(&h).is_none_or(|(_, pos)| pos == 0) {
+        assert!(step(&h));
+    }
+    let (snap, pos) = running(&h).unwrap();
+    assert_eq!(pos, PASS_STEP);
+    let backlog = |h: &Harness| {
+        let works = h.s.embed.works.lock();
+        (works["docs"].backlog(), works["docs"].commit_backlog())
+    };
+    assert_eq!(backlog(&h), (PASS_STEP, 0));
+    // an ordinary commit of one subject queues its pair beside the pass's output
+    h.run("INSERT DATA { ex:extra ex:title \"extra\" }");
+    assert_eq!(backlog(&h), (PASS_STEP + 1, 1));
+    assert_eq!(running(&h), Some((snap, PASS_STEP)));
+    // the pass's output drains before it looks at more
+    assert!(step(&h));
+    assert_eq!(running(&h), Some((snap, PASS_STEP)));
+    assert!(backlog(&h).0 < PASS_STEP + 1);
+    // commits keep coming while it works, and it still ends
+    let (mut commits, mut during) = (0, 0);
+    for steps in 0.. {
+        assert!(steps < 10_000);
+        if steps % 2 == 0 && commits < 20 {
+            during += usize::from(running(&h).is_some());
+            h.run(&format!(
+                "INSERT DATA {{ ex:more{commits} ex:title \"more\" }}"
+            ));
+            commits += 1;
+        }
+        if !step(&h) && commits == 20 {
+            break;
+        }
+    }
+    assert!(during > 0, "commits came while the pass ran");
+    assert_eq!(runs()[0], before[0] + 1, "one listing, never restarted");
+    let st = h.s.embedding_status("docs").unwrap();
+    assert_eq!(st.applied_seq, h.s.snapshot().commit);
+    assert_eq!(h.parity(), 3000 + 1 + 20);
+}
+
+#[test]
+fn a_write_reads_inputs_again_only_after_a_commit_that_can_change_them() {
+    let mut h = Harness::with(
+        "SELECT ?s ?text WHERE { ?s ex:title ?text MINUS { ?s ex:blocked true } }",
+        StoreOptions::default(),
+        |e| e.batch_size = 1,
+    );
+    h.run("INSERT DATA { ex:a ex:title \"A\" . ex:b ex:title \"B\" . ex:c ex:title \"C\" }");
+    h.embed();
+    // a commit outside the footprint while the batch is out: the write trusts it
+    h.run("INSERT DATA { ex:d ex:title \"D\" }");
+    let b = next_batch(&h);
+    let r = runs();
+    h.run("INSERT DATA { ex:z ex:other 1 }");
+    h.s.embed_apply(b.run(&|_| true));
+    assert_eq!(runs(), r, "no run inside the write");
+    assert_eq!(h.vectors("d"), 1);
+    // one inside it: the write reads the batch's inputs again
+    h.run("INSERT DATA { ex:y ex:title \"Y\" }");
+    let b = next_batch(&h);
+    let r = runs();
+    h.run("INSERT DATA { ex:w ex:title \"W\" }");
+    h.s.embed_apply(b.run(&|_| true));
+    assert_eq!(runs()[2], r[2] + 1);
+    assert_eq!(h.vectors("y"), 1);
+    h.embed();
+    assert_eq!(h.parity(), 6);
+}

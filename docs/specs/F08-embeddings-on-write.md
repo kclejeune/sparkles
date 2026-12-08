@@ -687,15 +687,25 @@ the solutions of its own graph only.
   With a locality, a commit inside the footprint queues the pairs of the nodes its quads
   name in the recorded positions, and the worker runs the query for each with `?s`
   bound. A changed quad of the index's predicate queues its own pair. A commit without a
-  locality, one that names more than 1000 pairs, and a queue that would grow past 1000
-  pairs across commits schedule a full pass, which replaces the queued pairs.
+  locality, one that names more than 1000 pairs, and a queue whose pairs from commits
+  would grow past 1000 across commits schedule a full pass, which replaces the pairs
+  commits queued. The limit also holds when a failed batch goes back to the queue. The
+  pairs a full pass queues do not count toward it, so that an ordinary commit during a
+  large initial embedding or `reembed` neither drops a pass's output nor starts the pass
+  over. A running pass looks at its next 2000 pairs only once fewer than 2000 of the
+  pairs it queued are waiting, which bounds its output.
 * **Reading a pair's inputs.** The engine substitutes a bound variable into the query,
   which keeps the query's meaning only when the locality is proven. In another query it
   can remove the variable a `MINUS` shares or reach into a subquery that does not select
   `?s`. So the worker binds `?s` only for a query with a locality. For any other query a
   batch, and the check of a batch's inputs at write time, read their pairs from one run
-  of the whole query. Before this change every batch of a query source bound `?s`, so a
-  batch could write a vector for a row that `MINUS` removes.
+  of the whole query, which streams from a cursor and keeps the rows of those pairs
+  only. Before this change every batch of a query source bound `?s`, so a batch could
+  write a vector for a row that `MINUS` removes. The locality comes from the analysis
+  made when the index was configured, so neither a batch nor its write parses the query
+  again. The check at write time runs only when a commit since the batch was prepared
+  changed a quad in the footprint, or for a predicate source a quad of its predicates
+  or classes.
 * **What the analysis refuses.** The footprint is unknown, and every commit runs a full
   pass, for `SERVICE`, a property function or a predicate in an engine namespace, an
   unknown or volatile function (`NOW`, `RAND`, `UUID`, `STRUUID`, `BNODE` and the ARQ
@@ -710,11 +720,17 @@ the solutions of its own graph only.
   its own.
 * **Applied commits.** Each queued pair keeps the oldest and the newest commit that
   dirtied it. `appliedSeq` waits for the oldest commit among the queued pairs, the batch
-  out and a pending or running pass. A pass that replaces a running one, a pass that
-  replaces the queue, `reembed` and a new configuration take over the oldest commit of
-  the work they replace. A pass that starts drops the queued pairs that no commit after
-  its snapshot dirtied, and a pass step that fails starts its pass again after the
-  backoff instead of dropping it.
+  out and a pending or running pass and its follow-up. A pass also records the newest
+  commit it must read. A pass asked for while another runs from an older snapshot, a
+  promotion of the queue while a pass runs, which can drop pairs the running pass has
+  already looked at, and a promotion that comes while a pass lists its pairs from an
+  older snapshot each leave a follow-up that starts when the running pass ends. The
+  running pass goes on, and no pair it cannot see is dropped. A pass that replaces the
+  queue, `reembed` and a new configuration take over the oldest commit of the work they
+  replace. A pass that starts drops the queued pairs that no commit after its snapshot
+  dirtied and takes over their oldest commit, so that `appliedSeq` does not pass a
+  commit whose pair the pass has not reconciled yet. A pass step that fails starts its
+  pass again after the backoff instead of dropping it.
 * **Failures.** A pair rejected for some inputs is tried again as soon as its inputs
   differ, including when it has none, so that a deleted and reinserted text is sent
   again after the provider recovers (§4.7).
@@ -723,15 +739,19 @@ the solutions of its own graph only.
   ran the same updates first and then embedded them in one full pass. It also checks
   `MINUS`, graphs and constant subjects that keep the full pass, the queue bound across
   commits, `appliedSeq` across a `reembed`, and a rejection that ends when its text is
-  deleted and inserted again. `vector/embed/worker.rs` unit tests check the oldest
-  commit of queued pairs and of passes.
+  deleted and inserted again. It covers a promotion while a pass lists its pairs, a
+  bulk commit after a queued change, commits during a pass larger than the backlog
+  limit, and the write-time check. `vector/embed/worker.rs` unit tests check the oldest
+  commit of queued pairs and of passes, the follow-up pass, and the backlog limit on a
+  promotion and on a failed batch.
 * **Performance.** A query source no longer runs its query over the whole dataset after
   every commit. A commit outside the footprint costs a lookup per changed quad, and a
   subject-local commit runs the query once per pair it queues. A query without a
   locality runs the whole query once per batch, where it ran the query once per pair
   with `?s` bound before, which costs more on a large dataset with a small `batchSize`
-  and is the price of correct results. No measurement was taken against a hosted
-  provider.
+  and is the price of correct results. Its memory stays bounded by the batch, since the
+  rows of other pairs are dropped as they stream. No measurement was taken against a
+  hosted provider.
 
 ### Roadmap follow-ups (2026-10-12)
 

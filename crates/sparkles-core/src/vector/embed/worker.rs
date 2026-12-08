@@ -234,12 +234,75 @@ impl Record {
 
 /// A full pass over every pair of an index.
 pub(crate) struct Pass {
-    /// the commit that asked for it: pairs it schedules count from there
+    /// the oldest commit it reconciles: pairs it schedules count from there
     pub seq: u64,
+    /// the newest commit whose changes it must read: its snapshot holds at least this
+    pub upto: u64,
     /// not before (passes of query sources are spaced)
     pub not_before: Instant,
     /// the pairs to look at, read from `snap` when the pass started
     pub running: Option<RunningPass>,
+    /// a pass asked for, while this one runs, for commits its snapshot does not hold;
+    /// it starts when this one ends
+    pub then: Option<FollowUp>,
+}
+
+/// A pass that follows the running one: its oldest and newest commit, and its start.
+pub(crate) struct FollowUp {
+    pub seq: u64,
+    pub upto: u64,
+    pub not_before: Instant,
+}
+
+impl Pass {
+    pub fn new(seq: u64, upto: u64, not_before: Instant) -> Pass {
+        Pass {
+            seq,
+            upto,
+            not_before,
+            running: None,
+            then: None,
+        }
+    }
+
+    /// The pass that follows this one when it ends (`None`: none was asked for).
+    pub fn next(self) -> Option<Pass> {
+        self.then.map(|f| Pass::new(f.seq, f.upto, f.not_before))
+    }
+
+    /// Start over (the running pass failed): the next listing reads a newer snapshot,
+    /// which covers the follow-up too.
+    pub fn restart(&mut self) {
+        self.running = None;
+        if let Some(f) = self.then.take() {
+            self.seq = self.seq.min(f.seq);
+            self.upto = self.upto.max(f.upto);
+            self.not_before = self.not_before.min(f.not_before);
+        }
+    }
+
+    /// Ask for a pass that follows this one, for commits `oldest` to `upto`.
+    pub fn follow(&mut self, oldest: u64, upto: u64, not_before: Instant) {
+        match &mut self.then {
+            Some(f) => {
+                f.seq = f.seq.min(oldest);
+                f.upto = f.upto.max(upto);
+                f.not_before = f.not_before.min(not_before);
+            }
+            None => {
+                self.then = Some(FollowUp {
+                    seq: oldest,
+                    upto,
+                    not_before,
+                })
+            }
+        }
+    }
+
+    /// The oldest commit it or its follow-up reconciles.
+    pub fn oldest(&self) -> u64 {
+        self.then.as_ref().map_or(self.seq, |f| f.seq.min(self.seq))
+    }
 }
 
 pub(crate) struct RunningPass {
@@ -248,6 +311,36 @@ pub(crate) struct RunningPass {
     pub pos: usize,
     /// the inputs a query source gave each pair
     pub query_inputs: Option<FxHashMap<(u64, u64), Vec<String>>>,
+}
+
+/// The commits that dirtied a queued pair, and who queued it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Dirty {
+    pub oldest: u64,
+    pub newest: u64,
+    /// a commit queued it, so it counts toward the backlog limit of a query source; a
+    /// pair only a full pass queued does not
+    pub commit: bool,
+}
+
+impl Dirty {
+    /// Dirtied by commit `seq`.
+    pub fn commit(seq: u64) -> Dirty {
+        Dirty {
+            oldest: seq,
+            newest: seq,
+            commit: true,
+        }
+    }
+
+    /// Scheduled by a full pass that reconciles commit `seq`.
+    pub fn pass(seq: u64) -> Dirty {
+        Dirty {
+            oldest: seq,
+            newest: seq,
+            commit: false,
+        }
+    }
 }
 
 /// The counters of the status.
@@ -281,10 +374,12 @@ pub(crate) struct Work {
     pub epoch: u64,
     /// the pairs to reconcile, in the order they were scheduled
     queue: VecDeque<Pair>,
-    /// the oldest and the newest commit that dirtied each queued pair
-    queued: FxHashMap<Pair, (u64, u64)>,
+    /// the commits that dirtied each queued pair
+    queued: FxHashMap<Pair, Dirty>,
     /// how many queued pairs have each commit as their oldest
     oldest: BTreeMap<u64, usize>,
+    /// how many queued pairs a commit queued ([`Dirty::commit`])
+    by_commits: usize,
     /// the seq of the oldest pair of the batch out, if one is
     pub in_flight: Option<u64>,
     pub pass: Option<Pass>,
@@ -299,6 +394,15 @@ pub(crate) struct Work {
     /// what the query of a query source reads (`None`: a predicate source, or a query
     /// whose footprint cannot be proven)
     pub query_scope: Option<super::scope::QueryScope>,
+    /// Whether the inputs of one subject of a query source may be read with `?s` bound
+    /// to it. The engine substitutes a bound variable into the query, which keeps its
+    /// meaning only when the scope proves it subject-local: in another query it can
+    /// remove the variable a `MINUS` shares, or reach into a subquery that does not
+    /// select `?s`.
+    pub subject_local: bool,
+    /// the newest commit that can have changed the inputs of a pair: a batch prepared
+    /// at it or later reads them again only after a newer one
+    pub inputs_seq: u64,
 }
 
 impl Work {
@@ -313,6 +417,7 @@ impl Work {
     ) -> Work {
         let identity = emb.identity(dimension);
         let query_scope = emb.query.as_deref().and_then(super::scope::QueryScope::of);
+        let subject_local = query_scope.as_ref().is_some_and(|q| q.local.is_some());
         Work {
             name: name.into(),
             predicate: predicate.into(),
@@ -323,94 +428,126 @@ impl Work {
             queue: VecDeque::new(),
             queued: FxHashMap::default(),
             oldest: BTreeMap::new(),
+            by_commits: 0,
             in_flight: None,
-            pass: Some(Pass {
-                seq,
-                not_before: Instant::now(),
-                running: None,
-            }),
+            pass: Some(Pass::new(seq, seq, Instant::now())),
             last_pass: None,
             failed: FxHashMap::default(),
             stats: Stats::default(),
             retry_at: None,
             next_request: None,
             query_scope,
+            subject_local,
+            inputs_seq: seq,
         }
     }
 
     /// Schedule a pair at the back of the queue, dirtied by commit `seq`.
     pub fn push(&mut self, p: Pair, seq: u64) {
-        if self.note(&p, seq) {
+        self.push_back(p, Dirty::commit(seq));
+    }
+
+    /// Schedule a pair at the back of the queue for a full pass that reconciles commit
+    /// `seq`.
+    pub fn push_pass(&mut self, p: Pair, seq: u64) {
+        self.push_back(p, Dirty::pass(seq));
+    }
+
+    /// Schedule a pair at the back of the queue.
+    pub fn push_back(&mut self, p: Pair, d: Dirty) {
+        if self.note(&p, d) {
             self.queue.push_back(p);
         }
     }
 
-    /// Schedule a pair at the front of the queue (a batch that goes back), dirtied by
-    /// commit `seq`.
-    pub fn push_front(&mut self, p: Pair, seq: u64) {
-        if self.note(&p, seq) {
+    /// Schedule a pair at the front of the queue (a batch that goes back).
+    pub fn push_front(&mut self, p: Pair, d: Dirty) {
+        if self.note(&p, d) {
             self.queue.push_front(p);
         }
     }
 
-    /// Record that commit `seq` dirtied `p`; `true` when `p` was not queued. A pair
-    /// queued already keeps the oldest of its commits, so that [`Work::applied`] waits
-    /// for it.
-    fn note(&mut self, p: &Pair, seq: u64) -> bool {
+    /// Record that `d` dirtied `p`; `true` when `p` was not queued. A pair queued
+    /// already keeps the oldest of its commits, so that [`Work::applied`] waits for it.
+    fn note(&mut self, p: &Pair, d: Dirty) -> bool {
         match self.queued.get_mut(p) {
-            Some((min, max)) => {
-                *max = (*max).max(seq);
-                if seq < *min {
-                    let old = std::mem::replace(min, seq);
+            Some(e) => {
+                e.newest = e.newest.max(d.newest);
+                if d.oldest < e.oldest {
+                    let old = std::mem::replace(&mut e.oldest, d.oldest);
                     forget(&mut self.oldest, old);
-                    *self.oldest.entry(seq).or_default() += 1;
+                    *self.oldest.entry(d.oldest).or_default() += 1;
+                }
+                if d.commit && !e.commit {
+                    e.commit = true;
+                    self.by_commits += 1;
                 }
                 false
             }
             None => {
-                self.queued.insert(p.clone(), (seq, seq));
-                *self.oldest.entry(seq).or_default() += 1;
+                self.queued.insert(p.clone(), d);
+                *self.oldest.entry(d.oldest).or_default() += 1;
+                self.by_commits += usize::from(d.commit);
                 true
             }
         }
     }
 
-    /// Take up to `n` pairs from the front of the queue, each with its oldest commit.
-    pub fn take(&mut self, n: usize) -> Vec<(Pair, u64)> {
+    /// Unqueue the entry `d` of a pair.
+    fn unnote(oldest: &mut BTreeMap<u64, usize>, by_commits: &mut usize, d: Dirty) {
+        forget(oldest, d.oldest);
+        *by_commits -= usize::from(d.commit);
+    }
+
+    /// Take up to `n` pairs from the front of the queue, each with its commits.
+    pub fn take(&mut self, n: usize) -> Vec<(Pair, Dirty)> {
         let n = n.min(self.queue.len());
         let mut out = Vec::with_capacity(n);
         for p in self.queue.drain(..n) {
-            let (min, _) = self.queued.remove(&p).expect("queued");
-            forget(&mut self.oldest, min);
-            out.push((p, min));
+            let d = self.queued.remove(&p).expect("queued");
+            Work::unnote(&mut self.oldest, &mut self.by_commits, d);
+            out.push((p, d));
         }
         out
     }
 
     /// Drop the queued pairs that no commit after `seq` dirtied: a full pass that reads
-    /// the state of `seq` looks at each of them.
-    pub fn drop_covered(&mut self, seq: u64) {
-        let (queued, oldest) = (&mut self.queued, &mut self.oldest);
+    /// the state of `seq` looks at each of them. Returns the oldest commit of those
+    /// dropped, which the pass takes over.
+    pub fn drop_covered(&mut self, seq: u64) -> Option<u64> {
+        self.drop_where(|d| d.newest <= seq).map(|(o, _)| o)
+    }
+
+    /// Drop the queued pairs whose entry matches `f`; the oldest and the newest commit
+    /// of those dropped.
+    fn drop_where(&mut self, f: impl Fn(&Dirty) -> bool) -> Option<(u64, u64)> {
+        let (queued, oldest, by_commits) =
+            (&mut self.queued, &mut self.oldest, &mut self.by_commits);
+        let mut span: Option<(u64, u64)> = None;
         self.queue.retain(|p| {
-            let (min, max) = queued[p];
-            if max > seq {
+            let d = queued[p];
+            if !f(&d) {
                 return true;
             }
             queued.remove(p);
-            forget(oldest, min);
+            Work::unnote(oldest, by_commits, d);
+            span = Some(span.map_or((d.oldest, d.newest), |(o, n)| {
+                (o.min(d.oldest), n.max(d.newest))
+            }));
             false
         });
+        span
     }
 
     /// The queued pairs, in order, each with its oldest commit.
     #[cfg(test)]
     pub fn queued(&self) -> impl Iterator<Item = (&Pair, u64)> {
-        self.queue.iter().map(|p| (p, self.queued[p].0))
+        self.queue.iter().map(|p| (p, self.queued[p].oldest))
     }
 
-    /// Whether `p` is queued.
-    pub fn is_queued(&self, p: &Pair) -> bool {
-        self.queued.contains_key(p)
+    /// Whether a commit queued `p`.
+    pub fn queued_by_commit(&self, p: &Pair) -> bool {
+        self.queued.get(p).is_some_and(|d| d.commit)
     }
 
     /// The pairs queued.
@@ -418,39 +555,95 @@ impl Work {
         self.queue.len()
     }
 
+    /// The pairs a commit queued: what the backlog limit of a query source counts.
+    pub fn commit_backlog(&self) -> usize {
+        self.by_commits
+    }
+
+    /// The pairs only a full pass queued.
+    pub fn pass_backlog(&self) -> usize {
+        self.queue.len() - self.by_commits
+    }
+
     /// The oldest commit of a queued pair.
     pub fn oldest_queued(&self) -> Option<u64> {
         self.oldest.keys().next().copied()
     }
 
-    /// Replace the queue with a full pass for its oldest commit and for `seq`.
-    pub fn promote(&mut self, seq: u64, gap: Duration) {
-        let seq = self.oldest_queued().map_or(seq, |o| o.min(seq));
-        self.queue.clear();
-        self.queued.clear();
-        self.oldest.clear();
-        self.schedule_pass(seq, gap);
+    /// Replace the pairs commits queued with a full pass for their commits and for the
+    /// commits `oldest` to `newest`. The pairs a full pass queued stay: the pass they
+    /// came from may still run, and dropping them would start it over.
+    pub fn promote(&mut self, oldest: u64, newest: u64, gap: Duration) {
+        let (o, n) = self
+            .drop_where(|d| d.commit)
+            .map_or((oldest, newest), |(o, n)| (o.min(oldest), n.max(newest)));
+        if self.pass.as_ref().is_some_and(|p| p.running.is_some()) {
+            // a running pass may have looked at a dropped pair already, even one whose
+            // commits its snapshot holds (a batch that came back): a pass follows it
+            let not_before = self.not_before(gap);
+            if let Some(p) = &mut self.pass {
+                p.follow(o, n, not_before);
+            }
+        } else {
+            self.schedule_pass(o, n, gap);
+        }
     }
 
-    /// Schedule a full pass for commit `seq` (spaced by `gap` from the last one).
-    pub fn schedule_pass(&mut self, seq: u64, gap: Duration) {
-        match &mut self.pass {
-            // a pass that has not started yet covers this commit too
-            Some(p) if p.running.is_none() => p.seq = p.seq.min(seq),
-            _ => {
-                let not_before = self
-                    .last_pass
-                    .map_or_else(Instant::now, |t| (t + gap).max(Instant::now()));
-                // a running pass read an older state: another one follows it, and
-                // takes over the commits the running one had not reconciled yet
-                let seq = self.pass.as_ref().map_or(seq, |p| p.seq.min(seq));
-                self.pass = Some(Pass {
-                    seq,
-                    not_before,
-                    running: None,
-                });
+    /// Put a batch that failed back at the front of the queue, in its order. When the
+    /// pairs commits queued would then pass `cap` (a query source's backlog limit), a
+    /// full pass replaces them and the batch instead; `true` then.
+    pub fn requeue(&mut self, back: Vec<(Pair, Dirty)>, cap: Option<usize>, gap: Duration) -> bool {
+        if let Some(cap) = cap {
+            let fresh = back
+                .iter()
+                .filter(|(p, d)| d.commit && !self.queued_by_commit(p))
+                .count();
+            if self.by_commits + fresh > cap {
+                let oldest = back.iter().map(|(_, d)| d.oldest).min();
+                let newest = back.iter().map(|(_, d)| d.newest).max();
+                if let (Some(o), Some(n)) = (oldest, newest) {
+                    self.promote(o, n, gap);
+                    return true;
+                }
             }
         }
+        for (p, d) in back.into_iter().rev() {
+            self.push_front(p, d);
+        }
+        false
+    }
+
+    /// Schedule a full pass that reconciles commits `oldest` to `upto` (spaced by `gap`
+    /// from the last one).
+    pub fn schedule_pass(&mut self, oldest: u64, upto: u64, gap: Duration) {
+        let not_before = self.not_before(gap);
+        match &mut self.pass {
+            None => self.pass = Some(Pass::new(oldest, upto, not_before)),
+            // a pass that has not listed its pairs yet covers these commits too; one
+            // that lists them meanwhile from an older snapshot leaves a follow-up
+            Some(p) if p.running.is_none() => {
+                p.seq = p.seq.min(oldest);
+                p.upto = p.upto.max(upto);
+                p.not_before = p.not_before.min(not_before);
+            }
+            Some(p) => {
+                let read = p.running.as_ref().map_or(0, |r| r.snap.commit);
+                if upto <= read {
+                    // the running pass reads these commits for every pair it lists
+                    p.seq = p.seq.min(oldest);
+                } else {
+                    // it read an older state: another pass follows it, and the running
+                    // one goes on, so that commits during a long pass do not restart it
+                    p.follow(oldest, upto, not_before);
+                }
+            }
+        }
+    }
+
+    /// When a pass asked for now may start: `gap` after the last one.
+    fn not_before(&self, gap: Duration) -> Instant {
+        let now = Instant::now();
+        self.last_pass.map_or(now, |t| (t + gap).max(now))
     }
 
     /// The oldest commit with work outstanding: queued, in flight or in a pass.
@@ -458,7 +651,7 @@ impl Work {
         [
             self.oldest_queued(),
             self.in_flight,
-            self.pass.as_ref().map(|p| p.seq),
+            self.pass.as_ref().map(Pass::oldest),
         ]
         .into_iter()
         .flatten()
@@ -611,7 +804,8 @@ impl Embedder {
 /// One pair of a batch and its inputs when the batch was prepared.
 pub(crate) struct Item {
     pub pair: Pair,
-    pub seq: u64,
+    /// the commits that dirtied it
+    pub dirty: Dirty,
     pub inputs: Vec<String>,
     pub subject: String,
 }
@@ -623,6 +817,9 @@ pub struct Batch {
     pub(crate) target: String,
     /// the commit whose state the inputs were read from
     pub(crate) prepared_at: u64,
+    /// whether the query source reads one subject's inputs with `?s` bound to it
+    /// ([`Work::subject_local`], of the batch's epoch)
+    pub(crate) subject_local: bool,
     pub(crate) epoch: u64,
     pub(crate) emb: EmbeddingConfig,
     pub(crate) dimension: usize,
@@ -734,6 +931,10 @@ mod tests {
         (Node::Inline(i), Node::Inline(0))
     }
 
+    fn oldest(taken: Vec<(Pair, Dirty)>) -> Vec<(Pair, u64)> {
+        taken.into_iter().map(|(p, d)| (p, d.oldest)).collect()
+    }
+
     #[test]
     fn a_pair_keeps_its_oldest_commit() {
         let mut w = work();
@@ -745,16 +946,16 @@ mod tests {
             w.queued().collect::<Vec<_>>(),
             [(&pair(1), 2), (&pair(2), 3)]
         );
-        assert_eq!(w.take(1), [(pair(1), 2)]);
+        assert_eq!(oldest(w.take(1)), [(pair(1), 2)]);
         w.in_flight = Some(2);
         assert_eq!(w.applied(9), 1);
         w.in_flight = None;
         assert_eq!(w.applied(9), 2);
         // a batch that goes back keeps the older commit of a pair queued again
-        w.push_front(pair(2), 1);
+        w.push_front(pair(2), Dirty::commit(1));
         assert_eq!(w.queued().collect::<Vec<_>>(), [(&pair(2), 1)]);
         assert_eq!(w.applied(9), 0);
-        assert_eq!(w.take(5), [(pair(2), 1)]);
+        assert_eq!(oldest(w.take(5)), [(pair(2), 1)]);
         assert_eq!((w.backlog(), w.applied(9)), (0, 9));
     }
 
@@ -765,9 +966,11 @@ mod tests {
         w.push(pair(2), 4);
         w.push(pair(2), 7);
         w.push(pair(3), 6);
-        w.drop_covered(6);
+        // the pass takes over the oldest commit of the pairs it drops
+        assert_eq!(w.drop_covered(6), Some(3));
         assert_eq!(w.queued().collect::<Vec<_>>(), [(&pair(2), 4)]);
         assert_eq!(w.oldest_queued(), Some(4));
+        assert_eq!(w.drop_covered(6), None);
     }
 
     #[test]
@@ -775,11 +978,13 @@ mod tests {
         let mut w = work();
         w.push(pair(1), 3);
         w.push(pair(2), 8);
-        w.promote(9, Duration::ZERO);
+        w.promote(9, 9, Duration::ZERO);
         assert_eq!(w.backlog(), 0);
-        assert_eq!(w.pass.as_ref().map(|p| p.seq), Some(3));
+        let p = w.pass.as_ref().unwrap();
+        assert_eq!((p.seq, p.upto), (3, 9));
         assert_eq!(w.applied(10), 2);
-        // a running pass that a newer commit replaces hands its commit on
+        // a commit the running pass's snapshot does not hold leaves a follow-up, and
+        // the running pass goes on
         let store = crate::store::Store::in_memory(Default::default());
         w.pass.as_mut().unwrap().running = Some(RunningPass {
             snap: store.snapshot(),
@@ -787,9 +992,111 @@ mod tests {
             pos: 0,
             query_inputs: None,
         });
-        w.schedule_pass(10, Duration::ZERO);
+        w.schedule_pass(10, 10, Duration::ZERO);
+        w.schedule_pass(12, 12, Duration::ZERO);
         let p = w.pass.as_ref().unwrap();
-        assert!(p.running.is_none());
+        assert!(p.running.is_some());
         assert_eq!(p.seq, 3);
+        let f = p.then.as_ref().unwrap();
+        assert_eq!((f.seq, f.upto), (10, 12));
+        assert_eq!(w.applied(13), 2);
+        // the running pass ends and hands its pairs on: the follow-up holds `applied`
+        let p = w.pass.take().unwrap().next().unwrap();
+        assert_eq!((p.seq, p.upto), (10, 12));
+        assert!(p.running.is_none() && p.then.is_none());
+        w.pass = Some(p);
+        assert_eq!(w.applied(13), 9);
+    }
+
+    #[test]
+    fn a_promotion_during_a_running_pass_is_followed_by_another() {
+        let mut w = work();
+        let store = crate::store::Store::in_memory(Default::default());
+        let snap = store.snapshot();
+        let mut p = Pass::new(snap.commit, snap.commit, Instant::now());
+        p.running = Some(RunningPass {
+            snap: snap.clone(),
+            pairs: Vec::new(),
+            pos: 0,
+            query_inputs: None,
+        });
+        w.pass = Some(p);
+        // a batch whose commits the running snapshot holds comes back past the limit:
+        // the running pass may have looked at its pairs already
+        w.push(pair(1), snap.commit);
+        let back = w.take(1);
+        w.push(pair(2), snap.commit);
+        assert!(w.requeue(back, Some(1), Duration::ZERO));
+        let p = w.pass.as_ref().unwrap();
+        assert!(p.running.is_some());
+        let f = p.then.as_ref().expect("a follow-up pass");
+        assert_eq!((f.seq, f.upto), (snap.commit, snap.commit));
+    }
+
+    #[test]
+    fn promotion_keeps_the_pairs_a_pass_queued() {
+        let mut w = work();
+        for i in 0..5 {
+            w.push_pass(pair(i), 2);
+        }
+        w.push(pair(1), 4);
+        w.push(pair(9), 6);
+        assert_eq!(
+            (w.backlog(), w.commit_backlog(), w.pass_backlog()),
+            (6, 2, 4)
+        );
+        w.promote(7, 7, Duration::ZERO);
+        // the pairs commits queued go to the pass, with their commits
+        assert_eq!((w.backlog(), w.commit_backlog()), (4, 0));
+        let p = w.pass.as_ref().unwrap();
+        assert_eq!((p.seq, p.upto), (2, 7));
+        assert!(!w.queued_by_commit(&pair(1)));
+        assert_eq!(
+            w.queued().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+            [0, 2, 3, 4].map(pair)
+        );
+    }
+
+    #[test]
+    fn a_failed_batch_that_overflows_the_backlog_promotes() {
+        let mut w = work();
+        for i in 0..4 {
+            w.push(pair(i), 5);
+        }
+        let batch = w.take(4);
+        // commits meanwhile, up to the limit
+        for i in 10..15 {
+            w.push(pair(i), 7);
+        }
+        w.push_pass(pair(20), 1);
+        assert_eq!(w.commit_backlog(), 5);
+        // within the limit, the batch goes back to the front in its order
+        let mut w2 = work();
+        for i in 10..12 {
+            w2.push(pair(i), 7);
+        }
+        assert!(!w2.requeue(batch.clone(), Some(6), Duration::ZERO));
+        assert_eq!(
+            w2.queued().collect::<Vec<_>>(),
+            [
+                (&pair(0), 5),
+                (&pair(1), 5),
+                (&pair(2), 5),
+                (&pair(3), 5),
+                (&pair(10), 7),
+                (&pair(11), 7)
+            ]
+        );
+        assert!(w2.pass.is_none());
+        // past it, a pass replaces the pairs commits queued and the batch
+        assert!(w.requeue(batch.clone(), Some(6), Duration::ZERO));
+        assert_eq!((w.backlog(), w.commit_backlog()), (1, 0));
+        let p = w.pass.as_ref().unwrap();
+        assert_eq!((p.seq, p.upto), (5, 7));
+        assert_eq!(w.applied(9), 0);
+        // without a limit (a predicate source) it always goes back
+        let mut w3 = work();
+        assert!(!w3.requeue(batch, None, Duration::ZERO));
+        assert_eq!(w3.backlog(), 4);
     }
 }
