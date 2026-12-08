@@ -38,6 +38,10 @@ pub enum ActiveGraph {
     Union,
     Named(Id),
     Var(VarId),
+    /// a named input graph of query-time reasoning, which a rewritten query reads with a
+    /// graph name of [`super::reasoning::INPUT_GRAPH_PREFIX`] whatever the query's
+    /// `FROM NAMED` holds (see [`Ctx::reasoning_input`])
+    Input(Id),
 }
 
 #[derive(Clone, Debug)]
@@ -3150,13 +3154,20 @@ impl<'a> Planner<'a> {
                 items.push(Item::Node(n))?;
             }
             GP::Graph { name, inner } => {
-                let g2 = match name {
-                    NamedNodePattern::NamedNode(n)
+                let input = match name {
+                    NamedNodePattern::NamedNode(n) => self.ctx.reasoning_input(n.as_str()),
+                    NamedNodePattern::Variable(_) => None,
+                };
+                let g2 = match (name, input) {
+                    (_, Some(id)) => ActiveGraph::Input(id),
+                    (NamedNodePattern::NamedNode(n), None)
                         if n.as_str() == super::ctx::DEFAULT_GRAPH_IRI =>
                     {
                         ActiveGraph::Named(Id::DEFAULT_GRAPH)
                     }
-                    NamedNodePattern::NamedNode(n) if n.as_str() == super::ctx::UNION_GRAPH_IRI => {
+                    (NamedNodePattern::NamedNode(n), None)
+                        if n.as_str() == super::ctx::UNION_GRAPH_IRI =>
+                    {
                         ActiveGraph::Union
                     }
                     _ => match self.named_pattern(name) {
@@ -4068,7 +4079,9 @@ impl<'a> Planner<'a> {
         let graph = match g {
             ActiveGraph::Default => None,
             ActiveGraph::Union => Some(format!("<{}>", super::ctx::UNION_GRAPH_IRI)),
-            ActiveGraph::Named(id) => self.ctx.plan_term(*id).map(|t| t.to_string()),
+            ActiveGraph::Named(id) | ActiveGraph::Input(id) => {
+                self.ctx.plan_term(*id).map(|t| t.to_string())
+            }
             ActiveGraph::Var(v) => Some(self.pt_str(&PT::V(*v))),
         };
         let mut pattern = Arc::new(PlanPattern {
@@ -4789,6 +4802,8 @@ impl<'a> Planner<'a> {
                 }
             },
             ActiveGraph::Named(id) if *id == Id::DEFAULT_GRAPH => Node::unit(),
+            // the input graph's patterns read its facts, which hold none when it is empty
+            ActiveGraph::Input(_) => Node::unit(),
             ActiveGraph::Named(id) => {
                 if exists(*id)? {
                     Node::unit()
@@ -4848,6 +4863,14 @@ impl<'a> Planner<'a> {
                     return Ok(None);
                 }
                 if !self.named_accepts(*id)? {
+                    return Ok(None);
+                }
+                (GraphFilter::One(id.0), None)
+            }
+            // read whatever the dataset's named graphs are: the rewriting listed it and
+            // the request may read it (`Ctx::set_reasoning_inputs`)
+            ActiveGraph::Input(id) => {
+                if id.tag() == Tag::Local {
                     return Ok(None);
                 }
                 (GraphFilter::One(id.0), None)
@@ -5118,7 +5141,9 @@ impl<'a> Planner<'a> {
                 graph => format!(
                     " GRAPH {}",
                     match graph {
-                        ActiveGraph::Named(id) => self.pt_str(&PT::C(*id)),
+                        ActiveGraph::Named(id) | ActiveGraph::Input(id) => {
+                            self.pt_str(&PT::C(*id))
+                        }
                         ActiveGraph::Var(var) => self.pt_str(&PT::V(*var)),
                         _ => String::new(),
                     }
@@ -5137,7 +5162,7 @@ impl<'a> Planner<'a> {
         }
         match triple.graph {
             ActiveGraph::Default => {}
-            ActiveGraph::Named(id) => {
+            ActiveGraph::Named(id) | ActiveGraph::Input(id) => {
                 text.push_str(" GRAPH ")?;
                 self.write_checked_plan_term(&mut text, &preparation, PT::C(id))?;
             }

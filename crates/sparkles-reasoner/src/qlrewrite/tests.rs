@@ -186,7 +186,7 @@ fn unification_binds_distinguished_variables_again() {
         .unwrap();
     let sse = r.query.to_sse();
     assert!(
-        sse.contains("(extend ((?z ?y))") || sse.contains("(extend ((?y ?z))"),
+        sse.contains("(assign ((?z ?y))") || sse.contains("(assign ((?y ?z))"),
         "{sse}"
     );
 }
@@ -292,7 +292,7 @@ fn a_reflexive_property_relates_every_individual_to_itself() {
     // the individuals of the stored facts, and the second variable bound to the first
     assert!(sse.contains("strstarts"), "{sse}");
     assert!(
-        sse.contains("(extend ((?y ?x))") || sse.contains("(extend ((?x ?y))"),
+        sse.contains("(assign ((?y ?x))") || sse.contains("(assign ((?x ?y))"),
         "{sse}"
     );
     // a named individual is related to itself, whatever the data: the branch has no atom
@@ -460,7 +460,11 @@ fn rewritten_patterns_read_the_named_input_graphs() {
     .unwrap()
     .unwrap();
     let sse = r.query.to_sse();
-    assert!(sse.contains("(graph <http://ex.org/g>"), "{sse}");
+    assert!(
+        sse.contains("(graph <urn:x-sparkles:reasoning-input:http://ex.org/g>"),
+        "{sse}"
+    );
+    assert_eq!(r.inputs, vec![g]);
     assert_eq!(branches(&r), vec![2]);
 }
 
@@ -674,6 +678,7 @@ fn temporary_branch_is_admitted_before_rendering_or_fresh_var_allocation() {
         nodes: Vec::new(),
         warnings: Vec::new(),
         emitted_held: crate::budget::Held::new(&budget),
+        snap: None,
         budget: budget.clone(),
     };
     let mut needed = Needed::default();
@@ -2085,5 +2090,394 @@ fn values_factoring_representative_owl2_ql_positive_and_negative_entailment_case
         assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
         assert_eq!(factored.boolean, expected, "{q}");
         assert_eq!(factored.boolean, flat.boolean, "{q} vs flat");
+    }
+}
+
+/// Item 985 (r2): the rewritten query's datatype filter and the fallback's `inValueSpace`
+/// builtin hold of the same literals, since both read [`in_value_space`]: each datatype's
+/// filter, run as SPARQL over a store of literals, keeps exactly the literals the
+/// function accepts.
+#[test]
+fn the_datatype_filter_holds_where_the_value_space_test_does() {
+    let xsd = |l: &str| format!("http://www.w3.org/2001/XMLSchema#{l}");
+    let literals: Vec<oxrdf::Literal> = [
+        ("5", "integer"),
+        ("-3", "integer"),
+        ("0", "nonNegativeInteger"),
+        ("300", "integer"),
+        ("7", "byte"),
+        ("5.0", "decimal"),
+        ("5.5", "decimal"),
+        ("-2.0", "decimal"),
+        ("0.0", "decimal"),
+        ("2.5", "double"),
+        ("x", "string"),
+        ("x", "token"),
+        ("en", "language"),
+        ("2020-01-01T00:00:00Z", "dateTimeStamp"),
+        ("2020-01-01T00:00:00", "dateTime"),
+    ]
+    .into_iter()
+    .map(|(v, t)| oxrdf::Literal::new_typed_literal(v, NamedNode::new_unchecked(xsd(t))))
+    .chain([
+        oxrdf::Literal::new_language_tagged_literal_unchecked("bonjour", "fr"),
+        oxrdf::Literal::new_simple_literal("plain"),
+    ])
+    .collect();
+    let mut ttl = String::new();
+    for (i, l) in literals.iter().enumerate() {
+        ttl.push_str(&format!("ex:s{i} ex:v {l} .\n"));
+    }
+    let s = test_store(&ttl);
+    let datatypes = [
+        xsd("integer"),
+        xsd("nonNegativeInteger"),
+        xsd("positiveInteger"),
+        xsd("byte"),
+        xsd("unsignedByte"),
+        xsd("decimal"),
+        xsd("double"),
+        xsd("string"),
+        xsd("token"),
+        xsd("dateTime"),
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#PlainLiteral".to_string(),
+        "http://www.w3.org/2002/07/owl#real".to_string(),
+    ];
+    let v = Variable::new_unchecked("v");
+    for dt in &datatypes {
+        let q = format!(
+            "PREFIX ex: <{EX}> SELECT ?s {{ ?s ex:v ?v FILTER({}) }}",
+            datatype_filter(&v, dt)
+        );
+        let got: FxHashSet<String> =
+            sparkles_core::sparql::query(s.snapshot(), &q, &Default::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .rows()
+                .unwrap()
+                .iter()
+                .map(|r| r.values()[0].as_ref().unwrap().to_string())
+                .collect();
+        let want: FxHashSet<String> = literals
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| in_value_space(l, dt))
+            .map(|(i, _)| format!("<{EX}s{i}>"))
+            .collect();
+        assert_eq!(got, want, "{dt}: {q}");
+    }
+    let dec =
+        |v: &str| oxrdf::Literal::new_typed_literal(v, NamedNode::new_unchecked(xsd("decimal")));
+    assert!(in_value_space(&dec("5.0"), &xsd("nonNegativeInteger")));
+    assert!(!in_value_space(&dec("5.5"), &xsd("nonNegativeInteger")));
+    assert!(!in_value_space(&dec("-1.0"), &xsd("nonNegativeInteger")));
+    assert!(in_value_space(&dec("300.00"), &xsd("integer")));
+    assert!(!in_value_space(&dec("300.0"), &xsd("byte")));
+}
+
+/// Item 985 (r2): the value space of a datatype is within another's as the rewriting
+/// reads them.
+#[test]
+fn a_datatype_is_within_the_wider_ones() {
+    let xsd = |l: &str| format!("http://www.w3.org/2001/XMLSchema#{l}");
+    let plain = "http://www.w3.org/1999/02/22-rdf-syntax-ns#PlainLiteral";
+    for (sub, sup) in [
+        (xsd("nonNegativeInteger"), xsd("integer")),
+        (xsd("positiveInteger"), xsd("nonNegativeInteger")),
+        (xsd("byte"), xsd("short")),
+        (xsd("unsignedByte"), xsd("nonNegativeInteger")),
+        (xsd("int"), xsd("decimal")),
+        (xsd("string"), plain.to_string()),
+        (xsd("token"), xsd("string")),
+    ] {
+        assert!(datatype_within(&sub, &sup), "{sub} ⊑ {sup}");
+    }
+    for (sub, sup) in [
+        (xsd("integer"), xsd("nonNegativeInteger")),
+        (xsd("decimal"), xsd("integer")),
+        (xsd("short"), xsd("byte")),
+        (xsd("byte"), xsd("unsignedByte")),
+        (plain.to_string(), xsd("string")),
+        (xsd("double"), xsd("decimal")),
+    ] {
+        assert!(!datatype_within(&sub, &sup), "{sub} ⋢ {sup}");
+    }
+}
+
+/// Item 985 (r2): the triples of undeclared terms are read as their inclusions, and a
+/// triple that a declaration of a conflicting kind keeps from mapping is not, nor one
+/// whose terms the recovered triples themselves give conflicting kinds.
+#[test]
+fn a_conflicting_declaration_blocks_the_recovery() {
+    let t = tbox(&format!(
+        "{PREFIXES} ex:p a owl:DatatypeProperty . ex:p owl:inverseOf ex:q ."
+    ));
+    assert_eq!(t.untyped, 0, "{t:?}");
+    let q = t.lookup("http://ex.org/q");
+    assert!(
+        q.is_none_or(|q| t.roles.get(&q).is_none_or(Vec::is_empty)),
+        "{t:?}"
+    );
+    // an annotation property has no subproperty inclusion with a data property
+    let t = tbox(&format!(
+        "{PREFIXES} ex:n a owl:AnnotationProperty . ex:n rdfs:subPropertyOf ex:m ."
+    ));
+    assert_eq!(t.untyped, 0, "{t:?}");
+    // a class range and a datatype range of one undeclared property conflict
+    let t = tbox(&format!(
+        "{PREFIXES} ex:u rdfs:subPropertyOf ex:w . ex:u rdfs:range ex:K . \
+         ex:u rdfs:range xsd:string ."
+    ));
+    let u = t.lookup("http://ex.org/u");
+    assert!(
+        u.is_none_or(|u| !t
+            .concepts
+            .get(&Basic::Class(
+                t.lookup("http://ex.org/K").unwrap_or(u32::MAX)
+            ))
+            .is_some_and(|v| v.contains(&Basic::Exists(Role { p: u, inv: true })))),
+        "{t:?}"
+    );
+    // without a conflict the subproperty triple of undeclared properties is read
+    let t = tbox(&format!("{PREFIXES} ex:u rdfs:subPropertyOf ex:w ."));
+    assert_eq!(t.untyped, 1, "{t:?}");
+}
+
+/// Item 985 (r2): the kept TBoxes stay at most [`KEPT_TBOXES`], with one entry per key,
+/// however queries interleave: an entry is checked as a copy and kept again under the
+/// lock, where a later anchor wins.
+#[test]
+fn the_kept_tboxes_stay_bounded_with_one_entry_per_key() {
+    let _kept = KEPT_TEST_LOCK.lock();
+    clear();
+    let tbox = Arc::new(Tbox::default());
+    let entry = |key: &str, commit: u64| Kept {
+        key: key.to_string(),
+        commit,
+        delta: Default::default(),
+        tbox: tbox.clone(),
+    };
+    for i in 0..KEPT_TBOXES {
+        keep(entry(&format!("k{i}"), 1));
+    }
+    // a copy checked meanwhile, kept again twice, and an older copy after a newer one
+    keep(entry("k3", 5));
+    keep(entry("k3", 5));
+    keep(entry("k3", 2));
+    {
+        let kept = TBOXES.lock();
+        assert_eq!(kept.len(), KEPT_TBOXES);
+        let k3: Vec<u64> = kept
+            .iter()
+            .filter(|e| e.key == "k3")
+            .map(|e| e.commit)
+            .collect();
+        assert_eq!(k3, vec![5]);
+    }
+    // a new key drops the oldest entry
+    keep(entry("new", 1));
+    {
+        let kept = TBOXES.lock();
+        assert_eq!(kept.len(), KEPT_TBOXES);
+        assert!(!kept.iter().any(|e| e.key == "k0"));
+        let mut keys: Vec<&str> = kept.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), KEPT_TBOXES);
+    }
+    // concurrent hits and misses on full cache keep the bound
+    std::thread::scope(|scope| {
+        for t in 0..8 {
+            let entry = &entry;
+            scope.spawn(move || {
+                for i in 0..64u64 {
+                    keep(entry(&format!("k{}", (t + i) % 12), i));
+                }
+            });
+        }
+    });
+    let kept = TBOXES.lock();
+    assert!(kept.len() <= KEPT_TBOXES);
+    let mut keys: Vec<&str> = kept.iter().map(|e| e.key.as_str()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), kept.len());
+    drop(kept);
+    clear();
+}
+
+/// Item 985 (r2): the right side of `LATERAL` and the pattern of `EXISTS` read only
+/// their free variables, so a subquery's hidden `?c` leaves the outer one undistinguished.
+#[test]
+fn a_subquery_hides_its_unprojected_variables() {
+    let onto = "ex:Professor rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:teaches ; \
+                owl:someValuesFrom owl:Thing ] .";
+    for q in [
+        "ASK { ex:ann ex:teaches ?c LATERAL { SELECT ?z { ?z ex:advises ?c } } }",
+        "ASK { ex:ann ex:teaches ?c FILTER EXISTS { SELECT ?z { ?z ex:advises ?c } } }",
+        "ASK { ex:ann ex:teaches ?c LATERAL { SELECT ?z (COUNT(?c) AS ?n) { ?z ex:advises ?c } GROUP BY ?z } }",
+    ] {
+        let r = rewritten(onto, q, 1024);
+        assert_eq!(branches(&r)[0], 2, "{q}: {}", r.query.to_sse());
+    }
+    for q in [
+        "ASK { ex:ann ex:teaches ?c LATERAL { SELECT ?c { ?z ex:advises ?c } } }",
+        "ASK { ex:ann ex:teaches ?c LATERAL { ?z ex:advises ?c } }",
+    ] {
+        let r = rewritten(onto, q, 1024);
+        assert!(
+            branches(&r).first().is_none_or(|&n| n != 2),
+            "{q}: {}",
+            r.query.to_sse()
+        );
+    }
+}
+
+/// Item 985 (r2) measurement, run by hand in a release build: the anti-join against the
+/// wider groups beside the per-row `NOT EXISTS` it replaced, on a sparse workload (few
+/// subjects left to an unnamed individual, many that the wider branches name) and a
+/// dense one. The wider groups are a union, which `NOT EXISTS` evaluates per row.
+///
+/// `mbx test --release -p sparkles-reasoner --lib -- --ignored --nocapture
+/// witness_check_measurement`, with `QL_WITNESS_N` subjects (default 200000).
+#[test]
+#[ignore]
+fn witness_check_measurement() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WITNESS_CHECK.set(None);
+        }
+    }
+    let n: usize = std::env::var("QL_WITNESS_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200_000);
+    let onto = "ex:Professor a owl:Class . ex:teaches a owl:ObjectProperty . \
+                ex:lectures a owl:ObjectProperty ; rdfs:subPropertyOf ex:teaches . \
+                ex:tutors a owl:ObjectProperty ; rdfs:subPropertyOf ex:teaches . \
+                ex:Professor rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:teaches ; \
+                owl:someValuesFrom owl:Thing ] .\n";
+    let props = ["teaches", "lectures", "tutors"];
+    let workload = |n: usize, professors: usize| {
+        let mut ttl = String::from(onto);
+        for i in 0..n {
+            ttl.push_str(&format!("ex:t{i} ex:{} ex:c{i} .\n", props[i % 3]));
+        }
+        // the professors: those of the dense workload teach every other one, and the
+        // sparse workload's teach nothing
+        for j in 0..professors {
+            let x = if professors == n { j } else { n + j };
+            ttl.push_str(&format!("ex:t{x} a ex:Professor .\n"));
+        }
+        test_store(&ttl)
+    };
+    let q = "SELECT ?x { ?x ex:teaches ?c }";
+    for (name, professors) in [("sparse", 16), ("medium", n / 10), ("dense", n)] {
+        let s = workload(n, professors);
+        let mut out = Vec::new();
+        for plan in [Some(false), Some(true), None] {
+            WITNESS_CHECK.set(plan);
+            let _reset = Reset;
+            let opts = ql_opts(1024);
+            // one warm-up, then the median of five
+            let rows = run_sparql(&s, q, &opts).rows().unwrap().len();
+            let mut times = Vec::new();
+            let mut peak = 0;
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                let (r, p) = crate::alloc_probe::peak_of(|| run_sparql(&s, q, &opts));
+                times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(r.rows().unwrap().len(), rows);
+                peak = peak.max(p);
+            }
+            times.sort_by(f64::total_cmp);
+            out.push((plan, rows, times[2], peak));
+        }
+        for (plan, rows, ms, peak) in out {
+            eprintln!(
+                "witness check {name:6} n={n} {:12} rows={rows} median={ms:.1} ms peak={:.1} MiB",
+                match plan {
+                    Some(true) => "per-row",
+                    Some(false) => "anti-join",
+                    None => "chosen",
+                },
+                peak as f64 / (1024.0 * 1024.0)
+            );
+        }
+    }
+}
+
+/// Item 985 (r2): the statistics choose the check of the rows left to unnamed
+/// individuals: `NOT EXISTS` for a group with far fewer rows than its wider groups, which
+/// probes them, and one anti-join otherwise or without statistics.
+#[test]
+fn the_statistics_choose_the_check_of_rows_left_to_unnamed_individuals() {
+    let onto = "ex:Professor a owl:Class . ex:teaches a owl:ObjectProperty . \
+                ex:lectures a owl:ObjectProperty ; rdfs:subPropertyOf ex:teaches . \
+                ex:Professor rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:teaches ; \
+                owl:someValuesFrom owl:Thing ] .\n";
+    let t = tbox(&format!("{PREFIXES} {onto}"));
+    let q = parse(&format!(
+        "PREFIX ex: <{EX}> SELECT ?x {{ ?x ex:teaches ?c }}"
+    ));
+    let sse = |snap: Option<&sparkles_core::store::Snapshot>| {
+        let budget = crate::budget::Budget::with_parent(None, None);
+        rewrite_query_in_budget_with_extensions(
+            &q,
+            &[],
+            &t,
+            &[],
+            1024,
+            &budget,
+            None,
+            snap,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap()
+        .into_rewritten()
+        .query
+        .to_sse()
+    };
+    let mut ttl = String::from(onto);
+    for i in 0..200 {
+        ttl.push_str(&format!("ex:t{i} ex:teaches ex:c{i} .\n"));
+    }
+    let mut sparse = ttl.clone();
+    sparse.push_str("ex:p a ex:Professor .\n");
+    let sparse = test_store(&sparse);
+    let got = sse(Some(&sparse.snapshot()));
+    assert!(
+        got.contains("(! (exists") && !got.contains("antijoin"),
+        "{got}"
+    );
+    let mut dense = ttl;
+    for i in 0..200 {
+        dense.push_str(&format!("ex:t{i} a ex:Professor .\n"));
+    }
+    let dense = test_store(&dense);
+    let got = sse(Some(&dense.snapshot()));
+    assert!(
+        got.contains("antijoin") && !got.contains("(! (exists"),
+        "{got}"
+    );
+    let got = sse(None);
+    assert!(
+        got.contains("antijoin") && !got.contains("(! (exists"),
+        "{got}"
+    );
+    // both give the same rows
+    for s in [&sparse, &dense] {
+        let mut rows = Vec::new();
+        for plan in [Some(false), Some(true)] {
+            WITNESS_CHECK.set(plan);
+            rows.push(sorted_rows(&run_sparql(
+                s,
+                "SELECT ?x { ?x ex:teaches ?c }",
+                &ql_opts(1024),
+            )));
+        }
+        WITNESS_CHECK.set(None);
+        assert_eq!(rows[0], rows[1]);
     }
 }

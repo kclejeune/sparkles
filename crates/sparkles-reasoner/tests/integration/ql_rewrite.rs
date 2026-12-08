@@ -842,3 +842,328 @@ fn an_ontology_edit_runs_the_profile_check_again() {
     assert_eq!(t.checked_at, s.snapshot().commit);
     assert_eq!(t.outside_count, 1);
 }
+
+/// The number of solutions of `r`, duplicates and all.
+fn count(r: &QueryResult) -> usize {
+    r.rows().unwrap().len()
+}
+
+const XSD_PREFIX: &str = "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+";
+
+/// Item 985 (r2): a branch that a reflexive property answers gives `?x` its value with a
+/// `LET`, which an enclosing `EXISTS` row that binds `?x` to another value fails, where a
+/// `BIND` would have accepted it.
+#[test]
+fn a_reflexive_branch_tests_the_value_an_exists_row_gives() {
+    let s = store(
+        "ex:r a owl:ObjectProperty , owl:ReflexiveProperty .
+         ex:a ex:other ex:c .",
+    );
+    let o = ql(None);
+    let ok = |x: &str| {
+        let q = format!(
+            "SELECT ?ok {{ VALUES ?x {{ ex:{x} }} BIND(EXISTS {{ ?x ex:r ex:b }} AS ?ok) }}"
+        );
+        answers(&run(&s, &q, &o))
+    };
+    let f = "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+    let t = "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+    assert_eq!(ok("a"), vec![f.to_string()]);
+    assert_eq!(ok("b"), vec![t.to_string()]);
+    // the same in a filter, and in LATERAL
+    assert!(
+        answers(&run(
+            &s,
+            "SELECT ?x { VALUES ?x { ex:a } FILTER EXISTS { ?x ex:r ex:b } }",
+            &o
+        ))
+        .is_empty()
+    );
+    assert!(
+        answers(&run(
+            &s,
+            "SELECT ?x { VALUES ?x { ex:a } LATERAL { ?x ex:r ex:b } }",
+            &o
+        ))
+        .is_empty()
+    );
+}
+
+/// Item 985 (r2): the individuals answer an individual atom of a variable that the query
+/// neither projects nor reads, each with its row, and the unnamed individual only when
+/// the stored facts name none.
+#[test]
+fn an_unprojected_individual_variable_keeps_a_row_per_named_individual() {
+    let onto = "ex:C a owl:Class . ex:D a owl:Class . owl:Thing rdfs:subClassOf ex:C .";
+    let s = store(&format!("{onto} ex:a a ex:D . ex:b a ex:D ."));
+    let o = ql(None);
+    let r = run(&s, "SELECT (1 AS ?n) { ?x a ex:C }", &o);
+    assert_eq!(count(&r), 2, "{:?}", r.rows().unwrap());
+    assert_eq!(count(&run(&s, "SELECT ?x { ?x a ex:C }", &o)), 2);
+    assert!(run(&s, "ASK { ?x a ex:C }", &o).boolean);
+    // with no individual in the stored facts, the domain still holds one
+    let empty = store(onto);
+    assert!(run(&empty, "ASK { ?x a ex:C }", &o).boolean);
+    assert_eq!(count(&run(&empty, "SELECT (1 AS ?n) { ?x a ex:C }", &o)), 1);
+    assert_eq!(count(&run(&empty, "SELECT ?x { ?x a ex:C }", &o)), 0);
+}
+
+/// Item 985 (r2): the object of an object property is an individual, so an unnamed value
+/// that an existential promises answers an individual atom of it. The value of a data
+/// property may be a literal, which is no individual.
+#[test]
+fn an_unnamed_object_witness_satisfies_an_individual_atom() {
+    let s = store(
+        "ex:A a owl:Class . ex:C a owl:Class . ex:p a owl:ObjectProperty .
+         ex:d a owl:DatatypeProperty .
+         ex:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p ;
+             owl:someValuesFrom owl:Thing ] .
+         owl:Thing rdfs:subClassOf ex:C .
+         ex:a a ex:A . ex:z ex:d \"lit\" .",
+    );
+    let o = ql(None);
+    assert!(run(&s, "ASK { ex:a ex:p ?y . ?y a ex:C }", &o).boolean);
+    assert!(!run(&s, "ASK { ex:z ex:d ?y . ?y a ex:C }", &o).boolean);
+}
+
+/// Item 985 (r2): a configured named input graph is read whatever the query's dataset
+/// names, as derivation reads its premises, and not when the caller's graph policy denies
+/// it. A user's own `GRAPH` name of the reserved prefix reads nothing.
+#[test]
+fn a_named_input_graph_is_read_outside_the_query_dataset_but_not_past_the_policy() {
+    use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        format!(
+            "{HEAD}
+             ex:B a owl:Class . ex:C a owl:Class . ex:B rdfs:subClassOf ex:C .
+             GRAPH <{EX}g> {{ ex:a a ex:B . }}"
+        )
+        .into_bytes(),
+        RdfFormat::TriG,
+        None,
+    )])
+    .unwrap();
+    let inputs = Inputs {
+        data_graphs: vec![
+            sparkles_reasoner::GraphRef::Default,
+            sparkles_reasoner::GraphRef::Named(format!("{EX}g")),
+        ],
+        ..Inputs::default()
+    };
+    let o = reasoner_options(Profile::OwlQl, inputs);
+    let q = "SELECT ?x FROM <urn:x-arq:DefaultGraph> WHERE { ?x a ex:C }";
+    assert_eq!(answers(&run(&s, q, &o)), vec![iri("a")]);
+    assert_eq!(
+        answers(&run(&s, "SELECT ?x { ?x a ex:C }", &o)),
+        vec![iri("a")]
+    );
+    // the query's own GRAPH pattern still follows its dataset
+    assert!(
+        answers(&run(
+            &s,
+            &format!("SELECT ?x FROM <urn:x-arq:DefaultGraph> {{ GRAPH <{EX}g> {{ ?x a ex:B }} }}"),
+            &o
+        ))
+        .is_empty()
+    );
+    // a graph policy that denies the input graph keeps it out
+    let mut denied = o.clone();
+    denied.graphs = Some(Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(["default"], &[])),
+        Graphs::none(),
+    )));
+    assert!(answers(&run(&s, q, &denied)).is_empty());
+    assert!(answers(&run(&s, "SELECT ?x { ?x a ex:C }", &denied)).is_empty());
+    // the reserved graph name is an ordinary one without a rewriting, which lists none,
+    // and the rewriting refuses a query that names it
+    let plain = QueryOptions {
+        prefixes: vec![("ex".into(), EX.into())],
+        ..Default::default()
+    };
+    let reserved =
+        format!("SELECT ?x {{ GRAPH <urn:x-sparkles:reasoning-input:{EX}g> {{ ?x ?p ?o }} }}");
+    assert!(answers(&run(&s, &reserved, &plain)).is_empty());
+    let Err(e) = query(s.snapshot(), &reserved, &o) else {
+        panic!("a query naming a reserved graph is refused");
+    };
+    assert!(e.to_string().contains("reserves"), "{e}");
+}
+
+/// Item 985 (r2): a triple whose mapping a declaration of a conflicting kind blocked is
+/// not read as the inclusion it would state: a data property has no inverse.
+#[test]
+fn a_conflicting_declaration_is_not_recovered() {
+    let s = store(
+        "ex:p a owl:DatatypeProperty . ex:p owl:inverseOf ex:q .
+         ex:a ex:p \"text\" .",
+    );
+    let o = ql(None);
+    assert!(answers(&run(&s, "SELECT ?s { ?s ex:q ex:a }", &o)).is_empty());
+    assert!(answers(&run(&s, "SELECT ?s ?o { ?s ex:q ?o }", &o)).is_empty());
+}
+
+/// Item 985 (r2): a data existential reads the value of a literal, so an integral
+/// `xsd:decimal` is a value of an integer datatype and a fractional one is not.
+#[test]
+fn a_datatype_existential_reads_decimal_values_of_integer_datatypes() {
+    let s = store(&format!(
+        "{XSD_PREFIX}
+         ex:age a owl:DatatypeProperty . ex:Aged a owl:Class .
+         [ a owl:Restriction ; owl:onProperty ex:age ;
+           owl:someValuesFrom xsd:nonNegativeInteger ] rdfs:subClassOf ex:Aged .
+         ex:a ex:age \"5.0\"^^xsd:decimal . ex:b ex:age \"5.5\"^^xsd:decimal .
+         ex:c ex:age \"-2.0\"^^xsd:decimal . ex:d ex:age \"7\"^^xsd:byte ."
+    ));
+    let o = ql(None);
+    let want = ["a", "d"].map(iri).to_vec();
+    assert_eq!(answers(&run(&s, "SELECT ?x { ?x a ex:Aged }", &o)), want);
+    // the fallback program reads the same values
+    assert_eq!(
+        answers(&run(
+            &s,
+            "SELECT ?x { ?x a ?class FILTER(?class = ex:Aged) }",
+            &o
+        )),
+        want
+    );
+}
+
+/// Item 985 (r2): a data existential with a datatype implies one with a wider datatype,
+/// so `Adult ⊑ ∃age.nonNegativeInteger` and `∃age.integer ⊑ Aged` make an adult aged
+/// without a stored age.
+#[test]
+fn datatype_existentials_compose_across_wider_datatypes() {
+    let s = store(&format!(
+        "{XSD_PREFIX}
+         ex:age a owl:DatatypeProperty . ex:Aged a owl:Class . ex:Adult a owl:Class .
+         ex:Adult rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:age ;
+             owl:someValuesFrom xsd:nonNegativeInteger ] .
+         [ a owl:Restriction ; owl:onProperty ex:age ;
+           owl:someValuesFrom xsd:integer ] rdfs:subClassOf ex:Aged .
+         ex:ann a ex:Adult . ex:bob ex:age \"-4\"^^xsd:integer ."
+    ));
+    let o = ql(None);
+    assert_eq!(
+        answers(&run(&s, "SELECT ?x { ?x a ex:Aged }", &o)),
+        ["ann", "bob"].map(iri).to_vec()
+    );
+    // a narrower datatype does not imply a wider one's subclass the other way
+    let s = store(&format!(
+        "{XSD_PREFIX}
+         ex:age a owl:DatatypeProperty . ex:Aged a owl:Class . ex:Adult a owl:Class .
+         ex:Adult rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:age ;
+             owl:someValuesFrom xsd:integer ] .
+         [ a owl:Restriction ; owl:onProperty ex:age ;
+           owl:someValuesFrom xsd:nonNegativeInteger ] rdfs:subClassOf ex:Aged .
+         ex:ann a ex:Adult ."
+    ));
+    assert!(answers(&run(&s, "SELECT ?x { ?x a ex:Aged }", &o)).is_empty());
+}
+
+/// Item 985 (r2): the rewriting and the fallback program read a data existential's
+/// datatype alike: a language-tagged string is an `rdf:PlainLiteral`.
+#[test]
+fn the_rewriting_and_the_fallback_agree_on_datatypes() {
+    let s = store(&format!(
+        "{XSD_PREFIX}
+         ex:label a owl:DatatypeProperty . ex:C a owl:Class . ex:S a owl:Class .
+         [ a owl:Restriction ; owl:onProperty ex:label ;
+           owl:someValuesFrom rdf:PlainLiteral ] rdfs:subClassOf ex:C .
+         [ a owl:Restriction ; owl:onProperty ex:label ;
+           owl:someValuesFrom xsd:string ] rdfs:subClassOf ex:S .
+         ex:a ex:label \"bonjour\"@fr . ex:b ex:label \"plain\" . ex:c ex:label 5 ."
+    ));
+    let o = ql(None);
+    for (class, want) in [("C", vec!["a", "b"]), ("S", vec!["b"])] {
+        let want: Vec<String> = want.into_iter().map(iri).collect();
+        let rewritten = format!("SELECT ?s {{ ?s a ex:{class} }}");
+        let fallback = format!("SELECT ?s {{ ?s a ?class FILTER(?class = ex:{class}) }}");
+        assert_eq!(answers(&run(&s, &rewritten, &o)), want, "{rewritten}");
+        assert_eq!(answers(&run(&s, &fallback, &o)), want, "{fallback}");
+    }
+}
+
+/// Item 985 (r2): the variables a subquery keeps to itself are not those of the row
+/// around it, so a `LATERAL` subquery that does not project `?c` leaves the outer `?c` to
+/// an unnamed individual.
+#[test]
+fn a_lateral_subquery_does_not_read_its_hidden_variables() {
+    let s = store(&format!(
+        "{A8} ex:advises a owl:ObjectProperty . ex:bob ex:advises ex:cy ."
+    ));
+    let o = ql(None);
+    assert!(
+        run(
+            &s,
+            "ASK { ex:ann ex:teaches ?c LATERAL { SELECT ?z { ?z ex:advises ?c } } }",
+            &o
+        )
+        .boolean
+    );
+    assert!(
+        run(
+            &s,
+            "ASK { ex:ann ex:teaches ?c FILTER EXISTS { SELECT ?z { ?z ex:advises ?c } } }",
+            &o
+        )
+        .boolean
+    );
+    // a subquery that projects ?c reads it
+    assert!(
+        !run(
+            &s,
+            "ASK { ex:ann ex:teaches ?c LATERAL { SELECT ?c { ?z ex:advises ?c } } }",
+            &o
+        )
+        .boolean
+    );
+}
+
+/// Item 985 (r2): an edit of the ontology that a later commit undoes before the next read
+/// leaves the terminology the kept TBox was read from, so the check keeps its commit: the
+/// status records net changes of the terminology between reads.
+#[test]
+fn an_ontology_edit_undone_before_the_next_read_keeps_the_check() {
+    use sparkles_core::sparql::reasoning::SessionRequest;
+    let s =
+        store("ex:A a owl:Class . ex:B a owl:Class . ex:B rdfs:subClassOf ex:A . ex:b a ex:B .");
+    let r = QueryReasoner::new(Profile::OwlQl, &Extras::default(), Inputs::default()).unwrap();
+    let o = QueryOptions {
+        prefixes: vec![("ex".into(), EX.into())],
+        reasoning: Some(r.provider()),
+        ..Default::default()
+    };
+    let check = || {
+        let req = SessionRequest {
+            snap: s.snapshot(),
+            readable: None,
+            stop: Arc::new(|| Ok(())),
+            max_memory: None,
+            memory_parent: None,
+            no_cache: false,
+        };
+        r.owl_ql_tbox(&req).unwrap().unwrap()
+    };
+    let update = |u: &str| {
+        sparkles_core::sparql::update::update(
+            &s,
+            &format!(
+                "PREFIX ex: <http://ex.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#> {u}"
+            ),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+    };
+    let q = "SELECT ?x { ?x a ex:A }";
+    assert_eq!(sorted(&s, q, &o), vec![iri("b")]);
+    let first = check();
+    update("INSERT DATA { ex:p a owl:TransitiveProperty }");
+    update("DELETE DATA { ex:p a owl:TransitiveProperty }");
+    let t = check();
+    assert_eq!(t.checked_at, first.checked_at);
+    assert_eq!(t.outside_count, 0);
+    assert_eq!(sorted(&s, q, &o), vec![iri("b")]);
+}

@@ -31,6 +31,10 @@ pub(crate) enum BuiltinKind {
     NotBNode,
     IsDType,
     NotDType,
+    /// Sparkles: the literal's value is in the value space of the datatype, as OWL 2 QL's
+    /// data existentials read it ([`crate::qlrewrite::in_value_space`]), which the
+    /// rewritten query's datatype filter tests too
+    InValueSpace,
     IsFunctor,
     NotFunctor,
     NoValue,
@@ -88,6 +92,7 @@ impl BuiltinKind {
             NotBNode => "notBNode",
             IsDType => "isDType",
             NotDType => "notDType",
+            InValueSpace => "inValueSpace",
             IsFunctor => "isFunctor",
             NotFunctor => "notFunctor",
             NoValue => "noValue",
@@ -130,6 +135,7 @@ impl BuiltinKind {
             "notBNode" => NotBNode,
             "isDType" => IsDType,
             "notDType" => NotDType,
+            "inValueSpace" => InValueSpace,
             "isFunctor" => IsFunctor,
             "notFunctor" => NotFunctor,
             "noValue" => NoValue,
@@ -152,8 +158,8 @@ impl BuiltinKind {
     pub fn accepts_arity(self, n: usize) -> bool {
         match self {
             Equal | NotEqual | LessThan | GreaterThan | Le | Ge | IsDType | NotDType
-            | ListMember | ListContains | ListNotContains | ListLength | AddOne | GeoSfType
-            | GeoGmlType => n == 2,
+            | InValueSpace | ListMember | ListContains | ListNotContains | ListLength | AddOne
+            | GeoSfType | GeoGmlType => n == 2,
             Sum | Difference | Product | Quotient | Min | Max | ListEntry | ListForAll => n == 3,
             IsLiteral | NotLiteral | IsBNode | NotBNode | IsFunctor | NotFunctor | Now => n == 1,
             NoValue => n == 2 || n == 3,
@@ -415,6 +421,15 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
             } else {
                 is_dtype(t, v, dt)
             }
+        }
+        InValueSpace => {
+            let (v, dt) = (a(0), a(1));
+            t.kind(v) == Kind::Literal
+                && matches!(
+                    (t.term(v), t.term(dt)),
+                    (Some(Term::Literal(l)), Some(Term::NamedNode(d)))
+                        if crate::qlrewrite::in_value_space(&l, d.as_str())
+                )
         }
         NotDType => {
             let (v, dt) = (a(0), a(1));

@@ -185,6 +185,21 @@ pub struct Rewritten {
     pub nodes: Vec<PlanInfo>,
     /// warnings for the response, such as axioms the rewriting ignored
     pub warnings: Vec<String>,
+    /// the named input graphs of the reasoning, which the caller may read, that the
+    /// rewritten query reads with `GRAPH` names of [`INPUT_GRAPH_PREFIX`], whatever the
+    /// query's dataset names
+    pub inputs: Vec<oxrdf::NamedNode>,
+}
+
+/// The prefix of the graph name with which a rewritten query reads a named input graph of
+/// the reasoning ([`input_graph_name`]). The planner reads such a graph only when the
+/// rewriting listed it in [`Rewritten::inputs`] and the caller may read it, and then
+/// whatever the query's `FROM NAMED` holds, as derivation reads its premises from it.
+pub const INPUT_GRAPH_PREFIX: &str = "urn:x-sparkles:reasoning-input:";
+
+/// The graph name with which a rewritten query reads the named input graph `iri`.
+pub fn input_graph_name(iri: &str) -> oxrdf::NamedNode {
+    oxrdf::NamedNode::new_unchecked(format!("{INPUT_GRAPH_PREFIX}{iri}"))
 }
 
 /// A [`Rewritten`] query paired with an optional opaque credit guard that keeps
@@ -1988,6 +2003,7 @@ mod tests {
                     derive: Vec::new(),
                     nodes: Vec::new(),
                     warnings: Vec::new(),
+                    inputs: Vec::new(),
                 }))
             }
             fn start(&self, _req: SessionRequest) -> Result<Box<dyn ReasoningSession>> {

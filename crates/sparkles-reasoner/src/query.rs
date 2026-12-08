@@ -383,11 +383,8 @@ impl ReasoningProvider for QueryReasoner {
     /// leaves with the rules of the OWL 2 QL axioms of the input graphs the caller reads
     /// (`qlrewrite::FallbackRules`), so it reads no axiom outside the profile.
     fn start(&self, req: SessionRequest) -> Result<Box<dyn ReasoningSession>> {
-        if self.shared.profile == Profile::OwlQl {
-            let shared = self.ql_fallback(&req)?;
-            return Ok(Box::new(Session::new(shared, req)?));
-        }
-        Ok(Box::new(Session::new(self.shared.clone(), req)?))
+        let (shared, fallback) = self.session_config(&req)?;
+        Ok(Box::new(Session::new_in(shared, req, fallback)?))
     }
 
     fn rewrites(&self) -> bool {
@@ -440,16 +437,30 @@ impl ReasoningProvider for QueryReasoner {
             self.shared.max_union,
             &budget,
             extensions,
+            Some(&req.snap),
             &*req.stop,
         )
     }
 }
 
 impl QueryReasoner {
+    /// The configuration of a session for `req`, a query's or an explanation's: under
+    /// `owl-ql` the program of the OWL 2 QL axioms ([`Self::ql_fallback`]) with the budget
+    /// and the reservation of its rules, which the session keeps, and the reasoner's own
+    /// configuration under the other profiles.
+    fn session_config(&self, req: &SessionRequest) -> Result<(Arc<Shared>, Option<Fallback>)> {
+        if self.shared.profile == Profile::OwlQl {
+            let (shared, fallback) = self.ql_fallback(req)?;
+            return Ok((shared, Some(fallback)));
+        }
+        Ok((self.shared.clone(), None))
+    }
+
     /// The configuration of an `owl-ql` session: the rules of the OWL 2 QL axioms of the
     /// input graphs `req`'s caller reads, with the configured vocabularies, in place of
-    /// the `owl-rl` rules. The digest of the rule text keys its tables.
-    fn ql_fallback(&self, req: &SessionRequest) -> Result<Arc<Shared>> {
+    /// the `owl-rl` rules. The digest of the rule text keys its tables. The copy of the
+    /// rules stays charged, with the session's budget, while the session runs.
+    fn ql_fallback(&self, req: &SessionRequest) -> Result<(Arc<Shared>, Fallback)> {
         let parent = self.shared.resolve_memory_parent(req);
         let budget = crate::budget::Budget::with_parent(
             req.max_memory.map(|m| m.min(usize::MAX as u64) as usize),
@@ -457,7 +468,7 @@ impl QueryReasoner {
         );
         let tbox = crate::qlrewrite::tbox_charged(req, &self.shared.inputs, &budget)?;
         // the rules are made once per TBox, and the session's copy lives while it runs
-        let _rules_held = crate::budget::Held::try_new(&budget, tbox.fallback_bytes())
+        let rules_held = crate::budget::Held::try_new(&budget, tbox.fallback_bytes())
             .map_err(|e| memory_error(e, "the OWL 2 QL fallback rules"))?;
         let fallback = tbox.fallback_rules();
         let profile = Profile::Rules(fallback.text.clone());
@@ -476,7 +487,8 @@ impl QueryReasoner {
         shared.sources = sources;
         shared.program = None;
         shared.direct_program = false;
-        Ok(Arc::new(shared))
+        drop(tbox);
+        Ok((Arc::new(shared), Fallback { rules_held, budget }))
     }
 
     /// A session for an explanation (spec F18 §3.1). Linear recursion is not rewritten,
@@ -494,9 +506,12 @@ impl QueryReasoner {
         Ok(s)
     }
 
+    /// Under `owl-ql` the explanation's program is the query's, of the OWL 2 QL axioms
+    /// alone, so it proves no fact that a query omits (spec F18 §3.1).
     pub(crate) fn explain_session(&self, mut req: SessionRequest, cached: bool) -> Result<Session> {
+        let (shared, fallback) = self.session_config(&req)?;
         req.no_cache = true;
-        let mut s = Session::new(self.shared.clone(), req)?;
+        let mut s = Session::new_in(shared, req, fallback)?;
         s.rewrite_linear = false;
         s.closures = Some(false);
         s.view = None;
@@ -879,20 +894,48 @@ pub(crate) struct Session {
     killed: usize,
     /// what the closure operators of the session's runs did
     closure_stats: crate::closure::Stats,
+    /// the reservation of the `owl-ql` fallback program's rules, which the session's
+    /// configuration holds, charged to `budget` while the session runs
+    _fallback_held: Option<Held>,
     /// Declared last so every session payload (`graph`, `terms`, `compiled`, `warnings`,
     /// `_graphs_held`, `demands`, `reports`, `seeds`, `magic`) drops before parent credit returns.
     budget: Arc<Budget>,
 }
 
+/// The budget of an `owl-ql` session and the reservation of its fallback program's rules,
+/// made before the session so its rules are charged to the session's budget.
+pub(crate) struct Fallback {
+    rules_held: Held,
+    budget: Arc<Budget>,
+}
+
 impl Session {
+    /// A session of `shared`'s configuration in a budget of its own, for tests.
+    #[cfg(test)]
     fn new(shared: Arc<Shared>, req: SessionRequest) -> Result<Session> {
+        Session::new_in(shared, req, None)
+    }
+
+    /// A session of `shared`'s configuration, in the budget of `fallback` when the
+    /// configuration's rules were charged to it ([`QueryReasoner::session_config`]).
+    fn new_in(
+        shared: Arc<Shared>,
+        req: SessionRequest,
+        fallback: Option<Fallback>,
+    ) -> Result<Session> {
         let t0 = std::time::Instant::now();
-        let parent = shared.resolve_memory_parent(&req);
-        let snap = req.snap;
-        let budget = Budget::with_parent(
-            req.max_memory.map(|m| m.min(usize::MAX as u64) as usize),
-            parent,
-        );
+        let snap = req.snap.clone();
+        let (budget, fallback_held) = match fallback {
+            Some(f) => (f.budget, Some(f.rules_held)),
+            None => {
+                let parent = shared.resolve_memory_parent(&req);
+                let budget = Budget::with_parent(
+                    req.max_memory.map(|m| m.min(usize::MAX as u64) as usize),
+                    parent,
+                );
+                (budget, None)
+            }
+        };
         let terms = Terms::new_in_controlled(snap.clone(), &budget, session_check(&req.stop))
             .map_err(|e| session_compile_error(e, "the rules"))?;
         let mut warnings = WorkingWarnings::try_clone_from(&shared.warnings, &budget)
@@ -1019,6 +1062,7 @@ impl Session {
             magic: None,
             killed: 0,
             closure_stats: Default::default(),
+            _fallback_held: fallback_held,
         })
     }
 
@@ -3726,5 +3770,106 @@ mod shared_overlay_tests {
             "session.report() must reflect facts added after d0 was derived"
         );
         assert_eq!(actual.demands[0].derived, 4);
+    }
+}
+
+#[cfg(test)]
+mod owl_ql_session_tests {
+    use super::*;
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+
+    fn store(ttl: &str) -> Store {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                format!(
+                    "@prefix ex: <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+                     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . {ttl}"
+                )
+                .into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        store
+    }
+
+    fn req(store: &Store) -> SessionRequest {
+        SessionRequest {
+            snap: store.snapshot(),
+            readable: None,
+            stop: Arc::new(|| Ok(())),
+            max_memory: None,
+            memory_parent: None,
+            no_cache: true,
+        }
+    }
+
+    fn iri(local: &str) -> Term {
+        Term::NamedNode(oxrdf::NamedNode::new_unchecked(format!(
+            "http://ex.org/{local}"
+        )))
+    }
+
+    fn holds(session: &Session, t: [&Term; 3]) -> bool {
+        let id = |t: &Term| session.terms.id_for(t).unwrap();
+        session
+            .graph()
+            .is_some_and(|g| g.contains(&[id(t[0]), id(t[1]), id(t[2])]))
+    }
+
+    const TRANSITIVE: &str = "ex:p a owl:ObjectProperty , owl:TransitiveProperty . \
+                              ex:a ex:p ex:b . ex:b ex:p ex:c .";
+
+    /// Item 985 (r2): an explanation under `owl-ql` derives with the program of the OWL 2
+    /// QL axioms, as the query does, so it proves no fact of an axiom outside the profile.
+    #[test]
+    fn an_owl_ql_explanation_uses_the_query_program() {
+        let s = store(TRANSITIVE);
+        let demand = crate::explain::demand_of(&[iri("a"), iri("p"), iri("c")]);
+        let triple = [&iri("a"), &iri("p"), &iri("c")];
+        for (profile, derived) in [(Profile::OwlQl, false), (Profile::OwlRl, true)] {
+            let reasoner =
+                QueryReasoner::new(profile.clone(), &Extras::default(), Inputs::default()).unwrap();
+            for cached in [false, true] {
+                let mut session = reasoner.explain_session(req(&s), cached).unwrap();
+                session.derive_all(std::slice::from_ref(&demand)).unwrap();
+                assert_eq!(
+                    holds(&session, triple),
+                    derived,
+                    "{profile:?} cached={cached}"
+                );
+            }
+        }
+    }
+
+    /// Item 985 (r2): the copy of the fallback program's rules stays charged to the
+    /// session's own budget while the session runs.
+    #[test]
+    fn an_owl_ql_session_keeps_its_rules_charged() {
+        let s = store(&format!(
+            "{TRANSITIVE} ex:A a owl:Class . ex:B a owl:Class . ex:B rdfs:subClassOf ex:A . \
+             ex:q a owl:ObjectProperty ; rdfs:domain ex:A ."
+        ));
+        let reasoner =
+            QueryReasoner::new(Profile::OwlQl, &Extras::default(), Inputs::default()).unwrap();
+        let (shared, fallback) = reasoner.session_config(&req(&s)).unwrap();
+        let fallback = fallback.expect("an owl-ql session charges its rules");
+        let rules = fallback.rules_held.bytes();
+        assert!(rules > 0);
+        let budget = fallback.budget.clone();
+        let session = Session::new_in(shared, req(&s), Some(fallback)).unwrap();
+        assert!(Arc::ptr_eq(&session.budget, &budget));
+        assert_eq!(
+            session._fallback_held.as_ref().map(Held::bytes),
+            Some(rules)
+        );
+        assert!(budget.used() >= rules, "{} < {rules}", budget.used());
+        drop(session);
+        assert!(budget.used() < rules, "{}", budget.used());
+        // a session of another profile charges no fallback
+        let rl = QueryReasoner::new(Profile::OwlRl, &Extras::default(), Inputs::default()).unwrap();
+        assert!(rl.session_config(&req(&s)).unwrap().1.is_none());
     }
 }

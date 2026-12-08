@@ -28,12 +28,16 @@
 //! two terms are unified, make, and the datatype atom `∃v. P(t, v) ∧ D(v)`, which a data
 //! existential on the left makes. A distinguished variable that a unification binds to a
 //! constant or to another distinguished variable is bound again in the branch, with
-//! `BIND`, so that every branch gives the same variables.
+//! `LET`, so that every branch gives the same variables. `LET` tests a value the
+//! variable already has, from the row of an enclosing `EXISTS` or `LATERAL`, where `BIND`
+//! would not.
 //!
 //! **The result.** A rewritten pattern is `DISTINCT` over the projection of its variables
 //! of the union of its branches, each read in the query's default graph and the named
 //! input graphs. A branch that leaves a variable to an unnamed individual adds a row only
-//! where one anti-join finds no branch that names more of them with the same values. A
+//! where one anti-join finds no branch that names more of them with the same values, or,
+//! when the statistics give it far fewer rows than those branches, where `NOT EXISTS`
+//! finds none for the row. A
 //! pattern that no inclusion changes is left as it is. A pattern that the procedure cannot
 //! express, such as one with a variable predicate or class, a predicate or class of the
 //! RDF, RDFS or OWL vocabularies, or an RDF-star term, is left for a demand program whose
@@ -83,6 +87,33 @@ thread_local! {
     /// `PerfectRef` on the exact same store and queries.
     static DISABLE_FACTORING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Fixes the check of the rows left to unnamed individuals, `Some(true)` the per-row
+    /// `NOT EXISTS` and `Some(false)` the anti-join, for the tests and the measurement
+    /// that compare them. `None` leaves the choice to the statistics.
+    static WITNESS_CHECK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn fixed_witness_check() -> Option<bool> {
+    #[cfg(test)]
+    {
+        WITNESS_CHECK.get()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+/// A group left to unnamed individuals checks its rows one by one with `NOT EXISTS` when
+/// the statistics give it fewer rows than this fraction of its wider groups' rows, and
+/// with one anti-join otherwise. On 200,000 stored subjects and a union of three wider
+/// branches, 16 such rows took 5.4 ms per row against 11.0 ms with the anti-join, and
+/// 200,000 took 73.3 ms against 12.0 ms, so a probe costs about ten times a row of the
+/// anti-join's key set.
+const PER_ROW_FRACTION: f64 = 0.1;
 
 fn factoring_enabled() -> bool {
     #[cfg(test)]
@@ -152,6 +183,12 @@ pub struct Tbox {
     roles: FxHashMap<u32, Vec<Role>>,
     /// the reflexive properties
     reflexive: FxHashSet<u32>,
+    /// the properties known to be object properties, whose values are individuals: those
+    /// an object property axiom names, and those declared or typed as object properties
+    objects: FxHashSet<u32>,
+    /// for a data property `p` and a datatype `d`, the datatypes `d'` within `d` whose
+    /// existential `∃p.d'` some basic concept implies: `∃p.d' ⊑ ∃p.d`
+    narrower: FxHashMap<(u32, u32), Vec<u32>>,
     /// whether an inclusion has `owl:Thing` or a datatype existential on its left, or a
     /// property is reflexive: the rewriting then makes atoms that the factored rewriting
     /// does not hold
@@ -176,9 +213,11 @@ pub struct Tbox {
     /// the terminology triples that map to no OWL axiom and state no inclusion the
     /// rewriting reads, such as a triple of a restriction without its property
     pub unmapped: usize,
-    /// the terminology triples about undeclared properties or classes that map to no OWL
-    /// axiom but state an inclusion between named classes or properties, which the
-    /// rewriting reads
+    /// the terminology triples that the OWL reader left unmapped because a property or
+    /// class they name is undeclared, and that the rewriting reads after the parse as the
+    /// inclusion they state. A triple whose undeclared terms the lenient reader typed
+    /// itself maps to an axiom and is not counted, and neither is one whose terms are
+    /// declared with conflicting kinds, which the rewriting does not read.
     pub untyped: usize,
 }
 
@@ -248,8 +287,9 @@ impl Tbox {
         }
     }
 
+    /// The role of an object property expression, whose property is an object property.
     fn role(&mut self, r: &Ope) -> Role {
-        match r {
+        let role = match r {
             Ope::Property(p) => Role {
                 p: self.sym(p.as_str()),
                 inv: false,
@@ -258,7 +298,9 @@ impl Tbox {
                 p: self.sym(p.as_str()),
                 inv: true,
             },
-        }
+        };
+        self.objects.insert(role.p);
+        role
     }
 
     /// The basic concept of a subclass expression, if OWL 2 QL allows it there and the
@@ -515,95 +557,161 @@ impl Tbox {
                 _ => None,
             })
             .collect();
-        for (i, &ix) in ontology.unmapped.iter().enumerate() {
+        let candidates: Vec<Untyped<'_>> = ontology
+            .unmapped
+            .iter()
+            .filter_map(|&ix| ontology.triples.get(ix))
+            .filter_map(|x| Untyped::of(x, &datatypes))
+            .collect();
+        // the kinds the recovered triples give their terms, with those the reader knows:
+        // a triple is read only when no term of it has kinds that conflict
+        let mut kinds = UntypedKinds::new(&ontology.typing);
+        for c in &candidates {
+            c.imply(&mut kinds);
+        }
+        for (i, c) in candidates.iter().enumerate() {
             if i % 256 == 255 {
                 stop()?;
             }
-            if let Some(x) = ontology.triples.get(ix)
-                && t.add_untyped(x, &datatypes)
-            {
+            if c.consistent(&kinds) {
+                for p in c.object_properties().into_iter().flatten() {
+                    let p = t.sym(p);
+                    t.objects.insert(p);
+                }
+                t.add_untyped(c);
                 t.unmapped -= 1;
                 t.untyped += 1;
             }
         }
         stop()?;
+        // the object properties the declarations and the lenient reader's typing name,
+        // among the properties of the inclusions
+        for (iri, k) in ontology
+            .typing
+            .declared
+            .iter()
+            .chain(&ontology.typing.inferred)
+        {
+            if k.has(sparkles_owl::EntityKind::ObjectProperty)
+                && !ontology
+                    .typing
+                    .kinds(iri)
+                    .has(sparkles_owl::EntityKind::DataProperty)
+                && let Some(p) = t.lookup(iri)
+            {
+                t.objects.insert(p);
+            }
+        }
+        t.close_datatypes();
+        stop()?;
         Ok(t)
     }
 
-    /// The inclusion of a terminology triple that maps to no OWL axiom because its
-    /// property is not declared, read as OWL 2 QL reads the axiom it would be with a
+    /// `∃p.d' ⊑ ∃p.d` for each datatype `d'` within a datatype `d` of a data existential
+    /// on the left of an inclusion, where some basic concept implies `∃p.d'`
+    /// ([`Tbox::narrower`]).
+    fn close_datatypes(&mut self) {
+        let mut left: Vec<u32> = self
+            .concepts
+            .values()
+            .flatten()
+            .filter_map(|b| match *b {
+                Basic::DataExists(_, d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        left.sort_unstable();
+        left.dedup();
+        let implied: Vec<(u32, u32)> = self
+            .concepts
+            .iter()
+            .filter(|(_, subs)| !subs.is_empty())
+            .filter_map(|(k, _)| match *k {
+                Basic::DataExists(p, d) => Some((p, d)),
+                _ => None,
+            })
+            .collect();
+        for (p, narrow) in implied {
+            let Some(sub) = self.names[narrow as usize].clone() else {
+                continue;
+            };
+            for &d in &left {
+                if d == narrow {
+                    continue;
+                }
+                if let Some(sup) = self.names[d as usize].as_deref()
+                    && datatype_within(&sub, sup)
+                {
+                    let v = self.narrower.entry((p, d)).or_default();
+                    if !v.contains(&narrow) {
+                        v.push(narrow);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The inclusion of a terminology triple that maps to no OWL axiom because a term of
+    /// it is not declared, read as OWL 2 QL reads the axiom it would be with a
     /// declaration. A range that is a datatype makes the property a data property, whose
-    /// range changes no answer. Returns whether the triple stated such an inclusion.
-    fn add_untyped(&mut self, x: &oxrdf::Triple, datatypes: &FxHashSet<&str>) -> bool {
-        let oxrdf::NamedOrBlankNode::NamedNode(s) = &x.subject else {
-            return false;
-        };
-        let s = s.as_str();
-        let p = x.predicate.as_str();
-        let o = match &x.object {
-            Term::NamedNode(o) => o.as_str(),
-            _ => return false,
-        };
-        let named = |iri: &str| !reserved(iri);
-        let class = |iri: &str| named(iri) || iri == OWL_THING;
+    /// range changes no answer.
+    fn add_untyped(&mut self, c: &Untyped<'_>) {
         let role = |t: &mut Tbox, iri: &str| Role {
             p: t.sym(iri),
             inv: false,
         };
-        match p {
-            RDFS_SUB_PROPERTY_OF if named(s) && named(o) => {
+        match *c {
+            Untyped::SubProperty(s, o) => {
                 let (a, b) = (role(self, s), role(self, o));
                 self.add_role(a, b);
             }
-            OWL_EQUIVALENT_PROPERTY if named(s) && named(o) => {
+            Untyped::EquivalentProperty(s, o) => {
                 let (a, b) = (role(self, s), role(self, o));
                 self.add_role(a, b);
                 self.add_role(b, a);
             }
-            OWL_INVERSE_OF if named(s) && named(o) => {
+            Untyped::Inverse(s, o) => {
                 let (a, b) = (role(self, s), role(self, o));
                 self.add_role(a, b.inverse());
                 self.add_role(b, a.inverse());
             }
-            RDFS_DOMAIN if named(s) && class(o) => {
+            Untyped::Domain(s, o) => {
                 let r = role(self, s);
                 if o != OWL_THING {
                     let c = self.sym(o);
                     self.add_concept(Basic::Exists(r), Basic::Class(c));
                 }
             }
-            RDFS_RANGE if named(s) && (datatypes.contains(o) || is_datatype(o)) => {}
-            RDFS_RANGE if named(s) && class(o) => {
+            Untyped::DataRange(_) => {}
+            Untyped::Range(s, o) => {
                 let r = role(self, s);
                 if o != OWL_THING {
                     let c = self.sym(o);
                     self.add_concept(Basic::Exists(r.inverse()), Basic::Class(c));
                 }
             }
-            RDFS_SUB_CLASS_OF if named(s) && class(o) => {
+            Untyped::SubClass(s, o) => {
                 let c = self.sym(s);
                 if o != OWL_THING {
                     let d = self.sym(o);
                     self.add_concept(Basic::Class(c), Basic::Class(d));
                 }
             }
-            OWL_EQUIVALENT_CLASS if named(s) && named(o) => {
+            Untyped::EquivalentClass(s, o) => {
                 let (c, d) = (self.sym(s), self.sym(o));
                 self.add_concept(Basic::Class(c), Basic::Class(d));
                 self.add_concept(Basic::Class(d), Basic::Class(c));
             }
-            RDF_TYPE if named(s) && o == OWL_SYMMETRIC_PROPERTY => {
+            Untyped::Symmetric(s) => {
                 let r = role(self, s);
                 self.add_role(r, r.inverse());
             }
-            RDF_TYPE if named(s) && o == OWL_REFLEXIVE_PROPERTY => {
+            Untyped::Reflexive(s) => {
                 let r = role(self, s);
                 self.reflexive.insert(r.p);
                 self.extended = true;
             }
-            _ => return false,
         }
-        true
     }
 
     /// The TBox of the terminology in `graphs` of `snap`: the triples of the structural
@@ -694,6 +802,12 @@ impl Tbox {
         names
             + lists
             + self.reflexive.len() * 16
+            + self.objects.len() * 16
+            + self
+                .narrower
+                .values()
+                .map(|v| v.len() * 4 + 48)
+                .sum::<usize>()
             + self
                 .outside
                 .iter()
@@ -734,12 +848,150 @@ impl Tbox {
     }
 }
 
+/// A terminology triple that the OWL reader left unmapped and that states a DL-Lite
+/// inclusion between named classes or properties, as [`Tbox::add_untyped`] reads it.
+#[derive(Clone, Copy, Debug)]
+enum Untyped<'a> {
+    SubProperty(&'a str, &'a str),
+    EquivalentProperty(&'a str, &'a str),
+    Inverse(&'a str, &'a str),
+    Domain(&'a str, &'a str),
+    /// a range that is a datatype, which makes the property a data property
+    DataRange(&'a str),
+    Range(&'a str, &'a str),
+    SubClass(&'a str, &'a str),
+    EquivalentClass(&'a str, &'a str),
+    Symmetric(&'a str),
+    Reflexive(&'a str),
+}
+
+/// The kinds of a term that [`UntypedKinds`] tracks, as bits.
+const K_OBJECT: u8 = 1;
+const K_DATA: u8 = 2;
+const K_ANNOTATION: u8 = 4;
+const K_DATATYPE: u8 = 8;
+
+/// The kinds of the terms of the unmapped triples: those the reader's declarations and
+/// lenient typing give, and those the triples themselves imply, such as an object
+/// property for each side of `owl:inverseOf`.
+struct UntypedKinds<'a> {
+    typing: &'a sparkles_owl::read::Typing,
+    implied: FxHashMap<&'a str, u8>,
+}
+
+impl<'a> UntypedKinds<'a> {
+    fn new(typing: &'a sparkles_owl::read::Typing) -> Self {
+        UntypedKinds {
+            typing,
+            implied: FxHashMap::default(),
+        }
+    }
+
+    fn get(&self, iri: &str) -> u8 {
+        use sparkles_owl::EntityKind as E;
+        let k = self.typing.kinds(iri);
+        let mut out = self.implied.get(iri).copied().unwrap_or(0);
+        for (kind, bit) in [
+            (E::ObjectProperty, K_OBJECT),
+            (E::DataProperty, K_DATA),
+            (E::AnnotationProperty, K_ANNOTATION),
+            (E::Datatype, K_DATATYPE),
+        ] {
+            if k.has(kind) {
+                out |= bit;
+            }
+        }
+        out
+    }
+
+    fn imply(&mut self, iri: &'a str, bit: u8) {
+        *self.implied.entry(iri).or_default() |= bit;
+    }
+
+    /// Whether terms of the kinds `k` can be one property of the inclusions: no
+    /// annotation property or datatype, and not both an object and a data property.
+    fn property(k: u8) -> bool {
+        k & (K_ANNOTATION | K_DATATYPE) == 0 && k & (K_OBJECT | K_DATA) != (K_OBJECT | K_DATA)
+    }
+}
+
+impl<'a> Untyped<'a> {
+    fn of(x: &'a oxrdf::Triple, datatypes: &FxHashSet<&str>) -> Option<Untyped<'a>> {
+        use Untyped as U;
+        let oxrdf::NamedOrBlankNode::NamedNode(s) = &x.subject else {
+            return None;
+        };
+        let Term::NamedNode(o) = &x.object else {
+            return None;
+        };
+        let (s, o) = (s.as_str(), o.as_str());
+        let named = |iri: &str| !reserved(iri);
+        let class = |iri: &str| named(iri) || iri == OWL_THING;
+        let datatype = |iri: &str| datatypes.contains(iri) || is_datatype(iri);
+        Some(match x.predicate.as_str() {
+            RDFS_SUB_PROPERTY_OF if named(s) && named(o) => U::SubProperty(s, o),
+            OWL_EQUIVALENT_PROPERTY if named(s) && named(o) => U::EquivalentProperty(s, o),
+            OWL_INVERSE_OF if named(s) && named(o) => U::Inverse(s, o),
+            RDFS_DOMAIN if named(s) && class(o) => U::Domain(s, o),
+            RDFS_RANGE if named(s) && datatype(o) => U::DataRange(s),
+            RDFS_RANGE if named(s) && class(o) => U::Range(s, o),
+            RDFS_SUB_CLASS_OF if named(s) && class(o) => U::SubClass(s, o),
+            OWL_EQUIVALENT_CLASS if named(s) && named(o) => U::EquivalentClass(s, o),
+            RDF_TYPE if named(s) && o == OWL_SYMMETRIC_PROPERTY => U::Symmetric(s),
+            RDF_TYPE if named(s) && o == OWL_REFLEXIVE_PROPERTY => U::Reflexive(s),
+            _ => return None,
+        })
+    }
+
+    /// The properties the triple makes object properties.
+    fn object_properties(&self) -> [Option<&'a str>; 2] {
+        match *self {
+            Untyped::Inverse(s, o) => [Some(s), Some(o)],
+            Untyped::Range(s, _) | Untyped::Symmetric(s) | Untyped::Reflexive(s) => [Some(s), None],
+            _ => [None, None],
+        }
+    }
+
+    /// Record the kinds the triple gives its terms.
+    fn imply(&self, kinds: &mut UntypedKinds<'a>) {
+        for p in self.object_properties().into_iter().flatten() {
+            kinds.imply(p, K_OBJECT);
+        }
+        if let Untyped::DataRange(s) = *self {
+            kinds.imply(s, K_DATA);
+        }
+    }
+
+    /// Whether the kinds of the triple's terms, declared, typed by the reader or implied
+    /// by the unmapped triples, agree with the inclusion it states: a triple whose
+    /// mapping a declaration of a conflicting kind blocked is not read.
+    fn consistent(&self, kinds: &UntypedKinds<'_>) -> bool {
+        use UntypedKinds as K;
+        let not_datatype = |iri: &str| kinds.get(iri) & K_DATATYPE == 0;
+        match *self {
+            Untyped::SubProperty(s, o) | Untyped::EquivalentProperty(s, o) => {
+                K::property(kinds.get(s) | kinds.get(o))
+            }
+            Untyped::Inverse(s, o) => K::property(kinds.get(s) | kinds.get(o) | K_OBJECT),
+            Untyped::Domain(s, o) => K::property(kinds.get(s)) && not_datatype(o),
+            Untyped::DataRange(s) => K::property(kinds.get(s) | K_DATA),
+            Untyped::Range(s, o) => K::property(kinds.get(s) | K_OBJECT) && not_datatype(o),
+            Untyped::SubClass(s, o) | Untyped::EquivalentClass(s, o) => {
+                not_datatype(s) && not_datatype(o)
+            }
+            Untyped::Symmetric(s) | Untyped::Reflexive(s) => K::property(kinds.get(s) | K_OBJECT),
+        }
+    }
+}
+
 /// The `owl-rl`-style rules of a TBox's inclusions, which derive a pattern that the
 /// rewriting leaves (decision 4 of F17's OWL 2 QL rewriting). Each inclusion `B ⊑ A` with a
 /// class `A` and each `R ⊑ P` between properties is a rule, so the program reads the OWL 2
 /// QL axioms and no axiom outside the profile. An inclusion whose right side is an
 /// existential has no rule, since a rule cannot name the unnamed individual, and neither
-/// has one with `owl:Thing` on the left or a reflexive property.
+/// has one with `owl:Thing` on the left or a reflexive property. A data existential on
+/// the left reads its values with the `inValueSpace` builtin, which tests the value space
+/// of the datatype as the rewritten query's filter does ([`in_value_space`]).
 #[derive(Debug)]
 pub(crate) struct FallbackRules {
     /// the rule text, which the digest of the program's tables names
@@ -765,7 +1017,7 @@ impl FallbackRules {
                     }
                     Basic::DataExists(p, d) => name(p)
                         .zip(name(d))
-                        .map(|(p, d)| format!("(?x <{p}> ?y), isDType(?y, <{d}>)")),
+                        .map(|(p, d)| format!("(?x <{p}> ?y), inValueSpace(?y, <{d}>)")),
                     Basic::Top => None,
                 };
                 if let Some(body) = body {
@@ -835,7 +1087,8 @@ const XSD_INTEGERS: [&str; 13] = [
 /// The datatypes whose literals can hold a value of the datatype `dt`, with the bounds of
 /// an integer datatype's values, for the filter of a data existential: a value of
 /// `xsd:int` is one of `xsd:integer` and of `xsd:decimal`, and `"5"^^xsd:integer` one of
-/// `xsd:nonNegativeInteger`.
+/// `xsd:nonNegativeInteger`. An integer datatype also holds the integral values of
+/// `xsd:decimal` literals ([`integral`]), which no datatype tag names.
 fn datatype_members(dt: &str) -> (Vec<String>, Bounds) {
     let xsd = |l: &str| format!("{XSD}{l}");
     let ints = || XSD_INTEGERS.iter().map(|&l| xsd(l)).collect::<Vec<_>>();
@@ -891,18 +1144,121 @@ fn datatype_members(dt: &str) -> (Vec<String>, Bounds) {
     }
 }
 
-/// `DATATYPE(?v) IN (…)`, with the bounds of an integer datatype, for a data existential
-/// with the datatype `dt`.
+/// Whether `dt` is `xsd:integer` or a datatype derived from it, whose value space holds
+/// the integral values of `xsd:decimal`, such as `"5.0"^^xsd:decimal`.
+fn integral(dt: &str) -> bool {
+    dt.strip_prefix(XSD)
+        .is_some_and(|l| XSD_INTEGERS.contains(&l))
+}
+
+/// The integer of the lexical form of an `xsd:integer` or, with `decimal`, of an
+/// integral `xsd:decimal`, and `None` for another form. A value past `i128` saturates,
+/// which keeps its comparison with the bounds of every integer datatype.
+fn integer_value(lexical: &str, decimal: bool) -> Option<i128> {
+    let (negative, digits) = match lexical.as_bytes().first() {
+        Some(b'-') => (true, &lexical[1..]),
+        Some(b'+') => (false, &lexical[1..]),
+        _ => (false, lexical),
+    };
+    let (whole, fraction) = match digits.split_once('.') {
+        Some((w, f)) if decimal => (w, Some(f)),
+        Some(_) => return None,
+        None => (digits, None),
+    };
+    let all_digits = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
+    if !all_digits(whole)
+        || (whole.is_empty() && fraction.is_none_or(str::is_empty))
+        || fraction.is_some_and(|f| !all_digits(f) || f.bytes().any(|b| b != b'0'))
+    {
+        return None;
+    }
+    let mut n: i128 = 0;
+    for b in whole.bytes() {
+        n = n.saturating_mul(10).saturating_add(i128::from(b - b'0'));
+    }
+    Some(if negative { -n } else { n })
+}
+
+/// Whether the literal `l` holds a value of the datatype `dt` as the OWL 2 QL rewriting
+/// reads a data existential: its datatype is one of the datatypes whose literals can hold
+/// such a value, or it is an integral `xsd:decimal` for an integer datatype, and an
+/// integer datatype's value is within its bounds. The rewritten query's filter
+/// ([`datatype_filter`]) and the fallback program's `inValueSpace` builtin both test this.
+pub(crate) fn in_value_space(l: &oxrdf::Literal, dt: &str) -> bool {
+    if dt == RDFS_LITERAL {
+        return true;
+    }
+    let (members, bounds) = datatype_members(dt);
+    let ldt = l.datatype().as_str();
+    let decimal = ldt == oxrdf::vocab::xsd::DECIMAL.as_str();
+    let member = members.iter().any(|m| m == ldt)
+        || (decimal && integral(dt) && integer_value(l.value(), true).is_some());
+    if !member {
+        return false;
+    }
+    match bounds {
+        None => true,
+        Some((lo, hi)) => integer_value(l.value(), decimal)
+            .is_some_and(|n| lo.is_none_or(|lo| n >= lo) && hi.is_none_or(|hi| n <= hi)),
+    }
+}
+
+/// Whether the value space of the datatype `sub` is within that of `sup`, as
+/// [`in_value_space`] reads them: `xsd:nonNegativeInteger` is within `xsd:integer` and
+/// `xsd:decimal`, and `xsd:string` within `rdf:PlainLiteral`.
+fn datatype_within(sub: &str, sup: &str) -> bool {
+    if sub == sup || sup == RDFS_LITERAL {
+        return true;
+    }
+    let (sub_members, sub_bounds) = datatype_members(sub);
+    let (sup_members, sup_bounds) = datatype_members(sup);
+    if !sub_members.iter().all(|m| sup_members.contains(m)) {
+        return false;
+    }
+    // the integral decimal values of an integer datatype
+    let decimal = oxrdf::vocab::xsd::DECIMAL.as_str();
+    if integral(sub) && !integral(sup) && !sup_members.iter().any(|m| m == decimal) {
+        return false;
+    }
+    match sup_bounds {
+        None => true,
+        Some((lo, hi)) => {
+            let (slo, shi) = sub_bounds.unwrap_or((None, None));
+            lo.is_none_or(|lo| slo.is_some_and(|s| s >= lo))
+                && hi.is_none_or(|hi| shi.is_some_and(|s| s <= hi))
+        }
+    }
+}
+
+/// `DATATYPE(?v) IN (…)`, or for an integer datatype an `xsd:decimal` whose value is
+/// integral, with the bounds of an integer datatype, for a data existential with the
+/// datatype `dt`. It holds of a literal exactly where [`in_value_space`] does.
 fn datatype_filter(v: &Variable, dt: &str) -> Expression {
     let (members, range) = datatype_members(dt);
     let var = || Box::new(Expression::Variable(v.clone()));
+    let datatype = || Box::new(Expression::FunctionCall(Function::Datatype, vec![*var()]));
     let mut e = Expression::In(
-        Box::new(Expression::FunctionCall(Function::Datatype, vec![*var()])),
+        datatype(),
         members
             .into_iter()
             .map(|m| Expression::NamedNode(NamedNode::new_unchecked(m)))
             .collect(),
     );
+    if integral(dt) {
+        e = Expression::Or(
+            Box::new(e),
+            Box::new(Expression::And(
+                Box::new(Expression::SameTerm(
+                    datatype(),
+                    Box::new(Expression::NamedNode(oxrdf::vocab::xsd::DECIMAL.into())),
+                )),
+                Box::new(Expression::Equal(
+                    var(),
+                    Box::new(Expression::FunctionCall(Function::Floor, vec![*var()])),
+                )),
+            )),
+        );
+    }
     let int = |n: i128| {
         Box::new(Expression::Literal(oxrdf::Literal::new_typed_literal(
             n.to_string(),
@@ -945,7 +1301,10 @@ fn reserved_test(v: &Variable) -> Expression {
 
 /// A pattern over the stored facts of the query's default graph and of the named input
 /// graphs `graphs`, as demand derivation reads the input graphs: each triple pattern is
-/// matched in each of them.
+/// matched in each of them. A named input graph is read with its graph name of
+/// [`INPUT_GRAPH_PREFIX`](sparkles_core::sparql::reasoning::INPUT_GRAPH_PREFIX), which
+/// the planner reads whatever the query's `FROM NAMED` holds, and only when the rewriting
+/// lists the graph in `Rewritten::inputs` and the caller may read it.
 fn read_in(patterns: Vec<TriplePattern>, graphs: &[NamedNode]) -> GraphPattern {
     if graphs.is_empty() || patterns.is_empty() {
         return GraphPattern::Bgp { patterns };
@@ -959,7 +1318,9 @@ fn read_in(patterns: Vec<TriplePattern>, graphs: &[NamedNode]) -> GraphPattern {
             graphs
                 .iter()
                 .map(|g| GraphPattern::Graph {
-                    name: NamedNodePattern::NamedNode(g.clone()),
+                    name: NamedNodePattern::NamedNode(
+                        sparkles_core::sparql::reasoning::input_graph_name(g.as_str()),
+                    ),
                     inner: Box::new(one()),
                 })
                 .fold(one(), |l, r| GraphPattern::Union {
@@ -1053,6 +1414,7 @@ const INDIVIDUALS_BYTES: usize = 4096;
 
 /// A TBox kept for queries on a view: its key without the commit, the commit and delta
 /// of the snapshot it was last checked against, and the TBox.
+#[derive(Clone)]
 struct Kept {
     key: String,
     commit: u64,
@@ -1067,7 +1429,32 @@ const KEPT_TBOXES: usize = 8;
 
 /// Drop the kept TBoxes.
 pub fn clear() {
-    TBOXES.lock().clear();
+    let dropped = std::mem::take(&mut *TBOXES.lock());
+    drop(dropped);
+}
+
+/// Keep `e` for its key and drop the oldest entries past [`KEPT_TBOXES`]. An entry of
+/// the key anchored at an earlier commit gives way to `e`, and one anchored at the same
+/// or a later commit, which a concurrent query kept, stays. The entries dropped are
+/// freed after the lock.
+fn keep(e: Kept) {
+    let evicted: Vec<Kept> = {
+        let mut kept = TBOXES.lock();
+        match kept.iter_mut().find(|k| k.key == e.key) {
+            Some(k) => {
+                if e.commit > k.commit {
+                    *k = e;
+                }
+                Vec::new()
+            }
+            None => {
+                kept.push(e);
+                let past = kept.len().saturating_sub(KEPT_TBOXES);
+                kept.drain(..past).collect()
+            }
+        }
+    };
+    drop(evicted);
 }
 
 /// Held by a test that reads the kept TBoxes across several calls, which a test that
@@ -1190,24 +1577,23 @@ pub(crate) fn tbox_charged(
     });
     let mut replaced = false;
     if let Some(k) = &key {
-        let found = {
-            let mut kept = TBOXES.lock();
-            kept.iter()
-                .position(|e| e.key == *k)
-                .map(|i| kept.remove(i))
-        };
+        // a copy of the entry is checked outside the lock, and the entry stays kept
+        // meanwhile, so concurrent queries neither miss it nor keep it twice
+        let found = TBOXES.lock().iter().find(|e| e.key == *k).cloned();
         if let Some(mut e) = found {
             let same = e.commit == snap.commit
                 || (snap.dvocab_len >= e.tbox.dvocab_len
                     && terminology_changed(&e, snap, &ids, &*req.stop) == Some(false));
             if same {
                 // the anchor moves to the latest commit, whose delta later walks start at
+                let t = e.tbox.clone();
                 if snap.commit > e.commit {
                     e.commit = snap.commit;
                     e.delta = snap.delta.clone();
+                    keep(e);
+                } else {
+                    drop(e);
                 }
-                let t = e.tbox.clone();
-                TBOXES.lock().push(e);
                 let _held = crate::budget::Held::try_new(budget, t.approx_bytes())
                     .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
                 return Ok(ChargedTbox {
@@ -1249,17 +1635,12 @@ pub(crate) fn tbox_charged(
     let _held = crate::budget::Held::try_new(budget, t.approx_bytes())
         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
     if let Some(k) = key {
-        let evicted = {
-            let mut kept = TBOXES.lock();
-            kept.push(Kept {
-                key: k,
-                commit: snap.commit,
-                delta: snap.delta.clone(),
-                tbox: t.clone(),
-            });
-            (kept.len() > KEPT_TBOXES).then(|| kept.remove(0))
-        };
-        drop(evicted);
+        keep(Kept {
+            key: k,
+            commit: snap.commit,
+            delta: snap.delta.clone(),
+            tbox: t.clone(),
+        });
     }
     Ok(ChargedTbox {
         tbox: t,
@@ -1311,11 +1692,14 @@ impl Atom {
         }
     }
 
-    /// Whether `t` is an individual wherever the atom holds: the term of a class atom and
-    /// the subject of a property atom, which a literal cannot be.
-    fn names_individual(&self, t: T) -> bool {
+    /// Whether `t` is an individual wherever the atom holds: the term of a class atom, the
+    /// subject of a property atom, which a literal cannot be, and the object of a property
+    /// atom whose property `objects` says is an object property. The object of a data
+    /// property, or of a property the TBox does not type, may be a literal.
+    fn names_individual(&self, t: T, objects: &FxHashSet<u32>) -> bool {
         match *self {
-            Atom::C(_, x) | Atom::Rd(_, x, _) | Atom::R(_, x, _) => x == t,
+            Atom::C(_, x) | Atom::Rd(_, x, _) => x == t,
+            Atom::R(p, s, o) => s == t || (o == t && objects.contains(&p)),
             Atom::Top(_) => false,
         }
     }
@@ -1384,23 +1768,19 @@ struct Bgp<'a> {
 impl Bgp<'_> {
     /// Atoms and bindings sorted and each once. A variable keeps its name, so a branch
     /// gives the query's variables the values its stored facts bind them to.
-    /// An individual atom that adds nothing is left out: one of `_`, of an IRI, of a
-    /// term that another atom names as an individual, or of a variable that is not
-    /// distinguished and occurs nowhere else, since the domain is never empty.
+    /// An individual atom that adds nothing is left out: one of `_`, of an IRI, or of a
+    /// term that another atom names as an individual. The individual atom of a variable
+    /// that occurs nowhere else is kept, since each named individual is a solution of its
+    /// own, and [`Bgp::unnamed_witness`] makes the branch of an unnamed one.
     fn normalize(&self, mut q: Cq) -> Cq {
         if q.atoms.iter().any(|a| matches!(a, Atom::Top(_))) {
             let all = q.atoms.clone();
-            let binds = q.binds.clone();
             q.atoms.retain(|a| match *a {
                 Atom::Top(T::Free) => false,
                 Atom::Top(T::Const(c)) => !matches!(self.consts[c as usize], Term::NamedNode(_)),
-                Atom::Top(t @ T::Var(v)) => {
-                    let named = all.iter().any(|b| b.names_individual(t));
-                    let held = all.iter().filter(|b| b.terms().any(|x| x == t)).count();
-                    let bound = binds.iter().any(|&(w, x)| w == v || x == t);
-                    let lone = held == 1 && !bound && !self.vars[v as usize].1;
-                    !(named || lone)
-                }
+                Atom::Top(t @ T::Var(_)) => !all
+                    .iter()
+                    .any(|b| b.names_individual(t, &self.tbox.objects)),
                 _ => true,
             });
         }
@@ -1409,6 +1789,31 @@ impl Bgp<'_> {
         q.binds.sort_unstable();
         q.binds.dedup();
         q
+    }
+
+    /// `q` without the individual atoms of its variables that are not distinguished and
+    /// occur nowhere else, if it has any: the branch of an unnamed individual, which the
+    /// domain always holds. It gives a row only where no named individual does, since its
+    /// group takes the anti-join against the wider group of `q`.
+    fn unnamed_witness(&self, q: &Cq) -> Option<Cq> {
+        let lone = |t: T| match t {
+            T::Var(v) => {
+                q.atoms.iter().filter(|b| b.terms().any(|x| x == t)).count() == 1
+                    && !q.binds.iter().any(|&(w, x)| w == v || x == t)
+                    && !self.vars[v as usize].1
+            }
+            _ => false,
+        };
+        let atoms: Vec<Atom> = q
+            .atoms
+            .iter()
+            .copied()
+            .filter(|a| !matches!(*a, Atom::Top(t) if lone(t)))
+            .collect();
+        (atoms.len() < q.atoms.len()).then(|| Cq {
+            atoms,
+            binds: q.binds.clone(),
+        })
     }
 
     /// The terms of `q` that an existential inclusion can stand for (`_` of PerfectRef):
@@ -1463,6 +1868,17 @@ impl Bgp<'_> {
                     .flatten()
                 {
                     from_basic(b, x, out);
+                }
+                // what implies a value in a datatype within `d` implies one in `d`
+                for &narrow in t.narrower.get(&(p, d)).into_iter().flatten() {
+                    for &b in t
+                        .concepts
+                        .get(&Basic::DataExists(p, narrow))
+                        .into_iter()
+                        .flatten()
+                    {
+                        from_basic(b, x, out);
+                    }
                 }
             }
             // no inclusion has owl:Thing on its right
@@ -1652,14 +2068,17 @@ impl Bgp<'_> {
             // while one query's replacements and reductions are made
             // a query kept twice, in `seen` and `order`, is charged to the query's memory
             let mut add = |f: Cq, order: &mut Vec<Cq>| -> Result<bool> {
-                if !seen.contains(&f) {
-                    let n = 2 * cq_bytes(&f);
-                    held.try_grow(n)
-                        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-                    seen.insert(f.clone());
-                    order.push(f);
-                    if order.len() > max {
-                        return Ok(false);
+                let witness = self.unnamed_witness(&f);
+                for f in std::iter::once(f).chain(witness) {
+                    if !seen.contains(&f) {
+                        let n = 2 * cq_bytes(&f);
+                        held.try_grow(n)
+                            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+                        seen.insert(f.clone());
+                        order.push(f);
+                        if order.len() > max {
+                            return Ok(false);
+                        }
                     }
                 }
                 Ok(true)
@@ -3381,11 +3800,61 @@ struct Rewriter<'a> {
     /// charge for emitted rewritten algebra (first branch copies and wider-group filters);
     /// drops before `budget`
     emitted_held: crate::budget::Held,
+    /// the snapshot whose statistics choose how rows left to unnamed individuals are
+    /// checked, when the caller gives one
+    snap: Option<&'a Snapshot>,
     /// the query's memory budget, declared last so buffers and `Held` drop before parent credit returns
     budget: Arc<crate::budget::Budget>,
 }
 
 impl Rewriter<'_> {
+    /// An estimate of the rows of a branch from the snapshot's index: the fewest stored
+    /// triples of one of its triple patterns' predicate, or class for a type pattern, over
+    /// every graph, each counted by a prefix of the index. `None` without a snapshot, and for a branch with a
+    /// variable predicate or one that reads the individuals, which the statistics do not
+    /// bound.
+    fn estimate(&self, b: &Rendered) -> Option<f64> {
+        let snap = self.snap?;
+        if !b.extra.is_empty() {
+            return None;
+        }
+        let ty = snap.lookup_iri(oxrdf::vocab::rdf::TYPE.as_str());
+        let mut least: Option<f64> = None;
+        for tp in &b.patterns {
+            let NamedNodePattern::NamedNode(p) = &tp.predicate else {
+                return None;
+            };
+            let n = match (snap.lookup_iri(p.as_str()), &tp.object) {
+                (None, _) => 0,
+                (Some(p), TermPattern::NamedNode(c)) if Some(p) == ty => {
+                    match snap.lookup_iri(c.as_str()) {
+                        Some(c) => snap.count(Perm::Pos, &[p.0, c.0]).ok()?,
+                        None => 0,
+                    }
+                }
+                (Some(p), _) => snap.count(Perm::Pos, &[p.0]).ok()?,
+            } as f64;
+            least = Some(least.map_or(n, |l| l.min(n)));
+        }
+        Some(least.unwrap_or(1.0))
+    }
+
+    /// Whether the rows of the group `own` that leaves variables to unnamed individuals
+    /// are checked one by one against the wider groups `wider` with `NOT EXISTS`, which
+    /// probes them, rather than with one anti-join, which reads all their rows: when the
+    /// statistics give `own` fewer than [`PER_ROW_FRACTION`] of their rows.
+    fn per_row_check(&self, own: &[Rendered], wider: &[&Rendered]) -> bool {
+        if let Some(fixed) = fixed_witness_check() {
+            return fixed;
+        }
+        let sum = |bs: &mut dyn Iterator<Item = &Rendered>| -> Option<f64> {
+            bs.map(|b| self.estimate(b)).sum::<Option<f64>>()
+        };
+        match (sum(&mut own.iter()), sum(&mut wider.iter().copied())) {
+            (Some(own), Some(wider)) => own < PER_ROW_FRACTION * wider,
+            _ => false,
+        }
+    }
     /// Whether `iri` names a built-in ARQ/Sparkles property function (including legacy
     /// pre-Apache HPL ARQ namespaces recognized by `arqpf::PfKind::of`) or a registered
     /// application property function, which must remain a constant predicate for the
@@ -4374,7 +4843,7 @@ impl Rewriter<'_> {
         drop(plan);
         // a branch: its triple patterns read in the default graph and the named input
         // graphs, the individuals of its individual atoms, its `VALUES` tables, its datatype
-        // filters and a `BIND` for each variable unification gave a value
+        // filters and a `LET` for each variable unification gave a value
         let render = |b: &Rendered| -> GraphPattern {
             let mut gp = read_in(b.patterns.clone(), &graphs);
             for e in &b.extra {
@@ -4405,8 +4874,11 @@ impl Rewriter<'_> {
                     inner: Box::new(gp),
                 };
             }
+            // `LET` rather than `BIND`: where the variable already has a value, from the
+            // row of an enclosing `EXISTS` or `LATERAL`, the branch holds only when the
+            // value is the same, and elsewhere it gives the variable its value
             for (v, e) in &b.binds {
-                gp = GraphPattern::Extend {
+                gp = GraphPattern::Assign {
                     inner: Box::new(gp),
                     variable: names[*v as usize].clone(),
                     expression: e.clone(),
@@ -4457,13 +4929,21 @@ impl Rewriter<'_> {
             (self.stop)()?;
             let own = union_of(group.iter().map(render).collect()).expect("a group has a branch");
             // the groups that name every variable of this one and more
-            let wider: Vec<GraphPattern> = groups
+            let wider_branches: Vec<&Rendered> = groups
                 .iter()
                 .filter(|(s, _)| s.len() > set.len() && set.iter().all(|v| s.contains(v)))
-                .flat_map(|(_, g)| g.iter().map(render))
+                .flat_map(|(_, g)| g.iter())
                 .collect();
+            let per_row = !wider_branches.is_empty() && self.per_row_check(group, &wider_branches);
+            let wider: Vec<GraphPattern> = wider_branches.into_iter().map(render).collect();
             parts.push(match union_of(wider) {
                 None => own,
+                // few rows probe the wider branches one by one, with the values of the
+                // row substituted in them
+                Some(w) if per_row => GraphPattern::Filter {
+                    expr: Expression::Not(Box::new(Expression::Exists(Box::new(w)))),
+                    inner: Box::new(own),
+                },
                 // one anti-join against the values the wider groups give this group's
                 // variables, each once: a row is kept only where no wider row has the
                 // same values, and a row that names nothing is dropped whenever a wider
@@ -4567,6 +5047,22 @@ impl Rewriter<'_> {
                 gp.clone()
             }
             G::Values { .. } => gp.clone(),
+            // the graph names of the input graphs are the rewriting's own, which the
+            // planner reads past the query's dataset
+            G::Graph {
+                name: NamedNodePattern::NamedNode(n),
+                ..
+            } if n
+                .as_str()
+                .starts_with(sparkles_core::sparql::reasoning::INPUT_GRAPH_PREFIX) =>
+            {
+                return Err(sparkles_core::Error::invalid(format!(
+                    "the graph name <{}> starts with {}, which OWL 2 QL rewriting reserves \
+                     for the named input graphs it reads",
+                    n.as_str(),
+                    sparkles_core::sparql::reasoning::INPUT_GRAPH_PREFIX
+                )));
+            }
             // the facts of named graphs and of remote services are read as stored, as
             // query-time reasoning reads them
             G::Graph { .. } | G::Service { .. } => gp.clone(),
@@ -4579,7 +5075,8 @@ impl Rewriter<'_> {
                     right: b(self.pattern(right, &n)?),
                 }
             }
-            // the right side reads the values of the left side's variables
+            // the right side reads the values of the left side's variables that are free in
+            // it, and not those a subquery of it keeps to itself
             G::Lateral { left, right } => {
                 let mut used = FxHashSet::default();
                 mentioned_pattern(right, &mut used);
@@ -4957,7 +5454,10 @@ fn mentioned_expr(e: &Expression, out: &mut FxHashSet<String>) {
     }
 }
 
-/// Every variable a pattern names, in scope or not, which errs towards distinguished.
+/// Every variable a pattern names that a row around it can give a value: its variables,
+/// in scope or not, which errs towards distinguished, except those of a subquery that
+/// its projection or its grouping leaves out, which no outer row reaches (the right side
+/// of `LATERAL` and the pattern of `EXISTS` read only their free variables).
 fn mentioned_pattern(gp: &GraphPattern, out: &mut FxHashSet<String>) {
     use GraphPattern as G;
     let term = |t: &TermPattern, out: &mut FxHashSet<String>| {
@@ -5049,39 +5549,22 @@ fn mentioned_pattern(gp: &GraphPattern, out: &mut FxHashSet<String>) {
             }
             mentioned_pattern(inner, out);
         }
-        G::Project { inner, variables } => {
-            variables.iter().for_each(|v| add(v, out));
-            mentioned_pattern(inner, out);
-        }
+        // a subquery's other variables are its own
+        G::Project { variables, .. } => variables.iter().for_each(|v| add(v, out)),
         G::Distinct { inner } | G::Reduced { inner } | G::Slice { inner, .. } => {
             mentioned_pattern(inner, out)
         }
         G::Group {
-            inner,
             variables,
             aggregates,
+            ..
         } => {
+            // a group gives its keys and its aggregates, and the variables it groups are
+            // its own
             variables.iter().for_each(|v| add(v, out));
-            for (v, a) in aggregates {
+            for (v, _) in aggregates {
                 add(v, out);
-                match a {
-                    AggregateExpression::CountSolutions { .. } => {}
-                    AggregateExpression::FunctionCall { expr, .. } => mentioned_expr(expr, out),
-                    AggregateExpression::Fold {
-                        expr, value, order, ..
-                    } => {
-                        mentioned_expr(expr, out);
-                        if let Some(v) = value {
-                            mentioned_expr(v, out);
-                        }
-                        for o in order {
-                            let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = o;
-                            mentioned_expr(e, out);
-                        }
-                    }
-                }
             }
-            mentioned_pattern(inner, out);
         }
     }
 }
@@ -5152,7 +5635,17 @@ pub(crate) fn rewrite_query_in_budget(
     budget: &Arc<crate::budget::Budget>,
     stop: &dyn Fn() -> Result<()>,
 ) -> Result<Option<GuardedRewritten>> {
-    rewrite_query_in_budget_with_extensions(query, bound, tbox, &[], max_union, budget, None, stop)
+    rewrite_query_in_budget_with_extensions(
+        query,
+        bound,
+        tbox,
+        &[],
+        max_union,
+        budget,
+        None,
+        None,
+        stop,
+    )
 }
 
 /// [`rewrite_query`] with the named input graphs `graphs`, whose stored facts each
@@ -5168,14 +5661,15 @@ pub fn rewrite_query_reading(
 ) -> Result<Option<Rewritten>> {
     let budget = crate::budget::Budget::with_parent(None, None);
     Ok(rewrite_query_in_budget_with_extensions(
-        query, bound, tbox, graphs, max_union, &budget, None, stop,
+        query, bound, tbox, graphs, max_union, &budget, None, None, stop,
     )?
     .map(GuardedRewritten::into_rewritten))
 }
 
 /// [`rewrite_query_in_budget`], also supplying the named input graphs the rewritten
-/// patterns read and any registered extension registry, so application property
-/// functions remain constant predicates outside `VALUES` tables.
+/// patterns read, any registered extension registry, so application property functions
+/// remain constant predicates outside `VALUES` tables, and the snapshot whose statistics
+/// choose how the rows left to unnamed individuals are checked.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rewrite_query_in_budget_with_extensions(
     query: &Query,
@@ -5185,6 +5679,7 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
     max_union: usize,
     budget: &Arc<crate::budget::Budget>,
     extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
+    snap: Option<&Snapshot>,
     stop: &dyn Fn() -> Result<()>,
 ) -> Result<Option<GuardedRewritten>> {
     use std::fmt;
@@ -5263,6 +5758,7 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
         nodes: Vec::new(),
         warnings: tbox.warnings(),
         emitted_held,
+        snap,
         budget: budget.clone(),
     };
     // the variables the result reads: those a SELECT projects, which its projection
@@ -5332,6 +5828,7 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
             derive: rw.derive,
             nodes: rw.nodes,
             warnings: rw.warnings,
+            inputs: rw.graphs,
         },
         memory_guard,
     )))

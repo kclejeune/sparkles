@@ -1403,23 +1403,35 @@ for roadmap item 985.
   its property or class is undeclared, such as `rdfs:subPropertyOf`, `rdfs:domain`,
   `rdfs:range`, `owl:inverseOf` or `owl:equivalentProperty` between named terms, is read
   as the inclusion it would state with a declaration, and a range that is a datatype
-  makes the property a data property. The triples read are charged to the query's memory
-  budget.
+  makes the property a data property. Such a triple is read only when the kinds of its
+  terms agree with that inclusion, those the declarations and the lenient reader's
+  typing give and those the other recovered triples imply, so the `owl:inverseOf` triple
+  of a declared data property is not read. The triples read are charged to the query's
+  memory budget.
 * **The cache and the check.** The TBoxes of the last 8 generation, view and input-graph
   keys are kept, which `tables::clear` drops. A kept TBox answers every commit of its key
   whose terminology triples in the input graphs are those it was read from, which a walk
   of the delta between the two commits decides, bounded as the reuse of tables bounds it.
   A commit that changes such a triple reads the axioms again and runs the profile check,
-  which records the commit in `checkedAt` and logs the axioms outside OWL 2 QL.
+  which records the commit in `checkedAt` and logs the axioms outside OWL 2 QL. The walk
+  compares the two snapshots, so an edit that a later commit undoes before the next read
+  changes neither. A query that checks a kept TBox reads a copy of its entry and keeps
+  the entry meanwhile, and an entry is kept again under the lock with one entry per key,
+  the later anchor winning, and the oldest dropped past 8.
 * **The rewriting.** PerfectRef replaces atoms by the atoms that imply them and unifies
   pairs of atoms until no new query appears. A distinguished variable that a unification
-  binds is bound again with `BIND`. Two further atoms carry what a branch of triple
-  patterns cannot state. An individual atom `owl:Thing(t)` comes from an inclusion with
-  `owl:Thing` on the left, or from a property atom of a reflexive property whose two
-  terms are unified, and is read from the individuals of the stored facts. A datatype
-  atom `∃v. P(t, v) ∧ D(v)` comes from a data existential on the left and is read as the
-  triple pattern with a filter on the datatype of the value and the bounds of an integer
-  datatype. A branch that names a fresh property is dropped, and so is a branch whose
+  binds is bound again with `LET`, which tests a value that the row of an enclosing
+  `EXISTS` or `LATERAL` already gives the variable, where `BIND` would replace it. Two
+  further atoms carry what a branch of triple patterns cannot state. An individual atom
+  `owl:Thing(t)` comes from an inclusion with `owl:Thing` on the left, or from a property
+  atom of a reflexive property whose two terms are unified, and is read from the
+  individuals of the stored facts. The individual atom of a variable that no other atom
+  holds is kept, so each individual keeps its row, and a copy of the branch without it
+  stands for an unnamed individual, which the anti-join of decision 3 drops wherever an
+  individual is stored. A datatype atom `∃v. P(t, v) ∧ D(v)` comes from a data
+  existential on the left and is read as the triple pattern with a filter on the value,
+  which `in_value_space` defines and the fallback's `inValueSpace` builtin tests too. A
+  data existential implies those of wider datatypes, `∃P.D' ⊑ ∃P.D` for `D'` within `D`. A branch that names a fresh property is dropped, and so is a branch whose
   atoms hold another's with the same bindings and variables. A rewritten pattern is
   `DISTINCT` over its variables and blank nodes, as decision 3 says. EXPLAIN shows a
   `Rewrite` node per pattern with its branches, and the rewritten algebra.
@@ -1445,7 +1457,9 @@ for roadmap item 985.
    of its aggregates, and every variable under `COUNT(*)`. A join, an optional part, a
    lateral join, `MINUS` and the ARQ semi-join and anti-join read the variables their two
    sides share, and the pattern of an `EXISTS` reads the variables in scope where it is
-   evaluated. A variable of the query's initial bindings is always distinguished. Since a
+   evaluated. The right side of a lateral join and the pattern of an `EXISTS` share only
+   their free variables, so a subquery's variable that its projection or grouping leaves
+   out is not the outer variable of the same name. A variable of the query's initial bindings is always distinguished. Since a
    rewritten pattern keeps every variable a stored triple binds, the scope decides only
    which variables may stand for an unnamed individual. Generated variables take names
    the query does not use.
@@ -1457,7 +1471,10 @@ for roadmap item 985.
    finds no row of a group that names more of them with the same values, so it adds a
    row only where no stored fact names those variables. The anti-join reads, once, the
    distinct values that the wider groups give the group's variables, and a group that
-   gives no variable a value is dropped whenever a wider group has a row. The copies of
+   gives no variable a value is dropped whenever a wider group has a row. A group whose
+   rows the index counts at less than a tenth of its wider groups' rows takes a
+   `NOT EXISTS` of the wider groups instead, which probes them for each of its rows, as
+   the measurement under item 985 below chose. The copies of
    wider branches count against `budget.maxUnion`, past which the pattern falls back as
    decision 4 says, and they are charged to the query's memory budget. A pattern that no
    inclusion changes keeps its form.
@@ -1473,7 +1490,10 @@ for roadmap item 985.
    of the TBox, one rule for each inclusion into a class and each between properties, so
    it reads no axiom outside OWL 2 QL. It has no rule for an existential on the right, a
    reflexive property or `owl:Thing` on the left, and derives no fact of the RDF, RDFS or
-   OWL vocabularies, which item 1740 follows.
+   OWL vocabularies, which item 1740 follows. The rule of a data existential on the left
+   reads its values with the `inValueSpace` builtin, the test of the rewriting's filter.
+   An explanation under `owl-ql` derives with the same program, and the session keeps the
+   reservation of its copy of the rules in the session's budget.
 5. §7's check runs again on each commit that changes a terminology triple of the input
    graphs, at the first query or status read that follows it, and records that commit.
    `GET` and `PUT /$/reason/{ds}/query` list the axioms outside the profile, those the
@@ -1486,13 +1506,18 @@ for roadmap item 985.
    RDF, RDFS and OWL vocabularies, and the members of classes outside them and of
    `owl:Thing` and `owl:NamedIndividual`. An individual atom of an IRI of the query
    holds outright, and one of a term that another atom of the branch names as an
-   individual adds nothing. A data existential on the left reads the values in the
-   datatype's value space: the datatypes derived from it, with the bounds of the integer
-   datatypes, and `rdf:PlainLiteral` with language-tagged strings.
+   individual adds nothing, as does one of the object of an object property. A data
+   existential on the left reads the values in the datatype's value space: the datatypes
+   derived from it, the integral `xsd:decimal` values of an integer datatype, with the
+   bounds of the integer datatypes, and `rdf:PlainLiteral` with language-tagged strings.
 7. The ontology comes from the input graphs, and each triple pattern of a rewritten
    branch reads the stored facts of the query's default graph and of the named input
    graphs the caller reads, through a union of the pattern and a `GRAPH` pattern per
-   named input graph. Demand derivation reads its premises from the same graphs, though
+   named input graph. That pattern's name has the prefix `urn:x-sparkles:reasoning-input:`
+   (`INPUT_GRAPH_PREFIX`), and the planner reads it as the named input graph whatever the
+   query's `FROM NAMED` holds, when the rewriting lists the graph in `Rewritten::inputs`
+   and the request's graph view reads it. The rewriting refuses a query that names a
+   graph with the prefix. Demand derivation reads its premises from the same graphs, though
    the view it adds to a query holds only the facts that no input graph stores, so a
    stored fact of a named input graph that the pattern matches directly is the
    rewriting's answer alone. A pattern that no inclusion changes reads the query's
@@ -1530,8 +1555,35 @@ the unit tests `a_variable_is_distinguished_by_its_scope`,
 `rows_left_to_unnamed_individuals_take_one_anti_join`,
 `the_fallback_rules_hold_only_the_ql_inclusions` and
 `the_profile_check_runs_again_on_each_ontology_change` check the rewritten algebra, the
-fallback's rules and the kept TBox. No timing of the anti-join against the per-row
-`NOT EXISTS` it replaces was taken.
+fallback's rules and the kept TBox. The review of the item added
+`a_reflexive_branch_tests_the_value_an_exists_row_gives`,
+`an_unprojected_individual_variable_keeps_a_row_per_named_individual`,
+`an_unnamed_object_witness_satisfies_an_individual_atom`,
+`a_named_input_graph_is_read_outside_the_query_dataset_but_not_past_the_policy`,
+`a_conflicting_declaration_is_not_recovered`,
+`a_datatype_existential_reads_decimal_values_of_integer_datatypes`,
+`datatype_existentials_compose_across_wider_datatypes`,
+`the_rewriting_and_the_fallback_agree_on_datatypes`,
+`a_lateral_subquery_does_not_read_its_hidden_variables` and
+`an_ontology_edit_undone_before_the_next_read_keeps_the_check`, and the unit tests
+`the_datatype_filter_holds_where_the_value_space_test_does`,
+`the_kept_tboxes_stay_bounded_with_one_entry_per_key`,
+`an_owl_ql_explanation_uses_the_query_program` and
+`an_owl_ql_session_keeps_its_rules_charged`.
+
+The check of rows left to unnamed individuals was timed with
+`witness_check_measurement`, a release-build unit test run by hand, on a 12th Gen Intel
+Core i7-12800H laptop. It stores 200,000 subjects of `ex:teaches` and two subproperties,
+so the wider groups are a union of three branches, and adds professors that teach
+nothing. With 16 professors the anti-join took 11.2 ms by the median of five and the
+per-row `NOT EXISTS` 5.4 ms, with 20,000 they took 11.7 ms and 11.4 ms, and with 200,000
+professors who all teach they took 12.4 ms and 75.5 ms, with peaks of 9.7 MiB and 33.4
+MiB. The rewriting therefore counts the stored triples of each branch's most selective
+pattern in the index and checks a group with `NOT EXISTS` when it has fewer than a tenth
+of the rows of its wider groups, and with the anti-join otherwise or when a branch has
+a variable predicate or reads the individuals. The chosen plan took 5.6 ms, 11.8 ms and
+12.0 ms on the three workloads. The timings come from one host that is not a benchmark
+host, and they decide only the threshold between two plans with the same answers.
 
 ### Hybrid rules
 

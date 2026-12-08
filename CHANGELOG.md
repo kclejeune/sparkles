@@ -12,12 +12,16 @@ datatype's value space, so W3C's `New-Feature-ReflexiveProperty-001` passes. A t
 about an undeclared property, such as its `rdfs:subPropertyOf` or `rdfs:domain` triple,
 is read as the inclusion it would state with a declaration. The rewritten patterns read
 the stored facts of the named input graphs that demand derivation reads its premises
-from, and which variables may stand for
-an unnamed individual now follows the algebra's scopes rather than the variable's name
-over the whole query. Rows left to unnamed individuals are dropped by one anti-join
-instead of a `NOT EXISTS` per row. The fallback past `budget.maxUnion` derives with the
+from, whatever the query's `FROM NAMED` holds and within the caller's graph policy, and
+which variables may stand for an unnamed individual now follows the algebra's scopes
+rather than the variable's name over the whole query. Rows left to unnamed individuals
+are dropped by one anti-join, or by a `NOT EXISTS` per row when the index counts them at
+less than a tenth of the rows that name more variables. A datatype existential reads
+values, so `"5.0"^^xsd:decimal` counts for `xsd:nonNegativeInteger`, implies those of
+wider datatypes, and reads them alike in the rewriting and its fallback. The fallback past `budget.maxUnion` derives with the
 rules of the OWL 2 QL inclusions instead of the `owl-rl` program, so it reads no axiom
-outside the profile and derives no fact of the RDF, RDFS or OWL vocabularies. The axioms
+outside the profile and derives no fact of the RDF, RDFS or OWL vocabularies, and an
+explanation under `owl-ql` derives with the same program. The axioms
 are kept across commits that change no terminology triple of the input graphs, and a
 commit that changes one runs the profile check again, which the status reports as
 `checkedAt`. [OWL 2 QL rewriting](docs/API.md#owl-2-ql-rewriting) describes the
