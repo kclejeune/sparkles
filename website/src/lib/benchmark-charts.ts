@@ -205,6 +205,7 @@ function fmtQps(qps: number): string {
 function fmtRatio(ratio: number): string {
   if (ratio >= 100) return `${Math.round(ratio).toLocaleString("en-US")}×`;
   if (ratio >= 10) return `${ratio.toFixed(1).replace(/\.0$/, "")}×`;
+  if (ratio >= 1.005 && ratio < 1.05) return `${ratio.toFixed(2)}×`;
   return `${ratio.toFixed(1)}×`;
 }
 
@@ -212,6 +213,76 @@ function fmtRatio(ratio: number): string {
 export function speedupRatio(featured: number, peer: number, direction: MetricDirection): number {
   if (featured <= 0 || peer <= 0) return 1;
   return direction === "lower" ? peer / featured : featured / peer;
+}
+
+/** Normalize a peer bar label to its concise distinct engine name for badges. */
+export function shortPeerName(label: string): string {
+  const trimmed = label.trim();
+  if (/^robot\b/i.test(trimmed)) return "ROBOT";
+  return trimmed
+    .replace(/\s*\(\d+T\)\s*$/i, "")
+    .replace(/\s+\d+T$/i, "")
+    .replace(/\s*\(Lucene\)\s*$/i, "")
+    .replace(/\s+v?\d+(?:\.\d+)+$/i, "")
+    .trim();
+}
+
+export interface PeerBadgeOptions {
+  /** Include the second-best distinct peer (e.g. "1.5× Fluree · 2.9× Fuseki") when ≥ 2 distinct peers exist. */
+  readonly includeSecond?: boolean;
+  /** Override the featured Sparkles value when a chart plots multiple Sparkles modes and headlines a specific one. */
+  readonly featuredValue?: number;
+}
+
+/**
+ * Build a standardized comparison badge against the true next-best performing peer
+ * (and optionally the second-best distinct peer when `includeSecond: true`).
+ *
+ * Always leads with the best-performing non-highlighted peer so no chart skips a
+ * closer competitor in favor of a slower one.
+ */
+export function peerBadge(
+  bars: readonly BenchmarkBar[],
+  direction: MetricDirection,
+  options: PeerBadgeOptions = {},
+): string | undefined {
+  const highlighted = bars.filter((b) => b.highlight && b.value > 0);
+  const peers = bars.filter((b) => !b.highlight && b.value > 0);
+  if (highlighted.length === 0 || peers.length === 0) return undefined;
+
+  const isBetter = (a: number, b: number) => (direction === "lower" ? a < b : a > b);
+  const featured =
+    options.featuredValue ??
+    highlighted.reduce((best, b) => (isBetter(b.value, best.value) ? b : best)).value;
+
+  const sortedPeers = sortBars(peers, direction);
+  const distinctPeers: { name: string; value: number }[] = [];
+  const seen = new Set<string>();
+  for (const p of sortedPeers) {
+    const name = shortPeerName(p.label);
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    distinctPeers.push({ name, value: p.value });
+  }
+
+  const first = distinctPeers[0];
+  if (!first) return undefined;
+
+  const firstRatio = speedupRatio(featured, first.value, direction);
+  if (firstRatio < 1) {
+    const behindRatio = speedupRatio(first.value, featured, direction);
+    const qualifier = direction === "lower" ? "above" : "below";
+    return `${fmtRatio(behindRatio)} ${qualifier} ${first.name}`;
+  }
+
+  if (options.includeSecond && distinctPeers.length >= 2) {
+    const second = distinctPeers[1]!;
+    const secondRatio = speedupRatio(featured, second.value, direction);
+    return `${fmtRatio(firstRatio)} ${first.name} · ${fmtRatio(secondRatio)} ${second.name}`;
+  }
+
+  return `${fmtRatio(firstRatio)} vs ${first.name}`;
 }
 
 /** Choose logarithmic scale automatically when bars span >18× so winners remain legible. */
@@ -633,18 +704,31 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
     "lower",
   );
 
-  const qleverLoad10m = load10mBars.find((b) => b.label === "QLever")!.value;
   const spLoad10m = load10mBars.find((b) => b.label === "Sparkles")!.value;
-  const qleverWatdiv = watdivBars.find((b) => b.label === "QLever")!.value;
   const spWatdiv = watdivBars.find((b) => b.label === "Sparkles")!.value;
-  const qleverDbp = loadDbpBars.find((b) => b.label === "QLever")!.value;
   const spDbp = loadDbpBars.find((b) => b.label === "Sparkles")!.value;
-  const qleverQ2 = lubmQ2Bars.find((b) => b.label === "QLever")!.value;
   const spQ2 = lubmQ2Bars.find((b) => b.label === "Sparkles")!.value;
-  const qleverTput = synthTputBars.find((b) => b.label === "QLever")!.value;
   const spTput = synthTputBars.find((b) => b.label === "Sparkles")!.value;
-  const koncludeOre = ore868Bars.find((b) => b.label === "Konclude")!.value;
   const spOre = ore868Bars.find((b) => b.label === "Sparkles")!.value;
+
+  const goElkBars: BenchmarkBar[] = [
+    { label: "Sparkles", value: goSp, display: fmtMs(goSp), highlight: true },
+    { label: "ELK 0.6.0", value: goElk, display: fmtMs(goElk) },
+  ];
+  const chebiElkBars: BenchmarkBar[] = [
+    { label: "Sparkles", value: chebiSp, display: fmtMs(chebiSp), highlight: true },
+    { label: "ELK 0.6.0", value: chebiElk, display: fmtMs(chebiElk) },
+  ];
+  const overviewDlHornBars = sortBars(
+    [
+      { label: "Sparkles (4T)", value: dlData.hornGeomean44Sp4Ms, display: fmtMs(dlData.hornGeomean44Sp4Ms), highlight: true },
+      { label: "Sparkles (1T)", value: dlData.hornGeomean44Sp1Ms, display: fmtMs(dlData.hornGeomean44Sp1Ms), highlight: true },
+      { label: "Konclude (4T)", value: dlData.hornGeomean44Kon4Ms, display: fmtMs(dlData.hornGeomean44Kon4Ms) },
+      { label: "Konclude (1T)", value: dlData.hornGeomean44Kon1Ms, display: fmtMs(dlData.hornGeomean44Kon1Ms) },
+      { label: "HermiT 1.4.5 (1T)", value: dlData.hornGeomean44Hermit1Ms, display: fmtMs(dlData.hornGeomean44Hermit1Ms) },
+    ],
+    "lower",
+  );
 
   return {
     eyebrow: "Published results",
@@ -660,7 +744,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · end-to-end index build",
             direction: "lower",
             headline: fmtSec(spLoad10m),
-            badge: `${fmtRatio(speedupRatio(spLoad10m, qleverLoad10m, "lower"))} vs QLever`,
+            badge: peerBadge(load10mBars, "lower", { includeSecond: true }),
             bars: load10mBars,
             href: "/benchmarks/loading/",
             hrefLabel: "Loading report",
@@ -671,7 +755,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 10.97M triples, 88 instances",
             direction: "lower",
             headline: fmtMs(spWatdiv),
-            badge: `${fmtRatio(speedupRatio(spWatdiv, qleverWatdiv, "lower"))} vs QLever`,
+            badge: peerBadge(watdivBars, "lower", { includeSecond: true }),
             bars: watdivBars,
             href: "/benchmarks/watdiv/",
             hrefLabel: "WatDiv report",
@@ -682,7 +766,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 14 GiB memory cap, no swap",
             direction: "lower",
             headline: fmtSec(spDbp),
-            badge: `${fmtRatio(speedupRatio(spDbp, qleverDbp, "lower"))} vs QLever`,
+            badge: peerBadge(loadDbpBars, "lower", { includeSecond: true }),
             bars: loadDbpBars,
             href: "/benchmarks/dbpedia/",
             hrefLabel: "DBpedia report",
@@ -694,7 +778,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(spQ2),
-            badge: `${fmtRatio(speedupRatio(spQ2, qleverQ2, "lower"))} vs QLever`,
+            badge: peerBadge(lubmQ2Bars, "lower", { includeSecond: true }),
             bars: lubmQ2Bars,
             href: "/benchmarks/reasoning/",
             hrefLabel: "Reasoning report",
@@ -710,7 +794,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 10.9M derived triples",
             direction: "lower",
             headline: fmtSec(sp20Val),
-            badge: `${fmtRatio(speedupRatio(sp20Val, nemoVal, "lower"))} vs Nemo`,
+            badge: peerBadge(nemoBars, "lower"),
             bars: nemoBars,
             href: "/benchmarks/reasoning/",
             hrefLabel: "Reasoning report",
@@ -721,11 +805,8 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 51,986 classes",
             direction: "lower",
             headline: fmtMs(goSp),
-            badge: `${fmtRatio(speedupRatio(goSp, goElk, "lower"))} vs ELK`,
-            bars: [
-              { label: "Sparkles", value: goSp, display: fmtMs(goSp), highlight: true },
-              { label: "ELK 0.6.0", value: goElk, display: fmtMs(goElk) },
-            ],
+            badge: peerBadge(goElkBars, "lower"),
+            bars: goElkBars,
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
           },
@@ -735,11 +816,8 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 238,150 classes",
             direction: "lower",
             headline: fmtMs(chebiSp),
-            badge: `${fmtRatio(speedupRatio(chebiSp, chebiElk, "lower"))} vs ELK`,
-            bars: [
-              { label: "Sparkles", value: chebiSp, display: fmtMs(chebiSp), highlight: true },
-              { label: "ELK 0.6.0", value: chebiElk, display: fmtMs(chebiElk) },
-            ],
+            badge: peerBadge(chebiElkBars, "lower"),
+            bars: chebiElkBars,
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
           },
@@ -750,7 +828,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtSec(spOre),
-            badge: `${fmtRatio(speedupRatio(spOre, koncludeOre, "lower"))} vs Konclude`,
+            badge: peerBadge(ore868Bars, "lower", { includeSecond: true }),
             bars: ore868Bars,
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
@@ -762,17 +840,8 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(dlData.hornGeomean44Sp4Ms),
-            badge: `${fmtRatio(dlData.hornSpeedup44Kon4)} Konclude · ${fmtRatio(dlData.hornSpeedup44Hermit4)} HermiT`,
-            bars: sortBars(
-              [
-                { label: "Sparkles (4T)", value: dlData.hornGeomean44Sp4Ms, display: fmtMs(dlData.hornGeomean44Sp4Ms), highlight: true },
-                { label: "Sparkles (1T)", value: dlData.hornGeomean44Sp1Ms, display: fmtMs(dlData.hornGeomean44Sp1Ms), highlight: true },
-                { label: "Konclude (4T)", value: dlData.hornGeomean44Kon4Ms, display: fmtMs(dlData.hornGeomean44Kon4Ms) },
-                { label: "Konclude (1T)", value: dlData.hornGeomean44Kon1Ms, display: fmtMs(dlData.hornGeomean44Kon1Ms) },
-                { label: "HermiT 1.4.5 (1T)", value: dlData.hornGeomean44Hermit1Ms, display: fmtMs(dlData.hornGeomean44Hermit1Ms) },
-              ],
-              "lower",
-            ),
+            badge: peerBadge(overviewDlHornBars, "lower", { includeSecond: true }),
+            bars: overviewDlHornBars,
             caption: `All 47 files vs Konclude: ${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} · HermiT timed out/OOMed on 3 OBO files`,
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
@@ -809,7 +878,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · queries/s",
             direction: "higher",
             headline: fmtQps(spTput),
-            badge: `${fmtRatio(speedupRatio(spTput, qleverTput, "higher"))} vs QLever`,
+            badge: peerBadge(synthTputBars, "higher", { includeSecond: true }),
             bars: synthTputBars,
             href: "/benchmarks/synthetic/",
             hrefLabel: "Synthetic report",
@@ -820,7 +889,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · includes default 1 GiB block cache",
             direction: "lower",
             headline: fmtMiB(rssAfterBars.find((b) => b.label === "Sparkles")!.value),
-            badge: "Lowest at 10.5M",
+            badge: peerBadge(rssAfterBars, "lower", { includeSecond: true }),
             bars: rssAfterBars,
             href: "/benchmarks/memory/",
             hrefLabel: "Memory report",
@@ -850,13 +919,9 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
     const expBars = engineBarsFromRow(table, expRow, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
 
     const spTput = tputBars.find((b) => b.highlight)!;
-    const qlTput = tputBars.find((b) => b.label === "QLever")!;
     const spStar = starBars.find((b) => b.highlight)!;
-    const qlStar = starBars.find((b) => b.label === "QLever")!;
     const spOrder = orderBars.find((b) => b.highlight)!;
-    const qlOrder = orderBars.find((b) => b.label === "QLever")!;
     const spExp = expBars.find((b) => b.highlight)!;
-    const flExp = expBars.find((b) => b.label === "Fluree")!;
 
     return [
       {
@@ -865,7 +930,7 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
         subtitle: "Higher is better · queries/s",
         direction: "higher",
         headline: spTput.display,
-        badge: `${fmtRatio(speedupRatio(spTput.value, qlTput.value, "higher"))} vs QLever`,
+        badge: peerBadge(tputBars, "higher"),
         bars: tputBars,
       },
       {
@@ -875,7 +940,7 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
         direction: "lower",
         scale: autoScale(starBars),
         headline: spStar.display,
-        badge: `${fmtRatio(speedupRatio(spStar.value, qlStar.value, "lower"))} vs QLever`,
+        badge: peerBadge(starBars, "lower"),
         bars: starBars,
       },
       {
@@ -885,7 +950,7 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
         direction: "lower",
         scale: autoScale(orderBars),
         headline: spOrder.display,
-        badge: `${fmtRatio(speedupRatio(spOrder.value, qlOrder.value, "lower"))} vs QLever`,
+        badge: peerBadge(orderBars, "lower"),
         bars: orderBars,
       },
       {
@@ -895,7 +960,7 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
         direction: "lower",
         scale: autoScale(expBars),
         headline: spExp.display,
-        badge: `${fmtRatio(speedupRatio(spExp.value, flExp.value, "lower"))} vs Fluree`,
+        badge: peerBadge(expBars, "lower"),
         bars: expBars,
       },
     ];
@@ -917,11 +982,16 @@ function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/watdiv/RESULTS.md");
   const catTable = requireTable(tables, (t) => t.headers[0] === "category", "watdiv category");
 
-  const makeCat = (id: string, match: RegExp, title: string, subtitle: string): BenchmarkChart => {
+  const makeCat = (
+    id: string,
+    match: RegExp,
+    title: string,
+    subtitle: string,
+    includeSecond = false,
+  ): BenchmarkChart => {
     const row = requireRow(catTable, (r) => match.test(r[0] ?? ""), title);
     const bars = engineBarsFromRow(catTable, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
     const sp = bars.find((b) => b.highlight)!;
-    const ql = bars.find((b) => b.label === "QLever")!;
     const scale = autoScale(bars);
     return {
       id,
@@ -930,7 +1000,7 @@ function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: sp.display,
-      badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever`,
+      badge: peerBadge(bars, "lower", { includeSecond }),
       bars,
     };
   };
@@ -940,7 +1010,7 @@ function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
     heading: "Template category geometric means",
     summary: "Across 20 templates (88 instances, 10.97M triples), Sparkles leads 19 templates and ties Fluree on S7.",
     charts: [
-      makeCat("watdiv-all", /all templates/i, "All 20 templates (geomean)", "Lower is better · 88 instances"),
+      makeCat("watdiv-all", /all templates/i, "All 20 templates (geomean)", "Lower is better · 88 instances", true),
       makeCat("watdiv-complex", /complex/i, "Complex templates (C1–C3)", "Lower is better · multi-join + C3 420k rows"),
       makeCat("watdiv-snowflake", /snowflake/i, "Snowflake templates (F1–F5)", "Lower is better · 5 templates"),
       makeCat("watdiv-star", /star/i, "Star templates (S1–S7)", "Lower is better · 7 templates"),
@@ -957,8 +1027,8 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
     const row = requireRow(forgeTable, (r) => r[0] === q, `sp2b ${q}`);
     const bars = engineBarsFromRow(forgeTable, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
     const sp = bars.find((b) => b.highlight)!;
-    const ql = bars.find((b) => b.label === "QLever");
     const scale = autoScale(bars);
+    const badge = peerBadge(bars, "lower");
     return {
       id,
       title,
@@ -966,7 +1036,7 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: sp.display,
-      ...(ql ? { badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever` } : {}),
+      ...(badge ? { badge } : {}),
       bars,
     };
   };
@@ -1062,7 +1132,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 1.01B distinct triples, 14 GiB cap",
             direction: "lower",
             headline: dbpLoadBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(dbpLoadBars[0]!.value, dbpLoadBars[1]!.value, "lower"))} vs QLever`,
+            badge: peerBadge(dbpLoadBars, "lower", { includeSecond: true }),
             bars: dbpLoadBars,
           },
           {
@@ -1071,7 +1141,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 1.01B distinct triples",
             direction: "lower",
             headline: topFullBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(topFullBars[0]!.value, topFullBars[1]!.value, "lower"))} vs QLever`,
+            badge: peerBadge(topFullBars, "lower"),
             bars: topFullBars,
           },
           {
@@ -1080,7 +1150,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · queries/s",
             direction: "higher",
             headline: efTputBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(efTputBars[0]!.value, efTputBars[1]!.value, "higher"))} vs QLever`,
+            badge: peerBadge(efTputBars, "higher"),
             bars: efTputBars,
           },
           {
@@ -1089,7 +1159,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · queries/s",
             direction: "higher",
             headline: pbTputBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(pbTputBars[0]!.value, pbTputBars[1]!.value, "higher"))} vs QLever`,
+            badge: peerBadge(pbTputBars, "higher"),
             bars: pbTputBars,
           },
         ],
@@ -1104,7 +1174,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: sliceLoadBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(sliceLoadBars[0]!.value, sliceLoadBars[1]!.value, "lower"))} vs QLever`,
+            badge: peerBadge(sliceLoadBars, "lower"),
             bars: sliceLoadBars,
           },
           {
@@ -1113,7 +1183,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · GiB on disk",
             direction: "lower",
             headline: sliceSizeBars[0]!.display,
-            badge: "Smallest index",
+            badge: peerBadge(sliceSizeBars, "lower"),
             bars: sliceSizeBars,
           },
           {
@@ -1123,7 +1193,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: cc50mBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(cc50mBars[0]!.value, cc50mBars[1]!.value, "lower"))} vs QLever`,
+            badge: peerBadge(cc50mBars, "lower"),
             bars: cc50mBars,
           },
           {
@@ -1133,7 +1203,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: top50mBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(top50mBars[0]!.value, top50mBars[1]!.value, "lower"))} vs QLever`,
+            badge: peerBadge(top50mBars, "lower"),
             bars: top50mBars,
           },
         ],
@@ -1166,8 +1236,8 @@ function buildBsbmCharts(docsDir: string): BenchmarkChartSection {
     }
     const sorted = sortBars(bars, "lower");
     const sp = sorted.find((b) => b.highlight)!;
-    const ql = sorted.find((b) => b.label === "QLever");
     const scale = autoScale(sorted);
+    const badge = peerBadge(sorted, "lower");
     return {
       id,
       title,
@@ -1175,7 +1245,7 @@ function buildBsbmCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: sp.display,
-      ...(ql ? { badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever` } : {}),
+      ...(badge ? { badge } : {}),
       bars: sorted,
     };
   };
@@ -1236,7 +1306,7 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
       subtitle: `Lower is better · ${derivedLabel}`,
       direction: "lower",
       headline: fmtSec(sp20),
-      badge: `${fmtRatio(speedupRatio(sp20, nemo, "lower"))} vs Nemo`,
+      badge: peerBadge(bars, "lower"),
       bars,
     };
   };
@@ -1245,7 +1315,6 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
     const row = requireRow(lubmTable, (r) => r[0] === q, `LUBM ${q}`);
     const bars = engineBarsFromRow(lubmTable, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
     const sp = bars.find((b) => b.highlight)!;
-    const ql = bars.find((b) => b.label === "QLever")!;
     const scale = autoScale(bars);
     return {
       id,
@@ -1254,7 +1323,7 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: sp.display,
-      badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever`,
+      badge: peerBadge(bars, "lower"),
       bars,
     };
   };
@@ -1379,17 +1448,18 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
 
   const makeElkChart = (id: string, pattern: RegExp, title: string, classes: string): BenchmarkChart => {
     const [sp, elk] = elkRow8T(pattern, title);
+    const bars: BenchmarkBar[] = [
+      { label: "Sparkles", value: sp, display: fmtMs(sp), highlight: true },
+      { label: "ELK 0.6.0", value: elk, display: fmtMs(elk) },
+    ];
     return {
       id,
       title,
       subtitle: `Lower is better · ${classes} · 8 threads`,
       direction: "lower",
       headline: fmtMs(sp),
-      badge: `${fmtRatio(speedupRatio(sp, elk, "lower"))} vs ELK`,
-      bars: [
-        { label: "Sparkles", value: sp, display: fmtMs(sp), highlight: true },
-        { label: "ELK 0.6.0", value: elk, display: fmtMs(elk) },
-      ],
+      badge: peerBadge(bars, "lower"),
+      bars,
     };
   };
 
@@ -1455,11 +1525,6 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
     }
     const bars = sortBars(rawBars, "lower");
     const scale = autoScale(bars);
-    const konSpd = fmtRatio(speedupRatio(row.sp4, row.kon4, "lower"));
-    const badge =
-      typeof row.hermit1 === "number"
-        ? `${konSpd} Konclude · ${fmtRatio(speedupRatio(row.sp4, row.hermit1, "lower"))} HermiT`
-        : `${konSpd} vs Konclude (4T)`;
     return {
       id,
       title,
@@ -1467,11 +1532,32 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: fmtMs(row.sp4),
-      badge,
+      badge: peerBadge(bars, "lower", { includeSecond: true }),
       bars,
       ...(caption ? { caption } : {}),
     };
   };
+
+  const dlHornGeomeanBars = sortBars(
+    [
+      { label: "Sparkles (4T)", value: dlData.hornGeomean44Sp4Ms, display: fmtMs(dlData.hornGeomean44Sp4Ms), highlight: true },
+      { label: "Sparkles (1T)", value: dlData.hornGeomean44Sp1Ms, display: fmtMs(dlData.hornGeomean44Sp1Ms), highlight: true },
+      { label: "Konclude (4T)", value: dlData.hornGeomean44Kon4Ms, display: fmtMs(dlData.hornGeomean44Kon4Ms) },
+      { label: "Konclude (1T)", value: dlData.hornGeomean44Kon1Ms, display: fmtMs(dlData.hornGeomean44Kon1Ms) },
+      { label: "HermiT 1.4.5 (1T)", value: dlData.hornGeomean44Hermit1Ms, display: fmtMs(dlData.hornGeomean44Hermit1Ms) },
+    ],
+    "lower",
+  );
+  const robotGoBars: BenchmarkBar[] = [
+    { label: "sparkles classify", value: spClassifyGo, display: fmtSec(spClassifyGo), highlight: true, note: "taxonomy" },
+    { label: "sparkles reason", value: spReasonGo, display: fmtSec(spReasonGo), highlight: true },
+    { label: "robot reason", value: robotGoVal, display: fmtSec(robotGoVal) },
+  ];
+  const robotChebiBars: BenchmarkBar[] = [
+    { label: "sparkles classify", value: spClassifyChebi, display: fmtSec(spClassifyChebi), highlight: true, note: "taxonomy" },
+    { label: "sparkles reason", value: spReasonChebi, display: fmtSec(spReasonChebi), highlight: true },
+    { label: "robot reason", value: robotChebiVal, display: fmtSec(robotChebiVal) },
+  ];
 
   const tboxSpd1 = speedupRatio(dlData.incrHornTbox1.keptRemoval, dlData.incrHornTbox1.fresh, "lower");
   const aboxSpd1 = speedupRatio(dlData.incrHornAbox1.keptRemoval, dlData.incrHornAbox1.fresh, "lower");
@@ -1502,17 +1588,8 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(dlData.hornGeomean44Sp4Ms),
-            badge: `${fmtRatio(dlData.hornSpeedup44Kon4)} Konclude · ${fmtRatio(dlData.hornSpeedup44Hermit4)} HermiT`,
-            bars: sortBars(
-              [
-                { label: "Sparkles (4T)", value: dlData.hornGeomean44Sp4Ms, display: fmtMs(dlData.hornGeomean44Sp4Ms), highlight: true },
-                { label: "Sparkles (1T)", value: dlData.hornGeomean44Sp1Ms, display: fmtMs(dlData.hornGeomean44Sp1Ms), highlight: true },
-                { label: "Konclude (4T)", value: dlData.hornGeomean44Kon4Ms, display: fmtMs(dlData.hornGeomean44Kon4Ms) },
-                { label: "Konclude (1T)", value: dlData.hornGeomean44Kon1Ms, display: fmtMs(dlData.hornGeomean44Kon1Ms) },
-                { label: "HermiT 1.4.5 (1T)", value: dlData.hornGeomean44Hermit1Ms, display: fmtMs(dlData.hornGeomean44Hermit1Ms) },
-              ],
-              "lower",
-            ),
+            badge: peerBadge(dlHornGeomeanBars, "lower", { includeSecond: true }),
+            bars: dlHornGeomeanBars,
             caption: `All 47 files vs Konclude: ${fmtMs(dlData.hornGeomeanSp4Ms)} vs ${fmtMs(dlData.hornGeomeanKon4Ms)} (${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)}) · HermiT timed out/OOMed on 3 OBO files`,
           },
           makeHornKoncludeChart(
@@ -1644,7 +1721,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: goRefBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(goRefBars[0]!.value, goRefBars.find((b) => b.label === "Konclude")!.value, "lower"))} vs Konclude`,
+            badge: peerBadge(goRefBars, "lower"),
             bars: goRefBars,
           },
           {
@@ -1654,7 +1731,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: chebiRefBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(chebiRefBars[0]!.value, chebiRefBars.find((b) => b.label === "Konclude")!.value, "lower"))} vs Konclude`,
+            badge: peerBadge(chebiRefBars, "lower"),
             bars: chebiRefBars,
           },
           {
@@ -1664,7 +1741,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: oreRefBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(oreRefBars[0]!.value, oreRefBars.find((b) => b.label === "Konclude")!.value, "lower"))} vs Konclude`,
+            badge: peerBadge(oreRefBars, "lower", { includeSecond: true }),
             bars: oreRefBars,
           },
           {
@@ -1673,7 +1750,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · MiB (8T where supported)",
             direction: "lower",
             headline: oreMemBars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(oreMemBars[0]!.value, oreMemBars.find((b) => b.label === "Konclude")!.value, "lower"))} vs Konclude`,
+            badge: peerBadge(oreMemBars, "lower"),
             bars: oreMemBars,
           },
         ],
@@ -1687,12 +1764,8 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · parse, classify & write OFN",
             direction: "lower",
             headline: fmtSec(spReasonGo),
-            badge: `${fmtRatio(speedupRatio(spReasonGo, robotGoVal, "lower"))} vs ROBOT`,
-            bars: [
-              { label: "sparkles classify", value: spClassifyGo, display: fmtSec(spClassifyGo), highlight: true, note: "taxonomy" },
-              { label: "sparkles reason", value: spReasonGo, display: fmtSec(spReasonGo), highlight: true },
-              { label: "robot reason", value: robotGoVal, display: fmtSec(robotGoVal) },
-            ],
+            badge: peerBadge(robotGoBars, "lower", { featuredValue: spReasonGo }),
+            bars: robotGoBars,
           },
           {
             id: "el-robot-chebi",
@@ -1700,12 +1773,8 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · parse, classify & write OFN",
             direction: "lower",
             headline: fmtSec(spReasonChebi),
-            badge: `${fmtRatio(speedupRatio(spReasonChebi, robotChebiVal, "lower"))} vs ROBOT`,
-            bars: [
-              { label: "sparkles classify", value: spClassifyChebi, display: fmtSec(spClassifyChebi), highlight: true, note: "taxonomy" },
-              { label: "sparkles reason", value: spReasonChebi, display: fmtSec(spReasonChebi), highlight: true },
-              { label: "robot reason", value: robotChebiVal, display: fmtSec(robotChebiVal) },
-            ],
+            badge: peerBadge(robotChebiBars, "lower", { featuredValue: spReasonChebi }),
+            bars: robotChebiBars,
           },
         ],
       },
@@ -1736,7 +1805,6 @@ function buildFullTextCharts(docsDir: string): BenchmarkChartSection {
       const row = requireRow(ft, (r) => r[0] === q, `full-text ${q}`);
       const bars = engineBarsFromRow(ft, row, cols, parseLeadingNumber, fmtMs, "lower");
       const sp = bars.find((b) => b.highlight)!;
-      const ql = bars.find((b) => b.label === "QLever")!;
       const barScale = autoScale(bars);
       return {
         id: `${prefix}-${q}`,
@@ -1745,7 +1813,7 @@ function buildFullTextCharts(docsDir: string): BenchmarkChartSection {
         direction: "lower",
         scale: barScale,
         headline: sp.display,
-        badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever`,
+        badge: peerBadge(bars, "lower"),
         bars,
       };
     });
@@ -2212,7 +2280,6 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
     const row = requireRow(bulk, (r) => rowPattern.test(r[0] ?? ""), title);
     const bars = engineBarsFromRow(bulk, row, loadCols, parseLeadingNumber, isRss ? fmtMiB : fmtSec, "lower");
     const sp = bars.find((b) => b.highlight)!;
-    const ql = bars.find((b) => b.label === "QLever")!;
     const scale = autoScale(bars);
     return {
       id,
@@ -2221,7 +2288,7 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: sp.display,
-      badge: `${fmtRatio(speedupRatio(sp.value, ql.value, "lower"))} vs QLever`,
+      badge: peerBadge(bars, "lower"),
       bars,
     };
   };
@@ -2339,7 +2406,7 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · commits/s (durability differs)",
             direction: "higher",
             headline: churn1mBars.find((b) => b.highlight)!.display,
-            badge: "Synced WAL",
+            badge: peerBadge(churn1mBars, "higher"),
             bars: churn1mBars,
           },
           {
@@ -2349,7 +2416,7 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
             direction: "higher",
             scale: "log",
             headline: mixR1Bars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(mixR1Bars[0]!.value, mixR1Bars[1]!.value, "higher"))} vs QLever`,
+            badge: peerBadge(mixR1Bars, "higher"),
             bars: mixR1Bars,
           },
           {
@@ -2358,7 +2425,7 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · 16 readers + 1 writer (Oxigraph: 0)",
             direction: "higher",
             headline: mixR10Bars[0]!.display,
-            badge: `${fmtRatio(speedupRatio(mixR10Bars[0]!.value, mixR10Bars[1]!.value, "higher"))} vs QLever`,
+            badge: peerBadge(mixR10Bars, "higher"),
             bars: mixR10Bars,
           },
           {
@@ -2367,7 +2434,7 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · unsynced Oxigraph leads writes while completing 16 reads/s",
             direction: "higher",
             headline: mixW1Bars.find((b) => b.highlight)!.display,
-            badge: "Durability tradeoff",
+            badge: peerBadge(mixW1Bars, "higher"),
             badgeTone: "caution",
             bars: mixW1Bars,
           },
@@ -2441,14 +2508,13 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
     id: string,
     rowPattern: RegExp,
     title: string,
-    peerLabel: string,
     isMem = false,
   ): BenchmarkChart => {
     const row = requireRow(table, (r) => rowPattern.test(r[0] ?? ""), title);
     const bars = engineBarsFromRow(table, row, cols, parseLeadingNumber, isMem ? fmtMiB : fmtMs, "lower");
     const sp = bars.find((b) => b.highlight)!;
-    const peer = bars.find((b) => b.label === peerLabel);
     const scale = autoScale(bars);
+    const badge = peerBadge(bars, "lower");
     return {
       id,
       title,
@@ -2456,7 +2522,7 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: sp.display,
-      ...(peer ? { badge: `${fmtRatio(speedupRatio(sp.value, peer.value, "lower"))} vs ${peerLabel}` } : {}),
+      ...(badge ? { badge } : {}),
       bars,
     };
   };
@@ -2469,25 +2535,25 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
       {
         label: "JVM (Jena)",
         charts: [
-          makeBindingChart(jvm, jvmCols, "bind-jvm-2hop", /^two-hop-count$/i, "two-hop-count", "Jena TDB2"),
-          makeBindingChart(jvm, jvmCols, "bind-jvm-order", /^order-by-full$/i, "order-by-full", "Jena TDB2"),
-          makeBindingChart(jvm, jvmCols, "bind-jvm-rss", /Peak RSS, load process/i, "Load process peak RSS", "Jena TDB2", true),
+          makeBindingChart(jvm, jvmCols, "bind-jvm-2hop", /^two-hop-count$/i, "two-hop-count"),
+          makeBindingChart(jvm, jvmCols, "bind-jvm-order", /^order-by-full$/i, "order-by-full"),
+          makeBindingChart(jvm, jvmCols, "bind-jvm-rss", /Peak RSS, load process/i, "Load process peak RSS", true),
         ],
       },
       {
         label: "Python",
         charts: [
-          makeBindingChart(py, pyCols, "bind-py-2hop", /^two-hop-count$/i, "two-hop-count", "pyoxigraph"),
-          makeBindingChart(py, pyCols, "bind-py-star", /^star-join$/i, "star-join", "pyoxigraph"),
-          makeBindingChart(py, pyCols, "bind-py-export", /^export-500k$/i, "export-500k", "pyoxigraph"),
+          makeBindingChart(py, pyCols, "bind-py-2hop", /^two-hop-count$/i, "two-hop-count"),
+          makeBindingChart(py, pyCols, "bind-py-star", /^star-join$/i, "star-join"),
+          makeBindingChart(py, pyCols, "bind-py-export", /^export-500k$/i, "export-500k"),
         ],
       },
       {
         label: "Node.js",
         charts: [
-          makeBindingChart(node, nodeCols, "bind-node-star", /^star-join$/i, "star-join", "oxigraph (JS)"),
-          makeBindingChart(node, nodeCols, "bind-node-2hop", /^two-hop-count$/i, "two-hop-count", "oxigraph (JS)"),
-          makeBindingChart(node, nodeCols, "bind-node-rss", /Peak RSS, read process/i, "Read process peak RSS", "oxigraph (JS)", true),
+          makeBindingChart(node, nodeCols, "bind-node-star", /^star-join$/i, "star-join"),
+          makeBindingChart(node, nodeCols, "bind-node-2hop", /^two-hop-count$/i, "two-hop-count"),
+          makeBindingChart(node, nodeCols, "bind-node-rss", /Peak RSS, read process/i, "Read process peak RSS", true),
         ],
       },
     ],
@@ -2686,7 +2752,6 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
   });
 
   const spPeak = peakBars.find((b) => b.highlight)!;
-  const qlPeak = peakBars.find((b) => b.label === "QLever")!;
 
   return {
     eyebrow: "Memory & Disk",
@@ -2702,7 +2767,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · MiB",
             direction: "lower",
             headline: rssBars.find((b) => b.highlight)!.display,
-            badge: "Lowest at 10.5M",
+            badge: peerBadge(rssBars, "lower"),
             bars: rssBars,
           },
           {
@@ -2721,7 +2786,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · GiB on disk",
             direction: "lower",
             headline: idxDbpBars[0]!.display,
-            badge: "Smallest index",
+            badge: peerBadge(idxDbpBars, "lower"),
             bars: idxDbpBars,
           },
           {
@@ -2730,7 +2795,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · MiB (QLever leads by 1.43×)",
             direction: "lower",
             headline: spPeak.display,
-            badge: `${fmtRatio(speedupRatio(qlPeak.value, spPeak.value, "lower"))} above QLever`,
+            badge: peerBadge(peakBars, "lower"),
             badgeTone: "caution",
             bars: peakBars,
           },
