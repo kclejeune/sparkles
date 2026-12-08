@@ -213,11 +213,12 @@ pub struct Scan {
     /// list the files of the directories below it, which a scan from one of those
     /// imported into the same area.
     pub partial_areas: HashMap<String, HashSet<String>>,
-    /// The candidate files of each area in [`Self::partial_areas`]: the digests of their
-    /// paths relative to the project's root, and the files themselves. A source whose
-    /// stored path, or whose cached file, is one of these belongs to a directory the
-    /// scan listed even when the current redaction policy gives it another graph.
-    partial_paths: HashMap<String, (HashSet<String>, HashSet<PathBuf>)>,
+    /// The candidate files of each area in [`Self::partial_areas`]: each file by the
+    /// digest of its path relative to the project's root, and the files themselves. A
+    /// source whose stored path, or whose cached file, is one of these belongs to a
+    /// directory the scan listed even when the current redaction policy gives it another
+    /// graph.
+    partial_paths: HashMap<String, (HashMap<String, PathBuf>, HashSet<PathBuf>)>,
 }
 
 impl Scan {
@@ -235,28 +236,54 @@ impl Scan {
     }
 
     /// Whether this scan listed the place of a source with `graph`, as [`Self::lists`]
-    /// decides, or by the source's own path in an area listed in part. A source there
-    /// whose unredacted `stored_path` relative to the project's root, or whose file in
-    /// the cache, `cached_file`, is one of the candidate files the scan listed belongs to
-    /// a listed directory, even when a change of the redaction policy moved that file's
-    /// graph. A source whose path is redacted or unknown keeps only [`Self::lists`].
+    /// decides, or by the source's own path in an area listed in part
+    /// ([`Self::listed_file`]). A source whose path is redacted or unknown and that the
+    /// cache does not place keeps only [`Self::lists`].
     pub fn lists_source(
         &self,
         graph: &str,
         stored_path: Option<&str>,
         cached_file: Option<&Path>,
     ) -> bool {
-        if self.lists(graph) {
-            return true;
-        }
+        self.lists(graph) || self.listed_file(graph, stored_path, cached_file).is_some()
+    }
+
+    /// The candidate file of an area listed in part that a source with `graph` names,
+    /// even when a change of the redaction policy moved that file's graph within the
+    /// area. The source's unredacted `stored_path` relative to the project's root names
+    /// it when the server has one. Only a source without a usable stored path is placed
+    /// by its file in the cache, `cached_file`, since the stored path records the file
+    /// that published the graph last, and two paths such as `a.b/AGENTS.md` and
+    /// `a/b/AGENTS.md` can share one graph.
+    pub fn listed_file(
+        &self,
+        graph: &str,
+        stored_path: Option<&str>,
+        cached_file: Option<&Path>,
+    ) -> Option<&Path> {
         let stored = stored_path
             .filter(|p| !p.contains("[redacted:"))
             .map(|p| ids::digest(p.as_bytes()));
-        self.partial_paths.iter().any(|(area, (digests, files))| {
-            graph.starts_with(area.as_str())
-                && (stored.as_ref().is_some_and(|d| digests.contains(d))
-                    || cached_file.is_some_and(|f| files.contains(f)))
-        })
+        self.partial_paths
+            .iter()
+            .filter(|(area, _)| graph.starts_with(area.as_str()))
+            .find_map(|(_, (digests, files))| match &stored {
+                Some(d) => digests.get(d).map(PathBuf::as_path),
+                None => cached_file.and_then(|f| files.get(f)).map(PathBuf::as_path),
+            })
+    }
+
+    /// Whether `graph` lies in an area listed in part that this scan could not read in
+    /// full, such as one whose instruction file is unreadable. A source that the area's
+    /// candidate files place there may then belong to a file the scan did not read.
+    pub fn in_incomplete_partial_area(&self, graph: &str) -> bool {
+        self.partial_areas
+            .keys()
+            .any(|area| graph.starts_with(area.as_str()))
+            && self
+                .incomplete_areas
+                .iter()
+                .any(|i| graph.starts_with(i.as_str()))
     }
 
     /// The keys this scan reconciles once a sync compares it with the server: each
@@ -397,12 +424,14 @@ pub fn scan_carried(req: &Request, policy: &redact::Policy, carried: Carried) ->
 pub const CARRIED_BYTES: usize = 8 << 20;
 
 /// The files a probe of [`scan_unchanged`] read, each read once and redacted, for the
-/// full scan that follows it, up to [`CARRIED_BYTES`] of them. The cap counts each kept
-/// path and map entry as well as the contents, so a probe that meets many skipped or
-/// refused files keeps no unbounded copy of the listing.
+/// full scan that follows it, up to [`CARRIED_BYTES`] of them. The cap counts every
+/// allocation the copies keep: each kept path, the heap buffers of each read, and the
+/// map's whole table, including its unused buckets, at the size it grows to before an
+/// insertion that would grow it. A probe that meets many skipped or refused files thus
+/// keeps no unbounded copy of the listing.
 pub struct Carried {
     reads: HashMap<PathBuf, Loaded>,
-    /// the bytes `reads` holds ([`Carried::cost`])
+    /// the heap bytes of the kept paths and reads ([`Carried::cost`]), without the table
     bytes: usize,
     limit: usize,
 }
@@ -413,6 +442,10 @@ impl Default for Carried {
     }
 }
 
+/// The control bytes a hash table keeps past its last bucket, with room for the
+/// alignment of its control bytes.
+const TABLE_TAIL: usize = 32;
+
 impl Carried {
     fn with_limit(limit: usize) -> Carried {
         Carried {
@@ -422,17 +455,60 @@ impl Carried {
         }
     }
 
-    /// The bytes keeping `loaded` at `path` costs: the read's heap copy
-    /// ([`Loaded::size`]), the path's key, and the map's slot with its control byte.
+    /// The heap bytes keeping `loaded` at `path` costs outside the table: the read's
+    /// buffers ([`Loaded::size`]) and the path's key.
     fn cost(path: &Path, loaded: &Loaded) -> usize {
-        loaded.size() + path.as_os_str().len() + std::mem::size_of::<(PathBuf, Loaded)>() + 1
+        loaded.size() + path.as_os_str().len()
     }
 
-    /// Keep a copy of what the probe read at `path` when it fits the cap. A read that
-    /// does not fit is left for the full scan to read again.
+    /// The bytes a table that holds `capacity` entries allocates: a power of two of
+    /// buckets, at most seven eighths full once it has eight, each with an entry's slot
+    /// and a control byte. The estimate is never below the table's allocation.
+    fn table_bytes(capacity: usize) -> usize {
+        if capacity == 0 {
+            return 0;
+        }
+        let buckets = if capacity < 8 {
+            (capacity + 1).next_power_of_two()
+        } else {
+            (capacity * 8).div_ceil(7).next_power_of_two()
+        };
+        buckets * (std::mem::size_of::<(PathBuf, Loaded)>() + 1) + TABLE_TAIL
+    }
+
+    /// The bytes all kept copies hold, with the table.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.bytes + Carried::table_bytes(self.reads.capacity())
+    }
+
+    /// Keep a copy of what the probe read at `path` when it fits the cap with the table
+    /// at the size the insertion needs. A read that does not fit is left for the full
+    /// scan to read again.
     fn keep(&mut self, path: &Path, loaded: &Loaded) {
         let size = Carried::cost(path, loaded);
-        if self.bytes.saturating_add(size) > self.limit {
+        let (len, capacity) = (self.reads.len(), self.reads.capacity());
+        // a full table grows to about twice its capacity
+        let needed = if len < capacity {
+            capacity
+        } else {
+            (capacity * 2).max(3)
+        };
+        let fits = |table: usize, bytes: usize| {
+            bytes
+                .checked_add(size)
+                .and_then(|b| b.checked_add(table))
+                .is_some_and(|total| total <= self.limit)
+        };
+        if !fits(Carried::table_bytes(needed), self.bytes) {
+            return;
+        }
+        if len == capacity && self.reads.try_reserve(needed - len).is_err() {
+            return;
+        }
+        if !fits(Carried::table_bytes(self.reads.capacity()), self.bytes) {
+            // the table grew past the estimate: keep nothing more
+            self.reads.shrink_to_fit();
             return;
         }
         self.bytes += size;
@@ -500,7 +576,8 @@ enum Loaded {
 }
 
 impl Loaded {
-    /// The bytes a copy of this read holds on the heap.
+    /// The bytes a copy of this read holds on the heap. A clone allocates each buffer at
+    /// its length, so the backing storage of `redactions` counts its `String` headers.
     fn size(&self) -> usize {
         match self {
             Loaded::Skip(_) | Loaded::Refused => 0,
@@ -508,6 +585,7 @@ impl Loaded {
                 r.bytes.len()
                     + r.text.len()
                     + r.modified.len()
+                    + std::mem::size_of_val(r.redactions.as_slice())
                     + r.redactions.iter().map(String::len).sum::<usize>()
                     + std::mem::size_of_val(r.edits.as_slice())
             }
@@ -1677,7 +1755,7 @@ impl Scanner<'_> {
             // Only these directories are listed, so only their files' graphs are: a
             // scan from the root leaves alone the files a scan from below imported.
             let mut listed = HashSet::new();
-            let mut digests = HashSet::new();
+            let mut digests = HashMap::new();
             let mut files = HashSet::new();
             for dir in &dirs {
                 for name in ["AGENTS.override.md", "AGENTS.md"] {
@@ -1685,7 +1763,7 @@ impl Scanner<'_> {
                     let rel_path = rel(&file, &project.root);
                     let key = self.path_key(&rel_path);
                     listed.insert(format!("{area}{}", ids::segment(&key)));
-                    digests.insert(ids::digest(rel_path.as_bytes()));
+                    digests.insert(ids::digest(rel_path.as_bytes()), file.clone());
                     files.insert(file);
                 }
             }
@@ -2128,20 +2206,49 @@ mod tests {
                 identity: None,
             })
         };
-        let entry = std::mem::size_of::<(PathBuf, Loaded)>() + 1;
-        assert_eq!(Carried::cost(Path::new("/a"), &read(30)), 60 + 2 + entry);
+        assert_eq!(Carried::cost(Path::new("/a"), &read(30)), 60 + 2);
+        // a copy's redaction names hold their headers as well as their bytes
+        let mut named = read(30);
+        if let Loaded::Read(r) = &mut named {
+            r.redactions = vec!["github-token".into()];
+        }
+        assert_eq!(
+            Carried::cost(Path::new("/a"), &named),
+            62 + std::mem::size_of::<String>() + 12
+        );
+        // the table's unused buckets count: four buckets hold three entries
+        let slot = std::mem::size_of::<(PathBuf, Loaded)>() + 1;
+        assert_eq!(Carried::table_bytes(3), 4 * slot + TABLE_TAIL);
+        assert_eq!(Carried::table_bytes(7), 8 * slot + TABLE_TAIL);
+        assert_eq!(Carried::table_bytes(14), 16 * slot + TABLE_TAIL);
         // room for /a and /c, not for /a and /b
-        let mut c = Carried::with_limit(94 + 2 * entry);
+        let table = Carried::table_bytes(3);
+        let mut c = Carried::with_limit(94 + table);
         c.keep(Path::new("/a"), &read(30));
         c.keep(Path::new("/b"), &read(30));
         c.keep(Path::new("/c"), &read(10));
-        assert_eq!(c.bytes, 84 + 2 * entry);
+        assert_eq!(c.bytes, 84);
+        assert!(c.held() <= 94 + table, "{}", c.held());
         assert!(c.reads.contains_key(Path::new("/a")));
         assert!(!c.reads.contains_key(Path::new("/b")));
         assert!(c.reads.contains_key(Path::new("/c")));
         assert_eq!(Carried::default().limit, CARRIED_BYTES);
-        // skips and refusals hold no contents, but their paths and entries count
-        let mut c = Carried::with_limit(10 * entry);
+        // a full table keeps no more entries when its growth would pass the cap, even
+        // when the entry's own bytes fit
+        let limit = table + 100;
+        assert!(Carried::table_bytes(6) > limit);
+        let mut c = Carried::with_limit(limit);
+        for i in 0..8 {
+            c.keep(
+                &PathBuf::from(format!("/s/{i}.md")),
+                &Loaded::Skip("generated"),
+            );
+        }
+        assert_eq!(c.reads.len(), 3);
+        assert!(c.bytes < 100 && c.held() <= limit, "{}", c.held());
+        // skips and refusals hold no contents, but their paths and the table count
+        let limit = Carried::table_bytes(14) + 1000;
+        let mut c = Carried::with_limit(limit);
         for i in 0..1000 {
             let p = PathBuf::from(format!("/generated/{i}.md"));
             c.keep(
@@ -2153,8 +2260,13 @@ mod tests {
                 },
             );
         }
-        assert!(c.bytes <= 10 * entry);
-        assert!(c.reads.len() < 10, "{}", c.reads.len());
+        assert!(c.held() <= limit, "{}", c.held());
+        assert!(c.reads.len() <= 14, "{}", c.reads.len());
+        assert!(
+            Carried::table_bytes(c.reads.capacity()) <= Carried::table_bytes(14),
+            "{}",
+            c.reads.capacity()
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -2200,7 +2312,7 @@ mod tests {
         write(&b, &"Beta, edited. ".repeat(100));
         let known = |p: &Path| (p != b).then(|| graphs[p].clone());
         READS.with(|r| r.borrow_mut().clear());
-        let limit = 700;
+        let limit = Carried::table_bytes(3) + 700;
         let (_, changed, carried) = collect_files(
             &req,
             &policy,
@@ -2211,7 +2323,7 @@ mod tests {
         );
         assert!(changed);
         assert_eq!(READS.with(|r| r.borrow().len()), 3);
-        assert!(carried.bytes <= limit);
+        assert!(carried.held() <= limit);
         assert!(carried.reads.contains_key(&repo.join("CLAUDE.md")));
         assert!(!carried.reads.contains_key(&repo.join("docs/a.md")));
         assert!(!carried.reads.contains_key(&b));

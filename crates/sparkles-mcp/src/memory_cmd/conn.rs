@@ -272,6 +272,24 @@ impl Conn {
         })
     }
 
+    /// A connection whose requests `router` answers in this process, for tests that
+    /// stand in for the server.
+    #[cfg(test)]
+    pub(crate) fn with_router(dataset: &str, router: axum::Router) -> Conn {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        Conn {
+            kind: Kind::Local {
+                rt,
+                router,
+                loc: std::path::PathBuf::new(),
+            },
+            dataset: dataset.to_string(),
+        }
+    }
+
     /// The server's base URL or the database directory, for the cache's key and the
     /// configuration printed by `setup`.
     pub fn label(&self) -> String {

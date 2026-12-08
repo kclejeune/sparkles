@@ -4702,7 +4702,12 @@ working directory, so a sync from the root keeps the files that a sync from a
 subdirectory imported. Such a sync reconciles only the files it listed, so a later sync
 from a subdirectory reconciles that directory's files with the server. A source whose
 stored path names one of the listed files belongs to it even after a new redaction
-pattern moves the file's key, so the sync retracts the old key.
+pattern moves the file's key within the same project identity. The sync registers the
+new key with the old key's extracted facts and retracts the old key only after the new
+key is published, so a failed publish leaves the old key's facts live. The cached path
+of a file places a source only when the server has no usable stored path. A pattern
+that also changes the project's identity leaves the old key's source in place under
+the old project, and `sparkles memory forget` removes it.
 
 A direct registration under the import base, or in any graph when
 `redaction.everywhere` is true, fails with `secret-detected` when the server detects a

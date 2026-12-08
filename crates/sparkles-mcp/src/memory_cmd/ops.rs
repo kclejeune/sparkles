@@ -1807,7 +1807,7 @@ fn status_graph_parts<'a>(
 }
 
 /// Match each stored source against the local scan of its project identity.
-fn status_files(
+pub(super) fn status_files(
     scan: &sparkles_memory_import::Scan,
     harness: Option<Harness>,
     listed: &std::collections::BTreeMap<String, sync::Listed>,
@@ -1855,7 +1855,13 @@ fn status_files(
             if !in_area && group.is_empty() && !scan.refused_instruction_graphs.contains(&graph) {
                 continue;
             }
-            if scan.absence_uncertain(&graph, stored_path) {
+            // A Codex file that cannot be read leaves only its area incomplete. A source
+            // that its stored path places in that area under a key the scan did not
+            // list, after a new redaction policy moved the file's key, may be that file.
+            let rekeyed = in_area && !scan.lists(&graph);
+            if scan.absence_uncertain(&graph, stored_path)
+                || (rekeyed && scan.in_incomplete_partial_area(&graph))
+            {
                 files.push(json!({"path": stored.file_path.as_deref().unwrap_or(source), "source": source, "status": "ambiguous"}));
             } else if in_area {
                 missing.push(
