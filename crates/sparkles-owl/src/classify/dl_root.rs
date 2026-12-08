@@ -471,10 +471,6 @@ impl MRep {
 }
 
 impl RootSt {
-    pub(super) fn at_constant(&self, u: u32) -> &[(u32, Lit)] {
-        self.by_const.get(&u).map_or(&[], Vec::as_slice)
-    }
-
     /// The existential restrictions and constants of the context's edges over `f_e(u)` to
     /// the successor w.
     pub(super) fn edges_to(&self, w: Ex) -> &[(Ex, u32)] {
@@ -3859,24 +3855,10 @@ fn derive_covered<S: Sink>(
     let inv = inv_of(ix, dix(ix));
     let lits = &out.dl().lits;
     body.retain(|&l| !matches!(lits.view(l, inv), XLit::Atom(TOP, _)));
-    let mut holds = false;
-    head.retain(|&l| match lits.view(l, inv) {
-        XLit::Atom(BOTTOM, _) => false,
-        XLit::Atom(TOP, _) => {
-            holds = true;
-            true
-        }
-        v => match super::dl_rules::declared_comparison(ix, v) {
-            Some(value) => {
-                holds |= value;
-                value
-            }
-            None => true,
-        },
-    });
-    if holds {
+    if !super::dl_rules::simplify_rooted_head(ix, st, &mut head, true, out) {
         return false;
     }
+    let lits = &out.dl().lits;
     body.sort_unstable();
     body.dedup();
     head.sort_unstable();
@@ -11306,6 +11288,12 @@ pub(super) mod tests {
             self.dl.hyp.insert(e, h);
             e
         }
+        /// Gives a seeded existential a positive occurrence without adding a consequence.
+        pub(in crate::classify) fn positive_some_h(&mut self, r: Role, c: Ex) -> Ex {
+            let e = self.some_h(r, c);
+            self.sub(e, e);
+            e
+        }
         pub(in crate::classify) fn clause(&mut self, body: Vec<Ex>, head: Vec<Ex>) {
             self.dl.clauses.push((body, head));
         }
@@ -11592,6 +11580,7 @@ pub(super) mod tests {
             lits: &d.run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let fork = [atom, XLit::Eq(b, f).canon(inv), XLit::Eq(c, f).canon(inv)];
         let mut stage = d.clauses();
@@ -13084,18 +13073,107 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn named_witness_facts_reach_the_cardinality_solver_in_either_order() {
+        use super::super::dl_card::{CardKind, CardPremise, FillerExpr};
+
+        for inequality in [false, true] {
+            for edge_first in [false, true] {
+                let mut s = Sig::new();
+                let query = s.class("Q");
+                let filler = s.class("F");
+                let [a, b] = ["a", "b"].map(|n| s.ind(n));
+                let r = s.role("r");
+                // Only the algebraic solver knows the upper bound. Q allows no
+                // F-neighbor, or at most one neighbor when testing inequality.
+                s.dl.counting = true;
+                s.dl.card.atom_to_ex.push(Some(filler));
+                s.dl.card.premises.push(CardPremise {
+                    holder: query,
+                    role: r,
+                    kind: CardKind::Max,
+                    filler: if inequality {
+                        FillerExpr::Top
+                    } else {
+                        FillerExpr::Atom(0)
+                    },
+                    n: u64::from(inequality),
+                });
+                let d = saturate_at(s, Some(query));
+                let [a, b] = [a, b].map(|n| c(n, &d.ix));
+                let edge = XLit::Role(r, RTerm::X, b);
+                let fact = if inequality {
+                    d.add_last(&[], &[XLit::Role(r, RTerm::X, a)]);
+                    XLit::Ne(a, b)
+                } else {
+                    XLit::Atom(filler, b)
+                };
+                let [first, last] = if edge_first {
+                    [edge, fact]
+                } else {
+                    [fact, edge]
+                };
+                d.add_last(&[], &[first]);
+                assert!(!d.bottom(), "premises before {last:?} must be consistent");
+                d.add_last(&[], &[last]);
+                assert!(
+                    d.bottom(),
+                    "adding {last:?} after {first:?} must violate the bound"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ground_comparisons_need_disjoint_singletons() {
         let mut s = Sig::new();
         let [a, b, other] = ["a", "b", "other"].map(|name| s.ind(name));
         s.disjoint_classes(vec![a, b]);
         let d = saturate_root(s);
         let [a, b, other] = [a, b, other].map(|n| c(n, &d.ix));
-        let compare = |v| super::super::dl_rules::declared_comparison(&d.ix, v);
+        let mut out = Stops::new(&d.run);
+        let meter = Meter::new(Bill::Work);
+        let mut compare =
+            |v| super::super::dl_rules::declared_comparison(&d.ix, v, &meter, &mut out);
         assert_eq!(compare(XLit::Eq(a, b)), Some(false));
         assert_eq!(compare(XLit::Ne(b, a)), Some(true));
         assert_eq!(compare(XLit::Eq(a, other)), None);
         assert_eq!(compare(XLit::Ne(a, RTerm::C(u32::MAX))), None);
         assert_eq!(compare(XLit::Eq(RTerm::X, b)), None);
+    }
+
+    #[test]
+    fn a_disjointness_scan_refusal_leaves_the_context_open() {
+        for reads in [WORK_READS, METER_CHECK] {
+            let mut s = Sig::new();
+            let [a, b] = ["a", "b"].map(|name| s.ind(name));
+            // The two individuals occur in separate disjointness sets. The scan can reach
+            // the work bound at the final charge or at a periodic poll.
+            for _ in 0..reads {
+                for n in [a, b] {
+                    let other = s.it.fresh_class();
+                    s.disjoint_classes(vec![n, other]);
+                }
+            }
+            let (ix, _) = probe_ix(s);
+            for at_root in [true, false] {
+                let run = DlRun::new(false, Default::default());
+                let mut out = Stops::new(&run);
+                out.refuse = true;
+                let eq = XLit::Eq(c(a, &ix), c(b, &ix));
+                let Made::Lit(eq) = run.lits.lit(eq, inv_of(&ix, dix(&ix))) else {
+                    unreachable!()
+                };
+                let mut st = State::default();
+                if at_root {
+                    derive(&ix, &mut st, (vec![], vec![eq]), &mut out);
+                } else {
+                    super::super::dl_rules::derive(&ix, &mut st, (vec![], vec![eq]), &mut out);
+                }
+                assert!(st.interrupted && dl(&st).is_none());
+                assert_eq!(out.polls.get(), 1);
+                assert_eq!(run.work(), 1 + reads / WORK_READS);
+            }
+        }
     }
 
     #[test]
@@ -20085,7 +20163,7 @@ Ontology(<http://example.org/g6>
             let s_role = s.role("s");
             s.ax.role_subs.push((r, s_role));
             let e_p = s.some_h(p_role, v_c);
-            let e = s.some_h(r, a);
+            let e = s.positive_some_h(r, a);
             let (ix, _) = probe_ix(s);
             let dx = dix(&ix);
             let root = dx.root.expect("rooted index");

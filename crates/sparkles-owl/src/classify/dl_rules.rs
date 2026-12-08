@@ -7970,7 +7970,12 @@ pub(super) fn simplify_irreflexive<S: Sink>(
 /// Simplifies a ground comparison using disjoint singleton classes. The DL index
 /// lists nominal expressions in individual-id order, with possible holes. Auxiliary
 /// constants have no nominal expression and distinct ids alone imply nothing.
-pub(super) fn declared_comparison(ix: &Index, lit: XLit) -> Option<bool> {
+pub(super) fn declared_comparison<S: Sink>(
+    ix: &Index,
+    lit: XLit,
+    meter: &Meter,
+    out: &mut S,
+) -> Option<bool> {
     let (equal, a, b) = match lit {
         XLit::Eq(RTerm::C(a), RTerm::C(b)) => (true, a, b),
         XLit::Ne(RTerm::C(a), RTerm::C(b)) => (false, a, b),
@@ -7993,10 +7998,66 @@ pub(super) fn declared_comparison(ix: &Index, lit: XLit) -> Option<bool> {
         return None;
     }
     // Index::build groups each expression's set ids in increasing order.
-    ix.disjoint(nominal(b)?)
-        .iter()
-        .any(|s| sets.binary_search(s).is_ok())
-        .then_some(!equal)
+    for set in ix.disjoint(nominal(b)?) {
+        if !meter.read_mut(1, out) {
+            return None;
+        }
+        if sets.binary_search(set).is_ok() {
+            return Some(!equal);
+        }
+    }
+    None
+}
+
+/// Drops false literals from a rooted head in place. A true literal or an
+/// interrupted scan discards the whole inference. Ordinary contexts have already
+/// simplified their non-interned literals using local subsumers.
+pub(super) fn simplify_rooted_head<S: Sink>(
+    ix: &Index,
+    st: &mut State,
+    head: &mut Vec<Lit>,
+    at_root: bool,
+    out: &mut S,
+) -> bool {
+    let dx = dix(ix);
+    let meter = Meter::new(Bill::Work);
+    let mut keep = 0;
+    let mut needed = true;
+    for i in 0..head.len() {
+        let l = head[i];
+        if at_root || l.kind() == XL {
+            let v = out.dl().lits.view(l, |r| dx.inv(ix, r));
+            let truth = match v {
+                XLit::Atom(TOP, _) => Some(true),
+                XLit::Atom(BOTTOM, _) => Some(false),
+                _ => declared_comparison(ix, v, &meter, out),
+            };
+            if meter.stopped() {
+                mark_interrupted(st);
+                needed = false;
+                break;
+            }
+            match truth {
+                Some(true) => {
+                    needed = false;
+                    break;
+                }
+                Some(false) => continue,
+                None => {}
+            }
+        }
+        head[keep] = l;
+        keep += 1;
+    }
+    if meter.unbilled.get() >= WORK_READS {
+        meter.end(out);
+        if !out.go_on() {
+            mark_interrupted(st);
+            return false;
+        }
+    }
+    head.truncate(keep);
+    needed
 }
 
 /// Adds a clause the rules derived in this context: a unit over x goes to the EL rules, an
@@ -8067,21 +8128,7 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
             l.kind() == XL && matches!(lits.view(l, inv), XLit::Atom(b, _) if b == a)
         };
         body.retain(|&l| !is(l, TOP));
-        if head.iter().any(|&l| is(l, TOP)) {
-            return;
-        }
-        head.retain(|&l| {
-            if l.kind() != XL {
-                return true;
-            }
-            let v = lits.view(l, inv);
-            if let Some(value) = declared_comparison(ix, v) {
-                holds |= value;
-                return value;
-            }
-            !matches!(v, XLit::Atom(BOTTOM, _))
-        });
-        if holds {
+        if !simplify_rooted_head(ix, st, &mut head, false, out) {
             return;
         }
     }
@@ -13293,11 +13340,16 @@ fn algebraic_card<S: Sink>(
                     && (g == BOTTOM || card.ex_to_atom.contains_key(&g))
         )
         || matches!(h.node, Node::Exist(r, _) if card.tracked_roles.contains(&r))
-        || card_self_loop(ix, card, h.node)
-        || ((card.ex_to_atom.contains_key(&d) || card.disjoint_with_atom.contains_key(&d))
-            && has_card_self(ix, card, st));
+        || card_self_loop(ix, card, h.node);
     if !triggers {
-        return AlgebraicOutcome::Continue;
+        if !card.ex_to_atom.contains_key(&d) && !card.disjoint_with_atom.contains_key(&d) {
+            return AlgebraicOutcome::Continue;
+        }
+        match has_card_self(ix, card, st, guard) {
+            Some(true) => {}
+            Some(false) => return AlgebraicOutcome::Continue,
+            None => return AlgebraicOutcome::Stopped,
+        }
     }
     if guard.stopped() {
         return AlgebraicOutcome::Stopped;
@@ -13411,10 +13463,19 @@ fn card_self_loop(ix: &Index, card: &super::dl_card::CardIx, node: Node) -> bool
         || ix.roles.inv(r).is_some_and(|i| card.tracked_roles.contains(&i)))
 }
 
-fn has_card_self(ix: &Index, card: &super::dl_card::CardIx, st: &State) -> bool {
-    st.subs
+fn has_card_self<S: Sink>(
+    ix: &Index,
+    card: &super::dl_card::CardIx,
+    st: &State,
+    guard: &mut Guard<'_, S>,
+) -> Option<bool> {
+    let meter = Meter::new(Bill::Work);
+    let found = st
+        .subs
         .iter()
-        .any(|&e| card_self_loop(ix, card, ix.head(e).node))
+        .any(|&e| !meter.read_mut(1, guard) || card_self_loop(ix, card, ix.head(e).node));
+    let stopped = meter.stopped();
+    (finish_card_meter(meter, guard) && !stopped).then_some(found)
 }
 
 /// Whether a new unit changes a rooted witness, including its projected filler or
@@ -15448,15 +15509,20 @@ fn process<S: Sink>(
                     return;
                 }
             }
+        } else if c.body().is_empty()
+            && c.head().len() >= 2
+            && c.head()
+                .iter()
+                .all(|l| l.kind() == X && card.ex_to_atom.contains_key(&l.atom()))
+        {
+            // Either the self loop or its unconditional filler disjunction may arrive last.
+            let Some(changed) = has_card_self(ix, card, st, &mut found_guard) else {
+                mark_interrupted(st);
+                return;
+            };
+            changed
         } else {
-            // The solver uses an all-tracked disjunction as a forced self-neighbor
-            // filler. Either the disjunction or the self loop may arrive last.
-            c.body().is_empty()
-                && c.head().len() >= 2
-                && c.head()
-                    .iter()
-                    .all(|l| l.kind() == X && card.ex_to_atom.contains_key(&l.atom()))
-                && has_card_self(ix, card, st)
+            false
         };
         let outcome = if changed {
             algebraic_card_run(ix, card, st, &mut found, &mut found_guard)
@@ -17243,6 +17309,25 @@ mod tests {
         };
         ax.dl = Some(Box::new(dl));
         Index::build(&ax, &mut it, None, &|| false).unwrap()
+    }
+
+    #[test]
+    fn a_self_loop_probe_stops_at_the_work_bound() {
+        use super::super::dl_root::tests::{Sig, probe_ix};
+
+        let mut sig = Sig::new();
+        let mut st = State::default();
+        for i in 0..=METER_CHECK {
+            st.subs.insert(sig.class(&format!("C{i}")));
+        }
+        let (ix, _) = probe_ix(sig);
+        let mut out = Charges {
+            limit: Some(0),
+            ..Default::default()
+        };
+        let hit = has_card_self(&ix, &Default::default(), &st, &mut Guard::new(&mut out));
+        assert_eq!(hit, None);
+        assert_eq!(out.work, METER_CHECK / WORK_READS);
     }
 
     #[test]

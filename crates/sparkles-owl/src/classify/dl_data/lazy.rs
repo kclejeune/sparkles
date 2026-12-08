@@ -161,10 +161,12 @@ impl Theory {
             return None;
         }
         if let Some(u) = u {
+            // The term index covers every maximal data atom at u, including
+            // atoms introduced by rewriting a successor to that constant.
             if let Some(x) = dl(st)
-                && let Some(root) = &x.root
+                && let Some(ids) = x.store.terms.as_ref().and_then(|t| t.any.get(&RTerm::C(u)))
             {
-                for &(id, _) in root.at_constant(u) {
+                for &id in ids {
                     if !visit(None, scratch) {
                         return None;
                     }
