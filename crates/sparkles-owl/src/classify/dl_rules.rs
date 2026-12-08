@@ -4417,15 +4417,22 @@ pub(super) fn no_xy(v: super::dl_clause::XLit) -> bool {
 /// over v in place of a successor term of t.
 pub(super) fn into_nominal(ix: &Index, d: Ex) -> Option<(Role, u32)> {
     let dx = dix(ix);
-    // a maximum must still merge r(x, v) with the other r-successors, which the counting
-    // rules do over successor terms
-    if dx.root.is_none() || dx.counting {
-        return None;
-    }
+    dx.root?;
     let h = ix.head(d);
-    let Node::Exist(r, _) = h.node else {
+    let Node::Exist(r, filler) = h.node else {
         return None;
     };
+    if dx.counting {
+        // The local and ground at-most rules both take edges to constants. An
+        // explicit value needs only that edge and the range facts at the value.
+        // Minimum-cardinality witnesses with fresh fillers retain their distinct
+        // successor terms, including when the filler implies a singleton.
+        let Node::Nominal(value) = ix.head(filler).node else {
+            return None;
+        };
+        let (_, bound) = dx.nom.as_ref()?.offset(r)?;
+        return (bound == 1).then_some((r, value));
+    }
     singleton_of(ix, h.succ).map(|v| (r, v))
 }
 
@@ -7960,6 +7967,38 @@ pub(super) fn simplify_irreflexive<S: Sink>(
     true
 }
 
+/// Simplifies a ground comparison using disjoint singleton classes. The DL index
+/// lists nominal expressions in individual-id order, with possible holes. Auxiliary
+/// constants have no nominal expression and distinct ids alone imply nothing.
+pub(super) fn declared_comparison(ix: &Index, lit: XLit) -> Option<bool> {
+    let (equal, a, b) = match lit {
+        XLit::Eq(RTerm::C(a), RTerm::C(b)) => (true, a, b),
+        XLit::Ne(RTerm::C(a), RTerm::C(b)) => (false, a, b),
+        _ => return None,
+    };
+    let nominal = |id| {
+        ix.nominals
+            .binary_search_by_key(&id, |&ex| match ix.head(ex).node {
+                Node::Nominal(k) => k,
+                _ => unreachable!("nominal index"),
+            })
+            .ok()
+            .map(|i| ix.nominals[i])
+    };
+    if a == b {
+        return Some(equal);
+    }
+    let sets = ix.disjoint(nominal(a)?);
+    if sets.is_empty() {
+        return None;
+    }
+    // Index::build groups each expression's set ids in increasing order.
+    ix.disjoint(nominal(b)?)
+        .iter()
+        .any(|s| sets.binary_search(s).is_ok())
+        .then_some(!equal)
+}
+
 /// Adds a clause the rules derived in this context: a unit over x goes to the EL rules, an
 /// empty clause makes the context unsatisfiable, and any other clause goes to the store
 /// unless it is redundant.
@@ -8031,7 +8070,20 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
         if head.iter().any(|&l| is(l, TOP)) {
             return;
         }
-        head.retain(|&l| !is(l, BOTTOM));
+        head.retain(|&l| {
+            if l.kind() != XL {
+                return true;
+            }
+            let v = lits.view(l, inv);
+            if let Some(value) = declared_comparison(ix, v) {
+                holds |= value;
+                return value;
+            }
+            !matches!(v, XLit::Atom(BOTTOM, _))
+        });
+        if holds {
+            return;
+        }
     }
     body.sort_unstable();
     body.dedup();
@@ -10545,7 +10597,7 @@ pub(crate) fn with_negative_exist_inert<R>(on: bool, f: impl FnOnce() -> R) -> R
 /// Whether a conditional clause in a rooted run skips unfolding an existential
 /// restriction with no positive occurrence (F24, item 1705).
 #[inline]
-fn negative_exist_inert() -> bool {
+pub(super) fn negative_exist_inert() -> bool {
     #[cfg(test)]
     if let Some(v) = NEG_EXIST_TEST.with(|c| c.get()) {
         return v;
@@ -10635,7 +10687,10 @@ fn rooted_unit<S: Sink>(
             XLit::Role(r, RTerm::X, RTerm::C(v)),
             XLit::Atom(ix.head(d).succ, RTerm::C(v)),
         ] {
-            if let Made::Lit(l) = guard.dl().lits.lit(l.canon(inv), inv) {
+            let Some(made) = admit_lit(l, inv, guard) else {
+                return false;
+            };
+            if let Made::Lit(l) = made {
                 let Some(bytes) = side_exact_bytes(0, 1) else {
                     guard.speculative_overflow();
                     return false;
@@ -13238,17 +13293,9 @@ fn algebraic_card<S: Sink>(
                     && (g == BOTTOM || card.ex_to_atom.contains_key(&g))
         )
         || matches!(h.node, Node::Exist(r, _) if card.tracked_roles.contains(&r))
-        || matches!(
-            h.node,
-            Node::SelfLoop(r)
-                if card.tracked_roles.contains(&r)
-                    || ix.roles.inv(r).is_some_and(|inv| card.tracked_roles.contains(&inv))
-        )
+        || card_self_loop(ix, card, h.node)
         || ((card.ex_to_atom.contains_key(&d) || card.disjoint_with_atom.contains_key(&d))
-            && st
-                .subs
-                .iter()
-                .any(|&e| matches!(ix.head(e).node, Node::SelfLoop(_))));
+            && has_card_self(ix, card, st));
     if !triggers {
         return AlgebraicOutcome::Continue;
     }
@@ -13321,18 +13368,83 @@ fn algebraic_card_on_disj_clause<S: Sink>(
     out
 }
 
-/// Triggers full algebraic evaluation when a new rooted unit role edge arrives in `process()`.
-fn algebraic_card_on_clause<S: Sink>(
+/// The two sources of a named witness in `collect_active_card_state`. A class or
+/// inequality received before its edge will be read when that edge arrives. Lookups
+/// only borrow live units and never intern a role literal.
+fn has_card_witness<S: Sink>(
     ix: &Index,
     card: &super::dl_card::CardIx,
     st: &State,
-    found: &mut Found,
+    id: u32,
+    meter: &Meter,
     guard: &mut Guard<'_, S>,
-) -> AlgebraicOutcome {
-    if guard.stopped() {
-        return AlgebraicOutcome::Stopped;
+) -> Option<bool> {
+    for (i, &e) in st.subs.iter().enumerate() {
+        if i.is_multiple_of(64) && !meter.read_mut(1, guard) {
+            return None;
+        }
+        if let Node::Exist(r, f) = ix.head(e).node
+            && card.tracked_roles.contains(&r)
+            && ix.head(f).node == Node::Nominal(id)
+        {
+            return Some(true);
+        }
     }
-    algebraic_card_run(ix, card, st, found, guard)
+    let Some(d) = dl(st) else { return Some(false) };
+    let inv = |r| dix(ix).inv(ix, r);
+    for &r in &card.tracked_roles {
+        if !meter.read_mut(1, guard) {
+            return None;
+        }
+        let edge = XLit::Role(r, RTerm::X, RTerm::C(id));
+        if let Some(l) = guard.dl().lits.get(edge, inv)
+            && d.store.holds_unit(l, false)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn card_self_loop(ix: &Index, card: &super::dl_card::CardIx, node: Node) -> bool {
+    matches!(node, Node::SelfLoop(r) if card.tracked_roles.contains(&r)
+        || ix.roles.inv(r).is_some_and(|i| card.tracked_roles.contains(&i)))
+}
+
+fn has_card_self(ix: &Index, card: &super::dl_card::CardIx, st: &State) -> bool {
+    st.subs
+        .iter()
+        .any(|&e| card_self_loop(ix, card, ix.head(e).node))
+}
+
+/// Whether a new unit changes a rooted witness, including its projected filler or
+/// an edge of the pairwise-distinctness graph.
+fn card_unit_trigger<S: Sink>(
+    ix: &Index,
+    card: &super::dl_card::CardIx,
+    st: &State,
+    v: XLit,
+    meter: &Meter,
+    guard: &mut Guard<'_, S>,
+) -> Option<bool> {
+    use RTerm::C;
+    match v {
+        XLit::Atom(e, C(id))
+            if card.ex_to_atom.contains_key(&e)
+                || card.disjoint_with_atom.contains_key(&e)
+                || card.filler_disj_tags.contains_key(&e) =>
+        {
+            has_card_witness(ix, card, st, id, meter, guard)
+        }
+        XLit::Ne(C(a), C(b)) if a != b => Some(
+            has_card_witness(ix, card, st, a, meter, guard)?
+                && has_card_witness(ix, card, st, b, meter, guard)?,
+        ),
+        _ => Some(
+            super::dl_root::count::local_edge(v, |r| dix(ix).inv(ix, r))
+                .is_some_and(|(r, t)| matches!(t, C(_)) && card.tracked_roles.contains(&r)),
+        ),
+    }
 }
 
 fn algebraic_card_run<S: Sink>(
@@ -14601,6 +14713,9 @@ fn pred<S: Sink>(
                     head_len += 1;
                 }
                 XL if dx.root.is_some() => match map_xl(lits, l) {
+                    Ok(None) if self::dl(st).is_some_and(|x| x.store.holds_unit(l, false)) => {
+                        return true;
+                    }
                     Ok(None) => head_len += 1,
                     Ok(Some(XLit::Ne(a, b))) if a == b => {}
                     Ok(Some(_)) => head_len += 1,
@@ -15256,7 +15371,13 @@ fn process<S: Sink>(
     } else {
         max.is_empty() && c.unrooted_pred_ready(&found_guard.dl().lits)
     };
-    if ready || rooted && mixed_witness_return(ix, me, &found_guard.dl().lits, c) {
+    // For a Pred-ready marker with an interned body literal, that literal is
+    // ground. Both substitutions return G → G. Succ and local selection still
+    // see the marker, while neither live delivery nor late replay needs it.
+    let ground_marker = rooted && super::dl_root::is_marker(c) && c.head()[0].kind() == XL;
+    if (ready && !ground_marker)
+        || (rooted && mixed_witness_return(ix, me, &found_guard.dl().lits, c))
+    {
         // Pred: the clause goes to the predecessors whose role meets its role atoms
         let x = ds(st);
         let Some(cid) = pred_id(x, id, &mut found_guard) else {
@@ -15312,10 +15433,33 @@ fn process<S: Sink>(
     if dx.counting
         && let Some(card) = dx.card.as_deref()
     {
-        let rooted_unit_edge =
-            rooted && c.body().is_empty() && c.head().len() == 1 && c.head()[0].kind() == XL;
-        let outcome = if rooted_unit_edge {
-            algebraic_card_on_clause(ix, card, st, &mut found, &mut found_guard)
+        let changed = if rooted
+            && c.body().is_empty()
+            && let [l] = c.head()
+            && l.kind() == XL
+        {
+            let v = found_guard.dl().lits.view(*l, |r| dx.inv(ix, r));
+            let meter = Meter::new(Bill::Work);
+            let hit = card_unit_trigger(ix, card, st, v, &meter, &mut found_guard);
+            match (hit, finish_card_meter(meter, &mut found_guard)) {
+                (Some(changed), true) => changed,
+                _ => {
+                    mark_interrupted(st);
+                    return;
+                }
+            }
+        } else {
+            // The solver uses an all-tracked disjunction as a forced self-neighbor
+            // filler. Either the disjunction or the self loop may arrive last.
+            c.body().is_empty()
+                && c.head().len() >= 2
+                && c.head()
+                    .iter()
+                    .all(|l| l.kind() == X && card.ex_to_atom.contains_key(&l.atom()))
+                && has_card_self(ix, card, st)
+        };
+        let outcome = if changed {
+            algebraic_card_run(ix, card, st, &mut found, &mut found_guard)
         } else if c.head().len() >= 2
             && !c
                 .head()
@@ -15488,9 +15632,11 @@ fn process<S: Sink>(
                                 super::dl_clause::XLit::Role(r, RTerm::X, RTerm::C(v)),
                                 super::dl_clause::XLit::Atom(h.succ, RTerm::C(v)),
                             ] {
-                                if let Made::Lit(lit) =
-                                    found_guard.dl().lits.lit(xl.canon(inv), inv)
-                                {
+                                let Some(made) = admit_lit(xl, inv, &mut found_guard) else {
+                                    mark_interrupted(st);
+                                    return;
+                                };
+                                if let Made::Lit(lit) = made {
                                     let Some(bytes) =
                                         side_parts_bytes(&prem, &[], &[], None, Some(lit))
                                     else {
@@ -17097,6 +17243,61 @@ mod tests {
         };
         ax.dl = Some(Box::new(dl));
         Index::build(&ax, &mut it, None, &|| false).unwrap()
+    }
+
+    #[test]
+    fn rooted_cardinality_triggers_follow_named_witnesses() {
+        use super::super::dl_card::CardIx;
+        use super::super::index::{Axioms, Interner};
+        use crate::model::NamedIndividual;
+        use RTerm::{C, X};
+
+        let mut it = Interner::new();
+        let n = it.nominal(&NamedIndividual::new("urn:t:a"));
+        let r = it.role(super::super::index::RoleName::Object(
+            crate::model::ObjectProperty::new("urn:t:r"),
+        ));
+        let e = it.node(Node::Exist(r, n));
+        let ax = Axioms {
+            dl: Some(Box::new(super::super::dl_norm::DlAx {
+                root: Some(it.fresh_class()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let Node::Nominal(a) = ix.head(n).node else {
+            unreachable!()
+        };
+        let b = a + 1;
+        let mut card = CardIx::default();
+        card.tracked_roles.insert(r);
+        card.filler_disj_tags.insert(n, vec![(0, 0)]);
+        let run = DlRun::new(false, Default::default());
+        let mut sink = GroundSink::new(&run);
+        sink.cap = 0;
+        let mut guard = Guard::new(&mut sink);
+        let meter = Meter::new(Bill::Work);
+        let mut st = State::default();
+        let mut hit =
+            |st: &State, v| card_unit_trigger(&ix, &card, st, v, &meter, &mut guard).unwrap();
+        let tag = XLit::Atom(n, C(a));
+        let edge = XLit::Role(r, X, C(b));
+        let ne = XLit::Ne(C(a), C(b));
+        assert!(!hit(&st, tag));
+        assert!(hit(&st, edge));
+        assert!(!hit(&st, XLit::Role(r, C(a), C(b))));
+        assert!(!hit(&st, XLit::Eq(C(a), C(b))));
+        st.subs.insert(e);
+        assert!(hit(&st, tag));
+        assert!(!hit(&st, ne));
+        let Made::Lit(l) = run.lits.lit(edge, |r| dix(&ix).inv(&ix, r)) else {
+            unreachable!()
+        };
+        ds(&mut st).store.add(Clause::new(vec![], vec![l])).unwrap();
+        assert!(hit(&st, XLit::Atom(n, C(b))));
+        assert!(!hit(&st, XLit::Atom(TOP, C(b))));
+        assert!(hit(&st, ne));
     }
 
     /// Drains a ground product of `lists` in `st` under a cap on the reservations, and

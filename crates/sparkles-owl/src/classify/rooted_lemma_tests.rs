@@ -2274,6 +2274,14 @@ mod rule_cases {
             .expect("H1 relays marker G(v) to H2");
         assert!(dl_root::hyp_l(&mut c2.state, xid2, &mut c2.out));
         c2.flush();
+        for (to, msg) in &c2.out.sent {
+            if *to == c1.me
+                && let Concl::PredC(_, id) = *msg
+            {
+                let clause = run.table.get(id);
+                assert!(clause.body() != [g_v] || clause.head() != [g_v]);
+            }
+        }
 
         // 3. H2 derives `G(v) -> B(u)` and Pred transports it across H2 -> H1 -> Q, where
         //    Join with `-> G(v)` discharges `G(v)` to empty-body `-> B(u)`.

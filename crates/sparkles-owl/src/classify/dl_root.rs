@@ -2902,6 +2902,9 @@ pub(super) fn hyper_at<S: Sink>(
                     return false;
                 }
             }
+            // The link that introduced this negative-only existential already
+            // supplies a witness, also when x has been instantiated at a constant.
+            Node::Exist(..) if !h.pos && super::dl_rules::negative_exist_inert() => {}
             Node::Exist(r, _) => {
                 let f = match super::dl_rules::into_nominal(ix, d) {
                     Some((_, v)) => RTerm::C(v),
@@ -3863,7 +3866,13 @@ fn derive_covered<S: Sink>(
             holds = true;
             true
         }
-        _ => true,
+        v => match super::dl_rules::declared_comparison(ix, v) {
+            Some(value) => {
+                holds |= value;
+                value
+            }
+            None => true,
+        },
     });
     if holds {
         return false;
@@ -5095,7 +5104,11 @@ fn root_pred_of_admitted<S: Sink>(
         }
         let mut head_len = 0usize;
         for &l in c.head() {
-            let Some(w) = map_head_xl(lits.view(l, inv)) else {
+            let v = lits.view(l, inv);
+            if v.is_ground() && dl(st).is_some_and(|x| x.store.holds_unit(l, false)) {
+                return true;
+            }
+            let Some(w) = map_head_xl(v) else {
                 return true;
             };
             match w {
@@ -11915,6 +11928,13 @@ pub(super) mod tests {
             );
             assert_eq!(found.products_len(), want, "fixed premise, sel {sel}");
         }
+        ds(&mut st)
+            .store
+            .add(Clause::new(Vec::new(), vec![answer]))
+            .unwrap();
+        let mut found = Found::default();
+        root_pred_of(ix, &st, e, u, &succ, None, &mut found, lits, true);
+        assert_eq!(found.products_len(), 0);
     }
 
     #[test]
@@ -12943,6 +12963,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_negative_only_existential_at_a_constant_keeps_its_told_consequence() {
+        let mut s = Sig::new();
+        let n = s.ind("a");
+        let b = s.class("B");
+        let r = s.role("r");
+        let some = s.some(r, TOP);
+        s.sub(some, b);
+        let done = saturate_seeded(s, None, |ix, _| {
+            vec![(Vec::new(), vec![XLit::Atom(some, c(n, ix))])]
+        });
+        let a = c(n, &done.ix);
+        assert!(!done.ix.head(some).pos);
+        assert!(done.has(&[XLit::Atom(b, a)]));
+        assert!(!done.has(&[XLit::Role(r, a, RTerm::Fc(some, k(a)))]));
+    }
+
+    #[test]
     fn an_existential_meets_the_universals_in_either_order() {
         // {a} ⊑ ∃r.E, ⊤ ⊑ ∀r.G, {a} ⊑ ∀r.H: r(a, f(a)), E(f(a)), G(f(a)), H(f(a))
         let mut s = Sig::new();
@@ -13044,6 +13081,21 @@ pub(super) mod tests {
         assert!(d.has(&[XLit::Atom(a, lo)]));
         assert!(d.has(&[XLit::Atom(b, lo)]));
         assert!(!d.bottom());
+    }
+
+    #[test]
+    fn ground_comparisons_need_disjoint_singletons() {
+        let mut s = Sig::new();
+        let [a, b, other] = ["a", "b", "other"].map(|name| s.ind(name));
+        s.disjoint_classes(vec![a, b]);
+        let d = saturate_root(s);
+        let [a, b, other] = [a, b, other].map(|n| c(n, &d.ix));
+        let compare = |v| super::super::dl_rules::declared_comparison(&d.ix, v);
+        assert_eq!(compare(XLit::Eq(a, b)), Some(false));
+        assert_eq!(compare(XLit::Ne(b, a)), Some(true));
+        assert_eq!(compare(XLit::Eq(a, other)), None);
+        assert_eq!(compare(XLit::Ne(a, RTerm::C(u32::MAX))), None);
+        assert_eq!(compare(XLit::Eq(RTerm::X, b)), None);
     }
 
     #[test]

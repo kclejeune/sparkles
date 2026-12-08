@@ -1059,9 +1059,9 @@ impl Clause {
 /// above x, y and every constant, `x ≻ y`, constants by id, and `f(u) ≻ g(v)` when f is above
 /// g or f is g and u is above v. x and y are incomparable with every constant (Definition 7,
 /// condition 3). An atom is above x, y and every term no greater than one of its own terms,
-/// and no term is above an atom. A literal is the multiset of its terms, `{A, true}` for an
-/// atom, `{s, t}` for `s ≈ t` and `{s, s, t, t}` for `s ≉ t`, and literals are compared by the
-/// multiset extension.
+/// and a successor `f(x)` is above atoms with only variable arguments. A literal is the
+/// multiset of its terms, `{A, true}` for an atom, `{s, t}` for `s ≈ t` and `{s, s, t, t}`
+/// for `s ≉ t`, and literals are compared by the multiset extension.
 ///
 /// Atoms fall into four groups. An atom over a successor term, `f(x)` or `f(u)`, is above
 /// every atom without one, and such atoms are ordered as the runs without constants order
@@ -1280,6 +1280,9 @@ impl Rooted<'_> {
             (OTerm::True, _) => false,
             (_, OTerm::True) => true,
             (OTerm::A(a), OTerm::A(b)) => Rooted::a_gt(a, b),
+            (OTerm::A(RTerm::Fx(_)), OTerm::P(p)) => {
+                matches!(Rooted::group(p), Group::X | Group::Y)
+            }
             (OTerm::A(_), OTerm::P(_)) => false,
             (OTerm::P(p), OTerm::A(t)) => {
                 let (ts, n) = Rooted::args(p);
@@ -4736,6 +4739,13 @@ mod tests {
         let c = Clause::new(vec![], vec![Lit::x(a), xu]);
         c.maximal_rooted(&o, &mut max);
         assert_eq!(max.len(), 2, "{max:?}");
+        let eq = l(XLit::Eq(Fx(1), C(0)));
+        let c = Clause::new(vec![], vec![Lit::x(a), eq, ground]);
+        c.maximal_rooted(&o, &mut max);
+        max.sort_unstable();
+        let mut want = vec![eq, ground];
+        want.sort_unstable();
+        assert_eq!(max, want);
         // the larger of two constants, and a head over y alone has none
         let c = Clause::new(vec![], vec![ground, l(XLit::Atom(a, C(1)))]);
         c.maximal_rooted(&o, &mut max);

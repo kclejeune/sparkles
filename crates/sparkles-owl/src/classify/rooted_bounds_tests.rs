@@ -396,6 +396,114 @@ fn functional_enumerated_ranges_preserve_aliases_and_distinct_witnesses() {
 }
 
 #[test]
+fn a_ground_functional_value_choice_realizes_only_forced_types() {
+    let common = "FunctionalObjectProperty(:r)
+        ClassAssertion(ObjectUnionOf(ObjectHasValue(:r :a) ObjectHasValue(:r :b)) :g)
+        ObjectPropertyAssertion(:r :g :c)
+        ClassAssertion(:Marker :b)";
+    let c = crate::model::NamedIndividual::new(format!("{EX}c"));
+    let marker = class("Marker");
+    for (difference, entailed) in [("", false), ("DifferentIndividuals(:a :c)", true)] {
+        let ax = axioms(&format!("{common}\n{difference}"));
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            for threads in [1, 4] {
+                let case = format!("{difference:?}, {expansion:?}, {threads} workers");
+                let mut classifier = Classifier::of(&ax);
+                let result = classifier
+                    .classify(&Limits {
+                        counting: true,
+                        rooted: true,
+                        threads,
+                        expansion,
+                        ..Limits::default()
+                    })
+                    .unwrap();
+                assert!(result.complete && result.consistent, "{case}");
+                assert_eq!(result.stats.threads, threads, "{case}");
+                let realized = classifier.realization().unwrap();
+                let (_, types) = realized.types.iter().find(|(i, _)| i == &c).unwrap();
+                assert_eq!(types.contains(&marker), entailed, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn functional_wine_values_fit_the_bound_without_assuming_names_are_distinct() {
+    let ax = axioms(
+        "FunctionalObjectProperty(:color)
+         EquivalentClasses(:Colour ObjectOneOf(:red :white :rose))
+         ObjectPropertyRange(:color :Colour)
+         DifferentIndividuals(:red :white :rose)
+         SubClassOf(:Wine ObjectExactCardinality(1 :color))
+         EquivalentClasses(:Red ObjectHasValue(:color :red))
+         SubClassOf(:Negative ObjectHasValue(:color :white))
+         ClassAssertion(:Noise :n)
+         SubClassOf(:Blend0 :Wine)
+         SubClassOf(:Blend0 ObjectHasValue(:color :v0))
+         DifferentIndividuals(:v0 :white :rose)
+         SubClassOf(:Blend1 :Wine)
+         SubClassOf(:Blend1 ObjectHasValue(:color :v1))
+         DifferentIndividuals(:v1 :white :rose)",
+    );
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        let result = run(&ax, true, Some(131_072), expansion);
+        assert!(result.complete, "{expansion:?} exceeded the work bound");
+        for blend in ["Blend0", "Blend1"] {
+            assert!(result.taxonomy.is_subclass(&class(blend), &class("Red")));
+        }
+        assert!(
+            !result
+                .taxonomy
+                .is_subclass(&class("Negative"), &class("Red"))
+        );
+        assert!(!result.taxonomy.is_subclass(&class("Red"), &class("Blend0")));
+    }
+}
+
+/// A query assumption can force two enumerands equal. The equality also rewrites
+/// a value on a different property, but only under that assumption.
+#[test]
+fn a_functional_value_merge_reaches_another_property_only_in_its_query() {
+    let body = "FunctionalObjectProperty(:color)
+        EquivalentClasses(:Color ObjectOneOf(:red :white))
+        ObjectPropertyRange(:color :Color)
+        SubClassOf(:Blend ObjectHasValue(:color :red))
+        SubClassOf(:Blend ObjectHasValue(:color :white))
+        SubClassOf(:Probe ObjectHasValue(:origin :red))
+        SubClassOf(:Blend :Probe)
+        EquivalentClasses(:Answer ObjectHasValue(:origin :white))
+        ClassAssertion(:Probe :sample)";
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        for (difference, clash) in [("", false), ("DifferentIndividuals(:red :white)", true)] {
+            let result = run(
+                &axioms(&format!("{body}\n{difference}")),
+                true,
+                Some(524288),
+                expansion,
+            );
+            assert!(result.complete);
+            assert!(
+                result
+                    .taxonomy
+                    .is_subclass(&class("Blend"), &class("Answer"))
+            );
+            assert_eq!(
+                result
+                    .taxonomy
+                    .is_subclass(&class("Blend"), &crate::model::Class::nothing()),
+                clash
+            );
+            assert!(
+                !result
+                    .taxonomy
+                    .is_subclass(&class("Probe"), &class("Answer"))
+            );
+        }
+    }
+}
+
+#[test]
 fn the_projection_requires_a_private_enumerand_and_retained_types() {
     let base = "EquivalentClasses(:C ObjectOneOf(:a :b)) ClassAssertion(:C :a)
         ClassAssertion(:C :b) SubClassOf(:C :Parent) ClassAssertion(:Special :a)";
