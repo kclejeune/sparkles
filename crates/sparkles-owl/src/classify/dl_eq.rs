@@ -136,6 +136,50 @@ impl Eqs<'_> {
         lits.view(l, self.inv())
     }
 
+    /// Resolve the two exact opposites even when x-to-constant rewriting is blocked.
+    /// The inequality stays in the non-query holder. Both pivots are active.
+    fn resolve_opposite<S: Sink>(
+        &self,
+        st: &State,
+        opposite: XLit,
+        prem: &Side,
+        found: &mut Found,
+        guard: &mut Guard<'_, S>,
+    ) -> bool {
+        let Some(other) = guard.dl().lits.get(opposite, self.inv()) else {
+            return true;
+        };
+        let Some(d) = dl(st) else { return true };
+        let scan = Meter::checks();
+        let mut sub_rem = 0;
+        found.rule = "eq-clash";
+        for &id in d.store.by_xl.get(&other).into_iter().flatten() {
+            if !scan.read(1, guard) {
+                return false;
+            }
+            let s = &d.store.clauses[id as usize];
+            if !s.dead
+                && !self.push_parts(
+                    st,
+                    found,
+                    prem,
+                    s.c.body(),
+                    s.c.head(),
+                    Some(other),
+                    &[Made::False],
+                    false,
+                    s.fact,
+                    &scan,
+                    &mut sub_rem,
+                    guard,
+                )
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn lit<S: Sink>(&self, out: &mut Guard<'_, S>, l: XLit) -> Option<Made> {
         admit_lit(
             super::dl_rules::diagonal_literal(self.ix, l),
@@ -539,6 +583,20 @@ impl Eqs<'_> {
     ) -> bool {
         found.rule = "eqmax";
         let v = self.view(&guard.dl().lits, l);
+        let opposite = match v {
+            XLit::Eq(x @ RTerm::X, u @ RTerm::C(_)) => Some(XLit::Ne(x, u)),
+            XLit::Ne(x @ RTerm::X, u @ RTerm::C(_)) => Some(XLit::Eq(x, u)),
+            _ => None,
+        };
+        if let Some(opposite) = opposite
+            && !self.root
+            && self.dx.root.is_some()
+            && self.query.is_none()
+            && super::dl_rules::select_ground()
+            && !self.resolve_opposite(st, opposite, prem, found, guard)
+        {
+            return false;
+        }
         let diagonals = !self.ix.selfs.is_empty();
         let mut made = Vec::new();
         if let XLit::Eq(a, b) = v {
@@ -999,6 +1057,29 @@ impl Eqs<'_> {
         true
     }
 
+    /// A hidden stage pivot stays active for Eq. Delay further named Factor steps
+    /// while a previous inequality remains in the head and can be discharged by Eq.
+    fn defer_named_factor(&self, prem: &Side, l: Lit, s: RTerm, t: RTerm, lits: &Lits) -> bool {
+        let RTerm::C(b) = t else { return false };
+        if !(self.root || self.query.is_some())
+            || !matches!(s, RTerm::X | RTerm::Fc(..))
+            || !prem.0.is_empty()
+            || prem.1.len() < 2
+        {
+            return false;
+        }
+        let inv = self.inv();
+        let order = Rooted {
+            ix: self.ix,
+            lits,
+            inv: &inv,
+            ground_total: super::dl_clause::ground_total(),
+        };
+        let eq = order.view(l);
+        order.factor_residue(&prem.1, b).is_some()
+            && prem.1.iter().any(|&other| order.gt(order.view(other), eq))
+    }
+
     /// Factor: `Γ → Δ ∨ s ≈ t₀ ∨ s ≈ t₁`, with `s ≈ t₁` maximal and read as `s ↦ t₁`,
     /// gives `Γ → Δ ∨ t₀ ≉ t₁ ∨ s ≈ t₁`.
     #[allow(clippy::too_many_arguments)]
@@ -1013,6 +1094,7 @@ impl Eqs<'_> {
         gbody: bool,
     ) -> bool {
         found.rule = "factor";
+        let deferred = self.defer_named_factor(prem, l, s, t1, &guard.dl().lits);
         for &o in &prem.1 {
             let XLit::Eq(a, b) = self.view(&guard.dl().lits, o) else {
                 continue;
@@ -1024,6 +1106,9 @@ impl Eqs<'_> {
             } else {
                 continue;
             };
+            if deferred && matches!(t0, RTerm::C(_)) && t0 < t1 {
+                continue;
+            }
             let is_ground = no_xy(XLit::Eq(s, t1)) && no_xy(XLit::Eq(s, t0));
             if is_ground && gbody {
                 continue;

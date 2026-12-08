@@ -50,6 +50,7 @@
 //! to the qualifier. The conclusion stays in their context, where Eq and Pred already
 //! read equalities over constants and their successor terms.
 
+mod body_eq;
 pub(super) mod count;
 
 use super::dl_clause::{
@@ -83,8 +84,7 @@ pub struct RootSt {
     edges: FxHashMap<u32, Vec<Ex>>,
     /// in the root, the same registrations as pairs of context and constant
     edge_set: FxHashSet<(Ex, u32)>,
-    /// in the root, the processed clauses with an empty body, by each constant of their
-    /// heads
+    /// root facts and conditional constant equality markers, by each head constant
     ready: FxHashMap<u32, Vec<u32>>,
     /// in another context, the root's clauses it received, by table id
     seen: FxHashSet<u32>,
@@ -1043,8 +1043,7 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
                 inv: &inv,
                 ground_total,
             };
-            x.store
-                .next_prepare_id(ix, Some(&o), id, &mut max, &max_guard.dl().lits)
+            x.store.next_prepare_stage_id(&o, false, id, &mut max)
         };
         max_guard.release_to(max.capacity() * std::mem::size_of::<Lit>());
         let Some(bound) = bound else {
@@ -3867,11 +3866,23 @@ pub(super) fn join_head<S: Sink>(
     out: &mut Guard<'_, S>,
     gbody: bool,
 ) -> bool {
+    let inv = inv_of(ix, dix(ix));
+    if super::dl_rules::select_ground()
+        && let Some(step) = body_eq::Descent::new(l, out.dl().lits.view(l, inv))
+        && !step.on_equality(
+            ix,
+            st,
+            c.body().is_empty() && c.head().len() == 1,
+            found,
+            out,
+        )
+    {
+        return false;
+    }
     found.rule = "joinh";
     if is_marker(c) || gbody {
         return true;
     }
-    let inv = inv_of(ix, dix(ix));
     let Some(x) = dl(st) else { return true };
     for &i in x.store.by_ground.get(&l).into_iter().flatten() {
         let s = &x.store.clauses[i as usize];
@@ -3926,7 +3937,6 @@ pub(super) fn join_body<S: Sink>(
     found: &mut Found,
     out: &mut Guard<'_, S>,
 ) -> bool {
-    found.rule = "joinb";
     if is_marker(c) {
         return true;
     }
@@ -3945,6 +3955,11 @@ pub(super) fn join_body<S: Sink>(
         if l.kind() != XL || !out.dl().lits.view(l, inv).is_ground() {
             continue;
         }
+        if super::dl_rules::select_ground() && !body_eq::on_guard(ix, st, c, l, &meter, found, out)
+        {
+            return false;
+        }
+        found.rule = "joinb";
         let Some(x) = dl(st) else { return true };
         for &i in x.store.by_xl.get(&l).into_iter().flatten() {
             if !meter.read(1, &*out) {
@@ -4322,8 +4337,8 @@ fn register<S: Sink>(st: &mut State, v: Ex, mut us: Vec<u32>, out: &mut S) -> bo
     ids.sort_unstable();
     ids.dedup();
     for i in ids {
-        if let Some(cid) = pred_id(x, i, out) {
-            out.send(v, Concl::RPred(cid));
+        if let Some(msg) = registered_message(x, i, out) {
+            out.send(v, msg);
         }
     }
     if out.dl().mrepair & MREPAIR_ON != 0 {
@@ -4335,13 +4350,30 @@ fn register<S: Sink>(st: &mut State, v: Ex, mut us: Vec<u32>, out: &mut S) -> bo
     true
 }
 
-/// A processed root clause with an empty body goes to the contexts registered for one of
-/// the constants of its head, and is listed for the contexts that register later.
+/// The ready index holds root facts and conditional equality markers. A marker
+/// carries its own assumption to the registrant, even across unrelated holders.
+fn registered_message<S: Sink>(x: &mut DlSt, id: u32, out: &mut S) -> Option<Concl> {
+    let c = &x.store.clauses[id as usize].c;
+    if is_marker(c) {
+        Some(Concl::HypL(c.head()[0].xid()))
+    } else {
+        pred_id(x, id, out).map(Concl::RPred)
+    }
+}
+
+/// Offer a root fact or the spelling of a constant equality to contexts
+/// registered for its constants, and record it for later registrations.
 fn offer<S: Sink>(ix: &Index, st: &mut State, id: u32, c: &Clause, out: &mut S) {
-    if st.bottom || !c.body().is_empty() {
+    let inv = inv_of(ix, dix(ix));
+    if st.bottom
+        || !(c.body().is_empty()
+            || super::dl_rules::select_ground()
+                && is_marker(c)
+                && body_eq::Descent::new(c.head()[0], out.dl().lits.view(c.head()[0], inv))
+                    .is_some())
+    {
         return;
     }
-    let inv = inv_of(ix, dix(ix));
     // the head's literals, the constants' lookups and their registrations are each a read
     // of the meter (item 1280), and the destinations are admitted before they are listed
     let meter = Meter::checks();
@@ -4400,11 +4432,11 @@ fn offer<S: Sink>(ix: &Index, st: &mut State, id: u32, c: &Clause, out: &mut S) 
     if to.is_empty() {
         return;
     }
-    let Some(cid) = pred_id(x, id, &mut guard) else {
+    let Some(msg) = registered_message(x, id, &mut guard) else {
         return;
     };
     for v in to {
-        guard.send(v, Concl::RPred(cid));
+        guard.send(v, msg);
     }
 }
 
@@ -5808,6 +5840,9 @@ pub fn rmark<S: Sink>(ix: &Index, st: &mut State, h: Ex, xid: u32, out: &mut S) 
         x.store.interrupted = true;
         return false;
     };
+    let first_eq = super::dl_rules::select_ground()
+        && !m.holders.contains_key(&l)
+        && body_eq::Descent::new(l, out.dl().lits.view(l, inv_of(ix, dx))).is_some();
     match record_holder(&mut m, h, l, &us, out) {
         Some(true) => {}
         Some(false) => return false,
@@ -5818,6 +5853,9 @@ pub fn rmark<S: Sink>(ix: &Index, st: &mut State, h: Ex, xid: u32, out: &mut S) 
     }
     out.dl().mcount[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let unit = mode & MREPAIR_UNITS == 0 && root_unit(x, &m, l);
+    if first_eq && !unit {
+        out.me(Concl::HypL(xid));
+    }
     if !unit {
         // the destinations, admitted before they are listed
         let r = x.root.as_deref().expect("made above");
@@ -11223,6 +11261,9 @@ pub(super) mod tests {
             self.dl.counting = true;
             q
         }
+        pub(in crate::classify) fn conjunction(&mut self, a: Ex, b: Ex) -> Ex {
+            self.it.conj(a, b)
+        }
         pub(in crate::classify) fn all(&mut self, r: Role, c: Ex) -> Ex {
             self.it.node(Node::Forall(r, c))
         }
@@ -11335,6 +11376,257 @@ pub(super) mod tests {
                 .subs
                 .contains(&a)
         }
+    }
+
+    /// Normalize the ontology and run the rooted scheduler so that a proof
+    /// probe can read the surviving clauses of each actual holder.
+    fn proof_saturation(source: &str) -> (Done, Interner) {
+        use super::super::{dl_norm, index};
+        let doc = crate::ofn_read::parse(source).unwrap();
+        let axioms: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        for a in &axioms {
+            index::normalize(a, &mut it, &mut ax);
+        }
+        let allowed = dl_norm::Allowed {
+            rooted: true,
+            ..Default::default()
+        };
+        let (_, dl_ax) = dl_norm::normalize(&axioms, &mut it, &mut ax, None, &|| false, allowed)
+            .unwrap()
+            .unwrap();
+        let root = dl_ax.root.unwrap();
+        ax.dl = Some(Box::new(dl_ax));
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let mut roots = ax.classes;
+        roots.extend([TOP, root]);
+        roots.extend(ax.individuals);
+        roots.extend(&ix.nominals);
+        roots.sort_unstable();
+        roots.dedup();
+        let mut run = DlRun::new(false, Default::default());
+        run.mrepair = marker_repair(true);
+        let ctx = (0..it.nodes.len()).map(|_| OnceLock::new()).collect();
+        saturate(&ix, &ctx, &roots, &[], &[], &test_bounds(&run)).unwrap();
+        (Done { ix, ctx, root, run }, it)
+    }
+
+    #[test]
+    fn rooted_witness_returns_the_mixed_choice_with_its_grounded_filler() {
+        for (source, existential) in [
+            (
+                include_str!("../../tests/fixtures/dl1220/fragment.ofn"),
+                false,
+            ),
+            (
+                include_str!("../../tests/fixtures/dl1220/fragment-exist.ofn"),
+                true,
+            ),
+        ] {
+            let (d, mut it) = proof_saturation(source);
+            let [h, p, k] =
+                ["H", "P", "K"].map(|s| it.class(&Class::new(format!("urn:fragment:{s}"))));
+            let [u, v] = ["u", "v"].map(|s| {
+                c(
+                    it.nominal(&NamedIndividual::new(format!("urn:fragment:{s}"))),
+                    &d.ix,
+                )
+            });
+            let RTerm::C(base) = u else { unreachable!() };
+            let r = it.role(RoleName::Object(ObjectProperty::new("urn:fragment:r")));
+            let e = it.node(Node::Exist(r, h));
+            let f = RTerm::Fc(e, base);
+            let ground = XLit::Atom(k, v);
+            let choice = if existential {
+                let s = it.role(RoleName::Object(ObjectProperty::new("urn:fragment:s")));
+                it.node(Node::Exist(s, p))
+            } else {
+                p
+            };
+            let local = XLit::Atom(choice, RTerm::X);
+            let outside = d.clauses_of(dix(&d.ix).hyp[&e]);
+            assert!(outside.iter().any(|(body, head)| body.as_slice()
+                == [XLit::Atom(h, RTerm::X)]
+                && head.len() == 2
+                && head.contains(&local)
+                && head.contains(&ground)));
+            assert!(d.has(&[XLit::Atom(h, f)]));
+            let image = XLit::Atom(choice, f);
+            assert!(d.has(&[image, ground]));
+            assert!(!d.has(&[image]) && !d.has(&[ground]));
+        }
+    }
+
+    #[test]
+    fn a_productive_stage_cannot_fix_all_ground_predicates_along_two_witness_edges() {
+        let (d, mut it) = proof_saturation(include_str!("../../tests/fixtures/dl1220/nested.ofn"));
+        let [h, z, p, b, q] =
+            ["H", "Z", "P", "B", "Q"].map(|s| it.class(&Class::new(format!("urn:nested:{s}"))));
+        let [r, t] = ["r", "t"].map(|s| {
+            it.role(RoleName::Object(ObjectProperty::new(format!(
+                "urn:nested:{s}"
+            ))))
+        });
+        let first = it.node(Node::Exist(r, h));
+        let second = it.node(Node::Exist(t, z));
+        let RTerm::C(u) = c(it.nominal(&NamedIndividual::new("urn:nested:u")), &d.ix) else {
+            unreachable!()
+        };
+        let f = RTerm::Fc(first, u);
+        assert!(d.has(&[XLit::Atom(h, f)]));
+        let hyp = &dix(&d.ix).hyp;
+        let hs = d.clauses_of(hyp[&first]);
+        for consequence in [
+            XLit::Atom(second, RTerm::X),
+            XLit::Atom(z, RTerm::Fx(second)),
+        ] {
+            assert!(
+                hs.iter()
+                    .any(|(body, head)| body.as_slice() == [XLit::Atom(h, RTerm::X)]
+                        && head.as_slice() == [consequence])
+            );
+        }
+        let zs = d.clauses_of(hyp[&second]);
+        assert!(zs.iter().any(|(body, head)| {
+            body.as_slice() == [XLit::Atom(z, RTerm::X)]
+                && head.len() == 2
+                && [b, p]
+                    .iter()
+                    .all(|&a| head.contains(&XLit::Atom(a, RTerm::X)))
+        }));
+        let mut stage = d.clauses();
+        stage.extend(d.clauses_of(q));
+        for (body, head) in stage {
+            if body.is_empty() {
+                assert_eq!(head.len(), 1);
+                assert!(matches!(head[0], XLit::Atom(..) | XLit::Role(..)));
+                assert!(!head.contains(&XLit::Atom(second, f)));
+                assert!(!matches!(head[0], XLit::Atom(a, _) if a == p || a == b));
+            }
+        }
+    }
+
+    #[test]
+    fn a_completed_rooted_stage_can_lack_strictly_dominating_producers() {
+        let (d, mut it) = proof_saturation(include_str!("../../tests/fixtures/dl1220/witness.ofn"));
+        let [a, h, q] = ["A", "H", "Q"].map(|s| it.class(&Class::new(format!("urn:witness:{s}"))));
+        let [base, b, c] = ["a", "b", "c"].map(|s| {
+            c(
+                it.nominal(&NamedIndividual::new(format!("urn:witness:{s}"))),
+                &d.ix,
+            )
+        });
+        let RTerm::C(u) = base else { unreachable!() };
+        let r = it.role(RoleName::Object(ObjectProperty::new("urn:witness:r")));
+        let f = RTerm::Fc(it.node(Node::Exist(r, h)), u);
+        let atom = XLit::Atom(a, base);
+        let inv = inv_of(&d.ix, dix(&d.ix));
+        let order = Rooted {
+            ix: &d.ix,
+            lits: &d.run.lits,
+            inv: &inv,
+            ground_total: true,
+        };
+        let fork = [atom, XLit::Eq(b, f).canon(inv), XLit::Eq(c, f).canon(inv)];
+        let mut stage = d.clauses();
+        stage.extend(d.clauses_of(q));
+        stage.retain(|(body, _)| body.is_empty());
+        assert!(
+            stage
+                .iter()
+                .any(|(_, h)| h.len() == 3 && fork.iter().all(|l| h.contains(l)))
+        );
+        for (_, head) in stage {
+            if head.contains(&atom) {
+                assert!(head.iter().any(|&l| l != atom && !order.gt(atom, l)));
+            }
+            for &lit in &head {
+                if let XLit::Eq(..) = lit {
+                    // No first step on a constant. Every first step on F is
+                    // paired with the ground atom, which it cannot dominate.
+                    assert!(fork[1..].contains(&lit) && head.contains(&atom));
+                    assert!(!order.gt(lit, atom));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_forced_witness_identification_reverses_the_order_of_a_live_head() {
+        let (d, mut it) =
+            proof_saturation(include_str!("../../tests/fixtures/dl1220/shared-order.ofn"));
+        let [h, p, z] = ["H", "P", "Z"].map(|s| it.class(&Class::new(format!("urn:order:{s}"))));
+        let [base, u] = ["a", "u"].map(|s| {
+            c(
+                it.nominal(&NamedIndividual::new(format!("urn:order:{s}"))),
+                &d.ix,
+            )
+        });
+        let [t, r] = ["t", "r"].map(|s| {
+            it.role(RoleName::Object(ObjectProperty::new(format!(
+                "urn:order:{s}"
+            ))))
+        });
+        let e = it.node(Node::Exist(r, z));
+        let witness = it.node(Node::Exist(t, h));
+        let RTerm::C(a) = base else { unreachable!() };
+        let inv = inv_of(&d.ix, dix(&d.ix));
+        assert!(d.has(&[XLit::Eq(RTerm::Fc(witness, a), u).canon(inv)]));
+        let local = dix(&d.ix).hyp[&witness];
+        for (holder, at, body, greater, smaller) in [
+            (local, RTerm::X, vec![XLit::Atom(h, RTerm::X)], e, p),
+            (d.root, u, Vec::new(), p, e),
+        ] {
+            let greater = XLit::Atom(greater, at);
+            let smaller = XLit::Atom(smaller, at);
+            let state = d.ctx[holder as usize].get().unwrap().st.lock();
+            let store = &dl(&state).unwrap().store;
+            let as_lit = |v| d.run.lits.get(v, inv).expect("an indexed literal");
+            let clause = Clause::new(
+                body.into_iter().map(as_lit).collect(),
+                vec![as_lit(greater), as_lit(smaller)],
+            );
+            let id = store
+                .clauses
+                .iter()
+                .position(|s| s.done && !s.dead && s.c == clause)
+                .expect("the local choice and its ground spelling are both stored");
+            assert_eq!(store.maxima(id as u32), &[as_lit(greater)]);
+        }
+    }
+
+    #[test]
+    fn a_query_can_denote_a_name_in_a_productive_stage_without_an_equality_premise() {
+        let (d, mut it) =
+            proof_saturation(include_str!("../../tests/fixtures/dl1220/query-term.ofn"));
+        let q = it.class(&Class::new("urn:query:Q"));
+        let nominal = it.nominal(&NamedIndividual::new("urn:query:u"));
+        let u = c(nominal, &d.ix);
+        // Ground x at u. On the free individual-term algebra there are no
+        // rewrite rules. The two non-builtin true atoms have unit producers.
+        let truths = [XLit::Atom(q, u), XLit::Atom(nominal, u)];
+        for atom in truths {
+            assert!(d.has(&[atom]));
+        }
+        assert!(
+            d.clauses()
+                .iter()
+                .filter(|(b, _)| b.is_empty())
+                .all(|(_, h)| h.iter().any(|l| truths.contains(l)))
+        );
+        let heads: Vec<_> = d
+            .clauses_of(q)
+            .into_iter()
+            .filter(|(b, _)| b.is_empty())
+            .collect();
+        assert!(!heads.is_empty());
+        for (_, head) in heads {
+            assert!(head.contains(&XLit::Atom(nominal, RTerm::X)));
+            assert!(!head.contains(&XLit::Eq(RTerm::X, u)));
+        }
+        let state = d.ctx[q as usize].get().unwrap().st.lock();
+        assert!(!state.bottom && state.subs.iter().all(|&a| a == TOP || a == q));
     }
 
     fn test_bounds(run: &DlRun) -> Bounds<'_> {
@@ -16362,7 +16654,7 @@ pub(super) mod tests {
         assert!(ready(vec![XLit::Eq(ua, ub)]));
         assert!(!ready(vec![XLit::Role(r, RTerm::Y, ua)]));
         assert!(!ready(vec![XLit::Role(r, ua, RTerm::Y)]));
-        assert!(!ready(vec![XLit::Role(r, RTerm::Y, RTerm::Y)]));
+        assert!(ready(vec![XLit::Role(r, RTerm::Y, RTerm::Y)]));
         assert!(!ready(vec![XLit::Ne(RTerm::Y, ua)]));
         // a ground literal goes whatever its form
         assert!(ready(vec![XLit::Ne(ua, ub)]));
@@ -16373,23 +16665,20 @@ pub(super) mod tests {
 
     #[test]
     fn a_later_predecessor_replays_no_clause_outside_the_triggers() {
-        // B's context holds ⊤ → s(y, y) before A ⊑ ∃r.B reaches it: A gets no s(x, x)
+        // A mixed role over the predecessor and a constant is outside the triggers.
         let mut s = Sig::new();
-        let _ = s.ind("o");
+        let o = s.ind("o");
         let [a, b] = ["A", "B"].map(|n| s.class(n));
         let r = s.role("r");
         let t = s.role("s");
         let e = s.some(r, b);
         s.sub(a, e);
-        let d = saturate_after(s, &[b], Some(a), |_, _| {
-            vec![(vec![], vec![XLit::Role(t, RTerm::Y, RTerm::Y)])]
+        let d = saturate_after(s, &[b], Some(a), |ix, _| {
+            vec![(vec![], vec![XLit::Role(t, RTerm::Y, c(o, ix))])]
         });
-        assert!(!d.has(&[XLit::Role(t, RTerm::X, RTerm::X)]));
-        assert!(
-            !d.clauses()
-                .iter()
-                .any(|(_, h)| h.contains(&XLit::Role(t, RTerm::X, RTerm::X)))
-        );
+        let image = XLit::Role(t, RTerm::X, c(o, &d.ix));
+        assert!(!d.has(&[image]));
+        assert!(!d.clauses().iter().any(|(_, h)| h.contains(&image)));
     }
 
     #[test]

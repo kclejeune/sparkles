@@ -101,8 +101,19 @@ strategy and resource limits. Item 663's named-domain top-property projection st
 active on the default path when no disjunctive rewrite runs. Switch names in the
 recorded comparisons below refer to the earlier classifier.
 
-Item 823 made rooted classification the default. The differential runs below use the
-comparison controls from that implementation.
+Item 823 made rooted classification the default. Lemmas L14 through L18 below
+cover decreasing ground-body replacement, predecessor diagonals, exact local
+equality clashes and recovery of Eq and Factor on retained stage clauses.
+L18 reduces fragment existence for fixed edges and congruence to finite
+compatibility.
+L19 through L22 give a mixed return on rooted witness edges, a counterexample
+to requiring every stage producer to dominate all its residues, and additional
+Eq and Factor cases. Requiring stage producers for every ground predicate can also contradict an
+outside clause at a represented witness. Forced identification can reverse the active maximum of a
+head between holders. A query grounded at a name can also have no equality
+premise in its store. Item 1220 remains open for a compatible choice of stage,
+outside sources and the remaining ordered pivots. The differential runs below use the
+comparison controls from item 823.
 
 Item 1495 persists kept classifications across restarts under
 `<store-root>/kept-classification/` using version 1 of the binary `SPKCLSF` format
@@ -1999,8 +2010,9 @@ facts, so the closed arguments stay relative to it.
 **Transport along one Pred edge.** In a completed run without counting, a clause that
 passes `pred_ready` can carry its plain ground body along an eligible edge when the
 receiver accepts its head and holds an eligible partner for each remaining body atom.
-The sender checks every head literal. An atom over x or any literal over `f_e(u)` in
-the head prevents the entire clause from being sent. A role head between x and a
+The sender checks every head literal. An atom over x or a literal over `f_e(u)` in
+the head fails the ordinary sender test. L19 adds a separate mixed-head return
+for hypothetical witnesses on rooted edges. A role head between x and a
 constant passes the sender and only the receiver for an edge over `f_e(u)` accepts it.
 The ordinary receiver reads y as x and x as `f_e(x)`. The rooted receiver reads y as
 u and x as `f_e(u)`. Each keeps literals over constants and unions the bodies and
@@ -2127,10 +2139,9 @@ lookups), establish the repaired locality and symmetric domination properties,
 productive-trigger Join discharge and root delivery for bodies already in `M(I_0)`,
 constants-only multi-hop Pred and single-hop local handoff, restricted outside `f_e(u)`
 replacement, counting lifting, and `S_0` discharge for query and rooted-edge Eq and
-Factor, while narrowing item 1220 and item 1250's first three obligations to the four
-open proof obligations recorded in the boundary below (multi-context model-fragment
-lifting, body-side lifting for excluded triggers, outside-origin residual and producer
-induction, and ordered Eq and Factor pivot recovery). The argument fixes a completed
+Factor. Those results left four obligations. L14 below treats excluded body
+triggers. L15 through L18 address cases of multi-context model-fragment lifting,
+outside-origin induction and ordered Eq and Factor pivot recovery. L19 through L22 below give a reachable obstruction to strict production and further executable cases. The argument fixes a completed
 saturation of
 an admitted rooted run and works relative to a stage-of-facts model `I_0` (with convergent
 ground rewrite system `R_{I_0}`) of the set `S_0` of uncut empty-body clauses of the query
@@ -2148,8 +2159,8 @@ Exhaustive checking over every `XLit` shape mentioning `x` or `y` uncovered thre
 defects that are now repaired. First, `dl_rules::local` previously returned true only for
 literals holding `f_e(x)` and for role atoms between `x` or `y` and a constant or `f_e(u)`,
 returning false for equalities mixing `x` or `y` with `f_e(u)`, for inequalities over `x`
-or `y`, and for reflexive role atoms `r(x, x)` and `r(y, y)` even though `pred_ready`
-refuses all of them. Second, `dl_rules::diagonal_literal` normalizes `r(x, x)` into
+or `y`, and for reflexive role atoms `r(x, x)` and `r(y, y)` while the earlier
+`pred_ready` refused all of them. Second, `dl_rules::diagonal_literal` normalizes `r(x, x)` into
 `XLit::Atom(d, RTerm::X)` whenever `d` is `Node::SelfLoop(r)` or belongs to `dx.self_atoms`;
 `Eqs::admits_parts` explicitly admits `XLit::Atom(d, RTerm::X)` as an `Eq(x ↦ u)` target in
 every context while `pred_ready` refuses it, yet `local` returned false. `dl_rules::local_in`
@@ -2160,11 +2171,10 @@ diagonal `XLit::Atom(d, RTerm::X)` for `Node::SelfLoop(_)` or `dx.self_atoms` (w
 `Eqs::query_forms_only` also requiring `dx.self_atoms.is_empty()`). Every literal with
 neither `x` nor `y` nor `f_e(x)` keeps `local_in` false. Raw `r(y, y)` is marked local by
 `local_in` as a shape check, yet `Rooted::over_y` omits raw `r(y, y)` from `maximal_rooted`
-and `pred_ready` rejects it; whenever `s` has a registered `Node::SelfLoop(s)`,
+and `pred_ready` now sends it to the predecessor. Whenever `s` has a registered `Node::SelfLoop(s)`,
 `dl_rules::diagonal_literal` normalizes `s(y, y)` to `Atom(Self_s, Y)`, which passes
-`pred_ready` and transports to `Atom(Self_s, X)` via ordinary `pred`. Reflexive `r(x, x)`,
-diagonal atoms over `x`, and inequalities are eligible `Eq` targets, while `Factor` acts on
-pairs of equalities. Because DL normalization registers an inverse for every named object
+`pred_ready` and transports to `Atom(Self_s, X)` via ordinary `pred`. Eligibility under selection still leaves the direction and target tests of
+`Eqs::admits_parts` to check. Factor acts on pairs of equalities. Because DL normalization registers an inverse for every named object
 property, every normalized literal over `x`, `y`, or `f_e(x)` falls into an exhaustive
 partition: ordinary atoms over `x`, which stay unblocked in Hyper over `x` because
 `sel_x = sel && ready` is false and `sel_partners_x` is true; `pred_ready` literals accepted
@@ -2173,7 +2183,7 @@ Third, under `Rooted::gt`, a maximal `no_xy` atom or role can dominate a non-`pr
 `!no_xy` literal in two exact cases: a plain ground atom `A(u)` or `r(u_1, u_2)` dominates
 `x ≉ w`, `y ≉ w`, or `x ≉ y`, and a constant-successor atom `A(f_e(u))` or `r(f_e(u), …)`
 dominates either a non-`pred_ready` literal over `x` or `y` (`B(x)`, `r(x, x)`, `r(x, u)`,
-`r(y, y)`, `r(y, u)`, `x ≈ f_{e'}(w)`, `y ≈ f_{e'}(w)`, `x ≉ t`, `y ≉ t`) or a
+`r(y, u)`, `x ≈ f_{e'}(w)`, `y ≈ f_{e'}(w)`, `x ≉ t`, `y ≉ t`) or a
 local-successor atom or role (`B(f_s(x))`, `r(x, f_s(x))`, `r(u', f_s(x))`, `r(y, f_s(x))`)
 ordered below it by `Rooted::succ_key` (`e > s`, or `e == s` with `u > 0`, or predicate and
 term tie-breaking). Leaving such a clause cut on its maximal `no_xy` literal deadlocked it
@@ -2231,15 +2241,13 @@ units rather than predecessor hypotheses), every literal `L ∈ Γ_g` has an exa
 producer `→ R_L ∨ L ∈ S_0` in `Q` or `v_r` with `L` strictly maximal and `I_0 ⊭ R_L`.
 Whenever that producer lives in `v_r`, processing `Γ_g → Δ` in `Q` calls `register_body` in
 `dl_rules::process` for every constant in `Γ_g`, and `v_r` delivers the empty-body producer
-to `Q` via `dl_root::rpred_c`. Holder-local Join in `Q` then discharges `Γ_g` to an uncut
-empty-body clause `→ R_* ∨ Δ ∈ S_0` with `I_0 ⊭ R_*`. While head literals mentioning `b` or
+to `Q` via `dl_root::rpred_c`. Successive Joins remove `Γ_g` and add a residue
+`R_*` false in `I_0`. A nonredundant discharge gives `→ R_* ∨ Δ ∈ S_0`. L3
+uses a false *whole head* to rule out a tautology. L17 treats the difference
+when a later inference needs one particular disjunct retained. While head literals mentioning `b` or
 `c` can still rewrite under the productive markers of `R_{I_0}` (locally via `local_in`, or
-in `Q` after `pred_ready` transport), rewriting heads does not discharge a stored clause such
-as `(b ≈ c) → D(a)` whose body uses an excluded non-productive or congruent trigger outside
-`M(I_0)` and whose head is already normal. Supplying a derivation-level replacement for
-clauses derived from excluded non-productive triggers, or proving those clauses unnecessary
-under the intended model construction, remains a distinct body-side lifting obligation of
-item 1220 alongside the multi-context head-lifting gap.
+in `Q` after `pred_ready` transport), a head rewrite leaves the excluded guard of
+`(b ≈ c) → D(a)` unchanged. Lemma L14 gives a body inference for that guard.
 
 For a purely `no_xy` conditional clause `Γ_g → Δ` with `Γ_g ⊆ M(I_0)` containing `f_e(u)`
 in an outside holder `H` (neither `Q` nor `v_r`), the syntactic producer inventory gives
@@ -2288,9 +2296,10 @@ four origins:
    maximal pivot. For `x ↦ f_e(u)`, `Eqs::admits_parts` admits `Eq(x ↦ f_e(u))` on ordinary
    `A(x)` in any context, whereas `eq_block` blocks `Eq(x ↦ w)` on ordinary `A(x)` in
    non-query `H`; rewriting `x ≈ f_e(u)` to `x ≈ w` therefore does not fire locally on
-   ordinary `A(x)` inside non-query `H` (firing locally only on diagonal `SelfLoop` or
-   `self_atoms` atoms, roles, and inequalities), and instead `x ≈ w` is `pred_ready` and
-   transports to `H`'s predecessor as `f_{e_H}(x) ≈ w`. Meanwhile `root_pred` via `W = hyp[e]`
+   ordinary `A(x)` inside non-query `H`. The local exceptions apply to diagonal unary
+   predicates, a role on these endpoints with a registered diagonal, an irreflexive
+   role clash, and the exact opposite inequality in L15. A unit `x ≈ w` is
+   `pred_ready` and transports to `H`'s predecessor as `f_{e_H}(x) ≈ w`. Meanwhile `root_pred` via `W = hyp[e]`
    (`at_consts`) is never cut by `gbody` or `sel`, universals and mixed counting on
    `r(u, f_s(x))` or `r(u, x)` fire unblocked before the rewrite, and
    `has_dominated_local_head` prevents deadlock whenever a non-`pred_ready` `!no_xy` literal
@@ -2302,8 +2311,8 @@ Outside clauses whose Origin A or C ancestors, intermediate edge partners, or lo
 retain non-`pred_ready` `!no_xy` disjuncts (such as `→ B(x) ∨ (∃e.A)(u)`,
 `G(v) → (∃e.A)(u) ∨ (x ≉ w)`, or `G(v) → A(x) ∨ (x ≈ u)`), or whose Origin A, C, or D
 replacement requires an induction carrying false residues, co-located counterparts, and
-maximal pivots across contexts, remain open in item 1220 alongside body-side lifting of
-excluded triggers and item 804's global model construction.
+maximal pivots across contexts, remain open in item 1220 under item 804's
+global model construction. L14 treats the separate question of excluded guards.
 
 **Lemma L10 (Lifting counting premises and conclusions under selection, disjunctive Join,
 and the delivery filter).** Every local or mixed counting inference is unblocked by both
@@ -2337,10 +2346,10 @@ rooted counting runs in this proof model exclude inverse roles beside at-most
 restrictions through the historical `needs_nom` guard. Item 1283 added bounded Nom
 handling in the implementation.
 
-**Lemma L11 (Loss of maximality in a query context for reverse Eq and Factor).** Suppose a
+**Lemma L11 (Loss of maximality in the ordinary query order for reverse Eq and Factor).** L17 below covers additional active pivots and the tautological discharge case. Suppose a
 selected clause `Γ_g → Δ ∨ (x ≈ u)` in a query context `Q` has `Γ_g ⊆ M(I_0)` and
 `I_0 ⊭ Δ`. Holder-local Join in `Q` (with `register_body` and `dl_root::rpred_c` supplying
-any `v_r`-owned producers) yields an empty-body clause
+any `v_r`-owned producers) has an empty-body resolvent. Suppose it is retained as
 `C' = (→ R ∨ Δ ∨ (x ≈ u)) ∈ S_0` with `gbody = false`, `sel = false`, and `I_0 ⊭ R ∨ Δ`.
 Since `I_0 ⊨ C'`, `I_0 ⊨ (x ≈ u)`. The initial model assumptions for `I_0` supply active
 producers for irreducible ground atoms and oriented rules of `R_{I_0}`, while `x` is
@@ -2358,15 +2367,16 @@ in `Q`'s maximal `x ≈ u↓`, `dl_root::on_max` registers `Q` with `v_r` for `u
 `→ R'_B ∨ B(u↓)` via `dl_root::rpred_c` when `v_r`-owned; reverse query Eq `u↓ ↦ x` in
 `Eqs::admits_parts` then fires unblocked on both empty-body premises to derive
 `→ Δ_0 ∨ R'_B ∨ B(x)` (forcing `B(x) ∈ I_0`). For Factor on a selected clause
-`Γ_g → Δ ∨ (x ≈ u) ∨ (x ≈ w)` in `Q` with `Γ_g ⊆ M(I_0)` and `I_0 ⊭ Δ`, Join discharges
-`Γ_g` to empty-body `C'' = (→ R ∨ Δ ∨ (x ≈ u) ∨ (x ≈ w)) ∈ S_0` (`gbody = false, sel = false`,
+`Γ_g → Δ ∨ (x ≈ u) ∨ (x ≈ w)` in `Q` with `Γ_g ⊆ M(I_0)` and `I_0 ⊭ Δ`, suppose
+Join retains its empty-body discharge `C'' = (→ R ∨ Δ ∨ (x ≈ u) ∨ (x ≈ w)) ∈ S_0` (`gbody = false, sel = false`,
 `I_0 ⊭ R ∨ Δ`). Because `C'' ∈ S_0`, `I_0 ⊨ C''` directly gives semantic satisfaction
 `I_0 ⊨ (x ≈ u) ∨ (x ≈ w)`. Semantic satisfaction does not by itself yield an executable
 Factor product on `C''`: when `R` contains a larger false residue such as a role atom
 `S(a, b)` dominating both `x ≈ u` and `x ≈ w` in the shared ground order, neither equality
-is maximal in `C''` and Factor is not invoked there. Proving that `S_0`'s model construction
-eliminates the dominating residue or recovers an executable Factor product on `(x ≈ u, x ≈ w)`
-is part of the open Eq and Factor pivot-recovery obligation in item 1220.
+is maximal in the ordinary order on `C''`. L17 supplies Factor when the other
+disjuncts are plain ground predicates. Mixed residues and the loss of a
+required premise during normalization, redundancy elimination or transport
+still require a replacement.
 
 **Lemma L12 (Reverse query rewriting in a reused named-class context).** A named class `N`
 participates in two distinct roles. When `N` is the top-level query context `Q` for `N ⊑ B`,
@@ -2395,14 +2405,467 @@ non-empty) or delivers the resulting empty-body clause to `Q` via `rpred_c` upon
 registration (or resolves it directly inside `v_r` where `gbody` and `sel` are always
 false); in `Q`, `rret` discharges the remaining body to an uncut empty-body clause in `S_0`.
 If `H` is `Q`, query Join discharges `Γ_g` directly to an uncut empty-body clause in `S_0`.
-In both cases `gbody` and `sel` are false on the discharged empty-body clause, so Eq and
+Whenever such a clause is retained, `gbody` and `sel` are false on it, so Eq and
 Factor over `f_e(u_0)` fire unblocked whenever the `f_e(u_0)` pivots are maximal and
-co-located in the same context. Recovering maximality under dominating residues and proving
-co-location for `f_e(u_0)` Eq and Factor pairs remain open proof obligations alongside Lemma
-L11. If `H` is neither `Q` nor `v_r`, Lemma L9's restricted proved origins supply the
+co-located in the same context. L16 and L17 establish co-location on a shared
+base and pivot availability in specified retained clauses. Subsumption that
+removes a pivot and recovery of an absent outside counterpart still require an
+argument. If `H` is neither `Q` nor `v_r`, Lemma L9's restricted proved origins supply the
 empty-body replacement in `Q` or `v_r` (or local `Eq` simulation for `f_s(x) ↦ f_e(u)` in
 Origin D when maximal), subject to item 1220's open outside-origin induction and
 multi-context `!no_xy`-residue lifting obligations.
+
+**Lemma L14 (Lifting true ground guards by decreasing conditional replacement).**
+Work in the completed run with repaired ground selection, marker mode 129
+and the named-constant normalization of L9. Selection enables conditional
+guard replacement and delivery of its equality markers. The cut-only
+comparison disables selection and does not use this lemma. In this normalization every step on an
+individual name is a decreasing rule between names. Successor terms are
+above names in `Rooted::a_gt`. Fix an interpretation of a holder's local terms that agrees with the stage on ground terms and
+predicates. As in L3, it respects the context's core, implicit units, denied
+query classes and built-in role constraints used by simplification. Suppose it satisfies
+the holder's reduct and the root reduct. Then a stored clause whose ground
+guards are positive plain ground triggers also holds before taking the reduct.
+This implication is conditional on the interpretation. It does not construct
+compatible interpretations for two holders.
+
+Write a productive constant rule as `b ↦ a`, with `a < b`, and its equality
+as `E`. On a ground guard mentioning `b` other than `E` itself, the body
+rule replaces `b` by `a` in each plain class or role guard. If the chosen
+guard is an equality, both occurrences in that guard are eligible. Every
+other equality guard stays as written. Reflexive equalities drop out. The
+rule keeps the original head and nonground guards and adds `E` to the body,
+except when the holder already has the unit `→ E`. For soundness, a valuation
+satisfying the new body satisfies `E` in either case. Substitutivity now
+makes each replaced guard true. Reorienting an inverse role or using its
+registered self predicate on a diagonal preserves truth. No disjunct of
+the equality producer is used as an unconditional fact.
+
+Consider delivery of `E` when the body is processed first or last. Each
+new ground guard registers its constants with the root. If the stage
+producer is root-owned, `offer` sends the empty-body clause to each
+registrant and records it for later registrations. Its equality strictly
+dominates the other disjuncts, all false in the stage. A literal-subset
+subsumer has empty body. If it omits the equality, its whole head is false
+on the ground interface, contradicting satisfaction of the reduct. Otherwise
+the equality stays maximal in the smaller head. A promoted ground
+conclusion holds in the root stage, and an incoming root fact is processed
+with promotion disabled. For a query-owned producer, `on_max` announces
+the equality to the root by `m_note`. Unit deferral applies only when the
+root can already send the unit. On the first nonunit notice `rmark` queues
+the root's own marker `E → E`. The root offers this marker to holders
+registered for either endpoint, including holders outside its successor
+tree. In both registration orders the message is `HypL`, which installs the
+conditional marker. If a stored clause prevents a marker by literal-subset
+subsumption, the possible proper subsumers are `→ E`, `E → ⊥` and `→ ⊥`.
+The first supplies the equality and the other two contradict the reduct
+since `E ∈ M(I_0)`. A previously processed spelling suffices as well.
+The first exact head posting wakes nonmarker clauses indexed under the higher
+endpoint. Each such clause contributes one joint predicate rewrite if it has
+an eligible predicate guard, and a separate product for each eligible equality
+guard. A later clause finds the earlier equality through its term posting.
+Subsequent admission of a unit wakes the bodies again and can drop the equality
+condition.
+
+For the descent, suppose some original clause is false. Every ground guard
+is true. Form the multiset of constant occurrences in guards *outside*
+`M(I_0)`. An excluded true predicate has a reducible argument, since by
+definition every true irreducible ground predicate is productive. An excluded true
+nonreflexive equality has endpoints with the same normal form. At least one
+endpoint takes a constant rewrite step, by convergence and the orientation
+of the ground term order. Choose such a step on such a guard. It cannot be
+the guard's own equality, which would be productive. In the replacement
+all changed predicate guards were reducible. Each changed constant in those
+guards and in the chosen equality decreases strictly or disappears. The
+additional equality is productive, and existing productive equalities are
+preserved. Thus the multiset of excluded occurrences decreases strictly.
+The replacement still has true guards and a false head. A tautology or a
+head satisfied by an implicit unit cannot have these truth values.
+Simplifying away a true guard or false disjunct preserves falsity.
+A subsuming clause still false has a submultiset of the remaining excluded
+occurrences. A false empty-body ground product promoted to the root is
+already contrary to the stage. Repeating therefore reaches a false clause
+with no excluded guards, contrary to satisfaction of the reduct. This
+covers arbitrary finite convergent constant paths, including a conditional
+`b ↦ a ← c` and a lone `P(b)` with a nonunit producer for the step.
+The argument concerns satisfaction of clauses. It does not guarantee that
+a particular equality survives as a pivot for another rule.
+
+**Lemma L15 (Predecessor diagonals and complementary local equalities).** Let
+an admitted Pred premise contain a raw head disjunct `r(y,y)`. On an ordinary
+edge its image is `r(x,x)`. On a rooted edge at `u` its image is `r(u,u)`.
+Indeed, both arguments are occurrences of the predecessor variable, so both
+receive the same substitution. The rule keeps the images of the other disjuncts
+and the edge premises. A registered self predicate gives the same image in
+unary form. Without one, `over_y` still omits the raw role from the maxima,
+and `pred_ready` admits it for delivery and replay. A mixed residual that
+fails the whole-head test can still prevent this return.
+
+For Origin D, suppose a non-query holder `H` holds two selected premises with active pivots, `Γ → Δ ∨ (x ≈ u)` and
+`Π → Λ ∨ (x ≉ u)`. Then `Γ, Π → Δ ∨ Λ` holds in `H`. If both bodies held
+and all residues were false, the two premises would assign opposite truth
+values to the same equality. On either arrival, the exact canonical opposite
+is looked up among the processed maxima. The resolvent removes precisely the
+two pivots. This step requires neither ordinary predicate transport across
+`x ↦ u` nor a conclusion at a different predecessor. Distinct constants and
+a nonmaximal opposite do not meet this rule's premises.
+
+A different Origin D case can use the predecessor. Suppose the source
+`Γ → x ≈ f_e(u)` and the unit `→ f_e(u) ≈ w` have active pivots at
+`H`. Suppose further that `H` is reached by an ordinary unit existential
+whose filler includes the named class `A`. Eq can replace the successor
+term by `w` in the source, since the target equality contains `x`.
+Pred sends `Γ → x ≈ w` to this edge as `Γ → f_s(x) ≈ w` when its
+guards are plain ground. The predecessor holds the corresponding filler
+`A(f_s(x))`. Rewriting it gives `Γ → A(w)` with the original conditions.
+This proves the transport when the predecessor owns that filler and the
+stated intermediate pivots survive. An ordinary atom obtained solely by
+local reasoning in `H` need not have this particular predecessor premise.
+
+**Lemma L16 (Co-location and strict production for a rooted successor pivot).**
+Put `F = f_e(u)`. Suppose one live empty-body Eq premise is in `Q` and the
+other in the root, both contain `F` in the intended pivot, and the query pivot
+is active. Processing that pivot registers `u` with the root. Offering a root
+fact indexes every head constant, including the base of `F`. A late registration
+replays a previously offered fact, and a later fact reaches an existing
+registration. Consequently both premises are available in `Q` up to
+subsumption. No common constant other than `u` is required. If a stronger
+clause omits the intended pivot, co-location of the original facts alone
+does not prove that the particular Eq step executes.
+
+There is also an order distinction in L13. Suppose a Join guard `G` is supplied
+by an exact producer in which `G` is strictly **above every residue** under
+`Rooted::gt`. No residue can mention a successor term. For an equality or
+inequality containing such a term the multiset comparison would have to
+dominate that term. A plain constant cannot do so, and a plain predicate
+dominates neither a successor term nor a successor predicate under `t_gt`.
+For a class or role atom containing such a term the successor predicate is
+above every plain predicate. This exhausts `XLit`. Conversely no literal
+without a successor can dominate an equality containing `F`, or a predicate
+containing `F`. Hence adding these particular Join residues preserves an
+already maximal successor pivot if the pivot is retained. Repeated discharge
+has the same property by induction on the number of guards. With a producer
+that is merely undominated, its incomparable residues require separate
+treatment. For `a < b < c`, let `J = f_e(b)` and `F = f_e(a)`. In
+`→ r(b,c) ∨ J ≈ c` the role and equality are incomparable. Joining it with
+`r(b,c) → F ≈ b ∨ F ≈ a` leaves the foreign equality above both intended
+pivots. Thus a claim about all executable Join steps cannot rely on the
+strict-producer argument. This example alone imposes no choice of productive
+stage and establishes no incorrect taxonomy.
+
+**Lemma L17 (Eq and Factor from retained stage clauses).** Let `C` be a
+live processed empty-body clause in a named query context or the query for
+`owl:Thing`, with selection or the ground-body cut enabled. Suppose its head
+consists of one or more `x ≈ u` disjuncts and one or more plain ground class
+or role atoms. The equality with the greatest constant is active for Eq and
+Factor even when a ground residue dominates it. This depends solely on the
+head and covers both a Join discharge and an independently received clause.
+It leaves smaller query equalities to the existing ordered rule. The root
+and query also activate
+`F ≈ b` when the same head contains `F ≈ a`, `a < b`, and `b` is the
+greatest constant paired with that same `F = f_e(u)`. Other successor
+terms in the head do not affect this comparison. If the pivot is hidden
+and the head already contains `a′ ≉ b` for a smaller name `a′`, the stage
+keeps the equality active for Eq and activates one such inequality. Every
+further Factor with a smaller name on this pivot would
+retain that inequality, so all those products hold wherever it is true. A
+co-located active `b ≈ a′` discharges the inequality through Eq and preserves
+the residues of both premises. The reduced head is tested
+again when processed. This permits a subsequent Factor step after discharge
+without enumerating subsets of the smaller alternatives.
+
+Indeed, `Store::next_prepare_stage_id` retains the ordinary ordered maxima
+and adds exactly these additional pivots before sizing the indexes.
+`next_commit` indexes the resulting set in the same exact-literal and term
+postings used by both premise orders of Eq. All these clauses have empty
+bodies. Thus reverse query Eq can actually rewrite a co-located active
+named atom `B(u)`, preserving the residues of both clauses. For the stated
+Factor pair, `Eqs::factor` visits the other equality in the head. It replaces
+`F ≈ a` by `b ≉ a`, keeps `F ≈ b`, and copies all other disjuncts.
+The same calculation applies to an `x ≈ b, x ≈ a` pair in the query.
+If the larger residue in L16 is `J ≈ c`, the result therefore contains
+`J ≈ c ∨ F ≈ b ∨ b ≉ a`. Erasing the foreign disjunct would strengthen
+the inference without a premise. The ordinary order on the head and the
+additional rule eligibility are distinct properties.
+
+There is a limit before pivot selection. Let `E = (x ≈ u)` and
+`G = r(u,u)`, with the raw role above `x ≉ u` in the shared order. In a
+query holder seed `→ G ∨ (x ≉ u)` and `G → E`. The first premise has the
+strict maximum `G`. Join yields `→ (x ≉ u) ∨ E`, which the derivation
+routine discards as complementary. The rule-level test checks both arrival
+orders and the absence of any live empty-body equality producer in this
+state. Locally the premises admit both `G,E` true and both false. In the
+first assignment the residual `x ≉ u` is false. Thus false residuals and
+an executable Join alone do not guarantee an empty-body premise on which
+even the additional pivot rules can act. This is a counterexample to that
+local inference about storage. To turn it into a counterexample about
+classification would require a reachable ontology and a compatible global
+stage. To prove the global step would require excluding this case there or
+deriving the needed consequence by a different inference. In the journal,
+Lemma 22 starts from a generative clause for the reduction of the fresh
+query term and uses Lemma 8 to lift that clause with its pivot. The
+stage hypotheses here give generative clauses for constant rules and
+irreducible ground predicates. They supply no analogous clause for
+identification of the query term. [Journal proof, Appendix D, Lemma 22](https://www.cs.ox.ac.uk/people/ian.horrocks/Publications/download/2021/CucalaGH21.pdf#page=49).
+
+**Lemma L18 (Compatibility criterion for grounded outside fragments).** Fix a
+candidate assignment of holders and predecessor edges to ground applications
+of witness functions. Fix a congruence on the resulting ground term algebra
+that restricts to the equalities of the stage on its interface. The same
+term `f_e(u)` in two holders denotes one congruence class. Include the
+applicable grounded core, edge and reduct requirements at each occurrence
+of a holder. For this fixed assignment, a common interpretation of these
+requirements extending the prescribed stage predicate values exists if and
+only if every finite family of requirements admits compatible truth values
+for its predicate atoms. Compatibility here means agreement on every
+predicate and tuple of congruence classes mentioned twice, including tuples
+shared by different occurrences of the same holder.
+
+Necessity follows by restriction. For sufficiency, evaluate equalities
+and inequalities in the fixed quotient. Replace each unary and binary atom
+by the Boolean variable indexed by its predicate and tuple in the quotient,
+using one orientation for inverse roles and expanding a diagonal predicate
+as its role on equal arguments. Include the prescribed positive and negative
+stage values as unit requirements. Enumerate the resulting countable set of
+variables and the ground clauses. At depth `n` consider assignments to the
+first `n` variables that agree with some satisfying assignment for the first
+`n` requirements. Each depth is nonempty by hypothesis. Restriction to
+the first `n − 1` variables gives a node at the preceding depth. Since the
+tree has finite branching, start at the root and repeatedly choose a child
+with descendants at arbitrarily large depths. On this infinite branch each
+clause is satisfied once its index and all its variables have appeared.
+Interpret the predicates by these truth values and the functions by their
+term operations in the quotient. Every included ground requirement holds.
+With a finite variable list, keep its full assignments at every subsequent
+depth. With a finite requirement list, keep testing its whole list thereafter.
+
+For a finite tree of edge occurrences there is a more local sufficient
+test. Attach to each node a nonempty set of assignments satisfying its
+local clauses and the fixed stage values. For each assignment at a parent,
+each child must have an assignment agreeing on their common tuples.
+Every tuple that appears at two nodes must also occur at each node on
+the path between them. Choose any root assignment. Moving away from
+the root, choose a matching assignment at each child. For a tuple
+appearing twice, agreement along its path gives one truth value for both
+occurrences. The union therefore satisfies every clause in the tree,
+including mixed heads that ordinary Pred cannot transport. When this
+test holds for every finite family, the preceding argument extends the
+result to the full tree. A rooted successor term shared by two branches
+must be included on their connecting path or checked as a separate shared
+constraint. Merely duplicating the holder when unfolding the graph would
+lose that constraint.
+
+The rule-level shared-tuple test seeds two outside stores with
+`→ P(x) ∨ G(u)` and `P(x) → G(u)`. Fix `G(u)` false. The first mixed head
+fails `pred_ready`. Its store admits `P(x)` true and the other admits
+`P(x)` false. If the two occurrences of `x` are assigned the same element,
+neither choice satisfies both clauses. This checks the need for compatibility
+in L18 without asserting that an admitted ontology forces that assignment.
+
+This construction permits a local disjunct `B(x)` to be true at one
+occurrence and false at another with a different query element. It also
+prevents two holders from making contrary choices at the same tuple. L8
+and L15 give agreement for particular Pred images. They do not show finite
+compatibility for every reachable choice of edges and congruence. In
+particular, an Origin A clause `B(x) ∨ (∃e.A)(u)` does not force its
+ground disjunct when the local one is true. An Origin C equality at one
+holder and a counterpart containing `f_e(v)` at a different holder likewise
+do not constitute an Eq inference. For an actual unpruned Join
+`Γ → R ∨ L`, `Π, L → Δ`, a valuation falsifying the conclusion makes both
+`R` and `Δ` false and every guard of `Γ, Π` true. The truth of `L` then
+selects a false premise. Pred has the same residual property after grounding
+the sender and receiver along the actual edge, since it copies the images of
+the residuals into the product. Induction backwards through a finite chain
+therefore establishes falsity for each residual copied all the way to that
+product under compatible substitutions. The argument cannot infer falsity
+of a deleted disjunct from falsity of a stronger stored subclause. It also
+cannot manufacture a maximal source after an Eq rebase. Establishing finite
+compatibility from saturation and giving replacements for these losses remain
+the existence and outside-origin obligations.
+
+**Lemma L19 (A mixed head at a grounded witness).** Let the hypothetical
+holder for an existential `e` have a clause whose body has the L5 form and
+whose head consists of named class atoms over `x` and plain ground literals,
+with at least one of each. In the repaired selection this clause is offered
+to the predecessors and included in the replay list. Local Hyper over `x`
+remains eligible. An ordinary receiver rejects the packed head atom over
+`x`. A receiver on a rooted edge at `u` uses `F = f_e(u)` in its place,
+leaves each plain ground disjunct intact and resolves the body by the same
+product as L5. Each qualifying choice of edge partners thus contributes
+the entire instantiated head together with their residues. The stored send,
+edge replay and fixed-partner lookup cover the three possible last arrivals.
+
+The [mixed witness fixture](../../../crates/sparkles-owl/tests/fixtures/dl1220/fragment.ofn)
+asserts an `r`-successor in `H` at `u`. Every `H` belongs to `P` or has an
+`s`-successor in both `{v}` and `K`. The root has the unit `H(F)`. The
+hypothetical holder derives `H(x) → P(x) ∨ K(v)`. Its return on this edge
+gives `P(F) ∨ K(v)`. Before the return, neither disjunct occurred in a
+fact of the root or of the independent query `Q`. Prescribing both as
+false was consistent with those facts and contradicted the outside clause
+at this very occurrence of `F`. The return excludes that assignment and
+preserves both choices. The test reads the live clauses after saturating
+the normalized ontology. This covers the represented edge when another
+holder refers to the same `F`. It leaves open edges whose partners are
+themselves missing or whose residues need a choice shared across branches.
+The [existential alternative](../../../crates/sparkles-owl/tests/fixtures/dl1220/fragment-exist.ofn)
+uses the additional binary case `H(x) → (∃s.P)(x) ∨ K(v)`. Here `H` is
+the filler of the incoming edge, and `P` and `K` are named classes. The rooted image again
+preserves both alternatives, with the existential predicate now applied to `F`.
+
+The [two-edge fixture](../../../crates/sparkles-owl/tests/fixtures/dl1220/nested.ofn)
+shows why the choice of the interface matters even when every stage fact
+is a positive unit. It asserts `(∃r.H)(u)`, `H ⊑ ∃t.Z` and `Z ⊑ P ⊔ B`.
+In the root let `F` be the first witness. The root has the unit `H(F)`.
+For the unrelated query `Q`, every explicit stage fact is a single class
+or role atom. There is no equality rule. None of these facts produces
+`(∃t.Z)(F)`, or an atom of `P` or `B`. The first outside holder stores
+`H(x) → (∃t.Z)(x)` and `H(x) → Z(f_t(x))`. The next stores
+`Z(x) → P(x) ∨ B(x)`. All three clauses survive the ground reduct.
+Treating each irreducible true ground predicate as requiring an exact
+stage producer sets `(∃t.Z)(F)` false. Preserving that value at the first
+holder contradicts its clause at the represented term `F`. Requiring the
+same production on new terms also rules out either choice at the second
+witness. This obstruction holds even under ordinary undominated maximality.
+A construction that fixes only part of the stage vocabulary can leave
+witness facts to the outside holders. It must show that facts determined
+there agree on every tuple shared with another holder and preserve the
+query. The underlying ontology admits a model choosing either disjunct.
+
+**Lemma L20 (A limit on strict production at the stage of facts).** The
+[enumerated witness fixture](../../../crates/sparkles-owl/tests/fixtures/dl1220/witness.ofn)
+asserts `A(a) ∨ B(a)`, `B ⊑ ∃r.H` and `H ⊑ {b,c}`. Take the query for
+the unrelated class `Q` and let `F` be the witness for this existential at
+`a`. The saturated root contains the empty-body clause
+`A(a) ∨ F ≈ b ∨ F ≈ c`. For this input the store test checks three facts
+about **every** live empty-body head of the root and the query. Each head
+containing `A(a)` has a different disjunct that `A(a)` does not dominate.
+Every positive individual equality in these heads pairs `F` with `b` or
+`c`. Each such equality has `A(a)` beside it. The independent query's
+implicit unary core unit supplies none of these literals.
+
+Suppose that equality of ground terms is joinability in the convergent
+stage rewrite system and that both true irreducible ground atoms and
+rewrite rules have exact producers **above all other head disjuncts under
+`Rooted::gt`**. All three constants are irreducible because no positive
+constant equality is available. If `A(a)`
+is true, it lacks the required producer. If it is false, `F` must reduce
+to `b` or `c`. Its base `a` cannot reduce, so the first rule must act at
+`F` itself. Neither possible equality dominates the predicate `A(a)`
+because an individual term is never above a predicate term in `t_gt`.
+This rules out the proposed stage under the above-all requirement even
+before any outside-origin induction. The ontology has a model with
+`A(a)` true and `B` and `H` empty.
+
+An undominated literal can be incomparable with a residue. The example
+permits such pivots. If strict maximality is taken only in that sense,
+L16's argument that a productive plain guard introduces no successor
+residue no longer applies. A construction using a total extension must
+prove that the producers it chooses are executable and that their
+incomparable residues permit the required subsequent steps. The two
+meanings cannot be interchanged between the existence and lifting arguments.
+
+**Lemma L21 (Source preservation for conditional products).** Fix a single
+ground valuation at the occurrence and its incident edges. For a productive
+source `Γ → R ∨ L` with true body, true `L` and false `R`, a literal-subset
+subsumer with a true head must retain `L`. Removing disjuncts preserves
+ordinary maximality of a retained `L`. This argument applies after a
+grounding or rebase only if the image of the subsumer holds at that same
+occurrence and the residues there are false. In particular the falsity of
+a stored subclause alone says nothing about a removed ancestor disjunct.
+
+For Origin C, a step `v ↦ u` and its target `P(f_e(v))` can start in
+opposite stage holders. If both intended pivots are active and both clauses
+have empty bodies, the query pivot registers `v` with the root in either
+placement. Root offer and replay deliver the other premise on this shared
+base. Eq rewrites the base inside the successor and carries the two sets
+of residues. When each resulting target remains active, induction on a
+finite path of constant rewrites repeats this argument at the next base.
+A root-owned clause may be replaced by a live subsumer under the preceding
+condition. This establishes co-location along the path from an available
+stage target. It does not move a target held solely at an outside occurrence.
+
+For Origin D an active equality and its active exact opposite can resolve
+in a non-query holder even when only one has a ground condition. The
+resolver looks up the opposite on either arrival and retains both bodies
+and both residual heads. Complementarity justifies this independently of
+the truth of any dropped ancestor or of the term's eventual normal form.
+For Origin A, when L19 applies, the projected clause presents the grounded
+local and existential alternatives together. If the local choice is true,
+falsity of the existential's other residues does not follow. A proof must
+use the choice made at the occurrence before it designates the existential
+as a producer.
+
+There is a reachable obstruction to pulling a maximal source back through
+a change of holder. In the [shared-order fixture](../../../crates/sparkles-owl/tests/fixtures/dl1220/shared-order.ofn)
+the root has a `t`-witness `F` at `a`, both `H(F)` and `K(F)`, and the
+unit `F ≈ u` since `H ⊓ K ⊑ {u}`. Put `E = ∃r.Z`. The hypothetical holder
+has `H(x) → E(x) ∨ P(x)`, and an assertion of `H(u)` gives the root
+`E(u) ∨ P(u)`. At the outside holder the only active maximum is the
+existential, which ranks above a named class at `x`. In the root the only
+active maximum is `P(u)`, since `P` has the greater predicate ID in the
+shared order on ground atoms. The unit identification makes these two
+pairs of atoms denote the same pair of tuples. A strict order on the
+quotient that extended both comparisons would have to rank each tuple
+above the other. This excludes an induction that transports maximality
+unchanged. The two clauses themselves have compatible truth assignments.
+
+**Lemma L22 (Retained query alternatives).** Suppose the query equalities
+in a live empty-body clause compare `x` with original named individuals. The
+greatest of two or more `x ≈ u` disjuncts stays active for Eq under a larger
+residue. Factor with a smaller name follows L17's rule for a retained inequality. On a head with
+just one such equality, the L17 ground-predicate case also admits named
+class atoms over `x` beside the plain ground predicates. These choices
+depend only on the current head. Eq can rewrite an active named class
+atom at `u` on either arrival. Factor on the greatest equality and any
+smaller alternative keeps the greater equality and all uninvolved
+disjuncts and replaces the smaller equality by the inequality of the
+two constants. A tautological product is discharged during simplification.
+An empty-body subsumer of the original head that drops the smaller
+alternative subsumes that Factor conclusion. A subsumer dropping the
+greater alternative need not have this property.
+
+There is a positive normal-form case for Eq. Suppose the query holds
+`→ Δ ∨ x ≈ u` where all disjuncts of `Δ` are false plain ground predicates,
+and each step from `u` to its normal form is a live unit equality between
+names in the root or query. Consider a decreasing step `u ↦ v`. L17
+activates the sole query equality, also when it is a unit. Its registration
+on `u` delivers a root-owned step. Constant-to-constant Eq is permitted,
+and the occurrence of `u` in `x ≈ u` is eligible because `x` is not above
+`u`. The product is `→ Δ ∨ x ≈ v`. If insertion keeps this clause or
+represents it by a literal-subset subsumer, the latter must retain the
+equality because every other disjunct is false. Its remaining predicates
+still have the L17 form. Induction on the finite path gives an active
+`x ≈ u↓` in the query under these insertion conditions. This covers a
+normal-form producer starting from an actual premise. Disjunctive steps
+that introduce foreign residues and a discharge with no premise need
+separate arguments.
+
+The same Factor argument applies to the greatest partner of an identical
+`f_e(u)` under L17. Registration on a common base establishes delivery
+for existing active premises. Neither delivery nor Factor creates a query
+equality when the proposed discharge is a tautology. The stage construction
+still needs to justify the identification of the query term with a name or
+show that a different inference already covers the query consequence.
+
+In fact the unconditional implication from query identity to an equality
+producer is false when the query variable is grounded at a stage element.
+The [query-term fixture](../../../crates/sparkles-owl/tests/fixtures/dl1220/query-term.ofn)
+has just two logical axioms, `Q(u)` and `Q ⊑ {u} ⊔ ∃z.Z`. Use the free
+individual-term algebra, assign `x` to `u`, and interpret `Q` and the
+nominal predicate as the singleton containing `u`. Take `z` and `Z`
+empty. The root supplies both true non-built-in atoms by units and no
+individual rewrite is needed. The query core holds. Its stored facts
+each contain the nominal predicate at `x`, first beside the existential
+and then beside its unfolded role or filler. The nominal is true in all
+three heads and the other disjunct is false. None of the facts contains
+`x ≈ u`. The separate nominal context does derive that equality with
+its own core assumption. Importing it as a query unit would assert
+`Q ⊑ {u}`, although the ontology also permits a second member of `Q`
+with a `z`-successor in `Z`. Thus the missing premise precedes the choice
+of Eq or Factor pivots. A proof that instead starts with a fresh query
+term must show when a generative clause forces that term to reduce to a
+name. The example has no selected conditional equality and leaves that
+narrower recovery question open.
 
 **Proved boundary and remaining obligations.** Relative to a completed saturation, the
 stage-of-facts model `I_0` of the uncut empty-body clauses `S_0` of `Q` and `v_r` under item
@@ -2423,27 +2886,30 @@ counting lifting with maximal-pivot recovery from `I_0` at `u↓` (L10), Join di
 `S_0` and unblocked reverse query Eq once an active maximal `x ≈ u↓` producer is present in
 `Q` (L11), two-role reused named contexts up to L11's producer obligation (L12), and
 discharge to `S_0` for rooted-edge Eq and Factor in `Q` and `v_r` when `f_e(u_0)` pivots are
-maximal and co-located (L13). Four open proof obligations remain in item 1220, coupled to item 804's
-global model construction under item 603:
+maximal and co-located (L13). L14 through L18 cover guarded body replacements,
+predecessor diagonals, exact local clashes, co-location, active stage pivots on
+retained clauses and a finite compatibility criterion. L14 supplies body-side
+lifting for the positive plain ground triggers of L2 under its stage
+hypotheses. L19, L21 and L22 extend the transport and pivot cases. The two-edge case in L19 rules out fixing every ground predicate from stage producers. L20
+rules out the above-all stage assumption in general. Three obligations
+remain for a revised construction.
+
 1. **Multi-context model-fragment lifting** (`I_H` satisfying `red_{I_0}(H)` across contexts)
    for outside clauses whose Origin A or C ancestors, intermediate edge partners, or local
    heads retain non-`pred_ready` `!no_xy` disjuncts (such as `→ B(x) ∨ (∃e.A)(u)`,
    `G(v) → (∃e.A)(u) ∨ (x ≉ w)`, `G(v) → A(x) ∨ (x ≈ u)`, or multi-hop non-constants-only
-   chains).
-2. **Body-side lifting for excluded triggers**, either supplying a derivation-level
-   replacement for clauses derived during saturation using excluded non-productive or
-   congruent ground triggers outside `M(I_0)` (such as `(b ≈ c) → D(a)` when `I_0` makes
-   `b ≈ c` true only via `b ↦ a ← c`) or proving those clauses unnecessary under the model
-   construction.
-3. **Outside-origin residual and producer induction** across Origins A, C, and D, proving
+   chains). L19 covers a mixed rooted return and shows that fixing every ground predicate from exact stage producers can preclude extension already at the first of two edges.
+2. **Outside-origin residual and producer induction** across Origins A, C, and D, proving
    false ancestor and edge residues, co-located `f_e(v)` rebase counterparts, maximal-pivot
    availability for Origin D source equalities, and predecessor replacement for `x ↦ f_e(u)`
    on ordinary `A(x)` where `eq_block` blocks `x ↦ w` in non-query contexts.
-4. **Ordered Eq and Factor pivot recovery** in `Q` and over `f_e(u_0)`, proving that
-   `I_0 ⊨ (x ≈ u)` supplies a live maximal empty-body `x ≈ u↓` producer in `Q`, bridging
-   semantic Factor satisfaction to an executable Factor product when a larger false residue
-   dominates `{x ≈ u, x ≈ w}`, and proving maximality and co-location for `f_e(u_0)` Eq and
-   Factor pairs in L13.
+   L21 supplies rebase delivery once a suitable stage target is known.
+3. **Ordered Eq and Factor pivot recovery.** Construct the generative query equality
+   at the normal form, or cover the requested consequence when discharge leaves
+   no such clause. L22 supplies Factor on retained query pairs under larger
+   residues subject to L17's inequality discharge, and normal-form Eq on retained
+   ground-predicate heads along unit constant steps. Recovery for missing premises and for separated or hidden successor
+   Eq pivots still requires the global argument.
 
 The proof also excludes item 1251's deferred ground-holder optimization (tracked by items
 1515 and 1516) and the bounded Nom rule added in item 1283. The rule introduces
@@ -2451,6 +2917,16 @@ auxiliary constants up to depth four, subject to the constant ID space.
 
 Direct rule-level falsification tests in `rooted_lemma_tests::rule_cases` exercise the
 repaired rule paths and proved lemma mechanisms:
+
+The guarded-body cases check conditional root delivery to an unrelated holder,
+two equality markers, a class atom, both arguments of a role, and absence of
+an unguarded product. The diagonal and complementary
+equality cases check both arrival orders and both original residues. The
+split-owner successor case checks both placements and both registration orders.
+The disjunctive Join case compares the maxima and actual Factor products for
+a plain residue and a foreign successor equality. The complementary Join test
+checks the earlier exit in which there is no stage clause to process.
+
 - **L7:** fail-first `dl_eq` tests for selected `x ≈ f_e(u)`, `x ≉ hi`, `r(x, x)`,
   `y ≈ f_e(u)`, `y ≉ hi`, and `diagonal_literal`-normalized `Node::SelfLoop(r)` /
   `dx.self_atoms` `Atom(d, X)`, plus a Boolean `local_in` shape check on raw `r(y, y)` and a
@@ -8774,8 +9250,8 @@ its head is greater.
 | Join | It resolves a maximal ground atom or equality of constants in one clause's head with the same literal in another clause's body, in any context. It is indexed by ground body literal so that either premise can arrive first. |
 | Succ | It creates or reuses a successor for a maximal literal over `f(x)`, or over `f(u)` in any context, where the edge also records the constant. One edge must cover every successor trigger of the journal's Definition 4, the ground atoms and constant equalities included. The ground triggers are every ground atom and equality of constants, a superset of Definition 4's, which only adds markers that no inference asks for. |
 | Pred | A successor's clause carries its ground body atoms and its ground head literals to the predecessor unchanged and resolves its other body atoms there. Along an edge that records a constant the predecessor reads `y` as the constant and `x` as `f(u)`, and also resolves the successor's core atoms against its own maximal premises, since such an edge holds only for its constant. |
-| r-Succ | Not used. A context reasons about its own ground literals, as the departure below says, so the root holds no markers. |
-| r-Pred | Only for the root's processed clauses with an empty body, which reach the contexts registered for one of their constants, as below. A root clause with a body stays in the root, where Join resolves its ground body literals. |
+| r-Succ | Each context reasons about its own ground literals. Under ground selection, the root uses conditional equality markers delivered through `HypL`. |
+| r-Pred | The root delivers processed empty-body clauses through `RPred` to contexts registered for one of their constants. Join can resolve ground guards in the root. |
 
 #### The Nom rule
 
@@ -8967,7 +9443,7 @@ its conditions as maximal literals. The root therefore computes the consequences
 ontology at `u` under every subset of the ground atoms that any context has ever found
 maximal, which is the second measured cause, and the fifth condition of Definition 7 keeps
 every ground atom maximal so that each one can become a marker, which the first cause
-needs. The four departures below remove the markers, order the ground literals, block
+needs. The four departures below restrict root markers, order the ground literals, block
 the equalities with `x` outside query contexts and select the ground literals of bodies
 outside the root. Each is an inference restriction or an
 extension by sound instances of the ontology's clauses, so the run stays sound by the
@@ -8992,11 +9468,14 @@ such an edge reads `y` as `u` and `x` as `f(u)`, resolves the successor's core a
 it does for the root and admits the head forms that Table 3 admits for the root, among
 them a role atom between the successor's `x` and a constant, and it replays for an edge
 or a premise that comes later. The run uses neither r-Succ nor the r-Pred of a root
-clause with a body, and the root holds no markers. The root is the context of the
-unconditional ground facts, which the assertions, the singleton classes and the clauses
-with the body `owl:Thing` give it, saturated with Hyper at the constants, Succ over
-`f(u)` and the equality rules. Its processed clauses with an empty body reach the
-contexts registered for their constants as above, whether the registration or the
+clause with a body. Under ground selection, the root can hold a conditional marker
+`E → E` for an observed equality of distinct constants. It delivers the condition
+through `HypL` to holders registered for either endpoint, as described in L14.
+The root sends its empty-body ground clauses through `RPred`. These include
+the unconditional ground facts, which the assertions, the singleton classes and the clauses
+with the body `owl:Thing` give it. The root saturates these facts with Hyper at the
+constants, Succ over `f(u)` and the equality rules. Its processed clauses with an
+empty body reach the contexts registered for their constants, whether the registration or the
 clause comes first, and a context registers for the constants of every maximal literal
 of its processed clauses, inside `f(u)` included, for the constants of `x ≈ u` and for
 those of the ground literals in its bodies. The empty clause in the root has no constant
@@ -9135,11 +9614,10 @@ query and needs neither form. Its element's equality to a constant reaches the p
 as `f(x) ≈ u`, where Eq rewrites `f(x)` to `u` as usual and the predecessor reasons at
 `u`. A successor that reuses the context of a named class has that class's query, and
 there Eq and Factor in the form of a query leave out a selected premise. Item 1220's
-[Outcome proof](#outcome) (Lemmas L11 to L13) establishes Join discharge to `S_0` and
-unblocked reverse query rewriting and rooted-edge inferences once active maximal pivots are
-available, while item 1220 keeps open multi-context lifting for outside `!no_xy`-residual
-heads, body-side lifting for excluded triggers, outside-origin residual and producer
-induction, and ordered Eq and Factor pivot recovery. Sequoia blocks the same
+[Outcome proof](#outcome) gives the additional Eq and Factor pivots on retained stage
+clauses and the complementary Join case in which no stage premise survives, while item 1220 keeps open multi-context lifting for outside `!no_xy`-residual
+heads, outside-origin residual and producer induction, and ordered Eq and
+Factor pivot recovery. Sequoia blocks the same
 inferences. The journal's observation is about its own calculus, and that it carries over
 to the run without the root's markers is part of the open obligation above. Without the
 blocking the run rewrites every clause over `x` of a context that holds `x ≈ u`, and in
@@ -9161,9 +9639,9 @@ counting so the clause cannot deadlock. Hyper over
 `x` and `y`, Hyper at a constant and Eq or Factor of ground or `x` literals on a selected
 clause are left to the predecessor, which receives the clause by Pred, discharges the
 ground body by Join against its actual clauses and sends the hypotheses and markers that
-let the context go on. One exception stays in the context. A selected clause whose head
-holds an atom over `x` cannot go to the predecessor, since Pred carries no such head, so
-it takes the Hyper over `x` itself. Hyper over `x`, and Pred from a successor over a
+let the context go on. One exception stays in the context. A selected clause with a head atom over `x` fails the ordinary Pred test
+and takes Hyper over `x` itself. L19 also returns certain mixed heads on rooted
+witness edges. Hyper over `x`, and Pred from a successor over a
 successor term of a constant, take selected clauses as partners, and the other partner
 lookups leave out selected clauses the same way that the rules leave out a selected
 premise, so an inference between two clauses fires or not whatever their order of
@@ -9172,9 +9650,9 @@ three departures. In shoi-005's dominant context 13,731 of 17,384 distinct claus
 ground literal in the body and 9,731 two or more, which is the root's marker explosion
 moved into one context, since the context combined the markers of all its predecessors in
 bodies. A restriction of inferences is sound. The [Outcome](#outcome) records Lemmas L1
-to L13 for the repaired selection and non-root ground-body cut relative to item 804's
-stage-of-facts model construction, while multi-context model-fragment lifting, body-side
-lifting for excluded triggers, outside-origin residual and producer induction, and ordered Eq
+to L22 for the repaired selection and non-root ground-body cut relative to item 804's
+stage-of-facts model construction, while multi-context model-fragment lifting,
+outside-origin residual and producer induction, and ordered Eq
 and Factor pivot recovery remain open in item 1220. A
 consult proposed the ontology `Q ⊑ ∃s.D`, `Q ⊑ ∃t.{a}`, `Q ⊑ ∀t.∀r.A`, `D ⊑ ∃r⁻.{a}`,
 `A ⊑ ⊥` as a case where the exception is needed, and it is a regression test, which

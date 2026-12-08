@@ -899,6 +899,442 @@ mod rule_cases {
         l
     }
 
+    /// A mixed head can force a local choice that another holder forbids at the
+    /// same element. This is a test of a proposed gluing rule on local stores.
+    #[test]
+    fn separately_satisfiable_outside_fragments_can_disagree_on_a_shared_tuple() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [p, g, h1, h2] = ["P", "G", "H1", "H2"].map(|n| sig.class(n));
+        let u = sig.ind("u");
+        let r = sig.role("r");
+        let first = sig.some_h(r, h1);
+        let second = sig.some_h(r, h2);
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let local = Lit::x(p);
+        let ground = lit(&ix, &run, XLit::Atom(g, c(u, &ix)));
+        let mut left = Context::new(&ix, &run, first);
+        let mut right = Context::new(&ix, &run, second);
+        left.seed(&[], &[local, ground]);
+        right.seed(&[local], &[ground]);
+        left.flush();
+        right.flush();
+
+        let left_id = left.live(&[], &[local, ground]).unwrap();
+        let right_id = right.live(&[local], &[ground]).unwrap();
+        let left = &dl(&left.state).unwrap().store.clauses[left_id as usize].c;
+        let right = &dl(&right.state).unwrap().store.clauses[right_id as usize].c;
+        assert!(!dl_rules::pred_ready(&ix, dix(&ix), &run.lits, left));
+        // Fix G(u) to false. Ground x in both holders at one quotient element.
+        let satisfies = |clause: &Clause, p_at_element: bool| {
+            let truth = |l: &Lit| *l == local && p_at_element;
+            !clause.body().iter().all(truth) || clause.head().iter().any(truth)
+        };
+        assert!(satisfies(left, true) && satisfies(right, false));
+        assert!(
+            [false, true]
+                .into_iter()
+                .all(|v| !(satisfies(left, v) && satisfies(right, v)))
+        );
+    }
+
+    #[test]
+    fn outside_complementary_query_equality_preserves_both_guards_and_residues() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [a, b, g, h] = ["A", "B", "G", "H"].map(|n| sig.class(n));
+        let [u, v] = ["u", "v"].map(|n| sig.ind(n));
+        let r = sig.role("r");
+        let e = sig.some_h(r, a);
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let [u, v] = [c(u, &ix), c(v, &ix)];
+        let l = |xl| lit(&ix, &run, xl);
+        let eq = l(XLit::Eq(RTerm::X, u));
+        let ne = l(XLit::Ne(RTerm::X, u));
+        let other = l(XLit::Ne(RTerm::X, v));
+        let [g, h] = [g, h].map(|p| l(XLit::Atom(p, v)));
+        let residues = [Lit::x(a), Lit::x(b)];
+        for (eq_body, ne_body) in [(&[g][..], &[h][..]), (&[g], &[]), (&[], &[h])] {
+            let conditions = [eq_body, ne_body].concat();
+            for equality_first in [false, true] {
+                let mut holder = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                holder.seed(&[h], &[other, residues[1]]);
+                let sides = [(eq_body, eq, residues[0]), (ne_body, ne, residues[1])];
+                for i in if equality_first { [0, 1] } else { [1, 0] } {
+                    let (guards, pivot, residue) = sides[i];
+                    holder.seed(guards, &[pivot, residue]);
+                    holder.flush();
+                    if i == 0 && equality_first {
+                        assert!(holder.live(&conditions, &residues).is_none());
+                    }
+                }
+                assert!(holder.live(&conditions, &residues).is_some());
+            }
+        }
+    }
+
+    /// In Origin D, the rebased x = w can return along an ordinary
+    /// existential edge with a complex filler. Its predecessor has the
+    /// image of the ordinary atom on that same edge.
+    #[test]
+    fn outside_rebase_returns_to_the_matching_predecessor_filler() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [a, b, g, p] = ["A", "B", "G", "P"].map(|n| sig.class(n));
+        let [u, w] = ["u", "w"].map(|n| sig.ind(n));
+        let [r, s] = ["r", "s"].map(|n| sig.role(n));
+        let e = sig.some_h(s, b);
+        let inner = sig.conjunction(a, b);
+        let outer = sig.some_h(r, inner);
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let l = |v| lit(&ix, &run, v);
+        let [RTerm::C(u), w] = [c(u, &ix), c(w, &ix)] else {
+            panic!("constant")
+        };
+        let f = RTerm::Fc(e, u);
+        let g = l(XLit::Atom(g, w));
+        let source = l(XLit::Eq(RTerm::X, f));
+        let rebase = l(XLit::Eq(f, w));
+        let transported = l(XLit::Eq(RTerm::Fx(outer), w));
+        let answer = l(XLit::Atom(a, w));
+        for late in [false, true] {
+            let mut parent = Context::new(&ix, &run, p);
+            let mut holder = Context::new(&ix, &run, inner);
+            parent.state.subs.insert(outer);
+            assert!(dix(&ix).core(outer).contains(&a));
+            if !late {
+                holder.link(&parent, outer);
+            }
+            holder.seed(&[g], &[source]);
+            holder.seed(&[], &[rebase]);
+            holder.flush();
+            assert!(holder.live(&[g], &[l(XLit::Eq(RTerm::X, w))]).is_some());
+            if late {
+                holder.link(&parent, outer);
+            }
+            assert!(parent.take_pred(&holder) > 0);
+            parent.flush();
+            assert!(parent.live(&[g], &[transported]).is_some());
+            assert!(parent.live(&[g], &[answer]).is_some());
+            assert!(parent.live(&[], &[answer]).is_none());
+        }
+    }
+
+    #[test]
+    fn raw_predecessor_diagonal_returns_to_the_ordinary_and_rooted_predecessors() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [a, p, g] = ["A", "P", "G"].map(|n| sig.class(n));
+        let u = sig.ind("u");
+        let (r, _) = sig.role_with_inv("r");
+        let e = sig.some_h(r, a);
+        let (ix, _) = probe_ix(sig);
+        for links_first in [false, true] {
+            let run = DlRun::new(false, Default::default());
+            let u = c(u, &ix);
+            let l = |xl| lit(&ix, &run, xl);
+            let condition = l(XLit::Atom(g, u));
+            let diagonal = |t| l(XLit::Role(r, t, t));
+            for (successor, t) in [(a, RTerm::X), (dix(&ix).hyp[&e], u)] {
+                let mut child = Context::new(&ix, &run, successor);
+                let mut parent = Context::new(&ix, &run, p);
+                if t == RTerm::X {
+                    parent.state.subs.insert(e);
+                } else {
+                    parent.seed(&[], &[l(XLit::Atom(e, u))]);
+                    parent.flush();
+                }
+                if links_first {
+                    child.link(&parent, e);
+                }
+                child.seed(&[condition], &[diagonal(RTerm::Y)]);
+                child.flush();
+                if !links_first {
+                    child.link(&parent, e);
+                }
+                assert!(parent.take_pred(&child) > 0);
+                parent.flush();
+                assert!(parent.live(&[condition], &[diagonal(t)]).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn ground_body_replacement_keeps_the_equality_assumptions() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [h, p, d] = ["H", "P", "D"].map(|n| sig.class(n));
+        let names = ["a", "b", "c"].map(|n| sig.ind(n));
+        let (r, _) = sig.role_with_inv("r");
+        let (ix, _) = probe_ix(sig);
+        for guards_first in [false, true] {
+            let run = DlRun::new(false, Default::default());
+            let mut terms = names.map(|n| c(n, &ix));
+            terms.sort();
+            let [a, b, c] = terms;
+            let l = |xl| lit(&ix, &run, xl);
+            let eq = |s, t| l(XLit::Eq(s, t));
+            let [ba, ca, cb] = [eq(b, a), eq(c, a), eq(c, b)];
+            let atom = |t| l(XLit::Atom(p, t));
+            let role = |s, t| l(XLit::Role(r, s, t));
+            let head = [Lit::x(d)];
+            let mut holder = Context::new(&ix, &run, h);
+            for receive_guards in [guards_first, !guards_first] {
+                if receive_guards {
+                    for guard in [ba, ca] {
+                        assert!(dl_root::hyp_l(
+                            &mut holder.state,
+                            guard.xid(),
+                            &mut holder.out
+                        ));
+                    }
+                } else {
+                    holder.seed(&[cb, atom(b), role(b, c)], &head);
+                }
+                holder.flush();
+            }
+            assert!(holder.live(&[ba, ca, atom(a), role(a, a)], &head).is_some());
+            assert!(holder.live(&[atom(a), role(a, a)], &head).is_none());
+            assert!(!holder.out.mine.contains(&Concl::Sub(d)));
+        }
+    }
+
+    #[test]
+    fn a_guard_on_one_predicate_rebases_on_a_conditional_equality() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [p, goal, q] = ["P", "D", "Q"].map(|n| sig.class(n));
+        let names = ["a", "b"].map(|n| sig.ind(n));
+        let (ix, root) = probe_ix(sig);
+        for root_notice in [false, true] {
+            for equality_first in [false, true] {
+                let run = DlRun::new(false, Default::default());
+                let mut ts = names.map(|n| c(n, &ix));
+                ts.sort();
+                let [a, b] = ts;
+                let eq = lit(&ix, &run, XLit::Eq(a, b));
+                let small = lit(&ix, &run, XLit::Atom(p, a));
+                let large = lit(&ix, &run, XLit::Atom(p, b));
+                let answer = lit(&ix, &run, XLit::Atom(goal, a));
+                let mut h = Context::new(&ix, &run, if root_notice { root } else { q });
+                for receive in [equality_first, !equality_first] {
+                    if receive {
+                        if root_notice {
+                            assert!(dl_root::rmark(&ix, &mut h.state, q, eq.xid(), &mut h.out));
+                            assert!(h.out.mine.contains(&Concl::HypL(eq.xid())));
+                        }
+                        assert!(dl_root::hyp_l(&mut h.state, eq.xid(), &mut h.out));
+                    } else {
+                        h.seed(&[large], &[answer]);
+                    }
+                    h.flush();
+                }
+                assert!(h.live(&[eq, small], &[answer]).is_some());
+                assert!(h.live(&[small], &[answer]).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn guard_rewrites_visit_only_the_high_endpoint_and_materialize_each_product_once() {
+        use crate::classify::dl_clause::Rooted;
+        use crate::classify::dl_rules::{Found, meter_probe, side};
+        use crate::classify::saturate::Guard;
+
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let q = sig.class("Q");
+        let predicates: Vec<_> = (0..32).map(|i| sig.class(&format!("P{i}"))).collect();
+        let (ix, root) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let inv = |r| dix(&ix).inv(&ix, r);
+        let order = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: true,
+        };
+        let eq = |a, b| lit(&ix, &run, XLit::Eq(RTerm::C(a), RTerm::C(b)));
+        let step = eq(0, 1);
+        let marker = clause(&[step], &[step]);
+        let mut body: Vec<_> = predicates
+            .iter()
+            .map(|&p| lit(&ix, &run, XLit::Atom(p, RTerm::C(1))))
+            .collect();
+        body.extend([eq(1, 2), eq(1, 3)]);
+        let target = clause(&body, &[Lit::x(q)]);
+        let mut rewritten: Vec<_> = predicates
+            .iter()
+            .map(|&p| lit(&ix, &run, XLit::Atom(p, RTerm::C(0))))
+            .collect();
+        rewritten.push(step);
+        let expected = [
+            [eq(1, 2), eq(1, 3)],
+            [eq(0, 2), eq(1, 3)],
+            [eq(1, 2), eq(0, 3)],
+        ]
+        .map(|pair| {
+            let mut body = rewritten.clone();
+            body.extend(pair);
+            clause(&body, target.head())
+        });
+
+        for marker_first in [false, true] {
+            let mut h = Context::new(&ix, &run, root);
+            let mut max = Vec::new();
+            let mut add = |st: &mut State, c: &Clause| {
+                let store = &mut ds(st).store;
+                assert!(store.add(c.clone()).is_some());
+                assert!(store.next(&ix, Some(&order), &mut max).is_some());
+            };
+            for a in (4..516).step_by(2) {
+                let e = eq(a, a + 1);
+                let notice = clause(&[e], &[e]);
+                add(&mut h.state, &notice);
+                let mut out = Guard::new(&mut h.out);
+                let mut found = Found::default();
+                meter_probe::take();
+                assert!(dl_root::join_head(
+                    &ix,
+                    &h.state,
+                    &notice,
+                    e,
+                    &side(&notice, e),
+                    &mut found,
+                    &mut out,
+                    false
+                ));
+                assert!(
+                    meter_probe::take().0 <= 1,
+                    "a disjoint marker scanned other guards"
+                );
+            }
+            let order = if marker_first {
+                [&marker, &target]
+            } else {
+                [&target, &marker]
+            };
+            for c in order {
+                add(&mut h.state, c);
+            }
+            let store = &dl(&h.state).unwrap().store;
+            assert_eq!(store.bytes(), store.scan_bytes());
+            let copy = store.clone();
+            assert_eq!(copy.bytes(), copy.scan_bytes());
+            let mut out = Guard::new(&mut h.out);
+            let mut found = Found::default();
+            if marker_first {
+                assert!(dl_root::join_body(
+                    &ix, &h.state, &target, &mut found, &mut out
+                ));
+            } else {
+                assert!(dl_root::join_head(
+                    &ix,
+                    &h.state,
+                    &marker,
+                    step,
+                    &side(&marker, step),
+                    &mut found,
+                    &mut out,
+                    false
+                ));
+            }
+            let actual: Vec<_> = found
+                .one_traced()
+                .into_iter()
+                .filter(|(_, rule)| *rule == "body-eq")
+                .map(|((b, h), _)| clause(&b, &h))
+                .collect();
+            assert_eq!(actual.len(), expected.len());
+            for want in &expected {
+                assert!(
+                    actual
+                        .iter()
+                        .any(|c| c.body() == want.body() && c.head() == want.head())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_guard_descent_preserves_every_equality_on_a_longer_path() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [p, goal, q] = ["P", "D", "Q"].map(|n| sig.class(n));
+        let names = ["a", "b", "c"].map(|n| sig.ind(n));
+        let (ix, _) = probe_ix(sig);
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+            let run = DlRun::new(false, Default::default());
+            let mut constants = names.map(|n| c(n, &ix));
+            constants.sort();
+            let [a, b, c] = constants;
+            let eq = |i, j| lit(&ix, &run, XLit::Eq(i, j));
+            let atom = |i| lit(&ix, &run, XLit::Atom(p, i));
+            let mut holder = Context::new(&ix, &run, q);
+            for event in order {
+                if event == 0 {
+                    holder.seed(&[atom(c)], &[Lit::x(goal)]);
+                } else {
+                    let step = [eq(c, b), eq(b, a)][event - 1];
+                    assert!(dl_root::hyp_l(
+                        &mut holder.state,
+                        step.xid(),
+                        &mut holder.out
+                    ));
+                }
+                holder.flush();
+            }
+            let head = [Lit::x(goal)];
+            assert!(holder.live(&[eq(c, b), eq(b, a), atom(a)], &head).is_some());
+            assert!(holder.live(&[eq(c, b), atom(a)], &head).is_none());
+            assert!(holder.live(&[eq(b, a), atom(a)], &head).is_none());
+        }
+    }
+
+    #[test]
+    fn root_replays_a_query_equality_to_an_unrelated_guard_holder_in_either_order() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [p, goal, q] = ["P", "D", "Q"].map(|n| sig.class(n));
+        let names = ["a", "b"].map(|n| sig.ind(n));
+        let role = sig.role("r");
+        let outside = sig.some_h(role, goal);
+        let (ix, root) = probe_ix(sig);
+        for registration_first in [false, true] {
+            let run = DlRun::new(false, Default::default());
+            let mut constants = names.map(|n| c(n, &ix));
+            constants.sort();
+            let [a, b] = constants;
+            let eq = lit(&ix, &run, XLit::Eq(a, b));
+            let smaller = lit(&ix, &run, XLit::Atom(p, a));
+            let larger = lit(&ix, &run, XLit::Atom(p, b));
+            let mut h = Context::new(&ix, &run, outside);
+            let mut vr = Context::new(&ix, &run, root);
+            h.seed(&[larger], &[Lit::x(goal)]);
+            h.flush();
+            for register in [registration_first, !registration_first] {
+                if register {
+                    let RTerm::C(id) = b else { unreachable!() };
+                    assert!(h.out.sent.contains(&(root, Concl::REdge(outside, id))));
+                    assert!(dl_root::redge(&mut vr.state, outside, id, &mut vr.out));
+                } else {
+                    assert!(dl_root::rmark(&ix, &mut vr.state, q, eq.xid(), &mut vr.out));
+                    assert!(vr.out.mine.contains(&Concl::HypL(eq.xid())));
+                    assert!(dl_root::hyp_l(&mut vr.state, eq.xid(), &mut vr.out));
+                    vr.flush();
+                }
+            }
+            assert!(vr.out.sent.contains(&(outside, Concl::HypL(eq.xid()))));
+            assert!(dl_root::hyp_l(&mut h.state, eq.xid(), &mut h.out));
+            h.flush();
+            assert!(h.live(&[smaller, eq], &[Lit::x(goal)]).is_some());
+            assert!(h.live(&[smaller], &[Lit::x(goal)]).is_none());
+        }
+    }
+
     /// The first hop substitutes x by f_e(u) and keeps the ground condition. Even a
     /// registered predecessor of the holder never receives that clause on the second hop.
     #[test]
@@ -1060,11 +1496,11 @@ mod rule_cases {
     }
 
     #[test]
-    fn a_false_join_residue_can_dominate_the_query_equality() {
+    fn disjunctive_join_keeps_reverse_query_eq_and_factor_executable() {
         let _observe = Observe::start(ARMS[0].1);
         with_ground_total(true, || {
             let mut sig = Sig::new();
-            let q = sig.class("Q");
+            let [q, b] = ["Q", "B"].map(|n| sig.class(n));
             let [u, v] = ["u", "v"].map(|n| sig.ind(n));
             let r = sig.role("r");
             let (ix, _) = probe_ix(sig);
@@ -1074,7 +1510,19 @@ mod rule_cases {
             let (hi, lo) = if u > v { (u, v) } else { (v, u) };
             let g = l(XLit::Role(r, hi, lo));
             let residue = l(XLit::Role(r, lo, lo));
-            let eq = l(XLit::Eq(RTerm::X, u));
+            let eq = l(XLit::Eq(RTerm::X, hi));
+            let eq_lo = l(XLit::Eq(RTerm::X, lo));
+            let different = l(XLit::Ne(hi, lo));
+            let b_hi = l(XLit::Atom(b, hi));
+
+            let mut incoming = Context::new(&ix, &run, q);
+            incoming.seed(&[], &[eq_lo, residue, eq]);
+            incoming.flush();
+            let id = incoming.live(&[], &[eq_lo, residue, eq]).unwrap();
+            let maxima = dl(&incoming.state).unwrap().store.maxima(id);
+            assert!(maxima.contains(&eq) && maxima.contains(&residue));
+            assert!(!maxima.contains(&eq_lo));
+            assert!(incoming.live(&[], &[residue, eq, different]).is_some());
 
             for producer_first in [false, true] {
                 let mut query = Context::new(&ix, &run, q);
@@ -1089,7 +1537,164 @@ mod rule_cases {
                     .expect("Join discharged the body");
                 let store = &dl(&query.state).unwrap().store;
                 assert_eq!(store.maxima(producer), &[g]);
-                assert_eq!(store.maxima(result), &[residue]);
+                assert!(store.maxima(result).contains(&residue));
+                assert!(store.maxima(result).contains(&eq));
+                query.seed(&[], &[b_hi]);
+                query.flush();
+                assert!(query.live(&[], &[residue, Lit::x(b)]).is_some());
+
+                let mut factor = Context::new(&ix, &run, q);
+                factor.seed(&[], &[g, residue]);
+                factor.seed(&[g], &[eq, eq_lo]);
+                factor.flush();
+                assert!(factor.live(&[], &[residue, eq, different]).is_some());
+            }
+        });
+    }
+
+    #[test]
+    fn mixed_query_residues_preserve_reverse_eq_and_factor_products() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [q, z, b, g] = ["Q", "Z", "B", "G"].map(|s| sig.class(s));
+        let constants = ["a", "b"].map(|s| sig.ind(s));
+        let r = sig.role("r");
+        let e = sig.some_h(r, b);
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let mut terms = constants.map(|v| c(v, &ix));
+        terms.sort_unstable();
+        let [lo, hi] = terms;
+        let RTerm::C(base) = lo else {
+            panic!("constant")
+        };
+        let high = l(XLit::Eq(RTerm::X, hi));
+        let low = l(XLit::Eq(RTerm::X, lo));
+        let ground = l(XLit::Atom(g, lo));
+
+        let target = l(XLit::Atom(b, hi));
+        let local = Lit::x(z);
+        for equality_first in [false, true] {
+            let mut query = Context::new(&ix, &run, q);
+            let mixed = [ground, local, high];
+            let unit = [target];
+            for head in if equality_first {
+                [&mixed[..], &unit[..]]
+            } else {
+                [&unit[..], &mixed[..]]
+            } {
+                query.seed(&[], head);
+                query.flush();
+            }
+            assert!(query.live(&[], &[ground, local, Lit::x(b)]).is_some());
+        }
+        let foreign = l(XLit::Atom(g, RTerm::Fc(e, base)));
+        let mut query = Context::new(&ix, &run, q);
+        query.seed(&[], &[foreign, low, high]);
+        query.flush();
+        let different = l(XLit::Ne(lo, hi));
+        assert!(query.live(&[], &[foreign, different, high]).is_some());
+        assert!(query.live(&[], &[different, high]).is_none());
+    }
+
+    #[test]
+    fn wide_hidden_factor_waits_for_a_constant_identification() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [q, g] = ["Q", "G"].map(|s| sig.class(s));
+        let names: Vec<_> = (0..21).map(|i| sig.ind(&format!("n{i}"))).collect();
+        let r = sig.role("r");
+        let e = sig.some_h(r, g);
+        let (ix, root) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let mut terms: Vec<_> = names.into_iter().map(|n| c(n, &ix)).collect();
+        terms.sort_unstable();
+        let hi = terms[20];
+        let (RTerm::C(base), RTerm::C(other)) = (terms[0], terms[1]) else {
+            unreachable!()
+        };
+        let foreign = l(XLit::Atom(g, RTerm::Fc(e, other)));
+        for (me, pivot) in [
+            (q, RTerm::X),
+            (q, RTerm::Fc(e, base)),
+            (root, RTerm::Fc(e, base)),
+        ] {
+            let eq = |t| l(XLit::Eq(pivot, t));
+            let mut head: Vec<_> = terms.iter().copied().map(eq).collect();
+            head.push(foreign);
+            let mut holder = Context::new(&ix, &run, me);
+            holder.seed(&[], &head);
+            holder.flush(); // At most 128 processed clauses for 2^20 potential subsets.
+            for (i, &lo) in terms[..20].iter().enumerate() {
+                let mut product = head.clone();
+                let residue = l(XLit::Ne(lo, hi));
+                product[i] = residue;
+                let id = holder.live(&[], &product).expect("one-step Factor");
+                let maxima = dl(&holder.state).unwrap().store.maxima(id);
+                assert!(maxima.contains(&eq(hi)), "Eq remains active on {pivot:?}");
+                assert!(maxima.contains(&residue), "discharge {lo:?} ≉ {hi:?}");
+            }
+
+            // Discharging the first inequality lets Factor take the next alternative.
+            let [a, b] = [terms[0], terms[1]];
+            let mixed = [foreign, eq(a), eq(b), eq(hi)];
+            let unit = [l(XLit::Eq(a, hi))];
+            for equality_first in [false, true] {
+                let mut small = Context::new(&ix, &run, me);
+                for h in if equality_first {
+                    [&unit[..], &mixed[..]]
+                } else {
+                    [&mixed[..], &unit[..]]
+                } {
+                    small.seed(&[], h);
+                    small.flush();
+                }
+                assert!(
+                    small
+                        .live(&[], &[foreign, eq(hi), l(XLit::Ne(b, hi))])
+                        .is_some(),
+                    "Factor after discharge in holder {me} for {pivot:?}, equality first {equality_first}"
+                );
+            }
+        }
+    }
+
+    /// Resolving G in G ∨ x != u and G → x = u yields a tautology.
+    /// Neither premise justifies publishing an equality unit in the query.
+    #[test]
+    fn complementary_join_does_not_supply_an_empty_body_query_equality() {
+        let _observe = Observe::start(ARMS[0].1);
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let q = sig.class("Q");
+            let u = sig.ind("u");
+            let r = sig.role("r");
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let u = c(u, &ix);
+            let eq = lit(&ix, &run, XLit::Eq(RTerm::X, u));
+            let ne = lit(&ix, &run, XLit::Ne(RTerm::X, u));
+            let g = lit(&ix, &run, XLit::Role(r, u, u));
+            for producer_first in [false, true] {
+                let mut holder = Context::new(&ix, &run, q);
+                let pair = [clause(&[], &[g, ne]), clause(&[g], &[eq])];
+                for i in if producer_first { [0, 1] } else { [1, 0] } {
+                    holder.seed(pair[i].body(), pair[i].head());
+                    holder.flush();
+                }
+                let producer = holder.live(&[], &[g, ne]).unwrap();
+                let store = &dl(&holder.state).unwrap().store;
+                assert_eq!(store.maxima(producer), &[g]);
+                assert!(holder.live(&[g], &[eq]).is_some());
+                assert!(holder.live(&[], &[ne, eq]).is_none());
+                assert!(
+                    !store
+                        .clauses
+                        .iter()
+                        .any(|s| !s.dead && s.c.body().is_empty() && s.c.head().contains(&eq))
+                );
             }
         });
     }
@@ -1142,6 +1747,131 @@ mod rule_cases {
                     assert!(parent.live(&[g], &[q_hi]).is_some());
                     assert!(parent.live(&[g], &[Lit::f(e, b)]).is_none());
                 }
+            }
+        }
+    }
+
+    /// A plain-ground producer can carry an incomparable, larger Fc equality.
+    /// Join then hides the ordered Factor pivots. The product must keep that residue.
+    #[test]
+    fn fc_join_recovers_factor_under_a_foreign_equality() {
+        let _observe = Observe::start(ARMS[0].1);
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [q, d, b] = ["Q", "D", "B"].map(|n| sig.class(n));
+            let ids = ["a", "b", "c"].map(|n| sig.ind(n));
+            let r = sig.role("r");
+            let e = sig.some_h(r, b);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |v| lit(&ix, &run, v);
+            let mut terms = ids.map(|id| c(id, &ix));
+            terms.sort_unstable();
+            let [RTerm::C(a), RTerm::C(v), k] = terms else {
+                panic!("constants");
+            };
+            let low = RTerm::Fc(e, a);
+            let high = RTerm::Fc(e, v);
+            let g = l(XLit::Role(r, RTerm::C(v), k));
+            let plain = l(XLit::Atom(d, k));
+            let foreign = l(XLit::Eq(high, k));
+            let first = l(XLit::Eq(low, RTerm::C(v)));
+            let second = l(XLit::Eq(low, RTerm::C(a)));
+            let ne = l(XLit::Ne(RTerm::C(a), RTerm::C(v)));
+            let atom = l(XLit::Atom(b, low));
+            let role = l(XLit::Role(r, k, low));
+
+            for residue in [plain, foreign] {
+                for head in [vec![first, second], vec![atom], vec![role]] {
+                    for producer_first in [false, true] {
+                        let mut holder = Context::new(&ix, &run, q);
+                        let premises = [clause(&[], &[g, residue]), clause(&[g], &head)];
+                        for i in if producer_first { [0, 1] } else { [1, 0] } {
+                            holder.seed(premises[i].body(), premises[i].head());
+                            holder.flush();
+                        }
+                        let producer = holder.live(&[], &[g, residue]).unwrap();
+                        let mut joined = head.clone();
+                        joined.push(residue);
+                        let result = holder.live(&[], &joined).expect("Join discharged G");
+                        let store = &dl(&holder.state).unwrap().store;
+                        assert!(store.maxima(producer).contains(&g));
+                        if head.len() == 1 {
+                            assert!(store.maxima(result).contains(&head[0]));
+                        } else {
+                            assert!(store.maxima(result).contains(&first));
+                            assert!(!store.maxima(result).contains(&second));
+                            assert!(holder.live(&[], &[residue, first, ne]).is_some());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// An active Fc term registers its base. This alone delivers the other
+    /// empty-body premise, whichever half of the Eq pair the root holds.
+    #[test]
+    fn fc_join_split_owner_eq_uses_only_the_shared_base() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [q, b] = ["Q", "B"].map(|n| sig.class(n));
+        let [base, other] = ["base", "other"].map(|n| sig.ind(n));
+        let r = sig.role("r");
+        let e = sig.some_h(r, b);
+        let (ix, root) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let RTerm::C(base) = c(base, &ix) else {
+            panic!("constant");
+        };
+        let other = c(other, &ix);
+        let fc = RTerm::Fc(e, base);
+        let eq = lit(&ix, &run, XLit::Eq(fc, other));
+        let atom = lit(&ix, &run, XLit::Atom(b, fc));
+        let answer = lit(&ix, &run, XLit::Atom(b, other));
+        for (in_root, in_query) in [(eq, atom), (atom, eq)] {
+            for fact_first in [false, true] {
+                let mut origin = Context::new(&ix, &run, root);
+                let mut holder = Context::new(&ix, &run, q);
+                holder.seed(&[], &[in_query]);
+                holder.flush();
+                assert!(holder.out.sent.iter().any(|&(to, msg)| {
+                    to == root && matches!(msg, Concl::REdge(from, u) if from == q && u == base)
+                }));
+                if fact_first {
+                    origin.seed(&[], &[in_root]);
+                    origin.flush();
+                }
+                assert!(dl_root::redge_at(
+                    &ix,
+                    &mut origin.state,
+                    q,
+                    base,
+                    &mut origin.out
+                ));
+                if !fact_first {
+                    origin.seed(&[], &[in_root]);
+                    origin.flush();
+                }
+                let cid = origin
+                    .out
+                    .sent
+                    .iter()
+                    .find_map(|&(to, msg)| match msg {
+                        Concl::RPred(id) if to == q && run.table.get(id).head() == [in_root] => {
+                            Some(id)
+                        }
+                        _ => None,
+                    })
+                    .expect("register or offer sends the root premise");
+                assert!(dl_root::rpred_c(
+                    &ix,
+                    &mut holder.state,
+                    cid,
+                    &mut holder.out
+                ));
+                holder.flush();
+                assert!(holder.live(&[], &[answer]).is_some());
             }
         }
     }
@@ -2415,8 +3145,8 @@ mod rule_cases {
     /// `register_body` + `rpred_c` delivery of `v_r`-only empty-body producers):
     /// 1. With `b > c > a`, `-> b ≈ a` and `-> c ≈ a` send productive markers to `H`, which
     ///    rewrites local `r(x, b)` and `x ≉ c` down to normal form `a` without needing a
-    ///    `b ≈ c` producer; meanwhile an injected `(b ≈ c) -> D(u)` in `Q` is not discharged
-    ///    by Join alone (confirming why L9 restricts bodies to productive triggers `M(I_0)`).
+    ///    `b ≈ c` producer. Rebasing the body of `(b ≈ c) -> D(a)` lets Q discharge it
+    ///    using the same two units.
     /// 2. When `-> G(v)` lives only in `v_r`, processing `G(v) -> B(u)` in `Q` calls
     ///    `register_body`, `v_r` delivers `-> G(v)` via `rpred_c`, and Join discharges `G(v)`.
     #[test]
@@ -2478,13 +3208,11 @@ mod rule_cases {
                 "productive marker c = a rewrites local x != c to x != a"
             );
 
-            // Non-productive body spelling `b ≈ c` has no exact Join pivot in Q.
+            // The exact spelling b ≈ c has no producer. Join uses the rebased guards.
             cq.seed(&[eq_bc], &[d_a]);
             cq.flush();
-            assert!(
-                cq.live(&[], &[d_a]).is_none(),
-                "Join matches exact literal IDs and does not discharge congruent b = c"
-            );
+            assert!(!dl(&cq.state).unwrap().store.by_xl.contains_key(&eq_bc));
+            assert!(cq.live(&[], &[d_a]).is_some());
         }
 
         // 2. `register_body` + `rpred_c` delivery of a `v_r`-only empty-body producer into Q.

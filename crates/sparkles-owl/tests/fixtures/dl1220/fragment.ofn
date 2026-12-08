@@ -1,0 +1,8 @@
+Prefix(:=<urn:fragment:>)
+Ontology(
+Declaration(Class(:Q)) Declaration(Class(:H)) Declaration(Class(:P)) Declaration(Class(:K))
+Declaration(ObjectProperty(:r)) Declaration(ObjectProperty(:s))
+Declaration(NamedIndividual(:u)) Declaration(NamedIndividual(:v))
+ClassAssertion(ObjectSomeValuesFrom(:r :H) :u)
+SubClassOf(:H ObjectUnionOf(:P ObjectSomeValuesFrom(:s ObjectIntersectionOf(ObjectOneOf(:v) :K))))
+)

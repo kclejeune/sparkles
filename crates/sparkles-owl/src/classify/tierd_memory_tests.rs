@@ -1739,11 +1739,13 @@ fn store_clone_preserves_owned_bytes_and_independent_byterm_scan() {
         cloned.scan_bytes(),
         "Store::clone() must keep owned_bytes == scan_bytes()"
     );
+    let terms = cloned.terms.as_deref().unwrap();
     assert_eq!(
-        cloned.terms.as_deref().unwrap().bytes(),
+        terms.bytes(),
         std::mem::size_of::<super::dl_clause::ByTerm>()
-            + super::dl_clause::map_vec_bytes(&cloned.terms.as_deref().unwrap().any)
-            + super::dl_clause::map_vec_bytes(&cloned.terms.as_deref().unwrap().eqs),
+            + super::dl_clause::map_vec_bytes(&terms.any)
+            + super::dl_clause::map_vec_bytes(&terms.eqs)
+            + super::dl_clause::map_vec_bytes(&terms.guards),
         "ByTerm::clone() must recompute its owned_bytes"
     );
 }
