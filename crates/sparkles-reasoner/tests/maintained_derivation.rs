@@ -25,7 +25,7 @@ use sparkles_reasoner::contract::{
 use sparkles_reasoner::{
     Extras, GraphRef, INFERRED_GRAPH, InferredLimitExceeded, Inputs, MemoryLimitExceeded, Method,
     Profile, TestPostTranslationZSetFault, shacl_af, test_set_post_commit_hook,
-    test_set_post_translation_zset_fault,
+    test_set_post_translation_zset_fault, test_set_shacl_write_preparation_fault,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -4062,4 +4062,158 @@ fn shacl_af_spin_rule_aliases_change_the_shapes() {
     );
     assert_eq!(rep.executed_method, Method::Full);
     assert_eq!(rep.fallback_reason, Some(FallbackReason::ProgramChanged));
+}
+
+/// A property declared a SPIN rule property before the first run, and not used then,
+/// attaches a rule when a later commit uses it: the commit changes the shapes, and the
+/// full run it falls back to fires the new rule.
+#[test]
+fn shacl_af_unused_spin_rule_aliases_change_the_shapes_when_used() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!(
+            "{SHACL_TYPES} ex:a a ex:Person .
+             ex:customRule rdfs:subPropertyOf <http://spinrdf.org/spin#rule> .
+             ex:r a <http://spinrdf.org/sp#Construct> ;
+                <http://spinrdf.org/sp#text> '''
+                    PREFIX ex: <http://ex.org/>
+                    CONSTRUCT {{ ?this ex:spun true }} WHERE {{ ?this ex:label ?l }}''' .
+             ex:a ex:label \"a\" ."
+        ),
+        shacl_af_fixpoint(),
+    );
+    let before = read_inferred_triples(&store.snapshot()).unwrap().len();
+    let rep = shacl_af_step(
+        &store,
+        &mut m,
+        "INSERT DATA { ex:Person ex:customRule ex:r }",
+    );
+    assert_eq!(rep.executed_method, Method::Full);
+    assert_eq!(rep.fallback_reason, Some(FallbackReason::ProgramChanged));
+    let after = read_inferred_triples(&store.snapshot()).unwrap();
+    assert_eq!(after.len(), before + 1, "the new rule fires");
+    assert!(
+        after.iter().any(|t| t.contains(&format!("<{EX}spun>"))),
+        "{after:?}"
+    );
+}
+
+/// Resets the write preparation fault of this thread when a test ends.
+struct WritePreparationFault;
+
+impl WritePreparationFault {
+    fn on() -> WritePreparationFault {
+        test_set_shacl_write_preparation_fault(true);
+        WritePreparationFault
+    }
+}
+
+impl Drop for WritePreparationFault {
+    fn drop(&mut self) {
+        test_set_shacl_write_preparation_fault(false);
+    }
+}
+
+/// A refusal of the memory that the write of a maintained run prepares, after its rules
+/// ran, takes the run's fallback policy: a bounded run materializes in full, and a strict
+/// run refuses with the typed reason and keeps the cached state.
+#[test]
+fn shacl_af_write_preparation_refusals_take_the_fallback_policy() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!("{SHACL_TYPES} ex:a a ex:Person ."),
+        shacl_af_fixpoint(),
+    );
+    sparql_update(&store, "INSERT DATA { ex:b a ex:Person }");
+    {
+        let _fault = WritePreparationFault::on();
+        let rep = m.maintain(&store, &parity_request()).unwrap();
+        assert_eq!(rep.executed_method, Method::Full);
+        assert!(
+            matches!(
+                rep.fallback_reason,
+                Some(FallbackReason::MemoryBoundExceeded { .. })
+            ),
+            "{:?}",
+            rep.fallback_reason
+        );
+        assert!(rep.parity.as_ref().expect("parity").passed);
+    }
+    sparql_update(&store, "INSERT DATA { ex:c a ex:Person }");
+    let mut strict = parity_request();
+    strict.mode = MaintenanceMode::IncrementalOnly;
+    let before = read_inferred_triples(&store.snapshot()).unwrap();
+    {
+        let _fault = WritePreparationFault::on();
+        let err = m.maintain(&store, &strict).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<FallbackRefused>(),
+                Some(FallbackRefused(FallbackReason::MemoryBoundExceeded { .. }))
+            ),
+            "{err:#}"
+        );
+    }
+    assert_eq!(read_inferred_triples(&store.snapshot()).unwrap(), before);
+    // the refusal put the kept state back, and the same change is then maintained
+    let rep = m.maintain(&store, &strict).unwrap();
+    assert_eq!(rep.executed_method, Method::Incremental);
+    assert!(rep.parity.as_ref().expect("parity").passed);
+}
+
+/// A deletion that passes its visit bound in a bounded run falls back to a full run, and
+/// the report keeps the work the deletion did and its limit.
+#[test]
+fn shacl_af_deletion_telemetry_survives_fallback() {
+    let (store, mut m) = shacl_af_after_full_run(
+        &format!(
+            "{SHACL_RECURSIVE} ex:a ex:parent ex:b . ex:b ex:parent ex:c . ex:c ex:parent ex:d ."
+        ),
+        shacl_af_fixpoint(),
+    );
+    sparql_update(&store, "DELETE DATA { ex:a ex:parent ex:b }");
+    let mut req = parity_request();
+    req.limits.max_deletion_visits = Some(1);
+    let rep = m.maintain(&store, &req).unwrap();
+    assert_eq!(rep.executed_method, Method::Full);
+    assert!(
+        matches!(
+            rep.fallback_reason,
+            Some(FallbackReason::VisitBoundExceeded { limit: 1, .. })
+        ),
+        "{:?}",
+        rep.fallback_reason
+    );
+    assert!(rep.budget.deletion_visits > 1, "{:?}", rep.budget);
+    assert_eq!(rep.budget.deletion_visit_limit, Some(1));
+    assert!(rep.budget.deletion_held_limit_bytes.is_some());
+    assert!(rep.parity.as_ref().expect("parity").passed);
+}
+
+/// A strict run whose memory limit cannot hold a copy of a large kept state refuses with
+/// the typed reason before it makes the copy, and keeps the cached state.
+#[test]
+fn shacl_af_strict_copy_is_admitted_before_it_is_made() {
+    let mut ttl = SHACL_TYPES.to_string();
+    for i in 0..4000 {
+        ttl.push_str(&format!("ex:p{i} a ex:Person .\n"));
+    }
+    let (store, mut m) = shacl_af_after_full_run(&ttl, shacl_af_fixpoint());
+    sparql_update(&store, "INSERT DATA { ex:new a ex:Person }");
+    let before = read_inferred_triples(&store.snapshot()).unwrap();
+    let mut strict = parity_request();
+    strict.mode = MaintenanceMode::IncrementalOnly;
+    let mut tight = strict.clone();
+    // far less than the proof tables and indexes of 8000 inferred triples
+    tight.limits.max_memory_bytes = Some(64 << 10);
+    let err = m.maintain(&store, &tight).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<FallbackRefused>(),
+            Some(FallbackRefused(FallbackReason::MemoryBoundExceeded { .. }))
+        ),
+        "{err:#}"
+    );
+    assert_eq!(read_inferred_triples(&store.snapshot()).unwrap(), before);
+    let rep = m.maintain(&store, &strict).unwrap();
+    assert_eq!(rep.executed_method, Method::Incremental);
+    assert!(rep.parity.as_ref().expect("parity").passed);
 }

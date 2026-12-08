@@ -473,15 +473,21 @@ the nodes whose edges changed, counting the rules and nodes that infer each trip
 group that reads what it infers deletes what removed triples may support and derives it
 again (DRed) within the request's deletion visit and memory bounds. The run checks only
 the triples whose presence changed against the input graphs, and keeps the count of
-inferred triples from their transitions. Rules that call property functions, a group of
+inferred triples from their transitions. Rules that call property functions or read
+GeoSPARQL relations or metric properties, a group of
 one order that infers `rdfs:subClassOf` and reads the class hierarchy, SPIN rules,
 recursive groups that are not monotonic and other reads beyond the focus node block
 maintenance with a `RuleBlocker` reason. A change of the shapes, including their named
-and blank RDF lists and `rdfs:subPropertyOf` when the shapes are read from the input
-graphs, a change of the class hierarchy that rules read, and an input triple that names a
-blank node the rules made run in full. Under `IncrementalOnly` the checks run before the
-kept state changes, and a strict run maintains a copy, so that a refusal, a failure or
-an abort before the commit leaves the kept state for the next run. Item 958 holds the
+and blank RDF lists, `rdfs:subPropertyOf` and a use of a declared subproperty of
+`spin:rule` when the shapes are read from the input graphs, a change of the class
+hierarchy that rules read, and an input triple that names a blank node the rules made,
+directly or inside a triple term, run in full. Under `IncrementalOnly` the checks run before the
+kept state changes, and a strict run maintains a copy that shares the parsed shapes and
+is admitted to its budget before it is made, so that a refusal, a failure or an abort
+before the commit leaves the kept state for the next run. The deletion walk admits its
+scratch against its bound and the run's budget before it grows, a refusal of the memory
+that prepares the write takes the request's fallback policy, and the report keeps the
+deletion's work across a fallback. Item 958 holds the
 remaining cases. The SHACL-AF 2017 node expressions map
 onto the SHACL 1.2 expression tree, with a new `SparqlCall` node for `sh:SPARQLFunction`
 calls over the combinations of their arguments. TopBraid's seven rule tests pass and are

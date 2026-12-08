@@ -574,6 +574,33 @@ impl<'a> Pass<'a> {
         g: GraphSel,
         f: &mut dyn FnMut([Id; 4]) -> Result<bool>,
     ) -> Result<()> {
+        self.scan_with(w, s, p, o, g, |q, hit| if hit { f(q) } else { Ok(true) })
+    }
+
+    /// [`scan`](Self::scan), calling `f` with every quad the index examines, with whether
+    /// it has the bound positions, is in graph `g` and is visible, so that a caller can
+    /// count the rows a scan reads besides those it matches.
+    pub fn scan_examined(
+        &self,
+        w: Which,
+        s: Option<Id>,
+        p: Option<Id>,
+        o: Option<Id>,
+        g: GraphSel,
+        f: &mut dyn FnMut([Id; 4], bool) -> Result<bool>,
+    ) -> Result<()> {
+        self.scan_with(w, s, p, o, g, f)
+    }
+
+    fn scan_with(
+        &self,
+        w: Which,
+        s: Option<Id>,
+        p: Option<Id>,
+        o: Option<Id>,
+        g: GraphSel,
+        mut f: impl FnMut([Id; 4], bool) -> Result<bool>,
+    ) -> Result<()> {
         let snap = self.snap(w);
         let (perm, prefix) = scan_prefix(s, p, o, g);
         let mut stop = false;
@@ -584,7 +611,7 @@ impl<'a> Pass<'a> {
                 || p.is_some_and(|x| x != q[1])
                 || o.is_some_and(|x| x != q[2])
             {
-                return Ok(true);
+                return f(q, false);
             }
             let g_ok = match g {
                 GraphSel::Exact(x) => q[3] == x,
@@ -592,9 +619,9 @@ impl<'a> Pass<'a> {
                 GraphSel::Named => q[3] != Id::DEFAULT_GRAPH,
             };
             if !g_ok || !self.vis.visible(&self.new, &q) {
-                return Ok(true);
+                return f(q, false);
             }
-            f(q)
+            f(q, true)
         };
         snap.scan(perm, &prefix, |c| {
             match c {

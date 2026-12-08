@@ -434,9 +434,10 @@ fn property_function_iris() -> &'static FxHashSet<String> {
 
 #[inline]
 pub(crate) fn is_property_function_iri(iri: &str) -> bool {
+    // the GeoSPARQL relations and metric properties count whether or not the dataset
+    // rewrites them, since a rewritten one reads the geometry's serialization
     property_function_iris().contains(iri)
-        || sparkles_core::geo::SpatialPfKind::from_iri(iri).is_some()
-        || sparkles_core::geo::Relation::from_property(iri).is_some()
+        || sparkles_core::sparql::georewrite::computed_predicate(iri, true)
 }
 
 /// Whether a BGP contains only plain RDF triple patterns (no ARQ, full-text, vector,

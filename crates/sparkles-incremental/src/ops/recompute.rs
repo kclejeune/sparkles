@@ -12,10 +12,10 @@
 //! the patterns before it and before the change for those after it, which gives the
 //! exact change of the solutions ([`Entailed`]). RDFS on read, a view restricted by
 //! access, a store whose default graph is the union of its graphs, a rewritten store,
-//! a pattern that calls a property function, a change of more triples than the node
-//! keeps rows, and joins that would visit more triples or hold more scratch memory than
-//! the pass allows evaluate the query again. The joins' scratch is charged to the pass's
-//! budget as it grows.
+//! a pattern that calls a property function or a computed GeoSPARQL predicate, a change
+//! of more triples than the node keeps rows, and joins that would examine more rows or
+//! hold more scratch memory than the pass allows evaluate the query again. The joins'
+//! scratch is charged to the pass's budget before it grows.
 
 use super::super::budget::ScratchLease;
 use super::super::footprint::{Footprint, Resolved};
@@ -27,6 +27,7 @@ use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{GraphPattern, QueryDataset};
 use spargebra::term::{NamedNodePattern, TermPattern};
+use sparkles_budget::sizes::{table_bytes, table_grown};
 use sparkles_core::error::Result;
 use sparkles_core::id::Id;
 use std::sync::Arc;
@@ -251,13 +252,14 @@ const MAX_ENUMERATED: usize = 4096;
 const MAX_JOIN_WORK: u64 = 1 << 20;
 
 /// Whether the predicate `iri` names a function the query engine computes, whose answers
-/// read triples the pattern does not name.
+/// read triples the pattern does not name. The GeoSPARQL relations and metric properties
+/// count as computed whether or not the dataset rewrites them, since the classifier does not
+/// see the dataset's configuration and a pattern that is evaluated again is always correct.
 fn computed(iri: &str) -> bool {
     super::super::compile::property_function(iri)
         || iri == sparkles_core::sparql::patternplan::HAS_PREDICATE
         || iri == sparkles_core::sparql::patternplan::QL_HAS_PREDICATE
-        || sparkles_core::geo::SpatialPfKind::from_iri(iri).is_some()
-        || sparkles_core::geo::Relation::from_property(iri).is_some()
+        || sparkles_core::sparql::georewrite::computed_predicate(iri, true)
 }
 
 /// A position of a triple pattern of an [`Entailed`] pattern.
@@ -485,9 +487,8 @@ const SET_ENTRY: u64 = 3 * 8 + 8;
 const CHANGED_ENTRY: u64 = 4 * 8;
 /// The charge of an entry of the projected change, besides its row.
 const OUT_ENTRY: u64 = std::mem::size_of::<(Row, i64)>() as u64 + 8;
-/// The charge of a triple a join holds while it extends a solution with it, in the set
-/// that merges the graphs and the sorted list.
-const FOUND_ENTRY: u64 = SET_ENTRY + 3 * 8;
+/// The size of a triple a join holds while it extends a solution with it.
+const TRIPLE: usize = std::mem::size_of::<[Id; 3]>();
 
 /// The work and memory the enumeration of one pass's change has spent, with their bounds.
 struct Scratch {
@@ -506,12 +507,30 @@ impl Scratch {
     /// bound like the others, since the evaluation the pass falls back to is charged in
     /// its own right.
     fn grow(&mut self, bytes: u64) -> Result<bool> {
+        Ok(self.step() && self.charge(bytes)?)
+    }
+
+    /// Count one unit of work, or `false` when the work bound would be passed.
+    fn step(&mut self) -> bool {
+        if self.over {
+            return false;
+        }
+        self.work += 1;
+        if self.work > self.max_work {
+            self.over = true;
+            return false;
+        }
+        true
+    }
+
+    /// Charge `bytes` more without counting work, or `false` when a bound would be
+    /// passed.
+    fn charge(&mut self, bytes: u64) -> Result<bool> {
         if self.over {
             return Ok(false);
         }
-        self.work += 1;
         let next = self.bytes.saturating_add(bytes);
-        if self.work > self.max_work || self.max_bytes.is_some_and(|m| next > m) {
+        if self.max_bytes.is_some_and(|m| next > m) {
             self.over = true;
             return Ok(false);
         }
@@ -587,18 +606,38 @@ impl Join<'_> {
         };
         let which = if j < pivot { Which::New } else { Which::Old };
         let [s, pr, o] = patterns[j].map(|a| bound(&a, b));
-        // the triples of the merge, each once, charged as they are found
+        // the triples of the merge, each once. Every row a scan examines counts as work,
+        // those of other graphs and repeats included, and the set's table is charged at
+        // the capacity it grows to, beside the one it grows from, before it grows.
         let mut found: FxHashSet<[Id; 3]> = FxHashSet::default();
+        let mut set_bytes = 0u64;
         let graphs = self.graphs;
+        let pass: &Pass = p;
         for &g in graphs {
             let scratch = &mut self.scratch;
-            p.scan(which, s, pr, o, GraphSel::Exact(g), &mut |q| {
+            pass.scan_examined(which, s, pr, o, GraphSel::Exact(g), &mut |q, hit| {
+                if !scratch.step() {
+                    return Ok(false);
+                }
+                if scratch.work.is_multiple_of(1024) {
+                    pass.check_control()?;
+                }
+                if !hit {
+                    return Ok(true);
+                }
                 let t = [q[0], q[1], q[2]];
                 if found.contains(&t) {
                     return Ok(true);
                 }
-                if !scratch.grow(FOUND_ENTRY)? {
-                    return Ok(false);
+                let to = table_grown(found.capacity(), found.len(), 1);
+                if to != found.capacity() {
+                    let bytes = table_bytes(to, TRIPLE) as u64;
+                    if !scratch.charge(bytes)? {
+                        return Ok(false);
+                    }
+                    found.reserve(1);
+                    scratch.shrink(set_bytes);
+                    set_bytes = bytes;
                 }
                 found.insert(t);
                 Ok(true)
@@ -607,8 +646,13 @@ impl Join<'_> {
                 return Ok(false);
             }
         }
-        let level = (found.len() as u64).saturating_mul(FOUND_ENTRY);
+        // the sorted list is charged beside the set it is made from, which is then freed
+        let level = (found.len() * TRIPLE) as u64;
+        if !self.scratch.charge(level)? {
+            return Ok(false);
+        }
         let mut found: Vec<[Id; 3]> = found.into_iter().collect();
+        self.scratch.shrink(set_bytes);
         found.sort_unstable();
         done[j] = true;
         let mut ok = true;

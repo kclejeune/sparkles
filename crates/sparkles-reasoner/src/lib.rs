@@ -2715,6 +2715,10 @@ fn materialize_admitted(
         // the kept state a strict run left whole, put back on any abort before the commit
         let mut shacl_guard = CacheRestoreGuard::new(inc.cache);
         let mut deletion = shacl_af::DeletionWork::default();
+        let capture_parity = controls
+            .parity
+            .as_ref()
+            .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
         match controls.mode {
             contract::MaintenanceMode::PinnedFullRecompute => {
                 fallback_reason = Some(contract::FallbackReason::ForcedFullRecompute);
@@ -2732,13 +2736,40 @@ fn materialize_admitted(
                         held_bytes: controls.max_deletion_held_bytes,
                     };
                     let attempt = maintain_shacl_af(
-                        store, &mut txn, &snap, cfg, since, digest, &graphs, &ids, inc.cache, raw,
-                        opts, strict, bounds,
-                    );
-                    let reason = match attempt {
-                        Ok(Ok(mut m)) => {
+                        store,
+                        &mut txn,
+                        &snap,
+                        cfg,
+                        since,
+                        digest,
+                        &graphs,
+                        &ids,
+                        inc.cache,
+                        raw,
+                        opts,
+                        strict,
+                        bounds,
+                        &mut deletion,
+                    )
+                    // the write's preparation is part of the attempt, so that a refusal
+                    // of its memory takes the same fallback as one of the rules
+                    .and_then(|r| match r {
+                        Ok(mut m) => {
                             shacl_guard.shacl = m.backup.take();
-                            deletion = m.deletion;
+                            prepare_maintained_shacl_af(
+                                exec,
+                                &txn,
+                                &snap,
+                                &mut m,
+                                opts,
+                                capture_parity,
+                            )?;
+                            Ok(Ok(m))
+                        }
+                        Err(reason) => Ok(Err(reason)),
+                    });
+                    let reason = match attempt {
+                        Ok(Ok(m)) => {
                             maintained = Some(m);
                             None
                         }
@@ -2775,10 +2806,6 @@ fn materialize_admitted(
                 }
             }
         }
-        let capture_parity = controls
-            .parity
-            .as_ref()
-            .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
         // the run interns the terms its rules compute in the transaction: a run that
         // fails, is cancelled or passes its budget before the commit removes them again
         let run = (|| -> anyhow::Result<_> {
@@ -2786,58 +2813,15 @@ fn materialize_admitted(
                 Some(MaintainedShaclAf {
                     d,
                     groups,
-                    mut kept,
+                    kept,
                     changes: ch,
                     held,
+                    changed,
+                    prepared,
                     ..
                 }) => {
                     laps.lap("derive");
                     progress(opts, 0.8, "writing inferred graph (incremental)");
-                    // the inferred graph changes only where the presence of an inferred
-                    // triple, of an input triple or of a triple of the graph itself changed,
-                    // and holds a candidate when the rules infer it and the input graphs do
-                    // not, which the run checks for the candidates alone
-                    let changed = kept.take_changed();
-                    let candidates = || {
-                        changed
-                            .keys()
-                            .chain(&ch.base_added)
-                            .chain(&ch.base_removed)
-                            .chain(&ch.inferred_added)
-                            .chain(&ch.inferred_removed)
-                    };
-                    let base = d
-                        .graph
-                        .base()
-                        .ok_or_else(|| anyhow::anyhow!("a maintained run reads no input graphs"))?;
-                    let mut wanted: FxHashSet<[u64; 3]> = FxHashSet::default();
-                    let mut wanted_held = Held::new(&d.budget);
-                    for t in candidates() {
-                        if !wanted.contains(t) && kept.infers(t) && !base.contains(t)? {
-                            room_for_key(
-                                &mut wanted_held,
-                                wanted.capacity(),
-                                wanted.len(),
-                                size_of::<[u64; 3]>(),
-                            )?;
-                            wanted.insert(*t);
-                        }
-                    }
-                    let want = |t: &[u64; 3]| wanted.contains(t);
-                    let prepared = prepare_changes_by(
-                        exec,
-                        &txn,
-                        &snap,
-                        &d.terms,
-                        &want,
-                        candidates(),
-                        &d.budget,
-                        opts.max_inferred,
-                        opts.inferred_change,
-                        opts.inferred_change || capture_parity,
-                    )?;
-                    drop(wanted);
-                    drop(wanted_held);
                     let derived = changed.keys().filter(|t| kept.infers(t)).count() as u64;
                     let changes = Changes {
                         base_added: ch.base_added.len() as u64,
@@ -2856,7 +2840,7 @@ fn materialize_admitted(
                         Some(maintain::ShaclState::Kept(Box::new(kept))),
                         Method::Incremental,
                         Some(changes),
-                        Some(prepared),
+                        prepared,
                     )
                 }
                 None => {
@@ -3223,11 +3207,90 @@ struct MaintainedShaclAf {
     changes: maintain::Changes,
     /// the charge of `changes`
     held: Held,
-    /// the work of the deletions of the groups that read what they infer
-    deletion: shacl_af::DeletionWork,
+    /// the inferred triples whose presence the run changed, with whether the rules
+    /// inferred each before it, once the write is prepared
+    changed: FxHashMap<[u64; 3], bool>,
+    /// the write of the inferred graph, once it is prepared
+    prepared: Option<PreparedChanges>,
     /// the state a strict run left as it was, which goes back to the cache unless the
     /// run commits
     backup: Option<maintain::TakenShacl>,
+}
+
+thread_local! {
+    static SHACL_WRITE_PREPARATION_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make the preparations of the write of a maintained `shacl-af` run on this thread pass
+/// their memory limit while `on` is set, after the rules ran. For tests.
+#[doc(hidden)]
+pub fn test_set_shacl_write_preparation_fault(on: bool) {
+    SHACL_WRITE_PREPARATION_FAULT.with(|c| c.set(on));
+}
+
+/// Prepare the write of the inferred graph of a maintained `shacl-af` run. The inferred
+/// graph changes only where the presence of an inferred triple, of an input triple or of
+/// a triple of the graph itself changed, and holds a candidate when the rules infer it
+/// and the input graphs do not, which the run checks for the candidates alone.
+fn prepare_maintained_shacl_af(
+    exec: &pool::Exec,
+    txn: &sparkles_core::store::WriteTxn<'_>,
+    snap: &Arc<Snapshot>,
+    m: &mut MaintainedShaclAf,
+    opts: &ReasonOptions,
+    capture_parity: bool,
+) -> anyhow::Result<()> {
+    if SHACL_WRITE_PREPARATION_FAULT.with(std::cell::Cell::get) {
+        return Err(budget::MemoryExceeded {
+            limit: 0,
+            context: " (writing the inferred graph)".into(),
+        }
+        .into());
+    }
+    m.changed = m.kept.take_changed();
+    let (changed, ch, kept, d) = (&m.changed, &m.changes, &m.kept, &m.d);
+    let candidates = || {
+        changed
+            .keys()
+            .chain(&ch.base_added)
+            .chain(&ch.base_removed)
+            .chain(&ch.inferred_added)
+            .chain(&ch.inferred_removed)
+    };
+    let base = d
+        .graph
+        .base()
+        .ok_or_else(|| anyhow::anyhow!("a maintained run reads no input graphs"))?;
+    let mut wanted: FxHashSet<[u64; 3]> = FxHashSet::default();
+    let mut wanted_held = Held::new(&d.budget);
+    for t in candidates() {
+        if !wanted.contains(t) && kept.infers(t) && !base.contains(t)? {
+            room_for_key(
+                &mut wanted_held,
+                wanted.capacity(),
+                wanted.len(),
+                size_of::<[u64; 3]>(),
+            )?;
+            wanted.insert(*t);
+        }
+    }
+    let want = |t: &[u64; 3]| wanted.contains(t);
+    let prepared = prepare_changes_by(
+        exec,
+        txn,
+        snap,
+        &d.terms,
+        &want,
+        candidates(),
+        &d.budget,
+        opts.max_inferred,
+        opts.inferred_change,
+        opts.inferred_change || capture_parity,
+    )?;
+    drop(wanted);
+    drop(wanted_held);
+    m.prepared = Some(prepared);
+    Ok(())
 }
 
 /// Maintain the inferences of the `shacl-af` run of commit `since`, which `cache` keeps,
@@ -3252,6 +3315,7 @@ fn maintain_shacl_af(
     opts: &ReasonOptions,
     strict: bool,
     bounds: shacl_af::DeletionBounds,
+    deletion: &mut shacl_af::DeletionWork,
 ) -> anyhow::Result<Result<MaintainedShaclAf, contract::FallbackReason>> {
     use contract::FallbackReason as Reason;
     if since > snap.commit {
@@ -3316,10 +3380,15 @@ fn maintain_shacl_af(
             "a changed triple names a term the store does not hold".into(),
         )));
     }
-    let base = shacl_af::BaseChanges {
+    let mut base = shacl_af::BaseChanges {
         added: std::mem::take(&mut changes.base_added),
         removed: std::mem::take(&mut changes.base_removed),
     };
+    // sorted in place, so the maintained run looks them up without tables of its own
+    base.added.sort_unstable();
+    base.added.dedup();
+    base.removed.sort_unstable();
+    base.removed.dedup();
     // the options, the shapes, the class hierarchy and the blank nodes of the changes
     match shacl_af::check(taken.kept(), snap, cfg, ids, &base) {
         Ok(None) => {}
@@ -3332,7 +3401,17 @@ fn maintain_shacl_af(
             return Err(e);
         }
     }
-    let (kept, backup) = if strict {
+    let (kept, backup, admitted) = if strict {
+        // the copy is admitted to the run's budget before it is made, and the run takes
+        // the charge over; the copy shares the parsed shapes
+        let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+        let held = match Held::try_new(&budget, taken.kept().copy_bytes()) {
+            Ok(h) => h,
+            Err(e) => {
+                unchanged(taken);
+                return Err(e.into());
+            }
+        };
         let copy = match taken.kept().duplicate() {
             Ok(k) => k,
             Err(e) => {
@@ -3340,17 +3419,27 @@ fn maintain_shacl_af(
                 return Err(e);
             }
         };
-        (copy, Some(taken))
+        (copy, Some(taken), Some(shacl_af::Admitted { budget, held }))
     } else {
-        (taken.into_kept(), None)
+        (taken.into_kept(), None, None)
     };
     let restore = |backup: Option<maintain::TakenShacl>| {
         if let Some(b) = backup {
             maintain::restore_shacl(cache, b);
         }
     };
-    let r = match shacl_af::maintain_checked(txn, snap.clone(), kept, cfg, ids, &base, opts, bounds)
-    {
+    let r = match shacl_af::maintain_checked(
+        txn,
+        snap.clone(),
+        kept,
+        cfg,
+        ids,
+        &base,
+        opts,
+        bounds,
+        admitted,
+        deletion,
+    ) {
         Ok(r) => r,
         Err(e) => {
             restore(backup);
@@ -3360,13 +3449,14 @@ fn maintain_shacl_af(
     changes.base_added = base.added;
     changes.base_removed = base.removed;
     Ok(match r {
-        Ok((d, groups, kept, deletion)) => Ok(MaintainedShaclAf {
+        Ok((d, groups, kept, _)) => Ok(MaintainedShaclAf {
             d,
             groups,
             kept,
             changes,
             held,
-            deletion,
+            changed: FxHashMap::default(),
+            prepared: None,
             backup,
         }),
         Err(f) => {

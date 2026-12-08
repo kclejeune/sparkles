@@ -941,13 +941,30 @@ fn deletion_bounds_stop_maintenance() {
         let mut txn = h.store.write();
         let snap = txn.base().clone();
         let changes = h.changes(&kept.snap, &snap);
-        let r = maintain_bounded(
-            &mut txn, snap, kept, &h.cfg, &h.graphs, &changes, &h.opts, bounds,
+        assert!(
+            check(&kept, &snap, &h.cfg, &h.graphs, &changes)
+                .unwrap()
+                .is_none()
+        );
+        let mut work = DeletionWork::default();
+        let r = maintain_checked(
+            &mut txn, snap, kept, &h.cfg, &h.graphs, &changes, &h.opts, bounds, None, &mut work,
         )
         .unwrap();
         let Err(Fallback(_, Some(reason))) = r else {
             panic!("the deletion passes its bound");
         };
+        // the caller keeps the work of a deletion that falls back
+        assert!(work.visit_limit.is_some(), "{work:?}");
+        if let Some(v) = bounds.visits {
+            assert_eq!(work.visit_limit, Some(v));
+        }
+        if !visits {
+            // the scratch is refused before it is made: the walk visits nothing
+            assert_eq!(work.held_limit_bytes, Some(0));
+            assert_eq!(work.visits, 0, "{work:?}");
+            assert!(work.peak_held_bytes > 0, "{work:?}");
+        }
         if visits {
             assert!(
                 matches!(
@@ -979,5 +996,133 @@ fn deletion_bounds_stop_maintenance() {
     assert_eq!(
         h.step("DELETE DATA { ex:a ex:parent ex:b }"),
         Ran::Maintained
+    );
+}
+
+/// A SPARQL rule that reads a GeoSPARQL metric property blocks maintenance: with query
+/// rewriting the property is computed from the serialization of a separate geometry
+/// node, so a change of that node's WKT changes the rule's answer at the feature.
+#[test]
+fn metric_properties_block_maintenance() {
+    let ttl = r#"ex:S a sh:NodeShape ; sh:targetClass ex:Feature ;
+         sh:rule [ a sh:SPARQLRule ; sh:construct '''
+            PREFIX ex: <http://ex.org/>
+            PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+            CONSTRUCT { $this ex:len ?len } WHERE { $this geo:hasMetricLength ?len }''' ] .
+         ex:f a ex:Feature ;
+            <http://www.opengis.net/ont/geosparql#hasGeometry> ex:g .
+         ex:g <http://www.opengis.net/ont/geosparql#asWKT>
+            "LINESTRING(0 0, 0 1)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> ."#;
+    let mut h = Harness::new(ttl, fixpoint());
+    assert!(h.kept.is_none());
+    let reason = h.full_and_keep().unwrap();
+    assert!(reason.contains("property function"), "{reason}");
+    h.update(
+        r#"DELETE WHERE { ex:g <http://www.opengis.net/ont/geosparql#asWKT> ?w } ;
+         INSERT DATA { ex:g <http://www.opengis.net/ont/geosparql#asWKT>
+            "LINESTRING(0 0, 0 2)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> }"#,
+    );
+    assert!(
+        h.full_and_keep().is_some(),
+        "a full run again, never a maintained one"
+    );
+}
+
+/// An input triple that names a blank node the rules made only inside a nested RDF 1.2
+/// triple term falls back, as one that names it directly does: the triple term fixes the
+/// node's identity, which a full run does not keep.
+#[test]
+fn generated_blank_nodes_inside_triple_terms_fall_back() {
+    let mut h = Harness::new(&format!("{BLANKS} ex:a ex:city \"Paris\" ."), fixpoint());
+    assert_eq!(h.inferred().len(), 4);
+    assert_eq!(
+        h.step(&format!(
+            "INSERT {{ ex:x ex:says <<( ex:y ex:about <<( ?s ex:address ?o )>> )>> }}
+             WHERE {{ GRAPH <{INFERRED}> {{ ?s ex:address ?o }} }}"
+        )),
+        Ran::Fallback("an input triple names a blank node the rules made".into())
+    );
+    assert_eq!(
+        h.step("INSERT DATA { ex:b ex:city \"Lyon\" }"),
+        Ran::Maintained
+    );
+    // a triple term of terms the rules did not make is maintained
+    assert_eq!(
+        h.step("INSERT DATA { ex:x ex:says <<( ex:y ex:about ex:z )>> }"),
+        Ran::Maintained
+    );
+}
+
+/// The parsed shapes charge the strings of the shapes' non-validating characteristics,
+/// such as `sh:description` and `sh:name`, on a shape that has no rules, and the copy a
+/// strict run maintains shares them.
+#[test]
+fn retained_charge_holds_shape_descriptions() {
+    let small = Harness::new(&format!("{TYPES} ex:a a ex:Person ."), fixpoint());
+    let big_text = "d".repeat(1 << 20);
+    let big = Harness::new(
+        &format!(
+            "{TYPES} ex:a a ex:Person .
+             ex:Described a sh:NodeShape ; sh:targetClass ex:Nothing ;
+                sh:description \"{big_text}\" ; sh:name \"{big_text}\" ."
+        ),
+        fixpoint(),
+    );
+    let (s, b) = (small.kept.as_ref().unwrap(), big.kept.as_ref().unwrap());
+    assert_eq!(s.inferred_len(), b.inferred_len());
+    assert!(
+        b.program.heap_bytes() > 2 << 20,
+        "{}",
+        b.program.heap_bytes()
+    );
+    assert!(b.heap_bytes() > s.heap_bytes() + (2 << 20));
+    let copy = b.duplicate().unwrap();
+    assert!(Arc::ptr_eq(&copy.program, &b.program));
+    assert!(b.copy_bytes() < 1 << 20, "{}", b.copy_bytes());
+    assert!(b.copy_bytes() >= copy.heap_bytes() - copy.program.heap_bytes());
+}
+
+/// The copy of a kept state is admitted by an estimate that covers what the copy holds.
+#[test]
+fn copy_bytes_cover_the_copy() {
+    let mut ttl = format!("{ANCESTORS} {BLANKS}");
+    for i in 0..200 {
+        ttl.push_str(&format!(
+            "ex:n{i} ex:parent ex:n{} . ex:n{i} ex:city \"c{i}\" .\n",
+            i + 1
+        ));
+    }
+    let h = Harness::new(&ttl, fixpoint());
+    let k = h.kept.as_ref().unwrap();
+    let copy = k.duplicate().unwrap();
+    assert!(k.copy_bytes() >= copy.heap_bytes() - copy.program.heap_bytes());
+    assert!(k.copy_bytes() > 200 * size_of::<[u64; 3]>());
+}
+
+/// The indexes of the inferred triples are admitted by an estimate that covers them when
+/// every triple has ends that no other triple has.
+#[test]
+fn index_estimate_covers_disjoint_endpoints() {
+    let mut ttl = String::from(
+        "ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:p ;
+         sh:rule [ a sh:SPARQLRule ; sh:construct '''
+            PREFIX ex: <http://ex.org/>
+            CONSTRUCT { ?o ex:q $this } WHERE { $this ex:p ?o }''' ] .\n",
+    );
+    for i in 0..500 {
+        ttl.push_str(&format!("ex:s{i} ex:p ex:o{i} .\n"));
+    }
+    let h = Harness::new(&ttl, fixpoint());
+    let k = h.kept.as_ref().unwrap();
+    let n = k.inferred_len();
+    assert_eq!(n, 500);
+    let indexes = table_bytes(k.owners.capacity(), size_of::<([u64; 3], u64)>())
+        + table_bytes(k.adj.capacity(), size_of::<(u64, Vec<[u64; 3]>)>())
+        + k.adj_bytes
+        + table_bytes(k.subclass.capacity(), size_of::<[u64; 3]>());
+    assert!(
+        Kept::index_estimate(n) >= indexes,
+        "{} against {indexes}",
+        Kept::index_estimate(n)
     );
 }

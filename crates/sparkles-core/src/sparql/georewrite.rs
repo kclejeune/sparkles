@@ -103,6 +103,19 @@ pub struct SpatialRelateSpec {
 /// `spatial:equals`.
 pub const SPATIAL_EQUALS: &str = "http://jena.apache.org/spatial#equals";
 
+/// Whether the predicate `iri` names a spatial relation or measure that the query engine
+/// computes instead of reading stored triples. `spatial:equals` and the `spatial:` property
+/// functions are always computed. The GeoSPARQL topological relations (`geo:sf*`, `geo:eh*`,
+/// `geo:rcc8*`) and metric properties (`geo:hasMetricLength` and the others) are computed when
+/// `rewrite` is set, which is the case when the dataset rewrites GeoSPARQL properties.
+pub fn computed_predicate(iri: &str, rewrite: bool) -> bool {
+    iri == SPATIAL_EQUALS
+        || crate::geo::SpatialPfKind::from_iri(iri).is_some()
+        || (rewrite
+            && (Relation::from_property(iri).is_some()
+                || MetricProperty::from_property(iri).is_some()))
+}
+
 /// Whether the snapshot's dataset rewrites topological properties.
 pub fn rewrite_enabled(ctx: &Ctx) -> bool {
     cfg!(feature = "geo")

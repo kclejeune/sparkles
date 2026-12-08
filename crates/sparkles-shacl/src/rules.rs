@@ -118,24 +118,16 @@ impl Shapes {
     }
 
     /// An estimate of the heap the parsed shapes hold, for a caller that keeps them: the
-    /// terms and their index, the shapes with their targets, messages and constraints,
-    /// the node expressions and the rules, a SPARQL rule's query at several times the
-    /// size of its text.
+    /// terms and their index, the shapes with their paths, targets, messages,
+    /// non-validating characteristics and constraints, the node expressions, the custom
+    /// functions, the property groups and the rules. A parsed SPARQL query counts as
+    /// several times the size of its text, or as [`PARSED_QUERY`] bytes when its text is
+    /// not kept, and a compiled `sh:pattern` as several times the size of its source.
     pub fn heap_bytes(&self) -> usize {
+        use crate::nodeexpr::{Expr, FnKind};
         use sparkles_budget::sizes::table_bytes;
         use std::mem::size_of;
-        let term = |t: &Term| -> usize {
-            match t {
-                Term::NamedNode(n) => n.as_str().len(),
-                Term::BlankNode(b) => b.as_str().len(),
-                Term::Literal(l) => {
-                    l.value().len() + l.language().map_or(0, str::len) + l.datatype().as_str().len()
-                }
-                #[allow(unreachable_patterns)]
-                _ => 64,
-            }
-        };
-        let terms: usize = self.terms.iter().map(term).sum();
+        let terms: usize = self.terms.iter().map(term_heap).sum();
         let mut n = self.terms.capacity() * size_of::<Term>()
             + terms
             + table_bytes(
@@ -145,22 +137,87 @@ impl Shapes {
             + terms
             + self.shapes.capacity() * size_of::<crate::shapes::Shape>()
             + table_bytes(self.by_node.capacity(), size_of::<(Term, ShapeId)>())
-            + self.by_node.keys().map(term).sum::<usize>()
-            + self.exprs.capacity() * size_of::<crate::nodeexpr::Expr>()
+            + self.by_node.keys().map(term_heap).sum::<usize>()
+            + self.exprs.capacity() * size_of::<Expr>()
             + self.expr_nodes.capacity() * size_of::<Term>()
-            + self.expr_nodes.iter().map(term).sum::<usize>()
+            + self.expr_nodes.iter().map(term_heap).sum::<usize>()
+            + self.functions.capacity() * size_of::<crate::nodeexpr::CustomFn>()
+            + table_bytes(
+                self.groups.capacity(),
+                size_of::<(Term, crate::shapes::GroupInfo)>(),
+            )
+            + self.source_graph.as_ref().map_or(0, String::capacity)
+            + self.rule_error.as_ref().map_or(0, String::capacity)
             + self.rules.capacity() * size_of::<Rule>();
         for sh in &self.shapes {
-            n += term(&sh.node)
+            n += term_heap(&sh.node)
+                + sh.path.as_ref().map_or(0, path_heap)
                 + sh.targets.capacity() * size_of::<crate::shapes::Target>()
-                + sh.messages.capacity() * size_of::<oxrdf::Literal>()
-                + sh.messages.iter().map(|m| m.value().len()).sum::<usize>()
-                + sh.constraints.capacity() * size_of::<crate::shapes::Constraint>();
+                + sh.severity.as_str().len()
+                + literals_heap(&sh.messages)
+                + sh.constraints.capacity() * size_of::<crate::shapes::Constraint>()
+                + sh.constraints.iter().map(constraint_heap).sum::<usize>();
+            if let Some(info) = &sh.info {
+                n += size_of::<crate::shapes::ShapeInfo>()
+                    + literals_heap(&info.names)
+                    + literals_heap(&info.descriptions)
+                    + info.group.as_ref().map_or(0, term_heap)
+                    + info.default_value.as_ref().map_or(0, term_heap)
+                    + info.editor.as_ref().map_or(0, |e| e.as_str().len())
+                    + info.viewer.as_ref().map_or(0, |v| v.as_str().len());
+            }
+        }
+        for e in &self.exprs {
+            n += match e {
+                Expr::Var(v) => v.capacity(),
+                Expr::List(l) => l.capacity() * size_of::<crate::shapes::Tid>(),
+                Expr::PathValues { path, .. } => path_heap(path),
+                Expr::Intersection(v) | Expr::Concat(v) => v.capacity() * size_of::<ExprId>(),
+                Expr::SparqlFn { name, args, .. } => {
+                    name.capacity() + args.capacity() * size_of::<ExprId>() + PARSED_QUERY
+                }
+                Expr::Select(t) | Expr::SparqlExpr(t) => {
+                    size_of::<crate::nodeexpr::SparqlText>()
+                        + t.text.capacity()
+                        + QUERY_FACTOR * t.text.len()
+                }
+                Expr::Custom { args, .. } => {
+                    args.capacity() * size_of::<crate::nodeexpr::CallArg>()
+                        + args
+                            .iter()
+                            .map(|a| match &a.key {
+                                crate::nodeexpr::ArgKey::Param(p) => p.as_str().len(),
+                                crate::nodeexpr::ArgKey::Index(_) => 0,
+                            })
+                            .sum::<usize>()
+                }
+                Expr::Arg(crate::nodeexpr::ArgKey::Param(p)) => p.as_str().len(),
+                Expr::SparqlCall {
+                    func, params, args, ..
+                } => {
+                    func.as_str().len()
+                        + PARSED_QUERY
+                        + params.capacity() * size_of::<(String, bool)>()
+                        + params.iter().map(|(v, _)| v.capacity()).sum::<usize>()
+                        + args.capacity() * size_of::<ExprId>()
+                }
+                _ => 0,
+            };
+        }
+        for f in &self.functions {
+            n += f.iri.as_str().len();
+            if let FnKind::Named { params } = &f.kind {
+                n += params.capacity() * size_of::<crate::nodeexpr::FnParam>()
+                    + params.iter().map(|p| p.path.as_str().len()).sum::<usize>();
+            }
+        }
+        for (k, g) in &self.groups {
+            n += term_heap(k) + literals_heap(&g.labels);
         }
         for r in &self.rules {
-            n += term(&r.node) + r.conditions.capacity() * size_of::<ShapeId>();
+            n += term_heap(&r.node) + r.conditions.capacity() * size_of::<ShapeId>();
             if let RuleKind::Sparql { text, .. } = &r.kind {
-                n += text.capacity() + 8 * text.len() + size_of::<Query>();
+                n += text.capacity() + QUERY_FACTOR * text.len() + size_of::<Query>();
             }
         }
         n
@@ -178,6 +235,112 @@ impl Shapes {
     }
 }
 
+/// The heap of a parsed SPARQL query whose text is not kept.
+pub const PARSED_QUERY: usize = 4096;
+
+/// The heap of a parsed SPARQL query, or of a compiled regular expression, per byte of its
+/// text.
+const QUERY_FACTOR: usize = 8;
+
+/// The heap a term owns beyond its inline size.
+fn term_heap(t: &Term) -> usize {
+    match t {
+        Term::NamedNode(n) => n.as_str().len(),
+        Term::BlankNode(b) => b.as_str().len(),
+        Term::Literal(l) => literal_heap(l),
+        #[allow(unreachable_patterns)]
+        _ => 64,
+    }
+}
+
+fn literal_heap(l: &oxrdf::Literal) -> usize {
+    l.value().len() + l.language().map_or(0, str::len) + l.datatype().as_str().len()
+}
+
+/// The heap of a vector of literals: its slots and their strings.
+fn literals_heap(ls: &[oxrdf::Literal]) -> usize {
+    std::mem::size_of_val(ls) + ls.iter().map(literal_heap).sum::<usize>()
+}
+
+/// The heap a property path owns beyond its inline size.
+fn path_heap(p: &crate::path::PropertyPath) -> usize {
+    use crate::path::PropertyPath as P;
+    use std::mem::size_of;
+    match p {
+        P::Predicate(n) => n.as_str().len(),
+        P::Inverse(a) | P::ZeroOrMore(a) | P::OneOrMore(a) | P::ZeroOrOne(a) => {
+            size_of::<P>() + path_heap(a)
+        }
+        P::Sequence(v) | P::Alternative(v) => {
+            v.capacity() * size_of::<P>() + v.iter().map(path_heap).sum::<usize>()
+        }
+    }
+}
+
+/// The heap a constraint owns beyond its inline size.
+fn constraint_heap(c: &crate::shapes::Constraint) -> usize {
+    use crate::shapes::{Constraint as C, Tid};
+    use std::mem::size_of;
+    match c {
+        C::Datatype(n) => n.as_str().len(),
+        // the value's own heap is at most the term's
+        C::MinExclusive(t, _)
+        | C::MinInclusive(t, _)
+        | C::MaxExclusive(t, _)
+        | C::MaxInclusive(t, _) => 2 * term_heap(t),
+        C::Pattern(p) => {
+            size_of::<crate::shapes::Pattern>()
+                + p.pattern.capacity()
+                + p.flags.as_ref().map_or(0, String::capacity)
+                + QUERY_FACTOR * p.pattern.len()
+                + 1024
+        }
+        C::LanguageIn(v) => {
+            v.capacity() * size_of::<String>() + v.iter().map(String::capacity).sum::<usize>()
+        }
+        C::And(v) | C::Or(v) | C::Xone(v) => v.capacity() * size_of::<ShapeId>(),
+        C::QualifiedMin(q) | C::QualifiedMax(q) => {
+            size_of::<crate::shapes::Qualified>() + q.siblings.capacity() * size_of::<ShapeId>()
+        }
+        C::Closed { allowed, ignored } => {
+            allowed.capacity() * size_of::<Tid>()
+                + ignored.capacity() * size_of::<Term>()
+                + ignored.iter().map(term_heap).sum::<usize>()
+        }
+        C::In(v) => v.capacity() * size_of::<Tid>(),
+        C::Sparql(q) => {
+            size_of::<crate::sparql::SparqlConstraint>()
+                + term_heap(&q.node)
+                + q.query.capacity()
+                + QUERY_FACTOR * q.query.len()
+                + literals_heap(&q.messages)
+        }
+        C::Component(c) => {
+            // the component is shared by its instances, and each instance parses its own
+            // query from the component's validator
+            let text = [
+                &c.component.validator,
+                &c.component.node_validator,
+                &c.component.property_validator,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|v| v.text.len())
+            .max()
+            .unwrap_or(0);
+            size_of::<crate::sparql::ComponentConstraint>()
+                + c.bindings.capacity() * size_of::<(String, Term)>()
+                + c.bindings
+                    .iter()
+                    .map(|(v, t)| v.capacity() + term_heap(t))
+                    .sum::<usize>()
+                + (QUERY_FACTOR * text).max(PARSED_QUERY)
+                + literals_heap(&c.messages)
+        }
+        _ => 0,
+    }
+}
+
 /// What a shapes graph holds besides its shapes, for a maintained run of its rules.
 #[derive(Clone, Debug, Default)]
 pub struct RuleSchema {
@@ -189,6 +352,10 @@ pub struct RuleSchema {
     /// read from the data graph, a triple with one of these subjects, a SHACL predicate,
     /// a SHACL type or `rdfs:subPropertyOf` changes the shapes.
     pub nodes: Vec<Term>,
+    /// the properties declared subproperties of `spin:rule`, used or not. When the shapes
+    /// are read from the data graph, a triple with one of these predicates attaches a SPIN
+    /// rule and so changes the shapes.
+    pub rule_properties: Vec<oxrdf::NamedNode>,
 }
 
 impl RuleSchema {
@@ -226,7 +393,12 @@ impl RuleSchema {
         }
         let mut nodes: Vec<Term> = seen.into_iter().collect();
         nodes.sort_by_cached_key(|t| t.to_string());
-        RuleSchema { spin, nodes }
+        let rule_properties = crate::spin::rule_property_aliases(g);
+        RuleSchema {
+            spin,
+            nodes,
+            rule_properties,
+        }
     }
 
     /// Whether a triple with this predicate and object belongs to the shapes, whatever

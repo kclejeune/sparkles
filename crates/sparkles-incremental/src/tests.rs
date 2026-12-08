@@ -2397,3 +2397,68 @@ fn materialized_inference_views_bound_their_join_fan_out() {
     }
     assert_eq!(enumerated(&c.root), 0, "the join passed the memory bound");
 }
+
+/// A view over a dataset's materialized inferences whose pattern names a computed
+/// GeoSPARQL predicate is evaluated again: the query engine computes the topological
+/// relations and `geo:hasMetricLength` from the geometries when the dataset rewrites
+/// GeoSPARQL properties, so the stored triples' change is not the view's. `spatial:equals`,
+/// which the engine always computes, is refused when the view compiles.
+#[test]
+fn materialized_inference_views_with_computed_geo_predicates_evaluate_again() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let spatial = sparql::parse_query(
+        &format!("{PREFIX}SELECT ?y WHERE {{ :A <http://jena.apache.org/spatial#equals> ?y }}"),
+        None,
+        &[],
+    )
+    .expect("parse");
+    assert!(compile(&spatial, Some(inf.reason())).is_err());
+    for (q, u) in [
+        (
+            "SELECT ?y WHERE { :A <http://www.opengis.net/ont/geosparql#sfEquals> ?y }",
+            "INSERT DATA { :A <http://www.opengis.net/ont/geosparql#sfEquals> :B }",
+        ),
+        (
+            "SELECT ?len WHERE { :A <http://www.opengis.net/ont/geosparql#hasMetricLength> ?len }",
+            "INSERT DATA { :A <http://www.opengis.net/ont/geosparql#hasMetricLength> 4.0 }",
+        ),
+    ] {
+        let s = store();
+        let mut c = inferred_circuit(&s, q, &inf);
+        assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf), "build {q}");
+        upd(&s, &format!("{PREFIX} {u}")).unwrap();
+        step(&s, &mut c);
+        assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf), "after {u}");
+        assert_eq!(enumerated(&c.root), 0, "{q} evaluates again");
+    }
+}
+
+/// The rows a join's scan examines count toward its work bound whether or not they are in
+/// the merged default graph: one inserted triple whose join reads many rows of an
+/// unrelated named graph passes the bound, and the view is evaluated again.
+#[test]
+fn materialized_inference_views_count_rows_of_other_graphs() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let s = store();
+    let mut body = String::new();
+    for i in 0..3000 {
+        body.push_str(&format!(":hub :q :z{i} . "));
+    }
+    upd(
+        &s,
+        &format!("{PREFIX} INSERT DATA {{ GRAPH <urn:x-test:other> {{ {body} }} }}"),
+    )
+    .unwrap();
+    let q = "SELECT ?x WHERE { ?x :p ?y . ?y :q ?z }";
+    let mut c = inferred_circuit(&s, q, &inf);
+    bound_join_work(&mut c.root, 100);
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :a :p :hub }}")).unwrap();
+    step(&s, &mut c);
+    assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf));
+    assert!(result(&c).is_empty());
+    assert_eq!(
+        enumerated(&c.root),
+        0,
+        "the scan examined past the work bound"
+    );
+}
