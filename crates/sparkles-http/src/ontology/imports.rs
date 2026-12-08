@@ -1411,7 +1411,7 @@ pub(crate) fn fetch_for_read(
                         if h.commit == expected {
                             Ok(())
                         } else {
-                            Err(sparkles_core::Error::PreconditionFailed(format!(
+                            Err(sparkles::Error::PreconditionFailed(format!(
                                 "If-Match: the dataset is at commit {} now",
                                 h.commit
                             )))
