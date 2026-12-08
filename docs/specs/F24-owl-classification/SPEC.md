@@ -9741,6 +9741,19 @@ skip in 118 of them and traced where each skipped atom first entered a context. 
 such atom came from a link, either by Pred at the predecessor or by the universal
 `d ⊑ ∀s⁻.∃s.d` that a negative existential stands for, applied at the successor or
 between two individuals of the root.
+
+The same argument applies at a constant. Ground Hyper omits the fresh successor of
+a negative-only existential at that constant. A ground marker still propagates by
+Succ. Returning it by Pred would put the same ground literal on both sides of the
+conclusion. Both forms of Pred also omit a conclusion when the receiving context
+already holds a ground head literal as a live unit. Pred leaves that literal intact
+under either substitution.
+
+Disjoint singleton classes certify that their two individuals differ in every model.
+An equality between them leaves a clause head and an inequality between them
+satisfies the clause. Both tests use the normalized disjointness sets. They require
+no unique-name assumption.
+
 A change of an expression's polarity alone does not mark it changed for the incremental
 index, because incremental reuse never applies to a run with the root and only such runs
 read `Head::pos`.
@@ -9763,6 +9776,28 @@ literal with the other literals of a head, so they never compare two named class
 ground order and the order between groups of atoms are unchanged, so item 804's
 departures, the Eq and Factor forms of query contexts and the open obligations of item
 1220 apply as before.
+
+A successor term `f(x)` is also greater than any predicate term whose arguments
+are all variables. This extends the construction in Appendix A of the journal.
+For transitivity, terms above `f(x)` are larger successors of `x` or atoms over a
+successor, and both dominate the variable-only atoms. Terms below those atoms are
+variables, truth, or other variable-only atoms. Function and predicate arguments
+have the individual sort, so the new comparison, whose smaller term has predicate
+sort, introduces no new comparison inside an argument position. The individual-term
+order and subterm comparisons in Definition 7 are preserved. Condition 5 constrains
+comparisons with a function-free predicate on the greater side. This extension
+places an individual successor on that side and adds nothing below a named query
+atom in Condition C2. The existing obligation for the shared ground order remains
+with item 1220.
+
+The algebraic cardinality solver reads unit edges from the local element to named
+witnesses on tracked roles. A tracked filler fact or disjointness tag at a constant
+can change the problem once the context has a witness there. A unit inequality can
+change the distinctness graph once both constants are witnesses. Either a local
+unit edge or an existential subsumer with a singleton filler supplies the witness.
+Its arrival collects the facts already held about that constant. A self loop on a
+tracked role or its inverse also makes the local element a witness, with its unit
+filler facts and unconditional disjunctions of tracked atoms.
 
 On `ore_ont_5359` the first change alone takes a counted run to 894,862 conclusions, and
 both together finish at the stock cap of 524,288 with 215,674 conclusions and HermiT's
@@ -9832,9 +9867,22 @@ uses 39,521 units of DL work, down from 106,392. A separate test checks that
 an equality forced by a blend affects its other value restrictions and that
 requiring the values to differ makes that blend unsatisfiable.
 
-The counted run still reaches the 524,288 bound on both wine ablations. The
-fallback leaves out 61 axioms on `13545` and 87 on `9890`. Each partial taxonomy
-misses 25 direct edges on which HermiT and Konclude agree.
+On wally, the five redundancy reductions and the narrower cardinality triggers
+preserved the taxonomy bytes for all 1,364 fixtures against `cffbf4713` on one
+cautious thread and four eager threads. In each configuration 1,290 fixtures
+completed, up from 1,289. The additional completion was `dl603/mixed-048.ofn`.
+Summed over all DL attempts, including attempts that hit the bound before fallback,
+metered work fell from 13,932,737 to 11,677,856 on one cautious thread and from
+14,086,051 to 11,794,039 on four eager threads.
+
+Both wine ablations still exceed the 524,288 bound under cautious and eager expansion
+with one and four threads. The fallback leaves out 61 axioms on `13545` and 87 on
+`9890`. Each partial taxonomy misses 25 direct edges and has 11 extra direct edges
+against the matching HermiT and Konclude references. The nodes and unsatisfiable
+classes agree in all eight comparisons. On one cautious thread the same gaps remain
+at 8,388,608 work units. At the stock bound the counted attempt traces 7,826 at-most
+conclusions on `9890` and 33,330 on `13545`. Ground Hyper adds 6,684 and 34,850
+conclusions respectively.
 
 #### Item 1706 model projection and universal propagation
 

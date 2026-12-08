@@ -10152,7 +10152,7 @@ impl CardIx {
     }
 
     /// Marks every expression `e < changed.len()` that can trigger `algebraic_card` or
-    /// `algebraic_card_on_clause` in an unrooted kept context.
+    /// conditional-holder resolution in an unrooted kept context.
     pub(crate) fn mark_triggers_poll<E>(
         &self,
         old_heads: Option<&[super::index::Head]>,
