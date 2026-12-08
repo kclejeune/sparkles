@@ -4034,6 +4034,44 @@ mod tests {
         }
     }
 
+    /// The duals that a rooted attempt now takes for a universal and a maximum in a
+    /// negative position (roadmap item 1599), `∃d.¬R` and `≥(n+1) d.R`, are positive
+    /// at-least atoms that need no single value, so the generator for singleton values
+    /// declines a component that holds one and the enumeration takes it. Under a
+    /// functional property the enumeration finds the conflict of the one asserted value
+    /// within `R` with `∃d.¬R`, and the conflict of `≥2 d.R` alone, which the generator
+    /// would miss.
+    #[test]
+    fn the_singleton_generator_leaves_the_duals_of_rooted_constructs_to_the_enumeration() {
+        let mut functional = plain(1);
+        functional[0].functional = true;
+        for (dual, want) in [
+            (some(0, R::Not(Box::new(R::Integer))), vec![0, 1]),
+            (min(0, 2, R::Integer), vec![1]),
+        ] {
+            let c = Case {
+                roles: functional.clone(),
+                ranges: vec![vec![]],
+                disjoint: vec![],
+                heads: vec![value(0, V::Int(1)), dual],
+                body: vec![],
+            };
+            let (mut r, roles, heads, body) = build(&c);
+            let component = Component {
+                roles: &roles,
+                disjoint: &c.disjoint,
+                heads: &heads,
+                body: &body,
+            };
+            assert_eq!(ground_clauses(&mut r, &component, |_| true, &free()), None);
+            let Outcome::Clauses(cs) = clauses(&mut r, &component, &free()) else {
+                panic!("the enumeration declined");
+            };
+            assert!(cs.contains(&Clause { s: want, q: vec![] }), "{cs:?}");
+            agrees_on_sources(&c, &cs, 0b11).unwrap();
+        }
+    }
+
     #[test]
     fn ground_clause_work_memory_and_cancellation_are_bounded() {
         let mut roles = plain(1);

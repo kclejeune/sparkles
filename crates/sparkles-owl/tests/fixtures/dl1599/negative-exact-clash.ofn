@@ -1,0 +1,17 @@
+Prefix(:=<urn:dl1599:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+
+Ontology(<urn:dl1599:negative-exact-clash>
+Declaration(DataProperty(:f))
+SubClassOf(DataExactCardinality(1 :f xsd:boolean) :X1)
+SubClassOf(:K DataHasValue(:f "true"^^xsd:boolean))
+SubClassOf(:K DataAllValuesFrom(:f DataOneOf("true"^^xsd:boolean)))
+SubClassOf(DataExactCardinality(0 :f xsd:integer) :Z0)
+SubClassOf(:N DataAllValuesFrom(:f DataComplementOf(xsd:integer)))
+DataPropertyAssertion(:f :c "true"^^xsd:boolean)
+ClassAssertion(DataAllValuesFrom(:f DataOneOf("true"^^xsd:boolean)) :c)
+ClassAssertion(ObjectComplementOf(:X1) :c)
+SubClassOf(:X ObjectUnionOf(:Y :Z))
+)
