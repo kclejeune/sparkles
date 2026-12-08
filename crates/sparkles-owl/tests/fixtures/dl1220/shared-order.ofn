@@ -1,0 +1,12 @@
+Prefix(:=<urn:order:>)
+Ontology(
+Declaration(Class(:Other)) Declaration(Class(:Z)) Declaration(ObjectProperty(:r))
+SubClassOf(:Other ObjectSomeValuesFrom(:r :Z))
+Declaration(Class(:H)) Declaration(Class(:P)) Declaration(NamedIndividual(:u))
+ClassAssertion(:H :u)
+Declaration(ObjectProperty(:t)) Declaration(Class(:K)) Declaration(NamedIndividual(:a))
+ClassAssertion(ObjectSomeValuesFrom(:t :H) :a)
+ClassAssertion(ObjectAllValuesFrom(:t :K) :a)
+SubClassOf(ObjectIntersectionOf(:H :K) ObjectOneOf(:u))
+SubClassOf(:H ObjectUnionOf(ObjectSomeValuesFrom(:r :Z) :P))
+)

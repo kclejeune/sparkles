@@ -1,0 +1,9 @@
+Prefix(:=<urn:query:>)
+Ontology(
+Declaration(Class(:Q))
+Declaration(NamedIndividual(:u))
+Declaration(Class(:Z))
+Declaration(ObjectProperty(:z))
+ClassAssertion(:Q :u)
+SubClassOf(:Q ObjectUnionOf(ObjectOneOf(:u) ObjectSomeValuesFrom(:z :Z)))
+)

@@ -1,0 +1,7 @@
+Prefix(:=<urn:nested:>)
+Ontology(
+ Declaration(Class(:Q))
+ ClassAssertion(ObjectSomeValuesFrom(:r :H) :u)
+ SubClassOf(:H ObjectSomeValuesFrom(:t :Z))
+ SubClassOf(:Z ObjectUnionOf(:P :B))
+)

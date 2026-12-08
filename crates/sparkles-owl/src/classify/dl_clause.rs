@@ -489,6 +489,16 @@ impl XLit {
         }
     }
 
+    /// Distinct endpoints eligible for decreasing substitution in a ground body guard.
+    pub(super) fn guard_constants(self) -> [Option<u32>; 2] {
+        use RTerm::C;
+        match self {
+            XLit::Atom(_, C(a)) => [Some(a), None],
+            XLit::Role(_, C(a), C(b)) | XLit::Eq(C(a), C(b)) => [Some(a), (a != b).then_some(b)],
+            _ => [None, None],
+        }
+    }
+
     /// Whether the literal is ground: its terms are constants.
     pub fn is_ground(self) -> bool {
         let (ts, n) = terms_of(self);
@@ -1129,6 +1139,13 @@ impl Rooted<'_> {
     #[inline]
     pub fn view(&self, l: Lit) -> XLit {
         self.lits.view(l, self.inv)
+    }
+
+    /// A retained inequality to a smaller constant from factoring on `s ≈ b`.
+    pub(super) fn factor_residue(&self, head: &[Lit], b: u32) -> Option<Lit> {
+        head.iter()
+            .copied()
+            .find(|&l| matches!(self.view(l), XLit::Ne(RTerm::C(_), RTerm::C(high)) if high == b))
     }
 
     /// `s ≻ t` on a-terms.
@@ -3039,6 +3056,27 @@ impl Store {
                     .checked_add(ByTerm::fresh_index_all_bound(o, max)?)?,
             };
             bound = bound.checked_add(terms_bound)?;
+            let c = &self.clauses[id as usize].c;
+            if Self::indexes_body_guards(c) {
+                let guards = self.terms.as_deref().map(|t| &t.guards);
+                let mut missing = 0usize;
+                let posting = std::mem::size_of::<GuardPosting>();
+                let new_list = next_vec_cap(0, posting)?.checked_mul(posting)?;
+                for (u, _) in Self::guard_endpoints(c, o) {
+                    if let Some(list) = guards.and_then(|m| m.get(&u)) {
+                        bound = bound.checked_add(vec_grow_bound(list)?)?;
+                    } else {
+                        missing += 1;
+                        bound = bound.checked_add(new_list)?;
+                    }
+                }
+                bound = bound.checked_add(hash_table_grow_bound(
+                    guards.map_or(0, |m| m.len()),
+                    guards.map_or(0, |m| m.capacity()),
+                    missing,
+                    std::mem::size_of::<(u32, Vec<GuardPosting>)>(),
+                )?)?;
+            }
             let mut ng = 0usize;
             for &l in self.clauses[id as usize].c.body() {
                 if l.kind() == XL && o.view(l).is_ground() {
@@ -3063,6 +3101,20 @@ impl Store {
             bound = bound.checked_add(map_vec_push_bound(&self.by_cert, &l.fun())?)?;
         }
         Some(bound)
+    }
+
+    fn indexes_body_guards(c: &Clause) -> bool {
+        !c.body().is_empty() && super::dl_rules::select_ground() && !super::dl_root::is_marker(c)
+    }
+
+    fn guard_endpoints<'a>(c: &'a Clause, o: &'a Rooted) -> impl Iterator<Item = (u32, Lit)> + 'a {
+        c.body().iter().filter(|l| l.kind() == XL).flat_map(|&l| {
+            o.view(l)
+                .guard_constants()
+                .into_iter()
+                .flatten()
+                .map(move |u| (u, l))
+        })
     }
 
     /// Marks clause `id` processed and updates every processing index, returning exact
@@ -3122,6 +3174,27 @@ impl Store {
             if x_succ {
                 t.x_succ_eqs += 1;
                 self.clauses[id as usize].x_succ_eq = true;
+            }
+            let c = &self.clauses[id as usize].c;
+            if Self::indexes_body_guards(c) {
+                for (u, guard) in Self::guard_endpoints(c, o) {
+                    if t.guards
+                        .get(&u)
+                        .and_then(|v| v.last())
+                        .is_none_or(|p| p.clause != id)
+                    {
+                        let growth = map_vec_push(
+                            &mut t.guards,
+                            u,
+                            GuardPosting {
+                                clause: id,
+                                first_xid: guard.xid(),
+                            },
+                        );
+                        t.owned_bytes += growth;
+                        delta += growth;
+                    }
+                }
             }
             for &l in self.clauses[id as usize].c.body() {
                 if l.kind() == XL && o.view(l).is_ground() {
@@ -3243,6 +3316,99 @@ impl Store {
         let listed = self.pred_listed(rooted, id, max, lits);
         self.prepared = Some((id, listed));
         self.next_growth_bound(ix, rooted, id, max, listed)
+    }
+
+    /// A previous Factor step may have left a ≠ b beside the hidden pivot s = b.
+    /// Make that inequality available to Eq first. Its discharge exposes the
+    /// remaining alternatives, with every residue of the equality premise intact.
+    fn add_stage_pivot(order: &Rooted<'_>, c: &Clause, eq: Lit, b: u32, max: &mut Vec<Lit>) {
+        if max.contains(&eq) {
+            return;
+        }
+        max.push(eq);
+        if let Some(residue) = order.factor_residue(c.head(), b)
+            && !max.contains(&residue)
+        {
+            max.push(residue);
+        }
+    }
+
+    /// Select the additional empty-body Eq and Factor pivots of the query or root.
+    /// The ordinary maxima still drive all the inferences that used them before.
+    pub fn next_prepare_stage_id(
+        &mut self,
+        order: &Rooted<'_>,
+        query: bool,
+        id: u32,
+        max: &mut Vec<Lit>,
+    ) -> Option<usize> {
+        let c = &self.clauses[id as usize].c;
+        c.maximal_rooted(order, max);
+        if (super::dl_rules::select_ground() || super::dl_rules::ground_body_cut())
+            && c.body().is_empty()
+            && max.len() < c.head().len()
+        {
+            if query {
+                let mut greatest = None;
+                let mut pair = false;
+                let mut ground = false;
+                let mut predicates_only = true;
+                let mut local = false;
+                let first_aux = super::dl_rules::dix(order.ix)
+                    .nom
+                    .as_ref()
+                    .map_or(u32::MAX, |nom| nom.first());
+                for &lit in c.head() {
+                    match order.view(lit) {
+                        XLit::Eq(RTerm::X, RTerm::C(u)) => {
+                            pair |= greatest.is_some();
+                            greatest = greatest.max(Some((u, lit)));
+                        }
+                        p @ (XLit::Atom(..) | XLit::Role(..)) if p.is_ground() => ground = true,
+                        XLit::Atom(a, RTerm::X) if rank(order.ix, a).0 == 2 => local = true,
+                        _ => predicates_only = false,
+                    }
+                }
+                // Factor uses the greatest alternative even under a foreign
+                // residue. A single equality also rewrites named query atoms
+                // when a ground predicate hides it beside query-class atoms.
+                // Nom can introduce an entire family of auxiliary constants. Keep
+                // the original ground-predicate case for those alternatives.
+                if let Some((u, eq)) = greatest
+                    && ((ground && predicates_only && !local)
+                        || u < first_aux && (pair || ground && predicates_only))
+                {
+                    Self::add_stage_pivot(order, c, eq, u, max);
+                }
+            }
+            for &lit in c.head() {
+                if lit.kind() != XL || max.contains(&lit) {
+                    continue;
+                }
+                let XLit::Eq(RTerm::C(b), f @ RTerm::Fc(..)) = order.view(lit) else {
+                    continue;
+                };
+                // Factor on the greatest constant for this successor, even when
+                // a residue on an unrelated successor is above the pair.
+                let mut has_lower = false;
+                let mut has_higher = false;
+                for &other in c.head() {
+                    if other.kind() == XL
+                        && let XLit::Eq(RTerm::C(a), t) = order.view(other)
+                        && t == f
+                    {
+                        has_lower |= a < b;
+                        has_higher |= a > b;
+                    }
+                }
+                if has_lower && !has_higher {
+                    Self::add_stage_pivot(order, c, lit, b, max);
+                }
+            }
+        }
+        // Rooted Pred registrations are decided by the whole-clause test in process.
+        self.prepared = Some((id, false));
+        self.next_growth_bound(order.ix, Some(order), id, max, false)
     }
 
     /// Pops and indexes the clause prepared by [`Store::next_prepare_id`], returning the
@@ -3634,12 +3800,22 @@ impl Store {
     }
 }
 
+/// The first eligible body guard of a clause at an endpoint. Ground guards are interned.
+#[derive(Clone, Copy)]
+pub(super) struct GuardPosting {
+    pub clause: u32,
+    pub first_xid: u32,
+}
+
 /// The processed clauses of a rooted run's store by the terms of their maximal literals,
 /// which the Eq rule reads: every clause by each term of a maximal literal, a constant
 /// inside `f(u)` included, and the clauses with a maximal equality by each of its terms.
 pub struct ByTerm {
     pub any: FxHashMap<RTerm, Vec<u32>>,
     pub eqs: FxHashMap<RTerm, Vec<u32>>,
+    /// Nonmarker clauses by body constant. Each clause occurs once with its first
+    /// eligible guard at that endpoint, so either arrival order visits the pair once.
+    pub(super) guards: FxHashMap<u32, Vec<GuardPosting>>,
     /// The live processed clauses with a maximal equality between x and a successor term
     /// `f(u)` of a constant, the one kind of stored equality over x that Eq can use whatever
     /// the target (item 1521). A clause leaves the count when it dies.
@@ -3651,10 +3827,15 @@ impl Clone for ByTerm {
     fn clone(&self) -> ByTerm {
         let any = self.any.clone();
         let eqs = self.eqs.clone();
-        let owned_bytes = std::mem::size_of::<ByTerm>() + map_vec_bytes(&any) + map_vec_bytes(&eqs);
+        let guards = self.guards.clone();
+        let owned_bytes = std::mem::size_of::<ByTerm>()
+            + map_vec_bytes(&any)
+            + map_vec_bytes(&eqs)
+            + map_vec_bytes(&guards);
         ByTerm {
             any,
             eqs,
+            guards,
             x_succ_eqs: self.x_succ_eqs,
             owned_bytes,
         }
@@ -3666,6 +3847,7 @@ impl Default for ByTerm {
         ByTerm {
             any: FxHashMap::default(),
             eqs: FxHashMap::default(),
+            guards: FxHashMap::default(),
             x_succ_eqs: 0,
             owned_bytes: std::mem::size_of::<ByTerm>(),
         }
@@ -3682,7 +3864,10 @@ impl ByTerm {
     }
 
     fn scan_bytes(&self) -> usize {
-        std::mem::size_of::<ByTerm>() + map_vec_bytes(&self.any) + map_vec_bytes(&self.eqs)
+        std::mem::size_of::<ByTerm>()
+            + map_vec_bytes(&self.any)
+            + map_vec_bytes(&self.eqs)
+            + map_vec_bytes(&self.guards)
     }
 
     #[cfg(test)]

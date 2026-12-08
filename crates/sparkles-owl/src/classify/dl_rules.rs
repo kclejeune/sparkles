@@ -13727,34 +13727,79 @@ fn constants_only_read<S: Sink + ?Sized>(
 
 /// Whether a clause of a rooted run goes to the predecessors: its body holds atoms over x,
 /// role atoms `s(y, x)` and ground literals, and every head literal is a predecessor
-/// trigger of the journal's Definition 4: an atom over y or a constant, a role atom between
+/// trigger or a role diagonal over y: an atom over y or a constant, a role atom between
 /// x and y or between two constants, or an equality of x, y and constants. An inequality is
 /// none. A role atom between x and a constant goes too, which Table 3 admits for the root
 /// as predecessor and [`pred`] refuses for another.
 pub(super) fn pred_ready(ix: &Index, dx: &DlIx, lits: &Lits, c: &Clause) -> bool {
     use super::dl_clause::XLit;
     let inv = |r: Role| dx.inv(ix, r);
-    let body = c.body().iter().all(|&l| match l.kind() {
+    pred_body_ready(c, lits, inv)
+        && c.head().iter().all(|&l| match l.kind() {
+            Y | RY => true,
+            XL => match lits.view(l, inv) {
+                XLit::Atom(_, t) => matches!(t, RTerm::C(_)),
+                XLit::Role(_, a, b) => matches!(
+                    (a, b),
+                    (RTerm::C(_), RTerm::C(_))
+                        | (RTerm::X, RTerm::C(_))
+                        | (RTerm::C(_), RTerm::X)
+                        | (RTerm::Y, RTerm::Y)
+                ),
+                XLit::Eq(a, b) => [a, b]
+                    .iter()
+                    .all(|t| matches!(t, RTerm::X | RTerm::Y | RTerm::C(_))),
+                // a ground literal goes whatever its form, as Table 3 has it
+                XLit::Ne(a, b) => matches!((a, b), (RTerm::C(_), RTerm::C(_))),
+            },
+            _ => false,
+        })
+}
+
+fn pred_body_ready(c: &Clause, lits: &Lits, inv: impl Fn(Role) -> Option<Role> + Copy) -> bool {
+    c.body().iter().all(|&l| match l.kind() {
         X | RY => true,
         XL => is_ground(lits.view(l, inv)),
         _ => false,
-    });
-    body && c.head().iter().all(|&l| match l.kind() {
-        Y | RY => true,
-        XL => match lits.view(l, inv) {
-            XLit::Atom(_, t) => matches!(t, RTerm::C(_)),
-            XLit::Role(_, a, b) => matches!(
-                (a, b),
-                (RTerm::C(_), RTerm::C(_)) | (RTerm::X, RTerm::C(_)) | (RTerm::C(_), RTerm::X)
-            ),
-            XLit::Eq(a, b) => [a, b]
-                .iter()
-                .all(|t| matches!(t, RTerm::X | RTerm::Y | RTerm::C(_))),
-            // a ground literal goes whatever its form, as Table 3 has it
-            XLit::Ne(a, b) => matches!((a, b), (RTerm::C(_), RTerm::C(_))),
-        },
-        _ => false,
     })
+}
+
+/// A hypothetical successor can return a mixed choice at the actual F = f_e(u).
+/// Ordinary Pred refuses a packed x atom. Keep the sender's local Hyper enabled.
+fn mixed_witness_return(ix: &Index, me: Ex, lits: &Lits, c: &Clause) -> bool {
+    let dx = dix(ix);
+    if !select_ground() || c.head().len() < 2 {
+        return false;
+    }
+    let Some(&edge) = dx.of_hyp.get(&me) else {
+        return false;
+    };
+    let inv = |r| dx.inv(ix, r);
+    // An existential placed on a rooted witness can start another edge.
+    // Limit that extra return to a choice guarded by this edge's own filler.
+    // The packed order puts the local atom before the ground literal.
+    if let ([guard], [choice, ground]) = (c.body(), c.head())
+        && guard.kind() == X
+        && choice.kind() == X
+        && ground.kind() == XL
+        && matches!(ix.head(edge).node, Node::Exist(_, filler) if filler == guard.atom())
+        && let Node::Exist(_, filler) = ix.head(choice.atom()).node
+        && matches!(ix.head(filler).node, Node::Class(_))
+        && let XLit::Atom(k, RTerm::C(_)) = lits.view(*ground, inv)
+        && matches!(ix.head(k).node, Node::Class(_))
+    {
+        return true;
+    }
+    let mut local = false;
+    let mut ground = false;
+    for &l in c.head() {
+        match l.kind() {
+            X if matches!(ix.head(l.atom()).node, Node::Class(_)) => local = true,
+            XL if lits.view(l, inv).is_ground() => ground = true,
+            _ => return false,
+        }
+    }
+    local && ground && pred_body_ready(c, lits, inv)
 }
 
 /// The message that takes the stored clause `cid` from `me` to a predecessor: Pred, or,
@@ -14892,8 +14937,12 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S, budget: u
                     inv: &inv,
                     ground_total,
                 };
-                x.store
-                    .next_prepare_id(ix, Some(&o), id, &mut max, &max_guard.dl().lits)
+                if query_of(ix, me).is_some() {
+                    x.store.next_prepare_stage_id(&o, true, id, &mut max)
+                } else {
+                    x.store
+                        .next_prepare_id(ix, Some(&o), id, &mut max, &max_guard.dl().lits)
+                }
             };
             max_guard.release_to(max.capacity() * std::mem::size_of::<Lit>());
             let Some(bound) = bound else {
@@ -15033,7 +15082,7 @@ fn process<S: Sink>(
     } else {
         max.is_empty() && c.unrooted_pred_ready(&found_guard.dl().lits)
     };
-    if ready {
+    if ready || rooted && mixed_witness_return(ix, me, &found_guard.dl().lits, c) {
         // Pred: the clause goes to the predecessors whose role meets its role atoms
         let x = ds(st);
         let Some(cid) = pred_id(x, id, &mut found_guard) else {

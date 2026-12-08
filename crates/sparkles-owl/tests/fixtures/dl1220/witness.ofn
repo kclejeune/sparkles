@@ -1,0 +1,9 @@
+Prefix(:=<urn:witness:>)
+Ontology(
+Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:H)) Declaration(Class(:Q))
+Declaration(ObjectProperty(:r))
+Declaration(NamedIndividual(:a)) Declaration(NamedIndividual(:b)) Declaration(NamedIndividual(:c))
+ClassAssertion(ObjectUnionOf(:A :B) :a)
+SubClassOf(:B ObjectSomeValuesFrom(:r :H))
+SubClassOf(:H ObjectOneOf(:b :c))
+)
