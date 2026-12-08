@@ -403,6 +403,62 @@ impl Graph {
         Ok((rewritten, held))
     }
 
+    /// Replace each live derived relation fact `(c0, key, h)` whose tail handle `h` is the
+    /// old handle of a pair of `moved` with `(rep(c0), key, new)`, and return the
+    /// replacements, charged, for the caller to merge as new delta facts (item 517). The
+    /// pairs come from [`Terms::canonical_tails`](crate::terms::Terms::canonical_tails)
+    /// after an `owl:sameAs` merge demoted a term that a tail holds, which
+    /// [`recanonicalize_demoted`](Self::recanonicalize_demoted) does not read.
+    pub(crate) fn recanonicalize_tails(
+        &mut self,
+        moved: &[(u64, u64)],
+        stopped: &dyn Fn() -> bool,
+    ) -> anyhow::Result<(Vec<Triple>, Held)> {
+        let budget = self.held.budget().clone();
+        let mut held = Held::new(&budget);
+        if moved.is_empty() || self.equiv.is_none() || self.live == 0 {
+            return Ok((Vec::new(), held));
+        }
+        self.ensure_index(true, true)?;
+        self.ensure_index(false, true)?;
+        let mut rewritten: Vec<Triple> = Vec::new();
+        let mut to_kill: Vec<Triple> = Vec::new();
+        let mut kill_held = Held::new(&budget);
+        let end = self.len();
+        for (i, &(old, new)) in moved.iter().enumerate() {
+            if i & 0x3FF == 0 && stopped() {
+                anyhow::bail!("reasoning cancelled");
+            }
+            let eq = self.equiv.as_ref().expect("checked");
+            let cands = self.cands(None, None, Some(old), self.offset(), end);
+            for r in cands.iter() {
+                if !self.alive(r) {
+                    continue;
+                }
+                let t = self.triple(r);
+                if t[2] != old || !crate::ir::lower::is_key(t[1]) {
+                    continue;
+                }
+                if to_kill.len() == to_kill.capacity() {
+                    let next = (to_kill.capacity() * 2).max(16);
+                    kill_held.try_grow((next - to_kill.capacity()) * size_of::<Triple>())?;
+                    to_kill.reserve_exact(next - to_kill.len());
+                }
+                to_kill.push(t);
+                if rewritten.len() == rewritten.capacity() {
+                    let next = (rewritten.capacity() * 2).max(16);
+                    held.try_grow((next - rewritten.capacity()) * size_of::<Triple>())?;
+                    rewritten.reserve_exact(next - rewritten.len());
+                }
+                rewritten.push([eq.rep(t[0]), t[1], new]);
+            }
+        }
+        for t in &to_kill {
+            self.kill(t)?;
+        }
+        Ok((rewritten, held))
+    }
+
     /// Say that the graph may hold the facts of declared relations, which every atom and
     /// `noValue` with a variable predicate must then skip. A run of a program with
     /// relations sets it before it adds a relation fact, and a graph without it pays one
@@ -410,6 +466,20 @@ impl Graph {
     pub fn set_relations(&mut self) {
         self.relations = true;
         self.hides = true;
+    }
+
+    /// Whether [`set_relations`](Self::set_relations) said that the graph may hold the
+    /// facts of declared relations.
+    pub(crate) fn has_relations(&self) -> bool {
+        self.relations
+    }
+
+    /// Whether `p` is one of the predicates [`set_hidden`](Self::set_hidden) names, such
+    /// as a demand program's magic predicates, apart from the relation keys that
+    /// [`is_hidden`](Self::is_hidden) also hides from atoms with a variable predicate.
+    #[inline]
+    pub(crate) fn hides_pred(&self, p: u64) -> bool {
+        self.hides && self.hidden.as_ref().is_some_and(|h| h.contains(&p))
     }
 
     /// Whether facts with predicate `p` are hidden from a variable predicate: the facts
@@ -1506,6 +1576,17 @@ impl Graph {
     /// Number of live derived triples.
     pub fn live(&self) -> usize {
         self.live
+    }
+
+    /// The live derived facts that are triples: [`live`](Self::live) without the facts of
+    /// declared relations, which a graph without relations does not count again.
+    pub(crate) fn live_triples(&self) -> usize {
+        if !self.relations {
+            return self.live;
+        }
+        self.live_facts()
+            .filter(|t| !crate::ir::lower::is_key(t[1]))
+            .count()
     }
 
     /// Whether derived fact `id` is flagged explicit (see [`crate::incremental::Closure`]).

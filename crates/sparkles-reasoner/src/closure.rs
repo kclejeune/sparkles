@@ -731,12 +731,15 @@ impl SeededSym {
     }
 }
 
-/// Whether `r` has a builtin of a lowered relation atom (item 839).
-fn relation_builtins(r: &CRule) -> bool {
-    use crate::builtins::BuiltinKind as B;
+/// Whether `r` negates a relation atom (item 839). The tails of relations of arity three
+/// or more are no obstacle (item 517): the operators close triples of a constant or a
+/// guarded predicate, which a relation's key never is, and a rule that reads or writes a
+/// tail joins the pairs they emit as it joins any other fact. A negated atom reads the
+/// facts there are when it runs, which the operators derive earlier than joins do.
+fn negates_relation(r: &CRule) -> bool {
     r.builtins
         .iter()
-        .any(|b| matches!(b.kind, B::RelTail | B::RelTuple | B::RelAbsent))
+        .any(|b| b.kind == crate::builtins::BuiltinKind::RelAbsent)
 }
 
 /// A rule whose body has one atom over a magic predicate, an adorned copy of a demand
@@ -841,13 +844,13 @@ fn magic_rule(r: &CRule, magic: &FxHashSet<u64>) -> bool {
 
 impl Closures {
     /// Whether the rules of a program allow operators: no rule's result depends on the
-    /// order of derivation, no rule reads a relation's tail, and no rule both reads lists
+    /// order of derivation, no rule negates a relation atom, and no rule both reads lists
     /// and builds them in its head.
     pub(crate) fn admits(rules: &[CRule], terms: &Terms) -> Result<bool, BudgetFailure> {
-        // the operators read no relation tails (item 839), which only builtins see
+        // a negated relation atom reads the facts there are when it runs (item 839)
         if rules
             .iter()
-            .any(|r| incremental_blocker(r, terms).is_some() || relation_builtins(r))
+            .any(|r| incremental_blocker(r, terms).is_some() || negates_relation(r))
         {
             return Ok(false);
         }
@@ -882,8 +885,8 @@ impl Closures {
     /// caller checks the source rules with [`Closures::admits`]: a stage's copies of a
     /// rule with a variable predicate can have a constant `rdf:first` or `rdf:rest` head
     /// that the source rule does not, and its magic rules have blank node heads. The
-    /// stage's other rules are checked for the order of derivation and relation tails
-    /// here too, and its operators never close `rdf:first` or `rdf:rest`.
+    /// stage's other rules are checked for the order of derivation and negated relation
+    /// atoms here too, and its operators never close `rdf:first` or `rdf:rest`.
     pub(crate) fn detect(
         rules: &[CRule],
         terms: &Terms,
@@ -899,7 +902,7 @@ impl Closures {
             Some(mp) => {
                 if rules.iter().any(|r| {
                     !magic_rule(r, mp)
-                        && (incremental_blocker(r, terms).is_some() || relation_builtins(r))
+                        && (incremental_blocker(r, terms).is_some() || negates_relation(r))
                 }) {
                     return Ok(None);
                 }

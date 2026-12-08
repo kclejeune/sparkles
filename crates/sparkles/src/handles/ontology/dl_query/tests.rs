@@ -490,9 +490,9 @@ fn the_rl_copy_is_charged_to_the_memory_grant() {
 }
 
 #[test]
-fn a_chain_past_the_rule_set_leaves_the_rl_instances_incomplete() {
-    // prp-spo2 covers chains of up to three properties, so r(a, e) and the domain C are
-    // not derived for a chain of four
+fn a_chain_of_four_gives_the_rl_instances() {
+    // prp-spo2 covers chains of every length, so r(a, e) and the domain C are derived
+    // for a chain of four and no gap is reported for the chain
     let ds = dataset(
         "Declaration(Class(:C)) Declaration(ObjectProperty(:r))
          Declaration(ObjectProperty(:p1)) Declaration(ObjectProperty(:p2))
@@ -510,12 +510,12 @@ fn a_chain_past_the_rule_set_leaves_the_rl_instances_incomplete() {
         &Default::default(),
     )
     .unwrap();
-    assert_eq!(a.reasoning.instances_complete, Some(false));
+    assert_eq!(a.instances, Some(vec![Individual::named(ex("a"))]));
     assert!(
-        a.reasoning
+        !a.reasoning
             .gaps
             .iter()
-            .any(|g| g.rule.as_deref() == Some("prp-spo2") && g.partial),
+            .any(|g| g.rule.as_deref() == Some("prp-spo2")),
         "{:?}",
         a.reasoning.gaps
     );

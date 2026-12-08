@@ -2822,7 +2822,9 @@ pub(crate) fn run(
 /// and a warning names each rule of Jena's form whose `noValue` is read that way. The
 /// strata share the run's limits: the inferred facts and the iterations count across
 /// them. In the lowered rules, a rule that reads lists is replayed when list cells
-/// arrive.
+/// arrive, unless the program is [`ordered`](crate::ir::Program::ordered), as the OWL 2 RL
+/// rules are, and keeps Jena's list order, in which the caller restarts the run when a
+/// derived list fact appears.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_program(
     g: &mut Graph,
@@ -2850,7 +2852,8 @@ pub(crate) fn run_program(
             ))?,
         }
     }
-    let lists = Some((terms.rdf_first, terms.rdf_rest));
+    // the built-in OWL relations keep the Jena path's order of list reads
+    let lists = (!program.ordered).then_some((terms.rdf_first, terms.rdf_rest));
     match lowered.shape {
         Shape::Jena => run(g, &lowered.strata[0], terms, limits, None),
         Shape::Monotone => run_from(
@@ -3848,6 +3851,19 @@ fn apply_same_as_edges(
             g.recanonicalize_demoted(&newly_demoted, plan.list_ids, &|| limits.stopped())?;
         if !rewritten.is_empty() {
             g.merge(vec![rewritten], held)?;
+        }
+        // a relation fact whose tail holds a demoted term is rewritten too (item 517):
+        // a rule that binds a tail column joins it with the canonical facts
+        if g.has_relations() {
+            let mut demoted: FxHashSet<u64> = FxHashSet::default();
+            scratch_held.try_grow(table_bytes(newly_demoted.len(), size_of::<u64>()))?;
+            demoted.extend(newly_demoted.iter().copied());
+            let eq = g.equiv().expect("same_as compression active");
+            let (moved, _moved_held) = terms.canonical_tails(&demoted, &|x| eq.rep(x))?;
+            let (rewritten, held) = g.recanonicalize_tails(&moved, &|| limits.stopped())?;
+            if !rewritten.is_empty() {
+                g.merge(vec![rewritten], held)?;
+            }
         }
     }
     if saw_any_same_as

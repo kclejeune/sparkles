@@ -650,7 +650,9 @@ impl SameAsPlan {
         }
         // Only activate when every builtin in the program is compatible with canonical
         // IRI/BNode equivalence (no lexical/bnode-inspection builtins). `canonicalValue`
-        // reads literals alone, which a class never holds while compression is on.
+        // reads literals alone, which a class never holds while compression is on. The tail
+        // builtins of relations (item 517) bind and intern columns as values; a merge
+        // re-interns the tails that hold a demoted term (`Terms::canonical_tails`).
         for r in rules {
             for b in &r.builtins {
                 if !matches!(
@@ -664,6 +666,8 @@ impl SameAsPlan {
                         | BuiltinKind::ListMember
                         | BuiltinKind::ListForAll
                         | BuiltinKind::CanonicalValue
+                        | BuiltinKind::RelTail
+                        | BuiltinKind::RelTuple
                 ) {
                     return Ok(None);
                 }
@@ -1739,7 +1743,7 @@ impl CompressedClosure {
 
     /// Number of live canonical derived triples held in the derived tier.
     pub fn canonical_derived_len(&self) -> usize {
-        self.graph.live()
+        self.graph.live_triples()
     }
 
     /// Number of non-trivial `owl:sameAs` equivalence classes (size >= 2).

@@ -142,7 +142,9 @@ strata. The SHACL-AF and SPIN frontend of Phase 5 is built under item 838, with 
 syntax and template calls built under item 959 and incremental maintenance remaining in
 item 958. The rule IR of the n-ary core is built under item 839, with its evaluation by
 strata, maintenance, explanations, witnesses, demand and the rule frontend, and its
-restricted chase and planner over relations remain. Phase 2, closure operators in demand
+restricted chase and planner over relations remain. Demand binds the later columns of
+relations under item 1102, so a chain queried from its object derives 7 facts instead of
+481, against 1 for a rule per length. Phase 2, closure operators in demand
 programs, is built as the first half of item 521, and item 521 closed when the demand
 equality stage closed `owl:sameAs` with union-find. Item 518, literal value equality in
 OWL 2 RL, is built as described under
@@ -407,9 +409,17 @@ with a variable predicate never asks for one. A negated atom is staged below its
 constants bound, apart from the constants of a tail, which narrow nothing. Magic rules leave
 out the builtin that interns a head's tail, and a program with relations or negated atoms
 reads a list again when its cells arrive, in every stage, as its full run does. A demand
-binds only the first column of a relation of arity three or more, so a demand whose bound
-values are in the tail asks for every fact of the relation until roadmap item 1004 orders
-the tail columns. On about 390 random programs over
+binds the later columns of a relation of arity three or more as well as its first. The
+values of the tail's bound variables go in the magic fact after the first column's value.
+A magic fact holds two values, so a demand with the first column bound keeps one tail
+column and a demand without it keeps two, which asks for more facts than needed and never
+fewer. The first two constant columns of a tail split the key as a class splits a type key.
+A head with another constant in such a column gives no adorned copy, and a head with a
+variable there is specialized to the constant. A lookup on a bound tail column still scans
+the relation until roadmap item 1004 orders the tail columns. More adornments make larger
+demand programs. Over the 392 random programs below, with a demand on each relation and
+on the triple predicate from either end, the largest program grows from 54 to 103 rules
+and all of them together from 10,782 to 13,920. On about 390 random programs over
 relations of arities zero to five with negated atoms, sessions for random patterns give
 facts of the full run and every fact of the full run that the pattern matches, and the demand
 programs of the built-in profiles are unchanged rule for rule. Demand explanations show
@@ -429,16 +439,21 @@ uses relations or `not`, and every other text takes the paths it took before, so
 demand programs and closures of the built-in profiles do not change. A program's
 sessions keep demand tables in the cache under the digest of the rule text, and a negated
 triple makes the changes to its pattern relevant to their reuse. A program with an
-existential head is refused until the chase exists, and one that includes the OWL rule
-sets is refused until roadmap item 1109 shows that the program path agrees with the Jena
-path on them.
+existential head is refused until the chase exists. A program with relations or negated
+atoms of its own that includes an OWL rule set is refused until roadmap item 1109 shows
+that its strata agree with the order the OWL rules run in. The OWL 2 RL rule set itself
+runs on the program path in Jena's order of list reads, as the OWL 2 RL rules section
+describes.
 
-The cost probe of Phase 4 decided the column order. Over 40 disjoint paths of six
-properties, a demand on the chain's triple derives 7 facts with its subject bound and 481
-with its object bound when the relation is `chain(x, list, i, y)`, 481 for both when the
-list comes first, and 1 for both with one rule of that length. Rule programs therefore
-write the subject first, and `owl-rl` keeps its chain and key rules per length until a
-demand can bind a later column (roadmap items 1102 and 517).
+The cost probe of Phase 4 decided the column order while a demand bound only the first
+column. Over 40 disjoint paths of six properties, a demand on the chain's triple derived 7
+facts with its subject bound and 481 with its object bound when the relation is
+`chain(x, list, i, y)`, 481 for both when the list comes first, and 1 for both with one
+rule of that length. With the later columns bound, either order derives 7 facts for either
+end, which are the chain's six relation facts and its triple. The demand program for the
+object end has 13 rules over 7 keys, against 8 rules over 2 keys with the first column
+alone. Rule programs still write the subject first. `owl-rl` reads its property chains
+and keys through relations of this order, as the OWL 2 RL rules section describes.
 
 ### SHACL rules and SPIN
 
@@ -700,7 +715,7 @@ under item 837 until item 839's strata are wired into stratified maintenance.
 
 ### OWL 2 RL rules
 
-`rules/owl-rl.rules` gained `prp-key` for keys of 1 and 2 properties, `cls-maxqc4`,
+`rules/owl-rl.rules` gained `prp-key`, `cls-maxqc4`,
 `scm-cls`'s `owl:equivalentClass` and `owl:Nothing` conclusions, `scm-op`, `scm-dp`, the
 annotation-property axioms of `prp-ap` and the `dt-type1` axioms for the RL datatypes.
 `tests/owl_rl_rules.rs` lists every rule of OWL 2 Profiles Tables 4 to 9 and checks each
@@ -708,18 +723,70 @@ one through an entailment, or, for a rule whose conclusion is `false`, through t
 inconsistency check that reports it. `eq-ref`, `dt-type2`, `dt-eq` and `dt-diff` stay out of the
 materialization, since each would derive a fact for every term or every pair of
 literals, and roadmap item 518 decides the last three from literal values, as
-[literal value equality](#literal-value-equality) describes. Chains of more
-than 3 properties and keys of more than 2 would add thousands of rules to the demand
-programs of query-time reasoning, which have a cap of 50,000 rules, and roadmap item
-517 covers them in the n-ary core. The compact query session now admits 128
-distinct terms, because the new axioms' constants passed the previous 64. Query-time
-reasoning under OWL 2 RL is no slower for the larger demand programs. Four OWL2Bench
+[literal value equality](#literal-value-equality) describes. The compact query session
+admits 128 distinct terms, because the new axioms' constants passed the previous 64.
+Query-time reasoning under OWL 2 RL is no slower for the larger demand programs. Four OWL2Bench
 queries over 1 university, each in its own process, took 77 to 87 s against 230 to 240 s
 before, and returned the same number of result lines. Entailment analysis evaluates the
 whole rule set in each oracle run, so a justification with about 3,000 checks became
 about 28% slower, a tradeoff that roadmap item 523 follows up. A work split
 tries up to four atom steps for one that gives enough items, which keeps `prp-key`'s
 first step from running on one thread.
+
+Property chains and keys of any length read their lists through relations (item 517).
+A chain of two properties and a key of one or two properties are each one join, as a rule
+per length is, so the planner starts from the most selective property and the run stores
+nothing beyond their conclusions. For a longer chain, `chainCell` holds every cell of its
+list, `prp-spo2-tail` joins the last three properties of a list in one rule, and
+`chain(x, cell, y)` holds when the properties from that cell to the end of the list lead
+from `x` to `y`. `prp-spo2-step` prepends one property and `prp-spo2` concludes `(x p y)`
+from the chain of the list's first cell. For a longer key, `keyCell` holds every cell of
+its list, `prp-key-first` joins the first two properties, `keyAgree(x, y, cell)` holds when
+two distinct instances of the key's class share a value of every property from the first
+cell to `cell`, and `prp-key` concludes `owl:sameAs` at the last cell. A cell is a column of
+a fact, so a list that shares its tail with another shares its facts, a cyclic list ends,
+and `rules/owl-rl.gaps` is empty. The relations cost memory only for the lengths that the
+rules per length did not cover. A chain of three properties stores its conclusions once
+more as `chain` facts. A chain of four or more stores the paths of its last three
+properties and of each longer suffix, which its first property does not narrow, so a rare
+first property over dense later ones stores the dense paths. A key of three or more
+properties stores the pairs of instances that agree on its first two. On generated data
+of 2,000 to 8,000 disjoint paths with a rare first property, on one thread of a
+development host, a run with a chain of four properties peaked at 1.6 to 4.9 MB, growing
+with the paths, while runs with chains of two and three stayed at 0.6 MB at every size. A
+key of two properties whose first value every instance shares stayed linear, as the rule
+per length did. A rule set whose program features are exactly those of the OWL 2 RL rules runs on the
+program path with its Jena rules, which `parser::owl_program` checks, so `@include <owl-rl>`
+beside Jena rules is accepted and a rule set that adds relations of its own beside it is
+still refused. That program keeps Jena's list order (`Program::ordered`), so a derived list
+fact restarts the run as it does for the Jena rule sets instead of being read again.
+
+The closure operators and `owl:sameAs` compression stay on beside the relations. An
+operator refuses only a rule that negates a relation, since a relation fact's key is never
+a predicate that an operator closes and its tail builtins read stored rows. Compression
+admits the builtins that read and write a tail. When a merge demotes an id, the terms
+table interns a new tail for every tail whose columns hold it, with each column replaced
+by its representative, and the graph moves the rows of the old tails to the new ones, so
+every column of a relation fact is canonical. A compressed closure expanded into a graph
+rebuilds its relation facts from the relation part of the program. Rows whose predicate
+is a relation key do not count as derived triples. The differential test
+`owl_rl_chains_keys` derives the same closure with joins alone, with the operators, and
+with the operators and compression over chains of 2 to 7 properties, shared and cyclic
+lists, a property named twice, keys of 1 to 4 properties and merges that a chain derives
+late.
+
+Query-time reasoning specializes these rules to the schema. The relations that only the
+schema gives, the greatest set whose every rule reads only schema predicates, meta-class
+types, RDF lists, relations of the set and the builtins a schema join evaluates, count as
+schema predicates of `demand::Vocab`. These are `chainCell`, `keyCell` and the datatype
+tables below. The schema pass derives them and the completeness proof covers them. The
+abstract model that refines the proof reads their rows, follows a tail to its columns and
+a head's columns to their interned tail, and matches no relation row to an atom with a
+variable predicate, as evaluation does. A schema join then binds a cell through them, so `prp-spo2-step` becomes one rule per cell with
+its property constant, and a commit of facts that no chain or key names keeps the tables
+of the commit before it. The schema table a session caches keeps the relation rows of
+those relations, with the tails they hold, which the session that reads the table
+interns again.
 
 Roadmap item 520 runs the approved OWL 2 RL cases of the W3C OWL 2 test cases in
 `tests/w3c_owl2_rl.rs`. The suite is the OWL Working Group's approved export, `all.rdf`,
@@ -728,7 +795,7 @@ W3C Test Suite Licence, so the repository vendors no copy. Of its 355 approved c
 list the RL profile, and their test types give 56 consistency, 14 inconsistency, 28
 positive entailment and 4 negative entailment verdicts. Every verdict runs with the
 default closure operators and `owl:sameAs` compression and again with both turned off,
-as F16 §12 asks, and 94 of the 102 pass in both modes. The test pins the number of
+as F16 §12 asks, and 97 of the 102 pass in both modes. The test pins the number of
 verdicts of each kind, so a verdict that the manifest stops selecting fails it.
 
 A consistency verdict reads the inconsistency findings of the diagnostics after
@@ -752,11 +819,25 @@ different values. The check now compares numbers by the identity of their values
 OWL 2 datatype map, in which `+0` and `-0` are different floats and the values of
 `owl:real`, `xsd:float` and `xsd:double` are disjoint.
 
-The eight other verdicts are listed with their reasons, and four of them fail. `New-Feature-ReflexiveProperty-001`
+The five other verdicts are listed with their reasons, and one of them fails. `New-Feature-ReflexiveProperty-001`
 uses a reflexive property, which OWL 2 Profiles §4.2 excludes from OWL 2 RL, so the case's
-RL label is an error of the suite. `WebOnt-I5.8-006`, `-008` and `-009` conclude a range
-from the subsumption of two XSD datatypes or the intersection of two value spaces, and
-no OWL 2 RL/RDF rule relates two datatypes. Roadmap item 1740 covers them.
+RL label is an error of the suite.
+
+`WebOnt-I5.8-006`, `-008` and `-009` conclude a range from the subsumption of two XSD
+datatypes or the intersection of two value spaces, which no OWL 2 RL/RDF rule relates
+(item 1740). `rules/owl-rl.rules` holds two tables of the RL datatypes as axioms.
+`dtSub(d, e)` holds when the value space of `d` is contained in that of `e`: the integer
+types by their bounds, every integer type below `xsd:decimal`, the derivation chain of the
+string types from `xsd:string` to `xsd:NCName` and `xsd:dateTimeStamp` below
+`xsd:dateTime`. `rdf:PlainLiteral` and `rdfs:Literal` are left out, since every literal is
+in them and each range a property gains makes `prp-rng` type every literal value of the
+property again. `dtMeet(d, e, f)` holds for two integer types that overlap without either containing the
+other, with `f` each least integer type that contains their intersection. `dt-rng-sub`
+and `dt-rng-meet` then conclude the ranges these entail. A test derives both tables from
+the integer bounds and checks them against the rules. A range that the tables extend
+still types each literal value of its property once per datatype it now names, so a
+property with a range of `xsd:byte` types each value six times where it typed it once,
+which roadmap item 1743 follows up.
 
 The conclusions of the other four state no axiom to check, and the test counts them as
 unchecked rather than as passes. `WebOnt-I5.5-005` and `WebOnt-I5.26-010` conclude a

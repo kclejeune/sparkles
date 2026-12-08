@@ -2,14 +2,30 @@
 
 ## Unreleased
 
+### OWL 2 RL property chains and keys of any length, and datatype subsumption
+
+The `owl-rl` profile covers `owl:propertyChainAxiom` and `owl:hasKey` lists of every
+length. Chains of two properties and keys of one or two keep a single join each, and
+longer ones read their lists through relations, so the gap table that warned about
+chains past three properties and keys past two is empty. The closure operators and
+`owl:sameAs` compression stay on beside the relations, and compression rewrites every
+column of a relation fact. Query-time reasoning specializes the chain and key rules to the
+cells of their lists, keeps the demand tables across commits that touch no chain or key,
+and caches the cells with the schema. A chain of four or more properties stores the paths
+of its suffixes, and a key of three or more the pairs of instances that agree on its first
+two properties. An XSD datatype range now entails the ranges of the datatypes that
+contain it, and two integer ranges entail the least integer types that contain their
+intersection, which the W3C cases `WebOnt-I5.8-006`, `-008` and `-009` check. The rule
+parser now resolves the relation declarations of an included rule set, and a rule text may
+include `owl-rl` beside Jena rules.
+
 ### The W3C OWL 2 RL test cases
 
 `crates/sparkles-reasoner/tests/w3c_owl2_rl.rs` runs the 70 approved OWL 2 RL cases of
 the W3C OWL 2 test cases against the `owl-rl` profile, with and without closure
-operators. Of their 102 consistency, inconsistency and entailment verdicts, 94 pass, and
-the test lists the other eight with their reasons. Four need a reflexive property, which
-OWL 2 RL excludes, or subsumption between XSD datatypes, which roadmap item 1740 covers.
-The conclusions of the other four state no axiom to check, since they hold a class
+operators. Of their 102 consistency, inconsistency and entailment verdicts, 97 pass, and
+the test lists the other five with their reasons. One needs a reflexive property, which
+OWL 2 RL excludes. The conclusions of the other four state no axiom to check, since they hold a class
 expression outside any axiom or only annotations that the Direct Semantics ignores, and
 the test counts them as unchecked rather than as passes. A diagnostic check that fails,
 times out or stops before it finds anything makes a verdict an error, which the known

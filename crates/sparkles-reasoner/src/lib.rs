@@ -66,7 +66,7 @@ pub use maintain::{
 };
 pub use parser::{
     BuiltinCall, Clause, Direction, Node, RelationAtom, Rule, RuleParseError, TriplePattern,
-    parse_rules, rules_text, uses_program,
+    owl_program, parse_rules, rules_text, uses_program,
 };
 pub use sparkles_budget::ParentHandle;
 
@@ -475,6 +475,9 @@ struct Derivation {
     defaults: Option<(Vec<[u64; 3]>, Held)>,
     base_scans: u64,
     threads: usize,
+    /// the relation part of the built-in OWL rule set's program (item 517), which a
+    /// closure expanded from `owl:sameAs` compression runs again for its relation facts
+    relation_part: Option<Box<ir::Program>>,
     /// the run's memory: declared last so every payload and `Held` drops before parent credit returns
     budget: Arc<Budget>,
 }
@@ -559,7 +562,7 @@ fn derive_here(
         defaults = Some(d);
     }
     let mut warnings = WorkingWarnings::new(&budget);
-    if parser::uses_program(&rules) {
+    if parser::uses_program(&rules) && !parser::owl_program(&rules) {
         // a rule program (item 839): its strata run in order, and it reads lists again
         // when their cells arrive, so it needs neither the closure operators nor a restart
         let info = engine::frontend::compile(&rules, &terms, &mut warnings, false)?;
@@ -590,9 +593,17 @@ fn derive_here(
             defaults,
             base_scans: base.scans(),
             threads: rayon::current_num_threads(),
+            relation_part: None,
         });
     }
-    let compiled = engine::compile(&rules, &terms, &mut warnings)?;
+    // Jena rules, or the built-in OWL rule set with its relations (item 517), which runs
+    // as Jena rules do: one stratum, with the closure operators, `owl:sameAs`
+    // compression and the restarts they need
+    let compiled = RunRules::new(&rules, &terms, &mut warnings)?;
+    let relations = matches!(compiled, RunRules::Program { .. });
+    if relations {
+        g.set_relations();
+    }
     if let Some(context) = &opts.analysis {
         context.check()?;
     }
@@ -624,6 +635,9 @@ fn derive_here(
                 same_as_compression = false;
                 drop(g);
                 g = graph::Graph::with_base_in(base.clone(), &budget)?;
+                if relations {
+                    g.set_relations();
+                }
                 if let Some(d) = &defaults {
                     g.try_add_batch(d.0.iter().copied())?;
                 }
@@ -633,6 +647,9 @@ fn derive_here(
                 same_as_compression = false;
                 drop(g);
                 g = graph::Graph::with_base_in(base.clone(), &budget)?;
+                if relations {
+                    g.set_relations();
+                }
                 if let Some(d) = &defaults {
                     g.try_add_batch(d.0.iter().copied())?;
                 }
@@ -641,16 +658,22 @@ fn derive_here(
         }
     };
     budget.check_peak()?;
+    let rules = compiled.len();
+    let relation_part = match compiled {
+        RunRules::Program { part, .. } => part,
+        RunRules::Jena(_) => None,
+    };
     Ok(Derivation {
         graph: g,
         terms,
-        rules: compiled.len(),
+        rules,
         iterations: out.iterations,
         warnings,
         budget,
         defaults,
         base_scans: base.scans(),
         threads: rayon::current_num_threads(),
+        relation_part,
     })
 }
 
@@ -2068,6 +2091,7 @@ impl Derivation {
             terms,
             budget,
             defaults,
+            relation_part,
             ..
         } = self;
         let Some(base) = graph.base_arc() else {
@@ -2120,6 +2144,24 @@ impl Derivation {
                 explicit.merge(vec![expanded], exp_held)?;
             } else {
                 drop(exp_held);
+            }
+            // the expansion streams triples alone, and the relation facts of the
+            // compressed run hold only representatives: the relation part derives them
+            // again over the expanded closure, as a closure read back from the dataset
+            // does (item 517)
+            if let Some(part) = &relation_part {
+                let limits = engine::Limits {
+                    max_iterations: usize::MAX,
+                    max_inferred: usize::MAX,
+                    cancel: None,
+                    deadline: None,
+                    progress: None,
+                    budget: budget.clone(),
+                    closures: false,
+                    magic: None,
+                    sampled_planning: false,
+                };
+                ir::rebuild::rebuild_relations(&mut explicit, part, &terms, &limits)?;
             }
             graph = explicit;
         } else {
@@ -5329,10 +5371,10 @@ pub fn dred_overdeletion(
     })?;
     let mut warnings = WorkingWarnings::new(&d.budget);
     let parsed = profile_rules(profile, &Extras::default())?;
-    if parser::uses_program(&parsed) {
+    if parser::uses_program(&parsed) && !parser::owl_program(&parsed) {
         anyhow::bail!("the over-deletion measurement takes Jena rules, not a rule program");
     }
-    let rules = engine::compile(&parsed, &d.terms, &mut warnings)?;
+    let rules = RunRules::new(&parsed, &d.terms, &mut warnings)?;
     let removed: Vec<[u64; 3]> = removed
         .iter()
         .map(|t| {
@@ -5652,7 +5694,7 @@ pub fn infer_compressed_with(
             profile: profile.name().to_string(),
             rules: d.rules,
             iterations: d.iterations,
-            inferred: d.graph.live() as u64,
+            inferred: d.graph.live_triples() as u64,
             millis: t0.elapsed().as_millis() as u64,
             warnings: d.warnings.into_legacy_report(),
             receipt: None,
@@ -5738,6 +5780,7 @@ mod derivation_tests {
             defaults: None,
             base_scans: 0,
             threads: 1,
+            relation_part: None,
         };
         assert_eq!(d.derived().collect::<Vec<_>>(), vec![triple]);
         assert_eq!(d.derived().filter(|t| !d.valid(t)).count(), 0);

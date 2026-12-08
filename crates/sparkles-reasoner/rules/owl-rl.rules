@@ -11,9 +11,11 @@
 # cardinality zero, dt-not-type and the other inconsistencies) are not
 # materialization rules: the inconsistency checks of diagnostics.rs cover
 # them. Not covered: cardinality > 1, reflexive owl:sameAs for every
-# individual (eq-ref), property chains of more than 3 properties and keys
-# of more than 2. Each longer chain or key rule adds thousands of rules to
-# the demand programs of query-time reasoning.
+# individual (eq-ref). Property chains and keys of every length are
+# covered: a chain of two properties and a key of one or two by one join
+# each, and longer ones through relations (.decl) whose cells only the
+# schema gives, so query-time reasoning specializes their rules to the
+# schema like the rules that name a schema fact.
 #
 # dt-type2, dt-eq and dt-diff are not materialized for every literal or
 # every pair of literals. The data values of literals decide them where a
@@ -134,6 +136,83 @@
 -> (xsd:dateTimeStamp rdf:type rdfs:Datatype).
 
 #------------------------------------------------------------------
+# Datatype subsumption (Sparkles, roadmap item 1740). The OWL 2 RL/RDF rules relate no
+# two datatypes, so a range of xsd:byte entails no range of xsd:short. dtSub(?d, ?e)
+# holds when the value space of ?d is a proper subset of that of ?e: the integer types
+# by their bounds, the string types by their derivation and xsd:dateTimeStamp in
+# xsd:dateTime. rdf:PlainLiteral and rdfs:Literal are left out: every literal is in
+# them already, and each range more types every literal value of the property again.
+# dtMeet(?d, ?e, ?f) holds when the intersection of the value spaces of
+# two integer types is a nonempty subset of ?f, ?f contains neither, and no smaller
+# integer type that contains the intersection does. A test checks both tables against
+# the integer bounds. The facts are relations, so they write no triple.
+#------------------------------------------------------------------
+
+.decl dtSub(sub, super)
+.decl dtMeet(a, b, within)
+[dt-sub-numbers: ->
+    dtSub(xsd:byte, xsd:decimal), dtSub(xsd:byte, xsd:int), dtSub(xsd:byte, xsd:integer),
+    dtSub(xsd:byte, xsd:long), dtSub(xsd:byte, xsd:short), dtSub(xsd:int, xsd:decimal),
+    dtSub(xsd:int, xsd:integer), dtSub(xsd:int, xsd:long), dtSub(xsd:integer, xsd:decimal),
+    dtSub(xsd:long, xsd:decimal), dtSub(xsd:long, xsd:integer),
+    dtSub(xsd:negativeInteger, xsd:decimal), dtSub(xsd:negativeInteger, xsd:integer),
+    dtSub(xsd:negativeInteger, xsd:nonPositiveInteger),
+    dtSub(xsd:nonNegativeInteger, xsd:decimal), dtSub(xsd:nonNegativeInteger, xsd:integer),
+    dtSub(xsd:nonPositiveInteger, xsd:decimal), dtSub(xsd:nonPositiveInteger, xsd:integer),
+    dtSub(xsd:positiveInteger, xsd:decimal), dtSub(xsd:positiveInteger, xsd:integer),
+    dtSub(xsd:positiveInteger, xsd:nonNegativeInteger), dtSub(xsd:short, xsd:decimal),
+    dtSub(xsd:short, xsd:int), dtSub(xsd:short, xsd:integer), dtSub(xsd:short, xsd:long),
+    dtSub(xsd:unsignedByte, xsd:decimal), dtSub(xsd:unsignedByte, xsd:int),
+    dtSub(xsd:unsignedByte, xsd:integer), dtSub(xsd:unsignedByte, xsd:long),
+    dtSub(xsd:unsignedByte, xsd:nonNegativeInteger), dtSub(xsd:unsignedByte, xsd:short),
+    dtSub(xsd:unsignedByte, xsd:unsignedInt), dtSub(xsd:unsignedByte, xsd:unsignedLong),
+    dtSub(xsd:unsignedByte, xsd:unsignedShort), dtSub(xsd:unsignedInt, xsd:decimal),
+    dtSub(xsd:unsignedInt, xsd:integer), dtSub(xsd:unsignedInt, xsd:long),
+    dtSub(xsd:unsignedInt, xsd:nonNegativeInteger),
+    dtSub(xsd:unsignedInt, xsd:unsignedLong), dtSub(xsd:unsignedLong, xsd:decimal),
+    dtSub(xsd:unsignedLong, xsd:integer), dtSub(xsd:unsignedLong, xsd:nonNegativeInteger),
+    dtSub(xsd:unsignedShort, xsd:decimal), dtSub(xsd:unsignedShort, xsd:int),
+    dtSub(xsd:unsignedShort, xsd:integer), dtSub(xsd:unsignedShort, xsd:long),
+    dtSub(xsd:unsignedShort, xsd:nonNegativeInteger),
+    dtSub(xsd:unsignedShort, xsd:unsignedInt), dtSub(xsd:unsignedShort, xsd:unsignedLong)]
+[dt-sub-strings: ->
+    dtSub(xsd:NCName, xsd:Name), dtSub(xsd:NCName, xsd:normalizedString),
+    dtSub(xsd:NCName, xsd:string), dtSub(xsd:NCName, xsd:token),
+    dtSub(xsd:NMTOKEN, xsd:normalizedString), dtSub(xsd:NMTOKEN, xsd:string),
+    dtSub(xsd:NMTOKEN, xsd:token), dtSub(xsd:Name, xsd:normalizedString),
+    dtSub(xsd:Name, xsd:string), dtSub(xsd:Name, xsd:token),
+    dtSub(xsd:dateTimeStamp, xsd:dateTime), dtSub(xsd:language, xsd:normalizedString),
+    dtSub(xsd:language, xsd:string), dtSub(xsd:language, xsd:token),
+    dtSub(xsd:normalizedString, xsd:string), dtSub(xsd:token, xsd:normalizedString),
+    dtSub(xsd:token, xsd:string)]
+[dt-meet: ->
+    dtMeet(xsd:long, xsd:nonNegativeInteger, xsd:unsignedLong),
+    dtMeet(xsd:long, xsd:positiveInteger, xsd:unsignedLong),
+    dtMeet(xsd:int, xsd:nonNegativeInteger, xsd:unsignedInt),
+    dtMeet(xsd:int, xsd:positiveInteger, xsd:unsignedInt),
+    dtMeet(xsd:int, xsd:unsignedLong, xsd:unsignedInt),
+    dtMeet(xsd:short, xsd:nonNegativeInteger, xsd:unsignedShort),
+    dtMeet(xsd:short, xsd:positiveInteger, xsd:unsignedShort),
+    dtMeet(xsd:short, xsd:unsignedLong, xsd:unsignedShort),
+    dtMeet(xsd:short, xsd:unsignedInt, xsd:unsignedShort),
+    dtMeet(xsd:byte, xsd:nonNegativeInteger, xsd:unsignedByte),
+    dtMeet(xsd:byte, xsd:positiveInteger, xsd:unsignedByte),
+    dtMeet(xsd:byte, xsd:unsignedLong, xsd:unsignedByte),
+    dtMeet(xsd:byte, xsd:unsignedInt, xsd:unsignedByte),
+    dtMeet(xsd:byte, xsd:unsignedShort, xsd:unsignedByte),
+    dtMeet(xsd:nonNegativeInteger, xsd:nonPositiveInteger, xsd:byte),
+    dtMeet(xsd:nonNegativeInteger, xsd:nonPositiveInteger, xsd:unsignedByte),
+    dtMeet(xsd:nonPositiveInteger, xsd:unsignedLong, xsd:byte),
+    dtMeet(xsd:nonPositiveInteger, xsd:unsignedLong, xsd:unsignedByte),
+    dtMeet(xsd:nonPositiveInteger, xsd:unsignedInt, xsd:byte),
+    dtMeet(xsd:nonPositiveInteger, xsd:unsignedInt, xsd:unsignedByte),
+    dtMeet(xsd:nonPositiveInteger, xsd:unsignedShort, xsd:byte),
+    dtMeet(xsd:nonPositiveInteger, xsd:unsignedShort, xsd:unsignedByte),
+    dtMeet(xsd:nonPositiveInteger, xsd:unsignedByte, xsd:byte)]
+[dt-rng-sub: (?p rdfs:range ?d), dtSub(?d, ?e) -> (?p rdfs:range ?e)]
+[dt-rng-meet: (?p rdfs:range ?d), (?p rdfs:range ?e), dtMeet(?d, ?e, ?f) -> (?p rdfs:range ?f)]
+
+#------------------------------------------------------------------
 # RDFS core (Jena mini: rdf4, rdfs2, rdfs3, rdfs5a, rdfs6, rdfs7, rdfs7b, rdfs9)
 #------------------------------------------------------------------
 
@@ -190,20 +269,51 @@
 [prp-fp-sub:  (?p rdf:type owl:FunctionalProperty), (?q rdfs:subPropertyOf ?p), notEqual(?p, ?q) -> (?q rdf:type owl:FunctionalProperty)]
 [prp-ifp-sub: (?p rdf:type owl:InverseFunctionalProperty), (?q rdfs:subPropertyOf ?p), notEqual(?p, ?q) -> (?q rdf:type owl:InverseFunctionalProperty)]
 
-# property chains (prp-spo2) of length 2 and 3
-[prp-spo2-2: (?p owl:propertyChainAxiom ?l), (?l rdf:first ?p1), (?l rdf:rest ?l2),
-             (?l2 rdf:first ?p2), (?l2 rdf:rest rdf:nil),
-             (?u ?p1 ?v), (?v ?p2 ?w) -> (?u ?p ?w)]
-[prp-spo2-3: (?p owl:propertyChainAxiom ?l), (?l rdf:first ?p1), (?l rdf:rest ?l2),
-             (?l2 rdf:first ?p2), (?l2 rdf:rest ?l3), (?l3 rdf:first ?p3), (?l3 rdf:rest rdf:nil),
-             (?u ?p1 ?v), (?v ?p2 ?w), (?w ?p3 ?z) -> (?u ?p ?z)]
-# keys (prp-key) of 1 and 2 properties, one rule per length; reflexive sameAs is left out
-[prp-key-1: (?c owl:hasKey ?l1), (?l1 rdf:first ?p1), (?l1 rdf:rest rdf:nil),
-           (?x rdf:type ?c), (?x ?p1 ?z1),
-           (?y rdf:type ?c), (?y ?p1 ?z1), notEqual(?x, ?y) -> (?x owl:sameAs ?y)]
-[prp-key-2: (?c owl:hasKey ?l1), (?l1 rdf:first ?p1), (?l1 rdf:rest ?l2), (?l2 rdf:first ?p2), (?l2 rdf:rest rdf:nil),
-           (?x rdf:type ?c), (?x ?p1 ?z1), (?x ?p2 ?z2),
-           (?y rdf:type ?c), (?y ?p1 ?z1), (?y ?p2 ?z2), notEqual(?x, ?y) -> (?x owl:sameAs ?y)]
+# property chains (prp-spo2) of any length. A chain of two properties is one join, as a
+# rule per length would be. For a longer chain, chainCell holds the cells of every
+# chain's list, prp-spo2-tail joins the last three properties of a list in one rule, so
+# the planner starts from the most selective of them, and chain(?x, ?c, ?y) holds when
+# the properties from cell ?c to the end of its list lead from ?x to ?y. Each cell is a
+# column of a fact, so a cyclic or shared list ends, and no rule depends on a chain's
+# length. A chain of three properties stores only its own conclusions as chain facts,
+# and a longer one also the paths of its last three properties and of each longer
+# suffix, which the first property does not narrow.
+.decl chainCell(cell)
+.decl chain(x, cell, y)
+[prp-spo2-2: (?p owl:propertyChainAxiom ?l), (?l rdf:first ?p1), (?l rdf:rest ?r),
+             (?r rdf:first ?p2), (?r rdf:rest rdf:nil), (?x ?p1 ?y), (?y ?p2 ?z) -> (?x ?p ?z)]
+[prp-spo2-cell: (?p owl:propertyChainAxiom ?l) -> chainCell(?l)]
+[prp-spo2-rest: chainCell(?c), (?c rdf:rest ?r) -> chainCell(?r)]
+[prp-spo2-tail: chainCell(?c), (?c rdf:first ?q1), (?c rdf:rest ?c2), (?c2 rdf:first ?q2),
+                (?c2 rdf:rest ?c3), (?c3 rdf:first ?q3), (?c3 rdf:rest rdf:nil),
+                (?x ?q1 ?y), (?y ?q2 ?z), (?z ?q3 ?w) -> chain(?x, ?c, ?w)]
+[prp-spo2-step: chainCell(?c), (?c rdf:first ?q), (?c rdf:rest ?r), (?x ?q ?y), chain(?y, ?r, ?z)
+                -> chain(?x, ?c, ?z)]
+[prp-spo2: (?p owl:propertyChainAxiom ?l), chain(?x, ?l, ?y) -> (?x ?p ?y)]
+# keys (prp-key) of any number of properties. A key of one or two properties is one join,
+# as a rule per length would be, so the planner starts from its most selective property.
+# For a longer key, keyCell holds the cells of every key's list, and keyAgree(?x, ?y, ?c)
+# holds when ?x and ?y are distinct instances of the key's class that share a value of
+# every property from the list's first cell to ?c. prp-key-first joins the first two
+# properties in one rule, so a key of three or more properties stores the pairs that
+# agree on its first two. Reflexive sameAs is left out.
+.decl keyCell(cell)
+.decl keyAgree(x, y, cell)
+[prp-key-1: (?c owl:hasKey ?l), (?l rdf:first ?p), (?l rdf:rest rdf:nil), (?x rdf:type ?c),
+            (?x ?p ?z), (?y rdf:type ?c), (?y ?p ?z), notEqual(?x, ?y) -> (?x owl:sameAs ?y)]
+[prp-key-2: (?c owl:hasKey ?l), (?l rdf:first ?p1), (?l rdf:rest ?r), (?r rdf:first ?p2),
+            (?r rdf:rest rdf:nil), (?x rdf:type ?c), (?x ?p1 ?z1), (?x ?p2 ?z2),
+            (?y rdf:type ?c), (?y ?p1 ?z1), (?y ?p2 ?z2), notEqual(?x, ?y) -> (?x owl:sameAs ?y)]
+[prp-key-cell: (?c owl:hasKey ?l) -> keyCell(?l)]
+[prp-key-rest: keyCell(?c), (?c rdf:rest ?r) -> keyCell(?r)]
+[prp-key-first: (?c owl:hasKey ?l), (?l rdf:first ?p1), (?l rdf:rest ?r), (?r rdf:first ?p2),
+                (?r rdf:rest ?r2), (?r2 rdf:first ?p3), (?x rdf:type ?c), (?x ?p1 ?z1),
+                (?x ?p2 ?z2), (?y rdf:type ?c), (?y ?p1 ?z1), (?y ?p2 ?z2), notEqual(?x, ?y)
+                -> keyAgree(?x, ?y, ?r)]
+[prp-key-next: keyCell(?c), (?c rdf:rest ?r), (?r rdf:first ?p), keyAgree(?x, ?y, ?c),
+               (?x ?p ?z), (?y ?p ?z) -> keyAgree(?x, ?y, ?r)]
+[prp-key: keyCell(?c), (?c rdf:rest rdf:nil), keyAgree(?x, ?y, ?c), notEqual(?x, ?y)
+          -> (?x owl:sameAs ?y)]
 
 # dt-eq with eq-rep-o for the values that keys and inverse functional properties
 # compare: each literal value of such a property is stated in the canonical form of its

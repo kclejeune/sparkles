@@ -516,6 +516,300 @@ fn random_programs_on_demand_equal_their_full_runs() {
     assert!(negated > 100, "{negated} programs had a negation");
 }
 
+/// The lowered rules of `rels` and `rules`, every stratum's, for a demand transformation.
+fn lowered_rules(t: &Terms, rels: Relations, rules: Vec<Rule>) -> Vec<engine::CRule> {
+    let p = Program::new(rels, rules, &Vocab::of(t), &t.budget()).unwrap();
+    let lowered = p.lower(&t.budget()).unwrap();
+    lowered
+        .strata
+        .iter()
+        .flatten()
+        .map(engine::CRule::clone_shallow)
+        .collect()
+}
+
+/// The keys of every stage of the demand program of `root` over `rules`, with demands
+/// that bind the later columns of relations (item 1102) or only their first column.
+fn demand_keys(
+    t: &Terms,
+    rules: &[engine::CRule],
+    root: crate::demand::Key,
+    first_column_only: bool,
+) -> (Vec<crate::demand::Key>, usize) {
+    use crate::demand::{FIRST_COLUMN_ONLY, Pass, transform};
+    let est = |_: &engine::Atom, _: &[bool]| (1.0, 1.0);
+    FIRST_COLUMN_ONLY.with(|c| c.set(first_column_only));
+    let prog = transform(rules, t, &[root], &est, Pass::Plain, false, true);
+    FIRST_COLUMN_ONLY.with(|c| c.set(false));
+    let prog = prog.unwrap();
+    let keys = prog
+        .stages
+        .iter()
+        .flat_map(|s| s.keys().map(|(k, _)| *k))
+        .collect();
+    let rules = prog.stages.iter().map(|s| s.rules.len()).sum();
+    (keys, rules)
+}
+
+/// A demand on a chain's object binds the later columns of the chain relation (item
+/// 1102): the bound variable goes in the magic fact and the list and position split the
+/// key, where a demand on the first column alone binds no column of the relation.
+#[test]
+fn demands_bind_later_columns() {
+    use crate::demand::{Key, KeyP};
+    let v = TV::new();
+    let t = Terms::new(v.store.snapshot());
+    let (rels, rules) = chain_and_key_rules(&v);
+    let rules = lowered_rules(&t, rels, rules);
+    let root = Key::new(false, KeyP::Const(v.props[2]), true);
+    let (now, rules_now) = demand_keys(&t, &rules, root, false);
+    assert!(now.iter().any(|k| k.tail != 0 && !k.s), "{now:?}");
+    assert!(now.iter().any(|k| k.tail_fixed[0].is_some()), "{now:?}");
+    // a magic fact holds at most two values
+    assert!(
+        now.iter()
+            .all(|k| k.tail.count_ones() + u32::from(k.s) <= 2),
+        "{now:?}"
+    );
+    let (before, rules_before) = demand_keys(&t, &rules, root, true);
+    eprintln!(
+        "chain object demand: {} keys and {rules_now} rules, {} keys and {rules_before} rules with the first column only",
+        now.len(),
+        before.len()
+    );
+    assert!(
+        before
+            .iter()
+            .all(|k| k.tail == 0 && k.tail_fixed[0].is_none()),
+        "{before:?}"
+    );
+}
+
+/// A relation atom of arity four whose columns are all bound when it is asked for: the
+/// magic fact keeps the first column and one column of the tail, which asks for more
+/// facts than needed, and sessions still give the full run's facts.
+#[test]
+fn three_bound_tail_columns_widen() {
+    use crate::demand::{Key, KeyP};
+    let v = Arc::new(TV::new());
+    let vv = v.clone();
+    let source: Source = Arc::new(move |_: &Terms| {
+        let mut rels = Relations::default();
+        let r4 = rels.declare("r4", 4, false).unwrap();
+        let (p0, p1) = (vv.props[0], vv.props[1]);
+        let rules = vec![
+            rule(
+                "make",
+                vec![pos(tri(V(0), p0, V(1))), pos(tri(V(1), p1, V(2)))],
+                vec![head(rel(r4, &[V(0), V(1), V(2), V(1)]))],
+            ),
+            // moves the second and third columns along p0
+            rule(
+                "step",
+                vec![
+                    pos(rel(r4, &[V(0), V(1), V(2), V(3)])),
+                    pos(tri(V(2), p0, V(4))),
+                ],
+                vec![head(rel(r4, &[V(0), V(2), V(4), V(3)]))],
+            ),
+            rule(
+                "out",
+                vec![
+                    pos(tri(V(0), p0, V(1))),
+                    pos(tri(V(1), p1, V(2))),
+                    pos(rel(r4, &[V(0), V(1), V(2), V(1)])),
+                ],
+                vec![head(tri(V(0), vv.props[4], V(2)))],
+            ),
+            rule(
+                "out-last",
+                vec![
+                    pos(tri(V(3), p1, V(2))),
+                    pos(rel(r4, &[V(0), V(1), V(2), V(3)])),
+                ],
+                vec![head(tri(V(0), vv.props[3], V(2)))],
+            ),
+        ];
+        (rels, rules)
+    });
+    let ind = |i: usize| v.inds[i];
+    let (p0, p1) = (v.props[0], v.props[1]);
+    let base: FxHashSet<Triple> = [
+        [ind(0), p0, ind(1)],
+        [ind(1), p1, ind(2)],
+        [ind(2), p0, ind(3)],
+        [ind(3), p0, ind(4)],
+        [ind(1), p1, ind(4)],
+        [ind(5), p0, ind(1)],
+        [ind(4), p1, ind(4)],
+    ]
+    .into_iter()
+    .collect();
+    let mut values: Vec<Option<u64>> = (0..6).map(|i| Some(ind(i))).collect();
+    values.push(None);
+    for pred in [v.props[3], v.props[4]] {
+        for &s in &values {
+            check(&v, &source, &base, &[tp(pred, s, None)], "subject");
+            check(&v, &source, &base, &[tp(pred, None, s)], "object");
+            check(&v, &source, &base, &[tp(pred, s, Some(ind(4)))], "both");
+        }
+    }
+    let t = Terms::new(v.store.snapshot());
+    let (rels, rules) = source(&t);
+    let rules = lowered_rules(&t, rels, rules);
+    let (keys, _) = demand_keys(
+        &t,
+        &rules,
+        Key::new(true, KeyP::Const(v.props[4]), false),
+        false,
+    );
+    assert!(
+        keys.iter().any(|k| k.s && k.tail.count_ones() == 1),
+        "{keys:?}"
+    );
+}
+
+/// A constant in a later column of a relation atom asks only the heads that can give it:
+/// a head with a variable in that column is specialized to the constant, and a head with
+/// another constant there is left out.
+#[test]
+fn a_constant_tail_column_specializes_heads() {
+    use crate::demand::{Key, KeyP};
+    let v = Arc::new(TV::new());
+    let vv = v.clone();
+    let source: Source = Arc::new(move |_: &Terms| {
+        let mut rels = Relations::default();
+        let r3 = rels.declare("r3", 3, false).unwrap();
+        let (p0, p1, p2) = (vv.props[0], vv.props[1], vv.props[2]);
+        let rules = vec![
+            rule(
+                "variable",
+                vec![pos(tri(V(0), p0, V(1))), pos(tri(V(1), p1, V(2)))],
+                vec![head(rel(r3, &[V(0), V(2), V(1)]))],
+            ),
+            rule(
+                "other",
+                vec![pos(tri(V(0), p1, V(1)))],
+                vec![head(rel(r3, &[V(0), C(vv.inds[5]), V(1)]))],
+            ),
+            rule(
+                "same",
+                vec![pos(tri(V(0), p2, V(1)))],
+                vec![head(rel(r3, &[V(0), C(vv.inds[3]), V(1)]))],
+            ),
+            rule(
+                "ask",
+                vec![pos(rel(r3, &[V(0), C(vv.inds[3]), V(1)]))],
+                vec![head(tri(V(0), vv.props[4], V(1)))],
+            ),
+        ];
+        (rels, rules)
+    });
+    let ind = |i: usize| v.inds[i];
+    let (p0, p1, p2) = (v.props[0], v.props[1], v.props[2]);
+    let base: FxHashSet<Triple> = [
+        [ind(0), p0, ind(1)],
+        [ind(1), p1, ind(3)],
+        [ind(1), p0, ind(2)],
+        [ind(2), p1, ind(4)],
+        [ind(6), p1, ind(7)],
+        [ind(2), p2, ind(6)],
+    ]
+    .into_iter()
+    .collect();
+    let want = full(&v, &source, &base);
+    assert!(want.contains(&(None, vec![ind(0), v.props[4], ind(1)])));
+    assert!(want.contains(&(None, vec![ind(2), v.props[4], ind(6)])));
+    let mut values: Vec<Option<u64>> = (0..8).map(|i| Some(ind(i))).collect();
+    values.push(None);
+    for &s in &values {
+        check(&v, &source, &base, &[tp(v.props[4], s, None)], "subject");
+        check(&v, &source, &base, &[tp(v.props[4], None, s)], "object");
+    }
+    let t = Terms::new(v.store.snapshot());
+    let (rels, rules) = source(&t);
+    let rules = lowered_rules(&t, rels, rules);
+    use crate::demand::{Pass, transform};
+    let est = |_: &engine::Atom, _: &[bool]| (1.0, 1.0);
+    let root = Key::new(false, KeyP::Const(v.props[4]), true);
+    let prog = transform(&rules, &t, &[root], &est, Pass::Plain, false, true).unwrap();
+    let keys: Vec<Key> = prog.stages[0].keys().map(|(k, _)| *k).collect();
+    assert!(
+        keys.iter()
+            .any(|k| k.tail_fixed == [Some((0, ind(3))), None]),
+        "{keys:?}"
+    );
+    let names: Vec<&str> = prog.stages[0]
+        .rules
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect();
+    assert!(names.contains(&"variable"), "{names:?}");
+    assert!(names.contains(&"same"), "{names:?}");
+    assert!(!names.contains(&"other"), "{names:?}");
+}
+
+/// The rules of the demand programs of the random programs of Phase 2, for a demand on
+/// each relation and on the triple predicate with each end bound, with demands that bind
+/// later columns and with demands that bind only the first. Run with `--ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn demand_rule_counts_of_random_programs() {
+    use crate::demand::{Key, KeyP};
+    let mut most = [0usize; 2];
+    let mut total = [0usize; 2];
+    let mut grew = 0usize;
+    let mut programs = 0usize;
+    for seed in 1..=4000u64 {
+        let t = super::terms();
+        let Some((p, _)) = random_program(&t, seed) else {
+            continue;
+        };
+        let Ok(lowered) = p.lower(&t.budget()) else {
+            continue;
+        };
+        let rules: Vec<engine::CRule> = lowered
+            .strata
+            .iter()
+            .flatten()
+            .map(engine::CRule::clone_shallow)
+            .collect();
+        let preds = (0..p.relations.len() as u32)
+            .map(|r| key(RelId(r)))
+            .chain([n(P0)]);
+        let mut counted = [0usize; 2];
+        for pred in preds {
+            for (s, o) in [(true, false), (false, true)] {
+                let root = Key::new(s, KeyP::Const(pred), o);
+                for (i, first) in [false, true].into_iter().enumerate() {
+                    crate::demand::FIRST_COLUMN_ONLY.with(|c| c.set(first));
+                    let prog = crate::demand::transform(
+                        &rules,
+                        &t,
+                        &[root],
+                        &|_: &engine::Atom, _: &[bool]| (1.0, 1.0),
+                        crate::demand::Pass::Plain,
+                        false,
+                        true,
+                    );
+                    crate::demand::FIRST_COLUMN_ONLY.with(|c| c.set(false));
+                    let n = prog.map_or(0, |p| p.stages.iter().map(|s| s.rules.len()).sum());
+                    most[i] = most[i].max(n);
+                    total[i] += n;
+                    counted[i] += n;
+                }
+            }
+        }
+        grew += usize::from(counted[0] > counted[1]);
+        programs += 1;
+    }
+    eprintln!(
+        "{programs} programs: largest demand program {} rules with later columns, {} with the first column only; {} and {} in all; {grew} programs grew",
+        most[0], most[1], total[0], total[1]
+    );
+}
+
 /// No magic rule of a demand program over a relation of arity three or more interns a
 /// tail.
 #[test]
@@ -654,9 +948,10 @@ fn a_derived_list_read_in_its_stage_gives_its_members() {
 /// subject or its object bound, over 40 disjoint paths, with the chain written through
 /// the relation `chain(x, list, i, y)` (subject first, the order rule programs use), as
 /// `chain(list, i, x, y)`, and as one rule of its length, as the profile's rules per
-/// length write it. Run with `--ignored --nocapture`.
+/// length write it. A demand binds the later columns of a relation (item 1102), so either
+/// order derives the chain's six relation facts and its triple for either end, where a
+/// demand on the first column alone derived 481 with the object bound.
 #[test]
-#[ignore]
 fn demand_cost_probe() {
     let v = Arc::new(TV::new());
     let vv = v.clone();
@@ -729,12 +1024,19 @@ fn demand_cost_probe() {
             ("subject", tp(p2, Some(node(0, 0)), None)),
             ("object", tp(p2, None, Some(node(0, 6)))),
         ] {
-            let got = session_facts(&v, source, &base, &[pat], true);
-            let derived = got.len() - base.len();
-            eprintln!(
-                "probe {what} {shape}: {derived} derived facts (full run {})",
-                want.len() - base.len()
-            );
+            for linear in [true, false] {
+                let got = session_facts(&v, source, &base, &[pat], linear);
+                let derived = got.len() - base.len();
+                eprintln!(
+                    "probe {what} {shape}: {derived} derived facts (full run {})",
+                    want.len() - base.len()
+                );
+                let most = if what == "per length" { 1 } else { 7 };
+                assert!(
+                    derived <= most,
+                    "{what} {shape} linear {linear}: {derived} derived facts, more than {most}"
+                );
+            }
         }
     }
 }

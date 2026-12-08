@@ -636,6 +636,11 @@ pub(crate) struct Program {
     /// the built-in rule set an `@include` brought each rule from, by rule, when the
     /// frontend knows it (empty otherwise)
     pub includes: Vec<Option<Box<str>>>,
+    /// the program's only relations are the built-in OWL rule set's
+    /// ([`owl_program`](crate::parser::owl_program)), so it runs as Jena rules do: with
+    /// the closure operators and `owl:sameAs` compression, reading lists in the Jena
+    /// path's order rather than again when their cells arrive
+    pub ordered: bool,
     _held: Held,
 }
 
@@ -705,6 +710,7 @@ impl Program {
             rules,
             strata,
             includes: Vec::new(),
+            ordered: false,
             _held: held,
         })
     }

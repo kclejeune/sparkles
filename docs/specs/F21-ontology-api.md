@@ -750,10 +750,10 @@ server's `/$/reason/{ds}` and `sparkles infer`. The run adds a warning with the 
 axioms outside the OWL 2 RL grammar and the first of them with its rule, since the rules
 are complete only for ontologies in the profile (OWL 2 Profiles §4.3, Theorem PR1). A
 second warning counts the axioms in OWL 2 RL whose rule the rule subset covers only up to
-a size, from `crates/sparkles-reasoner/rules/owl-rl.gaps` beside the rules file. These
-are property chains of more than three properties (`prp-spo2`) and keys of more than two
-(`prp-key`), and a test checks the table against the rule names. The warnings are in the
-run's report and in the reasoning record.
+a size, from `crates/sparkles-reasoner/rules/owl-rl.gaps` beside the rules file. The
+table is empty, since the subset covers property chains (`prp-spo2`) and keys (`prp-key`)
+of every length, and a test checks that it stays empty. The warnings are in the run's
+report and in the reasoning record.
 
 **The profile partition for F17.** `sparkles_owl::profiles::partition` splits an
 ontology's axioms by one profile's grammar into those inside it and the violations of the

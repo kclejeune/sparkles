@@ -687,7 +687,8 @@ fn program_rules(
         crate::ir::lower::LowerError::Memory(m) => memory_error(m, "the rule program"),
         e => component(RULES_CODE, e.to_string()),
     })?;
-    let replay = lowered.shape != crate::ir::lower::Shape::Jena;
+    // the built-in OWL relations keep the Jena path's order of list reads (item 517)
+    let replay = lowered.shape != crate::ir::lower::Shape::Jena && !program.program.ordered;
     let mut held = crate::budget::Held::new(budget);
     let (rules, infos) =
         crate::explain::flat_rules(&program.program, &mut lowered, &mut held, &program.lines)
@@ -1481,8 +1482,10 @@ impl Session {
         {
             return Ok(false);
         }
+        // the key of a relation (item 517) names no RDF term, so the closure's bound
+        // below, over the terms the facts can hold, does not count it
         fn insert(ids: &mut [u64; 128], count: &mut usize, id: u64) -> bool {
-            if ids[..*count].contains(&id) {
+            if ids[..*count].contains(&id) || crate::ir::lower::is_key(id) {
                 return true;
             }
             if *count == ids.len() {
@@ -1792,7 +1795,7 @@ impl Session {
                 _sets = Some(
                     Held::try_new(
                         &self.budget,
-                        set_bytes(proof.preds.len() + proof.classes.len()),
+                        set_bytes(proof.preds.len() + proof.relations.len() + proof.classes.len()),
                     )
                     .map_err(|e| memory_error(e, "schema completeness"))?,
                 );
@@ -1801,6 +1804,7 @@ impl Session {
                         .preds
                         .iter()
                         .map(|t| self.id_of(t))
+                        .chain(proof.relations.iter().map(|&k| Ok(k)))
                         .collect::<Result<_>>()?,
                     classes: proof
                         .classes
@@ -1856,13 +1860,29 @@ impl Session {
                 );
                 let closed = complete.closed.clone();
                 if let Some((key, table)) = proof_key {
-                    let terms = |ids: &FxHashSet<u64>| -> Option<Vec<Term>> {
-                        ids.iter().map(|&x| self.terms.term(x)).collect()
+                    let terms = |ids: &mut dyn Iterator<Item = u64>| -> Option<Vec<Term>> {
+                        ids.map(|x| self.terms.term(x)).collect()
                     };
-                    if let (Some(preds), Some(classes)) =
-                        (terms(&closed.preds), terms(&closed.classes))
-                    {
-                        proofs::put(key, &table, proofs::Proof { preds, classes });
+                    let is_key = crate::ir::lower::is_key;
+                    let relations: Vec<u64> = closed
+                        .preds
+                        .iter()
+                        .copied()
+                        .filter(|&p| is_key(p))
+                        .collect();
+                    if let (Some(preds), Some(classes)) = (
+                        terms(&mut closed.preds.iter().copied().filter(|&p| !is_key(p))),
+                        terms(&mut closed.classes.iter().copied()),
+                    ) {
+                        proofs::put(
+                            key,
+                            &table,
+                            proofs::Proof {
+                                preds,
+                                classes,
+                                relations,
+                            },
+                        );
                     }
                 }
                 _admission = Some(complete);
@@ -2078,21 +2098,55 @@ impl Session {
         let mut facts: Vec<[u64; 3]> = Vec::new();
         let mut keys: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut seen: FxHashSet<u64> = FxHashSet::default();
+        // The local terms of a fact, a tail's after its columns, so that the session that
+        // reads the table interns every column before the tail that holds it.
+        let terms = &self.terms;
+        let note = |x: u64, keys: &mut Vec<(u64, Vec<u8>)>, seen: &mut FxHashSet<u64>| -> bool {
+            if Id(x).tag() != Tag::Local || !seen.insert(x) {
+                return true;
+            }
+            match terms.local(x) {
+                Some(LocalTerm::Key(k)) => keys.push((x, k)),
+                _ => return false,
+            }
+            true
+        };
         for (i, t) in g.facts_from(from).enumerate() {
             let t = &t;
-            if self.hidden.contains(&t[1]) || !self.terms.valid(t) || !live(g, from + i) {
+            if self.hidden.contains(&t[1]) || !live(g, from + i) {
                 continue;
             }
             let schema = || schema_fp.matches_triple(&[Id(t[0]), Id(t[1]), Id(t[2])]);
+            // The rows of the relations only the schema gives (item 839) belong to the
+            // schema, which their rules' specialization reads, and the other relations'
+            // rows to no table.
+            let relation = crate::ir::lower::is_key(t[1]);
+            if relation && !schema() || !relation && !self.terms.valid(t) {
+                continue;
+            }
             if from + i < lower_end && !schema() {
                 continue;
             }
             for &x in t {
-                if Id(x).tag() == Tag::Local && seen.insert(x) {
-                    match self.terms.local(x) {
-                        Some(LocalTerm::Key(k)) => keys.push((x, k.clone())),
-                        _ => return,
+                if relation && x == t[1] || x == crate::ir::lower::NIL {
+                    continue;
+                }
+                if let Some(entry) = self.terms.tail_entry(x) {
+                    if seen.contains(&x) {
+                        continue;
                     }
+                    let Some((_, cols)) = crate::terms::split_tail_key(&entry) else {
+                        return;
+                    };
+                    for c in cols {
+                        if !note(c, &mut keys, &mut seen) {
+                            return;
+                        }
+                    }
+                    seen.insert(x);
+                    keys.push((x, entry));
+                } else if !note(x, &mut keys, &mut seen) {
+                    return;
                 }
             }
             facts.push(*t);
@@ -2112,13 +2166,15 @@ impl Session {
     /// that holds a term the anchor's commit did not know is not kept: the key names that
     /// commit's view, whose sessions could not read the term's id (spec F17 §6.2).
     fn publish(&self, key: tables::Key, table: Arc<Table>) {
-        if let Some(known) = self.publish_limit
-            && table.facts().any(|t| {
-                t.iter()
-                    .any(|&x| Id(x).tag() == Tag::Delta && Id(x).payload() >= known)
-            })
-        {
-            return;
+        if let Some(known) = self.publish_limit {
+            let late = |x: u64| Id(x).tag() == Tag::Delta && Id(x).payload() >= known;
+            // a relation tail's columns are terms of the table too (item 839)
+            let late_tail = table.keys.iter().any(|(_, k)| {
+                crate::terms::split_tail_key(k).is_some_and(|(_, cols)| cols.into_iter().any(late))
+            });
+            if late_tail || table.facts().any(|t| t.iter().any(|&x| late(x))) {
+                return;
+            }
         }
         tables::put(key, table);
     }
@@ -2127,10 +2183,22 @@ impl Session {
     fn remap(&self, t: &Table) -> Result<Vec<[u64; 3]>> {
         let mut map: FxHashMap<u64, u64> = FxHashMap::default();
         for (old, key) in &t.keys {
-            let new = self
-                .terms
-                .try_id_for_key_controlled(key, session_check(&self.stop))
-                .map_err(|e| session_compile_error(e, "a cached table"))?;
+            // a relation tail's columns precede it in the keys
+            let new = match crate::terms::split_tail_key(key) {
+                Some((rel, cols)) => {
+                    let cols: Vec<u64> = cols
+                        .into_iter()
+                        .map(|c| map.get(&c).copied().unwrap_or(c))
+                        .collect();
+                    self.terms
+                        .try_tail(rel, &cols)
+                        .map_err(|e| memory_error(e, "a cached table"))?
+                }
+                None => self
+                    .terms
+                    .try_id_for_key_controlled(key, session_check(&self.stop))
+                    .map_err(|e| session_compile_error(e, "a cached table"))?,
+            };
             map.insert(*old, new);
         }
         Ok(t.facts()
@@ -2480,6 +2548,10 @@ impl Session {
 /// full materialization; explicit list-producing programs retain their stages.
 /// `canonicalValue` is no generator: a canonical literal is its own canonical
 /// form, so it adds at most one term for each literal of the closure.
+///
+/// The tail builtins of relations (the built-in OWL rule set's chains and keys,
+/// item 517) intern handles of tails over the facts' terms, a finite set, and
+/// make no RDF term.
 fn finite_positive(rules: &[CRule], terms: &Terms) -> bool {
     use crate::builtins::BuiltinKind::*;
     rules.iter().all(|rule| {
@@ -2511,6 +2583,8 @@ fn finite_positive(rules: &[CRule], terms: &Terms) -> bool {
                     | ListContains
                     | ListForAll
                     | CanonicalValue
+                    | RelTail
+                    | RelTuple
             )
         })
     })
@@ -3328,6 +3402,10 @@ mod proofs {
     pub(super) struct Proof {
         pub preds: Vec<Term>,
         pub classes: Vec<Term>,
+        /// the keys of the schema relations (item 839) the proof closed, which have no
+        /// term: a key names the same relation in every session of the rules' digest,
+        /// which the proof's key holds
+        pub relations: Vec<u64>,
     }
 
     type Key = (String, u64);
@@ -3386,6 +3464,7 @@ mod proof_cache_tests {
         Proof {
             preds: Vec::new(),
             classes: Vec::new(),
+            relations: Vec::new(),
         }
     }
 

@@ -291,6 +291,65 @@ fn a_changed_list_derives_again() {
     assert_eq!(r.cached, 0);
 }
 
+/// A chain whose list is written with IRIs, so a commit can edit its cells.
+const CHAIN: &str = "ex:c owl:propertyChainAxiom ex:l1 .
+    ex:l1 rdf:first ex:p1 ; rdf:rest ex:l2 . ex:l2 rdf:first ex:p2 ; rdf:rest rdf:nil .
+    ex:a ex:p1 ex:b . ex:b ex:p2 ex:d . ex:d ex:p3 ex:e . ex:u ex:knows ex:v .";
+
+/// With a property chain in the schema, a commit of facts no chain names keeps the
+/// tables: the chain's rules, specialized to the cells of its list, read only its
+/// properties.
+#[test]
+fn an_unrelated_commit_keeps_the_tables_of_a_chain() {
+    let r = case(
+        &Profile::OwlRl,
+        CHAIN,
+        "INSERT DATA { ex:y ex:knows ex:w }",
+        &format!("{CHAIN} ex:y ex:knows ex:w ."),
+        "SELECT ?x ?y { ?x ex:c ?y }",
+    );
+    assert!(
+        r.tables > 0 && r.cached == r.tables,
+        "{} {}",
+        r.tables,
+        r.cached
+    );
+}
+
+/// A commit that lengthens a chain's list changes the cells its rules were specialized
+/// to, so it derives again and the answer follows the longer chain.
+#[test]
+fn a_changed_chain_list_derives_again() {
+    let after = CHAIN.replace(
+        "ex:l2 rdf:first ex:p2 ; rdf:rest rdf:nil .",
+        "ex:l2 rdf:first ex:p2 ; rdf:rest ex:l3 . ex:l3 rdf:first ex:p3 ; rdf:rest rdf:nil .",
+    );
+    let r = case(
+        &Profile::OwlRl,
+        CHAIN,
+        "DELETE DATA { ex:l2 rdf:rest rdf:nil } ;
+         INSERT DATA { ex:l2 rdf:rest ex:l3 . ex:l3 rdf:first ex:p3 ; rdf:rest rdf:nil }",
+        &after,
+        "SELECT ?x ?y { ?x ex:c ?y }",
+    );
+    assert_eq!(r.cached, 0);
+}
+
+/// A key that a commit adds derives again, and its `owl:sameAs` merges the instances.
+#[test]
+fn an_added_key_derives_again() {
+    let before = "ex:a a ex:K ; ex:k1 ex:v ; ex:k2 ex:w . ex:b a ex:K ; ex:k1 ex:v ; ex:k2 ex:w .
+        ex:a ex:knows ex:z .";
+    let r = case(
+        &Profile::OwlRl,
+        before,
+        "INSERT DATA { ex:K owl:hasKey ( ex:k1 ex:k2 ) }",
+        &format!("{before} ex:K owl:hasKey ( ex:k1 ex:k2 ) ."),
+        "SELECT ?y { ex:b ex:knows ?y }",
+    );
+    assert_eq!(r.cached, 0);
+}
+
 /// A rule whose every head is a schema relation that the proof closed is left out of the
 /// specialized program, and what its body reads still changes the schema (Codex review
 /// qtr-step2 #1). The terms the change holds are all in the store before it.

@@ -760,13 +760,22 @@ impl Parser {
             necks: Vec::new(),
         };
         let first = out.len();
-        sub.parse_all(out).map_err(|e| {
+        let included = |e: RuleParseError| {
             err(
                 at.line,
                 at.col,
                 format!("in included rule set <{name}>: {e}"),
             )
-        })?;
+        };
+        sub.parse_all(out).map_err(included)?;
+        // the set's own relations (the OWL rule set's chains and keys, item 517) are
+        // resolved against its declarations, which the including text does not see
+        for r in &mut out[first..] {
+            resolve(r, &sub.decls).map_err(included)?;
+        }
+        for &i in &sub.necks {
+            check_clause(&out[i]).map_err(included)?;
+        }
         for r in &mut out[first..] {
             if r.include.is_none() {
                 r.include = Some(name.to_ascii_lowercase());
@@ -1386,13 +1395,52 @@ pub fn uses_program(rules: &[Rule]) -> bool {
     rules.iter().any(|r| clauses(&r.body) || clauses(&r.head))
 }
 
+/// The rules of the built-in OWL rule set that use relations (roadmap item 517), with
+/// no line and no included set, as [`owl_program`] compares them.
+fn owl_relation_rules() -> &'static [Rule] {
+    static RULES: std::sync::OnceLock<Vec<Rule>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        parse_rules(OWL_RL_RULES)
+            .expect("the built-in OWL rules parse")
+            .into_iter()
+            .filter(|r| uses_program(std::slice::from_ref(r)))
+            .map(|mut r| {
+                r.line = 0;
+                r.include = None;
+                r
+            })
+            .collect()
+    })
+}
+
+/// Whether `rules` use the syntax of a rule program only in the rules of the built-in
+/// OWL rule set, whose property chains and keys are relations (roadmap item 517). Such a
+/// text has no `not`, and it runs as Jena rules do: with the closure operators,
+/// `owl:sameAs` compression and the Jena path's order of list reads, where any other
+/// program reads a list again when its cells arrive.
+pub fn owl_program(rules: &[Rule]) -> bool {
+    uses_program(rules)
+        && rules
+            .iter()
+            .filter(|r| uses_program(std::slice::from_ref(r)))
+            .all(|r| {
+                owl_relation_rules().iter().any(|o| {
+                    o.name == r.name
+                        && o.direction == r.direction
+                        && o.body == r.body
+                        && o.head == r.head
+                })
+            })
+}
+
 /// Refuse a rule program, a text that [`uses_program`], that includes the OWL rule sets
 /// under any of their names. Their rules run with the closure operators and read lists in
-/// the order the Jena path derives them, which a program's strata do not keep. A caller
-/// that rewrites a program, such as through [`rules_text`], which drops the included sets,
-/// checks it before the rewrite.
+/// the order the Jena path derives them, which a program's strata do not keep. A text
+/// whose only relations are those of the included OWL rule set ([`owl_program`]) is no
+/// such program. A caller that rewrites a program, such as through [`rules_text`], which
+/// drops the included sets, checks it before the rewrite.
 pub fn check_program_includes(rules: &[Rule]) -> anyhow::Result<()> {
-    if !uses_program(rules) {
+    if !uses_program(rules) || owl_program(rules) {
         return Ok(());
     }
     if let Some(set) = rules

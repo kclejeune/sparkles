@@ -348,6 +348,7 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
             defaults: None,
             base_scans: 0,
             threads: 1,
+            relation_part: None,
             budget: budget.clone(),
         };
         (d, budget)

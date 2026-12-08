@@ -239,6 +239,7 @@ fn compile_with(
         ir::ProgramError::Memory(m) => mode.fail_memory_anyhow(m),
         e => anyhow::anyhow!("{e}"),
     })?;
+    program.ordered = !program.strata.has_negation && crate::parser::owl_program(rules);
     if includes.iter().any(Option::is_some) {
         program
             .set_includes(includes)
