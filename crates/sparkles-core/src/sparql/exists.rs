@@ -293,17 +293,15 @@ pub struct Decor {
     per_row: AtomicU64,
     /// why the EXISTS was last left to per-row evaluation (EXPLAIN)
     reason: Mutex<Option<String>>,
-    /// distinct outer keys of the batches a cursor filtered before the key set was built
+    /// distinct outer keys of the batches filtered before the key set was built
     seen: Mutex<Seen>,
 }
 
-/// The distinct outer keys of a cursor's earlier batches. A cursor filters one batch at
-/// a time, so the choice between the key set and per-row evaluation counts the keys of
-/// every batch so far rather than those of one batch. Otherwise small batches would
-/// never reach the number of keys that pays for the key set.
+/// The distinct outer keys of preceding batches. Small batches can accumulate
+/// enough keys to pay for the key set across multiple evaluations.
 #[derive(Default)]
 struct Seen {
-    keys: FxHashSet<Vec<Id>>,
+    keys: Option<KeySet>,
     charge: Option<RetainedCharge>,
 }
 
@@ -379,6 +377,14 @@ enum KeySet {
 }
 
 impl KeySet {
+    fn empty(width: usize) -> Self {
+        if width == 1 {
+            Self::One(FxHashSet::default())
+        } else {
+            Self::Many(FxHashSet::default())
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             KeySet::One(s) => s.len(),
@@ -874,7 +880,7 @@ fn risky_slots(spec: &ExistsSpec, t: &Table, vars: &[VarId], count: usize) -> Ve
 
 /// Filter `t` by the EXISTS conjunct `e` from its key set, if it has (or gets) one.
 fn probe(ctx: &Ctx, t: &mut Table, e: &Expr, spec: &ExistsSpec, negated: bool) -> Result<bool> {
-    let Some(keep) = answers(ctx, t, e, spec, negated)? else {
+    let Some(keep) = answers(ctx, t, e, spec, negated, false)? else {
         return Ok(false);
     };
     let sorted = t.sorted.clone();
@@ -896,13 +902,22 @@ pub(super) fn column(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<Id>>> 
 /// `NOT EXISTS { P }` that the key set of `P` answers, as [`column`] decides. An
 /// OPTIONAL condition tests its candidate rows this way.
 pub(super) fn mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<bool>>> {
+    mask_batch(ctx, t, e, false)
+}
+
+pub(super) fn mask_batch(
+    ctx: &Ctx,
+    t: &Table,
+    e: &Expr,
+    chunked: bool,
+) -> Result<Option<Vec<bool>>> {
     if !ctx.opt.decorrelate_exists || t.is_empty() || PER_ROW.with(Cell::get) > 0 {
         return Ok(None);
     }
     let Some((spec, negated)) = exists_of(e) else {
         return Ok(None);
     };
-    answers(ctx, t, e, spec, negated)
+    answers(ctx, t, e, spec, negated, chunked)
 }
 
 /// Whether each row of `t` satisfies the EXISTS conjunct `e`, from its key set, if it
@@ -914,10 +929,12 @@ fn answers(
     e: &Expr,
     spec: &ExistsSpec,
     negated: bool,
+    chunked: bool,
 ) -> Result<Option<Vec<bool>>> {
     // The probe's charge covers `found` and the answers, and it stays held while the
     // rows the key set cannot answer are evaluated.
-    let Some((found, held, complete)) = probe_rows(ctx, t, spec, t.len() as u64, true)? else {
+    let Some((found, held, complete)) = probe_rows(ctx, t, spec, t.len() as u64, true, chunked)?
+    else {
         return Ok(None);
     };
     if complete {
@@ -975,8 +992,9 @@ fn probe_rows<'a>(
     spec: &ExistsSpec,
     extra: u64,
     count_unknown: bool,
+    chunked: bool,
 ) -> Result<Option<(Vec<u8>, Charge<'a>, bool)>> {
-    let Some(build) = prepare(ctx, spec, t)? else {
+    let Some(build) = prepare(ctx, spec, t, chunked)? else {
         return Ok(None);
     };
     let decor = &spec.decor;
@@ -1130,6 +1148,15 @@ pub(super) fn nested<'a>(
     t: &'a Table,
     exprs: &[&Expr],
 ) -> Result<Option<Nested<'a>>> {
+    nested_batch(ctx, t, exprs, false)
+}
+
+pub(super) fn nested_batch<'a>(
+    ctx: &'a Ctx,
+    t: &'a Table,
+    exprs: &[&Expr],
+    chunked: bool,
+) -> Result<Option<Nested<'a>>> {
     if !ctx.opt.decorrelate_exists
         || ctx.calls_extensions
         || t.is_empty()
@@ -1149,7 +1176,7 @@ pub(super) fn nested<'a>(
         if specs.iter().any(|(s, _)| *s == ptr) {
             continue;
         }
-        if let Some((found, charge, _)) = probe_rows(ctx, t, spec, 0, false)? {
+        if let Some((found, charge, _)) = probe_rows(ctx, t, spec, 0, false, chunked)? {
             specs.push((ptr, found));
             held.push(charge);
         }
@@ -1208,7 +1235,7 @@ impl Decor {
 }
 
 /// The key set of `spec`, built now if the outer table `t` makes it worthwhile.
-fn prepare(ctx: &Ctx, spec: &ExistsSpec, t: &Table) -> Result<Option<Arc<Build>>> {
+fn prepare(ctx: &Ctx, spec: &ExistsSpec, t: &Table, chunked: bool) -> Result<Option<Arc<Build>>> {
     let decor = &spec.decor;
     let mut st = decor.state.lock();
     match &*st {
@@ -1259,13 +1286,16 @@ fn prepare(ctx: &Ctx, spec: &ExistsSpec, t: &Table) -> Result<Option<Arc<Build>>
     } else {
         ((cost / ROW_EVAL_COST).ceil() as usize).max(1)
     };
-    // A cursor keeps the keys of its earlier batches, charged as retained state.
-    let mut local: FxHashSet<Vec<Id>> = FxHashSet::default();
-    let mut cumulative = ctx.streams().then(|| decor.seen.lock());
+    // The cursor and chunked eager conditions retain their earlier batches' keys
+    // on the query budget.
+    let mut local = KeySet::empty(keys.len());
+    let mut cumulative =
+        (ctx.streams() || (chunked && ctx.shared().is_some())).then(|| decor.seen.lock());
     let entry = plan.meta.keys.len() as u64 * 8 + 128;
     if let Some(seen) = cumulative.as_deref_mut() {
-        let room = need.saturating_sub(seen.keys.len()).min(t.len()) as u64;
-        let bytes = (seen.keys.len() as u64 + room) * entry + 1024;
+        let distinct = seen.keys.as_ref().map_or(0, KeySet::len);
+        let room = need.saturating_sub(distinct).min(t.len()) as u64;
+        let bytes = (distinct as u64 + room) * entry + 1024;
         let reserved = match seen.charge.as_mut() {
             Some(charge) => charge.resize(bytes).map(|()| None),
             None => ctx.retained_charge(bytes),
@@ -1278,18 +1308,17 @@ fn prepare(ctx: &Ctx, spec: &ExistsSpec, t: &Table) -> Result<Option<Arc<Build>>
         }
     }
     let seen = match cumulative.as_deref_mut() {
-        Some(seen) => &mut seen.keys,
+        Some(seen) => seen.keys.get_or_insert_with(|| KeySet::empty(keys.len())),
         None => &mut local,
     };
-    for i in 0..t.len() {
-        if i % 1024 == 0 {
-            ctx.check()?;
+    match seen {
+        KeySet::One(seen) => {
+            observe_keys(ctx, seen, need, t, &risky, |i| keys[0].get(t, i))?;
         }
-        if seen.len() >= need {
-            break;
-        }
-        if risky.iter().all(|s| s.get(t, i).is_undef()) {
-            seen.insert(keys.iter().map(|s| s.get(t, i)).collect());
+        KeySet::Many(seen) => {
+            observe_keys(ctx, seen, need, t, &risky, |i| {
+                keys.iter().map(|s| s.get(t, i)).collect()
+            })?;
         }
     }
     let distinct = seen.len();
@@ -1399,6 +1428,30 @@ fn prepare(ctx: &Ctx, spec: &ExistsSpec, t: &Table) -> Result<Option<Arc<Build>>
             Ok(None)
         }
     }
+}
+
+/// Count distinct outer keys up to the number that pays for the key set. The
+/// single-key form inserts IDs directly into the set.
+fn observe_keys<K: std::hash::Hash + Eq>(
+    ctx: &Ctx,
+    seen: &mut FxHashSet<K>,
+    need: usize,
+    t: &Table,
+    risky: &[Slot],
+    key: impl Fn(usize) -> K,
+) -> Result<()> {
+    for i in 0..t.len() {
+        if i.is_multiple_of(1024) {
+            ctx.check()?;
+        }
+        if seen.len() >= need {
+            break;
+        }
+        if risky.iter().all(|s| s.get(t, i).is_undef()) {
+            seen.insert(key(i));
+        }
+    }
+    Ok(())
 }
 
 /// Evaluate the pattern and collect its distinct keys.
@@ -2143,6 +2196,46 @@ pub(super) fn explain(
 #[cfg(test)]
 mod borrowed_input_tests {
     use super::*;
+    use crate::sparql::plan::Kind;
+
+    #[test]
+    fn eager_condition_accumulates_charged_distinct_keys_across_chunks() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot()).into_shared();
+        let key = ctx.var("key");
+        let mut first = Table::new(vec![key]);
+        first.push_row(&[Id::from_i64(1).unwrap()]);
+        let mut second = Table::new(vec![key]);
+        second.push_row(&[Id::from_i64(2).unwrap()]);
+        let mut input = first.clone();
+        input.push_row(&[second.cols[0][0]]);
+        let mut node = Node::leaf(Kind::Values(input), vec![key], 2.0, String::new());
+        node.cost = 2.0 * ROW_EVAL_COST;
+        let spec = ExistsSpec::new(
+            GraphPattern::Bgp {
+                patterns: Vec::new(),
+            },
+            ActiveGraph::Default,
+            vec![key],
+            Vec::new(),
+        );
+        *spec.decor.state.lock() = State::Planned(Box::new(Plan {
+            meta: Arc::new(AdmitMeta {
+                keys: vec![key],
+                risky: Vec::new(),
+            }),
+            node: Arc::new(node),
+            _charge: None,
+        }));
+        assert!(prepare(&ctx, &spec, &first, true).unwrap().is_none());
+        assert!(ctx.live_bytes() > 0);
+        assert!(prepare(&ctx, &spec, &first, true).unwrap().is_none());
+        let built = prepare(&ctx, &spec, &second, true).unwrap().unwrap();
+        assert_eq!(built.full.len(), 2);
+        assert!(spec.decor.seen.lock().keys.is_none());
+        drop((spec, built));
+        assert_eq!(ctx.live_bytes(), 0);
+    }
 
     #[test]
     fn deep_exists_structural_admission_releases_consumed_sets_and_borrows_bgps() {
@@ -2230,7 +2323,7 @@ mod borrowed_input_tests {
             _charge: None,
         }));
         let largest = crate::test_alloc::record_largest(|| {
-            assert!(prepare(&ctx, &spec, &rows).unwrap().is_none());
+            assert!(prepare(&ctx, &spec, &rows, false).unwrap().is_none());
         });
         let slot_bytes = risky.len() * std::mem::size_of::<Slot>();
         assert!(slot_bytes > ctx.mem_limit as usize);
@@ -2247,7 +2340,11 @@ mod borrowed_input_tests {
             _charge: None,
         }));
         let largest = crate::test_alloc::record_largest(|| {
-            assert!(probe_rows(&ctx, &rows, &spec, 0, false).unwrap().is_none());
+            assert!(
+                probe_rows(&ctx, &rows, &spec, 0, false, false)
+                    .unwrap()
+                    .is_none()
+            );
         });
         assert!(largest < slot_bytes, "probing allocated {largest} bytes");
         assert_eq!(ctx.live_bytes(), 0);

@@ -430,9 +430,9 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   join.
 * **Pair conditions in streamed merge OPTIONAL** (`merge_pair_conditions`). A conditioned
   streamed merge OPTIONAL whose merge key is the only shared variable evaluates the
-  condition on staged pairs before copying output rows, matching eager merge behavior. With
-  the switch off, all pairs and left extensions are copied into the output batch and then
-  compacted.
+  condition on chunks of pairs before copying output rows, using the same condition kernel
+  as the eager merge. With the switch off, all pairs and left extensions are copied into
+  the output batch and then compacted.
 
   The fallback copy-and-compact path is retained for cross-batch right runs, oversized left
   runs, spooled runs, tight memory budgets that cannot fit deciding scratch, and any query

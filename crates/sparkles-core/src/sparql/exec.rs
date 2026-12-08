@@ -5784,35 +5784,54 @@ pub(super) fn hash_condition(
             &mut chunk_lp,
             &mut chunk_rp,
         )? as u64;
-        let added = chunk_lp.len();
-        if added > 0 {
-            let new_len = lp.len().saturating_add(added);
-            ctx.check_output(new_len, w)?;
-            if new_len > lp.capacity() {
-                let old_cap = lp.capacity();
-                let doubled = new_len.max(old_cap.saturating_mul(2));
-                // Peak during Vec reallocation holds old + new buffers for both lp and rp.
-                let doubled_peak = (old_cap.saturating_add(doubled) as u64).saturating_mul(8);
-                let target_cap = if pairs_lease.resize(ctx.mem_limit, doubled_peak).is_ok() {
-                    doubled
-                } else {
-                    let exact_peak = (old_cap.saturating_add(new_len) as u64).saturating_mul(8);
-                    pairs_lease.resize(ctx.mem_limit, exact_peak)?;
-                    new_len
-                };
-                let extra = target_cap - lp.len();
-                lp.try_reserve_exact(extra)
-                    .map_err(|_| ctx.memory_exceeded((target_cap as u64).saturating_mul(8)))?;
-                rp.try_reserve_exact(extra)
-                    .map_err(|_| ctx.memory_exceeded((target_cap as u64).saturating_mul(8)))?;
-            }
-            lp.extend_from_slice(&chunk_lp);
-            rp.extend_from_slice(&chunk_rp);
-            let live_bytes = (lp.capacity().saturating_add(rp.capacity()) as u64).saturating_mul(4);
-            pairs_lease.resize(ctx.mem_limit, live_bytes)?;
-        }
+        append_join_pairs(
+            ctx,
+            w,
+            (&mut lp, &mut rp),
+            (&chunk_lp, &chunk_rp),
+            &mut pairs_lease,
+        )?;
     }
     Ok((lp, rp, candidates, pairs_lease))
+}
+
+/// Append a decided chunk, charging the retained pairs and the old and new backing
+/// during growth.
+fn append_join_pairs(
+    ctx: &Ctx,
+    width: usize,
+    (lp, rp): (&mut Vec<u32>, &mut Vec<u32>),
+    (chunk_lp, chunk_rp): (&[u32], &[u32]),
+    pairs_lease: &mut super::query_memory::QueryMemoryLease,
+) -> Result<()> {
+    let added = chunk_lp.len();
+    if added > 0 {
+        let new_len = lp.len().saturating_add(added);
+        ctx.check_output(new_len, width)?;
+        if new_len > lp.capacity() {
+            let old_cap = lp.capacity();
+            let doubled = new_len.max(old_cap.saturating_mul(2));
+            // Peak during Vec reallocation holds old + new buffers for both lp and rp.
+            let doubled_peak = (old_cap.saturating_add(doubled) as u64).saturating_mul(8);
+            let target_cap = if pairs_lease.resize(ctx.mem_limit, doubled_peak).is_ok() {
+                doubled
+            } else {
+                let exact_peak = (old_cap.saturating_add(new_len) as u64).saturating_mul(8);
+                pairs_lease.resize(ctx.mem_limit, exact_peak)?;
+                new_len
+            };
+            let extra = target_cap - lp.len();
+            lp.try_reserve_exact(extra)
+                .map_err(|_| ctx.memory_exceeded((target_cap as u64).saturating_mul(8)))?;
+            rp.try_reserve_exact(extra)
+                .map_err(|_| ctx.memory_exceeded((target_cap as u64).saturating_mul(8)))?;
+        }
+        lp.extend_from_slice(chunk_lp);
+        rp.extend_from_slice(chunk_rp);
+        let live_bytes = (lp.capacity().saturating_add(rp.capacity()) as u64).saturating_mul(4);
+        pairs_lease.resize(ctx.mem_limit, live_bytes)?;
+    }
+    Ok(())
 }
 
 /// Which probe rows of `join`, a semi, anti or MINUS join, pass, found in parallel
@@ -6096,9 +6115,7 @@ pub(super) fn join_count(ctx: &Ctx, l: &Table, r: &Table, merge: bool) -> Result
         let rsorted = r.sorted.first().is_some_and(|v| r.col_of(*v) == Some(rk));
         if lsorted && rsorted && !has_undef(l, lk) && !has_undef(r, rk) {
             let (a, b) = (&l.cols[lk], &r.cols[rk]);
-            let _bounds = ctx.charge(a.len() as u64 * 4 + 64)?;
-            let first = merge::bounds(ctx, a, b)?;
-            return merge::count(ctx, a, b, &first, false);
+            return Ok(merge::count(ctx, a, b, false)?.0);
         }
     }
     Ok(join_pairs(ctx, l, r, &lay, merge, &mut None)?.0.len() as u64)
@@ -7082,46 +7099,101 @@ fn merge_left_join(
 ) -> Result<Table> {
     let (a, b) = (&l.cols[lc], &r.cols[rc]);
     let w = lay.vars.len() + 1;
-    // each left row with the right rows of its key, or with none
-    let (mut li, mut rj) = merge_expand(ctx, a, b, true, w, |_, _| true)?;
-    if let Some(e) = expr {
-        // the FILTER is tested on the matched rows; a left row none of whose matches
-        // pass is kept alone
-        let (matched_l, matched_r): (Vec<u32>, Vec<u32>) = li
-            .iter()
-            .zip(&rj)
-            .filter(|(_, j)| **j != NO_ROW)
-            .map(|(&i, &j)| (i, j))
-            .unzip();
-        let joined = materialize(l, r, lay, &matched_l, &matched_r);
-        let mut keep = condition_mask(ctx, &joined, e)?.into_iter();
-        drop(joined);
-        let (mut li2, mut rj2) = (Vec::with_capacity(li.len()), Vec::with_capacity(li.len()));
-        let mut k = 0;
-        while k < li.len() {
-            let i = li[k];
-            let mut e = k;
-            let mut any = false;
-            while e < li.len() && li[e] == i {
-                if rj[e] != NO_ROW && keep.next().unwrap_or(false) {
-                    li2.push(i);
-                    rj2.push(rj[e]);
-                    any = true;
-                }
-                e += 1;
-            }
-            if !any {
-                li2.push(i);
-                rj2.push(NO_ROW);
-            }
-            k = e;
-        }
-        (li, rj) = (li2, rj2);
-    }
-    ctx.check_output(li.len(), w)?;
-    let mut t = materialize(l, r, lay, &li, &rj);
+    let mut t = if let Some(condition) = expr {
+        conditional_merge_left_join(ctx, l, r, lay, (a, b), condition)?
+    } else {
+        let (li, rj) = merge_expand(ctx, a, b, true, w, |_, _| true)?;
+        ctx.check_output(li.len(), w)?;
+        materialize(l, r, lay, &li, &rj)
+    };
     t.sorted = l.sorted.clone();
     Ok(t)
+}
+
+/// Keep only one chunk of candidates alongside the decided output pairs. A right run
+/// that exceeds the chunk continues at the next right row with its verdict carried.
+fn conditional_merge_left_join(
+    ctx: &Ctx,
+    l: &Table,
+    r: &Table,
+    lay: &JoinLayout,
+    (a, b): (&[Id], &[Id]),
+    condition: &Expr,
+) -> Result<Table> {
+    if a.len() >= NO_ROW as usize || b.len() >= NO_ROW as usize {
+        return Err(Error::invalid(
+            "a conditional merge join input has too many rows",
+        ));
+    }
+    let bounds_charge = ctx.charge(a.len() as u64 * 4 + 64)?;
+    let first = merge::bounds(ctx, a, b)?;
+    let width = lay.vars.len();
+    let columns = hash::columns(&lay.vars, &l.vars, &r.vars);
+    let fixed = merge::decide_fixed(ctx, width);
+    let per_pair = merge::decide_row(width);
+    let (mut li, mut rj) = (Vec::new(), Vec::new());
+    let mut pairs_lease = ctx.memory_lease(0)?;
+    let mut from = 0;
+    let mut run = 0..0;
+    let mut passed = false;
+    while from < a.len() {
+        ctx.check()?;
+        let room = ctx.memory_room().saturating_sub(fixed) / per_pair / 4;
+        let cap = room.clamp(1, merge::CONDITION_CHUNK as u64) as usize;
+        let cap = cap.min((a.len() - from).saturating_mul(b.len().max(1)));
+        let bytes = fixed + cap as u64 * per_pair;
+        let _scratch = ctx.charge(bytes)?;
+        let (mut cl, mut cr) = (Vec::new(), Vec::new());
+        cl.try_reserve_exact(cap)
+            .map_err(|_| ctx.memory_exceeded(bytes))?;
+        cr.try_reserve_exact(cap)
+            .map_err(|_| ctx.memory_exceeded(bytes))?;
+        let done = if run.is_empty() {
+            merge::expand(
+                ctx,
+                a,
+                b,
+                &first,
+                from,
+                true,
+                cap,
+                |_, _| true,
+                &mut cl,
+                &mut cr,
+            )?
+        } else {
+            0
+        };
+        let open = if done == 0 {
+            if run.is_empty() {
+                let start = first[from] as usize;
+                run = start..run_end(b, start);
+                passed = false;
+            }
+            run.start =
+                merge::expand_run(ctx, from, run.clone(), cap, |_, _| true, &mut cl, &mut cr)?;
+            Some((run.is_empty(), &mut passed))
+        } else {
+            None
+        };
+        merge::decide_pairs(
+            ctx,
+            condition,
+            &lay.vars,
+            &columns,
+            (l, r, 0, 0),
+            &mut cl,
+            &mut cr,
+            open,
+        )?;
+        from += done.max(usize::from(run.is_empty()));
+        append_join_pairs(ctx, width, (&mut li, &mut rj), (&cl, &cr), &mut pairs_lease)?;
+    }
+    drop(first);
+    drop(bounds_charge);
+    ctx.check_output_rows(li.len())?;
+    let _output = ctx.charge(materialize_bytes(li.len(), width))?;
+    Ok(materialize(l, r, lay, &li, &rj))
 }
 
 /// ARQ's `LET (?v := e)` where ?v may be bound (`QueryIterAssign`): `col` holds the
@@ -7799,7 +7871,7 @@ pub(super) fn filter_mask(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Vec<bo
 /// by the ids: decoding the terms of 300,000 candidate rows cost an OPTIONAL four times
 /// its run. A condition `EXISTS { P }` is answered from the key set of P.
 pub(super) fn condition_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Vec<bool>> {
-    if let Some(mask) = super::exists::mask(ctx, t, e)? {
+    if let Some(mask) = super::exists::mask_batch(ctx, t, e, true)? {
         return Ok(mask);
     }
     if let Some(mask) = super::lateral_batch::exists_mask(ctx, t, e)? {
@@ -7808,7 +7880,7 @@ pub(super) fn condition_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Vec<bool>
     if let Some(keep) = super::colfilter::try_filter_mask(ctx, t, std::slice::from_ref(e))? {
         return Ok(keep);
     }
-    evaluate_mask(ctx, t, std::slice::from_ref(e), None)
+    evaluate_mask_batch(ctx, t, std::slice::from_ref(e), None, true)
 }
 
 #[cfg(test)]
@@ -7824,8 +7896,18 @@ fn evaluate_mask(
     exprs: &[Expr],
     dec: Option<&super::expr::DecodedCols>,
 ) -> Result<Vec<bool>> {
+    evaluate_mask_batch(ctx, t, exprs, dec, false)
+}
+
+fn evaluate_mask_batch(
+    ctx: &Ctx,
+    t: &Table,
+    exprs: &[Expr],
+    dec: Option<&super::expr::DecodedCols>,
+    chunked: bool,
+) -> Result<Vec<bool>> {
     let t0 = Instant::now();
-    let nested = super::exists::nested(ctx, t, &exprs.iter().collect::<Vec<_>>())?;
+    let nested = super::exists::nested_batch(ctx, t, &exprs.iter().collect::<Vec<_>>(), chunked)?;
     let exists = nested.as_ref().map(|n| &n.answers);
     let var_map_len = ctx
         .nvars()

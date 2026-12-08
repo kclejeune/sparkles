@@ -1272,11 +1272,17 @@ worker. A unit test holds the conditional OPTIONAL over 20,000 rows, in both for
 memory of the OPTIONAL without the condition plus its mask and merged rows and, in the
 hash form, the kernel's scratch for one chunk of candidates, which together are below
 what decoding the 20,000 terms charges. The `merge_left_join` switch selects the
-merge OPTIONAL without a condition in both modes, and EXPLAIN names the algorithm that
-ran, `[merge on ?k]` or `[hash join]`, in both. An OPTIONAL with a condition over two
-sorted inputs merged only in eager execution, where its condition is tested over all of
-the matched pairs at once, and hashed in the cursor until item 570 gave the cursor its
-own conditional merge. Item 854 follows one conditional merge for both modes. An
+merge OPTIONAL in both modes, and EXPLAIN names the algorithm that ran, either
+`[merge on ?k]` or `[hash join]`. The eager and cursor merge test the condition over
+charged chunks of matched pairs and use the same rule to retain an unmatched left row.
+A run can span chunks, and its extension is emitted once if the condition failed for
+every pair in the run. The cursor stages the pairs of runs crossing a right batch,
+spooled runs and
+observable conditions in its output batch before it evaluates them. A regression test
+checks both modes over a run larger than the eager candidate chunk and verifies eager
+admission under a budget that can hold only a fraction of the candidate pairs. Eager
+conditions accumulate distinct outer keys for EXISTS across chunks as a cursor does.
+A one-column warm-up set stores the IDs directly. An
 eager hash join, OPTIONAL, semi join, anti join or MINUS whose hash table does not fit
 the memory budget of a query that may spill runs again as the cursor's partitioned hash
 join over its two input tables, whose Grace partitioning wraps the same kernel, and its
@@ -1316,6 +1322,12 @@ EXISTS key-set warm-up, with recovery required before the item 453 executor merg
 
 * `knows-exists` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0850` (`104.25` to `113.11 ms`, 95% round CI `1.0840–1.0870`, all 6 rounds slower); recovery in item 854 and item 1197 before item 453 merges.
 * `knows-mixed` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0668` (`545.16` to `581.56 ms`, 95% round CI `1.0627–1.0684`, all 6 rounds slower); recovery in item 854 and item 1197 before item 453 merges.
+
+The cursor hash build can group a certainly bound column without first copying its
+row numbers. Hash gathering reads a certainly bound shared column from the probe
+alone. A merge OPTIONAL count takes one row per left row when the right keys in
+range are unique. If they repeat, the count uses the lower bounds and run lengths
+under one scratch reservation.
 
 Item 1105 shares the cursor's input-order rules and merge-key selection with admission.
 A cursor can merge an OPTIONAL when both input operators keep the same leading key

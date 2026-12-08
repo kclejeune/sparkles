@@ -177,10 +177,14 @@ impl Binary {
             .vars
             .iter()
             .map(|v| {
-                (
-                    probe.vars.iter().position(|x| x == v),
-                    build.vars.iter().position(|x| x == v),
-                )
+                let p = probe.vars.iter().position(|x| x == v);
+                let b = if p.is_some() && probe.certain.contains(v) {
+                    // Gathering a certainly bound probe value never reads the build.
+                    None
+                } else {
+                    build.vars.iter().position(|x| x == v)
+                };
+                (p, b)
             })
             .collect();
         let shared: Vec<_> = probe
@@ -273,7 +277,18 @@ impl Binary {
     pub(super) fn build_index(&mut self, ctx: &Ctx, table: &Table, key: JoinKey) -> Result<()> {
         self.clear_index();
         let index = match &key {
-            JoinKey::Single(p, b) => HashIndex::new(ctx, table, *b, *p)?,
+            JoinKey::Single(p, b) => {
+                let certain = self
+                    .shared
+                    .iter()
+                    .zip(&self.build_certain)
+                    .any(|(&(_, col), &certain)| col == *b && certain);
+                if certain {
+                    HashIndex::from_bound(ctx, &table.cols[*b], *p)?
+                } else {
+                    HashIndex::new(ctx, table, *b, *p)?
+                }
+            }
             JoinKey::Composite { .. } => {
                 let _charge = ctx.charge(table.len as u64 * 8 + 64)?;
                 let mut keys = Vec::with_capacity(table.len);
@@ -486,7 +501,12 @@ impl Binary {
         let mut best: Option<((usize, usize), usize)> = None;
         for &(p, b) in &self.preferred {
             ctx.check()?;
-            let n = unbound(b);
+            let certain = self
+                .shared
+                .iter()
+                .zip(&self.build_certain)
+                .any(|(&(_, col), &certain)| col == b && certain);
+            let n = if certain { 0 } else { unbound(b) };
             if n < table.len && best.is_none_or(|(_, m)| n < m) {
                 best = Some(((p, b), n));
             }
