@@ -10,7 +10,8 @@
 //! `SubClassOf`, `EquivalentClasses` and `DisjointClasses` axioms, classifies, adds the
 //! axiom back and classifies again. A classifier that starts again over the same
 //! axioms gives the time of a full run after each removal, and with `--check` its
-//! taxonomy must equal the kept classifier's after every run. The output is one JSON
+//! taxonomy and its incomplete classes must equal the kept classifier's after every
+//! run. The output is one JSON
 //! line: the cold run, the medians and the extremes of the kept and the full runs, how
 //! many kept runs kept contexts, the contexts they cleared, the median time of the
 //! index with the normalization, of the saturation and of the taxonomy in the kept and
@@ -19,7 +20,10 @@
 //! steps also give `Stats::marking`, the part of the saturation from the end of the
 //! first saturation and of Tier D's tests to the end of the stage: the marking of real
 //! contexts with the facts, the key merges, the witnesses and the worlds, and the counts
-//! and diagnostics that close the stage. With `--abox`
+//! and diagnostics that close the stage, and `Stats::coverage`, the pass that decides
+//! which classes keep their complete answer when the run leaves axioms out. The line
+//! also gives the time of the first kept run on its own, and for each edit the shape of the
+//! removed axiom with the coverage pass of its removal and of its return. With `--abox`
 //! the edited axiom is chosen among the assertions about individuals instead. On Linux
 //! the line also gives the resident bytes of the process before the first edit's run
 //! and their peak during it, which no full run beside it has touched, and the peak
@@ -49,6 +53,24 @@ fn resident() -> (u64, u64) {
             .map_or(0, |kb| kb * 1024)
     };
     (field("VmRSS:"), field("VmHWM:"))
+}
+
+/// The variant of a class expression, such as `ObjectSomeValuesFrom`.
+fn variant(e: &impl std::fmt::Debug) -> String {
+    let d = format!("{e:?}");
+    d.split(['(', ' ', '{']).next().unwrap_or("").to_string()
+}
+
+/// The shape of an edited axiom: its kind and the variants of its class expressions.
+fn shape(a: &AxiomKind) -> String {
+    match a {
+        AxiomKind::SubClassOf(l, r) => format!("SubClassOf({},{})", variant(l), variant(r)),
+        AxiomKind::EquivalentClasses(xs) => format!(
+            "EquivalentClasses({})",
+            xs.iter().map(variant).collect::<Vec<_>>().join(",")
+        ),
+        other => variant(other),
+    }
 }
 
 /// Sets the peak of the resident bytes to what the process holds now.
@@ -150,19 +172,24 @@ fn main() {
     let (mut incremental, mut cleared, mut runs) = (0usize, Vec::new(), 0usize);
     let (mut memory, mut peak) = (cold.stats.memory, cold.stats.peak_memory);
     // the steps of the kept runs and of the full runs: the index with the
-    // normalization, the saturation, the taxonomy and the part of the saturation after
-    // its first pass
+    // normalization, the saturation, the taxonomy, the part of the saturation after
+    // its first pass and the coverage pass of a run that leaves axioms out
     let (mut kept_steps, mut full_steps, mut restart_steps) = (
-        [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-        [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-        [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
     );
-    let steps = |into: &mut [Vec<f64>; 4], s: &sparkles_owl::classify::Stats| {
+    let steps = |into: &mut [Vec<f64>; 5], s: &sparkles_owl::classify::Stats| {
         into[0].push(ms(s.index));
         into[1].push(ms(s.saturation));
         into[2].push(ms(s.taxonomy));
         into[3].push(ms(s.marking));
+        into[4].push(ms(s.coverage));
     };
+    // the time of the first kept run, which no earlier edit prepared
+    let mut first_edit_ms: Option<f64> = None;
+    // the shape of each removed axiom with the coverage pass of its removal and return
+    let mut edit_shapes: Vec<String> = Vec::new();
     let contexts = cold.stats.contexts;
     for _ in 0..edits {
         if candidates.is_empty() {
@@ -177,6 +204,8 @@ fn main() {
         let t = Instant::now();
         let out = kept.classify(&limits).expect("the run after a removal");
         removals.push(ms(t.elapsed()));
+        first_edit_ms.get_or_insert(ms(t.elapsed()));
+        let removal_coverage = ms(out.stats.coverage);
         first_rss.get_or_insert((before, resident().1));
         runs += 1;
         incremental += usize::from(out.stats.incremental);
@@ -204,6 +233,10 @@ fn main() {
                 out.taxonomy == want.taxonomy,
                 "the taxonomies differ after a removal"
             );
+            assert!(
+                out.complete == want.complete && out.incomplete == want.incomplete,
+                "the incomplete classes differ after a removal"
+            );
             assert!(kept.excluded() == fresh.excluded());
         }
         drop(fresh);
@@ -212,6 +245,11 @@ fn main() {
         let t = Instant::now();
         let out = kept.classify(&limits).expect("the run after a return");
         returns.push(ms(t.elapsed()));
+        edit_shapes.push(format!(
+            "[\"{}\",{removal_coverage:.3},{:.3}]",
+            shape(&axiom.kind),
+            ms(out.stats.coverage)
+        ));
         runs += 1;
         incremental += usize::from(out.stats.incremental);
         if out.stats.incremental {
@@ -227,6 +265,10 @@ fn main() {
                 out.taxonomy == cold.taxonomy,
                 "the taxonomies differ after a return"
             );
+            assert!(
+                out.complete == cold.complete && out.incomplete == cold.incomplete,
+                "the incomplete classes differ after a return"
+            );
         }
         held[at] = axiom;
     }
@@ -234,21 +276,30 @@ fn main() {
     let (am, alo, ahi) = spread(returns);
     let (fm, flo, fhi) = spread(full);
     let (cm, clo, chi) = spread(cleared);
-    let [ki, ks, kt, km] = kept_steps.map(|v| spread(v).0);
-    let [fi, fs, ft, fmk] = full_steps.map(|v| spread(v).0);
-    let [xi, xs, xt, xm] = restart_steps.map(|v| spread(v).0);
+    let [ki, ks, kt, km, kc] = kept_steps.map(|v| spread(v).0);
+    let [fi, fs, ft, fmk, fc] = full_steps.map(|v| spread(v).0);
+    let [xi, xs, xt, xm, xc] = restart_steps.map(|v| spread(v).0);
     let c = &cold.stats;
-    let (ci, cs, ct, cmk) = (ms(c.index), ms(c.saturation), ms(c.taxonomy), ms(c.marking));
+    let (ci, cs, ct, cmk, cc) = (
+        ms(c.index),
+        ms(c.saturation),
+        ms(c.taxonomy),
+        ms(c.marking),
+        ms(c.coverage),
+    );
+    let first = first_edit_ms.unwrap_or(0.0);
+    let shapes = edit_shapes.join(",");
     println!(
         "{{\"file\":\"{}\",\"threads\":{threads},\"eager\":{eager},\"tier\":\"{:?}\",\
          \"axioms\":{},\"classes\":{},\"contexts\":{contexts},\"cold_ms\":{cold_ms:.2},\
          \"runs\":{runs},\"incremental\":{incremental},\
          \"removal_ms\":[{rm:.3},{rlo:.3},{rhi:.3}],\"return_ms\":[{am:.3},{alo:.3},{ahi:.3}],\
          \"full_ms\":[{fm:.2},{flo:.2},{fhi:.2}],\"cleared\":[{cm},{clo},{chi}],\
-         \"kept_steps_ms\":[{ki:.3},{ks:.3},{kt:.3},{km:.3}],\
-         \"full_steps_ms\":[{fi:.3},{fs:.3},{ft:.3},{fmk:.3}],\"abox\":{abox},\
-         \"restart_steps_ms\":[{xi:.3},{xs:.3},{xt:.3},{xm:.3}],\
-         \"cold_steps_ms\":[{ci:.3},{cs:.3},{ct:.3},{cmk:.3}],\
+         \"first_edit_ms\":{first:.3},\"edit_coverage_ms\":[{shapes}],\
+         \"kept_steps_ms\":[{ki:.3},{ks:.3},{kt:.3},{km:.3},{kc:.3}],\
+         \"full_steps_ms\":[{fi:.3},{fs:.3},{ft:.3},{fmk:.3},{fc:.3}],\"abox\":{abox},\
+         \"restart_steps_ms\":[{xi:.3},{xs:.3},{xt:.3},{xm:.3},{xc:.3}],\
+         \"cold_steps_ms\":[{ci:.3},{cs:.3},{ct:.3},{cmk:.3},{cc:.3}],\
          \"cold_memory\":{},\"cold_peak\":{},\"kept_memory\":{memory},\"kept_peak\":{peak},\
          \"cold_rss_peak\":{cold_hwm},\"first_edit_rss\":[{},{}],\"checked\":{check}}}",
         std::path::Path::new(&input)

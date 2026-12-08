@@ -982,6 +982,24 @@ and edits that named individuals, keys
 or data still built the whole index at that revision. Item 1365 tracks the remaining
 fallbacks and measured costs after the delivered assertion reuse.
 
+Both passes now depend on each axiom alone, so a kept run carries their answers forward
+(item 1365). A run that completes and keeps its contexts records whether its axioms held
+none outside OWL 2 EL and whether none may give the datatype checker a component. The
+next run that keeps those contexts, takes no rewriting, and has an edit that adds no such
+axiom leaves out that pass over every axiom. Removed axioms cannot add either kind. A run
+takes both records when it starts and sets them again only when it completes and keeps
+its contexts, so a run after a failed one checks every axiom again. A list that leaves
+out class assertions that another stands for may take in one that the edit does not
+name, so such a list neither records nor uses them.
+EL-only runs never look for checker components. Without `el_only`, the rooted planner's
+scan already decides the profile before the run, so only the checker pass is left out.
+Test builds assert that a skipped pass would have found nothing.
+`kept_runs_inside_el_leave_out_the_profile_check` and
+`kept_runs_without_checker_data_leave_out_the_checker_check` check which runs leave a
+pass out and compare each run with a fresh classification. These passes took 1.6 and 0.9
+ms of a 7.7 ms kept index stage on the synthetic ontology, and their effect has not been
+timed again.
+
 A kept run over a base with individuals, keys or data tracks its contexts by comparing the
 last index with the new one. When its edit holds only class axioms that the normalized
 axioms patch, and its index has no top role and no rules that the patch does not cover,
@@ -10994,12 +11012,115 @@ fresh removal median, with options for `--abox`, `--counting` and `--eager`. It 
 excluded axioms after removals against fresh classification and taxonomies after returns
 against the initial cold result.
 
-A kept run still normalizes every axiom and builds its index and its taxonomy again, so
-an edit saves the saturation of the kept contexts and not those steps, which item 955
-follows. The memory tradeoff is the last index beside the new one during the
-comparison, the copies of the axioms outside OWL 2 EL, the retained `ElDeps` records
-for Horn-with-individuals runs, and the expressions, tests and
-clauses that nothing reaches until the run starts again.
+A kept OWL 2 EL run whose edit the normalized axioms cover patches them and its index in
+place (items 1254 and 1365). It patches the taxonomy of the last run for the classes whose
+subsumers changed and their former direct children, and it keeps and patches the coverage
+of a run that leaves axioms out (item 955). Kept Horn and disjunctive runs still normalize
+every axiom and build their index and taxonomy again, so their edits save the saturation
+of the kept contexts and not those steps. The memory tradeoff is the last index beside the
+new one during the comparison, the copies of the axioms outside OWL 2 EL, the retained
+`ElDeps` records for Horn-with-individuals runs, the retained taxonomy and coverage
+tables, and the expressions, tests and clauses that nothing reaches until the run starts
+again.
+
+The coverage of a run that leaves axioms out decides which classes keep their complete
+answer from the bottom-locality modules of the classes, and the cold pass stops after
+1,024 steps for each axiom of the input, past which every class it has not proved clean
+is incomplete. The retained coverage gives the answer of the cold pass only while it
+holds a bound on the cold pass's work that the pass stays under in every order of its
+lists, since the order of the held axioms is the order of a hash table. A clean class
+pops the same entities in every order, so its extension's trigger edges bound it, and
+each entity it finds clean holds the same share for its own class, which a later pass
+extends once the class that covered it is no longer clean. A dirty class stops at the
+first left-out axiom, or the first class that the pass found dirty at an earlier turn,
+that its extension meets, which depends on the order. When the class's own trigger list
+holds an axiom outside the base module that is not local for the base and the class
+alone and is left out or names such a dirty class, the cold extension stops inside the
+scan of that list, and the list's length is the share. The retained pass counts each
+axiom of that list and each entity that it reads there as a step, which asks the
+caller's stop. It reads the alternatives that make an axiom non-local before the
+signature, so the operands of a wide conjunction on the left each stop at the first
+operand that neither the base nor the class holds. A class among many operands of
+`DisjointClasses` or `EquivalentClasses` still reads the alternatives before its own,
+as its extension reads the axiom's signature. Any other dirty class extends
+past the left-out axioms and earlier dirty classes without taking them, so that it pops
+every entity the cold extension can pop before it stops, and those trigger edges are the
+share. A dirty class whose turn comes later stops nothing, since the cold pass has not
+marked it at the turn of the class it extends. The class order follows the taxonomy, so
+an edit can move a dirty class later or take it out of the order, as removing the
+declaration of a class that is also a property does. A patch therefore extends again
+each dirty class that a dirty class before it in the last order no longer precedes. On
+the 48 EL-only Gene Ontology edits of the measurement below, no patch extended a class
+again for this reason. Before, each dirty class was charged every
+trigger edge of the index, which passed the budget on the Gene Ontology after about 1,250
+of its 18,605 dirty classes, so its coverage was never kept and each edit ran the cold
+pass after a retained build that failed. An edit takes the shares of the entities it
+resets out of the bound before it extends their classes again, so the class shares of
+the bound follow the ontology instead of growing with each edit. The part of the bound
+for the base passes grows with each added axiom, and a removal takes nothing out of it,
+so a long run of additions and removals can pass the budget and fall back to the cold
+pass. An edit that cannot keep the clean classes,
+as the next paragraph describes, extends every class again in class order on the retained
+index once its affected entities pass a quarter of the entities.
+
+Bottom-locality modules only grow with the ontology, so an edit that moves in one
+direction keeps every clean class (item 955). An edit that only removes axioms and
+toggles no exclusion leaves each clean class clean, and the share of a clean entity still
+bounds its cold extension, whose entities and trigger lists only shrink. An edit that only
+adds axioms none of whose triggers is in the base or clean, and that toggles no exclusion,
+leaves every clean extension as it was. A clean extension holds only base and clean
+entities, so each added axiom stays local for it, and the trigger lists it pops do not
+grow. Such an edit leaves each dirty class dirty but may lengthen its cold extension, so
+the dirty classes are extended again. In both cases the patch walks the whole affected
+closure, keeps the status and share of every affected clean entity, and resets and
+extends only the affected dirty classes, most of which the seed list decides. The quarter
+cap applies only to the other edits, which are mixed edits, edits that toggle an
+exclusion, and additions with a base or clean trigger. Those cannot keep the clean classes
+by this argument, because a conjunction on the left side of an added axiom can join two
+clean extensions into one that reaches a left-out axiom.
+`retained_coverage_narrowed_patches_match_cold_passes` checks the bound and the
+incomplete classes against cold passes over shuffled lists after hundreds of patches of
+random ontologies, of which more than 150 keep the clean classes, and
+`coverage_is_kept_past_the_bound_of_every_trigger_edge` counts the steps of its chain that
+keep them.
+
+A development measurement repeated the 48 EL-only GO edits on a shared host with one
+thread, so its times are approximate. Of the 48 kept runs, 37 kept the clean classes and
+11 did not, and only 6 of those 11 reached more than a quarter of the entities and
+extended every class again, at 1.1 to 1.6 s each, against 26 of 48 before. The other
+coverage passes took 4 to 16 ms for 22 runs, 103 to 140 ms for 17 runs and 207 to 837 ms
+for 3. The narrowed passes walk the whole affected closure and extend thousands of dirty
+classes again. The medians of the kept runs were 142 ms after a removal and 133 ms after
+a return, against 1,832 ms for a fresh run. A second run of the same edits with
+`incremental_classify --check` matched a fresh classifier's taxonomy, completeness and
+incomplete classes after every kept run. The six that still extend every class are
+additions whose triggers are clean, among them `EquivalentClasses` definitions with a
+clean genus.
+
+In a development measurement on the Gene Ontology with one thread and EL-only
+classification, the seed list decides 17,027 of the 18,605 dirty classes, the bound is
+59.3 million of a budget of 138.2 million steps, and the retained build takes 41.7
+million steps where the cold pass takes 39.1 million. That count of the retained build
+predates the steps for the axioms and entities that the seed list's scan reads. Before the narrowing below, of 48
+kept runs after single class-axiom removals and returns, 22 extended a few classes, with a coverage pass of 9 to
+39 ms and the whole run near 30 ms. The other 26 reached more than a quarter of the
+entities through the dense told and `part_of` structure, including plain `SubClassOf`
+edits between named classes, and extended every class again at about the cost of the
+cold pass. The retained coverage costs memory. The estimate of a classifier that covers
+each run as it ends, the library's default, rose from 122 MB to 209 MB after the cold
+run, since the cold run now keeps the coverage that it built and dropped before, together
+with 8 bytes for each entity for its share and 4 for its turn, while the cold run's peak
+stayed near 208 MB. The server's dataset slots cover a classification after the run and
+keep no retained coverage, so their estimates did not change.
+`retained_coverage_bound_covers_every_cold_order` checks the bound against cold passes
+over shuffled axiom lists and changed class orders after each build and patch of random
+ontologies. `coverage_shares_follow_a_dirty_class_that_moves_later` and
+`coverage_shares_follow_a_dirty_class_that_leaves_the_class_order` move a dirty class
+later in the class order and remove its declaration.
+`coverage_is_kept_past_the_bound_of_every_trigger_edge` checks the kept answer after each
+edit of a chain whose dirty classes passed the old bound against a fresh classification
+whose coverage is the cold pass, and checks the bound against cold passes over shuffled
+held axioms in the class order of each run.
 
 Approximate development measurements on Boat worker `bx_z8s55a5v` (`crates` tree
 `325f4dfd`, with 120 matching removals and 120 matching returns) are
@@ -11075,6 +11196,24 @@ the full runs take 80 to 95 ms. Item 954 follows the cost of the comparison. In 
 run of `ore_ont_6485` kept nothing and took the time of a full run; item 753's
 unrooted counting maintenance now keeps contexts across edits that leave the
 counting tables unchanged.
+
+The comparison asks the run's deadline and cancellation after a share of the lists that
+it reads, rather than after a number of expressions, so that a few long lists do not
+stretch the time between two asks (item 954). It compares a list longer than 4,096
+entries in parts of that length with an ask between two parts. It sorts the numbers of an
+expression's disjointness sets before it compares them, and that sort of one list runs
+between two asks, which matters only for a class in a great many disjointness axioms.
+The invalidation asks after each subsumer and link that it reads. A later development measurement on a shared host split the index
+stage of a kept Horn run of the Gene Ontology on one thread. The normalization and the
+build of the index, which a full run also does, take about 80% of the stage. The steps
+between the build and the invalidation, which compare the role tables and the indexes and
+measure the new index, take 17 to 24 ms. The invalidation reads 954,000 subsumers in
+77,754 contexts in 13 to 16 ms before its closure, and its last pass, which drops the
+links of the cleared contexts from the others, takes 8 to 32 ms. No single-axiom edit
+cleared more than 11,022 contexts. A run that starts again after the comparison builds
+its index a second time, about 130 ms there, to save at most the last pass, so the run
+keeps going. A lookup of the changed expressions in each context's subsumers would not
+help, since reading each context is the cost.
 
 The retained state after the 20 edits is within 3% of the state after the first run,
 151 against 147 MB for the Gene Ontology and 653 against 636 MB for ChEBI lite. The

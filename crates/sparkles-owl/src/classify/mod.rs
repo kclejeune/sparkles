@@ -2476,6 +2476,22 @@ pub struct Saturation {
     /// what the last run whose saturation ended was, which decides whether the next
     /// run may keep its contexts (roadmap item 753)
     kept: Option<Kept>,
+    /// whether the axioms of the run that left [`Saturation::kept`] held none outside
+    /// OWL 2 EL, so that a run that keeps its contexts and whose edit adds none leaves
+    /// out the profile check of every axiom (roadmap item 1365)
+    kept_inside_el: bool,
+    /// whether no axiom of the run that left [`Saturation::kept`] may give the datatype
+    /// checker a component, so that a run that keeps its contexts and whose edit adds no
+    /// such axiom leaves out that check of every axiom (roadmap item 1365)
+    kept_dt_free: bool,
+    /// whether this run may leave out that check, which [`Saturation::run_once_with`]
+    /// decides from [`Saturation::kept_dt_free`] and the edit
+    dt_free_hint: bool,
+    /// what this run's checks found, `Some(true)` when each build checked and found no
+    /// axiom that may give the checker a component, `Some(false)` when one found such an
+    /// axiom or a build left the check out for a data attempt, and `None` before the
+    /// first build
+    dt_free_run: Option<bool>,
     /// whether the current run keeps contexts of an earlier run, so that a stop on its
     /// memory budget starts again in full before a lower tier takes over
     reused: bool,
@@ -4725,6 +4741,17 @@ fn scan_for_planner(
     }
 }
 
+/// Whether the profile check of [`scan_outside_el_admitted`] puts `k` outside OWL 2 EL,
+/// without polling, for debug assertions.
+fn outside_el_one(k: &AxiomKind) -> bool {
+    logical(k)
+        && !index::top_inclusion(k)
+        && matches!(
+            profiles::el_first_polled(k, usize::MAX, &mut 0, &mut || Ok::<(), ()>(())),
+            Ok(Some(_))
+        )
+}
+
 /// Allocation-free, cooperatively polled check for whether any logical axiom in `axioms`
 /// is outside OWL 2 EL.
 fn any_outside_el_polled(axioms: &[&AxiomKind], limits: &Limits) -> Result<bool, Error> {
@@ -5764,6 +5791,10 @@ impl Saturation {
             partial: None,
             last_paid: 0,
             kept: None,
+            kept_inside_el: false,
+            kept_dt_free: false,
+            dt_free_hint: false,
+            dt_free_run: None,
             reused: false,
             dl_run: None,
             last_roots: Vec::new(),
@@ -11413,9 +11444,26 @@ impl Saturation {
         // A data attempt puts every component on the checker (roadmap item 768).
         let data_attempt = self.dl_data == DataMode::Attempt;
         if !limits.el_only {
-            let may = data_attempt
-                || match dtcheck::comp::Comps::may_trigger(axioms, &|| poll(limits).is_err()) {
-                    Ok(v) => v,
+            // a run that keeps the contexts of a run whose axioms gave the checker
+            // nothing, and whose edit adds nothing that may, leaves out the check of every
+            // axiom (roadmap item 1365)
+            let free = if std::mem::take(&mut self.dt_free_hint) {
+                debug_assert!(
+                    !dtcheck::comp::Comps::may_trigger(axioms, &|| false).unwrap_or(true),
+                    "a kept run whose axioms and edit give the checker nothing gives it nothing"
+                );
+                #[cfg(test)]
+                retained_norm::DT_SCANS_SKIPPED.with(|c| c.set(c.get() + 1));
+                Some(true)
+            } else if data_attempt {
+                // a data attempt puts every component on the checker whatever the check
+                // finds, so it runs none and leaves the run's record unknown
+                None
+            } else {
+                #[cfg(test)]
+                retained_norm::DT_SCANS.with(|c| c.set(c.get() + 1));
+                match dtcheck::comp::Comps::may_trigger(axioms, &|| poll(limits).is_err()) {
+                    Ok(v) => Some(!v),
                     Err(dtcheck::comp::CompFail::Stopped) => {
                         poll(limits)?;
                         return Err(Error::Cancelled);
@@ -11423,7 +11471,11 @@ impl Saturation {
                     Err(dtcheck::comp::CompFail::Memory) => {
                         unreachable!("may_trigger allocates nothing")
                     }
-                };
+                }
+            };
+            // a build that did not check makes the whole run's record unknown
+            self.dt_free_run = Some(free == Some(true) && self.dt_free_run.unwrap_or(true));
+            let may = data_attempt || free != Some(true);
             if may {
                 let budget = self
                     .interner
@@ -13672,6 +13724,53 @@ impl Saturation {
         };
         // what the last run left, when this run may keep its contexts
         let kept = self.kept.take().filter(|k| !again && k.key == key);
+        // A run that keeps the contexts of a run over axioms inside OWL 2 EL, and whose
+        // edit adds none outside it, has none outside it either (roadmap item 1365). Only
+        // the run that completes sets the mark again. A list that leaves out class
+        // assertions that another stands for may take in one that the edit does not
+        // name, so such a list checks every axiom.
+        // The check of the edit's added axioms polls the run's deadline and cancellation,
+        // and a stop here leaves the state for a run that starts again.
+        let unfiltered = self.source_len.is_none();
+        let kept_inside_el = std::mem::take(&mut self.kept_inside_el)
+            && unfiltered
+            && pre_outside == PreOutside::Unknown
+            && kept.is_some()
+            && reduction.is_none();
+        if kept_inside_el
+            && let Some(c) = changes
+            && !any_outside_el_polled(c.added, limits)?
+        {
+            debug_assert!(
+                !axioms.iter().any(|&k| outside_el_one(k)),
+                "a kept run over axioms inside OWL 2 EL with an edit inside it stays inside it"
+            );
+            #[cfg(test)]
+            retained_norm::PROFILE_SCANS_SKIPPED.with(|c| c.set(c.get() + 1));
+            pre_outside = PreOutside::None;
+        }
+        // The same holds for the axioms that may give the datatype checker a component,
+        // whose check also depends on each axiom alone.
+        let kept_dt_free = std::mem::take(&mut self.kept_dt_free)
+            && unfiltered
+            && kept.is_some()
+            && reduction.is_none();
+        self.dt_free_hint = match changes {
+            Some(c) if kept_dt_free => {
+                match dtcheck::comp::Comps::may_trigger(c.added, &|| poll(limits).is_err()) {
+                    Ok(may) => !may,
+                    Err(dtcheck::comp::CompFail::Stopped) => {
+                        poll(limits)?;
+                        return Err(Error::Cancelled);
+                    }
+                    Err(dtcheck::comp::CompFail::Memory) => {
+                        unreachable!("may_trigger allocates nothing")
+                    }
+                }
+            }
+            _ => false,
+        };
+        self.dt_free_run = None;
         // The run decides its tier over the interner, which keeps the expressions of
         // removed axioms, those that the premises below intern for added axioms
         // outside OWL 2 EL, and what an earlier normalization outside OWL 2 EL
@@ -13986,6 +14085,7 @@ impl Saturation {
             }
         };
         self.accepted_peak = self.accepted_peak.max(outside_peak);
+        let inside_el = outside.is_empty() && reduction.is_none() && unfiltered;
         let pass_limits = Limits {
             charge: Self::charge_drawing_on(limits, admitted),
             ..limits.clone()
@@ -19346,6 +19446,11 @@ impl Saturation {
         // partial answer's is not, and the next run starts again.
         self.dirty = open.is_some();
         self.clear_query_cache();
+        self.kept_inside_el = kept_now.is_some() && inside_el;
+        self.kept_dt_free = kept_now.is_some()
+            && reduction.is_none()
+            && unfiltered
+            && self.dt_free_run == Some(true);
         self.kept = kept_now;
         let ix_nominals = ix.nominals.clone();
         self.index = Some(ix);

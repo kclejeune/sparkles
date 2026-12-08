@@ -23,6 +23,16 @@ use rustc_hash::{FxHashMap, FxHashSet};
 thread_local! {
     /// The kept runs on this thread that patched the retained state.
     pub(super) static PATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The kept runs on this thread that left out the profile check of every axiom
+    /// (roadmap item 1365).
+    pub(super) static PROFILE_SCANS_SKIPPED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The kept runs on this thread that left out the datatype checker's check of every
+    /// axiom (roadmap item 1365).
+    pub(super) static DT_SCANS_SKIPPED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The builds on this thread that ran the datatype checker's check of every axiom.
+    pub(super) static DT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Bytes that tests add to the retention estimate, so that a budget refuses it.
     pub(super) static EXTRA_ESTIMATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Set by tests whose memory calibration does not take the kept state into account,
