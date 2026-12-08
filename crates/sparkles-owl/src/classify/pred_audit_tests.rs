@@ -413,6 +413,8 @@ fn without_the_replay_the_check_finds_the_inferences_left_out() {
 /// A generated ontology of item 1220's attacks whose restrictions into the successors of
 /// `D` and `E` have edges to hypothetical successors before they become units, so that
 /// the replay of item 1232 leaves out clauses on every route that has the root.
+/// The fresh role gives each successor a non-marker unit probe(x, u). Its empty
+/// body has no premise that a later unit edge can supply.
 const EDGED: &str = "Declaration(Class(:A))
 Declaration(Class(:A2))
 Declaration(Class(:Ans))
@@ -445,7 +447,8 @@ SubClassOf(ObjectSomeValuesFrom(:s :B) :F)
 SubClassOf(:D ObjectSomeValuesFrom(:z ObjectOneOf(:u)))
 SubClassOf(ObjectSomeValuesFrom(:z ObjectSomeValuesFrom(:e ObjectUnionOf(:A :A2))) :W)
 SubClassOf(ObjectSomeValuesFrom(:s :B2) :F2)
-SubClassOf(:D ObjectSomeValuesFrom(:s ObjectOneOf(:v)))";
+SubClassOf(:D ObjectSomeValuesFrom(:s ObjectOneOf(:v)))
+SubClassOf(owl:Thing ObjectHasValue(:probe :u))";
 
 /// Item 1232's replay of a new unit over the successor of its earlier edge leaves out the
 /// clauses none of whose needs holds of the unit's successor term. On [`EDGED`], on one
@@ -480,9 +483,11 @@ fn the_edged_replay_leaves_out_only_what_the_edge_gave() {
                 assert_eq!(r.found, 0, "{at}: Pred gives again {:?}", r.first);
             }
             assert!(seen.complete, "{at}: the run did not answer in full");
-            let all = dl_rules::with_late_unit_mode_override(2, || {
-                dl_rules::with_late_edged_mode_override(0, || {
-                    audited(EDGED, counting, true, 1, eager)
+            let all = dl_rules::with_negative_exist_inert(false, || {
+                dl_rules::with_late_unit_mode_override(2, || {
+                    dl_rules::with_late_edged_mode_override(0, || {
+                        audited(EDGED, counting, true, 1, eager)
+                    })
                 })
             });
             assert_eq!(

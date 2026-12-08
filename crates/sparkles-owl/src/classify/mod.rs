@@ -29648,15 +29648,13 @@ Ontology(
                 );
                 let w_off = off.stats.dl_work + off.stats.dl_rooted_spent;
                 let w_on = on.stats.dl_work + on.stats.dl_rooted_spent;
-                if !shared {
-                    assert!(
-                        w_on * 2 <= w_off,
-                        "{name} (shared=false): expected >=50% work drop, got {w_on} vs {w_off}"
-                    );
+                if shared {
+                    assert!(w_on < w_off, "{name} (shared=true): {w_on} vs {w_off}");
                 } else {
+                    // Ground-head pruning also saves work in the control arm.
                     assert!(
-                        w_on < w_off,
-                        "{name} (shared=true): expected strict work drop, got {w_on} vs {w_off}"
+                        w_on * 10 <= w_off * 7,
+                        "{name} (shared=false): expected >=30% work drop, got {w_on} vs {w_off}"
                     );
                 }
             }

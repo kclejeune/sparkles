@@ -3069,7 +3069,7 @@ fn a_root_unit_live_at_the_skip_stays_live_or_ends_the_root() {
 
 /// The repair in the run without counting after a rooted run with counting passes its bound:
 /// that run answers rooted and finds `K ⊑ Ans`. The bound lies between the work of the two
-/// runs with the repair, 303 without counting and 453 to 464 with it.
+/// runs, measured for the same expansion strategy, thread count and repair setting.
 #[test]
 fn the_marker_repair_delivers_in_the_run_without_counting_after_the_bound() {
     let ax = axioms(&format!(
@@ -3077,19 +3077,44 @@ fn the_marker_repair_delivers_in_the_run_without_counting_after_the_bound() {
     ));
     for (threads, expansion) in CONFIGS {
         let at = format!("{threads} threads {expansion:?}");
-        let mut k = Classifier::of(&ax);
-        let out = k
-            .classify(&Limits {
+        let bounded = |repair| {
+            let limits = Limits {
                 threads,
                 expansion,
                 counting: true,
                 rooted: true,
                 rooted_decline: false,
-                rooted_marker_repair: true,
-                dl_work: Some(380),
+                rooted_marker_repair: repair,
                 ..Limits::default()
-            })
-            .unwrap();
+            };
+            let work = |counting| {
+                let out = Classifier::of(&ax)
+                    .classify(&Limits {
+                        counting,
+                        ..limits.clone()
+                    })
+                    .unwrap();
+                assert!(
+                    out.complete_for_taken
+                        && !out.stats.dl_rooted_over
+                        && !out.stats.dl_counting_over
+                );
+                out.stats.dl_work
+            };
+            let plain = work(false);
+            let counted = work(true);
+            assert!(
+                plain < counted,
+                "{at}, repair={repair}: {plain} vs {counted}"
+            );
+            Classifier::of(&ax)
+                .classify(&Limits {
+                    dl_work: Some(plain.midpoint(counted)),
+                    ..limits
+                })
+                .unwrap()
+        };
+        let out = bounded(true);
         assert!(
             out.stats.dl_counting_over,
             "{at}: the run with counting finished"
@@ -3106,21 +3131,8 @@ fn the_marker_repair_delivers_in_the_run_without_counting_after_the_bound() {
             out.taxonomy.is_subclass(&c("K"), &c("Ans")),
             "{at}: K ⊑ Ans missed"
         );
-        // the control: without the repair, the same path under the bound of 180, between
-        // 145 and 216, misses K ⊑ Ans
-        let mut k = Classifier::of(&ax);
-        let out = k
-            .classify(&Limits {
-                threads,
-                expansion,
-                counting: true,
-                rooted: true,
-                rooted_decline: false,
-                rooted_marker_repair: false,
-                dl_work: Some(180),
-                ..Limits::default()
-            })
-            .unwrap();
+        // The same fallback without the repair misses the entailment.
+        let out = bounded(false);
         assert!(
             out.stats.dl_counting_over && !out.stats.dl_rooted_over,
             "{at}: control"
