@@ -7,7 +7,7 @@
 > collection and recovery controls. Phase 3 integrates registered maintenance jobs,
 > bindings and the UI.
 >
-> **User docs:** [AI and agents guide](../ai/README.md#durable-jobs) and the
+> **User docs:** [AI and agents guide](../ai/graphrag-and-ingestion.md#durable-jobs) and the
 > [HTTP API reference](../API.md#durable-jobs).
 >
 > The [Outcome](#outcome) section records implementation when it ships.

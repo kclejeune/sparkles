@@ -9,7 +9,7 @@
 > [extension](#linter-extensions-item-48-part-b) adds N-Triples, N-Quads, JSON-LD and
 > SHACLC, the SPARQL in SHACL literals, an MCP tool and linting in the shapes editor.
 >
-> **User docs:** [API: Linting](../API.md#linting) · [Usage](../USAGE.md#linting) · [Editor integration](../editors.md) · [Features](../querying/README.md#formatter-and-editor-support)
+> **User docs:** [API: Linting](../API.md#linting) · [Usage](../USAGE.md#linting) · [Editor integration](../editors.md) · [Features](../querying/formats-and-tooling.md#formatter-and-editor-support)
 >
 > This is the design; the [Outcome](#outcome) section at the end records how it landed.
 

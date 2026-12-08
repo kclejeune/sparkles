@@ -9,7 +9,7 @@ large inputs, in a browser against a release server. They give the time from ope
 to its first usable row, the requests and bytes of the open, the frame times of scrolling a
 tree through 10,000 rows, the browser's JavaScript heap, and the time, frames and memory of
 Explore as the explored graph grows to 1,000, 5,000 and 20,000 nodes. The pages and their
-limits are described in the [visualization guide](../../visualization/README.md#explore).
+limits are described in the [visualization guide](../../visualization/explore-and-query.md#explore).
 
 Read the [results](RESULTS.md), a
 [manual report](../README.md#evidence-and-generated-reports) of the retained run record,

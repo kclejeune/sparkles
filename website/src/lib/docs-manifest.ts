@@ -77,15 +77,50 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     label: "Guides",
     icon: "ph:book-open-text",
     pages: [
-      page("querying/index", "Querying", "querying/README.md"),
-      page("storage/index", "Storage and History", "storage/README.md"),
       page("search/index", "Search and Graph Analysis", "search/README.md"),
-      page("reasoning/index", "Reasoning and Validation", "reasoning/README.md"),
       page("server/index", "Server and Security", "server/README.md"),
-      page("ai/index", "AI and Agents", "ai/README.md"),
-      page("visualization/index", "Visualization and Editing", "visualization/README.md"),
       page("integrations/index", "Libraries and Integrations", "integrations/README.md"),
       page("operations/index", "Deployment and Operations", "operations/README.md"),
+    ],
+    groups: [
+      {
+        label: "Querying",
+        pages: [
+          page("querying/index", "SPARQL and Execution", "querying/README.md"),
+          page("querying/incremental-views", "Incremental Views", "querying/incremental-views.md"),
+          page("querying/formats-and-tooling", "Formats and Tooling", "querying/formats-and-tooling.md"),
+        ],
+      },
+      {
+        label: "Storage and History",
+        pages: [
+          page("storage/index", "Storage and Durability", "storage/README.md"),
+          page("storage/versioning", "Versioning and Branches", "storage/versioning.md"),
+        ],
+      },
+      {
+        label: "Reasoning and Validation",
+        pages: [
+          page("reasoning/index", "Reasoning and Rules", "reasoning/README.md"),
+          page("reasoning/owl-classification", "OWL 2 Classification", "reasoning/owl-classification.md"),
+          page("reasoning/validation", "SHACL and ShEx", "reasoning/validation.md"),
+        ],
+      },
+      {
+        label: "AI and Agents",
+        pages: [
+          page("ai/index", "MCP, Ask and Memory", "ai/README.md"),
+          page("ai/graphrag-and-ingestion", "GraphRAG and Ingestion", "ai/graphrag-and-ingestion.md"),
+        ],
+      },
+      {
+        label: "Visualization and Workbench",
+        pages: [
+          page("visualization/index", "Web UI Overview", "visualization/README.md"),
+          page("visualization/ontology-workbench", "Ontology Workbench", "visualization/ontology-workbench.md"),
+          page("visualization/explore-and-query", "Explore, Query and Maps", "visualization/explore-and-query.md"),
+        ],
+      },
     ],
   },
   {

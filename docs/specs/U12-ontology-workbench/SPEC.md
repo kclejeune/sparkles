@@ -270,7 +270,7 @@ triples. The full graph remains the basis of every patch. A larger graph is refu
 rather than opened as an editable partial definition. The extra session memory grows
 with the retained draft states and graph size.
 
-The [visualization guide](../../visualization/README.md#visual-shacl-shape-editor) describes
+The [visualization guide](../../visualization/ontology-workbench.md#visual-shacl-shape-editor) describes
 the controls and bounds. Text transfer explicitly replaces the saved Turtle draft and
 does not install a guard or commit a shape graph. General classifier-backed entailments
 and justifications remain separate work under F24.

@@ -48,7 +48,7 @@ All embedded bindings run the same Rust storage and query engine in process. Thr
 | OWL 2 ontology handles | Python (`Dataset.ontology`), Node.js (`dataset.ontology`), and JVM (`DatasetGraphSparkles.ontology()`) expose summaries, axioms, profile checks, edits, and commit diffs in `/$/ontology` JSON ([API.md](../API.md#ontology)). |
 | Evidence settings and typed writes | Python, Node.js, and JVM expose `.evidence` handles for settings, holds, resolution, proposals, reviews, withdrawals, claim states, identity resolution, and dependent lookups ([C25](../specs/C25-evidence-and-assessments.md#evidence-operations-in-the-bindings)). |
 
-Python wraps axioms in frozen hashable `Axiom` objects, Node.js streams paged axioms pinned to the first page's commit, and JVM `SparklesOnt.model` bridges into a Jena `OntModel` committing atomically inside the thread's Sparkles write transaction. Native and JVM bindings also expose kept-classification selectors ([OWL 2 ontologies](../reasoning/README.md#owl-2-ontologies)).
+Python wraps axioms in frozen hashable `Axiom` objects, Node.js streams paged axioms pinned to the first page's commit, and JVM `SparklesOnt.model` bridges into a Jena `OntModel` committing atomically inside the thread's Sparkles write transaction. Native and JVM bindings also expose kept-classification selectors ([OWL 2 ontologies](../reasoning/owl-classification.md#owl-2-ontologies)).
 
 Embedded evidence callers default to `urn:x-sparkles:principal:local`, operate on one dataset without cross-dataset catalog resolution, support optional `at` historical reads when configuration history is active, and raise typed exceptions carrying stable refusal codes (such as `profile-managed-graph`) while enforcing open-transaction guards.
 

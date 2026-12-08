@@ -14,7 +14,7 @@
 > literal checks, item 580 added OWL 2 EL classification, and items 539 and 559 extend
 > the delivered phases.
 >
-> **User docs:** [OWL 2 ontologies](../reasoning/README.md#owl-2-ontologies) and
+> **User docs:** [OWL 2 ontologies](../reasoning/owl-classification.md#owl-2-ontologies) and
 > [API: Ontology](../API.md#ontology).
 >
 > The design below is the one written before implementation. The [Outcome](#outcome)

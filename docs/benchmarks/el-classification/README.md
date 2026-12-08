@@ -11,7 +11,7 @@ suites measure distinct native DL fragments, bounded attempts and reference
 agreement. HermiT and Konclude have their own syntax, consistency and completeness
 contracts. The [run catalog](RUNS.json) indexes retained evidence, and the
 [classification spec](../../specs/F24-owl-classification/SPEC.md#outcome) and
-[reasoning guide](../../reasoning/README.md#owl-2-classification) document supported rules.
+[reasoning guide](../../reasoning/owl-classification.md#owl-2-classification) document supported rules.
 
 ## Incremental edits and restart
 

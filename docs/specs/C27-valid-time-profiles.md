@@ -8,7 +8,7 @@
 > 2's projection helper and event-time UI, and Phase 3's expiry integration, remain
 > planned. No temporal index is added.
 >
-> **User docs:** [Valid-time profile](../ai/README.md#valid-time-profile).
+> **User docs:** [Valid-time profile](../ai/graphrag-and-ingestion.md#valid-time-profile).
 >
 > The [Outcome](#outcome) records the delivered scope and unmet acceptance.
 
