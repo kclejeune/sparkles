@@ -16,7 +16,7 @@ use super::link::{LINK_FILE, LinkFile, OVERLAY_FILE, Overlay, Segment};
 use super::partial::{self, PartialMode};
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize};
 use std::time::{Duration, Instant};
 
 /// The file in a dataset directory that holds the dataset's own compaction settings.
@@ -425,8 +425,8 @@ pub(crate) struct Track {
     oldest_change_ms: AtomicI64,
     /// when the last commit was made (`NONE`: not known)
     last_commit_ms: AtomicI64,
-    /// a bulk commit is rebuilding the generation
-    pub rebuilding: AtomicBool,
+    /// how many bulk commits are rebuilding the generation (see [`Rebuilding`])
+    pub rebuilding: AtomicUsize,
     /// a compaction is running
     pub running: AtomicBool,
     /// the generation number a background compaction builds (0: none)
@@ -443,7 +443,7 @@ impl Track {
             base_seq: AtomicU64::new(base_seq),
             oldest_change_ms: AtomicI64::new(oldest.unwrap_or(NONE)),
             last_commit_ms: AtomicI64::new(last.unwrap_or(NONE)),
-            rebuilding: AtomicBool::new(false),
+            rebuilding: AtomicUsize::new(0),
             running: AtomicBool::new(false),
             reserved: AtomicU32::new(0),
             settings: Mutex::new(CompactionSettings::default()),
@@ -549,12 +549,21 @@ impl RebuildStats {
     }
 }
 
-/// Clears `Track::rebuilding` when a bulk rebuild ends, however it ends.
-pub(crate) struct Rebuilding<'a>(pub &'a AtomicBool);
+/// Counts one bulk rebuild in `Track::rebuilding` while it lives. Rebuilds can overlap
+/// (staged loads build outside the writer lock), so the bulk-load blocker stays active
+/// until the last of them ends, however it ends.
+pub(crate) struct Rebuilding<'a>(&'a AtomicUsize);
+
+impl<'a> Rebuilding<'a> {
+    pub(crate) fn start(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Rebuilding(count)
+    }
+}
 
 impl Drop for Rebuilding<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -669,6 +678,7 @@ impl Drop for Run<'_> {
         if !self.published && self.started {
             self.active.store(false, Ordering::Release);
             s.request_writer_cleanup();
+            s.failpoint("compact-unpublished-cleanup");
             if let Some(dir) = &self.dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -679,6 +689,59 @@ impl Drop for Run<'_> {
             s.quota.exclude(s.dataset_id(), None);
         }
         s.compaction.running.store(false, Ordering::Release);
+    }
+}
+
+/// The `commit.json` of a compaction's generation from when it is written until
+/// `CURRENT` switches to the generation, under the writer lock throughout. When the
+/// compaction stops before the switch, the guard unlinks the record and syncs its
+/// directory before releasing the lock. If either step fails, the writer must durably
+/// retire the directory before another generation can publish.
+struct UnswitchedRecord<'a> {
+    writer: &'a mut WriterState,
+    dir: Option<PathBuf>,
+}
+
+impl Drop for UnswitchedRecord<'_> {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
+        let removed = match std::fs::remove_file(dir.join("commit.json")) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::from(e)),
+        }
+        .and_then(|()| sync_dir(&dir));
+        if let Err(e) = removed {
+            tracing::warn!(
+                target: "sparkles::store",
+                "compaction cleanup in {} was not durable: {e}", dir.display()
+            );
+            self.writer.pending_compaction_cleanup = Some(dir);
+        }
+    }
+}
+
+impl WriterState {
+    /// Retire a failed build before its name can be reused or CURRENT can advance.
+    /// Run's off-lock cleanup may already have unlinked the directory. Even then,
+    /// sync its parent before forgetting the failure.
+    pub(super) fn settle_compaction_cleanup(&mut self, root: &Path) -> Result<()> {
+        if let Some(dir) = &self.pending_compaction_cleanup {
+            match std::fs::symlink_metadata(dir) {
+                Ok(_) => {
+                    if let Some(retired) = crate::history::retire_generation(root, dir)? {
+                        // The rename is durable. Open finishes any remaining deletion.
+                        let _ = std::fs::remove_dir_all(retired);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => sync_dir(root)?,
+                Err(e) => return Err(e.into()),
+            }
+            self.pending_compaction_cleanup = None;
+        }
+        Ok(())
     }
 }
 
@@ -993,7 +1056,7 @@ impl Store {
         if self.compaction.running.load(Ordering::Relaxed) {
             return b("running", "a compaction is running".into());
         }
-        if self.compaction.rebuilding.load(Ordering::Relaxed) {
+        if self.compaction.rebuilding.load(Ordering::Acquire) > 0 {
             return b(
                 "bulk-load",
                 "a bulk commit is rebuilding the dataset".into(),
@@ -1202,6 +1265,7 @@ impl Store {
             };
             let (dir, name, tmp) = match &self.root {
                 Some(root) => {
+                    w.settle_compaction_cleanup(root)?;
                     let cur = commit::generation_number(&snap.generation.name);
                     let n = cur.max(self.compaction.reserved.load(Ordering::Relaxed)) + 1;
                     self.compaction.reserved.store(n, Ordering::Relaxed);
@@ -1450,10 +1514,17 @@ impl Store {
         }
         w.next_bnode = w.next_bnode.max(cu.next_bnode);
         let new_no = commit::generation_number(&name);
+        // Declared after the writer lock, so that it drops first: a switch that fails
+        // takes the commit record back while the lock is still held.
+        let mut record = UnswitchedRecord {
+            writer: &mut w,
+            dir: None,
+        };
         if let Some(root) = &self.root {
             // the new generation's files, its log and its base commit are durable before
             // CURRENT names it; a crash before the switch leaves the old one current
             std::fs::remove_file(dir.join(BUILDING_FILE))?;
+            record.dir = Some(dir.clone());
             write_synced(
                 &dir.join("commit.json"),
                 &commit::gen_commit_bytes_for(
@@ -1467,7 +1538,7 @@ impl Store {
             sync_dir(&dir)?;
             sync_dir(root)?;
             self.failpoint("compact-before-current");
-            if let Some(why) = superseded(&w) {
+            if let Some(why) = superseded(record.writer) {
                 return Ok(abandoned(why));
             }
             if let Some((main, source)) = &relink {
@@ -1488,24 +1559,27 @@ impl Store {
         } else {
             None
         };
-        if let Some(why) = superseded(&w) {
+        if let Some(why) = superseded(record.writer) {
             return Ok(abandoned(why));
         }
         if let Some(root) = &self.root {
-            if let Err(f) = self.switch_generation(&mut w, root, &name) {
+            if let Err(f) = self.switch_generation(record.writer, root, &name) {
                 if f.maybe_switched {
-                    w.tap = None;
+                    // CURRENT may name it: its record stays
+                    record.dir = None;
+                    record.writer.tap = None;
                     run.published = true;
                 }
                 return Err(f.error);
             }
+            record.dir = None;
             run.published = true;
             if relink.is_some() {
                 self.failpoint("relink-current");
             }
             let index = std::mem::replace(&mut cu.index, wal::WalIndex::new(base.seq));
             self.adopt_generation_log(
-                &mut w,
+                record.writer,
                 &gen_,
                 NextLog {
                     wal: Arc::new(
@@ -1522,6 +1596,7 @@ impl Store {
                 },
             );
         }
+        drop(record);
         w.tap = None;
         run.published = true;
         if let Err(e) = self.add_prefixes_already_fenced(&meta.prefixes, &prefix_eval) {
@@ -1834,6 +1909,76 @@ impl Store {
             }
         }
         self.build_compacted_reference(snap, dir, o, bopts, interrupt)
+    }
+
+    /// Write the generation of `snap`, a base with a delta, to `dir` the way a
+    /// compaction does, without decoding the rows the delta leaves alone through the
+    /// reference builder: a partial rewrite when the delta adds no terms and the store's
+    /// partial-compaction setting accepts its plan, else the streaming full build, which
+    /// remaps the base blocks. Returns how it built, or `None` when neither applies and
+    /// `dir` is gone, so that the caller builds with the reference builder. A staged
+    /// incremental load merges its quads into the head this way (see `staged_load`).
+    pub(super) fn build_merged(
+        &self,
+        snap: &Snapshot,
+        dir: &Path,
+        next_bnode: u64,
+        interrupt: &crate::builder::InterruptFn,
+    ) -> Result<Option<(IndexMeta, &'static str)>> {
+        let bopts = self.build_options(&snap.generation);
+        let mode = self.compaction.settings.lock().partial.unwrap_or_default();
+        let codec = snap.generation.vocab_codec();
+        let patterns_ok = !(bopts.patterns
+            && snap.generation.patterns.file.is_none()
+            && (snap.generation.meta.patterns.is_none()
+                || snap.generation.patterns.missing.as_deref()
+                    == Some(crate::patterns::DISABLED_FOR_BUILD)));
+        if mode != PartialMode::Off
+            && bopts.vocab_codec == Some(codec)
+            && patterns_ok
+            && let Ok(plan) = partial::plan(snap)
+            && (mode != PartialMode::Auto || plan.auto_refusal().is_none())
+        {
+            let meta = partial::write(
+                snap,
+                &plan,
+                dir,
+                next_bnode,
+                self.prefixes(),
+                bopts.patterns,
+                interrupt,
+            )?;
+            interrupt()?;
+            return Ok(Some((meta, "partial")));
+        }
+        let peer_stop = AtomicBool::new(false);
+        match streaming_full::try_build(
+            self,
+            snap,
+            dir,
+            next_bnode,
+            &CompactOptions::default(),
+            &bopts,
+            &peer_stop,
+            interrupt,
+            #[cfg(any(test, feature = "failpoints"))]
+            None,
+        )? {
+            streaming_full::Outcome::Built(meta) => {
+                interrupt()?;
+                Ok(Some((meta, "streaming")))
+            }
+            streaming_full::Outcome::Fallback(reason) => {
+                tracing::debug!(
+                    target: "sparkles::store::compaction",
+                    "staged load merge falling back to the reference builder: {reason}"
+                );
+                if dir.exists() {
+                    std::fs::remove_dir_all(dir)?;
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// Reference full-compaction path through [`Builder`] and [`write_snapshot`].

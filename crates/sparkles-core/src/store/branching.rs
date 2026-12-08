@@ -1142,6 +1142,10 @@ impl BranchSet {
                     std::fs::remove_dir_all(&path)?;
                     continue;
                 }
+                // a staged load's build, which the open reclaimed or left alone
+                if crate::formats::load_stage_directory(&name) {
+                    continue;
+                }
                 if listed.contains(&name) {
                     continue;
                 }

@@ -1003,11 +1003,12 @@ mod tests {
         )
         .unwrap();
         // Check 1 is entry, check 2 is controlled `resolve_in_seq`, checks 3 and 4 are
-        // locking history (before and after try_lock_for), and check 5 is the
-        // post-materialize check before stats updates and caching.
+        // locking history (before and after try_lock_for), checks 5 to 8 lock the flight
+        // table for the lookup and the registration, and check 9 is the post-materialize
+        // check before stats updates and caching.
         let control = CancelOn {
             checks: std::sync::atomic::AtomicUsize::new(0),
-            cancel_at: 5,
+            cancel_at: 9,
         };
         let result = store.snapshot_at_inner(&At::Commit(1), &control, None);
         assert!(

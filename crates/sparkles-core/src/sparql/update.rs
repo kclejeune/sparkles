@@ -414,6 +414,9 @@ fn run_update(
             hook,
         );
     }
+    // The terms of INSERT DATA operations are prepared before the writer lock is taken,
+    // within the request's quad and byte limits.
+    let staged = stage_insert_data(store, parsed, &req)?;
     // only a store that groups commits drains on a refusal, so only it needs a copy
     let after = store.groups_commits().then(|| wopts.clone());
     let mut txn = store.try_write_with(kind, wopts)?;
@@ -421,7 +424,14 @@ fn run_update(
         let last = parsed.operations.len().saturating_sub(1);
         for (i, op) in parsed.operations.iter().enumerate() {
             req.check()?;
-            run_op(&mut txn, op, &req, &mut stats, i == last)?;
+            run_op_staged(
+                &mut txn,
+                op,
+                staged[i].as_ref(),
+                &req,
+                &mut stats,
+                i == last,
+            )?;
         }
         // a request cancelled or timed out before this point publishes nothing
         req.check()?;
@@ -535,6 +545,60 @@ impl Request<'_> {
     }
 }
 
+/// The parsed form of an `INSERT DATA` quad, as the store encodes it.
+fn data_quad(q: &spargebra::term::Quad) -> oxrdf::Quad {
+    oxrdf::Quad::new(
+        q.subject.clone(),
+        q.predicate.clone(),
+        q.object.clone(),
+        match &q.graph_name {
+            GraphName::DefaultGraph => oxrdf::GraphName::DefaultGraph,
+            GraphName::NamedNode(n) => oxrdf::GraphName::NamedNode(n.clone()),
+        },
+    )
+}
+
+/// The prepared terms of each `INSERT DATA` operation of `parsed`, by operation, for as
+/// many operations as fit [`MAX_STAGED_QUADS`](crate::store::staged::MAX_STAGED_QUADS)
+/// quads and [`MAX_STAGED_BYTES`](crate::store::staged::MAX_STAGED_BYTES) bytes between
+/// them. Operations that exceed either limit run under the writer lock.
+fn stage_insert_data(
+    store: &Store,
+    parsed: &spargebra::Update,
+    req: &Request<'_>,
+) -> Result<Vec<Option<crate::store::staged::StagedQuads>>> {
+    use crate::store::staged::{MAX_STAGED_BYTES, MAX_STAGED_QUADS, StagedQuads, StagedTerm};
+    let slot = size_of::<[StagedTerm; 4]>();
+    let mut room = MAX_STAGED_QUADS;
+    let mut bytes = MAX_STAGED_BYTES;
+    let mut staged = Vec::with_capacity(parsed.operations.len());
+    'operations: for op in &parsed.operations {
+        match op {
+            GraphUpdateOperation::InsertData { data }
+                if data.len() <= room && data.len() <= bytes / slot =>
+            {
+                let mut batch = StagedQuads::new(store);
+                batch.quads.reserve_exact(data.len());
+                for (i, q) in data.iter().enumerate() {
+                    if i % 4096 == 4095 {
+                        req.check()?;
+                    }
+                    let unfilled_slots = (data.len() - i - 1) * slot;
+                    if !batch.push_insert_data(q, bytes - unfilled_slots) {
+                        staged.push(None);
+                        continue 'operations;
+                    }
+                }
+                bytes -= batch.bytes;
+                room -= batch.len();
+                staged.push(Some(batch));
+            }
+            _ => staged.push(None),
+        }
+    }
+    Ok(staged)
+}
+
 /// Run one operation of an update request in `txn`. `tail` is set for the last
 /// operation of a request whose transaction commits right after it, so nothing reads the
 /// transaction's view after the operation: a large `CLEAR` or `DROP` may then drop its
@@ -546,23 +610,36 @@ fn run_op(
     stats: &mut UpdateStats,
     tail: bool,
 ) -> Result<()> {
+    run_op_staged(txn, op, None, req, stats, tail)
+}
+
+/// [`run_op`] with the terms of an `INSERT DATA` operation prepared already.
+fn run_op_staged(
+    txn: &mut WriteTxn<'_>,
+    op: &GraphUpdateOperation,
+    staged: Option<&crate::store::staged::StagedQuads>,
+    req: &Request<'_>,
+    stats: &mut UpdateStats,
+    tail: bool,
+) -> Result<()> {
     match op {
+        GraphUpdateOperation::InsertData { .. } if let Some(staged) = staged => {
+            let mut labels = std::collections::HashMap::new();
+            stats.inserted += txn.insert_staged(staged, &mut labels, |i| {
+                if i % 4096 == 4095 {
+                    req.check()
+                } else {
+                    Ok(())
+                }
+            })?;
+        }
         GraphUpdateOperation::InsertData { data } => {
             let mut labels = std::collections::HashMap::new();
             for (i, q) in data.iter().enumerate() {
                 if i % 4096 == 4095 {
                     req.check()?;
                 }
-                let quad = oxrdf::Quad::new(
-                    q.subject.clone(),
-                    q.predicate.clone(),
-                    q.object.clone(),
-                    match &q.graph_name {
-                        GraphName::DefaultGraph => oxrdf::GraphName::DefaultGraph,
-                        GraphName::NamedNode(n) => oxrdf::GraphName::NamedNode(n.clone()),
-                    },
-                );
-                let ids = txn.encode_quad(&quad, &mut labels)?;
+                let ids = txn.encode_quad(&data_quad(q), &mut labels)?;
                 if txn.insert(ids)? {
                     stats.inserted += 1;
                 }
@@ -3482,6 +3559,48 @@ mod tests {
         assert!(!data_only("CLEAR ALL", &o));
         assert!(!data_only("INSERT DATA { <urn:a> <urn:p> ", &o));
         assert!(!data_only("", &o));
+    }
+
+    #[test]
+    fn staged_insert_data_shares_the_byte_cap_and_sizes_datatypes_before_copying() {
+        use crate::store::staged::{MAX_STAGED_BYTES, PREPARED_FOR_TEST};
+        let opts = QueryOptions::default();
+        let store = Store::in_memory(Default::default());
+        let mut parsed = parse_update(
+            "INSERT DATA { <urn:a> <urn:p> 1 }; INSERT DATA { <urn:b> <urn:p> 2 };
+             INSERT DATA { <urn:c> <urn:p> 3 }; INSERT DATA { <urn:d> <urn:p> 4 }",
+            &opts,
+        )
+        .unwrap();
+        // Keep the lexical value short. Only the datatype takes these operations
+        // past the request's remaining cap, and the third exceeds the whole cap.
+        for (op, len) in parsed.operations.iter_mut().zip([
+            MAX_STAGED_BYTES / 2,
+            MAX_STAGED_BYTES / 2,
+            MAX_STAGED_BYTES + 1,
+        ]) {
+            let GraphUpdateOperation::InsertData { data } = op else {
+                unreachable!()
+            };
+            let datatype = oxrdf::NamedNode::new_unchecked(format!("urn:{}", "x".repeat(len)));
+            data[0].object = oxrdf::Literal::new_typed_literal("x", datatype).into();
+        }
+        let req = Request {
+            opts: &opts,
+            deadline: None,
+            base: None,
+            budget: RequestBudget::new(&opts.outbound),
+            produced: Default::default(),
+            grant: opts.query_grant(),
+            aggregate_errors: store.aggregate_errors(),
+        };
+        PREPARED_FOR_TEST.with(|n| n.set(0));
+        let batches = stage_insert_data(&store, &parsed, &req).unwrap();
+        assert_eq!(
+            batches.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [true, false, false, true]
+        );
+        assert_eq!(PREPARED_FOR_TEST.with(|n| n.get()), 2);
     }
 
     #[test]

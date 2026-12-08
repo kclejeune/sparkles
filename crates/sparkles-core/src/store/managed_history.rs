@@ -1402,8 +1402,8 @@ pub(crate) fn activation_inventory(
             }
             let name = entry.file_name();
             // Use the same ordinary physical identity test as the format walker;
-            // unfinished branch scratch is not a published dataset.
-            if crate::formats::transient_branch_directory(&name.to_string_lossy()) {
+            // unfinished branch scratch and staged load builds are not published datasets.
+            if crate::formats::unpublished_branch_directory(&name.to_string_lossy()) {
                 continue;
             }
             let _path = preparation.reserve(

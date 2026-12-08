@@ -107,7 +107,9 @@ pub(super) fn validate(
                 return Err(managed_history::unavailable("copied branch is a symlink"));
             }
             if !entry.file_type()?.is_dir()
-                || crate::formats::transient_branch_directory(&entry.file_name().to_string_lossy())
+                || crate::formats::unpublished_branch_directory(
+                    &entry.file_name().to_string_lossy(),
+                )
             {
                 continue;
             }

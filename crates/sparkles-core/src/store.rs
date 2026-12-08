@@ -23,6 +23,8 @@ mod change_request_tests;
 mod changelog;
 #[cfg(test)]
 mod gate_tests;
+#[cfg(test)]
+mod history_flight_tests;
 #[doc(hidden)]
 pub mod source_manifests;
 pub(crate) use changelog::HistoryPages;
@@ -125,6 +127,8 @@ pub use replication::{
 mod schedule;
 mod simulation;
 mod snapshot;
+pub(crate) mod staged;
+mod staged_load;
 pub(crate) mod text_pins;
 #[cfg(feature = "text")]
 pub(crate) mod text_recovery;
@@ -3046,6 +3050,8 @@ struct WriterState {
     head: CommitInfo,
     /// a WAL or generation write failed after a commit started: refuse further writes
     poisoned: bool,
+    /// A failed compaction whose commit record may return after a power loss.
+    pending_compaction_cleanup: Option<PathBuf>,
     /// Private speculative state: readers and receipts only see the synced prefix.
     staged: Option<Arc<Snapshot>>,
     /// the store is being dropped: a backup lease released later must not collect
@@ -3199,6 +3205,26 @@ struct BuiltGeneration {
     retained_extra: Vec<[Id; 4]>,
     /// the quads the sources gave, duplicates included
     parsed: u64,
+}
+
+/// What [`Store::publish_bulk_generation`] needs from the checks that preceded the build
+/// of a bulk commit's generation.
+struct BulkPublish<'a, 'h> {
+    txn_log: Option<&'a [(u8, [Id; 4])]>,
+    o: &'a crate::guard::WriteOptions,
+    /// a dry run previewed as a new branch, which skips branch protection
+    as_new_branch: bool,
+    bulk: BulkCommit<'h>,
+    configuration: crate::history::ConfigurationBinding,
+    started: std::time::Instant,
+    /// the committed head before the bulk commit
+    prior: Arc<Snapshot>,
+    message: Option<Arc<str>>,
+    dry: Option<crate::preview::DryRun>,
+    change_cap: Option<u64>,
+    extra_over_cap: bool,
+    drop_graphs: &'a [Id],
+    prior_dropped: Option<Vec<[Id; 4]>>,
 }
 
 /// A failed switch of `CURRENT` (see [`Store::switch_generation`]).
@@ -3992,6 +4018,7 @@ impl Store {
             commit_stats: Default::default(),
             current,
             writer: Arc::new(Mutex::new(WriterState {
+                pending_compaction_cleanup: None,
                 wal: None,
                 wal_len: 0,
                 tail: wal::Tail::new(0, 0),
@@ -4599,6 +4626,11 @@ impl Store {
         } else {
             0
         };
+        if ctx.is_none() {
+            // the builds of staged loads that a crash interrupted, whichever generation
+            // they would have become
+            staged_load::reclaim_stages(root, dataset_id);
+        }
         let mut history = open_history(
             root,
             dataset_id,
@@ -4742,6 +4774,7 @@ impl Store {
             commit_stats: Default::default(),
             current,
             writer: Arc::new(Mutex::new(WriterState {
+                pending_compaction_cleanup: None,
                 wal: Some(Arc::new(wal)),
                 wal_len,
                 tail: wal::Tail::new(wal_len, wal_len),
@@ -5498,53 +5531,124 @@ impl Store {
             crate::history::At::Snapshot(n) => Some(n.clone()),
             _ => None,
         };
-        // one materialization at a time: concurrent requests for a state wait for it
+        // The history lock is held only to look a state up, to register a reconstruction
+        // and to publish it. The log replay itself runs outside it, so readers of other
+        // states, writers and collectors do not wait for it. Concurrent readers of the
+        // same state wait on its flight and share the one reconstruction.
         let mut h = limit.read_limit().lock(hist)?;
         let limit = limit.narrowed(h.budget.capacity());
-        let Some(owner) = h.owner_with(seq, current, r.head, &limit)? else {
-            if self.starts_at(seq) {
+        let mut shared: Option<Arc<Snapshot>> = None;
+        let owner = loop {
+            let Some(owner) = h.owner_with(seq, current, r.head, &limit)? else {
+                if self.starts_at(seq) {
+                    drop(h);
+                    return Err(self.inherited_with(at, seq, &limit)?);
+                }
+                return Err(self.history_gone_with(
+                    &h,
+                    seq,
+                    r.head,
+                    snapshot_name,
+                    Some(r.commit),
+                    &limit,
+                )?);
+            };
+            let mut cached = None;
+            for (index, entry) in h.cache.iter().enumerate() {
+                limit.check(0)?;
+                if entry.generation == owner && entry.seq == seq {
+                    cached = Some(index);
+                    break;
+                }
+            }
+            if let Some(i) = cached {
+                let generation_bytes =
+                    if C::ACCOUNTS && !Arc::ptr_eq(&h.cache[i].snap.generation, &live.generation) {
+                        h.cache[i].snap.generation.retained_bytes_with(&limit)?
+                    } else {
+                        0
+                    };
+                limit.check(generation_bytes)?;
+                limit.check(
+                    generation_bytes.saturating_add(history_limited::SHARED_SNAPSHOT_BYTES),
+                )?;
+                let e = h.cache.remove(i);
+                let snap = e.snap.clone();
+                h.cache.insert(0, e);
+                h.hits += 1;
+                return Ok((
+                    snap,
+                    r,
+                    history_limited::SnapshotCharge {
+                        delta_bytes: history_limited::SHARED_SNAPSHOT_BYTES,
+                        generation_bytes,
+                    },
+                ));
+            }
+            if let Some(snap) = shared.take() {
+                // Another reader built the state, and the cache did not keep it. This
+                // reader holds the shared state as its own and is charged for all of it.
+                h.hits += 1;
                 drop(h);
-                return Err(self.inherited_with(at, seq, &limit)?);
-            }
-            return Err(self.history_gone_with(
-                &h,
-                seq,
-                r.head,
-                snapshot_name,
-                Some(r.commit),
-                &limit,
-            )?);
-        };
-        let mut cached = None;
-        for (index, entry) in h.cache.iter().enumerate() {
-            limit.check(0)?;
-            if entry.generation == owner && entry.seq == seq {
-                cached = Some(index);
-                break;
-            }
-        }
-        if let Some(i) = cached {
-            let generation_bytes =
-                if C::ACCOUNTS && !Arc::ptr_eq(&h.cache[i].snap.generation, &live.generation) {
-                    h.cache[i].snap.generation.retained_bytes_with(&limit)?
+                let delta_bytes = if C::ACCOUNTS {
+                    history_limited::preparation_delta_bytes(&snap.delta)
+                        .max(history_limited::SHARED_SNAPSHOT_BYTES)
                 } else {
-                    0
+                    history_limited::SHARED_SNAPSHOT_BYTES
                 };
-            limit.check(generation_bytes)?;
-            limit.check(generation_bytes.saturating_add(history_limited::SHARED_SNAPSHOT_BYTES))?;
-            let e = h.cache.remove(i);
-            let snap = e.snap.clone();
-            h.cache.insert(0, e);
-            h.hits += 1;
-            return Ok((
-                snap,
-                r,
-                history_limited::SnapshotCharge {
-                    delta_bytes: history_limited::SHARED_SNAPSHOT_BYTES,
-                    generation_bytes,
-                },
-            ));
-        }
+                let read_limit = limit.read_limit().holding(delta_bytes)?;
+                let generation_bytes =
+                    if C::ACCOUNTS && !Arc::ptr_eq(&snap.generation, &live.generation) {
+                        snap.generation.retained_bytes_with(&read_limit)?
+                    } else {
+                        0
+                    };
+                read_limit.check(generation_bytes)?;
+                return Ok((
+                    snap,
+                    r,
+                    history_limited::SnapshotCharge {
+                        delta_bytes,
+                        generation_bytes,
+                    },
+                ));
+            }
+            // The flight table's lock is taken under the reader's controls too, so a
+            // `no_wait` reader never parks on it. A flight that a `no_wait` leader settled
+            // without the table's lock is retired here.
+            let in_flight = {
+                let mut f = limit.read_limit().lock(&*h.flights)?;
+                match f.inflight.get(&(owner, seq)).cloned() {
+                    Some(flight) => match flight.settled() {
+                        None => Some(flight),
+                        Some(outcome) => {
+                            f.retire((owner, seq), &flight);
+                            if let crate::history::FlightOutcome::Built(snap) = outcome {
+                                shared = Some(snap);
+                                continue;
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            };
+            let Some(flight) = in_flight else {
+                break owner;
+            };
+            if limit.read_limit().options.no_wait() {
+                return Err(Error::invalid(
+                    "controlled view preparation would wait (no_wait)",
+                ));
+            }
+            drop(h);
+            match flight.wait(|| limit.check(0))? {
+                crate::history::FlightOutcome::Built(snap) => shared = Some(snap),
+                // the reader that led it failed: try again, perhaps as the leader
+                crate::history::FlightOutcome::Failed | crate::history::FlightOutcome::Pending => {}
+            }
+            h = limit.read_limit().lock(hist)?;
+        };
         h.misses += 1;
         // Snapshot/entry/path metadata remains live beside replay's owned buffers.
         let limit = limit.holding(16 << 10)?;
@@ -5558,8 +5662,11 @@ impl Store {
             } else {
                 (limit, 0)
             };
+        let mut lead = LeadFlight::register(&h, owner, seq, &limit.read_limit())?;
+        drop(h);
+        self.failpoint("history-replay");
         let t0 = std::time::Instant::now();
-        let (delta, end) = self.materialize(&h, owner, &entry, &generation, live, seq, &limit)?;
+        let (delta, end) = self.materialize(hist, owner, &entry, &generation, live, seq, &limit)?;
         let delta_charge = if C::ACCOUNTS {
             let bytes = history_limited::preparation_delta_bytes(&delta)
                 .max(history_limited::SHARED_SNAPSHOT_BYTES);
@@ -5569,8 +5676,7 @@ impl Store {
             limit.check(0)?;
             0
         };
-        h.materializations += 1;
-        h.materialize_nanos += t0.elapsed().as_nanos() as u64;
+        let took = t0.elapsed().as_nanos() as u64;
         let bytes = delta_bytes(&delta);
         let dvocab_len = generation.dvocab.len_with(&limit)?;
         let mut snap = self
@@ -5584,21 +5690,43 @@ impl Store {
             delta_bytes: delta_charge,
             generation_bytes,
         };
+        // Publishing takes the lock under the reader's controls, so a `no_wait` reader
+        // does not park behind a collection and a deadline still ends the wait. A reader
+        // that cannot take it hands the state to its waiters without caching it, through
+        // the flight table's own lock, and fails as its controls say.
+        let mut h = match limit.read_limit().lock(hist) {
+            Ok(h) => h,
+            Err(e) => {
+                lead.settle(crate::history::FlightOutcome::Built(Arc::new(snap)));
+                return Err(e);
+            }
+        };
+        h.materializations += 1;
+        h.materialize_nanos += took;
+        // A generation that left the table while the log was replayed (a replication
+        // replacement supersedes it) serves no later read, so its state is not cached.
+        let current_entry = h.gens.get(&owner).is_some_and(|g| g.dir == entry.dir);
         if C::ACCOUNTS {
-            let snap = Self::cache_limited_snapshot(
-                &mut h,
-                snap,
-                owner,
-                seq,
-                bytes,
-                end,
-                &limit.read_limit(),
-            )?;
+            let snap = if current_entry {
+                Self::cache_limited_snapshot(
+                    &mut h,
+                    snap,
+                    owner,
+                    seq,
+                    bytes,
+                    end,
+                    &limit.read_limit(),
+                )?
+            } else {
+                Arc::new(snap)
+            };
+            lead.settle(crate::history::FlightOutcome::Built(snap.clone()));
             return Ok((snap, r, charge));
         }
         // Charge the shared history budget before evicting so states still pinned
         // by active controlled views or derived masks stay accounted through eviction.
-        let hold = (bytes > 0).then(|| caches::BudgetHold::new(h.budget.clone(), bytes));
+        let hold =
+            (bytes > 0 && current_entry).then(|| caches::BudgetHold::new(h.budget.clone(), bytes));
         let warm: Vec<(u32, u64)> = h
             .pins
             .values()
@@ -5606,7 +5734,7 @@ impl Store {
             .filter_map(|p| h.owner(p.seq, current, r.head).map(|o| (o, p.seq)))
             .collect();
         let new_is_warm = warm.contains(&(owner, seq));
-        while h.budget.over() && !h.cache.is_empty() {
+        while current_entry && h.budget.over() && !h.cache.is_empty() {
             if let Some(i) = (0..h.cache.len())
                 .rev()
                 .find(|&i| !warm.contains(&(h.cache[i].generation, h.cache[i].seq)))
@@ -5620,7 +5748,7 @@ impl Store {
         }
         // Other stores' caches, warm pins, or evicted states still pinned by active
         // views can leave the shared budget over capacity; do not cache the new state.
-        let snap = if !h.budget.over() {
+        let snap = if current_entry && !h.budget.over() {
             snap.history_charge = hold;
             let snap = Arc::new(snap);
             h.cache.insert(
@@ -5638,6 +5766,7 @@ impl Store {
             drop(hold);
             Arc::new(snap)
         };
+        lead.settle(crate::history::FlightOutcome::Built(snap.clone()));
         Ok((snap, r, charge))
     }
 
@@ -5806,10 +5935,14 @@ impl Store {
     /// generation) the live state. Later states are reached by replaying the log
     /// forward, earlier ones by undoing it backward. An accounting control starts only
     /// from a state whose copy fits what it still admits.
+    ///
+    /// The caller holds the generation against collection (see [`LeadFlight`]) and not
+    /// the history lock: the lock is taken only for the moment it takes to choose and
+    /// copy a cached starting state, and the log is read and replayed without it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn materialize<C: crate::budgeted::Control>(
         &self,
-        h: &crate::history::HistoryState,
+        hist: &Mutex<crate::history::HistoryState>,
         owner: u32,
         entry: &crate::history::GenEntry,
         generation: &Arc<Generation>,
@@ -5826,7 +5959,7 @@ impl Store {
             seq: entry.base.seq,
             offset: 0,
         };
-        // (cost, start, its delta): the base, cached states, the live state
+        // (cost, start, its delta): the base, the live state, cached states
         let base_delta = generation.link.as_ref().map(|l| &l.base_delta);
         let mut best: (u64, wal::WalPoint, Option<&Delta>) = (
             if base_delta.is_none_or(fits) {
@@ -5837,15 +5970,6 @@ impl Store {
             base,
             base_delta,
         );
-        for c in h.cache.iter().filter(|c| c.generation == owner) {
-            if C::ACCOUNTS {
-                limit.check(0)?;
-            }
-            let cost = c.end.offset.abs_diff(target.offset);
-            if cost < best.0 && fits(&c.snap.delta) {
-                best = (cost, c.end, Some(&c.snap.delta));
-            }
-        }
         if Arc::ptr_eq(&live.generation, generation) && !live.historical && fits(&live.delta) {
             let p = wal_point_with(generation, entry, live.commit, limit)?;
             let cost = p.offset.abs_diff(target.offset);
@@ -5853,11 +5977,45 @@ impl Store {
                 best = (cost, p, Some(&live.delta));
             }
         }
-        let (_, from, start) = best;
+        // A cached state nearer than the base or the live state is copied under the
+        // history lock; the copy shares its structure with the cached one. The lock is
+        // taken under the reader's controls, and a `no_wait` reader that finds it held
+        // starts from the base or the live state rather than wait.
+        let cached: Option<(wal::WalPoint, Delta)> = 'seed: {
+            let read_limit = limit.read_limit();
+            let h = if read_limit.options.no_wait() {
+                read_limit.check(0)?;
+                match hist.try_lock() {
+                    Some(h) => h,
+                    None => break 'seed None,
+                }
+            } else {
+                read_limit.lock(hist)?
+            };
+            let mut nearest: Option<(u64, usize)> = None;
+            for (i, c) in h.cache.iter().enumerate() {
+                if c.generation != owner {
+                    continue;
+                }
+                if C::ACCOUNTS {
+                    limit.check(0)?;
+                }
+                let cost = c.end.offset.abs_diff(target.offset);
+                if cost < nearest.map_or(best.0, |(n, _)| n) && fits(&c.snap.delta) {
+                    nearest = Some((cost, i));
+                }
+            }
+            nearest.map(|(_, i)| (h.cache[i].end, h.cache[i].snap.delta.clone()))
+        };
+        let (from, start) = match &cached {
+            Some((end, delta)) => (*end, Some(delta)),
+            None => (best.1, best.2),
+        };
         if C::ACCOUNTS {
             limit.check(start.map_or(0, history_limited::preparation_delta_bytes))?;
         }
         let mut delta = start.cloned().unwrap_or_default();
+        drop(cached);
         if from.offset <= target.offset {
             wal::apply_forward(
                 &path,
@@ -8851,6 +9009,10 @@ impl Store {
             .source_plan(entry, sources, o, false)
             .map_err(|e| classify_source_error(e, allow_source_io))?;
         if plan == LoadPlan::Bulk {
+            let mut hook = hook;
+            if let Some(receipt) = self.load_bulk_staged(entry, sources, kind, o, &mut hook)? {
+                return Ok(receipt);
+            }
             let mut w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
             if w.poisoned {
                 return Err(SparqlLoadError::Store(Error::Poisoned));
@@ -8873,55 +9035,145 @@ impl Store {
                 .rebuild_locked_classified(&mut w, &snap, sources, Vec::new(), &[], bulk, check)?
                 .1)
         } else {
-            let mut txn = self
-                .try_write_with(kind, o.clone())
-                .map_err(SparqlLoadError::Store)?;
-            let mut prefixes = BTreeMap::new();
-            let mut parsed = 0;
-            let mut parsed_reifier_keys = 0;
-            let mut early = None;
-            let prepared = (|| -> std::result::Result<(), SparqlLoadError> {
-                for s in sources {
-                    o.check().map_err(SparqlLoadError::Store)?;
-                    let mut labels = std::collections::HashMap::new();
-                    let mut sink_err: Option<Error> = None;
-                    let res = crate::io::parse_source_into(s, |q| {
-                        let step = (|| -> Result<()> {
-                            parsed += 1;
-                            parsed_reifier_keys += parsed_quad_reifier_keys(&q);
-                            if parsed % 65_536 == 1 {
-                                o.check()?;
-                            }
-                            self.check_memory_before(
-                                parsed,
-                                parsed_reifier_keys,
-                                o,
-                                crate::preview::RefusalStage::Parse,
-                                &mut early,
-                            )?;
-                            let ids = txn.encode_quad(&q, &mut labels)?;
-                            txn.insert(ids)?;
-                            Ok(())
-                        })();
-                        if let Err(e) = step {
-                            sink_err = Some(e);
-                            return Err(Error::Cancelled);
-                        }
-                        Ok(())
-                    });
-                    if let Some(e) = sink_err {
-                        return Err(SparqlLoadError::Store(e));
+            self.load_transactional(sources, kind, o, hook)
+        }
+    }
+
+    /// A load that stays transactional (small or graph-restricted). The sources are
+    /// parsed, and up to [`staged::MAX_STAGED_QUADS`] of their quads prepared, before
+    /// the writer lock is taken, so the lock is held to encode and insert them and to
+    /// commit (spec R4, Wave 2 item 6). A load with more quads, or whose prepared terms
+    /// would pass [`staged::MAX_STAGED_BYTES`], takes the lock once the staging buffer is
+    /// full and handles the rest as it reads them, as it did before, so what it buffers
+    /// stays bounded. A source that fails to parse still takes the writer and inserts the
+    /// quads read before the error, so that a refusal of the write (a poisoned store, a
+    /// closed branch, a quad the store refuses) is reported before the source error, as
+    /// the unstaged path reports it, and is then rolled back.
+    fn load_transactional<'s>(
+        &'s self,
+        sources: &[Source],
+        kind: CommitKind,
+        o: &crate::guard::WriteOptions,
+        hook: Option<crate::guard::CommitHook<'_>>,
+    ) -> std::result::Result<Receipt, SparqlLoadError> {
+        let mut txn: Option<WriteTxn<'s>> = None;
+        let mut staged = staged::StagedQuads::new(self);
+        let mut labels: Vec<std::collections::HashMap<String, Id>> = Vec::new();
+        let mut prefixes = BTreeMap::new();
+        let mut parsed = 0;
+        let mut parsed_reifier_keys = 0;
+        let mut early = None;
+        // a refusal to take the writer lock returns as it is, as it did before staging
+        let lock_failed = std::cell::Cell::new(false);
+        // Take the writer lock, then encode and insert the staged quads in it, each with
+        // the blank node labels of its own source.
+        let open = |txn: &mut Option<WriteTxn<'s>>,
+                    staged: &mut staged::StagedQuads,
+                    labels: &mut Vec<std::collections::HashMap<String, Id>>,
+                    staged_sources: &[usize]|
+         -> Result<()> {
+            if txn.is_none() {
+                match self.try_write_with(kind, o.clone()) {
+                    Ok(t) => *txn = Some(t),
+                    Err(e) => {
+                        lock_failed.set(true);
+                        return Err(e);
                     }
-                    let p = res.map_err(|e| {
-                        classify_source_error(e, matches!(s.data, crate::io::SourceData::File(_)))
-                    })?;
-                    prefixes.extend(p);
                 }
-                Ok(())
-            })();
-            if let Err(load_error) = prepared {
-                let is_source = matches!(load_error, SparqlLoadError::Source(_));
-                let error = load_error.into_inner();
+            }
+            let t = txn.as_mut().expect("opened above");
+            let same = staged.same_generation(&t.base.generation);
+            for (i, q) in staged.quads.iter().enumerate() {
+                if i % 4096 == 4095 {
+                    o.check()?;
+                }
+                let ids = t.encode_staged(q, same, &mut labels[staged_sources[i]])?;
+                t.insert(ids)?;
+            }
+            staged.clear();
+            Ok(())
+        };
+        // the source of each staged quad, for its labels
+        let mut staged_sources: Vec<usize> = Vec::new();
+        let prepared = (|| -> std::result::Result<(), SparqlLoadError> {
+            for (n, s) in sources.iter().enumerate() {
+                o.check().map_err(SparqlLoadError::Store)?;
+                labels.push(std::collections::HashMap::new());
+                let mut sink_err: Option<Error> = None;
+                let res = crate::io::parse_source_into(s, |q| {
+                    let step = (|| -> Result<()> {
+                        parsed += 1;
+                        parsed_reifier_keys += parsed_quad_reifier_keys(&q);
+                        if parsed % 65_536 == 1 {
+                            o.check()?;
+                        }
+                        self.check_memory_before(
+                            parsed,
+                            parsed_reifier_keys,
+                            o,
+                            crate::preview::RefusalStage::Parse,
+                            &mut early,
+                        )?;
+                        if txn.is_none() {
+                            // A quad whose borrowed terms already take the batch past the
+                            // byte cap is not prepared, so its terms are not copied.
+                            let prepared = staged.prepare_within_cap(&q);
+                            if let Some(prepared) = prepared {
+                                staged.push_prepared(prepared);
+                                staged_sources.push(n);
+                                if staged.len() >= staged::MAX_STAGED_QUADS {
+                                    open(&mut txn, &mut staged, &mut labels, &staged_sources)?;
+                                    staged_sources.clear();
+                                }
+                                return Ok(());
+                            }
+                            // the quad would take the prepared terms past their byte
+                            // cap: it and the rest go through the transaction
+                            open(&mut txn, &mut staged, &mut labels, &staged_sources)?;
+                            staged_sources.clear();
+                        }
+                        let t = txn.as_mut().expect("opened above");
+                        let ids = t.encode_quad(&q, &mut labels[n])?;
+                        t.insert(ids)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = step {
+                        sink_err = Some(e);
+                        return Err(Error::Cancelled);
+                    }
+                    Ok(())
+                });
+                if let Some(e) = sink_err {
+                    return Err(SparqlLoadError::Store(e));
+                }
+                let p = match res {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // The writer's admission and the quads before the error come
+                        // first: a refusal of the write wins over the source error.
+                        open(&mut txn, &mut staged, &mut labels, &staged_sources)
+                            .map_err(SparqlLoadError::Store)?;
+                        return Err(classify_source_error(
+                            e,
+                            matches!(s.data, crate::io::SourceData::File(_)),
+                        ));
+                    }
+                };
+                prefixes.extend(p);
+            }
+            if txn.is_none() || !staged.is_empty() {
+                open(&mut txn, &mut staged, &mut labels, &staged_sources)
+                    .map_err(SparqlLoadError::Store)?;
+            }
+            Ok(())
+        })();
+        if let Err(load_error) = prepared {
+            if lock_failed.get() {
+                return Err(load_error);
+            }
+            let is_source = matches!(load_error, SparqlLoadError::Source(_));
+            let error = load_error.into_inner();
+            if let Some(mut txn) = txn {
                 // No uncommitted views escape this loader. Remove its terms while
                 // holding the writer lock; earlier group-commit terms precede mark.
                 if let Err(rollback_error) = txn.base.generation.rollback_dvocab(&txn.mark) {
@@ -8932,14 +9184,15 @@ impl Store {
                     return Err(SparqlLoadError::Store(rollback_error));
                 }
                 txn.guard.next_bnode = txn.start_bnode;
-                return Err(self.classify_refusal_after_drain(is_source, error, o));
             }
-            let r = with_early_refusal(txn.commit_with_hook(hook), early)
-                .map_err(SparqlLoadError::Store)?;
-            self.add_prefixes(prefixes)
-                .map_err(SparqlLoadError::Store)?;
-            Ok(r)
+            return Err(self.classify_refusal_after_drain(is_source, error, o));
         }
+        let txn = txn.expect("the writer lock is taken before the commit");
+        let r = with_early_refusal(txn.commit_with_hook(hook), early)
+            .map_err(SparqlLoadError::Store)?;
+        self.add_prefixes(prefixes)
+            .map_err(SparqlLoadError::Store)?;
+        Ok(r)
     }
 
     /// Drain group commit after a failed transactional load and classify the resulting
@@ -9330,7 +9583,7 @@ impl Store {
         extra: &[Source],
         extra_quads: Vec<[Id; 4]>,
         drop_graphs: &[Id],
-        bulk: BulkCommit<'_>,
+        mut bulk: BulkCommit<'_>,
         check: RebuildCheck<'_>,
     ) -> std::result::Result<(u64, Receipt, Arc<Snapshot>), SparqlLoadError> {
         let (txn_log, o) = check;
@@ -9344,7 +9597,7 @@ impl Store {
             self.check_protected(bulk.kind)
                 .map_err(SparqlLoadError::Store)?;
         }
-        let admitted = match bulk.admission {
+        let admitted = match bulk.admission.take() {
             Some(admitted) => admitted,
             None => self
                 .capture_managed_admission(None)
@@ -9370,8 +9623,7 @@ impl Store {
         if !bulk.skip_if_unchanged && o.dry_run.is_none() {
             w.tap = None;
         }
-        self.compaction.rebuilding.store(true, Ordering::Relaxed);
-        let _rebuilding = compaction::Rebuilding(&self.compaction.rebuilding);
+        let _rebuilding = compaction::Rebuilding::start(&self.compaction.rebuilding);
         let message = match o.message.as_ref() {
             Some(m) => crate::annotations::validate_message(m).map_err(SparqlLoadError::Store)?,
             None => None,
@@ -9440,15 +9692,7 @@ impl Store {
                 prior_dropped = Some(v);
             }
         }
-        let BuiltGeneration {
-            dir,
-            name,
-            tmp,
-            meta,
-            sourced,
-            retained_extra,
-            parsed,
-        } = self.build_generation_classified(
+        let built = self.build_generation_classified(
             w,
             snap,
             GenerationInput {
@@ -9462,6 +9706,68 @@ impl Store {
                 opts: o,
             },
         )?;
+        self.publish_bulk_generation(
+            w,
+            snap,
+            snap,
+            built,
+            BulkPublish {
+                txn_log,
+                o,
+                as_new_branch,
+                bulk,
+                configuration,
+                started,
+                prior,
+                message,
+                dry,
+                change_cap,
+                extra_over_cap,
+                drop_graphs,
+                prior_dropped,
+            },
+        )
+    }
+
+    /// Check, validate and publish the generation `built` of a bulk commit, with the
+    /// writer lock held: the second half of
+    /// [`rebuild_locked_classified`](Self::rebuild_locked_classified), which a staged
+    /// incremental load shares (see `staged_load`). `snap` is the head the commit
+    /// replaces, and `candidate_view` the snapshot whose ids the retained extra quads use
+    /// for the change log, which is `snap` unless the quads were staged against a private
+    /// fork of its vocabulary.
+    fn publish_bulk_generation(
+        &self,
+        w: &mut WriterState,
+        snap: &Snapshot,
+        candidate_view: &Snapshot,
+        built: BuiltGeneration,
+        publish: BulkPublish<'_, '_>,
+    ) -> std::result::Result<(u64, Receipt, Arc<Snapshot>), SparqlLoadError> {
+        let BuiltGeneration {
+            dir,
+            name,
+            tmp,
+            meta,
+            sourced,
+            retained_extra,
+            parsed,
+        } = built;
+        let BulkPublish {
+            txn_log,
+            o,
+            as_new_branch,
+            bulk,
+            configuration,
+            started,
+            prior,
+            message,
+            dry,
+            change_cap,
+            extra_over_cap,
+            drop_graphs,
+            prior_dropped,
+        } = publish;
         let dropped = if drop_graphs.is_empty() {
             Some(Vec::new())
         } else {
@@ -9893,7 +10199,7 @@ impl Store {
             change_cap.map(|_| changelog::BulkCandidates {
                 sources: sourced,
                 dropped,
-                view: snap,
+                view: candidate_view,
                 log: txn_log.unwrap_or(&[]),
                 bulk: &retained_extra,
             })
@@ -9989,7 +10295,7 @@ impl Store {
     /// generation is known to be published or previewed as a candidate commit.
     fn build_generation_classified(
         &self,
-        w: &WriterState,
+        w: &mut WriterState,
         snap: &Snapshot,
         input: GenerationInput<'_>,
     ) -> std::result::Result<BuiltGeneration, SparqlLoadError> {
@@ -10005,6 +10311,8 @@ impl Store {
         } = input;
         let (dir, name, tmp) = match &self.root {
             Some(root) => {
+                w.settle_compaction_cleanup(root)
+                    .map_err(SparqlLoadError::Store)?;
                 // above a number a background compaction is building in
                 let n: u32 = snap
                     .generation
@@ -10142,6 +10450,11 @@ impl Store {
         root: &Path,
         name: &str,
     ) -> std::result::Result<(), SwitchFailed> {
+        w.settle_compaction_cleanup(root)
+            .map_err(|error| SwitchFailed {
+                error,
+                maybe_switched: false,
+            })?;
         // In a store with a control keyspace the checkpoint comes first, since the old
         // log's frames go with its generation. On every persistent store, the writer stays
         // poisoned from the `CURRENT` switch until `self.current` is updated in
@@ -12969,6 +13282,82 @@ fn delta_bytes(d: &Delta) -> u64 {
 
 /// The control of one historical read, which narrows to the history cache once the
 /// read holds it and grows by the metadata it keeps beside replay.
+/// The reconstruction of a past state that one reader leads: its flight, which other
+/// readers of the state wait on, and its hold on the generation whose log it replays,
+/// which keeps collection from removing the generation's files during the replay. A
+/// reader that stops without publishing (an error, a cancellation, a panic) fails the
+/// flight when this drops, so that its waiters try again under their own limits, and
+/// releases the hold. Nothing is poisoned.
+struct LeadFlight {
+    flights: Arc<Mutex<crate::history::Flights>>,
+    key: (u32, u64),
+    flight: Arc<crate::history::Flight>,
+    settled: bool,
+    /// the leader's reads refuse to wait for a lock
+    no_wait: bool,
+}
+
+impl LeadFlight {
+    /// Register a reconstruction of commit `seq` in generation `owner`, with `h` the
+    /// locked history state, so that no collection can run between the lookup that
+    /// found no flight and the registration. The flight table's lock is taken under
+    /// `limit`, so a `no_wait` reader that finds it held fails rather than parks.
+    fn register(
+        h: &crate::history::HistoryState,
+        owner: u32,
+        seq: u64,
+        limit: &crate::history::ReadLimit<'_>,
+    ) -> Result<Self> {
+        let flight = Arc::new(crate::history::Flight::default());
+        {
+            let mut f = limit.lock(&*h.flights)?;
+            f.inflight.insert((owner, seq), flight.clone());
+            *f.reading.entry(owner).or_insert(0) += 1;
+        }
+        Ok(LeadFlight {
+            flights: h.flights.clone(),
+            key: (owner, seq),
+            flight,
+            settled: false,
+            no_wait: crate::budgeted::Control::no_wait(limit),
+        })
+    }
+
+    /// Settle the flight with `outcome`, which wakes its waiters, and release the
+    /// generation. This never waits for the history lock. A `no_wait` leader only tries
+    /// the flight table's lock: when another thread holds it, the settled flight stays in
+    /// the table, and the next reader of the commit or the next collection retires it
+    /// and releases the generation (see [`crate::history::Flights::prune_settled`]).
+    /// Such a flight holds its state only weakly, so the table never keeps an uncached
+    /// state alive, and memory the shared history budget does not see, after its leader
+    /// and readers let it go.
+    fn settle(&mut self, outcome: crate::history::FlightOutcome) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let table = if self.no_wait {
+            self.flights.try_lock()
+        } else {
+            Some(self.flights.lock())
+        };
+        let retained = match table {
+            Some(mut f) => {
+                f.retire(self.key, &self.flight);
+                false
+            }
+            None => true,
+        };
+        self.flight.settle(outcome, retained, self.no_wait);
+    }
+}
+
+impl Drop for LeadFlight {
+    fn drop(&mut self) {
+        self.settle(crate::history::FlightOutcome::Failed);
+    }
+}
+
 trait HistoryRead: crate::budgeted::Control + Copy {
     /// The control once the history cache of `capacity` bytes is known.
     fn narrowed(self, capacity: u64) -> Self;
@@ -13082,10 +13471,18 @@ fn collect_generations(
         let ts = |s: u64| cat.get(s).map(|c| c.timestamp_ms);
         h.needed(current, head, now_ms, &ts, max_gens)
     };
+    // A generation that a reconstruction reads outside the history lock stays until the
+    // read ends, and the next collection point removes it. A reconstruction registers
+    // under the history lock, which the caller holds, so the set cannot grow meanwhile.
+    let reading: BTreeSet<u32> = {
+        let mut f = h.flights.lock();
+        f.prune_settled();
+        f.reading.keys().copied().collect()
+    };
     let doomed: Vec<(u32, PathBuf)> = h
         .gens
         .iter()
-        .filter(|(no, _)| **no != current && !needed.contains_key(no))
+        .filter(|(no, _)| **no != current && !needed.contains_key(no) && !reading.contains(no))
         .map(|(no, g)| (*no, g.dir.clone()))
         .collect();
     let mut retired = Vec::new();
@@ -13107,7 +13504,9 @@ fn collect_generations(
     let doomed_superseded: Vec<(u32, PathBuf)> = h
         .superseded_gens
         .iter()
-        .filter(|(no, _)| **no != current && h.lease_holds(**no).next().is_none())
+        .filter(|(no, _)| {
+            **no != current && h.lease_holds(**no).next().is_none() && !reading.contains(no)
+        })
         .map(|(no, dir)| (*no, dir.clone()))
         .collect();
     for (no, dir) in doomed_superseded {

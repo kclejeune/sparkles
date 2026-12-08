@@ -955,6 +955,26 @@ pub(crate) fn transient_branch_directory(name: &str) -> bool {
     name.starts_with(".create-") || name.ends_with(".deleting")
 }
 
+/// The name prefix of a staged load's build directory, in the dataset directory for the
+/// main branch and in `branches/` for the others. The open that holds the dataset's lock
+/// reclaims the ones a crash left (see `store::staged_load::reclaim_stages`).
+pub(crate) const LOAD_STAGE_PREFIX: &str = ".load-stage-";
+
+/// Whether `name` has the form of a staged load's build directory, which branch recovery
+/// leaves to the staged load's own reclamation.
+pub(crate) fn load_stage_directory(name: &str) -> bool {
+    name.starts_with(LOAD_STAGE_PREFIX)
+}
+
+/// Whether `name` in `branches/` is unpublished scratch rather than a branch: a branch
+/// creation or deletion in progress ([`transient_branch_directory`]) or a staged load's
+/// build ([`load_stage_directory`]). The format walk, configuration validation and
+/// configuration activation all skip these by this one test, and none of them removes
+/// anything.
+pub(crate) fn unpublished_branch_directory(name: &str) -> bool {
+    transient_branch_directory(name) || load_stage_directory(name)
+}
+
 /// Physical branch directories, including retained branches, without unpublished
 /// scratch. Startup and migration use the same enumeration and transient classification
 /// as branch recovery. Directory and entry errors are never silently skipped.
@@ -967,9 +987,8 @@ pub(crate) fn branch_directories(root: &std::path::Path) -> Result<Vec<std::path
     let mut branches = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if entry.file_type()?.is_dir()
-            && !transient_branch_directory(&entry.file_name().to_string_lossy())
-        {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_dir() && !unpublished_branch_directory(&name) {
             branches.push(entry.path());
         }
     }

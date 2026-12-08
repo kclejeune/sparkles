@@ -3083,6 +3083,7 @@ dependencies = [
  "regex-automata",
  "reqwest",
  "rustc-hash 2.1.3",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",

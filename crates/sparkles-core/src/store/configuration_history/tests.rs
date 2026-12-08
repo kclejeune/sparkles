@@ -2395,3 +2395,38 @@ fn materialized_import_capture_checks_max_files_before_pinning() {
         "write_memory_clone_origin must not stage or open files once limit is exceeded"
     );
 }
+
+/// A staged load's build that a crash left in `branches/` is not a branch: the
+/// activation inventory, the activation itself and the validation of the copy all pass
+/// it by, as the format walk does, and none of them removes it.
+#[test]
+fn a_branch_load_stage_is_not_a_branch_to_activation_or_copy_validation() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("dataset");
+    let store = Store::open(&root, StoreOptions::default()).unwrap();
+    store.create_branch("dev", &Default::default()).unwrap();
+    update(&store, "old");
+    drop(store);
+    let stage = root.join(crate::store::BRANCHES_DIR).join(format!(
+        "{}{}",
+        crate::formats::LOAD_STAGE_PREFIX,
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(stage.join("tmp")).unwrap();
+    std::fs::write(stage.join("spo.idx"), b"partial").unwrap();
+    assert!(crate::formats::unpublished_branch_directory(
+        &stage.file_name().unwrap().to_string_lossy()
+    ));
+    assert_eq!(crate::formats::branch_directories(&root).unwrap().len(), 1);
+    let preparation = preparation();
+    let inventory = managed_history::activation_inventory(&root, &preparation).unwrap();
+    assert_eq!(inventory.len(), 2, "the main branch and dev, not the stage");
+    drop(inventory);
+    validate_copy(&root, false, &preparation).unwrap();
+    crate::migrate::activate_configuration_history(&root, false, &preparation).unwrap();
+    validate_copy(&root, true, &preparation).unwrap();
+    assert!(
+        stage.join("spo.idx").exists(),
+        "the scans leave the stage alone"
+    );
+}
