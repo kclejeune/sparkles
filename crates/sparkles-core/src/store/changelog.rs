@@ -2901,6 +2901,7 @@ impl ChangeLog {
                 break;
             }
             let seg = inner.segs.remove(0);
+            self.drops.fetch_add(1, Ordering::Release);
             total -= seg.bytes;
             inner.cache.retain(|c| c.0 != seg.first);
             if let Some(p) = &seg.path {
@@ -2911,7 +2912,6 @@ impl ChangeLog {
             dropped += 1;
         }
         if dropped > 0 {
-            self.drops.fetch_add(1, Ordering::Release);
             if let Some(quota) = &self.quota {
                 quota.invalidate();
             }

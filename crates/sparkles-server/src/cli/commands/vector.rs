@@ -215,8 +215,8 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
 fn infer_local_dimension(vector: &VectorIndexes, predicate: &str) -> Result<usize> {
     vector.dimension_of(predicate)?.with_context(|| {
         format!(
-            "--dim is missing, and it cannot be inferred: {predicate} holds no vectors yet; \
-             give --dim"
+            "--dim is missing, and it cannot be inferred: no valid vector found in the first \
+             4,096 rows of {predicate}; give --dim"
         )
     })
 }
@@ -397,8 +397,11 @@ impl CreateArgs {
         if let Some(n) = &self.embed_secret {
             e.api_key = Some(ApiKey::Secret(n.clone()));
         }
-        if e.url.is_empty() || e.model.is_empty() {
-            bail!("embedding needs --embed-url and --embed-model");
+        if e.model.is_empty() || (e.provider.is_none() && e.url.is_empty()) {
+            bail!(
+                "embedding needs --embed-model and either --embed-url or a provider in \
+                 --embed-config"
+            );
         }
         Ok(Some(e.clone()))
     }
@@ -529,6 +532,17 @@ fn run_remote(t: &Target, _: Action) -> Result<()> {
     crate::cli::common::remote_unavailable()
 }
 
+#[cfg(any(feature = "auth", test))]
+fn remote_create_body(config: &VectorIndexConfig, dim: Option<usize>) -> Result<J> {
+    let mut body = serde_json::to_value(config)?;
+    if dim.is_none()
+        && let Some(o) = body.as_object_mut()
+    {
+        o.remove("dimension");
+    }
+    Ok(body)
+}
+
 /// `sparkles vector … --server URL --dataset DS`
 #[cfg(feature = "auth")]
 fn run_remote(t: &Target, action: Action) -> Result<()> {
@@ -559,12 +573,7 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
     };
     match action {
         Action::Create { name, config, dim } => {
-            let mut body = serde_json::to_value(&config)?;
-            if dim.is_none()
-                && let Some(o) = body.as_object_mut()
-            {
-                o.remove("dimension");
-            }
+            let body = remote_create_body(&config, dim)?;
             let resp = send_remote_request(
                 &r,
                 Method::PUT,
@@ -623,4 +632,39 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
         Action::Embed { .. } => bail!("vector embed works on a local database (--loc)"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(clap::Parser)]
+    struct Harness {
+        #[command(flatten)]
+        args: CreateArgs,
+    }
+
+    #[test]
+    fn provider_embed_config_without_url_or_dim_omits_dimension() {
+        let h = Harness::try_parse_from([
+            "create",
+            "--name",
+            "docs",
+            "--predicate",
+            "urn:emb",
+            "--embed-config",
+            r#"{"provider":"embed","model":"minilm","predicates":["urn:label"]}"#,
+        ])
+        .unwrap();
+        let cfg = h.args.config().unwrap();
+        let emb = cfg.embedding.as_ref().unwrap();
+        assert_eq!(emb.provider.as_deref(), Some("embed"));
+        assert_eq!(emb.model, "minilm");
+        assert!(emb.url.is_empty());
+        let body = remote_create_body(&cfg, h.args.dim).unwrap();
+        assert!(body.get("dimension").is_none(), "{body}");
+        assert_eq!(body["embedding"]["provider"], "embed");
+        assert_eq!(body["embedding"]["model"], "minilm");
+    }
 }

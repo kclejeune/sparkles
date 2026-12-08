@@ -1059,10 +1059,11 @@ imports again. A run without these options reads the graphs the recorded status 
 ([API.md](API.md#input-graphs-and-imports)).
 
 `sparkles index vector create` saves a named index in `vector.json`, builds it, and waits
-for the build. Without `--dim`, the index takes the dimension of the vectors that its
-predicate already holds, and a create on a server also takes it from a loaded local
-embedding model that the index names, as `PUT /$/vector/{ds}/{name}` does. A predicate
-that holds no vectors yet needs `--dim`, and a local create without it opens only an
+for the build. Without `--dim`, the index takes the dimension of the first valid vector
+found in the first 4,096 rows of its predicate; a create on a server also takes it from a
+loaded local embedding model named in `--embed-config` (even before any vectors exist), as
+`PUT /$/vector/{ds}/{name}` does. When no valid vector is found and no loaded server model
+supplies the dimension, pass `--dim`; a local create without `--dim` opens only an
 existing database. A later store open maps the built index from its file. The `rebuild`
 operation rebuilds a named index from RDF, and `drop` removes the named configuration
 and its index files. The `list` operation prints a table, and `status` prints JSON.

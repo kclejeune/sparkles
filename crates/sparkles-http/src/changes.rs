@@ -733,8 +733,9 @@ impl Shared {
         // inserted below.
         let job = tokio::spawn(async move {
             let out = read_page(read_ds, read_ask, fmt).await;
-            tx.send_replace(Some(out.clone()));
-            if this.lock().settle(&read_key, id, &out) {
+            let start_sweeper = this.lock().settle(&read_key, id, &out);
+            tx.send_replace(Some(out));
+            if start_sweeper {
                 Shared::sweep(this);
             }
         });

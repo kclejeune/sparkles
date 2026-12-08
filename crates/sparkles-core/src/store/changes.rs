@@ -665,7 +665,7 @@ impl Store {
     pub fn changes_readable(&self) -> Option<ChangesReadable> {
         const WAIT: std::time::Duration = std::time::Duration::from_millis(2);
         let head = self.snapshot();
-        let ranges = if let Some(hist) = &self.history {
+        let mut ranges = if let Some(hist) = &self.history {
             let current = crate::commit::generation_number(&head.generation.name);
             hist.try_lock_for(WAIT)?
                 .reconstructable(current, head.commit)
@@ -674,6 +674,7 @@ impl Store {
         } else {
             vec![(head.commit, head.commit)]
         };
+        ranges.shrink_to_fit();
         let log = self.changelog.as_ref().map(|l| (l.is_enabled(), l.drops()));
         Some(ChangesReadable { ranges, log })
     }

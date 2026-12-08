@@ -1974,7 +1974,18 @@ impl Store {
                     "staged load merge falling back to the reference builder: {reason}"
                 );
                 if dir.exists() {
-                    std::fs::remove_dir_all(dir)?;
+                    for entry in std::fs::read_dir(dir)? {
+                        let entry = entry?;
+                        if entry.file_name() == super::staged_load::STAGE_MARKER {
+                            continue;
+                        }
+                        let p = entry.path();
+                        if entry.file_type()?.is_dir() {
+                            std::fs::remove_dir_all(&p)?;
+                        } else {
+                            std::fs::remove_file(&p)?;
+                        }
+                    }
                 }
                 Ok(None)
             }

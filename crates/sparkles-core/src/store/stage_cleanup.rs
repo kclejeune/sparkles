@@ -78,9 +78,10 @@ mod unix {
     }
 
     pub(super) fn remove(path: &Path, dataset: Option<Uuid>) -> io::Result<()> {
+        let parent_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let parent = fs::open(
             path.parent().ok_or(io::ErrorKind::InvalidInput)?,
-            DIR,
+            parent_flags,
             Mode::empty(),
         )?;
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
@@ -92,7 +93,7 @@ mod unix {
         if let Some(dataset) = dataset {
             check_marker(marker(&dir)?, dataset)?;
             clear(&dir, true)?;
-            fs::fsync(&dir)?;
+            std::fs::File::from(dir.try_clone()?).sync_all()?;
         }
         // An incomplete marker is all that can exist before the builder starts.
         let opened = fs::fstat(&dir)?;

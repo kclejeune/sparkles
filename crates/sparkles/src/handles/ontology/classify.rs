@@ -1138,7 +1138,10 @@ fn typing_delta<'a>(
 /// Whether `e` is a refusal of working memory, which an optional scratch answers by
 /// falling back to a path that needs less.
 fn memory_refused(e: &Error) -> bool {
-    matches!(e, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory)
+    matches!(
+        e,
+        Error::BudgetExceeded(b) if matches!(b.kind, BudgetKind::Memory | BudgetKind::ServerMemory)
+    )
 }
 
 /// Pushes `item` onto `v`, charging a new backing on `work` before it is allocated

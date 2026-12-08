@@ -2209,7 +2209,7 @@ impl Circuit {
                 id
             };
             for (idx, (r, w)) in v.table.iter().enumerate() {
-                if idx % 1024 == 0 {
+                if idx.is_multiple_of(1024) {
                     #[cfg(test)]
                     circuit_test_hook(CircuitTestPhase::CompareRows);
                     control.check()?;
@@ -2286,7 +2286,7 @@ impl Circuit {
             Ok(())
         };
         for (idx, (r, w)) in now.iter().enumerate() {
-            if idx % 1024 == 0 {
+            if idx.is_multiple_of(1024) {
                 control.check()?;
             }
             let d = w - before.get(r);
@@ -2295,7 +2295,7 @@ impl Circuit {
             }
         }
         for (idx, (r, w)) in before.iter().enumerate() {
-            if idx % 1024 == 0 {
+            if idx.is_multiple_of(1024) {
                 control.check()?;
             }
             if now.get(r) == 0 {

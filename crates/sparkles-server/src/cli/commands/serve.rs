@@ -2371,7 +2371,7 @@ mod advanced_flag_tests {
                     .count();
                 assert_eq!(advanced, ADVANCED.len());
 
-                let mut args = vec![
+                let args = vec![
                     "sparkles",
                     "serve",
                     "--max-rows",
@@ -2444,11 +2444,19 @@ mod advanced_flag_tests {
                     "42",
                     "--prewarm-interval",
                     "43",
+                    #[cfg(feature = "fmt")]
+                    "--format-max-mb",
+                    #[cfg(feature = "fmt")]
+                    "44",
+                    #[cfg(feature = "fmt")]
+                    "--format-timeout",
+                    #[cfg(feature = "fmt")]
+                    "45",
+                    #[cfg(feature = "backup")]
+                    "--backup-max-tasks",
+                    #[cfg(feature = "backup")]
+                    "46",
                 ];
-                #[cfg(feature = "fmt")]
-                args.extend(["--format-max-mb", "44", "--format-timeout", "45"]);
-                #[cfg(feature = "backup")]
-                args.extend(["--backup-max-tasks", "46"]);
                 let Cmd::Serve(s) = Cli::try_parse_from(args).unwrap().cmd else {
                     unreachable!()
                 };
