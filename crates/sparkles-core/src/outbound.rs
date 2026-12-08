@@ -2322,7 +2322,7 @@ mod tests {
         let policy = OutboundPolicy {
             allow_private: true,
             max_response_bytes: 1024,
-            max_request_bytes: 3000,
+            max_request_bytes: 2049,
             ..Default::default()
         };
         let budget = RequestBudget::new(&policy);

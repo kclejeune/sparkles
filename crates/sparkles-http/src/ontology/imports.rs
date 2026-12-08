@@ -1404,8 +1404,20 @@ pub(crate) fn fetch_for_read(
             });
         }
         match fetch_locked(st, ds, &mut m, &iri, None, None, w, &controls, false) {
-            Ok(Fetched::Stored(..)) => {
-                pending = None;
+            Ok(Fetched::Stored(_, _, receipt)) => {
+                if pending.is_some() {
+                    let expected = receipt.commit.seq;
+                    pending = Some(sparkles::guard::Precondition::new(move |h| {
+                        if h.commit == expected {
+                            Ok(())
+                        } else {
+                            Err(sparkles_core::Error::PreconditionFailed(format!(
+                                "If-Match: the dataset is at commit {} now",
+                                h.commit
+                            )))
+                        }
+                    }));
+                }
                 out.fetched.push(iri)
             }
             Ok(Fetched::Skipped) => {}
