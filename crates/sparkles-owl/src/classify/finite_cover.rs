@@ -588,6 +588,7 @@ impl Proof<'_> {
             return Ok(None);
         };
         require(meter.grow(stats.memory.saturating_sub(self.held)), limits)?;
+        let lower_mark = meter.mark();
         require(meter.grow(MAX_PAIRS * size_of::<Pair<'_>>()), limits)?;
         let mut pairs = Vec::with_capacity(MAX_PAIRS);
         let names = lower.lookup_entries().len() + 2;
@@ -675,7 +676,7 @@ impl Proof<'_> {
             require(meter.grow(t.estimated_bytes()), limits)?;
             let mut walk = Ancestors::new(&t, &meter, limits)?;
             let mut steps = 0;
-            for (a, b) in pairs {
+            for &(a, b) in &pairs {
                 let (Some(x), Some(y)) = (t.node_of(a), t.node_of(b)) else {
                     return Ok(None);
                 };
@@ -697,6 +698,10 @@ impl Proof<'_> {
             stats.marking += arm.marking;
             stats.taxonomy += arm.taxonomy;
         }
+        drop(pairs);
+        drop(pending);
+        // Only the cover plan, lower taxonomy and its saturation survive the proof.
+        meter.settle(lower_mark, 0, 0);
         let mut paid = self.admitted.load(Ordering::Relaxed);
         let mut peak = self.peak.get();
         let mut scratch = PostRunScratch {
@@ -773,4 +778,53 @@ pub(super) fn classify(
 #[cfg(test)]
 pub(super) fn eligible_for_test(rows: &[&K]) -> bool {
     Plan::read(rows, &Limits::default()).unwrap().is_some()
+}
+
+#[test]
+fn cover_plan_admission_includes_state_from_a_kept_el_run() {
+    let input = crate::ofn_read::parse(
+        "Prefix(:=<urn:cover:>) Ontology(
+           SubClassOf(:A :B)
+           SubClassOf(:B :C)
+           EquivalentClasses(:U ObjectUnionOf(:A :B))
+           SubClassOf(:D ObjectExactCardinality(2 :r :F)))",
+    )
+    .unwrap();
+    let rows: Vec<_> = input.axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut sat = Saturation::new();
+    sat.classify(&rows[..1], None, &limits).unwrap();
+    sat.classify(
+        &rows[..2],
+        Some(Changes {
+            added: &rows[1..2],
+            removed: &[],
+        }),
+        &limits,
+    )
+    .unwrap();
+    let roots = sat.last_roots.capacity() * size_of::<Ex>();
+    assert!(roots > 0 && sat.retained_taxonomy.is_some());
+    let live = sat.retained_bytes(0, roots, sat.worlds_bytes());
+    let mut peak = 0;
+    let result = classify(
+        &mut sat,
+        &rows,
+        0,
+        &Limits {
+            max_memory: Some(live + PLAN_BYTES - 1),
+            ..limits
+        },
+        &std::sync::Arc::default(),
+        &mut peak,
+    );
+    assert!(matches!(result, Ok(None)));
+    assert_eq!(
+        peak, 0,
+        "the plan must be refused before resetting the kept run"
+    );
+    assert!(sat.retained_taxonomy.is_some());
 }

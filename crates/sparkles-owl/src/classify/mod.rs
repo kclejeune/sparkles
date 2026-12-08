@@ -10006,7 +10006,13 @@ impl Saturation {
             AttemptProvenance::OriginalDefault
         };
         let mut changes = changes;
-        if covers && !limits.el_only && !limits.partial && limits.counting() && limits.rooted() {
+        if with_taxonomy
+            && covers
+            && !limits.el_only
+            && !limits.partial
+            && limits.counting()
+            && limits.rooted()
+        {
             match finite_cover::classify(
                 self,
                 axioms,
@@ -10015,13 +10021,7 @@ impl Saturation {
                 &admitted,
                 &mut call_peak,
             ) {
-                Ok(Some((tax, mut stats))) => {
-                    if !with_taxonomy {
-                        stats.memory = stats.memory.saturating_sub(stats.taxonomy_memory);
-                        stats.taxonomy_memory = 0;
-                    }
-                    return Ok((true, with_taxonomy.then_some(tax), stats));
-                }
+                Ok(Some((tax, stats))) => return Ok((true, Some(tax), stats)),
                 Ok(None) | Err(Error::Memory { .. }) => {
                     if self.reduced {
                         self.reset_empty();
@@ -20665,6 +20665,13 @@ impl Saturation {
         tick: &mut impl FnMut(usize) -> Result<(), E>,
     ) -> Result<usize, E> {
         let base = held_bytes
+            .saturating_add(self.last_roots.capacity().saturating_mul(size_of::<Ex>()))
+            .saturating_add(
+                self.retained_taxonomy
+                    .as_ref()
+                    .map_or(0, |t| t.unleased_bytes()),
+            )
+            .saturating_add(self.retained_coverage.as_ref().map_or(0, |c| c.bytes()))
             .saturating_add(excluded_copy_bytes_poll(&self.excluded, tick)?)
             .saturating_add(self.worlds_bytes_poll(tick)?)
             .saturating_add(self.el_deps.bytes_poll(tick)?);
@@ -23407,10 +23414,10 @@ impl ScratchBudget for PostRunScratch<'_> {
             limit,
             used: usize::MAX,
         })?;
-        *self.peak = (*self.peak).max(used);
         if !cover_memory(used, self.limits.max_memory, self.charge, self.paid) {
             return Err(Error::Memory { limit, used });
         }
+        *self.peak = (*self.peak).max(used);
         self.scratch = next;
         Ok(())
     }
@@ -29856,7 +29863,9 @@ Ontology(
         }
         assert_eq!(m.capacity(), 14);
         assert_eq!(scratch.scratch, old_map);
+        let accepted_peak = *scratch.peak;
         let refused = map_admit(&mut m, &mut scratch);
+        assert_eq!(peak, accepted_peak);
         assert!(
             matches!(refused, Err(Error::Memory { .. })),
             "expected resize overlap refusal under cap={mid_map}, got {refused:?}"

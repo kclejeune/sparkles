@@ -1,0 +1,3 @@
+{'memory.max': '536870912', 'memory.peak': '456105984', 'memory.swap.max': '0'}
+{'classes': 17680, 'tier': 'disjunctive', 'complete': True, 'consistency': 'consistent', 'outside': 0, 'dlWork': 172924, 'dlRootedSpent': 0, 'peakEstimatedBytes': 335992625, 'classifyMs': [34664.912928], 'peakRssKib': 434772}
+Full serialized taxonomy agrees: True

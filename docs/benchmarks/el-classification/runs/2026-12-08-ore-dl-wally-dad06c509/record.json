@@ -1,0 +1,63 @@
+{
+ "suite": "el-classification",
+ "scale": "ORE 2015 DL 7914 and 14924",
+ "host": "wally",
+ "manifest": {
+  "commit": "dad06c509eb9e4697af544d1861f931cf2e782f8",
+  "binary": "el_classify",
+  "profile": "release",
+  "binary_sha256": "bde6bcb57248beca22218cad3a14e0b2a538ab3b6310f6036580cf0dfd8bc59f",
+  "inputs_sha256": {
+   "ore_ont_7914.owl": "bfd003b43e573acfbaf62d1456cdff714f26ace592287a0bc262910419113037",
+   "ore_ont_14924.owl": "deab7d475b7519019e2659a7afa8caad76a16984f71c821d182d120cbdce979b"
+  }
+ },
+ "settings": {
+  "expansion": "cautious",
+  "max_memory": 536870912
+ },
+ "results": [
+  {
+   "input": "7914",
+   "ownership": "borrowed",
+   "threads": 1,
+   "dl_work_limit": 524288,
+   "classifier": "native.json",
+   "strict_konclude": "native-final-compare.json"
+  },
+  {
+   "input": "7914",
+   "ownership": "owned",
+   "threads": 1,
+   "dl_work_limit": 524288,
+   "classifier": "owned-final.json",
+   "strict_konclude": "owned-final-compare.json"
+  },
+  {
+   "input": "14924",
+   "ownership": "borrowed",
+   "threads": 1,
+   "dl_work_limit": "adaptive default",
+   "classifier": "14924-final-t1.json",
+   "strict_hermit": "adaptive-final.log"
+  },
+  {
+   "input": "14924",
+   "ownership": "borrowed",
+   "threads": 4,
+   "dl_work_limit": "adaptive default",
+   "classifier": "14924-final-t4.json",
+   "strict_hermit": "adaptive-final.log"
+  }
+ ],
+ "evidence_sha256": {
+  "14924-final-t1.json": "a1f1e85daf2b1729c67a04f00b9b3847582274a39f61a7242d67eacee6345e50",
+  "14924-final-t4.json": "c51e2bb398e54ead4e6f165536f2cf0e15c2a24832d4a9831dfee6089ebb5d32",
+  "adaptive-final.log": "3e1413e2374ce0f21d0c6251ccb6d752898d2433330e57ad71c593e6d33728f3",
+  "native-final-compare.json": "1c628d72687239af96a0104a5bb567bfcb99032018a2ff942468fbb9565a61a5",
+  "native.json": "e12fc71614ba312ba402ae64053b6fe0dc90190d13956c9d9247f8f10f438e9f",
+  "owned-final-compare.json": "1c628d72687239af96a0104a5bb567bfcb99032018a2ff942468fbb9565a61a5",
+  "owned-final.json": "eb52cbc59c66ae3377fd9e920e54fb7f6e9c9132ceff6fa41eb72d0e7a484e6b",
+  "replay-final.log": "845767acfaed74abc8099c7e04b38c236a8091c865edbe1d93c073f01cd0d315"
+ }
+}

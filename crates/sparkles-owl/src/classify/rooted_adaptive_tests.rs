@@ -288,6 +288,40 @@ fn memory_budget_extends_only_bounded_rooted_work() {
     assert_eq!(branching.stop_guard(), WorkStopGuard::QueueRatio);
 }
 
+#[test]
+fn classification_uses_the_memory_backed_rooted_bound() {
+    let input = rooted_disjunctive_ontology(12, 3);
+    let run = |threads, dl_work| {
+        LAST_ROOTED_WORK_LIMIT.set(0);
+        let out = Classifier::of(&input)
+            .classify(&Limits {
+                threads,
+                max_memory: Some(512 << 20),
+                dl_work,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert!(out.complete && out.consistent);
+        assert!(out.stats.dl_work > 0);
+        assert_eq!(LAST_ROOTED_WORK_LIMIT.get(), dl_work.unwrap_or(2_097_152));
+        let attempts = last_adaptive_attempts();
+        if dl_work.is_none() {
+            let [attempt] = attempts.as_slice() else {
+                panic!("expected one rooted attempt")
+            };
+            assert!(attempt.enforce && !attempt.after_counting);
+            assert_eq!(attempt.effective_cap, 2_097_152);
+            assert_eq!(attempt.winning_stop, WinningStop::SaturationFinished);
+        } else {
+            assert!(attempts.is_empty());
+        }
+        (out.stats.dl_work, out.taxonomy)
+    };
+    let expected = run(1, None);
+    assert_eq!(run(4, None), expected);
+    assert_eq!(run(1, Some(ROOTED_WORK_BOUND)), expected);
+}
+
 /// 2. Binding Decision #3: explicit `dl_work` wins, qualified adaptive keeps fixed ceiling
 ///    `2^25` even when a per-class fallback bound at >1,048,576 classes exceeds `2^25`,
 ///    and `dl_steps = false` falls through to the per-class fallback bound.

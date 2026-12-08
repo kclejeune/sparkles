@@ -575,6 +575,7 @@ fn qualified_counts_and_named_covers_certify_only_the_exact_lower_taxonomy() {
     let saturated = owned.saturate(&limits).unwrap();
     assert!(saturated.consistent);
     assert_eq!(saturated.stats.taxonomy_memory, 0);
+    assert!(saturated.stats.taxonomy.is_zero());
     assert!(
         owned
             .describe(&class("X"))

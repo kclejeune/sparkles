@@ -1127,19 +1127,32 @@ HermiT timed out or exhausted its heap on the original inputs.
 | Ablated `ore_ont_9654` | 327,903,609 |
 | `ore_ont_13928` | 136,199,713 |
 
-The native certificate classified `ore_ont_7914` on wally with one thread,
-a 524,288-conclusion limit and 512 MiB of classifier memory. The strict
-Konclude comparison agreed on all 17,682 classes, 17,679 equivalence nodes,
-23,366 direct edges and three unsatisfiable classes. The locality module
-accounted for all 172,924 DL conclusions. A 512 MiB process group with swap
-disabled recorded a peak of 456,105,984 bytes for the borrowed input.
-The owned classifier also matched Konclude under the same process and
-classifier limits. It used 171,404 DL conclusions.
+The release build of `el_classify` from the source committed as
+`dad06c509eb9e4697af544d1861f931cf2e782f8` used cautious expansion and a
+512 MiB classifier limit on wally for both ORE inputs.
+[Build and input hashes](runs/2026-12-08-ore-dl-wally-dad06c509/record.json)
 
-On wally, runs of `ore_ont_14924` with one and four requested threads,
-512 MiB and the adaptive default each finished with 1,907,104 DL
-conclusions. The estimated peak in both runs was
-406,737,453 bytes. HermiT agreed on all 145 classes and 143 direct edges.
+The finite-cover certificate classified `ore_ont_7914` on one thread with
+a fixed limit of 524,288 DL conclusions. The locality module accounted for
+all DL work. Both entry points matched Konclude on all 17,682 classes,
+17,679 equivalence nodes, 23,366 direct edges and three unsatisfiable classes.
+Both ran in a 512 MiB process group with swap disabled. The borrowed run
+recorded a group peak of 456,105,984 bytes. [Process-group log](runs/2026-12-08-ore-dl-wally-dad06c509/replay-final.log)
+
+| Input ownership | DL conclusions | Peak classifier estimate (bytes) | Peak process RSS (KiB) | Run and strict comparison |
+|---|---:|---:|---:|---|
+| Borrowed | 172,924 | 335,992,625 | 434,772 | [Classifier](runs/2026-12-08-ore-dl-wally-dad06c509/native.json) · [Konclude](runs/2026-12-08-ore-dl-wally-dad06c509/native-final-compare.json) |
+| Owned | 171,404 | 391,005,101 | 484,888 | [Classifier](runs/2026-12-08-ore-dl-wally-dad06c509/owned-final.json) · [Konclude](runs/2026-12-08-ore-dl-wally-dad06c509/owned-final-compare.json) |
+
+With the adaptive default of 2,097,152 conclusions, the borrowed
+`ore_ont_14924` runs at one and four requested threads each finished with
+1,907,104 DL conclusions and a peak classifier estimate of 406,737,453 bytes.
+Peak process RSS was 339,460 KiB at one thread and 351,184 KiB at four.
+Both taxonomies matched HermiT on all 145 classes and 143 direct edges.
+[One-thread record](runs/2026-12-08-ore-dl-wally-dad06c509/14924-final-t1.json) ·
+[Four-thread record](runs/2026-12-08-ore-dl-wally-dad06c509/14924-final-t4.json) ·
+[Strict HermiT comparisons](runs/2026-12-08-ore-dl-wally-dad06c509/adaptive-final.log)
+
 Explicit limits of 524,288 and 1,048,576 left out two axioms each.
 At the adaptive default the counted wine ablations `ore_ont_13545` and
 `ore_ont_9890` still reached the work bounds, leaving out 61 and 87 axioms.
