@@ -10576,7 +10576,10 @@ fn rooted_unit<S: Sink>(
             XLit::Role(r, RTerm::X, RTerm::C(v)),
             XLit::Atom(ix.head(d).succ, RTerm::C(v)),
         ] {
-            if let Made::Lit(l) = guard.dl().lits.lit(l.canon(inv), inv) {
+            let Some(made) = admit_lit(l, inv, guard) else {
+                return false;
+            };
+            if let Made::Lit(l) = made {
                 let Some(bytes) = side_exact_bytes(0, 1) else {
                     guard.speculative_overflow();
                     return false;
@@ -15380,9 +15383,11 @@ fn process<S: Sink>(
                                 super::dl_clause::XLit::Role(r, RTerm::X, RTerm::C(v)),
                                 super::dl_clause::XLit::Atom(h.succ, RTerm::C(v)),
                             ] {
-                                if let Made::Lit(lit) =
-                                    found_guard.dl().lits.lit(xl.canon(inv), inv)
-                                {
+                                let Some(made) = admit_lit(xl, inv, &mut found_guard) else {
+                                    mark_interrupted(st);
+                                    return;
+                                };
+                                if let Made::Lit(lit) = made {
                                     let Some(bytes) =
                                         side_parts_bytes(&prem, &[], &[], None, Some(lit))
                                     else {

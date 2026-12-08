@@ -396,6 +396,39 @@ fn functional_enumerated_ranges_preserve_aliases_and_distinct_witnesses() {
 }
 
 #[test]
+fn a_ground_functional_value_choice_realizes_only_forced_types() {
+    let common = "FunctionalObjectProperty(:r)
+        ClassAssertion(ObjectUnionOf(ObjectHasValue(:r :a) ObjectHasValue(:r :b)) :g)
+        ObjectPropertyAssertion(:r :g :c)
+        ClassAssertion(:Marker :b)";
+    let c = crate::model::NamedIndividual::new(format!("{EX}c"));
+    let marker = class("Marker");
+    for (difference, entailed) in [("", false), ("DifferentIndividuals(:a :c)", true)] {
+        let ax = axioms(&format!("{common}\n{difference}"));
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            for threads in [1, 4] {
+                let case = format!("{difference:?}, {expansion:?}, {threads} workers");
+                let mut classifier = Classifier::of(&ax);
+                let result = classifier
+                    .classify(&Limits {
+                        counting: true,
+                        rooted: true,
+                        threads,
+                        expansion,
+                        ..Limits::default()
+                    })
+                    .unwrap();
+                assert!(result.complete && result.consistent, "{case}");
+                assert_eq!(result.stats.threads, threads, "{case}");
+                let realized = classifier.realization().unwrap();
+                let (_, types) = realized.types.iter().find(|(i, _)| i == &c).unwrap();
+                assert_eq!(types.contains(&marker), entailed, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn functional_wine_values_fit_the_bound_without_assuming_names_are_distinct() {
     let ax = axioms(
         "FunctionalObjectProperty(:color)

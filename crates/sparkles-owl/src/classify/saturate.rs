@@ -7776,6 +7776,68 @@ mod horn_accounting_tests {
         }
     }
 
+    #[test]
+    fn nominal_unfolding_refuses_interner_growth_before_publishing_a_literal() {
+        use crate::classify::dl_clause::{Clause, Lit};
+        use crate::classify::dl_norm::DlAx;
+        use crate::model::NamedIndividual;
+
+        let mut it = Interner::new();
+        let me = it.fresh_class();
+        let r = it.fresh_role();
+        let v = it.nominal(&NamedIndividual::new("urn:test:v"));
+        let d = it.node(Node::Exist(r, v));
+        let ax = Axioms {
+            subs: vec![(me, d)],
+            dl: Some(Box::new(DlAx {
+                root: Some(it.fresh_class()),
+                counting: true,
+                atmost: vec![(TOP, 1, r, TOP)],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        assert!(dl_rules::into_nominal(&ix, d).is_some());
+        for conditional in [false, true] {
+            let dl = dl_rules::DlRun::default();
+            // The clause fits, but the first segment of the literal interner does not.
+            let b = Bounds {
+                dl: Some(&dl),
+                max_memory: Some(4096),
+                ..bounds(false)
+            };
+            let ctx = (0..it.len()).map(|_| OnceLock::new()).collect();
+            let run = run(&ix, &ctx, &b);
+            let mut out = Out {
+                run: &run,
+                me,
+                local: &mut Vec::new(),
+                woke: &mut VecDeque::new(),
+                outbox: &mut Outbox::default(),
+                marks: &mut Marks::default(),
+                pending: false,
+                sent: 0,
+                work: 0,
+                kept: 0,
+                wake_split: false,
+                already_panicking: std::thread::panicking(),
+                meter: Default::default(),
+            };
+            let mut st = State::default();
+            if conditional {
+                let clause = Clause::new(vec![], vec![Lit::x(me), Lit::x(d)]);
+                dl_rules::ds(&mut st).store.add(clause).unwrap();
+                assert_eq!(dl_rules::flush(&ix, me, &mut st, &mut out, 1), 1);
+            } else {
+                dl_rules::sub(&ix, me, &mut st, d, &mut out);
+            }
+            assert!(st.interrupted, "conditional={conditional}");
+            assert_eq!(run.stop.load(Ordering::Relaxed), STOP_MEMORY);
+            assert_eq!((dl.lits.len(), dl.lits.bytes()), (0, 0));
+        }
+    }
+
     /// Row 1231's repair after a stop of the run: an activation of the root that holds
     /// 4,096 notices of M-send, each of whose markers goes to 65 reached contexts, ends
     /// its sends within the first notice's polls whatever stopped the run, since the
