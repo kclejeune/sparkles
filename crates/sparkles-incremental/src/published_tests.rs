@@ -6,6 +6,8 @@ use sparkles_core::error::BudgetKind;
 use sparkles_core::sparql::viewsvc::ViewPageBuilder;
 use sparkles_core::sparql::{QueryOptions, parse_query, update};
 use sparkles_core::store::StoreOptions;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 const ROWS: usize = 10 * VIEW_PAGE_ROWS + 300;
@@ -1093,6 +1095,47 @@ fn a_short_last_page_that_starts_alike_does_not_skip_the_pages_before_it() {
 }
 
 #[test]
+fn a_short_last_page_matched_ahead_of_a_changed_page_keeps_the_pages_after_it() {
+    let rows = 4 * VIEW_PAGE_ROWS + 1;
+    let store = store_of((0..rows).map(|i| (format!("s{i:05}"), i)));
+    let text = "SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?s LIMIT 100000";
+    let mut c = circuit(&store, text, None);
+    assert!(c.ordered());
+    let v0 = version(&c);
+    let pages = v0.table.pages().len();
+    assert_eq!(pages, 5);
+    assert_eq!(v0.table.pages()[pages - 1].len(), 1);
+    // A copy of the last page's row goes first, so the one-row last page matches
+    // before page 0, and page 0 then differs at its third row.
+    let tail = rows - 1;
+    run(
+        &store,
+        &mut c,
+        &format!(
+            "INSERT DATA {{ <urn:a> <urn:p> \"{tail}\"^^<{XSD_INT}> }} ; \
+             DELETE DATA {{ <urn:s00002> <urn:p> \"2\"^^<{XSD_INT}> }} ; \
+             INSERT DATA {{ <urn:s00002> <urn:p> \"{}\"^^<{XSD_INT}> }}",
+            10 * rows
+        ),
+    )
+    .unwrap();
+    let v1 = version(&c);
+    assert_eq!(v1.table.len(), rows + 1);
+    for p in 1..pages {
+        assert!(
+            v1.table
+                .pages()
+                .iter()
+                .any(|q| Arc::ptr_eq(&v0.table.pages()[p], q)),
+            "page {p} is reused"
+        );
+    }
+    // the new first row and page 0 make two new pages
+    assert_eq!(copied(&v0.table, &v1.table), 2);
+    check_fresh(&store, &c, text);
+}
+
+#[test]
 fn a_changed_first_row_keeps_the_pages_that_match_in_full() {
     // pages 0, 2, 4 and 6 start with the value 0 and differ from their second row on
     let pages = 8;
@@ -1249,5 +1292,239 @@ fn an_index_grown_into_its_headroom_refills_when_its_rows_fit() {
         check_unordered(&c);
     }
     assert!(c.slots.as_ref().unwrap().refills >= 1);
+    check_fresh(&store, &c, text);
+}
+
+struct HookGuard;
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        CIRCUIT_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn set_hook(cb: impl FnMut(CircuitTestPhase) + 'static) -> HookGuard {
+    CIRCUIT_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(cb)));
+    HookGuard
+}
+
+/// The local limit of a circuit waiting for a rebuild, against which its charge is read.
+const LIMIT: u64 = 1 << 30;
+
+/// The bytes the circuit's budget charges locally.
+fn charged(c: &Circuit) -> u64 {
+    LIMIT - c.budget_handle().remaining_local().unwrap()
+}
+
+/// A view whose every row holds a computed literal of a few hundred bytes, which the
+/// store does not hold and the circuit keeps as a local key.
+fn padded_query() -> String {
+    format!(
+        "SELECT ?s (CONCAT(STR(?o), \"{}\") AS ?x) WHERE {{ ?s <urn:p> ?o }}",
+        "x".repeat(256)
+    )
+}
+
+/// A circuit whose last pass was refused, so its next pass evaluates the query again
+/// and compares the result with the version it built.
+fn pending_rebuild(store: &Store, text: &str, pool: Option<&Arc<QueryPool>>) -> Circuit {
+    let parsed = parse_query(text, None, &[]).unwrap();
+    let mut c = Circuit::new(super::super::compile::compile(&parsed, None).unwrap(), None);
+    if let Some(pool) = pool {
+        c.set_pool(Some(pool.clone()), Some(pool.work_parent()));
+    }
+    c.set_version_pool(None).unwrap();
+    c.build(store.snapshot(), &Control::none()).unwrap();
+    let limit = Some(c.bytes() + 4096);
+    c.max_memory_bytes = limit;
+    c.set_local_limit(limit);
+    let res = run(
+        store,
+        &mut c,
+        "INSERT DATA { <urn:refused> <urn:p> \"refused\" }",
+    );
+    assert!(
+        matches!(&res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+        "{:?}",
+        res.map(|_| ())
+    );
+    assert!(c.rebuild_pending);
+    c.max_memory_bytes = Some(LIMIT);
+    c.set_local_limit(Some(LIMIT));
+    c
+}
+
+#[test]
+fn a_held_version_keeps_its_key_backings_charged_across_a_rebuild() {
+    let store = store_with(4 * VIEW_PAGE_ROWS);
+    let text = padded_query();
+    let pool = QueryPool::new(256 << 20);
+    let mut c = pending_rebuild(&store, &text, Some(&pool));
+    let v0 = version(&c);
+    let applied = c.applied;
+    let keys = v0.terms.key_storage_bytes();
+    assert!(keys > 4 * VIEW_PAGE_ROWS as u64 * 256);
+    // the dictionary pays for the keys it shares with the version
+    assert_eq!(c.version_bytes() + keys, v0.retained_bytes());
+
+    // While the evaluation runs, the held version's charge includes its key backings,
+    // whose dictionary the evaluation dropped.
+    let handle = c.budget_handle();
+    let held = Rc::new(Cell::new(None));
+    let seen = held.clone();
+    let guard = set_hook(move |phase| {
+        if phase == CircuitTestPhase::AfterBuildSample && seen.get().is_none() {
+            seen.set(Some(LIMIT - handle.remaining_local().unwrap()));
+        }
+    });
+    let d = DeltaSet::read(&store, c.applied, &Control::none());
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let res = c.advance(&d, &Control::with_cancel(cancel));
+    assert!(
+        matches!(res, Err(Error::Cancelled)),
+        "{:?}",
+        res.map(|_| ())
+    );
+    drop(guard);
+    let held = held.get().expect("the evaluation started");
+    assert!(
+        held >= v0.retained_bytes(),
+        "{held} bytes charged while the version holds {}",
+        v0.retained_bytes()
+    );
+
+    // the restored version holds its keys alone, and they stay charged
+    assert!(Arc::ptr_eq(&version(&c), &v0));
+    assert_eq!(c.applied, applied);
+    assert!(c.rebuild_pending && c.version_stale);
+    assert_eq!(c.terms.key_count(), 0);
+    assert_eq!(c.version_bytes(), v0.retained_bytes());
+    assert_eq!(charged(&c), c.accounted_bytes());
+
+    // the next rebuild holds the same charge, and its version shares a dictionary again
+    let advance = c.advance(&d, &Control::none()).unwrap();
+    match advance {
+        Advance::Reset(diff) => assert_eq!(diff.len(), 1, "the refused row"),
+        _ => panic!("the retry evaluates the query again"),
+    }
+    assert!(!c.rebuild_pending && !c.version_stale);
+    let v1 = version(&c);
+    assert_eq!(
+        c.version_bytes() + v1.terms.key_storage_bytes(),
+        v1.retained_bytes()
+    );
+    assert_eq!(charged(&c), c.accounted_bytes());
+    check_unordered(&c);
+    check_fresh(&store, &c, &text);
+    drop((v0, v1));
+    drop(c);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn a_rebuild_admits_the_keys_its_comparison_adds() {
+    let rows = 4 * VIEW_PAGE_ROWS;
+    let store = store_with(rows);
+    let text = padded_query();
+    let mut c = pending_rebuild(&store, &text, None);
+    let v0 = version(&c);
+    let applied = c.applied;
+    // every value changes, so the comparison adds every key of the version to the
+    // dictionary of the new result
+    update::update(
+        &store,
+        "DELETE { ?s <urn:p> ?o } INSERT { ?s <urn:p> ?n } \
+         WHERE { ?s <urn:p> ?o FILTER(isNumeric(?o)) BIND(?o + 1000000 AS ?n) }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+
+    // Once the comparison starts, only a few dozen of the version's keys still fit.
+    let handle = c.budget_handle();
+    let hog: Rc<std::cell::RefCell<Option<crate::budget::ScratchLease>>> = Rc::default();
+    let held = hog.clone();
+    let guard = set_hook(move |phase| {
+        if phase == CircuitTestPhase::CompareRows && held.borrow().is_none() {
+            let remaining = handle.remaining_local().unwrap();
+            let mut lease = crate::budget::ScratchLease::new(Some(handle.clone()));
+            lease.try_reserve(remaining - (16 << 10)).unwrap();
+            *held.borrow_mut() = Some(lease);
+        }
+    });
+    let d = DeltaSet::read(&store, c.applied, &Control::none());
+    assert!(d.complete);
+    let res = c.advance(&d, &Control::none());
+    assert!(
+        matches!(&res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+        "{:?}",
+        res.map(|_| ())
+    );
+    drop(guard);
+    assert!(hog.borrow_mut().take().is_some(), "the comparison started");
+
+    // the rebuild's state and the keys the comparison added are discarded, and what
+    // stays is charged
+    assert!(Arc::ptr_eq(&version(&c), &v0));
+    assert_eq!(c.applied, applied);
+    assert!(c.rebuild_pending && c.version_stale);
+    assert_eq!(c.terms.key_count(), 0);
+    assert_eq!(c.result.len(), 0);
+    assert_eq!(charged(&c), c.accounted_bytes());
+
+    let advance = c.advance(&d, &Control::none()).unwrap();
+    match advance {
+        // every row of the version goes, and every row of the result, with the
+        // refused row, comes
+        Advance::Reset(diff) => assert_eq!(diff.len(), 2 * rows + 1),
+        _ => panic!("the retry evaluates the query again"),
+    }
+    assert!(!c.rebuild_pending && !c.version_stale);
+    assert_eq!(charged(&c), c.accounted_bytes());
+    check_unordered(&c);
+    check_fresh(&store, &c, &text);
+}
+
+#[test]
+fn a_rebuild_cancelled_while_comparing_keeps_the_published_version() {
+    let store = store_with(ROWS);
+    let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+    let mut c = pending_rebuild(&store, text, None);
+    let v0 = version(&c);
+    let applied = c.applied;
+    // the cancellation arrives after the evaluation, in the middle of the comparison
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls = Rc::new(Cell::new(0));
+    let (flag, seen) = (cancel.clone(), calls.clone());
+    let guard = set_hook(move |phase| {
+        if phase == CircuitTestPhase::CompareRows {
+            seen.set(seen.get() + 1);
+            if seen.get() == 2 {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    let d = DeltaSet::read(&store, c.applied, &Control::none());
+    let res = c.advance(&d, &Control::with_cancel(cancel));
+    assert!(
+        matches!(res, Err(Error::Cancelled)),
+        "{:?}",
+        res.map(|_| ())
+    );
+    drop(guard);
+    assert_eq!(calls.get(), 2);
+    assert!(Arc::ptr_eq(&version(&c), &v0));
+    assert_eq!(c.applied, applied);
+    assert!(c.rebuild_pending && c.version_stale);
+    assert_eq!(c.result.len(), 0);
+    assert_eq!(charged(&c), c.accounted_bytes());
+
+    let advance = c.advance(&d, &Control::none()).unwrap();
+    match advance {
+        Advance::Reset(diff) => assert_eq!(diff.len(), 1, "the refused row"),
+        _ => panic!("the retry evaluates the query again"),
+    }
+    assert!(!c.rebuild_pending && !c.version_stale);
+    assert_eq!(version(&c).commit, store.snapshot().commit);
+    check_unordered(&c);
     check_fresh(&store, &c, text);
 }

@@ -20,9 +20,11 @@
 //! of the window copies the pages around it and shares the pages before and after it.
 //! A page that matches past the next expected page waits for the next row. When that row
 //! starts a page the match would skip, the skipped page is matched instead only once all
-//! of its rows recur, and otherwise the waiting page is reused and the rows read since
-//! are planned again after it. A repeated first row then neither gives up the unchanged
-//! pages between nor a page that matched in full.
+//! of its rows recur, and otherwise the rows read since are planned again after the
+//! waiting page. A waiting page as long as the skipped page is then reused, while a
+//! shorter one, such as a one-row last page, is copied and gives up none of the pages it
+//! would skip. A repeated first row then neither gives up the unchanged pages between nor
+//! a page that matched in full.
 //! Pages of such a table hold up to [`VIEW_PAGE_ROWS`] rows each.
 //!
 //! Every plan computes the bytes it will allocate before it allocates them, so that the
@@ -579,7 +581,10 @@ struct Replay {
 /// first-row map and chain while planning, and the reused pages and runs, of which there
 /// are at most one per current page and one between each two of them.
 pub(crate) fn ordered_plan_scratch(pages: usize) -> u64 {
-    // every lost contest advances `next_old`, so at most one replay per page is pending
+    // A lost contest either advances `next_old` or leaves it where the contest began,
+    // and then its replayed rows match the earlier page again as a candidate that ends
+    // before that page's last row, so they start no contest of their own. At most one
+    // replay per page is pending.
     (table_bytes_for::<(u64, usize)>(table_capacity(pages))
         + pages * std::mem::size_of::<usize>()
         + (2 * pages + 1) * std::mem::size_of::<OutPage>()
@@ -643,9 +648,15 @@ impl<'t> OrderedPlanner<'t> {
     }
 
     /// Give the waiting page of a lost contest its place, and queue the rows the
-    /// contest read for planning after it.
+    /// contest read for planning after it. A waiting page shorter than the page it
+    /// contested is a weaker match than the full pages it would skip, so its rows are
+    /// copied instead and the skipped pages stay available to the rows that follow.
     fn lose_contest(&mut self, c: Contest) {
-        self.take_page(c.waiting);
+        if self.page_len(c.waiting) < self.page_len(c.earlier) {
+            self.fresh += self.page_len(c.waiting);
+        } else {
+            self.take_page(c.waiting);
+        }
         if c.matched > 0 {
             if self.replay.len() == self.replay.capacity() {
                 self.replay.reserve_exact(1);

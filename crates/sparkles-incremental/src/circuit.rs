@@ -939,13 +939,39 @@ impl Circuit {
         self.root.plan(&self.vars)
     }
 
-    /// Approximate retained bytes of the published immutable view version (excluding
-    /// local term key bytes already accounted in [`Terms::bytes`]).
+    /// Approximate retained bytes of the published immutable view version. The local
+    /// term key backings it shares with the circuit's dictionary are left out, since
+    /// [`Terms::bytes`] accounts for them. A version that a rebuild left without such a
+    /// dictionary keeps them alive alone, so they count here until it drops.
     pub fn version_bytes(&self) -> u64 {
         self.version.as_ref().map_or(0, |v| {
-            v.retained_bytes()
-                .saturating_sub(v.terms.key_storage_bytes())
+            let shared = if self.shares_version_keys(v) {
+                v.terms.key_storage_bytes()
+            } else {
+                0
+            };
+            v.retained_bytes().saturating_sub(shared)
         })
+    }
+
+    /// Whether `version`'s term table shares its key backings with the circuit's
+    /// dictionary. A dictionary only appends keys, and a version freezes all of them, so
+    /// its first and last keys decide.
+    fn shares_version_keys(&self, version: &ViewVersion) -> bool {
+        let Some(last) = version.terms.len().checked_sub(1) else {
+            return true;
+        };
+        let same = |i: usize| match (version.terms.key_bytes(i), self.terms.key_bytes(i)) {
+            (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), b.as_ptr()),
+            _ => false,
+        };
+        same(0) && same(last)
+    }
+
+    /// Whether a new version may keep `prev`'s term table: it freezes every key of the
+    /// circuit's dictionary and shares their backings.
+    fn reuses_version_terms(&self, prev: &ViewVersion) -> bool {
+        prev.terms.len() == self.terms.key_count() && self.shares_version_keys(prev)
     }
 
     pub(crate) fn published_bytes(&self) -> u64 {
@@ -1129,7 +1155,7 @@ impl Circuit {
         let reusing_terms = self
             .version
             .as_ref()
-            .is_some_and(|prev| reuse_terms && prev.terms.len() == self.terms.key_count());
+            .is_some_and(|prev| reuse_terms && self.reuses_version_terms(prev));
         let terms_bytes = if reusing_terms {
             0
         } else {
@@ -1222,9 +1248,7 @@ impl Circuit {
             )
         };
         let terms = match self.version.as_ref() {
-            Some(prev) if reuse_terms && prev.terms.len() == self.terms.key_count() => {
-                prev.terms.clone()
-            }
+            Some(prev) if reuse_terms && self.reuses_version_terms(prev) => prev.terms.clone(),
             _ => {
                 let mut terms = self.terms.snapshot_in(pool, credit);
                 terms.published = pool.map(|p| {
@@ -2015,7 +2039,13 @@ impl Circuit {
         self.build_inner(snap.clone(), control, None)?;
         let mut diff_lease = self.budget.scratch_lease();
         let diff = if old_terms.is_empty() {
-            let diff = Self::minus_budgeted(&self.result, &before, width, &mut diff_lease)?;
+            let diff = Self::minus_budgeted(
+                &self.result,
+                &before,
+                width,
+                &mut diff_lease,
+                &Control::none(),
+            )?;
             drop(old_terms);
             drop(before);
             drop(before_lease);
@@ -2051,7 +2081,13 @@ impl Circuit {
             drop(old_terms);
             drop(before);
             drop(before_lease);
-            let diff = Self::minus_budgeted(&self.result, &before_keys, width, &mut diff_lease)?;
+            let diff = Self::minus_budgeted(
+                &self.result,
+                &before_keys,
+                width,
+                &mut diff_lease,
+                &Control::none(),
+            )?;
             drop(before_keys);
             drop(remapped_lease);
             diff
@@ -2068,19 +2104,22 @@ impl Circuit {
     /// last version a pass published. A failed pass leaves changes in the result that no
     /// version holds, so the result cannot be compared with. The published version stays
     /// with the circuit until the evaluation and the comparison succeed, so that a
-    /// failure, such as a cancelled evaluation, leaves the rebuild pending and readers on
-    /// the last version, and the next attempt compares with the same version.
+    /// failure, such as a cancelled evaluation or comparison, discards the rebuild's
+    /// state and leaves the rebuild pending and readers on the last version, and the next
+    /// attempt compares with the same version.
     fn rebuild_against_published(
         &mut self,
         snap: Arc<Snapshot>,
         control: &Control,
     ) -> Result<(Changes, super::budget::ScratchLease)> {
         self.budget.set_local_limit(self.max_memory_bytes);
-        // the version's charge follows it out of the state while the evaluation runs
+        // The version's charge follows it out of the state while the evaluation runs.
+        // Its key backings go with it, since the evaluation drops the dictionary that
+        // paid for them while the version keeps them alive.
         let held_bytes = if self.budget.backs_publication() && self.version_pool.is_some() {
             0
         } else {
-            self.version_bytes()
+            self.version.as_ref().map_or(0, |v| v.retained_bytes())
         };
         let mut held_lease = self.budget.move_state_to_scratch(held_bytes)?;
         let applied = self.applied;
@@ -2091,7 +2130,9 @@ impl Circuit {
             self.restore_published(published, applied, &mut held_lease);
             return Err(e);
         }
-        let diff = self.minus_published(published.as_deref(), &snap);
+        let diff = self
+            .minus_published(published.as_deref(), &snap, control)
+            .and_then(|diff| control.check().map(|()| diff));
         match diff {
             Ok(diff) => {
                 drop(published);
@@ -2099,6 +2140,9 @@ impl Circuit {
                 Ok(diff)
             }
             Err(e) => {
+                // the rebuilt state and the keys the comparison added go with the
+                // version the rebuild published
+                self.clear_state();
                 self.restore_published(published, applied, &mut held_lease);
                 Err(e)
             }
@@ -2107,47 +2151,86 @@ impl Circuit {
 
     /// The new result minus the rows of `published`, whose ids are moved to the new id
     /// space: its local ids, and after a new generation its store ids, go through their
-    /// terms.
+    /// terms. Each decoded term and each key the new dictionary gains is admitted before
+    /// it is allocated, and `control` is checked as the rows are read.
     fn minus_published(
         &mut self,
         published: Option<&ViewVersion>,
         snap: &Arc<Snapshot>,
+        control: &Control,
     ) -> Result<(Changes, super::budget::ScratchLease)> {
         use sparkles_core::id::Tag;
         let width = self.root.schema.len();
         let mut before_lease = self.budget.scratch_lease();
+        // the dictionary's growth, which joins the state once every row is read
+        let mut keys_lease = self.budget.scratch_lease();
+        let mut decode_lease = self.budget.scratch_lease();
+        let mut temp_lease = self.budget.scratch_lease();
         let mut before = ZSet::new();
         if let Some(v) = published {
             let same_generation = v.snap.generation.uid == snap.generation.uid;
+            let terms = &mut self.terms;
+            let mut remap = |i: Id| -> Result<Id> {
+                let through_term = match i.tag() {
+                    Tag::Local => true,
+                    Tag::Vocab | Tag::Delta => !same_generation,
+                    _ => false,
+                };
+                if !through_term {
+                    return Ok(i);
+                }
+                let term = v.terms.term_budgeted(&v.snap, i, &mut decode_lease)?;
+                let id = match &term {
+                    None => Ok(Id::UNDEF),
+                    Some(t) => terms.intern_budgeted(
+                        snap,
+                        t,
+                        |grow, n| {
+                            if grow {
+                                temp_lease.try_reserve(n as u64)
+                            } else {
+                                temp_lease.release(n as u64);
+                                Ok(())
+                            }
+                        },
+                        |grow, n| {
+                            if grow {
+                                keys_lease.try_reserve(n as u64)
+                            } else {
+                                keys_lease.release(n as u64);
+                                Ok(())
+                            }
+                        },
+                        || super::budget::budget_error(sparkles_budget::ParentRefused::Overflow),
+                    ),
+                };
+                drop(term);
+                decode_lease.release(decode_lease.bytes());
+                id
+            };
             for (idx, (r, w)) in v.table.iter().enumerate() {
-                let row: Row = r
-                    .iter()
-                    .map(|&i| match i.tag() {
-                        Tag::Local => v
-                            .terms
-                            .term(&v.snap, i)
-                            .map_or(Id::UNDEF, |t| self.terms.intern(snap, &t)),
-                        Tag::Vocab | Tag::Delta if !same_generation => v
-                            .terms
-                            .term(&v.snap, i)
-                            .map_or(Id::UNDEF, |t| self.terms.intern(snap, &t)),
-                        _ => i,
-                    })
-                    .collect();
+                if idx % 1024 == 0 {
+                    #[cfg(test)]
+                    circuit_test_hook(CircuitTestPhase::CompareRows);
+                    control.check()?;
+                }
                 let next_bytes =
                     (before.len() as u64 + 1).saturating_mul(super::zset::row_bytes(width));
                 if next_bytes > before_lease.bytes() {
                     before_lease.try_set(next_bytes)?;
                 }
+                let row = r.iter().map(|&i| remap(i)).collect::<Result<Row>>()?;
                 before.add(row, w);
-                if idx % 1024 == 1023 {
-                    self.budget.try_set_state(self.accounted_bytes())?;
-                }
             }
         }
-        self.budget.try_set_state(self.accounted_bytes())?;
+        control.check()?;
+        let keys = keys_lease.bytes();
+        self.budget
+            .handle()
+            .move_scratch_to_pass(&mut keys_lease, keys);
+        self.budget.commit_pass(self.accounted_bytes())?;
         let mut diff_lease = self.budget.scratch_lease();
-        let diff = Self::minus_budgeted(&self.result, &before, width, &mut diff_lease)?;
+        let diff = Self::minus_budgeted(&self.result, &before, width, &mut diff_lease, control)?;
         drop(before);
         drop(before_lease);
         Ok((diff, diff_lease))
@@ -2155,7 +2238,8 @@ impl Circuit {
 
     /// Put back the version that a rebuild after a failed pass compared with, when the
     /// rebuild failed: readers keep reading it, the next pass evaluates the query again,
-    /// and the version it publishes is made from every row.
+    /// and the version it publishes is made from every row. The version holds its key
+    /// backings alone, so [`Self::version_bytes`] keeps them charged until it drops.
     fn restore_published(
         &mut self,
         published: Option<Arc<ViewVersion>>,
@@ -2174,11 +2258,13 @@ impl Circuit {
         self.budget.abort_pass(self.accounted_bytes());
     }
 
+    /// The rows of `now` minus the rows of `before`, checking `control` as they are read.
     fn minus_budgeted(
         now: &ZSet,
         before: &ZSet,
         width: usize,
         lease: &mut super::budget::ScratchLease,
+        control: &Control,
     ) -> Result<Changes> {
         let mut out = Changes::new();
         let row_sz = (width as u64) * 8;
@@ -2199,13 +2285,19 @@ impl Circuit {
             out.push((row.clone(), w));
             Ok(())
         };
-        for (r, w) in now.iter() {
+        for (idx, (r, w)) in now.iter().enumerate() {
+            if idx % 1024 == 0 {
+                control.check()?;
+            }
             let d = w - before.get(r);
             if d != 0 {
                 push(&mut out, r, d)?;
             }
         }
-        for (r, w) in before.iter() {
+        for (idx, (r, w)) in before.iter().enumerate() {
+            if idx % 1024 == 0 {
+                control.check()?;
+            }
             if now.get(r) == 0 {
                 push(&mut out, r, -w)?;
             }
@@ -2775,6 +2867,8 @@ impl Circuit {
 enum CircuitTestPhase {
     AfterBuildSample,
     AfterAdvanceSample,
+    /// before each batch of published rows a rebuild compares with
+    CompareRows,
 }
 
 #[cfg(test)]
