@@ -210,7 +210,7 @@ impl StagedQuads {
         self.bytes += quad_bytes(&q);
         self.quads.push(q);
         #[cfg(test)]
-        PEAK_BYTES_FOR_TEST.with(|p| p.set(p.get().max(self.bytes)));
+        let _ = PEAK_BYTES_FOR_TEST.try_with(|p| p.set(p.get().max(self.bytes)));
     }
 
     /// Forget the prepared quads, once they were encoded under the lock.
@@ -262,7 +262,7 @@ impl StagedQuads {
 
     fn prepare_classified(&self, q: &QuadParts<'_>, object: ObjectClass) -> [StagedTerm; 4] {
         #[cfg(test)]
-        PREPARED_FOR_TEST.with(|c| c.set(c.get() + 1));
+        let _ = PREPARED_FOR_TEST.try_with(|c| c.set(c.get() + 1));
         let s = match q.subject {
             NamedOrBlankNode::NamedNode(n) => self.key(id::iri_key(n.as_str())),
             NamedOrBlankNode::BlankNode(b) => StagedTerm::Scoped(Term::BlankNode(b.clone())),

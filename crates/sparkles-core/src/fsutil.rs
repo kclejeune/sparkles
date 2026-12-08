@@ -25,7 +25,10 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
             dir
         };
         #[cfg(test)]
-        if FAIL_DIR_SYNC.with(|path| path.borrow().as_deref() == Some(dir)) {
+        if FAIL_DIR_SYNC
+            .try_with(|path| path.borrow().as_deref() == Some(dir))
+            .unwrap_or(false)
+        {
             return Err(io::Error::other("injected directory sync failure"));
         }
         File::open(dir)?.sync_all()?;

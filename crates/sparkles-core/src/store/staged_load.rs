@@ -169,7 +169,7 @@ thread_local! {
 /// rename that moves a stage into place still falls back when they are not.
 fn same_device(a: &Path, b: &Path) -> bool {
     #[cfg(test)]
-    if OTHER_DEVICE_FOR_TEST.with(|c| c.get()) {
+    if OTHER_DEVICE_FOR_TEST.try_with(|c| c.get()).unwrap_or(false) {
         return false;
     }
     #[cfg(unix)]
@@ -336,7 +336,7 @@ thread_local! {
 /// Move a staged build to its generation's name.
 fn rename_stage(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(test)]
-    if CROSS_DEVICE_FOR_TEST.with(|c| c.get()) {
+    if CROSS_DEVICE_FOR_TEST.try_with(|c| c.get()).unwrap_or(false) {
         return Err(std::io::ErrorKind::CrossesDevices.into());
     }
     std::fs::rename(from, to)
@@ -344,7 +344,7 @@ fn rename_stage(from: &Path, to: &Path) -> std::io::Result<()> {
 
 fn stage_max() -> usize {
     #[cfg(test)]
-    if let Some(n) = STAGE_MAX_FOR_TEST.with(|c| c.get()) {
+    if let Some(n) = STAGE_MAX_FOR_TEST.try_with(|c| c.get()).ok().flatten() {
         return n;
     }
     STAGE_MAX_QUADS
@@ -873,7 +873,7 @@ impl Store {
             };
             let built = self.build_staged(&stage, o, &mut kinds)?;
             #[cfg(test)]
-            BEFORE_RECONCILE_FOR_TEST.with(|f| {
+            let _ = BEFORE_RECONCILE_FOR_TEST.try_with(|f| {
                 if let Some(f) = f.borrow_mut().as_mut() {
                     f(attempt);
                 }
@@ -906,7 +906,8 @@ impl Store {
                 continue;
             }
             #[cfg(test)]
-            LAST_STAGED_FOR_TEST.with(|c| *c.borrow_mut() = Some((kinds.clone(), attempt, held)));
+            let _ = LAST_STAGED_FOR_TEST
+                .try_with(|c| *c.borrow_mut() = Some((kinds.clone(), attempt, held)));
             let (mut built, view) = built;
             // the store's bindings win over the sources', as in the unstaged build
             let mut combined = prefixes;

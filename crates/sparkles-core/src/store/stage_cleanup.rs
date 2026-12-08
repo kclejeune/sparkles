@@ -56,7 +56,9 @@ mod unix {
             }
             #[cfg(test)]
             if keep_marker {
-                super::BEFORE_CHILD.with(|hook| hook.take().map_or(Ok(()), |f| f()))?;
+                super::BEFORE_CHILD
+                    .try_with(|hook| hook.take().map_or(Ok(()), |f| f()))
+                    .unwrap_or(Ok(()))?;
             }
             remove_child(dir, name)?;
         }
