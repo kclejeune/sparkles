@@ -232,6 +232,13 @@ impl Policy {
         self
     }
 
+    /// Whether this policy redacts known values ([`Policy::with_known_values`]), which a
+    /// stored fingerprint must not stand for, as even a salted digest of the secrets
+    /// would let anyone holding it test guesses of them.
+    pub fn has_known_values(&self) -> bool {
+        self.known_count > 0
+    }
+
     /// A digest of everything that decides what this policy redacts: its patterns, its
     /// entropy and personal-data detectors, its allow-list, its known values and their
     /// label. Two policies with the same fingerprint redact every text alike. `salt`

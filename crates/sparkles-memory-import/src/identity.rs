@@ -9,8 +9,9 @@
 //!
 //! A read records an identity only when the file's metadata was the same before and
 //! after the bytes were read, and when neither time is within [`RACY_WINDOW`] of the
-//! clock. A file written in the same clock tick as the read could otherwise keep the
-//! recorded times with other bytes. Such a file has no identity, and the next sync
+//! clock as it stood before the read began. A file written in the same clock tick as
+//! the read could otherwise keep the recorded times with other bytes, and the clock is
+//! taken first so that a slow or descheduled read cannot make such a file look settled. Such a file has no identity, and the next sync
 //! reads and hashes it again. Other platforms record no identity, so every sync hashes
 //! every file there.
 
@@ -102,6 +103,13 @@ pub enum Stable {
 /// later sync: the identity of the open file before the read, when it matches the one
 /// after the read and neither time is racy.
 pub fn read_stable(path: &Path, limit: u64) -> Stable {
+    read_stable_at(path, limit, SystemTime::now)
+}
+
+/// [`read_stable`] with the clock `now`, which it asks once, before the file's first
+/// metadata sample.
+fn read_stable_at(path: &Path, limit: u64, now: impl FnOnce() -> SystemTime) -> Stable {
+    let started = now();
     let Ok(mut file) = std::fs::File::open(path) else {
         return Stable::Unreadable;
     };
@@ -124,7 +132,7 @@ pub fn read_stable(path: &Path, limit: u64) -> Stable {
             .ok()
             .and_then(|m| FileIdentity::of(&m))
             .is_some_and(|after| after == *id && after.len == bytes.len() as u64)
-            && !id.racy(SystemTime::now())
+            && !id.racy(started)
     });
     Stable::Read(before.modified().ok(), bytes, identity)
 }
@@ -157,5 +165,42 @@ mod tests {
             read_stable(&d.path().join("missing"), 3),
             Stable::Unreadable
         ));
+    }
+
+    /// The settle window counts from the clock before the read, so a read that took
+    /// long, or was descheduled, does not make a file written just before it look
+    /// settled.
+    #[test]
+    fn the_window_counts_from_before_the_read() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.md");
+        std::fs::write(&p, "alpha").unwrap();
+        let start = SystemTime::now();
+        // A clock that has moved far past the window by the time the read ends. A
+        // check against the clock after the read would take the file as settled.
+        let calls = Cell::new(0);
+        let slow = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                start
+            } else {
+                start + Duration::from_secs(3600)
+            }
+        };
+        let Stable::Read(_, bytes, id) = read_stable_at(&p, 100, slow) else {
+            panic!("read");
+        };
+        assert_eq!(bytes, b"alpha");
+        assert!(
+            id.is_none(),
+            "the file changed within the window before the read"
+        );
+        assert_eq!(calls.get(), 1, "the clock is asked once, before the read");
+        // a clock that already stood past the window when the read began
+        let Stable::Read(_, _, id) = read_stable_at(&p, 100, || start + Duration::from_secs(3600))
+        else {
+            panic!("read");
+        };
+        assert_eq!(id, FileIdentity::of_path(&p));
     }
 }

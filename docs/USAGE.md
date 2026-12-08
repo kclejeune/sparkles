@@ -4681,7 +4681,9 @@ existing sources whose ownership or absence it cannot establish. The next comple
 sync checks the server again before recording deletions.
 
 A sync skips the server when nothing changed since the last one, and it decides this
-from a local cache under `$XDG_STATE_HOME/sparkles/memory`. On Unix the cache records each
+from a local cache under `$XDG_STATE_HOME/sparkles/memory`. The shortcut skips listing
+and reconciling unchanged notes with the server, while the sync still reads the memory
+settings and resolves the dataset's context. On Unix the cache records each
 file's device, inode, length and modification and status-change times from the read
 that gave its digest, and a file whose metadata still matches is not read again. Any
 write, rename over the file or change of its modification time moves the status-change
@@ -4690,7 +4692,14 @@ read. A file changed within three seconds of its read, and every file on other
 platforms, is read and hashed on the next sync. A change to the redaction patterns or
 known values makes the next sync reconcile every area with the server, since redaction
 can change a memory's key. So does a cached file that the scan no longer lists, such as
-one replaced by a symbolic link.
+one replaced by a symbolic link. The cache stores a salted fingerprint of the redaction
+policy, except when the policy has known values, since a digest of those values would
+let anyone holding the cache file test guesses of them. Under such a policy every sync
+reads every file and reconciles with the server. A directory or file the scan cannot
+read keeps the sources under it, and a sync deletes them only after a scan that reads
+it. A Codex sync lists the `AGENTS.md` files from the repository root down to the
+working directory, so a sync from the root keeps the files that a sync from a
+subdirectory imported.
 
 A direct registration under the import base, or in any graph when
 `redaction.everywhere` is true, fails with `secret-detected` when the server detects a

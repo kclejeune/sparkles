@@ -19,12 +19,12 @@
 //! the first.
 
 use super::conn::{CmdError, Conn, val};
-use super::sync::{self, Cache, CacheEntry, FileReport, RegisterText, SyncOpts, count, normalize};
+use super::sync::{self, Cache, FileReport, RegisterText, SyncOpts, count, normalize};
 use serde_json::Value;
-use sparkles_memory_import::redact;
 use sparkles_memory_import::transcripts::{self, Format, Session, render, split};
 use sparkles_memory_import::vocab::{self, XSD_DATETIME, XSD_INTEGER, mem};
 use sparkles_memory_import::{Ctx, Fact, FileImport, FileKind, Harness, Obj, Project, Roots};
+use sparkles_memory_import::{identity, redact};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -275,6 +275,20 @@ fn path_hash(path: &Path, root: &Path) -> String {
         .collect()
 }
 
+/// The graph of a transcript that the cache vouches for without a read: its entry was
+/// recorded under the current redaction policy from a stable read whose identity the
+/// file still has ([`Cache::vouches`]), and the server still has the session. Any other
+/// transcript is read, rendered and redacted again, and compared with the server's
+/// digests.
+fn unchanged_graph<'c>(
+    cache: &'c Cache,
+    path: &Path,
+    digests: &HashMap<String, BTreeMap<String, String>>,
+) -> Option<&'c str> {
+    let e = cache.vouches(path)?;
+    digests.contains_key(&e.graph).then_some(e.graph.as_str())
+}
+
 /// Import the project's transcripts. Returns a report per transcript.
 pub fn sync(run: &Run, cache: &mut Cache) -> Result<Vec<FileReport>, CmdError> {
     let mut found = find(run.roots, run.project, &run.harnesses, run.opts.subagents);
@@ -309,18 +323,17 @@ pub fn sync(run: &Run, cache: &mut Cache) -> Result<Vec<FileReport>, CmdError> {
             ..Default::default()
         };
         let is_named = named.as_ref().is_some_and(|n| *n == f.path);
-        let stamp = sync::stamp(&f.path);
-        if !is_named
-            && let Some(e) = cache.files.get(&path_key)
-            && stamp.is_some_and(|(m, l)| m == e.mtime && l == e.len)
-            && digests.contains_key(&e.graph)
-        {
-            rep.graph = e.graph.clone();
+        if !is_named && let Some(graph) = unchanged_graph(cache, &f.path, &digests) {
+            rep.graph = graph.to_owned();
             rep.status = "unchanged".into();
             reports.push(rep);
             continue;
         }
-        let Ok(raw) = std::fs::read_to_string(&f.path) else {
+        let read = match identity::read_stable(&f.path, u64::MAX - 1) {
+            identity::Stable::Read(_, bytes, id) => String::from_utf8(bytes).ok().map(|r| (r, id)),
+            _ => None,
+        };
+        let Some((raw, file_identity)) = read else {
             rep.status = "skipped".into();
             rep.reason = Some("unreadable".into());
             reports.push(rep);
@@ -416,14 +429,12 @@ pub fn sync(run: &Run, cache: &mut Cache) -> Result<Vec<FileReport>, CmdError> {
                 .enumerate()
                 .all(|(k, d)| m.get(&iri_of(k)) == Some(d))
         });
-        let entry = CacheEntry {
-            digest: expected.first().cloned().unwrap_or_default(),
-            body_digest: String::new(),
-            graph: graph.clone(),
-            mtime: stamp.map_or(0, |s| s.0),
-            len: stamp.map_or(0, |s| s.1),
-            identity: None,
-        };
+        let entry = cache.record(
+            expected.first().cloned().unwrap_or_default(),
+            String::new(),
+            graph.clone(),
+            file_identity,
+        );
         if same {
             rep.status = "unchanged".into();
             if !run.sync.dry_run {
@@ -627,6 +638,7 @@ fn session_facts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn durations() {
@@ -636,5 +648,63 @@ mod tests {
         );
         assert_eq!(parse_duration("90m"), Some(Duration::from_secs(5400)));
         assert_eq!(parse_duration("x"), None);
+    }
+
+    /// A transcript counts as unchanged without a read only on an entry with a verified
+    /// file identity recorded under the current redaction policy. A version 1 entry
+    /// whose modification time and length still match is read again.
+    #[test]
+    fn a_transcript_shortcut_needs_an_identity_and_the_policy() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+        let (mtime, len) = sync::stamp(&path).unwrap();
+        let graph = "https://example.org/memory/import/claude-code/p/sessions/s";
+        let digests: HashMap<_, _> = [(graph.to_string(), BTreeMap::new())].into();
+        let cache_path = d.path().join("cache.json");
+        let v1 = json!({
+            "version": 1,
+            "files": { path.display().to_string(): {
+                "digest": "sha256:d", "bodyDigest": "", "graph": graph,
+                "mtime": mtime, "len": len,
+            }},
+        });
+        std::fs::write(&cache_path, v1.to_string()).unwrap();
+        let policy = redact::Policy::from_patterns(redact::builtin());
+        let mut cache = Cache::load(&cache_path).unwrap();
+        cache.apply_policy(&policy);
+        assert!(unchanged_graph(&cache, &path, &digests).is_none());
+
+        // a stable read under the current policy vouches for the file
+        let identity::Stable::Read(_, _, id) =
+            identity::with_racy_window(Duration::ZERO, || identity::read_stable(&path, 100))
+        else {
+            panic!("read");
+        };
+        let e = cache.record("sha256:d".into(), String::new(), graph.into(), id);
+        cache.files.insert(path.display().to_string(), e);
+        assert_eq!(
+            unchanged_graph(&cache, &path, &digests).is_some(),
+            cfg!(unix)
+        );
+        // nor without the session on the server
+        assert!(unchanged_graph(&cache, &path, &HashMap::new()).is_none());
+        // a racy read records no identity
+        let id = match identity::read_stable(&path, 100) {
+            identity::Stable::Read(_, _, id) => id,
+            _ => panic!("read"),
+        };
+        assert!(id.is_none());
+        let e = cache.record("sha256:d".into(), String::new(), graph.into(), id);
+        let mut racy = Cache::load(&cache_path).unwrap();
+        racy.apply_policy(&policy);
+        racy.files.insert(path.display().to_string(), e);
+        assert!(unchanged_graph(&racy, &path, &digests).is_none());
+
+        // another policy revokes the entry
+        let mut patterns = redact::builtin();
+        patterns.push(redact::Pattern::new("alias", "staging-alias").unwrap());
+        assert!(cache.apply_policy(&redact::Policy::from_patterns(patterns)));
+        assert!(unchanged_graph(&cache, &path, &digests).is_none());
     }
 }
