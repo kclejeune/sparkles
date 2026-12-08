@@ -4402,15 +4402,22 @@ pub(super) fn no_xy(v: super::dl_clause::XLit) -> bool {
 /// over v in place of a successor term of t.
 pub(super) fn into_nominal(ix: &Index, d: Ex) -> Option<(Role, u32)> {
     let dx = dix(ix);
-    // a maximum must still merge r(x, v) with the other r-successors, which the counting
-    // rules do over successor terms
-    if dx.root.is_none() || dx.counting {
-        return None;
-    }
+    dx.root?;
     let h = ix.head(d);
-    let Node::Exist(r, _) = h.node else {
+    let Node::Exist(r, filler) = h.node else {
         return None;
     };
+    if dx.counting {
+        // The local and ground at-most rules both take edges to constants. An
+        // explicit value needs only that edge and the range facts at the value.
+        // Minimum-cardinality witnesses with fresh fillers retain their distinct
+        // successor terms, including when the filler implies a singleton.
+        let Node::Nominal(value) = ix.head(filler).node else {
+            return None;
+        };
+        let (_, bound) = dx.nom.as_ref()?.offset(r)?;
+        return (bound == 1).then_some((r, value));
+    }
     singleton_of(ix, h.succ).map(|v| (r, v))
 }
 

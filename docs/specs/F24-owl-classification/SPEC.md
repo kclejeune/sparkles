@@ -9820,6 +9820,22 @@ conclusions on `13545` and 65,472 on `9890`. The native classifiers on the
 original ablations still exceed the bound even with the reference hierarchy
 added as input. The lower approximation alone cannot certify non-subsumptions.
 
+For an explicit value restriction on a role whose largest indexed at-most
+bound is one, the rooted counting rules now use the edge to the named value
+directly. Both local and ground at-most inferences can merge that value with
+another successor. Existentials with other fillers retain their successor
+terms, including witnesses introduced for a minimum cardinality. This change
+keeps the query context's order. In the two-blend regression each blend has a
+color value distinct from two of the three enumerands. Both blends must
+therefore have the remaining color. On one cautious thread the counted run
+uses 39,521 units of DL work, down from 106,392. A separate test checks that
+an equality forced by a blend affects its other value restrictions and that
+requiring the values to differ makes that blend unsatisfiable.
+
+The counted run still reaches the 524,288 bound on both wine ablations. The
+fallback leaves out 61 axioms on `13545` and 87 on `9890`. Each partial taxonomy
+misses 25 direct edges on which HermiT and Konclude agree.
+
 #### Item 1706 model projection and universal propagation
 
 `ore_ont_8480`, `ore_ont_1199`, ablated `ore_ont_9654` and `ore_ont_13928`
