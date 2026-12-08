@@ -89,7 +89,7 @@ fn closure_state_counts_against_the_memory_budget() {
     let store = star(200_000);
     let q = "SELECT (COUNT(*) AS ?n) WHERE { ?leaf <urn:b>* <urn:root> }";
     let tight = QueryOptions {
-        max_memory_bytes: Some(4 << 20),
+        max_memory_bytes: Some(1 << 20),
         no_cache: true,
         ..Default::default()
     };

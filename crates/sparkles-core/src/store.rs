@@ -9113,11 +9113,16 @@ impl Store {
                         if parsed % 65_536 == 1 {
                             o.check()?;
                         }
+                        let stage = if txn.is_none() {
+                            crate::preview::RefusalStage::Prepare
+                        } else {
+                            crate::preview::RefusalStage::Parse
+                        };
                         self.check_memory_before(
                             parsed,
                             parsed_reifier_keys,
                             o,
-                            crate::preview::RefusalStage::Parse,
+                            stage,
                             &mut early,
                         )?;
                         if txn.is_none() {
@@ -9175,7 +9180,9 @@ impl Store {
         })();
         if let Err(load_error) = prepared {
             if lock_failed.get() {
-                return Err(load_error);
+                let err =
+                    with_early_refusal::<()>(Err(load_error.into_inner()), early).unwrap_err();
+                return Err(SparqlLoadError::Store(err));
             }
             let is_source = matches!(load_error, SparqlLoadError::Source(_));
             let error = load_error.into_inner();

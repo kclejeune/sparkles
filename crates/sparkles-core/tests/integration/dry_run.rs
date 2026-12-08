@@ -1207,11 +1207,10 @@ fn replay_preview_quota_counts_vocabulary_framing_from_earlier_steps() {
 }
 
 /// A dry run of a transactional load or replace into an in-memory store over its limit
-/// reports the first refusal the write itself meets. Both parse their sources before the
-/// guard validates, so the memory refusal comes before a rejection. A load opens its
-/// transaction, which checks the precondition, before it parses, and a replace parses
-/// before it opens one, so the precondition comes first for a load and second for a
-/// replace. The preview's sizes are those of the check that refused it.
+/// reports the first refusal the write itself meets. Both stage and parse their sources
+/// off-lock before opening a transaction or running the guard, so the memory refusal
+/// comes before both the precondition and the guard. The preview's sizes are those of
+/// the check that refused it.
 #[test]
 fn an_early_memory_refusal_comes_in_the_order_of_the_write() {
     let limited = || {
@@ -1254,20 +1253,15 @@ fn an_early_memory_refusal_comes_in_the_order_of_the_write() {
             let e = write(&s, opts(false)).unwrap_err();
             let p = preview::catch(write(&s, opts(true))).unwrap();
             assert_eq!(s.snapshot().len(), before, "{what}");
-            if precondition && !replace {
-                assert!(matches!(e, Error::PreconditionFailed(_)), "{what}: {e}");
-                assert_eq!(p.outcome(), Outcome::PreconditionFailed, "{what}");
-            } else {
-                assert!(matches!(e, Error::StorageFull(_)), "{what}: {e}");
-                assert_eq!(p.outcome(), Outcome::StorageRefused, "{what}");
-                assert_eq!(p.error(), Some(e.to_string()), "{what}");
-                assert!(p.rejected(), "{what}");
-                assert!(
-                    p.storage.projected.unwrap() > p.storage.limit.unwrap(),
-                    "{what}: {:?}",
-                    p.storage
-                );
-            }
+            assert!(matches!(e, Error::StorageFull(_)), "{what}: {e}");
+            assert_eq!(p.outcome(), Outcome::StorageRefused, "{what}");
+            assert_eq!(p.error(), Some(e.to_string()), "{what}");
+            assert!(p.rejected(), "{what}");
+            assert!(
+                p.storage.projected.unwrap() > p.storage.limit.unwrap(),
+                "{what}: {:?}",
+                p.storage
+            );
         }
     }
 }

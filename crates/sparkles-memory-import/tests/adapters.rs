@@ -420,6 +420,7 @@ fn project_keys_are_redacted_in_remote_and_local_graphs_and_labels() {
     let f = fixture();
     let c = ctx();
     let dir = f._dir.path().join("private-local");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
     let remote = f._dir.path().join("remote");
     write(
         &remote.join(".git/config"),
