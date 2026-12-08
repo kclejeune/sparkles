@@ -11,15 +11,24 @@
 # cardinality zero, dt-not-type and the other inconsistencies) are not
 # materialization rules: the inconsistency checks of diagnostics.rs cover
 # them. Not covered: cardinality > 1, reflexive owl:sameAs for every
-# individual (eq-ref), dt-type2 and dt-eq for every literal, dt-diff for
-# every pair of literals with different values, property chains of more
-# than 3 properties and keys of more than 2. Each longer
-# chain or key rule adds thousands of rules to the demand programs of
-# query-time reasoning.
+# individual (eq-ref), property chains of more than 3 properties and keys
+# of more than 2. Each longer chain or key rule adds thousands of rules to
+# the demand programs of query-time reasoning.
+#
+# dt-type2, dt-eq and dt-diff are not materialized for every literal or
+# every pair of literals. The data values of literals decide them where a
+# rule or a check reads them (datavalue.rs): isDType reads dt-type2, the
+# dt-eq-* rules below state the literal values that keys, inverse
+# functional properties and owl:hasValue compare in canonical form (dt-eq
+# with eq-rep-o), and the diagnostics report two different values of a
+# functional property, of a property limited to one value or of one
+# owl:sameAs class (dt-diff with eq-diff1).
 #
 # Sparkles builtins used beyond Jena's: listMember(?list, ?x) enumerates
 # the members of an RDF list; listForAll(?list, ?s, ?p) holds when
-# (?s ?p m) exists for every member m.
+# (?s ?p m) exists for every member m; canonicalValue(?l, ?c) binds ?c to
+# the canonical literal of the data value of literal ?l when that is
+# another term.
 #------------------------------------------------------------------
 
 #------------------------------------------------------------------
@@ -196,6 +205,12 @@
            (?x rdf:type ?c), (?x ?p1 ?z1), (?x ?p2 ?z2),
            (?y rdf:type ?c), (?y ?p1 ?z1), (?y ?p2 ?z2), notEqual(?x, ?y) -> (?x owl:sameAs ?y)]
 
+# dt-eq with eq-rep-o for the values that keys and inverse functional properties
+# compare: each literal value of such a property is stated in the canonical form of its
+# data value too, so that prp-key and prp-ifp join values where they join terms
+[dt-eq-key: (?c owl:hasKey ?l), listMember(?l, ?p), (?x ?p ?z), canonicalValue(?z, ?k) -> (?x ?p ?k)]
+[dt-eq-ifp: (?p rdf:type owl:InverseFunctionalProperty), (?x ?p ?z), canonicalValue(?z, ?k) -> (?x ?p ?k)]
+
 #------------------------------------------------------------------
 # Equality (owl:sameAs). Reflexive sameAs is not materialized; replacement
 # skips owl:sameAs itself (its closure is computed by eq-sym / eq-trans).
@@ -217,6 +232,11 @@
 # owl:hasValue (Jena hasValueIF)
 [cls-hv1: (?x owl:hasValue ?y), (?x owl:onProperty ?p), (?u rdf:type ?x) -> (?u ?p ?y)]
 [cls-hv2: (?x owl:hasValue ?y), (?x owl:onProperty ?p), (?u ?p ?y) -> (?u rdf:type ?x)]
+# dt-eq with eq-rep-o for a literal owl:hasValue and the values of its property, so that
+# cls-hv2 joins values where it joins terms
+[dt-eq-hv1: (?x owl:hasValue ?y), canonicalValue(?y, ?k) -> (?x owl:hasValue ?k)]
+[dt-eq-hv2: (?x owl:hasValue ?y), isLiteral(?y), (?x owl:onProperty ?p), (?u ?p ?z),
+            canonicalValue(?z, ?k) -> (?u ?p ?k)]
 
 # owl:someValuesFrom (Jena someRec2 / someRec2b)
 [cls-svf1: (?x owl:someValuesFrom ?y), (?x owl:onProperty ?p), (?u ?p ?v), (?v rdf:type ?y) -> (?u rdf:type ?x)]

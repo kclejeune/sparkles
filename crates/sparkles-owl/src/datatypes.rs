@@ -75,15 +75,11 @@ pub fn lexical(datatype: &str, lex: &str) -> Option<bool> {
 }
 
 /// An upper bound on the heap bytes that [`lexical`] holds at once while it checks `lex`
-/// against `datatype`, found without allocating. Only the base64 and XML literal checks
-/// allocate, and every other datatype's check holds nothing.
+/// against `datatype`, found without allocating. Only the XML literal check allocates,
+/// and every other datatype's check holds nothing.
 pub(crate) fn lexical_scratch(datatype: &str, lex: &str) -> usize {
     if datatype == vocab::RDF_XML_LITERAL {
         return xml_content_scratch(lex);
-    }
-    if local(datatype) == Some("base64Binary") {
-        // the characters without their spaces, which a collect grows by doubling
-        return vec_scratch::<u8>(lex.len());
     }
     0
 }
@@ -720,21 +716,163 @@ fn base64(s: &str) -> bool {
     if s.starts_with(' ') || s.ends_with(' ') || s.contains("  ") {
         return false;
     }
-    let cs: Vec<u8> = s.bytes().filter(|b| *b != b' ').collect();
-    if !cs.len().is_multiple_of(4) {
+    // the characters without their spaces, read in place
+    let cs = || s.bytes().filter(|b| *b != b' ');
+    let n = cs().count();
+    if !n.is_multiple_of(4) {
         return false;
     }
     let alpha = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-    let pad = cs.iter().rev().take_while(|b| **b == b'=').count();
-    if pad > 2 || !cs[..cs.len() - pad].iter().all(|b| alpha(*b)) {
+    let pad = cs().rev().take_while(|b| *b == b'=').count();
+    if pad > 2 || !cs().take(n - pad).all(alpha) {
         return false;
     }
     // the character before the padding carries no bits the padding drops
-    match (pad, cs.len().checked_sub(pad + 1).map(|i| cs[i])) {
+    match (pad, n.checked_sub(pad + 1).and_then(|i| cs().nth(i))) {
         (1, Some(b)) => b"AEIMQUYcgkosw048".contains(&b),
         (2, Some(b)) => b"AQgw".contains(&b),
         _ => true,
     }
+}
+
+/// Why an `xsd:dateTime` lexical form has no fields that [`date_time_parts`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateTimeError {
+    /// the form is outside the lexical space
+    IllTyped,
+    /// the year is beyond fifteen digits, which the fields do not hold
+    Large,
+}
+
+/// The fields of an `xsd:dateTime` lexical form of XML Schema 1.1 §3.3.7, read exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateTimeParts<'a> {
+    /// the year with astronomical numbering, so that year 0 is 1 BCE
+    pub year: i64,
+    pub month: u8,
+    pub day: u8,
+    /// the hour, which is 24 only at `24:00:00`
+    pub hour: u8,
+    pub minute: u8,
+    /// the seconds as written, `ss` or `ss.s+`, with every digit of the fraction
+    pub seconds: &'a str,
+    /// the timezone offset in minutes, when the form has one
+    pub offset: Option<i16>,
+}
+
+fn two(s: &str) -> Option<i64> {
+    (s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The days from 1970-01-01 to a date of the proleptic Gregorian calendar, with
+/// astronomical year numbering, so that year 0 is 1 BCE as in XML Schema 1.1.
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i128 {
+    let y = i128::from(if m <= 2 { y - 1 } else { y });
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i128::from(m);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i128::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// The date of the proleptic Gregorian calendar that lies `days` after 1970-01-01, as
+/// its year, month and day, the inverse of [`days_from_civil`].
+pub fn civil_from_days(days: i128) -> (i128, u8, u8) {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    let y = yoe + era * 400 + i128::from(m <= 2);
+    (y, m, d)
+}
+
+/// The fields of an `xsd:dateTime` lexical form of XML Schema 1.1 §3.3.7,
+/// `-?yyyy-mm-ddThh:mm:ss(.s+)?(Z|(+|-)hh:mm)?`, with years of up to fifteen digits and
+/// seconds of any precision. Unlike [`lexical`], which reads date-times with a parser
+/// that refuses fractions of a second past eighteen digits, this reads every form of the
+/// lexical space whose year fits, and keeps the fraction as written.
+pub fn date_time_parts(lex: &str) -> Result<DateTimeParts<'_>, DateTimeError> {
+    let bad = DateTimeError::IllTyped;
+    // every form is ASCII, which also keeps the slices below on character boundaries
+    if !lex.is_ascii() {
+        return Err(bad);
+    }
+    let (neg, s) = match lex.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, lex),
+    };
+    let (date, rest) = s.split_once('T').ok_or(bad)?;
+    let mut dp = date.splitn(3, '-');
+    let ys = dp.next().ok_or(bad)?;
+    let month = dp.next().and_then(two).ok_or(bad)?;
+    let day = dp.next().and_then(two).ok_or(bad)?;
+    if ys.len() < 4
+        || !ys.bytes().all(|b| b.is_ascii_digit())
+        || (ys.len() > 4 && ys.starts_with('0'))
+    {
+        return Err(bad);
+    }
+    if ys.len() > 15 {
+        return Err(DateTimeError::Large);
+    }
+    let year: i64 = ys.parse().map_err(|_| DateTimeError::Large)?;
+    let year = if neg { -year } else { year };
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return Err(bad);
+    }
+    let (time, offset) = if let Some(t) = rest.strip_suffix('Z') {
+        (t, Some(0i16))
+    } else if rest.len() > 6 && matches!(rest.as_bytes()[rest.len() - 6], b'+' | b'-') {
+        let (t, o) = rest.split_at(rest.len() - 6);
+        let sign = if o.starts_with('-') { -1 } else { 1 };
+        let h = two(&o[1..3]).ok_or(bad)?;
+        let m = two(&o[4..6]).ok_or(bad)?;
+        if &o[3..4] != ":" || m > 59 || h > 14 || (h == 14 && m != 0) {
+            return Err(bad);
+        }
+        (t, Some(sign * (h * 60 + m) as i16))
+    } else {
+        (rest, None)
+    };
+    let mut tp = time.splitn(3, ':');
+    let (Some(hs), Some(ms), Some(ss)) = (tp.next(), tp.next(), tp.next()) else {
+        return Err(bad);
+    };
+    let h = two(hs).ok_or(bad)?;
+    let mi = two(ms).ok_or(bad)?;
+    let (whole, frac) = ss.split_once('.').unwrap_or((ss, ""));
+    let sec_whole = two(whole).ok_or(bad)?;
+    if ss.contains('.') && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(bad);
+    }
+    let zero_frac = frac.bytes().all(|b| b == b'0');
+    if mi > 59 || sec_whole > 59 || h > 24 || (h == 24 && (mi != 0 || sec_whole != 0 || !zero_frac))
+    {
+        return Err(bad);
+    }
+    Ok(DateTimeParts {
+        year,
+        month: month as u8,
+        day: day as u8,
+        hour: h as u8,
+        minute: mi as u8,
+        seconds: ss,
+        offset,
+    })
 }
 
 /// The namespace-well-formed XML content required of `rdf:XMLLiteral`. This checks

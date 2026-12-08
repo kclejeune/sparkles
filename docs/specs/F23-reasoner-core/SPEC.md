@@ -143,7 +143,10 @@ syntax and template calls built under item 959 and incremental maintenance remai
 item 958. The rule IR of the n-ary core is built under item 839, with its evaluation by
 strata, maintenance, explanations, witnesses, demand and the rule frontend, and its
 restricted chase and planner over relations remain. Phase 2, closure operators in demand
-programs, is built as the first half of item 521. The maintained derivation contract in
+programs, is built as the first half of item 521, and item 521 closed when the demand
+equality stage closed `owl:sameAs` with union-find. Item 518, literal value equality in
+OWL 2 RL, is built as described under
+[literal value equality](#literal-value-equality). The maintained derivation contract in
 `crates/sparkles-reasoner/src/contract.rs` establishes the shared state identity, delta
 input, typed fallback, budget reporting and exact parity verification surface over the
 reasoner and fixed-point maintenance engines. The other core and convergence phases remain
@@ -591,6 +594,18 @@ give the record. An earlier approximate run on stanley, a laptop with other work
 `c97471c3` against `5f3f69c2`, is in
 [its own directory](../../benchmarks/reasoning/runs/2026-11-20-item-521-stanley/env.txt).
 
+The equality stage of a demand program evaluates `owl:sameAs` with the free adornment,
+where the adorned copy of `eq-trans` binds neither end. An adorned copy of a symmetric
+rule whose magic atom also binds neither end, under the same magic fact, now joins that
+copy's operator, which closes the relation as an equivalence with union-find as the
+operators of a materialization do. Each class closes in one pass, symmetric pairs
+included, where `eq-sym` was a join that the transitive walks waited on, and the
+operator records the relation as closed, since its classes are cliques, so that the
+stage's transitive copies under other adornments skip it until another edge arrives.
+`src/query_closure_tests.rs` checks chains, cycles, merged classes and random graphs
+against the joins and a materialization, and that a chain of 401 values closes in at
+most two steps of the operator.
+
 A demand session sorts each chunk of derived facts it exports in predicate, object and
 subject order, the order in which joins mostly derive them, because a query that reads a cached table
 inserts its facts into the query's overlay and the operators' own order made that slower.
@@ -681,8 +696,7 @@ and memory bounds of item 798 continue to guard skewed closures during execution
 
 Derivation records over `FixedPoint` remain for item 836, which builds on this exact-mode
 program. Incremental maintenance by strata for `noValue` and negated atoms remains open
-under item 837 until item 839's strata are wired into stratified maintenance, and
-union-find closure for `eq-sym` in query-time demand remains under item 521.
+under item 837 until item 839's strata are wired into stratified maintenance.
 
 ### OWL 2 RL rules
 
@@ -693,7 +707,8 @@ annotation-property axioms of `prp-ap` and the `dt-type1` axioms for the RL data
 one through an entailment, or, for a rule whose conclusion is `false`, through the
 inconsistency check that reports it. `eq-ref`, `dt-type2`, `dt-eq` and `dt-diff` stay out of the
 materialization, since each would derive a fact for every term or every pair of
-literals, and roadmap item 518 covers them with a value operator. Chains of more
+literals, and roadmap item 518 decides the last three from literal values, as
+[literal value equality](#literal-value-equality) describes. Chains of more
 than 3 properties and keys of more than 2 would add thousands of rules to the demand
 programs of query-time reasoning, which have a cap of 50,000 rules, and roadmap item
 517 covers them in the n-ary core. The compact query session now admits 128
@@ -750,6 +765,99 @@ under the RDF-Based Semantics only the comprehension principles of OWL 2 Full en
 that it exists, which OWL 2 RL does not have. `WebOnt-I4.6-005-Direct` and
 `WebOnt-equivalentClass-008-Direct` conclude only declarations and annotations, which
 the Direct Semantics ignores in an entailed ontology.
+
+### Literal value equality
+
+Roadmap item 518 decides `dt-type2`, `dt-eq` and `dt-diff` from the data values of
+literals where the rules for keys, inverse functional properties and `owl:hasValue`,
+`isDType` and the three literal checks below read them, so that no fact is stated for
+every literal or every pair of literals. The other checks that meet literal values still
+compare RDF terms. `negative-property-assertion` matches an `owl:targetValue` as the same
+term, and `same-different` and `all-different` join `owl:sameAs` classes by term, so a
+denied value or a class that holds another form of the same value gives no finding.
+Roadmap item 1742 follows these checks. `crates/sparkles-reasoner/src/datavalue.rs` maps a literal to
+the canonical literal of its value under the OWL 2 datatype map, so that two literals
+have the same value exactly when their canonical literals are one term. A number of
+`owl:real` maps to an `xsd:integer` when it is integral and to an `xsd:decimal`
+otherwise, read exactly at any size. Strings, `rdf:PlainLiteral` and the types derived
+from `xsd:string` map to the simple or language-tagged literal with a lowercase tag. A
+date-time with a timezone maps to the same instant in UTC, and booleans, `xsd:double`,
+`xsd:float`, `xsd:hexBinary`, `xsd:base64Binary` and `xsd:anyURI` keep their datatype in a
+canonical lexical form. The value spaces of `owl:real`, `xsd:double` and `xsd:float` are
+pairwise disjoint, so `1` and `"1.0E0"^^xsd:double` are different values, and
+floating-point values compare by identity, so `-0` and `0` differ and `NaN` equals
+itself. Literals outside the map, `rdf:XMLLiteral` and ill-typed literals have no value,
+and no conclusion is drawn from them. A lexical form is read as it is, with the lexical
+spaces of `sparkles_owl::datatypes::lexical` that the OWL 2 DL check applies, so a number
+with surrounding whitespace or an `xsd:base64Binary` form whose padding drops nonzero bits
+is ill-typed. An `xsd:anyURI` value is its string with every character, so a nonbreaking
+space differs from a space. A language tag, of a language-tagged literal or of an
+explicitly typed `rdf:PlainLiteral`, must be a well-formed BCP 47 tag, and `en-a` is not
+one. Date-times are read with the exact parser of `sparkles_owl::datatypes`, so a
+fraction of a second keeps every digit past the eighteen that `oxsdatatypes` holds, and
+`literal-not-in-datatype` reads them with the same parser, so it never reports a
+date-time that the reasoner reads. A date-time whose year, or the year of the same
+instant in UTC, has more than fifteen digits has no value here and is undecided for
+`isDType` and the datatype check, so a canonical date-time is always one that the parser
+reads back.
+
+The `canonicalValue(?l, ?c)` builtin binds `?c` to the canonical literal of `?l`'s value
+when that is another term, reading the term from the dictionary. Inline integers,
+doubles and booleans are canonical by construction and cost one tag test. The builtin
+decodes the literal under the run's memory budget and admits the scratch of its
+canonicalization, at most four times the lexical form, before allocating it, so a large
+stored literal is refused within `max_memory`. An `xsd:double` or `xsd:float` admits
+twice the bound on formatting a double besides, since a subnormal such as `5e-324`
+formats to more than 325 bytes and the lookup of the canonical literal's inline id
+formats it again while the literal is live. `isDType` reads membership from the literal
+in place and allocates no canonical copy. A bound `?c`, such as one that a demand's
+magic fact binds, matches the canonical term alone and not another term that SPARQL
+compares equal to it, so a demand for `"1"^^xsd:double` derives nothing from
+`"01"^^xsd:int`, as a materialization does. Four rules of
+`rules/owl-rl.rules` apply `dt-eq` followed by `eq-rep-o` to the literal values that
+keys, inverse functional properties and `owl:hasValue` compare. `dt-eq-key` and
+`dt-eq-ifp` state each literal value of a key property or an inverse functional property
+in canonical form too, `dt-eq-hv1` states a literal `owl:hasValue` in canonical form, and
+`dt-eq-hv2` does so for the values of a property that a literal `owl:hasValue`
+restricts. `prp-key`, `prp-ifp` and `cls-hv2` then join values where they joined terms,
+in a materialization, under incremental maintenance and at query time alike, and the
+copies are facts that OWL 2 RL entails. The rules read only the facts of those
+properties, so a program whose ontology has no key, no inverse functional property and
+no literal `owl:hasValue` evaluates nothing more, and a literal without a value or
+already in canonical form adds no fact. The heads of these rules have a variable
+predicate, so a why-not answer would unify them with any missing triple. It rules out
+such a rule as soon as its head binds the `canonicalValue` output to an IRI or a blank
+node, which no literal value gives, before it walks the rule's body, so the literal
+values of the property do not exhaust the search's limit on matches.
+
+`isDType` reads `dt-type2` from the value, so `"2000-01-01T00:00:00Z"^^xsd:dateTime`
+belongs to `xsd:dateTimeStamp` and `"1"^^xsd:float` does not belong to `xsd:double`.
+The diagnostics read `dt-diff`. `functional-literal-conflict` reports two literal values
+of a functional property whose values differ, now for every datatype of the map rather
+than the pairs that SPARQL can compare. `max-cardinality-literal-conflict` reports two
+such values for an instance of `owl:maxCardinality 1` or of `owl:maxQualifiedCardinality 1`
+on `owl:Thing` (`cls-maxc2` and `cls-maxqc4`), and `same-as-literal-conflict` reports a
+term that is `owl:sameAs` two literals with different values. Each check's query finds
+the pairs of distinct literal terms and the checker keeps the pairs whose values the map
+decides are different, so two forms of one value give no finding. The checker reads the
+candidate pairs in pages in a total order of the query's variables, as it reads the
+candidates of `literal-not-in-datatype`, and stops at the limit on findings, so pairs of
+one value never fill the limit and hide a conflict. The pages also stop after 262,144
+candidate rows, a cap separate from the limit on findings, and the check is then reported
+`truncated`. One subject with 1,000 lexical forms of one integer gives 499,500 pairs of
+equal values, which can reach the cap before a conflict of a later subject, so a truncated
+report with no findings does not establish that the data are consistent.
+`same-as-literal-conflict` starts from the literal objects of `owl:sameAs` statements and
+walks `owl:sameAs` in either direction to the terms of their classes, so it reports every
+term of a class with two values, whichever terms its statements start from, and a class
+without literals costs no walk. `max-cardinality-literal-conflict` reports `cls-maxqc4`
+for the qualified restriction and `cls-maxc2` for the other, and matches the
+restriction's cardinality predicate rather than binding it, so a finding counts as
+asserted only when the asserted data state the rule it names.
+`tests/integration/owl_rl_literal_values.rs` checks keys, inverse functional
+properties, `owl:hasValue`, literal types and the three checks across numbers, strings,
+language tags, date-times and binary values, and `src/query_closure_tests.rs` checks that
+query-time reasoning derives what a materialization derives for them.
 
 ### Cost-based planning
 

@@ -9778,6 +9778,8 @@ establish OWL consistency.
 | `same-different` | `eq-diff1` (+`eq-ref`, `eq-sym`, `eq-trans`) | inconsistency | [same-different.rq](../crates/sparkles-reasoner/diagnostics/same-different.rq) |
 | `all-different` | `eq-diff2`, `eq-diff3` (+`eq-ref`, `eq-sym`, `eq-trans`) | inconsistency | [all-different.rq](../crates/sparkles-reasoner/diagnostics/all-different.rq) |
 | `functional-literal-conflict` | `prp-fp`, `dt-diff`, `eq-diff1` | inconsistency | [functional-literal-conflict.rq](../crates/sparkles-reasoner/diagnostics/functional-literal-conflict.rq) |
+| `max-cardinality-literal-conflict` | `cls-maxc2`, `cls-maxqc4`, `dt-diff`, `eq-diff1` | inconsistency | [max-cardinality-literal-conflict.rq](../crates/sparkles-reasoner/diagnostics/max-cardinality-literal-conflict.rq) |
+| `same-as-literal-conflict` | `dt-diff`, `eq-diff1` (+`eq-sym`, `eq-trans`) | inconsistency | [same-as-literal-conflict.rq](../crates/sparkles-reasoner/diagnostics/same-as-literal-conflict.rq) |
 | `irreflexive-property` | `prp-irp` | inconsistency | [irreflexive-property.rq](../crates/sparkles-reasoner/diagnostics/irreflexive-property.rq) |
 | `asymmetric-property` | `prp-asyp` | inconsistency | [asymmetric-property.rq](../crates/sparkles-reasoner/diagnostics/asymmetric-property.rq) |
 | `disjoint-properties` | `prp-pdw` | inconsistency | [disjoint-properties.rq](../crates/sparkles-reasoner/diagnostics/disjoint-properties.rq) |
@@ -9791,7 +9793,14 @@ A check that implements two rules reports the one that matched in each finding's
 For example, `all-different` reports `eq-diff2` for `owl:members` and `eq-diff3` for
 `owl:distinctMembers`. Property assertions are matched as stated. A subproperty or
 inverse assertion counts only when the inferences are included and contain it.
-Cardinality restrictions match the value 0 of any numeric datatype.
+Cardinality restrictions match the value 0 or 1 of any numeric datatype.
+
+The three literal checks compare data values under the OWL 2 datatype map. Two literal
+values of a functional property, of an instance of a restriction to one value, or of one
+`owl:sameAs` class are reported when their values differ, so `1` and `"01"^^xsd:int` give
+no finding, while `1` and `"1"`, `1` and `"1.0E0"^^xsd:double`, or two date-times naming
+different instants do. A literal outside the datatype map or ill-typed for its datatype
+decides nothing.
 
 `literal-not-in-datatype` reports a literal whose value is outside the value space of a
 datatype it has. The datatype is either the literal's own, so that `"abc"^^xsd:integer`

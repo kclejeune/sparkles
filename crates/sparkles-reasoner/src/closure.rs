@@ -468,6 +468,9 @@ pub(crate) struct Stats {
     /// adorned copies of a rule with a constant predicate under a key whose magic facts
     /// hold the predicate (`Bound`), of every kind above
     pub bound_constant: Counts,
+    /// adorned copies of a transitive rule closed with the copy of a symmetric rule as an
+    /// equivalence, by union-find (item 521), which `full` counts too
+    pub equivalence: Counts,
     /// graphs of a relation that operators built and closed
     pub walks: u64,
     /// of those, the ones that merged no pair
@@ -676,6 +679,58 @@ fn symmetric(r: &CRule) -> Option<(u64, bool)> {
     Some((*c, filtered(r, x, y)?))
 }
 
+/// An adorned copy of a symmetric rule whose magic atom binds neither end,
+/// `m(c1, c2), (?x C ?y) [notEqual(?x, ?y)] -> (?y C ?x)`, as the equality stage of a
+/// demand program has it for `eq-sym` (roadmap item 521).
+struct SeededSym {
+    /// the rule's index
+    rule: usize,
+    /// the relation `C`
+    c: u64,
+    /// the magic predicate
+    m: u64,
+    /// the constants of the magic atom by position, sorted, as [`Seeded::fixed`] holds them
+    fixed: Vec<(usize, u64)>,
+}
+
+impl SeededSym {
+    fn of(rule: usize, r: &CRule, magic: &FxHashSet<u64>) -> Option<SeededSym> {
+        let [CHead::Triple(hs, Slot::Const(c), ho)] = r.head.as_slice() else {
+            return None;
+        };
+        let [a, b] = r.atoms.as_slice() else {
+            return None;
+        };
+        let is_magic = |at: &Atom| matches!(at.p, Slot::Const(m) if magic.contains(&m));
+        let (guard, edge) = match (is_magic(a), is_magic(b)) {
+            (true, false) => (a, b),
+            (false, true) => (b, a),
+            _ => return None,
+        };
+        let (Slot::Const(m), Slot::Const(gs), Slot::Const(go)) = (guard.p, guard.s, guard.o) else {
+            return None;
+        };
+        let (x, y) = (var(edge.s)?, var(edge.o)?);
+        if x == y || edge.p != Slot::Const(*c) || var(*hs)? != y || var(*ho)? != x || r.nvars != 2 {
+            return None;
+        }
+        filtered(r, x, y)?;
+        Some(SeededSym {
+            rule,
+            c: *c,
+            m,
+            fixed: vec![(0, gs), (2, go)],
+        })
+    }
+
+    /// Whether the copy pairs with a transitive copy of `c` under `s`'s magic atom.
+    fn pairs(&self, c: u64, s: &Seeded) -> bool {
+        let mut fixed = s.fixed.clone();
+        fixed.sort_unstable();
+        self.c == c && self.m == s.m && self.fixed == fixed
+    }
+}
+
 /// Whether `r` has a builtin of a lowered relation atom (item 839).
 fn relation_builtins(r: &CRule) -> bool {
     use crate::builtins::BuiltinKind as B;
@@ -860,6 +915,16 @@ impl Closures {
             .enumerate()
             .filter_map(|(i, r)| symmetric(r).map(|(c, _)| (i, c)))
             .collect();
+        // the adorned copies of symmetric rules that bind neither end, which pair with a
+        // copy of a transitive rule over the same relation and magic fact (item 521)
+        let seeded_syms: Vec<SeededSym> = match magic {
+            Some(mp) => rules
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| SeededSym::of(i, r, mp))
+                .collect(),
+            None => Vec::new(),
+        };
         let mut ops: Vec<Op> = Vec::new();
         for (i, r) in rules.iter().enumerate() {
             let found = match magic {
@@ -896,6 +961,19 @@ impl Closures {
             {
                 op.shape = Shape::Equivalence;
                 op.rules.push(si);
+            }
+            // a copy that binds neither end, beside the copy of a symmetric rule under the
+            // same magic fact, closes each class with union-find in one pass: the two
+            // copies derive the relation's symmetric and transitive closure once the fact
+            // holds, as the rules without magic atoms do
+            if let (Some(s), Over::Fixed(c)) = (&op.seeded, over)
+                && s.end.is_none()
+                && s.p_at.is_none()
+                && op.conds.is_empty()
+                && let Some(sym) = seeded_syms.iter().find(|sym| sym.pairs(c, s))
+            {
+                op.shape = Shape::Equivalence;
+                op.rules.push(sym.rule);
             }
             ops.push(op);
         }
@@ -1140,6 +1218,11 @@ impl Closures {
                     if op.seeded.as_ref().is_some_and(|s| s.end.is_none()) {
                         self.ledger.close(q, now, op.irreflexive, budget)?;
                     }
+                } else if op.seeded.as_ref().is_some_and(|s| s.end.is_none()) {
+                    // the classes of the whole relation are cliques now, its pairs those
+                    // it emitted included, so a transitive operator over it has nothing
+                    // to add until another edge arrives
+                    self.ledger.close(q, g.len(), op.irreflexive, budget)?;
                 }
                 done.push(q);
             }
@@ -1183,6 +1266,10 @@ impl Closures {
                 if op.seeded.is_some() && matches!(op.over, Over::Guarded(..)) {
                     self.stats.guarded.pairs += n;
                     self.stats.guarded.steps += 1;
+                }
+                if op.seeded.is_some() && op.shape == Shape::Equivalence {
+                    self.stats.equivalence.pairs += n;
+                    self.stats.equivalence.steps += 1;
                 }
                 if let (Some(s), Over::Fixed(c)) = (&op.seeded, op.over)
                     && s.fixed.iter().any(|&(_, v)| v == c)
@@ -1267,6 +1354,7 @@ impl Stats {
             (&mut self.full, other.full),
             (&mut self.guarded, other.guarded),
             (&mut self.bound_constant, other.bound_constant),
+            (&mut self.equivalence, other.equivalence),
         ] {
             a.pairs += b.pairs;
             a.steps += b.steps;
