@@ -674,6 +674,103 @@ options, and `--embedding-secret` goes through its `extraArgs`. The Similar page
 MCP tool `similar_entities` do not search with text. A chunk's offsets are not stored
 next to its vector.
 
+**Incremental query sources** (R4 B3-3, 2026-12-07). The deviation above, a full pass
+after every commit for a `query` source, is replaced by a static analysis of the query
+in `crates/sparkles-core/src/vector/embed/scope.rs`. `QueryScope::of` parses the query
+once when the index is configured. It records the footprint, which is the predicates
+and graphs any pattern can match, and, when it can prove it, a locality: every solution
+binds `?s`, and the solutions for one subject depend only on quads that hold the subject
+in recorded positions per predicate. With `?g` selected from `GRAPH ?g`, a quad decides
+the solutions of its own graph only.
+
+* **Scheduling.** A commit that changes no quad in the footprint schedules nothing.
+  With a locality, a commit inside the footprint queues the pairs of the nodes its quads
+  name in the recorded positions, and the worker runs the query for each with `?s`
+  bound. A changed quad of the index's predicate queues its own pair. A commit without a
+  locality, one that names more than 1000 pairs, and a queue whose pairs from commits
+  would grow past 1000 across commits schedule a full pass, which replaces the pairs
+  commits queued. The limit also holds when a failed batch goes back to the queue. The
+  pairs a full pass queues do not count toward it, so that an ordinary commit during a
+  large initial embedding or `reembed` neither drops a pass's output nor starts the pass
+  over. A running pass looks at its next 2000 pairs only once fewer than 2000 of the
+  pairs it queued are waiting, which bounds its output. A pass that is due waits until
+  the pairs the pass before it queued have drained, because its listing drops queued
+  pairs as covered, and passes that each follow the one before would otherwise starve
+  every batch.
+* **Reading a pair's inputs.** The engine substitutes a bound variable into the query,
+  which keeps the query's meaning only when the locality is proven. In another query it
+  can remove the variable a `MINUS` shares or reach into a subquery that does not select
+  `?s`. So the worker binds `?s` only for a query with a locality. For any other query a
+  batch, and the check of a batch's inputs at write time, read their pairs from one run
+  of the whole query, which streams from a cursor and keeps the rows of those pairs
+  only. Before this change every batch of a query source bound `?s`, so a batch could
+  write a vector for a row that `MINUS` removes. A batch and the check at write time
+  reuse the locality analysis (`QueryScope`) made when the index was configured instead
+  of analysing the query again, although each run of the query still parses it when it
+  opens its cursor. The check at write time runs only when a commit since the batch was
+  prepared changed a quad in the footprint, or for a predicate source a quad of its
+  predicates or classes. A commit that names more than 1000 pairs still looks at the
+  rest of its changes for a quad in the footprint, so that a batch out reads its inputs
+  again. A commit of the worker marks the inputs it changes only for an index with a
+  batch out, since any later batch is prepared from a snapshot that holds the commit.
+* **What the analysis refuses.** The footprint is unknown, and every commit runs a full
+  pass, for `SERVICE`, a property function or a predicate in an engine namespace, an
+  unknown or volatile function (`NOW`, `RAND`, `UUID`, `STRUUID`, `BNODE` and the ARQ
+  functions that `sparql::exprcache` treats as impure, the timezone ones included), a
+  GeoSPARQL topological or metric property that query rewrite can derive, and a `GRAPH`
+  pattern whose body does not match a quad of its own graph in every solution or holds
+  another `GRAPH`. It is also unknown when `?s` or `?g` can hold a term no stored quad
+  holds, from `VALUES`, `BIND`, an aggregate or a zero-length path to a constant, since
+  a commit outside the footprint can intern that term. `MINUS` and a `GRAPH` pattern
+  inside `EXISTS` or a subquery keep the footprint but have no locality, because binding
+  `?s` can remove the variable `MINUS` shares, and the inner `GRAPH ?g` binds a graph of
+  its own.
+* **Applied commits.** Each queued pair keeps the oldest and the newest commit that
+  dirtied it. `appliedSeq` waits for the oldest commit among the queued pairs, the batch
+  out and a pending or running pass and its follow-up. A pass also records the newest
+  commit it must read. A pass asked for while another runs from an older snapshot, a
+  promotion of the queue while a pass runs, which can drop pairs the running pass has
+  already looked at, and a promotion that comes while a pass lists its pairs from an
+  older snapshot each leave a follow-up that starts when the running pass ends. A
+  follow-up keeps the largest gap the requests it covers asked for, counted from the
+  start of the pass it follows, so the passes of a query source stay a second apart.
+  The running pass goes on, and no pair it cannot see is dropped. A pass that replaces the
+  queue, `reembed` and a new configuration take over the oldest commit of the work they
+  replace. A pass that starts drops the queued pairs that no commit after its snapshot
+  dirtied and takes over their oldest commit, so that `appliedSeq` does not pass a
+  commit whose pair the pass has not reconciled yet. A pass step that fails starts its
+  pass again after the backoff instead of dropping it.
+* **Failures.** A pair rejected for some inputs is tried again as soon as its inputs
+  differ, including when it has none, so that a deleted and reinserted text is sent
+  again after the provider recovers (§4.7).
+* **Tests.** `scope.rs` unit tests cover local, wide and refused shapes, and
+  `store/embed_tests.rs` compares the vectors after each kind of commit with a store that
+  ran the same updates first and then embedded them in one full pass. It also checks
+  `MINUS`, graphs and constant subjects that keep the full pass, the queue bound across
+  commits, `appliedSeq` across a `reembed`, and a rejection that ends when its text is
+  deleted and inserted again. It covers a promotion while a pass lists its pairs and the
+  gap of the follow-up it leaves, a bulk commit after a queued change, commits during a
+  pass larger than the backlog limit, passes that each follow the one before while
+  their output drains, a commit past the pair limit that also changes a text, and the
+  write-time check. `vector/embed/worker.rs` unit tests check the oldest
+  commit of queued pairs and of passes, the follow-up pass, and the backlog limit on a
+  promotion and on a failed batch.
+* **Performance.** A query source no longer runs its query over the whole dataset after
+  every commit. A commit outside the footprint costs a lookup per changed quad, and a
+  subject-local commit runs the query once per pair it queues. A query without a
+  locality runs the whole query once per batch, where it ran the query once per pair
+  with `?s` bound before, which costs more on a large dataset with a small `batchSize`
+  and is the price of correct results. The row collector keeps the texts of the batch's
+  pairs only, since the rows of other pairs are dropped as they stream. That bounds
+  what the collector retains, not the memory of the SPARQL executor, which an unbounded
+  `ORDER BY` or a grouping can hold in full, nor the number of texts the rows of one
+  pair give. A full pass of a query source holds every row's text while its query runs,
+  because the rows of one pair can arrive anywhere in the stream. When the query ends it
+  keeps only a hash and a count of each pair's inputs, about 40 bytes per pair with the
+  map, so a pass held back by its output or by the provider's backoff holds no text.
+  The tradeoff is that memory still grows with the number of pairs for the length of
+  the pass. No measurement was taken against a hosted provider.
+
 ### Roadmap follow-ups (2026-10-12)
 
 **Text queries in the UI and MCP, chunk offsets, NixOS settings** (item 41, Tier 4,

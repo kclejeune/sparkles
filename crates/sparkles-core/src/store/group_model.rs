@@ -267,9 +267,9 @@ fn check_indexes(s: &Store, snap: Arc<Snapshot>, rng: &mut Rng, what: &str) {
     let works = s.embed.works.lock();
     let head = s.current.load().commit;
     for work in works.values() {
-        for (_, seq) in &work.queue {
+        for (_, seq) in work.queued() {
             assert!(
-                *seq <= head,
+                seq <= head,
                 "{what}: embedding work of {seq} above head {head}"
             );
         }

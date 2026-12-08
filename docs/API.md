@@ -8303,9 +8303,21 @@ not limited.
   needs its own write in vector search waits until `appliedSeq` reaches the `seq` of its
   commit receipt.
 * **Catching up.** A commit notes the subjects whose selected text it touched. A bulk
-  load, the start of a worker, `reembed` and, for a `query` source, any commit run a full
-  pass instead, which compares every subject's inputs with a record of what was embedded
-  and sends only those that differ. The record is kept in `embed/NAME.log` in the
+  load, the start of a worker and `reembed` run a full pass instead, which compares
+  every subject's inputs with a record of what was embedded and sends only those that
+  differ. For a `query` source the store reads the query once, when the index is
+  configured, for the predicates and graphs its patterns can match. A commit that
+  changes no quad of those predicates and graphs schedules nothing. When every solution
+  for a subject depends only on that subject's own quads, as in a star around `?s` with
+  `OPTIONAL`, `FILTER`, `BIND`, `FILTER NOT EXISTS` or `GROUP BY ?s`, a commit schedules
+  the subjects its quads name, and the worker runs the query for each with `?s` bound.
+  Any other commit inside the footprint, one that names more than 1000 subjects, and a
+  backlog of more than 1000 subjects run a full pass. A query whose solutions can
+  depend on more than the quads it matches runs a full pass after every commit. Such a
+  query uses `SERVICE`, a property function, a volatile function such as `NOW()` or
+  `RAND()`, a GeoSPARQL property that query rewrite can derive, a `GRAPH` pattern whose
+  solutions depend on which graphs exist, or a `?s` or `?g` taken from `VALUES` or
+  `BIND`. `MINUS` keeps the footprint but always runs the full pass. The record is kept in `embed/NAME.log` in the
   database directory, so a restart sends nothing for text that did not change, and
   commits made while no worker ran (from `sparkles update --loc`, say) are caught up. A
   new `model`, dimension, `sendDimensions` or `combine` embeds everything again, and a new

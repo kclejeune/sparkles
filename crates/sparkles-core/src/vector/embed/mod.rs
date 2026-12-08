@@ -18,6 +18,7 @@ pub mod client;
 pub mod config;
 #[doc(hidden)]
 pub mod mock;
+pub(crate) mod scope;
 pub(crate) mod worker;
 
 pub use config::{ApiKey, ChunkUnit, Chunking, EmbeddingConfig};

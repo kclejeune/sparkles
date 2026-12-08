@@ -5,12 +5,14 @@
 use super::{Chunk, Snapshot, Store};
 use crate::commit::CommitKind;
 use crate::error::{Error, Result};
-use crate::id::Id;
+use crate::id::{Id, Tag};
 use crate::index::Perm;
 use crate::vector::config::VectorIndexConfig;
 use crate::vector::embed::client::{self, CallError, Waits};
+use crate::vector::embed::scope::QueryScope;
 use crate::vector::embed::worker::{
-    Embedded, Item, Node, Pair, Pass, Prepared, RunningPass, Work, inputs_hash, pair_hash,
+    Dirty, Embedded, InputsSummary, Item, Node, Pair, Pass, Prepared, RunningPass, Work,
+    inputs_hash, pair_hash, summarize,
 };
 use crate::vector::embed::{
     Batch, EmbeddingConfig, EmbeddingMetrics, EmbeddingScan, EmbeddingStatus, Environment,
@@ -18,6 +20,7 @@ use crate::vector::embed::{
 };
 use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -27,6 +30,9 @@ type PairTexts = FxHashMap<(u64, u64), Vec<(usize, String)>>;
 
 /// Pairs one commit may schedule; past it, a full pass replaces them.
 const MAX_SCHEDULED: usize = 10_000;
+/// Pairs a query source may hold queued, each of which runs the query for its subject;
+/// past it, one commit's or several commits' together, a full pass replaces them.
+const MAX_QUERY_PAIRS: usize = 1000;
 /// Pairs a full pass looks at per step.
 const PASS_STEP: usize = 2000;
 /// The least time between two passes of a query source.
@@ -61,6 +67,13 @@ impl<'a> Source<'a> {
             rdf_type: snap.lookup_iri(RDF_TYPE),
             target: snap.lookup_iri(target),
         }
+    }
+
+    /// Whether a change of quad `q` can change the inputs of its pair: a quad of one of
+    /// the predicates, or a type of one of the classes.
+    fn reads(&self, q: &[Id; 4]) -> bool {
+        self.preds.contains(&Some(q[1]))
+            || (Some(q[1]) == self.rdf_type && self.classes.contains(&q[2]))
     }
 }
 
@@ -162,11 +175,13 @@ fn predicate_inputs(snap: &Snapshot, src: &Source<'_>, s: Id, g: Id) -> Result<V
 }
 
 /// The rows of a query source, as texts per pair (ids of `snap`). With `subject`, the
-/// query runs with `?s` bound to it.
+/// query runs with `?s` bound to it. With `keep`, only the rows of those pairs are kept:
+/// the rows stream from a cursor, and the text of any other row is never decoded.
 fn query_rows(
     snap: &Arc<Snapshot>,
     emb: &EmbeddingConfig,
     subject: Option<Id>,
+    keep: Option<&FxHashSet<(u64, u64)>>,
 ) -> Result<PairTexts> {
     let mut opts = crate::sparql::QueryOptions {
         no_cache: true,
@@ -178,53 +193,310 @@ fn query_rows(
             None => return Ok(FxHashMap::default()),
         }
     }
-    let r = crate::sparql::query(snap.clone(), emb.query.as_deref().unwrap_or(""), &opts)?;
-    let col = |n: &str| r.variables().iter().position(|v| v == n);
-    let (cs, ct, cg) = (col("s"), col("text"), col("g"));
     let mut out: PairTexts = FxHashMap::default();
+    let exec = crate::sparql::query_cursor(
+        snap.clone(),
+        emb.query.as_deref().unwrap_or(""),
+        &opts,
+        &Default::default(),
+    )?;
+    let crate::sparql::QueryExecution::Select(mut cursor) = exec else {
+        return Ok(out);
+    };
+    let col = |n: &str| cursor.variables().iter().position(|v| v == n);
+    let (cs, ct, cg) = (col("s"), col("text"), col("g"));
     let (Some(cs), Some(ct)) = (cs, ct) else {
         return Ok(out);
     };
-    let decoded = r.rows()?;
-    for row in decoded.iter() {
-        let row = row.values();
-        let s = match &row[cs] {
-            Some(t @ (Term::NamedNode(_) | Term::BlankNode(_))) => snap.lookup_term(t),
-            _ => None,
-        };
-        let text = match &row[ct] {
-            Some(Term::Literal(l)) => Some(l.value().to_string()),
-            _ => None,
-        };
-        let g = match cg.and_then(|c| row[c].as_ref()) {
-            Some(t @ (Term::NamedNode(_) | Term::BlankNode(_))) => snap.lookup_term(t),
-            Some(_) => None,
-            None => Some(Id::DEFAULT_GRAPH),
-        };
-        if let (Some(s), Some(text), Some(g)) = (s, text, g) {
+    let node = |t: &Term| match t {
+        Term::NamedNode(_) | Term::BlankNode(_) => snap.lookup_term(t),
+        _ => None,
+    };
+    while let Some(batch) = cursor.next_batch()? {
+        for row in 0..batch.len() {
+            let Some(s) = batch.term(row, cs)?.and_then(|t| node(t.as_term())) else {
+                continue;
+            };
+            let g = match cg {
+                Some(c) => match batch.term(row, c)? {
+                    Some(t) => node(t.as_term()),
+                    None => Some(Id::DEFAULT_GRAPH),
+                },
+                None => Some(Id::DEFAULT_GRAPH),
+            };
+            let Some(g) = g else { continue };
+            if keep.is_some_and(|k| !k.contains(&(s.0, g.0))) {
+                continue;
+            }
+            let text = match batch.term(row, ct)? {
+                Some(t) => match t.as_term() {
+                    Term::Literal(l) => l.value().to_string(),
+                    _ => continue,
+                },
+                None => continue,
+            };
             out.entry((s.0, g.0)).or_default().push((0, text));
         }
     }
     Ok(out)
 }
 
-/// The inputs of `(s, g)` in `snap`, for either kind of source.
-fn pair_inputs(
-    snap: &Arc<Snapshot>,
-    emb: &EmbeddingConfig,
-    src: &Source<'_>,
-    s: Id,
-    g: Id,
-) -> Result<Vec<String>> {
-    if emb.query.is_some() {
-        let mut rows = query_rows(snap, emb, Some(s))?;
-        Ok(make_inputs(
-            emb,
-            rows.remove(&(s.0, g.0)).unwrap_or_default(),
-        ))
-    } else {
-        predicate_inputs(snap, src, s, g)
+/// Count a run of a query source, for the tests: 0 for a full pass, 1 for a run bound
+/// to a subject, 2 for a run of the whole query for the pairs of a batch.
+fn count_run(_kind: usize) {
+    #[cfg(test)]
+    tests::QUERY_RUNS.with(|c| {
+        let mut runs = c.get();
+        runs[_kind] += 1;
+        c.set(runs);
+    });
+}
+
+/// Reads the inputs of pairs in one snapshot, for either kind of source. A query source
+/// that is subject-local ([`Work::subject_local`]) runs the query once per pair with `?s`
+/// bound. Any other runs the whole query once, at the first pair read, and keeps the
+/// rows of the pairs it was made for only.
+struct PairInputs<'a> {
+    snap: &'a Arc<Snapshot>,
+    src: Source<'a>,
+    bound: bool,
+    /// the pairs a run of the whole query keeps the rows of
+    wanted: FxHashSet<(u64, u64)>,
+    whole: Option<PairTexts>,
+}
+
+impl<'a> PairInputs<'a> {
+    fn new(
+        snap: &'a Arc<Snapshot>,
+        emb: &'a EmbeddingConfig,
+        target: &str,
+        subject_local: bool,
+        wanted: impl IntoIterator<Item = (Id, Id)>,
+    ) -> PairInputs<'a> {
+        let bound = subject_local;
+        let wanted = if emb.query.is_some() && !bound {
+            wanted.into_iter().map(|(s, g)| (s.0, g.0)).collect()
+        } else {
+            FxHashSet::default()
+        };
+        PairInputs {
+            snap,
+            src: Source::of(snap, emb, target),
+            bound,
+            wanted,
+            whole: None,
+        }
     }
+
+    /// The inputs of `(s, g)`, one of the pairs it was made for.
+    fn get(&mut self, s: Id, g: Id) -> Result<Vec<String>> {
+        let emb = self.src.emb;
+        if emb.query.is_none() {
+            return predicate_inputs(self.snap, &self.src, s, g);
+        }
+        let texts = if self.bound {
+            count_run(1);
+            query_rows(self.snap, emb, Some(s), None)?.remove(&(s.0, g.0))
+        } else {
+            debug_assert!(self.wanted.contains(&(s.0, g.0)));
+            if self.whole.is_none() {
+                count_run(2);
+                self.whole = Some(query_rows(self.snap, emb, None, Some(&self.wanted))?);
+            }
+            self.whole
+                .as_ref()
+                .and_then(|w| w.get(&(s.0, g.0)).cloned())
+        };
+        Ok(make_inputs(emb, texts.unwrap_or_default()))
+    }
+}
+
+/// What one commit asks of a query source.
+#[derive(Debug, PartialEq, Eq)]
+enum QueryChange {
+    /// No quad it changed can change the query's solutions or the index's vectors.
+    Nothing,
+    /// Only these pairs (ids of the commit's snapshot) can have changed.
+    Pairs(FxHashSet<(Id, Id)>),
+    /// Any pair can have changed: a full pass.
+    Full,
+}
+
+/// What the changes `log` of a commit, published in `snap`, ask of a query source with
+/// `scope` whose vectors are under predicate `target`.
+///
+/// A changed quad of the target predicate asks for its own pair. A changed quad outside
+/// the query's footprint asks for nothing more. One inside it asks for the pairs of the
+/// nodes it names in the positions the scope's locality records, in its own graph when
+/// the query selects `?g` from `GRAPH ?g` and in the default graph otherwise. Without a
+/// locality, or past [`MAX_QUERY_PAIRS`] pairs, it asks for a full pass. The flag is
+/// whether a changed quad is inside the footprint, so that the inputs of some pair can
+/// have changed. Once a full pass is decided, the rest of the log is only looked at for
+/// that flag, so that a batch out still reads its inputs again at write time.
+fn query_change(
+    snap: &Snapshot,
+    scope: Option<&QueryScope>,
+    target: &str,
+    log: &[(u8, [Id; 4])],
+) -> (QueryChange, bool) {
+    let Some(scope) = scope else {
+        return (QueryChange::Full, !log.is_empty());
+    };
+    let footprint = Footprint::of(snap, scope);
+    let ids = |set: &BTreeSet<String>| -> FxHashSet<Id> {
+        set.iter().filter_map(|i| snap.lookup_iri(i)).collect()
+    };
+    let target = snap.lookup_iri(target);
+    let local = scope
+        .local
+        .as_ref()
+        .map(|l| (ids(&l.subject_of), ids(&l.object_of), l));
+    let mut pairs: FxHashSet<(Id, Id)> = FxHashSet::default();
+    let mut inputs = false;
+    let mut full = false;
+    for (_, q) in log {
+        let reads = footprint.reads(q);
+        inputs |= reads;
+        if full {
+            if inputs {
+                break;
+            }
+            continue;
+        }
+        if Some(q[1]) == target {
+            pairs.insert((q[0], q[3]));
+        }
+        if reads {
+            let Some((subject_of, object_of, l)) = &local else {
+                full = true;
+                continue;
+            };
+            let sub = l.any_subject || subject_of.contains(&q[1]);
+            let obj = l.any_object || object_of.contains(&q[1]);
+            if !sub && !obj {
+                full = true;
+                continue;
+            }
+            let g = if l.graph_scoped {
+                q[3]
+            } else {
+                Id::DEFAULT_GRAPH
+            };
+            if sub {
+                pairs.insert((q[0], g));
+            }
+            if obj && is_node(snap, q[2]) {
+                pairs.insert((q[2], g));
+            }
+        }
+        if pairs.len() > MAX_QUERY_PAIRS {
+            // the pairs are no longer needed, but the inputs flag still is
+            full = true;
+            pairs = FxHashSet::default();
+        }
+    }
+    let change = if full {
+        QueryChange::Full
+    } else if pairs.is_empty() {
+        QueryChange::Nothing
+    } else {
+        QueryChange::Pairs(pairs)
+    };
+    (change, inputs)
+}
+
+/// The predicates and graphs a query source's query reads, as ids of one snapshot
+/// (`None`: any).
+struct Footprint {
+    preds: Option<FxHashSet<Id>>,
+    graphs: Option<FxHashSet<Id>>,
+}
+
+impl Footprint {
+    fn of(snap: &Snapshot, scope: &QueryScope) -> Footprint {
+        let ids = |set: &BTreeSet<String>| -> FxHashSet<Id> {
+            set.iter().filter_map(|i| snap.lookup_iri(i)).collect()
+        };
+        Footprint {
+            preds: scope.preds.as_ref().map(ids),
+            graphs: scope.graphs.as_ref().map(ids),
+        }
+    }
+
+    /// Whether a change of quad `q` can change the query's solutions.
+    fn reads(&self, q: &[Id; 4]) -> bool {
+        self.preds.as_ref().is_none_or(|p| p.contains(&q[1]))
+            && self.graphs.as_ref().is_none_or(|g| g.contains(&q[3]))
+    }
+}
+
+/// Whether the changes `log` can change the inputs of some pair of a query source with
+/// `scope` (`None`: an unknown footprint, which any change can reach).
+fn query_reads(snap: &Snapshot, scope: Option<&QueryScope>, log: &[(u8, [Id; 4])]) -> bool {
+    match scope {
+        None => !log.is_empty(),
+        Some(scope) => {
+            let footprint = Footprint::of(snap, scope);
+            log.iter().any(|(_, q)| footprint.reads(q))
+        }
+    }
+}
+
+/// Whether `id` is an IRI or a blank node, the terms a query source's `?s` may hold.
+fn is_node(snap: &Snapshot, id: Id) -> bool {
+    match id.tag() {
+        Tag::BNode => true,
+        Tag::Vocab | Tag::Delta => {
+            matches!(snap.term(id), Some(Term::NamedNode(_) | Term::BlankNode(_)))
+        }
+        _ => false,
+    }
+}
+
+/// The pairs of a full pass, sorted, and the summary of the inputs a query source gave
+/// each.
+type Listed = (
+    Vec<(u64, u64)>,
+    Option<FxHashMap<(u64, u64), InputsSummary>>,
+);
+
+/// List the pairs of a full pass of a source `emb` with vectors under `predicate`, from
+/// `snap`. A query source's rows are summarized per pair as soon as the query ends, so
+/// that the running pass holds a hash and a count per pair and no text.
+fn list_pass(snap: &Arc<Snapshot>, emb: &EmbeddingConfig, predicate: &str) -> Result<Listed> {
+    let src = Source::of(snap, emb, predicate);
+    let mut set: FxHashSet<(u64, u64)> = FxHashSet::default();
+    let mut qi = None;
+    if emb.query.is_some() {
+        count_run(0);
+        let rows = query_rows(snap, emb, None, None)?;
+        let mut m = FxHashMap::default();
+        for (k, texts) in rows {
+            set.insert(k);
+            m.insert(k, summarize(&make_inputs(emb, texts)));
+        }
+        qi = Some(m);
+    } else {
+        for p in src.preds.iter().flatten() {
+            quads(snap, Perm::Pso, &[p.0], |q| {
+                set.insert((q[0].0, q[3].0));
+            })?;
+        }
+    }
+    if let Some(t) = src.target {
+        quads(snap, Perm::Pso, &[t.0], |q| {
+            set.insert((q[0].0, q[3].0));
+        })?;
+    }
+    let mut pairs: Vec<(u64, u64)> = set.into_iter().collect();
+    pairs.sort_unstable();
+    Ok((pairs, qi))
+}
+
+/// The backlog limit of a source: [`MAX_QUERY_PAIRS`] for a query source, none for a
+/// predicate source.
+fn backlog_cap(emb: &EmbeddingConfig) -> Option<usize> {
+    emb.query.is_some().then_some(MAX_QUERY_PAIRS)
 }
 
 fn subject_label(snap: &Snapshot, s: Id) -> String {
@@ -282,10 +554,14 @@ impl Store {
                     epoch,
                     seq,
                 );
-                if let Some(o) = old {
+                if let Some(mut o) = old {
                     // the queue still names the pairs to look at
-                    for (p, s) in o.queue {
-                        w.push(p, s);
+                    for (p, d) in o.take(usize::MAX) {
+                        w.push_back(p, d);
+                    }
+                    // the new pass takes over the batch out and the old pass
+                    if let (Some(p), Some(oldest)) = (&mut w.pass, o.oldest_pending()) {
+                        p.seq = p.seq.min(oldest);
                     }
                     w.stats = o.stats;
                 }
@@ -297,7 +573,10 @@ impl Store {
     }
 
     /// Note the pairs commit `seq`'s changes (`log`) scheduled, in the published
-    /// snapshot `snap`.
+    /// snapshot `snap`. A commit of the worker (kind `embed`) schedules nothing, but
+    /// still marks the inputs it can change for an index with a batch out, the only
+    /// one whose write compares them: any later batch is prepared from a snapshot that
+    /// holds the commit.
     pub(super) fn embed_noted(
         &self,
         snap: &Snapshot,
@@ -305,28 +584,67 @@ impl Store {
         seq: u64,
         kind: CommitKind,
     ) {
-        if kind == CommitKind::Embed {
-            return;
-        }
+        let embed = kind == CommitKind::Embed;
         let mut works = self.embed.works.lock();
         if works.is_empty() {
             return;
         }
         let mut any = false;
         for w in works.values_mut() {
+            if embed {
+                if w.in_flight.is_none() {
+                    continue;
+                }
+                let inputs = if w.emb.query.is_some() {
+                    query_reads(snap, w.query_scope.as_ref(), log)
+                } else {
+                    let src = Source::of(snap, &w.emb, &w.predicate);
+                    log.iter().any(|(_, q)| src.reads(q))
+                };
+                if inputs {
+                    w.inputs_seq = seq;
+                }
+                continue;
+            }
             if w.emb.query.is_some() {
-                w.schedule_pass(seq, QUERY_PASS_GAP);
-                any = true;
+                let (change, inputs) =
+                    query_change(snap, w.query_scope.as_ref(), &w.predicate, log);
+                if inputs {
+                    w.inputs_seq = seq;
+                }
+                match change {
+                    QueryChange::Nothing => {}
+                    QueryChange::Full => {
+                        w.schedule_pass(seq, seq, QUERY_PASS_GAP);
+                        any = true;
+                    }
+                    QueryChange::Pairs(pairs) => {
+                        let pairs: Vec<Pair> = pairs
+                            .into_iter()
+                            .filter_map(|(s, g)| Some((Node::of(snap, s)?, Node::of(snap, g)?)))
+                            .collect();
+                        // the limit counts the pairs commits queued, not a pass's output
+                        let fresh = pairs.iter().filter(|p| !w.queued_by_commit(p)).count();
+                        if w.commit_backlog() + fresh > MAX_QUERY_PAIRS {
+                            // commits that pile up while the worker waits: a pass
+                            // replaces them all
+                            w.promote(seq, seq, QUERY_PASS_GAP);
+                            any = true;
+                            continue;
+                        }
+                        for p in pairs {
+                            w.push(p, seq);
+                            any = true;
+                        }
+                    }
+                }
                 continue;
             }
             let src = Source::of(snap, &w.emb, &w.predicate);
-            let preds: FxHashSet<Id> = src.preds.iter().flatten().copied().collect();
-            let classes: FxHashSet<Id> = src.classes.iter().copied().collect();
             let mut pairs: FxHashSet<(Id, Id)> = FxHashSet::default();
             let mut overflow = false;
             for (_, q) in log {
-                if preds.contains(&q[1]) || (Some(q[1]) == src.rdf_type && classes.contains(&q[2]))
-                {
+                if src.reads(q) {
                     pairs.insert((q[0], q[3]));
                     if pairs.len() > MAX_SCHEDULED {
                         overflow = true;
@@ -334,8 +652,11 @@ impl Store {
                     }
                 }
             }
+            if !pairs.is_empty() {
+                w.inputs_seq = seq;
+            }
             if overflow {
-                w.schedule_pass(seq, Duration::ZERO);
+                w.schedule_pass(seq, seq, Duration::ZERO);
                 any = true;
                 continue;
             }
@@ -357,7 +678,8 @@ impl Store {
     pub(super) fn embed_bulk(&self, seq: u64) {
         let mut works = self.embed.works.lock();
         for w in works.values_mut() {
-            w.schedule_pass(seq, Duration::ZERO);
+            w.inputs_seq = seq;
+            w.schedule_pass(seq, seq, Duration::ZERO);
         }
         let any = !works.is_empty();
         drop(works);
@@ -386,11 +708,9 @@ impl Store {
         let identity = w.emb.identity(w.dimension);
         w.record.clear(identity);
         w.failed.clear();
-        w.pass = Some(Pass {
-            seq,
-            not_before: Instant::now(),
-            running: None,
-        });
+        // the pass takes over the batch out and any pass it replaces
+        let oldest = w.oldest_pending().map_or(seq, |o| o.min(seq));
+        w.pass = Some(Pass::new(oldest, seq, Instant::now(), Duration::ZERO));
         w.epoch += 1;
         w.in_flight = None;
         drop(works);
@@ -409,7 +729,7 @@ impl Store {
         let now = Instant::now();
         let backoff = w.retry_at.filter(|(t, _)| *t > now);
         let running = w.pass.as_ref().and_then(|p| p.running.as_ref());
-        let busy = !w.queue.is_empty() || w.in_flight.is_some() || w.pass.is_some();
+        let busy = w.backlog() > 0 || w.in_flight.is_some() || w.pass.is_some();
         let state = if !env.enabled {
             "disabled"
         } else if backoff.is_some() {
@@ -427,7 +747,7 @@ impl Store {
             state: state.into(),
             model: w.emb.model.clone(),
             endpoint: w.emb.endpoint(),
-            backlog: w.queue.len() as u64,
+            backlog: w.backlog() as u64,
             scan: running.map(|r| EmbeddingScan {
                 done: r.pos as u64,
                 total: r.pairs.len() as u64,
@@ -456,7 +776,7 @@ impl Store {
                 inputs: w.stats.inputs,
                 vectors: w.stats.embedded,
                 failures: w.stats.failures,
-                backlog: w.queue.len() as u64,
+                backlog: w.backlog() as u64,
                 lag: head.saturating_sub(w.applied(head)),
             })
             .collect()
@@ -476,13 +796,13 @@ impl Store {
             Pass(
                 Arc<Snapshot>,
                 Vec<(u64, u64)>,
-                Option<FxHashMap<(u64, u64), Vec<String>>>,
+                Option<FxHashMap<(u64, u64), InputsSummary>>,
             ),
-            Batch(Vec<(Pair, u64)>),
+            Batch(Vec<(Pair, Dirty)>),
         }
         let mut wait: Option<Duration> = None;
         let mut soon = |d: Duration| wait = Some(wait.map_or(d, |w: Duration| w.min(d)));
-        let (name, epoch, emb, predicate, dimension, act) = {
+        let (name, epoch, emb, predicate, dimension, subject_local, act) = {
             let mut works = self.embed.works.lock();
             let names: Vec<String> = works.keys().cloned().collect();
             if names.is_empty() {
@@ -505,16 +825,23 @@ impl Store {
                 }
                 let act = match &w.pass {
                     Some(p) => match &p.running {
+                        // the pairs a pass queued drain before it looks at more, so
+                        // that its output stays bounded
+                        Some(_) if w.pass_backlog() >= PASS_STEP => None,
                         Some(r) => {
                             let end = (r.pos + PASS_STEP).min(r.pairs.len());
                             let qi = r.query_inputs.as_ref().map(|m| {
                                 r.pairs[r.pos..end]
                                     .iter()
-                                    .filter_map(|k| m.get(k).map(|v| (*k, v.clone())))
+                                    .filter_map(|k| m.get(k).map(|v| (*k, *v)))
                                     .collect()
                             });
                             Some(Act::Pass(r.snap.clone(), r.pairs[r.pos..end].to_vec(), qi))
                         }
+                        // the output of the pass before drains first: a listing drops
+                        // it as covered, so passes that each follow the one before
+                        // would otherwise never let a batch out
+                        None if w.pass_backlog() > 0 => None,
                         None if p.not_before <= now => Some(Act::StartPass),
                         None => {
                             soon(p.not_before - now);
@@ -525,19 +852,15 @@ impl Store {
                 };
                 let act = match act {
                     Some(a) => a,
-                    None if !w.queue.is_empty() => {
+                    None if w.backlog() > 0 => {
                         if let Some(t) = w.next_request
                             && t > now
                         {
                             soon(t - now);
                             continue;
                         }
-                        let n = w.emb.batch_size.min(w.queue.len());
-                        let taken: Vec<(Pair, u64)> = w.queue.drain(..n).collect();
-                        for (p, _) in &taken {
-                            w.queued.remove(p);
-                        }
-                        w.in_flight = taken.iter().map(|t| t.1).min();
+                        let taken = w.take(w.emb.batch_size);
+                        w.in_flight = taken.iter().map(|t| t.1.oldest).min();
                         Act::Batch(taken)
                     }
                     None => continue,
@@ -548,6 +871,7 @@ impl Store {
                     w.emb.clone(),
                     w.predicate.clone(),
                     w.dimension,
+                    w.subject_local,
                     act,
                 ));
                 break;
@@ -564,7 +888,9 @@ impl Store {
         };
         match act {
             Act::StartPass => {
-                self.embed_start_pass(&name, epoch, &emb, &predicate);
+                let snap = self.snapshot();
+                let listed = list_pass(&snap, &emb, &predicate);
+                self.embed_install_pass(&name, epoch, snap, listed);
                 Prepared::Progress
             }
             Act::Pass(snap, pairs, qi) => {
@@ -572,7 +898,8 @@ impl Store {
                 Prepared::Progress
             }
             Act::Batch(taken) => {
-                match self.embed_batch(&name, epoch, emb, &predicate, dimension, env, taken) {
+                let shape = (dimension, subject_local);
+                match self.embed_batch(&name, epoch, emb, &predicate, shape, env, taken) {
                     Some(b) => Prepared::Batch(Box::new(b)),
                     None => Prepared::Progress,
                 }
@@ -580,54 +907,49 @@ impl Store {
         }
     }
 
-    /// List the pairs of a full pass of index `name`.
-    fn embed_start_pass(&self, name: &str, epoch: u64, emb: &EmbeddingConfig, predicate: &str) {
-        let snap = self.snapshot();
-        let src = Source::of(&snap, emb, predicate);
-        let listed = (|| -> Result<_> {
-            let mut set: FxHashSet<(u64, u64)> = FxHashSet::default();
-            let mut qi = None;
-            if emb.query.is_some() {
-                let rows = query_rows(&snap, emb, None)?;
-                let mut m = FxHashMap::default();
-                for (k, texts) in rows {
-                    set.insert(k);
-                    m.insert(k, make_inputs(emb, texts));
-                }
-                qi = Some(m);
-            } else {
-                for p in src.preds.iter().flatten() {
-                    quads(&snap, Perm::Pso, &[p.0], |q| {
-                        set.insert((q[0].0, q[3].0));
-                    })?;
-                }
-            }
-            if let Some(t) = src.target {
-                quads(&snap, Perm::Pso, &[t.0], |q| {
-                    set.insert((q[0].0, q[3].0));
-                })?;
-            }
-            let mut pairs: Vec<(u64, u64)> = set.into_iter().collect();
-            pairs.sort_unstable();
-            Ok((pairs, qi))
-        })();
+    /// Install the pairs of a full pass of index `name`, listed from `snap`
+    /// ([`list_pass`]).
+    fn embed_install_pass(
+        &self,
+        name: &str,
+        epoch: u64,
+        snap: Arc<Snapshot>,
+        listed: Result<Listed>,
+    ) {
         let mut works = self.embed.works.lock();
         let Some(w) = works.get_mut(name).filter(|w| w.epoch == epoch) else {
             return;
         };
+        if w.pass.as_ref().is_none_or(|p| p.running.is_some()) {
+            return;
+        }
         match listed {
             Ok((pairs, qi)) => {
                 // pairs that failed are tried again by a pass
                 w.failed.clear();
-                if let Some(p) = &mut w.pass {
-                    p.running = Some(RunningPass {
-                        snap,
-                        pairs,
-                        pos: 0,
-                        query_inputs: qi,
-                    });
+                // the pass looks at every pair the commits it reads dirtied, and takes
+                // over their oldest commit, which it schedules the pairs that need work
+                // for
+                let dropped = w.drop_covered(snap.commit);
+                let p = w.pass.as_mut().expect("checked");
+                if let Some(o) = dropped {
+                    p.seq = p.seq.min(o);
                 }
-                w.last_pass = Some(Instant::now());
+                let now = Instant::now();
+                if p.upto > snap.commit {
+                    // commits it must cover came while it listed its pairs, as a
+                    // promotion of the queue: another pass follows this one, spaced
+                    // from this one's start by the gap those commits asked for
+                    let (seq, upto, gap) = (p.seq, p.upto, p.gap);
+                    p.follow(seq, upto, now + gap, gap);
+                }
+                p.running = Some(RunningPass {
+                    snap,
+                    pairs,
+                    pos: 0,
+                    query_inputs: qi,
+                });
+                w.last_pass = Some(now);
             }
             Err(e) => {
                 w.error(format!("full pass: {e}"), None);
@@ -646,7 +968,7 @@ impl Store {
         predicate: &str,
         snap: &Arc<Snapshot>,
         pairs: &[(u64, u64)],
-        qi: Option<FxHashMap<(u64, u64), Vec<String>>>,
+        qi: Option<FxHashMap<(u64, u64), InputsSummary>>,
     ) {
         let src = Source::of(snap, emb, predicate);
         // (pair, inputs hash or 0 without inputs, distinct inputs, vectors)
@@ -655,19 +977,14 @@ impl Store {
         for &(s, g) in pairs {
             let (s, g) = (Id(s), Id(g));
             let inputs = match &qi {
-                Some(m) => Ok(m.get(&(s.0, g.0)).cloned().unwrap_or_default()),
-                None => predicate_inputs(snap, &src, s, g),
+                Some(m) => Ok(m.get(&(s.0, g.0)).copied().unwrap_or((0, 0))),
+                None => predicate_inputs(snap, &src, s, g).map(|i| summarize(&i)),
             };
             let r = inputs.and_then(|i| Ok((i, vectors_of(snap, src.target, s, g)?)));
             match r {
-                Ok((inputs, vecs)) => {
+                Ok(((h, n_inputs), vecs)) => {
                     if let (Some(ns), Some(ng)) = (Node::of(snap, s), Node::of(snap, g)) {
-                        let h = if inputs.is_empty() {
-                            0
-                        } else {
-                            inputs_hash(&inputs)
-                        };
-                        seen.push(((ns, ng), h, inputs.len(), vecs.len()));
+                        seen.push(((ns, ng), h, n_inputs, vecs.len()));
                     }
                 }
                 Err(e) => {
@@ -685,8 +1002,10 @@ impl Store {
             return;
         };
         if let Some(e) = err {
+            // the pass starts again after the backoff: it took over the queued pairs
+            // its snapshot covers, and its commit is not reconciled yet
+            pass.restart();
             w.error(format!("full pass: {e}"), None);
-            w.pass = None;
             w.retry_at = Some(backoff_until(BACKOFF));
             return;
         }
@@ -704,11 +1023,12 @@ impl Store {
                 w.record.set(ph, 0);
             }
             if !ok {
-                w.push(pair, seq);
+                w.push_pass(pair, seq);
             }
         }
         if finished {
-            w.pass = None;
+            // a pass asked for while this one ran follows it
+            w.pass = w.pass.take().and_then(Pass::next);
             w.record.flush();
         }
     }
@@ -722,31 +1042,35 @@ impl Store {
         epoch: u64,
         emb: EmbeddingConfig,
         predicate: &str,
-        dimension: usize,
+        (dimension, subject_local): (usize, bool),
         env: Arc<Environment>,
-        taken: Vec<(Pair, u64)>,
+        taken: Vec<(Pair, Dirty)>,
     ) -> Option<Batch> {
         let snap = self.snapshot();
-        let src = Source::of(&snap, &emb, predicate);
+        let ids: Vec<_> = taken
+            .iter()
+            .map(|(p, _)| (p.0.id(&snap), p.1.id(&snap)))
+            .collect();
+        let wanted = ids.iter().filter_map(|&(s, g)| Some((s?, g?)));
+        let mut reader = PairInputs::new(&snap, &emb, predicate, subject_local, wanted);
         let mut computed = Vec::with_capacity(taken.len());
-        for (pair, seq) in taken {
-            let ids = (pair.0.id(&snap), pair.1.id(&snap));
+        for ((pair, dirty), ids) in taken.into_iter().zip(ids) {
             let r = match ids {
-                (Some(s), Some(g)) => pair_inputs(&snap, &emb, &src, s, g).and_then(|i| {
+                (Some(s), Some(g)) => reader.get(s, g).and_then(|i| {
                     Ok((
                         i,
-                        vectors_of(&snap, src.target, s, g)?.len(),
+                        vectors_of(&snap, reader.src.target, s, g)?.len(),
                         subject_label(&snap, s),
                     ))
                 }),
                 _ => Ok((Vec::new(), 0, String::new())),
             };
-            computed.push((pair, seq, r));
+            computed.push((pair, dirty, r));
         }
         let mut works = self.embed.works.lock();
         let w = works.get_mut(name).filter(|w| w.epoch == epoch)?;
         let mut items = Vec::new();
-        for (pair, seq, r) in computed {
+        for (pair, dirty, r) in computed {
             let ph = pair_hash(&pair);
             match r {
                 Err(e) => {
@@ -755,22 +1079,28 @@ impl Store {
                     w.error(format!("reading the text: {e}"), None);
                 }
                 Ok((inputs, n_vectors, subject)) => {
+                    let h = if inputs.is_empty() {
+                        0
+                    } else {
+                        inputs_hash(&inputs)
+                    };
+                    // a rejection holds for the inputs that were rejected only
+                    if w.failed.get(&ph).is_some_and(|f| *f != h) {
+                        w.failed.remove(&ph);
+                    }
                     if inputs.is_empty() {
                         if n_vectors == 0 {
                             w.record.set(ph, 0);
                             continue;
                         }
-                    } else {
-                        let h = inputs_hash(&inputs);
-                        if (w.record.get(ph) == Some(h) && n_vectors == inputs.len())
-                            || w.failed.get(&ph) == Some(&h)
-                        {
-                            continue;
-                        }
+                    } else if (w.record.get(ph) == Some(h) && n_vectors == inputs.len())
+                        || w.failed.contains_key(&ph)
+                    {
+                        continue;
                     }
                     items.push(Item {
                         pair,
-                        seq,
+                        dirty,
                         inputs,
                         subject,
                     });
@@ -782,11 +1112,12 @@ impl Store {
             w.record.flush();
             return None;
         }
-        w.in_flight = items.iter().map(|i| i.seq).min();
+        w.in_flight = items.iter().map(|i| i.dirty.oldest).min();
         Some(Batch {
             index: name.to_string(),
             target: predicate.to_string(),
             prepared_at: snap.commit,
+            subject_local,
             epoch,
             emb,
             dimension,
@@ -839,12 +1170,10 @@ impl Store {
                     w.error(e.to_string(), None);
                     w.retry_at = Some(backoff_until(wait));
                     w.in_flight = None;
-                    // the batch goes back to the front, in its order
-                    for it in batch.items.into_iter().rev() {
-                        if w.queued.insert(it.pair.clone()) {
-                            w.queue.push_front((it.pair, it.seq));
-                        }
-                    }
+                    // the batch goes back to the front, in its order, or to a pass
+                    // when that passes the backlog limit
+                    let back = batch.items.into_iter().map(|it| (it.pair, it.dirty));
+                    w.requeue(back.collect(), backlog_cap(&batch.emb), QUERY_PASS_GAP);
                     return;
                 }
             }
@@ -915,11 +1244,8 @@ impl Store {
                     }
                 } else {
                     w.retry_at = Some(backoff_until(BACKOFF));
-                    for it in batch.items.iter().rev() {
-                        if w.queued.insert(it.pair.clone()) {
-                            w.queue.push_front((it.pair.clone(), it.seq));
-                        }
-                    }
+                    let back = batch.items.iter().map(|it| (it.pair.clone(), it.dirty));
+                    w.requeue(back.collect(), backlog_cap(&batch.emb), QUERY_PASS_GAP);
                 }
             }
         }
@@ -941,7 +1267,29 @@ impl Store {
             },
         );
         let view = Arc::new(txn.view());
-        let src = Source::of(&view, &batch.emb, &batch.target);
+        // a commit since the batch was prepared that can have changed some pair's
+        // inputs: those are read again, and a pair whose inputs changed is left alone
+        let recheck = view.commit != batch.prepared_at
+            && self
+                .embed
+                .works
+                .lock()
+                .get(&batch.index)
+                .filter(|w| w.epoch == batch.epoch)
+                .is_none_or(|w| w.inputs_seq > batch.prepared_at);
+        let mut reader = recheck.then(|| {
+            let wanted = batch
+                .items
+                .iter()
+                .filter_map(|it| Some((it.pair.0.id(&view)?, it.pair.1.id(&view)?)));
+            PairInputs::new(
+                &view,
+                &batch.emb,
+                &batch.target,
+                batch.subject_local,
+                wanted,
+            )
+        });
         let target = txn.intern(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(
             batch.target.clone(),
         )))?;
@@ -957,9 +1305,9 @@ impl Store {
                 });
                 continue;
             };
-            // without a commit since the batch was prepared, its inputs still hold
-            if view.commit != batch.prepared_at {
-                let now = pair_inputs(&view, &batch.emb, &src, s, g)?;
+            // without such a commit, its inputs still hold
+            if let Some(reader) = reader.as_mut() {
+                let now = reader.get(s, g)?;
                 if now != it.inputs {
                     out.push(Outcome::Skipped);
                     continue;
@@ -1057,6 +1405,10 @@ impl Store {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "embed_tests.rs"]
+mod tests;
 
 /// What became of one pair of a batch.
 enum Outcome {
