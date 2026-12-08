@@ -495,8 +495,8 @@ Phase 4 follows the measurement of item 547 and starts before Phase 3, with the 
 on the operator's exact mode without records, and Phase 3 then adds the records to that
 program. Phase 5's triple rules, SPIN and N3 can start after Phase 1
 and run beside Phases 3 and 4, and its general `sh:SPARQLRule` bodies follow Phase 4.
-Phase 6's IR can start after Phase 1 and its evaluation after Phase 4. Items 518 and 520
-are independent routine lanes at any time. A lane that touches `engine.rs` and `graph.rs`
+Phase 6's IR can start after Phase 1 and its evaluation after Phase 4. Item 518 is an
+independent routine lane at any time. A lane that touches `engine.rs` and `graph.rs`
 does not run beside Phase 1, and one that touches `incremental.rs` does not run beside
 Phase 3 or 4.
 

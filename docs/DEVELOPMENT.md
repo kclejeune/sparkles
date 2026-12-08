@@ -603,6 +603,15 @@ the forward and reverse mappings. `crates/sparkles-owl/tests/w3c_owl_known.txt` 
 known differences with their reasons. Most are cases that type their entities in the
 OWL 1 way or use anonymous individuals in a profile whose grammar has none.
 
+`mbx test -p sparkles-reasoner --test w3c_owl2_rl` runs the 70 approved cases that list
+the OWL 2 RL profile against the `owl-rl` profile. It reads `SPARKLES_OWL2_TESTS`, or the
+file that `scripts/fetch-test-suites.sh` writes by default, and is skipped when neither
+exists. Each consistency, inconsistency, positive entailment and negative entailment test
+of a case is one verdict, and each verdict runs with the default closure operators and
+with every rule evaluated as written. Of the 102 verdicts, 98 pass in both modes. The
+test's `KNOWN` list gives the reason and roadmap item of the other four, and a listed
+verdict that starts to pass fails the test.
+
 ### Feature builds and cited paths
 
 `mise run lint:features` (`scripts/lint-features.sh`) runs clippy, with warnings as
