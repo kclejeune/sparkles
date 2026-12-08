@@ -70,10 +70,10 @@ On four threads, `contains` reaches 1,680,000 operations per second against TDB2
 
 The native API runs against pyoxigraph 0.5.11, and the rdflib store plugin against
 rdflib's in-memory store. The native export and four small-lookups rows use six fresh
-processes per engine on forge with CPython 3.14.7, pinned to six distinct performance
-cores, with ten warmups and thirty samples per process. The remaining rows and the
-full-suite totals use the complete binding comparison. The [current-source assessment](../2026-10-25-python33-current-source-forge.json)
-records the exact native build, all samples and answer checks.
+processes per engine on Forge pinned to six distinct performance cores, with ten warmups
+and thirty samples per process. The remaining rows and the full-suite totals use the
+complete binding comparison (runtime versions and assessment record in
+[Run environment](#run-environment)).
 
 | Case, ms | sparkles | pyoxigraph | rdflib on Sparkles | rdflib Memory |
 |---|---:|---:|---:|---:|
@@ -165,15 +165,14 @@ of one resource against 36 µs. A DELETE/INSERT WHERE on one resource in the in-
 store took 4.2 ms against TDB2's 3.9 ms, as recorded in the
 [JVM bindings outcome](../../specs/P04-jvm-bindings/OUTCOME.md).
 
-*The rdflib, Node.js and Jena per-call figures use 8-vCPU AMD EPYC cloud instances.
-Runs on different instances differed by up to 30%. The native Python figures use the
-quiet Forge assessment described above.*
+*The rdflib, Node.js and Jena per-call figures use cloud instances where runs on different
+instances differed by up to 30%; the native Python figures use the quiet Forge assessment
+(see [Run environment](#run-environment)).*
 
 ### Native term validation
 
 Borrowing cached terms during native quad-position validation reduces the cost of hot
-Node operations on forge. Both builds use Rust 1.98.1 and GCC 12.2.0 in the same container
-and source path. Node 22.23.3 runs on the Intel Core i5-13500 with six worker threads.
+Node operations on Forge, running with six worker threads across matched container builds.
 Three interleaved A/B/B/A blocks give six fresh processes per build over 105,300 unique
 quads. Each process checks two million cached probes with equal hits and misses, writes
 10,000 fresh literals with reused subjects and predicate, and measures 10,000 empty
@@ -191,5 +190,14 @@ inconsistent effects. A five-row SELECT changes from 9.6% slower to 4.9% faster 
 warmed repeat, with wide variation between processes. Fully decoded exports change from
 0.8% faster to 1.5% slower, and count-only exports from 1.0% to 0.4% slower. These small
 export costs are accepted alongside the probe and write gains. Roadmap item 329 tracks
-export variation and the unstable small-query control. The [raw samples and drivers](../2026-10-25-node33-borrowed-validation-forge.json)
-record both batches, binary hashes, compiler versions and answer checks.
+export variation and the unstable small-query control. Compilers, binary hashes and raw
+samples appear in [Run environment](#run-environment).
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Full 28-query binding comparison (JVM, Python, Node.js) | `atlas` (CPUs 0–11 pinned) | `mise run bench:bindings` | Summary tables above |
+| Python native small-query and per-call assessment | `forge` (6 distinct P-cores pinned) | CPython 3.14.7, pyoxigraph 0.5.11, 2026-10-25 | [2026-10-25-python33-current-source-forge.json](../2026-10-25-python33-current-source-forge.json) |
+| rdflib, Node.js and Jena per-call figures | 8-vCPU AMD EPYC cloud instances | Matched binding builds | [JVM bindings outcome](../../specs/P04-jvm-bindings/OUTCOME.md) |
+| Node.js borrowed term validation | `forge` (Intel Core i5-13500, 6 worker threads) | Rust 1.98.1, GCC 12.2.0, Node 22.23.3, 2026-10-25 | [2026-10-25-node33-borrowed-validation-forge.json](../2026-10-25-node33-borrowed-validation-forge.json) |

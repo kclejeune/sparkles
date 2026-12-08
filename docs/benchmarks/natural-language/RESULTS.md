@@ -230,14 +230,13 @@ and the median Ask time stays within about a second of the baseline on this load
 With the changes, a gold resource missing from the prompt causes about half of the wrong
 answers and wrong query shape most of the rest.
 
-Haiku at commit 2d43aa5a scored 26 and 22 on QALD, against a mean of 28.0 at 7b3b6df5,
-and 21 on db25 against 19. The difference is within the noise of so few runs, and it may
-come from the grounding reordered for prompt caching. [ROADMAP](../../ROADMAP.md) item
-594 tracks it. A provider outage stopped the first Haiku fresh baseline after 42
-of 150 questions, and the record keeps that attempt and its cost beside the full rerun.
-The [paid record](../2026-11-01-ask-hillclimb-paid.json) gives per-run and per-case
-results under both scores, every case the secondary score changes, costs, token counts
-and source digests.
+Haiku on the prompt-cache-reordered baseline scored 26 and 22 on QALD, against a mean of
+28.0 on the earlier baseline, and 21 on db25 against 19. The difference is within the
+noise of so few runs, and it may come from the grounding reordered for prompt caching.
+[ROADMAP](../../ROADMAP.md) item 594 tracks it. A provider outage stopped the first Haiku
+fresh baseline after 42 of 150 questions, and the record keeps that attempt and its cost
+beside the full rerun. See [Run environment](#run-environment) for the revisions and paid
+record.
 
 #### Ask repair options
 
@@ -286,14 +285,13 @@ through `assistant.json`, the ask request and the command line.
 #### Ask across providers
 
 The baseline and final builds used Claude Haiku 5.5, Sonnet 5.5 and Opus 5.5, and
-OpenAI GPT-6 Luna, GPT-6.1 Terra and GPT-6.1 Sol. The baseline is commit `2d43aa5a`,
-before the grounding changes above, and the final build is commit `dfc799dc` with
-exploration on and the other repair
-options off. The OpenAI builds add the OpenAI request support and the follow-up form of
-repairs, which repeats the first draft's message so that OpenAI's prompt cache serves
-the repair, and they make no other change. Unseen is 150 QALD-9-plus training questions
-that no tuning step read, disjoint from the fresh set, and it is the primary held-out
-measure. QALD and db25 shaped the changes, so they are checks.
+OpenAI GPT-6 Luna, GPT-6.1 Terra and GPT-6.1 Sol. The baseline precedes the grounding
+changes above, and the final build enables exploration with the other repair options off.
+The OpenAI builds add OpenAI request support and the follow-up form of repairs, which
+repeats the first draft's message so that OpenAI's prompt cache serves the repair, and
+they make no other change. Unseen is 150 QALD-9-plus training questions that no tuning
+step read, disjoint from the fresh set, and it is the primary held-out measure. QALD and
+db25 shaped the changes, so they are checks.
 
 | Measurement context | |
 |---|---|
@@ -310,14 +308,14 @@ block only when the 90th-percentile case cost of the model times the block's que
 fits what the cap leaves. The blocks use the same build, settings and questions, and
 their reports combine into one.
 
-Gemini 4 Hydrogen and Neon used build `d51f1c0d` on stanley on 2026-11-30, through
-Google AI Studio at `generativelanguage.googleapis.com/v1beta/openai/chat/completions`.
-The evaluation reloaded the same 38 DBpedia 2022.12.01 source files into a format-2 store.
-The quad, vocabulary and text document counts match the earlier store. The run used
-the same question files, medium effort, a 200,000-token context, answered clarifications,
-and up to six concurrent questions. Exploration was on, with one initial draft and
-the other repair options off. The completion limit was 16,384 tokens, as in the
-OpenAI final runs. [Gemini run record](runs/2026-11-30-ask-gemini-paid/record.json)
+Gemini 4 Hydrogen and Neon ran on Stanley through Google AI Studio at
+`generativelanguage.googleapis.com/v1beta/openai/chat/completions`. The evaluation
+reloaded the same 38 DBpedia 2022.12.01 source files into a format-2 store. The quad,
+vocabulary and text document counts match the earlier store. The run used the same
+question files, medium effort, a 200,000-token context, answered clarifications, and up
+to six concurrent questions. Exploration was on, with one initial draft and the other
+repair options off. The completion limit was 16,384 tokens, as in the OpenAI final runs
+(see [Run environment](#run-environment)).
 
 Both Gemini models completed unseen first. Neon recorded 13 provider-response
 timeouts and one Ask deadline, which count as incorrect. The run's local ledger
@@ -544,8 +542,9 @@ per-case results, the mechanism counts, the intervals and the ledgers.
 
 An initial ask that ends in a clarification now links the question's mentions and asks
 before it reads the schema, the stored examples and the predicate use. The comparison
-runs release builds of commit 06ca04ef and of the change, 9d5e683c, with the same
-compiler, on the QALD-9-plus questions and the database above.
+runs release builds of the before and after revisions with the same compiler, on the
+QALD-9-plus questions and the database above (revisions in
+[Run environment](#run-environment)).
 
 | Measurement context | |
 |---|---|
@@ -576,14 +575,12 @@ model, so these runs cannot resolve a change of half a second in the end-to-end 
 The Sonnet sample is the 64 questions with the smallest SHA-256 of
 `ask-latency-318-sonnet/` and the question id.
 
-Replayed with the fake provider in the same way, the 2026-10-25 binary of the repeat
-above took 1.27 s for an initial clarification against 1.97 s for the 2026-10-24
-baseline, although the paid runs had measured 5.2 s against 3.6 s for Haiku. The replay
-does not reproduce the higher median of that repeat, which points to the loaded host and
-its page cache rather than the code, although it cannot isolate the original cause.
-The [offline record](runs/2026-11-13-ask-latency-offline/record.json) and the
-[paid record](runs/2026-11-13-ask-latency-paid/record.json) give the stage profiles, the
-host load of every block and the per-question times, and
+Replayed with the fake provider in the same way, the follow-up repeat binary took 1.27 s
+for an initial clarification against 1.97 s for the earlier baseline, although the paid
+runs had measured 5.2 s against 3.6 s for Haiku. The replay does not reproduce the higher
+median of that repeat, which points to the loaded host and its page cache rather than the
+code, although it cannot isolate the original cause. Stage profiles, per-block host load
+and per-question times are linked in [Run environment](#run-environment), and
 [C18](../../specs/C18-natural-language-questions-and-ingest/OUTCOME.md#ask-median-latency-item-318)
 describes the change.
 
@@ -632,3 +629,19 @@ each of ten named graphs have an English label and a type, and an inferred graph
 Each round gave the same ratio within 0.0002 for the first four queries. The last query
 takes under 0.3 ms, and its rounds ranged from 0.95 to 1.28 of the earlier build, which
 is within the noise of a query that short.
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Ask baseline (Claude Haiku / Sonnet / Opus) | Development laptop (shared, local DBpedia 2022.12.01) | Sparkles `7b3b6df5`, 2026-10-31 to 2026-11-01 | [2026-11-01-ask-model-baseline-paid.json](../2026-11-01-ask-model-baseline-paid.json) |
+| Ask offline predicate retrieval | Development laptop | Offline check, 2026-10-25 | [2026-10-25-ask-grounding-offline.json](../2026-10-25-ask-grounding-offline.json) |
+| Ask grounding from predicate use | Development laptop (binaries built on `atlas`) | Base `2d43aa5a` (and `7b3b6df5`), changes `570d7062` / `30b0a968`, 2026-11-01 | [2026-11-01-ask-hillclimb-paid.json](../2026-11-01-ask-hillclimb-paid.json) |
+| Ask repair options (51 validation questions) | Development laptop (binaries built on `atlas`) | Sparkles `dfc799dc`, 2026-11-01 | [2026-11-01-ask-hillclimb-paid.json](../2026-11-01-ask-hillclimb-paid.json) |
+| Ask across providers (Anthropic and OpenAI) | Development laptop (binaries built on `atlas`) | Anthropic `2d43aa5a` / `dfc799dc`; OpenAI `dd0d5430` / `3a138901`, 2026-11-01 to 2026-11-02 | [2026-11-02-ask-fair-matrix-paid.json](../2026-11-02-ask-fair-matrix-paid.json) |
+| Ask across providers (Gemini 4 Hydrogen and Neon) | `stanley` (format-2 DBpedia 2022.12.01 store) | Sparkles `d51f1c0d`, 2026-11-30 | [record.json](runs/2026-11-30-ask-gemini-paid/record.json) |
+| Ask on the cheapest models (trials and finals) | Development laptop (binaries built on `atlas`) | Base `27459d58`, finals `ace00e4b`, 2026-11-02 | [2026-11-02-ask-cheap-tier-paid.json](../2026-11-02-ask-cheap-tier-paid.json) |
+| Effort comparison (medium vs. high) | Development laptop (binaries built on `atlas`) | Sparkles `ace00e4b`, 2026-11-03 | [2026-11-03-ask-effort-paid.json](../2026-11-03-ask-effort-paid.json) |
+| Ask latency (early clarification) | Development laptop (30 GiB RAM, shared) | Before `06ca04ef` vs. after `9d5e683c` (plus 2026-10-24 / 2026-10-25 fake-provider replay), 2026-11-13 | [offline record.json](runs/2026-11-13-ask-latency-offline/record.json), [paid record.json](runs/2026-11-13-ask-latency-paid/record.json) |
+| Global answering (GraphRAG community summaries) | Development laptop | Sparkles `847d8d0b`, 2026-10-24 | [C22 paid acceptance](../../specs/C22-graph-rag-community-summaries.md#paid-acceptance-and-evaluation-2026-10-24) |
+| `VALUES` tables in memory reader unions (10.1M quads) | `atlas` (Intel Core i5-13500, quiet) | Before `34b69139` vs. after `4e21d168` (`rustc 1.99.1`, Clang 23.1, GCC 15.3), 2026-10-30 | Inline A/B output |

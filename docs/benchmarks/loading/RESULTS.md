@@ -35,9 +35,8 @@ which keeps blank node labels whole and takes about three times as long as its p
 | DBpedia, 1.24B lines, time | **480 s** | — | 1,674 s | 2,919 s | — |
 | DBpedia, peak RSS | **6,059 MiB** | — | 11,401 MiB | 12,366 MiB | — |
 
-*The synthetic, SP²Bench, LUBM and WatDiv loads of Sparkles were measured on forge on
-2026-10-23 at commit 6699f27d, and those of the other engines from 2026-10-18 to
-2026-10-20. The DBpedia loads come from the runs of 2026-10-03 to 2026-10-09.*
+*Hosts, commits and run dates for the bulk loading table appear in
+[Run environment](#run-environment).*
 
 The DBpedia load is one load of the complete input with the CPUs pinned to the
 performance cores. Its peak includes file-cache pages counted in the 14 GiB scope, and
@@ -79,17 +78,14 @@ before and after builds interleaved on one host.
 | RDF Thrift, 5.26M triples | 6.50 s | **5.45 s** | 533 MiB | 1,287 and 971 MiB |
 | RDF Protobuf, 5.26M triples | 6.34 s | **4.94 s** | 533 MiB | 1,276 and 999 MiB |
 
-*The 1.05M rows are local measurements on a shared laptop with an Intel Core Ultra X7
-358H, from the first version of the loader. The 5.26M rows are from the final loader on
-atlas, an Intel Core i5-13500 with 20 logical CPUs, which ran nothing else. The after
-build wrote no temporary file in any run. The records and the script are in
-[`runs/2026-10-30-jena-syntaxes-local`](runs/2026-10-30-jena-syntaxes-local/README.md) and
-[`runs/2026-10-31-jena-syntaxes-atlas`](runs/2026-10-31-jena-syntaxes-atlas/README.md).
-The load phase that `sparkles load` prints on its own is longer than before, because the
-decoder now runs inside it, but the command as a whole is faster. The decoder is a single
-thread, so a file that is mostly decoding gains less than one that is mostly encoding. The
-final loader also sizes each quad as an N-Quads line, to bound its batches and to hold the
-decoded quads to the decompressed-size cap, and that work is inside these times.*
+*The 1.05M rows come from the first version of the loader on a shared laptop, and the
+5.26M rows come from the final loader on a quiet Atlas host. The after build wrote no
+temporary file in any run. The load phase that `sparkles load` prints on its own is longer
+than before, because the decoder now runs inside it, but the command as a whole is faster.
+The decoder is a single thread, so a file that is mostly decoding gains less than one that
+is mostly encoding. The final loader also sizes each quad as an N-Quads line, to bound its
+batches and to hold the decoded quads to the decompressed-size cap, and that work is inside
+these times. See [Run environment](#run-environment) for hosts and run records.*
 
 ### Python file objects
 
@@ -109,19 +105,15 @@ database, with the two builds interleaved.
 | N-Triples file object, one triple | **2.7 ms** | 6.4 ms | 48 and 52 MiB |
 | Gzip N-Triples path, 5M triples | 1.85 s | 1.84 s | 1,232 and 1,185 MiB |
 
-*The measurements are from atlas, an Intel Core i5-13500 with 20 logical CPUs, under the
-host's lock for heavy jobs. The 5M and one-triple rows are from the final build, and the
-other rows from the build before the store's check before publication, which does not
-change them. The records and the scripts are in
-[`runs/2026-10-31-python-file-objects-atlas`](runs/2026-10-31-python-file-objects-atlas/README.md),
-with an earlier run of the first version of the reader that also covers RDF Thrift and
-buffered mode. An N-Triples stream is parsed in blocks of 256 MiB, at most two at a time,
-so a large one holds more than a load of the same file by its path, which maps the file
-instead. The gzip path row covers the same block reader, which now holds two buffers
-instead of up to four. A one-triple load in a new process takes about 4 ms more than
-before, a fixed cost that roadmap item 445 tracks. A
-Turtle stream larger than the 128 MiB read-ahead is parsed by one reader, so it gains less
-than N-Triples does.*
+*Measured on Atlas under the host's heavy-job lock. The 5M and one-triple rows are from
+the final build, and the other rows from the build before the store's check before
+publication, which does not change them. An N-Triples stream is parsed in blocks of
+256 MiB, at most two at a time, so a large one holds more than a load of the same file by
+its path, which maps the file instead. The gzip path row covers the same block reader,
+which now holds two buffers instead of up to four. A one-triple load in a new process
+takes about 4 ms more than before, a fixed cost that roadmap item 445 tracks. A Turtle
+stream larger than the 128 MiB read-ahead is parsed by one reader, so it gains less than
+N-Triples does. See [Run environment](#run-environment) for the run records.*
 
 ### Index builds
 
@@ -203,9 +195,7 @@ A YARRRML mapping of a CSV table runs faster than C05's default mapping of the s
 table ([spec F19](../../specs/F19-mappings-and-virtual-graphs.md#outcome)). The table has
 1,000,000 rows of four columns, and both mappings write the same 4,000,000 triples, one
 subject per row and one predicate per column. The figures are medians of three rounds of
-the release binary at commit 9bd9feb6, run on atlas on 2026-10-24. Atlas is an Intel
-i5-13500 with 20 threads, and other work shared it, so these are not quiet-machine
-figures.
+the release binary on a shared Atlas host, so these are not quiet-machine figures.
 
 | 1,000,000 rows | Wall time | Peak memory |
 |---|---:|---:|
@@ -235,11 +225,24 @@ with one process per arm so `VmHWM` measures each arm cleanly.
 | In-memory file `LOAD` | 1.192 s | 2.090 s | 798 MiB | 1,013 MiB | — | 5 to 27 µs |
 | In-memory loopback HTTP `LOAD` | 1.750 s | 2.190 s | 778 MiB | 1,016 MiB | 13.8 ms | 5 to 27 µs |
 
-*Measured at commit `59862356` on an 8-vCPU, 16 GiB Boat worker (`sparql_load_profile`,
-release build, one process per arm). Boat worker timings are approximate directional
-figures rather than a quiet Intel host A/B comparison, and are recorded directly from the
-ad-hoc profile harness without a separate raw run file under `runs/`. The lock probe polls
-`try_write_with(no_wait)` every 1 ms and reports the first observed busy sample
-(`first_busy`), which estimates pre-lock fetch and probe time at millisecond resolution
-rather than timing the writer's full hold interval. Every bulk arm left an empty delta and
-kept concurrent snapshot reads lock-free.*
+*Measured on a Boat worker through the ad-hoc `sparql_load_profile` release harness (one
+process per arm; see [Run environment](#run-environment)). Boat worker timings are
+approximate directional figures rather than a quiet Intel host A/B comparison, and are
+recorded directly from the profile harness without a separate raw run file under `runs/`.
+The lock probe polls `try_write_with(no_wait)` every 1 ms and reports the first observed
+busy sample (`first_busy`), which estimates pre-lock fetch and probe time at millisecond
+resolution rather than timing the writer's full hold interval. Every bulk arm left an
+empty delta and kept concurrent snapshot reads lock-free.*
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Bulk loading (synthetic, SP²Bench, LUBM, WatDiv) | `forge` | Sparkles `6699f27d` (2026-10-23); peer engines 2026-10-18 to 2026-10-20 | Workload records under `docs/benchmarks/` |
+| Bulk loading (DBpedia 1.24B) | `forge` (14 GiB scope, performance cores pinned) | 2026-10-03 to 2026-10-09 | [DBpedia results](../dbpedia/RESULTS.md) |
+| Jena syntaxes (1.05M) | Shared laptop (Intel Core Ultra X7 358H) | First streaming loader build, 2026-10-30 | [2026-10-30-jena-syntaxes-local](runs/2026-10-30-jena-syntaxes-local/README.md) |
+| Jena syntaxes (5.26M) | `atlas` (Intel Core i5-13500, 20 logical CPUs, quiet) | Final streaming loader build, 2026-10-31 | [2026-10-31-jena-syntaxes-atlas](runs/2026-10-31-jena-syntaxes-atlas/README.md) |
+| Python file objects (`Dataset.load`) | `atlas` (Intel Core i5-13500, 20 logical CPUs, heavy-job lock) | Final and pre-publication builds (including earlier RDF Thrift / buffered run), 2026-10-31 | [2026-10-31-python-file-objects-atlas](runs/2026-10-31-python-file-objects-atlas/README.md) |
+| Document conversion in a child process | Shared 16-core development laptop (not quiet) | Release binary, `ingest::isolate::tests::overhead` | Inline test output |
+| Tables through mappings (YARRRML vs C05) | `atlas` (Intel Core i5-13500, 20 threads, shared) | Sparkles `9bd9feb6`, 2026-10-24 | Inline run output |
+| Bulk SPARQL `LOAD` | Boat worker (8 vCPU, 16 GiB) | Sparkles `59862356`, release `sparql_load_profile` harness | Ad-hoc profile harness (no `runs/` file) |

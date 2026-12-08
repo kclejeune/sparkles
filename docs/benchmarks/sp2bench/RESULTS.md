@@ -13,11 +13,11 @@ result. Each record retains its actual host, binary, query and timing settings.
 
 ## Comparison summary
 
-The Forge benchmark answers `q4` in 30.626 s and `q6` in 978.4 ms with Sparkles at
-`6b7f32ce`. Both complete answers match independent reconstruction from the source data.
+The Forge benchmark answers `q4` in 30.626 s and `q6` in 978.4 ms in the error-recovery
+build. Both complete answers match independent reconstruction from the source data.
 The benchmark gives Sparkles a 4 GiB response allowance; the production default remains
 1 GiB. Sparkles is the only engine with a completed `q5a` measurement under the published
-600 s request budget. A paired run of `d65eaf40` answers `q11` in 3.5 ms against QLever's
+600 s request budget. A paired `q11` recheck answers `q11` in 3.5 ms against QLever's
 43.6 ms. Fluree's native response encoding is qualified below.
 
 ## SP²Bench on Forge
@@ -59,33 +59,22 @@ full-suite settings. `mise run bench:sp2b 10m` runs the suite with the repaired 
 | q12b | 4.0 ± 0.1 | 9.7 ± 1.3 | error | 186.7 ± 5.8 | **3.7 ± 0.1** |
 | q12c | **3.6 ± 0.1** | 6.7 ± 0.2 | 5.2 ± 1.5 | 3.8 ± 0.1 | 3.7 ± 0.1 |
 
-The [raw Sparkles record](runs/2026-10-25-error-recovery-forge/sparkles-record.json) retains its original samples and
-`agrees=null`. Its [derived record](runs/2026-10-25-error-recovery-forge/sparkles-qualified-record.json) and
-[validation receipt](runs/2026-10-25-error-recovery-forge/validation.json) bind those samples to independent source
-reconstruction, rather than a majority vote. Sparkles's binary is `6b7f32ce`, SHA-256
-`cf6f4cf5fd754c8344fd0f0c02b81dce5016c8b8ccfcbe034f5fe7927cfd46c8`.
-Its compiler identities and effective limits are retained with the record.
+The error-recovery Sparkles record retains its original samples and `agrees=null`, while
+its derived record and validation receipt bind those samples to independent source
+reconstruction rather than a majority vote. Fresh isolated QLever and Fluree records
+supply their completed cells, with majority screening comparing complete row counts, value
+fingerprints and ordering fingerprints against retained source-matched captures. The raw
+Fluree record also carries earlier QLever rows; only its Fluree rows are used here. A `‡`
+retains equal values returned as different RDF terms.
 
-The fresh [QLever record](runs/2026-10-25-error-recovery-forge/peers/qlever-record.json) and
-[Fluree record](runs/2026-10-25-error-recovery-forge/peers/fluree-record.json) supply their completed cells. Their
-[receipt](runs/2026-10-25-error-recovery-forge/peers/validation.json) compares complete row counts, value fingerprints
-and ordering fingerprints with each other and retained source-matched captures. This is
-majority screening. The raw Fluree record also carries earlier QLever rows; only its
-Fluree rows are used here. A `‡` retains equal values returned as different RDF terms.
-
-Sparkles and Oxigraph `q12b` come from the
-[pure ASK prefix record](../2026-10-25-pure-ask-prefix-q12b-forge.json), with Sparkles at
-`b26ce6a9`. Their 7.8% mean difference is inside the ten-percent tie band. The paired
-`q12a` cells and Jena's `q12b` come from the
-[paired record](../2026-10-25-competitive-query-pairs-forge.json), with Sparkles at
-`2ec8a266`. The Sparkles and QLever `q11` cells pool the two runs of the
-[`q11` recheck](runs/2026-10-31-q11-recheck-forge/README.md), with Sparkles at `d65eaf40`,
-ten warm-ups and thirty timed requests per run. Other retained Sparkles cells use
-`6699f27d`. The
-[full-suite record](../2026-10-23-sp2b-10m-forge.json) supplies the retained peer cells
-and their original failure statuses. Its original answer check kept all servers up,
-which killed QLever and Fluree during `q4`; fresh isolated checks replace that missing
-answer evidence for the completed peer cells above.
+Sparkles and Oxigraph `q12b` come from the pure ASK prefix run; their 7.8% mean difference
+is inside the ten-percent tie band. The paired `q12a` cells and Jena's `q12b` come from
+the competitive-query paired run, and the Sparkles and QLever `q11` cells pool the two
+runs of the `q11` recheck (ten warm-ups and thirty timed requests per run). Remaining
+Sparkles and peer cells come from the full-suite Forge record. Its original answer check
+kept all servers up, which killed QLever and Fluree during `q4`; fresh isolated checks
+replace that missing answer evidence for the completed peer cells above. Commit revisions,
+binary digests and run-record links appear in [Run environment](#run-environment).
 
 ### Complete answers and remaining limits
 
@@ -118,11 +107,11 @@ and bounded timeouts stay explicit rather than receiving inferred timings.
 
 ## Separate Wally memory profile
 
-These measurements use a Core i7-12800H with 31,766 MiB of RAM, a 24 GiB server cap and
-no swap. QLever's query allowance is 20 GiB; Jena uses a 16 GiB heap and 256 MiB thread
-stack. Every engine runs alone with the same data and unchanged query text. Power-state,
-compiler and binary receipts are retained. The laptop was on AC power with a full battery,
-a `powersave` governor and turbo enabled. These results have no cross-host speedup ratio.
+These measurements use a separate higher-memory profile on Wally with a 24 GiB server cap
+and no swap. QLever's query allowance is 20 GiB; Jena uses a 16 GiB heap and 256 MiB
+thread stack. Every engine runs alone with the same data and unchanged query text, and
+power-state, compiler and binary receipts are retained. These results have no cross-host
+speedup ratio.
 
 | Query, mean ± σ ms | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|
@@ -174,3 +163,16 @@ The full-suite loading record measures Sparkles at 3.93 s, against 8.90 s for Fl
 against QLever's 294 MiB. Sparkles's loading peak is 2,318 MiB, against Fluree's 1,835 MiB
 and QLever's 1,879 MiB. These loading measurements keep their own recorded binaries and
 settings; the targeted query reruns do not replace them.
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Full SP²Bench 10M suite and loading | `forge` (12 GiB server cap) | Sparkles `6699f27d`, 2026-10-23 | [2026-10-23-sp2b-10m-forge.json](../2026-10-23-sp2b-10m-forge.json) |
+| Error recovery (`q4`, `q6` Sparkles) | `forge` (12 GiB server cap, 4 GiB response allowance) | Sparkles `6b7f32ce`, SHA-256 `cf6f4cf5fd754c8344fd0f0c02b81dce5016c8b8ccfcbe034f5fe7927cfd46c8`, 2026-10-25 | [sparkles-record.json](runs/2026-10-25-error-recovery-forge/sparkles-record.json), [sparkles-qualified-record.json](runs/2026-10-25-error-recovery-forge/sparkles-qualified-record.json), [validation.json](runs/2026-10-25-error-recovery-forge/validation.json) |
+| Error recovery (QLever and Fluree peers) | `forge` (12 GiB server cap) | Isolated peer checks, 2026-10-25 | [qlever-record.json](runs/2026-10-25-error-recovery-forge/peers/qlever-record.json), [fluree-record.json](runs/2026-10-25-error-recovery-forge/peers/fluree-record.json), [validation.json](runs/2026-10-25-error-recovery-forge/peers/validation.json) |
+| Pure ASK prefix (`q12b` Sparkles / Oxigraph) | `forge` (12 GiB server cap) | Sparkles `b26ce6a9`, 2026-10-25 | [2026-10-25-pure-ask-prefix-q12b-forge.json](../2026-10-25-pure-ask-prefix-q12b-forge.json) |
+| Paired competitive queries (`q12a`, Jena `q12b`) | `forge` (12 GiB server cap) | Sparkles `2ec8a266`, 2026-10-25 | [2026-10-25-competitive-query-pairs-forge.json](../2026-10-25-competitive-query-pairs-forge.json) |
+| Paired `q11` recheck (Sparkles / QLever) | `forge` (12 GiB server cap) | Sparkles `d65eaf40`, 2026-10-31 | [2026-10-31-q11-recheck-forge](runs/2026-10-31-q11-recheck-forge/README.md) |
+| Separate Wally memory profile (`q4`, `q6`, `q8`, `q12b`) | `wally` (Core i7-12800H, 31,766 MiB RAM, 24 GiB cap, no swap, AC power, `powersave` governor, turbo enabled) | Matched Wally profile, 2026-10-25 | [suite-validation.json](runs/2026-10-25-error-recovery-wally/suite-validation.json), [validation.json](runs/2026-10-25-error-recovery-wally/validation.json), [q6 suite-validation.json](runs/2026-10-25-error-recovery-wally-q6/suite-validation.json), [oxigraph-extended](runs/2026-10-25-error-recovery-wally/oxigraph-extended/validation.json), [fluree-resource](runs/2026-10-25-error-recovery-wally-fluree-resource/validation.json) |
+| Completed recovery inventory | Cross-run accounting | 53 recovered/retained cells, 2026-10-25 | [2026-10-25-query-error-recovery-inventory.json](../2026-10-25-query-error-recovery-inventory.json) |

@@ -74,8 +74,8 @@ patterns for every request and for the current one.
 | `values-star` | 1,154.2 thousand | 1,150.9 thousand |
 | `star-lookup` | 2,439.0 thousand | 2,433.9 thousand |
 
-*Instructions were counted on atlas, an Intel Core i5-13500, with both binaries built in
-the Nix development shell, before the result buffer of the next section.*
+*Instructions were counted on Atlas with both binaries built in the Nix development shell,
+before the result buffer of the next section (see [Run environment](#run-environment)).*
 
 In 16 pinned rounds of 200 SPARQL JSON requests on forge, `star-lookup` took 2.0% less
 client time without the references, 0.559 ms against 0.570 ms, and was faster in all 16
@@ -102,8 +102,8 @@ a few bytes at a time and for the current one.
 | `star-lookup` | 2,437.8 thousand | 1,616.8 thousand |
 | `subquery-agg` | 15,383.0 thousand | 15,271.0 thousand |
 
-*Instructions were counted on an Intel Core Ultra X7 358H laptop, with both binaries built
-in the Nix development shell.*
+*Instructions were counted on a development laptop with both binaries built in the Nix
+development shell (see [Run environment](#run-environment)).*
 
 On forge, in 8 pinned rounds of 100 requests, the 300,191 rows of `optional-chain` reach
 the client in 150.8 ms against 220.4 ms, and every round was faster. `star-lookup` takes
@@ -139,9 +139,10 @@ beside them. The eager counts of the two builds agree within 0.5%.
 | `order-by-full` | 1,407.3 million | 970.5 million | 975.8 million |
 | `export-500k` | 6,132.2 million | 2,816.6 million | 3,537.1 million |
 
-*Instructions were counted on an Intel Core Ultra X7 358H laptop with the server on four
-performance cores, for release builds of 8baa5686 and a016b7bd made on the same host. The
-laptop ran other builds at the time, so cycles and wall times are not reported.*
+*Instructions were counted on a development laptop with the server on four performance
+cores for matched release builds made on the same host (see
+[Run environment](#run-environment)). The laptop ran other builds at the time, so cycles
+and wall times are not reported.*
 
 The wall times of the same two builds come from atlas, which has forge's hardware. The
 table gives the median wall time of a native JSON request at 1.05M triples with 12 Rayon
@@ -156,8 +157,8 @@ that had the host to itself.
 | `order-by-full` | 50.6 ms | 31.7 ms | 42.7 ms |
 | `export-500k` | 289 ms | 121 ms | 220 ms |
 
-*Wall times were measured on atlas for release builds of 8baa5686 and a016b7bd made on
-wally. They are not comparable with forge's figures.*
+*Wall times were measured on Atlas for the same two release builds made on Wally (see
+[Run environment](#run-environment)). They are not comparable with Forge's figures.*
 
 Over both orders, a streamed request with 12 threads took 0.42 to 0.77 times the earlier
 build's wall time on these four queries, and with one thread 0.53 to 0.78 times. On the
@@ -187,16 +188,16 @@ Unifying result serialization into one columnar writer per format with engine-ow
 JSON, XML, CSV and TSV encoders, streamed SPARQL Results Thrift, `RowLedger` row-end
 accounting, a 16-entry bounded stream channel and reduced stream idle-timer wakeups
 ([X14](../../specs/X14-unified-executor/SPEC.md#one-writer-per-format-and-exact-row-accounting-items-828-and-243))
-was measured on quiet `atlas` with matched release binaries built on `wally` (`rustc
-1.99.1`, `LLD 23.1.1`, `GCC 15.3.0`). Every timed comparison ran order-corrected A,B,B,A
-rounds in both arm orders with identical answer fingerprints across A and B.
+was measured on quiet `atlas` with matched release binaries built on `wally`. Every timed
+comparison ran order-corrected A,B,B,A rounds in both arm orders with identical answer
+fingerprints across A and B.
 
-The 12-thread native streaming confirmation compared `fd47b7ae` with `a6814599` at 10.5M
-triples (`people1m`, 12 Rayon threads on CPUs 0 to 11, client on CPU 12, 8 rounds of 10
-requests in each order). All four queries improved with 0 of 16 rounds slower. The
-row-storage charge hoist included in `a6814599` was later reverted so row-storage credit
-releases between batches, keeping the idle-timer wakeup reduction and the 16-entry stream
-channel.
+The 12-thread native streaming confirmation compared the baseline against the
+unified-writer candidate at 10.5M triples (`people1m`, 12 Rayon threads on CPUs 0 to 11,
+client on CPU 12, 8 rounds of 10 requests in each order). All four queries improved with
+0 of 16 rounds slower. The row-storage charge hoist included in that candidate was later
+reverted so row-storage credit releases between batches, keeping the idle-timer wakeup
+reduction and the 16-entry stream channel.
 
 | Query | Base (`fd47b7ae`) | Tip (`a6814599`) | Tip against base | 95% interval | Added time |
 |---|--:|--:|--:|---|--:|
@@ -205,14 +206,13 @@ channel.
 | `order-by-full` | 1,018.84 ms | 794.14 ms | 0.7782 | 0.7759 to 0.7817 | −226.45 ms |
 | `star-join` | 63.35 ms | 53.87 ms | 0.8508 | 0.8348 to 0.8580 | −9.52 ms |
 
-*Wall times were measured on quiet `atlas` (`Intel Core i5-13500`, kernel 7.3.3) for
-release builds of `fd47b7ae` and `a6814599` made on `wally`. They are not comparable with
-`forge`'s figures.*
+*Wall times were measured on quiet `atlas` for matched release builds made on `wally` (see
+[Run environment](#run-environment)). They are not comparable with `forge`'s figures.*
 
-The full 34-pair `atlas` matrix comparing `fd47b7ae` with `726563ad` under the same
-`wally` toolchain measured the engine-owned format encoders across 1-thread workload
-(`people1m`, 8 rounds of 10 requests in each order) and literal (`literals`, 8 rounds in
-each order) cells with identical answer fingerprints. On 1-thread `optional-chain`, SPARQL
+The full 34-pair `atlas` matrix under the same toolchain measured the engine-owned format
+encoders across 1-thread workload (`people1m`, 8 rounds of 10 requests in each order) and
+literal (`literals`, 8 rounds in each order) cells with identical answer fingerprints. On
+1-thread `optional-chain`, SPARQL
 JSON ran at 0.4381× streamed and 0.5658× eager, XML at 0.5691× streamed and 0.7154× eager,
 TSV at 0.9078× streamed and CSV at 0.8979× streamed. On `literals`, `long-literal` ran at
 0.4234× streamed and 0.4447× eager in SPARQL JSON, 0.7580× eager and 0.8632× streamed in
@@ -256,10 +256,9 @@ below 1.05 are within the run-to-run spread.
 
 A cursor whose root is a scan hands out an index block's rows without copying them, and
 the scan reads the block through the handle that those batches share. Two builds were
-compared on atlas with 100,000 people and one Rayon worker, in 12 rounds of A,B,B,A in both
-arm orders, combined to cancel the bias of the second position. The base is `9acd6d74`,
-the build before the scan stopped charging its block between reads, and the current build
-is `4e9185f1`.
+compared on Atlas with 100,000 people and one Rayon worker, in 12 rounds of A,B,B,A in
+both arm orders, combined to cancel the bias of the second position: the baseline before
+the scan stopped charging its block between reads, and the shared-scan build.
 
 | Query | Mode | Base | Current against base | 95% interval | Added time |
 |---|---|--:|--:|---|--:|
@@ -275,9 +274,8 @@ is `4e9185f1`.
 `root-scan` under streaming takes 2 µs longer than the base and fails the Intel rule. It
 and the smaller costs of automatic `root-scan` and streaming `export-500k`, whose intervals
 lie above 1.0, are the remainder that roadmap item 1063 holds. The current build is
-1.6% to 3.5% faster than the build before item 1063 on each of these cells. The
-[run record](runs/2026-11-19-shared-scan-atlas/README.md) has the method, the controls and
-a cycle profile of the scan.
+1.6% to 3.5% faster than the build before item 1063 on each of these cells (see
+[Run environment](#run-environment) for the revisions and cycle profile record).
 
 ### Planning large basic graph patterns
 
@@ -349,7 +347,7 @@ groups figures are three rounds.
 | Open `Article`, 375,000 instances, grouped by year ranges | 0.51 to 0.82 s |
 | F14 Leiden over `foaf:knows`, 986,333 nodes and 5.0 million edges | 22.2 s |
 
-*Measured on an 8-vCPU Namespace instance on 2026-10-23.*
+*Measured on a Namespace instance (see [Run environment](#run-environment)).*
 
 The profile of each predicate is computed on its own rayon task, which halves the first
 picture of the overview against a serial build, at 2.08 to 2.60 s. It uses more threads for
@@ -374,7 +372,7 @@ the same queries with and without the patterns, as medians of the server's execu
 | 10.5M, `class-predicates` | 508 ms | 10.2 ms |
 | 10.5M, `class-predicate-list` | 73 ms | 10.2 ms |
 
-*Measured on forge on 2026-10-23.*
+*Measured on Forge (see [Run environment](#run-environment)).*
 
 The other queries of both suites gave the same answers and none above 0.3 ms was more than
 5% slower. `predicate-counts` counts triples with `COUNT(*)`, which the patterns do not
@@ -408,8 +406,8 @@ at 0.3 ms or more.
 | Warm geometric mean, FSST against front | | 1.012 | | 1.022 |
 | Cold geometric mean, FSST against front | | 1.000 | | 0.990 |
 
-*Sizes and load times were measured on forge on 2026-10-23, and query times on 2026-10-24
-at commit c2518d7b.*
+*Measured on Forge; commit revisions and run dates appear in
+[Run environment](#run-environment).*
 
 Load peak RSS stays within the spread between loads, at 2.0 to 2.1 GB at 10.5M and 3.1 to
 3.3 GB on DBpedia. Warm `contains`, `lang-filter` and the export at 10.5M run 4% to 10%
@@ -471,12 +469,10 @@ request's time is the server's planning and execution time, and the table gives 
 geometric mean of the per-query ratios of the medians. The change ran on stores that it
 loaded itself, and the SELECT answer fingerprints agreed. The digest did not inspect
 RDF graph output, so the six BSBM Explore CONSTRUCT and DESCRIBE comparisons do not
-establish graph equality. The [manual run note](runs/2026-11-03-estimation-ab-forge-e8e0e4cd/README.md)
-qualifies those historical markers without changing the timings. The flagged synthetic
-and DBpedia queries ran again in eight rounds. The
-[run record](runs/2026-11-03-estimation-ab-forge-e8e0e4cd/record.json) holds every query's
-medians, per-round ratios, changed plans and reruns, and its
-[commands](runs/2026-11-03-estimation-ab-forge-e8e0e4cd/run.sh.txt).
+establish graph equality. The manual run note qualifies those historical markers without
+changing the timings. The flagged synthetic and DBpedia queries ran again in eight rounds.
+Every query's medians, per-round ratios, changed plans, reruns and commands are retained
+in [Run environment](#run-environment).
 
 | Workload | Queries | Change to base | Queries 5% or more slower |
 |---|---|---|---|
@@ -554,9 +550,8 @@ record's per-round medians show, so its median depends on which rounds fall slow
 times as long, ran 0.98 and 1.00 times as long here.
 
 Roadmap item 703 counted the instructions and cache misses of these four queries on
-atlas, with `perf stat` attached to the server, on three later binaries that keep the
-same plans. The [record](runs/2026-11-10-insn-703-atlas/README.md) has the method and
-every count. The binaries retire the same instructions per request to within 0.04% with
+Atlas, with `perf stat` attached to the server, on three later binaries that keep the
+same plans (see [Run environment](#run-environment) for the record). The binaries retire the same instructions per request to within 0.04% with
 one pinned thread and 0.2% with twelve, with the same decoded-icache coverage, so the
 differences are not differences of code. With one thread, `f-regex-iri-join` runs 3%
 fewer cycles on the two newer binaries, with 7,000 fewer cache misses per request, and
@@ -580,10 +575,10 @@ A change that a gate covers compares its own gate record with them using
 ### W3C suites under streaming execution
 
 `mise run test:w3c:streaming` ran the query evaluation suites with `execution=streaming`
-at commit 9df856f3, with `SPARKLES_W3C_FALLBACKS=1` so that the log names the operator of
-each fallback. The suites came from the Apache Jena checkout that `SPARKLES_W3C_DIR`
-named. Every suite passed with no new failures, and the debug test binary took 26 seconds
-on the development laptop.
+and `SPARKLES_W3C_FALLBACKS=1` so that the log names the operator of each fallback. The
+suites came from the Apache Jena checkout that `SPARKLES_W3C_DIR` named. Every suite
+passed with no new failures, and the debug test binary took 26 seconds on the development
+laptop.
 
 | Suite | Passed | Failed | Skipped | Queries with eager fallback |
 |---|--:|--:|--:|--:|
@@ -597,9 +592,8 @@ and run in the default pass. The fallback counts are the queries whose plans hol
 operator that the cursors do not stream, which then runs eagerly on first demand. These
 counts are the measure that the executor merge drives to zero. The 24 fallbacks of the
 property-function suite are calls over constant arguments, which the strict policy
-refuses until they get a reader of their own. The
-[run record](runs/2026-11-18-w3c-streaming-stanley/record.json) and its
-[log](runs/2026-11-18-w3c-streaming-stanley/output.log) hold the counts. `mise run test`
+refuses until they get a reader of their own. The run record and log are linked in
+[Run environment](#run-environment). `mise run test`
 runs the same tests in CI with Oxigraph's GeoSPARQL tests added. A separate run with the
 `geo` feature gave 37 passes and the 7 listed failures of those tests in both modes, with
 no eager fallback. The streaming tests
@@ -609,8 +603,8 @@ runs about 10 seconds more of these tests than before.
 ### Per-request instruction counts
 
 `mise run bench:request-insn` counted user-space instructions per request on `stanley`
-in the five runs of the [run record](runs/2026-11-18-request-insn-stanley/README.md),
-each of 38 queries under streaming and automatic execution, eight rounds of A,B,B,A and up
+across five runs (see [Run environment](#run-environment)), each of 38 queries under
+streaming and automatic execution, eight rounds of A,B,B,A and up
 to 50 counted requests per query and process. The two A-against-A runs set the noise
 floor. The widest 95% interval of a query's ratio deviated from 1 by these amounts, with
 the queries of automatic execution whose processes split left out.
@@ -666,8 +660,8 @@ and within 2% of execution time for 49 of the 76 cells.
 ### Instruction counts of vocabulary scans and WAL replay
 
 `mise run bench:insn` counted the user-space instructions of the vocabulary readers and
-of WAL replay on forge alone at commit 5d33aacb, whose engine code is that of 04d49b57.
-The store held 20,000 items, and the WAL case replayed 2,000 commits. Each figure is the
+of WAL replay on Forge alone. The store held 20,000 items, and the WAL case replayed
+2,000 commits. Each figure is the
 median of five processes, each of which reports the median of five runs. Every result
 check passed, and no case saw other threads use measurable CPU time.
 
@@ -705,8 +699,24 @@ This baseline predates the screen's historical reads. The screen's case string n
 names them, so its workload fingerprint differs and a new run is compared only with a
 baseline taken with the same cases.
 
-The [run record](runs/2026-11-01-insn-screen-forge-5d33aacb/record.json) holds every
-count, the result checks, the workload fingerprint, the compilers and the build
-configuration, with the raw lines and logs of the five processes and the
-[commands](runs/2026-11-01-insn-screen-forge-5d33aacb/run.sh.txt). The screen took
-33 seconds on forge after its build.
+The screen took 33 seconds on Forge after its build; every count, result check, workload
+fingerprint, compiler identity and command script is retained in
+[Run environment](#run-environment).
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Plan pattern references instruction counts | `atlas` (Intel Core i5-13500) | Nix dev shell release builds | Inline `perf stat` counts |
+| Eager result serialization instruction counts | Development laptop (Intel Core Ultra X7 358H) | Nix dev shell release builds | Inline `perf stat` counts |
+| Streamed result serialization (instructions and wall time) | Laptop (Intel Core Ultra X7 358H, 4 P-cores) and `atlas` (builds from `wally`) | Before `8baa5686` vs. buffered `a016b7bd` | Inline counts and A/B wall times |
+| Unified result writers (12T confirmation and 34-pair matrix) | `atlas` (Intel Core i5-13500, kernel `7.3.3`, quiet; built on `wally`) | Base `fd47b7ae` vs. `a6814599` (12T) and `726563ad` (34-pair); `rustc 1.99.1`, `LLD 23.1.1`, `GCC 15.3.0` | [X14 Outcome](../../specs/X14-unified-executor/SPEC.md#one-writer-per-format-and-exact-row-accounting-items-828-and-243) |
+| Root scan sharing its block (100k people, 1T) | `atlas` | Base `9acd6d74` vs. shared scan `4e9185f1`, 2026-11-19 | [2026-11-19-shared-scan-atlas](runs/2026-11-19-shared-scan-atlas/README.md) |
+| Explore overview (10.5M) | 8-vCPU Namespace instance | 2026-10-23 | Inline probe output |
+| Predicate patterns (DBpedia 50M and 10.5M) | `forge` | 2026-10-23 | [X11 Outcome](../../specs/X11-index-compression-and-predicate-patterns.md#outcome) |
+| FSST vocabulary suffixes (10.5M and DBpedia 50M) | `forge` | Sizes/loads 2026-10-23; queries `c2518d7b` (2026-10-24) | [X11 item 108](../../specs/X11-index-compression-and-predicate-patterns.md#item-108-faster-fsst-reads) |
+| Estimation A/B timing | `forge` (bench lock, 12 CPUs, built on `wally`) | Candidate `e8e0e4cd`, 2026-11-03 | [README.md](runs/2026-11-03-estimation-ab-forge-e8e0e4cd/README.md), [record.json](runs/2026-11-03-estimation-ab-forge-e8e0e4cd/record.json), [run.sh.txt](runs/2026-11-03-estimation-ab-forge-e8e0e4cd/run.sh.txt) |
+| Item 703 instruction and cache-miss profile | `atlas` | Three post-estimation binaries, 2026-11-10 | [2026-11-10-insn-703-atlas](runs/2026-11-10-insn-703-atlas/README.md) |
+| W3C suites under streaming execution | `stanley` / development laptop | Sparkles `9df856f3`, 2026-11-18 | [record.json](runs/2026-11-18-w3c-streaming-stanley/record.json), [output.log](runs/2026-11-18-w3c-streaming-stanley/output.log) |
+| Per-request instruction counts and back-tests | `stanley` (back-tests timed on `atlas`) | `a97afd76` vs. `7e272f4d`, `60eeac80` vs. `9acd6d74`, `9e3d7954` vs. `9acd6d74`, 2026-11-18 | [2026-11-18-request-insn-stanley](runs/2026-11-18-request-insn-stanley/README.md) |
+| Vocabulary scans and WAL replay instruction screen | `forge` | Sparkles `5d33aacb` (engine `04d49b57`), 2026-11-01 | [record.json](runs/2026-11-01-insn-screen-forge-5d33aacb/record.json), [run.sh.txt](runs/2026-11-01-insn-screen-forge-5d33aacb/run.sh.txt) |

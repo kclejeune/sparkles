@@ -24,10 +24,16 @@ is built over a half-precision copy of the vectors.
 | HNSW `ef=128` | 0.9994 | 0.54 | 0.54 | 0.65 |
 | HNSW `ef=256` | 0.9994 | 0.92 | 0.91 | 1.37 |
 
-*Measured on forge with an index built on 2026-10-13.*
+*Measured on Forge (see [Run environment](#run-environment)).*
 
 Means below about 0.7 ms are not comparable between runs on this host. The same binary
 answered the 1,000 `ef=16` queries in 0.29 ms at the median in one pass and 0.60 ms in the
 next, and cheap settings were often slower than `ef=64`. This comes from the client and the
 processor's idle states rather than from the search. These figures describe this synthetic
 distribution, not all vectors.
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Vector search (100k × 384-d HNSW vs. exact) | `forge` | Index built 2026-10-13 | Summary table above |

@@ -98,7 +98,8 @@ class BenchmarkDocumentationTests(unittest.TestCase):
                 report = outputs[root / DOCS.DOCS / "synthetic/RECORDS.md"]
                 self.assertIn(f'| {warm["query"]} |', report)
                 self.assertIn(expected, report)
-                self.assertEqual(report.count("Raw record:"), 2)
+                self.assertEqual(report.count("### Run environment"), 2)
+                self.assertIn("| Run | Host | Commit / Build | Record |", report)
                 svg = outputs[root / DOCS.DOCS / "synthetic/figures" / self.selection["chart"]]
                 self.assertIn("No qualified warm latencies", svg)
                 valid_svg = outputs[root / DOCS.DOCS / "synthetic/figures/valid-selection.svg"]
