@@ -7,7 +7,7 @@
 > specification.
 >
 > For current behavior, see [ARCHITECTURE.md](ARCHITECTURE.md) (system design),
-> [FEATURES.md](FEATURES.md#known-gaps) (current capabilities and limits) and
+> [CAPABILITIES.md](CAPABILITIES.md#known-gaps) (current capabilities and limits) and
 > [COMPARISON.md](COMPARISON.md) (compatibility differences). Features added beyond these
 > three projects have design specs in [`specs/`](specs/README.md) (§2b).
 
@@ -144,6 +144,6 @@ authentication ([C09](specs/C09-dataset-access-control.md)). RDF Thrift, RDF Pro
 TriX, RDF/JSON, RDF Patch and GeoSPARQL were also outside that scope, and Sparkles
 implements them with limits.
 
-The current [format and feature limits](FEATURES.md#known-gaps) and
+The current [format and feature limits](CAPABILITIES.md#known-gaps) and
 [GeoSPARQL divergences](COMPARISON.md#geosparql) are maintained in the product guides.
 The design specs record each original choice and its outcome.

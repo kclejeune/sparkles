@@ -253,7 +253,7 @@ opt-in mode for Jena's answers, and it is not adopted.
   `SPARKLES_ALLOW_GPL_BENCHMARK=1` at each refresh and record the score per
   requirement in BENCHMARKS.md. A drop below the recorded 187 of 206, or a query that
   passed and now fails, is reported in the refresh like any other regression.
-* **Geometry limits.** [FEATURES.md](../../FEATURES.md#known-gaps) lists them, and each is
+* **Geometry limits.** [FEATURES.md](../../CAPABILITIES.md#known-gaps) lists them, and each is
   a separate piece of work:
   * *Geographic CRSs on datums other than WGS 84.* The EPSG table's 956 geographic and
     geocentric definitions are refused (*EPSG definitions* above), so a literal in,

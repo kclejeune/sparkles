@@ -8,7 +8,7 @@
 > and reversible identity decisions. Phase 3 integrates recall, ingestion, reports and
 > dependency maintenance.
 >
-> **User docs:** [Evidence profile](../ai/README.md#evidence-profile) and
+> **User docs:** [Evidence profile](../ai/graphrag-and-ingestion.md#evidence-profile) and
 > [resource usage](../../crates/sparkles/resources/evidence/v1/README.md).
 >
 > The [Outcome](#outcome) section records the delivered scope.

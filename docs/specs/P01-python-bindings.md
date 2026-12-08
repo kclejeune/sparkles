@@ -11,7 +11,7 @@
 >
 > **User docs:** [Usage: Python](../USAGE.md#python) ·
 > [Features](../integrations/README.md#libraries-and-bindings) ·
-> [Known gaps](../FEATURES.md#known-gaps) · [Comparison](../COMPARISON.md#vs-oxigraph) ·
+> [Known gaps](../CAPABILITIES.md#known-gaps) · [Comparison](../COMPARISON.md#vs-oxigraph) ·
 > [Development](../DEVELOPMENT.md#python-bindings)
 >
 > This is the design as written before implementation. The [Outcome](#outcome) section at
@@ -34,7 +34,7 @@ The bindings depend on these parts of Sparkles:
 * the public entry points of `sparkles-reasoner`, `sparkles-shacl` and `sparkles-shex`.
 
 It closes the known gap "Embedding: Sparkles is Rust only" in
-[FEATURES.md](../FEATURES.md#known-gaps) for Python, and the Embedding row of the
+[FEATURES.md](../CAPABILITIES.md#known-gaps) for Python, and the Embedding row of the
 Oxigraph comparison in [COMPARISON.md](../COMPARISON.md).
 
 P06 Phase 2 replaced the flat administration methods that this spec and its Outcome

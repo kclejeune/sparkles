@@ -18,5 +18,5 @@ and analysis runtimes after their required contracts pass acceptance.
 
 Read the [design and acceptance](SPEC.md), its [Outcome](SPEC.md#outcome) and
 [Provenance](SPEC.md#provenance). Current runtime capabilities are described in the
-[evidence guide](../../ai/README.md#evidence-profile) and
-[valid-time guide](../../ai/README.md#valid-time-profile).
+[evidence guide](../../ai/graphrag-and-ingestion.md#evidence-profile) and
+[valid-time guide](../../ai/graphrag-and-ingestion.md#valid-time-profile).

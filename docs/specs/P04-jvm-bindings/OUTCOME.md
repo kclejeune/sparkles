@@ -18,7 +18,7 @@ The recorded dates and measurements below describe their original delivery stage
 > The [Outcome](SPEC.md#outcome) records the supported scope and deferrals.
 >
 > **User docs:** [Usage: JVM](../../USAGE.md#jvm-apache-jena) ·
-> [Features](../../FEATURES.md#known-gaps) · [Development](../../DEVELOPMENT.md#jvm-bindings)
+> [Features](../../CAPABILITIES.md#known-gaps) · [Development](../../DEVELOPMENT.md#jvm-bindings)
 
 ## Outcome
 

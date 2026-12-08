@@ -101,7 +101,7 @@ unshipped implementation rather than a design or unfinished validation run. *Spe
 means the design is written and unimplemented. *Implemented* maps to Complete,
 *implemented in part* maps to Core complete, Partial or Early depending on remaining
 phases, and *specified* maps to Planned in the
-[capability overview](../FEATURES.md#capability-status). A completed phase does not imply
+[capability overview](../CAPABILITIES.md#capability-status). A completed phase does not imply
 every later extension or compatibility goal is built.
 
 | Spec | Summary | Status |

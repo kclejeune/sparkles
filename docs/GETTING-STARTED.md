@@ -13,6 +13,26 @@ flowchart LR
     query --> explore["4. Explore · Web UI, MCP and Bindings"]
 ```
 
+## On this page
+
+| Section | What it covers |
+|---|---|
+| [Install and try Sparkles](#install-and-try-sparkles) | Build the server and CLI from source, launch with Docker, Nix or Kubernetes, or locate the Rust, Python, JVM and Node.js bindings. |
+| [Quickstart](#quickstart) | Load a Turtle dataset, run an in-process SPARQL query, start the HTTP server and commit an update. |
+| [Browse and curate an ontology](#browse-and-curate-an-ontology) | Load an OWL 2 ontology or SKOS vocabulary, open a session branch, run DL Query and merge changes in `/ui/`. |
+| [Evaluate compatibility](#evaluate-compatibility) | Check capability maturity, engine differences and measured benchmark tradeoffs before migrating a workload. |
+| [Secure a server](#secure-a-server) and [Protect and recover data](#protect-and-recover-data) | Configure authentication, TLS, query budgets, encrypted backups, integrity checks and format upgrades. |
+
+## Deep-dive guides by track
+
+| Track | Focus | Guide |
+|---|---|---|
+| Ontology workbench | Edit OWL 2 ontologies, SKOS vocabularies and SHACL shapes in `/ui/` with live classification, DL Query, branches and explanations. | [Ontology workbench](visualization/ontology-workbench.md) |
+| AI agents and GraphRAG | Wire scoped MCP tool profiles, cited agent memory, Leiden GraphRAG community reports, verified `ask` and scratch-branch handoffs. | [AI and agents](ai/README.md) |
+| SPARQL and reasoning | Run SPARQL 1.0–1.2, Fuseki endpoints, Apache Jena `DatasetGraph`, disk-spilling execution and incremental RDFS or OWL reasoning. | [Querying](querying/README.md) and [Reasoning](reasoning/README.md) |
+| Search and spatial | Combine BM25 full-text search, quantized HNSW vectors, reciprocal rank fusion, weighted paths, graph algorithms and GeoSPARQL 1.1. | [Search and graph analysis](search/README.md) |
+| Versioning and branches | Use immutable commits, `AS OF` time travel, Git-style branches, SSE change feeds, diffs and Git exports. | [Versioning and branches](storage/versioning.md) |
+
 ## Install and try Sparkles
 
 The server, CLI and language bindings build from source in this repository. A single `sparkles` binary bundles the HTTP server, database management commands and Jena-compatible file tools.
@@ -133,7 +153,7 @@ Sparkles pairs live OWL 2 classification, SHACL 1.2 and ShEx 2.2 write guards an
 
 7. Merge the reviewed branch into `main`. Resolve any per-triple conflicts in the Merge preview and commit the merge atomically in the browser, or merge locally with `sparkles merge --loc ./uni review-faculty`.
 
-The [Web UI tour](visualization/README.md#web-ui-tour) documents the Ontology, Browse, Thesaurus, SHACL shape and form editors in detail, the [OWL 2 ontologies guide](reasoning/README.md#owl-2-ontologies) covers classification tiers, DL Query and ROBOT-compatible pipelines, [Write-time validation](reasoning/README.md#write-time-validation) documents SHACL and ShEx commit guards and [Branches and merges](USAGE.md#branches-and-merges) covers branch commands and conflict rules.
+The [Web UI tour](visualization/README.md#web-ui-tour) documents the Ontology, Browse, Thesaurus, SHACL shape and form editors in detail, the [OWL 2 ontologies guide](reasoning/owl-classification.md#owl-2-ontologies) covers classification tiers, DL Query and ROBOT-compatible pipelines, [Write-time validation](reasoning/validation.md#write-time-validation) documents SHACL and ShEx commit guards and [Branches and merges](USAGE.md#branches-and-merges) covers branch commands and conflict rules.
 
 ## Evaluate compatibility
 
@@ -141,7 +161,7 @@ Check feature scope, engine differences and measured tradeoffs before migrating 
 
 | Reference | Scope covered |
 |---|---|
-| [Capability status](FEATURES.md#capability-status) | Separates shipped capabilities from partial and planned work, linking each category's known gaps. |
+| [Capability status](CAPABILITIES.md#capability-status) | Separates shipped capabilities from partial and planned work, linking each category's known gaps. |
 | [Sparkles compared](COMPARISON.md) | Details feature differences and intentional divergences against Apache Jena/Fuseki, QLever, Fluree and Oxigraph. |
 | [Benchmark summary](BENCHMARKS.md) | Reports measured query, load, write and memory performance alongside [measured losses](BENCHMARKS.md#known-tradeoffs) and scale limits. |
 

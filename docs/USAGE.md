@@ -826,7 +826,7 @@ Run `sparkles --help` to find commands by task. Use `sparkles help COMMAND` for 
 command's arguments, or `sparkles serve --help` for server options grouped by purpose.
 
 Ontology classification includes assertions unless you pass `--no-assertions`.
-See [default rule selection](reasoning/README.md#owl-2-classification),
+See [default rule selection](reasoning/owl-classification.md#owl-2-classification),
 [pinned kept reads](API.md#reading-a-kept-classification) and
 [automatic classification after restart](API.md#automatic-classification).
 
@@ -1502,7 +1502,7 @@ The Workbench's **SHACL shapes** page authors stored shapes through trees and fo
 Open `/ui/workbench/shapes?ds=NAME`, choose the branch and shapes graph, create a node or
 property shape and apply its targets, path and constraints. Enter sample focus nodes and
 a data graph to check the draft, then choose **Preview commit** and **Commit** to store
-the changes. The [visual editor guide](visualization/README.md#visual-shacl-shape-editor)
+the changes. The [visual editor guide](visualization/ontology-workbench.md#visual-shacl-shape-editor)
 describes draft undo, concurrent changes, permissions and graph limits. The dataset's
 Validate panel retains its Turtle and SHACLC text editors.
 

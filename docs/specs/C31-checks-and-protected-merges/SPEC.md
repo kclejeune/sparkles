@@ -175,7 +175,7 @@ queries read the selected candidate data and refuse explicit `GRAPH`, `FROM` and
 conflicting node-expression forms and malformed SPARQL constraint deactivation flags.
 ShEx refuses semantic actions and fixed blank-node data selectors. Its SPARQL selectors
 read the full validation data as their default graph and have no named graphs. The
-[reasoning and validation guide](../../reasoning/README.md#gate-suite-validation)
+[reasoning and validation guide](../../reasoning/validation.md#gate-suite-validation)
 describes the supported profiles.
 
 The controlled Rust runner shares one deadline and produced-row allowance across each

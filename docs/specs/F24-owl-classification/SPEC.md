@@ -6,7 +6,7 @@
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 >
-> **User docs:** [OWL 2 ontologies](../../reasoning/README.md#owl-2-ontologies) and
+> **User docs:** [OWL 2 ontologies](../../reasoning/owl-classification.md#owl-2-ontologies) and
 > [API: Ontology](../../API.md#ontology).
 
 The design covers EL and native DL classification over the F21 axiom model,

@@ -5618,7 +5618,7 @@ its own range, so labels never collide across branches.
 
 A protected branch can require gate suites on every merge into it. A protected branch
 refuses reverts and cherry-picks, so none reaches a gated branch. A gate suite is an RDF description of checks with severities, as the
-[reasoning and validation guide](reasoning/README.md#gate-suite-validation) describes,
+[reasoning and validation guide](reasoning/validation.md#gate-suite-validation) describes,
 stored in the named graph whose name is the suite's IRI. `PUT /$/gate/{ds}/{name}` with
 `{"suites": [IRI, …]}` requires the suites and pins each one at the revision the branch
 holds now, together with the digest of each shapes graph the suite reads. The route
@@ -14434,7 +14434,7 @@ new entity. A client without elicitation, or of an older revision, gets the
 ### Evidence settings
 
 A dataset's evidence settings declare the graphs of the
-[evidence profile](ai/README.md#evidence-profile), its named review policies and its
+[evidence profile](ai/graphrag-and-ingestion.md#evidence-profile), its named review policies and its
 named matching policies. They are
 kept in `<db>/evidence.json` as format 1 and profile 1, and in the process for an
 in-memory dataset. The design is in
@@ -14622,7 +14622,7 @@ open.
 ### Evidence resolution
 
 `POST /{ds}/claims/resolve` verifies evidence references of the
-[evidence profile](ai/README.md#evidence-profile) without writing anything. It needs
+[evidence profile](ai/graphrag-and-ingestion.md#evidence-profile) without writing anything. It needs
 `read` on the dataset through the query endpoint and counts as a query. The design is in
 [C25 §3 and §8](specs/C25-evidence-and-assessments.md#3-references-and-source-spans).
 
@@ -14703,7 +14703,7 @@ allowance. Reads that exceed the allowance answer `incomplete-evidence`.
 
 ### Evidence proposals
 
-`POST /{ds}/claims` publishes one batch of [evidence profile](ai/README.md#evidence-profile)
+`POST /{ds}/claims` publishes one batch of [evidence profile](ai/graphrag-and-ingestion.md#evidence-profile)
 records as one commit: source revisions, renditions and passages, evidence references,
 claim occurrences, evidence links, assessments and
 [identity proposals](#evidence-identities). Claims describe their propositions
@@ -14754,7 +14754,7 @@ existed. Inputs and targets of the batch's assessments may not form a cycle.
 [Evidence dependents](#evidence-dependents) finds the assessments that used a record
 after it changed.
 
-A claim's optional `validity` is its [valid-time](ai/README.md#valid-time-profile) record,
+A claim's optional `validity` is its [valid-time](ai/graphrag-and-ingestion.md#valid-time-profile) record,
 a half-open interval with a `start` and an `end` boundary and the `normalization` that
 interpreted the source time.
 

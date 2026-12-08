@@ -8,7 +8,8 @@ The public pages are published at <https://sparkles.kclj.io> directly from this 
 
 | Document | What it covers |
 |---|---|
-| [Features](FEATURES.md) | The capability matrix, compatibility boundaries, known gaps, and links to every category guide. |
+| [Features](FEATURES.md) | Narrative overview of each capability area and links to every category guide. |
+| [Capability matrix](CAPABILITIES.md) | Five-tier delivery status, compatibility boundaries, and known gaps. |
 | [Comparison](COMPARISON.md) | Feature differences and design tradeoffs against Jena/Fuseki, QLever, Fluree, and Oxigraph. |
 | [Benchmark summary](BENCHMARKS.md) | Representative results, coverage limits, and recorded comparisons where other engines lead. |
 | [Web UI tour](visualization/README.md#web-ui-tour) | Visual walkthrough of the embedded web UI across querying, history, GraphRAG, and authoring. |
@@ -84,7 +85,8 @@ gaps, and roadmap items for its area.
 * Keep workflows and examples in [Usage](USAGE.md), exact HTTP contracts in
   [HTTP API](API.md), and system design in [Architecture](ARCHITECTURE.md). Link between
   them instead of duplicating content.
-* [Features](FEATURES.md) owns the capability matrix, while the category guides own
+* [Features](FEATURES.md) summarizes each category and [Capability matrix](CAPABILITIES.md)
+  owns the delivery matrix and known-gap index, while the category guides own
   current scope, configuration, usage links, and known gaps. [Comparison](COMPARISON.md)
   explains what those boundaries mean when migrating from another engine.
 * Benchmark categories keep methodology, manual reports, generated tables, and immutable

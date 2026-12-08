@@ -170,4 +170,4 @@ Because `--write` rewrites a file only when formatting changes it, saving an alr
 
 ## Related guides
 
-See [Formatter and editor support](querying/README.md#formatter-and-editor-support) for the full list of supported formats and lint rules, and [Formatting](USAGE.md#formatting) and [Linting](USAGE.md#linting) for `.sparklesfmt.toml` options.
+See [Formatter and editor support](querying/formats-and-tooling.md#formatter-and-editor-support) for the full list of supported formats and lint rules, and [Formatting](USAGE.md#formatting) and [Linting](USAGE.md#linting) for `.sparklesfmt.toml` options.

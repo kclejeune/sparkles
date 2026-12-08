@@ -71,7 +71,7 @@ Lowering the default 1 GiB decoded-block cache (`--cache-mb`) cuts steady-state 
 
 ## Measurement coverage
 
-Implementation delivery and peer measurement coverage are tracked separately; [FEATURES.md](FEATURES.md#capability-status) lists complete, partial, and planned feature scope.
+Implementation delivery and peer measurement coverage are tracked separately; [CAPABILITIES.md](CAPABILITIES.md#capability-status) lists complete, partial, and planned feature scope.
 
 | Area | Measurement status | Scope |
 |---|---|---|
