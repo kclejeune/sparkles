@@ -1283,3 +1283,80 @@ async fn restricted_write_hides_combined_guard_results() {
         "{report}"
     );
 }
+
+#[tokio::test]
+async fn change_feed_streams_share_pages_only_within_a_view() {
+    use crate::changes::share_tests::reads;
+    use futures_util::StreamExt;
+    let s = server();
+    let ds = s.state.get("graphs").unwrap();
+    let up = "INSERT DATA { GRAPH <http://ex/b/1> { <http://ex/x> <http://ex/p> 1 } \
+              GRAPH <http://ex/a/2> { <http://ex/x> <http://ex/p> 2 } }";
+    assert_eq!(
+        update_as(&s.app, "graphs", &b("gfull"), up).await.status,
+        StatusCode::OK
+    );
+    let before = reads(&ds, 1);
+    // two streams of each caller, opened together
+    let users = ["gra", "gfull", "grad", "gra", "gfull", "grad"];
+    let mut tasks = Vec::new();
+    for user in users {
+        let app = s.app.clone();
+        tasks.push(tokio::spawn(async move {
+            let req = Request::get("/graphs/changes?after=1")
+                .header("accept", "text/event-stream")
+                .header("authorization", b(user))
+                .extension(ConnectInfo(default_peer()))
+                .body(Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{user}");
+            let mut body = res.into_body().into_data_stream();
+            let mut buf = Vec::new();
+            loop {
+                if let Some(end) = buf.windows(2).position(|w| w == b"\n\n") {
+                    let ev: Vec<u8> = buf.drain(..end + 2).collect();
+                    if ev.starts_with(b"event: ") {
+                        return String::from_utf8(ev).unwrap();
+                    }
+                    continue;
+                }
+                let chunk = tokio::time::timeout(Duration::from_secs(10), body.next())
+                    .await
+                    .expect("an event within 10 s")
+                    .expect("the stream is open")
+                    .unwrap();
+                buf.extend_from_slice(&chunk);
+            }
+        }));
+    }
+    let mut events = Vec::new();
+    for t in tasks {
+        events.push(t.await.unwrap());
+    }
+    // The two unrestricted streams share one read. A restricted view carries the
+    // server's disclosure guard, whose decider is equal only to itself, so no two
+    // restricted requests are proven to have the same view: each reads its own page,
+    // outside the shared pages.
+    assert_eq!(reads(&ds, 1) - before, 1 + 2 + 2);
+    for (i, ev) in events.iter().enumerate() {
+        assert!(ev.starts_with("event: commit\nid: 2\ndata: "), "{ev}");
+        assert_eq!(ev, &events[i % 3], "{}", users[i]);
+    }
+    let (gra, gfull, grad) = (&events[0], &events[1], &events[2]);
+    assert!(gra.contains("ex/a/2") && !gra.contains("ex/b/1"), "{gra}");
+    assert!(
+        gfull.contains("ex/a/2") && gfull.contains("ex/b/1"),
+        "{gfull}"
+    );
+    assert!(
+        grad.contains("ex/a/2") && !grad.contains("ex/b/1"),
+        "{grad}"
+    );
+    // a narrower caller's commit has no quad counts
+    let data = |ev: &str| -> serde_json::Value {
+        serde_json::from_str(ev.lines().nth(2).unwrap().strip_prefix("data: ").unwrap()).unwrap()
+    };
+    assert!(data(gra)["commit"].get("quads").is_none(), "{gra}");
+    assert!(data(gfull)["commit"]["quads"].is_u64(), "{gfull}");
+}

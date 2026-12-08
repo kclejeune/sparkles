@@ -162,7 +162,7 @@ pub use changelog::{
 };
 #[cfg(feature = "failpoints")]
 pub use changelog::{ChangeLogReadEvent, ChangeLogReadObserver, set_changelog_read_observer};
-pub use changes::{ChangePage, ChangesOptions, CommitChanges};
+pub use changes::{ChangePage, ChangesOptions, ChangesReadable, CommitChanges};
 pub use clone::{CloneMethod, CloneMode, CloneOptions, CloneReport};
 pub use commit_graph::{CommitGraph, CommitGraphOptions, GraphBranch, GraphCommit, GraphCursor};
 pub use commit_stats::{

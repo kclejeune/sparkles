@@ -122,6 +122,18 @@ impl ChangePage {
     }
 }
 
+/// What decides which commits [`Store::changes`] can read, apart from the head: the
+/// ranges the retained states cover, whether the change log is on, and how many times it
+/// dropped recorded commits. History that a compaction, a retention trim, a released pin
+/// or hold, or a change-log setting or trim makes unreadable changes it, so a page read
+/// under one value may stand for a later read only while the head and this value are
+/// both the same. A change that leaves readable history as it was can change it as well.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChangesReadable {
+    ranges: Vec<(u64, u64)>,
+    log: Option<(bool, u64)>,
+}
+
 /// Collects the commits of a page within its limits.
 struct Page<'o> {
     o: &'o ChangesOptions,
@@ -645,6 +657,25 @@ impl Store {
             return Ok(None);
         }
         Ok(Some(page.commits))
+    }
+
+    /// What decides which commits [`changes`](Self::changes) can read now (see
+    /// [`ChangesReadable`]). The change log is read without a lock, and the history's
+    /// lock is waited for briefly: `None` when it stays held.
+    pub fn changes_readable(&self) -> Option<ChangesReadable> {
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+        let head = self.snapshot();
+        let ranges = if let Some(hist) = &self.history {
+            let current = crate::commit::generation_number(&head.generation.name);
+            hist.try_lock_for(WAIT)?
+                .reconstructable(current, head.commit)
+        } else if let Some(mem) = &self.mem_history {
+            mem.try_lock_for(WAIT)?.reconstructable(head.commit)
+        } else {
+            vec![(head.commit, head.commit)]
+        };
+        let log = self.changelog.as_ref().map(|l| (l.is_enabled(), l.drops()));
+        Some(ChangesReadable { ranges, log })
     }
 
     /// A page read from the change log, for commits whose generations are gone. It

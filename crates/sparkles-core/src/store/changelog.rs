@@ -1989,6 +1989,10 @@ pub struct ChangeLog {
     unrecorded_segments_inspected: AtomicU64,
     /// number of segment headers visited by `unrecorded_in*` and `commits` (telemetry / tests)
     segment_headers_visited: AtomicU64,
+    /// how many times the log dropped recorded commits (a trim, a reset or a reopen),
+    /// counted after the drop, so readers can tell without a lock that commits it held
+    /// may be gone
+    drops: AtomicU64,
     me: Weak<ChangeLog>,
 }
 
@@ -2060,6 +2064,7 @@ impl ChangeLog {
             replay_floor: arc_swap::ArcSwapOption::empty(),
             unrecorded_segments_inspected: AtomicU64::new(0),
             segment_headers_visited: AtomicU64::new(0),
+            drops: AtomicU64::new(0),
             me: me.clone(),
         })
     }
@@ -2286,6 +2291,12 @@ impl ChangeLog {
         }))
     }
 
+    /// How many times the log dropped recorded commits: a trim of its oldest segments,
+    /// a reset or a reopen. It never moves back, and reads take no lock.
+    pub(crate) fn drops(&self) -> u64 {
+        self.drops.load(Ordering::Acquire)
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
@@ -2423,6 +2434,7 @@ impl ChangeLog {
         if let Some(dir) = &self.dir {
             inner.file = None;
             *inner = Self::open_dir(dir, new_id)?.unwrap_or_else(Inner::empty);
+            self.drops.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -2899,6 +2911,7 @@ impl ChangeLog {
             dropped += 1;
         }
         if dropped > 0 {
+            self.drops.fetch_add(1, Ordering::Release);
             if let Some(quota) = &self.quota {
                 quota.invalidate();
             }
@@ -2915,6 +2928,7 @@ impl ChangeLog {
         let mut inner = self.inner.lock();
         self.withdraw_padding();
         *inner = Inner::empty();
+        self.drops.fetch_add(1, Ordering::Release);
         if let Some(dir) = &self.dir {
             let removed = std::fs::remove_dir_all(dir);
             if let Some(quota) = &self.quota {
