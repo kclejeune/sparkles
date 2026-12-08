@@ -270,6 +270,9 @@ fn streamed_count_join_matches_collected_runs() {
             same(s, q, &COUNT_JOIN_STREAM_OFF, None, true);
             let (_, r) = answer(s, q, &COUNT_JOIN_STREAM_OFF, false, &opts()).unwrap();
             assert!(has_op(r.plan(), "CountJoinFromRuns"), "{q}");
+            // the kept runs counted in pieces, and the streamed runs, are those collected
+            let (_, off) = answer(s, q, &COUNT_JOIN_STREAM_OFF, true, &opts()).unwrap();
+            assert_eq!(join_runs(r.plan()), join_runs(off.plan()), "{q}");
         }
     };
     check(&s);
@@ -282,6 +285,14 @@ fn streamed_count_join_matches_collected_runs() {
         "DELETE DATA { ex:a12 ex:knows ex:z . ex:h ex:knows ex:a7000 }",
     );
     check(&s);
+}
+
+/// The runs that each side of the first count join of a plan reports.
+fn join_runs(p: &PlanInfo) -> Option<Vec<i64>> {
+    if p.operator == "CountJoinFromRuns" {
+        return Some(p.children.iter().map(|c| c.actual_rows).collect());
+    }
+    p.children.iter().find_map(join_runs)
 }
 
 // ------------------------------------------------- grouped BIND counted per value ----
@@ -717,6 +728,42 @@ fn deferred_aggregates_fold_large_group_in_tight_memory() {
     let limit = least + (64 << 10);
     assert_eq!(
         under_limit(&s, q, &DEFERRED_TOPK_OFF, false, limit).as_ref(),
+        Some(&rows),
+        "the deferral under {limit} bytes, where the full grouping fits under {least}"
+    );
+}
+
+/// A small input whose deferred aggregates read many variables folds them in a batch no
+/// larger than the input, so that the deferral fits wherever the full grouping fits
+/// rather than reserving a full batch of every argument.
+#[test]
+fn deferred_aggregates_small_input_many_arguments() {
+    const ARGS: usize = 20;
+    let mut t = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..16 {
+        t.push_str(&format!("ex:p{i} ex:worksFor ex:o{i}"));
+        for j in 0..ARGS {
+            t.push_str(&format!(" ; ex:v{j} {}", i * 7 + j));
+        }
+        t.push_str(" .\n");
+    }
+    let s = store_of(&t);
+    let sums: String = (0..ARGS)
+        .map(|j| format!(" (SUM(?a{j}) AS ?s{j})"))
+        .collect();
+    let pattern: String = (0..ARGS).map(|j| format!(" ; ex:v{j} ?a{j}")).collect();
+    let q = format!(
+        "SELECT ?o{sums} WHERE {{ ?p ex:worksFor ?o{pattern} }} GROUP BY ?o ORDER BY ?o LIMIT 1"
+    );
+    let rows = same(&s, &q, &DEFERRED_TOPK_OFF, Some(DEFER_NOTE), true);
+    assert_eq!(rows.len(), 1);
+    let least = least_limit(16 << 10, 256 << 20, |limit| {
+        under_limit(&s, &q, &DEFERRED_TOPK_OFF, true, limit).is_some()
+    });
+    // a full batch of 1,024 rows of the 21 columns would take 168 KiB more
+    let limit = least + (16 << 10);
+    assert_eq!(
+        under_limit(&s, &q, &DEFERRED_TOPK_OFF, false, limit).as_ref(),
         Some(&rows),
         "the deferral under {limit} bytes, where the full grouping fits under {least}"
     );

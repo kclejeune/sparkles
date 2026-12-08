@@ -682,6 +682,26 @@ impl Tally<'_> {
     }
 }
 
+/// The counts of two tasks of [`grouped_counts`] in one map: the smaller map folded into
+/// the larger, which takes each id as [`Tally::count`] admits it. The larger map, with
+/// the ids it took, when an id would make more than [`HASH_DISTINCT`] or the memory
+/// budget refuses its growth.
+fn merge_tallies<'c>(a: Tally<'c>, b: Tally<'c>) -> std::result::Result<Tally<'c>, Tally<'c>> {
+    let (mut a, b) = if a.map.len() < b.map.len() {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    if b.map
+        .into_iter()
+        .all(|(id, (rows, first))| a.count(id, rows, first))
+    {
+        Ok(a)
+    } else {
+        Err(a)
+    }
+}
+
 /// The most bytes a [`Counts`] that holds `target` entries allocates.
 fn counts_bytes(target: usize) -> u64 {
     let buckets = if target < 4 {
@@ -767,18 +787,7 @@ pub(super) fn grouped_counts(
             Ok(Some(m))
         })
         .try_reduce(tally, |a, b| {
-            Ok(a.zip(b).and_then(|(a, b)| {
-                // the smaller map is folded into the larger
-                let (mut a, b) = if a.map.len() < b.map.len() {
-                    (b, a)
-                } else {
-                    (a, b)
-                };
-                b.map
-                    .into_iter()
-                    .all(|(id, (rows, first))| a.count(id, rows, first))
-                    .then_some(a)
-            }))
+            Ok(a.zip(b).and_then(|(a, b)| merge_tallies(a, b).ok()))
         })?;
     let Some(counts) = counts else {
         return Ok(None);
@@ -2921,5 +2930,80 @@ mod tests {
         let d = cursor_key_distinct(&ctx, &t, &[&e], v, false, &mut report).unwrap();
         assert!(d.is_none());
         assert_eq!(report.counted(), Some((4096, 4096)));
+    }
+
+    /// Two pieces of a grouped BIND's input, each with 16,384 distinct values, whose
+    /// union has 16,385: each task's map is valid, the merge stops at 16,384 ids in the
+    /// larger map rather than growing past it, and the rows are left to be bound one by
+    /// one.
+    #[test]
+    fn grouped_counts_merge_stops_at_the_cap() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let v = ctx.var("k");
+        let e = Expr::Call(Func::Builtin(Function::Abs), vec![Expr::Var(v)]);
+        assert!(matches!(eligible(&[&e]), Ok(Some(_))));
+        let n = 2 * COUNT_PIECE;
+        // The rows that the estimate samples take two values that alternate, so that it
+        // finds few values, and the other rows take each piece's values once.
+        let sampled: FxHashSet<usize> = (0..SAMPLE)
+            .map(|k| {
+                let (lo, hi) = (k * n / SAMPLE, (k + 1) * n / SAMPLE);
+                let r = (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11;
+                lo + (r % (hi - lo) as u64) as usize
+            })
+            .collect();
+        let mut col = Vec::with_capacity(n);
+        for p in 0..2i64 {
+            // piece 0 takes 0..16,382 and piece 1 takes 1..16,383, beside -1 and -2
+            let mut next = p;
+            for i in 0..COUNT_PIECE {
+                let row = p as usize * COUNT_PIECE + i;
+                if !sampled.contains(&row) && next < p + (HASH_DISTINCT as i64 - 2) {
+                    col.push(next);
+                    next += 1;
+                } else {
+                    col.push(-1 - (row % 2) as i64);
+                }
+            }
+            assert_eq!(next, p + HASH_DISTINCT as i64 - 2);
+        }
+        let col = ids(&col);
+        assert!(
+            estimate_distinct(&col) <= HASH_DISTINCT,
+            "the estimate's sample, which this test mirrors, must see few values"
+        );
+        let tally = |piece: &[Id], base: usize| {
+            let mut t = Tally {
+                map: Counts::default(),
+                charge: ctx.charge(0).unwrap(),
+            };
+            for (i, &id) in piece.iter().enumerate() {
+                assert!(t.count(id, 1, base + i), "a piece alone fits");
+            }
+            t
+        };
+        let a = tally(&col[..COUNT_PIECE], 0);
+        let b = tally(&col[COUNT_PIECE..], COUNT_PIECE);
+        assert_eq!((a.map.len(), b.map.len()), (HASH_DISTINCT, HASH_DISTINCT));
+        let Err(merged) = merge_tallies(a, b) else {
+            panic!("16,385 ids were merged into one map");
+        };
+        assert_eq!(merged.map.len(), HASH_DISTINCT);
+        drop(merged);
+        let mut t = Table::new(vec![v]);
+        t.cols[0] = col;
+        t.len = n;
+        let mut report = Report::default();
+        let counts = grouped_counts(&ctx, &t, &e, &mut report, |_| {
+            panic!("no value is evaluated once the counts decline")
+        })
+        .unwrap();
+        assert!(counts.is_none());
+        assert_eq!(
+            report.counted(),
+            None,
+            "nothing is recorded for the bound rows"
+        );
     }
 }
