@@ -331,39 +331,39 @@ const results: readonly HomepageResult[] = [
 
 const pillars = [
   {
-    icon: "ph:lightning",
-    title: "Columnar SPARQL 1.2",
-    body: "Compressed quad indexes, 64-bit inline term IDs, and streaming execution with disk spill.",
-    href: "/querying/",
+    icon: "ph:tree-structure",
+    title: "Ontology & vocabulary workbench",
+    body: "Sparkles pairs browser-native OWL 2, SKOS, and SHACL editors with live EL/DL classification, DL Query, branch diffs, explanations, and schema-driven forms.",
+    href: "/visualization/",
   },
   {
     icon: "ph:plugs-connected",
-    title: "Fuseki & Jena compatible",
-    body: "Drop-in SPARQL and Graph Store protocols, Fuseki's /$/ admin API, and a Jena DatasetGraph.",
-    href: "/server/",
+    title: "Grounded AI agents & GraphRAG",
+    body: "Scoped MCP profiles, cited agent memory, Leiden community reports, verified Ask queries, scratch-branch handoffs, and SHACL write guards run directly on the dataset.",
+    href: "/ai/",
   },
   {
-    icon: "ph:tree-structure",
-    title: "Reasoning & validation",
-    body: "Native OWL 2 EL, Horn-SHIQ and bounded DL classification, OWL 2 RL/QL, Datalog, and SHACL 1.2 / ShEx 2.2 guards.",
-    href: "/reasoning/",
+    icon: "ph:lightning",
+    title: "High-speed RDF, SPARQL & reasoning",
+    body: "Columnar quad indexes and ACID writes power full SPARQL 1.0–1.2, Fuseki compatibility, Jena DatasetGraph, streaming disk spill, and incremental RDFS and OWL reasoning.",
+    href: "/querying/",
   },
   {
     icon: "ph:magnifying-glass",
-    title: "Hybrid search & geo",
-    body: "BM25 full-text, HNSW vectors with embeddings on write, rank fusion, and GeoSPARQL inside SPARQL.",
+    title: "Graph analytics, hybrid search & spatial",
+    body: "Shortest paths, PageRank, Leiden, FastRP, BM25 full-text, quantized HNSW vectors with rank fusion, GeoSPARQL 1.1, and GraphQL execute natively inside queries.",
     href: "/search/",
   },
   {
     icon: "ph:git-branch",
-    title: "Time travel & branching",
-    body: "Durable commits, point-in-time queries, change feeds, incremental views, and Git-style branch merges.",
+    title: "Versioned graphs, live views & governance",
+    body: "Immutable commits power AS OF time travel, zero-copy branches and merges, Git sync, SSE feeds, incremental views, triple-level grants, encrypted backups, and read replicas.",
     href: "/storage/#versioning-and-history",
   },
   {
     icon: "ph:code",
-    title: "Embedded everywhere",
-    body: "Run the same Rust engine in process from Rust, Python, JVM, and Node.js, or over HTTP.",
+    title: "Embedded everywhere & single-binary ops",
+    body: "The synchronous Rust core embeds in Rust, Python, JVM, and Node.js applications, or deploys as a single binary on Docker, NixOS, and Kubernetes.",
     href: "/integrations/",
   },
 ];
@@ -637,7 +637,7 @@ const surfaces = [
       <section aria-labelledby="capabilities-heading" class="border-b border-border bg-muted">
         <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
           <p class="sp-eyebrow">Capabilities</p>
-          <h2 id="capabilities-heading" class="sp-h2 mt-2 max-w-2xl">Querying, reasoning, search and versioned storage in one engine</h2>
+          <h2 id="capabilities-heading" class="sp-h2 mt-2 max-w-2xl">Ontologies, AI agents, SPARQL, search and versioned graphs in one engine</h2>
           <div class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {pillars.map((p) => (
               <a

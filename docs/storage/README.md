@@ -4,7 +4,7 @@ description: Compressed permutation indexes, bulk loading, transactions and dura
 
 # Storage and history
 
-Sparkles stores RDF quads in QLever-style sorted, compressed permutation files paired with an MVCC write-ahead log, durable group commit, online compaction, and git-like versioning with time travel, diffs, change feeds, branches, and merges. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
+Platform and regulated-data workloads store RDF quads in QLever-style sorted, compressed permutation files backed by an MVCC write-ahead log, durable group commit, and online compaction. Every committed change produces an immutable revision that supports `AS OF` time travel, zero-copy Git-style branches, conflict-checked three-way merges, canonical Git export and import, RDF Patch diffs, and SSE change feeds directly in the database rather than in external audit pipelines. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
 
 | Section | Topics |
 |---|---|

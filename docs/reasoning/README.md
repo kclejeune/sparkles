@@ -4,7 +4,7 @@ description: Incremental RDFS, OWL 2 RL, Jena rules and Datalog, query-time reas
 
 # Reasoning and validation
 
-Sparkles derives inferred facts through incremental RDFS, OWL 2 RL, Jena, Datalog, and SHACL or SPIN rules alongside query-time RDFS rewriting, OWL 2 QL rewriting, and demand derivation. It also ships an OWL 2 axiom model, concurrent OWL 2 classifier, SHACL 1.2 and ShEx 2.2 validators with incremental write guards, schema discovery, shape drafting, and openCAESAR and OML support. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
+Ontology curation teams and Semantic Web pipelines run formal inference and schema enforcement directly inside the store instead of exporting data to offline reasoners and validators. Sparkles supports incremental RDFS, OWL 2 RL, Jena, Datalog, and SHACL or SPIN rule materialization alongside query-time RDFS and OWL 2 QL rewriting, demand derivation, a native concurrent OWL 2 EL, Horn-SHIQ, and bounded DL classifier with DL Query and ROBOT-compatible commands, SHACL 1.2 and ShEx 2.2 commit guards, schema discovery, and openCAESAR and OML support. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
 
 | Section | Topics |
 |---|---|

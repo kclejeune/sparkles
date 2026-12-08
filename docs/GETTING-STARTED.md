@@ -13,6 +13,16 @@ flowchart LR
     query --> explore["4. Explore · Web UI, MCP and Bindings"]
 ```
 
+## Choose your starting path
+
+| Audience and workflow | Focus | Start here |
+|---|---|---|
+| Ontologists, taxonomists, and curators | Edit OWL 2 ontologies, SKOS vocabularies, and SHACL shapes in `/ui/` with live classification, DL Query, branches, and explanations. | [Browse and curate an ontology](#browse-and-curate-an-ontology) |
+| AI and agent engineers | Wire scoped MCP tool profiles, cited agent memory, Leiden GraphRAG community reports, verified `ask`, and scratch-branch handoffs. | [AI and agents](ai/README.md) |
+| Semantic Web and enterprise RDF engineers | Run SPARQL 1.0–1.2, Fuseki endpoints, Apache Jena `DatasetGraph`, disk-spilling execution, and incremental RDFS or OWL reasoning. | [Quickstart](#quickstart) and [Querying](querying/README.md) |
+| Data, ML, search, and geospatial developers | Combine weighted path search, graph algorithms, BM25 full-text, quantized HNSW vectors, reciprocal rank fusion, and GeoSPARQL 1.1. | [Search and graph analysis](search/README.md) |
+| Platform and compliance engineers | Use immutable commits, `AS OF` time travel, Git-style branches, SSE change feeds, incremental views, access grants, and encrypted backups. | [Storage and history](storage/README.md#versioning-and-history) |
+
 ## Install and try Sparkles
 
 The server, CLI and language bindings build from source in this repository. A single `sparkles` binary bundles the HTTP server, database management commands and Jena-compatible file tools.

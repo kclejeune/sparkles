@@ -4,7 +4,7 @@ description: SPARQL 1.1 and 1.2 queries and updates, Jena ARQ extensions, federa
 
 # Querying
 
-Sparkles evaluates SPARQL 1.1 and 1.2 queries and updates over compressed quad indexes alongside Apache Jena ARQ extensions, federated `SERVICE` calls, automatic streaming execution with disk spill, incremental views, and formatting and linting tools. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
+Semantic Web and enterprise RDF workloads evaluate full W3C SPARQL 1.0, 1.1, and 1.2 queries and updates over compressed columnar quad indexes alongside Apache Jena ARQ extensions and federated `SERVICE` calls. A single cost-based planner compiles queries into streaming execution with CRC-checked disk spill and explicit memory budgets, paired with incremental materialized views and a built-in SPARQL and RDF formatter, linter, and language server. The [capability matrix](../FEATURES.md#capability-status) records delivery status for each area.
 
 | Section | Topics |
 |---|---|
