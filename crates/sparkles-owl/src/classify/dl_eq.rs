@@ -1074,6 +1074,7 @@ impl Eqs<'_> {
             lits,
             inv: &inv,
             ground_total: super::dl_clause::ground_total(),
+            total_named: false,
         };
         let eq = order.view(l);
         order.factor_residue(&prem.1, b).is_some()

@@ -164,7 +164,7 @@ impl Theory {
             if let Some(x) = dl(st)
                 && let Some(root) = &x.root
             {
-                for &id in root.at_constant(u) {
+                for &(id, _) in root.at_constant(u) {
                     if !visit(None, scratch) {
                         return None;
                     }

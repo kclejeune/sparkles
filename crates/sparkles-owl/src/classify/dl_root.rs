@@ -471,7 +471,7 @@ impl MRep {
 }
 
 impl RootSt {
-    pub(super) fn at_constant(&self, u: u32) -> &[u32] {
+    pub(super) fn at_constant(&self, u: u32) -> &[(u32, Lit)] {
         self.by_const.get(&u).map_or(&[], Vec::as_slice)
     }
 
