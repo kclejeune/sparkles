@@ -9,31 +9,32 @@ This is a [manual report](../README.md#evidence-and-generated-reports). Read the
 
 ## Retained-memory and optional-feature comparison
 
-The [manual source-pair record](runs/41dff4bc69c62404fb7eb9a69aefb5c3cbbe1a0284de4bd80748ece7c2c9132c/README.md) compares
-`765fc956` with `6e696f22` at 1.05M triples, with one query thread and result caching
-disabled. Its Namespace rerun retains a `distinct-obj` execution ratio of 1.176406.
-The exact same binaries on forge read 1.092276 in the forward source order and 1.029931
-in the reversed order, after orienting both as later source over baseline. Intel’s
-`count-all` execution ratio is 1.119036 forward and 1.014420 reversed. No aggregate
-execution increase reaches 10% in both Intel source orders, and no aggregate wall
-increase reaches 10% in either order. The failed Namespace screen remains distinct.
+The manual source-pair comparison contrasts the baseline and candidate builds at 1.05M
+triples, with one query thread and result caching disabled. Its Namespace rerun retains a
+`distinct-obj` execution ratio of 1.176406. The exact same binaries on Forge read 1.092276
+in the forward source order and 1.029931 in the reversed order, after orienting both as
+later source over baseline. Intel’s `count-all` execution ratio is 1.119036 forward and
+1.014420 reversed. No aggregate execution increase reaches 10% in both Intel source
+orders, and no aggregate wall increase reaches 10% in either order. The failed Namespace
+screen remains distinct.
 
 All 90,880 Intel timed samples and all 30+30+11 paired sorted TSV references are retained.
 The reference checks do not cover every timed native response. Fresh-process spreads
 and per-round ratios remain visible for every query and both metrics. Item 759 tracks
 all positive and tiny-query leads, whose union covers all 30 queries, without claiming
 that they are all confirmed costs or all noise. The record does not authorize publication
-or establish the performance of a different source or build.
+or establish the performance of a different source or build (revisions and run record in
+[Run environment](#run-environment)).
 
 ## Horn classification and kept-frame screen leads
 
-The matched-compiler Namespace screen of `7070fa7c` against `aaa6f015` returns
-the same sorted TSV answers for all 30 synthetic queries at 100,000 generated
-people. Both binaries were built on atlas and ran on one AMD EPYC instance with
-one Rayon thread, four A,B,B,A rounds, three warm-ups and 20 timed requests per
-query and server process. No median execution or client-wall ratio reaches 1.10.
-These are observations about this source pair, not measurements of another build
-or confirmation that the integration has no query cost.
+The matched-compiler Namespace screen of the Horn classification and kept-frame
+integration returns the same sorted TSV answers for all 30 synthetic queries at 100,000
+generated people. Both binaries were built on Atlas and ran on one Namespace instance with
+one Rayon thread, four A,B,B,A rounds, three warm-ups and 20 timed requests per query and
+server process. No median execution or client-wall ratio reaches 1.10. These are
+observations about this source pair, not measurements of another build or confirmation
+that the integration has no query cost.
 
 Eight queries have a higher median in at least one measure. Ratios below divide
 the candidate median by the base median and retain both measures for each lead.
@@ -49,61 +50,56 @@ the candidate median by the base median and retain both measures for each lead.
 | `minus` | 1.0270 | 1.0414 |
 | `optional-count` | 1.0175 | 0.8773 |
 
-The [manual run record](runs/horn-kept-integration-screen-aaa6f015/README.md)
-preserves exact revisions, binary hashes, compiler identities, inputs, answers
-and samples. Namespace process spreads are larger than these differences and do
-not establish a cause or a cost on Intel. Item 752 retains every lead, including
-client-only and microsecond changes, for a quiet pinned Intel comparison of the
-exact accepted integration against `7070fa7c`. Any additional positive medians
-accepted from that build's own screen belong to the same follow-up. Confirmed
-costs require attribution across the integration before selecting a repair.
+The manual run record preserves exact revisions, binary hashes, compiler identities,
+inputs, answers and samples (see [Run environment](#run-environment)). Namespace process
+spreads are larger than these differences and do not establish a cause or a cost on Intel.
+Item 752 retains every lead, including client-only and microsecond changes, for a quiet
+pinned Intel comparison of the exact accepted integration against its base. Any additional
+positive medians accepted from that build's own screen belong to the same follow-up.
+Confirmed costs require attribution across the integration before selecting a repair.
 
 ## Expression sort-key cost after the dependency refresh
 
-A matched-build control on forge compares `6d55f1e6` with `6724abe9` at 1.05M
-triples, with one query thread and result caching disabled. The `expr-order-key`
-execution median rises from 1.104797 to 1.120524 ms, a consistent 1.4235% cost
-of about 15.73 microseconds. The paired-round 95% ratio interval is 1.011584 to
-1.016480. Complete HTTP wall time remains 2.804 against 2.803 ms, with an interval
-that includes equal time. The standard TSV references and all 1,280 native answer
-checks agree within their respective fingerprint formats.
+A matched-build control on Forge compares the pre-refresh baseline with the refreshed
+candidate at 1.05M triples, with one query thread and result caching disabled. The
+`expr-order-key` execution median rises from 1.104797 to 1.120524 ms, a consistent
+1.4235% cost of about 15.73 microseconds. The paired-round 95% ratio interval is
+1.011584 to 1.016480. Complete HTTP wall time remains 2.804 against 2.803 ms, with an
+interval that includes equal time. The standard TSV references and all 1,280 native
+answer checks agree within their respective fingerprint formats.
 
-The [manual run record](runs/2026-11-05-dependency-refresh-expr-order-key/README.md)
-retains the query, raw samples, build and input receipts, controls and reproducible
-analysis. The comparison includes the dependency and numeric correctness repairs,
-rendering preferences and documentation changes, so it does not identify a single
-cause. The cost is accepted while retaining the correctness repairs, and roadmap
-item 748 tracks attribution and recovery. It is not classified as noise.
+The manual run record retains the query, raw samples, build and input receipts, controls
+and reproducible analysis (see [Run environment](#run-environment)). The comparison
+includes the dependency and numeric correctness repairs, rendering preferences and
+documentation changes, so it does not identify a single cause. The cost is accepted while
+retaining the correctness repairs, and roadmap item 748 tracks attribution and recovery.
+It is not classified as noise.
 
 ## Query layout after the classification batch
 
-A pinned counter comparison of `ae8a6cd5` and `5b0acdf9` on forge, at 1.05M
-quads on one thread, reproduces the `regex-iri` loss at 1.062 of the base's
-server time, with a 95% interval of 1.061 to 1.063. The base takes 3.467 ms and
-the candidate 3.682 ms. Both execute 75.202 million user instructions per HTTP
-request, while the candidate uses 1.059 times the cycles. The same-binary
-control reads 1.001, with an interval of 0.999 to 1.002.
+A pinned counter comparison on Forge, at 1.05M quads on one thread, reproduces the
+`regex-iri` loss at 1.062 of the base's server time, with a 95% interval of 1.061 to
+1.063. The base takes 3.467 ms and the candidate 3.682 ms. Both execute 75.202 million
+user instructions per HTTP request, while the candidate uses 1.059 times the cycles. The
+same-binary control reads 1.001, with an interval of 0.999 to 1.002.
 
-The cached midpoint `4ab93ecb` reads 0.999 of the base, so the loss appears after
-the UI merge. All six checked queries keep their plans and answers. Four
-selected hot regex and key-filter functions keep their machine instructions
-while their linked addresses move. This supports a layout explanation,
-without identifying a particular cache or branch conflict. Generic cache misses
-do not establish an increase. The small `types-grouped` loss does not reproduce
-in this diagnostic, where its candidate time reads 0.981 of the base.
+The cached midpoint reads 0.999 of the base, so the loss appears after the UI merge. All
+six checked queries keep their plans and answers. Four selected hot regex and key-filter
+functions keep their machine instructions while their linked addresses move. This
+supports a layout explanation, without identifying a particular cache or branch conflict.
+Generic cache misses do not establish an increase. The small `types-grouped` loss does
+not reproduce in this diagnostic, where its candidate time reads 0.981 of the base.
 
-Later checks with a compiler-matched build of classifier merge `e951e2c3`
-keep the instruction counts, but do not repeat the full initial contrast.
-With the six-query mix the original candidate reads 1.015 of the base and the
-rebuilt merge 1.014, while the unchanged base itself takes longer. The
-responsible cache or process state and a stable latency attribution to the
-merge remain unconfirmed.
+Later checks with a compiler-matched build of the classifier merge keep the instruction
+counts, but do not repeat the full initial contrast. With the six-query mix the original
+candidate reads 1.015 of the base and the rebuilt merge 1.014, while the unchanged base
+itself takes longer. The responsible cache or process state and a stable latency
+attribution to the merge remain unconfirmed.
 
-The [manual run record](runs/2026-11-04-item733-layout-forge/README.md) retains
-both comparison orders, the same-binary control, original compressed samples,
-counter coverage, compiler identities and method limitations. The investigation
-does not change the engine or recover the measured regex cost. Its recovery
-remains a roadmap follow-up.
+The manual run record retains both comparison orders, the same-binary control, original
+compressed samples, counter coverage, compiler identities and method limitations (see
+[Run environment](#run-environment)). The investigation does not change the engine or
+recover the measured regex cost. Its recovery remains a roadmap follow-up.
 
 ## Summary
 
@@ -186,9 +182,8 @@ Fluree figures do not establish format-matched latency ratios.
 | expr-agg-arg | **8.3 ± 0.5** | 172.6 ± 1.5 | 15.5 ± 2.2 ‡ | 74.3 ± 3.2 | 300.0 ± 5.6 |
 | **throughput** star-join, 16 clients (queries/s) | **1205** | 114 | 475 | 241 | 25 |
 
-*Sparkles was measured on forge on 2026-10-23 at commit 6699f27d, and the other engines on
-2026-10-18 and 2026-10-19. The [record](../2026-10-23-synthetic-1.05m-forge.json)
-has every sample and answer fingerprint.*
+*Measured on Forge; commit revisions, dates and the 1.05M suite record appear in
+[Run environment](#run-environment).*
 
 ### Synthetic suite at 10.5M triples
 
@@ -224,9 +219,8 @@ has every sample and answer fingerprint.*
 | expr-agg-arg | **27.1 ± 0.9** | 1805.7 ± 27.6 | 92.9 ± 9.0 ‡ | 737.6 ± 6.9 § | 4056.5 ± 46.5 |
 | **throughput** star-join, 16 clients (queries/s) | **239** | 12 | 90 | 22 | 1.7 |
 
-*Sparkles was measured on forge on 2026-10-23 at commit 6699f27d, and the other engines on
-2026-10-18 and 2026-10-19. The [record](../2026-10-23-synthetic-10.5m-forge.json)
-has every sample and answer fingerprint.*
+*Measured on Forge; commit revisions, dates and the 10.5M suite record appear in
+[Run environment](#run-environment).*
 
 ‡ Same values as different RDF terms. QLever returns integers such as counts and ages as
 `xsd:int`, where the data and the other engines use `xsd:integer`. Sparkles writes
@@ -306,17 +300,17 @@ result.
 | `values-star` | Oxigraph | 1.51× (8.0 against 5.3 ms) | 1.50× (8.1 against 5.4 ms) |
 | `employee-docs` | Oxigraph at 10.5M | — | 1.07× (14.7 against 13.7 ms) |
 
-*Sparkles was measured on forge on 2026-10-23 at commit 6699f27d, and the other engines on
-2026-10-19. Medians of three restarts are noisy at these sizes.*
+*Measured on Forge (see [Run environment](#run-environment)). Medians of three restarts
+are noisy at these sizes.*
 
 #### Cold against Fluree at 1.05M
 
-Sparkles at commit b47b582b and Fluree 4.2.2 from the repository's pinned package were
-measured in one run on forge, each loaded fresh from the same data. The cold mode of
-`bench.sh` ran 7 restarts per engine and query in each of three rounds, with the engines in
-the orders Sparkles then Fluree, Fluree then Sparkles, and Sparkles then Fluree. Both
-engines give the same answers to all eight queries. Each cell is the median of 21 samples,
-followed by the fastest and the slowest.
+Sparkles and Fluree 4.2.2 from the repository's pinned package were measured in one run on
+Forge, each loaded fresh from the same data. The cold mode of `bench.sh` ran 7 restarts
+per engine and query in each of three rounds, with the engines in the orders Sparkles then
+Fluree, Fluree then Sparkles, and Sparkles then Fluree. Both engines give the same answers
+to all eight queries. Each cell is the median of 21 samples, followed by the fastest and
+the slowest.
 
 | Cold, ms | Sparkles | Fluree |
 |---|---:|---:|
@@ -364,9 +358,8 @@ harness's cold rows on this page were taken right after a restart, when the driv
 been read.
 
 Cold `contains` spends 3.9 to 6.4 ms of its 11 to 14 ms in the server on planning, where
-the selectivity sample of its filter decodes four PSO columns. The
-[run record](runs/2026-11-21-cold-fluree-forge-b47b582b/README.md) holds every sample, the
-harness patch, the server timings and the drive probe.
+the selectivity sample of its filter decodes four PSO columns. Every sample, harness
+patch, server timing and drive probe is retained in [Run environment](#run-environment).
 
 Sparse point lookups and several small scans lose because warm execution hides their
 first-use reads and block decoding. Sparkles memory-maps its index and vocabulary, and
@@ -402,9 +395,9 @@ together.
 | 1.01B `abstract-contains` | 846 | **523** |
 | 1.01B `export-1m` | 22,108 | **1,293** |
 
-*The 1.01B rows are medians of 14 cold samples on a format 3 store, measured on forge with
-`bench-regressions.py --cold` at commit 6d518b71. The 10.5M rows are older medians of
-three restarts.* [X07](../../specs/X07-cold-sparse-reads.md#dense-reads-at-101b) also
+*The 1.01B rows are medians of 14 cold samples on a format 3 store measured on Forge with
+`bench-regressions.py --cold`, and the 10.5M rows are older medians of three restarts (see
+[Run environment](#run-environment)).* [X07](../../specs/X07-cold-sparse-reads.md#dense-reads-at-101b) also
 compares read windows of 1, 4 and 16 MiB at 1.01B, which are within the noise of each
 other except on `label-regex`.
 
@@ -429,7 +422,7 @@ comparable with the `bench.sh` times above.
 | `star-join` | 27.8 | **25.8** | **82.7** | 89.2 |
 | `export-500k` | 121.8 | **120.4** | 129.8 | **127.7** |
 
-*Measured on forge on 2026-10-23, with the format 3 build at commit e86a371a.*
+*Measured on Forge (see [Run environment](#run-environment)).*
 
 In the build that introduced format 3, `star-join` at 10.5M was 6% to 8% slower than on
 unsegmented blocks, because its index join read up to a quarter of a block's segments one
@@ -447,10 +440,9 @@ either way.
 | `employee-docs` | 15.0 | 10.3 to 11.0 | 10.1 to 10.6 |
 | `knows-reach` | 215.2 | 201.2 to 202.0 | 199.5 to 201.4 |
 
-*Measured on forge on 2026-11-01 with `bench-regressions.py --cold`, 7 or 11 samples in
-interleaved rounds of A, B, B and A. The unsegmented column comes from the build at
-72d85c7f on its own store, and the format 3 columns from 04d49b57 and from 38deb1e8 and
-cd46d9c3, which differ only in the inlining of the lookahead.*
+*Measured on Forge with `bench-regressions.py --cold`, 7 or 11 samples in interleaved
+rounds of A, B, B and A; revisions for the unsegmented and format 3 builds appear in
+[Run environment](#run-environment).*
 
 Before it reports ready, `sparkles serve` now runs one query that reads no data on a
 scratch in-memory dataset and maps its own code into memory, which costs about 100 MB of
@@ -469,16 +461,16 @@ rounds of five restarts per engine and query, show Sparkles ahead on all five qu
 | `path-plus` | 2.54 | **2.49** | 2.25 | **1.80** |
 | `star-join` | 1,189.0 | **19.0** | 12,466.8 | **78.6** |
 
-*Measured on forge on 2026-11-02 at commit b1f206b9, with Oxigraph from the repository's
-pinned packages. The build before the warm-up, 21da069d, took 4.15 and 3.52 ms on
-`path-plus` in the same rounds. These rows come from a separate run from the 28-query
+*Measured on Forge with Oxigraph from the repository's pinned packages (revisions in
+[Run environment](#run-environment)). The build before the warm-up took 4.15 and 3.52 ms
+on `path-plus` in the same rounds. These rows come from a separate run from the 28-query
 table above, and they supersede its rows for these five queries.*
 
 Across all 31 queries of `bench-regressions.py --cold`, the warm-up build ran every query
-faster than 21da069d, with a geometric mean ratio of 0.822 at 10.5M and 0.786 at 1.05M.
-[X07](../../specs/X07-cold-sparse-reads.md#first-request-after-a-start) has the per-query
-numbers and the warm comparison, and the
-[run record](runs/2026-11-02-first-request-forge/validation.json) holds every sample.
+faster than the pre-warmup build, with a geometric mean ratio of 0.822 at 10.5M and 0.786
+at 1.05M. [X07](../../specs/X07-cold-sparse-reads.md#first-request-after-a-start) has the
+per-query numbers and the warm comparison, and the run record appears in
+[Run environment](#run-environment).
 
 `serve --prewarm` restarts with the blocks and pages that the last run used. Each sample
 below starts a fresh server on an evicted store with the list that a warm pass of the same
@@ -496,18 +488,17 @@ The time to ready stays at 52 ms with and without the prewarm.
 The final build runs `group-avg` and `expr-agg-arg` at 10.5M within 0.5% of main warm and
 no slower cold, with the instructions and cycles of main. Warm point lookups run 1.6% to 2.5%
 more instructions for the check of cold segments, which
-[item 516](../../ROADMAP.md#performance-follow-ups) covers.
-The [immutable run record](runs/2026-11-01-cold-lookups-forge/validation.json) holds the
-revisions, binary hashes, scripts, compressed samples and answer hashes of every step.
+[item 516](../../ROADMAP.md#performance-follow-ups) covers. Revisions, binary hashes,
+scripts and compressed samples appear in [Run environment](#run-environment).
 
 ## Separate Wally optional-chain profile
 
-The unchanged `optional-chain` query at 10.5M triples was also checked on the Core
-i7-12800H Wally profile with a 26 GiB server cap. Jena uses a 16 GiB heap and 256 MiB
-stack, and QLever's query allowance is 20 GiB. The generated source SHA-256 exactly
-matches the Forge corpus. An independent relation-based oracle reconstructs both nested
-OPTIONAL joins, preserving projected duplicates and unbound fields. All five engines'
-complete typed JSON answers match its 300,191 rows and exact and value fingerprints.
+The unchanged `optional-chain` query at 10.5M triples was also checked on the Wally
+profile with a 26 GiB server cap. Jena uses a 16 GiB heap and 256 MiB stack, and QLever's
+query allowance is 20 GiB. The generated source SHA-256 exactly matches the Forge corpus.
+An independent relation-based oracle reconstructs both nested OPTIONAL joins, preserving
+projected duplicates and unbound fields. All five engines' complete typed JSON answers
+match its 300,191 rows and exact and value fingerprints.
 
 | Engine | Native request mean ± σ ms | Answer and timing disposition |
 |---|---:|---|
@@ -517,44 +508,40 @@ complete typed JSON answers match its 300,191 rows and exact and value fingerpri
 | Fluree | unavailable | One complete correct answer succeeds. Repeated warm requests exceed the 26 GiB memory-cgroup cap. |
 | Oxigraph | 5448.8 ± 30.7 | Complete source-oracle match. |
 
-The [raw records and validation receipt](runs/2026-10-25-error-recovery-wally-optional-chain/validation.json)
-retain two warm-ups and three valid timed samples for each of the four completed timing
-cells. Fluree's failed fast samples are discarded, and its correct single answer does
-not establish a warm mean. Its first answer peaks at 12,067 MiB RSS. Kernel events bind
-the later failure to the memory cgroup. These results remain separate from Forge and
-do not replace its missing Fluree latency. The
-[recovery inventory](../2026-10-25-query-error-recovery-inventory.json) names the remaining
-changed-store and resource-limited comparisons without inferring success from this run.
+The validation receipt retains two warm-ups and three valid timed samples for each of the
+four completed timing cells (see [Run environment](#run-environment)). Fluree's failed
+fast samples are discarded, and its correct single answer does not establish a warm mean.
+Its first answer peaks at 12,067 MiB RSS. Kernel events bind the later failure to the
+memory cgroup. These results remain separate from Forge and do not replace its missing
+Fluree latency. The recovery inventory names the remaining changed-store and
+resource-limited comparisons without inferring success from this run.
 
 
 ## Short-query integration control
 
-A quiet Intel control compares the matched public builds `5a7e4238` and `adc2dcbe`
-after three queries crossed the initial Namespace screen threshold. Ten longer
-Namespace rounds brought each below 10%. Twelve interleaved Forge rounds with
-200 timed requests per process then measured server execution changes of −0.7% for
-`minus`, −0.3% for `star-lookup` and +2.8% for `values-star`. Client time changed by
-−0.8%, +0.2% and −0.5%. The small `values-star` change is about 0.4 microseconds
-at a 14-microsecond baseline and remains under roadmap item 328.
+A quiet Intel control compares matched public builds after three queries crossed the
+initial Namespace screen threshold. Ten longer Namespace rounds brought each below 10%.
+Twelve interleaved Forge rounds with 200 timed requests per process then measured server
+execution changes of −0.7% for `minus`, −0.3% for `star-lookup` and +2.8% for
+`values-star`. Client time changed by −0.8%, +0.2% and −0.5%. The small `values-star`
+change is about 0.4 microseconds at a 14-microsecond baseline and remains under roadmap
+item 328.
 
 These are internal comparisons on 1.05 million generated triples. They do not replace
 the cross-engine tables. Both builds use identical compilers, run alone on Forge with
 pinned server and client cores, and return matching sorted TSV answers for all three
-queries. The [immutable run record](runs/2026-10-26-post-adc2dcbe-intel-control/validation.json)
-contains the source and binary identities, settings, initial flags, longer rerun and
-compressed request samples.
+queries (see [Run environment](#run-environment) for revisions and samples).
 
 ## Short-query check of the startup and credential changes
 
 A Namespace screen of the batch that added bind-before-open startup and credential
 expiry measured `values-star` about 16% slower in server time, 0.021 against 0.025 ms.
-A pinned check on Forge did not reproduce a cost of that size. It built `34b69139`, the
-parent of both changes, the flagged batch `65e369db` and `1acdc38a`, the head when the
-check started, on the host with identical compilers. The base then ran against each of
-the other two for 24 interleaved rounds of A, B, B and A, with 200 timed requests per query
-and server process over 1.05 million generated triples. Each side loaded its own store.
-The server and the client ran on separate cores of an Intel Core i5-13500 that held the
-host's benchmark locks, and steal time was zero.
+A pinned check on Forge did not reproduce a cost of that size. It built the common parent
+of both changes, the flagged batch and the current head on the host with identical
+compilers. The base then ran against each of the other two for 24 interleaved rounds of A,
+B, B and A, with 200 timed requests per query and server process over 1.05 million
+generated triples. Each side loaded its own store. The server and the client ran on
+separate cores under the host's benchmark locks, and steal time was zero.
 
 | query | base (ms) | `65e369db` (ms) | ratio | base (ms) | `1acdc38a` (ms) | ratio |
 |---|---:|---:|---:|---:|---:|---:|
@@ -578,22 +565,21 @@ The flagged batch is therefore not slower on Forge. The later drift is about the
 that the earlier [integration control](#short-query-integration-control) accepted under
 roadmap item 328. The builds differ in both directions on the queries that take a few
 microseconds, which matches code placement better than added work. `star-join` is 8%
-faster in both builds. The
-[immutable run record](runs/2026-10-31-values-star-startup-forge/validation.json)
-holds the revisions, binary hashes, settings, per-round ratios and compressed request
-samples. These are internal comparisons and make no cross-engine claim.
+faster in both builds. Revisions, binary hashes and compressed request samples appear in
+[Run environment](#run-environment). These are internal comparisons and make no
+cross-engine claim.
 
 ## Pinned checks of the screen flags of batches 19 to 29
 
 Namespace screens of batches 19 to 29 flagged `path-plus`, `star-lookup`, `minus` and
 `distinct-obj` on short queries, and item 856 measured a fixed cost on the four queries
-under 0.01 ms. A pinned check on forge ran each flag's pre-flag base against 8baa5686, the
-main branch at batch 30, for 24 interleaved rounds of A, B, B and A with 200 timed
-requests per query and server process. Both builds of a pair loaded the same 1,052,807
-generated triples. The server ran on CPU 2 with one Rayon thread and the client on CPU 4,
-with spinners on both, the host's benchmark locks held and zero steal time. Execution was
-the server's default. All builds came from `scripts/nsc-build.sh` on the laptop with the
-same compilers, and every answer matched across each pair.
+under 0.01 ms. A pinned check on Forge ran each flag's pre-flag base against the main
+branch at batch 30 for 24 interleaved rounds of A, B, B and A with 200 timed requests per
+query and server process. Both builds of a pair loaded the same 1,052,807 generated
+triples. The server ran on CPU 2 with one Rayon thread and the client on CPU 4, with
+spinners on both, the host's benchmark locks held and zero steal time. Execution was the
+server's default. All builds came from `scripts/nsc-build.sh` on the laptop with the same
+compilers, and every answer matched across each pair.
 
 A query under 0.3 ms passes when the upper end of the 95% interval of its ratio is at most
 1.02 or its median added server time is at most 0.5 µs, the rule of the
@@ -612,12 +598,12 @@ judged on the pair of its own flag.
 | `predicate-subjects` | 321508fe | 0.00625 | 0.00652 | 1.043 | 1.034 to 1.052 | 0.27 | 24 of 24 | pass |
 
 The `path-plus` and `distinct-obj` flags pass on added time alone, and `distinct-obj`
-passes at 0.499 µs, at the limit of the rule. Its cost against f854145b is real, since all
-24 rounds are slower, and it is of the same kind as item 856's. Against 321508fe, the main
-branch before item 825, the four queries of item 856 are 0.26 to 0.35 µs slower with
+passes at 0.499 µs, at the limit of the rule. Its cost against its pre-flag base is real,
+since all 24 rounds are slower, and it is of the same kind as item 856's. Against the
+main branch before item 825, the four queries of item 856 are 0.26 to 0.35 µs slower with
 nearly every round agreeing, which confirms the item's measurement at the batch 30 build.
 Cross-checks in the same runs put `path-plus` 0.80 µs and `star-lookup` 2.5 µs slower
-than 321508fe, 1.085 and 1.043 of its time.
+than that pre-item-825 base, 1.085 and 1.043 of its time.
 
 `minus` takes one of two speeds for the life of each server process, about 0.25 ms or about
 0.40 ms, in both builds of every pair. The two speeds match its cursor and eager execution
@@ -625,32 +611,30 @@ times in the [forge matrix](#forge-record-at-batch-30-against-cc94ac7f), so this
 history of quick texts settling on one mode per process, as
 [the execution mode of quick texts](#execution-mode-of-quick-texts-in-fresh-servers)
 describes, and the pooled median depends on how many processes settle eagerly. Within each
-mode, 8baa5686 runs `minus` at 0.2537 ms against 0.2530 ms for adbe757c and at 0.4022 ms
-against 0.4048 ms, so the flags of batches 21 and 22 are not costs. On 321508fe the slow
-mode takes 0.302 ms and on 06ca04ef, the merge of item 825, 0.402 ms, each in its own pair
-against 8baa5686. The query-path changes between those two commits are item 825's, and the
-rest are reasoner changes, so the eager mode of `minus` most likely became about 0.10 ms
-slower with item 825. The matrix measures that cost in every cell.
+mode, the batch 30 build runs `minus` at 0.2537 ms against 0.2530 ms for the pre-batch-21
+base and at 0.4022 ms against 0.4048 ms, so the flags of batches 21 and 22 are not costs.
+On the pre-item-825 base the slow mode takes 0.302 ms and on the item 825 merge build
+0.402 ms, each in its own pair against the batch 30 build. The query-path changes between
+those two commits are item 825's, and the rest are reasoner changes, so the eager mode of
+`minus` most likely became about 0.10 ms slower with item 825. The matrix measures that
+cost in every cell.
 
-The [run record](runs/2026-11-18-post-push-pinned-forge-8baa5686/validation.json) holds
-the binary hashes, the settings, the per-mode medians of `minus`, the analysis script and
-compressed request samples. These are internal comparisons and make no cross-engine claim.
+Binary hashes, per-mode medians of `minus` and compressed request samples are linked in
+[Run environment](#run-environment). These are internal comparisons and make no
+cross-engine claim.
 
 ## Eager-against-cursor matrix
 
 `mise run bench:executors` is the rewrite gate of the executor paths and the oracle of
 the unified executor, roadmap item 453, as
 [BENCHMARKING.md](../../BENCHMARKING.md#the-eager-against-cursor-matrix) describes. Its
-baseline ran on forge alone with a release build of 04d49b57 and the scripts of 6cd4b67e.
-It ran the 31 queries of `scripts/bench.sh` with `execution=eager` and with
-`execution=streaming` at 1.05M and 10.5M triples, with 12 Rayon threads and with one. In
-every cell the two modes returned the same answer to every query, and every timed answer
-of every server process had the digest of that answer. For `export-500k`, a LIMIT without
-ORDER BY, both modes returned the same number of distinct rows, all of them triples of the
-input. The [run record](runs/2026-11-01-executor-matrix-forge-6cd4b67e/record.json) holds every sample, the answer fingerprints, the
-compilers and the build configuration, and its [summary](runs/2026-11-01-executor-matrix-forge-6cd4b67e/summary.md) lists each
-cell's wall and execution times. The [commands](runs/2026-11-01-executor-matrix-forge-6cd4b67e/run.sh.txt) and each cell's raw
-results are kept beside it.
+baseline ran on Forge alone, exercising the 31 queries of `scripts/bench.sh` with
+`execution=eager` and with `execution=streaming` at 1.05M and 10.5M triples, with 12 Rayon
+threads and with one. In every cell the two modes returned the same answer to every query,
+and every timed answer of every server process had the digest of that answer. For
+`export-500k`, a LIMIT without ORDER BY, both modes returned the same number of distinct
+rows, all of them triples of the input. Revisions, summaries and raw results appear in
+[Run environment](#run-environment).
 
 The table gives each query's median eager wall time in milliseconds and the ratio of the
 streaming wall time to it, so a ratio above 1 means streaming execution was slower.
@@ -710,121 +694,101 @@ streamed responses faster than eager ones on these four queries, as the
 ### Forge record after stages 1 and 3
 
 Items 474 to 478 and 480 to 483 were screened on Namespace only, so the matrix ran again
-on forge alone with a release build of e52937ca and the scripts of that commit. Its
-[run record](runs/2026-11-02-executor-matrix-forge-e52937ca/record.json),
-[summary](runs/2026-11-02-executor-matrix-forge-e52937ca/summary.md) and
-[commands](runs/2026-11-02-executor-matrix-forge-e52937ca/run.sh.txt) are kept beside the
-baseline's, and it is the baseline of stage 4. Both modes returned the same answers in
-every cell, and no answer fingerprint changed against the baseline. The comparison of
-execution times with `bench-gate.py compare` flagged 70 of 248 metrics at the 5% threshold
-([execution times](runs/2026-11-02-executor-matrix-forge-e52937ca/compare-exec.md),
-[wall times](runs/2026-11-02-executor-matrix-forge-e52937ca/compare-wall.md)). Sixty-one
-of them are queries under 0.3 ms, which a single matrix cannot time to that precision, and
-item 524 measures them with the latency harness of X14's decision D4.
+on Forge alone after stages 1 and 3, serving as the baseline for stage 4. Both modes
+returned the same answers in every cell, and no answer fingerprint changed against the
+initial baseline. The comparison of execution times with `bench-gate.py compare` flagged
+70 of 248 metrics at the 5% threshold. Sixty-one of them are queries under 0.3 ms, which
+a single matrix cannot time to that precision, and item 524 measures them with the latency
+harness of X14's decision D4.
 
-Interleaved forge A/Bs of the two builds reran the flags above 0.3 ms in eight or ten
+Interleaved Forge A/Bs of the two builds reran the flags above 0.3 ms in eight or ten
 rounds of A,B,B,A in each order. `order-by-full` at 10.5M triples with 12 threads read
-1.012 in eager execution time and 0.956 in wall time, and 1.000 and 0.994 when streamed. `expr-bind-group` and `lang-filter` at 1.05M read 0.988 and 0.997,
-`range-topk` and `subquery-agg` at 10.5M read 1.005 and 1.011, and `optional-chain` at
-10.5M with one thread read 0.978. The flags were therefore noise of the single matrix
-run.
+1.012 in eager execution time and 0.956 in wall time, and 1.000 and 0.994 when streamed.
+`expr-bind-group` and `lang-filter` at 1.05M read 0.988 and 0.997, `range-topk` and
+`subquery-agg` at 10.5M read 1.005 and 1.011, and `optional-chain` at 10.5M with one
+thread read 0.978. The flags were therefore noise of the single matrix run.
 
 ### Forge record after stage 4
 
-The 12-thread cells of the matrix ran again on forge alone with a release build of
-9d086646, the build with stage 4's mode-neutral kernels, and the scripts of e52937ca. Its
-[run record](runs/2026-11-02-executor-matrix-forge-9d086646/record.json),
-[summary](runs/2026-11-02-executor-matrix-forge-9d086646/summary.md) and
-[commands](runs/2026-11-02-executor-matrix-forge-9d086646/run.sh.txt) are kept beside the
-record of e52937ca. Both modes returned the same answers in every cell, and no answer
-fingerprint changed. Against the record of e52937ca, `bench-gate.py compare` flagged 34 of
-124 execution times
-([execution times](runs/2026-11-02-executor-matrix-forge-9d086646/compare-exec.md),
-[wall times](runs/2026-11-02-executor-matrix-forge-9d086646/compare-wall.md)). Twenty-seven
-of them are queries under 0.3 ms. The other seven are eager `lang-filter`, `regex-iri`,
-`star-join` and `subquery-agg` and streamed `lang-filter` at 10.5M triples, and six wall
-times of large eager answers, such as `export-500k` at 1.13.
+The 12-thread cells of the matrix ran again on Forge alone with stage 4's mode-neutral
+kernels. Both modes returned the same answers in every cell, and no answer fingerprint
+changed. Against the stages 1 and 3 record, `bench-gate.py compare` flagged 34 of 124
+execution times. Twenty-seven of them are queries under 0.3 ms. The other seven are eager
+`lang-filter`, `regex-iri`, `star-join` and `subquery-agg` and streamed `lang-filter` at
+10.5M triples, and six wall times of large eager answers, such as `export-500k` at 1.13.
 
-Interleaved A/Bs on forge then compared the stage with main at the commit it merged,
-58bbfca5, in rounds of A,B,B,A in each order with 12 threads. The samples, answers and
-settings of the A/Bs after the fixes are kept in their own
-[run record](runs/2026-11-03-executor-stage4-ab-forge-815822db/summary.md) with their
-[commands](runs/2026-11-03-executor-stage4-ab-forge-815822db/run.sh.txt). They traced the flags to
-three costs, which the stage removed. The `application/x-sparkles+json` writer rebuilt
-each eager cell's key on the checked path, which made eager `export-500k` 1.248 times as
-slow in wall time. Each key of a regular-expression filter looked up its thread's copy of
-the program, which made eager `regex-iri` at 1.05M triples 1.058 times as slow. A
-parallel map took pieces of at least 4,096 rows, which left the FILTER of eager
-`subquery-agg` at 10.5M triples on five of twelve threads and made it 1.12 times as slow.
-After the fixes, eager `export-500k` read 1.0085 in wall time, and eager execution at
-10.5M triples read 1.029 for `subquery-agg`, 1.023 for `expr-bind-group`, 1.020 for
-`regex-iri`, 1.011 for `lang-filter`, 0.995 for `expr-agg-arg` and 0.998 for `group-avg`.
-The same queries read at most 1.011 when streamed at 10.5M triples, and with `star-join` at
-most 1.02 in both modes at 1.05M triples. Item 682 holds the costs of 1% to 3%
-that remain in eager execution at 10.5M triples. The latency harness of X14's decision D4 passed every query under 0.3 ms
-except `star-lookup` at 1.019 in eager execution and 1.017 when streamed, and eager
-`types-grouped` at 1.186, about 1.1 and 1.3 µs, which the
-[per-query costs after stage 4](#per-query-costs-after-stage-4) follow up. Streamed `expr-order-key` at 10.5M triples read 1.045 against the build
-before the mode-neutral kernels, which item 680 investigates.
+Interleaved A/Bs on Forge then compared the stage with main at the merge commit in rounds
+of A,B,B,A in each order with 12 threads. They traced the flags to three costs, which the
+stage removed. The `application/x-sparkles+json` writer rebuilt each eager cell's key on
+the checked path, which made eager `export-500k` 1.248 times as slow in wall time. Each
+key of a regular-expression filter looked up its thread's copy of the program, which made
+eager `regex-iri` at 1.05M triples 1.058 times as slow. A parallel map took pieces of at
+least 4,096 rows, which left the FILTER of eager `subquery-agg` at 10.5M triples on five
+of twelve threads and made it 1.12 times as slow. After the fixes, eager `export-500k`
+read 1.0085 in wall time, and eager execution at 10.5M triples read 1.029 for
+`subquery-agg`, 1.023 for `expr-bind-group`, 1.020 for `regex-iri`, 1.011 for
+`lang-filter`, 0.995 for `expr-agg-arg` and 0.998 for `group-avg`. The same queries read
+at most 1.011 when streamed at 10.5M triples, and with `star-join` at most 1.02 in both
+modes at 1.05M triples. Item 682 holds the costs of 1% to 3% that remain in eager
+execution at 10.5M triples. The latency harness of X14's decision D4 passed every query
+under 0.3 ms except `star-lookup` at 1.019 in eager execution and 1.017 when streamed, and
+eager `types-grouped` at 1.186, about 1.1 and 1.3 µs, which the
+[per-query costs after stage 4](#per-query-costs-after-stage-4) follow up. Streamed
+`expr-order-key` at 10.5M triples read 1.045 against the build before the mode-neutral
+kernels, which item 680 investigates.
 
 ### Per-query costs after stage 4
 
-The forge check after stage 4 merged found the shortest queries 0.5 to 1.0 µs slower with
-one thread than 005df56d, the main before it, and eager `order-by-full` 3% slower with 12
+The Forge check after stage 4 merged found the shortest queries 0.5 to 1.0 µs slower with
+one thread than the main build before it, and eager `order-by-full` 3% slower with 12
 threads. [X14's outcome](../../specs/X14-unified-executor/SPEC.md#per-query-costs-after-stage-4)
-describes the five costs behind them and their fixes. Interleaved forge A/Bs of the fixed
-build, in rounds of A,B,B,A in each order, are kept in their own
-[run record](runs/2026-11-03-exec-overhead-ab-forge-b4d59853/summary.md) with their
-[commands](runs/2026-11-03-exec-overhead-ab-forge-b4d59853/run.sh.txt).
+describes the five costs behind them and their fixes.
 
 With one thread at 1.05M triples, in the latency harness of X14's decision D4, the fixed
-build ran `count-all` at 0.924 of 005df56d, `distinct-obj` at 0.948, `path-plus` at 0.941,
-`predicate-counts` at 0.978 and `predicate-subjects` at 0.967. `types-grouped` read 1.054,
-0.38 µs more, which passes the D4 rule. `star-lookup` read 1.019 of 005df56d in two runs,
-1.1 µs more with an upper bound of 1.026, against 0.988 for the build before the last
-change, and item 696 follows the search loop whose alignment moved it. With 12
-threads at 1.05M triples, the fixed build
-ran the 30 queries at a geometric mean of 0.959 of 62d9cb53, the build that merged stage 4,
-with eager `order-by-full` at 0.643, 8.8 ms against 13.7 ms, and every other query within
-1.02 except `distinct-join` at 1.036, which item 696 follows. At 10.5M triples the
-eager costs of 2% to 4% that item 682 holds remained, with `subquery-agg` at 1.040 of
-005df56d, `lang-filter` at 1.026, `regex-iri` at 1.021 and `expr-bind-group` at 1.020.
+build ran `count-all` at 0.924 of the pre-stage-4 base, `distinct-obj` at 0.948,
+`path-plus` at 0.941, `predicate-counts` at 0.978 and `predicate-subjects` at 0.967.
+`types-grouped` read 1.054, 0.38 µs more, which passes the D4 rule. `star-lookup` read
+1.019 in two runs, 1.1 µs more with an upper bound of 1.026, against 0.988 for the build
+before the last change, and item 696 follows the search loop whose alignment moved it.
+With 12 threads at 1.05M triples, the fixed build ran the 30 queries at a geometric mean
+of 0.959 of the stage-4 merge build, with eager `order-by-full` at 0.643, 8.8 ms against
+13.7 ms, and every other query within 1.02 except `distinct-join` at 1.036, which item
+696 follows. At 10.5M triples the eager costs of 2% to 4% that item 682 holds remained,
+with `subquery-agg` at 1.040 of the pre-stage-4 base, `lang-filter` at 1.026, `regex-iri`
+at 1.021 and `expr-bind-group` at 1.020.
 
-The batch that followed, 62d9cb53 to 125edd41, changed no executor code. With one thread at
-1.05M triples it ran `count-all` at 0.966 of 62d9cb53, `distinct-obj` at 0.996,
+The batch that followed changed no executor code. With one thread at 1.05M triples it ran
+`count-all` at 0.966 of the stage-4 merge build, `distinct-obj` at 0.996,
 `predicate-counts` at 0.958, `types-grouped` at 0.964 and `path-plus` at 1.020, 0.21 µs
 more, so it added no cost to the short queries that the Namespace screen flagged.
 
 ### Grouping operator
 
-The grouping operator of item 826 was compared with its base, 7e272f4d, on forge alone in
-an interleaved A/B of release builds made on wally with the same compilers, at 1.05M
-triples with one thread, in twelve rounds of A,B,B,A with 200 timed requests per query and
-server. The [run record](runs/2026-11-17-grouping-operator-ab-forge-d1f13592/eager/summary.md)
-keeps the samples and answers of both cells and the eager plans of both builds with their
-[commands](runs/2026-11-17-grouping-operator-ab-forge-d1f13592/run.sh.txt). Both builds
-returned the same answers to all six queries in both modes, and steal was zero.
+The grouping operator of item 826 was compared with its base on Forge alone in an
+interleaved A/B of release builds made on Wally with the same compilers, at 1.05M triples
+with one thread, in twelve rounds of A,B,B,A with 200 timed requests per query and
+server. Both builds returned the same answers to all six queries in both modes, and steal
+was zero.
 
 Eager `expr-bind-group` read 0.839 of the base, 0.50 ms against 0.60 ms, `expr-agg-arg`
 0.888 and `group-avg` 0.906, with every round within 0.02 of those ratios. Eager
 `expr-agg-arg` now keeps a running sum per group instead of collecting each group's rows,
 and EXPLAIN marks it `[incremental]`. `group-avg` and `expr-bind-group` kept running state
-in the base as well. Streamed, the same queries read 0.975, 1.004 and 0.980. `types-grouped`,
-`predicate-counts` and `subquery-agg` keep their count plans and read 0.955 to 1.021 in
-both modes, within the spread of the base. Eager `subquery-agg` read 1.009 and streamed
-`predicate-counts` read 1.021. Eager `types-grouped` read 1.003, a median of 0.02 µs more
-in this order of the A/B, under the 0.5 µs bound of the Intel rule. The
-12-thread cells of these queries come from the forge matrix. Roadmap item 1067 follows
+in the base as well. Streamed, the same queries read 0.975, 1.004 and 0.980.
+`types-grouped`, `predicate-counts` and `subquery-agg` keep their count plans and read
+0.955 to 1.021 in both modes, within the spread of the base. Eager `subquery-agg` read
+1.009 and streamed `predicate-counts` read 1.021. Eager `types-grouped` read 1.003, a
+median of 0.02 µs more in this order of the A/B, under the 0.5 µs bound of the Intel rule.
+The 12-thread cells of these queries come from the Forge matrix. Roadmap item 1067 follows
 these small deltas.
 
 An eager aggregate whose argument compares a variable with a constant IRI or holds an
 EXISTS decoded that variable's column before it ran, and item 1098 removed that decode.
-Its fix, 59d29b40, was compared on forge with main, bccc5f7b, and with 92371f0f, the main
-before the grouping operator, at 10.5M triples with one thread. Each pair ran three
-rounds of A,B,B,A with 42 timed requests per arm and mode, from builds made on forge with
-the same compilers. The [run record](runs/ce40bfef42a7a7384020a8f4a5b3a4c9b194efe0db6878493e2f3de9ffabe4ec/README.md)
-keeps the samples, answers, queries and scripts, and every query returned the same answer
-in every server.
+Its fix was compared on Forge with main and with the main build before the grouping
+operator at 10.5M triples with one thread. Each pair ran three rounds of A,B,B,A with 42
+timed requests per arm and mode, from builds made on Forge with the same compilers, and
+every query returned the same answer in every server (revisions and run records in
+[Run environment](#run-environment)).
 
 | Query | Main | Fix | Fix/main | Before 826 | Fix/before |
 |---|--:|--:|--:|--:|--:|
@@ -850,19 +814,16 @@ from the [pinned forge comparison](#pinned-checks-and-drift-at-batch-37).
 
 ### Leaf cursors
 
-The first part of item 829 was compared with its base on forge alone, under the host's
-heavy lock. A is main at bccc5f7b and B is 9df856f3, the part-1 engine before a cursor
-returned the count on two variables to the eager kernel, both release builds made on
-stanley with the same compilers. The
-[run record](runs/2026-11-18-leaf-cursors-ab-forge-9df856f3/README.md) keeps the samples,
-answers, queries and scripts of every run. A first pass ran the 31-query matrix at 1.05M
-triples with one thread in eight rounds of A,B,B,A in each mode, and the text, geo and
-vector scripts in one A,B,B,A round per mode with 12 threads and with one. A confirmation
-then ran the synthetic queries under 0.3 ms, the ones over it that the first pass flagged
-and the vector queries in twelve rounds of A,B,B,A in both orders, with 200 timed
-requests per query and server for the synthetic queries and 50 for the vector queries,
-and `scripts/x08-gates/combine.py` removed the position bias. Every server returned the
-same answers in every run.
+The first part of item 829 was compared with its base on Forge alone, under the host's
+heavy lock, comparing main (A) against the part-1 leaf-cursor build (B) before a cursor
+returned the count on two variables to the eager kernel, using matched release builds made
+on Stanley. A first pass ran the 31-query matrix at 1.05M triples with one thread in eight
+rounds of A,B,B,A in each mode, and the text, geo and vector scripts in one A,B,B,A round
+per mode with 12 threads and with one. A confirmation then ran the synthetic queries under
+0.3 ms, the ones over it that the first pass flagged and the vector queries in twelve
+rounds of A,B,B,A in both orders, with 200 timed requests per query and server for the
+synthetic queries and 50 for the vector queries, and `scripts/x08-gates/combine.py`
+removed the position bias. Every server returned the same answers in every run.
 
 `mise run bench:request-insn` counted the instructions per request of the same two
 binaries on stanley, in eight rounds of A,B,B,A with 50 requests per query and server.
@@ -926,13 +887,13 @@ as the base, and between 35% and 72% of the requests to each of its servers took
 upper step, so its wall-time cost waits for a rerun that separates the step from the
 build.
 
-The [script rerun](runs/2026-11-20-leaf-cursors-scripts-rerun-forge-9df856f3/README.md)
-ran the text, geo and vector scripts again on forge with the same two binaries, in three
-rounds of A,B,B,A, B,A,A,B and A,B,B,A over one store per script, which gives six pairs
-per query. The ratios are of client wall time, which includes the start of a curl process
-per request, and a configuration is slower when every pair is above 1. Of the 88
-configurations, 80 read as noise, 5 as faster and 3 as slower, and every server returned
-the same answers. Two of the slower ones are real costs that item 1162 holds.
+The script rerun timed the text, geo and vector scripts again on Forge with the same two
+binaries, in three rounds of A,B,B,A, B,A,A,B and A,B,B,A over one store per script,
+which gives six pairs per query. The ratios are of client wall time, which includes the
+start of a curl process per request, and a configuration is slower when every pair is
+above 1. Of the 88 configurations, 80 read as noise, 5 as faster and 3 as slower, and
+every server returned the same answers. Two of the slower ones are real costs that item
+1162 holds.
 
 | Script | Query | Mode | Threads | Base | Tip/base | Pairs | Same-binary spread | Item |
 |---|---|---|--:|--:|--:|---|--:|---|
@@ -944,18 +905,17 @@ ratio is unsteady, and the confirmation above measured 1.2% more server time for
 third slower configuration is streamed geo `q9-star` with 12 threads, which read 1.144
 pooled, with pairs from 1.002 to 1.504 and a same-binary spread of 13.9%.
 
-A [q9-star rerun](runs/2026-11-20-leaf-cursors-q9-star-forge-cde29b37/README.md) then
-timed that query alone on forge at 12 threads for three builds, which are the base
-bccc5f7b, main at 5f3f69c2 and the tip of item 829's first part at cde29b37 on that main.
-It ran six rounds in which the builds rotate through the positions, with 25 timed requests
-for each of 12 server processes per build and mode. Its ratios have a 95% bootstrap
-interval over server processes. The tip against main, item 829's own cost, reads 0.966
-streamed, with an interval of 0.944 to 0.991, and 1.006 eager, with an interval of 0.975 to
-1.044, so the item adds no cost to the query. The server without the spatial rewrites
-runs the same plan and reads 0.971 and 0.982.
+A `q9-star` rerun then timed that query alone on Forge at 12 threads for three builds:
+the earlier base, current main and the tip of item 829's first part on that main. It ran
+six rounds in which the builds rotate through the positions, with 25 timed requests for
+each of 12 server processes per build and mode. Its ratios have a 95% bootstrap interval
+over server processes. The tip against main, item 829's own cost, reads 0.966 streamed,
+with an interval of 0.944 to 0.991, and 1.006 eager, with an interval of 0.975 to 1.044,
+so the item adds no cost to the query. The server without the spatial rewrites runs the
+same plan and reads 0.971 and 0.982.
 
-Main against the base reads 1.078 streamed, with an interval of 1.011 to 1.134 that
-excludes 1.0, so main's changes since bccc5f7b slow the streamed query, and item 1235
+Main against the earlier base reads 1.078 streamed, with an interval of 1.011 to 1.134
+that excludes 1.0, so main's changes since the base slow the streamed query, and item 1235
 investigates it. The requests of every build split between a fast mode under 22 ms and
 a slow mode of 26 to 30 ms. Streamed, 70 of the base's 300 requests take the fast mode
 against 22 of main's, and the base's servers differ from each other by up to 40.7%.
@@ -963,8 +923,8 @@ Within the slow mode alone main reads 1.031 of the base, with an interval of 0.9
 1.080, so most of the difference is how often main's servers reach the fast mode. The
 run's CPU samples show no correlation between a server's median and its share of P
 cores, though with one indexed streamed server whose median is under 22 ms they cannot
-rule out placement of single requests, so the cause of the fast mode is open. The tip against the base reads 1.042
-streamed, with pairs from 0.834 to 1.376, and 0.997 eager.
+rule out placement of single requests, so the cause of the fast mode is open. The tip
+against the base reads 1.042 streamed, with pairs from 0.834 to 1.376, and 0.997 eager.
 
 The same confirmation compared the tip's eager and streamed `CountJoin` in both orders.
 The streamed count of `{ ?a foaf:knows ?b . ?b foaf:knows ?a }`, a merge join on two
@@ -980,18 +940,13 @@ stream the filtered one, and the record keeps the plans of both queries in each 
 
 ### Per-query floor cache
 
-The floor cache of item 1069, 3a8b7adb, whose workers share one table, was compared on
-forge with its base, c0948014, with a probe build of the direct comparison of two string
-keys on that base, and with 174de1f8, an earlier build of the item that gave each worker
-a map of its own. The cells were interleaved A/Bs of release builds that forge made with
-the same compilers, at 1.05M triples in five A,B,B,A rounds of ten timed requests per
-query and server. The run record keeps the samples, answers and summary of each of the six cells, in the
-table's order [one](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g1-streaming/summary.md), [two](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g2-vs-direct/summary.md),
-[three](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g3-t12-streaming/summary.md), [four](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g4-t12-eager/summary.md),
-[five](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g5-vs-maps-streaming/summary.md) and [six](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g6-vs-maps-eager/summary.md),
-with their [commands](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/run.sh.txt). Every cell returned the same
-answers from both builds, and steal was zero. The table gives server execution time as a
-ratio of 3a8b7adb to the other build.
+The shared floor cache of item 1069 was compared on Forge with its base, with a probe
+build of the direct comparison of two string keys on that base, and with an earlier build
+of the item that gave each worker a map of its own. The cells were interleaved A/Bs of
+release builds made on Forge with the same compilers, at 1.05M triples in five A,B,B,A
+rounds of ten timed requests per query and server. Every cell returned the same answers
+from both builds, and steal was zero. The table gives server execution time as a ratio of
+the shared-table build to the comparison build.
 
 | Cell | `str-pair-lt` | `str-pair-names` | `str-pair-colleague` |
 |---|--:|--:|--:|
@@ -1009,42 +964,37 @@ took 29.8 ms against the base's 57.7 ms with one thread and 24.5 ms against 31.6
 in all five rounds. `bind-two` and `order-lcase` at 12 threads read 0.992 to 1.037 with
 rounds on both sides of 1 and spreads of 8% to 94%.
 
-The 37-query screens compared 174de1f8 with c0948014 and have not been run on 3a8b7adb,
-and item 678's pair compared
-75a70587 with 7e272f4d. The earlier run record keeps the
-[streaming](runs/2026-11-18-floor-cache-ab-forge-174de1f8/f5-screen-streaming/summary.md) and
-[automatic](runs/2026-11-18-floor-cache-ab-forge-174de1f8/f6-screen-auto/summary.md) screens and the pair's
-[automatic](runs/2026-11-18-floor-cache-ab-forge-174de1f8/f7-layout-auto/summary.md) and
-[streaming](runs/2026-11-18-floor-cache-ab-forge-174de1f8/f8-layout-streaming/summary.md) cells with their
-[commands](runs/2026-11-18-floor-cache-ab-forge-174de1f8/run.sh.txt).
-The screens against the base ran three rounds and read a geometric mean of 0.980 in
-streaming and 0.970 in automatic execution, with no query 10% slower, and automatic
-`str-pair-colleague` read 0.777. Roadmap item 1088 follows the streaming cost of
-`str-pair-colleague`, whose names rarely repeat, and item 1089 follows the 12-thread cost
-of `str-filter-two` and the costs of 0.2% to 2.8% that the screens found in queries the
-floors do not reach, together with item 678's costs on `lang-filter`, `str-filter-two` and
-`distinct-join` of 1.8% to 2.9%. Automatic `str-filter-two` spread by 22% to 23% between
-server processes of one build, which item 1087 follows.
+The 37-query screens compared the per-worker-maps build with its base and have not been
+run on the shared-table build, alongside item 678's paired layout check (revisions and
+summaries in [Run environment](#run-environment)). The screens against the base ran three
+rounds and read a geometric mean of 0.980 in streaming and 0.970 in automatic execution,
+with no query 10% slower, and automatic `str-pair-colleague` read 0.777. Roadmap item
+1088 follows the streaming cost of `str-pair-colleague`, whose names rarely repeat, and
+item 1089 follows the 12-thread cost of `str-filter-two` and the costs of 0.2% to 2.8%
+that the screens found in queries the floors do not reach, together with item 678's costs
+on `lang-filter`, `str-filter-two` and `distinct-join` of 1.8% to 2.9%. Automatic
+`str-filter-two` spread by 22% to 23% between server processes of one build, which item
+1087 follows.
 
 Item 1140 shipped sample-based initial sizing and direct entry migration on growth for
-the shared floor table, leaving the Forge table above as historical evidence for
-`174de1f8..3a8b7adb`. On `atlas` at 1.05M triples in twelve alternating ABBA and BAAB
-rounds of 16 measured requests per query and server process, with four processes per round
-across 12 rounds, `329f82f9` against its own base `a643de75` returned byte-identical
-sorted TSV answers across every cell and control, and `f0240009` only extracted an inline
+the shared floor table, leaving the Forge table above as historical evidence for the
+earlier builds. On `atlas` at 1.05M triples in twelve alternating ABBA and BAAB rounds of
+16 measured requests per query and server process, with four processes per round across
+12 rounds, the item 1140 build against its own base returned byte-identical sorted TSV
+answers across every cell and control, and the follow-up commit only extracted an inline
 stratum-bounds helper and tightened a unit test. Both one-thread A/B cells stayed within
 the 3% spread limit at 1.79% in streaming execution and 1.77% in eager execution, whereas
 the separate six-round, 12-request-per-process `streaming-1t` A/A control failed at 4.55%
-and `eager-1t` A/A passed at 1.45%. Against `a643de75`, `str-pair-names` improved by 3.0%
+and `eager-1t` A/A passed at 1.45%. Against its base, `str-pair-names` improved by 3.0%
 in streaming execution at 0.970×, 27.40 against 28.23 ms with a 95% interval of 0.966 to
 0.974 and 0.975× instructions, and by 10.0% in eager execution at 0.900×, 24.95 against
 27.68 ms with a pooled ratio of 0.901×, a 95% interval of 0.896 to 0.903 and 0.918×
 instructions, faster in all twelve rounds in both modes. Eager `str-pair-lt` stayed flat
 at 1.000× and streaming `str-filter-two` crossed 1.0 at 1.002×. That Atlas comparison
-qualifies only `a643de75..329f82f9` on `atlas` and does not establish recovery of the
-separate Forge gap against `174de1f8`. Both 12-thread cells failed the 3% spread
-diagnostic without a repeat run, with A/B spreads of 7.19% in streaming and 40.50% in
-eager execution against 9.37% and 25.30% in their A/A controls, leaving their ratios,
+qualifies only the item 1140 range on `atlas` and does not establish recovery of the
+separate Forge gap against the per-worker-maps build. Both 12-thread cells failed the 3%
+spread diagnostic without a repeat run, with A/B spreads of 7.19% in streaming and 40.50%
+in eager execution against 9.37% and 25.30% in their A/A controls, leaving their ratios,
 such as eager `str-pair-names` at 0.954×, as observations from cells that failed the
 diagnostic. Six small one-thread observations whose added time under
 `pooled base median × (order-balanced ratio − 1)` and on paired round medians exceeded
@@ -1055,23 +1005,17 @@ overlapping 95% intervals, awaits confirmation, and the
 
 ### Forge record at batch 30 against cc94ac7f
 
-The matrix ran on forge alone for cc94ac7f, the main branch before item 825 and the fixed
-baseline that the [X14 acceptance gates](../../specs/X14-unified-executor/SPEC.md#acceptance-gates)
-compare every later main branch with, and then for 8baa5686, the main branch at batch 30.
-Both runs used the scripts of 8baa5686, the same data and release builds with the same
-compilers and build configuration, GCC 15.3.0, clang 23.1.0git and rustc 1.99.1, made on
-the laptop and copied to forge. The run records of
-[cc94ac7f](runs/2026-11-18-executor-matrix-forge-cc94ac7f/summary.md) and
-[8baa5686](runs/2026-11-18-executor-matrix-forge-8baa5686/summary.md) hold the records,
-summaries and commands. Both modes returned the same answers in every cell of both runs,
-and no answer fingerprint changed.
+The matrix ran on Forge alone for the fixed pre-item-825 baseline that the
+[X14 acceptance gates](../../specs/X14-unified-executor/SPEC.md#acceptance-gates) compare
+every later main branch with, and then for the main branch at batch 30. Both runs used
+the same scripts, data and matched release builds made on the laptop and copied to Forge.
+Both modes returned the same answers in every cell of both runs, and no answer
+fingerprint changed.
 
-Against cc94ac7f, `bench-gate.py compare` flagged 67 of 248 execution times
-([execution times](runs/2026-11-18-executor-matrix-forge-8baa5686/compare-cc94ac7f-exec.md),
-[wall times](runs/2026-11-18-executor-matrix-forge-8baa5686/compare-cc94ac7f-wall.md)).
-Forty-three of them are queries under 0.3 ms, which the matrix's ten timed requests per
-server cannot resolve. The flags above 0.3 ms are the drift of batches 17 to 30 from the
-baseline.
+Against the fixed baseline, `bench-gate.py compare` flagged 67 of 248 execution times
+(comparisons and run records in [Run environment](#run-environment)). Forty-three of them
+are queries under 0.3 ms, which the matrix's ten timed requests per server cannot
+resolve. The flags above 0.3 ms are the drift of batches 17 to 30 from the baseline.
 
 | query | mode | cells | ratio to cc94ac7f | cc94ac7f ms | 8baa5686 ms |
 |---|---|---|--:|--:|--:|
@@ -1085,45 +1029,42 @@ baseline.
 
 Every server process of a cell agrees on `minus`, and with one thread on `regex-iri`,
 `lang-filter` and streamed `optional-chain`. With 12 threads the process medians of the two
-builds overlap for `lang-filter` and streamed `optional-chain`. Eager `minus` took 0.31 ms in each process
-of cc94ac7f at 1.05M triples with one thread and 0.41 ms in each process of 8baa5686, and
-the pinned checks place this cost between 321508fe and
-06ca04ef, the range of item 825. The same cells are faster at 10.5M triples
-with 12 threads, where `order-by-full` takes 0.56 to 0.58 of its time in both modes and
-eager `optional-chain` 0.56, and four of the eight cells and modes of `export-500k` are 7% to 15% faster in execution.
-Eager `optional-chain` at that size varied from 38.6 to 47.6 ms between the processes of
-cc94ac7f. The e52937ca record took 28.5 ms there, but its compilers differ, so that ratio is
-not a measurement of the code. In wall time, streamed `export-500k` is 5% to 6% slower in all four cells and
-`lang-filter` and `regex-iri` 10% to 12% slower at 10.5M triples with one thread.
+builds overlap for `lang-filter` and streamed `optional-chain`. Eager `minus` took 0.31 ms
+in each process of the fixed baseline at 1.05M triples with one thread and 0.41 ms in each
+process at batch 30, and the pinned checks place this cost in the range of item 825. The
+same cells are faster at 10.5M triples with 12 threads, where `order-by-full` takes 0.56
+to 0.58 of its time in both modes and eager `optional-chain` 0.56, and four of the eight
+cells and modes of `export-500k` are 7% to 15% faster in execution. Eager `optional-chain`
+at that size varied from 38.6 to 47.6 ms between processes of the baseline. The earlier
+stages 1 and 3 record took 28.5 ms there, but its compilers differ, so that ratio is not a
+measurement of the code. In wall time, streamed `export-500k` is 5% to 6% slower in all
+four cells and `lang-filter` and `regex-iri` 10% to 12% slower at 10.5M triples with one
+thread.
 
 ### Forge record at batch 33 against cc94ac7f
 
-The matrix ran on forge alone for bccc5f7b, the main branch after batches 32 and 33, and
-then for eda22fce, the main branch before batch 32. Both runs used the scripts and data of
-the batch-30 runs and release builds made on the laptop whose build configuration and
-compiler notes equal those of the cc94ac7f build. The engine of eda22fce differs from that
-of 8baa5686 only in the OWL classifier, which no synthetic query runs, so the ratios of
-eda22fce to 8baa5686 show how far two forge runs of the same query code differ on
-different days. The run records of
-[bccc5f7b](runs/2026-11-19-executor-matrix-forge-bccc5f7b/summary.md) and
-[eda22fce](runs/2026-11-19-executor-matrix-forge-eda22fce/summary.md) hold the records,
-summaries, commands and compare outputs. Both modes returned the same answers in every
-cell of both runs, and every answer fingerprint equals that of cc94ac7f. These are
-separate runs, not interleaved pairs, so their ratios locate candidates and do not measure
-costs.
+The matrix ran on Forge alone for the main branch after batches 32 and 33, and then for
+the main branch before batch 32. Both runs used the scripts and data of the batch-30 runs
+and matched release builds made on the laptop. The engine before batch 32 differs from
+batch 30 only in the OWL classifier, which no synthetic query runs, so their ratios show
+how far two Forge runs of the same query code differ on different days. Both modes
+returned the same answers in every cell of both runs, and every answer fingerprint equals
+that of the fixed baseline. These are separate runs, not interleaved pairs, so their
+ratios locate candidates and do not measure costs.
 
 Between the two runs of the same query code, every one-thread execution time above 0.3 ms
 read 0.98 to 1.02, apart from eager `export-500k`, whose 2 ms of execution inside a 230 ms
 request read 0.94 and 1.10. With 12 threads, eight of the 85 cell times above 0.3 ms read
 1.05 or more, up to 1.17 for streamed `order-by-full` at 10.5M triples. The streamed wall
-times of `export-500k`, `optional-chain` and `order-by-full` in the eda22fce run were 2% to
-6% lower than in the 8baa5686 run in every cell.
+times of `export-500k`, `optional-chain` and `order-by-full` in the pre-batch-32 run were
+2% to 6% lower than in the batch-30 run in every cell.
 
-Against eda22fce, bccc5f7b ran several eager grouping queries faster with one thread.
-Eager `expr-bind-group` read 0.84 and 0.85, eager `optional-count` 0.86, `group-avg` 0.89
-and 0.93, `expr-agg-arg` 0.89 and 0.90 and eager `minus` 0.89. The table lists every time
-above 0.3 ms that bccc5f7b ran at least 2% slower than both runs of the earlier code, with
-each of its four server processes slower than every process of those two runs.
+Against the pre-batch-32 run, batch 33 ran several eager grouping queries faster with one
+thread. Eager `expr-bind-group` read 0.84 and 0.85, eager `optional-count` 0.86,
+`group-avg` 0.89 and 0.93, `expr-agg-arg` 0.89 and 0.90 and eager `minus` 0.89. The table
+lists every time above 0.3 ms that batch 33 ran at least 2% slower than both runs of the
+earlier code, with each of its four server processes slower than every process of those
+two runs.
 
 | query | mode | cell | 8baa5686 | eda22fce | bccc5f7b | ratio to eda22fce |
 |---|---|---|--:|--:|--:|--:|
@@ -1138,20 +1079,19 @@ each of its four server processes slower than every process of those two runs.
 | `expr-order-key` | streaming | 10.5M, 12 threads | 10.96 ms | 11.04 ms | 11.27 ms | 1.021 |
 
 In wall time the same test selects streamed `order-by-full` at 10.5M triples with 12
-threads, 1.151 of eda22fce, eager `order-by-full` there, 1.063, streamed `group-avg` there,
-1.035, and streamed `optional-chain` there, 1.072. Streamed `export-500k` read 1.049 to
-1.085 of eda22fce in wall time in all four cells and 1.017 to 1.021 of 8baa5686, and in
-three of the four cells every server process of bccc5f7b was slower than every process of
-both runs. Row 1063 puts the cost
-of item 1039, which batch 32 merged, at about 3% of streamed `export-500k` execution time
-with wall time unchanged, and row 1067 holds small streamed grouping costs. An interleaved
-forge A/B of eda22fce and bccc5f7b decides which of these differences are costs of the
+threads, 1.151 of the pre-batch-32 build, eager `order-by-full` there, 1.063, streamed
+`group-avg` there, 1.035, and streamed `optional-chain` there, 1.072. Streamed
+`export-500k` read 1.049 to 1.085 of pre-batch-32 in wall time in all four cells and
+1.017 to 1.021 of batch 30, and in three of the four cells every server process of batch
+33 was slower than every process of both runs. Row 1063 puts the cost of item 1039, which
+batch 32 merged, at about 3% of streamed `export-500k` execution time with wall time
+unchanged, and row 1067 holds small streamed grouping costs. An interleaved Forge A/B of
+the pre-batch-32 and batch-33 builds decides which of these differences are costs of the
 code.
 
-Against cc94ac7f, `bench-gate.py compare` flagged 75 of 248 execution times
-([execution times](runs/2026-11-19-executor-matrix-forge-bccc5f7b/compare-cc94ac7f-exec.md),
-[wall times](runs/2026-11-19-executor-matrix-forge-bccc5f7b/compare-cc94ac7f-wall.md)), 51
-of them under 0.3 ms. The table lists all 24 flags above 0.3 ms.
+Against the fixed baseline, `bench-gate.py compare` flagged 75 of 248 execution times, 51
+of them under 0.3 ms (comparison files in [Run environment](#run-environment)). The table
+lists all 24 flags above 0.3 ms.
 
 | query | mode | cells | ratio to cc94ac7f | cc94ac7f ms | bccc5f7b ms |
 |---|---|---|--:|--:|--:|
@@ -1167,38 +1107,36 @@ of them under 0.3 ms. The table lists all 24 flags above 0.3 ms.
 | `order-by-full` | eager | 1.05M, 12 threads | 1.06 | 8.92 | 9.42 |
 | `export-500k` | eager | 10.5M, one thread | 1.08 | 2.21 | 2.39 |
 
-Eager `minus` read 1.30 to 1.42 of cc94ac7f in the batch-30 record and 1.16 to 1.28 here.
-With one thread, every server process of a cell agrees on `lang-filter`, `regex-iri` and
-streamed `optional-chain`, and their ratios to cc94ac7f are within 0.04 of those in the
-[batch-30 record](#forge-record-at-batch-30-against-cc94ac7f). At batch 33, item 1072
-recorded `lang-filter` at about 2.5% slower after item 678. Costs on `regex-iri` and
+Eager `minus` read 1.30 to 1.42 of the baseline in the batch-30 record and 1.16 to 1.28
+here. With one thread, every server process of a cell agrees on `lang-filter`, `regex-iri`
+and streamed `optional-chain`, and their ratios to the baseline are within 0.04 of those
+in the [batch-30 record](#forge-record-at-batch-30-against-cc94ac7f). At batch 33, item
+1072 recorded `lang-filter` at about 2.5% slower after item 678. Costs on `regex-iri` and
 streamed `optional-chain` and `optional-count` had no rows. The drift of the four queries
-from cc94ac7f exceeded the costs that [row 1074](../../ROADMAP.md) counted and prompted
-the [pinned interleaved run](#pinned-checks-and-drift-at-batch-37). In
-wall time, streamed `export-500k` is 7% to 9% slower than cc94ac7f in all four cells, and
+from the baseline exceeded the costs that [row 1074](../../ROADMAP.md) counted and
+prompted the [pinned interleaved run](#pinned-checks-and-drift-at-batch-37). In wall time,
+streamed `export-500k` is 7% to 9% slower than the baseline in all four cells, and
 `lang-filter` and `regex-iri` 9% slower at 10.5M triples with one thread.
 
 ### Pinned checks and drift at batch 37
 
 Forge ran eleven interleaved pairs alone under its benchmark and build locks, in rounds of
-A,B,B,A, with release builds of the matrix recipe that the laptop made with the compilers
-and build configuration of the cc94ac7f build. The
-[run record](runs/2026-11-19-post-push-pinned-forge-stage3/README.md) holds the
-scripts, samples, answer checksums, binary hashes and verdicts. For every pair, the sorted
-TSV answers of both builds have the same checksums, and the timed responses were not
-compared. A query whose arm medians are both under 0.3 ms is judged by the D4 rule of the
-pinned checks above. Otherwise a ratio of 1.05 or more fails, and a lower ratio that is
-slower in every round is a confirmed cost that needs a roadmap row. The record's
-`verdict.txt` applies this rule to the output of `analyze.py`, whose own verdict field
-tests only the ratio above 0.3 ms.
+A,B,B,A, with matched release builds of the matrix recipe made on the laptop. For every
+pair, the sorted TSV answers of both builds have the same checksums, and the timed
+responses were not compared. A query whose arm medians are both under 0.3 ms is judged by
+the D4 rule of the pinned checks above. Otherwise a ratio of 1.05 or more fails, and a
+lower ratio that is slower in every round is a confirmed cost that needs a roadmap row.
+The record's `verdict.txt` applies this rule to the output of `analyze.py`, whose own
+verdict field tests only the ratio above 0.3 ms (see [Run environment](#run-environment)
+for revisions and run files).
 
-The screen flags of batches 33 and 35 pass. Against eda22fce, the main before batch 32,
-bccc5f7b runs `types-grouped` at 0.984 eager and 0.969 streamed. Under automatic execution
-it reads 1.030 with an interval that reaches 1.037, and it passes because the added time
-is 0.22 µs. Against ffb18866, the main before batch 35, `subquery-agg` reads 0.997 under
+The screen flags of batches 33 and 35 pass. Against the main build before batch 32, batch
+33 runs `types-grouped` at 0.984 eager and 0.969 streamed. Under automatic execution it
+reads 1.030 with an interval that reaches 1.037, and it passes because the added time is
+0.22 µs. Against the main build before batch 35, `subquery-agg` reads 0.997 under
 automatic execution and 1.001 streamed, with intervals that reach 1.0.
 
-The pairs of eda22fce and bccc5f7b rerun the candidates above 0.3 ms that the
+The pairs of pre-batch-32 and batch-33 builds rerun the candidates above 0.3 ms that the
 [batch-33 record](#forge-record-at-batch-33-against-cc94ac7f) listed, apart from streamed
 `group-avg` and `export-500k` at 10.5M triples with one thread, which have no pair. Every
 ratio is below 1.05, and two are confirmed costs.
@@ -1220,7 +1158,7 @@ starting points for investigating `group-avg`. Streamed
 which the rule above counts as noise. Eager `order-by-full` at 10.5M triples, which the
 separate matrix runs read at 1.20, reads 1.001 here with an interval from 0.994 to 1.007.
 
-The pair of cc94ac7f and 71c277b0, the main at batch 37, measures the drift of streamed
+The pair of the fixed baseline and main at batch 37 measures the drift of streamed
 queries since the fixed baseline with one thread at 1.05M triples.
 
 | query | cc94ac7f ms | 71c277b0 ms | ratio | 95% interval | rounds slower | row |
@@ -1231,74 +1169,71 @@ queries since the fixed baseline with one thread at 1.05M triples.
 | `lang-filter` | 1.632 | 1.679 | 1.029 | 1.027 to 1.031 | 12 of 12 | 1204 |
 | `export-500k` | 0.417 | 0.398 | 0.956 | 0.952 to 0.959 | 0 of 12 | none |
 
-Each ratio is the whole drift since cc94ac7f. The
+Each ratio is the whole drift since the fixed baseline. The
 [separate timing of item 678](../../specs/X14-unified-executor/SPEC.md#charged-query-state-and-chunked-live-reservations)
 compares `lang-filter` against that item's own base. Roadmap item 1089 tracks that cost.
 The share of the 1.029 endpoint ratio attributable to item 678 remains unresolved. The
-separate matrix runs of 8baa5686 and bccc5f7b read
-`lang-filter` and `regex-iri` at 1.08 to 1.12 of the cc94ac7f run in the same cells, against
-1.03 here. Their instruction counts are nearly flat from 8baa5686 to 71c277b0, so the gap
-between the two methods is not explained. The 10.5M and 12-thread cells of these four
-queries have no interleaved pair. In wall time this pair reads 0.650 for `optional-chain`
-and 0.543 for `export-500k`, over every change from cc94ac7f to 71c277b0. The atlas
-comparison of 8baa5686 and a016b7bd in the
+separate matrix runs at batches 30 and 33 read `lang-filter` and `regex-iri` at 1.08 to
+1.12 of the fixed baseline in the same cells, against 1.03 here. Their instruction counts
+are nearly flat from batch 30 to batch 37, so the gap between the two methods is not
+explained. The 10.5M and 12-thread cells of these four queries have no interleaved pair.
+In wall time this pair reads 0.650 for `optional-chain` and 0.543 for `export-500k`, over
+every change from the fixed baseline to batch 37. The Atlas comparison of the buffered
+cursor writer in the
 [streamed response section](../../specs/X14-unified-executor/SPEC.md#the-streamed-response-cost)
-measures item 240's buffered cursor writer on its own and does not divide this difference.
-Server execution time covers the cursor's batches and leaves out the writer and its term
-cache.
+measures item 240 on its own and does not divide this difference. Server execution time
+covers the cursor's batches and leaves out the writer and its term cache.
 
-The [attribution files](runs/2026-11-19-post-push-pinned-forge-stage3/attribution/README.md)
-count instructions per request on the laptop, streamed with one Rayon thread at 1.05M
-triples. They compare consecutive matrix builds from cc94ac7f to 71c277b0 and, between
-cc94ac7f and 8baa5686, cached screen builds of another toolchain. Counts locate a change in
-the code, and only the forge pair sizes a cost.
+Attribution counts on the laptop measure instructions per request, streamed with one
+Rayon thread at 1.05M triples, comparing consecutive matrix builds from the fixed baseline
+to batch 37 and cached screen builds across the earlier window. Counts locate a change in
+the code, and only the Forge pair sizes a cost.
 
-- On `optional-count`, the screen builds 321508fe and 06ca04ef differ by 4.4%, and no
-  other adjacent step in the screen ladder adds more than 0.3%. The range holds item 825 and the Horn classifier
+- On `optional-count`, the item 825 merge step adds 4.4%, and no other adjacent step in
+  the screen ladder adds more than 0.3%. The range holds item 825 and the Horn classifier
   with individuals, which no synthetic query runs.
 - On `optional-chain`, the same range adds 0.5% while `export-500k` stays flat. The matrix
-  step from ffb18866 to 1cbc23cd adds another 0.55% to `optional-chain` and 0.47% to
-  `export-500k`, and from cc94ac7f to 8baa5686 the whole request runs 0.16% fewer
-  instructions. Most of this request is the writer, so these totals do not show where the
-  query's own instructions changed.
-- On `lang-filter` and `regex-iri`, adbe757c to 65c570db, which is batch 21, adds 1.8% and
-  1.6%, and no other adjacent step in the screen ladder adds more than 0.06%. Item 948 changed the checked vocabulary
+  step across batch 35 adds another 0.55% to `optional-chain` and 0.47% to `export-500k`,
+  and from the fixed baseline to batch 30 the whole request runs 0.16% fewer instructions.
+  Most of this request is the writer, so these totals do not show where the query's own
+  instructions changed.
+- On `lang-filter` and `regex-iri`, batch 21 adds 1.8% and 1.6%, and no other adjacent
+  step in the screen ladder adds more than 0.06%. Item 948 changed the checked vocabulary
   decode in that batch and is a candidate that its own comparison would confirm.
 
-[Flat profiles](runs/2026-11-19-post-push-pinned-forge-stage3/attribution/perf/) of
-cc94ac7f and 71c277b0 on the laptop's performance cores, sampled on user-space instructions,
-name the code without isolating the execution window. In cc94ac7f the cursor joined
-`optional-chain` through its own hash index in `cursor::binary`. In 71c277b0 it joins
-through the `join::hash` kernels that item 825 added, which build a partitioned index. The
-join symbols, counting the merge bounds and zipper on both sides, take an estimated 8.9
-million instructions per request against 6.9 million. The count of `optional-count` moved
-from the cursor's grouping count over `zipper::lower_bounds` to `join::merge::count` and
-`join::merge::bounds`, and those symbols with the zipper take an estimated 4.1 million
-instructions per request against 3.8 million. The merge keeps both kernel families, so
-both costs are on the kept path. The filter profiles do not locate the added instructions,
-so row 1204 is on the kept path by default. The laptop carried other work, so the cycle
-profiles are not measurements.
+Flat profiles of the fixed baseline and batch 37 on the laptop's performance cores,
+sampled on user-space instructions, name the code without isolating the execution window
+(attribution records and profiles in [Run environment](#run-environment)). In the fixed
+baseline the cursor joined `optional-chain` through its own hash index in
+`cursor::binary`. At batch 37 it joins through the `join::hash` kernels that item 825
+added, which build a partitioned index. The join symbols, counting the merge bounds and
+zipper on both sides, take an estimated 8.9 million instructions per request against 6.9
+million. The count of `optional-count` moved from the cursor's grouping count over
+`zipper::lower_bounds` to `join::merge::count` and `join::merge::bounds`, and those
+symbols with the zipper take an estimated 4.1 million instructions per request against 3.8
+million. The merge keeps both kernel families, so both costs are on the kept path. The
+filter profiles do not locate the added instructions, so row 1204 is on the kept path by
+default. The laptop carried other work, so the cycle profiles are not measurements.
 
 ### Execution mode of quick texts in fresh servers
 
-The Namespace screen of cf033f12, the batch that merged items 679 and 454, against 125edd41
-flagged `expr-bind-group` at 1.465 in server execution time with identical answers. Its
-plan did not change. Each server process answered it either as a cursor in about 0.41 ms
-of execution or eagerly in about 0.65 ms for its whole life, and more processes of the
+The Namespace screen of the batch that merged items 679 and 454 against the preceding
+main flagged `expr-bind-group` at 1.465 in server execution time with identical answers.
+Its plan did not change. Each server process answered it either as a cursor in about 0.41
+ms of execution or eagerly in about 0.65 ms for its whole life, and more processes of the
 batch answered it eagerly. The server's history of quick texts ran a text's first run as
-an automatic cursor and its second eagerly, and kept whichever of those two single runs was
-faster. The first cursor run is cold, and with item 454 it took about 0.2 ms longer, so it
-lost to the eager run in most fresh servers. The history now gives the slower mode a second
-run before a quick text settles, as the
+an automatic cursor and its second eagerly, and kept whichever of those two single runs
+was faster. The first cursor run is cold, and with item 454 it took about 0.2 ms longer,
+so it lost to the eager run in most fresh servers. The history now gives the slower mode a
+second run before a quick text settles, as the
 [X06 outcome](../../specs/X06-benchmark-coverage.md#query-threads-on-hybrid-cores)
-describes. The [run record](runs/2026-11-03-mode-history-atlas-6b8f86e6/) holds the
-samples, the answers, the scripts and the screen.
+describes.
 
 All runs used one Rayon thread with the server on CPU 2, the client on CPU 4 and spinners
-on both, at 1.05M triples. The atlas runs went through `scripts/nsc-bench-remote.sh` on
-atlas, while an unpinned single-threaded job ran there. The wally builds
-used `scripts/nsc-build.sh`, and the server of cf033f12 is that of bf740bed, the merge of
-item 454, since cf033f12 changed only a Kotlin test.
+on both, at 1.05M triples. The Atlas runs went through `scripts/nsc-bench-remote.sh` while
+an unpinned single-threaded job ran there. The Wally builds used `scripts/nsc-build.sh`,
+and the batch server binary matches the merge of item 454 since the batch tip changed only
+a Kotlin test (binary hashes and run files in [Run environment](#run-environment)).
 
 | build | commit | built on | sha256 |
 |---|---|---|---|
@@ -1309,10 +1244,9 @@ item 454, since cf033f12 changed only a Kotlin test.
 | the batch | cf033f12 | wally | 91eff3a9d9f4c862f588ee6a1353aae55206b1765ca90257249ad97f4a7fbcb7 |
 | the fix | 6b8f86e6 | wally | dde7a5a390d025dae553cee72258dd50052ccda14ea8d6e316150dda00c07768 |
 
-Five fresh servers of each wally build each answered six requests of `expr-bind-group`
-without a warm-up, in
-[first-runs.txt](runs/2026-11-03-mode-history-atlas-6b8f86e6/first-runs.txt). A sequence
-lists each request's mode, `C` for a cursor and `E` for eager.
+Five fresh servers of each Wally build each answered six requests of `expr-bind-group`
+without a warm-up. A sequence lists each request's mode, `C` for a cursor and `E` for
+eager.
 
 | build | first cursor run, median total ms | mode sequences |
 |---|--:|---|
@@ -1323,19 +1257,16 @@ lists each request's mode, `C` for a cursor and `E` for eager.
 
 With `SPARKLES_DISABLE_OPTIMIZATIONS` set to the 454 switches `set_remainders`,
 `node_sets`, `key_backoff` and `characteristic_sets`, the first cursor run took a median
-of 1.18 ms on cf033f12 and 0.98 ms on 40ca3535 over eight fresh servers each, in
-[switches-off.txt](runs/2026-11-03-mode-history-atlas-6b8f86e6/switches-off.txt). With
-each build serving a copy of the other's store, 125edd41 over the store of cf033f12, which
-holds the `correlations` member, took 0.98 ms and cf033f12 over the store of 125edd41,
-which lacks it, took 1.02 ms, against 0.98 and 1.18 ms over their own stores, in
-[cross-stores.txt](runs/2026-11-03-mode-history-atlas-6b8f86e6/cross-stores.txt). The
-stores' index files are identical, and only `stats.json`, `meta.json` and `commit.json`
-differ. The cost therefore needs both the code of item 454 and its statistics in the
-store. With perf attached to a ready server, which changes the timing itself, the first
-request ran 11.75 million user-space instructions on 125edd41 and 11.72 to 11.79 million on
-cf033f12 in three servers each, with no more user-space cycles, as the files under
-[perf](runs/2026-11-03-mode-history-atlas-6b8f86e6/perf/rec1.sh.txt) show. Item 708 looks
-for that cold cost.
+of 1.18 ms on the batch build and 0.98 ms on the item 679 merge build over eight fresh
+servers each. With each build serving a copy of the other's store, main over the batch
+store (which holds the `correlations` member) took 0.98 ms and the batch over main's store
+(which lacks it) took 1.02 ms, against 0.98 and 1.18 ms over their own stores. The stores'
+index files are identical, and only `stats.json`, `meta.json` and `commit.json` differ.
+The cost therefore needs both the code of item 454 and its statistics in the store. With
+perf attached to a ready server, which changes the timing itself, the first request ran
+11.75 million user-space instructions on main and 11.72 to 11.79 million on the batch
+build in three servers each, with no more user-space cycles. Item 708 looks for that cold
+cost.
 
 The interleaved A/Bs ran 8 rounds of A,B,B,A with 3 warm-ups and 40 timed requests per
 query and server process, once with the candidate second and once with it first, and give
@@ -1355,20 +1286,20 @@ the same answer fingerprints.
 | 125edd41, wally | 6b8f86e6, wally | `group-avg` | 3.466 | 1.002 | 0.922 to 1.004 | | |
 
 The share of eager processes of one commit depends on the build and the host, as the two
-builds of 125edd41 show, because its cold cursor run and its first eager run took nearly the
-same time. On Namespace, the wally builds of 125edd41 and 6b8f86e6 ran in 4 rounds of 20
-timed requests over all 30 queries. The fix ran `expr-bind-group` at 0.852 of 125edd41 and
-the 30 queries at a geometric mean of 0.956. The first pass flagged `not-exists` at 1.119
-and `star-lookup` at 1.232, and the rerun in 8 rounds of 40 read them at 1.010 and 0.985.
+builds of main show, because its cold cursor run and its first eager run took nearly the
+same time. On Namespace, the Wally builds of main and the fix ran in 4 rounds of 20 timed
+requests over all 30 queries. The fix ran `expr-bind-group` at 0.852 of main and the 30
+queries at a geometric mean of 0.956. The first pass flagged `not-exists` at 1.119 and
+`star-lookup` at 1.232, and the rerun in 8 rounds of 40 read them at 1.010 and 0.985.
 
 ### Matrix flags at batches 49 and 50
 
-The forge matrices of b47b582b and 0779d666 ran `order-by-full` and `optional-chain` far
-slower than the matrix of 6dbf2a08 in the 10.5M cell with 12 threads, as the table shows.
-The range from 6dbf2a08 to b47b582b holds item 1136's admission before construction, and
-the range to 0779d666 adds batch 50. The matrix of 0779d666 also flagged eager
-`export-500k` at 1.94 in that cell. The same matrices flagged these queries above 0.3 ms in
-the other cells, as ratios to the 6dbf2a08 matrix.
+The Forge matrices of batches 49 and 50 ran `order-by-full` and `optional-chain` far
+slower than the batch-48 baseline matrix in the 10.5M cell with 12 threads, as the table
+shows. The range to batch 49 holds item 1136's admission before construction, and the
+range to batch 50 adds batch 50. The batch-50 matrix also flagged eager `export-500k` at
+1.94 in that cell. The same matrices flagged these queries above 0.3 ms in the other
+cells, as ratios to the batch-48 matrix.
 
 | query | mode | cell | b47b582b | 0779d666 |
 |---|---|---|--:|--:|
@@ -1388,11 +1319,11 @@ the other cells, as ratios to the 6dbf2a08 matrix.
 
 An empty cell is a ratio that the matrix comparison did not flag.
 
-A [same-day run](runs/2026-11-21-matrix-flags-forge-full3/README.md) of the three matrix
-binaries reran the 10.5M cell with 12 threads through the unmodified matrix harness, in six
-invocations in the order 6dbf2a08, b47b582b, 0779d666, 0779d666, b47b582b, 6dbf2a08. Each
-build had four eager and four streaming server epochs of all 31 queries on a shared store,
-and every invocation returned the same answers.
+A same-day run of the three matrix binaries reran the 10.5M cell with 12 threads through
+the unmodified matrix harness in six mirrored invocations (revisions and record in
+[Run environment](#run-environment)). Each build had four eager and four streaming server
+epochs of all 31 queries on a shared store, and every invocation returned the same
+answers.
 
 | query | mode | 6dbf2a08 matrix ms | b47b582b matrix ms | 0779d666 matrix ms | same-day 6dbf2a08 ms | same-day b47b582b ms | same-day 0779d666 ms |
 |---|---|--:|--:|--:|--:|--:|--:|
@@ -1403,28 +1334,28 @@ and every invocation returned the same answers.
 | `export-500k` | eager | 2.41 | 2.40 | 4.68 | 2.32 | 2.38 | 2.38 |
 
 In the same-day run the three builds agree on these queries within the spread of their
-epochs. Every build runs below the times of the 6dbf2a08 matrix on four of the five query
+epochs. Every build runs below the times of the batch-48 matrix on four of the five query
 and mode pairs. On streamed `optional-chain` the builds take 26.51 to 26.65 ms, 1.005 to
-1.010 times the 26.38 ms of that matrix. The flags of this cell therefore did not reproduce
-in this run. One run cannot rule out an effect of either range that appears only under the
-conditions of the matrices, and the cause of the flags is not known.
+1.010 times the 26.38 ms of that matrix. The flags of this cell therefore did not
+reproduce in this run. One run cannot rule out an effect of either range that appears only
+under the conditions of the matrices, and the cause of the flags is not known.
 
 The same-day run held the same locks and used the same data as the matrices, with the disk
 96% to 97% full, and its throttle counters did not change. In the two slow matrices
-`knows-reach` took 1.013 to 1.031 times as long as in the 6dbf2a08 matrix, far less than
+`knows-reach` took 1.013 to 1.031 times as long as in the batch-48 matrix, far less than
 the flagged queries. The other three cells have no same-day run, and roadmap item 1267
-holds their flags. If the next forge matrix still flags these cells against 6dbf2a08, the
-next step is a same-day rerun of the 6dbf2a08 binary's matrix with host sampling and a
+holds their flags. If the next Forge matrix still flags these cells against batch 48, the
+next step is a same-day rerun of the batch-48 binary's matrix with host sampling and a
 same-day check of the three binaries in the flagged cells.
 
-Paired epoch by epoch with its neighbour in the run order, b47b582b is slower than 6dbf2a08
-in all four paired epochs of a mode on nine query and mode pairs above 0.3 ms, and faster in
-all four on five, so most of these single directions are within what four pairs give by
-chance. `class-predicate-list` and `class-predicates` are slower in both modes, by 2.5% to
-3.4%. The 0779d666 arm reads 1.022 to 1.035 on them, and both matrices read 1.006 to
-1.022, so roadmap item 1255 records them as costs of item 1136. In this run b47b582b takes
-10.53 and 10.90 ms on `class-predicate-list` and 10.41 and 10.81 ms on `class-predicates`,
-eager and streamed, as medians of its four epochs in each mode.
+Paired epoch by epoch with its neighbour in the run order, batch 49 is slower than batch
+48 in all four paired epochs of a mode on nine query and mode pairs above 0.3 ms, and
+faster in all four on five, so most of these single directions are within what four pairs
+give by chance. `class-predicate-list` and `class-predicates` are slower in both modes, by
+2.5% to 3.4%. The batch-50 arm reads 1.022 to 1.035 on them, and both matrices read 1.006
+to 1.022, so roadmap item 1255 records them as costs of item 1136. In this run batch 49
+takes 10.53 and 10.90 ms on `class-predicate-list` and 10.41 and 10.81 ms on
+`class-predicates`, eager and streamed, as medians of its four epochs in each mode.
 
 | query | mode | 6dbf2a08 ms | median ratio | lowest ratio |
 |---|---|--:|--:|--:|
@@ -1444,12 +1375,12 @@ under 0.3 ms are not judged from these epochs.
 Roadmap item 534 moves a pool-routed cursor's open and serialization into one blocking
 task and lets an eligible `execution=auto` cursor drain in place, as the
 [X14 outcome](../../specs/X14-unified-executor/SPEC.md#the-streamed-response-cost)
-describes. Its hand-off was timed on atlas at 1.05M triples in native JSON, with
-dcdf4726 against 5369883f, the batch just before the hand-off merged. Each build ran in
+describes. Its hand-off was timed on Atlas at 1.05M triples in native JSON, comparing the
+post-handoff tip against the batch just before the hand-off merged. Each build ran in
 streaming, default and eager execution. The range holds 852 commits, and item 534 also
 changes the result encoders and the write path that eager answers share, so the eager
-arms show what changed for eager requests without assigning a cause. The [run record](runs/2026-11-28-streamed-response-atlas-dcdf4726/README.md)
-gives the builds, the method, the answers and every sample.
+arms show what changed for eager requests without assigning a cause (revisions and run
+record in [Run environment](#run-environment)).
 
 Every cell failed the same-binary spread diagnostic of `scripts/nsc-bench-summary.py`.
 The 12-thread cells read spreads of 12% to 25% against a limit of 3%. One base server
@@ -1530,14 +1461,13 @@ investigates these observations.
 
 #### Isolated confirmation of fbe62c12 against 5369883f
 
-A second quiet atlas run isolated item 534 by timing `fbe62c12` against its first parent
-`5369883f` (an eight-commit range touching only cursor writers, result encoders, HTTP
+A second quiet Atlas run isolated item 534 by timing the isolated merge commit against its
+first parent (an eight-commit range touching only cursor writers, result encoders, HTTP
 hand-off and streaming observability) at 1.05M triples in native JSON. Every arm in every
 cell returned identical sorted TSV answers, row counts and ORDER BY digests across the
 queries exercised in that cell: all 31 queries in each full-matrix cell, and the 10
-exercised queries in `1t-sub300us-streaming` and `12t-rerun`. The
-[isolated run record](runs/2026-12-02-streamed-response-atlas-fbe62c12/README.md) retains
-all samples, timing preflight checks, route logs and hardware-counter measurements.
+exercised queries in `1t-sub300us-streaming` and `12t-rerun` (revisions and record in
+[Run environment](#run-environment)).
 
 All three primary one-thread cells (`1t-streaming`, `1t-auto-r2` and `1t-eager`, pinned to
 CPU 2 with curl on CPU 4 and user-space idle spinners, ten rounds of 12 to 14 requests)
@@ -1577,7 +1507,7 @@ diagnostic observations, its short-query wall-time point estimates are 1.1% to 3
 (`0.9657` to `0.9892`) with varying interval support, including `count-all`, whose 95%
 interval reaches 1.0 (`0.9650 to 1.0000`, point estimate 2.35% lower, noise).
 
-As in the `dcdf4726` run, both 12-thread passes without spinners (`12t` over ten rounds of
+As in the earlier full-range run, both 12-thread passes without spinners (`12t` over ten rounds of
 ten requests across all 31 queries and `12t-rerun` over twelve rounds of twenty requests
 across ten selected queries) failed `nsc-bench-summary.py` validity in every mode.
 Same-binary spreads read 12.4% to 14.3% in `12t` and 8.7% to 10.8% in `12t-rerun`, and the
@@ -1618,30 +1548,30 @@ specific route to an individual timed request. On both builds at both thread cou
 queries ran `eager-whole` in all 10 steady requests (including all nine sub-1 ms queries
 and `star-lookup`), two (`optional-chain` and `order-by-full`) ran `eager-streamed` in all
 10 steady requests, and `export-500k` ran `cursor-streamed-or-handoff` in all 10 steady
-requests. Four queries predominantly moved to `cursor-in-place-whole` on `fbe62c12`, with
+requests. Four queries predominantly moved to `cursor-in-place-whole` on the tip, with
 mixed steady-state routes in three of them: `minus` ran 10/10 `cursor-in-place-whole` at
-both thread counts (from 10/10 `cursor-pool-whole` on `5369883f`), `expr-agg-arg` ran 9/10
+both thread counts (from 10/10 `cursor-pool-whole` on the base), `expr-agg-arg` ran 9/10
 `cursor-in-place-whole` and 1/10 `eager-whole` at both thread counts (from 10/10
 `cursor-pool-whole`), `group-avg` ran 8/10 `cursor-in-place-whole` and 2/10
 `cursor-pool-whole` at 12 threads (from 10/10 `eager-whole`) and 10/10
 `cursor-in-place-whole` at one thread (from 10/10 `cursor-pool-whole`), and
 `expr-bind-group` ran 10/10 `cursor-in-place-whole` at 12 threads and 9/10
 `cursor-in-place-whole` with 1/10 `eager-whole` at one thread (from 9/10
-`cursor-pool-whole` and 1/10 `eager-whole` on `5369883f` at both thread counts). In the
+`cursor-pool-whole` and 1/10 `eager-whole` on the base at both thread counts). In the
 invalid 12-thread default timing cells, the selected pass-1-plus-rerun observations for
 these four queries read 91.5 to 157.0 µs lower in wall time (`expr-agg-arg` `3.011` to
 `2.867 ms`, `0.952`, −144.0 µs in `12t-rerun`; `expr-bind-group` `1.248` to `1.091 ms`,
 `0.874`, −157.0 µs in pass 1; `group-avg` `4.278` to `4.142 ms`, `0.968`, −135.5 µs in
 `12t-rerun` against −172.5 µs in pass 1; `minus` `1.052` to `0.961 ms`, `0.913`, −91.5 µs
 in pass 1), which remains inconclusive until a valid 12-thread comparison runs. The
-explicit `execution=streaming` probe verified early chunked
-commit (65,537-byte first chunk in 1.34 ms on `fbe62c12` on `export-500k`) and cleanup
-after a client TCP RST: polling `/metrics` at 50 ms intervals within a 10-second deadline
-observed the cancelled-query counter increment (`0.0` to `1.0`), zero active queries, HTTP
-499 with `outcome=cancelled` in the access log (`2,587` rows sent on `fbe62c12`), and a
-successful follow-up request; no disconnect-to-cancellation latency was recorded.
+explicit `execution=streaming` probe verified early chunked commit (65,537-byte first
+chunk in 1.34 ms on `export-500k`) and cleanup after a client TCP RST: polling `/metrics`
+at 50 ms intervals within a 10-second deadline observed the cancelled-query counter
+increment (`0.0` to `1.0`), zero active queries, HTTP 499 with `outcome=cancelled` in the
+access log (`2,587` rows sent), and a successful follow-up request; no
+disconnect-to-cancellation latency was recorded.
 
-For the three streamed leads from the earlier `dcdf4726` run, the valid one-thread
+For the three streamed leads from the earlier full-range run, the valid one-thread
 streaming cell (`1t-streaming`) detected no wall-time cost on `optional-chain` (`1.0059`
 wall noise, `0.9969` execution noise), `order-by-full` (`1.0023` wall noise, `1.0043`
 execution noise) or `expr-agg-arg` (`1.0014` wall noise), though `1t-streaming` recorded a
@@ -1674,22 +1604,20 @@ the 28 confirmed one-thread slower observations across 13 queries (`class-predic
 `class-predicates`, `distinct-join`, `group-avg`, `lang-filter`, `two-hop-count`,
 `export-500k`, `expr-order-key`, `expr-agg-arg`, `optional-count`, `range-topk`,
 `star-join` and `order-by-full`), all of which had zero instruction-increase flags and are
-tracked per query alongside unresolved diagnostic and `5369883f..dcdf4726` observations in
+tracked per query alongside unresolved diagnostic and full-range observations in
 [item 1680's ledger](../../ROADMAP.md#query-costs-and-observations-in-item-1680).
 
 ### Isolated cursor BIND reuse confirmation of ffac23471 against 944f62c4f
 
-An isolated quiet forge run timed `ffac23471` (the Wave A merge of roadmap item 293) against its
-first parent `944f62c4f` at 13,320,192 triples generated by `scripts/gen-bind-reuse.py`, with the
-result cache off and native JSON responses. Comparing `ffac23471` against `944f62c4f` isolates
-the exact 18-file item 293 diff (identical in `crates/` to `17674a34..775d3d670`) without the
-unrelated Wave A merges between `17674a34` and `944f62c4f`. Both stripped release binaries were
-built on wally with matching compilers (GCC 16.2.0, Clang 21.1.8, rustc 1.99.1, LLD 23.1.1) and
-ran directly (`DYNAMIC_A=0`, `DYNAMIC_B=0`) under `~/lanes/.heavy.lock` after a 15-second
-preflight check at 99.69% idle CPU and 0.00% steal. Every arm and rerun returned identical sorted
-TSV answers across every exercised query with zero errors. The
-[isolated run record](runs/2026-12-02-bind-reuse-293-forge-ffac23471/README.md) retains all
-compressed raw samples, build receipts, preflight checks and analysis scripts.
+An isolated quiet Forge run timed the Wave A merge of roadmap item 293 against its first
+parent at 13,320,192 triples generated by `scripts/gen-bind-reuse.py`, with the result
+cache off and native JSON responses. This isolates the exact 18-file item 293 diff
+without the unrelated Wave A merges between the earlier base and parent. Both stripped
+release binaries were built on Wally with matching compilers and ran directly under the
+host's heavy lock after a 15-second preflight check at 99.69% idle CPU and 0.00% steal.
+Every arm and rerun returned identical sorted TSV answers across every exercised query
+with zero errors (revisions, toolchain and raw samples in
+[Run environment](#run-environment)).
 
 All three one-thread cells (`one-control`, `one-candidate` and `one-candidate/rerun`, pinned to
 server CPU 2 and client CPU 4 with user-space spinners, covering the 84 cheap and 2,048-row
@@ -1735,18 +1663,12 @@ four slower observations. Item 293 stays open to recover the 15 valid one-thread
 regressions and obtain valid multi-thread and eager confirmation.
 #### Sub-0.3 ms Intel gate and 12-thread diagnostic for fbe62c12
 
-A follow-up quiet atlas run executed the X14 sub-0.3 ms Intel gate harness for `fbe62c12`
-against `5369883f` and ran a controlled seven-configuration multi-thread spread diagnostic.
-Both binaries for the sub-0.3 ms gate were built on wally inside `nix develop` with
-`MBX_LEARNED_INCREMENTAL=false` using
-`mbx build --release --locked -p sparkles-server --bin sparkles` and stripped of debuginfo
-while preserving `.comment`, giving identical compilers (GCC 15.3.0, LLD 23.1.1, Clang
-23.1.0git and rustc 1.99.1) and identical paired build-configuration JSON files (SHA-256
-`3d5fbe7622ce7a3f8ef0eb6729083e830c8d91ef664861d3d9e400de69aa5fcd`). The
-[sub-0.3 ms gate run record](runs/2026-12-03-sub300us-gate-atlas-fbe62c12/README.md) holds
-both build-configuration files, preflight reports (99.76% idle before streaming, 99.70%
-before default and 99.80% before eager, 0.00% steal across all nine sub-runs), raw samples,
-answer digests and diagnostic outputs.
+A follow-up quiet Atlas run executed the X14 sub-0.3 ms Intel gate harness for the
+isolated item 534 pair and ran a controlled seven-configuration multi-thread spread
+diagnostic. Both binaries for the sub-0.3 ms gate were built on Wally inside `nix develop`
+with `MBX_LEARNED_INCREMENTAL=false` and stripped of debuginfo while preserving
+`.comment`, giving identical compilers and paired build-configuration files (revisions,
+toolchain, SHA-256 and preflight reports in [Run environment](#run-environment)).
 
 Each mode (`streaming`, `default` and `eager`) ran unmodified `scripts/x08-gates/latency.sh`
 without `--force` over all eleven queries under 0.3 ms in the stage-4 forge baseline
@@ -1802,14 +1724,12 @@ switches) and `minus` (`1.0001` user instructions, `1.005` CPU time, `3.50` vs `
 context switches). All three eager entries are tracked under
 [item 1680's ledger](../../ROADMAP.md#query-costs-and-observations-in-item-1680).
 
-Seven controlled same-binary (`sparkles-tip` `fbe62c12` against itself with `SHARE_STORE=1`)
-multi-thread streaming runs on quiet atlas (`scaling_governor=powersave`,
-`energy_performance_preference=balance_performance`, `no_turbo=0`, 6 P-cores with SMT on
-CPUs 0 to 11, client on E-core CPU 12) tested whether CPU pinning, higher warm-up,
-persistent HTTP connections or per-core `SCHED_IDLE` spinners could meet
-`scripts/nsc-bench-summary.py`'s 3% same-binary spread bound. Every configuration failed
-validity at 9.7% to 25.2% spread, including a six-thread non-SMT P-core control pinned to
-CPUs `0,2,4,6,8,10`:
+Seven controlled same-binary (`sparkles-tip` against itself with `SHARE_STORE=1`)
+multi-thread streaming runs on quiet Atlas (6 P-cores with SMT on CPUs 0 to 11, client on
+E-core CPU 12) tested whether CPU pinning, higher warm-up, persistent HTTP connections or
+per-core `SCHED_IDLE` spinners could meet `scripts/nsc-bench-summary.py`'s 3% same-binary
+spread bound. Every configuration failed validity at 9.7% to 25.2% spread, including a
+six-thread non-SMT P-core control pinned to CPUs `0,2,4,6,8,10`:
 
 | configuration | threads | server CPUs | client | rounds × reps (warm-up) | spinners | spread | process speed | valid |
 |---|--:|---|---|---|---:|--:|---|---|
@@ -1830,3 +1750,35 @@ cause or prove that atlas cannot pass under an untested configuration; idle C-st
 P-state transitions without spinners and scheduler or dynamic-turbo interaction with
 `SCHED_IDLE` spinners remain hypotheses. The diagnostic conclusion is limited to the seven
 tested multi-thread `nsc-bench-remote.sh` configurations on atlas.
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Retained-memory and optional-feature comparison (1.05M) | Namespace and `forge` (1 thread) | `765fc956` vs. `6e696f22` | [41dff4bc…](runs/41dff4bc69c62404fb7eb9a69aefb5c3cbbe1a0284de4bd80748ece7c2c9132c/README.md) |
+| Horn classification and kept-frame screen (100k people) | Namespace AMD EPYC (built on `atlas`) | `7070fa7c` vs. `aaa6f015` | [horn-kept-integration-screen-aaa6f015](runs/horn-kept-integration-screen-aaa6f015/README.md) |
+| Expression sort-key cost after dependency refresh (1.05M) | `forge` (1 thread) | `6d55f1e6` vs. `6724abe9`, 2026-11-05 | [2026-11-05-dependency-refresh-expr-order-key](runs/2026-11-05-dependency-refresh-expr-order-key/README.md) |
+| Query layout after classification batch (item 733) | `forge` (1 thread) | `ae8a6cd5` vs. `5b0acdf9`, midpoint `4ab93ecb`, classifier merge `e951e2c3`, 2026-11-04 | [2026-11-04-item733-layout-forge](runs/2026-11-04-item733-layout-forge/README.md) |
+| Synthetic 1.05M and 10.5M 5-engine suites and cold starts | `forge` (12 GiB cap) | Sparkles `6699f27d` (2026-10-23); peers 2026-10-18 to 2026-10-19 | [1.05M](../2026-10-23-synthetic-1.05m-forge.json), [10.5M](../2026-10-23-synthetic-10.5m-forge.json) |
+| Error recovery (Jena `knows-reach`, Fluree `count-all`) | `forge` (12 GiB cap) | Source-oracle recovery, 2026-10-25 | [validation.json](runs/2026-10-25-error-recovery-forge/validation.json) |
+| Cold against Fluree at 1.05M (immediate and 1 s pause) | `forge` | Sparkles `b47b582b` vs. Fluree 4.2.2, 2026-11-21 | [2026-11-21-cold-fluree-forge-b47b582b](runs/2026-11-21-cold-fluree-forge-b47b582b/README.md) |
+| Cold read hints / sparse vocab / format 3 / lookahead / prewarm | `forge` | Hints `6d518b71`; format 3 `e86a371a` (2026-10-23); lookahead `72d85c7f`, `04d49b57`, `38deb1e8`, `cd46d9c3` (2026-11-01) | [2026-11-01-cold-lookups-forge](runs/2026-11-01-cold-lookups-forge/validation.json) |
+| Cold first-request warm-up vs. Oxigraph | `forge` | Pre-warmup `21da069d` vs. warmup `b1f206b9`, 2026-11-02 | [2026-11-02-first-request-forge](runs/2026-11-02-first-request-forge/validation.json) |
+| Separate Wally `optional-chain` profile (10.5M) | `wally` (Core i7-12800H, 26 GiB cap) | Sparkles `6b7f32ce`, 2026-10-25 | [validation.json](runs/2026-10-25-error-recovery-wally-optional-chain/validation.json), [recovery inventory](../2026-10-25-query-error-recovery-inventory.json) |
+| Short-query integration control (1.05M) | `forge` (pinned) | `5a7e4238` vs. `adc2dcbe`, 2026-10-26 | [validation.json](runs/2026-10-26-post-adc2dcbe-intel-control/validation.json) |
+| Short-query check of startup and credential changes | `forge` (Intel Core i5-13500, pinned) | Parent `34b69139`, batch `65e369db`, head `1acdc38a`, 2026-10-31 | [validation.json](runs/2026-10-31-values-star-startup-forge/validation.json) |
+| Pinned checks of screen flags (batches 19 to 29) | `forge` (CPU 2/4 pinned, built on laptop) | Batch 30 `8baa5686` vs. `06ca04ef`, `c2b5d7cf`, `f854145b`, `321508fe`, `adbe757c`, 2026-11-18 | [validation.json](runs/2026-11-18-post-push-pinned-forge-8baa5686/validation.json) |
+| Eager-against-cursor matrix baseline | `forge` | Engine `04d49b57`, scripts `6cd4b67e`, 2026-11-01 | [record.json](runs/2026-11-01-executor-matrix-forge-6cd4b67e/record.json), [summary.md](runs/2026-11-01-executor-matrix-forge-6cd4b67e/summary.md), [run.sh.txt](runs/2026-11-01-executor-matrix-forge-6cd4b67e/run.sh.txt) |
+| Matrix after stages 1 and 3 | `forge` | Sparkles `e52937ca`, 2026-11-02 | [record.json](runs/2026-11-02-executor-matrix-forge-e52937ca/record.json), [summary.md](runs/2026-11-02-executor-matrix-forge-e52937ca/summary.md), [run.sh.txt](runs/2026-11-02-executor-matrix-forge-e52937ca/run.sh.txt), [compare-exec.md](runs/2026-11-02-executor-matrix-forge-e52937ca/compare-exec.md), [compare-wall.md](runs/2026-11-02-executor-matrix-forge-e52937ca/compare-wall.md) |
+| Matrix after stage 4 and stage-4 A/B fixes | `forge` | Matrix `9d086646` (scripts `e52937ca`, 2026-11-02); A/B main `58bbfca5` vs. `815822db` (2026-11-03) | [record.json](runs/2026-11-02-executor-matrix-forge-9d086646/record.json), [summary.md](runs/2026-11-02-executor-matrix-forge-9d086646/summary.md), [run.sh.txt](runs/2026-11-02-executor-matrix-forge-9d086646/run.sh.txt), [compare-exec.md](runs/2026-11-02-executor-matrix-forge-9d086646/compare-exec.md), [compare-wall.md](runs/2026-11-02-executor-matrix-forge-9d086646/compare-wall.md), [stage4 A/B summary](runs/2026-11-03-executor-stage4-ab-forge-815822db/summary.md), [stage4 A/B commands](runs/2026-11-03-executor-stage4-ab-forge-815822db/run.sh.txt) |
+| Per-query costs after stage 4 | `forge` | Pre-stage-4 `005df56d`, merge `62d9cb53`, fixed `b4d59853`, non-executor batch `125edd41`, 2026-11-03 | [summary.md](runs/2026-11-03-exec-overhead-ab-forge-b4d59853/summary.md), [run.sh.txt](runs/2026-11-03-exec-overhead-ab-forge-b4d59853/run.sh.txt) |
+| Grouping operator (items 826 and 1098) | `forge` (item 826 built on `wally`; item 1098 built on `forge`) | Item 826: `7e272f4d` vs. `d1f13592` (2026-11-17); item 1098: `59d29b40` vs. `bccc5f7b` and `92371f0f` | [eager/summary.md](runs/2026-11-17-grouping-operator-ab-forge-d1f13592/eager/summary.md), [run.sh.txt](runs/2026-11-17-grouping-operator-ab-forge-d1f13592/run.sh.txt), [item 1098 README](runs/ce40bfef42a7a7384020a8f4a5b3a4c9b194efe0db6878493e2f3de9ffabe4ec/README.md) |
+| Leaf cursors (item 829 part 1, scripts rerun and `q9-star` rerun) | `forge` (built on `stanley`, counters on `stanley`) | Base `bccc5f7b` vs. `9df856f3` (2026-11-18 / 2026-11-20); `q9-star` `bccc5f7b`, `5f3f69c2`, `cde29b37` (2026-11-20) | [ab README](runs/2026-11-18-leaf-cursors-ab-forge-9df856f3/README.md), [scripts rerun](runs/2026-11-20-leaf-cursors-scripts-rerun-forge-9df856f3/README.md), [q9-star rerun](runs/2026-11-20-leaf-cursors-q9-star-forge-cde29b37/README.md) |
+| Per-query floor cache (items 678, 1069 and 1140) | `forge` and `atlas` | Forge: `3a8b7adb` vs. `c0948014` and `174de1f8` (2026-11-19); screens `174de1f8` vs. `c0948014` and `75a70587` vs. `7e272f4d` (2026-11-18); Atlas item 1140: `a643de75..329f82f9` (`f0240009` helper) | [g1](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g1-streaming/summary.md), [g2](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g2-vs-direct/summary.md), [g3](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g3-t12-streaming/summary.md), [g4](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g4-t12-eager/summary.md), [g5](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g5-vs-maps-streaming/summary.md), [g6](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/g6-vs-maps-eager/summary.md), [run.sh.txt](runs/2026-11-19-floor-table-ab-forge-3a8b7adb/run.sh.txt); earlier: [f5](runs/2026-11-18-floor-cache-ab-forge-174de1f8/f5-screen-streaming/summary.md), [f6](runs/2026-11-18-floor-cache-ab-forge-174de1f8/f6-screen-auto/summary.md), [f7](runs/2026-11-18-floor-cache-ab-forge-174de1f8/f7-layout-auto/summary.md), [f8](runs/2026-11-18-floor-cache-ab-forge-174de1f8/f8-layout-streaming/summary.md), [run.sh.txt](runs/2026-11-18-floor-cache-ab-forge-174de1f8/run.sh.txt) |
+| Matrix at batches 30 and 33 against `cc94ac7f` | `forge` (built on laptop: GCC 15.3.0, clang 23.1.0git, rustc 1.99.1) | Baseline `cc94ac7f`, batch 30 `8baa5686` (2026-11-18), pre-batch-32 `eda22fce` and batch 33 `bccc5f7b` (2026-11-19) | [cc94ac7f](runs/2026-11-18-executor-matrix-forge-cc94ac7f/summary.md), [8baa5686](runs/2026-11-18-executor-matrix-forge-8baa5686/summary.md), [b30 exec](runs/2026-11-18-executor-matrix-forge-8baa5686/compare-cc94ac7f-exec.md), [b30 wall](runs/2026-11-18-executor-matrix-forge-8baa5686/compare-cc94ac7f-wall.md), [bccc5f7b](runs/2026-11-19-executor-matrix-forge-bccc5f7b/summary.md), [eda22fce](runs/2026-11-19-executor-matrix-forge-eda22fce/summary.md), [b33 exec](runs/2026-11-19-executor-matrix-forge-bccc5f7b/compare-cc94ac7f-exec.md), [b33 wall](runs/2026-11-19-executor-matrix-forge-bccc5f7b/compare-cc94ac7f-wall.md) |
+| Pinned checks, drift and attribution at batch 37 | `forge` (built on laptop; attribution profiles on laptop) | `cc94ac7f`, `eda22fce`, `bccc5f7b`, `ffb18866`, `1cbc23cd`, `71c277b0`, `321508fe`, `06ca04ef`, `adbe757c`, `65c570db`, `a016b7bd`, 2026-11-19 | [README.md](runs/2026-11-19-post-push-pinned-forge-stage3/README.md), [attribution](runs/2026-11-19-post-push-pinned-forge-stage3/attribution/README.md), [perf/](runs/2026-11-19-post-push-pinned-forge-stage3/attribution/perf/) |
+| Execution mode of quick texts in fresh servers | `atlas` and Namespace (built on laptop and `wally`) | `125edd41`, `40ca3535`, `bf740bed`, `cf033f12`, `6b8f86e6`, 2026-11-03 | [record dir](runs/2026-11-03-mode-history-atlas-6b8f86e6/), [first-runs.txt](runs/2026-11-03-mode-history-atlas-6b8f86e6/first-runs.txt), [switches-off.txt](runs/2026-11-03-mode-history-atlas-6b8f86e6/switches-off.txt), [cross-stores.txt](runs/2026-11-03-mode-history-atlas-6b8f86e6/cross-stores.txt), [perf](runs/2026-11-03-mode-history-atlas-6b8f86e6/perf/rec1.sh.txt) |
+| Matrix flags at batches 49 and 50 (same-day run) | `forge` | Batch 48 `6dbf2a08`, batch 49 `b47b582b`, batch 50 `0779d666`, 2026-11-21 | [2026-11-21-matrix-flags-forge-full3](runs/2026-11-21-matrix-flags-forge-full3/README.md) |
+| Streamed response hand-off (item 534 full-range and isolated) | `atlas` (quiet) | Full-range `5369883f..dcdf4726` (2026-11-28); isolated `5369883f..fbe62c12` (2026-12-02) | [dcdf4726](runs/2026-11-28-streamed-response-atlas-dcdf4726/README.md), [fbe62c12](runs/2026-12-02-streamed-response-atlas-fbe62c12/README.md) |
+| Isolated cursor BIND reuse confirmation (item 293) | `forge` (quiet, 99.69% idle, 0.00% steal; built on `wally`: GCC 16.2.0, Clang 21.1.8, rustc 1.99.1, LLD 23.1.1) | `944f62c4f..ffac23471` (`crates/` matches `17674a34..775d3d670`, `DYNAMIC_A=0`, `DYNAMIC_B=0`), 2026-12-02 | [2026-12-02-bind-reuse-293-forge-ffac23471](runs/2026-12-02-bind-reuse-293-forge-ffac23471/README.md) |
+| Sub-0.3 ms Intel gate and 12-thread spread diagnostic | `atlas` (quiet, 99.70–99.80% idle, `powersave`, `balance_performance`, `no_turbo=0`; built on `wally`: GCC 15.3.0, LLD 23.1.1, Clang 23.1.0git, rustc 1.99.1) | `5369883f..fbe62c12`, build-config SHA-256 `3d5fbe7622ce7a3f8ef0eb6729083e830c8d91ef664861d3d9e400de69aa5fcd`, 2026-12-03 | [2026-12-03-sub300us-gate-atlas-fbe62c12](runs/2026-12-03-sub300us-gate-atlas-fbe62c12/README.md) |

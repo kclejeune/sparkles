@@ -45,11 +45,10 @@ each thirty-request process. The other cells use ten runs after two warm-ups.
 | q13 | **4.1 ± 0.2** | 8.4 ± 0.5 | 11.3 ± 0.6 | 5.9 ± 0.2 | 7.1 ± 1.2 |
 | q14 | **58.1 ± 0.8** | 561.3 ± 64.9 | 494.5 ± 4.8 | 328.6 ± 12.2 | 1370.7 ± 29.2 |
 
-*The Sparkles and QLever `q2` cells come from the
-[secondary-probe record](../2026-10-25-lubm-secondary-probes-forge.json), with
-Sparkles at `187f3170`. The [LUBM record](../2026-10-23-lubm-100-forge.json)
-keeps the other cells, measured with Sparkles at `6699f27d`, and the materialization
-costs. Both records use a closure with the same SHA-256.*
+*The Sparkles and QLever `q2` cells come from the secondary-probe run, and the remaining
+cells and materialization costs come from the LUBM(100) suite run; both records use a
+closure with the same SHA-256. See [Run environment](#run-environment) for revisions and
+records.*
 
 The secondary-key probe avoids enumerating incompatible students within each
 university's range. An A/B/B/A comparison reduces the `q2` median by about 89%, and
@@ -77,7 +76,7 @@ numbers, not forge numbers.
 | LUBM(100), `rdfs` | 8.6 s | 3,125 MiB | |
 | LUBM(1000), `rdfs`, 138,278,680 input triples | 90.9 s | 15,187 MiB | 55,069,413 |
 
-*Measured on a Namespace instance at commit 0e0fa5b4.*
+*Measured on a Namespace instance (see [Run environment](#run-environment)).*
 
 [F16's Outcome](../../specs/F16-materialization-at-scale.md#outcome) has the method and the
 comparison with the reasoner that preceded it.
@@ -103,8 +102,8 @@ and a run that failed was not repeated.
 | LUBM(100), `owl-rl` | 16.1 to 16.2 s | 4,152 to 4,178 MiB | 15.5 to 15.6 s | 4,158 to 4,184 MiB | 10,907,379 |
 | LUBM(100), `rdfs` | 11.9 to 12.1 s | 3,076 to 3,137 MiB | 11.8 to 12.1 s | 3,083 to 3,120 MiB | |
 
-*Measured on forge with the base build at 04d49b57 and the operators at 29f54c39. The
-[record](../2026-11-01-reasoning-closures-forge.json) keeps every run.*
+*Measured on Forge; revisions and full run record appear in
+[Run environment](#run-environment).*
 
 The operators derive the same facts as joins. The derived counts above are those of the
 operators' build, whose OWL 2 RL rule set also gained the missing rules of the Profiles
@@ -117,55 +116,48 @@ and bounded it, as the next paragraph records, and item 522 covers the 10-univer
 gains nothing, because its transitive relations are short and its time goes to the
 other rules.
 
-On wally, a 20-thread development host with 32 GiB, `sparkles infer --full --profile
-owl-rl --max-inferred 2e8` on OWL2Bench with 5 universities, two interleaved rounds per
-thread count against the build before the columnar derived tier (88538906), derived
-52,966,139 facts in six iterations with every build. The derived tier at 2ced03ad held
-them in 2,137 MB, 40 bytes per fact with the triple index, and the reasoner's budget
-peaked at 10.5 GB, 199 bytes per fact, in the closure operators' first step. With the
-operators' batched merges at f6264c44 the budget peaked at 4.2 GB, 80 bytes per fact, and
-the tier ended at 2,467 MB. The whole command's peak resident set stayed between 9.4 and
-10.9 GiB for every build, since the commit of the derived triples to the store follows
-the reasoning. Wall times at one thread were 70 and 67 s before the tier, 89 and 84 s with
-it and 89 and 85 s with the batches, and at 20 threads 38 and 34 s, 41 and 42 s, and 41
-and 38 s. With item 866's row of 24 bytes, 16-byte sort entries and digit sort, in two
-further rounds against the same base build, the wall times were 81 and 78 s against 75 and
-69 s at one thread and 39.0 and 37.6 s against 40.7 and 37.3 s at 20 threads, with the
+On Wally, `sparkles infer --full --profile owl-rl --max-inferred 2e8` on OWL2Bench with 5
+universities, two interleaved rounds per thread count against the build before the
+columnar derived tier, derived 52,966,139 facts in six iterations with every build. The
+initial derived tier held them in 2,137 MB, 40 bytes per fact with the triple index, and
+the reasoner's budget peaked at 10.5 GB, 199 bytes per fact, in the closure operators'
+first step. With the operators' batched merges the budget peaked at 4.2 GB, 80 bytes per
+fact, and the tier ended at 2,467 MB. The whole command's peak resident set stayed between
+9.4 and 10.9 GiB for every build, since the commit of the derived triples to the store
+follows the reasoning. Wall times at one thread were 70 and 67 s before the tier, 89 and
+84 s with it and 89 and 85 s with the batches, and at 20 threads 38 and 34 s, 41 and 42 s,
+and 41 and 38 s. With item 866's row of 24 bytes, 16-byte sort entries and digit sort, in
+two further rounds against the same base build, the wall times were 81 and 78 s against 75
+and 69 s at one thread and 39.0 and 37.6 s against 40.7 and 37.3 s at 20 threads, with the
 budget's peak at 4.6 GB, 87 bytes per fact, and the tier at 2,745 MB. LUBM(100) under
 `owl-rl` took 25.7 and 25.2 s against 24.8 and 24.7 s at one thread, 14.7 and 14.6 s
 against 14.3 and 14.1 s at 20 threads, and the insertion and deletion of every hundredth
 of its triples at 20 threads 2.2 and 3.0 s against 2.1 and 2.9 s.
 
-With the grouped head probes and exact distinct-key counts of item 866 at 75e7fb61, on
-atlas, an Intel Core i5-13500 like the benchmark host, in four interleaved rounds against
-the build before the tier with one thread pinned to one core or 20 threads, OWL2Bench(5)
-took 100.8 to 105.4 s against 102.2 to 107.4 s at one thread and 50.2 to 52.7 s against
-50.8 to 54.2 s at 20 threads. The tier before the grouped probes had taken 114.7 to
-116.0 s at one thread on the same host, and the rule `prp-symp`, whose probes of the
-triple index made most of that difference, took 7.0 s against 9.8 s. LUBM(100) under
-`owl-rl` took 37.5 to 38.0 s against 37.3 to 37.8 s at one thread and 16.1 to 16.7 s
-against 16.5 to 17.1 s at 20 threads. The insertion of every hundredth of its triples at
-20 threads took 2.43 to 2.46 s against 2.35 to 2.41 s and the deletion 3.30 to 3.34 s
-against 3.23 to 3.27 s, about 2% slower in every round, and the one-thread run 0.5%
-slower in every round, which roadmap item 938 investigates. The
-[run directory](runs/2026-11-13-item-866-atlas/run.sh.txt) holds the commands, the
-[host and builds](runs/2026-11-13-item-866-atlas/env.txt), the
-[timings](runs/2026-11-13-item-866-atlas/results.txt), the
-[trace lines](runs/2026-11-13-item-866-atlas/trace-lines.txt) with each run's derived count,
-and the [earlier rounds](runs/2026-11-13-item-866-atlas/earlier-rounds.txt) of the tier
-before the grouped probes. Both builds derived 52,966,139 and 10,907,379 facts, the budget's peak on
-OWL2Bench(5) stayed at 4.6 GB and the tier ended at 2,746 MB. These are benchmark-worker
-measurements, and the benchmark host has not rerun them.
+With the grouped head probes and exact distinct-key counts of item 866 on Atlas, in four
+interleaved rounds against the build before the tier with one thread pinned to one core or
+20 threads, OWL2Bench(5) took 100.8 to 105.4 s against 102.2 to 107.4 s at one thread and
+50.2 to 52.7 s against 50.8 to 54.2 s at 20 threads. The tier before the grouped probes
+had taken 114.7 to 116.0 s at one thread on the same host, and the rule `prp-symp`, whose
+probes of the triple index made most of that difference, took 7.0 s against 9.8 s.
+LUBM(100) under `owl-rl` took 37.5 to 38.0 s against 37.3 to 37.8 s at one thread and
+16.1 to 16.7 s against 16.5 to 17.1 s at 20 threads. The insertion of every hundredth of
+its triples at 20 threads took 2.43 to 2.46 s against 2.35 to 2.41 s and the deletion
+3.30 to 3.34 s against 3.23 to 3.27 s, about 2% slower in every round, and the one-thread
+run 0.5% slower in every round, which roadmap item 938 investigates. Both builds derived
+52,966,139 and 10,907,379 facts, the budget's peak on OWL2Bench(5) stayed at 4.6 GB and
+the tier ended at 2,746 MB. These are benchmark-worker measurements, and the benchmark
+host has not rerun them (see [Run environment](#run-environment) for revisions and
+records).
 
 ### Query-time closure operators on OWL2Bench
 
 Derivation on demand closes the adorned copies of transitive rules with closure operators
-([F23](../../specs/F23-reasoner-core/SPEC.md#closure-operators)). On forge, the benchmark
+([F23](../../specs/F23-reasoner-core/SPEC.md#closure-operators)). On Forge, the benchmark
 host, each query ran `sparkles query --reasoning demand --profile owl-rl --max-derived 0`
-on an unmaterialized OWL2Bench(1) store with the joins at `5f3f69c2` and with the operators
-at `365cffcf`. Each figure is the median of three rounds that alternate the order of the
-builds, and the peak RSS comes from GNU time. Both builds returned the same rows in every
-round.
+on an unmaterialized OWL2Bench(1) store, comparing join evaluation with closure operators.
+Each figure is the median of three rounds that alternate the order of the builds, and the
+peak RSS comes from GNU time. Both builds returned the same rows in every round.
 
 | Query | Joins | Joins, peak RSS | Operators | Operators, peak RSS | Rows |
 |---|---:|---:|---:|---:|---:|
@@ -177,37 +169,29 @@ round.
 The operators make these queries 13.5 to 14 times faster and use about half the peak
 memory.
 
-The [run directory](runs/2026-11-20-item-521-forge/env.txt) holds the host, builds and
-commands, the [gate script](runs/2026-11-20-item-521-forge/gate.sh.txt), its
-[log](runs/2026-11-20-item-521-forge/gate.log.txt) and the [OWL2Bench
-timings](runs/2026-11-20-item-521-forge/owl2bench-summary.txt).
-
-A second forge run compared `5ef06e3f` with `5f3f69c2` on the [reasoning latency
-gate](#query-time-reasoning-latency). That commit also sorts each chunk of a demand session's
-exported facts in predicate, object and subject order and checks the rules for operators at a
-session's first run. The harness ran six times with 15 rounds of three timed runs, in the
-order base, tip, the tip with the operators off twice, tip and base. No pair failed a check
-or changed an answer fingerprint, and no metric of the tip was slower than base in every
-round. The closest was `owl-rl` demand `q6`,
-slower in 29 of 30 rounds by 2.5 to 3.6% at about 1.6 s, and the tip with the operators off
-was as slow, so that difference does not come from the operators. `owl-rl` demand `q5` was
-slower in 27 of 30 rounds, and [item 1244](../../ROADMAP.md) holds both costs until they are
-recovered. The 12 metrics that `bench-gate.py` flagged at 10% against base were slower in 13
-to 21 of 30 rounds, and six of them are materialized queries under 0.1 ms. Their rounds burst in every run, more often in
-the tip's runs than in base's or in those of the tip with the operators off. The [run
-directory](runs/2026-11-20-item-521-forge-rerun/env.txt) holds the records, the
-[comparisons](runs/2026-11-20-item-521-forge-rerun/latency-summary.txt) and the [per-round
-analysis](runs/2026-11-20-item-521-forge-rerun/analysis.txt). The OWL2Bench timings above
-were not repeated at `5ef06e3f`.
+A second Forge run compared the follow-up tip with the joins baseline on the [reasoning
+latency gate](#query-time-reasoning-latency). That revision also sorts each chunk of a
+demand session's exported facts in predicate, object and subject order and checks the
+rules for operators at a session's first run. The harness ran six times with 15 rounds of
+three timed runs, in the order base, tip, the tip with the operators off twice, tip and
+base. No pair failed a check or changed an answer fingerprint, and no metric of the tip
+was slower than base in every round. The closest was `owl-rl` demand `q6`, slower in 29 of
+30 rounds by 2.5 to 3.6% at about 1.6 s, and the tip with the operators off was as slow,
+so that difference does not come from the operators. `owl-rl` demand `q5` was slower in 27
+of 30 rounds, and [item 1244](../../ROADMAP.md) holds both costs until they are recovered.
+The 12 metrics that `bench-gate.py` flagged at 10% against base were slower in 13 to 21 of
+30 rounds, and six of them are materialized queries under 0.1 ms. Their rounds burst in
+every run, more often in the tip's runs than in base's or in those of the tip with the
+operators off. The OWL2Bench timings above were not repeated on the follow-up revision;
+both run directories and commit revisions appear in [Run environment](#run-environment).
 
 ### Sampled rule-body planning
 
-Roadmap item 939 orders rule bodies from sampled bindings. On atlas, an Intel Core
-i5-13500 like the benchmark host, one build of `examples/lubm.rs` at `a63916c0` ran each
-workload with the greedy orders and with the sampled orders in interleaved rounds, with
-one thread pinned to one core or 20 threads. The rules' time is the time of `infer`,
-which derives the closure in memory, and the materialization's is that of `materialize`
-on a fresh copy of the database.
+Roadmap item 939 orders rule bodies from sampled bindings. On Atlas, one build of
+`examples/lubm.rs` ran each workload with the greedy orders and with the sampled orders in
+interleaved rounds, with one thread pinned to one core or 20 threads. The rules' time is
+the time of `infer`, which derives the closure in memory, and the materialization's is
+that of `materialize` on a fresh copy of the database.
 
 | Workload | Threads | Greedy orders | Sampled orders | Pairs |
 |---|---|---|---|---|
@@ -234,26 +218,18 @@ LUBM(100) and 1,038,100 on LUBM(10), and the long-body rules derive 416,960 on L
 and 39,667 on LUBM(10). `materialize` prints no digest, and every pair of its runs
 inferred the same number of facts. The planner counts the plans that take a sampled
 order. On the same databases that count is zero in every iteration of the four LUBM
-workloads and four on OWL2Bench(1), as the
-[plan counts](runs/2026-11-14-item-939-atlas/plan-counts.txt) record, and `prp-key` is
-the rule that reads a key's value before it joins the keyed class with itself. The
-difference on LUBM is therefore taken to be the cost of planning. On LUBM(10) at one
-thread six of the seven sampled runs took 930 to 936 ms and one took 970 ms. The median
-of the seven paired differences is 4 ms and their mean 9 ms, and roadmap item 945 covers
-this cost. The highest peak heap of the sampled runs of a workload is within 3.1 MiB of
-that of the greedy runs under OWL 2 RL, where single pairs at 20 threads differ by up to
-13.7 MiB. With the long-body rules it is 805.9 against 790.6 MiB on LUBM(100) at one
-thread, 804.7 against 791.2 MiB at 20 threads, where one pair differs by 19.6 MiB, and
-95.6 against 90.2 MiB on LUBM(10) at 20 threads. The
-[run directory](runs/2026-11-14-item-939-atlas/run.sh.txt) holds the commands, the
-[host and build](runs/2026-11-14-item-939-atlas/env.txt), the
-[rule file](runs/2026-11-14-item-939-atlas/long-bodies.rules), the timings of the
-[first](runs/2026-11-14-item-939-atlas/results-part1.txt) and the
-[second](runs/2026-11-14-item-939-atlas/results-part2.txt) part of the run and their
-[summary](runs/2026-11-14-item-939-atlas/summary.txt). These are benchmark-worker
-measurements of `a63916c0`. The item's later commits, which make the planner keep the
-greedy order in more cases and bound its reads, and the benchmark host have not repeated
-them.
+workloads and four on OWL2Bench(1), where `prp-key` is the rule that reads a key's value
+before it joins the keyed class with itself. The difference on LUBM is therefore taken to
+be the cost of planning. On LUBM(10) at one thread six of the seven sampled runs took
+930 to 936 ms and one took 970 ms. The median of the seven paired differences is 4 ms and
+their mean 9 ms, and roadmap item 945 covers this cost. The highest peak heap of the
+sampled runs of a workload is within 3.1 MiB of that of the greedy runs under OWL 2 RL,
+where single pairs at 20 threads differ by up to 13.7 MiB. With the long-body rules it is
+805.9 against 790.6 MiB on LUBM(100) at one thread, 804.7 against 791.2 MiB at 20 threads,
+where one pair differs by 19.6 MiB, and 95.6 against 90.2 MiB on LUBM(10) at 20 threads.
+These are benchmark-worker measurements; the item's later commits, which make the planner
+keep the greedy order in more cases and bound its reads, and the benchmark host have not
+repeated them (see [Run environment](#run-environment) for the revision and run files).
 
 ### Small incremental runs
 
@@ -268,8 +244,8 @@ threads, each run alone on a fresh copy of the dataset.
 | RDFS | 18 ms | 13.5 ms | 12 ms | 14.7 s | 927 MiB |
 | OWL 2 RL | 40.5 ms | 44.5 ms | 25 ms | 20.8 s | 1,244 MiB |
 
-*Measured on forge on 2026-10-23 at commit 77789822. The kept closure sizes come from the
-format 2 dataset at commit 534a7ad3.*
+*Measured on Forge; revisions and kept-closure dataset format appear in
+[Run environment](#run-environment).*
 
 The kept closure leaves out the explicit facts, so it needs 41% and 47% of the 2,267 and
 2,654 MiB that a closure keeping them needs.
@@ -294,18 +270,14 @@ on a fresh copy of the dataset, at one thread and on a reasoning pool of 16 thre
 | OWL 2 RL, 1,000 triples, pool of 16 | 27.2 ms | 53.4 ms | 24.3 ms | 48.4 ms |
 | OWL 2 RL, 10,000 triples, pool of 16 | 210 ms | 411 ms | 200 ms | 367 ms |
 
-*Measured on atlas, a benchmark worker with the benchmark host's hardware, on 2026-11-14
-at commit 1590064b. The benchmark host has not rerun these.*
+*Measured on Atlas; the benchmark host has not rerun these (see
+[Run environment](#run-environment)).*
 
 On this data and host, RDFS undos and repeated changes take 0.85 to 1.08 times their time
-with the larger closure at one thread and 0.67 to 1.05 times on the pool. OWL 2 RL changes take 1.2 to 2.3 times as
-long at one thread and 0.9 to 1.7 times on the pool, which [roadmap](../../ROADMAP.md)
-item 941 follows up. The first change of 100 RDFS triples to a university takes 2.6 times
-as long at one thread, which is item 942. The
-[run directory](runs/2026-11-14-item-113-atlas/run.sh.txt) holds the commands, the
-[host and builds](runs/2026-11-14-item-113-atlas/env.txt), the
-[medians with their ranges](runs/2026-11-14-item-113-atlas/results.txt) and
-[every step's quartiles](runs/2026-11-14-item-113-atlas/steps.txt).
+with the larger closure at one thread and 0.67 to 1.05 times on the pool. OWL 2 RL changes
+take 1.2 to 2.3 times as long at one thread and 0.9 to 1.7 times on the pool, which
+[roadmap](../../ROADMAP.md) item 941 follows up. The first change of 100 RDFS triples to a
+university takes 2.6 times as long at one thread, which is item 942.
 
 The reasoner's maintenance runs as a program of the fixed-point operator of incremental
 views (roadmap item 837). On the same data and host, the build with the operator against
@@ -317,11 +289,7 @@ first change of each size after the closure is kept, one sample per process, tak
 times as long by the geometric mean of the OWL 2 RL steps on the pool, within ranges that
 overlap, which item 964 follows up. Changes of 100,000 triples to the closure of OWL 2 RL
 at 20 threads, read back from the dataset when undone, take 17.9 to 18.8 s against 17.8 to
-18.0 s and undo in 5.8 to 5.9 s in both builds. The
-[run directory](runs/2026-11-14-item-837-atlas/run.sh.txt) holds the commands, the
-[host and builds](runs/2026-11-14-item-837-atlas/env.txt), the
-[medians with their ranges](runs/2026-11-14-item-837-atlas/results.txt) and the
-[large changes](runs/2026-11-14-item-837-atlas/keep-938.txt).
+18.0 s and undo in 5.8 to 5.9 s in both builds.
 
 The engine lowers programs with declared relations to its rules over the derived tier
 (roadmap item 839). On the same host, full in-memory derivations of LUBM(100) under OWL 2
@@ -333,9 +301,7 @@ threads takes 1.013 times as long by the median, within ranges that overlap, whi
 on 200,000 facts of a 5-ary relation joined on its second column, the run takes 30 times
 as long as the same program over tuple nodes with one triple per column, while a binary
 relation joined on its object takes 0.6 times as long, and item 1004 adds the orders that
-remove the scan. The [run directory](runs/2026-11-15-item-839-atlas/run.sh.txt) holds the
-commands, the [host and builds](runs/2026-11-15-item-839-atlas/env.txt) and the
-[medians with their ranges](runs/2026-11-15-item-839-atlas/results.txt).
+remove the scan.
 
 Maintenance of programs with relations changes paths that every kept closure and full
 derivation shares, which the same host measures against the build before it on LUBM(100)
@@ -350,10 +316,8 @@ memory, their undo, the example's steps, OWL2Bench(5) at one thread and every fu
 16.73 s against 16.37 s, 1.022 times as long and outside the other build's range, in
 every build of the change. It runs the same user-space instructions within 0.2% and needs
 2% more cycles, with 35% more instruction-cache misses, so the cost is in the layout of
-the code rather than in added work, and item 1046 follows it up. The
-[run directory](runs/2026-11-16-item-839-phase3-atlas/run.sh.txt) holds the commands, the
-[host and builds](runs/2026-11-16-item-839-phase3-atlas/env.txt) and the
-[medians with their ranges](runs/2026-11-16-item-839-phase3-atlas/results.txt).
+the code rather than in added work, and item 1046 follows it up. Run directories for items
+113, 837 and 839 appear in [Run environment](#run-environment).
 
 [F16's follow-ups](../../specs/F16-materialization-at-scale.md#roadmap-follow-ups-2026-10-18) give
 the ranges, the other sizes and the 1-thread runs.
@@ -375,9 +339,8 @@ step. The table gives the medians over the rounds.
 | LUBM(10), 100 triples, 10 rounds | 4.7 ms | 705 ms | 4.6 ms | 1,325 ms |
 | LUBM(10), 1,000 triples, 10 rounds | 10.9 ms | 7,136 ms | 9.6 ms | 15,063 ms |
 
-*Measured on stanley, a development laptop shared with other builds, on 2026-11-14 at
-commit 4a5bcac9. The reasoner's small runs vary by several times between processes on
-this host.*
+*Measured on Stanley, a shared development laptop (see [Run environment](#run-environment)).
+The reasoner's small runs vary by several times between processes on this host.*
 
 The operator is 4 to 1,600 times slower, and the undo, which deletes the added triples'
 consequences through records, costs it about twice its change. The reasoner keeps 57 to
@@ -385,20 +348,17 @@ consequences through records, costs it about twice its change. The reasoner keep
 ones, 1.63 million facts for 339,224 derived on LUBM(10), at 206 to 266 bytes per fact,
 or about 1,000 bytes per derived fact. The reasoner's maintenance therefore moves onto
 the operator as an exact program over its own derived tier and evaluation, not through
-`RuleProgram`. The [run directory](runs/2026-11-14-item-547-stanley/run.sh.txt) holds the
-commands, the [host and build](runs/2026-11-14-item-547-stanley/env.txt) and each run's
-output, such as [LUBM(10) with 1,000 triples](runs/2026-11-14-item-547-stanley/l10-k1000.txt).
+`RuleProgram`.
 
 ### Reasoner witnesses
 
 The witnesses of item 416 are off by default
 ([F18](../../specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416)).
-These runs used `examples/lubm.rs` on an 8-core AMD EPYC Namespace instance with 16 GB of
-memory, which gives approximate numbers rather than published ones. The base build is
-0dc27215 and the witness build is 25f927df, with the same compiler. Each run materialized
-a fresh copy of the dataset with 8 threads, and the LUBM-style data comes from the
-generator of `examples/lubm.rs`. The first table gives the medians of ten interleaved
-rounds with witnesses off.
+These runs used `examples/lubm.rs` on a Namespace instance, which gives approximate
+numbers rather than published ones, comparing the baseline build with the witness build
+using the same compiler. Each run materialized a fresh copy of the dataset with 8 threads,
+and the LUBM-style data comes from the generator of `examples/lubm.rs`. The first table
+gives the medians of ten interleaved rounds with witnesses off.
 
 | Run, witnesses off | Base | Witness build | Ratio | Derived triples |
 |---|---:|---:|---:|---:|
@@ -452,12 +412,8 @@ They are `owl-rl` materialized `q4`, `q5` and `q12` at 0.08 to 0.12 ms, `rdfs` o
 
 A change evaluated about 230,000 facts again, a third of the closure, because it reaches
 many truncated facts. Reading the closure back from the dataset builds the witnesses
-again, since they are not stored. The
-[run directory](runs/2026-11-01-witnesses-nsc/run.sh.txt) holds the commands, the
-[host](runs/2026-11-01-witnesses-nsc/env.txt), every
-[materialization line](runs/2026-11-01-witnesses-nsc/mat.txt) and the latency lines of the
-[base](runs/2026-11-01-witnesses-nsc/latency-base.jsonl) and
-[witness](runs/2026-11-01-witnesses-nsc/latency-witnesses.jsonl) builds.
+again, since they are not stored. Commands, host details and latency logs appear in
+[Run environment](#run-environment).
 
 ### OWL 2 RL reference agreement
 
@@ -473,9 +429,8 @@ be equal. The W3C program alone must derive nothing that Sparkles lacks.
 | OWL2Bench(1) | 54,815 | 1,400,688 | 0 | 1,395,689 | 0 |
 | 66 W3C OWL 2 RL test cases | | 28,004 | 0 | 3,946 | 0 |
 
-*Checked on stanley, a development laptop, with Sparkles built at 233f0362. The
-[run directory](runs/2026-11-09-rl-reference-agreement-stanley/commands.txt) holds the commands, the [host](runs/2026-11-09-rl-reference-agreement-stanley/env.txt) and
-each comparison's counts.*
+*Checked on Stanley; revisions and comparison counts appear in
+[Run environment](#run-environment).*
 
 The test cases are those of the approved W3C OWL 2 test cases that list the RL profile and
 have an RDF/XML premise and no imports, 66 of 70. The closures that incremental
@@ -485,9 +440,8 @@ inserting the change into OWL2Bench(1) and after deleting it. The deletion passe
 bound on incremental maintenance, because its `hasSameHomeTownWith` closure is a clique of
 about 1,100 people, and the run materializes in full. In three rounds on 16 threads it
 took 1.4 to 3.4 s at a peak RSS of 808 to 866 MiB, against 1.7 to 4.0 s and 556 to
-641 MiB for a full run. The [deletion record](runs/2026-11-09-item-798-delete-stanley/commands.txt)
-holds the runs. They come from the development laptop while it ran other builds, and are
-not benchmark measurements.
+641 MiB for a full run. These deletion runs come from a shared development laptop while it
+ran other builds, and are not benchmark measurements.
 
 ### Against Nemo
 
@@ -511,11 +465,8 @@ apart. Peak RSS is the largest of the three rounds.
 | OWL2Bench(1) | `rdfs` | 23,335 | 0.48 s | 0.19 s | 0.11 s | 0.12 s | 22 and 221 MiB |
 | OWL2Bench(5) | `rdfs` | 148,189 | 2.83 s | 1.12 s | 0.54 s | 0.47 s | 75 and 560 MiB |
 
-*Measured on atlas, which has the benchmark host's hardware, with Sparkles built at
-faaddcdb and the harness at fcf8623a, or at acc3f8ad for the OWL2Bench(5) `owl-rl` row,
-which differs only in removing the derived files of a check that agrees. The
-[run directory](runs/2026-11-15-rl-reference-timing-atlas/commands.txt) holds the commands,
-the [host](runs/2026-11-15-rl-reference-timing-atlas/env.txt) and each run's record.*
+*Measured on Atlas; Sparkles and harness revisions and run files appear in
+[Run environment](#run-environment).*
 
 Every timed run derived the closure check's number of triples, and the first round's
 Sparkles runs on 1 and 20 threads equal that round's Nemo closure triple for triple.
@@ -540,18 +491,16 @@ equals live requested heap plus 16 bytes per allocation in each case. [Methodolo
 | Shared chunks across three progressive session tables | 43,041 B | 21 | 43,377 B | 102,576 B |
 | One shared table across five cache keys | 13,272 B | 19 | 13,576 B | 60,960 B |
 
-The one-university LUBM diagnostic on Boat worker `bx_4utxt2gu` compared `db6a34da`
-with the initial calibration documented at `9fb52238`. Both builds retained 80
-tables, reported 528 hits and 80 misses, and matched materialized answers to all
-14 queries for both `rdfs` and `owl-rl`. The reported cache estimate was 15,036,648
-bytes with the legacy estimator and 8,136,068 bytes with the calibrated estimator.
-The LUBM diagnostic checks a small cache without sustained eviction.
+The one-university LUBM diagnostic on a Boat worker compared the legacy estimator with the
+initial calibration. Both builds retained 80 tables, reported 528 hits and 80 misses, and
+matched materialized answers to all 14 queries for both `rdfs` and `owl-rl`. The reported
+cache estimate was 15,036,648 bytes with the legacy estimator and 8,136,068 bytes with the
+calibrated estimator. The LUBM diagnostic checks a small cache without sustained eviction.
 
-On the Intel Core i5-13500 worker Atlas, a synthetic resize removed 256 borrowed
-entries while three readers looked up a hot entry. The values are medians of 48
-trials. The reader metric is the slowest lookup observed per trial. Every arm
-retained 768 entries and recorded zero reader misses.
-[Run record](runs/derived-table-cache-resize-atlas/record.json)
+On Atlas, a synthetic resize removed 256 borrowed entries while three readers looked up a
+hot entry. The values are medians of 48 trials. The reader metric is the slowest lookup
+observed per trial. Every arm retained 768 entries and recorded zero reader misses (see
+[Run environment](#run-environment) for revisions and records).
 
 | Implementation | Resize | Slowest reader lookup |
 |---|--:|--:|
@@ -563,12 +512,12 @@ retained 768 entries and recorded zero reader misses.
 
 `mise run bench:reasoning-latency` is the rewrite gate of derivation on demand and RDFS
 on read, as [BENCHMARKING.md](../../BENCHMARKING.md#derivation-on-demand-and-rdfs-on-read)
-describes. Its baseline ran on forge alone at commit 53220ef6, whose engine code is that
-of 04d49b57, with 12 Rayon threads. The data was 10 LUBM-style universities, about 1.3
-million asserted triples. The rdfs profile inferred 565,906 triples in 2.3 s and owl-rl
-1,233,089 in 1.7 s. Every timed run of every mode returned the materialized answer of its
-profile to all 14 queries. Each figure is the median of 15 timed runs in milliseconds, from five rounds that
-visit the modes in a rotated order.
+describes. Its baseline ran on Forge alone with 12 Rayon threads. The data was 10
+LUBM-style universities, about 1.3 million asserted triples. The rdfs profile inferred
+565,906 triples in 2.3 s and owl-rl 1,233,089 in 1.7 s. Every timed run of every mode
+returned the materialized answer of its profile to all 14 queries. Each figure is the
+median of 15 timed runs in milliseconds, from five rounds that visit the modes in a
+rotated order.
 
 | Query | rdfs materialized | rdfs demand | rdfs demand, cached | RDFS on read | owl-rl materialized | owl-rl demand | owl-rl demand, cached |
 |---|--:|--:|--:|--:|--:|--:|--:|
@@ -594,32 +543,27 @@ classes, `q2`, `q5` and `q8`. Under owl-rl every query takes about two seconds o
 including `q1`, which needs no inference. The cached mode does not help. The
 process-wide table cache, whose default capacity is 256 MiB, filled to 266 MB at this
 size, and it missed about 85 times in every round, so tables were evicted between
-queries. These times are far
-above the 2.5 ms that spec F17 recorded for `q1` at the same size on an nsc instance at
-d80c0ce7, before the schema-completeness changes. [Roadmap](../../ROADMAP.md) item
-Item 532 investigates the per-query cost. A server answering `reasoning=demand` on a
-smaller copy of this data took more than a second for `q1` as well, so the cost is not an
-artifact of the harness.
+queries. These times are far above the 2.5 ms that spec F17 recorded for `q1` at the same
+size on an earlier Namespace run before the schema-completeness changes.
+[Roadmap](../../ROADMAP.md) item 532 investigates the per-query cost. A server answering
+`reasoning=demand` on a smaller copy of this data took more than a second for `q1` as
+well, so the cost is not an artifact of the harness.
 
-The [run record](runs/2026-11-01-reasoning-latency-forge-53220ef6/record.json) holds every sample,
-the answer fingerprints, the settings, the compilers and the build configuration, with the
-[raw lines](runs/2026-11-01-reasoning-latency-forge-53220ef6/metrics.jsonl), the
-[log](runs/2026-11-01-reasoning-latency-forge-53220ef6/output.log) and the
-[commands](runs/2026-11-01-reasoning-latency-forge-53220ef6/run.sh.txt). Item 190's
-equality-stage fixtures are not part of this benchmark, and item 533 adds them.
+Every sample, answer fingerprint, compiler identity, log and command script is retained in
+[Run environment](#run-environment). Item 190's equality-stage fixtures are not part of
+this benchmark, and item 533 adds them.
 
 ### Reuse of tables across commits
 
 The `table_reuse` example of the reasoner measures the first `reasoning=demand` query
 after a commit, with and without the reuse of tables across commits that spec F17 §6.2
-describes. It ran on atlas, which has the benchmark host's hardware, with nothing else
-running and 20 Rayon threads. The data was 10 LUBM-style universities. Before each timed
-query the example commits one triple, either a literal of a predicate the rules do not
-read, the unrelated kind, or the type of a new graduate student, the relevant kind. Every
-answer matched the same state read through a view that no cache serves. The build before
-reuse is commit 65c570db and the build with it is 84dc3c11. Four runs of five rounds
-alternated the builds, the earlier build first and last. Each figure is the mean of the
-two runs' medians for a build, in milliseconds, for the `owl-rl` profile.
+describes. It ran on Atlas with nothing else running and 20 Rayon threads. The data was
+10 LUBM-style universities. Before each timed query the example commits one triple, either
+a literal of a predicate the rules do not read, the unrelated kind, or the type of a new
+graduate student, the relevant kind. Every answer matched the same state read through a
+view that no cache serves. Four runs of five rounds alternated the builds before and with
+reuse, the earlier build first and last. Each figure is the mean of the two runs' medians
+for a build, in milliseconds, for the `owl-rl` profile.
 
 | Query | unrelated, before | unrelated, reuse | tables read | relevant, before | relevant, reuse |
 |---|--:|--:|--:|--:|--:|
@@ -648,5 +592,26 @@ steps put the anchor lookup and the walk over the differing quads at 8 µs on av
 session, specialization's extra work below a millisecond and anchoring below 0.1 ms. The
 `rdfs` profile reads every fact through `rdfs4`, so it never reuses, and its queries were
 within 6% of the earlier build except `q10`, whose times spread from 47 to 77 ms in both
-builds. The [run record](runs/2026-11-14-item-19-table-reuse-atlas/env.txt) holds the
-four logs, the build identities and the commands.
+builds. See [Run environment](#run-environment) for the revisions and logs.
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| LUBM(100) full suite and materialization | `forge` | Sparkles `6699f27d`, 2026-10-23 | [2026-10-23-lubm-100-forge.json](../2026-10-23-lubm-100-forge.json) |
+| LUBM(100) paired `q2` secondary probes | `forge` | Sparkles `187f3170`, 2026-10-25 | [2026-10-25-lubm-secondary-probes-forge.json](../2026-10-25-lubm-secondary-probes-forge.json) |
+| Materialization at scale (LUBM(1000)) | Namespace (16 vCPU, 32 GiB, 28 GiB cgroup, no swap) | Sparkles `0e0fa5b4` | [F16 Outcome](../../specs/F16-materialization-at-scale.md#outcome) |
+| OWL2Bench and closure operators | `forge` (20 threads, 14 GiB cgroup, no swap) | Base `04d49b57` vs. operators `29f54c39`, 2026-11-01 | [2026-11-01-reasoning-closures-forge.json](../2026-11-01-reasoning-closures-forge.json) |
+| Columnar derived tier and batched merges (items 835 / 865 / 866) | `wally` (20 threads, 32 GiB) and `atlas` (Intel Core i5-13500) | Base `88538906`, tier `2ced03ad`, batches `f6264c44`, grouped probes `75e7fb61`, 2026-11-13 | [run.sh.txt](runs/2026-11-13-item-866-atlas/run.sh.txt), [env.txt](runs/2026-11-13-item-866-atlas/env.txt), [results.txt](runs/2026-11-13-item-866-atlas/results.txt), [trace-lines.txt](runs/2026-11-13-item-866-atlas/trace-lines.txt), [earlier-rounds.txt](runs/2026-11-13-item-866-atlas/earlier-rounds.txt) |
+| Query-time closure operators on OWL2Bench(1) | `forge` | Joins `5f3f69c2` vs. operators `365cffcf`, 2026-11-20 | [env.txt](runs/2026-11-20-item-521-forge/env.txt), [gate.sh.txt](runs/2026-11-20-item-521-forge/gate.sh.txt), [gate.log.txt](runs/2026-11-20-item-521-forge/gate.log.txt), [owl2bench-summary.txt](runs/2026-11-20-item-521-forge/owl2bench-summary.txt) |
+| Demand-closure latency gate rerun | `forge` | Base `5f3f69c2` vs. tip `5ef06e3f`, 2026-11-20 | [env.txt](runs/2026-11-20-item-521-forge-rerun/env.txt), [latency-summary.txt](runs/2026-11-20-item-521-forge-rerun/latency-summary.txt), [analysis.txt](runs/2026-11-20-item-521-forge-rerun/analysis.txt) |
+| Sampled rule-body planning (item 939) | `atlas` (Intel Core i5-13500) | Sparkles `a63916c0`, 2026-11-14 | [run.sh.txt](runs/2026-11-14-item-939-atlas/run.sh.txt), [env.txt](runs/2026-11-14-item-939-atlas/env.txt), [long-bodies.rules](runs/2026-11-14-item-939-atlas/long-bodies.rules), [plan-counts.txt](runs/2026-11-14-item-939-atlas/plan-counts.txt), [results-part1.txt](runs/2026-11-14-item-939-atlas/results-part1.txt), [results-part2.txt](runs/2026-11-14-item-939-atlas/results-part2.txt), [summary.txt](runs/2026-11-14-item-939-atlas/summary.txt) |
+| Small incremental runs (1,000 triples) | `forge` (16 threads) | Sparkles `77789822` (2026-10-23); format-2 kept-closure size `534a7ad3` | [F16 follow-ups](../../specs/F16-materialization-at-scale.md#roadmap-follow-ups-2026-10-18) |
+| Incremental `churn` and fixed-point / relations maintenance (items 113, 837, 839) | `atlas` (benchmark worker) | Sparkles `1590064b`, 2026-11-14 to 2026-11-16 | Item 113: [run.sh.txt](runs/2026-11-14-item-113-atlas/run.sh.txt), [env.txt](runs/2026-11-14-item-113-atlas/env.txt), [results.txt](runs/2026-11-14-item-113-atlas/results.txt), [steps.txt](runs/2026-11-14-item-113-atlas/steps.txt); Item 837: [run.sh.txt](runs/2026-11-14-item-837-atlas/run.sh.txt), [env.txt](runs/2026-11-14-item-837-atlas/env.txt), [results.txt](runs/2026-11-14-item-837-atlas/results.txt), [keep-938.txt](runs/2026-11-14-item-837-atlas/keep-938.txt); Item 839: [run.sh.txt](runs/2026-11-15-item-839-atlas/run.sh.txt), [env.txt](runs/2026-11-15-item-839-atlas/env.txt), [results.txt](runs/2026-11-15-item-839-atlas/results.txt); Phase 3: [run.sh.txt](runs/2026-11-16-item-839-phase3-atlas/run.sh.txt), [env.txt](runs/2026-11-16-item-839-phase3-atlas/env.txt), [results.txt](runs/2026-11-16-item-839-phase3-atlas/results.txt) |
+| Rule plug-in vs. reasoner maintenance (item 547) | `stanley` (shared development laptop) | Sparkles `4a5bcac9`, 2026-11-14 | [run.sh.txt](runs/2026-11-14-item-547-stanley/run.sh.txt), [env.txt](runs/2026-11-14-item-547-stanley/env.txt), [l10-k1000.txt](runs/2026-11-14-item-547-stanley/l10-k1000.txt) |
+| Reasoner witnesses (item 416) | Namespace (8-core AMD EPYC, 16 GB) | Base `0dc27215` vs. witness `25f927df`, 2026-11-01 | [run.sh.txt](runs/2026-11-01-witnesses-nsc/run.sh.txt), [env.txt](runs/2026-11-01-witnesses-nsc/env.txt), [mat.txt](runs/2026-11-01-witnesses-nsc/mat.txt), [latency-base.jsonl](runs/2026-11-01-witnesses-nsc/latency-base.jsonl), [latency-witnesses.jsonl](runs/2026-11-01-witnesses-nsc/latency-witnesses.jsonl) |
+| OWL 2 RL reference agreement and deletion check | `stanley` (development laptop) | Sparkles `233f0362`, Nemo 0.10.1, 2026-11-09 | [commands.txt](runs/2026-11-09-rl-reference-agreement-stanley/commands.txt), [env.txt](runs/2026-11-09-rl-reference-agreement-stanley/env.txt), [deletion commands.txt](runs/2026-11-09-item-798-delete-stanley/commands.txt) |
+| Materialization against Nemo 0.10.1 | `atlas` (benchmark worker) | Sparkles `faaddcdb`, harness `fcf8623a` (`acc3f8ad` for OWL2Bench(5) `owl-rl`), 2026-11-15 | [commands.txt](runs/2026-11-15-rl-reference-timing-atlas/commands.txt), [env.txt](runs/2026-11-15-rl-reference-timing-atlas/env.txt) |
+| Derived-table cache calibration and resize | Boat worker `bx_4utxt2gu` (LUBM(1)) and `atlas` (Intel Core i5-13500, resize) | Legacy `db6a34da` vs. initial calibration `9fb52238` vs. incremental caller-hold accounting | [record.json](runs/derived-table-cache-resize-atlas/record.json) |
+| Query-time reasoning latency gate baseline | `forge` (12 Rayon threads); F17 historical reference on Namespace | Sparkles `53220ef6` (engine `04d49b57`), 2026-11-01; historical F17 `d80c0ce7` | [record.json](runs/2026-11-01-reasoning-latency-forge-53220ef6/record.json), [metrics.jsonl](runs/2026-11-01-reasoning-latency-forge-53220ef6/metrics.jsonl), [output.log](runs/2026-11-01-reasoning-latency-forge-53220ef6/output.log), [run.sh.txt](runs/2026-11-01-reasoning-latency-forge-53220ef6/run.sh.txt) |
+| Reuse of tables across commits (item 19) | `atlas` (20 Rayon threads, quiet) | Before `65c570db` vs. reuse `84dc3c11`, 2026-11-14 | [env.txt](runs/2026-11-14-item-19-table-reuse-atlas/env.txt) |

@@ -54,9 +54,8 @@ independent reference oracle. `mise run bench:watdiv 100` reproduces the run.
 | **complex (C)** | 3 of 3 | **14.1** | 314 | 84.3 | 31.6 | 621 |
 | **all templates** | 20 of 20 | **4.63** | 13.6 | 17.9 | 6.97 | 16.2 |
 
-*Sparkles was measured on forge on 2026-10-23 at commit 6699f27d, and the other engines on
-2026-10-20. The [WatDiv record](../2026-10-23-watdiv-100-forge.json) has the raw
-instance timings, answer fingerprints and load measurements.*
+*Measured on Forge; commit revisions, dates and the WatDiv raw record appear in
+[Run environment](#run-environment).*
 
 Sparkles has the lowest mean on 19 of the 20 templates and on 81 of 88 instances.
 Fluree's S7 mean is 0.04% lower, a tie. Fluree has the lower mean on L1-1, L1-5, F2-1,
@@ -66,14 +65,21 @@ and includes the complete response.
 
 ### L1, L3 and S7 rerun
 
-A [rerun on forge](runs/2026-11-02-l1-rerun-forge/README.md) timed the L1, L3 and S7
-instances of Sparkles and Fluree again in three rounds, each with fresh servers. Sparkles
-had the lower mean on L1-1 in every round, 3.57 to 3.71 ms against 3.57 to 3.80 ms, and the
-lower geometric mean on all three templates in every round. A Sparkles server spends about
-0.29 ms on L1-1, the least of the L1 instances, and the rest of each request is the cost of
-the `curl` process. The 11% difference of the full run did not recur.
+A rerun on Forge timed the L1, L3 and S7 instances of Sparkles and Fluree again in three
+rounds, each with fresh servers. Sparkles had the lower mean on L1-1 in every round, 3.57
+to 3.71 ms against 3.57 to 3.80 ms, and the lower geometric mean on all three templates in
+every round. A Sparkles server spends about 0.29 ms on L1-1, the least of the L1
+instances, and the rest of each request is the cost of the `curl` process. The 11%
+difference of the full run did not recur.
 
-*Measured on forge on 2026-11-02 with Sparkles at commit b62d3722 and Fluree 4.2.2.*
+*Measured on Forge (see [Run environment](#run-environment)).*
 
 WatDiv was created by G. Aluç, O. Hartig, M. T. Özsu and K. Daudjee, “Diversified Stress
 Testing of RDF Data Management Systems,” ISWC 2014.
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| WatDiv scale 100 full 5-engine suite | `forge` | Sparkles `6699f27d` (2026-10-23); peer engines 2026-10-20 | [2026-10-23-watdiv-100-forge.json](../2026-10-23-watdiv-100-forge.json) |
+| L1, L3 and S7 rerun (Sparkles vs. Fluree) | `forge` | Sparkles `b62d3722` vs. Fluree 4.2.2, 2026-11-02 | [2026-11-02-l1-rerun-forge](runs/2026-11-02-l1-rerun-forge/README.md) |

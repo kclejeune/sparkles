@@ -33,11 +33,9 @@ five runs after one warm-up at 10.5M. `scripts/bench-text.sh` reproduces the run
 | highlight | **11.4 ± 0.3** | 103.7 ± 10.1 | 15.0 ± 1.9 | **70.6 ± 0.5** | 841.8 ± 46.2 | 94.8 ± 6.5 |
 | stemmed | **3.9 ± 0.2** | 11.1 ± 1.3 | 6.2 ± 0.3 | **5.4 ± 0.3** | 53.5 ± 0.9 | 18.6 ± 2.6 |
 
-*At 1.05M, Sparkles was measured on forge on 2026-10-23 at commit 6699f27d and the other
-engines on 2026-10-20, each under a 12 GiB limit with clients pinned to CPU 11. The
-[full-text record](../2026-10-23-text-1.05m-forge.json) has the samples and answer
-fingerprints. The 10.5M figures come from the runs of 2026-10-03 to 2026-10-09 without that
-isolation.*
+*Measured on Forge; the 1.05M runs ran under a 12 GiB limit with clients pinned to
+CPU 11, while the 10.5M runs ran without that isolation (revisions, dates and raw record
+in [Run environment](#run-environment)).*
 
 QLever's lead on `common-count` at 10.5M, which counts 49,837 hits, is within 10%. The
 highlight form returns plain literals in QLever and marked words in Sparkles and Jena.
@@ -55,3 +53,10 @@ Access logging and Prometheus metrics are on by default. With both on, the canon
 queries at 10.5M summed to 1,027 ms of means, against 1,031 ms with
 `--no-access-log --no-metrics`. Under 16 clients the server answered 225 star joins per
 second with them on and 239 with them off, in a single pair of runs.
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Full-text 1.05M comparison | `forge` (12 GiB limit, clients pinned to CPU 11) | Sparkles `6699f27d` (2026-10-23); peer engines 2026-10-20 | [2026-10-23-text-1.05m-forge.json](../2026-10-23-text-1.05m-forge.json) |
+| Full-text 10.5M comparison | `forge` (without CPU/cgroup isolation) | 2026-10-03 to 2026-10-09 | Summary table above |

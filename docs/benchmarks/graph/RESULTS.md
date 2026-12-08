@@ -40,11 +40,11 @@ person to everyone costs 1.4–1.8× the `+` count, since it also keeps path par
 levels, and weighted search costs 5.6–6.3× the unweighted search.
 
 `path:excludePredicate` and `path:maxDegree` add no measurable cost to searches that use
-neither parameter. In a screen of the path searches above at 10.5M, on an 8-vCPU Namespace
-instance on 2026-10-23 with four A, B, B, A rounds, the geometric mean of server time with
-the parameters' code against without it was 0.97, and medians of one build varied by up to
-77% between server processes, so no change was above the noise. Searches backward and both
-ways do not pass through literals.
+neither parameter. In a screen of the path searches above at 10.5M on a Namespace instance
+with four A, B, B, A rounds, the geometric mean of server time with the parameters' code
+against without it was 0.97, and medians of one build varied by up to 77% between server
+processes, so no change was above the noise. Searches backward and both ways do not pass
+through literals.
 
 ### Weighted pair searches
 
@@ -82,10 +82,10 @@ addresses it. The unweighted `ps-pair`, `ps-pair-all`, `ps-pair-k5` and `ps-valu
 measured 3 to 4% slower in every round although the change does not touch their search,
 and item 276 looks for the cause.
 
-*Measured on forge, an Intel Core i5-13500, on 2026-10-24, with the server on one core and
-the client on another, in interleaved A, B, B, A rounds. With all weights 1 there were four
-rounds of 20 requests per query, or one round of three for the five cheapest paths. With
-weights from 1 to 100 there were two rounds of five, or one round of three.*
+*Measured on Forge with the server and client pinned to separate cores in interleaved
+A, B, B, A rounds: four rounds of 20 requests per query with all weights 1 (one round of
+three for the five cheapest paths), and two rounds of five with weights 1 to 100 (one
+round of three for the five cheapest paths). See [Run environment](#run-environment).*
 
 <a id="graph-algorithm-polling"></a>
 
@@ -123,3 +123,11 @@ label propagation, triangle counting, K-core and FastRP moved by −0.4% to +1.4
 noise of the measurement. Breadth-first search charges at most 9.1 MB at its peak on this
 graph, and a unit test keeps it under 16 bytes a node on a graph of 100,000 nodes of degree
 50. The graph is uniform random, so it has no node of very high degree.
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| Path search parameter screen (`excludePredicate`, `maxDegree`) | 8-vCPU Namespace instance | 2026-10-23 | Inline screen output |
+| Weighted pair searches (bidirectional Dijkstra and Yen) | `forge` (Intel Core i5-13500, pinned server and client cores) | 2026-10-24 | [F07 Outcome](../../specs/F07-path-search.md#weighted-searches-from-both-ends-2026-10-24) |
+| Graph algorithms polling cost (1M nodes, 5M edges) | `forge` (4 cores pinned) | Release `polling_cost` test | `tests/graph_algorithms_scale.rs` |

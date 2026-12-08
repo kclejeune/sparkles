@@ -47,13 +47,11 @@ marks an unresolved answer disagreement, whose latency is not ranked.
 | q11 | **3.41** | 6.63 | 6.13 | 3.56 † | 3.54 |
 | q12 | **3.65** | 7.18 | 11.96 † | 3.96 † | 3.90 |
 
-*The paired `q5` cells for Sparkles, QLever and Fluree come from the
-[query record](../2026-10-25-competitive-query-pairs-forge.json), with Sparkles
-at `2ec8a266`. The paired `q7` and `q8` cells for Sparkles and Oxigraph come from the
-first pass of the [Wave A run](runs/2026-10-31-wave-a-forge/README.md), with Sparkles
-at `47bec6f2`, and pool ninety samples after ten warm-ups per instance. The
-[Explore record](../2026-10-23-bsbm-10m-explore-forge.json)
-keeps the other cells, measured with Sparkles at `6699f27d`, and the driver status.*
+*The paired `q5` cells for Sparkles, QLever and Fluree come from the competitive-query
+paired run, the paired `q7` and `q8` cells for Sparkles and Oxigraph come from the first
+pass of the Wave A run (ninety samples after ten warm-ups per instance), and the remaining
+cells and driver status come from the Explore suite record. Revisions and record links
+appear in [Run environment](#run-environment).*
 
 Direct checks against the generated triples independently confirm Sparkles' answers to
 all three instances of q8, q11 and q12. The checks reconstruct the selected reviews,
@@ -124,13 +122,11 @@ the run.
 | q7 | **52.62** | 74.60 | 59.38 | 210.01 | timeout |
 | q8 | **35.04** | 121.75 | 68.09 † | 202.66 † | 184.04 |
 
-*The paired `q2` cells for Sparkles, QLever and Fluree come from the
-[query record](../2026-10-25-competitive-query-pairs-forge.json), with Sparkles
-at `2ec8a266`. The paired `q3` cells for Sparkles and QLever come from the first final
-pass of the [hybrid placement run](runs/2026-11-02-hybrid-placement-forge/README.md#final-measurements),
-with Sparkles at `bf2b473c`, and pool ninety samples after ten warm-ups per instance. The
-[BI record](../2026-10-23-bsbm-10m-bi-forge.json) preserves
-the other cells, measured with Sparkles at `6699f27d`, including failures.*
+*The paired `q2` cells for Sparkles, QLever and Fluree come from the competitive-query
+paired run, the paired `q3` cells for Sparkles and QLever come from the first final pass
+of the hybrid placement run (ninety samples after ten warm-ups per instance), and the
+remaining cells and failures come from the BI suite record. Revisions and record links
+appear in [Run environment](#run-environment).*
 
 The answer checks compare raw answers captured on atlas, where each engine served the same
 data alone with the same binaries, because QLever's check on forge left q4 to q8 without
@@ -185,7 +181,7 @@ At sixteen clients, q2 instances of about 450 MB each queued for the pool and so
 the admission wait. The current engine streams that q4 instance and answers it in 15.1 s
 with a peak resident size of 282 MB under the default pool, where eager execution takes
 17.7 s and 8.3 GB, and a request larger than the whole pool answers `507` without
-`Retry-After` ([roadmap](../../ROADMAP.md) item 96). A one-client retry at identified build `6b7f32ce` first reaches a different budget:
+`Retry-After` ([roadmap](../../ROADMAP.md) item 96). A one-client retry in the error-recovery build first reaches a different budget:
 a generated BI `q6` requests 200,003,584 intermediate rows against the default limit of
 200 million. Enabling spill does not change that row limit. A benchmark-only
 `--max-rows 1000000000` completes that exact query with ten bindings, but the full driver
@@ -203,3 +199,16 @@ ranked.
 The [completed recovery inventory](../2026-10-25-query-error-recovery-inventory.json)
 retains every remaining driver or fixed-instance failure with its source and next step.
 A completed single generated query does not fill a missing 500-mix throughput cell.
+
+## Run environment
+
+| Run | Host | Commit / Build | Record |
+|---|---|---|---|
+| BSBM Explore 10M full suite | `forge` (12 GiB cap) | Sparkles `6699f27d`, 2026-10-23 | [2026-10-23-bsbm-10m-explore-forge.json](../2026-10-23-bsbm-10m-explore-forge.json) |
+| BSBM Explore paired `q5` and BI paired `q2` | `forge` (12 GiB cap) | Sparkles `2ec8a266`, 2026-10-25 | [2026-10-25-competitive-query-pairs-forge.json](../2026-10-25-competitive-query-pairs-forge.json) |
+| BSBM Explore paired `q7` and `q8` (Wave A) | `forge` (12 GiB cap) | Sparkles `47bec6f2`, 2026-10-31 | [2026-10-31-wave-a-forge](runs/2026-10-31-wave-a-forge/README.md) |
+| BSBM Explore driver recovery (Oxigraph / QLever) | `forge` (12 GiB cap) | Isolated driver checks, 2026-10-25 | [record.json](runs/2026-10-25-error-recovery-explore-forge/isolated/oxigraph/results/record.json), [validation.json](runs/2026-10-25-error-recovery-explore-forge/validation.json) |
+| BSBM BI 10M full suite | `forge` (12 GiB cap) | Sparkles `6699f27d`, 2026-10-23 | [2026-10-23-bsbm-10m-bi-forge.json](../2026-10-23-bsbm-10m-bi-forge.json) |
+| BSBM BI paired `q3` (hybrid placement) | `forge` (12 GiB cap) | Sparkles `bf2b473c`, 2026-11-02 | [2026-11-02-hybrid-placement-forge](runs/2026-11-02-hybrid-placement-forge/README.md#final-measurements) |
+| BSBM BI 1-client driver retry (`q6` row budget) | `forge` (12 GiB cap, `--max-rows 1000000000`) | Sparkles `6b7f32ce`, 2026-10-25 | [validation.json](runs/2026-10-25-error-recovery-forge/validation.json) |
+| Completed recovery inventory | Cross-run accounting | Retained failure inventory, 2026-10-25 | [2026-10-25-query-error-recovery-inventory.json](../2026-10-25-query-error-recovery-inventory.json) |
