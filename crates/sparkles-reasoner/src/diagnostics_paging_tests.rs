@@ -60,6 +60,7 @@ impl Drop for Seams {
     fn drop(&mut self) {
         PAGE_TIMEOUT.with(|c| c.set(None));
         CANDIDATES_CAP.with(|c| c.set(None));
+        AFTER_PAGE_HOOK.with(|h| *h.borrow_mut() = None);
         DELTA_CHUNK_HOOK.with(|h| *h.borrow_mut() = None);
     }
 }
@@ -400,6 +401,7 @@ fn gate_asserted_union_admits_cold_graph_ids_before_trivial_query() {
             gate_query: Some(&query),
             report_bytes: None,
             report_held: None,
+            scratch_held: None,
         };
         run.select(
             "SELECT ?probe WHERE { BIND(1 AS ?probe) }",
@@ -462,4 +464,250 @@ fn f16_ill_typed_literals_come_from_the_vocabulary() {
     assert!(Arc::ptr_eq(&s.snapshot().generation, &generation));
     assert_eq!(foci(&s, &[]), ["<http://ex.org/c>"]);
     assert_eq!(scans_of(&generation), 1);
+}
+
+/// A store of `ttl` in Turtle, with the prefixes `ex:`, `owl:` and `xsd:`.
+fn turtle(ttl: &str) -> Store {
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        format!(
+            "@prefix ex: <http://ex.org/> .
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+             {ttl}"
+        )
+        .into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    s
+}
+
+/// Two hexBinary forms of one value of 256 KiB each, whose comparison needs about
+/// 2 MiB of scratch, and that scratch.
+fn large_equal_literals() -> (Term, Term, u64) {
+    let hex = "AB".repeat(128 << 10);
+    let lit = |lex: String| Literal::new_typed_literal(lex, oxrdf::vocab::xsd::HEX_BINARY);
+    let (a, b) = (lit(hex.to_lowercase()), lit(hex));
+    let scratch =
+        (crate::datavalue::canonical_scratch(&a) + crate::datavalue::canonical_scratch(&b)) as u64;
+    (Term::Literal(a), Term::Literal(b), scratch)
+}
+
+/// Compares `a` and `b` as a gate under `query` does, against a row of a page that the
+/// gate read, after `hold` adds a charge of its own to that page's query account.
+fn gate_compare(
+    query: &QueryOptions,
+    a: &Term,
+    b: &Term,
+    hold: impl FnOnce(&Row) -> sparkles_core::Result<Box<dyn std::any::Any>>,
+) -> sparkles_core::Result<Option<bool>> {
+    let s = turtle("ex:a ex:p 1 .");
+    let snap = s.snapshot();
+    let scratch = crate::budget::Budget::with_parent(
+        query
+            .max_memory_bytes
+            .map(|m| m.min(usize::MAX as u64) as usize),
+        query.pool.as_ref().map(|p| p.work_parent()),
+    );
+    let scratch = std::cell::RefCell::new(crate::budget::Held::new(&scratch));
+    let run = Run {
+        snap: &snap,
+        check: CHECKS
+            .iter()
+            .find(|c| c.id == "negative-property-assertion")
+            .unwrap(),
+        text: String::new(),
+        deadline: None,
+        inferences: false,
+        graphs: &[],
+        names: &Names::new(&BTreeMap::new()),
+        typings: None,
+        grant: None,
+        access: None,
+        cancel: None,
+        max_memory: query.max_memory_bytes,
+        gate_query: Some(query),
+        report_bytes: None,
+        report_held: None,
+        scratch_held: Some(&scratch),
+    };
+    let row = run
+        .select("SELECT ?x WHERE { ?x ?p ?o }", false, Vec::new())?
+        .into_iter()
+        .next()
+        .unwrap();
+    let _held = hold(&row)?;
+    run.same_value(&row, a, b)
+}
+
+/// The page of candidates that a gate reads and the scratch of the literals it compares
+/// share the gate's one memory limit: each fits under the limit alone, but a page whose
+/// live bytes leave less than the scratch is refused the comparison with a budget
+/// error, although the scratch alone fits the gate's scratch budget.
+#[test]
+fn gate_page_and_scratch_share_one_memory_limit() {
+    let (a, b, scratch) = large_equal_literals();
+    let limit = 2 * scratch;
+    let query = QueryOptions {
+        max_memory_bytes: Some(limit),
+        ..Default::default()
+    };
+    let none = |_: &Row| Ok(Box::new(()) as Box<dyn std::any::Any>);
+    assert_eq!(gate_compare(&query, &a, &b, none).unwrap(), Some(true));
+    // a page that holds more than the limit less the scratch leaves no room for it
+    let page = |row: &Row| {
+        let held = row.result.output_budget().reserve(limit - scratch / 2)?;
+        Ok(Box::new(held) as Box<dyn std::any::Any>)
+    };
+    assert!(matches!(
+        gate_compare(&query, &a, &b, page),
+        Err(Error::BudgetExceeded(budget)) if budget.kind == sparkles_core::error::BudgetKind::Memory
+    ));
+}
+
+/// A gate charges the scratch of the canonical literals it compares to its memory
+/// pool, apart from the retained report, and a refused charge fails the comparison
+/// with a budget error. The pool has room for the scratch until other work takes what
+/// is left of it once the page is read.
+#[test]
+fn gate_charges_canonical_literal_scratch() {
+    let (a, b, scratch) = large_equal_literals();
+    let pool = sparkles_core::sparql::pool::QueryPool::new(64 << 20);
+    let query = QueryOptions {
+        pool: Some(pool.clone()),
+        ..Default::default()
+    };
+    let none = |_: &Row| Ok(Box::new(()) as Box<dyn std::any::Any>);
+    assert_eq!(gate_compare(&query, &a, &b, none).unwrap(), Some(true));
+    assert_eq!(pool.granted(), 0);
+    let occupy = |_: &Row| {
+        let free = pool.capacity() - pool.granted();
+        assert!(free > scratch);
+        Ok(Box::new(pool.try_grant(free).unwrap()) as Box<dyn std::any::Any>)
+    };
+    assert!(matches!(
+        gate_compare(&query, &a, &b, occupy),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(pool.granted(), 0);
+}
+
+/// A deadline that passes while the candidates of a page are compared stops the check
+/// at the comparison's own checkpoint, before the conflict on the page is reported, so
+/// a report never says that it is complete when it did not compare every candidate.
+/// Without the inferences nothing else after the page checks the deadline before the
+/// finding is kept, so a later checkpoint would report the finding as truncated.
+#[test]
+fn a_deadline_during_comparison_is_a_timeout() {
+    let _seams = Seams;
+    let s = turtle(
+        "ex:n owl:sourceIndividual ex:a ; owl:assertionProperty ex:p ; owl:targetValue 1 .
+         ex:a ex:p \"01\"^^xsd:int .",
+    );
+    let run = || {
+        diagnose(
+            s.snapshot(),
+            &DiagnoseOptions {
+                checks: vec!["negative-property-assertion".into()],
+                inferences: false,
+                timeout: Some(Duration::from_secs(2)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let r = run();
+    assert_eq!(r.status, ReportStatus::ViolationsFound);
+    assert_eq!(r.findings.len(), 1);
+    sleep_past_deadline_after_page();
+    let r = run();
+    assert_eq!(r.checks[0].status, CheckStatus::Timeout);
+    assert!(r.findings.is_empty());
+    assert_eq!(r.status, ReportStatus::Incomplete);
+}
+
+/// A deadline that passes after the last page is read, when the page holds no
+/// candidate to compare, stops the check at the checkpoint after the last page, so
+/// an empty last page does not make the check complete.
+#[test]
+fn a_deadline_after_an_empty_last_page_is_a_timeout() {
+    let _seams = Seams;
+    let s =
+        turtle("ex:n owl:sourceIndividual ex:a ; owl:assertionProperty ex:p ; owl:targetValue 1 .");
+    let run = || {
+        diagnose(
+            s.snapshot(),
+            &DiagnoseOptions {
+                checks: vec!["negative-property-assertion".into()],
+                inferences: false,
+                timeout: Some(Duration::from_secs(2)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let r = run();
+    assert_eq!(r.status, ReportStatus::NoneFound);
+    sleep_past_deadline_after_page();
+    let r = run();
+    assert_eq!(r.checks[0].status, CheckStatus::Timeout);
+    assert_eq!(r.status, ReportStatus::Incomplete);
+}
+
+/// Makes each page of candidates wait for the deadline once it is read.
+fn sleep_past_deadline_after_page() {
+    AFTER_PAGE_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|deadline| {
+            if let Some(d) = deadline {
+                std::thread::sleep(d.saturating_duration_since(Instant::now()));
+            }
+        }))
+    });
+}
+
+/// The sort key of a term distinguishes every term that the N-Triples form of the
+/// finding key distinguishes: literals that differ only in their base direction, and
+/// triple terms, nested ones included, which have a key of their own.
+#[test]
+fn term_keys_distinguish_every_term() {
+    let s = turtle("");
+    let terms = [
+        "\"text\"@en--ltr",
+        "\"text\"@en--rtl",
+        "\"text\"@en",
+        "\"text\"",
+        "\"text\"^^<http://ex.org/t>",
+        "\"a\\\"b\"",
+        "<http://ex.org/a>",
+        "<<( <http://ex.org/s> <http://ex.org/p> \"text\"@en--ltr )>>",
+        "<<( <http://ex.org/s> <http://ex.org/p> \"text\"@en--rtl )>>",
+        "<<( <http://ex.org/s> <http://ex.org/p> <http://ex.org/o> )>>",
+        "<<( <http://ex.org/s> <http://ex.org/p> \
+         <<( <http://ex.org/s> <http://ex.org/p> <http://ex.org/o> )>> )>>",
+        "<<( <http://ex.org/s> <http://ex.org/p> \
+         <<( <http://ex.org/s> <http://ex.org/p> <http://ex.org/o2> )>> )>>",
+    ];
+    let text = format!(
+        "SELECT ?t ({} AS ?k) WHERE {{ VALUES ?t {{ {} }} }}",
+        term_key("?t"),
+        terms.join(" ")
+    );
+    let r = sparkles_core::sparql::query(s.snapshot(), &text, &QueryOptions::default())
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let rows = r.rows().unwrap();
+    assert_eq!(rows.len(), terms.len());
+    let mut keys = HashSet::new();
+    for i in 0..rows.len() {
+        let row = rows.row(i).unwrap();
+        let (t, k) = (&row.values()[0], &row.values()[1]);
+        let Some(Term::Literal(k)) = k else {
+            panic!("no key for {t:?}")
+        };
+        assert!(
+            keys.insert(k.value().to_string()),
+            "{t:?} shares its key {k}"
+        );
+    }
 }

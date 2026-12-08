@@ -1,13 +1,33 @@
 # negative-property-assertion: a property assertion that a negative property assertion
-# denies (OWL 2 RL prp-npa1 for owl:targetIndividual, prp-npa2 for owl:targetValue).
+# denies (OWL 2 RL prp-npa1 for owl:targetIndividual, prp-npa2 for owl:targetValue, with
+# dt-eq for a literal target).
 #
-# The target is matched as the same RDF term. The checker appends a LIMIT.
+# The first branch matches the target as the same RDF term, and leaves ?v unbound. The
+# second finds the other literal values of the source individual's property for a
+# literal owl:targetValue, and the checker reports such a candidate only when the data
+# values of the OWL 2 datatype map decide that it is the target's value (datavalue.rs),
+# so "01"^^xsd:int is denied by a target of 1. An axiom without a literal target costs
+# no walk of the property's values. The checker reads the candidates in pages in the
+# order of its variables and stops at the limit on findings, so the values that differ
+# from the target never hide a denied one.
 PREFIX owl: <http://www.w3.org/2002/07/owl#>
 
-SELECT DISTINCT ?a ?x ?p ?t ?y WHERE {
-  VALUES ?t { owl:targetIndividual owl:targetValue }
-  ?a owl:sourceIndividual ?x ;
-     owl:assertionProperty ?p ;
-     ?t ?y .
-  ?x ?p ?y .
+SELECT DISTINCT ?a ?x ?p ?t ?y ?v WHERE {
+  {
+    VALUES ?t { owl:targetIndividual owl:targetValue }
+    ?a owl:sourceIndividual ?x ;
+       owl:assertionProperty ?p ;
+       ?t ?y .
+    ?x ?p ?y .
+  }
+  UNION
+  {
+    VALUES ?t { owl:targetValue }
+    ?a ?t ?y .
+    FILTER(isLiteral(?y))
+    ?a owl:sourceIndividual ?x ;
+       owl:assertionProperty ?p .
+    ?x ?p ?v .
+    FILTER(isLiteral(?v) && !sameTerm(?v, ?y))
+  }
 }

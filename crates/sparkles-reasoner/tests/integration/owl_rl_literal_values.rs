@@ -1,7 +1,8 @@
-//! Literal value equality under OWL 2 RL (roadmap item 518): `dt-type2`, `dt-eq` and
-//! `dt-diff` decided from the data values of literals, where keys, inverse functional
-//! properties, `owl:hasValue`, functional properties, cardinality restrictions and
-//! `owl:sameAs` read them.
+//! Literal value equality under OWL 2 RL (roadmap items 518 and 1742): `dt-type2`,
+//! `dt-eq` and `dt-diff` decided from the data values of literals, where keys, inverse
+//! functional properties, `owl:hasValue`, functional properties, cardinality
+//! restrictions, `owl:sameAs`, `owl:differentFrom`, `owl:AllDifferent` and negative
+//! property assertions read them.
 
 use serde_json::Value as J;
 use sparkles_core::io::{RdfFormat, Source};
@@ -534,4 +535,439 @@ fn why_not_rules_out_iri_outputs_of_canonical_values() {
     assert!(hypotheses.is_empty(), "{hypotheses:?}");
     let c = rules.iter().find(|c| c.rule.name == "dt-eq-key").unwrap();
     assert!(!c.blocked_by.is_empty(), "{c:?}");
+}
+
+/// A store of the asserted `ttl` with `inferred` in the inferred graph, as a
+/// materialization would leave it.
+fn with_inferred(ttl: &str, inferred: &str) -> Store {
+    let s = Store::in_memory(StoreOptions::default());
+    let trig = format!("{PREFIXES}{ttl}\n<{INFERRED_GRAPH}> {{ {inferred} }}");
+    s.load(&[Source::from_bytes(
+        trig.clone().into_bytes(),
+        RdfFormat::TriG,
+        None,
+    )])
+    .unwrap_or_else(|e| panic!("{e:#}\n{trig}"));
+    s
+}
+
+/// The finding of `r` whose focus is `ex:{local}`.
+fn finding_of<'a>(r: &'a J, local: &str) -> &'a J {
+    r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["focus"]["value"] == format!("http://ex.org/{local}"))
+        .unwrap_or_else(|| panic!("no finding for {local}: {r:#}"))
+}
+
+/// `prp-npa2` with `dt-eq`: a negative property assertion denies every form of its
+/// target value, and a value of a disjoint value space or a literal without a value
+/// that is not the target's term is not denied.
+#[test]
+fn negative_property_assertions_deny_every_form_of_the_value() {
+    let s = asserted(
+        r#"ex:n1 owl:sourceIndividual ex:a ; owl:assertionProperty ex:age ; owl:targetValue 1 .
+        ex:a ex:age "01"^^xsd:int .
+        ex:n2 owl:sourceIndividual ex:b ; owl:assertionProperty ex:age ;
+            owl:targetValue "1.0E0"^^xsd:double .
+        ex:b ex:age 1 .
+        ex:n3 owl:sourceIndividual ex:c ; owl:assertionProperty ex:code ;
+            owl:targetValue "x"^^ex:dt .
+        ex:c ex:code "x"^^ex:dt .
+        ex:n4 owl:sourceIndividual ex:d ; owl:assertionProperty ex:code ;
+            owl:targetValue "x"^^ex:dt .
+        ex:d ex:code "y"^^ex:dt, "x" .
+        ex:n5 owl:sourceIndividual ex:e ; owl:assertionProperty ex:at ;
+            owl:targetValue "2000-01-01T13:00:00+01:00"^^xsd:dateTime .
+        ex:e ex:at "2000-01-01T12:00:00Z"^^xsd:dateTime .
+        ex:n6 owl:sourceIndividual ex:f ; owl:assertionProperty ex:name ;
+            owl:targetValue "abc"^^xsd:token .
+        ex:f ex:name "abc"@en, "abd" .
+        ex:n7 owl:sourceIndividual ex:g ; owl:assertionProperty ex:knows ;
+            owl:targetIndividual ex:h .
+        ex:g ex:knows ex:i ."#,
+    );
+    let r = report(&s, "negative-property-assertion", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(
+        focus(f),
+        ["a", "c", "e"].map(|x| format!("http://ex.org/{x}")),
+        "{r:#}"
+    );
+    let a = finding_of(&r, "a");
+    assert_eq!(a["rule"], "prp-npa2", "{a:#}");
+    assert_eq!(a["basis"], "asserted", "{a:#}");
+    assert_eq!(a["evidence"]["target"]["value"], "1", "{a:#}");
+    assert_eq!(a["evidence"]["value"]["value"], "01", "{a:#}");
+    assert_eq!(
+        a["message"],
+        "ex:a ex:age \"01\"^^xsd:int is stated, which is the value 1 that the negative \
+         property assertion ex:n1 denies",
+    );
+    // the same term needs no value and states no other form
+    let c = finding_of(&r, "c");
+    assert!(c["evidence"].get("value").is_none(), "{c:#}");
+}
+
+/// `eq-diff1` with `dt-eq`: two individuals declared different whose `owl:sameAs`
+/// classes hold two forms of one value are the same individual, and two different values
+/// or values of disjoint value spaces leave them different.
+#[test]
+fn different_individuals_with_one_value_are_inconsistent() {
+    let s = asserted(
+        r#"ex:a owl:sameAs 1 . ex:b owl:sameAs "01"^^xsd:int . ex:a owl:differentFrom ex:b .
+        ex:c owl:sameAs "x" . ex:d owl:sameAs "x"^^xsd:string . ex:d owl:differentFrom ex:c .
+        ex:e owl:sameAs 2 . ex:f owl:sameAs "2.0E0"^^xsd:double . ex:e owl:differentFrom ex:f .
+        ex:g owl:differentFrom 3 . ex:g owl:sameAs "3.0"^^xsd:decimal .
+        ex:h owl:sameAs ex:i . ex:i owl:sameAs "4"^^xsd:short . ex:j owl:sameAs 4 .
+        ex:h owl:differentFrom ex:j .
+        ex:k owl:sameAs 5 . ex:l owl:sameAs 6 . ex:k owl:differentFrom ex:l .
+        ex:m owl:sameAs "y"@en . ex:n owl:sameAs "y"@de . ex:m owl:differentFrom ex:n ."#,
+    );
+    let r = report(&s, "same-different", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(
+        focus(f),
+        ["a", "d", "g", "h"].map(|x| format!("http://ex.org/{x}")),
+        "{r:#}"
+    );
+    let a = finding_of(&r, "a");
+    assert_eq!(a["rule"], "eq-diff1", "{a:#}");
+    assert_eq!(a["basis"], "asserted", "{a:#}");
+    assert_eq!(a["evidence"]["other"]["value"], "http://ex.org/b", "{a:#}");
+    let values: Vec<&str> = a["evidence"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["01", "1"], "{a:#}");
+    // a literal declared different is its own class's value
+    let g = finding_of(&r, "g");
+    assert_eq!(g["evidence"]["other"]["value"], "3", "{g:#}");
+}
+
+/// `eq-diff2` and `eq-diff3` with `dt-eq`: two members of an `owl:AllDifferent` axiom
+/// whose classes hold two forms of one value are the same individual, as are two
+/// members that are themselves two forms of one value. One member with two forms of its
+/// value is no conflict, and neither are values of disjoint value spaces.
+#[test]
+fn all_different_members_with_one_value_are_inconsistent() {
+    let s = asserted(
+        r#"ex:D1 a owl:AllDifferent ; owl:members ( ex:a ex:b ex:c ) .
+        ex:a owl:sameAs 1 . ex:c owl:sameAs "01"^^xsd:int .
+        ex:D2 a owl:AllDifferent ; owl:distinctMembers ( 2 ex:e "2.0"^^xsd:decimal ) .
+        ex:D3 a owl:AllDifferent ; owl:members ( ex:f ex:g ) .
+        ex:f owl:sameAs 3 . ex:g owl:sameAs "3.0E0"^^xsd:double .
+        ex:D4 a owl:AllDifferent ; owl:members ( ex:h 4 ) .
+        ex:h owl:sameAs "+4"^^xsd:integer .
+        ex:D5 a owl:AllDifferent ; owl:members ( ex:i ex:j ) .
+        ex:i owl:sameAs 5, "05"^^xsd:int . ex:j owl:sameAs 6 ."#,
+    );
+    let r = report(&s, "all-different", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    let mut axioms: Vec<&str> = f
+        .iter()
+        .map(|x| x["evidence"]["axiom"]["value"].as_str().unwrap())
+        .collect();
+    axioms.sort();
+    assert_eq!(
+        axioms,
+        ["D1", "D2", "D4"].map(|x| format!("http://ex.org/{x}")),
+        "{r:#}"
+    );
+    let by_axiom = |d: &str| {
+        f.iter()
+            .find(|x| x["evidence"]["axiom"]["value"] == format!("http://ex.org/{d}"))
+            .unwrap()
+    };
+    let d1 = by_axiom("D1");
+    assert_eq!(d1["rule"], "eq-diff2", "{d1:#}");
+    assert_eq!(
+        d1["evidence"]["individuals"],
+        serde_json::json!([
+            {"type": "uri", "value": "http://ex.org/a"},
+            {"type": "uri", "value": "http://ex.org/c"}
+        ]),
+        "{d1:#}"
+    );
+    assert_eq!(d1["evidence"]["values"].as_array().unwrap().len(), 2);
+    assert_eq!(by_axiom("D2")["rule"], "eq-diff3");
+    assert_eq!(by_axiom("D4")["rule"], "eq-diff2");
+}
+
+/// A finding that joins by value is asserted only when the asserted data hold it, and
+/// uses the inferences when one of its `owl:sameAs` statements is inferred. A term
+/// match that only the inferences state uses them even when the asserted data hold
+/// another literal of the property or class that is not the same value.
+#[test]
+fn value_joined_findings_report_their_basis() {
+    let s = with_inferred(
+        r#"ex:a owl:sameAs 1 . ex:a owl:differentFrom ex:b .
+        ex:c owl:sameAs 2 . ex:d owl:sameAs "02"^^xsd:int . ex:c owl:differentFrom ex:d .
+        ex:e owl:differentFrom ex:f . ex:e owl:sameAs 3 . ex:f owl:sameAs 4 .
+        ex:D1 a owl:AllDifferent ; owl:members ( ex:g ex:h ) . ex:g owl:sameAs 5 .
+        ex:D2 a owl:AllDifferent ; owl:members ( ex:i ex:j ) . ex:i owl:sameAs 6 .
+        ex:j owl:sameAs "6.0"^^xsd:decimal .
+        ex:n1 owl:sourceIndividual ex:k ; owl:assertionProperty ex:p ; owl:targetValue 7 .
+        ex:n2 owl:sourceIndividual ex:l ; owl:assertionProperty ex:p ; owl:targetValue 8 .
+        ex:l ex:p 9 .
+        ex:n3 owl:sourceIndividual ex:m ; owl:assertionProperty ex:p ; owl:targetValue 10 .
+        ex:m ex:p "010"^^xsd:long ."#,
+        r#"ex:b owl:sameAs "01"^^xsd:int . ex:e owl:sameAs ex:f .
+        ex:h owl:sameAs "+5"^^xsd:integer . ex:k ex:p "7.0"^^xsd:decimal . ex:l ex:p 8 .
+        ex:m ex:p "+10"^^xsd:integer ."#,
+    );
+    for (check, expect) in [
+        (
+            "same-different",
+            [
+                ("a", "uses-inferences"),
+                ("c", "asserted"),
+                ("e", "uses-inferences"),
+            ]
+            .as_slice(),
+        ),
+        (
+            "all-different",
+            [("g", "uses-inferences"), ("i", "asserted")].as_slice(),
+        ),
+        (
+            "negative-property-assertion",
+            [
+                ("k", "uses-inferences"),
+                ("l", "uses-inferences"),
+                ("m", "asserted"),
+            ]
+            .as_slice(),
+        ),
+    ] {
+        let r = report(&s, check, true, 100);
+        let f = r["findings"].as_array().unwrap();
+        assert_eq!(f.len(), expect.len(), "{check}: {r:#}");
+        for (x, basis) in expect {
+            assert_eq!(finding_of(&r, x)["basis"], *basis, "{check} {x}: {r:#}");
+        }
+        if check == "negative-property-assertion" {
+            // the finding shows the form that the asserted data state
+            let m = finding_of(&r, "m");
+            assert_eq!(m["evidence"]["value"]["value"], "010", "{m:#}");
+        }
+        // without the inferences only the asserted findings remain
+        let r = report(&s, check, false, 100);
+        let asserted: Vec<String> = expect
+            .iter()
+            .filter(|(_, b)| *b == "asserted")
+            .map(|(x, _)| format!("http://ex.org/{x}"))
+            .collect();
+        assert_eq!(
+            focus(r["findings"].as_array().unwrap()),
+            asserted,
+            "{check}: {r:#}"
+        );
+    }
+}
+
+/// The limit on findings counts findings of the checks that join by value: more than a
+/// page of candidates that are not the same value, which the order reads first, neither
+/// fill it nor hide the conflict after them.
+#[test]
+fn different_value_candidates_do_not_fill_the_finding_limit() {
+    let mut ttl = String::from("ex:a owl:sameAs 1 .\n");
+    for i in 0..300 {
+        // ex:a sorts before ex:z, and every pair is two values
+        ttl += &format!(
+            "ex:a owl:differentFrom ex:b{i:03} . ex:b{i:03} owl:sameAs {} .\n",
+            i + 2
+        );
+        // the axioms ex:n### sort before ex:nz, and no value is the target
+        ttl += &format!(
+            "ex:n{i:03} owl:sourceIndividual ex:a ; owl:assertionProperty ex:p ; \
+             owl:targetValue {} .\n",
+            i + 1000
+        );
+    }
+    ttl += "ex:a ex:p 0 .\n";
+    ttl +=
+        "ex:z owl:sameAs 7 . ex:zz owl:sameAs \"07\"^^xsd:int . ex:z owl:differentFrom ex:zz .\n";
+    ttl += "ex:nz owl:sourceIndividual ex:z ; owl:assertionProperty ex:p ; \
+            owl:targetValue 7 . ex:z ex:p \"007\"^^xsd:int .\n";
+    // 25 members of distinct values make 300 pairs before the axiom ex:D9
+    ttl += "ex:D0 a owl:AllDifferent ; owl:members (";
+    for i in 0..25 {
+        ttl += &format!(" ex:m{i:02}");
+    }
+    ttl += " ) .\n";
+    for i in 0..25 {
+        ttl += &format!("ex:m{i:02} owl:sameAs {} .\n", i + 100);
+    }
+    ttl += "ex:D9 a owl:AllDifferent ; owl:members ( ex:y ex:yy ) .
+        ex:y owl:sameAs 8 . ex:yy owl:sameAs \"8.0\"^^xsd:decimal .\n";
+    let s = asserted(&ttl);
+    for (check, expect) in [
+        ("same-different", "z"),
+        ("negative-property-assertion", "z"),
+        ("all-different", "y"),
+    ] {
+        let all = report(&s, check, false, 100);
+        assert_eq!(
+            all["findings"].as_array().unwrap().len(),
+            1,
+            "{check}: {all:#}"
+        );
+        let r = report(&s, check, false, 1);
+        let f = r["findings"].as_array().unwrap();
+        assert_eq!(
+            focus(f),
+            [format!("http://ex.org/{expect}")],
+            "{check}: {r:#}"
+        );
+        assert_eq!(r["checks"][0]["status"], "violations", "{check}: {r:#}");
+        assert_eq!(r["status"], "violations-found", "{check}: {r:#}");
+    }
+}
+
+/// Graphs whose `owl:sameAs` classes, `owl:differentFrom` statements, `owl:AllDifferent`
+/// lists and negative property assertions hold no literal report what they reported
+/// when the checks joined by term.
+#[test]
+fn checks_that_join_by_value_keep_their_term_findings() {
+    let s = asserted(
+        r#"ex:a owl:sameAs ex:b . ex:b owl:sameAs ex:c . ex:a owl:differentFrom ex:c .
+        ex:d owl:differentFrom ex:e .
+        [] a owl:AllDifferent ; owl:members ( ex:a ex:d ex:c ) .
+        [] a owl:AllDifferent ; owl:distinctMembers ( ex:d ex:e ) .
+        ex:n1 owl:sourceIndividual ex:a ; owl:assertionProperty ex:knows ;
+            owl:targetIndividual ex:d .
+        ex:a ex:knows ex:d, ex:e ."#,
+    );
+    let r = report(&s, "same-different", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(focus(f), ["http://ex.org/a"], "{r:#}");
+    assert!(f[0]["evidence"].get("values").is_none(), "{r:#}");
+    let r = report(&s, "all-different", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(focus(f), ["http://ex.org/a"], "{r:#}");
+    assert_eq!(f[0]["rule"], "eq-diff2", "{r:#}");
+    let r = report(&s, "negative-property-assertion", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(focus(f), ["http://ex.org/a"], "{r:#}");
+    assert_eq!(f[0]["rule"], "prp-npa1", "{r:#}");
+}
+
+/// `eq-diff2` with `dt-eq` pairs only the members of one list: an axiom with two
+/// singleton lists of one value each pairs no members, by term or by value.
+#[test]
+fn all_different_values_pair_members_of_one_list() {
+    let s = asserted(
+        r#"ex:D1 a owl:AllDifferent ; owl:members ( 1 ), ( "01"^^xsd:int ) .
+        ex:D2 a owl:AllDifferent ; owl:members ( ex:a ), ( ex:b ) .
+        ex:a owl:sameAs 2 . ex:b owl:sameAs "02"^^xsd:int .
+        ex:D3 a owl:AllDifferent ; owl:distinctMembers ( ex:c ), ( ex:c ) ."#,
+    );
+    let r = report(&s, "all-different", false, 100);
+    assert!(r["findings"].as_array().unwrap().is_empty(), "{r:#}");
+    assert_eq!(r["status"], "none-found", "{r:#}");
+}
+
+/// A finding that the asserted data hold by term is asserted even when the inferences
+/// state the same pair of individuals in the other order, through their values first.
+#[test]
+fn both_orders_of_a_pair_are_one_finding_with_the_asserted_basis() {
+    let s = with_inferred(
+        r#"ex:D a owl:AllDifferent ; owl:members ( ex:b ex:a ) . ex:a owl:sameAs ex:b .
+        ex:d owl:differentFrom ex:c . ex:c owl:sameAs ex:d ."#,
+        r#"ex:D owl:members ( ex:a ex:b ) .
+        ex:a owl:sameAs "+1"^^xsd:integer . ex:b owl:sameAs 1 .
+        ex:c owl:differentFrom ex:d .
+        ex:c owl:sameAs "+2"^^xsd:integer . ex:d owl:sameAs 2 ."#,
+    );
+    // same-different shows the statement that the asserted data hold
+    for (check, focus_local) in [("all-different", "a"), ("same-different", "d")] {
+        let r = report(&s, check, true, 100);
+        let f = r["findings"].as_array().unwrap();
+        assert_eq!(f.len(), 1, "{check}: {r:#}");
+        assert_eq!(
+            f[0]["focus"]["value"],
+            format!("http://ex.org/{focus_local}"),
+            "{check}: {r:#}"
+        );
+        assert_eq!(f[0]["basis"], "asserted", "{check}: {r:#}");
+    }
+}
+
+/// `eq-diff1` with `dt-eq` reaches the literals of both sides through `owl:sameAs` in
+/// either direction, and a class without literals on either side is no conflict.
+#[test]
+fn different_individuals_reach_values_on_both_sides() {
+    let s = asserted(
+        r#"ex:a owl:differentFrom ex:b . ex:b owl:sameAs ex:c . ex:c owl:sameAs "7"^^xsd:short .
+        ex:z owl:sameAs ex:a . ex:z owl:sameAs 7 .
+        ex:d owl:differentFrom ex:e . ex:e owl:sameAs ex:f . ex:f owl:sameAs ex:g .
+        ex:d owl:sameAs 8 .
+        ex:h owl:differentFrom "09"^^xsd:int . ex:h owl:sameAs 9 ."#,
+    );
+    let r = report(&s, "same-different", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(
+        focus(f),
+        ["a", "h"].map(|x| format!("http://ex.org/{x}")),
+        "{r:#}"
+    );
+}
+
+/// An `owl:AllDifferent` axiom whose `owl:members` list the asserted data hold and
+/// whose `owl:distinctMembers` list only the inferences state, with one pair of members
+/// in either order, is one finding. It is asserted, and it names the rule of the list
+/// that the asserted data hold, although the inferred list's row sorts first.
+#[test]
+fn all_different_basis_reads_both_list_properties() {
+    let s = with_inferred(
+        r#"ex:D a owl:AllDifferent ; owl:members ( ex:z ex:a ) . ex:a owl:sameAs ex:z ."#,
+        r#"ex:D owl:distinctMembers ( ex:a ex:z ) ."#,
+    );
+    let r = report(&s, "all-different", true, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(f.len(), 1, "{r:#}");
+    assert_eq!(f[0]["basis"], "asserted", "{r:#}");
+    assert_eq!(f[0]["rule"], "eq-diff2", "{r:#}");
+    let r = report(&s, "all-different", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(f.len(), 1, "{r:#}");
+    assert_eq!(f[0]["rule"], "eq-diff2", "{r:#}");
+}
+
+/// A list cell whose `rdf:rest` is the cell itself is never paired with itself, by term
+/// or by value, so a one-cell cyclic list of an `owl:AllDifferent` axiom is no conflict.
+#[test]
+fn all_different_cyclic_cells_are_not_paired_with_themselves() {
+    let s = asserted(
+        r#"ex:D1 a owl:AllDifferent ; owl:members _:l1 .
+        _:l1 rdf:first ex:a ; rdf:rest _:l1 .
+        ex:D2 a owl:AllDifferent ; owl:distinctMembers _:l2 .
+        _:l2 rdf:first 1 ; rdf:rest _:l2 ."#,
+    );
+    let r = report(&s, "all-different", false, 100);
+    assert!(r["findings"].as_array().unwrap().is_empty(), "{r:#}");
+    assert_eq!(r["status"], "none-found", "{r:#}");
+}
+
+/// Members that are literals of one form differing only in their base direction are
+/// different terms and different values. Each pairs only with the individual that is
+/// the same as it.
+#[test]
+fn all_different_directional_literals_are_different_members() {
+    let s = asserted(
+        r#"ex:D a owl:AllDifferent ; owl:members ( "text"@en--ltr "text"@en--rtl ex:x ) .
+        ex:x owl:sameAs "text"@en--ltr ."#,
+    );
+    let r = report(&s, "all-different", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(f.len(), 1, "{r:#}");
+    let message = f[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("--ltr") && !message.contains("--rtl"),
+        "{r:#}"
+    );
 }

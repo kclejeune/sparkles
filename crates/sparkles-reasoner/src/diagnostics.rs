@@ -131,13 +131,15 @@ pub const CHECKS: &[Check] = &[
     },
     Check {
         id: "same-different",
-        rules: &["eq-diff1", "eq-ref", "eq-sym", "eq-trans"],
+        rules: &["eq-diff1", "eq-ref", "eq-sym", "eq-trans", "dt-eq"],
         severity: Severity::Inconsistency,
         query: include_str!("../diagnostics/same-different.rq"),
     },
     Check {
         id: "all-different",
-        rules: &["eq-diff2", "eq-diff3", "eq-ref", "eq-sym", "eq-trans"],
+        rules: &[
+            "eq-diff2", "eq-diff3", "eq-ref", "eq-sym", "eq-trans", "dt-eq",
+        ],
         severity: Severity::Inconsistency,
         query: include_str!("../diagnostics/all-different.rq"),
     },
@@ -185,7 +187,7 @@ pub const CHECKS: &[Check] = &[
     },
     Check {
         id: "negative-property-assertion",
-        rules: &["prp-npa1", "prp-npa2"],
+        rules: &["prp-npa1", "prp-npa2", "dt-eq"],
         severity: Severity::Inconsistency,
         query: include_str!("../diagnostics/negative-property-assertion.rq"),
     },
@@ -796,7 +798,7 @@ pub fn diagnose_controlled_guarded(
         controls.memory_parent.clone(),
     );
     let held = std::cell::RefCell::new(crate::budget::Held::new(&budget));
-    let report = diagnose_impl(snap, opts, typings, controls, None, Some(&held))?;
+    let report = diagnose_impl(snap, opts, typings, controls, None, Some(&held), None)?;
     Ok((
         report,
         DiagnosticMemory {
@@ -839,7 +841,26 @@ pub fn diagnose_for_gate(
         max_results,
         max_report_bytes,
     };
-    diagnose_impl(snap, opts, None, &controls, Some(&gate), None)
+    // The retained findings are held to `max_report_bytes`, and the scratch of the
+    // literals that the checks compare to the gate's memory pool. The scratch and the
+    // live page of candidates that holds the literals share the gate's one memory limit
+    // (`Run::same_value`).
+    let scratch = crate::budget::Budget::with_parent(
+        controls
+            .max_memory
+            .map(|m| m.min(usize::MAX as u64) as usize),
+        controls.memory_parent.clone(),
+    );
+    let scratch = std::cell::RefCell::new(crate::budget::Held::new(&scratch));
+    diagnose_impl(
+        snap,
+        opts,
+        None,
+        &controls,
+        Some(&gate),
+        None,
+        Some(&scratch),
+    )
 }
 
 struct Gate<'a> {
@@ -855,6 +876,7 @@ fn diagnose_impl(
     controls: &DiagnosticControls,
     gate: Option<&Gate<'_>>,
     report_held: Option<&std::cell::RefCell<crate::budget::Held>>,
+    scratch_held: Option<&std::cell::RefCell<crate::budget::Held>>,
 ) -> anyhow::Result<DiagnosticsReport> {
     check_control(controls.deadline, controls.cancel.as_deref())?;
     if let Some(cancellation) = gate.and_then(|gate| gate.query.cancellation.as_ref()) {
@@ -973,6 +995,7 @@ fn diagnose_impl(
             gate_query: gate.map(|gate| gate.query),
             report_bytes: report_bytes.as_ref(),
             report_held,
+            scratch_held,
         };
         let limit = gate
             .and_then(|gate| gate.max_results)
@@ -980,7 +1003,7 @@ fn diagnose_impl(
         let found = if check.id == LITERAL_NOT_IN_DATATYPE {
             run.paged_findings(limit)
         } else if let Some(order) = literal_conflict_order(check.id) {
-            run.paged_conflicts(limit, order)
+            run.paged_conflicts(limit, &order)
         } else {
             run.findings(limit)
         };
@@ -1067,6 +1090,10 @@ struct Run<'a> {
     gate_query: Option<&'a QueryOptions>,
     report_bytes: Option<&'a sparkles_core::validation::ReportBytes>,
     report_held: Option<&'a std::cell::RefCell<crate::budget::Held>>,
+    /// Where the scratch of a comparison of literals is charged when there is no
+    /// `report_held`: a gate's memory pool, apart from its report. Its local limit is
+    /// shared with the page of candidates that holds the literals.
+    scratch_held: Option<&'a std::cell::RefCell<crate::budget::Held>>,
 }
 
 /// A diagnostic row keeps the genuine decoded payload and original names. Two
@@ -1169,6 +1196,10 @@ const PAGE_MAX: usize = 16_384;
 /// The candidate rows [`Run::paged_findings`] reads at most before it stops and reports
 /// the check truncated, and the ill-typed literals it looks up at most.
 const CANDIDATES_MAX: usize = 1 << 18;
+/// The rows of a finding that [`Run::asserted_row`] checks at most against the
+/// asserted data. A finding whose first rows hold only with the inferences is reported as
+/// using them, which can only understate what the asserted data show.
+const BASIS_PROBES: usize = 8;
 /// The ill-typed literals [`Run::ill_typed_into`] looks up with one query.
 const ILL_TYPED_BATCH: usize = 256;
 /// The positions of the delta vocabulary [`ill_typed`] reads under one hold of its lock.
@@ -1344,11 +1375,19 @@ fn ill_typed_literals(snap: &Snapshot, ids: &[sparkles_core::id::Id]) -> Vec<Lit
 #[cfg(test)]
 type ChunkHook = Box<dyn FnMut(&Generation)>;
 
+/// Tests only: what [`Run::paged_into`] calls after each page it reads.
+#[cfg(test)]
+type PageHook = Box<dyn FnMut(Option<Instant>)>;
+
 #[cfg(test)]
 thread_local! {
     /// Tests only: the page of [`Run::paged_findings`] (counted from 0) that fails with a
     /// timeout before it runs its query.
     static PAGE_TIMEOUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Tests only: called by [`Run::paged_into`] with its deadline after each page of
+    /// candidates is read and before they are compared.
+    static AFTER_PAGE_HOOK: std::cell::RefCell<Option<PageHook>> =
+        const { std::cell::RefCell::new(None) };
     /// Tests only: replaces [`CANDIDATES_MAX`].
     static CANDIDATES_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests only: cancel an asserted-only union query after its setup check.
@@ -1399,21 +1438,79 @@ fn candidates_max() -> usize {
 /// a row, and the rows of one finding are adjacent.
 const CANDIDATE_ORDER: &str = "ORDER BY ?x ?p ?range STR(?lit) DATATYPE(?lit) LANG(?lit) ?via";
 
-/// The total order in which [`Run::paged_conflicts`] reads the candidate pairs of a check
+/// How deep [`term_key`] reads triple terms nested in the object of a triple term.
+const TERM_KEY_TRIPLE_DEPTH: usize = 3;
+
+/// An expression whose value is a string that identifies the RDF term of `e`: its kind,
+/// then the label of a blank node, the IRI, the language tag, base direction, datatype,
+/// length and lexical form of a literal, or the keys of the subject, predicate and
+/// object of a triple term. Each key ends where its own text says it ends, since a
+/// blank node label holds no space, an IRI holds no `>`, a language tag and a base
+/// direction hold no `@`, a datatype IRI holds no `"` and the lexical form is as long as
+/// its stated length, so the keys of the parts of a triple term never run together and
+/// no two terms share a key. These are the terms that the N-Triples form of
+/// [`Run::key`] distinguishes. A triple term nested more than
+/// [`TERM_KEY_TRIPLE_DEPTH`] deep in the object of another has no key, and such rows
+/// fall back to the order of the other keys.
+fn term_key(e: &str) -> String {
+    term_key_at(e, TERM_KEY_TRIPLE_DEPTH)
+}
+
+fn term_key_at(e: &str, depth: usize) -> String {
+    let node = |e: &str| {
+        format!(
+            "IF(isBlank({e}), CONCAT(\"_\", <http://jena.apache.org/ARQ/function#bnode>({e}), \" \"), \
+             CONCAT(\"<\", STR({e}), \">\"))"
+        )
+    };
+    let literal = format!(
+        "CONCAT(\"\\\"\", LANG({e}), \"@\", LANGDIR({e}), \"@\", STR(DATATYPE({e})), \"\\\"\", \
+         STR(STRLEN(STR({e}))), \":\", STR({e}))"
+    );
+    let rest = if depth == 0 {
+        literal
+    } else {
+        format!(
+            "IF(isTRIPLE({e}), CONCAT(\"~\", {}, {}, {}), {literal})",
+            node(&format!("SUBJECT({e})")),
+            node(&format!("PREDICATE({e})")),
+            term_key_at(&format!("OBJECT({e})"), depth - 1)
+        )
+    };
+    format!("IF(isBlank({e}) || isIRI({e}), {}, {rest})", node(e))
+}
+
+/// The keys of an order that puts the two orders of the pair of terms `?a` and `?b`
+/// together: the lesser of their [`term_key`]s, the greater, then the rows that match
+/// by term before those that match by value (`?bound` unbound first), then `?a`'s key.
+fn unordered_pair_order(a: &str, b: &str, bound: &str) -> String {
+    let (ka, kb) = (term_key(&format!("?{a}")), term_key(&format!("?{b}")));
+    format!(
+        "(IF({ka} <= {kb}, {ka}, {kb})) (IF({ka} <= {kb}, {kb}, {ka})) (BOUND(?{bound})) ({ka})"
+    )
+}
+
+/// The total order in which [`Run::paged_conflicts`] reads the candidate rows of a check
 /// that compares literal values, or `None` for the other checks. Such a check's query
-/// finds pairs of distinct literal terms, and only the pairs whose data values differ are
-/// findings, so a limit on rows could fill with pairs of one value and hide a conflict.
-fn literal_conflict_order(check: &str) -> Option<&'static str> {
+/// finds pairs of distinct literal terms, and only the pairs that the data values of the
+/// datatype map decide are findings, different values for the three literal checks and
+/// one value for the checks that join by value, so a limit on rows could fill with pairs
+/// that are not findings and hide a conflict. The rows of one finding are adjacent in
+/// each order: `same-different` and `all-different` find a pair of individuals in either
+/// order, which [`Run::key`] counts as one finding, so their orders begin with the
+/// unordered pair ([`unordered_pair_order`]) and read its term matches first.
+fn literal_conflict_order(check: &str) -> Option<String> {
+    const VALUES: &str = "STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) LANG(?v2)";
+    let pair = || unordered_pair_order("x", "y", "v1");
     Some(match check {
-        "functional-literal-conflict" => {
-            "ORDER BY ?x ?p STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) LANG(?v2)"
-        }
-        "max-cardinality-literal-conflict" => {
-            "ORDER BY ?r ?x ?q ?p STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) \
-             LANG(?v2)"
-        }
-        "same-as-literal-conflict" => {
-            "ORDER BY ?x STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) LANG(?v2)"
+        "functional-literal-conflict" => format!("ORDER BY ?x ?p {VALUES}"),
+        "max-cardinality-literal-conflict" => format!("ORDER BY ?r ?x ?q ?p {VALUES}"),
+        "same-as-literal-conflict" => format!("ORDER BY ?x {VALUES}"),
+        "same-different" => format!("ORDER BY {} {VALUES}", pair()),
+        "all-different" => format!("ORDER BY ?d {} ?m {VALUES}", pair()),
+        "negative-property-assertion" => {
+            "ORDER BY ?a ?x ?p ?t ?y STR(?y) DATATYPE(?y) LANG(?y) STR(?v) DATATYPE(?v) LANG(?v)"
+                .to_string()
         }
         _ => return None,
     })
@@ -1808,6 +1905,12 @@ impl Run<'_> {
             }
             let text = format!("{}\n{order}\nLIMIT {page} OFFSET {offset}", self.text);
             let rows = self.select(&text, self.inferences, Vec::new())?;
+            #[cfg(test)]
+            AFTER_PAGE_HOOK.with(|h| {
+                if let Some(h) = h.borrow_mut().as_mut() {
+                    h(self.deadline);
+                }
+            });
             let full = rows.len() >= page;
             let n = rows.len();
             // the rows of one finding are adjacent in the order
@@ -1832,8 +1935,21 @@ impl Run<'_> {
                     continue;
                 }
             }
-            for (key, _, rows) in groups {
+            for (key, _, mut rows) in groups {
                 if seen.contains(&key) {
+                    continue;
+                }
+                // only the rows that the data values decide are a conflict, in order
+                let mut kept = 0;
+                for i in 0..rows.len() {
+                    self.check()?;
+                    if self.joins_by_value(&rows[i])? {
+                        rows.swap(kept, i);
+                        kept += 1;
+                    }
+                }
+                rows.truncate(kept);
+                if rows.is_empty() {
                     continue;
                 }
                 let Some(mut f) = self.finding(&rows, Basis::Asserted)? else {
@@ -1842,13 +1958,26 @@ impl Run<'_> {
                 if out.len() == limit {
                     return Ok(true);
                 }
-                if self.inferences && !self.holds_asserted(&rows[0])? {
-                    f.basis = Basis::UsesInferences;
+                if self.inferences {
+                    match self.asserted_row(&rows)? {
+                        None => f.basis = Basis::UsesInferences,
+                        Some(0) => {}
+                        // the finding shows the row that the asserted data hold
+                        Some(i) => {
+                            rows.swap(0, i);
+                            if let Some(g) = self.finding(&rows, Basis::Asserted)? {
+                                f = g;
+                            }
+                        }
+                    }
                 }
                 seen.insert(key);
                 self.push_finding(out, f)?;
             }
             if !full {
+                // a deadline that passed while the last page was compared leaves the
+                // check incomplete
+                self.check()?;
                 return Ok(false);
             }
             offset += consumed;
@@ -1862,11 +1991,127 @@ impl Run<'_> {
     /// The same query with the row's bindings, over the asserted data only.
     fn holds_asserted(&self, row: &Row) -> sparkles_core::Result<bool> {
         let text = format!("{}\nLIMIT 1", self.text);
-        let bindings = row
+        let mut bindings: Vec<(String, Term)> = row
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
+        // A row of a check that joins by value either matches by term, with its value
+        // variables unbound, or through two literals. A term row binds its value
+        // variables to one term, which the value branch's `!sameTerm` refuses, so that a
+        // literal of another value cannot make the term row hold in the asserted data.
+        let same = match self.check.id {
+            "negative-property-assertion" => Some(("y", &["v"][..])),
+            "same-different" | "all-different" => Some(("x", &["v1", "v2"][..])),
+            _ => None,
+        };
+        if let Some((from, vars)) = same
+            && vars.iter().all(|v| row.get(v).is_none())
+            && let Some(t) = row.get(from)
+        {
+            bindings.extend(vars.iter().map(|v| (v.to_string(), t.clone())));
+        }
         Ok(!self.select(&text, false, bindings)?.is_empty())
+    }
+
+    /// The position of a row of the finding of `rows` that holds in the asserted data,
+    /// or `None` when the finding uses the inferences. The rows of a check that joins by
+    /// value are its term match and its forms of one value, and the first of the first
+    /// [`BASIS_PROBES`] of them that holds in the asserted data makes the finding
+    /// asserted. A row of `negative-property-assertion` must also name the rule of the
+    /// first row. The rows of an `all-different` finding can come from `owl:members` and
+    /// from `owl:distinctMembers`, which [`Run::key`] counts as one finding, so its probes
+    /// read both and the finding takes its rule from the row that holds. The other checks
+    /// read the first row,
+    /// since their rows can name different rules, and a finding is asserted only when
+    /// the asserted data state the rule it names.
+    fn asserted_row(&self, rows: &[Row]) -> sparkles_core::Result<Option<usize>> {
+        let rule = match self.check.id {
+            "negative-property-assertion" => Some("t"),
+            "same-different" | "all-different" => None,
+            _ => return Ok(self.holds_asserted(&rows[0])?.then_some(0)),
+        };
+        let first = rule.and_then(|v| rows[0].get(v));
+        let probes = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| rule.is_none_or(|v| row.get(v) == first))
+            .take(BASIS_PROBES);
+        for (i, row) in probes {
+            if self.holds_asserted(row)? {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a candidate row of a check that joins literals by value is a conflict:
+    /// a row that matched by term, with its value variables unbound, or one whose two
+    /// literals the datatype map decides are one value (`dt-eq`). The rows of the other
+    /// checks are judged by [`Run::finding`].
+    fn joins_by_value(&self, row: &Row) -> sparkles_core::Result<bool> {
+        let (a, b) = match self.check.id {
+            "negative-property-assertion" => ("y", "v"),
+            "same-different" | "all-different" => ("v1", "v2"),
+            _ => return Ok(true),
+        };
+        match (row.get(a), row.get(b)) {
+            (_, None) => Ok(true),
+            (Some(x), Some(y)) => Ok(self.same_value(row, x, y)? == Some(true)),
+            (None, Some(_)) => Ok(false),
+        }
+    }
+
+    /// `dt-eq` and `dt-diff` for two terms: whether they are literals of one data value
+    /// (see [`crate::datavalue::same_value`]), or `None` when either is not a literal or
+    /// has no value in the datatype map. One term is its own value without a decode
+    /// when it is not a literal. The scratch of the two canonical literals is admitted to
+    /// the report's memory, or to a gate's scratch budget, before it is allocated and
+    /// released after, so that a large literal is refused within `max_memory` and the
+    /// memory pool. In a gate the scratch also shares `max_memory` with the live bytes of
+    /// the query account of `row`, the page of candidates that holds the literals, so
+    /// the two together never pass the one limit.
+    fn same_value(&self, row: &Row, a: &Term, b: &Term) -> sparkles_core::Result<Option<bool>> {
+        let (Term::Literal(a), Term::Literal(b)) = (a, b) else {
+            return Ok(None);
+        };
+        let Some(held) = self.report_held.or(self.scratch_held) else {
+            return Ok(crate::datavalue::same_value(a, b));
+        };
+        let scratch = crate::datavalue::canonical_scratch(a)
+            .saturating_add(crate::datavalue::canonical_scratch(b));
+        let refused = |requested: u64| {
+            let limit = self.max_memory.unwrap_or(u64::MAX);
+            Error::BudgetExceeded(sparkles_core::Budget {
+                kind: sparkles_core::BudgetKind::Memory,
+                limit,
+                requested,
+            })
+        };
+        if self.report_held.is_none()
+            && let Some(limit) = self.max_memory
+        {
+            let together = row
+                .result
+                .live_memory_bytes()
+                .saturating_add(scratch as u64);
+            if together > limit {
+                return Err(refused(together));
+            }
+        }
+        held.borrow_mut().try_grow(scratch).map_err(|e| {
+            e.core_error()
+                .unwrap_or_else(|| refused(self.max_memory.unwrap_or(u64::MAX).saturating_add(1)))
+        })?;
+        let same = crate::datavalue::same_value(a, b);
+        held.borrow_mut().shrink(scratch);
+        Ok(same)
+    }
+
+    /// Whether two terms are literals whose data values differ (OWL 2 RL `dt-diff`), as
+    /// the OWL 2 datatype map decides it, with the scratch admitted as for
+    /// [`Run::same_value`].
+    fn different_values(&self, row: &Row, a: &Term, b: &Term) -> sparkles_core::Result<bool> {
+        Ok(self.same_value(row, a, b)? == Some(false))
     }
 
     /// Identity of the finding a row belongs to (unordered pairs are one finding).
@@ -2005,7 +2250,16 @@ impl Run<'_> {
                 let (Some(x), Some(y)) = (get("x"), get("y")) else {
                     return Ok(None);
                 };
-                let msg = if x == y {
+                let values = get("v1").zip(get("v2"));
+                let msg = if let Some((v1, v2)) = &values {
+                    format!(
+                        "{} and {} are declared different but are the same individual: they are the same as {} and {} (owl:sameAs), which are one value",
+                        n(&x),
+                        n(&y),
+                        n(v1),
+                        n(v2)
+                    )
+                } else if x == y {
                     format!("{} is declared different from itself", n(&x))
                 } else {
                     format!(
@@ -2014,7 +2268,11 @@ impl Run<'_> {
                         n(&y)
                     )
                 };
-                (x, vec![("other", Evidence::One(y))], msg)
+                let mut evidence = vec![("other", Evidence::One(y))];
+                if let Some((v1, v2)) = values {
+                    evidence.push(("values", Evidence::Many(sorted(v1, v2))));
+                }
+                (x, evidence, msg)
             }
             "functional-literal-conflict" => {
                 let (Some(x), Some(p), Some(v1), Some(v2)) =
@@ -2022,7 +2280,7 @@ impl Run<'_> {
                 else {
                     return Ok(None);
                 };
-                if !different_values(&v1, &v2) {
+                if !self.different_values(row, &v1, &v2)? {
                     return Ok(None);
                 }
                 let v = sorted(v1, v2);
@@ -2048,7 +2306,7 @@ impl Run<'_> {
                 else {
                     return Ok(None);
                 };
-                if !different_values(&v1, &v2) {
+                if !self.different_values(row, &v1, &v2)? {
                     return Ok(None);
                 }
                 if get("q").is_some_and(|q| is(&q, OWL_MAX_QUALIFIED_CARDINALITY)) {
@@ -2077,7 +2335,7 @@ impl Run<'_> {
                 let (Some(x), Some(v1), Some(v2)) = (get("x"), get("v1"), get("v2")) else {
                     return Ok(None);
                 };
-                if !different_values(&v1, &v2) {
+                if !self.different_values(row, &v1, &v2)? {
                     return Ok(None);
                 }
                 let v = sorted(v1, v2);
@@ -2185,7 +2443,17 @@ impl Run<'_> {
                 if !is(&m, OWL_MEMBERS) {
                     rule = "eq-diff3";
                 }
-                let msg = if x == y {
+                let values = get("v1").zip(get("v2"));
+                let msg = if let Some((v1, v2)) = &values {
+                    format!(
+                        "{} and {} are declared different by {} but are the same individual: they are the same as {} and {}, which are one value",
+                        n(&x),
+                        n(&y),
+                        n(&d),
+                        n(v1),
+                        n(v2)
+                    )
+                } else if x == y {
                     format!(
                         "{} is listed twice in the owl:AllDifferent axiom {}",
                         n(&x),
@@ -2200,14 +2468,14 @@ impl Run<'_> {
                     )
                 };
                 let both = sorted(x, y);
-                (
-                    both[0].clone(),
-                    vec![
-                        ("axiom", Evidence::One(d)),
-                        ("individuals", Evidence::Many(both)),
-                    ],
-                    msg,
-                )
+                let mut evidence = vec![
+                    ("axiom", Evidence::One(d)),
+                    ("individuals", Evidence::Many(both.clone())),
+                ];
+                if let Some((v1, v2)) = values {
+                    evidence.push(("values", Evidence::Many(sorted(v1, v2))));
+                }
+                (both[0].clone(), evidence, msg)
             }
             "irreflexive-property" => {
                 let (Some(x), Some(p)) = (get("x"), get("p")) else {
@@ -2295,22 +2563,33 @@ impl Run<'_> {
                 if !is(&t, OWL_TARGET_INDIVIDUAL) {
                     rule = "prp-npa2";
                 }
-                let msg = format!(
-                    "{} {} {} is stated, but the negative property assertion {} denies it",
-                    n(&x),
-                    n(&p),
-                    n(&y),
-                    n(&a)
-                );
-                (
-                    x,
-                    vec![
-                        ("axiom", Evidence::One(a)),
-                        ("property", Evidence::One(p)),
-                        ("target", Evidence::One(y)),
-                    ],
-                    msg,
-                )
+                let value = get("v");
+                let msg = match &value {
+                    Some(v) => format!(
+                        "{} {} {} is stated, which is the value {} that the negative property assertion {} denies",
+                        n(&x),
+                        n(&p),
+                        n(v),
+                        n(&y),
+                        n(&a)
+                    ),
+                    None => format!(
+                        "{} {} {} is stated, but the negative property assertion {} denies it",
+                        n(&x),
+                        n(&p),
+                        n(&y),
+                        n(&a)
+                    ),
+                };
+                let mut evidence = vec![
+                    ("axiom", Evidence::One(a)),
+                    ("property", Evidence::One(p)),
+                    ("target", Evidence::One(y)),
+                ];
+                if let Some(v) = value {
+                    evidence.push(("value", Evidence::One(v)));
+                }
+                (x, evidence, msg)
             }
             LITERAL_NOT_IN_DATATYPE => {
                 let (Some(x), Some(p), Some(range), Some(Term::Literal(lit))) =
@@ -2438,13 +2717,6 @@ impl Names {
             t => t.to_string(),
         }
     }
-}
-
-/// Whether two terms are literals whose data values differ (OWL 2 RL `dt-diff`), as the
-/// OWL 2 datatype map decides it (see [`crate::datavalue::same_value`]).
-fn different_values(a: &Term, b: &Term) -> bool {
-    matches!((a, b), (Term::Literal(a), Term::Literal(b))
-        if crate::datavalue::same_value(a, b) == Some(false))
 }
 
 pub(crate) const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
