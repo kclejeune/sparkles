@@ -536,9 +536,9 @@ Universal, maximum and exact data restrictions on the left, `DisjointDataPropert
 datatype definitions outside OWL 2 EL and data assertions declined the attempt. Item 1388
 takes all of them but the data assertions in unrooted attempts. Item 1385 takes data atoms
 and keys over data properties in rooted runs, and item 1386 takes the data atoms into runs
-that count. Item 1599 admits converted datatype definitions in rooted attempts. The
-remaining rooted cases are disjoint data properties and universal, maximum and exact data
-restrictions in negative positions.
+that count. Item 1599 admits converted datatype definitions, disjoint data properties and
+universal, maximum and exact data restrictions in negative positions in rooted attempts,
+as [the rooted run](#the-datatype-checker) of the checker describes.
 
 Item 1595 adds direct clause generation for large components of one data property
 with exact singleton values and an optional existence requirement or unqualified
@@ -546,8 +546,15 @@ maximum of one. It recognizes supported integer and string values by checker ide
 The resulting clauses use the existing indexes in the same order as the general
 enumeration. An explicit maximum may still produce quadratically many clauses.
 Generation observes the existing component and memory bounds. ORE 6446 now wires its
-datatype components and reaches the counting work bound during saturation, so the
-returned coverage still excludes one source axiom.
+datatype components, 69,099 clauses of which about 23,000 are pair clauses of each of
+three properties with an explicit maximum of one. At `d63a01d1` its run then does not
+finish in 600 s on one thread, and a profile puts two thirds of the samples in the
+distinctness tags of `CardIx::build_admitted`, whose seeds come from bottom-reaching
+binary conjunctions such as these pair clauses and whose backward walks repeat from shared
+operands. An earlier build of the same direct generation stopped at the counting work
+bound in about 0.4 s, so the comparison of the two is itself an open question of item
+1595. The returned coverage of the earlier build still excluded one source axiom, and
+HermiT finds the file inconsistent.
 
 Among the twelve development files of the ORE 2015 DL sample that the item's design
 selected, two that already ran in Tier D become complete there. An uncommitted
@@ -8442,6 +8449,46 @@ constant's asserted or derived facts meet, including after equality.
 A converted datatype definition gives its name the same value set as its right-hand
 side. Substituting that set in a data atom preserves the atom at the same subject,
 including after grounding or equality. The definition itself adds no atom or clause.
+
+A rooted attempt takes a universal, a maximum or an exact data restriction in a negative
+position through the same dual as an unrooted one, `⊤ ⊑ A ⊔ ∃d.¬R` for `∀d.R ⊑ A`,
+`⊤ ⊑ A ⊔ ≥(n+1) d.R` for `≤n d.R ⊑ A` and `≥n d.R ⊑ A ⊔ ≥(n+1) d.R` for `=n d.R ⊑ A`, and
+it takes a `DisjointDataProperties` axiom as the disjoint pairs of the local problem. Four
+facts make these encodings hold in the rooted run. First, each dual is equivalent to the
+axiom it replaces in every interpretation, at named and anonymous elements alike, since
+`DataComplementOf` is taken within the data domain, and its fresh class is a conservative
+extension. Second, a clause with an empty body holds at every term of the rooted run,
+constants included, as the duals of object universals and maxima already do there, so the
+dual applies at a constant without a rule of its own. Third, the duals keep every data
+atom in a body of the at-least kind, so the argument of [the theory rule](#the-datatype-checker)
+that needs no valid clause with an empty body holds in the rooted run unchanged, and the
+valid clauses of a component apply where the rooted rules bring a term's facts together,
+after an equality as before. Fourth, a dual's head `∃d.¬R` or `≥(n+1) d.R` is a positive
+at-least atom that needs no single value, so the generator for components whose positive
+lower bounds require single values declines a component that holds one, unless `¬R` is
+itself one value, and the general enumeration gives its clauses. A disjoint pair needs no
+new argument, since both generators read the pairs of the local problem. The rooted key
+rewrite is unaffected, since it deletes only edges of a key property and its
+subproperties and refuses an upper bound over those properties in a negative position,
+so a restriction over a superproperty keeps the values it had. The completeness of the
+rooted run with these clauses still rests on the rooted calculus, which item 823 records
+as not proved. The fixtures of `tests/fixtures/dl1599` carry HermiT 1.4.5's taxonomies,
+and every one is classified complete with HermiT's consistency and taxonomy, with
+counting and without it, at one thread and at four. They cover each construct at a
+constant and between classes, a universal that holds of a constant only after an equality,
+disjointness through a subproperty, a functional property whose one value meets the
+dual of a universal, which the generator for single values would miss, a data key on a
+subproperty of a property restricted in negative positions, and a universal over the
+complement of one value, whose dual the generator for single values takes. The runs with
+counting add an object axiom that needs counting, so that they count. On the 56 data
+fixtures of item 603, the 50 generated ones and the six written by hand, the default
+rooted run at one thread and at four now classifies 55 completely with HermiT's
+consistency and taxonomy, where 22 were complete before, and no run on them gives a
+subsumption or a consistency answer that HermiT does not. The remaining fixture,
+`hand-data-finite-cases`, has no axiom that needs case analysis outside its data and stays
+with the Horn tier's partial report. The Kepler16b probes keep their answers, since their
+attempts decline, before the item and after it, for an axiom outside OWL 2 EL that Tier D
+leaves out.
 
 **Representation and incremental checking.** Normalization can intern a range when it
 converts an active datatype definition, including in an attempt that emits no data atoms.

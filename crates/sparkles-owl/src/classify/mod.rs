@@ -135,6 +135,8 @@ mod rooted_adaptive_tests;
 #[cfg(test)]
 mod rooted_count_dispatch_tests;
 #[cfg(test)]
+mod rooted_data_tests;
+#[cfg(test)]
 mod rooted_lemma_tests;
 mod saturate;
 #[cfg(test)]
@@ -11945,12 +11947,11 @@ impl Saturation {
                         continue;
                     }
                     data_candidates = match k {
-                        AxiomKind::DisjointDataProperties(ps) => {
-                            !rooted_capable
-                                && ps.iter().all(|d| {
-                                    *d != DataProperty::top() && *d != DataProperty::bottom()
-                                })
-                        }
+                        // a rooted attempt takes the pairs as an unrooted one does
+                        // (roadmap item 1599)
+                        AxiomKind::DisjointDataProperties(ps) => ps
+                            .iter()
+                            .all(|d| *d != DataProperty::top() && *d != DataProperty::bottom()),
                         // The definition must be the one the checker reads, as the
                         // attempt's normalization asks.
                         AxiomKind::DatatypeDefinition(d, r) => {

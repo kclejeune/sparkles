@@ -40,7 +40,13 @@ const DEFAULT_TIER_D: [&str; 2] = ["sroiq-004", "sroiq-040"];
 
 /// The fixtures whose rooted run leaves out data axioms that the Horn rules take by
 /// default, which the disjunctive rules leave out in every run (items 768 and 1303).
-const DATA: [&str; 3] = ["data-015", "mixed-000", "mixed-010"];
+const DATA: [&str; 2] = ["mixed-000", "mixed-010"];
+
+/// The fixtures whose rooted run is a rooted data attempt that takes their universal,
+/// maximum and exact data restrictions in negative positions or their disjoint data
+/// properties (item 1599). The rooted run leaves out no axiom that the default run takes,
+/// and once it leaves nothing out it gives HermiT's answer.
+const ROOTED_DATA_ATTEMPT: [&str; 1] = ["data-015"];
 
 /// The fixtures whose default run is a data attempt of Tier D, which takes universal,
 /// maximum and exact data restrictions in negative positions (item 1388). Their axioms
@@ -227,7 +233,8 @@ fn the_four_fixtures_keep_the_horn_share() {
 
 /// Across the 640 fixtures of item 603, a rooted run leaves out no axiom that the default
 /// run takes, apart from the cases of [`DEFAULT_TIER_D`], which leave out fewer axioms than
-/// the default run, the data axioms of [`DATA`] and the data attempts of [`DATA_ATTEMPT`].
+/// the default run, the data axioms of [`DATA`] and the data attempts of [`DATA_ATTEMPT`]
+/// and [`ROOTED_DATA_ATTEMPT`].
 /// Every subsumption either run answers is one HermiT entails.
 #[test]
 fn a_rooted_run_leaves_out_nothing_the_default_run_takes() {
@@ -270,6 +277,20 @@ fn a_rooted_run_leaves_out_nothing_the_default_run_takes() {
                     c.name
                 ));
             }
+        } else if ROOTED_DATA_ATTEMPT.contains(&c.name.as_str()) {
+            seen.insert(c.name.clone());
+            if !lost.is_empty() {
+                failures.push(format!(
+                    "{}: the rooted data attempt leaves out {lost:#?}",
+                    c.name
+                ));
+            }
+            if got.left_out.is_empty() && got.subsumptions != c.hermit {
+                failures.push(format!(
+                    "{}: the rooted data attempt misses HermiT's answer",
+                    c.name
+                ));
+            }
         } else if DATA.contains(&c.name.as_str()) {
             seen.insert(c.name.clone());
             if lost.is_empty() || lost.iter().any(|a| !a.contains("Data")) {
@@ -282,7 +303,7 @@ fn a_rooted_run_leaves_out_nothing_the_default_run_takes() {
     assert!(failures.is_empty(), "{failures:#?}");
     assert_eq!(
         seen.len(),
-        DEFAULT_TIER_D.len() + DATA.len() + DATA_ATTEMPT.len()
+        DEFAULT_TIER_D.len() + DATA.len() + DATA_ATTEMPT.len() + ROOTED_DATA_ATTEMPT.len()
     );
 }
 

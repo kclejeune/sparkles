@@ -1,0 +1,13 @@
+Prefix(:=<urn:dl1599:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+
+Ontology(<urn:dl1599:complement-singleton-clash>
+Declaration(DataProperty(:d))
+FunctionalDataProperty(:d)
+SubClassOf(DataAllValuesFrom(:d DataComplementOf(DataOneOf("1"^^xsd:integer))) :NotOne)
+ClassAssertion(ObjectComplementOf(:NotOne) :a)
+DataPropertyAssertion(:d :a "2"^^xsd:integer)
+SubClassOf(:X ObjectUnionOf(:Y :Z))
+)

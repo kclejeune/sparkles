@@ -2022,29 +2022,50 @@ fn a_rooted_data_attempt_leaves_out_ineligible_datatype_definitions() {
     );
 }
 
+/// A rooted attempt with a converted definition takes the other constructs of item 1388
+/// too, a disjointness of data properties and a universal, a maximum or an exact data
+/// restriction in a negative position (roadmap item 1599), and answers as the run with
+/// the definition inlined.
 #[test]
-fn a_rooted_definition_does_not_admit_other_unrooted_data_constructs() {
-    let o = Opts {
-        rooted: true,
-        ..Opts::default()
-    };
-    for unsupported in [
-        "DisjointDataProperties(:d :e)",
-        "SubClassOf(DataMaxCardinality(0 :d xsd:integer) :Bound)",
-        "SubClassOf(DataExactCardinality(1 :d xsd:integer) :Bound)",
-        "SubClassOf(DataAllValuesFrom(:d xsd:integer) :Bound)",
-    ] {
-        let body = format!("{ROOTED_DEFINITION}\n{ROOTED_DEFINITION_USE}\n{unsupported}");
-        let (sat, _, _) = run(&body, o);
-        assert!(!sat.dl_data_last, "{unsupported}");
-        assert_eq!(sat.dl_data_wired, 0, "{unsupported}");
-        assert!(
-            sat.dl_data_why
-                .as_deref()
-                .is_some_and(|why| why.starts_with("Tier D leaves out axiom")),
-            "{unsupported}: {:?}",
-            sat.dl_data_why
-        );
+fn a_rooted_definition_admits_the_other_data_constructs() {
+    let inlined_use = ROOTED_DEFINITION_USE.replace(
+        ":small",
+        r#"DatatypeRestriction(xsd:integer xsd:minInclusive "1"^^xsd:integer xsd:maxInclusive "2"^^xsd:integer)"#,
+    );
+    for counting in [false, true] {
+        let o = Opts {
+            rooted: true,
+            counting,
+            ..Opts::default()
+        };
+        for construct in [
+            "DisjointDataProperties(:d :e)",
+            "SubClassOf(DataMaxCardinality(0 :d xsd:integer) :Bound)",
+            "SubClassOf(DataExactCardinality(1 :d xsd:integer) :Bound)",
+            "SubClassOf(DataAllValuesFrom(:d xsd:integer) :Bound)",
+        ] {
+            // an axiom that needs counting, so that the run with counting counts
+            let counted = if counting {
+                "SubClassOf(:Counted ObjectMinCardinality(2 :r :Filler))"
+            } else {
+                ""
+            };
+            let body =
+                format!("{ROOTED_DEFINITION}\n{ROOTED_DEFINITION_USE}\n{construct}\n{counted}");
+            let (sat, got, stats) = run(&body, o);
+            assert!(sat.dl_data_last, "{construct}: {:?}", sat.dl_data_why);
+            assert_eq!(sat.dl_counted, counting, "{construct}");
+            assert!(sat.dl_data_wired > 0, "{construct}");
+            assert!(!stats.dl_over_budget, "{construct}");
+            assert!(got.excluded.is_empty(), "{construct}: {got:?}");
+            assert!(
+                got.consistent && holds(&got, "Source", "Target"),
+                "{construct}"
+            );
+            assert!(!holds(&got, "Source", "Bound"), "{construct}: {got:?}");
+            let (_, inline, _) = run(&format!("{inlined_use}\n{construct}\n{counted}"), o);
+            assert_eq!(got, inline, "{construct}");
+        }
     }
 }
 

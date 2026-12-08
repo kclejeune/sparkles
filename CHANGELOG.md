@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Negative data upper bounds and disjoint data properties in rooted data attempts (item 1599)
+
+A rooted Tier D data attempt now takes universal, maximum and exact data restrictions in
+negative positions through the duals that an unrooted attempt uses, and
+`DisjointDataProperties` over checker properties, which declined the rooted attempt before.
+A disjointness of checker properties now asks a rooted-capable probe for the attempt as it
+asks an unrooted one. The duals' clauses have an empty body, which holds at every term of
+the rooted run, constants included, and their heads need no single value, so a component
+that holds one takes the general clause enumeration rather than the generator for single
+values. Sixteen new fixtures with HermiT 1.4.5 taxonomies cover each construct at a
+constant and between classes, after an equality, through a subproperty and beside a data
+key, and all of them classify complete with HermiT's answers, with counting and without it, at one thread
+and at four. On the 56 data fixtures of item 603 the default rooted run now classifies 55
+completely with HermiT's answers, where 22 were complete before, and gives no answer that
+HermiT does not. The Kepler16b probes keep their answers, since their attempts decline for
+another axiom that Tier D leaves out, as before.
+
 ### Deleting a dataset that failed to open
 
 `DELETE /$/datasets/{ds}` and `Catalog::delete` now delete a persistent dataset that the

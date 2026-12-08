@@ -235,8 +235,8 @@ pub fn may_accept(ax: &AxiomKind) -> bool {
 /// item 768): data restrictions over one property are atoms too, and so are the domains,
 /// ranges and functionality of data properties. A universal, maximum or exact data
 /// restriction in a negative position is accepted too, since [`Norm::neg`] takes it
-/// through its dual in an unrooted run, which also takes disjointness of checker
-/// properties (roadmap item 1388). Both kinds of data attempt take the definitions
+/// through its dual, and so is disjointness of checker properties, in unrooted and
+/// rooted runs alike (roadmap items 1388 and 1599). Both kinds of data attempt take the definitions
 /// their components read, as the Horn rules do (roadmap item 1599). The answer only
 /// selects the axioms whose tier the run reports.
 pub fn may_accept_data(ax: &AxiomKind, rooted: bool) -> bool {
@@ -2593,19 +2593,22 @@ impl Norm<'_, '_> {
             C::DataSomeValuesFrom(..) | C::DataHasValue(..) if self.data => self.el(c)?,
             C::DataMinCardinality(..) if self.data => self.dt(c, false)?,
             // ∀d.R ⊑ y is ⊤ ⊑ y ⊔ ∃d.¬R, and ≤n d.R ⊑ y is ⊤ ⊑ y ⊔ ≥(n+1) d.R, so the
-            // body keeps only atoms of the at-least kind (roadmap item 1388)
-            C::DataAllValuesFrom(..) if self.data && !self.rooted && self.has_dual(c) => {
+            // body keeps only atoms of the at-least kind (roadmap item 1388). A rooted
+            // run takes the same clauses, whose empty body holds at every term, the
+            // constants among them, as the duals of object restrictions do (roadmap
+            // item 1599).
+            C::DataAllValuesFrom(..) if self.data && self.has_dual(c) => {
                 let m = self.pos_dual(c, d)?;
                 self.global_or(m)?
             }
             // the checker counts in 64 bits, so n + 1 has an atom for every n the syntax
             // allows
-            C::DataMaxCardinality(n, p, r) if self.data && !self.rooted => {
+            C::DataMaxCardinality(n, p, r) if self.data => {
                 let m = self.dt_at_least(u64::from(*n) + 1, p, r)?;
                 self.global_or(m)?
             }
             // =n d.R ⊑ y is ≥n d.R ⊑ y ⊔ ≥(n+1) d.R
-            C::DataExactCardinality(n, p, r) if self.data && !self.rooted => {
+            C::DataExactCardinality(n, p, r) if self.data => {
                 let lo = self.dt_at_least(u64::from(*n), p, r)?;
                 let hi = self.dt_at_least(u64::from(*n) + 1, p, r)?;
                 if lo == BOTTOM || hi == TOP {
@@ -2647,16 +2650,16 @@ impl Norm<'_, '_> {
 
     /// Whether a conjunct in a negative position moves to the head as its dual: `F` for
     /// `¬F`, `∃r.¬F` for `∀r.F`, `≥(n+1) r.F` for `≤n r.F` and `≤(n-1) r.F` for `≥n r.F`
-    /// when counting, plus `∃d.¬R` for `∀d.R` and `≥(n+1) d.R` for `≤n d.R` in unrooted
-    /// data attempts (roadmap item 1388).
+    /// when counting, plus `∃d.¬R` for `∀d.R` and `≥(n+1) d.R` for `≤n d.R` in data
+    /// attempts, rooted or not (roadmap items 1388 and 1599).
     fn has_dual(&self, c: &ClassExpression) -> bool {
         use ClassExpression as C;
         match c {
             C::ObjectMinCardinality(n, ..) => self.counting && *n >= 2,
             C::ObjectComplementOf(_) | C::ObjectAllValuesFrom(..) => true,
             C::ObjectMaxCardinality(n, ..) => n.checked_add(1).is_some(),
-            C::DataAllValuesFrom(ps, _) => self.data && !self.rooted && ps.len() == 1,
-            C::DataMaxCardinality(..) => self.data && !self.rooted,
+            C::DataAllValuesFrom(ps, _) => self.data && ps.len() == 1,
+            C::DataMaxCardinality(..) => self.data,
             _ => false,
         }
     }
@@ -2695,7 +2698,7 @@ impl Norm<'_, '_> {
             // the data restrictions of a run whose data are the checker's: `∃d.¬R` for
             // `∀d.R` and `≥(n+1) d.R` for `≤n d.R`, which keep every body atom of the
             // at-least kind (roadmap item 1388)
-            C::DataAllValuesFrom(ps, r) if self.data && !self.rooted && ps.len() == 1 => {
+            C::DataAllValuesFrom(ps, r) if self.data && ps.len() == 1 => {
                 if !self.it.dt_checker(&ps[0]) {
                     return Err("a data restriction outside the datatype checker");
                 }
@@ -2708,7 +2711,7 @@ impl Norm<'_, '_> {
                     .not(&mut self.it.dt, x)?;
                 Ok(self.it.dt_node(&ps[0], true, 1, not))
             }
-            C::DataMaxCardinality(n, p, r) if self.data && !self.rooted => {
+            C::DataMaxCardinality(n, p, r) if self.data => {
                 self.dt_at_least(u64::from(*n) + 1, p, r)
             }
             _ => unreachable!("pos_dual called on expression without a dual"),
@@ -3717,8 +3720,9 @@ impl Norm<'_, '_> {
             // the pairs of a disjointness of checker properties, which the components put
             // in one component and the checker reads as disjoint pairs, as the Horn rules
             // take them; one with a property outside the checker, such as the top or
-            // bottom data property, is left out (roadmap item 1388)
-            K::DisjointDataProperties(ps) if self.data && !self.rooted => {
+            // bottom data property, is left out (roadmap item 1388); a rooted run takes the
+            // same pairs, which hold of the values at every term (roadmap item 1599)
+            K::DisjointDataProperties(ps) if self.data => {
                 let slice = ps.as_slice();
                 let mut work = 0usize;
                 for d in slice {

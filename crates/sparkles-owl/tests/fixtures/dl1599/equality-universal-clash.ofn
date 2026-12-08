@@ -1,0 +1,14 @@
+Prefix(:=<urn:dl1599:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+
+Ontology(<urn:dl1599:equality-universal-clash>
+Declaration(DataProperty(:d))
+ClassAssertion(DataAllValuesFrom(:d DataOneOf("1"^^xsd:integer)) :p)
+SubClassOf(DataAllValuesFrom(:d xsd:integer) :Int)
+ClassAssertion(ObjectComplementOf(:Int) :q)
+SubClassOf(:Int :Num)
+SameIndividual(:p :q)
+SubClassOf(:X ObjectUnionOf(:Y :Z))
+)
