@@ -433,10 +433,18 @@ impl Conn {
 
     /// A SPARQL query of the dataset with JSON results.
     pub fn select(&self, q: &str) -> Result<Sel, CmdError> {
+        self.select_branch(q, None)
+    }
+
+    pub(super) fn select_branch(&self, q: &str, branch: Option<&str>) -> Result<Sel, CmdError> {
+        let mut path = format!("/{}/sparql", enc(&self.dataset));
+        if let Some(b) = branch {
+            path.push_str(&format!("?branch={}", enc(b)));
+        }
         let r = self
             .send(
                 "POST",
-                &format!("/{}/sparql", enc(&self.dataset)),
+                &path,
                 &[
                     ("content-type", "application/sparql-query"),
                     ("accept", "application/sparql-results+json"),

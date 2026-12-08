@@ -13995,14 +13995,22 @@ exported from another source, `mem:copyOf` that source.
 runs `list_sources`. The POST body is the tool's arguments without `dataset`. It needs
 `write` on the source's graph and counts as an update. The GET takes `graph` (repeat
 for several), `graphPrefix`, `needsExtraction`, `limit` (at most 500) and `atCommit` as
-query parameters, needs `read` and counts as a query. Three arguments of
-`register_source` serve the import.
+query parameters, needs `read` and counts as a query. The import uses the following arguments of
+`register_source`.
 
 | Argument | Meaning |
 |---|---|
 | `original` | The file's bytes in base64 when the text is their normalized form, such as a file with `\r\n` line ends. They are kept as `spk:originalContent`, their SHA-256 becomes the digest, and the result says `originalKept`. Bytes whose normalized form is not the text are a `400`. |
 | `reanchor` | For a changed text, the same commit gives each fact that cites the previous rendition a second reifier at the one place its quote occurs in the new text, and retracts with supersession the facts whose quote no longer occurs exactly once. The result counts `reanchored` and `retracted`. |
 | `reanchorFrom` | An earlier source, such as a renamed file's. Each fact that cites it and whose quote occurs in the new text is copied into the new graph with a reifier derived from the old one, and the result counts `copied`. It needs `write` on both graphs. |
+| `reanchorSelection` | Sync sends the predecessor graph's digest and its decisions on individual citations. Registration checks them against its snapshot. An unreviewed matching citation returns HTTP 409 and leaves both graphs intact. |
+
+The selection applies to a source whose graph IRI equals its source IRI. It needs
+write access to both graphs. Each digest starts with `sha256:` followed by lowercase
+hexadecimal. The `graphDigest` hashes the UTF-8 graph IRI. Entries in `approved` and
+`excluded` hash a compact UTF-8 JSON array containing the predecessor reifier, subject,
+predicate and object as SPARQL JSON terms, followed by the quote as a string. Object
+keys are sorted recursively. A retry skips citations already copied to that rendition.
 
 `list_sources` reports `needsExtraction` for each source. A rendition needs extraction
 until a fact cites a span of it through an activity that is neither a re-anchoring nor

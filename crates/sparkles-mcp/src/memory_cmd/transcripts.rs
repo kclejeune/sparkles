@@ -516,11 +516,11 @@ pub fn sync(run: &Run, cache: &mut Cache) -> Result<Vec<FileReport>, CmdError> {
                 identity: None,
             };
             let current = if server.is_some() {
-                sync::current_facts(run.conn, &graph)?
+                sync::current_facts(run.conn, &graph, run.sync.branch.as_deref())?
             } else {
                 Default::default()
             };
-            let ch = sync::diff(&fi, &current, false, None);
+            let ch = sync::diff(&fi.graph, fi.facts.iter(), &current, false, None);
             rep.added = ch.adds.len() - ch.replaced;
             rep.replaced = ch.replaced;
             rep.retracted += ch.retracts.len();

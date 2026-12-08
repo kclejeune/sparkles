@@ -202,7 +202,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "register_source",
-        "d14bd1674ed43f61965407a4af2d55d166bb91e78880d3c4a4751238d746ed2b",
+        "ebe820b4c96007bc2d29a6e01b10ba50c9ec665b52265f707166ddcf0dc389c1",
     ),
     (
         "read_chunks",

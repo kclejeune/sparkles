@@ -12692,6 +12692,12 @@ export interface components {
             reanchor?: boolean;
             /** @description An earlier source whose facts are copied into this source's graph where their quotes occur in this text. */
             reanchorFrom?: string;
+            /** @description Select individual facts from an import graph by fingerprint. Registration refuses a matching citation missing from both lists. */
+            reanchorSelection?: {
+                approved: string[];
+                excluded: string[];
+                graphDigest: string;
+            };
             /** @description The document as text or Markdown, at most 2 MiB. */
             text: string;
             timeoutSeconds?: number;

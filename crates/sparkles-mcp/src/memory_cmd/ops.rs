@@ -1920,7 +1920,7 @@ fn status(env: &Env, project: Option<PathBuf>, harness: Option<String>) -> Resul
         instructions_only: false,
         patterns: &policy.patterns,
     };
-    let (listed, _) = sync::list_sources(&conn, &prefix)?;
+    let (listed, _) = sync::list_sources(&conn, &prefix, None)?;
     let scan = sparkles_memory_import::scan_for_status(&req, &policy, keys.primary.clone());
     let segments = keys.segments();
     // Only the project segment of a source graph changes between the two identities.
