@@ -15190,7 +15190,7 @@ pub(super) mod tests {
                         1,
                         role,
                         Holder::Prem(&holder),
-                        copy.then_some(AtMostFixed::Edge(RTerm::Fx(f), &side)),
+                        copy.then_some(AtMostFixed::Edge(RTerm::Fx(f), &side, None)),
                         &[],
                         &mut found,
                         &mut guard,

@@ -2,6 +2,7 @@
 //! maximal literal in this context. Its body and its other head literals travel
 //! together into the result, including when a query assumption conditions a merge.
 
+use super::super::dl_clause::{EQ, NE};
 use super::super::dl_rules::{
     AT_MOST_PAYLOAD, AT_MOST_SUBSETS, AT_MOST_WIDEST, RuleRows, choose, side_bytes,
 };
@@ -53,11 +54,40 @@ fn qualification_directions(
     directions(v, inv).chain(local_edge(v, inv).map(|(s, t)| (RTerm::X, s, t)))
 }
 
+/// Whether every at-most conclusion that pairs the stored edge `l` of clause `i` with
+/// the new edge `given`, whose premise is `given ∨ prem`, holds one of the two premises
+/// (F24, item 1705). A conclusion is the union of the chosen premises without their
+/// edges, with the equalities of the neighbours. When the stored clause holds `given`
+/// beside its own edge, the conclusion holds every literal of the new premise. When
+/// `prem` holds `l`, it holds every literal of the stored clause. Both premises are live
+/// clauses of this context, so the store would discard the conclusion. `derive` can
+/// remove an equality of successor terms from a conclusion before the store reads it,
+/// so a subsuming premise must hold no such equality or inequality.
+fn covered(d: &DlSt, i: u32, l: Lit, (given, prem): (Lit, &Side)) -> bool {
+    if l == given {
+        return false;
+    }
+    let c = &d.store.clauses[i as usize].c;
+    // both heads are sorted, as `derive` stores them, so each test is a search within
+    // the visit that the caller charged, and an order that a search misses only keeps
+    // the pair
+    let plain = |head: &[Lit]| !head.iter().any(|m| matches!(m.kind(), EQ | NE));
+    (c.head().binary_search(&given).is_ok() && plain(&prem.1))
+        || (prem.1.binary_search(&l).is_ok() && plain(c.head()))
+}
+
 /// Visit processed maximal role atoms from x to constants or their successor terms.
+/// With a new edge `beside`, an edge that [`covered`] accepts is left out.
+///
+/// Every such atom is an interned maximal literal, so the store lists its clauses under
+/// it. When the store has fewer such literals than processed clauses over x, the visit
+/// reads that index, and otherwise it scans the clauses over x. Both read the same
+/// edges. Their order differs, and each caller counts or sorts what it is given.
 pub(in crate::classify) fn local_edges<S: Sink>(
     ix: &Index,
     st: &State,
     q: Role,
+    beside: Option<(Lit, &Side)>,
     found: &mut Found,
     out: &mut Guard<'_, S>,
     mut visit: impl FnMut(RTerm, u32, Lit) -> bool,
@@ -68,6 +98,34 @@ pub(in crate::classify) fn local_edges<S: Sink>(
     }
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
+    if d.store.by_xl.len() < with_term(d, RTerm::X).len() {
+        for (&l, ids) in &d.store.by_xl {
+            if !scanning(found, out) {
+                return false;
+            }
+            let Some((s, t)) = local_edge(out.dl().lits.view(l, inv), inv) else {
+                continue;
+            };
+            if !dx.sub(ix, s, q) {
+                continue;
+            }
+            for &i in ids {
+                if !scanning(found, out) {
+                    return false;
+                }
+                if d.store.clauses[i as usize].dead {
+                    continue;
+                }
+                if beside.is_some_and(|given| covered(d, i, l, given)) {
+                    continue;
+                }
+                if !visit(t, i, l) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
     for &i in with_term(d, RTerm::X) {
         if !scanning(found, out) {
             return false;
@@ -79,9 +137,13 @@ pub(in crate::classify) fn local_edges<S: Sink>(
             if l.kind() == XL
                 && let Some((s, t)) = local_edge(out.dl().lits.view(l, inv), inv)
                 && dx.sub(ix, s, q)
-                && !visit(t, i, l)
             {
-                return false;
+                if beside.is_some_and(|given| covered(d, i, l, given)) {
+                    continue;
+                }
+                if !visit(t, i, l) {
+                    return false;
+                }
             }
         }
     }

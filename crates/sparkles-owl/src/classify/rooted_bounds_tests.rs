@@ -503,6 +503,157 @@ fn a_functional_value_merge_reaches_another_property_only_in_its_query() {
     }
 }
 
+/// [`run`] with item 1705's value cases, the at-most rule's covered edges and the ground
+/// atoms that a context's units decide, each forced on or off.
+fn run_values(
+    ax: &[crate::model::Axiom],
+    [cases, cover, truths]: [bool; 3],
+    work: Option<usize>,
+    expansion: Expansion,
+) -> Run {
+    super::dl_norm::with_value_cases(cases, || {
+        super::dl_rules::with_at_most_cover(cover, || {
+            super::dl_rules::with_ground_truths(truths, || run(ax, true, work, expansion))
+        })
+    })
+}
+
+/// A bound that the comparison arms of the value tests finish within.
+const VALUES_OLD: usize = 1 << 24;
+
+/// A functional property with an enumerated range below a property with a domain and a
+/// range of its own, above a property that is not functional, with universals over it.
+const VALUES: &str = "FunctionalObjectProperty(:body)
+    SubObjectPropertyOf(:body :descriptor)
+    SubObjectPropertyOf(:lightly :body)
+    ObjectPropertyDomain(:descriptor :Wine)
+    ObjectPropertyRange(:descriptor :Descriptor)
+    ObjectPropertyRange(:body :Body)
+    ObjectPropertyRange(:lightly ObjectOneOf(:light))
+    EquivalentClasses(:Body ObjectOneOf(:full :medium :light))
+    DifferentIndividuals(:full :medium :light)
+    SubClassOf(:Wine ObjectExactCardinality(1 :body))
+    EquivalentClasses(:Full ObjectIntersectionOf(:Wine ObjectHasValue(:body :full)))
+    EquivalentClasses(:Light ObjectIntersectionOf(:Wine ObjectHasValue(:body :light)))
+    EquivalentClasses(:NotLight ObjectIntersectionOf(:Wine
+        ObjectAllValuesFrom(:body ObjectOneOf(:full :medium))))
+    SubClassOf(:Hearty ObjectIntersectionOf(:Wine ObjectAllValuesFrom(:body ObjectOneOf(:full))))
+    SubClassOf(:Odd ObjectIntersectionOf(:Wine
+        ObjectAllValuesFrom(:body ObjectComplementOf(:Body))))
+    SubClassOf(:Thin ObjectIntersectionOf(:Wine ObjectSomeValuesFrom(:lightly owl:Thing)))
+    EquivalentClasses(:Described ObjectSomeValuesFrom(:descriptor :Descriptor))
+    SubClassOf(:Table :Wine)
+    ClassAssertion(:Table :w)";
+
+#[test]
+fn value_cases_keep_the_taxonomy_under_subroles_domains_and_ranges() {
+    let ax = axioms(VALUES);
+    let nothing = crate::model::Class::nothing();
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        let case = format!("values {expansion:?}");
+        let old = run_values(&ax, [false; 3], Some(VALUES_OLD), expansion);
+        assert!(old.complete, "{case}: without the value cases");
+        let new = run_values(&ax, [true; 3], Some(old.work / 8), expansion);
+        assert!(new.complete && !new.rooted_over, "{case}: within the bound");
+        same_taxonomy(&old, &new, &case);
+        let below = |a: &str, b: &str| new.taxonomy.is_subclass(&class(a), &class(b));
+        assert!(below("Hearty", "Full"), "{case}");
+        assert!(below("Full", "NotLight"), "{case}");
+        assert!(below("Thin", "Light"), "{case}");
+        assert!(
+            below("Wine", "Described") && below("Described", "Wine"),
+            "{case}"
+        );
+        assert!(new.taxonomy.is_subclass(&class("Odd"), &nothing), "{case}");
+        for class_name in ["Wine", "Table", "NotLight", "Thin"] {
+            assert!(!below(class_name, "Full"), "{case}: {class_name}");
+            assert!(
+                !new.taxonomy.is_subclass(&class(class_name), &nothing),
+                "{case}: {class_name}"
+            );
+        }
+    }
+}
+
+/// Three functional properties over enumerated ranges, as the wine descriptors have,
+/// with values that are told, excluded by a universal, or left open.
+fn descriptors() -> String {
+    let mut s = String::new();
+    for (role, values) in [
+        ("body", ["full", "medium", "light"]),
+        ("flavor", ["strong", "moderate", "delicate"]),
+        ("sugar", ["dry", "offdry", "sweet"]),
+    ] {
+        let named: Vec<String> = values.iter().map(|v| format!(":{v}")).collect();
+        s.push_str(&format!(
+            "FunctionalObjectProperty(:{role})\n\
+             ObjectPropertyRange(:{role} :R_{role})\n\
+             EquivalentClasses(:R_{role} ObjectOneOf({all}))\n\
+             DifferentIndividuals({all})\n\
+             SubClassOf(:Wine ObjectExactCardinality(1 :{role}))\n",
+            all = named.join(" ")
+        ));
+        for v in values {
+            s.push_str(&format!(
+                "EquivalentClasses(:Is_{v} ObjectIntersectionOf(:Wine ObjectHasValue(:{role} :{v})))\n"
+            ));
+        }
+    }
+    s.push_str(
+        "SubClassOf(:Dessert ObjectIntersectionOf(:Wine
+            ObjectAllValuesFrom(:sugar ObjectOneOf(:offdry :sweet))
+            ObjectAllValuesFrom(:body ObjectOneOf(:full :medium))))
+         SubClassOf(:Ice ObjectIntersectionOf(:Dessert ObjectHasValue(:sugar :sweet)
+            ObjectAllValuesFrom(:flavor ObjectOneOf(:strong))))
+         EquivalentClasses(:NotDry ObjectIntersectionOf(:Wine
+            ObjectAllValuesFrom(:sugar ObjectOneOf(:offdry :sweet))))
+         SubClassOf(:Plain :Wine)
+         ClassAssertion(:Plain :p)",
+    );
+    s
+}
+
+#[test]
+fn covered_edges_and_held_truths_change_no_taxonomy_and_save_work() {
+    let ax = axioms(&descriptors());
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        let case = format!("descriptors {expansion:?}");
+        let all = run_values(&ax, [true, false, false], Some(VALUES_OLD), expansion);
+        assert!(all.complete, "{case}: every pair");
+        let cover = run_values(&ax, [true, true, false], Some(VALUES_OLD), expansion);
+        assert!(cover.complete && !cover.rooted_over, "{case}: covered");
+        same_taxonomy(&all, &cover, &case);
+        assert!(cover.work < all.work, "{case}: {} {}", cover.work, all.work);
+        // the constants' own types as units finish the run within the stock counting bound
+        let held = run_values(&ax, [true; 3], Some(262_144), expansion);
+        assert!(held.complete && !held.rooted_over, "{case}: held truths");
+        same_taxonomy(&all, &held, &case);
+        assert!(
+            held.work < cover.work,
+            "{case}: {} {}",
+            held.work,
+            cover.work
+        );
+        let below = |a: &str, b: &str| cover.taxonomy.is_subclass(&class(a), &class(b));
+        assert!(
+            below("Ice", "Is_sweet") && below("Ice", "Is_strong"),
+            "{case}"
+        );
+        assert!(
+            below("Dessert", "NotDry") && below("Is_sweet", "NotDry"),
+            "{case}"
+        );
+        assert!(
+            !below("Dessert", "Is_sweet") && !below("Plain", "NotDry"),
+            "{case}"
+        );
+        assert!(
+            !below("Ice", "Is_full") && !below("NotDry", "Dessert"),
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn the_projection_requires_a_private_enumerand_and_retained_types() {
     let base = "EquivalentClasses(:C ObjectOneOf(:a :b)) ClassAssertion(:C :a)
