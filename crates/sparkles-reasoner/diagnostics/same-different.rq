@@ -6,9 +6,9 @@
 # The first branch joins the owl:sameAs classes by term and leaves ?v1 and ?v2 unbound.
 # The second starts from the literals that are objects of owl:sameAs statements, which
 # every literal of an owl:sameAs class with another term is, and walks owl:sameAs in
-# either direction to the terms of their classes, then from the other side of each
-# owl:differentFrom statement to the literals of its class, the term itself included. A
-# class without literals costs no walk. The checker reports a candidate of the second
+# either direction to the terms of their classes. It does so for both sides of each
+# owl:differentFrom statement, and the right side also maps a literal object of
+# owl:differentFrom to itself, so a class without literals costs no walk on either side. The checker reports a candidate of the second
 # branch only when the data values of the OWL 2 datatype map decide that ?v1 and ?v2 are
 # one value (datavalue.rs). Two classes of one value are one class under dt-eq, and a
 # class with two values is reported by same-as-literal-conflict, so one step through a
@@ -28,7 +28,20 @@ SELECT DISTINCT ?x ?y ?v1 ?v2 WHERE {
     { SELECT DISTINCT ?v1 WHERE { ?s owl:sameAs ?v1 . FILTER(isLiteral(?v1)) } }
     ?v1 (owl:sameAs|^owl:sameAs)+ ?x .
     ?x owl:differentFrom ?y .
-    ?y (owl:sameAs|^owl:sameAs)* ?v2 .
-    FILTER(isLiteral(?v2) && !sameTerm(?v1, ?v2))
+    {
+      SELECT DISTINCT ?y ?v2 WHERE {
+        {
+          { SELECT DISTINCT ?v2 WHERE { ?t owl:sameAs ?v2 . FILTER(isLiteral(?v2)) } }
+          ?v2 (owl:sameAs|^owl:sameAs)+ ?y .
+        }
+        UNION
+        {
+          ?z owl:differentFrom ?y .
+          FILTER(isLiteral(?y))
+          BIND(?y AS ?v2)
+        }
+      }
+    }
+    FILTER(!sameTerm(?v1, ?v2))
   }
 }

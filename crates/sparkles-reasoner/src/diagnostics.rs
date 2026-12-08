@@ -798,7 +798,7 @@ pub fn diagnose_controlled_guarded(
         controls.memory_parent.clone(),
     );
     let held = std::cell::RefCell::new(crate::budget::Held::new(&budget));
-    let report = diagnose_impl(snap, opts, typings, controls, None, Some(&held))?;
+    let report = diagnose_impl(snap, opts, typings, controls, None, Some(&held), None)?;
     Ok((
         report,
         DiagnosticMemory {
@@ -841,7 +841,24 @@ pub fn diagnose_for_gate(
         max_results,
         max_report_bytes,
     };
-    diagnose_impl(snap, opts, None, &controls, Some(&gate), None)
+    // The retained findings are held to `max_report_bytes`, and the scratch of the
+    // literals that the checks compare to the gate's memory limit and pool.
+    let scratch = crate::budget::Budget::with_parent(
+        controls
+            .max_memory
+            .map(|m| m.min(usize::MAX as u64) as usize),
+        controls.memory_parent.clone(),
+    );
+    let scratch = std::cell::RefCell::new(crate::budget::Held::new(&scratch));
+    diagnose_impl(
+        snap,
+        opts,
+        None,
+        &controls,
+        Some(&gate),
+        None,
+        Some(&scratch),
+    )
 }
 
 struct Gate<'a> {
@@ -857,6 +874,7 @@ fn diagnose_impl(
     controls: &DiagnosticControls,
     gate: Option<&Gate<'_>>,
     report_held: Option<&std::cell::RefCell<crate::budget::Held>>,
+    scratch_held: Option<&std::cell::RefCell<crate::budget::Held>>,
 ) -> anyhow::Result<DiagnosticsReport> {
     check_control(controls.deadline, controls.cancel.as_deref())?;
     if let Some(cancellation) = gate.and_then(|gate| gate.query.cancellation.as_ref()) {
@@ -975,6 +993,7 @@ fn diagnose_impl(
             gate_query: gate.map(|gate| gate.query),
             report_bytes: report_bytes.as_ref(),
             report_held,
+            scratch_held,
         };
         let limit = gate
             .and_then(|gate| gate.max_results)
@@ -982,7 +1001,7 @@ fn diagnose_impl(
         let found = if check.id == LITERAL_NOT_IN_DATATYPE {
             run.paged_findings(limit)
         } else if let Some(order) = literal_conflict_order(check.id) {
-            run.paged_conflicts(limit, order)
+            run.paged_conflicts(limit, &order)
         } else {
             run.findings(limit)
         };
@@ -1069,6 +1088,9 @@ struct Run<'a> {
     gate_query: Option<&'a QueryOptions>,
     report_bytes: Option<&'a sparkles_core::validation::ReportBytes>,
     report_held: Option<&'a std::cell::RefCell<crate::budget::Held>>,
+    /// Where the scratch of a comparison of literals is charged when there is no
+    /// `report_held`: a gate's memory limit and pool, apart from its report.
+    scratch_held: Option<&'a std::cell::RefCell<crate::budget::Held>>,
 }
 
 /// A diagnostic row keeps the genuine decoded payload and original names. Two
@@ -1350,11 +1372,19 @@ fn ill_typed_literals(snap: &Snapshot, ids: &[sparkles_core::id::Id]) -> Vec<Lit
 #[cfg(test)]
 type ChunkHook = Box<dyn FnMut(&Generation)>;
 
+/// Tests only: what [`Run::paged_into`] calls after each page it reads.
+#[cfg(test)]
+type PageHook = Box<dyn FnMut(Option<Instant>)>;
+
 #[cfg(test)]
 thread_local! {
     /// Tests only: the page of [`Run::paged_findings`] (counted from 0) that fails with a
     /// timeout before it runs its query.
     static PAGE_TIMEOUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Tests only: called by [`Run::paged_into`] with its deadline after each page of
+    /// candidates is read and before they are compared.
+    static AFTER_PAGE_HOOK: std::cell::RefCell<Option<PageHook>> =
+        const { std::cell::RefCell::new(None) };
     /// Tests only: replaces [`CANDIDATES_MAX`].
     static CANDIDATES_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests only: cancel an asserted-only union query after its setup check.
@@ -1405,35 +1435,49 @@ fn candidates_max() -> usize {
 /// a row, and the rows of one finding are adjacent.
 const CANDIDATE_ORDER: &str = "ORDER BY ?x ?p ?range STR(?lit) DATATYPE(?lit) LANG(?lit) ?via";
 
+/// An expression whose value is a string that identifies the RDF term bound to `?v`:
+/// its kind, then the label of a blank node, the IRI, or the language tag, datatype and
+/// lexical form of a literal. Neither a language tag nor an IRI holds `@` or `"`, so no
+/// two terms share a string.
+fn term_key(v: &str) -> String {
+    format!(
+        "IF(isBlank(?{v}), CONCAT(\"_\", <http://jena.apache.org/ARQ/function#bnode>(?{v})), \
+         IF(isIRI(?{v}), CONCAT(\"<\", STR(?{v})), \
+         CONCAT(\"\\\"\", LANG(?{v}), \"@\", STR(DATATYPE(?{v})), \"\\\"\", STR(?{v}))))"
+    )
+}
+
+/// The keys of an order that puts the two orders of the pair of terms `?a` and `?b`
+/// together: the lesser of their [`term_key`]s, the greater, then the rows that match
+/// by term before those that match by value (`?bound` unbound first), then `?a`'s key.
+fn unordered_pair_order(a: &str, b: &str, bound: &str) -> String {
+    let (ka, kb) = (term_key(a), term_key(b));
+    format!(
+        "(IF({ka} <= {kb}, {ka}, {kb})) (IF({ka} <= {kb}, {kb}, {ka})) (BOUND(?{bound})) ({ka})"
+    )
+}
+
 /// The total order in which [`Run::paged_conflicts`] reads the candidate rows of a check
 /// that compares literal values, or `None` for the other checks. Such a check's query
 /// finds pairs of distinct literal terms, and only the pairs that the data values of the
 /// datatype map decide are findings, different values for the three literal checks and
 /// one value for the checks that join by value, so a limit on rows could fill with pairs
 /// that are not findings and hide a conflict. The rows of one finding are adjacent in
-/// each order.
-fn literal_conflict_order(check: &str) -> Option<&'static str> {
+/// each order: `same-different` and `all-different` find a pair of individuals in either
+/// order, which [`Run::key`] counts as one finding, so their orders begin with the
+/// unordered pair ([`unordered_pair_order`]) and read its term matches first.
+fn literal_conflict_order(check: &str) -> Option<String> {
+    const VALUES: &str = "STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) LANG(?v2)";
+    let pair = || unordered_pair_order("x", "y", "v1");
     Some(match check {
-        "functional-literal-conflict" => {
-            "ORDER BY ?x ?p STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) LANG(?v2)"
-        }
-        "max-cardinality-literal-conflict" => {
-            "ORDER BY ?r ?x ?q ?p STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) \
-             LANG(?v2)"
-        }
-        "same-as-literal-conflict" => {
-            "ORDER BY ?x STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) LANG(?v2)"
-        }
-        "same-different" => {
-            "ORDER BY ?x ?y STR(?y) DATATYPE(?y) LANG(?y) STR(?v1) DATATYPE(?v1) LANG(?v1) \
-             STR(?v2) DATATYPE(?v2) LANG(?v2)"
-        }
-        "all-different" => {
-            "ORDER BY ?d ?x STR(?x) DATATYPE(?x) LANG(?x) ?y STR(?y) DATATYPE(?y) LANG(?y) ?m \
-             STR(?v1) DATATYPE(?v1) LANG(?v1) STR(?v2) DATATYPE(?v2) LANG(?v2)"
-        }
+        "functional-literal-conflict" => format!("ORDER BY ?x ?p {VALUES}"),
+        "max-cardinality-literal-conflict" => format!("ORDER BY ?r ?x ?q ?p {VALUES}"),
+        "same-as-literal-conflict" => format!("ORDER BY ?x {VALUES}"),
+        "same-different" => format!("ORDER BY {} {VALUES}", pair()),
+        "all-different" => format!("ORDER BY ?d {} ?m {VALUES}", pair()),
         "negative-property-assertion" => {
             "ORDER BY ?a ?x ?p ?t ?y STR(?y) DATATYPE(?y) LANG(?y) STR(?v) DATATYPE(?v) LANG(?v)"
+                .to_string()
         }
         _ => return None,
     })
@@ -1828,6 +1872,12 @@ impl Run<'_> {
             }
             let text = format!("{}\n{order}\nLIMIT {page} OFFSET {offset}", self.text);
             let rows = self.select(&text, self.inferences, Vec::new())?;
+            #[cfg(test)]
+            AFTER_PAGE_HOOK.with(|h| {
+                if let Some(h) = h.borrow_mut().as_mut() {
+                    h(self.deadline);
+                }
+            });
             let full = rows.len() >= page;
             let n = rows.len();
             // the rows of one finding are adjacent in the order
@@ -1859,6 +1909,7 @@ impl Run<'_> {
                 // only the rows that the data values decide are a conflict, in order
                 let mut kept = 0;
                 for i in 0..rows.len() {
+                    self.check()?;
                     if self.joins_by_value(&rows[i])? {
                         rows.swap(kept, i);
                         kept += 1;
@@ -1891,6 +1942,9 @@ impl Run<'_> {
                 self.push_finding(out, f)?;
             }
             if !full {
+                // a deadline that passed while the last page was compared leaves the
+                // check incomplete
+                self.check()?;
                 return Ok(false);
             }
             offset += consumed;
@@ -1975,13 +2029,14 @@ impl Run<'_> {
     /// (see [`crate::datavalue::same_value`]), or `None` when either is not a literal or
     /// has no value in the datatype map. One term is its own value without a decode
     /// when it is not a literal. The scratch of the two canonical literals is admitted to
-    /// the report's memory before it is allocated and released after, so that a large
-    /// literal is refused within `max_memory`.
+    /// the report's memory, or to a gate's scratch budget, before it is allocated and
+    /// released after, so that a large literal is refused within `max_memory` and the
+    /// memory pool.
     fn same_value(&self, a: &Term, b: &Term) -> sparkles_core::Result<Option<bool>> {
         let (Term::Literal(a), Term::Literal(b)) = (a, b) else {
             return Ok(None);
         };
-        let Some(held) = self.report_held else {
+        let Some(held) = self.report_held.or(self.scratch_held) else {
             return Ok(crate::datavalue::same_value(a, b));
         };
         let scratch = crate::datavalue::canonical_scratch(a)

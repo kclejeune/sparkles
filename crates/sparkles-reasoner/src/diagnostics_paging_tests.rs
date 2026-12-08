@@ -60,6 +60,7 @@ impl Drop for Seams {
     fn drop(&mut self) {
         PAGE_TIMEOUT.with(|c| c.set(None));
         CANDIDATES_CAP.with(|c| c.set(None));
+        AFTER_PAGE_HOOK.with(|h| *h.borrow_mut() = None);
         DELTA_CHUNK_HOOK.with(|h| *h.borrow_mut() = None);
     }
 }
@@ -400,6 +401,7 @@ fn gate_asserted_union_admits_cold_graph_ids_before_trivial_query() {
             gate_query: Some(&query),
             report_bytes: None,
             report_held: None,
+            scratch_held: None,
         };
         run.select(
             "SELECT ?probe WHERE { BIND(1 AS ?probe) }",
@@ -462,4 +464,122 @@ fn f16_ill_typed_literals_come_from_the_vocabulary() {
     assert!(Arc::ptr_eq(&s.snapshot().generation, &generation));
     assert_eq!(foci(&s, &[]), ["<http://ex.org/c>"]);
     assert_eq!(scans_of(&generation), 1);
+}
+
+/// A store of `ttl` in Turtle, with the prefixes `ex:`, `owl:` and `xsd:`.
+fn turtle(ttl: &str) -> Store {
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        format!(
+            "@prefix ex: <http://ex.org/> .
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+             {ttl}"
+        )
+        .into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    s
+}
+
+/// A gate charges the scratch of the canonical literals it compares to its memory
+/// pool, apart from the retained report, and a refused charge fails the gate with a
+/// budget error. Two hexBinary forms of one value of 256 KiB each need about 2 MiB of
+/// scratch, and the gate's pool has less than that left once the page is read.
+#[test]
+fn gate_charges_canonical_literal_scratch() {
+    let _seams = Seams;
+    let hex = "AB".repeat(128 << 10);
+    let s = turtle(&format!(
+        "ex:n owl:sourceIndividual ex:a ; owl:assertionProperty ex:p ;
+             owl:targetValue \"{hex}\"^^xsd:hexBinary .
+         ex:a ex:p \"{}\"^^xsd:hexBinary .",
+        hex.to_lowercase()
+    ));
+    let pool = sparkles_core::sparql::pool::QueryPool::new(64 << 20);
+    let gate = || {
+        diagnose_for_gate(
+            s.snapshot(),
+            &DiagnoseOptions {
+                checks: vec!["negative-property-assertion".into()],
+                inferences: false,
+                ..Default::default()
+            },
+            &QueryOptions {
+                pool: Some(pool.clone()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+    };
+    let r = gate().unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(r.status, ReportStatus::ViolationsFound);
+    assert_eq!(r.findings.len(), 1);
+    // other work takes all but 1 MiB of the pool once the page is read
+    let held = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let taken = held.clone();
+    let occupy = pool.clone();
+    AFTER_PAGE_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_| {
+            let free = occupy.capacity() - occupy.granted();
+            taken
+                .borrow_mut()
+                .push(occupy.try_grant(free - (1 << 20)).unwrap());
+        }))
+    });
+    let refused = gate();
+    assert!(!held.borrow().is_empty(), "the page was read");
+    assert!(
+        matches!(
+            refused
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<Error>()),
+            Some(Error::BudgetExceeded(_))
+        ),
+        "{:?}",
+        refused.map(|r| r.status)
+    );
+    AFTER_PAGE_HOOK.with(|h| *h.borrow_mut() = None);
+    held.borrow_mut().clear();
+    assert_eq!(pool.granted(), 0);
+}
+
+/// A deadline that passes while the candidates of the last page are compared stops
+/// the check with a timeout, so a report never says that it found nothing when it did
+/// not compare every candidate.
+#[test]
+fn a_deadline_during_comparison_is_a_timeout() {
+    let _seams = Seams;
+    let s = turtle(
+        "ex:n owl:sourceIndividual ex:a ; owl:assertionProperty ex:p ; owl:targetValue 1 .
+         ex:a ex:p 2 .",
+    );
+    let run = || {
+        diagnose(
+            s.snapshot(),
+            &DiagnoseOptions {
+                checks: vec!["negative-property-assertion".into()],
+                timeout: Some(Duration::from_secs(2)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let r = run();
+    assert_eq!(r.status, ReportStatus::NoneFound);
+    // the deadline passes after the only page is read
+    AFTER_PAGE_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|deadline| {
+            if let Some(d) = deadline {
+                std::thread::sleep(d.saturating_duration_since(Instant::now()));
+            }
+        }))
+    });
+    let r = run();
+    assert_eq!(r.checks[0].status, CheckStatus::Timeout);
+    assert_eq!(r.status, ReportStatus::Incomplete);
 }

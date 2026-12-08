@@ -855,3 +855,64 @@ fn checks_that_join_by_value_keep_their_term_findings() {
     assert_eq!(focus(f), ["http://ex.org/a"], "{r:#}");
     assert_eq!(f[0]["rule"], "prp-npa1", "{r:#}");
 }
+
+/// `eq-diff2` with `dt-eq` pairs only the members of one list: an axiom with two
+/// singleton lists of one value each pairs no members, by term or by value.
+#[test]
+fn all_different_values_pair_members_of_one_list() {
+    let s = asserted(
+        r#"ex:D1 a owl:AllDifferent ; owl:members ( 1 ), ( "01"^^xsd:int ) .
+        ex:D2 a owl:AllDifferent ; owl:members ( ex:a ), ( ex:b ) .
+        ex:a owl:sameAs 2 . ex:b owl:sameAs "02"^^xsd:int .
+        ex:D3 a owl:AllDifferent ; owl:distinctMembers ( ex:c ), ( ex:c ) ."#,
+    );
+    let r = report(&s, "all-different", false, 100);
+    assert!(r["findings"].as_array().unwrap().is_empty(), "{r:#}");
+    assert_eq!(r["status"], "none-found", "{r:#}");
+}
+
+/// A finding that the asserted data hold by term is asserted even when the inferences
+/// state the same pair of individuals in the other order, through their values first.
+#[test]
+fn both_orders_of_a_pair_are_one_finding_with_the_asserted_basis() {
+    let s = with_inferred(
+        r#"ex:D a owl:AllDifferent ; owl:members ( ex:b ex:a ) . ex:a owl:sameAs ex:b .
+        ex:d owl:differentFrom ex:c . ex:c owl:sameAs ex:d ."#,
+        r#"ex:D owl:members ( ex:a ex:b ) .
+        ex:a owl:sameAs "+1"^^xsd:integer . ex:b owl:sameAs 1 .
+        ex:c owl:differentFrom ex:d .
+        ex:c owl:sameAs "+2"^^xsd:integer . ex:d owl:sameAs 2 ."#,
+    );
+    // same-different shows the statement that the asserted data hold
+    for (check, focus_local) in [("all-different", "a"), ("same-different", "d")] {
+        let r = report(&s, check, true, 100);
+        let f = r["findings"].as_array().unwrap();
+        assert_eq!(f.len(), 1, "{check}: {r:#}");
+        assert_eq!(
+            f[0]["focus"]["value"],
+            format!("http://ex.org/{focus_local}"),
+            "{check}: {r:#}"
+        );
+        assert_eq!(f[0]["basis"], "asserted", "{check}: {r:#}");
+    }
+}
+
+/// `eq-diff1` with `dt-eq` reaches the literals of both sides through `owl:sameAs` in
+/// either direction, and a class without literals on either side is no conflict.
+#[test]
+fn different_individuals_reach_values_on_both_sides() {
+    let s = asserted(
+        r#"ex:a owl:differentFrom ex:b . ex:b owl:sameAs ex:c . ex:c owl:sameAs "7"^^xsd:short .
+        ex:z owl:sameAs ex:a . ex:z owl:sameAs 7 .
+        ex:d owl:differentFrom ex:e . ex:e owl:sameAs ex:f . ex:f owl:sameAs ex:g .
+        ex:d owl:sameAs 8 .
+        ex:h owl:differentFrom "09"^^xsd:int . ex:h owl:sameAs 9 ."#,
+    );
+    let r = report(&s, "same-different", false, 100);
+    let f = r["findings"].as_array().unwrap();
+    assert_eq!(
+        focus(f),
+        ["a", "h"].map(|x| format!("http://ex.org/{x}")),
+        "{r:#}"
+    );
+}

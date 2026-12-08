@@ -146,7 +146,9 @@ restricted chase and planner over relations remain. Phase 2, closure operators i
 programs, is built as the first half of item 521, and item 521 closed when the demand
 equality stage closed `owl:sameAs` with union-find. Item 518, literal value equality in
 OWL 2 RL, is built as described under
-[literal value equality](#literal-value-equality). The maintained derivation contract in
+[literal value equality](#literal-value-equality), and item 1742 extends it to the
+`negative-property-assertion`, `same-different` and `all-different` diagnostics, which
+now compare literals by data value as that section describes. The maintained derivation contract in
 `crates/sparkles-reasoner/src/contract.rs` establishes the shared state identity, delta
 input, typed fallback, budget reporting and exact parity verification surface over the
 reasoner and fixed-point maintenance engines. The other core and convergence phases remain
@@ -857,19 +859,23 @@ the same value as a literal `owl:targetValue`, so a negative assertion that deni
 `:a :p 1` is violated by `:a :p "01"^^xsd:int` (`prp-npa2`). `same-different` reports two
 individuals declared different whose `owl:sameAs` classes hold two forms of one value,
 and a literal declared different is its own class's value (`eq-diff1`). `all-different`
-reports two members of an `owl:AllDifferent` axiom, at two positions of its list, whose
-classes hold two forms of one value, and a member that is a literal is its own class's
-value (`eq-diff2` and `eq-diff3`). Each query keeps its branch that matches by term and
+reports two members of an `owl:AllDifferent` axiom, at two positions of one of its lists
+where the first reaches the second through `rdf:rest`, whose classes hold two forms of
+one value, and a member that is a literal is its own class's value (`eq-diff2` and
+`eq-diff3`). Two lists of one axiom never pair their members. Each query keeps its branch that matches by term and
 adds one that finds pairs of distinct literal terms, which the checker keeps only when
 the datatype map decides they are one value. The literal branches start from the literal
 objects of `owl:sameAs` statements, from a literal target or from the literal members of
-a list, so a graph whose classes, lists and targets hold no literal costs no walk beyond
-the term branch, and the pairs of `all-different` grow with the members that have
+a list, on both sides of a pair, so a graph whose classes, lists and targets hold no
+literal costs no walk beyond the term branch, and the pairs of `all-different` grow with the members that have
 literals rather than with the list. One step through a value is enough: two classes of
 one value are one class under `dt-eq`, and a class with two values is already reported
 by `same-as-literal-conflict`. The candidates are read in pages in a total order whose
 rows of one finding are adjacent, as for the three literal checks, so candidates of
-different values never fill the limit on findings. A finding lists the two values in
+different values never fill the limit on findings. `same-different` and `all-different`
+find a pair of individuals in either order, so their orders begin with the unordered
+pair, compared by a string that identifies each term, and read the rows that match by
+term before those that match by value. A finding lists the two values in
 `values`, or for `negative-property-assertion` the stated form in `value`, when it joins
 by value. A finding is asserted when one of its first eight rows holds over the asserted
 data alone. A row that matched by term is checked with its value variables bound to one
@@ -877,7 +883,12 @@ term, which the literal branch refuses, so a literal of another value that the a
 data hold cannot make an inferred term match look asserted. The comparison of two
 literals admits the scratch of their canonical literals to the report's memory before it
 allocates them, for these checks and the three literal checks alike, and a row that
-matched by term decodes no value.
+matched by term decodes no value. A validation gate holds its retained report to its own
+byte limit and charges this scratch to the gate's memory limit and pool, and a refused
+charge fails the gate with a budget error. The checker tests the deadline before it
+compares each candidate and before it reports a check complete, so a deadline that
+passes while the last page is compared leaves the check timed out rather than without
+findings.
 
 `tests/integration/owl_rl_literal_values.rs` checks keys, inverse functional
 properties, `owl:hasValue`, literal types and the six checks across numbers, strings,
