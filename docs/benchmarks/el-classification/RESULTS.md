@@ -6,9 +6,11 @@ description: Published OWL 2 EL and DL classification results comparing Sparkles
 
 This report is a manual import of the retained run records and includes
 working measurements where noted. Read the [methodology](README.md) with
-each result. Switch names and comparison arms before item 1430 describe their
-recorded builds. The current classifier selects its execution tier and bounded
-attempts from the input.
+each result, and consult [Run environment and provenance](#run-environment-and-provenance)
+for host specifications, Boat worker identifiers, commit and tree hashes,
+toolchains and input or binary SHA-256 digests. Switch names and comparison
+arms before item 1430 describe their recorded builds. The current classifier
+selects its execution tier and bounded attempts from the input.
 
 ## Result index
 
@@ -16,23 +18,18 @@ attempts from the input.
 - [Rooted default 823](#rooted-classification-by-default), [counting default 896](#counting-by-default-on-ore-2015-dl-development-files), [data attempts 1386](#data-attempts-in-counting-classification) and [recovered bounds 1220](#recovered-bounds-after-repaired-selection).
 - [Rooted pruning 1435](#pre-derivation-subsumption-pruning-in-rooted-runs), [universal probes 1500](#universal-property-cases-in-rooted-classification), [redundancy reductions 1284](#rooted-redundancy-elision-and-pure-top-universals-on-development-files) and [Horn subsumers 1620](#subsumers-in-the-horn-rules-with-individuals).
 - [Incremental DL 753](#incremental-native-dl-classification), [incremental EL against ELK 793](#incremental-classification-against-elk-item-793), [kept assertions 590](#kept-classification-with-assertions), [restart reload 1495](#kept-classification-reload-after-a-restart) and [incremental EL 1365](#incremental-el-index-and-assertion-edits-item-1365).
-- [Layout and timing 722, 1224 and 1288](#page-aligned-hot-sections-and-four-element-list-checks).
+- [Layout and timing 722, 1224 and 1288](#page-aligned-hot-sections-and-four-element-list-checks) and [run environment and provenance](#run-environment-and-provenance).
 
 ## ORE 2015 DL held-out and final set (item 603 Phase 8)
 
-The sweep recorded all 384 inputs on Boat worker `bx_azx7qhs7` using Sparkles
-commit `d8c62b2128351aae5e5363701121db32e8208ed8`. The SHA-256 of
-`ore2015_sample.zip` is
-`775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`.
-The release `el_classify` SHA-256 is
-`69ff52941e13041363a17ef68a26e12475ad450323ebd085700f47e56d750cdc`.
-Sparkles used four threads and default settings. Each reference received the
-original functional-style input. Konclude used one worker thread and its
-converted direct hierarchy was transitively reduced. The strict comparison
-checks equivalence and the named-class hierarchy and treats an absent class as
-a difference. The sweep records consistency independently. Boat timings are
-approximate development-run measurements. Intel speed acceptance requires a
-separate run on a quiet benchmark host.
+The sweep recorded all 384 inputs from `ore2015_sample.zip` on a Boat worker
+using a release `el_classify` build. Sparkles used four threads and default
+settings. Each reference received the original functional-style input. Konclude
+used one worker thread and its converted direct hierarchy was transitively
+reduced. The strict comparison checks equivalence and the named-class hierarchy
+and treats an absent class as a difference. The sweep records consistency
+independently. Boat timings are approximate development-run measurements. Intel
+speed acceptance requires a separate run on a quiet benchmark host.
 
 | Split | Inputs | Complete | Partial | Sparkles timeout | Parse rejected | Inconsistent | Konclude exact | HermiT exact | HermiT timeouts | HermiT errors |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -45,7 +42,7 @@ were zero soundness mismatches in those comparisons. Both final parse rejects
 contain invalid IRIs. Inconsistency is a separate status and can overlap
 partial coverage. The EL regression check returned complete results for
 298 ORE EL ontologies, GO and ChEBI lite. All 300 taxonomies were byte-identical
-to the Batch 87 baseline at `bf77c294077ca308778f16b97657e3d8ec8194a7`, and
+to the Batch 87 baseline, and
 all compared status fields matched.
 
 | Split | Stratum | Inputs | Parsable | Complete | Partial | Files with open classes | Open classes | Inconsistent | Konclude exact | HermiT exact |
@@ -76,22 +73,16 @@ See the [classification spec](../../specs/F24-owl-classification/SPEC.md#outcome
 ## Incremental native DL classification
 
 The item 753 development comparison runs the release `incremental_classify`
-example (`crates` tree `325f4dfd273678cf44ab045513cb090cd0430ef1`) with Rust
-1.99.1 and Boxington 1.29.1 on Boat worker `bx_z8s55a5v` (AMD Ryzen 9 9950X,
-8 vCPU, Linux 6.8.0-117-generic). Three deterministic functional-style
-workloads exercise the regimes that item 753 extends:
-`horn_indiv_keys_univ_data.ofn` (SHA-256
-`0deb95d3a081060f85933e0eb64b691a4de485bb5165025d135c85ad54c52836`, 11,517
-axioms, 3,007 classes, 1,500 named individuals, `HasKey`,
+example on a Boat worker. Three deterministic functional-style workloads
+exercise the regimes that item 753 extends: `horn_indiv_keys_univ_data.ofn`
+(11,517 axioms, 3,007 classes, 1,500 named individuals, `HasKey`,
 `owl:topObjectProperty`, inverse and functional data properties, and datatype
-restrictions), `counting_alchiq.ofn` (SHA-256
-`16998d75cc05183c298a45576dcda1d0826707e8ba5480edc1c9c3d4b624ec48`, 3,670
-axioms, 1,680 classes, 2,463–2,478 contexts, disjunctions, and qualified
-at-most and at-least restrictions), and `tierd_data_disj.ofn` (SHA-256
-`e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4`, 2,642
-axioms, 1,201 classes, 1,881 contexts, disjunctions, and datatype restrictions
-under default counting). Each configuration runs 10 seeded single-axiom
-removals and matching returns (`--edits 10 --seed 7 --check`). All 120 removals
+restrictions), `counting_alchiq.ofn` (3,670 axioms, 1,680 classes, 2,463–2,478
+contexts, disjunctions, and qualified at-most and at-least restrictions), and
+`tierd_data_disj.ofn` (2,642 axioms, 1,201 classes, 1,881 contexts,
+disjunctions, and datatype restrictions under default counting). Each
+configuration runs 10 seeded single-axiom removals and matching returns
+(`--edits 10 --seed 7 --check`). All 120 removals
 matched a fresh classifier's taxonomy and excluded axioms. All 120 returns
 matched the initial cold taxonomy. On `tierd_data_disj.ofn`, one
 sampled removal touched a data-restriction axiom and triggered a clean full
@@ -129,8 +120,8 @@ during comparison.
 
 ### Atlas confirmation
 
-Item 1725 repeats the same generated workloads and seeded edits on the Intel
-Core i5-13500 at `atlas` with the release example in the
+Item 1725 repeats the same generated workloads and seeded edits on `atlas`
+with the release example in the
 [run record](runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json). The record pins classifier source,
 benchmark overlay, build, workload hashes and the verified raw archive. Each
 ABBA position runs in a separate process, pinned to one or four P-cores under
@@ -228,10 +219,10 @@ removal by pooled medians, and the Tier D rebuild medians stay close to fresh.
 ## Incremental classification against ELK (item 793)
 
 The OWL 2 EL incremental parity gate compares kept and fresh Sparkles
-`--el-only` classification (commit `1c2b1bd0`, tree `39be3230`) against ELK
-0.6.0 (OWL API 5.1.20, Temurin 17.0.20+8, 4 GiB heap) across all 300 cases of
-the pinned edit roster: 298 ORE 2015 EL ontologies, GO 2026-07-26 and ChEBI
-lite 256. The [run record](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json)
+`--el-only` classification against ELK 0.6.0 (OWL API 5.1.20, Temurin
+17.0.20+8, 4 GiB heap) across all 300 cases of the pinned edit roster: 298 ORE
+2015 EL ontologies, Gene Ontology and ChEBI lite 256. The
+[run record](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json)
 pins source digests, binaries, the 67 ELK jars, the strict taxonomy oracle and
 the retained parity and timing archives.
 
@@ -256,10 +247,9 @@ taken axioms) and one on ChEBI lite (122,226 incomplete classes, complete for
 taken axioms); ELK emitted completeness warnings on 31 ORE files plus GO and
 ChEBI lite.
 
-Matched-host timing ran on `atlas` (Intel Core i5-13500) under both
-`/home/kclejeune/lanes/.heavy.lock` and `/home/kclejeune/lanes/.bench.lock`
-inside 12 GiB memory-capped systemd scopes, pinned to P-core CPU `2` for one
-thread and CPUs `2,4,6,8` for four threads. The run package retains the
+Matched-host timing ran on `atlas` under both host locks inside 12 GiB
+memory-capped systemd scopes, pinned to P-core CPU `2` for one thread and CPUs
+`2,4,6,8` for four threads. The run package retains the
 verbatim Atlas systemd scope journal and lock and build invocation summaries;
 endpoint `/proc/loadavg` samples were not captured in the archived sample logs
 (the default runner exited while writing `meta.json` before saving load
@@ -353,9 +343,8 @@ costs.
 
 ## Rooted classification by default
 
-The historical item 823 development corpus measurements use release `el_classify` binaries built from
-commit `65d0e0e2` (tree `4ea2de5d`) with Rust 1.99.1 and Boxington on Boat worker
-`bx_azx7qhs7` (8 vCPU, 15 GiB RAM). Boat timings are approximate development measurements
+The historical item 823 development corpus measurements use release `el_classify` binaries on a
+Boat worker. Boat timings are approximate development measurements
 and do not replace a quiet Intel comparison. All ORE runs use only the unsealed ORE 2015 DL
 development corpus (207 files, of which `ore_ont_9881` fails to parse in both arms, leaving
 206 readable files), the ORE EL corpus (298 files), `go.ofn` and `chebi_lite.ofn`. Raw
@@ -403,11 +392,8 @@ Across 302 EL parity runs (all 298 `ore-el` files at one thread plus `go.ofn` an
 default rooted classification produces zero byte-for-byte taxonomy differences against
 `--no-rooted`.
 
-The separate item 1690 partial EL timing qualification ran on `atlas` (13th Gen Intel Core i5-13500, running
-alone under both `.heavy.lock` and `.bench.lock`) using one release `el_classify` binary
-built on `wally` (`rustc 1.99.1`, `mbx 1.29.1`, `clang 21.1.8`,
-`MBX_LEARNED_INCREMENTAL=false`, commit `fdf32b0b`, `crates` tree `177b8307`, SHA-256
-`89c2f0f74ecdf4e06b0cf242be61f3104aa4ec96685995ae78baeaa9417a9725`) with the allocation-free,
+The separate item 1690 partial EL timing qualification ran alone on `atlas` under both host
+locks using one release `el_classify` binary built on `wally` with the allocation-free,
 cooperatively polled pre-planner EL and rewrite-trigger scan. Each target verified
 byte-for-byte identical taxonomy output and identical tier between `--no-rooted` and default
 rooted before six interleaved `A,B,B,A` rounds (`--repeat 5` on `go.ofn` and
@@ -439,9 +425,9 @@ alongside quiet Intel confirmation of the ORE 2015 DL development corpus.
 
 This Boat census is an approximate working development measurement of coverage, derived
 work and taxonomy agreement for items 1555 and 1607. Published benchmark-host numbers
-keep their own run records. On Boat `bx_6924hp6p` with Rust 1.99.1 and Boxington 1.29.1,
-the release `el_classify` binary compared base `95d9de31` against the development build
-for `9c8fb439` across all 640 `dl603` fixtures in six modes and against HermiT 1.4.5.519.
+keep their own run records. On a Boat worker, the release `el_classify` binary compared
+the baseline against the development build across all 640 `dl603` fixtures in six modes
+and against HermiT 1.4.5.519.
 No mode reported an error, an unentailed subsumption or a complete taxonomy that
 disagreed with HermiT.
 
@@ -465,17 +451,16 @@ order enabled and 194,659 with it disabled while producing the exact taxonomy in
 `sriq-010` is the only fixture that newly exceeds the default 262,144-conclusion bound.
 With a raised bound it takes all nine axioms in 526,240 conclusions. Under the stock
 bound it retries with the witness-class encoding and restores the base taxonomy with one
-excluded axiom. In two alternating approximate timing rounds on Boat `bx_6924hp6p`, base
+excluded axiom. In two alternating approximate timing rounds on the same Boat worker, base
 took 9.83 ms and 10.98 ms while the retry took 395.32 ms and 378.37 ms. Roadmap item 1670
 tracks that cost. The five ORE 2015 DL development files with self restrictions or
 reflexive properties give the same answers as base.
 
 ## Counting by default on ORE 2015 DL development files
 
-Roadmap item 896 turned counting on by default. Release builds of `el_classify` used
-Rust 1.99.1 and Boxington 1.29.1 on Boat worker `bx_4xarzecx`. Three arms ran. The
-baseline `e45808db` ran without counting and with `--counting`, and the item 896 build,
-whose classifier code is that of `da4062d4`, ran with the default. A screen
+Roadmap item 896 turned counting on by default. Release builds of `el_classify` ran on a
+Boat worker across three arms. The baseline ran without counting and with `--counting`,
+and the item 896 build ran with the default. A screen
 classified the 207 development files once each on four threads with a 300 s limit. The
 reader refuses `ore_ont_9881` in every arm. On 203 of the other 206 files the default gives
 the taxonomy bytes, completeness, consistency and incomplete classes of the baseline
@@ -485,7 +470,7 @@ Konclude 0.7.0 once both are read as the same subsumptions. The 3,868 classifier
 ran the same arms on one thread. Of them, 3,708 give the answer of the baseline without
 counting and 150 answer in full where that baseline does not. Ten have self restrictions or
 reflexive properties beside counting, and two of these, `sriq-019` and `sriq-033`, gave a
-weaker answer until item 1555 resolved item 1607. The commit after `da4062d4`, which reads the
+weaker answer until item 1555 resolved item 1607. The follow-up commit, which reads the
 fillers of number restrictions as the normalization does when it decides whether an axiom
 needs counting, gives the same answers on all 207 development files in a second screen and
 the same answers and conclusion counts on all fixtures on one thread. Its conclusion
@@ -515,22 +500,21 @@ item 1606 follows that cost.
 
 ## Data attempts in counting classification
 
-The item 1386 development measurements use release `el_classify` binaries built with
-Rust 1.99.1 and Boxington 1.29.1 on Boat worker `bx_ddthxzdc` (8 vCPU, 15 GiB RAM).
+The item 1386 development measurements use release `el_classify` binaries on a Boat worker.
 Boat timings are approximate development measurements and do not replace a quiet
-Intel comparison. The baseline is commit `9390dcc5`. The signed implementation build
-is commit `da792f32`, and an earlier pre-signing working-tree build (`tip1`) produced
-the initial two-mode four-thread sweep. All runs use only the ORE 2015 DL development
+Intel comparison. An earlier pre-signing working-tree build (`tip1`) produced
+the initial two-mode four-thread sweep, and the signed implementation build produced the
+one-thread and four-mode sweeps. All runs use only the ORE 2015 DL development
 corpus (207 files, of which `ore_ont_9881` fails to parse in every arm, leaving 206
 parsable files) and the Kepler16b closure with its thirteen probes.
 
 On one thread with three classifications per process and arms interleaved per input
-and mode, the signed build `da792f32` compares against `9390dcc5` on the newly
+and mode, the signed build compares against the baseline on the newly
 complete and bound-overrun files as follows. Every newly complete answer matches
 HermiT 1.4.5.519 with zero missing pairs, zero extra pairs and zero unsatisfiable
 class differences.
 
-| File | Mode | Outside (`9390dcc5` to `da792f32`) | Base median ms | Tip median ms | HermiT 1.4.5.519 parity |
+| File | Mode | Outside (base to tip) | Base median ms | Tip median ms | HermiT 1.4.5.519 parity |
 |---|---|---:|---:|---:|---|
 | `ore_ont_1445` | `count` | 1 to 0 | 2.08 | 50.14 | Exact match, complete |
 | `ore_ont_3231` | `count` | 5 to 0 | 1.97 | 110.15 | Exact match, complete |
@@ -547,10 +531,10 @@ class differences.
 | `ore_ont_15993` | `count` | 43 to 43 | 0.74 | 199.32 | Unchanged answer after counting bound |
 
 In the same one-thread run, `ore_ont_9904` without counting and with the rooted
-option took 25.64 ms at `9390dcc5` and 25.68 ms at `da792f32`, and all 56 Kepler16b
+option took 25.64 ms on the baseline and 25.68 ms on the signed build, and all 56 Kepler16b
 rows across the closure and thirteen probes kept their answers, with rooted counting
 attempts declining for item 1283's Nom rule and adding about 1 to 3 ms. With
-`--counting --no-number-order` on `da792f32` at one thread, `ore_ont_7639`,
+`--counting --no-number-order` on the signed build at one thread, `ore_ont_7639`,
 `ore_ont_13306`, `ore_ont_15273`, `ore_ont_11401` and `ore_ont_7525` still finish
 completely with HermiT's taxonomy, while `ore_ont_1445`, `ore_ont_3231`,
 `ore_ont_7584` and `ore_ont_12536` pass the counting bound in 364 to 506 ms and fall
@@ -558,13 +542,13 @@ back with zero extra pairs.
 
 Two four-thread development sweeps (one classification per process, arms interleaved)
 cover all 206 parsable ORE 2015 DL development files. The initial two-mode sweep
-compared `9390dcc5` against the interim build `tip1` in `nocount` and `count`,
+compared the baseline against the interim build `tip1` in `nocount` and `count`,
 finding 206 byte-identical taxonomies without counting and nine newly complete
 HermiT-exact files plus the two counting-bound overruns with counting. The signed
-four-mode sweep compared `9390dcc5` against `da792f32` across `nocount`,
+four-mode sweep compared the baseline against the signed build across `nocount`,
 `nocount-rooted`, `count` and `count-rooted`:
 
-| Mode (4 threads, `9390dcc5` vs `da792f32`) | Unchanged (taxonomy and coverage) | Changed taxonomies | Changed to complete | HermiT 1.4.5.519 exact matches (newly complete) | Extra pairs (newly complete) |
+| Mode (4 threads) | Unchanged (taxonomy and coverage) | Changed taxonomies | Changed to complete | HermiT 1.4.5.519 exact matches (newly complete) | Extra pairs (newly complete) |
 |---|---:|---:|---:|---:|---:|
 | `nocount` | 206 / 206 | 0 | 0 | Unmeasured (byte-equal to base) | — |
 | `nocount-rooted` | 206 / 206 | 0 | 0 | Unmeasured (byte-equal to base) | — |
@@ -574,14 +558,14 @@ four-mode sweep compared `9390dcc5` against `da792f32` across `nocount`,
 The HermiT 1.4.5.519 comparison covers the 20 newly complete cells across `count` and
 `count-rooted`, where every checked cell matches HermiT with zero extra pairs. All
 remaining cells, including both uncounted modes, were verified byte-equal to the
-`9390dcc5` baseline in taxonomy and coverage and were not measured against HermiT. Four
+baseline in taxonomy and coverage and were not measured against HermiT. Four
 of the newly complete files recover missing subsumptions, so 4 / 206 taxonomies change
 and 202 / 206 taxonomies remain byte-equal in both counting modes, while coverage
 changes from partial to complete on 9 / 206 files in `count` (197 / 206 unchanged in
 both taxonomy and coverage) and 11 / 206 files in `count-rooted` (195 / 206 unchanged in
 both taxonomy and coverage). The eleven newly complete files in `count-rooted` are the
 nine `count` files plus `ore_ont_10321` and `ore_ont_9904`. Across the four-thread
-`count` runs on `da792f32`, eight data-attempt
+`count` runs on the signed build, eight data-attempt
 files exceed twice their uncounted four-thread time (`ore_ont_1445`, `ore_ont_3231`,
 `ore_ont_7584`, `ore_ont_12536`, `ore_ont_13306`, `ore_ont_15273`, `ore_ont_8273` and
 `ore_ont_15993`). In `count-rooted`, three files pass the counting bound
@@ -595,11 +579,8 @@ recovery and quiet Intel confirmation for the counting default of item 896.
 ## Kept classification with assertions
 
 The item 590 development comparison runs the release `kept_assertions_bench`
-example (`crates` tree `d0ce0022f087e56993462ac3054344ec8aec0af9`) with Rust
-1.99.1 and Boxington 1.29.1 on Boat worker `bx_z8s55a5v` (AMD Ryzen 9 9950X,
-Linux 6.8.0-117-generic). The input is the 60,668-axiom synthetic EL+ABox
-ontology (`bench_abox.ofn`, SHA-256
-`f2a5f4566b580f0cffdcd8efc66883074ae8ef2f53dbc27fec2e35c621dcae2b`, 52,668
+example on a Boat worker. The input is the 60,668-axiom synthetic EL+ABox
+ontology (`bench_abox.ofn`, 52,668
 TBox axioms, 5,000 `ClassAssertion` axioms, 3,000 `ObjectPropertyAssertion`
 axioms, and 112,665 triples loaded into a persistent `Dataset`). Each
 configuration runs 11 rounds of a 2-assertion insert, an EL DL-query instance
@@ -629,11 +610,10 @@ the benchmark host.
 ## Rooted maximal literal selection
 
 The item 1524 development comparison uses the release `el_classify` example
-with Rust 1.99.1 and Boxington 1.29.1 on Boat worker `bx_pndjna7a`. The
-baseline is commit `bbec62eb2`. Both builds use one thread and the same
+on a Boat worker. Both builds use one thread and the same
 rooted options per input. A selector diagnostic also compares the two
-algorithms in one release binary, with the selector from source blob
-`9801bb39` and the original pairwise loop. It reuses a warmed output vector,
+algorithms in one release binary, pairing the new selector against the
+original pairwise loop. It reuses a warmed output vector,
 orders successor and ground keys in ascending order, and checks each head's
 selected literals before timing. The times are approximate development
 measurements.
@@ -656,7 +636,7 @@ individual, and from 96.0 to 80.6 ms in the existential filler.
 
 ## Rooted work on part022 p01 and C4
 
-The release classifier built from commit `248f4bc9` on Boat worker `bx_z8s55a5v`
+The release classifier on a Boat worker
 ran both generated ontologies with the ground-body cut enabled and a fixed
 default bound of 524,288. Each queue order ran with selection on and off,
 marker modes 0, 129 and 1, borrowed and owned classification, one cautious
@@ -678,12 +658,13 @@ threads.
 
 ## Rooted at-most agreement
 
-The release classifier on Boat `bx_9cw43z44` classified 3,000 generated ontologies in
+The release classifier on a Boat worker classified 3,000 generated ontologies in
 each set with rooted counting. Each input ran on one and four threads with cautious
 and eager expansion. HermiT 1.4.5.519 checked consistency, unsatisfiable classes and
-the subsumptions between named classes for every complete answer. The baseline is
-commit `05e2278e`. The [run record](runs/2026-11-28-rooted-atmost-boat/record.json)
-identifies the build and the [raw results](runs/2026-11-28-rooted-atmost-boat/agreement.tar.gz)
+the subsumptions between named classes for every complete answer. The
+[run record](runs/2026-11-28-rooted-atmost-boat/record.json)
+identifies the baseline and candidate builds and the
+[raw results](runs/2026-11-28-rooted-atmost-boat/agreement.tar.gz)
 include the generators and HermiT references.
 
 | Generated set | Baseline complete | Baseline disagreements | Ground counting complete | Ground counting disagreements |
@@ -708,9 +689,9 @@ The next section measures the rules that item 1232 adds against that cost.
 
 ## Repeated counting products
 
-The release classifier on Boat `bx_ddthxzdc` ran the two generated sets of the previous
-section and the generated and fixture gate corpora at commit `a599af6a` and with item
-1232's rules at commit `9d7d4a85`. HermiT 1.4.5.519 checked each complete answer that
+The release classifier on a Boat worker ran the two generated sets of the previous
+section and the generated and fixture gate corpora at the baseline and with item
+1232's rules. HermiT 1.4.5.519 checked each complete answer that
 has a HermiT reference, as before. The
 [run record](runs/2026-11-28-counting-products-boat/record.json) identifies both builds,
 and the [raw results](runs/2026-11-28-counting-products-boat/results.tar.xz) hold every
@@ -727,7 +708,7 @@ row.
 An attempt is one input on one configuration, and a parsed attempt is one that the
 classifier could read. Both builds reject the same 1,508 attempts of the at-most set and
 the same 2,844 attempts of each gate route at parse time. The checked column counts the
-complete answers at `9d7d4a85` that have a HermiT reference, and the disagreements are
+complete answers on the candidate build that have a HermiT reference, and the disagreements are
 among those answers. The last column compares DL work, the Tier D conclusions that the
 work bound counts, over the configurations that both builds complete. The total
 conclusions of the whole saturation on those configurations changed by less than 0.01%
@@ -735,15 +716,15 @@ on every route.
 
 The gate corpora gain f1-chain c2766 and c3138 on one and four threads with cautious
 expansion. With the bound raised, c2766 needs 482,968 Tier D conclusions instead of
-532,319 against the rooted bound of 524,288. Against the baseline `05e2278e` of the
+532,319 against the rooted bound of 524,288. Against the baseline of the
 previous section, 130 formerly correct configurations of the at-most set and 218 of the
 qualified set still exceed the bound.
 
-A [second run record](runs/2026-11-28-counting-products-r1-boat/record.json) on Boat
-`bx_7ghn4kdv` ran exactly those 348 configurations at commit `ae227098`, which polls the
+A [second run record](runs/2026-11-28-counting-products-r1-boat/record.json) on a Boat
+worker ran exactly those 348 configurations on the follow-up build that polls the
 replay filter and the comparison of waiting choices and streams the choices of contexts
 that promote to the root. On them and on 150 sampled complete configurations of each set,
-it gives the same completion, DL work and conclusions as `9d7d4a85`. With the at-most
+it gives the same completion, DL work and conclusions as the initial item 1232 build. With the at-most
 rule at individuals off, all 130 configurations of the at-most set and 214 of the
 qualified set finish with HermiT's answers. The other 4 give the same row as with the
 rule on, a Tier D run over its budget that leaves axioms out. Shared root facts
@@ -781,10 +762,10 @@ the comparison.
 
 ## Recovered bounds after repaired selection
 
-On Boat `bx_z8s55a5v`, the rooted classifier ran the original generated
+On a Boat worker, the rooted classifier ran the original generated
 s2-g2-011 and the prepared shoi-022 with its equal individuals already merged.
 All rows used eager expansion with `rooted_merge` and equality splitting off.
-The builds used Rust 1.99.1 and Boxington 1.29.1. The baseline is `a599af6a`. Baseline work comes from
+Baseline work comes from
 the same input and settings at a diagnostic cap of 2,000,000 because the
 524,288-conclusion cap stops those runs. The recovered runs use 524,288 and
 finish with no differences against HermiT in consistency, unsatisfiability
@@ -807,13 +788,12 @@ describes the key and promotion reductions.
 
 This Boat census is an approximate working development measurement of counted work,
 completion coverage and HermiT agreement for item 1435. Published benchmark-host numbers
-keep their own run records. Release builds of `el_classify` used Rust 1.99.1 and
-Boxington 1.29.1 on Boat worker `bx_dc4ft2az`, comparing baseline `99691a71` against
-commit `e807f626` (`crates` tree `9e0f1b92`) under the default 524,288 counted-work cap
-against HermiT 1.4.5.519. The raw per-file census logs, five-run timing samples and
-taxonomy comparison outputs from this working run were not archived as a retained run
-record, so the summary tables below cannot be independently audited from checked-in raw
-artifacts.
+keep their own run records. Release builds of `el_classify` ran on a Boat worker,
+comparing the baseline against the item 1435 candidate under the default 524,288
+counted-work cap against HermiT 1.4.5.519. The raw per-file census logs, five-run timing
+samples and taxonomy comparison outputs from this working run were not archived as a
+retained run record, so the summary tables below cannot be independently audited from
+checked-in raw artifacts.
 
 On `s1-g1-112` with shared facts and constant merging, traced derived conclusions drop
 from 291,963 to 24,508 (91.6% fewer), including `rpredc` from 63,320 to 2,304,
@@ -821,7 +801,7 @@ from 291,963 to 24,508 (91.6% fewer), including `rpredc` from 63,320 to 2,304,
 1,503. Classifier outputs match HermiT's taxonomy and were observed to hold 21,975 stored
 clauses in both arms. The table reports counted work and five-run median wall times.
 
-| Mode on `s1-g1-112` | Baseline counted work | `e807f626` counted work | Baseline median, ms | `e807f626` median, ms | Observed `dl_stored` |
+| Mode on `s1-g1-112` | Baseline counted work | Candidate counted work | Baseline median, ms | Candidate median, ms | Observed `dl_stored` |
 |---|---:|---:|---:|---:|---:|
 | Shared facts and merge, 1T | 292,638 | 93,569 | 256.7 | 222.4 | 21,975 in both |
 | Shared facts and merge, 4T eager | 292,638 | 93,569 | 260.1 | 226.0 | 21,975 in both |
@@ -831,7 +811,7 @@ Across the 2,052 displayed rooted cohort runs (450 × 4 on `gen`, 50 × 2 on `sh
 one-thread cohort runs were observed to change `dl_stored`, and
 `SPARKLES_ROOTED_SUBSUMED=0` restores exact baseline counts.
 
-| Cohort and mode | Completed, base -> `e807f626` | Counted work change | HermiT diffs |
+| Cohort and mode | Completed, base -> candidate | Counted work change | HermiT diffs |
 |---|---:|---:|---:|
 | `gen` (450 files), shared facts and merge, 1T | 416 -> 420 | -64.1% | 0 new |
 | `gen` (450 files), shared facts and merge, 4T eager | 416 -> 420 | -64.4% | 0 new |
@@ -859,11 +839,11 @@ s2-g2-150 were present in both versions.
 
 ## Universal-property cases in rooted classification
 
-The release classifier on Boat `bx_7ghn4kdv` checked the 36 generated item 805
+The release classifier on a Boat worker checked the 36 generated item 805
 inputs in the original rooted work-bound cohort. The cap was 524,288 conclusions
 per input. HermiT 1.4.5.519 supplied consistency, unsatisfiable classes and the closed
 named subsumptions. Both arms enabled shared facts, constant merging, named equality
-splitting and known-atom equality pruning. The baseline was `dcdf4726`.
+splitting and known-atom equality pruning.
 
 | Rooted configuration | Exact complete on one thread | Exact complete on four eager threads |
 |---|---:|---:|
@@ -873,14 +853,14 @@ splitting and known-atom equality pruning. The baseline was `dcdf4726`.
 The case work includes the original probe, the terminal leaves and all merge and
 equality-split restarts.
 
-Item 1500 re-measured the universal-property route on Boat `bx_eedvgwb6` (8 vCPU,
-15 GiB RAM, Rust 1.99.1, Boxington 1.29.1) comparing candidate `crates` tree `dd11a426`
-against base `99691a71` with the same rooted switches and 524,288 conclusion cap, as
-recorded in the [run record](runs/2026-11-29-universal-probes-boat/record.json) and its
+Item 1500 re-measured the universal-property route on a Boat worker, comparing the
+item 1500 candidate against the baseline with the same rooted switches and 524,288
+conclusion cap, as recorded in the
+[run record](runs/2026-11-29-universal-probes-boat/record.json) and its
 archived raw rows. Boat timings are approximate working medians over five interleaved runs
 per arm and do not replace quiet Intel measurements.
 
-| Fixture | Schedule | Existing path (`tc=0`) | Base `99691a71` (`tc=1`) | Item 1500 (`tc=1`) | HermiT parity |
+| Fixture | Schedule | Existing path (`tc=0`) | Base (`tc=1`) | Item 1500 (`tc=1`) | HermiT parity |
 |---|---|---:|---:|---:|---|
 | `s1-g1-049` | 1T | 72,401 (148.35 ms) | 311,066 (357.33 ms) | 72,401 (133.25 ms) | Exact |
 | `s1-g1-049` | 4T eager | 76,149 (125.07 ms) | 322,000 (370.45 ms) | 76,149 (124.36 ms) | Exact |
@@ -896,12 +876,12 @@ per arm and do not replace quiet Intel measurements.
 
 Tallied across every file in the full public suites on both one thread and four eager
 threads without filtering on baseline exit status, every file carries a HermiT 1.4.5.519
-reference (612 of 612). Candidate `dd11a426` completes all 36 work-bound targets with
+reference (612 of 612). The candidate build completes all 36 work-bound targets with
 exact HermiT taxonomies (peak 448,540 conclusions on one thread and 431,668 on four,
 recovering all four baseline `tc=1` panics `s2-g2-020`, `s2-g2-030`, `s2-g2-121` and
 `s2-g2-187` with exact HermiT parity), all 447 in-fragment generated files out of 450
 (446 exact HermiT matches plus the pre-existing `s2-g2-150` difference, which matches
-`tc=0` in both normalized taxonomy and raw taxonomy file bytes `sha256:2547d48c`, while
+`tc=0` in both normalized taxonomy and raw taxonomy file bytes, while
 recovering all 11 baseline `tc=1` panics with exact HermiT parity and leaving only the
 three out-of-fragment files `s1-g1-016`, `s1-g1-041` and `s1-g1-080` incomplete), all 50
 `shoi` fixtures and all 76 `dl1061` fixtures with exact HermiT parity. Across the 426
@@ -917,8 +897,7 @@ describes the ontology transformations, probe thresholds and shared cap.
 
 ## Universal holder lookup on ORE 2015 DL development files
 
-Release builds used Rust 1.99.1, Boxington 1.29.1 and baseline `a5dfb7c4aa` on Boat worker
-`bx_6924hp6p` with one thread and a 524,288-conclusion bound. The census
+Release builds ran on a Boat worker with one thread and a 524,288-conclusion bound. The census
 selected 22 development files with universal and union syntax or as controls.
 Every file ran in ordinary and counting mode, and four also ran in rooted
 mode. The counters cover ordinary successor edges with a clause store. They
@@ -957,13 +936,13 @@ all three groups. The packed bit is the shipped lookup optimization.
 
 This Boat census is a working measurement of derived work and taxonomy
 agreement. Published benchmark-host results have their own run records.
-On worker `bx_z8s55a5v`, the original-input arm ran the unpatched release
-example `el_classify` at `ac994f489` with Rust 1.99.1 and Boxington 1.29.1.
+On a Boat worker, the original-input arm ran the unpatched release
+example `el_classify`.
 Each pair used the same ontology and the same 524,288-conclusion cap,
 once with `SPARKLES_ROOTED_EQ_KNOWN=0` and once with `SPARKLES_ROOTED_EQ_KNOWN=1`.
 One-thread cautious runs used both the stock settings and shared facts with
 constant merging. The historical bound cases are the 12 development files
-that exceeded the cap at `b47b582b`. These files also ran with shared facts
+that exceeded the cap in the earlier census. These files also ran with shared facts
 and merging and four threads requested in eager mode. Item 1061 measures
 `ore_ont_14924` and `ore_ont_15803` separately.
 
@@ -983,8 +962,8 @@ HermiT's. The equality switch changes neither control's work.
 The [F24 rationale](../../specs/F24-owl-classification/SPEC.md#equality-rewrites-to-known-query-atoms-item-1284)
 describes which products the cut can omit.
 
-The diagnostic binary `el_classify_ablated` was built from `ac994f489`
-with the `dl_eq.rs` scan-polling patch from `42fdb775b`. It also bypassed
+The diagnostic binary `el_classify_ablated` was built from the same baseline
+with the `dl_eq.rs` scan-polling patch applied. It also bypassed
 item 1286's two Horn-share routing decisions and applied the data and
 anonymous-individual ablation to the top-property files. The diagnostic
 runs requested one cautious thread with and without shared facts and merging.
@@ -1036,19 +1015,17 @@ status.
 ## Rooted redundancy elision and pure top-universals on development files
 
 This Boat census is approximate development evidence for item 1284 and not a
-benchmark-host timing result. Release builds of `el_classify` ran on Boat
-worker `bx_pf8y6tj5` with Rust 1.99.1 and Boxington 1.29.1. The base arm is
-commit `99691a71` with `crates` tree `f71487c9`. The full ordinary census
-change arm is commit `53a8692b` with `crates` tree `a2dea22e`. After selective
-role-hierarchy lookup in `on_role`, index-build budget admission and shared
-cooperative polling were added, the release build at `crates` tree `c6e0dea3`
-re-checked all ordinary-route rows in the table below together with the
-`ore_ont_10006` and `ore_ont_1673` Horn controls and reproduced identical DL
-work units, stored-clause counts, left-out axiom counts and byte-identical
-taxonomies. Unrooted runs stay unchanged.
+benchmark-host timing result. Release builds of `el_classify` ran on a Boat
+worker comparing the baseline against the full ordinary census change arm. After
+selective role-hierarchy lookup in `on_role`, index-build budget admission and
+shared cooperative polling were added, a follow-up release build re-checked all
+ordinary-route rows in the table below together with the `ore_ont_10006` and
+`ore_ont_1673` Horn controls and reproduced identical DL work units,
+stored-clause counts, left-out axiom counts and byte-identical taxonomies.
+Unrooted runs stay unchanged.
 
 The census covers 28 inputs across five cohorts. They are the 12 unsealed ORE
-2015 DL development cases from the `b47b582b` census, item 1282's six ablated
+2015 DL development cases from the historical census, item 1282's six ablated
 and six original top-property files, three controls (`ore_ont_10362`,
 `ore_ont_3250` and `ore_ont_5857`) and `ore_ont_15803`. Each run used a
 120-second external timeout. The sealed ORE 2015 DL final set stays untouched
@@ -1084,16 +1061,11 @@ units are omitted. Sixteen of the 18 development and ablated files still
 decline counting rooted saturation at the Nom rule of item 1283 and keep their
 Horn answers on the ordinary route.
 
-A separate pair of diagnostic release binaries built on `bx_pf8y6tj5` applies
-an identical unified patch (SHA-256 `769cd355`) to
-`crates/sparkles-owl/src/classify/mod.rs` that bypasses item 1286's two
-Horn-share routing checks (`horn_keeps_share` in `Saturation::build` and
-`share` in `Saturation::run`) when `LANE_PRE1286=1` is set. The base
-diagnostic binary builds from `99691a71` (`crates` tree `f71487c9`, patched
-`crates` tree `1c802eb6`, binary SHA-256 `2dc4f331`), and the change
-diagnostic binary builds from `crates` tree `6a1b4338` (patched `crates` tree
-`bfabf830`, binary SHA-256 `ec6d6fbc`). Both diagnostic arms run with
-`LANE_PRE1286=1` and `--rooted --no-counting`, a 120-second external timeout,
+A separate pair of diagnostic release binaries built on the same Boat worker
+applies an identical unified patch to `crates/sparkles-owl/src/classify/mod.rs`
+that bypasses item 1286's two Horn-share routing checks (`horn_keeps_share` in
+`Saturation::build` and `share` in `Saturation::run`) when `LANE_PRE1286=1` is
+set. Both diagnostic arms run with `LANE_PRE1286=1` and `--rooted --no-counting`, a 120-second external timeout,
 either `--dl-work 524288` or the default per-class work bound, and
 `--threads 1` or `--threads 4 --eager` across 81 paired runs. Shared runs
 enable the same four environment switches as above. Every "Work bound" entry in
@@ -1138,10 +1110,9 @@ which HermiT itself times out or exhausts heap memory.
 
 ## Factored object keys in rooted classification
 
-The pair arm used base `dcdf472673` and the factored arm used prototype tree
-`8504c01e`. Its emitter matches the opt-in factored path. Both release
-builds ran on Boat worker `bx_6924hp6p` with one and four workers and the
-same rooted limits. Generated ontologies vary the number of original names and
+The pair arm used the baseline and the factored arm used a prototype build
+whose emitter matches the opt-in factored path. Both release builds ran on a
+Boat worker with one and four workers and the same rooted limits. Generated ontologies vary the number of original names and
 key properties. In the sparse family two individuals belong to the key
 class. In the paired family all individuals belong to it and nearby pairs
 share their key values. HermiT 1.4.5.519 checked the named signature,
@@ -1188,13 +1159,11 @@ incomplete outcomes in both builds.
 ## Rooted equality partner lookup
 
 This Boat census is an approximate working measurement of item 1521. It
-is not a benchmark-host result. On worker `bx_ddthxzdc`, release builds of
-the example `el_classify` used Rust 1.99.1 and Boxington 1.29.1. The base
-arm is `dcdf4726`. The change arm is item 1521 on that commit, with the
-crates tree `0f8af1e6` before the change was rebased onto `dca00f03`. That
-tree counted every indexed `x ≈ f(u)` equality and kept clauses that later
-died in the count. The current count drops retired clauses, so it is never
-larger and skips the stored equalities at least as often. Every
+is not a benchmark-host result. Release builds of the example `el_classify`
+ran on a Boat worker, comparing the baseline against the pre-rebase item 1521
+change build. That build counted every indexed `x ≈ f(u)` equality and kept
+clauses that later died in the count. The current count drops retired clauses,
+so it is never larger and skips the stored equalities at least as often. Every
 run used `--rooted --counting` with the default bounds. The inputs were
 five ORE 2015 DL development files, `ore_ont_5857`, `ore_ont_3250`,
 `ore_ont_10362`, `ore_ont_12698` and `ore_ont_9540`. They also included the
@@ -1247,11 +1216,10 @@ at 64 bytes and the term index grows by 8 bytes per store.
 ## Anchored conditional contradictions on ORE 2015 DL development files
 
 This Boat census and timing are development evidence for item 1525, not
-published benchmark-host results. Worker `bx_her43qgt` ran Rust 1.99.1 and
-Boxington 1.29.1 on one thread with the 524,288-conclusion cap. The census
-ran a release test build of the lane's source, whose code outside the tests
-is that of commit bc8f62b6, under both settings of
-`SPARKLES_DL_ANCHOR_CONTRADICTIONS` with a 20-second deadline. A run
+published benchmark-host results. Runs executed on a Boat worker on one thread
+with the 524,288-conclusion cap. The census ran a release test build of the
+lane's source under both settings of `SPARKLES_DL_ANCHOR_CONTRADICTIONS` with
+a 20-second deadline. A run
 counts as finished when both settings answered within 18 seconds. The
 census sums the whole length of each empty-head list or bucket that a
 forward search reaches, which bounds the clauses inspected from above.
@@ -1265,7 +1233,7 @@ Every finished run gave the same answer and work counts under both settings.
 In the deadline-stopped rooted run of ore_ont_9663 the index reached 979,422
 entries, the list 5,427,694, and the backward pass read 10,003,593 clauses.
 
-The release `el_classify` timings rotated the base at bbec62eb2 and one
+The release `el_classify` timings rotated the baseline and one
 build of the same source under both settings, the index and the list,
 twelve times, with the switch set to a one-byte value in every
 arm so that the environment had the same size.
@@ -1285,9 +1253,8 @@ stores.
 
 ## Object-key encoding per key
 
-The comparison ran on Boat worker `bx_azx7qhs7` with release builds of base
-`e45808db` and of the item 1545 tip, on one and four workers with the same rooted
-limits. The base arm uses the pair encoding. The tip runs with
+The comparison ran on a Boat worker with release builds of the baseline and
+of the item 1545 tip, on one and four workers with the same rooted limits. The base arm uses the pair encoding. The tip runs with
 `SPARKLES_ROOTED_FACTORED_KEYS` unset, which chooses the encoding per key, and with the
 switch forcing the pair or the factored encoding. HermiT 1.4.5.519 checked the named
 signature, consistency, bottom classes, equivalences and subsumptions in both directions,
@@ -1355,13 +1322,11 @@ A persistent dataset saves its kept classification to `<store-root>/kept-classif
 under version 1 of the binary `SPKCLSF` format so a restart reloads the kept taxonomy,
 provenance, excluded-axiom records and unmapped sample instead of classifying again.
 `crates/sparkles/examples/kept_restart_bench.rs` measured five rounds of cold
-classification against reload after reopening the dataset on `atlas` (13th Gen Intel Core
-i5-13500, 20 threads, 15,614 MiB RAM, Linux 7.3.3, built with `rustc 1.99.1` and `mbx 1.29.1`
-from `crates/` tree `1900f74c`, binary SHA-256 `8a124ed0...`), running on eight classifier
-threads under a 13 GiB memory scope with no swap and host load 0.06 before the first run.
-SNOMED CT is not available to the project, so the run measured the Gene Ontology release
-of 2026-07-26, ChEBI lite release 256 and a deterministic 370,001-class OWL 2 EL ontology
-matching SNOMED CT's class count.
+classification against reload after reopening the dataset on `atlas`, running
+on eight classifier threads under a 13 GiB memory scope with no swap and host
+load 0.06 before the first run. SNOMED CT is not available to the project, so
+the run measured the Gene Ontology, ChEBI lite release 256 and a deterministic
+370,001-class OWL 2 EL ontology matching SNOMED CT's class count.
 
 | Ontology | Classes | Quads | File size | Cold `classify` median | Cold classifier stages median | Reload kept read median | Reload `classify` median | Speedup vs cold `classify` | Speedup vs cold stages |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1400,12 +1365,12 @@ and ELK reported possible incompleteness in 31, from object property ranges, nom
 in both groups. The taxonomies agree on these ontologies too, so the axioms that each
 reasoner leaves out or uses in part do not separate the two on this sample. GO and ChEBI
 lite each have one `InverseObjectProperties` axiom, which both reasoners leave out and
-report. The classifier's taxonomy is the same on one and eight threads. The build of commit
-80644aec gives taxonomies byte for byte equal to those of commit aa0a41a6 on GO, ChEBI
-lite and the 298 ORE ontologies on four threads, and the same ones on one thread. The build
-of commit 65a7591d, which normalizes on several threads, gives taxonomies byte for byte
-equal to those of commit 790cffae on GO, ChEBI lite and the 298 ORE ontologies on one
-and eight threads, in two sweeps on `atlas`.
+report. The classifier's taxonomy is the same on one and eight threads. The EL speed
+build gives taxonomies byte for byte equal to the earlier ELK comparison build on GO,
+ChEBI lite and the 298 ORE ontologies on four threads, and the same ones on one thread.
+The parallel-normalization scaling build gives taxonomies byte for byte equal to the
+pre-scaling baseline on GO, ChEBI lite and the 298 ORE ontologies on one and eight
+threads, in two sweeps on `atlas`.
 
 <a id="complete-reasoner"></a>
 
@@ -1426,7 +1391,7 @@ The classifier covers OWL 2 EL apart from literals it cannot compare and propert
 through the top object property, which it uses in part and reports, and it reports no
 axiom of the 298 ORE ontologies as used in part. Its taxonomies of GO, ChEBI lite and
 the 298 ORE ontologies are byte for byte those of the build the item started from,
-commit c9b6ebff. Its classifier is that of commit 80644aec up to two lines without
+whose classifier matches the EL speed build up to two lines without
 effect, and those taxonomies equal ELK's. They equal Konclude's on all but GO, whose
 difference the next section explains. Before, it used axioms with
 individuals, data ranges or literals in part on 18 ORE ontologies, and HermiT's
@@ -1451,7 +1416,7 @@ object property, and on `case-075` and `case-261` it takes the `owl:rational` va
 fixture test keeps the four cases with these reasons. `tests/el_fixtures.rs` checks
 the suite on every test run.
 
-The classifier's direct hierarchy of the Gene Ontology release of 2026-07-26 is also the
+The classifier's direct hierarchy of the Gene Ontology release is also the
 hierarchy that the release asserts, which GO's pipeline computes with ELK. Both sides
 have 57,456 direct subsumptions between named classes, and none is missing or extra.
 For the ChEBI lite release 256, every one of the 300,224 asserted subsumptions between
@@ -1592,8 +1557,8 @@ the host, the binary's checksum and the axiom comparison.
 
 `sparkles ontology classify FILE` reads a file of one graph into memory without a store,
 and the taxonomy sorts its classes, builds its nodes and looks up a class's node on
-several threads. On forge, five interleaved rounds of the build of commit 62704d5b and of
-the build of commit c9b6ebff, which loads the file into a store first, classified GO and
+several threads. On forge, five interleaved rounds of the file-path build and of
+the store-path baseline, which loads the file into a store first, classified GO and
 ChEBI lite from the release's RDF/XML file and from the functional-style file to a
 written taxonomy, on every core and on one thread. The table gives the median time in
 seconds from the start of the process to its end, and the median peak resident set in
@@ -1646,12 +1611,12 @@ ontology but GO, where it rises from 242 to 256 MiB. An interleaved run of three
 on `atlas` gives the same picture, with `ore_ont_868` at 990 and 861 ms and its taxonomy
 at 391 and 246 ms on eight threads.
 
-The taxonomies that `el_classify` writes were byte for byte the same in the build of
-commit c9b6ebff and the build of commit e196d28b, whose taxonomy stage is that of
-62704d5b, on GO, ChEBI lite and the 298 ORE ontologies on one and eight threads. The
+The taxonomies that `el_classify` writes were byte for byte the same in the
+store-path baseline and the parallel-taxonomy build, whose taxonomy stage matches
+the file-path build, on GO, ChEBI lite and the 298 ORE ontologies on one and eight threads. The
 command line's taxonomies on one and eight threads, its JSON answers without the times
-and its `check --format json` answers were compared between the builds of 62704d5b and
-c9b6ebff on 904 files. These are GO, ChEBI lite and the 298 ORE ontologies, each in
+and its `check --format json` answers were compared between the file-path build and
+the store-path baseline on 904 files. These are GO, ChEBI lite and the 298 ORE ontologies, each in
 functional-style, RDF/XML and Turtle syntax, and four cut or malformed files, whose
 errors and exit codes must match. All 3,616 comparisons gave the same bytes. A file that
 ran out of memory with five comparisons at once on `atlas` was compared again alone with
@@ -1669,8 +1634,8 @@ in seconds, of five runs in one process on GO and ChEBI lite and three on the OR
 ontologies, and HermiT ran three times on GO and ChEBI lite and once on each ORE
 ontology. The times exclude reading the file. Konclude starts one process per run, and
 its time is the total processing time of its log less its parse, so it includes writing
-the class hierarchy. Whelk and HermiT classify on one thread. The classifier of commit
-65a7591d, ELK and Konclude ran in the [run of the classifier's speed
+the class hierarchy. Whelk and HermiT classify on one thread. The scaling-build classifier,
+ELK and Konclude ran in the [run of the classifier's speed
 work](runs/2026-11-03-el-scaling-forge-65a7591d/record.json), and Whelk and HermiT in the
 [earlier run](runs/2026-11-03-reasoners-forge-ea96e8f5/record.json). Every taxonomy equals
 the classifier's, except that Konclude and HermiT both give the 7 GO edges that come
@@ -1734,7 +1699,7 @@ the scripts that ran.
 
 <a id="against-elk"></a>
 
-ELK 0.6.0 and the classifier of commit 65a7591d ran on forge, the benchmark host, which
+ELK 0.6.0 and the scaling-build classifier ran on forge, the benchmark host, which
 the script held under the bench lock for the whole run, so nothing else ran beside it.
 Each process classified GO and ChEBI lite five times and each ORE ontology three times.
 Times are the median classification time in ms. The classifier's time starts with the
@@ -1785,7 +1750,7 @@ lite there.
 
 <a id="scaling"></a>
 
-The same run timed the build of commit 790cffae, before roadmap items 644, 645, 648 and
+The same run timed the pre-scaling baseline, before roadmap items 644, 645, 648 and
 665, each in its own process just before the newer build's. The newer build is faster on every
 ontology and thread count, most on eight threads, where chunks of the axioms normalize
 in parallel and the saturation's workers deliver messages in batches. Both builds give
@@ -1827,7 +1792,7 @@ The stages of the last classification in the same forge run, in ms, are the
 normalization and indexing, the saturation and the taxonomy. The memory estimate is the
 classifier's own peak estimate in MiB, and the counted heap is the most that a
 classification held at once beyond the axioms read, measured with `el_classify --heap`
-on a Namespace instance on four threads with the build of commit 82d64aed.
+on a Namespace instance on four threads with the heap-counted build.
 
 | Ontology | Threads | Index | Saturation | Taxonomy | Estimate | Counted heap |
 |---|---:|---:|---:|---:|---:|---:|
@@ -1856,8 +1821,7 @@ axioms.
 <a id="complete-el-cost"></a>
 
 The rules of item 587 cost little where they have nothing to do. An interleaved A/B on
-forge ran the build the item started from, commit c9b6ebff, and the item's build, commit
-c4df06fe, five rounds each on one and eight threads with the bench and heavy locks held
+forge ran the build the item started from and the item's build, five rounds each on one and eight threads with the bench and heavy locks held
 for the whole run. On the eight largest ORE 2015 EL ontologies the item's build takes
 0.97 to 1.03 times the time of the base, and on ChEBI lite 1.03 times on one thread and
 the same on eight. GO takes 287 ms instead of 281 on one thread and 81 ms instead of 79
@@ -1886,9 +1850,9 @@ milliseconds of the base.
 GO's `InverseObjectProperties(part_of has_part)` takes the Horn rules of roadmap item
 603, which give GO's taxonomy the 14 subsumptions that Konclude entails. An interleaved
 A/B on forge ran three sides, each three rounds of five classifications on one and eight
-threads with the bench and heavy locks held. The base is commit 17d04145 with the Horn
+threads with the bench and heavy locks held. The base runs the Horn
 rules as item 603 left them, the EL side is the same build with `--el-only`, and the
-current rules of item 693 are commit 320d4708. The table gives the median over the rounds.
+current rules come from the item 693 build. The table gives the median over the rounds.
 
 | Ontology | Threads | Base Horn ms | EL rules ms | Current ms | Current / base |
 |---|---:|---:|---:|---:|---:|
@@ -2029,7 +1993,7 @@ before it refuses it, which item 869 removed too.
 
 Roadmap item 885 times the 47 files of [the Horn rules with individuals](#horn-individuals)
 against Konclude 0.7.0-1138 on `atlas`, since the build before item 692 left Horn axioms
-out and classified the sample incompletely, so it is no measure of the target. The classifier at commit a599af6a and Konclude
+out and classified the sample incompletely, so it is no measure of the target. The Sparkles classifier and Konclude
 ran in three rounds on one and four threads, each tool in turn with the order alternating
 by round, one process per tool, file and thread count, in 13 GiB scopes under the host's
 benchmark and heavy locks with nothing else running. The classifier's value for a round is
@@ -2098,9 +2062,9 @@ thread, and the hooks of the disjunctive rules made GO 0.9% and ChEBI lite 1.4% 
 with the same work. One worker held the activations of all four rule sets, and whether
 the compiler inlined each into it changed with their size.
 
-An A/B on forge ran the base, commit aa1b4502 with four units, and the candidate, commit
-f93ad3cb, five rounds each, with three rounds of two reference builds and of the base with
-one unit beside them in a screen of the same files. Times are the median over the rounds
+An A/B on forge ran the four-unit base and the single-unit candidate five rounds each,
+with three rounds of two reference builds and of the base with one unit beside them in a
+screen of the same files. Times are the median over the rounds
 of each process's median classification in ms.
 
 | Ontology | Threads | Base | Candidate | Candidate / base | Before chain selection | Before the disjunctive rules |
@@ -2114,8 +2078,8 @@ of each process's median classification in ms.
 | `ore_ont_13482` | 1 | 902.1 | 867.8 | 0.96 | 907.4 | 911.6 |
 | | 8 | 307.5 | 303.5 | 0.99 | 306.4 | 311.3 |
 
-The reference columns come from the screen. Before chain selection is commit 3acec7c2,
-whose Horn rules derive more on GO, and before the disjunctive rules is commit 3bc10115.
+The reference columns come from the screen, comparing the pre-chain-selection build
+(whose Horn rules derive more on GO) and the pre-disjunctive-rules build.
 At the base the slowdowns of items 711 and 715 no longer show against either reference
 on one thread, since the merge of the disjunctive rules moved the layout again, and the
 candidate is faster than all three builds on one thread on every file, by under 1% on GO. The
@@ -2166,7 +2130,7 @@ at least 1,024 classes, since a class costs more than an axiom. Before these
 changes a cold run of `ore_ont_6855` on four threads spent 1.2 of its 1.4 ms in a
 saturation that takes 0.1 ms on one thread.
 
-An A/B on forge ran the base, commit ddfd453a, and the candidate, commit 6b4c8e87, whose
+An A/B on forge ran the base and the initial candidate, whose
 taxonomy also took chunks of 4,096, on the 12
 small ORE 2015 DL files of roadmap item 709 in seven rounds of rotating order, one thread
 pinned to CPU 4 and four and eight threads pinned to the performance cores 0 to 11. Each
@@ -2195,9 +2159,9 @@ takes 0.86 of the base's time on four and eight threads. On one thread the times
 base's within 0.1 ms. Five files whose saturation takes 1.8 to 4 ms on one thread became
 0.4 to 0.6 ms slower in warm runs on eight threads, since their helper threads start 0.5 ms later.
 The [helper starts](#helper-starts) section gives their times since item 720. On four threads the warm runs take 0.86 of the
-base's time. Seven more rounds of the base, commit 6b4c8e87 and the final commit
-47c13a51 gave the cold runs of 47c13a51 0.74 of the base's time on four threads and 0.67
-on eight, against 0.75 and 0.67 for 6b4c8e87 in the same rounds.
+base's time. Seven more rounds of the base, the initial candidate and the final build
+gave the cold runs of the final build 0.74 of the base's time on four threads and 0.67
+on eight, against 0.75 and 0.67 for the initial candidate in the same rounds.
 
 A whole cold process of the candidate on four threads takes less time on forge than Konclude
 0.7.0 took on the same file on the laptop in the comparison of item 709, from 1.9 ms for
@@ -2233,7 +2197,7 @@ on eight threads, flagged files of 7,646 to 53,085 classes, and five rounds of s
 them on forge on four and eight threads found one difference beyond the spread of the
 rounds. With chunks of 4,096 classes the taxonomy of `ore_ont_9151`, which has 7,646
 classes, ran in two chunks instead of eight and took 5.5 ms on eight threads against
-2.9 ms, and the whole classification 32.2 against 30.0 ms. Commit 47c13a51 took 2.9 and 29.8 ms, which is why the taxonomy keeps
+2.9 ms, and the whole classification 32.2 against 30.0 ms. The final build took 2.9 and 29.8 ms, which is why the taxonomy keeps
 chunks of 1,024 classes. `ore_ont_16680`, the longest of the six, takes 2.6 s on eight
 threads on every build.
 
@@ -2286,9 +2250,9 @@ drop the subsumptions and backward links that their contexts hold, as those of s
 threads do.
 
 These measurements ran on `atlas`, which has the benchmark host's hardware, with no other
-benchmark or gate on the host and no swap in use. The base is commit dbac7667, before is
-the base without the lazy start of item 709 and the delivery filter of item 695, and the
-candidate is commit 5dca16bd. The table gives the median over nine rounds of rotating order,
+benchmark or gate on the host and no swap in use. The "before" arm is the base without
+the lazy start of item 709 and the delivery filter of item 695, compared against the base
+and the item 720/721 candidate. The table gives the median over nine rounds of rotating order,
 in ms, with four and eight threads pinned to the performance cores 0 to 11, as in the
 section above.
 
@@ -2329,7 +2293,7 @@ thread pinned to CPU 4.
 The rounds spread by 0.5 to 2%. A run on one thread that is not congested reads the batching
 flag at each message it sends to another context, as it did before, and adds a comparison
 of the waiting messages with the stored conclusions to each check of the bounds. The times
-also move with the code's layout. Commit 70a5234c, whose run on one thread is the candidate's
+also move with the code's layout. An earlier candidate build, whose run on one thread is the candidate's
 and which differs from it only in code that runs on several threads, gave in ten rounds of an earlier run 0.998 of the time before
 on GO, 0.998 on ChEBI lite, 1.000 on `ore_ont_3836`, 1.005 on `ore_ont_13482` and 1.003 on
 `ore_ont_7914`, with the same user-space cycle counts as before within 0.3%. The base
@@ -2338,7 +2302,7 @@ spent 1.3% more cycles than before on GO and 2.2% more on `ore_ont_3836`. Item 7
 base's rounds on all five files, and ChEBI lite's eight-thread rounds spread by 9 to 13%.
 
 One run of `ore_ont_8737` of each side in a scope with a 13 GiB cap gave the following
-times and memory. The candidate's runs are those of commit 70a5234c, whose saturation on one
+times and memory. The candidate's runs come from that earlier candidate build, whose saturation on one
 thread and congested runs are the candidate's.
 
 | Side | Threads | Time, s | Peak resident set, GiB | Peak estimate, GiB | Conclusions taken, billions |
@@ -2383,14 +2347,14 @@ activation, which sends them once its to-do list is empty, or when idle workers 
 pairing what is new since its last flush with everything and what is old with what is new.
 The products for one source or target leave the context together, the outbox records these
 runs and sorts the run headers rather than the messages, and a delivery checks a long run
-against one context's state. In the profile of commit bd924609 on four threads `Run::deliver` takes 2%,
+against one context's state. In the profile of the landed `b3` build on four threads `Run::deliver` takes 2%,
 the sends 22%, the filter's lookups 29% and the rules about 15%.
 
 These measurements ran on `atlas`, which has the benchmark host's hardware, with no other
-benchmark or gate on the host and no swap in use. The base is commit 321508fe, a is the
-filter alone, commit 181e9c95, b adds the runs, commit fb894c98, and b3 adds a flush that
-returns at once when the activation stored nothing and builds its run in chunks, commit
-bd924609, which is the saturation code that landed. A first slot ran the base, a and b, and
+benchmark or gate on the host and no swap in use. The arms compare the base, `a` (the
+filter alone), `b` (adding the runs), and `b3` (adding a flush that returns at once when
+the activation stored nothing and builds its run in chunks, which is the saturation code
+that landed). A first slot ran the base, `a` and `b`, and
 a second slot the base and b3. One run of each side and thread count classified
 `ore_ont_8737` in a scope with a 13 GiB cap.
 
@@ -2450,7 +2414,7 @@ returned at once when nothing is pending, b had been 2.9% slower than the base o
 lite on one thread and 5.0% on four, and 3.0 and 3.8% slower on `ore_ont_13482`.
 
 Every side gave the same taxonomy on every file and thread count. On the laptop the 298 ORE
-2015 EL files, GO and ChEBI lite gave the base's taxonomies with b, commit fb894c98, on one and eight
+2015 EL files, GO and ChEBI lite gave the base's taxonomies with arm `b` on one and eight
 threads, and `ore_ont_8737` gave it on one, four, eight and twelve threads.
 
 ### One copy of each run
@@ -2467,9 +2431,8 @@ its to-do list from the list's buffer instead of copying it reversed onto its ow
 conclusions. Each destination receives the same messages in the same order as before.
 
 These measurements ran on `atlas` with no other benchmark or gate on the host and no swap
-in use. The base is commit 3a1b9b04, the candidate is commit 1da472f2, and the candidate with the
-table adds an open-addressing table for the sets of more than 16 members, commit 79b0c707,
-which was reverted. Three rounds of rotating order classified `ore_ont_8737` once per side
+in use. The arms compare the base, the candidate, and a candidate variant with an
+open-addressing table for sets of more than 16 members, which was reverted. Three rounds of rotating order classified `ore_ont_8737` once per side
 and thread count in a scope with a 13 GiB cap. On every side the file's Horn attempt passes
 its memory budget and the classifier classifies again by the EL rules alone, which roadmap
 item 962 follows. The saturation is that second run's, while the classification, the CPU
@@ -2550,7 +2513,7 @@ In three further rounds of alternating order the item's build takes 13.4 s on
 conclusions on both builds and classify in 10 to 39 ms by median.
 
 GO and ChEBI lite ran six rounds of rotating order with five classifications per process
-on one and four threads, against the reviewed build, commit 2fb430aa, whose reduction
+on one and four threads, against the reviewed build, whose reduction
 gives the same properties. The ratio is the median of the rounds' ratios. The three rounds
 of the first set had put ChEBI lite 4% slower on four threads with the same conclusions,
 which the six rounds did not reproduce. ChEBI lite's median on four threads is still 1.9%
@@ -2577,8 +2540,8 @@ their times are not compared here. Roadmap item 969 follows them.
 Roadmap item 710 lets the Horn rules pass over a successor that another dominates, and item
 969 makes a product of the disjunctive rules keep only the least unions of each step of up
 to 4,096 unions. On `atlas` four
-rounds of alternating order with five classifications per process compared the base,
-commit a22f6a35, with the items' build, commit a370d073. Each time below is the median of
+rounds of alternating order with five classifications per process compared the base
+with the items' build. Each time below is the median of
 the 20 classifications of a side, and each ratio the median of the four rounds' ratios. The
 conclusions are the median of the four processes' reports. The two generated ontologies come from the
 item's generator of Horn ontologies with inverse properties, at-most restrictions and
@@ -2632,7 +2595,7 @@ follows the attempt.
 
 A sweep on the laptop classified GO, ChEBI lite, the 298 ORE 2015 EL files and the 207
 files of the DL development set, 499 distinct files, once per build on one and eight
-threads with its taxonomy, against commit efca1c26, whose later commits change only the
+threads with its taxonomy, against an earlier baseline whose later commits change only the
 accounting of memory and the inlining of one function. The 993 pairs that both builds
 classified gave the same bytes. On one thread the base passed the 900 s timeout on
 `ore_ont_14817`, whose answer from the items' build equals both builds' answer on eight
@@ -2644,7 +2607,7 @@ threads, and both builds passed it on `ore_ont_9663`. Both builds passed the 12 
 Roadmap item 990 ends a run of the disjunctive rules without counting or the rooted rules
 once it has derived 384 conclusions per class of the signature, at least 2,097,152, and
 the Horn rules then answer. On `atlas` three rounds of alternating order with five
-classifications per process compared the base, commit a370d073, with the item's build on
+classifications per process compared the base with the item's build on
 the 12 files of the ORE 2015 DL development set whose attempt finishes. Each time below is
 the median of the 15 classifications of a side, each ratio the ratio of the medians, and
 the range that of the three rounds' ratios.
@@ -2720,8 +2683,8 @@ Roadmap item 869 makes R3 and R5 of the Horn rules at a context with an instance
 individual what the conjunction of its successor holds, where they made a context for the
 conjunction, as
 [F24](../../specs/F24-owl-classification/SPEC.md#the-horn-rules-with-individuals)
-argues. On `atlas` four rounds of alternating order compared the base, commit e2709fb7,
-with the item's build, commit 3d2d4032, one process per side, file and thread count with
+argues. On `atlas` four rounds of alternating order compared the base
+with the item's build, one process per side, file and thread count with
 five classifications each. Each time below is the median of the 20 classifications of a
 side, each ratio the median of the four rounds' ratios, and the conjunction contexts and
 conclusions are the medians of the four processes' reports. The four files are those with
@@ -2851,8 +2814,8 @@ range the individual's own context as its successor, where the index made a cont
 the individual with the range. Item 1026 makes a flush of the Horn rules merge the
 successors of one at-most restriction at a time.
 [F24](../../specs/F24-owl-classification/SPEC.md#outcome) records both. On `atlas` four
-rounds of alternating order compared the base, commit 7506edf5, with the build of both
-items, commit c748d5d5, one process per side, file and thread count with five
+rounds of alternating order compared the base with the build of both
+items, one process per side, file and thread count with five
 classifications each. Each time below is the median of the 20 classifications of a side
 and each ratio the median of the four rounds' ratios. The contexts and conclusions are
 those of one thread, where the four processes of a side report the same counts, since on
@@ -2921,7 +2884,7 @@ found changed. `ore_ont_9654` had two classifications per process.
 | `ore_ont_9855` | 1 | 1,479.3 | 1,459.2 | 0.987 | 0.975 to 0.988 | 22,739 | 22,647 | 21,081,967 | 20,811,316 |
 | `ore_ont_9855` | 4 | 526.1 | 521.5 | 0.986 | 0.966 to 1.008 | | | | |
 
-On the laptop a build of item 1025 alone, commit 07820015, reports the counts of the
+On the laptop a build of item 1025 alone reports the counts of the
 build of both items on the first six files and the base's counts on `ore_ont_9855`, so
 the six change with the successor of an assertion and `ore_ont_9855`, which makes 15,774
 conjunction contexts against 15,866, with the flush.
@@ -2965,8 +2928,8 @@ saturation, so its build may generate other code for the rules it leaves alone. 
 rounds on `atlas` do not time the two commits apart, so the cause of the slowdown there
 is not shown. Roadmap item 1028 follows it.
 
-Item 1025 also timed `ore_ont_9663` and `ore_ont_14817` on the build before item 869,
-commit be684ce5, against the base, which adds item 869 to it, now that the bound of item
+Item 1025 also timed `ore_ont_9663` and `ore_ont_14817` on the build before item 869
+against the base, which adds item 869 to it, now that the bound of item
 990 ends their disjunctive attempt. Sixteen rounds of alternating order ran one process a
 side with one classification on four threads, and four more rounds ran `ore_ont_9663` on
 one thread.
@@ -3013,8 +2976,8 @@ universal or a negative existential restriction by it, as
 `SPARKLES_HORN_AUTOMATA` selects the reductions. Level 0 applies none, level 2 merges the
 states that accept the same words and drops the transitions that a superproperty covers,
 and level 3, the default, also drops the transitions by properties that no link can have.
-On forge six rounds of alternating order compared the base, commit 7e272f4d, with the
-build of the reductions, commit 7d064abd, at levels 0, 2 and 3, one process per side, file
+On forge six rounds of alternating order compared the base with the
+build of the reductions at levels 0, 2 and 3, one process per side, file
 and thread count. A process classified five times, twice on `ore_ont_8737` and
 `ore_ont_9654` and once on `ore_ont_16744`. Each time below is the median over the six
 processes of a side of the process's median classification, each ratio divides level 3's
@@ -3115,8 +3078,8 @@ saturation. The peak resident set of `ore_ont_14375` on one thread is 95 against
 
 ### Guarded Horn rules with individuals
 
-Six Atlas rounds compare commit `8b311a59` with `48344bca`. Stanley built both
-release binaries from clean source with Rust 1.99.1, and Atlas ran them under
+Six Atlas rounds compare the baseline with the item's candidate build. Stanley
+built both release binaries from clean source, and Atlas ran them under
 its shared benchmark lock. Each round ran one process per file, thread count
 and arm and reversed arm order from the preceding round. The default of
 `SPARKLES_HORN_RULES` is level 2. Level 0 runs the previous Horn rule bodies
@@ -3178,12 +3141,12 @@ median paired ratio. GO's cost against the old binary is recorded above.
 | `ore_ont_14817`, capped | 1 | 1.00150 | 5 of 6 | 0.99981–1.02215 | 1.00018–1.01270 | 2.986 | 0.99697 |
 | `ore_ont_14817`, capped | 4 | 1.02115 | 6 of 6 | 1.01366–1.13407 | 1.01391–1.08731 | 16.508 | 0.99301 |
 
-A separate correctness run compiled the same Horn rule changes at
-`c1619c37`. HermiT agrees on the named-class taxonomy of 906 ontologies
+A separate correctness run compiled the same Horn rule changes on a later
+snapshot. HermiT agrees on the named-class taxonomy of 906 ontologies
 tested at levels 0, 1 and 2 on one thread and level 2 on eight, and of 369
 witness cases tested at all three levels on one and eight threads.
 
-A same-snapshot diagnostic built from `c1619c37` on Stanley runs the witness
+A same-snapshot diagnostic built on Stanley runs the witness
 predicate with and without covered-successor recognition, then compares the
 IRIs of the named classes that reach each result before running any world.
 Each comparison uses one saturated state. All 2,674 processes succeeded.
@@ -3208,14 +3171,14 @@ Roadmap item 1025 measured where the Horn rules with individuals derive more con
 than the EL rules on the four assertion-heavy ORE 2015 DL development files, and removed
 the realness notifications that no rule reads, as
 [F24](../../specs/F24-owl-classification/SPEC.md#the-horn-rules-with-individuals)
-describes. All measurements below come from Boat worker `bx_zx96ejd8`, an eight-vCPU AMD
-EPYC sandbox with 16 GB of memory. Its timings are approximate, and roadmap item 1621
-repeats them on `atlas`. The base, commit `9d15a0b5` and the final commit `1d82d008` were
-built on the worker from clean source with Rust 1.99.1 and Mr. Boxington 1.29.1 by
-`mbx build --release -p sparkles-owl --example el_classify`. The diagnostic build and the
-build of the uncommitted levels were built the same way from the base with their changes.
+describes. All measurements below come from a Boat worker. Its timings are
+approximate, and roadmap item 1621 repeats them on `atlas`. The baseline, the
+pre-fix candidate and the final build were compiled on the worker from clean
+source (`mbx build --release -p sparkles-owl --example el_classify`). The
+diagnostic build and the build of the uncommitted levels were built the same
+way from the baseline with their changes.
 
-A diagnostic build of the base, commit `e45808db`, counted every conclusion that the
+A diagnostic build of the baseline counted every conclusion that the
 saturation applies by kind and by whether it was new. It was never committed. On
 `ore_ont_4510` on one thread the Horn rules apply 2,043,911 conclusions and the EL rules
 1,146,258.
@@ -3252,7 +3215,7 @@ Level 3 of `SPARKLES_HORN_RULES` sends `RealBack` only along links that an at-mo
 restriction can count, and level 4, the default, also sends `owl:Thing` and the
 individuals no `Real` from the rule of an existential restriction. The table gives the
 conclusions on one thread and the instructions of one classification on one thread at each
-level of the final binary at commit `1d82d008`. The instructions come from
+level of the final binary. The instructions come from
 `perf stat -e instructions:u` over one process with one classification and one with six.
 
 | Ontology | Conclusions at level 2 | Level 3 | Level 4 | Instructions at level 2 | Level 3 | Level 4 |
@@ -3301,14 +3264,14 @@ do not. Level 2 of the final binary, which sends the notifications that the base
 sends, differs from the base by the same kind of amount on the changed files, from 1.1%
 fewer to 1.6% more instructions per classification.
 
-In ten rounds of the levels of the binary at commit `9d15a0b5`, with the order of the arms reversed in every
+In ten rounds of the levels of the pre-fix candidate binary, with the order of the arms reversed in every
 other round and eleven classifications a process, level 4 against level 2 on one thread
 took a median paired ratio of 0.906 on `ore_ont_4510`, 0.959 on `ore_ont_12901`, 0.953 on
 `ore_ont_14375` and 0.942 on `ore_ont_10951`. It was faster in all ten rounds on the first
 and last of these and in eight or nine on the others. On four threads the ratios were
 0.975 to 0.992 with rounds on both sides of 1.
 
-The final build at commit `1d82d008` ran eight such rounds against the base binary of the
+The final build ran eight such rounds against the base binary of the
 first build state, with a run of the EL rules alone and a run at level 2 of the final
 binary beside them. Each time is the
 median over all classifications of a side, the ratio is the median of the rounds' paired
@@ -3384,7 +3347,7 @@ same taxonomies. 153 of them derive fewer conclusions, with 0.825 to 0.998 times
 and none derives more. The other 2,518 files there are the HermiT and Konclude reference
 taxonomies of generated cases, which hold no ontology header, and both builds reject them.
 
-At commit `86223126` each of four mutations fails the unit tests of the delivery or the
+On the initial candidate build, each of four mutations fails the unit tests of the delivery or the
 integration tests of the Horn rules with individuals. Sending no `RealBack` along any role
 fails 2 unit and 10 integration tests, and sending no `Real` to any successor in the global
 saturation fails 3 integration tests. A table of counted roles that ignores the roles above
@@ -3393,14 +3356,14 @@ place of its inverse fails 5 unit and 10 integration tests. Before level 5 was r
 making its propagation tell no predecessor that a context is singular failed 7 tests.
 
 Level 5 told only the new predecessor of a singular context that it is singular. On a
-build of the uncommitted levels 2 to 5, whose level 5 counts match those of commit
-`9d15a0b5` within 0.01%, it took 0.7 to 0.8% fewer instructions per classification than
-level 4 with the same conclusions. In the ten rounds of commit `9d15a0b5` its paired
+build of the uncommitted levels 2 to 5, whose level 5 counts match those of the pre-fix
+candidate within 0.01%, it took 0.7 to 0.8% fewer instructions per classification than
+level 4 with the same conclusions. In the ten rounds of that candidate its paired
 ratios against level 4 had medians of 0.957 to 1.019, with rounds on both sides of 1 on
 every file and thread count, so it was reverted, as
 [the performance experiments](../../PERFORMANCE-EXPERIMENTS.md) record.
 
-A review of commit `86223126` found that a link a chain composes carries no realness of its
+A review of the initial candidate found that a link a chain composes carries no realness of its
 source, while R7 keeps the realness of a predecessor by the predecessor alone. When a
 chain's result is a role that an at-most restriction counts, the realness of the source
 can reach the context only along another link, and level 3 dropped it when that link's
@@ -3411,14 +3374,14 @@ levels 3 and 4 did not, all on the Horn tier. The index now keeps no table of un
 roles when a result of the composition table is counted, so every link of such an
 ontology carries `RealBack` as at level 2. A generated family of 300 such ontologies varies
 the chain, the carrier of the source's realness, the second predecessor and the
-observation. At commit `86223126` level 2 and the default gave different taxonomies on 51
+observation. On the initial candidate, level 2 and the default gave different taxonomies on 51
 of them, and with the fix level 2 and the default, and the base and the default, give the
 same taxonomies on all 600 pairs of one and eight threads. A build of the fix with debug
 assertions agrees with its release build on the family. The base and the fix give the same
 taxonomies on the 410 development pairs, `ore_ont_7192` in a 13 GiB scope, both earlier
-generated sets and the 2,700 fixture pairs, with the conclusions of commit `86223126` on
-the changed development files. A classification of `ore_ont_4510` takes the instructions of
-commit `86223126` within 0.05%. The
+generated sets and the 2,700 fixture pairs, with the same conclusions as the initial
+candidate on the changed development files. A classification of `ore_ont_4510` takes
+the same instructions within 0.05%. The
 [review record](runs/2026-11-29-horn-realness-review-boat/record.json) holds these runs,
 the raw rounds of the level comparison and the generator.
 
@@ -3428,13 +3391,12 @@ Roadmap item 1620 diagnosed the extra subsumers that the Horn rules with individ
 derived beyond the EL rules on the four assertion-heavy ORE 2015 DL development files after
 items 1025 and 693, and added levels 5 to 8 of `SPARKLES_HORN_RULES` (default 8), as
 [F24](../../specs/F24-owl-classification/SPEC.md#the-horn-rules-with-individuals)
-describes. All measurements below come from Boat worker `bx_8s6zyqwr`, an eight-vCPU AMD
-EPYC sandbox with 16 GiB of memory. Its timings are approximate, and roadmap item 1720
-repeats them on `atlas`. Both the base at commit `99691a71` and the candidate build were
-compiled on the worker with Rust 1.99.1 and Mr. Boxington 1.29.1 by
-`mbx build --release -p sparkles-owl --example el_classify`.
+describes. All measurements below come from a Boat worker. Its timings are
+approximate, and roadmap item 1720 repeats them on `atlas`. Both the baseline
+and the candidate build were compiled on the worker (`mbx build --release -p
+sparkles-owl --example el_classify`).
 
-At commit `99691a71` on one thread, the Horn rules apply 1,690,752 conclusions on
+On the baseline at one thread, the Horn rules apply 1,690,752 conclusions on
 `ore_ont_4510` against 1,146,258 for the EL rules, a gap of 544,494 conclusions (of which
 370,116 are subsumers: 644,533 new and 626,030 repeated against 455,146 new and 445,301
 repeated). Four mechanisms explain most of that excess across all four Phenoscape files:
@@ -3507,8 +3469,8 @@ rules; item 1720 checks it on `atlas`.
 
 Full parity sweeps compared the base and candidate binaries on one and four threads across
 all 207 ORE 2015 DL development files in a 5 GiB scope (`ore_ont_9881` rejected for an
-invalid IRI in both, `ore_ont_7192` hitting 5 GiB in both and matching at 13 GiB with hash
-`116564162182aa0f` and 80,566,604 conclusions on 1 and 4 threads). All 410 passing 5 GiB
+invalid IRI in both, `ore_ont_7192` hitting 5 GiB in both and matching at 13 GiB in
+sorted taxonomy hash and 80,566,604 conclusions on 1 and 4 threads). All 410 passing 5 GiB
 pairs matched byte for byte in sorted taxonomy hash, tier, completeness and consistency; 74
 files derived fewer conclusions on one thread and none derived more. `go.ofn` and
 `chebi_lite.ofn` matched in taxonomy and one-thread conclusions on one and four threads.
@@ -3523,7 +3485,7 @@ summaries, instruction counts, parity logs and binary digests.
 
 ### The default Uberon attempt with unchanged automata
 
-A separate four-round Atlas comparison of `eda22fce` against `48344bca`
+A separate four-round Atlas comparison of the base against the candidate
 ran both binaries with the default disjunctive attempt. The release binaries
 were built on Wally. The candidate also ran at level 0 of
 `SPARKLES_HORN_AUTOMATA`, which keeps the previous automata.
@@ -3548,7 +3510,7 @@ automata.
 Roadmap items 990 and 1011 made the products of the disjunctive rules cheaper and end a
 one-thread attempt at a product of more than 1,048,576 choices. The counts below are user
 instructions of one classification on one thread on the laptop, pinned to one core, of the
-base, commit 09f6ed15, and of the build of commit 53a51148 with and without the width
+base and of the item's build with and without the width
 limit. The laptop ran other work beside them, so they compare instructions and not time.
 
 | Ontology | Base G | Without the limit G | With the limit G | Without the limit / base |
@@ -3573,8 +3535,8 @@ that attempt the rules agree at every doubling of the work.
 ### The disjunctive attempt and the universals on the benchmark host
 
 Forge ran five rounds of four builds on one and four threads, one process per build, file
-and thread count, in an order that rotates with the round. The base is commit 09f6ed15.
-The tip, commit 378127e2, runs with the pruning of items 990 and 1011 and the one-thread
+and thread count, in an order that rotates with the round. The base is the pre-pruning
+build, and the tip runs with the pruning of items 990 and 1011 and the one-thread
 width limit, and tip0 is the same binary with the limit off. The fourth build is the tip
 without the check for a repeated universal in the rule for a new universal (item 693),
 which the next section describes. Each cell is the median over the rounds of each
@@ -3604,8 +3566,8 @@ on four threads is 4% to 12% faster than the base, below 1 in every round.
 
 ### The bound on the disjunctive attempt beyond the development set
 
-Roadmap item 1011 ran the attempts of item 990's bound at `e45808db` on Boat worker
-`bx_ddthxzdc` beyond the development set. The runs cover the 82 files of the ORE 2015 DL
+Roadmap item 1011 ran the attempts of item 990's bound on a Boat worker
+beyond the development set. The runs cover the 82 files of the ORE 2015 DL
 final set with an axiom outside the Horn fragment, the development set and disjoint copies
 of item 969's generated ontologies. The held-out set was not read. The other 105 files of
 the final set classify with the EL or the Horn rules and reach no attempt, and the reader
@@ -3710,7 +3672,7 @@ four. Every process exited normally with a complete answer from the disjunctive 
 and on four threads the work ranged from 138,487 to 154,001 at level 0 and from 67,727 to
 75,976 at level 2. The rounds wrote no taxonomies, which the sweep below compares. A pinned process of the measurement build that counts the automata executes 49%
 fewer user instructions at level 2 on the laptop. The binary of the rounds is the measurement build of
-the same reduction on commit fd47b7ae, and the item's build gives the same work, stored
+the same reduction on the pre-landing commit, and the item's build gives the same work, stored
 clauses, conclusions and taxonomy on one thread.
 
 The laptop classified every development file and every final file of the ORE 2015 DL
@@ -3726,9 +3688,9 @@ its work, stored clauses, conclusions or outcome.
 
 Roadmap item 712 keeps each clause's signature and a dead hint in the buckets that the
 disjunctive rules search for a subsuming clause, and folds a product of single premises
-in place. The comparisons ran on Boat worker `bx_uz85wsny`, an 8-vCPU sandbox, with
-release builds of `el_classify` from one checkout. The base is `e45808db`, the bucket
-change alone is `30244447`, and the two changes together are `fdddefc2`. Each comparison
+in place. The comparisons ran on a Boat worker with release builds of
+`el_classify` from one checkout across three arms: the baseline, the bucket
+change alone, and both changes together. Each comparison
 ran six rounds in the order base, change, change, base. Each run is the median
 classification of 15 repetitions, three for ore_ont_5438 and one for the larger files.
 A ratio is the median of the rounds' paired ratios, and the range that of the rounds.
@@ -3747,8 +3709,8 @@ Two runs of the base binary on BioTop give a ratio of 1.001, with rounds from 0.
 conclusions of all three builds are equal on ore_ont_12141, 6485, 15491, 4897, 6423, 5438,
 14817, 16680 and 6952. ore_ont_14817 passes its bound in every build with the same
 20,275,376 conclusions. ore_ont_13103 was compared on one thread against a build of the
-same changes whose source differs from `fdddefc2` in formatting and in the place of two
-items, with equal taxonomies and work. On four threads `fdddefc2` and the base give equal
+same changes whose source differs from the landed two-change build in formatting and in the place of two
+items, with equal taxonomies and work. On four threads the landed build and the base give equal
 taxonomies on ore_ont_15491, 4897, 6423, 13103 and 14817, whose work varies between
 parallel runs as the base's own does. The four-thread comparisons of BioTop, ore_ont_6485
 and ore_ont_5438 against the base used that other build, with equal taxonomies. On this
@@ -3761,8 +3723,8 @@ Roadmap item 693 leaves out the universal restriction on `owl:Thing` of a range 
 property that chains reach when the told ranges of the links that end the property's
 paths already give it, as
 [F24](../../specs/F24-owl-classification/SPEC.md#the-horn-rules) argues. On `atlas` five
-rounds in rotating order compared the base, commit 378127e2, with the build of the rule,
-commit 27471426, run as it is and with `SPARKLES_HORN_RANGES=keep`, which keeps every
+rounds in rotating order compared the base with the build of the rule,
+run as it is and with `SPARKLES_HORN_RANGES=keep`, which keeps every
 range universal. The last two are one binary, so their ratio isolates the rule. The Uberon
 files ran with `--dl-attempt-work 1`, so that the disjunctive attempt ends at once and the
 Horn rules answer, and three classifications per process. GO ran five per process, with
@@ -3787,23 +3749,23 @@ hash on the three sides in every round.
 The rule leaves out all 6 range universals of `ore_ont_14817` and 13 of the 16 of
 `ore_ont_9663`, and the Horn rules derive 8.2% and 7.2% fewer conclusions on them. GO has no
 range universal, so its two sides do the same work on one binary, and their ratio is the
-spread of that binary, at or below 1 in at least one round of each pair. The base differs from the kept side by the commits between 378127e2 and fd47b7ae,
-which the EL rules' 6% on GO shows. On the laptop commit 27471426 takes 7.4% and 6.5%
-fewer instructions per classification than commit fd47b7ae on the two Uberon files and 0.01% more on GO, counted on
+spread of that binary, at or below 1 in at least one round of each pair. The base differs from the kept side by the intervening commits,
+which the EL rules' 6% on GO shows. On the laptop the rule build takes 7.4% and 6.5%
+fewer instructions per classification than the immediate pre-change build on the two Uberon files and 0.01% more on GO, counted on
 one P-core as the difference between three classifications and one, halved.
 
 A sweep on the laptop ran the build with the rule and with every universal kept on the 207
 development and 187 final-set files of the ORE 2015 DL sample on one thread, with the
 attempt bounded at 1 and an 8 GiB cap. None of them is in the sealed held-out third. The
 taxonomies are equal on the 389 files that both sides classify, and the rule leaves out
-1,082 universals on 135 of them. These counts come from commit 1580ce54, which counts each pair of
+1,082 universals on 135 of them. These counts come from the follow-up build that counts each pair of
 a property and a range once and leaves ranges of `owl:Thing` to their universals. It gives
 the same taxonomies as the build the timing used on all 390 files that it classifies, and
 the same conclusion counts on all but two. On `ore_ont_8273` and `ore_ont_9904` it keeps the
 universals of ranges of `owl:Thing` and derives 67,608 and 1,617 conclusions against
 57,780 and 1,241. `ore_ont_7646` classifies within the cap only with the
-rule, with the attempt bounded at 1 as in the whole sweep. The build before the change,
-commit fd47b7ae, gives the same taxonomy and the same conclusion count as the side with
+rule, with the attempt bounded at 1 as in the whole sweep. The build before the change
+gives the same taxonomy and the same conclusion count as the side with
 every universal kept on each of the 389 files. With an 18 GiB cap the side with every universal kept gives the same taxonomy, with
 398.7 million conclusions, 28.8 s and a peak resident set of 8.0 GiB against 219.2 million,
 24.5 s and 5.6 GiB, and the rule leaves out 25 universals. Four files fail on both sides,
@@ -3819,10 +3781,8 @@ hierarchies that are not regular.
 Roadmap item 693 leaves the negative existential restrictions that the automata of the
 Horn rules unfold out of the index's table of existentials when the reduced automaton keeps
 the word of one letter, as
-[F24](../../specs/F24-owl-classification/SPEC.md#the-horn-rules) argues. The measurement
-used Boxington 1.29.1 and Rust 1.99.1 on Boat worker `bx_hdzfcc8d`, with 8 AMD EPYC cores
-and 16 GiB, and one release build of `el_classify` from the `crates` tree f4aa1911 on base
-e45808db, run as it is and with `SPARKLES_HORN_UNFOLDED=keep`, which keeps every entry.
+[F24](../../specs/F24-owl-classification/SPEC.md#the-horn-rules) argues. The measurement ran on a Boat worker with one release build of `el_classify`
+run as it is and with `SPARKLES_HORN_UNFOLDED=keep`, which keeps every entry.
 The runs on GO and the two Uberon files used `--dl-attempt-work 1`, so that the Horn rules
 answer. Their counts and timing used one thread, and their parity runs used one, four and
 eight threads. The
@@ -3844,9 +3804,8 @@ per-round ratios of the median times, left out against kept, of 0.859 to 1.123 o
 0.940, 0.983 and 1.005. No file is below 1 in every round, so the worker shows no change
 in time. The median peak resident sets differ by under 1%.
 
-The same comparison ran on the benchmark host `forge`, an Intel Core i5-13500, with the
-release build of `el_classify` from the `crates` tree 317adae1, built on the Boat worker
-with the same toolchain. It ran under the host's benchmark and build locks with nothing
+The same comparison ran on the benchmark host `forge` with a release build of
+`el_classify` compiled on the Boat worker with the same toolchain. It ran under the host's benchmark and build locks with nothing
 beside it, and each process was pinned to CPU 2, a thread of a performance core. The runs
 used one thread and `--dl-attempt-work 1`, five classifications per process on GO and three
 on the Uberon files, and the same order of rounds. Each sample had to show the Horn rules'
@@ -3904,8 +3863,8 @@ rule would name.
 
 ### Deferred root-unit notices (items 1337 and 1338)
 
-The measurement used Boxington 1.29.1 on Boat worker `bx_z8s55a5v`, with
-`61dabc06` as the baseline and the deferred-notice implementation on that base.
+The measurement ran on a Boat worker, comparing the baseline with the
+deferred-notice implementation on that base.
 The figures count work against the rooted bound, including work before a restart.
 
 | Input and configuration | Conclusions with repair | HermiT taxonomy |
@@ -3934,16 +3893,6 @@ match HermiT with shared facts, merging and splitting in both stepped configurat
 The eager merge-only run of shoi-022 takes 532,653 conclusions under a raised bound.
 Its trace contains roughly 16,000 M-return products. Item 1425 tracks the excess.
 
-## Records
-
-The [record of the realness rules](runs/2026-11-29-horn-realness-boat-1d82d008/record.json)
-identifies the Boat worker, the binaries and their digests, and holds the timing summaries,
-instruction counts, parity logs, mutation log, input digests and scripts of item 1025.
-The [review record](runs/2026-11-29-horn-realness-review-boat/record.json) holds the
-regression of the composed link, its fix's parity runs and the raw rounds of the level
-comparison.
-
-The [record of the guarded Horn rules](runs/sha256-e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548/record.json) holds the Atlas process reports and taxonomy hashes, the HermiT comparison summary, the original count-only witness diagnostics and the separate four-round Atlas control of the default Uberon attempt. The [same-snapshot witness record](runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json) holds the later correctness comparison of the named-class sets.
 ### Left-linear chains of transitive roles
 
 After item 889 a four-thread saturation of `ore_ont_8737` sent three billion messages,
@@ -3957,8 +3906,8 @@ role that a chain composes from two links by its equivalents keeps no forward li
 source, and the saturation stores the same backward links. `SPARKLES_LINEAR_CHAINS=0`
 turns the composition off for measurements.
 
-On forge the base, commit 5f3f69c2, and the build of the item, commit 0134cd85, both built
-on wally with rustc 1.99.1 and mbx 1.29.1, ran under rules fixed before the run. Each
+On forge the base and the build of the item, both built on `wally`, ran under
+rules fixed before the run. Each
 process ran `el_classify --threads T --repeat 5` in a 12 GiB scope without pinning, the
 base first in odd rounds and the build first in even ones, in three rounds for
 `ore_ont_8737` and six for the other files. Each time below is a side's median over the
@@ -4010,12 +3959,12 @@ between processes on both sides. Their times are noise or slightly faster except
 cells.
 `ore_ont_13482` classifies 2.5% slower on four threads, 10.5 ms, with a saturation 6.8%
 slower, and `ore_ont_9855` classifies 1.0% slower on one thread, 9.4 ms, with its
-saturation and its process 0.9% slower. On the laptop commit 3f20f7db, the composition
-before its table was charged, counts 0.3% and 0.2% fewer instructions per classification
+saturation and its process 0.9% slower. On the laptop an earlier composition build
+before its table was charged counts 0.3% and 0.2% fewer instructions per classification
 of the two files than the base on one pinned thread. Item 1224 tracks the
 remaining timing check after the [later layout reruns](#page-aligned-hot-sections-and-four-element-list-checks).
 
-On the laptop commit 3f20f7db also counted 0.5% and 0.8% more instructions than the base
+On the laptop that earlier build also counted 0.5% and 0.8% more instructions than the base
 in whole processes of `ore_ont_13482` and `ore_ont_3836`, an increase that lies outside
 the classification. Twenty rounds of one
 process with one classification per side on one thread put the build's process at 0.978
@@ -4023,9 +3972,9 @@ of the base's time on `ore_ont_13482`, with an interval of 0.975 to 0.980, and 0
 `ore_ont_3836`, 0.990 to 0.995, and its read of the file at 0.956 and 0.989, so the count
 costs no time. The untimed runs after the rounds wrote the same taxonomy on both sides for
 each of the six files on four threads. On the laptop the 298 ORE 2015 EL files, GO and
-ChEBI lite gave the base's taxonomies on one and four threads with commit 3f20f7db, and
+ChEBI lite gave the base's taxonomies on one and four threads with the earlier build, and
 205 of the 207 files of the ORE 2015 DL development set gave them on four threads with
-commit 05838a64, whose engine code is the build's, where both sides refuse one file at
+the matching engine-code build, where both sides refuse one file at
 the reader and stop one at its memory budget.
 
 ### Anonymous individuals and top-property inclusions
@@ -4033,8 +3982,8 @@ the reader and stop one at its memory budget.
 Roadmap items 1281 and 1282 take the axioms with anonymous individuals and the
 inclusions in a top property that the classifier left out, as
 [F24](../../specs/F24-owl-classification/SPEC.md#anonymous-individuals-and-top-property-inclusions)
-describes. On `atlas` three rounds of alternating order compared the base, commit
-0779d666, with commit 3c7d0eb0 on the 59 files of the ORE 2015 DL development set that
+describes. On `atlas` three rounds of alternating order compared the base
+with the final reviewed build on the 59 files of the ORE 2015 DL development set that
 hold either, one process per side, file and run with three classifications each on four
 threads. Each time is the median of a side's nine classifications. Of the 118 cells, 34
 are faster in every classification and 7 slower, and the rest overlap. The table gives
@@ -4073,30 +4022,17 @@ that the base left out, which roadmap item 1293 follows. On the 29 files with a 
 reference whose anonymous individuals were all they left out, the tip's taxonomy equals
 HermiT's in both runs.
 
-The same rounds with commit 781da4c8, before the review fixes, measured the tip faster on
+The same rounds with the pre-review build measured the tip faster on
 the largest files. The review fixes change rooted detection, the Horn rules with
 individuals and chain deferral, and they bound the scan for shared individuals and count
-it in the peak memory. Against
-781da4c8 they take 1.18 to 1.21 times as long on `ore_ont_10073` and `ore_ont_5481`, 88 to
+it in the peak memory. Against the pre-review build
+they take 1.18 to 1.21 times as long on `ore_ont_10073` and `ore_ont_5481`, 88 to
 90 ms then and 105 to 107 ms now, 1.29 times as long on `ore_ont_5857` by default, 242 ms
 then and 312 ms now, and 1.00 to 1.10 times as long on the other files above 100 ms. The
 four slower files moved from 1.18 to 1.23 times the base's time to 1.21 to 1.27. The
 base's times agree between the two runs within a few percent. Every cell has the same
 left-out axioms, tier and consistency in both runs, and the census and the HermiT
-comparison of 3c7d0eb0 give the same result in every cell as those of 781da4c8.
-
-## Records
-
-The [record of items 1281 and 1282 at 3c7d0eb0](runs/2026-11-21-anonymous-individuals-atlas-3c7d0eb0/record.json)
-holds every classification of the rounds on `atlas` with its report, the binary hashes,
-the host's state before and after, each cell's ratio to the run at 781da4c8 and the
-script that ran. The
-[record of 781da4c8](runs/2026-11-21-anonymous-individuals-atlas-781da4c8/record.json)
-holds every classification of its rounds on `atlas` with its report, the binary hashes,
-the host's state before and after, the census of both builds on the laptop with its
-left-out counts and peak memory, the HermiT judgements and the scripts that ran. The
-[record of the rerun at 3c7d0eb0](runs/2026-11-21-anonymous-individuals-laptop-3c7d0eb0/record.json)
-holds its census, its HermiT judgements and their comparison with 781da4c8.
+comparison of the reviewed build give the same result in every cell as the pre-review build.
 
 ### Allocations of the index stage
 
@@ -4111,8 +4047,8 @@ role ids by its IRI, which a lookup of the whole role name hashed and compared b
 
 Forge ran nine rounds of three builds on one and four threads, one process per build,
 file and thread count, in an order that rotates with the round, under the bench and
-heavy locks with nothing else on the host. The base is commit b47b582b, the check is
-commit 15a9f9b2 and the tip, commit 89deb60f, adds the role lookup. Each cell is the
+heavy locks with nothing else on the host. The three arms compare the base,
+the zero-allocation check alone, and the tip adding the role lookup. Each cell is the
 median over the rounds of each process's median classification time in ms, the index
 time is that of each process's last classification, and the range is that of the nine
 rounds' ratios of the tip to the base.
@@ -4165,38 +4101,34 @@ sorts could save only part.
 
 Manual report from the `forge` runs cataloged in the
 [EL code-layout record](runs/2026-11-29-el-layout-forge-59834007/record.json). All runs
-used `forge` (Intel Core i5-13500, kernel `7.3.3`) alone under `~/lanes/.bench.lock` and
-`~/lanes/.heavy.lock` inside named systemd user units, running one `el_classify` process
-at a time in a 12 GiB no-swap systemd scope (`timeout 1800`) pinned to distinct P-cores
-(`taskset -c 2` on one thread and `2,4,6,8` on four) under user-mode `perf stat`. Each
-phase ran nine interleaved rounds in rotating arm order with `--repeat 5` on GO and the
-four ORE ontologies and `--repeat 3` on ChEBI lite, reporting medians of per-round ratios
-with 95% bootstrap intervals (4,000 resamples, seed 722), followed by separate untimed
-`--repeat 1 --taxonomy` processes whose first 16 hex digits (64-bit prefix) of the sorted
-taxonomy SHA-256 digest had to match across every arm. All binaries were built on Boat
-worker `bx_her43qgt` with `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `mbx 1.29.1`, and
-verified identical ELF `.comment` sections (`GCC 13.3.0`, `clang 23.1.0git`,
-`LLD 23.1.1`). The `phase4` binaries used `MBX_LEARNED_INCREMENTAL=false`, whereas earlier
-phases (`phase1`, `phase2`, `phase2b` and `phase3`) used default `MBX_LEARNED_INCREMENTAL`
-and `phase4-hist` reused the byte-identical `5f3f69c2-o` and `b47b582b-o` binaries from
-`phase3` alongside `r2-cand`; matching ELF `.comment` sections verify the compiler and
-linker versions rather than `MBX_LEARNED_INCREMENTAL=false` for those reused historical
-baselines.
+used `forge` alone under both host locks inside named systemd user units, running one
+`el_classify` process at a time in a 12 GiB no-swap systemd scope (`timeout 1800`) pinned
+to distinct P-cores (`taskset -c 2` on one thread and `2,4,6,8` on four) under user-mode
+`perf stat`. Each phase ran nine interleaved rounds in rotating arm order with `--repeat 5`
+on GO and the four ORE ontologies and `--repeat 3` on ChEBI lite, reporting medians of
+per-round ratios with 95% bootstrap intervals (4,000 resamples, seed 722), followed by
+separate untimed `--repeat 1 --taxonomy` processes whose first 16 hex digits (64-bit
+prefix) of the sorted taxonomy SHA-256 digest had to match across every arm. All binaries
+were built on a single Boat worker with verified identical ELF `.comment` sections across
+phases. The `phase4` binaries used `MBX_LEARNED_INCREMENTAL=false`, whereas earlier phases
+(`phase1`, `phase2`, `phase2b` and `phase3`) used default `MBX_LEARNED_INCREMENTAL` and
+`phase4-hist` reused the byte-identical historical baseline binaries from `phase3` alongside
+`r2-cand`; matching ELF `.comment` sections verify the compiler and linker versions rather
+than `MBX_LEARNED_INCREMENTAL=false` for those reused historical baselines.
 
 Cold-code perturbations in functions that one-thread EL and Horn runs never execute moved
-one-thread classification times at `9390dcc5` (`phase1`, 441 timed processes and 42
+one-thread classification times on the clean baseline (`phase1`, 441 timed processes and 42
 one-thread taxonomy checks) by up to 1.8% on GO (314.2 against 307.8 ms, user-mode
 instructions 0.9995, decoded-stream-buffer misses 1.35x) and 1.2% on `ore_ont_3836`.
-Aligning five hot saturation functions individually to 64 bytes (`77d7dbf5`, reverted in
-`66536e33`; `phase2`, 630 timed processes and 60 one-thread taxonomy checks) did not hold
-stability: GO ran 2.2% slower than the base at `9390dcc5` (314.6 against 307.6 ms, DSB
-misses 1.42x) and drifted to 326.9 ms (+6.3%, DSB misses 2.03x) under cold lines added to
-`dl_rules::drain`. Profiling on `forge` traced the misses to two causes: unpinned
-`<Out as Sink>::send` shifted modulo 4096 onto the same 64-set DSB and L1I sets as
-`Run::worker::<Horn>`, and `Subs::contains` fell through `as_chunks::<8>()` into a 19-byte
-scalar loop on lists of one to seven members out of `SUBS_LIST = 12`, taking about 40% of
-`worker::<Horn>` cycles on GO and crossing 32- or 64-byte DSB boundaries depending on
-entry phase.
+Aligning five hot saturation functions individually to 64 bytes (`phase2`, later reverted;
+630 timed processes and 60 one-thread taxonomy checks) did not hold stability: GO ran 2.2%
+slower than the baseline (314.6 against 307.6 ms, DSB misses 1.42x) and drifted to 326.9 ms
+(+6.3%, DSB misses 2.03x) under cold lines added to `dl_rules::drain`. Profiling on `forge`
+traced the misses to two causes: unpinned `<Out as Sink>::send` shifted modulo 4096 onto
+the same 64-set DSB and L1I sets as `Run::worker::<Horn>`, and `Subs::contains` fell
+through `as_chunks::<8>()` into a 19-byte scalar loop on lists of one to seven members out
+of `SUBS_LIST = 12`, taking about 40% of `worker::<Horn>` cycles on GO and crossing 32- or
+64-byte DSB boundaries depending on entry phase.
 
 The kept implementation separates the EL and Horn saturation workers from the disjunctive
 worker through `Rules::run_worker`, isolates `horn_rules::{sync, succ, flush}` for `Out`
@@ -4206,27 +4138,23 @@ hot index functions in `.text.sparkles_idx` on Linux, requests 4 KiB input-secti
 alignment on Linux x86-64 and AArch64 through `pin_page_layout()` under `sparkles-owl`'s
 single codegen unit, and changes `has()` from `as_chunks::<8>()` to `as_chunks::<4>()` so
 lists of four to twelve members use 128-bit SIMD checks with at most a three-element tail.
-The `phase4` confirmation built clean `9390dcc5` (`r2-base`, binary SHA-256 `6853baf0...`),
-`r2-cand` (SHA-256 `2ea370aa...`) from the pre-commit working tree over `045c10db`
-intended to match `crates` tree `598340077e15d7aea5dbd8cb07faa0f84b98efd5` (with
-`Cargo.toml` blob `8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f` at build time), and five
-cold-code perturbation variants with `MBX_LEARNED_INCREMENTAL=false`: `p1` and `p3` add
-one or three cold `eprintln!` lines behind an unset `SPARKLES_WC722_PERTURB` variable in
-`Run::worker_disj`, `q1` and `q3` add one or three in `dl_rules::drain`, and `w1` adds
-three in `WorldSink::reserve_data`. The retained release build logs bind each binary to
-its SHA-256 digest, `MBX_LEARNED_INCREMENTAL=false`, base commit `045c10db` and
-working-tree diffstat without recording a source-tree hash or full build-input diff, while
-the post-commit Boat test run independently binds format, Clippy and `sparkles-owl` tests
-to signed `e0872439` (`crates` `598340077e15d7aea5dbd8cb07faa0f84b98efd5`). The archived
-`only-{p1,p3,q1,q3,w1}.patch.txt` files are regenerated `-p1` (`-U2`) unified patches that
-apply cleanly with `git apply --check` against `crates` tree
-`598340077e15d7aea5dbd8cb07faa0f84b98efd5` and produce byte-for-byte identical patched
-source files to the original `-p5` Boat build diffs. Across all six candidate binaries,
-all 20 attributed symbols (14 in `.text.sparkles_sat` and 6 in `.text.sparkles_idx`, with
-zero `WorldSink` symbols in `.text.sparkles_sat`) kept bit-for-bit identical virtual
-addresses. All 504 timed processes and 48 separate one-thread taxonomy checks (six files
-across eight arms, including A/A `copy`) passed with identical 16-hex-digit sorted
-taxonomy SHA-256 prefixes.
+The `phase4` confirmation built the clean baseline (`r2-base`), the pre-commit candidate
+working tree (`r2-cand`), and five cold-code perturbation variants with
+`MBX_LEARNED_INCREMENTAL=false`: `p1` and `p3` add one or three cold `eprintln!` lines
+behind an unset `SPARKLES_WC722_PERTURB` variable in `Run::worker_disj`, `q1` and `q3` add
+one or three in `dl_rules::drain`, and `w1` adds three in `WorldSink::reserve_data`. The
+retained release build logs bind each binary to its digest,
+`MBX_LEARNED_INCREMENTAL=false`, base commit and working-tree diffstat without recording a
+source-tree hash or full build-input diff, while the post-commit Boat test run
+independently binds format, Clippy and `sparkles-owl` tests to the signed landing commit.
+The archived `only-{p1,p3,q1,q3,w1}.patch.txt` files are regenerated `-p1` (`-U2`) unified
+patches that apply cleanly with `git apply --check` against the landed `crates` tree and
+produce byte-for-byte identical patched source files to the original `-p5` Boat build
+diffs. Across all six candidate binaries, all 20 attributed symbols (14 in
+`.text.sparkles_sat` and 6 in `.text.sparkles_idx`, with zero `WorldSink` symbols in
+`.text.sparkles_sat`) kept bit-for-bit identical virtual addresses. All 504 timed processes
+and 48 separate one-thread taxonomy checks (six files across eight arms, including A/A
+`copy`) passed with identical 16-hex-digit sorted taxonomy SHA-256 prefixes.
 
 | Ontology | Threads | Base, ms | Candidate, ms | Candidate / base | 95% interval | Saturation ratio (95% interval) | Total perturbation range vs candidate | Saturation perturbation range vs candidate |
 |---|---:|---:|---:|---:|---|---|---|---|
@@ -4238,7 +4166,7 @@ taxonomy SHA-256 prefixes.
 | `ore_ont_9855` | 1 | 938.4 | 932.9 | 0.9946 | 0.9922 to 0.9958 | 0.9943 (0.9886 to 0.9961) | 0.9961 to 1.0009 | 0.9962 to 0.9997 |
 | `ore_ont_13482` | 4 | 466.3 | 464.0 | 0.9939 | 0.9726 to 1.0133 | 1.0063 (0.9496 to 1.0151) | 0.9932 to 1.0135 | 0.9911 to 1.0181 |
 
-Against `9390dcc5`, GO classifies 6.2% faster with 9.4% fewer user-mode instructions
+Against `r2-base`, GO classifies 6.2% faster with 9.4% fewer user-mode instructions
 (`0.9055`) and 7.8% faster saturation (`0.9223`), `ore_ont_3836` classifies 0.8% faster
 with 2.6% faster saturation (`0.9741`), and `ore_ont_9855` classifies 0.5% faster. ChEBI
 lite, `ore_ont_7914` and `ore_ont_13482` on four threads stay within noise under the Intel
@@ -4249,92 +4177,91 @@ saturation stays within 0.46% (`1.0010 to 1.0046`) and its total time moves by u
 +1.10% under `p1` (`1.0110`, interval `1.0074 to 1.0150`, final-repeat `indexMs` ratio
 `0.9821`, interval `0.9814 to 0.9917`). On `ore_ont_13482` one thread, the candidate
 stays within `-0.64%` to `+0.10%` across all five perturbations (`0.9936 to 1.0010`) but
-runs 1.12% slower than `9390dcc5` (`970.0` against `959.0 ms`, interval `1.0033 to 1.0155`,
+runs 1.12% slower than `r2-base` (`970.0` against `959.0 ms`, interval `1.0033 to 1.0155`,
 instructions `1.0000`, cycles `1.0041`, saturation `1.0229` with interval `0.9576 to 1.0399`,
 index `0.9897` with interval `0.9832 to 0.9960`); this small real cost is tracked in
-roadmap item 1695. An earlier `phase2b` prototype run (`sec-c4`, SHA-256 `3de4e532...`,
-built before `63885e86` and before `WorldSink` isolation without
-`MBX_LEARNED_INCREMENTAL=false`, 441 timed processes and 42 one-thread taxonomy checks)
-measured GO at `0.9378` (interval `0.9352 to 0.9384`), `ore_ont_3836` at `0.9822` (total
-perturbation `+1.2%` to `+1.4%` under `q1` and `q3` with final-repeat `indexMs` ratios
-`0.9798` and `0.9818`), `ore_ont_13482` one thread at `1.0057` (interval `0.9926 to 1.0091`,
-saturation `1.0195`, interval `0.9586 to 1.0279`, total perturbation `0.9875 to 1.0006`)
-and `ore_ont_13482` four threads at `1.0017` (interval `0.9815 to 1.0110`, with `q3`
-saturation `0.9617`, interval `0.9297 to 0.9895`, and total perturbation `0.9820 to 0.9984`).
+roadmap item 1695. An earlier `phase2b` prototype run (`sec-c4`, built before `WorldSink`
+isolation and without `MBX_LEARNED_INCREMENTAL=false`, 441 timed processes and 42
+one-thread taxonomy checks) measured GO at `0.9378` (interval `0.9352 to 0.9384`),
+`ore_ont_3836` at `0.9822` (total perturbation `+1.2%` to `+1.4%` under `q1` and `q3` with
+final-repeat `indexMs` ratios `0.9798` and `0.9818`), `ore_ont_13482` one thread at
+`1.0057` (interval `0.9926 to 1.0091`, saturation `1.0195`, interval `0.9586 to 1.0279`,
+total perturbation `0.9875 to 1.0006`) and `ore_ont_13482` four threads at `1.0017`
+(interval `0.9815 to 1.0110`, with `q3` saturation `0.9617`, interval `0.9297 to 0.9895`,
+and total perturbation `0.9820 to 0.9984`).
 
 Historical comparisons for items 1224 and 1288 ran in `phase3` (270 timed processes and 30
 separate taxonomy checks covering GO one thread, `ore_ont_9855` one thread and
 `ore_ont_13482` four threads, all 16-hex-digit sorted taxonomy SHA-256 prefixes identical)
 and in `phase4-hist` (81 timed processes and 9 taxonomy checks on the same three cells
 with `r2-cand`, all 16-hex-digit sorted taxonomy SHA-256 prefixes identical). Because
-`phase3` built its historical binaries (`5f3f69c2-o`, `0134cd85-o`, `b47b582b-o`,
-`89deb60f-o` and their `-pin` variants) under default `MBX_LEARNED_INCREMENTAL` rather
-than `MBX_LEARNED_INCREMENTAL=false` and `phase4-hist` reused the byte-identical
-`5f3f69c2-o` and `b47b582b-o` binaries from `phase3` alongside `r2-cand`, both historical
-comparisons below carry that build-setting qualification.
+`phase3` built its historical binaries (unpinned and 64-byte pinned variants for both
+historical pairs) under default `MBX_LEARNED_INCREMENTAL` rather than
+`MBX_LEARNED_INCREMENTAL=false` and `phase4-hist` reused the byte-identical unpinned
+historical baselines from `phase3` alongside `r2-cand`, both historical comparisons below
+carry that build-setting qualification.
 
-* **Item 1224 (`0134cd85` against `5f3f69c2`).** On `ore_ont_9855` one thread, unpinned
-  `0134cd85-o` against `5f3f69c2-o` ran `932.6` against `939.7 ms` (`0.9923`, interval
-  `0.9913 to 0.9968`); disabling left-linear chains with `SPARKLES_LINEAR_CHAINS=0` on
-  `0134cd85` (`0134cd85-nochain`) against default `0134cd85-o` ran `931.6` against
+* **Item 1224 (left-linear chains tip against base).** On `ore_ont_9855` one thread, the
+  unpinned item 1224 tip against its unpinned base ran `932.6` against `939.7 ms`
+  (`0.9923`, interval `0.9913 to 0.9968`); disabling left-linear chains with
+  `SPARKLES_LINEAR_CHAINS=0` on the tip against the default tip ran `931.6` against
   `932.6 ms` (`0.9990`, interval `0.9967 to 0.9998`, nearly unchanged user-mode cycles
   `1.0000` and instructions `0.9999`, and `0.9912` with interval `0.9909 to 0.9935`
-  against `5f3f69c2-o`); 64-byte pinned `0134cd85-pin` against `5f3f69c2-pin` ran `938.3`
+  against the unpinned base); the 64-byte pinned tip against the pinned base ran `938.3`
   against `943.9 ms` (`0.9941`, interval `0.9900 to 0.9953`, saturation `0.9944`, interval
-  `0.9897 to 0.9962`). Against reused `5f3f69c2-o`, `sec-c4` ran `931.5` against
+  `0.9897 to 0.9962`). Against the reused unpinned base, `sec-c4` ran `931.5` against
   `939.7 ms` (`0.9914`, interval `0.9897 to 0.9927`) and `r2-cand` ran `931.6` against
   `939.3 ms` (`0.9925`, interval `0.9907 to 0.9936`, saturation `0.9927`, interval
-  `0.9914 to 0.9931`). On `ore_ont_13482` four threads, unpinned `0134cd85-o` against
-  `5f3f69c2-o` was inconclusive under the Intel rule at `425.4` against `425.2 ms`
+  `0.9914 to 0.9931`). On `ore_ont_13482` four threads, the unpinned tip against its
+  unpinned base was inconclusive under the Intel rule at `425.4` against `425.2 ms`
   (`1.0033`, interval `0.9894 to 1.0123`, saturation `167.8` against `164.7 ms`, `1.0196`,
-  interval `0.9844 to 1.0246`); `0134cd85-nochain` against default `0134cd85-o` ran `433.6`
-  against `425.4 ms` (`1.0193`, interval `0.9873 to 1.0297`, nearly unchanged user-mode
-  cycles `0.9992` and instructions `0.9998`, and `1.0223` with interval `0.9907 to 1.0296`
-  against `5f3f69c2-o`); 64-byte pinned `0134cd85-pin` against `5f3f69c2-pin` ran `418.0`
-  against `426.7 ms` (`0.9810`, interval `0.9650 to 1.0023`, saturation `0.9894`, interval
-  `0.9250 to 1.0290`). Those `phase3` intervals crossing `1.0` under default
-  `MBX_LEARNED_INCREMENTAL` show a failure to reproduce the original `0134cd85` slowdown
-  in those builds rather than proof that the chains introduced no slowdown or that the
-  shipped layout recovers four threads. Against reused `5f3f69c2-o` on `ore_ont_13482`
-  four threads, the current tree runs slower: `449.8` against `425.2 ms` (`1.0565`,
-  interval `1.0369 to 1.0739`, saturation `1.0872`, interval `1.0517 to 1.1411`,
+  interval `0.9844 to 1.0246`); disabling chains on the tip against the default tip ran
+  `433.6` against `425.4 ms` (`1.0193`, interval `0.9873 to 1.0297`, nearly unchanged
+  user-mode cycles `0.9992` and instructions `0.9998`, and `1.0223` with interval
+  `0.9907 to 1.0296` against the unpinned base); the 64-byte pinned tip against the pinned
+  base ran `418.0` against `426.7 ms` (`0.9810`, interval `0.9650 to 1.0023`, saturation
+  `0.9894`, interval `0.9250 to 1.0290`). Those `phase3` intervals crossing `1.0` under
+  default `MBX_LEARNED_INCREMENTAL` show a failure to reproduce the original slowdown in
+  those builds rather than proof that the chains introduced no slowdown or that the shipped
+  layout recovers four threads. Against the reused unpinned item 1224 base on
+  `ore_ont_13482` four threads, the current tree runs slower: `449.8` against `425.2 ms`
+  (`1.0565`, interval `1.0369 to 1.0739`, saturation `1.0872`, interval `1.0517 to 1.1411`,
   instructions `0.9457`, cycles `0.9569`) for `sec-c4` in `phase3` and `461.0` against
   `445.7 ms` (`1.0339`, interval `1.0237 to 1.0580`, saturation `1.0086`, interval
   `0.9624 to 1.0358`, instructions `0.9456`, cycles `0.9610`) for `r2-cand` in
-  `phase4-hist`, whereas `phase3` measured `89deb60f-o` at `372.7 ms` (`0.8815` against
-  `5f3f69c2-o`) and `phase2b` and `phase4` measured `sec-c4` (`1.0017`, interval
-  `0.9815 to 1.0110`) and `r2-cand` (`0.9939`, interval `0.9726 to 1.0133`) flat against
-  `9390dcc5`. Because no same-run `89deb60f-o` against `9390dcc5` pair was measured and
-  the historical baselines did not use `MBX_LEARNED_INCREMENTAL=false`, item 1224 remains
-  open for its four-thread `ore_ont_13482` closure criterion and matched-build attribution
-  across the intervening commits, while item 1695 tracks `ore_ont_13482`'s one-thread
-  layout cost under item 722.
-* **Item 1288 (`89deb60f` against `b47b582b` on GO one thread).** In `phase3` (under
+  `phase4-hist`, whereas `phase3` measured the unpinned item 1269 tip at `372.7 ms`
+  (`0.8815` against the unpinned item 1224 base) and `phase2b` and `phase4` measured
+  `sec-c4` (`1.0017`, interval `0.9815 to 1.0110`) and `r2-cand` (`0.9939`, interval
+  `0.9726 to 1.0133`) flat against `r2-base`. Because no same-run comparison between the
+  item 1269 tip and `r2-base` was measured and the historical baselines did not use
+  `MBX_LEARNED_INCREMENTAL=false`, item 1224 remains open for its four-thread
+  `ore_ont_13482` closure criterion and matched-build attribution across the intervening
+  commits, while item 1695 tracks `ore_ont_13482`'s one-thread layout cost under item 722.
+* **Item 1288 (index-allocations tip against base on GO one thread).** In `phase3` (under
   default `MBX_LEARNED_INCREMENTAL`), the unpinned pair reproduced the regression (`306.8`
   against `302.9 ms`, `1.0125`, interval `1.0065 to 1.0166`, saturation `1.0453`, interval
   `1.0377 to 1.0549`, DSB misses `1.43x`), 64-byte layout pinning eliminated it (`294.5`
   against `301.9 ms`, `0.9752`, interval `0.9723 to 0.9767`, saturation `1.0012`, interval
-  `1.0006 to 1.0022`), and `sec-c4` ran at `288.7 ms` (`0.9525` against `b47b582b-o`,
-  interval `0.9477 to 0.9547`). In `phase4-hist`, `r2-cand` ran at `288.3` against reused
-  `b47b582b-o` at `303.5 ms` (`0.9506`, interval `0.9470 to 0.9527`, saturation `0.9496`,
-  interval `0.9470 to 0.9505`, instructions `0.9104`, cycles `0.9507`), qualified by
-  `b47b582b-o`'s default `MBX_LEARNED_INCREMENTAL` build; the matched
-  `MBX_LEARNED_INCREMENTAL=false` `phase4` comparison of `r2-cand` against `9390dcc5`
+  `1.0006 to 1.0022`), and `sec-c4` ran at `288.7 ms` (`0.9525` against the unpinned base,
+  interval `0.9477 to 0.9547`). In `phase4-hist`, `r2-cand` ran at `288.3` against the
+  reused unpinned base at `303.5 ms` (`0.9506`, interval `0.9470 to 0.9527`, saturation
+  `0.9496`, interval `0.9470 to 0.9505`, instructions `0.9104`, cycles `0.9507`),
+  qualified by the reused base's default `MBX_LEARNED_INCREMENTAL` build; the matched
+  `MBX_LEARNED_INCREMENTAL=false` `phase4` comparison of `r2-cand` against `r2-base`
   independently measures GO one thread at `288.5` against `307.7 ms` (`0.9383`, interval
   `0.9354 to 0.9387`, `9.4%` fewer user-mode instructions).
 
 ### Default marker repair and side-table state (items 1231 and 1247)
 
-Manual report from the generated-corpus runs on Boat worker `bx_azx7qhs7`, cataloged in the
+Manual report from the generated-corpus runs on a Boat worker, cataloged in the
 [marker-default and side-table record](runs/2026-11-28-dl-marker-default-boat-4d50167b/record.json).
-The corpus arms ran on two patched measurement builds: `flip` (over tree `edfabf58`, before
-test pins corresponding to commit `748a4a4f`) and `m1247` (over tree `507cc20b`, before
-formatting and test fixes corresponding to commit `629fc9d7`). Both builds were compared
+The corpus arms ran on two patched measurement builds (`flip` and `m1247`, corresponding to
+the pre-test-pin and pre-formatting trees for items 1231 and 1247). Both builds were compared
 against the previous default (repair off, decline check on) and against both repair and
-decline off. The later revision `4d50167b` updates slot-admission locking, `OnceLock::set`
+decline off. The later landed revision updates slot-admission locking, `OnceLock::set`
 race cleanup, the post-saturation `live_record_bytes` recount, tests and documentation, and
 passed the targeted `sparkles-owl` (1,586 tests) and `handles::ontology` (214 tests) suites
-on `bx_azx7qhs7` without re-running the generated corpus.
+on the same Boat worker without re-running the generated corpus.
 
 The corpus covers 33 generated sets holding 18,916 input files, of which 18,870 have a
 usable HermiT 1.4.5 reference. Each file ran in two configurations: one thread with the
@@ -4373,13 +4300,13 @@ files in `fz` and `gen` in both configurations across every arm (1,380 rows), le
 
 ### Incremental EL normalization (item 1254)
 
-Manual report from two A/Bs on Boat worker `bx_4xarzecx`, cataloged in the
+Manual report from two A/Bs on a Boat worker, cataloged in the
 [incremental normalization record](runs/2026-11-28-el-incr-norm-boat/record.json). In the
-first run the base binary was built from commit `9621fb27`, and the tip binary from a
-working state of the item's branch before its first commit `0a173fef`, which the record
-identifies only by its digest. The second run built `9621fb27` and commit `f6afc3bb`, which
-holds the item's later fixes, from clean checkouts. Boat timings are approximate, and an `atlas` A/B is open
-under roadmap item 1365.
+first run the base binary was built from the baseline commit, and the tip binary from a
+pre-commit working state of the item's branch that the record identifies by digest. The
+second run built the baseline and the follow-up commit holding the item's later fixes from
+clean checkouts. Boat timings are approximate, and an `atlas` A/B is open under roadmap
+item 1365.
 
 The input is a synthetic EL ontology of 52,668 axioms and 20,000 classes. Each process made
 10 edits with seed 7 and checked every kept run against a fresh classifier, and all 24
@@ -4400,7 +4327,7 @@ kept one took 1.05 to 1.06 of the base's time with one thread and between 0.92 a
 four.
 
 The worker ran slower during the second run, whose base took 37.9 ms for a kept edit with
-one thread against 25.4 ms in the first. At `f6afc3bb` the kept edit took 0.60 to 0.82 of
+one thread against 25.4 ms in the first. On the follow-up build the kept edit took 0.60 to 0.82 of
 the base's time with one thread and 0.65 to 0.71 with four, and the kept index stage fell
 from 22.4 to 8.9 ms with one thread and from 18.3 to 8.5 ms with four. The kept state added
 1,075,505 bytes. A fresh classifier run took between 0.97 and 1.23 of the base's time with
@@ -4409,11 +4336,10 @@ one thread, and with four it took more than the base's time in every round, from
 
 ### Incremental EL index and assertion edits (item 1365)
 
-Manual report from three A/Bs on Boat worker `bx_z8s55a5v`, cataloged in the
-[incremental index record](runs/2026-11-29-el-incr-index-boat/record.json). The base
-binary in every run was built from commit `e45808db`. The Stage 1 run built commit
-`cb52c6e0` over the 52,668-axiom synthetic EL ontology of item 1254. The Stage 2b and 2e
-runs built the working tree matching commit `c351c8ed` (crates tree `d615ed7d`) and ran
+Manual report from three A/Bs on a Boat worker, cataloged in the
+[incremental index record](runs/2026-11-29-el-incr-index-boat/record.json). The Stage 1
+run compared the baseline against the Stage 1 tip over the 52,668-axiom synthetic EL
+ontology of item 1254. The Stage 2b and 2e runs built the Stage 2b/2e working tree and ran
 both the 52,668-axiom ontology and a second file that adds 5,000 named individuals, 5,000
 class assertions and 3,000 object property assertions over a role without a range. Boat
 timings are approximate, and the `atlas` check of a fresh run beside a kept classifier
@@ -4426,19 +4352,19 @@ threads.
 
 | Run | Threads | Kept edit, base | Kept edit, tip | Kept index stage, base | Kept index stage, tip |
 |---|---:|---:|---:|---:|---:|
-| Stage 1 (`cb52c6e0`, TBox) | 1 | 18.1 ms | 16.6 ms | 6.6 ms | 5.4 ms |
-| Stage 1 (`cb52c6e0`, TBox) | 4 | 12.9 ms | 10.8 ms | 5.8 ms | 3.7 ms |
-| Stage 2b/2e (`c351c8ed`, TBox) | 1 | 26.9 ms | 22.2 ms | 10.7 ms | 6.1 ms |
-| Stage 2b/2e (`c351c8ed`, TBox) | 4 | 19.0 ms | 18.2 ms | 9.0 ms | 6.9 ms |
-| Stage 2b/2e (`c351c8ed`, ABox) | 1 | 50.5 ms | 22.5 ms | 33.2 ms | 13.9 ms |
-| Stage 2b/2e (`c351c8ed`, ABox) | 4 | 56.5 ms | 20.3 ms | 31.2 ms | 12.7 ms |
+| Stage 1 (TBox) | 1 | 18.1 ms | 16.6 ms | 6.6 ms | 5.4 ms |
+| Stage 1 (TBox) | 4 | 12.9 ms | 10.8 ms | 5.8 ms | 3.7 ms |
+| Stage 2b/2e (TBox) | 1 | 26.9 ms | 22.2 ms | 10.7 ms | 6.1 ms |
+| Stage 2b/2e (TBox) | 4 | 19.0 ms | 18.2 ms | 9.0 ms | 6.9 ms |
+| Stage 2b/2e (ABox) | 1 | 50.5 ms | 22.5 ms | 33.2 ms | 13.9 ms |
+| Stage 2b/2e (ABox) | 4 | 56.5 ms | 20.3 ms | 31.2 ms | 12.7 ms |
 
-In the Stage 1 run at `cb52c6e0`, the kept edit took 0.83 to 0.96 of the base's time per
+In the Stage 1 run, the kept edit took 0.83 to 0.96 of the base's time per
 round with one thread and 0.81 to 0.85 with four. Kept memory grew by 258,099 bytes,
 0.60% with one thread and 0.56% with four, and a fresh classifier run beside the kept one
 took 0.90 to 1.05 of the base's time.
 
-The worker ran slower during the `c351c8ed` session. On the ontology without assertions,
+The worker ran slower during the Stage 2b/2e session. On the ontology without assertions,
 the kept edit took 0.67 to 0.89 of the base's time per round with one thread and 0.87 to
 0.98 with four, and a fresh run took 0.72 to 0.96 and 0.98 to 1.09. On the ontology with
 8,000 assertions, assertion edits took 0.38 to 0.53 of the base's time per round with one
@@ -4446,6 +4372,75 @@ thread and 0.31 to 0.44 with four, kept memory grew by 364,620 bytes (0.78% with
 thread and 0.72% with four), and a fresh run beside the kept classifier took 1.03 to 1.30
 of the base's time with one thread, above it in every round, and 0.82 to 1.13 with four.
 That one-thread fresh-run reading is recorded in roadmap item 1365 for the `atlas` check.
+
+## Run environment and provenance
+
+The table below preserves the execution host, Boat worker identifier, build toolchain, source commits, trees, input and binary digests and retained run records for every measurement section in this report.
+
+| Run / Section | Host | Build / Commit | Inputs & Digests | Record |
+|---|---|---|---|---|
+| [ORE 2015 DL held-out & final set](#ore-2015-dl-held-out-and-final-set-item-603-phase-8) | Boat `bx_azx7qhs7` | Commit `d8c62b2128351aae5e5363701121db32e8208ed8`; EL Batch 87 baseline `bf77c294077ca308778f16b97657e3d8ec8194a7` | `ore2015_sample.zip` SHA-256 `775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`; release `el_classify` SHA-256 `69ff52941e13041363a17ef68a26e12475ad450323ebd085700f47e56d750cdc` | Working sweep ([F24 outcome](../../specs/F24-owl-classification/SPEC.md#outcome)) |
+| [Incremental native DL (Boat)](#incremental-native-dl-classification) | Boat `bx_z8s55a5v` (AMD Ryzen 9 9950X, 8 vCPU, Linux 6.8.0-117-generic) | Release `incremental_classify`, `crates` tree `325f4dfd273678cf44ab045513cb090cd0430ef1`, Rust 1.99.1, Boxington 1.29.1 | `horn_indiv_keys_univ_data.ofn` SHA-256 `0deb95d3a081060f85933e0eb64b691a4de485bb5165025d135c85ad54c52836`; `counting_alchiq.ofn` SHA-256 `16998d75cc05183c298a45576dcda1d0826707e8ba5480edc1c9c3d4b624ec48`; `tierd_data_disj.ofn` SHA-256 `e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4` | Boat development run (item 753) |
+| [Incremental native DL (Atlas)](#atlas-confirmation) | `atlas` (Intel Core i5-13500, 1 or 4 P-cores, both host locks) | Release `incremental_classify` (pinned in run record) | Same three generated workloads (`--edits 10 --seed 7 --check`) | [record.json](runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json) |
+| [Incremental EL against ELK](#incremental-classification-against-elk-item-793) | Parity: `stanley` (`0:80`) and `atlas` (`80:300`); timing: `atlas` (Intel Core i5-13500, `/home/kclejeune/lanes/.heavy.lock` and `/home/kclejeune/lanes/.bench.lock`, 12 GiB scope) | Commit `1c2b1bd0`, tree `39be3230`; ELK 0.6.0 (OWL API 5.1.20, Temurin 17.0.20+8, 4 GiB heap) | 300-case edit roster (298 ORE 2015 EL, GO `2026-07-26`, ChEBI lite 256); root and per-case SHA-256 manifests | [record.json](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json) |
+| [Rooted classification by default (Boat)](#rooted-classification-by-default) | Boat `bx_azx7qhs7` (8 vCPU, 15 GiB RAM) | Release `el_classify`, commit `65d0e0e2` (tree `4ea2de5d`), Rust 1.99.1, Boxington | ORE 2015 DL dev (207 files), ORE EL (298), `go.ofn`, `chebi_lite.ofn`, 3,040 `dl603` cases (seed `8232026`) | [ore-dev-hermit](runs/item-823-rooted-default/ore-dev-hermit-summary.json), [gen3000](runs/item-823-rooted-default/gen3000-report.json), [el-parity](runs/item-823-rooted-default/el-parity-boat-timing.json) |
+| [Rooted default EL timing (Atlas)](#rooted-classification-by-default) | `atlas` (13th Gen Intel Core i5-13500, `.heavy.lock` and `.bench.lock`); built on `wally` | Release `el_classify`, commit `fdf32b0b` (`crates` tree `177b8307`), `rustc 1.99.1`, `mbx 1.29.1`, `clang 21.1.8`, `MBX_LEARNED_INCREMENTAL=false` | Binary SHA-256 `89c2f0f74ecdf4e06b0cf242be61f3104aa4ec96685995ae78baeaa9417a9725`; `go.ofn`, `chebi_lite.ofn`, six largest `ore-el` files | [intel-el-atlas-r3.json](runs/item-823-rooted-default/intel-el-atlas-r3.json) |
+| [Per-holder witness inequalities](#per-holder-witness-inequalities-beside-counted-loops) | Boat `bx_6924hp6p` | Release `el_classify`, base `95d9de31` vs `9c8fb439`, Rust 1.99.1, Boxington 1.29.1 | 640 `dl603` fixtures, five ORE 2015 DL dev files, HermiT 1.4.5.519 | Working Boat census (items 1555, 1607) |
+| [Counting by default](#counting-by-default-on-ore-2015-dl-development-files) | Boat `bx_4xarzecx` | Release `el_classify`, base `e45808db` vs item 896 `da4062d4` (and follow-up commit), Rust 1.99.1, Boxington 1.29.1 | 207 ORE 2015 DL dev files, 3,868 fixtures, Konclude 0.7.0 | Working Boat screen (item 896) |
+| [Data attempts in counting classification](#data-attempts-in-counting-classification) | Boat `bx_ddthxzdc` (8 vCPU, 15 GiB RAM) | Release `el_classify`, base `9390dcc5` vs interim `tip1` and signed `da792f32`, Rust 1.99.1, Boxington 1.29.1 | 207 ORE 2015 DL dev files, Kepler16b closure and 13 probes, HermiT 1.4.5.519 | Working Boat sweep (item 1386) |
+| [Kept classification with assertions](#kept-classification-with-assertions) | Boat `bx_z8s55a5v` (AMD Ryzen 9 9950X, Linux 6.8.0-117-generic) | Release `kept_assertions_bench`, `crates` tree `d0ce0022f087e56993462ac3054344ec8aec0af9`, Rust 1.99.1, Boxington 1.29.1 | `bench_abox.ofn` SHA-256 `f2a5f4566b580f0cffdcd8efc66883074ae8ef2f53dbc27fec2e35c621dcae2b` (60,668 axioms, 112,665 triples) | Working Boat sweep (item 590) |
+| [Rooted maximal literal selection](#rooted-maximal-literal-selection) | Boat `bx_pndjna7a` | Release `el_classify`, base `bbec62eb2`, selector source blob `9801bb39`, Rust 1.99.1, Boxington 1.29.1 | 15 generated disjunction ontologies and 5 rooted fixtures | Working Boat run (item 1524) |
+| [Rooted work on part022 p01 and C4](#rooted-work-on-part022-p01-and-c4) | Boat `bx_z8s55a5v` | Release classifier, commit `248f4bc9` | Generated `part022 p01` and `C4`, HermiT 1.4.5 | Retained paired runs |
+| [Rooted at-most agreement](#rooted-at-most-agreement) | Boat `bx_9cw43z44` | Release classifier, baseline `05e2278e` vs ground-counting build | 6,000 generated ontologies (3,000 at-most, 3,000 qualified at-most), HermiT 1.4.5.519 | [record.json](runs/2026-11-28-rooted-atmost-boat/record.json), [agreement.tar.gz](runs/2026-11-28-rooted-atmost-boat/agreement.tar.gz) |
+| [Repeated counting products](#repeated-counting-products) | Boat `bx_ddthxzdc` (primary), Boat `bx_7ghn4kdv` (r1 and r2) | Base `a599af6a` (prior baseline `05e2278e`), item 1232 `9d7d4a85`, r1 polling build `ae227098` | At-most sets, gate corpora, HermiT 1.4.5.519 | [record.json](runs/2026-11-28-counting-products-boat/record.json), [r1](runs/2026-11-28-counting-products-r1-boat/record.json), [r2](runs/2026-11-28-counting-products-r2-boat/record.json) |
+| [Recovered bounds after repaired selection](#recovered-bounds-after-repaired-selection) | Boat `bx_z8s55a5v` | Baseline `a599af6a` vs recovered build, Rust 1.99.1, Boxington 1.29.1 | `s2-g2-011`, premerged `shoi-022`, HermiT | Working Boat run (item 1220) |
+| [Pre-derivation subsumption pruning](#pre-derivation-subsumption-pruning-in-rooted-runs) | Boat `bx_dc4ft2az` | Release `el_classify`, base `99691a71` vs commit `e807f626` (`crates` tree `9e0f1b92`), Rust 1.99.1, Boxington 1.29.1 | `s1-g1-112`, `gen` (450), `shoi` (50), `dl1061` (76), ORE 2015 DL dev (206), GO, ChEBI lite, HermiT 1.4.5.519 | Working Boat census (item 1435; raw logs unarchived) |
+| [Universal-property cases](#universal-property-cases-in-rooted-classification) | Boat `bx_7ghn4kdv` (initial); Boat `bx_eedvgwb6` (item 1500, 8 vCPU, 15 GiB RAM) | Initial base `dcdf4726`; item 1500 base `99691a71` vs candidate `crates` tree `dd11a426`, Rust 1.99.1, Boxington 1.29.1 | 36 item 805 inputs, 612 public suite files (`s2-g2-150` raw taxonomy `sha256:2547d48c`), HermiT 1.4.5.519 | [record.json](runs/2026-11-29-universal-probes-boat/record.json) |
+| [Universal holder lookup](#universal-holder-lookup-on-ore-2015-dl-development-files) | Boat `bx_6924hp6p` | Baseline `a5dfb7c4aa`, Rust 1.99.1, Boxington 1.29.1 | 22 selected ORE 2015 DL dev files | Working Boat census |
+| [Rooted equality pruning](#rooted-equality-pruning-on-ore-2015-dl-development-files) | Boat `bx_z8s55a5v` | Release `el_classify` at `ac994f489`; `el_classify_ablated` (`ac994f489` + `dl_eq.rs` patch `42fdb775b`); Rust 1.99.1, Boxington 1.29.1 | 12 historical bound cases (from `b47b582b` census), 6 top-property files (original & ablated), 3 controls, `ore_ont_7192`, HermiT 1.4.5.519 | Working Boat census |
+| [Rooted redundancy elision (ordinary)](#rooted-redundancy-elision-and-pure-top-universals-on-development-files) | Boat `bx_pf8y6tj5` | Base `99691a71` (`crates` tree `f71487c9`), change `53a8692b` (`a2dea22e`), re-check tree `c6e0dea3`, Rust 1.99.1, Boxington 1.29.1 | 28 inputs (12 from `b47b582b` census, 6 original + 6 ablated top-property, 3 controls, `ore_ont_15803`), HermiT 1.4.5.519 | Working Boat census (item 1284) |
+| [Rooted redundancy elision (diagnostic)](#rooted-redundancy-elision-and-pure-top-universals-on-development-files) | Boat `bx_pf8y6tj5` | Base `99691a71` (patched tree `1c802eb6`, binary SHA-256 `2dc4f331`) vs change `6a1b4338` (patched `bfabf830`, binary SHA-256 `ec6d6fbc`) | Unified `LANE_PRE1286=1` patch SHA-256 `769cd355` on `crates/sparkles-owl/src/classify/mod.rs` | Working Boat diagnostic (item 1284) |
+| [Factored object keys](#factored-object-keys-in-rooted-classification) | Boat `bx_6924hp6p` | Base `dcdf472673` vs prototype tree `8504c01e` | Generated sparse and paired key families, 50 `shoi`, 9 `dl1061`, ORE 2015 DL dev controls, HermiT 1.4.5.519 | Working Boat run (item 1522) |
+| [Rooted equality partner lookup](#rooted-equality-partner-lookup) | Boat `bx_ddthxzdc` | Release `el_classify`, base `dcdf4726` vs item 1521 `crates` tree `0f8af1e6` (before rebase onto `dca00f03`), Rust 1.99.1, Boxington 1.29.1 | 5 ORE 2015 DL dev files, `shoi`/`sroiq`/`horn-sroiq`/nominal/item 1061 fixtures (167 inputs) | Working Boat census (item 1521) |
+| [Anchored conditional contradictions](#anchored-conditional-contradictions-on-ore-2015-dl-development-files) | Boat `bx_her43qgt` | Census: release test build matching commit `bc8f62b6`; timings: base `bbec62eb2` vs same-source switch build; Rust 1.99.1, Boxington 1.29.1 | ORE 2015 DL dev (206 files) | Working Boat census (item 1525) |
+| [Object-key encoding per key](#object-key-encoding-per-key) | Boat `bx_azx7qhs7` | Base `e45808db` vs item 1545 tip | 95 generated key ontologies, 50 `shoi`, 9 `dl1061`, 12 ORE dev controls, `ore_ont_15803`, HermiT 1.4.5.519 | Working Boat run (item 1545) |
+| [Kept classification reload after a restart](#kept-classification-reload-after-a-restart) | `atlas` (13th Gen Intel Core i5-13500, 20 threads, 15,614 MiB RAM, Linux 7.3.3, 13 GiB scope, no swap) | `kept_restart_bench`, `crates/` tree `1900f74c`, binary SHA-256 `8a124ed0...`, `rustc 1.99.1`, `mbx 1.29.1` | Gene Ontology release `2026-07-26` (`go.ofn`), ChEBI lite 256 (`chebi_lite.ofn`), synthetic 370,001-class SNOMED-scale EL | [record.json](runs/2026-11-29-kept-restart-atlas-1900f74c/record.json) |
+| [Agreement](#agreement) | `forge`, `atlas` and laptop (12 GiB cap) | Commits `80644aec`, `aa0a41a6`, `65a7591d`, `790cffae`, `c9b6ebff`; ELK 0.6.0, HermiT 1.4.5.519, Konclude 0.7.0-1138, Whelk 1.2.1 | GO release `2026-07-26`, ChEBI lite 256, 298 ORE 2015 EL, 400 `el587` fixtures (seed 587) | [agreement](runs/2026-11-02-reasoners-agreement-91a7b160/record.json), [ORE ELK](runs/2026-11-02-ore-elk-agreement-aa0a41a6/record.json), [HermiT](runs/2026-11-02-hermit-agreement-aa0a41a6/record.json), [item 587](runs/2026-11-03-el-complete-agreement-c4df06fe/record.json) |
+| [ROBOT workflows & Materialize](#robot-workflows) | `forge` and laptop (scale check only) | ROBOT 1.9.11 (bundled ELK 0.6.0, 8 GiB heap) vs `sparkles ontology` | GO release `2026-07-26` and ChEBI lite 256 RDF/XML and OFN | [robot-commands](runs/2026-11-03-robot-commands-forge-71fcf893/record.json), [materialize](runs/2026-11-03-materialize-forge-81851812/record.json), [reasoners](runs/2026-11-03-reasoners-forge-ea96e8f5/record.json) |
+| [File classification](#file-classification) | `forge` and `atlas` | Store path `c9b6ebff` vs file path `62704d5b`; parallel taxonomy `e196d28b` | GO, ChEBI lite, 298 ORE EL (904 syntax/error parity files) | [record.json](runs/2026-11-03-file-classification-forge-62704d5b/record.json) |
+| [Reference reasoners & Against ELK](#the-reference-reasoners-on-the-benchmark-host) | `forge` (bench lock) | Scaling `65a7591d` vs `790cffae`; earlier `80644aec`, `8e73284a`, `aa0a41a6`; ELK 0.6.0, Konclude 0.7.0-1138, Whelk 1.2.1, HermiT 1.4.5.519 | GO `2026-07-26`, ChEBI lite 256, largest ORE 2015 EL ontologies | [el-scaling](runs/2026-11-03-el-scaling-forge-65a7591d/record.json), [reasoners](runs/2026-11-03-reasoners-forge-ea96e8f5/record.json), [el-speed](runs/2026-11-03-el-speed-forge-80644aec/record.json), [go-chebi](runs/2026-11-02-go-chebi-forge-8e73284a/record.json), [elk](runs/2026-11-02-elk-forge-aa0a41a6/record.json) |
+| [Classification time and memory](#classification-time-and-memory) | `forge` (bench and heavy locks); Namespace 4T (`--heap`) | Heap-counted `82d64aed`; item 587 `c9b6ebff` vs `c4df06fe`; item 693 Horn `17d04145` vs `320d4708` | GO, ChEBI lite, ORE 2015 EL and DL Uberon files | [el-complete](runs/2026-11-03-el-complete-forge-c4df06fe/record.json), [horn-cost](runs/2026-11-03-horn-cost-forge-320d4708/record.json), [horn-603](runs/2026-11-03-horn-forge-8966216c/record.json) |
+| [Horn rules with individuals & vs Konclude](#the-horn-rules-with-individuals) | `atlas` (13 GiB scope, benchmark and heavy locks) | Item 692 A/B; Konclude comparison `a599af6a` vs Konclude 0.7.0-1138; matched HermiT 1.4.5.519 (`-Xms1g -Xmx10g`) | 47 ORE 2015 DL Horn-with-individuals files, 300 generated Horn cases (seed 692) | [horn-individuals](runs/2026-11-10-horn-individuals-atlas-0f944b5c/record.json), [horn-konclude](runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json), [horn-hermit](runs/2026-12-07-horn-hermit-atlas/record.json) |
+| [Code layout](#code-layout) | `forge` (gate and screen) and `atlas` (instructions and compile times) | Base `aa1b4502` (4 CGUs) vs `f93ad3cb` (1 CGU); reference builds `3acec7c2` and `3bc10115` | GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, 12 small ORE DL files | [record.json](runs/2026-11-04-el-layout-forge-f93ad3cb/record.json) |
+| [Cold runs of small files & Saturation memory](#cold-runs-of-small-files) | `forge` (small files), `atlas` (`ore_ont_8737`, 13 GiB scope) | Base `ddfd453a` vs initial candidate `6b4c8e87` and final commit `47c13a51` | 12 small ORE 2015 DL files, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, `ore_ont_8737` | [record.json](runs/2026-11-04-el-small-files-forge-47c13a51/record.json) |
+| [Helper starts, one-thread congestion & layout](#helper-starts-one-thread-congestion-and-layout) | `atlas` (no swap, pinned P-cores) | Base `dbac7667`, candidate `5dca16bd`, earlier candidate `70a5234c` | 12 small ORE DL files, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, `ore_ont_7914`, `ore_ont_8737` | [record.json](runs/2026-11-10-el-cost-atlas-5dca16bd/record.json) |
+| [Link products in runs](#link-products-in-runs) | `atlas` (13 GiB scope, no swap) | Base `321508fe`, `a` (`181e9c95`), `b` (`fb894c98`), landed `b3` (`bd924609`) | `ore_ont_8737`, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, Konclude 0.7.0-1138 | [record.json](runs/2026-11-10-el-threads-atlas-bd924609/record.json) |
+| [One copy of each run](#one-copy-of-each-run) | `atlas` (13 GiB scope, no swap) | Base `3a1b9b04`, candidate `1da472f2`, reverted table `79b0c707` | `ore_ont_8737`, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482` | [record.json](runs/2026-11-14-el-messages-atlas-1da472f2/record.json) |
+| [Symmetric transitive properties](#symmetric-transitive-properties-with-the-horn-rules) | `atlas` | Item 962 build vs base; reviewed build `2fb430aa` (GO/ChEBI 6 rounds) | `ore_ont_8737`, `ore_ont_16744`, GO, ChEBI lite, ORE 2015 DL dev | [record.json](runs/2026-11-14-horn-symmetric-atlas-78010ca4/record.json) |
+| [Dominated successors and least unions](#dominated-successors-and-least-unions) | `atlas` and laptop (parity sweep) | Base `a22f6a35` vs items 710/969 `a370d073`; parity baseline `efca1c26` | Generated `g04281`/`g15813`, GO, ChEBI lite, ORE 2015 EL/DL | [record.json](runs/2026-11-15-horn-dominance-atlas-a370d073/record.json) |
+| [Bound on the disjunctive attempt](#a-bound-on-the-disjunctive-attempt) | `atlas`, `wally` (Intel Core i7-12800H), laptop | Base `a370d073` vs item 990 build | 12 ORE DL dev files, Uberon files, `ore_ont_3215`, ORE EL/DL | [record.json](runs/2026-11-15-disjunctive-bound-atlas-0decd1de/record.json) |
+| [Conjunctions that hold an individual](#conjunctions-that-hold-an-individual) | `atlas` and laptop | Base `e2709fb7` vs item 869 `3d2d4032` | Assertion-heavy ORE DL files, anonymous-individual files, Uberon, GO, ChEBI lite | [record.json](runs/2026-11-16-horn-nominal-successors-atlas-3d2d4032/record.json) |
+| [Assertions under a range](#assertions-under-a-range) | `atlas` and laptop | Base `7506edf5` vs items 1025/1026 `c748d5d5`; item 1025 alone `07820015`; pre-item-869 `be684ce5` | Assertion-heavy ORE DL files, 7 changed dev files, Uberon, GO, ChEBI lite | [record.json](runs/2026-11-17-horn-range-successors-atlas-c748d5d5/record.json) |
+| [Reduced automata of the Horn rules](#reduced-automata-of-the-horn-rules) | `forge` and laptop | Base `7e272f4d` vs reductions `7d064abd` (levels 0, 2, 3) | GO, ChEBI lite, 15 ORE 2015 DL dev files | [record.json](runs/2026-11-17-horn-automata-forge-7d064abd/record.json) |
+| [Guarded Horn rules & Default Uberon attempt](#guarded-horn-rules-with-individuals) | `atlas` (built on `stanley`, Rust 1.99.1; Uberon control built on `wally`) | Guarded Horn `8b311a59` vs `48344bca`; correctness & witness diagnostic `c1619c37`; Uberon control `eda22fce` vs `48344bca` | Assertion-heavy ORE DL files, GO, Uberon, 906 + 369 + 968 witness/generated cases | [guarded Horn](runs/sha256-e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548/record.json), [witness](runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json) |
+| [Realness in the Horn rules](#realness-in-the-horn-rules-with-individuals) | Boat `bx_zx96ejd8` (8 vCPU AMD EPYC, 16 GB RAM) | Base `e45808db`, pre-fix `9d15a0b5`, initial candidate `86223126`, final `1d82d008`, Rust 1.99.1, Boxington 1.29.1 | 4 Phenoscape files, 207 ORE DL dev, 600 + 300 generated Horn cases, 1,350 fixtures | [realness](runs/2026-11-29-horn-realness-boat-1d82d008/record.json), [review](runs/2026-11-29-horn-realness-review-boat/record.json) |
+| [Subsumers in the Horn rules](#subsumers-in-the-horn-rules-with-individuals) | Boat `bx_8s6zyqwr` (8 vCPU AMD EPYC, 16 GiB RAM) | Base `99691a71` vs item 1620 candidate (levels 4–8), Rust 1.99.1, Boxington 1.29.1 | 4 Phenoscape files, 207 ORE DL dev (`ore_ont_7192` hash `116564162182aa0f`), 900 generated Horn cases, 3,875 fixture files | [record.json](runs/2026-11-29-horn-subsumers-boat/record.json) |
+| [Products of the disjunctive attempt & Forge A/B](#products-of-the-disjunctive-attempt) | Laptop (instructions) and `forge` (timing) | Laptop: base `09f6ed15` vs `53a51148`; forge: base `09f6ed15` vs `378127e2` (and without repeated-universal check) | GO, 6 disjunctive ORE DL files, ORE EL/DL parity | [laptop](runs/2026-11-20-disjunctive-products-laptop-53a51148/record.json), [forge](runs/2026-11-20-horn-cost-forge-378127e2/record.json) |
+| [Disjunctive bound beyond development set](#the-bound-on-the-disjunctive-attempt-beyond-the-development-set) | Boat `bx_ddthxzdc` | Commit `e45808db` (plus checkpoint diagnostic build) | 82 ORE 2015 DL final non-Horn files, dev set, disjoint generated copies | [record.json](runs/2026-11-28-disjunctive-bound-form-boat-e45808db/record.json) |
+| [Reduced automata of the disjunctive rules](#reduced-automata-of-the-disjunctive-rules) | `atlas` (timing) and laptop (corpus sweep) | Measurement build on commit `fd47b7ae` (`SPARKLES_DL_AUTOMATA=0` vs `2`) | `ore_ont_12141` (BioTop), 207 dev + 187 final ORE DL files | [record.json](runs/2026-11-21-dl-automata-atlas-fd47b7ae/record.json) |
+| [Subsumption buckets and single-premise products](#subsumption-buckets-and-single-premise-products) | Boat `bx_uz85wsny` (8 vCPU) | Base `e45808db`, bucket change `30244447`, both changes `fdddefc2` | BioTop (`ore_ont_12141`), `ore_ont_6485`, `ore_ont_5438`, `ore_ont_15491` and parity files | Working Boat comparison (item 712) |
+| [Range universals that the links cover](#range-universals-that-the-links-cover) | `atlas` (timing) and laptop (instructions & sweep) | Base `378127e2`, pre-change `fd47b7ae`, timing build `27471426` (`SPARKLES_HORN_RANGES=keep` vs default), follow-up counts `1580ce54` | Uberon files, GO, 207 dev + 187 final ORE DL files, 4,000 generated Horn ontologies, HermiT 1.4.5.519 | [record.json](runs/2026-11-21-horn-ranges-atlas-27471426/record.json) |
+| [Unfolded negative existentials](#unfolded-negative-existentials-out-of-the-table) | Boat `bx_hdzfcc8d` (8 AMD EPYC cores, 16 GiB) and `forge` (Intel Core i5-13500, CPU 2) | Boat: `crates` tree `f4aa1911` on base `e45808db`; forge: `crates` tree `317adae1` (built on Boat); Rust 1.99.1, Boxington 1.29.1 | GO, Uberon files, 207 ORE DL dev, 3,537 generated Horn ontologies, HermiT 1.4.5.519 | Working Boat + forge runs (item 693) |
+| [Deferred root-unit notices](#deferred-root-unit-notices-items-1337-and-1338) | Boat `bx_z8s55a5v` | Base `61dabc06` vs deferred-notice implementation, Boxington 1.29.1 | `ore_ont_14924`, `shoi-022`, `shoi-042`, 300-individual fixture, 36,360 item 1231 rows, 50 `shoi` | Working Boat run (items 1337, 1338) |
+| [Left-linear chains of transitive roles](#left-linear-chains-of-transitive-roles) | `forge` (built on `wally`) and laptop | Base `5f3f69c2` vs `0134cd85` (`rustc 1.99.1`, `mbx 1.29.1`); laptop instruction/EL build `3f20f7db`; DL dev build `05838a64` | `ore_ont_8737`, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, `ore_ont_9855`, 298 ORE EL, 207 ORE DL dev | [record.json](runs/2026-11-20-el-linear-chains-forge-0134cd85/record.json) |
+| [Anonymous individuals and top-property inclusions](#anonymous-individuals-and-top-property-inclusions) | `atlas` and laptop | Base `0779d666`, pre-review `781da4c8`, reviewed `3c7d0eb0` | 59 ORE 2015 DL dev files, HermiT references | [atlas 3c7d0eb0](runs/2026-11-21-anonymous-individuals-atlas-3c7d0eb0/record.json), [atlas 781da4c8](runs/2026-11-21-anonymous-individuals-atlas-781da4c8/record.json), [laptop](runs/2026-11-21-anonymous-individuals-laptop-3c7d0eb0/record.json) |
+| [Allocations of the index stage](#allocations-of-the-index-stage) | `forge` (bench & heavy locks), `atlas` (layout probe) and laptop | Base `b47b582b`, check `15a9f9b2`, tip `89deb60f` | `ore_ont_13482`, ChEBI lite, GO, 298 ORE EL, 207 ORE DL dev | [record.json](runs/2026-11-21-el-index-alloc-forge-89deb60f/record.json) |
+| [Page-aligned hot sections (phases 1, 2, 2b)](#page-aligned-hot-sections-and-four-element-list-checks) | `forge` (Intel Core i5-13500, kernel `7.3.3`, `~/lanes/.bench.lock` & `.heavy.lock`); built on Boat `bx_her43qgt` | `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `mbx 1.29.1`, ELF `.comment` (`GCC 13.3.0`, `clang 23.1.0git`, `LLD 23.1.1`); `phase1` `9390dcc5`; `phase2` `77d7dbf5` (reverted `66536e33`); `phase2b` `sec-c4` (SHA-256 `3de4e532...`, pre-`63885e86`, default `MBX_LEARNED_INCREMENTAL`) | GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, `ore_ont_7914`, `ore_ont_9855` | [record.json](runs/2026-11-29-el-layout-forge-59834007/record.json) |
+| [Page-aligned hot sections (phase 4)](#page-aligned-hot-sections-and-four-element-list-checks) | `forge` (same locks & pinning); built on Boat `bx_her43qgt` (`MBX_LEARNED_INCREMENTAL=false`) | `r2-base` `9390dcc5` (SHA-256 `6853baf0...`); `r2-cand` over `045c10db` (SHA-256 `2ea370aa...`, `Cargo.toml` blob `8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f`, landed `e0872439`, `crates` tree `598340077e15d7aea5dbd8cb07faa0f84b98efd5`) | Same 6 ontologies + perturbation patches `only-{p1,p3,q1,q3,w1}.patch.txt` | [record.json](runs/2026-11-29-el-layout-forge-59834007/record.json) |
+| [Page-aligned hot sections (phases 3 & 4-hist)](#page-aligned-hot-sections-and-four-element-list-checks) | `forge` (same locks & pinning); built on Boat `bx_her43qgt` (default `MBX_LEARNED_INCREMENTAL` for historical arms) | Item 1224: `5f3f69c2-o`, `0134cd85-o`, `0134cd85-nochain` and `-pin` variants; item 1288: `b47b582b-o`, `89deb60f-o` and `-pin` variants; `phase4-hist` reused `5f3f69c2-o` & `b47b582b-o` alongside `r2-cand` | GO (1T), `ore_ont_9855` (1T), `ore_ont_13482` (4T) | [record.json](runs/2026-11-29-el-layout-forge-59834007/record.json) |
+| [Default marker repair & side-table state](#default-marker-repair-and-side-table-state-items-1231-and-1247) | Boat `bx_azx7qhs7` | Patched `flip` (tree `edfabf58`, commit `748a4a4f`), `m1247` (tree `507cc20b`, commit `629fc9d7`), landed revision `4d50167b` | 33 generated sets (18,916 files, 36,360 usable rows), HermiT 1.4.5 | [record.json](runs/2026-11-28-dl-marker-default-boat-4d50167b/record.json) |
+| [Incremental EL normalization](#incremental-el-normalization-item-1254) | Boat `bx_4xarzecx` | Base `9621fb27` vs pre-`0a173fef` working state (run 1) and clean `f6afc3bb` (run 2) | 52,668-axiom synthetic EL ontology (20,000 classes, 10 edits, seed 7) | [record.json](runs/2026-11-28-el-incr-norm-boat/record.json) |
+| [Incremental EL index & assertion edits](#incremental-el-index-and-assertion-edits-item-1365) | Boat `bx_z8s55a5v` | Base `e45808db` vs Stage 1 `cb52c6e0` and Stage 2b/2e `c351c8ed` (`crates` tree `d615ed7d`) | 52,668-axiom synthetic EL ontology (TBox) + 8,000-assertion variant (ABox) | [record.json](runs/2026-11-29-el-incr-index-boat/record.json) |
 
 ## Records
 
@@ -4466,11 +4461,35 @@ that ran the rounds and summarized them, the digests of the binaries and of the 
 the relation of each tip binary to the item's commits.
 
 The [marker-default and side-table record](runs/2026-11-28-dl-marker-default-boat-4d50167b/record.json)
-catalogs the six generated-corpus arms on `boat:bx_azx7qhs7`, the relationship between the
-patched measurement builds (`flip` over `edfabf58` and `m1247` over `507cc20b`) and the
-committed revisions (`748a4a4f`, `629fc9d7` and `4d50167b`), the 1c and 4e denominators, the
-baseline-specific memory ratios, and the separate four-worker `--no-dl-steps` and
-`Classifier` correctness runs.
+catalogs the six generated-corpus arms on the Boat worker, the relationship between the
+patched measurement builds (`flip` and `m1247`) and the committed revisions, the 1c and 4e
+denominators, the baseline-specific memory ratios, and the separate four-worker
+`--no-dl-steps` and `Classifier` correctness runs.
+
+The [record of the realness rules](runs/2026-11-29-horn-realness-boat-1d82d008/record.json)
+identifies the Boat worker, the binaries and their digests, and holds the timing summaries,
+instruction counts, parity logs, mutation log, input digests and scripts of item 1025.
+The [review record](runs/2026-11-29-horn-realness-review-boat/record.json) holds the
+regression of the composed link, its fix's parity runs and the raw rounds of the level
+comparison.
+
+The [record of the guarded Horn rules](runs/sha256-e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548/record.json)
+holds the Atlas process reports and taxonomy hashes, the HermiT comparison summary, the
+original count-only witness diagnostics and the separate four-round Atlas control of the
+default Uberon attempt. The
+[same-snapshot witness record](runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json)
+holds the later correctness comparison of the named-class sets.
+
+The [record of items 1281 and 1282 (reviewed build)](runs/2026-11-21-anonymous-individuals-atlas-3c7d0eb0/record.json)
+holds every classification of the rounds on `atlas` with its report, the binary hashes,
+the host's state before and after, each cell's ratio to the pre-review run and the
+script that ran. The
+[pre-review record](runs/2026-11-21-anonymous-individuals-atlas-781da4c8/record.json)
+holds every classification of its rounds on `atlas` with its report, the binary hashes,
+the host's state before and after, the census of both builds on the laptop with its
+left-out counts and peak memory, the HermiT judgements and the scripts that ran. The
+[laptop rerun record](runs/2026-11-21-anonymous-individuals-laptop-3c7d0eb0/record.json)
+holds its census, its HermiT judgements and their comparison with the pre-review run.
 
 The [record of item 712's reduced automata](runs/2026-11-21-dl-automata-atlas-fd47b7ae/record.json)
 holds every process of the twelve rounds on `atlas` with its report, the analysis, the hash
@@ -4604,14 +4623,14 @@ lite and 13 ORE ontologies, the stage times, the taxonomy checks and the oracle'
 reports. Its directory keeps every output line, the environment with the load when
 each process started, and the script that ran.
 
-The [run record of commit 80644aec](runs/2026-11-03-el-speed-forge-80644aec/record.json) holds the host,
+The [EL speed run record](runs/2026-11-03-el-speed-forge-80644aec/record.json) holds the host,
 the binary, harness and data hashes, the settings, every classification time of both
 tools, the taxonomy hashes and the agreement checks of the tables above. Its directory
 keeps both tools' output lines, ELK's warnings, the oracle's reports, the environment
 with the load when each process started, and the script that ran.
 
-The [record of commit 8e73284a](runs/2026-11-02-go-chebi-forge-8e73284a/record.json) and
-the [ELK record of commit aa0a41a6](runs/2026-11-02-elk-forge-aa0a41a6/record.json) hold
+The [earlier GO and ChEBI record](runs/2026-11-02-go-chebi-forge-8e73284a/record.json) and
+the [earlier ELK record](runs/2026-11-02-elk-forge-aa0a41a6/record.json) hold
 the measurements of earlier builds on GO and ChEBI lite. The [ORE agreement record](runs/2026-11-02-ore-elk-agreement-aa0a41a6/record.json)
 and the [HermiT agreement record](runs/2026-11-02-hermit-agreement-aa0a41a6/record.json)
 hold the comparisons on the ORE 2015 sample and the range test ontologies. Their times
