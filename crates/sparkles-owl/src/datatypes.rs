@@ -728,7 +728,10 @@ fn base64(s: &str) -> bool {
         return false;
     }
     // the character before the padding carries no bits the padding drops
-    match (pad, n.checked_sub(pad + 1).and_then(|i| cs().nth(i))) {
+    if pad == 0 {
+        return true;
+    }
+    match (pad, cs().rev().nth(pad)) {
         (1, Some(b)) => b"AEIMQUYcgkosw048".contains(&b),
         (2, Some(b)) => b"AQgw".contains(&b),
         _ => true,

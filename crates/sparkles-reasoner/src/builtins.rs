@@ -344,6 +344,11 @@ fn is_dtype(t: &Terms, v: u64, dt: u64) -> bool {
     if let Some(member) = crate::datavalue::has_type(&l, &d) {
         return member;
     }
+    if crate::diagnostics::decidable_range(d.as_str())
+        && crate::diagnostics::decidable_range(l.datatype().as_str())
+    {
+        return false;
+    }
     let d = d.as_str();
     if d == "http://www.w3.org/2000/01/rdf-schema#Literal" || l.datatype().as_str() == d {
         return true;

@@ -111,6 +111,9 @@ fn read(lit: &Literal) -> Read<'_> {
             None => Read::IllTyped,
         };
     }
+    if dt == rdf::LANG_STRING.as_str() {
+        return Read::IllTyped;
+    }
     let Some(local) = dt.strip_prefix(XSD) else {
         return Read::Undecided;
     };
