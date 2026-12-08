@@ -3066,3 +3066,93 @@ fn r4_kept_order_polls_within_long_iri_prefixes() {
     sort_kept_classes(&mut classes, &QueryOptions::default()).unwrap();
     assert_eq!(classes, [small, large]);
 }
+
+fn st_result_id(h: &Ontologies, req: &OntologyRequest) -> uuid::Uuid {
+    h.kept_classification(req, &KeptQuery::default(), &QueryOptions::default())
+        .unwrap()
+        .result
+        .unwrap()
+        .result_id
+}
+
+/// The persisted format keeps the class taxonomy alone, so a reloaded result reports its
+/// property hierarchies unavailable and refuses their pages, a classification of the same commit
+/// reuses it, and a later commit's result holds them again (item 1380).
+#[test]
+fn reloaded_result_reports_entailments_unavailable_until_a_later_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    let roots = KeptQuery {
+        part: Part::ObjectRoots,
+        ..Default::default()
+    };
+    {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&sample_ontology_update()).unwrap();
+        let h = ds.ontology();
+        h.classify(&req, &terminology_request(), &QueryOptions::default())
+            .unwrap();
+        let st = h
+            .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+            .unwrap();
+        let meta = st.result.unwrap();
+        assert_eq!(meta.entailments.object_properties, "available");
+        let page = h
+            .kept_classification(&req, &roots, &QueryOptions::default())
+            .unwrap()
+            .page
+            .unwrap();
+        assert!(page.total > 0, "{page:?}");
+    }
+    let ds = Dataset::open(dir.path()).unwrap();
+    let h = ds.ontology();
+    let st = h
+        .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+        .unwrap();
+    assert_eq!(st.status, Status::Available);
+    assert_eq!(
+        st.result.unwrap().entailments.object_properties,
+        "unavailable"
+    );
+    // a part the result lost is refused rather than read as an empty page, on the first
+    // page and on a continuation pinned to the reloaded result
+    let refused = |q: &KeptQuery| match h.kept_classification(&req, q, &QueryOptions::default()) {
+        Err(Error::Component(c)) => assert_eq!(c.code, "entailments-unavailable", "{}", c.message),
+        other => panic!("expected the entailments refused, got {other:?}"),
+    };
+    refused(&roots);
+    refused(&KeptQuery {
+        part: Part::ObjectParents,
+        about: Some("http://example.org/p".into()),
+        result_id: Some(st_result_id(&h, &req)),
+        ..Default::default()
+    });
+    // the same commit reuses the reloaded result
+    let c = h
+        .classify(&req, &terminology_request(), &QueryOptions::default())
+        .unwrap();
+    assert!(c.reused);
+    let st = h
+        .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+        .unwrap();
+    assert_eq!(
+        st.result.unwrap().entailments.object_properties,
+        "unavailable"
+    );
+    // a later commit's result holds them again
+    ds.update(&format!(
+        "{PREFIXES} INSERT DATA {{ :Cat a owl:Class ; rdfs:subClassOf :Mammal }}"
+    ))
+    .unwrap();
+    let c = h
+        .classify(&req, &terminology_request(), &QueryOptions::default())
+        .unwrap();
+    assert!(!c.reused);
+    let st = h
+        .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+        .unwrap();
+    assert_eq!(
+        st.result.unwrap().entailments.object_properties,
+        "available"
+    );
+}

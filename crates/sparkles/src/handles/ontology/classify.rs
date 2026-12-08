@@ -1284,8 +1284,18 @@ impl Ontologies {
                     + unmapped_bytes(&out.unmapped)) as u64,
             );
             (
-                KeptClassification::capture(self, req, c, &o, (out, excluded), &opts, &work)?
-                    .seal(),
+                KeptClassification::capture(
+                    self,
+                    req,
+                    c,
+                    &o,
+                    (out, excluded),
+                    // a one-off run keeps no saturation to read the entailments from
+                    super::kept::entailments::KeptEntailments::unavailable(c.assertions),
+                    &opts,
+                    &work,
+                )?
+                .seal(),
                 false,
             )
         };
@@ -2062,8 +2072,18 @@ impl Ontologies {
                 work.lock().shrink_to(live_work);
                 let mut excluded = copy_excluded(&e.saturation, &work)?;
                 excluded.extend(witness);
-                let mut p =
-                    KeptClassification::capture(self, req, c, o, (out, excluded), opts, &work)?;
+                let entailments =
+                    kept_entailments(&e.saturation, &out, o, c.assertions, &work, opts);
+                let mut p = KeptClassification::capture(
+                    self,
+                    req,
+                    c,
+                    o,
+                    (out, excluded),
+                    entailments,
+                    opts,
+                    &work,
+                )?;
                 let retained_bytes = classification_retained_bytes(e, &p);
                 let keep = p.classification.complete_for_taken && retained_bytes <= retention_cap();
                 // A modules' pass that the deadline, a cancellation or the memory budget
@@ -2418,6 +2438,12 @@ thread_local! {
     /// Makes the next kept classification on this thread answer as one whose modules'
     /// pass the deadline stopped.
     pub(super) static FORCE_COVERAGE_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Narrows the bytes the next entailment capture on this thread may admit on its
+    /// `work`, as a request memory that runs out during the capture would.
+    pub(super) static ENTAILMENT_ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The charge the last entailment capture on this thread left on its `work` above
+    /// where it started, and the bytes it kept.
+    pub(super) static ENTAILMENT_CHARGE: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
     /// Runs once on this thread after the classification and before its taxonomy write
     /// takes the writer.
     #[allow(clippy::type_complexity)]
@@ -2502,6 +2528,91 @@ pub(crate) fn classify_once_working(
     let mut excluded = copy_excluded(&s, work)?;
     excluded.extend(witness);
     Ok((out, excluded))
+}
+
+/// The property hierarchies and individual types of the saturated run that produced
+/// `out` (roadmap item 1380). The saturation's rows are streamed, and the scratch of its
+/// queries and every buffer of the capture are admitted on `work` before they are
+/// allocated. What the capture keeps stays charged on `work` when it returns, so that
+/// [`KeptClassification::capture`] moves the charge into the result's retention with no
+/// moment uncharged. A refused admission, a bound or the request's controls leave the
+/// part out with its status and keep the class taxonomy.
+fn kept_entailments(
+    saturation: &sparkles_owl::classify::Saturation,
+    out: &sparkles_owl::classify::Classification,
+    o: &Opened,
+    assertions: bool,
+    work: &Working,
+    opts: &QueryOptions,
+) -> super::kept::entailments::KeptEntailments {
+    use super::kept::entailments::{KeptEntailments, Meter, Signature};
+    use sparkles_owl::EntityKind;
+    let before = work.lock().bytes();
+    // the realization's query scratch: the named subsumers of one context and the
+    // classes equivalent to owl:Thing, which a description of the saturation bounds
+    let scratch = if assertions {
+        saturation.description_memory() as u64
+    } else {
+        0
+    };
+    if work.lock().grow(scratch).is_err() {
+        return KeptEntailments::unavailable(assertions);
+    }
+    let typing = &o.ontology.typing;
+    let is_object = |p: &str| typing.is(p, EntityKind::ObjectProperty);
+    let is_data = |p: &str| typing.is(p, EntityKind::DataProperty);
+    // every property the ontology declares or types, so that one no axiom relates is a
+    // root of its hierarchy
+    let properties = |object: bool, visit: &mut dyn FnMut(&str) -> bool| {
+        let kind = if object {
+            EntityKind::ObjectProperty
+        } else {
+            EntityKind::DataProperty
+        };
+        let inferred = (typing.mode == sparkles_owl::Mode::Lenient).then_some(&typing.inferred);
+        typing
+            .declared
+            .iter()
+            .chain(inferred.into_iter().flatten())
+            .filter(|(_, k)| k.has(kind))
+            .all(|(p, _)| visit(p))
+    };
+    #[cfg(test)]
+    let room = ENTAILMENT_ROOM
+        .with(std::cell::Cell::take)
+        .unwrap_or(u64::MAX);
+    #[cfg(not(test))]
+    let room = u64::MAX;
+    let mut admitted = 0u64;
+    let mut admit = |bytes: usize| {
+        let ok =
+            admitted.saturating_add(bytes as u64) <= room && work.lock().grow(bytes as u64).is_ok();
+        if ok {
+            admitted = admitted.saturating_add(bytes as u64);
+        }
+        ok
+    };
+    let poll = || check(opts).is_ok();
+    let mut meter = Meter::new(&mut admit, &poll);
+    let entailments = KeptEntailments::capture(
+        saturation,
+        &out.taxonomy,
+        assertions,
+        &Signature {
+            is_object: &is_object,
+            is_data: &is_data,
+            properties: &properties,
+        },
+        &mut meter,
+    );
+    // the scratch is freed; what is kept was admitted with it and stays charged
+    let kept = entailments.bytes() as u64;
+    debug_assert!(kept <= admitted, "kept {kept} > admitted {admitted}");
+    work.lock()
+        .shrink_to(before.saturating_add(kept.min(admitted)));
+    #[cfg(test)]
+    ENTAILMENT_CHARGE.with(|c| c.set(Some((work.lock().bytes().saturating_sub(before), kept))));
+    entailments
 }
 
 pub(super) fn copy_excluded(saturation: &Saturation, work: &Working) -> Result<Vec<Excluded>> {

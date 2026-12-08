@@ -755,6 +755,58 @@ pub struct Realization {
 }
 
 impl Saturation {
+    /// Visits the named object properties (`object`) or data properties of the last
+    /// saturated run's role table, each with whether the table puts it under the bottom
+    /// property and its named superproperties of the same kind, itself left out, in no
+    /// order and possibly repeated (spec F24, roadmap item 1380). Every subsumption
+    /// visited is entailed, since the role table closes the told `SubObjectPropertyOf`,
+    /// `SubDataPropertyOf`, equivalence and inverse axioms, and the table is that told
+    /// closure, so a subsumption that only follows from a property's emptiness through an
+    /// unsatisfiable domain or range, or from a chain through a reflexive property, can be
+    /// missing. A property no axiom of the last run mentions can be visited with no
+    /// superproperties, so a caller filters the names by its ontology's signature.
+    ///
+    /// Nothing is copied or allocated: the visitor borrows the names, and allocates and
+    /// accounts for what it keeps. `None` when no run has saturated its axioms, as for
+    /// [`realization`](Saturation::realization), `Some(false)` when the visitor stopped
+    /// the visit by returning false, and `Some(true)` otherwise.
+    pub fn visit_property_hierarchy(
+        &self,
+        object: bool,
+        visit: &mut dyn FnMut(&str, bool, &mut dyn Iterator<Item = &str>) -> bool,
+    ) -> Option<bool> {
+        use super::index::RoleName;
+        if self.dirty {
+            return None;
+        }
+        let roles = &self.index.as_ref()?.roles;
+        let names = &self.interner.roles;
+        let keep = |s: &str| !self.reduced || !s.starts_with(super::dl_reduce::PREFIX);
+        let named = |r: usize| -> Option<&str> {
+            match names.get(r)? {
+                RoleName::Object(p) if object && keep(p.as_str()) => Some(p.as_str()),
+                RoleName::Data(p) if !object && keep(p.as_str()) => Some(p.as_str()),
+                _ => None,
+            }
+        };
+        for r in 0..names.len() {
+            let Some(p) = named(r) else {
+                continue;
+            };
+            let sup = roles.sup.get(r).map(Vec::as_slice).unwrap_or_default();
+            let empty = roles.empty.get(r).copied().unwrap_or(false);
+            let mut up = sup
+                .iter()
+                .filter(|&&s| s as usize != r)
+                .filter_map(|&s| named(s as usize))
+                .filter(|q| *q != p);
+            if !visit(p, empty, &mut up) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// Budget for a class description, including names, temporary hierarchy
     /// indexes and the two cached root closures.
     #[doc(hidden)]
@@ -898,6 +950,86 @@ impl Saturation {
         })
     }
 
+    /// Visits the realization of the last saturated run one named individual at a time,
+    /// without copying names (roadmap item 1380): the visitor borrows the individual's
+    /// IRI and its named types, `owl:Thing` among them, in no order and possibly
+    /// repeated, which are the types [`realization`](Saturation::realization) answers. An
+    /// individual met by several names is visited once per name, and in an inconsistent
+    /// run every individual is visited with no types. The scratch is the named subsumers
+    /// of one context and the classes equivalent to `owl:Thing`, which
+    /// [`description_memory`](Saturation::description_memory) bounds, so a caller admits
+    /// that and the rows it keeps. `None` when no run has saturated its axioms,
+    /// `Some(None)` when the visitor stopped the visit by returning false, and else
+    /// whether the run was consistent.
+    pub fn visit_realization(
+        &self,
+        visit: &mut dyn FnMut(&str, &mut dyn Iterator<Item = &str>) -> bool,
+    ) -> Option<Option<bool>> {
+        if self.dirty {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(split) = &self.split_answer {
+            let r = split.realization();
+            for (i, cs) in &r.types {
+                if !visit(i.as_str(), &mut cs.iter().map(|c| c.as_str())) {
+                    return Some(None);
+                }
+            }
+            return Some(Some(r.consistent));
+        }
+        let _ = self.index.as_ref()?;
+        let keep_name = |s: &str| !self.reduced || !s.starts_with(super::dl_reduce::PREFIX);
+        let listed = |i: &NamedIndividual| !super::index::is_anonymous(i) && keep_name(i.as_str());
+        if !self.consistent {
+            let finished = self.visit_met_individuals(&mut |_, ind| {
+                !listed(ind) || visit(ind.as_str(), &mut std::iter::empty())
+            });
+            return Some(finished.then_some(false));
+        }
+        let closure = self.query_closure();
+        let bottom = &closure.bottom;
+        let top = &closure.top;
+        let unsatisfiable = |e: Ex| e == BOTTOM || bottom.contains(&e) || self.is_bottom(e);
+        let class_name = |e: Ex| -> Option<&str> {
+            match self.interner.nodes[e as usize] {
+                Node::Class(id) if self.interner.met.get(id as usize).copied().unwrap_or(false) => {
+                    let c = self.interner.classes[id as usize].as_str();
+                    keep_name(c).then_some(c)
+                }
+                Node::Top => Some(crate::vocab::OWL_THING),
+                _ => None,
+            }
+        };
+        let top_names: Vec<&str> = top
+            .iter()
+            .copied()
+            .filter(|&e| !unsatisfiable(e))
+            .filter_map(class_name)
+            .collect();
+        let finished = self.visit_met_individuals(&mut |ex, ind| {
+            if !listed(ind) {
+                return true;
+            }
+            let subs = match self.named_subsumers(ex) {
+                Some((false, subs)) => subs,
+                _ => Vec::new(),
+            };
+            let mut types = top_names
+                .iter()
+                .copied()
+                .chain(std::iter::once(crate::vocab::OWL_THING))
+                .chain(
+                    subs.iter()
+                        .copied()
+                        .filter(|&s| !unsatisfiable(s))
+                        .filter_map(class_name),
+                );
+            visit(ind.as_str(), &mut types)
+        });
+        Some(finished.then_some(true))
+    }
+
     fn has_context(&self, e: Ex) -> bool {
         self.worlds.contains_key(&e) || self.ctx.get(e as usize).and_then(|c| c.get()).is_some()
     }
@@ -936,19 +1068,29 @@ impl Saturation {
     }
 
     fn met_individual_pairs(&self) -> Vec<(Ex, NamedIndividual)> {
-        let mut out: Vec<(Ex, NamedIndividual)> = self
-            .interner
-            .met_individuals
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| **m)
-            .filter_map(|(i, _)| {
-                self.interner
-                    .get(&Node::Nominal(i as u32))
-                    .map(|e| (e, self.interner.individuals[i].clone()))
-            })
-            .filter(|(e, _)| self.has_context(*e))
-            .collect();
+        let mut out: Vec<(Ex, NamedIndividual)> = Vec::new();
+        self.visit_met_individuals(&mut |e, i| {
+            out.push((e, i.clone()));
+            true
+        });
+        out
+    }
+
+    /// Visits each met named individual with a saturated context and its nominal, the
+    /// canonical individual map's aliases included, as [`met_individual_pairs`] lists them
+    /// (`Self::met_individual_pairs`), without copying names. False when `f` stopped it.
+    fn visit_met_individuals(&self, f: &mut dyn FnMut(Ex, &NamedIndividual) -> bool) -> bool {
+        for (i, m) in self.interner.met_individuals.iter().enumerate() {
+            if !*m {
+                continue;
+            }
+            if let Some(e) = self.interner.get(&Node::Nominal(i as u32))
+                && self.has_context(e)
+                && !f(e, &self.interner.individuals[i])
+            {
+                return false;
+            }
+        }
         if let Some(canon) = &self.interner.canon {
             let hub = canon.generated_hub();
             for (alias, rep) in canon.iter() {
@@ -964,12 +1106,13 @@ impl Saturation {
                         .unwrap_or(false)
                     && let Some(e) = self.interner.get(&Node::Nominal(id))
                     && self.has_context(e)
+                    && !f(e, alias)
                 {
-                    out.push((e, alias.clone()));
+                    return false;
                 }
             }
         }
-        out
+        true
     }
 
     /// [`Saturation::describe`] with every name of the run's axioms.

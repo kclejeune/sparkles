@@ -831,7 +831,7 @@ These gates apply only with auth enabled.
   with standard headers". It also protects `POST /$/auth/login` against login CSRF and
   guards Basic credentials cached by a browser.
 - **(b) Synchronizer token.** For ambient principals (session or proxy) on non-safe
-  methods, the `X-Sparkles-CSRF` header must equal
+  methods, and on a `GET` that writes, the `X-Sparkles-CSRF` header must equal
   `base64url(HMAC-SHA256(k_csrf, principal-binding))`. The comparison runs in constant
   time.
   - The binding is the raw session id for sessions, and `"proxy:" + name` for proxy
@@ -841,6 +841,10 @@ These gates apply only with auth enabled.
   - A custom header cannot be sent cross-origin without a CORS preflight, which §5.4
     refuses. The HMAC binding also defeats a cross-site page that guesses the header
     name.
+- One `GET` writes. The ontology summary with `imports=fetch` fetches and commits the
+  missing imports ([F21](F21-ontology-api.md#decisions-and-departures-from-the-design)),
+  so it needs `admin` on the dataset and passes both gates as a write does. Any
+  `imports=fetch` among repeated parameters counts.
 - The CLI grant endpoints (`/$/auth/device`, `/$/auth/token`) are not ambient-sensitive.
   They identify the client by the device code or the PKCE verifier, never by cookies.
 

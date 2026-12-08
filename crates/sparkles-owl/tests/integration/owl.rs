@@ -792,8 +792,8 @@ fn imported_header_literals_are_checked() {
     );
 }
 
-// Namespace validation is a necessary XMLLiteral check. Accepted controls retain
-// the existing noncanonical fragment spellings, not a new canonical-value claim.
+// Namespace validation is the XMLLiteral lexical check. Accepted spellings need not be
+// canonical: their value is their exclusive canonical form (item 663).
 fn xml_literal_namespaces_turtle(xml: &str) -> String {
     format!(
         "{}^^rdf:XMLLiteral",

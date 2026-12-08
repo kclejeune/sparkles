@@ -2183,7 +2183,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Ontology summary
-         * @description The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it.
+         * @description The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it. With `imports=fetch`, the read first fetches each import that resolves to no graph through the outbound policy, each into its own graph and commit, answers `fetchedImports` and `fetchWarnings` and no entity tag, and needs admin access, a writable dataset and the head.
          */
         get: operations["getOntology"];
         put?: never;
@@ -2239,7 +2239,7 @@ export interface paths {
         put?: never;
         /**
          * Check OWL 2 profiles
-         * @description One report per profile in `profiles` (`el`, `ql`, `rl`, `dl` or `all`; `dl` by default), over the terminology and, unless `assertions` is false, the assertions the store holds. Each report lists the violations with the rule of the OWL 2 Profiles or the structural specification that each breaks. The EL, QL and RL reports also list the OWL 2 DL violations.
+         * @description One report per profile in `profiles` (`el`, `ql`, `rl`, `dl` or `all`; `dl` by default), over the terminology and, unless `assertions` is false, the assertions the store holds. Each report lists the violations with the rule of the OWL 2 Profiles or the structural specification that each breaks. The EL, QL and RL reports also list the OWL 2 DL violations. With `imports` set to `fetch`, the check first fetches the missing imports as the summary does.
          */
         post: operations["checkOntology"];
         delete?: never;
@@ -2252,7 +2252,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Read an existing immutable classification
-         * @description Reads kept state only. A miss never maps or classifies an ontology, reserves classifier workers or writes. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available; property/individual entailments and justifications are not. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.
+         * @description Reads kept state only. A miss never maps or classifies an ontology, reserves classifier workers or writes. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available, with the named object and data property hierarchies and, for a result with assertions, the direct named types of individuals; justifications are not. A property or individual part answers no class `entity`, and one whose entailments the result does not hold, as after a reload from disk, is refused with 422 `entailments-unavailable` instead of an empty page. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.
          */
         get: operations["keptClassification"];
         put?: never;
@@ -2450,7 +2450,7 @@ export interface paths {
         put?: never;
         /**
          * Fetch an import into a graph
-         * @description Fetches an import's document through the server's outbound policy and makes the graph hold it in one commit on the branch, then records the map entry with source `fetch`, the location, the branch and commit, the ETag, the SHA-256 digest and the time. The location defaults to the entry's and then to the IRI, and must be http or https. The graph defaults to the entry's and then to the IRI. A refresh is the same request, and a document without blank nodes that equals the graph makes no commit. A refused destination is `403`, and a document that does not parse is `422`.
+         * @description Fetches an import's document through the server's outbound policy and makes the graph hold it in one commit on the branch, then records the map entry with source `fetch`, the location, the branch and commit, the ETag, the SHA-256 digest and the time. The location defaults to the entry's and then to the IRI, and must be http or https. The graph defaults to the entry's and then to the IRI. A refresh is the same request, and a document without blank nodes that equals the graph makes no commit. A refused destination is `403`, a document that does not parse is `422`, a spent outbound byte budget is `507`, a spent outbound time budget is `504` (`outbound-time-budget`) and a cancelled request is `503`.
          */
         post: operations["fetchOntologyImport"];
         delete?: never;
@@ -6310,10 +6310,23 @@ export interface components {
         ClassificationResult: {
             assertions: boolean;
             boundStoreId: string;
-            capabilities: ("namedClassDirectParents" | "namedClassDirectChildren" | "namedClassRoots" | "namedClassEquivalents" | "namedClassUnsatisfiability")[];
+            capabilities: ("namedClassDirectParents" | "namedClassDirectChildren" | "namedClassRoots" | "namedClassEquivalents" | "namedClassUnsatisfiability" | "objectPropertyHierarchy" | "dataPropertyHierarchy" | "namedIndividualTypes")[];
             classifiedCommit: number;
             contentFingerprint: string;
             elOnly: boolean;
+            entailments: {
+                /** @enum {string} */
+                dataProperties: "available" | "unavailable" | "tooLarge" | "notRequested";
+                dataPropertyCount: number;
+                individualCount: number;
+                /** @enum {string} */
+                individuals: "available" | "unavailable" | "tooLarge" | "notRequested";
+                /** @enum {string} */
+                objectProperties: "available" | "unavailable" | "tooLarge" | "notRequested";
+                objectPropertyCount: number;
+                /** @constant */
+                propertyBasis: "roleClosure";
+            };
             /** @enum {string} */
             expansion: "cautious" | "eager";
             familyId: string;
@@ -9952,7 +9965,7 @@ export interface components {
                 nextOffset: number | null;
                 offset: number;
                 /** @enum {string} */
-                part: "status" | "roots" | "parents" | "children" | "equivalents" | "sources" | "excluded";
+                part: "status" | "roots" | "parents" | "children" | "equivalents" | "sources" | "excluded" | "objectRoots" | "objectParents" | "objectChildren" | "objectEquivalents" | "dataRoots" | "dataParents" | "dataChildren" | "dataEquivalents" | "types" | "members";
                 total: number;
             };
             reason: string | null;
@@ -15235,6 +15248,15 @@ export interface components {
         };
         /** @description The caller lacks the permission, a cross-origin request was refused, or the CSRF token is missing. */
         Forbidden: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description The request's outbound time budget ran out while it was contacting another server on the caller's behalf (`outbound-time-budget`). */
+        GatewayTimeout: {
             headers: {
                 [name: string]: unknown;
             };
@@ -22426,10 +22448,10 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
                 graph?: string;
-                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
-                imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
+                imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale. */
@@ -22472,6 +22494,10 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            504: components["responses"]["GatewayTimeout"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };
@@ -22820,7 +22846,8 @@ export interface operations {
                     assertions?: boolean;
                     /** @description A graph IRI or `default`, or a list of them. */
                     graph?: unknown;
-                    imports?: boolean;
+                    /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
+                    imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
                     /** @description Also read the materialized inferences while the dataset has them. */
                     inferences?: boolean;
                     /** @description The most violations each report lists (1,000 by default). */
@@ -22846,6 +22873,10 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            504: components["responses"]["GatewayTimeout"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };
@@ -22862,9 +22893,9 @@ export interface operations {
                 mode?: "lenient" | "strict";
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
-                /** @description The bounded portion to read, status by default. */
-                part?: "status" | "roots" | "parents" | "children" | "equivalents" | "sources" | "excluded";
-                /** @description An absolute named-class IRI, required for parents/equivalents and optional for status. */
+                /** @description The bounded portion to read, status by default. The `object` and `data` parts page the property hierarchies, `types` the direct named types of an individual and `members` the individuals of a class, both with `assertions=true`. */
+                part?: "status" | "roots" | "parents" | "children" | "equivalents" | "sources" | "excluded" | "objectRoots" | "objectParents" | "objectChildren" | "objectEquivalents" | "dataRoots" | "dataParents" | "dataChildren" | "dataEquivalents" | "types" | "members";
+                /** @description An absolute named-class IRI, required for parents/equivalents and optional for status, a property IRI for the property parts other than the roots, an individual IRI for `types` and a class IRI for `members`. */
                 about?: string;
                 /** @description The immutable result to read, required for continuation. */
                 resultId?: string;
@@ -22905,6 +22936,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
             410: components["responses"]["Gone"];
+            422: components["responses"]["Unprocessable"];
             default: components["responses"]["Error"];
         };
     };
@@ -24082,6 +24114,9 @@ export interface operations {
             408: components["responses"]["Timeout"];
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            504: components["responses"]["GatewayTimeout"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };

@@ -1,5 +1,5 @@
-//! Supplemental source identity for the frozen numeric/XML baseline.
-//! XML lexical/profile acceptance does not imply canonical XML value equality.
+//! Supplemental source identity for the numeric/XML baseline. An XML literal's value is
+//! its exclusive canonical form (item 663), so two spellings of one form are one value.
 use sparkles_owl::classify::{Classifier, Excluded, Gap, Limits};
 use sparkles_owl::profiles::{self, CheckOptions, Profile};
 use sparkles_owl::read::{Mode, Ontology};
@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 const VALID_XML: &str = "<p:a xmlns:p='urn:mixed:element'/>";
 const INVALID_XML: &str = "<p:a/>";
-const OPAQUE: &str = "literals and datatypes without values the classifier compares";
 
 fn class(name: &str) -> Class {
     Class::new(format!("urn:mixed-numeric-xml:{name}"))
@@ -30,7 +29,7 @@ fn xml_axiom(xml: &str) -> Axiom {
 }
 
 #[test]
-fn mixed_valid_xml_is_partial_while_huge_numeric_equality_entails_named_class() {
+fn mixed_valid_xml_is_compared_while_huge_numeric_equality_entails_named_class() {
     let ontology = ontology(include_str!("../fixtures/mixed_numeric_xml/valid.ofn"));
     let expected_xml = xml_axiom(VALID_XML);
     assert!(ontology.axioms.contains_key(&expected_xml));
@@ -66,7 +65,6 @@ fn mixed_valid_xml_is_partial_while_huge_numeric_equality_entails_named_class() 
             ..Limits::default()
         })
         .expect("small mixed EL classification must finish within its real limits");
-    // complete describes termination here; the exact XML gap below remains present.
     assert!(result.complete_for_taken);
     assert!(result.consistent);
     assert!(result.taxonomy.is_subclass(&class("A"), &class("B")));
@@ -76,13 +74,67 @@ fn mixed_valid_xml_is_partial_while_huge_numeric_equality_entails_named_class() 
             .is_subclass(&class("A"), &class("Different"))
     );
     assert!(!result.taxonomy.unsatisfiable().any(|c| c == &class("A")));
-    assert_eq!(
-        classifier.excluded(),
-        vec![Excluded {
-            axiom: expected_xml.kind,
-            gap: Gap::Partial(OPAQUE),
-        }]
+    // the spelling's canonical form equals the canonical literal's, and differs from a
+    // different element's, and no axiom is used in part
+    assert!(
+        result
+            .taxonomy
+            .is_subclass(&class("Xml"), &class("SameXml"))
     );
+    assert!(
+        !result
+            .taxonomy
+            .is_subclass(&class("Xml"), &class("OtherXml"))
+    );
+    assert_eq!(classifier.excluded(), Vec::<Excluded>::new());
+}
+
+/// A functional data property with two values that are one XML value, as in
+/// WebOnt-miscellaneous-202, is consistent, and with two values that differ in leading
+/// text, as in WebOnt-miscellaneous-203, is not, in the EL-only and default runs.
+#[test]
+fn functional_xml_values_compare_by_canonical_form() {
+    let doc = |a: &str, b: &str| {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        format!(
+            "Prefix(:=<urn:x:>)\nPrefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)\n\
+             Ontology(\nDeclaration(DataProperty(:fp))\nDeclaration(NamedIndividual(:i))\n\
+             FunctionalDataProperty(:fp)\n\
+             DataPropertyAssertion(:fp :i \"{}\"^^rdf:XMLLiteral)\n\
+             DataPropertyAssertion(:fp :i \"{}\"^^rdf:XMLLiteral)\n)",
+            esc(a),
+            esc(b)
+        )
+    };
+    let xhtml = "http://www.w3.org/1999/xhtml";
+    let first = format!(
+        "<br xmlns=\"{xhtml}\"></br>\n<img src=\"vn.png\" alt=\"Venn diagram\" xmlns=\"{xhtml}\"></img>"
+    );
+    let second = format!(
+        "<br xmlns=\"{xhtml}\"\n/>\n<img xmlns='{xhtml}' alt\n= 'Venn diagram' src=\"vn.png\" />"
+    );
+    let leading = format!("\n{first}");
+    for el_only in [true, false] {
+        let limits = Limits {
+            el_only,
+            threads: 1,
+            ..Limits::default()
+        };
+        let same = ontology(&doc(&first, &second));
+        let result = Classifier::of(same.axiom_set()).classify(&limits).unwrap();
+        assert!(result.consistent, "el_only={el_only}: one XML value");
+        let different = ontology(&doc(&first, &leading));
+        let mut c = Classifier::of(different.axiom_set());
+        let result = c.classify(&limits).unwrap();
+        assert!(!result.consistent, "el_only={el_only}: two XML values");
+        assert!(
+            !c.excluded()
+                .iter()
+                .any(|e| matches!(e.gap, Gap::Partial(_))),
+            "{:?}",
+            c.excluded()
+        );
+    }
 }
 
 #[test]

@@ -503,20 +503,51 @@ fn a_literal_check_stays_within_its_scratch_bound() {
         default.push_str(&format!("<e xmlns='urn:d:{}'>", i % 7));
     }
     default.push_str(&"</e>".repeat(2000));
+    // the same shapes in exclusive canonical form (item 663), whose value the
+    // canonicalizer borrows after reading them to the end
+    let mut names: Vec<String> = (0..3000).map(|i| format!("b{i}")).collect();
+    names.sort();
+    let mut wide_c = String::from("<a");
+    for n in &names {
+        wide_c.push_str(&format!(" {n}=\"v\""));
+    }
+    wide_c.push_str("></a>");
+    let mut prefixed_c = String::new();
+    for i in 0..2000 {
+        prefixed_c.push_str(&format!(
+            "<p{i}:e xmlns:p{i}=\"urn:ns:A{i}\" r=\" \" p{i}:q=\"x\">"
+        ));
+    }
+    for i in (0..2000).rev() {
+        prefixed_c.push_str(&format!("</p{i}:e>"));
+    }
+    let mut default_c = String::new();
+    for i in 0..2000 {
+        default_c.push_str(&format!("<e xmlns=\"urn:d:{}\">", i % 7));
+    }
+    default_c.push_str(&"</e>".repeat(2000));
     let base64 = "QUJD ".repeat(20_000);
     let base64 = base64.trim_end();
     let cases = [
-        (xml.to_string(), deep.as_str()),
-        (xml.to_string(), wide.as_str()),
-        (xml.to_string(), prefixed.as_str()),
-        (xml.to_string(), default.as_str()),
-        (xsd("base64Binary"), base64),
-        (xsd("dateTime"), "2026-11-27T10:00:00Z"),
-        (xsd("string"), "plain"),
+        (xml.to_string(), deep.as_str(), true),
+        (xml.to_string(), wide.as_str(), true),
+        (xml.to_string(), prefixed.as_str(), true),
+        (xml.to_string(), default.as_str(), true),
+        (xml.to_string(), wide_c.as_str(), true),
+        (xml.to_string(), prefixed_c.as_str(), true),
+        (xml.to_string(), default_c.as_str(), true),
+        (xsd("base64Binary"), base64, true),
+        (xsd("dateTime"), "2026-11-27T10:00:00Z", true),
+        (xsd("string"), "plain", true),
     ];
-    for (datatype, lex) in &cases {
+    for (datatype, lex, expected) in &cases {
         let (ok, sample) = measure(|| crate::datatypes::lexical(datatype, lex));
-        assert_eq!(ok, Some(true), "{datatype} {}", &lex[..lex.len().min(40)]);
+        assert_eq!(
+            ok,
+            Some(*expected),
+            "{datatype} {}",
+            &lex[..lex.len().min(40)]
+        );
         let bound = crate::datatypes::lexical_scratch(datatype, lex);
         assert!(
             sample.peak <= bound,
@@ -524,6 +555,18 @@ fn a_literal_check_stays_within_its_scratch_bound() {
             &lex[..lex.len().min(40)],
             sample.peak
         );
+        if datatype == crate::vocab::RDF_XML_LITERAL {
+            // the value is the canonical form, computed within the same bound
+            let (value, sample) =
+                measure(|| crate::datatypes::xml_literal_value(lex).map(|v| v.len()));
+            assert!(value.is_some(), "{}", &lex[..lex.len().min(40)]);
+            assert!(
+                sample.peak <= bound,
+                "{}: the value held {} past its bound {bound}",
+                &lex[..lex.len().min(40)],
+                sample.peak
+            );
+        }
     }
 }
 

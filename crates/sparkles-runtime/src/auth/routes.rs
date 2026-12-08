@@ -435,6 +435,17 @@ fn safe(m: &Method) -> bool {
     matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
+/// Whether a request on a safe method writes: a read of an ontology's summary with
+/// `imports=fetch` fetches the missing imports and commits each into its graph (spec F21,
+/// roadmap item 559), so it needs admin access and passes both CSRF gates as a write
+/// does (spec C09 §5.3). Any `imports=fetch` among repeated parameters counts.
+pub fn writes_on_read(route: &str, uri: &Uri) -> bool {
+    route == "/$/ontology/{ds}"
+        && uri.query().is_some_and(|q| {
+            form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "imports" && v == "fetch")
+        })
+}
+
 fn has_param(uri: &Uri, k: &str) -> bool {
     uri.query()
         .is_some_and(|q| form_urlencoded::parse(q.as_bytes()).any(|(a, _)| a == k))
@@ -550,6 +561,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         // the import map is read with read access and changed with admin, since a
         // catalog upload or a fetch also changes the dataset's map (spec U12)
         "/$/ontology/{ds}/imports" if get => Dataset(Read),
+        // a summary that fetches the missing imports writes them, as the explicit fetch
+        "/$/ontology/{ds}" if writes_on_read(route, uri) => Dataset(Admin),
         "/$/ontology/{ds}/imports"
         | "/$/ontology/{ds}/imports/catalog"
         | "/$/ontology/{ds}/imports/fetch" => Dataset(Admin),
@@ -1925,7 +1938,10 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
         let r = json_error(StatusCode::FORBIDDEN, "cross-origin request refused");
         return finish(csrf_failed(deny(Denied::CrossOrigin, r, &p)));
     }
-    if !safe(&method) && p.is_ambient() && !cli_grant_route(&route) {
+    if (!safe(&method) || writes_on_read(&route, req.uri()))
+        && p.is_ambient()
+        && !cli_grant_route(&route)
+    {
         let sent = req
             .headers()
             .get(CSRF_HEADER)
@@ -2136,6 +2152,32 @@ mod tests {
         assert_eq!(n(Method::POST, "/ds", "text/turtle"), w);
         assert_eq!(n(Method::PUT, "/ds", "text/turtle"), w);
         assert_eq!(n(Method::DELETE, "/ds", ""), w);
+    }
+
+    #[test]
+    fn an_ontology_summary_that_fetches_imports_is_a_gated_write() {
+        let n = |m: Method, uri: &str| {
+            need("/$/ontology/{ds}", &m, &uri.parse().unwrap(), &h(&[])).unwrap()
+        };
+        let r = Need::Dataset(Level::Read);
+        let a = Need::Dataset(Level::Admin);
+        assert_eq!(n(Method::GET, "/$/ontology/ds"), r);
+        assert_eq!(n(Method::GET, "/$/ontology/ds?imports=dataset"), r);
+        assert_eq!(n(Method::GET, "/$/ontology/ds?imports=fetch"), a);
+        assert_eq!(n(Method::HEAD, "/$/ontology/ds?imports=fetch"), a);
+        // a repeated parameter cannot hide the fetch from the gates
+        assert_eq!(
+            n(Method::GET, "/$/ontology/ds?imports=dataset&imports=fetch"),
+            a
+        );
+        assert!(origin_gated(&Method::GET, a));
+        let fetching: Uri = "/$/ontology/ds?view=head&imports=fetch".parse().unwrap();
+        assert!(writes_on_read("/$/ontology/{ds}", &fetching));
+        assert!(!writes_on_read("/$/ontology/{ds}/axioms", &fetching));
+        assert!(!writes_on_read(
+            "/$/ontology/{ds}",
+            &"/$/ontology/ds?imports=true".parse().unwrap()
+        ));
     }
 
     #[test]

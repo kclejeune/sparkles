@@ -403,9 +403,18 @@ fn date_times() {
 fn opaque_and_complement() {
     let mut t = T::new();
     assert_eq!(of_literal(&lit("x", "integer")), Err(Unsupported::IllTyped));
+    // an XML literal's value is its canonical form, whatever its spelling
     assert_eq!(
         of_literal(&Literal::typed("<a/>", vocab::RDF_XML_LITERAL)),
-        Err(Unsupported::XmlLiteral)
+        Ok(DVal::Xml("<a></a>".into()))
+    );
+    assert_eq!(
+        of_literal(&Literal::typed("<a>", vocab::RDF_XML_LITERAL)),
+        Err(Unsupported::IllTyped)
+    );
+    assert_eq!(
+        of_literal(&Literal::typed("<a></a>", vocab::RDF_XML_LITERAL)),
+        Ok(DVal::Xml("<a></a>".into()))
     );
     let p = restr("string", &[("pattern", lit("a+", "string"))]);
     assert_eq!(t.r.of(&p), Err(Unsupported::Pattern));

@@ -143,6 +143,14 @@ impl Op {
         self
     }
 
+    /// An optional query parameter in place of an earlier one of the same name, for an
+    /// operation that takes more values than the parameters it shares with others.
+    pub fn requery(mut self, name: &str, schema: J, description: &str) -> Self {
+        self.params
+            .retain(|p| !(p["in"] == "query" && p["name"] == name));
+        self.query(name, schema, description)
+    }
+
     /// A required query parameter.
     pub fn query_req(mut self, name: &str, schema: J, description: &str) -> Self {
         self.params.push(json!({
@@ -375,6 +383,7 @@ fn error_response(status: u16) -> &'static str {
         501 => "NotImplemented",
         502 => "BadGateway",
         503 => "Unavailable",
+        504 => "GatewayTimeout",
         507 => "InsufficientStorage",
         _ => panic!("no error response for {status}"),
     }
@@ -543,6 +552,10 @@ fn error_responses() -> Map<String, J> {
         (
             "BadGateway",
             "A server the request contacts on the caller's behalf failed or was refused, such as a notification channel.",
+        ),
+        (
+            "GatewayTimeout",
+            "The request's outbound time budget ran out while it was contacting another server on the caller's behalf (`outbound-time-budget`).",
         ),
         (
             "MethodNotAllowed",

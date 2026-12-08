@@ -1384,6 +1384,120 @@ pub fn fetch_document(
     })
 }
 
+/// Why [`fetch_document_until`] returned no document, typed so that a caller can tell a
+/// document that could not be retrieved from a limit of its own request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocumentFailure {
+    /// the outbound policy refused the destination
+    Refused(String),
+    /// the request's outbound byte budget is spent
+    Budget(crate::error::Budget),
+    /// the request's outbound time budget is spent
+    OutOfTime(String),
+    /// the caller's deadline passed
+    Deadline,
+    /// the caller cancelled
+    Cancelled,
+    /// the document could not be retrieved: an error status, a failed connection, the
+    /// policy's timeout of one request, or a response past the policy's ceiling
+    Unretrievable(String),
+}
+
+impl fmt::Display for DocumentFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DocumentFailure::Refused(m)
+            | DocumentFailure::OutOfTime(m)
+            | DocumentFailure::Unretrievable(m) => f.write_str(m),
+            DocumentFailure::Budget(b) => write!(f, "{b}"),
+            DocumentFailure::Deadline => f.write_str("the request's deadline passed"),
+            DocumentFailure::Cancelled => f.write_str("the request was cancelled"),
+        }
+    }
+}
+
+/// [`fetch_document`] bounded by the caller's `deadline` and `abort` as well as the
+/// policy and `budget`: the deadline bounds the dispatch and every read of the body, and
+/// `abort` is polled before the dispatch, during the name lookup and between the reads of
+/// the body. A failure says which limit stopped the request ([`DocumentFailure`]).
+pub fn fetch_document_until(
+    policy: &OutboundPolicy,
+    budget: &Arc<RequestBudget>,
+    url: &str,
+    accept: &str,
+    deadline: Option<Instant>,
+    abort: Option<AbortCheck>,
+) -> Result<Document, DocumentFailure> {
+    let unretrievable = |m: String| DocumentFailure::Unretrievable(format!("GET {url}: {m}"));
+    // a request that ran out of time ran out of the caller's, of the request's budget,
+    // or of the policy's for one request, which the document's server is answerable for
+    let late = |m: String| -> DocumentFailure {
+        match abort.as_deref().and_then(|f| f()) {
+            Some(true) => DocumentFailure::Cancelled,
+            _ if budget.remaining_time().is_zero() => DocumentFailure::OutOfTime(m),
+            Some(false) => DocumentFailure::Deadline,
+            None if deadline.is_some_and(|d| Instant::now() >= d) => DocumentFailure::Deadline,
+            None => unretrievable(m),
+        }
+    };
+    let until = deadline.unwrap_or_else(|| Instant::now() + policy.timeout);
+    let resp = policy
+        .send_classified_until_with_abort(budget, url, until, abort.clone(), |client, u| {
+            client.get(u).header("Accept", accept)
+        })
+        .map_err(|e| match e {
+            InnerSendFailure::CancelledBeforeSend => DocumentFailure::Cancelled,
+            InnerSendFailure::TimedOutBeforeSend(m) => late(m),
+            InnerSendFailure::Send(SendFailure::Refused(m)) => {
+                DocumentFailure::Refused(format!("GET <{url}>: {m}"))
+            }
+            InnerSendFailure::Send(SendFailure::Budget(b)) => DocumentFailure::Budget(b),
+            InnerSendFailure::Send(SendFailure::Limit(LimitError::Timeout(m))) => late(m),
+            InnerSendFailure::Send(SendFailure::Limit(l)) => unretrievable(l.to_string()),
+            InnerSendFailure::Send(SendFailure::Failed(m)) => unretrievable(m),
+        })?;
+    if !resp.status.is_success() {
+        return Err(unretrievable(resp.status.to_string()));
+    }
+    let content_type = resp.content_type.clone();
+    let etag = resp.etag.clone();
+    let mut bytes = Vec::new();
+    let mut body = resp.body;
+    let mut chunk = vec![0u8; 64 * 1024];
+    // the body counts its time in the budget when it is dropped, so a failure of the
+    // body drops it before `late` reads what is left of the budget
+    loop {
+        match abort.as_deref().and_then(|f| f()) {
+            Some(true) => return Err(DocumentFailure::Cancelled),
+            Some(false) => {
+                drop(body);
+                return Err(late("the request's deadline passed".into()));
+            }
+            None => {}
+        }
+        match body.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                drop(body);
+                return Err(match crate::codec::io_error(e) {
+                    crate::Error::BudgetExceeded(b) => DocumentFailure::Budget(b),
+                    crate::Error::Io(e) if e.kind() == io::ErrorKind::TimedOut => {
+                        late(e.to_string())
+                    }
+                    e => unretrievable(e.to_string()),
+                });
+            }
+        }
+    }
+    Ok(Document {
+        bytes,
+        content_type,
+        etag,
+    })
+}
+
 /// GET `url` through `policy` with `headers` and return the status with the body as a
 /// stream, under the policy's response ceiling and `timeout` (at most the policy's). Any
 /// status is an answer; a refused destination or a network failure is a [`Failure`].

@@ -76,10 +76,11 @@ pub fn lexical(datatype: &str, lex: &str) -> Option<bool> {
 
 /// An upper bound on the heap bytes that [`lexical`] holds at once while it checks `lex`
 /// against `datatype`, found without allocating. Only the base64 and XML literal checks
-/// allocate, and every other datatype's check holds nothing.
+/// allocate, and every other datatype's check holds nothing. An XML literal's bound also
+/// covers [`xml_literal_value`], which the classifiers call for its value.
 pub(crate) fn lexical_scratch(datatype: &str, lex: &str) -> usize {
     if datatype == vocab::RDF_XML_LITERAL {
-        return xml_content_scratch(lex);
+        return xml_value_scratch(lex);
     }
     if local(datatype) == Some("base64Binary") {
         // the characters without their spaces, which a collect grows by doubling
@@ -128,6 +129,248 @@ fn xml_content_scratch(s: &str) -> usize {
         .saturating_add(vec_scratch::<(&str, Option<XmlNamespace<'_>>)>(attributes))
         .saturating_add(s.len().saturating_mul(2));
     open.saturating_add(tag).saturating_add(namespaces)
+}
+
+/// Whether `s`, which [`xml_content`] accepts, is already its own exclusive canonical
+/// form (Exclusive XML Canonicalization 1.0, with comments and an empty
+/// InclusiveNamespaces PrefixList), which RDF Concepts 2004 §5.1 makes the lexical form of
+/// an XML value. It reads `s` without building the form, so [`xml_literal_value`] takes
+/// such a literal as its own value without allocating.
+///
+/// Canonical XML 1.0 §§1.1, 2.2 and 2.3 and exclusive canonicalization §3 give the
+/// form. Line breaks are normalized, so no carriage return appears literally. Text
+/// escapes `&`, `<`, `>` and carriage return as `&amp;`, `&lt;`, `&gt;` and `&#xD;` and
+/// writes every other character itself, so CDATA sections and other references are
+/// not canonical. A start tag writes one space before each namespace declaration and
+/// attribute, `="`, the escaped value and `"`, with no other whitespace, and an empty
+/// element is a start and end tag pair. An attribute value escapes `&`, `<`, `"`, tab,
+/// line feed and carriage return as `&amp;`, `&lt;`, `&quot;`, `&#x9;`, `&#xA;` and
+/// `&#xD;`. Namespace declarations come first, the default first and then by prefix,
+/// followed by the attributes by namespace URI and then local name. A declaration
+/// appears only on an element that visibly uses its prefix (by its own name, or by an
+/// attribute's name for a prefix) and only when the nearest ancestor that uses the
+/// prefix does not have it with the same value, and `xmlns:xml` never appears. A
+/// processing instruction is its target, then a space and its data only when the data
+/// is not empty, without leading whitespace.
+fn xml_canonical(s: &str) -> bool {
+    if s.contains('\r') {
+        return false;
+    }
+    let mut open: Vec<(&str, usize)> = Vec::new();
+    let mut scope = CanonicalScope::default();
+    let mut rest = s;
+    while let Some(i) = rest.find(['<', '&', '>']) {
+        rest = &rest[i..];
+        if rest.starts_with('>') {
+            return false;
+        }
+        if let Some(r) = rest.strip_prefix('&') {
+            let Some(end) = r.find(';') else {
+                return false;
+            };
+            if !matches!(&r[..end], "amp" | "lt" | "gt" | "#xD") {
+                return false;
+            }
+            rest = &r[end + 1..];
+        } else if let Some(r) = rest.strip_prefix("<!--") {
+            let Some(end) = r.find("-->") else {
+                return false;
+            };
+            rest = &r[end + 3..];
+        } else if rest.starts_with("<![CDATA[") {
+            return false;
+        } else if let Some(r) = rest.strip_prefix("<?") {
+            let Some(end) = r.find("?>") else {
+                return false;
+            };
+            let body = &r[..end];
+            let target = body.find([' ', '\t', '\n']).unwrap_or(body.len());
+            let data = &body[target..];
+            if !data.is_empty() {
+                let Some(text) = data.strip_prefix(' ') else {
+                    return false;
+                };
+                if text.is_empty() || text.starts_with([' ', '\t', '\n']) {
+                    return false;
+                }
+            }
+            rest = &r[end + 2..];
+        } else if let Some(r) = rest.strip_prefix("</") {
+            let Some(end) = r.find('>') else {
+                return false;
+            };
+            let Some((opened, checkpoint)) = open.pop() else {
+                return false;
+            };
+            if &r[..end] != opened {
+                return false;
+            }
+            scope.restore(checkpoint);
+            rest = &r[end + 1..];
+        } else {
+            let Some((name, checkpoint, after)) = canonical_start_tag(&rest[1..], &mut scope)
+            else {
+                return false;
+            };
+            open.push((name, checkpoint));
+            rest = after;
+        }
+    }
+    open.is_empty()
+}
+
+/// The namespace bindings in effect in canonical content, by prefix with `""` for the
+/// default namespace, with their decoded values. In canonical content every
+/// declaration is on an element that uses it, so the bindings in scope are those the
+/// nearest using ancestors rendered.
+#[derive(Default)]
+struct CanonicalScope<'a> {
+    bindings: BTreeMap<&'a str, Cow<'a, str>>,
+    undo: Vec<(&'a str, Option<Cow<'a, str>>)>,
+}
+
+impl<'a> CanonicalScope<'a> {
+    fn uri(&self, prefix: &str) -> Option<&str> {
+        if prefix == "xml" {
+            return Some(XML_NAMESPACE);
+        }
+        self.bindings.get(prefix).map(|v| v.as_ref())
+    }
+
+    fn restore(&mut self, checkpoint: usize) {
+        while self.undo.len() > checkpoint {
+            let (prefix, previous) = self.undo.pop().expect("canonical undo entry");
+            match previous {
+                Some(v) => {
+                    self.bindings.insert(prefix, v);
+                }
+                None => {
+                    self.bindings.remove(prefix);
+                }
+            }
+        }
+    }
+}
+
+/// An attribute value written as canonical XML writes it: `"`-delimited by the
+/// caller, with `&`, `<`, `"`, tab, line feed and carriage return as references.
+fn canonical_attribute_value(v: &str) -> bool {
+    if v.contains(['\t', '\n', '<', '"']) {
+        return false;
+    }
+    let mut rest = v;
+    while let Some(i) = rest.find('&') {
+        let r = &rest[i + 1..];
+        let Some(end) = r.find(';') else {
+            return false;
+        };
+        if !matches!(&r[..end], "amp" | "lt" | "quot" | "#x9" | "#xA" | "#xD") {
+            return false;
+        }
+        rest = &r[end + 1..];
+    }
+    true
+}
+
+/// A canonical start tag after its `<`, entered into `scope`: its name, the scope's
+/// checkpoint before it and the text after its `>`.
+fn canonical_start_tag<'a>(
+    r: &'a str,
+    scope: &mut CanonicalScope<'a>,
+) -> Option<(&'a str, usize, &'a str)> {
+    let end_name = r.find(|c: char| !is_name_char(c)).unwrap_or(r.len());
+    let name = &r[..end_name];
+    let mut rest = &r[end_name..];
+    let mut attributes: Vec<(&str, &str)> = Vec::new();
+    let after = loop {
+        if let Some(after) = rest.strip_prefix('>') {
+            break after;
+        }
+        // one space, never other whitespace, an empty-element tag or `=` padding
+        rest = rest.strip_prefix(' ')?;
+        let end = rest.find(|c: char| !is_name_char(c)).unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        let attribute = &rest[..end];
+        let body = rest[end..].strip_prefix("=\"")?;
+        let close = body.find('"')?;
+        let value = &body[..close];
+        if !canonical_attribute_value(value) {
+            return None;
+        }
+        attributes.push((attribute, value));
+        rest = &body[close + 1..];
+    };
+    let (element_prefix, _) = xml_qname(name)?;
+    fn declaration(a: &str) -> Option<&str> {
+        if a == "xmlns" {
+            Some("")
+        } else {
+            a.strip_prefix("xmlns:")
+        }
+    }
+    let split = attributes
+        .iter()
+        .position(|(a, _)| declaration(a).is_none())
+        .unwrap_or(attributes.len());
+    let (declarations, plain) = attributes.split_at(split);
+    if plain.iter().any(|(a, _)| declaration(a).is_some()) {
+        return None;
+    }
+    let checkpoint = scope.undo.len();
+    // the prefixes the attributes use, found once per tag so that each declaration
+    // looks its prefix up instead of scanning the attributes again
+    let mut attribute_prefixes: Vec<&str> = Vec::new();
+    if !declarations.is_empty() {
+        attribute_prefixes.reserve_exact(plain.len());
+        attribute_prefixes.extend(
+            plain
+                .iter()
+                .filter_map(|(a, _)| a.split_once(':').map(|(p, _)| p)),
+        );
+        attribute_prefixes.sort_unstable();
+    }
+    let mut last: Option<&str> = None;
+    for &(a, value) in declarations {
+        let prefix = declaration(a)?;
+        if last.is_some_and(|l| l >= prefix) || prefix == "xml" {
+            return None;
+        }
+        last = Some(prefix);
+        let used = if prefix.is_empty() {
+            element_prefix.is_none()
+        } else {
+            element_prefix == Some(prefix) || attribute_prefixes.binary_search(&prefix).is_ok()
+        };
+        if !used {
+            return None;
+        }
+        let value = xml_namespace_value(value)?;
+        let in_effect = scope
+            .bindings
+            .get(prefix)
+            .map(|v| v.as_ref())
+            .or(prefix.is_empty().then_some(""));
+        if in_effect == Some(value.as_ref()) {
+            return None;
+        }
+        let previous = scope.bindings.insert(prefix, value);
+        scope.undo.push((prefix, previous));
+    }
+    let mut last: Option<(&str, &str)> = None;
+    for &(a, _) in plain {
+        let (prefix, local) = xml_qname(a)?;
+        let uri = match prefix {
+            Some(p) => scope.uri(p)?,
+            None => "",
+        };
+        if last.is_some_and(|l| l >= (uri, local)) {
+            return None;
+        }
+        last = Some((uri, local));
+    }
+    Some((name, checkpoint, after))
 }
 
 /// The constraining facets of `datatype` that OWL 2 supports (§4.1 to §4.8): `None`
@@ -737,10 +980,12 @@ fn base64(s: &str) -> bool {
     }
 }
 
-/// The namespace-well-formed XML content required of `rdf:XMLLiteral`. This checks
-/// necessary markup, character and namespace conditions, retaining the accepted
-/// fragment spellings. It does not establish the full canonical lexical/value
-/// contract of OWL 2's normative RDF Concepts 2004 reference.
+/// The namespace-well-formed, self-contained XML content of an `rdf:XMLLiteral`
+/// spelling. Every such spelling has an exclusive canonical form, which
+/// [`xml_literal_value`] computes and which Sparkles takes as the literal's value. RDF
+/// Concepts 2004 §5.1 admits only canonical spellings and maps them one-to-one onto XML
+/// values. Sparkles also accepts the other spellings, which RDF/XML readers write for
+/// `rdf:parseType="Literal"` content, and compares their canonical forms (item 663).
 fn xml_content(s: &str) -> bool {
     let mut open: Vec<(&str, usize)> = Vec::new();
     let mut namespaces = XmlNamespaces::default();
@@ -1080,6 +1325,288 @@ fn start_tag(r: &str) -> Option<XmlStartTag<'_>> {
         attributes.push((attr, value));
         rest = &body[close + 1..];
     }
+}
+
+/// How many times its spelling's bytes, plus [`XML_CANONICAL_SLACK`], an XML literal's
+/// canonical form may take. A declaration made once on an ancestor is written again on
+/// each descendant that uses it, so the form can be longer than the spelling, and a
+/// literal past the bound keeps no value the classifiers compare.
+pub const XML_CANONICAL_GROWTH: usize = 4;
+/// The bytes every canonical form may take beyond [`XML_CANONICAL_GROWTH`] times its
+/// spelling.
+pub const XML_CANONICAL_SLACK: usize = 1024;
+
+/// The most bytes the canonical form of `s` may take.
+pub fn xml_canonical_cap(s: &str) -> usize {
+    s.len()
+        .saturating_mul(XML_CANONICAL_GROWTH)
+        .saturating_add(XML_CANONICAL_SLACK)
+}
+
+/// The XML value of the `rdf:XMLLiteral` spelling `s`, as its exclusive canonical form
+/// (item 663): `s` itself when it is canonical, else the form that
+/// Exclusive XML Canonicalization 1.0 with comments and an empty InclusiveNamespaces
+/// PrefixList writes, or `None` when `s` is outside the lexical space or its form passes
+/// [`xml_canonical_cap`]. Two spellings are the same value exactly when their forms are
+/// equal.
+///
+/// ```
+/// use sparkles_owl::datatypes::xml_literal_value;
+/// let a = xml_literal_value("<a  y='2' x=\"1\"/>").unwrap();
+/// assert_eq!(a, "<a x=\"1\" y=\"2\"></a>");
+/// assert_eq!(xml_literal_value("<a x=\"1\" y=\"2\"></a>").unwrap(), a);
+/// ```
+pub fn xml_literal_value(s: &str) -> Option<Cow<'_, str>> {
+    if !xml_content(s) {
+        return None;
+    }
+    if xml_canonical(s) {
+        return Some(Cow::Borrowed(s));
+    }
+    xml_canonicalize(s, xml_canonical_cap(s)).map(Cow::Owned)
+}
+
+/// An upper bound on the heap bytes [`xml_literal_value`] holds at once beyond the
+/// namespace check, found without allocating: the form up to its cap, the decoded
+/// values of the declarations and attributes, the scope's entries and one tag's sorted
+/// attributes.
+pub(crate) fn xml_value_scratch(s: &str) -> usize {
+    use crate::classify::btree_map_bytes;
+    let tags = s.bytes().filter(|b| *b == b'<').count();
+    let attributes = s.bytes().filter(|b| *b == b'=').count();
+    let entries = attributes.saturating_add(1);
+    xml_content_scratch(s)
+        .saturating_add(xml_canonical_cap(s).saturating_mul(2))
+        .saturating_add(vec_scratch::<(&str, usize, usize)>(tags))
+        .saturating_add(btree_map_bytes::<&str, Cow<'_, str>>(entries).saturating_mul(2))
+        .saturating_add(vec_scratch::<(&str, Option<Cow<'_, str>>)>(attributes).saturating_mul(2))
+        .saturating_add(vec_scratch::<(&str, &str, Cow<'_, str>)>(attributes))
+        // the recognizer's attribute prefixes of one tag and the canonicalizer's used
+        // prefixes of one tag
+        .saturating_add(vec_scratch::<&str>(entries).saturating_mul(2))
+        .saturating_add(s.len().saturating_mul(4))
+}
+
+/// The bindings of a canonicalization: by prefix, with `""` for the default namespace,
+/// with their decoded values and an undo log, for those in scope and for those the
+/// nearest using ancestors rendered.
+#[derive(Default)]
+struct Bindings<'a> {
+    map: BTreeMap<&'a str, Cow<'a, str>>,
+    undo: Vec<(&'a str, Option<Cow<'a, str>>)>,
+}
+
+impl<'a> Bindings<'a> {
+    fn set(&mut self, prefix: &'a str, value: Cow<'a, str>) {
+        let previous = self.map.insert(prefix, value);
+        self.undo.push((prefix, previous));
+    }
+    fn get(&self, prefix: &str) -> Option<&str> {
+        self.map.get(prefix).map(|v| v.as_ref())
+    }
+    fn restore(&mut self, checkpoint: usize) {
+        while self.undo.len() > checkpoint {
+            let (prefix, previous) = self.undo.pop().expect("binding undo entry");
+            match previous {
+                Some(v) => {
+                    self.map.insert(prefix, v);
+                }
+                None => {
+                    self.map.remove(prefix);
+                }
+            }
+        }
+    }
+}
+
+/// Writes `c` as canonical text does.
+fn push_text_char(out: &mut String, c: char) {
+    match c {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '\r' => out.push_str("&#xD;"),
+        c => out.push(c),
+    }
+}
+
+/// Writes `v`, a decoded attribute value, as a canonical attribute value does.
+fn push_attribute_value(out: &mut String, v: &str) {
+    for c in v.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Writes `raw` with its line breaks normalized to line feeds, for the content of
+/// comments and processing instructions, which canonical XML writes as they are.
+fn push_normalized(out: &mut String, raw: &str) {
+    let mut rest = raw;
+    while let Some(i) = rest.find('\r') {
+        out.push_str(&rest[..i]);
+        out.push('\n');
+        rest = &rest[i + 1..];
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    out.push_str(rest);
+}
+
+/// Writes character data `raw`, with references decoded and line breaks normalized,
+/// escaped as canonical text. `references` is false inside a CDATA section.
+fn push_character_data(out: &mut String, raw: &str, references: bool) -> Option<()> {
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '\r' => {
+                rest = rest.strip_prefix('\n').unwrap_or(rest);
+                out.push('\n');
+            }
+            '&' if references => {
+                let end = rest.find(';')?;
+                push_text_char(out, reference_character(&rest[..end])?);
+                rest = &rest[end + 1..];
+            }
+            c => push_text_char(out, c),
+        }
+    }
+    Some(())
+}
+
+/// The exclusive canonical form of `s`, which [`xml_content`] accepts, or `None` when
+/// the form passes `cap` bytes.
+fn xml_canonicalize(s: &str, cap: usize) -> Option<String> {
+    let mut out = String::with_capacity(s.len().min(cap));
+    let mut scope = Bindings::default();
+    let mut rendered = Bindings::default();
+    let mut open: Vec<(&str, usize, usize)> = Vec::new();
+    let mut rest = s;
+    loop {
+        if out.len() > cap {
+            return None;
+        }
+        let i = rest.find('<').unwrap_or(rest.len());
+        push_character_data(&mut out, &rest[..i], true)?;
+        rest = &rest[i..];
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(r) = rest.strip_prefix("<!--") {
+            let end = r.find("-->")?;
+            out.push_str("<!--");
+            push_normalized(&mut out, &r[..end]);
+            out.push_str("-->");
+            rest = &r[end + 3..];
+        } else if let Some(r) = rest.strip_prefix("<![CDATA[") {
+            let end = r.find("]]>")?;
+            push_character_data(&mut out, &r[..end], false)?;
+            rest = &r[end + 3..];
+        } else if let Some(r) = rest.strip_prefix("<?") {
+            let end = r.find("?>")?;
+            let body = &r[..end];
+            let t = body.find([' ', '\t', '\r', '\n']).unwrap_or(body.len());
+            let data = body[t..].trim_start_matches([' ', '\t', '\r', '\n']);
+            out.push_str("<?");
+            out.push_str(&body[..t]);
+            if !data.is_empty() {
+                out.push(' ');
+                push_normalized(&mut out, data);
+            }
+            out.push_str("?>");
+            rest = &r[end + 2..];
+        } else if let Some(r) = rest.strip_prefix("</") {
+            let end = r.find('>')?;
+            let (name, in_scope, was_rendered) = open.pop()?;
+            out.push_str("</");
+            out.push_str(name);
+            out.push('>');
+            scope.restore(in_scope);
+            rendered.restore(was_rendered);
+            rest = &r[end + 1..];
+        } else {
+            let tag = start_tag(&rest[1..])?;
+            let checkpoints = (scope.undo.len(), rendered.undo.len());
+            let mut plain: Vec<(&str, &str, Cow<'_, str>)> = Vec::new();
+            for &(attribute, value) in &tag.attributes {
+                let value = xml_namespace_value(value)?;
+                match xml_qname(attribute)? {
+                    (None, "xmlns") => scope.set("", value),
+                    (Some("xmlns"), "xml") => {}
+                    (Some("xmlns"), prefix) => scope.set(prefix, value),
+                    _ => plain.push((attribute, "", value)),
+                }
+            }
+            let (element_prefix, _) = xml_qname(tag.name)?;
+            // the implicit `xml` prefix is never declared, on an element as on an attribute
+            let mut used: Vec<&str> = Vec::with_capacity(plain.len() + 1);
+            if element_prefix != Some("xml") {
+                used.push(element_prefix.unwrap_or(""));
+            }
+            for (attribute, uri, _) in &mut plain {
+                if let (Some(p), _) = xml_qname(attribute)? {
+                    *uri = if p == "xml" {
+                        XML_NAMESPACE
+                    } else {
+                        scope.get(p)?
+                    };
+                    if p != "xml" {
+                        used.push(p);
+                    }
+                }
+            }
+            used.sort_unstable();
+            used.dedup();
+            out.push('<');
+            out.push_str(tag.name);
+            for p in used {
+                let value: Cow<'_, str> = match scope.map.get(p) {
+                    Some(v) => v.clone(),
+                    None if p.is_empty() => Cow::Borrowed(""),
+                    None => return None,
+                };
+                let in_effect = rendered.get(p).unwrap_or("");
+                if in_effect == value.as_ref() && (rendered.get(p).is_some() || p.is_empty()) {
+                    continue;
+                }
+                out.push_str(if p.is_empty() { " xmlns" } else { " xmlns:" });
+                out.push_str(p);
+                out.push_str("=\"");
+                push_attribute_value(&mut out, &value);
+                out.push('"');
+                rendered.set(p, value);
+            }
+            fn local(a: &str) -> &str {
+                a.split_once(':').map_or(a, |(_, l)| l)
+            }
+            plain.sort_by(|a, b| (a.1, local(a.0)).cmp(&(b.1, local(b.0))));
+            for (attribute, _, value) in &plain {
+                out.push(' ');
+                out.push_str(attribute);
+                out.push_str("=\"");
+                push_attribute_value(&mut out, value);
+                out.push('"');
+            }
+            out.push('>');
+            if tag.empty {
+                out.push_str("</");
+                out.push_str(tag.name);
+                out.push('>');
+                scope.restore(checkpoints.0);
+                rendered.restore(checkpoints.1);
+            } else {
+                open.push((tag.name, checkpoints.0, checkpoints.1));
+            }
+            rest = tag.after;
+        }
+    }
+    (out.len() <= cap).then_some(out)
 }
 
 // ------------------------------------------------------------ the literals ------
@@ -1500,16 +2027,19 @@ mod tests {
     #[test]
     fn xml_literals_need_known_entities_and_xml_characters() {
         let xml = |s: &str| lexical(vocab::RDF_XML_LITERAL, s);
-        assert_eq!(xml("<a>&amp;&lt;&#65;&#x42;</a>"), Some(true));
+        assert_eq!(namespaces("<a>&amp;&lt;&#65;&#x42;</a>"), Some(true));
         assert_eq!(xml("<a>&unknown;</a>"), Some(false));
         assert_eq!(xml("<a b=\"&nbsp;\"/>"), Some(false));
         assert_eq!(xml("<?pi ok?>"), Some(true));
         assert_eq!(xml("<?pi \u{1}?>"), Some(false));
     }
 
-    // These tests strengthen the implemented XMLLiteral namespace check. Positive
-    // cases preserve accepted fragment spellings; they do not establish the full
-    // OWL 2 / RDF 2004 canonical lexical or value-space contract tracked by 663.
+    // These tests cover the XMLLiteral namespace check, a necessary condition of the
+    // lexical space. Positive cases call the namespace pass alone, since their
+    // spellings are well-formed but not all canonical (the canonical tests are below).
+    fn namespaces(s: &str) -> Option<bool> {
+        Some(xml_content(s))
+    }
     #[test]
     fn xml_literal_namespaces_reject_undeclared_element_prefixes() {
         assert_eq!(lexical(vocab::RDF_XML_LITERAL, "<p:a/>"), Some(false));
@@ -1630,14 +2160,14 @@ mod tests {
             "<p:a xmlns:p='relative/path'/>",
             "<π:δ xmlns:π='urn:greek' π:κ='v'/>",
         ] {
-            assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(true), "{xml:?}");
+            assert_eq!(namespaces(xml), Some(true), "{xml:?}");
         }
     }
 
     #[test]
     fn xml_literal_namespaces_do_not_apply_the_default_to_attributes() {
         let xml = "<a xmlns='urn:u' xmlns:p='urn:u' x='1' p:x='2'/>";
-        assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(true));
+        assert_eq!(namespaces(xml), Some(true));
     }
 
     #[test]
@@ -1646,7 +2176,7 @@ mod tests {
                    <b xmlns:p='urn:inner' xmlns:q='urn:outer' p:x='1' q:x='2'/>\
                    <c xmlns:q='urn:inner' p:x='1' q:x='2'/>\
                    </a>";
-        assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(true));
+        assert_eq!(namespaces(xml), Some(true));
     }
 
     #[test]
@@ -1655,14 +2185,14 @@ mod tests {
             "<a xmlns:p='urn:Case' xmlns:q='urn:case' p:x='1' q:x='2'/>",
             "<a xmlns:p='urn:u:%61' xmlns:q='urn:u:a' p:x='1' q:x='2'/>",
         ] {
-            assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(true), "{xml:?}");
+            assert_eq!(namespaces(xml), Some(true), "{xml:?}");
         }
     }
 
     #[test]
     fn xml_literal_namespaces_ignore_namespace_looking_markup_in_data() {
         let xml = "<a><!-- <p:missing/> --><![CDATA[<p:missing/>]]><?pi p:missing?></a>";
-        assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(true));
+        assert_eq!(namespaces(xml), Some(true));
     }
 
     #[test]
@@ -1672,7 +2202,7 @@ mod tests {
             "<p:n>".repeat(2048),
             "</p:n>".repeat(2048)
         );
-        assert_eq!(lexical(vocab::RDF_XML_LITERAL, &xml), Some(true));
+        assert_eq!(namespaces(&xml), Some(true));
     }
 
     #[test]
@@ -1685,7 +2215,7 @@ mod tests {
             xml.push_str(&format!(" p{i}:x='v'"));
         }
         xml.push_str("/>");
-        assert_eq!(lexical(vocab::RDF_XML_LITERAL, &xml), Some(true));
+        assert_eq!(namespaces(&xml), Some(true));
     }
 
     #[test]
@@ -1783,7 +2313,7 @@ mod tests {
             "urn:encoded:%20%09%0A%0D",
         ] {
             let xml = format!("<p:a xmlns:p='{namespace}' p:x='1'/>");
-            assert_eq!(lexical(vocab::RDF_XML_LITERAL, &xml), Some(true), "{xml:?}");
+            assert_eq!(namespaces(&xml), Some(true), "{xml:?}");
         }
         for xml in [
             "<a xmlns='urn:outer'><b xmlns=''/></a>",
@@ -1793,7 +2323,7 @@ mod tests {
             "<a xmlns:p='urn:u:%61' xmlns:q='urn:u:a' p:x='1' q:x='2'/>",
             "<a xmlns:p='urn:u:%6a' xmlns:q='urn:u:%6A' p:x='1' q:x='2'/>",
         ] {
-            assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(true), "{xml:?}");
+            assert_eq!(namespaces(xml), Some(true), "{xml:?}");
         }
         let aliased = "<a xmlns:p='urn:a&amp;b' xmlns:q='urn:a&#38;b' p:x='1' q:x='2'/>";
         assert_eq!(lexical(vocab::RDF_XML_LITERAL, aliased), Some(false));
@@ -1821,7 +2351,7 @@ mod tests {
             "<a x='&#x41;&#65;'/>",
             "<p:a xmlns:p='urn:&#x41;'/>",
         ] {
-            assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(true), "{xml:?}");
+            assert_eq!(namespaces(xml), Some(true), "{xml:?}");
         }
         assert_eq!(
             xml_namespace_value("&#x9;&#xA;&#xD;"),
@@ -1847,7 +2377,370 @@ mod tests {
             "<!--x-y-->",
             "<a><!-- <p:undeclared/> --></a>",
         ] {
-            assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(true), "{xml:?}");
+            assert_eq!(namespaces(xml), Some(true), "{xml:?}");
         }
+    }
+
+    // Exclusive XML Canonicalization 1.0 with comments and an empty prefix list, whose
+    // forms RDF Concepts 2004 §5.1 maps one-to-one onto XML values (item 663).
+    fn canonical(s: &str) -> bool {
+        xml_content(s) && xml_canonical(s)
+    }
+
+    fn form(s: &str) -> String {
+        xml_literal_value(s)
+            .expect("a well-formed literal")
+            .into_owned()
+    }
+
+    /// Every spelling of the tests: canonical or not, well-formed or not.
+    const SPELLINGS: &[&str] = &[
+        "",
+        "text",
+        "<a></a>",
+        "<a/>",
+        "<a />",
+        "<a ></a>",
+        "<a  b=\"1\"></a>",
+        "<a b = '1'></a>",
+        "<a\tb=\"1\"></a>",
+        "<a\nb=\"1\"></a>",
+        "<a b=\"1\" ></a>",
+        "<a></a >",
+        "a > b",
+        "&#65;",
+        "&#x41;",
+        "&quot;",
+        "&apos;",
+        "&#xd;",
+        "&#13;",
+        "&#xA;",
+        "<![CDATA[x<y>&]]>",
+        "<![CDATA[]]>",
+        "a\rb",
+        "a\r\nb",
+        "a &gt; b",
+        "<a b=\"&gt;\"></a>",
+        "<a b=\"&apos;\"></a>",
+        "<a b=\"&#65;\"></a>",
+        "<a b=\"x\ty\"></a>",
+        "<a b=\"x\ny\"></a>",
+        "<a b=\"x\r\ny\"></a>",
+        "<a b='\"'></a>",
+        "<a b=\"&#x9;&#xA;&#xD;\"></a>",
+        "<a b=\"1\" xmlns=\"urn:u\"></a>",
+        "<p:a xmlns:q=\"urn:v\" xmlns:p=\"urn:u\" q:x=\"1\"></p:a>",
+        "<a xmlns:p=\"urn:u\" xmlns=\"urn:d\" p:x=\"1\"></a>",
+        "<a c=\"1\" b=\"2\"></a>",
+        "<a xmlns:p=\"urn:u\" p:x=\"1\" b=\"2\"></a>",
+        "<a xmlns:p=\"urn:v\" xmlns:q=\"urn:u\" p:x=\"1\" q:x=\"2\"></a>",
+        "<a xmlns:p=\"urn:u\"></a>",
+        "<a xmlns:p=\"urn:u\"><p:b></p:b></a>",
+        "<p:a xmlns=\"urn:d\" xmlns:p=\"urn:u\"></p:a>",
+        "<p:a xmlns:p=\"urn:u\"><p:b xmlns:p=\"urn:u\"></p:b></p:a>",
+        "<a xmlns=\"urn:u\"><b xmlns=\"urn:u\"></b></a>",
+        "<a xmlns=\"\"></a>",
+        "<a xmlns=\"urn:u\"><b xmlns=\"\"></b></a>",
+        "<a xmlns='urn:u'><p:b xmlns:p='urn:p'><c/></p:b></a>",
+        "<a xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xml:lang=\"en\"></a>",
+        "<?pi ?>",
+        "<?pi  data?>",
+        "<?pi\tdata?>",
+        "<?pi\ndata?>",
+        "<?pi data?>",
+        "<!-- c\r\n d -->",
+        "<p:a xmlns:p='urn:u'><b><p:c/><p:d/></b></p:a>",
+        "<π:δ xmlns:π='urn:greek' π:κ='v'/>",
+        "<a>",
+        "<p:a/>",
+        "&nbsp;",
+    ];
+
+    #[test]
+    fn xml_canonical_form_agrees_with_the_recognizer_and_is_idempotent() {
+        for s in SPELLINGS {
+            if !xml_content(s) {
+                assert_eq!(xml_literal_value(s), None, "{s:?}");
+                continue;
+            }
+            let c = form(s);
+            assert!(canonical(&c), "{s:?} -> {c:?}");
+            assert_eq!(form(&c), c, "idempotent {s:?}");
+            assert_eq!(canonical(s), c == *s, "{s:?} -> {c:?}");
+        }
+    }
+
+    #[test]
+    fn xml_canonical_forms_of_spellings() {
+        for (s, c) in [
+            ("<a/>", "<a></a>"),
+            ("<a  y='2' x=\"1\"/>", "<a x=\"1\" y=\"2\"></a>"),
+            ("a\r\nb &#65; &quot; &#13;", "a\nb A \" &#xD;"),
+            ("<![CDATA[x<y>&]]>", "x&lt;y&gt;&amp;"),
+            (
+                "<a b=\"x\ty\r\nz\" c='&apos;&#9;'/>",
+                "<a b=\"x y z\" c=\"'&#x9;\"></a>",
+            ),
+            ("<?pi   data ?><?pi ?>", "<?pi data ?><?pi?>"),
+            // a declaration moves down to the elements that use it
+            (
+                "<a xmlns:p='urn:u'><p:b/><p:c/></a>",
+                "<a><p:b xmlns:p=\"urn:u\"></p:b><p:c xmlns:p=\"urn:u\"></p:c></a>",
+            ),
+            // and an empty default is written where an output ancestor had one
+            (
+                "<a xmlns='urn:u'><p:b xmlns:p='urn:p'><c xmlns=''/></p:b></a>",
+                "<a xmlns=\"urn:u\"><p:b xmlns:p=\"urn:p\"><c xmlns=\"\"></c></p:b></a>",
+            ),
+            (
+                "<a xmlns:q='urn:a' xmlns:p='urn:b' p:x='1' q:x='2' y='3'/>",
+                "<a xmlns:p=\"urn:b\" xmlns:q=\"urn:a\" y=\"3\" q:x=\"2\" p:x=\"1\"></a>",
+            ),
+            (
+                "<a xml:lang='en' xmlns:xml='http://www.w3.org/XML/1998/namespace'/>",
+                "<a xml:lang=\"en\"></a>",
+            ),
+        ] {
+            assert_eq!(form(s), c, "{s:?}");
+        }
+    }
+
+    // WebOnt-miscellaneous-202 to 204 of the W3C OWL 2 test cases: insignificant
+    // whitespace inside tags is not significant, leading text is, and declarations
+    // the content does not use go away (as the RDF/XML reader writes them).
+    #[test]
+    fn xml_values_of_the_webont_miscellaneous_cases() {
+        let xhtml = "http://www.w3.org/1999/xhtml";
+        let reader = format!(
+            "<br xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns=\"{xhtml}\"></br>\n\
+             <img src=\"vn.png\" alt=\"Venn diagram\" longdesc=\"vn.html\" title=\"Venn\" \
+             xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns=\"{xhtml}\"></img>"
+        );
+        let other = format!(
+            "<br xmlns=\"{xhtml}\"\n></br>\n<img xmlns=\"{xhtml}\"\nsrc=\"vn.png\" title=\n\"Venn\" alt\n\
+             =\"Venn diagram\" longdesc=\n\"vn.html\" />"
+        );
+        let expected = format!(
+            "<br xmlns=\"{xhtml}\"></br>\n<img xmlns=\"{xhtml}\" alt=\"Venn diagram\" \
+             longdesc=\"vn.html\" src=\"vn.png\" title=\"Venn\"></img>"
+        );
+        assert_eq!(form(&reader), expected);
+        assert_eq!(form(&other), expected);
+        assert_ne!(form(&format!("\n{reader}\n")), expected);
+        let span = format!(
+            "<span xml:lang=\"en\" xmlns:owl=\"http://www.w3.org/2002/07/owl#\" xmlns=\"{xhtml}\">\n  <b>Bad!</b></span>"
+        );
+        assert_eq!(
+            form(&span),
+            format!("<span xmlns=\"{xhtml}\" xml:lang=\"en\">\n  <b>Bad!</b></span>")
+        );
+        // every spelling the namespace check accepts is in the lexical space
+        assert_eq!(lexical(vocab::RDF_XML_LITERAL, &reader), Some(true));
+    }
+
+    #[test]
+    fn xml_canonical_forms_are_bounded() {
+        // a declaration on the root that every one of many children uses is written on
+        // each child, which a bound of a few times the spelling stops
+        let mut s = String::from("<a xmlns:p='urn:a-rather-long-namespace-name-to-repeat'>");
+        for _ in 0..2000 {
+            s.push_str("<p:b/>");
+        }
+        s.push_str("</a>");
+        assert!(xml_content(&s));
+        assert_eq!(xml_literal_value(&s), None);
+        assert_eq!(lexical(vocab::RDF_XML_LITERAL, &s), Some(true));
+        assert!(lexical_scratch(vocab::RDF_XML_LITERAL, &s) >= xml_canonical_cap(&s));
+    }
+
+    #[test]
+    fn xml_canonical_accepts_canonical_forms() {
+        for xml in [
+            "",
+            "text",
+            "<a></a>",
+            "<a b=\"1\" c=\"2\">x</a>",
+            "a &gt; b &amp; c &lt; d",
+            "line\nbreak\ttab &#xD;",
+            "<a b=\"&amp;&lt;&quot;&#x9;&#xA;&#xD;>'\"></a>",
+            "<!-- c --><?pi data?><?pi?>",
+            "<?pi data with  inner  spaces ?>",
+            "<p:a xmlns:p=\"urn:u\"></p:a>",
+            "<a xmlns=\"urn:u\"><b></b></a>",
+            "<a xmlns=\"urn:u\"><b xmlns=\"\"></b></a>",
+            "<a xmlns:p=\"urn:u\" p:x=\"1\"></a>",
+            "<a xmlns:p=\"urn:u\" xmlns:q=\"urn:v\" p:x=\"1\" q:x=\"2\"></a>",
+            "<a xmlns:p=\"urn:v\" xmlns:q=\"urn:u\" q:x=\"2\" p:x=\"1\"></a>",
+            "<a b=\"1\" xml:lang=\"en\"></a>",
+            "<p:a xmlns:p=\"urn:u\"><p:b></p:b></p:a>",
+            "<p:a xmlns:p=\"urn:u\"><p:b xmlns:p=\"urn:v\"></p:b></p:a>",
+            "<a></a><b></b>",
+            "<π:δ xmlns:π=\"urn:greek\" π:κ=\"v\"></π:δ>",
+        ] {
+            assert!(canonical(xml), "{xml:?}");
+        }
+    }
+
+    #[test]
+    fn xml_canonical_requires_start_end_pairs_and_tag_whitespace() {
+        for xml in [
+            "<a/>",
+            "<a />",
+            "<a ></a>",
+            "<a  b=\"1\"></a>",
+            "<a b = \"1\"></a>",
+            "<a\tb=\"1\"></a>",
+            "<a\nb=\"1\"></a>",
+            "<a b=\"1\" ></a>",
+            "<a></a >",
+            "<a b='1'></a>",
+        ] {
+            assert!(xml_content(xml), "well-formed {xml:?}");
+            assert!(!canonical(xml), "{xml:?}");
+        }
+    }
+
+    #[test]
+    fn xml_canonical_text_escapes() {
+        for xml in [
+            "a > b",
+            "&#65;",
+            "&#x41;",
+            "&quot;",
+            "&apos;",
+            "&#xd;",
+            "&#13;",
+            "&#xA;",
+            "<![CDATA[x]]>",
+            "<![CDATA[]]>",
+            "a\rb",
+            "a\r\nb",
+        ] {
+            assert!(xml_content(xml), "well-formed {xml:?}");
+            assert!(!canonical(xml), "{xml:?}");
+        }
+    }
+
+    #[test]
+    fn xml_canonical_attribute_escapes() {
+        for xml in [
+            "<a b=\"&gt;\"></a>",
+            "<a b=\"&apos;\"></a>",
+            "<a b=\"&#65;\"></a>",
+            "<a b=\"&#xa;\"></a>",
+            "<a b=\"x\ty\"></a>",
+            "<a b=\"x\ny\"></a>",
+            "<a b='\"'></a>",
+        ] {
+            assert!(xml_content(xml), "well-formed {xml:?}");
+            assert!(!canonical(xml), "{xml:?}");
+        }
+    }
+
+    #[test]
+    fn xml_canonical_orders_declarations_and_attributes() {
+        for xml in [
+            // attributes before a namespace declaration
+            "<a b=\"1\" xmlns=\"urn:u\"></a>",
+            // prefixes out of order, and the default after a prefix
+            "<p:a xmlns:q=\"urn:v\" xmlns:p=\"urn:u\" q:x=\"1\"></p:a>",
+            "<a xmlns:p=\"urn:u\" xmlns=\"urn:d\" p:x=\"1\"></a>",
+            // local names out of order without a namespace
+            "<a c=\"1\" b=\"2\"></a>",
+            // a namespaced attribute before an unqualified one
+            "<a xmlns:p=\"urn:u\" p:x=\"1\" b=\"2\"></a>",
+            // attributes ordered by prefix rather than by namespace URI
+            "<a xmlns:p=\"urn:v\" xmlns:q=\"urn:u\" p:x=\"1\" q:x=\"2\"></a>",
+        ] {
+            assert!(xml_content(xml), "well-formed {xml:?}");
+            assert!(!canonical(xml), "{xml:?}");
+        }
+    }
+
+    #[test]
+    fn xml_canonical_renders_only_visibly_used_namespaces() {
+        for xml in [
+            // a declaration that the element does not use
+            "<a xmlns:p=\"urn:u\"></a>",
+            "<a xmlns:p=\"urn:u\"><p:b></p:b></a>",
+            // the default declared on a prefixed element
+            "<p:a xmlns=\"urn:d\" xmlns:p=\"urn:u\"></p:a>",
+            // a redundant declaration that the nearest using ancestor already rendered
+            "<p:a xmlns:p=\"urn:u\"><p:b xmlns:p=\"urn:u\"></p:b></p:a>",
+            "<a xmlns=\"urn:u\"><b xmlns=\"urn:u\"></b></a>",
+            // an empty default with no default in effect
+            "<a xmlns=\"\"></a>",
+            // the xml namespace is never declared
+            "<a xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xml:lang=\"en\"></a>",
+        ] {
+            assert!(xml_content(xml), "well-formed {xml:?}");
+            assert!(!canonical(xml), "{xml:?}");
+        }
+    }
+
+    #[test]
+    fn xml_canonical_forms_keep_the_implicit_xml_prefix_on_elements() {
+        // `xml` is bound without a declaration, on an element name as on an attribute
+        for (s, c) in [
+            ("<xml:example/>", "<xml:example></xml:example>"),
+            ("<xml:example></xml:example>", "<xml:example></xml:example>"),
+            (
+                "<xml:example xml:lang='en'><xml:b/></xml:example>",
+                "<xml:example xml:lang=\"en\"><xml:b></xml:b></xml:example>",
+            ),
+            (
+                "<a xmlns='urn:d'><xml:b/></a>",
+                "<a xmlns=\"urn:d\"><xml:b></xml:b></a>",
+            ),
+        ] {
+            assert!(xml_content(s), "well-formed {s:?}");
+            assert_eq!(form(s), c, "{s:?}");
+            assert!(canonical(c), "{c:?}");
+        }
+        assert_eq!(
+            xml_literal_value("<xml:example/>"),
+            xml_literal_value("<xml:example></xml:example>")
+        );
+    }
+
+    #[test]
+    fn xml_canonical_declarations_find_the_prefixes_of_many_attributes() {
+        // every declaration is used by one attribute among many, so each lookup is one of
+        // the prefixes collected once for the tag
+        let n = 2000;
+        let declarations: Vec<String> = (0..n)
+            .map(|i| format!(" xmlns:p{i:05}=\"urn:p{i:05}\""))
+            .collect();
+        let attributes: Vec<String> = (0..n).map(|i| format!(" p{i:05}:a=\"1\"")).collect();
+        let used = format!("<a{}{}></a>", declarations.concat(), attributes.concat());
+        assert!(canonical(&used));
+        // the last declaration has no attribute of its prefix
+        let unused = format!(
+            "<a{} xmlns:z=\"urn:z\"{}></a>",
+            declarations.concat(),
+            attributes.concat()
+        );
+        assert!(xml_content(&unused));
+        assert!(!canonical(&unused));
+    }
+
+    #[test]
+    fn xml_canonical_processing_instructions() {
+        for xml in ["<?pi ?>", "<?pi  data?>", "<?pi\tdata?>", "<?pi\ndata?>"] {
+            assert!(xml_content(xml), "well-formed {xml:?}");
+            assert!(!canonical(xml), "{xml:?}");
+        }
+    }
+
+    #[test]
+    fn xml_canonical_keeps_well_formedness_necessary() {
+        for xml in ["<a>", "<p:a></p:a>", "<a></b>", "&nbsp;", "]]&gt;"] {
+            if !xml_content(xml) {
+                assert!(!canonical(xml), "{xml:?}");
+            }
+        }
+        // the scratch bound covers the canonical pass's declarations and attributes
+        let xml = "<a xmlns:p=\"urn:u\" p:x=\"1\" b=\"2\"></a>";
+        assert!(lexical_scratch(vocab::RDF_XML_LITERAL, xml) > 0);
     }
 }

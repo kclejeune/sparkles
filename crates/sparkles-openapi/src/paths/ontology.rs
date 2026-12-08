@@ -33,6 +33,15 @@ pub(super) fn ontology(p: &mut Paths) {
         "mode": string_enum(&["lenient", "strict"]),
     };
     let remote_axiom = obj_schema! { "axiom": any(), "ofn": string() };
+    // the summary and the check also take `fetch`, which fetches the missing imports
+    // first (roadmap item 559)
+    let fetching_imports = || {
+        one_of([
+            boolean(),
+            string_enum(&["true", "false", "dataset", "none", "fetch"]),
+        ])
+    };
+    let fetching_imports_doc = "Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it.";
 
     let name_props = props! {
         "iri": string(),
@@ -203,7 +212,8 @@ pub(super) fn ontology(p: &mut Paths) {
 
     routes! { p, tag = "Ontology", see = "ontology", wrap = read => {
         GET "/$/ontology/{ds}" => "getOntology", "Ontology summary"
-            .doc("The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it.")
+            .doc("The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it. With `imports=fetch`, the read first fetches each import that resolves to no graph through the outbound policy, each into its own graph and commit, answers `fetchedImports` and `fetchWarnings` and no entity tag, and needs admin access, a writable dataset and the head.")
+            .requery("imports", fetching_imports(), fetching_imports_doc)
             .param("at")
             .q_bool("inferences", "Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale.")
             .param("ifNoneMatch")
@@ -211,7 +221,7 @@ pub(super) fn ontology(p: &mut Paths) {
             .q_bool("metrics", "Also stream assertions and return scoped axiom counts, distinct signature entities, a conservative containing DL and bounded EL, QL, RL and DL reports in metrics. Refuses scopes over 1000000 mapped axioms and assertion triples or signature entities. Ordinary summaries omit this work.")
             .ok_obj("The summary.")
             .resp("304", "The summary is still at the tagged commit.", None)
-            .errors(&[400, 404, 408]);
+            .errors(&[400, 403, 404, 408, 422, 503, 504, 507]);
 
         GET "/$/ontology/{ds}/axioms" => "getOntologyAxioms", "Ontology axioms"
             .doc("The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. In an asserted listing, `about` an IRI that the ontology neither declares nor uses is `404`. A `classification=kept` listing instead answers `200` with `entity.present: false` and no axioms for a class the kept result does not hold. A kept listing is admitted to the server's query memory pool and counts the rows it builds against the request's memory limit and the pool. A page past the request's limit or the whole pool is `507`, and one that the busy pool cannot take is `503`.")
@@ -258,26 +268,27 @@ pub(super) fn ontology(p: &mut Paths) {
     p.add(
         op(POST, "/$/ontology/{ds}/check", "checkOntology", "Ontology", "Check OWL 2 profiles")
             .param("branch")
-            .doc("One report per profile in `profiles` (`el`, `ql`, `rl`, `dl` or `all`; `dl` by default), over the terminology and, unless `assertions` is false, the assertions the store holds. Each report lists the violations with the rule of the OWL 2 Profiles or the structural specification that each breaks. The EL, QL and RL reports also list the OWL 2 DL violations.")
+            .doc("One report per profile in `profiles` (`el`, `ql`, `rl`, `dl` or `all`; `dl` by default), over the terminology and, unless `assertions` is false, the assertions the store holds. Each report lists the violations with the rule of the OWL 2 Profiles or the structural specification that each breaks. The EL, QL and RL reports also list the OWL 2 DL violations. With `imports` set to `fetch`, the check first fetches the missing imports as the summary does.")
             .see("ontology")
             .param("timeout")
             .json_inline_body(false, "The ontology and the profiles.", closed_schema! {
                 ..sel_props.clone(),
+                "imports": fetching_imports() => fetching_imports_doc,
                 "inferences": boolean() => "Also read the materialized inferences while the dataset has them.",
                 "profiles": array(string_enum(&["el", "ql", "rl", "dl", "all"])),
                 "assertions": boolean() => "Check the assertions the store holds (the default).",
                 "maxViolations": int_range(1, 10000) => "The most violations each report lists (1,000 by default).",
             })
             .ok_obj("The reports.")
-            .errors(&[400, 404, 408]),
+            .errors(&[400, 403, 404, 408, 422, 503, 504, 507]),
     );
 
     routes! { p, tag = "Ontology", see = "ontology", wrap = read => {
         GET "/$/ontology/{ds}/classification" => "keptClassification", "Read an existing immutable classification"
-            .doc("Reads kept state only. A miss never maps or classifies an ontology, reserves classifier workers or writes. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available; property/individual entailments and justifications are not. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.")
+            .doc("Reads kept state only. A miss never maps or classifies an ontology, reserves classifier workers or writes. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available, with the named object and data property hierarchies and, for a result with assertions, the direct named types of individuals; justifications are not. A property or individual part answers no class `entity`, and one whose entailments the result does not hold, as after a reload from disk, is refused with 422 `entailments-unavailable` instead of an empty page. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.")
             .param("at")
-            .q_enum("part", &["status", "roots", "parents", "children", "equivalents", "sources", "excluded"], "The bounded portion to read, status by default.")
-            .q_str("about", "An absolute named-class IRI, required for parents/equivalents and optional for status.")
+            .q_enum("part", &["status", "roots", "parents", "children", "equivalents", "sources", "excluded", "objectRoots", "objectParents", "objectChildren", "objectEquivalents", "dataRoots", "dataParents", "dataChildren", "dataEquivalents", "types", "members"], "The bounded portion to read, status by default. The `object` and `data` parts page the property hierarchies, `types` the direct named types of an individual and `members` the individuals of a class, both with `assertions=true`.")
+            .q_str("about", "An absolute named-class IRI, required for parents/equivalents and optional for status, a property IRI for the property parts other than the roots, an individual IRI for `types` and a class IRI for `members`.")
             .query("resultId", uuid(), "The immutable result to read, required for continuation.")
             .query("offset", int0(), "The first row, zero by default. Nonzero offsets require an exact commit and resultId.")
             .query("limit", int_range(1, 1000), "At most this many rows, 100 by default.")
@@ -286,7 +297,7 @@ pub(super) fn ontology(p: &mut Paths) {
             .q_bool("elOnly", "Read the kept EL-only classification instead of the default classification (false by default).")
             .query("timeout", num().min(0), "The read deadline in milliseconds.")
             .ok("Availability and an optional bounded page from one immutable result.", "KeptClassification")
-            .errors(&[400, 403, 404, 408, 410]);
+            .errors(&[400, 403, 404, 408, 410, 422]);
     }}
 
     routes! { p, tag = "Ontology", see = "ontology" => {
@@ -644,7 +655,7 @@ pub(super) fn ontology(p: &mut Paths) {
             .errors(&[400, 403, 404, 412, 415]);
 
         POST "/$/ontology/{ds}/imports/fetch" => "fetchOntologyImport", "Fetch an import into a graph"
-            .doc("Fetches an import's document through the server's outbound policy and makes the graph hold it in one commit on the branch, then records the map entry with source `fetch`, the location, the branch and commit, the ETag, the SHA-256 digest and the time. The location defaults to the entry's and then to the IRI, and must be http or https. The graph defaults to the entry's and then to the IRI. A refresh is the same request, and a document without blank nodes that equals the graph makes no commit. A refused destination is `403`, and a document that does not parse is `422`.")
+            .doc("Fetches an import's document through the server's outbound policy and makes the graph hold it in one commit on the branch, then records the map entry with source `fetch`, the location, the branch and commit, the ETag, the SHA-256 digest and the time. The location defaults to the entry's and then to the IRI, and must be http or https. The graph defaults to the entry's and then to the IRI. A refresh is the same request, and a document without blank nodes that equals the graph makes no commit. A refused destination is `403`, a document that does not parse is `422`, a spent outbound byte budget is `507`, a spent outbound time budget is `504` (`outbound-time-budget`) and a cancelled request is `503`.")
             .param("ifMatch")
             .json_inline_body(true, "The import.", closed_schema! {
                 *"iri": string(),
@@ -658,7 +669,7 @@ pub(super) fn ontology(p: &mut Paths) {
                 "revision": string(),
             })
             .pipe(write_params)
-            .errors(&[400, 403, 404, 408, 412, 422]);
+            .errors(&[400, 403, 404, 408, 412, 422, 503, 504, 507]);
 
         POST "/$/ontology/{ds}/patterns/preview" => "previewOntologyPatterns", "Preview axioms generated from a table"
             .pipe(read)

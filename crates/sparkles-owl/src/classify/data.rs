@@ -16,10 +16,13 @@
 //! A literal's value is canonical, so that two literals are the same value exactly when
 //! their values are equal: exact rationals for the numbers, strings, language-tagged
 //! strings with lower-case tags, binary data and date-times as an instant with its
-//! offset, since §4.7 makes two date-times with different offsets different values. A
-//! literal without such a value, an XML literal, an ill-typed one, one of a datatype
-//! outside the map, and a datatype outside the map, are opaque
-//! atoms that only equal themselves, and their axioms are reported as used in part.
+//! offset, since §4.7 makes two date-times with different offsets different values.
+//! An XML literal's value is its exclusive canonical form, since OWL 2 §4.8 takes the
+//! XML values of RDF Concepts 2004 §5.1, which correspond one-to-one to the canonical
+//! forms. A literal without such a value, an ill-typed one, one of a datatype outside
+//! the map, an XML literal whose form passes its size bound, and a datatype outside
+//! the map, are opaque atoms that only equal themselves, and their axioms are reported
+//! as used in part.
 
 use super::numeric::{self, Budget, Number, NumericLedger, Reservation};
 use super::{Error, Limits};
@@ -134,6 +137,9 @@ pub enum Value {
     /// the instant of a date-time, as `oxsdatatypes` encodes it, and its offset in
     /// minutes
     Time([u8; 16], Option<i16>),
+    /// an XML value, by its canonical lexical form (RDF Concepts 2004 §5.1 maps the
+    /// canonical forms one-to-one onto the values)
+    Xml(String),
 }
 
 impl Value {
@@ -156,13 +162,14 @@ impl Value {
             Value::Hex(_) => k == HexBinary,
             Value::Base64(_) => k == Base64Binary,
             Value::Time(_, offset) => k == DateTime || (k == DateTimeStamp && offset.is_some()),
+            Value::Xml(_) => k == XmlLiteral,
         }
     }
 }
 
 /// The canonical value of a literal, or `None` when it has none the classifier can
-/// compare: an ill-typed literal, an XML literal, one of a datatype outside the OWL 2 EL
-/// map.
+/// compare: an ill-typed literal, an XML literal whose canonical form passes its bound,
+/// or one of a datatype outside the OWL 2 EL map.
 fn value_at(l: &Literal, guard: &Arc<Budget>) -> Result<Option<Value>, Error> {
     guard.poll()?;
     let dt = l.datatype();
@@ -220,7 +227,9 @@ fn nonnumeric_value(l: &Literal) -> Option<Value> {
                 .map(|o| i16::from_be_bytes(o.to_be_bytes()));
             Some(Value::Time(instant, offset))
         }
-        Real | PlainLiteral | XmlLiteral => None,
+        // the value is the canonical form, so two spellings of one value are equal
+        XmlLiteral => Some(Value::Xml(datatypes::xml_literal_value(lex)?.into_owned())),
+        Real | PlainLiteral => None,
     }
 }
 
@@ -235,6 +244,15 @@ pub enum Known {
 }
 
 impl Known {
+    /// The canonical form of an XML value, the one string a value owns beyond its
+    /// literal's spelling.
+    pub(super) fn xml(&self) -> Option<&String> {
+        match self {
+            Known::Value(Value::Xml(s)) => Some(s),
+            _ => None,
+        }
+    }
+
     fn meet(&self, other: &Known) -> Known {
         use Known as K;
         match (self, other) {
@@ -288,12 +306,16 @@ pub struct DataVal {
 }
 
 impl DataVal {
+    /// The heap bytes of the value: the opaque atoms and the canonical form of an XML
+    /// value, which can be several times its literal's spelling (item 663).
     pub(super) fn owned_bytes(&self) -> usize {
-        self.opaque.capacity() * std::mem::size_of::<u32>()
+        (self.opaque.capacity() * std::mem::size_of::<u32>())
+            .saturating_add(self.known.xml().map_or(0, String::capacity))
     }
 
     pub(super) fn logical_owned_bytes(&self) -> usize {
-        self.opaque.len() * std::mem::size_of::<u32>()
+        (self.opaque.len() * std::mem::size_of::<u32>())
+            .saturating_add(self.known.xml().map_or(0, String::len))
     }
 
     pub const TOP: DataVal = DataVal {
@@ -356,6 +378,9 @@ pub struct Ranges {
     pub(super) budget: Option<Arc<Budget>>,
     pub(super) ledger: Option<Arc<NumericLedger>>,
     halt: Option<Error>,
+    /// the admission of the last XML literal's canonical form and its scratch, held until
+    /// the interner charges the value it keeps ([`take_pending`](Self::take_pending))
+    pending: Option<Reservation>,
 }
 
 /// The deepest nesting of data ranges and datatype definitions followed.
@@ -367,12 +392,18 @@ impl Ranges {
         self.budget = Some(budget);
     }
     pub(super) fn end(&mut self) {
+        self.pending = None;
         if let Some(b) = self.budget.take() {
             self.ledger = b.ledger();
         }
     }
     pub(super) fn check(&self) -> Result<(), Error> {
         self.halt.clone().map_or(Ok(()), Err)
+    }
+    /// The admission [`literal`](Self::literal) holds for an XML literal's canonical
+    /// form, which the caller drops once the value it keeps is charged.
+    pub(super) fn take_pending(&mut self) -> Option<Reservation> {
+        self.pending.take()
     }
     pub(super) fn check_halt(&self) -> Result<(), super::index::Halt> {
         self.check().map_err(|e| match e {
@@ -438,7 +469,9 @@ impl Ranges {
             .checked_mul(std::mem::size_of::<DataVal>())
             .and_then(|base| {
                 vals.iter().try_fold(base, |total, v| {
-                    total.checked_add(v.opaque.len().checked_mul(4)?)
+                    total
+                        .checked_add(v.opaque.len().checked_mul(4)?)?
+                        .checked_add(v.known.xml().map_or(0, String::len))
                 })
             });
         self.admit_checked(bytes)
@@ -485,6 +518,19 @@ impl Ranges {
                 &default
             }
         };
+        // An XML literal's canonical form is built from its spelling and can be several
+        // times as long, so the form and the scratch of building it are admitted first,
+        // and stay admitted until the interner has charged the value it keeps.
+        self.pending = None;
+        if l.language().is_none() && l.datatype() == vocab::RDF_XML_LITERAL {
+            match guard.reserve(datatypes::xml_value_scratch(l.value())) {
+                Ok(r) => self.pending = Some(r),
+                Err(e) => {
+                    self.halt = Some(e);
+                    return (DataVal::TOP, false);
+                }
+            }
+        }
         let parsed = value_at(l, guard);
         self.ledger = guard.ledger();
         let parsed = match parsed {
@@ -657,6 +703,53 @@ mod tests {
         assert!(o);
         assert!(!kind("integer").within(&dt));
         assert!(kind("integer").meet(&dt).within(&dt));
+    }
+
+    #[test]
+    fn xml_values_charge_their_canonical_form() {
+        // a short spelling whose canonical form is several times longer
+        let spelling = format!("<r>{}</r>", "<a/>".repeat(200));
+        let l = Literal::typed(spelling.as_str(), vocab::RDF_XML_LITERAL);
+        let (v, opaque) = Ranges::default().literal(&l);
+        assert!(!opaque);
+        let form = v.known.xml().expect("an XML value").clone();
+        assert!(form.len() > spelling.len());
+        assert!(v.owned_bytes() >= form.capacity());
+        assert_eq!(v.logical_owned_bytes(), form.len());
+        // the copy of a value list counts the form
+        let mut r = Ranges::default();
+        r.begin(Budget::new(
+            &Limits {
+                max_memory: Some(form.len() / 2),
+                ..Limits::default()
+            },
+            0,
+            None,
+        ));
+        assert!(!r.admit_copies(std::slice::from_ref(&v)));
+        assert!(matches!(r.check(), Err(Error::Memory { .. })));
+        // the form and the scratch of building it are admitted before it is built
+        let mut r = Ranges::default();
+        r.begin(Budget::new(
+            &Limits {
+                max_memory: Some(spelling.len()),
+                ..Limits::default()
+            },
+            0,
+            None,
+        ));
+        let (refused, _) = r.literal(&l);
+        assert_eq!(refused, DataVal::TOP);
+        assert!(matches!(r.check(), Err(Error::Memory { .. })));
+        // with room, the admission is held until the interner takes it
+        let mut r = Ranges::default();
+        let budget = Budget::new(&Limits::default(), 0, None);
+        r.begin(budget.clone());
+        let (kept, _) = r.literal(&l);
+        assert_eq!(kept, v);
+        assert!(budget.retained_storage().1 >= datatypes::xml_value_scratch(&spelling));
+        drop(r.take_pending());
+        assert_eq!(budget.retained_storage().1, 0);
     }
 
     #[test]

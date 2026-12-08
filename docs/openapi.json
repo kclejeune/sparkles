@@ -789,6 +789,16 @@
         },
         "description": "The caller lacks the permission, a cross-origin request was refused, or the CSRF token is missing."
       },
+      "GatewayTimeout": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "The request's outbound time budget ran out while it was contacting another server on the caller's behalf (`outbound-time-budget`)."
+      },
       "Gone": {
         "content": {
           "application/json": {
@@ -5766,7 +5776,10 @@
                 "namedClassDirectChildren",
                 "namedClassRoots",
                 "namedClassEquivalents",
-                "namedClassUnsatisfiability"
+                "namedClassUnsatisfiability",
+                "objectPropertyHierarchy",
+                "dataPropertyHierarchy",
+                "namedIndividualTypes"
               ],
               "type": "string"
             },
@@ -5781,6 +5794,62 @@
           },
           "elOnly": {
             "type": "boolean"
+          },
+          "entailments": {
+            "properties": {
+              "dataProperties": {
+                "enum": [
+                  "available",
+                  "unavailable",
+                  "tooLarge",
+                  "notRequested"
+                ],
+                "type": "string"
+              },
+              "dataPropertyCount": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "individualCount": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "individuals": {
+                "enum": [
+                  "available",
+                  "unavailable",
+                  "tooLarge",
+                  "notRequested"
+                ],
+                "type": "string"
+              },
+              "objectProperties": {
+                "enum": [
+                  "available",
+                  "unavailable",
+                  "tooLarge",
+                  "notRequested"
+                ],
+                "type": "string"
+              },
+              "objectPropertyCount": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "propertyBasis": {
+                "const": "roleClosure"
+              }
+            },
+            "required": [
+              "objectProperties",
+              "dataProperties",
+              "individuals",
+              "propertyBasis",
+              "objectPropertyCount",
+              "dataPropertyCount",
+              "individualCount"
+            ],
+            "type": "object"
           },
           "expansion": {
             "enum": [
@@ -5866,7 +5935,8 @@
           "expansion",
           "sourceCounts",
           "capabilities",
-          "justifications"
+          "justifications",
+          "entailments"
         ],
         "type": "object"
       },
@@ -17978,7 +18048,17 @@
                       "children",
                       "equivalents",
                       "sources",
-                      "excluded"
+                      "excluded",
+                      "objectRoots",
+                      "objectParents",
+                      "objectChildren",
+                      "objectEquivalents",
+                      "dataRoots",
+                      "dataParents",
+                      "dataChildren",
+                      "dataEquivalents",
+                      "types",
+                      "members"
                     ],
                     "type": "string"
                   },
@@ -50631,7 +50711,7 @@
     },
     "/$/ontology/{ds}": {
       "get": {
-        "description": "The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it.",
+        "description": "The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it. With `imports=fetch`, the read first fetches each import that resolves to no graph through the outbound policy, each into its own graph and commit, answers `fetchedImports` and `fetchWarnings` and no entity tag, and needs admin access, a writable dataset and the head.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
         },
@@ -50652,14 +50732,6 @@
             }
           },
           {
-            "description": "Follow `owl:imports` to graphs of the dataset (the default).",
-            "in": "query",
-            "name": "imports",
-            "schema": {
-              "type": "boolean"
-            }
-          },
-          {
             "description": "How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped.",
             "in": "query",
             "name": "mode",
@@ -50669,6 +50741,28 @@
                 "strict"
               ],
               "type": "string"
+            }
+          },
+          {
+            "description": "Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it.",
+            "in": "query",
+            "name": "imports",
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "enum": [
+                    "true",
+                    "false",
+                    "dataset",
+                    "none",
+                    "fetch"
+                  ],
+                  "type": "string"
+                }
+              ]
             }
           },
           {
@@ -50734,6 +50828,18 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -51592,7 +51698,7 @@
     },
     "/$/ontology/{ds}/check": {
       "post": {
-        "description": "One report per profile in `profiles` (`el`, `ql`, `rl`, `dl` or `all`; `dl` by default), over the terminology and, unless `assertions` is false, the assertions the store holds. Each report lists the violations with the rule of the OWL 2 Profiles or the structural specification that each breaks. The EL, QL and RL reports also list the OWL 2 DL violations.",
+        "description": "One report per profile in `profiles` (`el`, `ql`, `rl`, `dl` or `all`; `dl` by default), over the terminology and, unless `assertions` is false, the assertions the store holds. Each report lists the violations with the rule of the OWL 2 Profiles or the structural specification that each breaks. The EL, QL and RL reports also list the OWL 2 DL violations. With `imports` set to `fetch`, the check first fetches the missing imports as the summary does.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
         },
@@ -51622,7 +51728,22 @@
                     "description": "A graph IRI or `default`, or a list of them."
                   },
                   "imports": {
-                    "type": "boolean"
+                    "description": "Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it.",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "enum": [
+                          "true",
+                          "false",
+                          "dataset",
+                          "none",
+                          "fetch"
+                        ],
+                        "type": "string"
+                      }
+                    ]
                   },
                   "inferences": {
                     "description": "Also read the materialized inferences while the dataset has them.",
@@ -51688,6 +51809,18 @@
           "408": {
             "$ref": "#/components/responses/Timeout"
           },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -51719,7 +51852,7 @@
     },
     "/$/ontology/{ds}/classification": {
       "get": {
-        "description": "Reads kept state only. A miss never maps or classifies an ontology, reserves classifier workers or writes. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available; property/individual entailments and justifications are not. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.",
+        "description": "Reads kept state only. A miss never maps or classifies an ontology, reserves classifier workers or writes. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available, with the named object and data property hierarchies and, for a result with assertions, the direct named types of individuals; justifications are not. A property or individual part answers no class `entity`, and one whose entailments the result does not hold, as after a reload from disk, is refused with 422 `entailments-unavailable` instead of an empty page. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
         },
@@ -51763,7 +51896,7 @@
             "$ref": "#/components/parameters/at"
           },
           {
-            "description": "The bounded portion to read, status by default.",
+            "description": "The bounded portion to read, status by default. The `object` and `data` parts page the property hierarchies, `types` the direct named types of an individual and `members` the individuals of a class, both with `assertions=true`.",
             "in": "query",
             "name": "part",
             "schema": {
@@ -51774,13 +51907,23 @@
                 "children",
                 "equivalents",
                 "sources",
-                "excluded"
+                "excluded",
+                "objectRoots",
+                "objectParents",
+                "objectChildren",
+                "objectEquivalents",
+                "dataRoots",
+                "dataParents",
+                "dataChildren",
+                "dataEquivalents",
+                "types",
+                "members"
               ],
               "type": "string"
             }
           },
           {
-            "description": "An absolute named-class IRI, required for parents/equivalents and optional for status.",
+            "description": "An absolute named-class IRI, required for parents/equivalents and optional for status, a property IRI for the property parts other than the roots, an individual IRI for `types` and a class IRI for `members`.",
             "in": "query",
             "name": "about",
             "schema": {
@@ -51877,6 +52020,9 @@
           },
           "410": {
             "$ref": "#/components/responses/Gone"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -54738,7 +54884,7 @@
     },
     "/$/ontology/{ds}/imports/fetch": {
       "post": {
-        "description": "Fetches an import's document through the server's outbound policy and makes the graph hold it in one commit on the branch, then records the map entry with source `fetch`, the location, the branch and commit, the ETag, the SHA-256 digest and the time. The location defaults to the entry's and then to the IRI, and must be http or https. The graph defaults to the entry's and then to the IRI. A refresh is the same request, and a document without blank nodes that equals the graph makes no commit. A refused destination is `403`, and a document that does not parse is `422`.",
+        "description": "Fetches an import's document through the server's outbound policy and makes the graph hold it in one commit on the branch, then records the map entry with source `fetch`, the location, the branch and commit, the ETag, the SHA-256 digest and the time. The location defaults to the entry's and then to the IRI, and must be http or https. The graph defaults to the entry's and then to the IRI. A refresh is the same request, and a document without blank nodes that equals the graph makes no commit. A refused destination is `403`, a document that does not parse is `422`, a spent outbound byte budget is `507`, a spent outbound time budget is `504` (`outbound-time-budget`) and a cancelled request is `503`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
         },
@@ -54968,6 +55114,15 @@
           },
           "422": {
             "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
           },
           "default": {
             "$ref": "#/components/responses/Error"

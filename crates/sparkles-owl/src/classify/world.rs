@@ -603,7 +603,9 @@ impl<'a, T> KeyStorage<'a, T> {
 /// Strings clone their bytes; numeric Arc payloads and fixed values do not.
 fn key_value_copy_bytes(value: &Value) -> Result<usize, Halt> {
     match value {
-        Value::Str(s) | Value::Uri(s) | Value::Hex(s) | Value::Base64(s) => Ok(s.len()),
+        Value::Str(s) | Value::Uri(s) | Value::Hex(s) | Value::Base64(s) | Value::Xml(s) => {
+            Ok(s.len())
+        }
         Value::Lang(s, language) => s
             .len()
             .checked_add(language.len())

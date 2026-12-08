@@ -90,8 +90,17 @@ pub(super) fn put_all(put: &mut impl FnMut(&str, J)) {
         *"partialRequested": boolean(),
         *"expansion": string_enum(&["cautious", "eager"]),
         *"sourceCounts": obj_schema! { *"requestedGraphs": n(), *"resolvedGraphs": n(), *"imports": n(), *"warnings": n() },
-        *"capabilities": array(string_enum(&["namedClassDirectParents", "namedClassDirectChildren", "namedClassRoots", "namedClassEquivalents", "namedClassUnsatisfiability"])),
+        *"capabilities": array(string_enum(&["namedClassDirectParents", "namedClassDirectChildren", "namedClassRoots", "namedClassEquivalents", "namedClassUnsatisfiability", "objectPropertyHierarchy", "dataPropertyHierarchy", "namedIndividualTypes"])),
         *"justifications": const_val("unavailable"),
+        *"entailments": obj_schema! {
+            *"objectProperties": string_enum(&["available", "unavailable", "tooLarge", "notRequested"]),
+            *"dataProperties": string_enum(&["available", "unavailable", "tooLarge", "notRequested"]),
+            *"individuals": string_enum(&["available", "unavailable", "tooLarge", "notRequested"]),
+            *"propertyBasis": const_val("roleClosure"),
+            *"objectPropertyCount": n(),
+            *"dataPropertyCount": n(),
+            *"individualCount": n(),
+        },
     }};
     put_obj! { put, "ClassificationOutcome" => {
         *"tier": string_enum(&["el", "horn", "disjunctive"]),
@@ -110,6 +119,16 @@ pub(super) fn put_all(put: &mut impl FnMut(&str, J)) {
         "equivalents",
         "sources",
         "excluded",
+        "objectRoots",
+        "objectParents",
+        "objectChildren",
+        "objectEquivalents",
+        "dataRoots",
+        "dataParents",
+        "dataChildren",
+        "dataEquivalents",
+        "types",
+        "members",
     ]);
     put_obj! { put, "KeptClassification" => {
         *"dataset": string(),

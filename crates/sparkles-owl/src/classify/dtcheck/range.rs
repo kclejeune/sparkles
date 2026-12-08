@@ -414,6 +414,7 @@ impl Nf {
             DVal::Bool(b) => self.boolean & (1 << u8::from(*b)) != 0,
             DVal::Time(q, Some(_)) => self.toff.contains(q),
             DVal::Time(q, None) => self.tloc.contains(q),
+            DVal::Xml(_) => self.xml,
         }
     }
 
