@@ -1677,6 +1677,43 @@ mod units_rule {
         assert_eq!(r.bytes(), Ranges::new().bytes());
     }
 
+    /// An XML literal's canonical form and the scratch of building it are admitted before
+    /// the literal is converted, in an enumeration and as a point, as the EL lattice
+    /// admits them: a cap that covers the spelling but not that scratch refuses first.
+    #[test]
+    fn xml_literals_admit_their_canonical_scratch_before_conversion() {
+        let spelling = format!(
+            "<a xmlns=\"urn:x\" b=\"1\" c=\"2\">{}</a>",
+            "t".repeat(4000)
+        );
+        let l = Literal::typed(spelling.clone(), vocab::RDF_XML_LITERAL);
+        assert!(of_literal(&l).is_ok());
+        let cap = spelling.len() + 4096;
+        let admitted = std::cell::Cell::new(0usize);
+        let admit = |bytes: usize| {
+            let next = admitted.get().saturating_add(bytes);
+            if next > cap {
+                false
+            } else {
+                admitted.set(next);
+                true
+            }
+        };
+        let mut r = Ranges::new();
+        let mut defs = super::super::range::Defs::default();
+        let range = DataRange::OneOf([l.clone()].into_iter().collect());
+        let got = r.of_defined_bounded(&range, &mut defs, &|| false, &admit);
+        assert_eq!(got, Err(Fail::Memory));
+        assert_eq!(admitted.get(), 0);
+        assert_eq!(r.bytes(), Ranges::new().bytes());
+        assert_eq!(r.literal_bounded(&l, &admit), Err(Fail::Memory));
+        assert_eq!(admitted.get(), 0);
+        assert_eq!(r.bytes(), Ranges::new().bytes());
+        // the same literal converts once the cap covers the scratch
+        let mut r = Ranges::new();
+        assert!(r.literal_bounded(&l, &|_| true).is_ok());
+    }
+
     #[test]
     fn large_lang_range_facet_stops_before_building_facet_nf() {
         let mut r = Ranges::new();

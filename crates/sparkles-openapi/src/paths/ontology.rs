@@ -210,18 +210,24 @@ pub(super) fn ontology(p: &mut Paths) {
         "editors": array(coedit_editor.clone()),
     };
 
+    // the members a read with `imports=fetch` adds to its answer (roadmap item 559)
+    let fetch_report = open_schema! {
+        "fetchedImports": strings() => "With `imports=fetch`, the imports fetched, each into its own graph and commit.",
+        "fetchWarnings": strings() => "With `imports=fetch`, why each import that could not be fetched was left unresolved.",
+    };
     routes! { p, tag = "Ontology", see = "ontology", wrap = read => {
         GET "/$/ontology/{ds}" => "getOntology", "Ontology summary"
-            .doc("The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it. With `imports=fetch`, the read first fetches each import that resolves to no graph through the outbound policy, each into its own graph and commit, answers `fetchedImports` and `fetchWarnings` and no entity tag, and needs admin access, a writable dataset and the head.")
+            .doc("The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it. With `imports=fetch`, the read first fetches each import that resolves to no graph through the outbound policy, each into its own graph and commit, answers `fetchedImports` and `fetchWarnings` and no entity tag, and needs admin access on every branch, since the import map is shared, a writable dataset and the head. Its `If-Match` and `If-None-Match` then hold as on a write and are checked before anything is fetched.")
             .requery("imports", fetching_imports(), fetching_imports_doc)
             .param("at")
             .q_bool("inferences", "Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale.")
+            .param("ifMatch")
             .param("ifNoneMatch")
             .q_enum("view", &["full", "head"], "`full` (the default) or `head`. The head answers the header, the counts of declared entities, the graphs read, the imports and the imports closure from bounded index reads, without mapping the whole graph into axioms, and leaves out `axioms`, `axiomCount`, `triples`, `unmapped`, `diagnostics` and `cached`. Its entity tag also names the commit for an edit's `If-Match`. It refuses `metrics`.")
             .q_bool("metrics", "Also stream assertions and return scoped axiom counts, distinct signature entities, a conservative containing DL and bounded EL, QL, RL and DL reports in metrics. Refuses scopes over 1000000 mapped axioms and assertion triples or signature entities. Ordinary summaries omit this work.")
-            .ok_obj("The summary.")
+            .ok_inline("The summary.", fetch_report.clone())
             .resp("304", "The summary is still at the tagged commit.", None)
-            .errors(&[400, 403, 404, 408, 422, 503, 504, 507]);
+            .errors(&[400, 403, 404, 408, 412, 422, 503, 504, 507]);
 
         GET "/$/ontology/{ds}/axioms" => "getOntologyAxioms", "Ontology axioms"
             .doc("The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. In an asserted listing, `about` an IRI that the ontology neither declares nor uses is `404`. A `classification=kept` listing instead answers `200` with `entity.present: false` and no axioms for a class the kept result does not hold. A kept listing is admitted to the server's query memory pool and counts the rows it builds against the request's memory limit and the pool. A page past the request's limit or the whole pool is `507`, and one that the busy pool cannot take is `503`.")
@@ -268,9 +274,10 @@ pub(super) fn ontology(p: &mut Paths) {
     p.add(
         op(POST, "/$/ontology/{ds}/check", "checkOntology", "Ontology", "Check OWL 2 profiles")
             .param("branch")
-            .doc("One report per profile in `profiles` (`el`, `ql`, `rl`, `dl` or `all`; `dl` by default), over the terminology and, unless `assertions` is false, the assertions the store holds. Each report lists the violations with the rule of the OWL 2 Profiles or the structural specification that each breaks. The EL, QL and RL reports also list the OWL 2 DL violations. With `imports` set to `fetch`, the check first fetches the missing imports as the summary does.")
+            .doc("One report per profile in `profiles` (`el`, `ql`, `rl`, `dl` or `all`; `dl` by default), over the terminology and, unless `assertions` is false, the assertions the store holds. Each report lists the violations with the rule of the OWL 2 Profiles or the structural specification that each breaks. The EL, QL and RL reports also list the OWL 2 DL violations. With `imports` set to `fetch`, the check first fetches the missing imports as the summary does, and its `If-Match` and `If-None-Match` hold as on a write.")
             .see("ontology")
             .param("timeout")
+            .params(&["ifMatch", "ifNoneMatch"])
             .json_inline_body(false, "The ontology and the profiles.", closed_schema! {
                 ..sel_props.clone(),
                 "imports": fetching_imports() => fetching_imports_doc,
@@ -279,8 +286,8 @@ pub(super) fn ontology(p: &mut Paths) {
                 "assertions": boolean() => "Check the assertions the store holds (the default).",
                 "maxViolations": int_range(1, 10000) => "The most violations each report lists (1,000 by default).",
             })
-            .ok_obj("The reports.")
-            .errors(&[400, 403, 404, 408, 422, 503, 504, 507]),
+            .ok_inline("The reports.", fetch_report.clone())
+            .errors(&[400, 403, 404, 408, 412, 422, 503, 504, 507]),
     );
 
     routes! { p, tag = "Ontology", see = "ontology", wrap = read => {

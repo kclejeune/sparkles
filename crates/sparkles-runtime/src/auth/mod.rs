@@ -1022,6 +1022,14 @@ impl Principal {
     /// for every graph. Source holds name commits of any branch, so their routes and a
     /// branch deletion that releases them need it.
     pub fn admin_everywhere(&self, ds: &str) -> bool {
+        self.admin_every_branch(ds) && !self.restricted(split_branch(ds).0)
+    }
+
+    /// Whether this principal holds `admin` on every branch of dataset `ds` at once, by a
+    /// grant that names no branch list or one that matches every name. State that every
+    /// branch shares, such as the ontology import map, needs it, since a grant limited
+    /// to some branches must not change what the others read.
+    pub fn admin_every_branch(&self, ds: &str) -> bool {
         if self.is_local() {
             return true;
         }
@@ -1030,7 +1038,7 @@ impl Principal {
         for s in &self.access.scopes {
             level = level.and_then(|l| s.level(name).map(|m| l.min(m)));
         }
-        level.is_some_and(|l| l >= Level::Admin) && !self.restricted(name)
+        level.is_some_and(|l| l >= Level::Admin)
     }
 
     /// The highest level granted on any branch of `ds`.

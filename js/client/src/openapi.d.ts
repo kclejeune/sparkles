@@ -2183,7 +2183,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Ontology summary
-         * @description The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it. With `imports=fetch`, the read first fetches each import that resolves to no graph through the outbound policy, each into its own graph and commit, answers `fetchedImports` and `fetchWarnings` and no entity tag, and needs admin access, a writable dataset and the head.
+         * @description The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it. With `imports=fetch`, the read first fetches each import that resolves to no graph through the outbound policy, each into its own graph and commit, answers `fetchedImports` and `fetchWarnings` and no entity tag, and needs admin access on every branch, since the import map is shared, a writable dataset and the head. Its `If-Match` and `If-None-Match` then hold as on a write and are checked before anything is fetched.
          */
         get: operations["getOntology"];
         put?: never;
@@ -2239,7 +2239,7 @@ export interface paths {
         put?: never;
         /**
          * Check OWL 2 profiles
-         * @description One report per profile in `profiles` (`el`, `ql`, `rl`, `dl` or `all`; `dl` by default), over the terminology and, unless `assertions` is false, the assertions the store holds. Each report lists the violations with the rule of the OWL 2 Profiles or the structural specification that each breaks. The EL, QL and RL reports also list the OWL 2 DL violations. With `imports` set to `fetch`, the check first fetches the missing imports as the summary does.
+         * @description One report per profile in `profiles` (`el`, `ql`, `rl`, `dl` or `all`; `dl` by default), over the terminology and, unless `assertions` is false, the assertions the store holds. Each report lists the violations with the rule of the OWL 2 Profiles or the structural specification that each breaks. The EL, QL and RL reports also list the OWL 2 DL violations. With `imports` set to `fetch`, the check first fetches the missing imports as the summary does, and its `If-Match` and `If-None-Match` hold as on a write.
          */
         post: operations["checkOntology"];
         delete?: never;
@@ -22462,6 +22462,8 @@ export interface operations {
                 metrics?: boolean;
             };
             header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
                 /** @description Entity tags, or `*`. */
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
             };
@@ -22479,7 +22481,14 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": {
+                        /** @description With `imports=fetch`, why each import that could not be fetched was left unresolved. */
+                        fetchWarnings?: string[];
+                        /** @description With `imports=fetch`, the imports fetched, each into its own graph and commit. */
+                        fetchedImports?: string[];
+                    } & {
+                        [key: string]: unknown;
+                    };
                 };
             };
             /** @description The summary is still at the tagged commit. */
@@ -22494,6 +22503,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["Unprocessable"];
             503: components["responses"]["Unavailable"];
             504: components["responses"]["GatewayTimeout"];
@@ -22831,7 +22841,12 @@ export interface operations {
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
             };
-            header?: never;
+            header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+                /** @description Entity tags, or `*`. */
+                "If-None-Match"?: components["parameters"]["ifNoneMatch"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -22865,7 +22880,14 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": {
+                        /** @description With `imports=fetch`, why each import that could not be fetched was left unresolved. */
+                        fetchWarnings?: string[];
+                        /** @description With `imports=fetch`, the imports fetched, each into its own graph and commit. */
+                        fetchedImports?: string[];
+                    } & {
+                        [key: string]: unknown;
+                    };
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -22873,6 +22895,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["Unprocessable"];
             503: components["responses"]["Unavailable"];
             504: components["responses"]["GatewayTimeout"];

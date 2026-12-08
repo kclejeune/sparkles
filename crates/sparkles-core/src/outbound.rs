@@ -1684,14 +1684,17 @@ impl Read for Body {
             }
         };
         self.read += n as u64;
+        // the bytes are the request's whatever becomes of this response, so a response
+        // past the policy's ceiling is charged before it is refused: repeated oversized
+        // responses spend the shared budget rather than slip past it
+        if let Some(b) = &self.budget {
+            b.spend_bytes(n as u64)
+                .map_err(|b| io::Error::other(crate::Error::BudgetExceeded(b)))?;
+        }
         if self.read > self.limit {
             return Err(io::Error::other(LimitError::ResponseTooLarge(too_large(
                 self.limit,
             ))));
-        }
-        if let Some(b) = &self.budget {
-            b.spend_bytes(n as u64)
-                .map_err(|b| io::Error::other(crate::Error::BudgetExceeded(b)))?;
         }
         Ok(n)
     }
@@ -2287,6 +2290,60 @@ mod tests {
             ..base
         };
         assert!(p.check_host("partner.test").is_ok());
+    }
+
+    /// A response past the policy's ceiling is charged to the request's byte budget for
+    /// the bytes read before it is refused, so repeated oversized responses spend the
+    /// shared budget and the budget then refuses the request.
+    #[test]
+    fn oversized_responses_spend_the_shared_byte_budget() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut c) = conn else { continue };
+                let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = c.read(&mut [0u8; 4096]);
+                // chunked, with no Content-Length, so only the read finds it too large
+                let chunk = "x".repeat(512);
+                let mut out = String::from(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                );
+                for _ in 0..8 {
+                    out.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+                }
+                out.push_str("0\r\n\r\n");
+                let _ = c.write_all(out.as_bytes());
+                let _ = c.flush();
+            }
+        });
+        let policy = OutboundPolicy {
+            allow_private: true,
+            max_response_bytes: 1024,
+            max_request_bytes: 3000,
+            ..Default::default()
+        };
+        let budget = RequestBudget::new(&policy);
+        let url = format!("http://127.0.0.1:{port}/big");
+        let first = fetch_document_until(&policy, &budget, &url, "text/turtle", None, None);
+        assert!(
+            matches!(first, Err(DocumentFailure::Unretrievable(_))),
+            "{first:?}"
+        );
+        let spent = budget.bytes();
+        assert!(
+            spent > 1024,
+            "the oversized body's bytes are charged: {spent}"
+        );
+        // two oversized responses pass the budget, where uncharged overflow took three
+        let second = fetch_document_until(&policy, &budget, &url, "text/turtle", None, None);
+        assert!(
+            matches!(second, Err(DocumentFailure::Budget(_))),
+            "{second:?}"
+        );
+        assert!(budget.bytes() > policy.max_request_bytes);
     }
 
     #[test]

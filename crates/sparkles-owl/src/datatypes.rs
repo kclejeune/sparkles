@@ -987,8 +987,23 @@ fn base64(s: &str) -> bool {
 /// values. Sparkles also accepts the other spellings, which RDF/XML readers write for
 /// `rdf:parseType="Literal"` content, and compares their canonical forms (item 663).
 fn xml_content(s: &str) -> bool {
+    xml_content_in(s, false)
+}
+
+/// [`xml_content`] for a spelling that has an XML value: Canonical XML 1.0 §2.1 and
+/// Exclusive XML Canonicalization 1.0 §3 fail on a relative namespace URI, so a
+/// spelling that declares one is lexically valid and keeps no comparable value.
+fn xml_value_content(s: &str) -> bool {
+    xml_content_in(s, true)
+}
+
+/// [`xml_content`], refusing relative namespace names when `absolute`.
+fn xml_content_in(s: &str, absolute: bool) -> bool {
     let mut open: Vec<(&str, usize)> = Vec::new();
-    let mut namespaces = XmlNamespaces::default();
+    let mut namespaces = XmlNamespaces {
+        absolute,
+        ..Default::default()
+    };
     let mut rest = s;
     while let Some(i) = rest.find(['<', '&']) {
         if !xml_text(&rest[..i]) {
@@ -1158,6 +1173,8 @@ struct XmlNamespaces<'a> {
     values: BTreeMap<Rc<Cow<'a, str>>, usize>,
     undo: Vec<(&'a str, Option<XmlNamespace<'a>>)>,
     next_id: usize,
+    /// refuse a nonempty namespace name that is a relative URI reference
+    absolute: bool,
 }
 
 impl<'a> XmlNamespaces<'a> {
@@ -1166,6 +1183,9 @@ impl<'a> XmlNamespaces<'a> {
         // the borrowed normalized spelling without resolving or rewriting it.
         if !value.is_empty() && (!value.is_ascii() || oxiri::IriRef::parse(value.as_ref()).is_err())
         {
+            return None;
+        }
+        if self.absolute && !value.is_empty() && oxiri::Iri::parse(value.as_ref()).is_err() {
             return None;
         }
         if prefix == "xmlns" || value == XMLNS_NAMESPACE {
@@ -1347,8 +1367,9 @@ pub fn xml_canonical_cap(s: &str) -> usize {
 /// (item 663): `s` itself when it is canonical, else the form that
 /// Exclusive XML Canonicalization 1.0 with comments and an empty InclusiveNamespaces
 /// PrefixList writes, or `None` when `s` is outside the lexical space or its form passes
-/// [`xml_canonical_cap`]. Two spellings are the same value exactly when their forms are
-/// equal.
+/// [`xml_canonical_cap`], or when it declares a relative namespace URI, on which
+/// canonicalization fails (Canonical XML 1.0 §2.1, Exclusive XML Canonicalization 1.0
+/// §3). Two spellings are the same value exactly when their forms are equal.
 ///
 /// ```
 /// use sparkles_owl::datatypes::xml_literal_value;
@@ -1357,7 +1378,7 @@ pub fn xml_canonical_cap(s: &str) -> usize {
 /// assert_eq!(xml_literal_value("<a x=\"1\" y=\"2\"></a>").unwrap(), a);
 /// ```
 pub fn xml_literal_value(s: &str) -> Option<Cow<'_, str>> {
-    if !xml_content(s) {
+    if !xml_value_content(s) {
         return None;
     }
     if xml_canonical(s) {
@@ -2455,6 +2476,31 @@ mod tests {
         "<p:a/>",
         "&nbsp;",
     ];
+
+    /// A relative namespace URI keeps a spelling in the lexical space, for the RDF/XML
+    /// readers that write it, but canonicalization fails on it, so it has no value to
+    /// compare and stays opaque to reasoning.
+    #[test]
+    fn relative_namespace_names_have_no_xml_value() {
+        for xml in [
+            "<p:a xmlns:p='relative/path'/>",
+            "<a xmlns='../relative'/>",
+            "<a xmlns:p='#fragment' p:x='1'/>",
+            "<p:a xmlns:p='relative/path'></p:a>",
+            "<a xmlns='urn:u'><b xmlns='rel'/></a>",
+        ] {
+            assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(true), "{xml:?}");
+            assert_eq!(xml_literal_value(xml), None, "{xml:?}");
+        }
+        // an absolute name and the undeclaration of the default keep their value
+        for xml in [
+            "<p:a xmlns:p='urn:u'></p:a>",
+            "<a xmlns='urn:u'><b xmlns=''></b></a>",
+            "<a xmlns:p='http://ex.org/a#' p:x='1'></a>",
+        ] {
+            assert!(xml_literal_value(xml).is_some(), "{xml:?}");
+        }
+    }
 
     #[test]
     fn xml_canonical_form_agrees_with_the_recognizer_and_is_idempotent() {

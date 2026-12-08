@@ -132,11 +132,16 @@ fn read_fetch(
         .options(params, Endpoint::Update)
         .outbound;
     let cancel = guard.0.clone();
+    // the read's `If-Match` and `If-None-Match` hold of the dataset as of a write's do,
+    // so a stale tag refuses the read before anything is fetched or committed
+    let precondition =
+        conditional::write_precondition(headers, ds.store.dataset_id(), &Target::Dataset);
     Ok(Some((
         imports::ReadFetchOptions {
             wopts,
             outbound,
             cancel,
+            precondition,
         },
         guard,
     )))

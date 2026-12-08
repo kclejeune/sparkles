@@ -5609,6 +5609,68 @@ async fn a_head_request_never_fetches_imports() {
     assert_eq!(r.status, StatusCode::OK);
 }
 
+/// A read with `imports=fetch` holds its `If-Match` and `If-None-Match` as a write does,
+/// before it fetches: a stale `If-Match` or a current `If-None-Match` is refused with 412
+/// and leaves the dataset and the import map as they were.
+#[tokio::test]
+async fn a_fetching_read_checks_its_preconditions_before_it_fetches() {
+    let port = serve_turtle(FAR, "\"v1\"");
+    let far = format!("http://127.0.0.1:{port}/far.ttl");
+    let s = server_with_outbound(true);
+    let stale = get(&s.app, "/$/ontology/t").await.headers[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
+    import(&s, "t", &[&far]).await;
+    let r = get(&s.app, "/$/ontology/t").await;
+    let current = r.headers[header::ETAG].to_str().unwrap().to_string();
+    let commit = r.json()["commit"].clone();
+    for (h, tag) in [("if-match", &stale), ("if-none-match", &current)] {
+        for uri in [
+            "/$/ontology/t?imports=fetch",
+            "/$/ontology/t?imports=fetch&view=head",
+        ] {
+            let r = send(&s.app, "GET", uri, &[(h, tag)], "").await;
+            assert_eq!(
+                r.status,
+                StatusCode::PRECONDITION_FAILED,
+                "{h} {uri}: {}",
+                r.text()
+            );
+        }
+        let r = send(
+            &s.app,
+            "POST",
+            "/$/ontology/t/check",
+            &[(h, tag), ("content-type", "application/json")],
+            r#"{"imports": "fetch", "profiles": ["el"]}"#,
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "{h} check: {}",
+            r.text()
+        );
+    }
+    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    assert_eq!(
+        get(&s.app, "/$/ontology/t/imports").await.json()["entries"],
+        json!([])
+    );
+    // the current tag lets the read fetch
+    let r = send(
+        &s.app,
+        "GET",
+        "/$/ontology/t?imports=fetch",
+        &[("if-match", &current)],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["fetchedImports"], json!([far]));
+}
+
 /// A server that sends the headers and part of the body of `body`, then stalls before
 /// the rest, as a server whose body is slower than the request's time budget.
 fn serve_stalling_body(body: &'static str, stall: Duration) -> u16 {

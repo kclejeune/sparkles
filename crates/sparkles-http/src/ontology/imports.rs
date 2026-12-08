@@ -163,6 +163,21 @@ fn lock(ds: &Arc<Dataset>) -> Arc<parking_lot::Mutex<()>> {
         .clone()
 }
 
+/// Refuse a change of the import map, which every branch of the dataset shares, unless
+/// the caller administers every branch: a grant limited to some branches passes the
+/// route's check on the branch it names, but must not change what the others resolve.
+fn check_map_admin(p: &Principal, ds: &Dataset) -> ApiResult<()> {
+    let main = ds.main();
+    if p.admin_every_branch(main.as_deref().map_or(&ds.name, |m| &m.name)) {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "the import map is shared by every branch of the dataset: changing it needs admin access on every branch",
+        ))
+    }
+}
+
 /// Where the imports of a read of `ds` may resolve besides the graphs their IRIs name:
 /// the map's entries and the graphs of the vocabulary resources in this dataset, by
 /// namespace (and by namespace without its final `#` or `/`), in the order of the
@@ -352,6 +367,7 @@ pub(crate) async fn patch_map(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
+    check_map_admin(&p, &ds)?;
     let params = Params::from_query(&uri);
     let o = body_object(&bytes, &["set", "remove"])?;
     let mut set: Vec<(String, Entry)> = Vec::new();
@@ -886,6 +902,7 @@ pub(crate) async fn catalog(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
+    check_map_admin(&p, &ds)?;
     let params = Params::from_query(&uri);
     history::reject_at(&params)?;
     if content_type(&headers) != "multipart/form-data" {
@@ -1255,6 +1272,8 @@ pub(crate) fn check_read_fetch(
             "imports=fetch stores each fetched import as a graph and needs admin access to the dataset",
         ));
     }
+    // each fetch records its entry in the import map that every branch shares
+    check_map_admin(p, ds)?;
     if req.at.is_some() {
         return Err(bad(
             "imports=fetch reads the head, which the fetch writes: leave out 'at'",
@@ -1280,6 +1299,9 @@ pub(crate) struct ReadFetchOptions {
     pub(crate) outbound: sparkles::outbound::OutboundPolicy,
     /// set when the client goes away, for the read and its fetches
     pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// the read's `If-Match` and `If-None-Match`, checked on the head before anything is
+    /// fetched and again by the first commit
+    pub(crate) precondition: Option<sparkles::guard::Precondition>,
 }
 
 /// Fetches the `owl:imports` of the closure of `req` that resolve to no graph of the
@@ -1306,6 +1328,7 @@ pub(crate) fn fetch_for_read(
         wopts,
         outbound,
         cancel,
+        precondition,
     } = fetch;
     // one budget for every request of the read, as for the requests of one SPARQL request
     let budget = sparkles::outbound::RequestBudget::new(outbound);
@@ -1328,6 +1351,14 @@ pub(crate) fn fetch_for_read(
     let l = lock(ds);
     let _held = lock_until(&l, &controls)?;
     let mut m = read_map(st, ds).map_err(internal)?;
+    // a stale `If-Match` or a matching `If-None-Match` refuses the read before anything
+    // is fetched; the first commit checks it again, for a write that lands meanwhile,
+    // and the commits after it follow from this read's own
+    let mut pending = precondition.clone();
+    if let Some(pre) = &pending {
+        pre.check(&ds.dataset.snapshot())
+            .map_err(super::ontology_error)?;
+    }
     let mut attempted: BTreeSet<String> = BTreeSet::new();
     loop {
         req.import_targets = targets(st, ds);
@@ -1359,18 +1390,24 @@ pub(crate) fn fetch_for_read(
                 .push(format!("owl:imports <{iri}> is not an IRI the map takes"));
             continue;
         }
-        match fetch_locked(
-            st,
-            ds,
-            &mut m,
-            &iri,
-            None,
-            None,
-            wopts.clone(),
-            &controls,
-            false,
-        ) {
-            Ok(Fetched::Stored(..)) => out.fetched.push(iri),
+        let mut w = wopts.clone();
+        if let Some(pre) = &pending {
+            w.precondition = Some(match w.precondition.take() {
+                Some(own) => {
+                    let pre = pre.clone();
+                    sparkles::guard::Precondition::new(move |h| {
+                        own.check(h)?;
+                        pre.check(h)
+                    })
+                }
+                None => pre.clone(),
+            });
+        }
+        match fetch_locked(st, ds, &mut m, &iri, None, None, w, &controls, false) {
+            Ok(Fetched::Stored(..)) => {
+                pending = None;
+                out.fetched.push(iri)
+            }
             Ok(Fetched::Skipped) => {}
             Err(FetchFailure::Document(ApiError(_, body))) => {
                 let message = body
@@ -1403,6 +1440,7 @@ pub(crate) async fn fetch(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
+    check_map_admin(&p, &ds)?;
     let params = Params::from_query(&uri);
     history::reject_at(&params)?;
     let o = body_object(&bytes, &["iri", "location", "graph"])?;
