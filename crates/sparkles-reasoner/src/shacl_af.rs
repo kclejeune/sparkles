@@ -830,10 +830,13 @@ impl Kept {
             FxHashMap::with_capacity_and_hasher(first, Default::default());
         for (i, g) in groups.iter().enumerate() {
             for t in g.counts.keys() {
-                if !owners.contains_key(t) {
-                    crate::room_for_key(held, owners.capacity(), owners.len(), OWNER)?;
-                }
+                let grown = if owners.contains_key(t) {
+                    crate::Resized::NONE
+                } else {
+                    crate::room_for_key(held, owners.capacity(), owners.len(), OWNER)?
+                };
                 *owners.entry(*t).or_insert(0) |= 1 << i;
+                grown.release(held);
             }
         }
         // the indexes by node and of the subclass triples, for the distinct triples
@@ -1125,7 +1128,9 @@ pub(crate) struct DeletionWork {
 /// Whether `kept` can be maintained over `snap`, whose input graphs differ from those of
 /// `kept.snap` by `changes`, before the run changes it: the options, the input graphs,
 /// the store's generation, the rules, the shapes, the class hierarchy that rules read
-/// and the blank nodes the rules made. `Some` says why the run must be a full one.
+/// and the blank nodes the rules made. The scratch of the check is charged to `budget`,
+/// which holds the resolved changes, so that both are admitted against one limit.
+/// `Some` says why the run must be a full one.
 pub(crate) fn check(
     kept: &Kept,
     snap: &Snapshot,
@@ -1133,6 +1138,7 @@ pub(crate) fn check(
     graphs: &[Id],
     changes: &BaseChanges,
     opts: &ReasonOptions,
+    budget: &Arc<Budget>,
 ) -> Result<Option<Fallback>> {
     let fallback = |m: &str| Ok(Some(Fallback::text(m)));
     if &kept.cfg != cfg {
@@ -1167,9 +1173,20 @@ pub(crate) fn check(
             {
                 return fallback(SHAPES_CHANGED);
             }
-            if let (Some(Term::NamedNode(p)), Some(o)) = (all.term(Id(t[1])), all.term(Id(t[2])))
-                && RuleSchema::schema_triple(p.as_str(), &o)
-            {
+            // the predicate decides first: only an `rdf:type` triple reads its object,
+            // and only an IRI object can make it schema, so that a large literal or
+            // triple term an added data triple holds is never decoded here
+            let Some(Term::NamedNode(p)) = all.term(Id(t[1])) else {
+                continue;
+            };
+            let schema = if p.as_str() == oxrdf::vocab::rdf::TYPE.as_str() {
+                matches!(all.term_kind(Id(t[2])), sparkles_core::store::TermKind::Iri)
+                    && matches!(all.term(Id(t[2])), Some(Term::NamedNode(o))
+                        if RuleSchema::schema_class(o.as_str()))
+            } else {
+                RuleSchema::schema_predicate(p.as_str())
+            };
+            if schema {
                 return fallback(SHAPES_CHANGED);
             }
         }
@@ -1190,11 +1207,10 @@ pub(crate) fn check(
     // and so is an input triple that names one inside an RDF 1.2 triple term, at any
     // depth, which the stored key of the triple term says without decoding it
     if !kept.generated.is_empty() {
-        let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
         for t in &changes.added {
             for &n in [t[0], t[2]].iter() {
                 if snap.generation.is_triple_term(Id(n))?
-                    && triple_names_generated(&all, Id(n), &kept.generated, &budget, opts)?
+                    && triple_names_generated(&all, Id(n), &kept.generated, budget, opts)?
                 {
                     return fallback(GENERATED_BLANK);
                 }
@@ -1350,7 +1366,8 @@ pub(crate) fn maintain_bounded(
     opts: &ReasonOptions,
     bounds: DeletionBounds,
 ) -> Result<std::result::Result<Maintained, Fallback>> {
-    if let Some(f) = check(&kept, &snap, cfg, graphs, changes, opts)? {
+    let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+    if let Some(f) = check(&kept, &snap, cfg, graphs, changes, opts, &budget)? {
         return Ok(Err(f));
     }
     let mut work = DeletionWork::default();
@@ -1836,8 +1853,9 @@ impl Maint<'_, '_> {
             k.owners.get(t).is_some_and(|o| o & !(1u64 << gi) == 0)
         };
         if records && !c.contains_key(t) {
-            crate::room_for_key(self.kept_held, c.capacity(), c.len(), CHANGE)?;
+            let grown = crate::room_for_key(self.kept_held, c.capacity(), c.len(), CHANGE)?;
             c.reserve(1);
+            grown.release(self.kept_held);
         }
         Ok(())
     }
@@ -1932,15 +1950,18 @@ impl Maint<'_, '_> {
             for &f in &focus {
                 let new = outs.remove(&(ri as u32, f)).unwrap_or_default();
                 self.replace(gi, (ri as u32, f), new, &mut |_, t, before| {
-                    if !changed.contains_key(&t) {
+                    let grown = if changed.contains_key(&t) {
+                        crate::Resized::NONE
+                    } else {
                         crate::room_for_key(
                             &mut changed_held,
                             changed.capacity(),
                             changed.len(),
                             CHANGE,
-                        )?;
-                    }
+                        )?
+                    };
                     changed.entry(t).or_insert(before);
+                    grown.release(&mut changed_held);
                     Ok(())
                 })?;
             }
@@ -2071,15 +2092,18 @@ impl Maint<'_, '_> {
                     self.replace(gi, (ri as u32, f), new, &mut |_, t, before| {
                         // the scratch charge holds the table of changes, which grows
                         // after the deletion too
-                        if !changed.contains_key(&t) {
+                        let grown = if changed.contains_key(&t) {
+                            crate::Resized::NONE
+                        } else {
                             crate::room_for_key(
                                 &mut scratch,
                                 changed.capacity(),
                                 changed.len(),
                                 CHANGE,
-                            )?;
-                        }
+                            )?
+                        };
                         changed.entry(t).or_insert(before);
+                        grown.release(&mut scratch);
                         moved.push(t);
                         Ok(())
                     })?;

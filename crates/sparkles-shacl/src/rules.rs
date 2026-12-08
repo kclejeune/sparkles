@@ -369,7 +369,8 @@ fn constraint_heap(
         }
         C::Component(c) => {
             // the component is shared by its instances, and counted once, and each
-            // instance parses its own query from the component's validator
+            // instance parses its own query from the component's validator, whose AST
+            // owns every IRI the validator's prefixes expand
             let declared = if components.insert(std::sync::Arc::as_ptr(&c.component)) {
                 component_heap(&c.component)
             } else {
@@ -384,7 +385,8 @@ fn constraint_heap(
             .flatten()
             .map(|v| v.text.len())
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(written_len(&c.parsed));
             size_of::<crate::sparql::ComponentConstraint>()
                 + c.bindings.capacity() * size_of::<(String, Term)>()
                 + c.bindings
@@ -397,6 +399,22 @@ fn constraint_heap(
         }
         _ => 0,
     }
+}
+
+/// The length of `q` written out, counted without building the text. A parsed query's
+/// written form holds each of its IRIs in full, so this bounds the strings its AST owns.
+fn written_len(q: &impl std::fmt::Display) -> usize {
+    struct Count(usize);
+    impl std::fmt::Write for Count {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    // counting never fails, and a `Display` that does only shortens the estimate's text
+    let _ = std::fmt::write(&mut n, format_args!("{q}"));
+    n.0
 }
 
 /// What a shapes graph holds besides its shapes, for a maintained run of its rules.
@@ -463,18 +481,28 @@ impl RuleSchema {
     /// its subject: a SHACL or SPIN predicate, a SHACL type, or `rdfs:subPropertyOf`,
     /// through which a property becomes a SPIN rule property.
     pub fn schema_triple(predicate: &str, object: &Term) -> bool {
+        Self::schema_predicate(predicate)
+            || (predicate == rdf::TYPE.as_str()
+                && matches!(object, Term::NamedNode(o) if Self::schema_class(o.as_str())))
+    }
+
+    /// Whether a triple with this predicate belongs to the shapes whatever its subject
+    /// and object: a SHACL or SPIN predicate, or `rdfs:subPropertyOf`. An `rdf:type`
+    /// triple belongs to them when its class is one [`schema_class`](Self::schema_class)
+    /// accepts.
+    pub fn schema_predicate(predicate: &str) -> bool {
+        Self::schema_class(predicate) || predicate == oxrdf::vocab::rdfs::SUB_PROPERTY_OF.as_str()
+    }
+
+    /// Whether `iri` is in the SHACL or SPIN namespaces, so that an `rdf:type` triple
+    /// naming it as the class belongs to the shapes.
+    pub fn schema_class(iri: &str) -> bool {
         const SPIN: [&str; 3] = [
             "http://spinrdf.org/spin#",
             "http://spinrdf.org/sp#",
             "http://spinrdf.org/spl#",
         ];
-        let ns = |iri: &str| {
-            iri.starts_with(crate::vocab::SH_NS) || SPIN.iter().any(|n| iri.starts_with(n))
-        };
-        ns(predicate)
-            || predicate == oxrdf::vocab::rdfs::SUB_PROPERTY_OF.as_str()
-            || (predicate == rdf::TYPE.as_str()
-                && matches!(object, Term::NamedNode(o) if ns(o.as_str())))
+        iri.starts_with(crate::vocab::SH_NS) || SPIN.iter().any(|n| iri.starts_with(n))
     }
 }
 
@@ -2305,7 +2333,7 @@ mod heap_tests {
 
     /// A SPARQL-based component that several shapes use is charged once with its
     /// declaration, its validator's prefixes included, and each use charges its own
-    /// parsed query.
+    /// parsed query, with the IRIs the validator's prefixes expand in it.
     #[test]
     fn shared_components_are_charged_once() {
         let ns = format!("http://ex.org/{}#", "n".repeat(1 << 16));
@@ -2319,7 +2347,7 @@ mod heap_tests {
                  ex:Comp a sh:ConstraintComponent ;
                      sh:parameter [ sh:path ex:min ] ;
                      sh:validator [ sh:prefixes ex:Prefixes ;
-                         sh:ask \"ASK {{ FILTER ($value >= $min) }}\" ] .
+                         sh:ask \"ASK {{ FILTER ($value >= $min && $this != long:item) }}\" ] .
                  ex:A a sh:NodeShape ; sh:targetNode ex:a ; ex:min 1 .
                  ex:B a sh:NodeShape ; sh:targetNode ex:b ; ex:min 2 ."
             ),
@@ -2341,5 +2369,11 @@ mod heap_tests {
         let second = constraint_heap(b, &mut seen);
         assert!(first >= second + ns.len(), "{first} against {second}");
         assert!(second >= PARSED_QUERY, "each use charges its parsed query");
+        // each use's parsed query owns the expanded `long:item`, which its short
+        // validator text does not show
+        assert!(
+            second >= QUERY_FACTOR * ns.len(),
+            "each use charges its expanded IRIs: {second}"
+        );
     }
 }

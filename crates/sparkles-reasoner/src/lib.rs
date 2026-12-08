@@ -682,20 +682,40 @@ pub(crate) fn geo_ids_controlled(
 }
 
 /// Room in `held` for one more key of a table of capacity `cap` with `len` keys of
-/// `elem` bytes (with their values): the table it grows to is charged while the old one
-/// is still charged.
+/// `elem` bytes (with their values): the table it grows to is charged beside the old
+/// one. The old table stays charged until the caller has made the insertion or reserve
+/// that resizes it and passes the returned [`Resized`] to [`Resized::release`], so that
+/// the old buffer's bytes go back to a shared pool only after the resize has freed them.
 fn room_for_key(
     held: &mut Held,
     cap: usize,
     len: usize,
     elem: usize,
-) -> Result<(), budget::BudgetFailure> {
+) -> Result<Resized, budget::BudgetFailure> {
     let to = budget::table_grown(cap, len, 1);
-    if to != cap {
-        held.try_grow(budget::table_bytes(to, elem))?;
-        held.shrink(budget::table_bytes(cap, elem));
+    if to == cap {
+        return Ok(Resized::NONE);
     }
-    Ok(())
+    held.try_grow(budget::table_bytes(to, elem))?;
+    Ok(Resized(budget::table_bytes(cap, elem)))
+}
+
+/// The charge of a table that [`room_for_key`] grew from, released once the table has
+/// been resized.
+#[must_use = "the old table's charge is released after the resize"]
+#[derive(Debug, Default)]
+struct Resized(usize);
+
+impl Resized {
+    /// No resize: nothing to release.
+    const NONE: Resized = Resized(0);
+
+    /// Release the old table's charge from `held`, after the resize.
+    fn release(self, held: &mut Held) {
+        if self.0 != 0 {
+            held.shrink(self.0);
+        }
+    }
 }
 
 /// `F geo:hasDefaultGeometry G` for every `F` of the input graphs with exactly one
@@ -798,12 +818,17 @@ fn default_geometries_controlled(
             check()
         },
         |t| {
-            if !one.contains_key(&t[0])
-                && let Err(e) = room_for_key(&mut held, one.capacity(), one.len(), entry)
-            {
-                refused = Some(e);
-                return false;
-            }
+            let grown = if one.contains_key(&t[0]) {
+                Resized::NONE
+            } else {
+                match room_for_key(&mut held, one.capacity(), one.len(), entry) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        refused = Some(e);
+                        return false;
+                    }
+                }
+            };
             one.entry(t[0])
                 .and_modify(|x| {
                     if *x != Some(t[2]) {
@@ -811,26 +836,28 @@ fn default_geometries_controlled(
                     }
                 })
                 .or_insert(Some(t[2]));
+            grown.release(&mut held);
             true
         },
     )?;
     let mut with_default: FxHashSet<u64> = FxHashSet::default();
     if refused.is_none() {
         base.for_each_metered(None, Some(default), None, &mut |_| check(), |t| {
-            if one.contains_key(&t[0])
-                && !with_default.contains(&t[0])
-                && let Err(e) = room_for_key(
+            if one.contains_key(&t[0]) && !with_default.contains(&t[0]) {
+                let grown = match room_for_key(
                     &mut held,
                     with_default.capacity(),
                     with_default.len(),
                     size_of::<u64>(),
-                )
-            {
-                refused = Some(e);
-                return false;
-            }
-            if one.contains_key(&t[0]) {
+                ) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        refused = Some(e);
+                        return false;
+                    }
+                };
                 with_default.insert(t[0]);
+                grown.release(&mut held);
             }
             true
         })?;
@@ -3278,13 +3305,14 @@ fn prepare_maintained_shacl_af(
     let mut wanted_held = Held::new(&d.budget);
     for t in candidates() {
         if !wanted.contains(t) && kept.infers(t) && !base.contains(t)? {
-            room_for_key(
+            let grown = room_for_key(
                 &mut wanted_held,
                 wanted.capacity(),
                 wanted.len(),
                 size_of::<[u64; 3]>(),
             )?;
             wanted.insert(*t);
+            grown.release(&mut wanted_held);
         }
     }
     let want = |t: &[u64; 3]| wanted.contains(t);
@@ -3403,7 +3431,8 @@ fn maintain_shacl_af(
     base.removed.sort_unstable();
     base.removed.dedup();
     // the options, the shapes, the class hierarchy and the blank nodes of the changes
-    match shacl_af::check(taken.kept(), snap, cfg, ids, &base, opts) {
+    // the check's scratch is admitted beside the resolved changes, on their budget
+    match shacl_af::check(taken.kept(), snap, cfg, ids, &base, opts, held.budget()) {
         Ok(None) => {}
         Ok(Some(f)) => {
             unchanged(taken);
@@ -4966,11 +4995,15 @@ fn prepare_changes_by<'a>(
     // the distinct candidates, with whether the inferred graph should hold them
     let mut cands: Vec<([u64; 3], bool)> = Vec::new();
     for t in candidates {
-        if !seen.contains(t) {
+        let grown = if seen.contains(t) {
+            Resized::NONE
+        } else {
             room_for_key(&mut held, seen.capacity(), seen.len(), fact)
-                .map_err(|e| e.with_context(context()))?;
-        }
-        if !seen.insert(*t) {
+                .map_err(|e| e.with_context(context()))?
+        };
+        let fresh = seen.insert(*t);
+        grown.release(&mut held);
+        if !fresh {
             continue;
         }
         let want = want(t) && terms.valid(t);
@@ -5501,7 +5534,7 @@ pub(crate) fn infer_set_with_exec(
         };
         let triple = Triple::new(s, p, o);
         if !out.contains(&triple) {
-            room_for_key(
+            let grown = room_for_key(
                 &mut set_held,
                 out.capacity(),
                 out.len(),
@@ -5519,6 +5552,7 @@ pub(crate) fn infer_set_with_exec(
                 set_held.shrink(merged - target);
             }
             out.insert(triple);
+            grown.release(&mut set_held);
         }
         Ok(true)
     })?;

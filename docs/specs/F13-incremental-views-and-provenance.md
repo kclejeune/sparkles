@@ -1029,7 +1029,9 @@ of Phases 2 and 3 is not built, and [ROADMAP](../ROADMAP.md) item 17 tracks it a
   triples than the larger of 4,096 and the node's kept rows, and joins that would examine
   more than the larger of 2^20 rows and 16 per kept row or pass the view's memory
   bound evaluate the query again. Item 221 tracks maintaining the other views
-  incrementally.
+  incrementally. A GeoSPARQL relation or metric property and `ql:has-predicate` read
+  the whole store, so `COMPILER` is `f13-phase2-8`, and a view that an earlier compiler
+  checkpointed after a geometry edit it did not follow is built again on recovery.
 - Turning RDFS on read or the materialized inferences on or off compiles every circuit
   again for the new setting and evaluates it on the next round. Views stay attached, and
   live queries receive the difference as a diff or a `reset`. A live query resumed at or

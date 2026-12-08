@@ -942,9 +942,17 @@ fn deletion_bounds_stop_maintenance() {
         let snap = txn.base().clone();
         let changes = h.changes(&kept.snap, &snap);
         assert!(
-            check(&kept, &snap, &h.cfg, &h.graphs, &changes, &h.opts)
-                .unwrap()
-                .is_none()
+            check(
+                &kept,
+                &snap,
+                &h.cfg,
+                &h.graphs,
+                &changes,
+                &h.opts,
+                &Budget::new(None)
+            )
+            .unwrap()
+            .is_none()
         );
         let mut work = DeletionWork::default();
         let r = maintain_checked(
@@ -1198,6 +1206,80 @@ fn run_wide_changes_are_charged() {
     assert_eq!(kept.heap_bytes() + table_bytes(cap, CHANGE), with);
     drop(d);
     txn.discard_terms().unwrap();
+}
+
+/// The schema check of shapes read from the input graphs classifies a changed triple by
+/// its predicate first. An added data triple whose object is a large literal or RDF 1.2
+/// triple term is not decoded, also under `rdf:type`, where only an IRI object can make
+/// the triple schema.
+#[test]
+fn schema_check_does_not_decode_changed_objects() {
+    let mut h = Harness::new(&format!("{ANCESTORS} ex:a ex:parent ex:b ."), fixpoint());
+    assert!(h.cfg.shapes.is_empty());
+    let big = "x".repeat(1 << 20);
+    h.update(&format!(
+        "INSERT DATA {{ ex:a ex:note <<( ex:b ex:says \"{big}\" )>> .
+                        ex:a rdf:type <<( ex:c ex:says \"{big}\" )>> .
+                        ex:a rdf:type \"{big}y\" .
+                        ex:a ex:label \"{big}z\" }}"
+    ));
+    let kept = h.kept.take().unwrap();
+    let snap = h.store.snapshot();
+    let changes = h.changes(&kept.snap, &snap);
+    assert_eq!(changes.added.len(), 4);
+    let budget = Budget::new(None);
+    let (r, _, largest) = crate::alloc_probe::peak_and_largest_of(|| {
+        check(&kept, &snap, &h.cfg, &h.graphs, &changes, &h.opts, &budget)
+    });
+    assert!(r.unwrap().is_none());
+    assert!(
+        largest < 1 << 20,
+        "the check allocated {largest} bytes at once"
+    );
+    // a schema triple is still found
+    h.kept = Some(kept);
+    assert_eq!(
+        h.step("INSERT DATA { ex:New a sh:NodeShape }"),
+        Ran::Fallback(SHAPES_CHANGED.into())
+    );
+}
+
+/// The check for generated blank nodes charges the key it rebuilds from the base
+/// vocabulary to the budget it is given, which holds the resolved changes, so that the
+/// two are admitted together against one limit.
+#[test]
+fn generated_blank_check_charges_the_given_budget() {
+    let mut h = Harness::new(
+        &format!("{BLANKS} ex:a ex:city \"Paris\" . ex:x ex:old <<( ex:y ex:about ex:z )>> ."),
+        fixpoint(),
+    );
+    h.update("INSERT DATA { ex:x ex:says <<( ex:y ex:about ex:z )>> }");
+    let kept = h.kept.take().unwrap();
+    assert!(!kept.generated.is_empty());
+    let snap = h.store.snapshot();
+    let changes = h.changes(&kept.snap, &snap);
+    let term = changes
+        .added
+        .iter()
+        .map(|t| Id(t[2]))
+        .find(|&o| snap.generation.is_triple_term(o).unwrap())
+        .expect("the added triple term");
+    assert_eq!(
+        term.tag(),
+        sparkles_core::id::Tag::Vocab,
+        "the triple term is a key of the base vocabulary"
+    );
+    const LIMIT: usize = 1 << 20;
+    let run =
+        |budget: &Arc<Budget>| check(&kept, &snap, &h.cfg, &h.graphs, &changes, &h.opts, budget);
+    assert!(run(&Budget::new(Some(LIMIT))).unwrap().is_none());
+    // the same limit, all but a byte of it held by the resolved changes
+    let shared = Budget::new(Some(LIMIT));
+    let resolved = Held::try_new(&shared, LIMIT - 1).unwrap();
+    let e = run(&shared).expect_err("the rebuilt key does not fit beside the changes");
+    assert!(format!("{e:#}").contains("memory limit"), "{e:#}");
+    drop(resolved);
+    assert_eq!(shared.used(), 0);
 }
 
 /// The check for generated blank nodes walks the key of a triple term in place: a
