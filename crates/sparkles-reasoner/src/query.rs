@@ -379,7 +379,14 @@ impl ReasoningProvider for QueryReasoner {
         format!("demand, profile {}", self.shared.profile.name())
     }
 
+    /// A session for one query. Under `owl-ql` it derives the patterns the rewriting
+    /// leaves with the rules of the OWL 2 QL axioms of the input graphs the caller reads
+    /// (`qlrewrite::FallbackRules`), so it reads no axiom outside the profile.
     fn start(&self, req: SessionRequest) -> Result<Box<dyn ReasoningSession>> {
+        if self.shared.profile == Profile::OwlQl {
+            let shared = self.ql_fallback(&req)?;
+            return Ok(Box::new(Session::new(shared, req)?));
+        }
         Ok(Box::new(Session::new(self.shared.clone(), req)?))
     }
 
@@ -429,6 +436,7 @@ impl ReasoningProvider for QueryReasoner {
             query,
             bound,
             &charged_tbox.tbox,
+            &charged_tbox.graphs,
             self.shared.max_union,
             &budget,
             extensions,
@@ -438,6 +446,39 @@ impl ReasoningProvider for QueryReasoner {
 }
 
 impl QueryReasoner {
+    /// The configuration of an `owl-ql` session: the rules of the OWL 2 QL axioms of the
+    /// input graphs `req`'s caller reads, with the configured vocabularies, in place of
+    /// the `owl-rl` rules. The digest of the rule text keys its tables.
+    fn ql_fallback(&self, req: &SessionRequest) -> Result<Arc<Shared>> {
+        let parent = self.shared.resolve_memory_parent(req);
+        let budget = crate::budget::Budget::with_parent(
+            req.max_memory.map(|m| m.min(usize::MAX as u64) as usize),
+            parent,
+        );
+        let tbox = crate::qlrewrite::tbox_charged(req, &self.shared.inputs, &budget)?;
+        // the rules are made once per TBox, and the session's copy lives while it runs
+        let _rules_held = crate::budget::Held::try_new(&budget, tbox.fallback_bytes())
+            .map_err(|e| memory_error(e, "the OWL 2 QL fallback rules"))?;
+        let fallback = tbox.fallback_rules();
+        let profile = Profile::Rules(fallback.text.clone());
+        let mut rules = fallback.rules.clone();
+        let mut sources = vec!["owl-ql".to_string(); rules.len()];
+        for v in &self.shared.extras.vocabularies {
+            let more = v
+                .rules()
+                .map_err(|e| component("reasoning-failed", format!("the {v} vocabulary: {e}")))?;
+            sources.extend(std::iter::repeat_n(v.name().to_string(), more.len()));
+            rules.extend(more);
+        }
+        let mut shared = (*self.shared).clone();
+        shared.digest = crate::rules_digest(&profile, &self.shared.extras);
+        shared.rules = rules;
+        shared.sources = sources;
+        shared.program = None;
+        shared.direct_program = false;
+        Ok(Arc::new(shared))
+    }
+
     /// A session for an explanation (spec F18 §3.1). Linear recursion is not rewritten,
     /// so every fact it derives has an instance of an original rule among the facts
     /// derived. Its demands neither read nor fill the table cache, since a table's facts

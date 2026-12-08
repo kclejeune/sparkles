@@ -571,3 +571,274 @@ fn copies_are_charged_with_their_strings() {
         .expect("the copies pass the memory budget");
     assert!(e.to_string().contains("the OWL 2 QL rewriting"), "{e}");
 }
+
+/// The answers of `q` as one string per row, sorted, each once, under `o`.
+fn sorted(s: &Store, q: &str, o: &QueryOptions) -> Vec<String> {
+    answers(&run(s, q, o))
+}
+
+fn iri(local: &str) -> String {
+    format!("<{EX}{local}>")
+}
+
+/// Item 985: a reflexive property relates each individual to itself, which W3C's
+/// `New-Feature-ReflexiveProperty-001` asks of a named individual, and the individuals
+/// are those the stored facts name, not their classes, properties or literals.
+#[test]
+fn a_reflexive_property_relates_each_individual_to_itself() {
+    let s = store(
+        "ex:knows a owl:ObjectProperty , owl:ReflexiveProperty .
+         ex:peter a owl:NamedIndividual .
+         ex:C a owl:Class . ex:a ex:other ex:b . ex:c ex:age 5 . ex:d a ex:C .
+         ex:a ex:knows ex:b .",
+    );
+    let o = ql(None);
+    assert!(run(&s, "ASK { ex:peter ex:knows ex:peter }", &o).boolean);
+    assert!(run(&s, "ASK { ex:zed ex:knows ex:zed }", &o).boolean);
+    assert!(!run(&s, "ASK { ex:peter ex:knows ex:a }", &o).boolean);
+    let all = ["a", "b", "c", "d", "peter"].map(iri).to_vec();
+    assert_eq!(sorted(&s, "SELECT ?x { ?x ex:knows ?x }", &o), all);
+    let mut pairs: Vec<String> = all.iter().map(|x| format!("{x} {x}")).collect();
+    pairs.push(format!("{} {}", iri("a"), iri("b")));
+    pairs.sort();
+    assert_eq!(sorted(&s, "SELECT ?x ?y { ?x ex:knows ?y }", &o), pairs);
+    // an unnamed successor: every individual knows someone
+    assert_eq!(sorted(&s, "SELECT ?x { ?x ex:knows ?y }", &o), all);
+    // the rewriting reads the stored facts and derives nothing
+    let r = run(&s, "SELECT ?x { ?x ex:knows ?x }", &o);
+    assert_eq!(r.reasoning().unwrap().report.tables, 0);
+}
+
+/// Item 985: `owl:Thing ⊑ A` makes every individual of the stored facts an `A`.
+#[test]
+fn owl_thing_on_the_left_makes_every_individual_a_member() {
+    let s = store(
+        "ex:A a owl:Class . ex:B a owl:Class . owl:Thing rdfs:subClassOf ex:A .
+         ex:a ex:p \"lit\" . ex:b a ex:B .",
+    );
+    let o = ql(None);
+    assert_eq!(
+        sorted(&s, "SELECT ?x { ?x a ex:A }", &o),
+        ["a", "b"].map(iri).to_vec()
+    );
+    assert!(run(&s, "ASK { ex:zed a ex:A }", &o).boolean);
+}
+
+/// Item 985: a data existential with a datatype on the left holds for the values of the
+/// property and its subproperties in the datatype's value space.
+#[test]
+fn a_datatype_existential_reads_values_in_its_datatype() {
+    let s = store(
+        "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+         ex:age a owl:DatatypeProperty . ex:years a owl:DatatypeProperty ;
+             rdfs:subPropertyOf ex:age .
+         ex:Aged a owl:Class .
+         [ a owl:Restriction ; owl:onProperty ex:age ;
+           owl:someValuesFrom xsd:nonNegativeInteger ] rdfs:subClassOf ex:Aged .
+         ex:a ex:age 5 . ex:b ex:age -3 . ex:c ex:age \"x\" . ex:d ex:years \"7\"^^xsd:int .
+         ex:e ex:age 2.5 .",
+    );
+    assert_eq!(
+        sorted(&s, "SELECT ?x { ?x a ex:Aged }", &ql(None)),
+        ["a", "d"].map(iri).to_vec()
+    );
+}
+
+/// Item 985: the triples of undeclared properties state inclusions the rewriting uses.
+#[test]
+fn triples_about_undeclared_properties_are_used() {
+    let s = store("ex:q rdfs:subPropertyOf ex:r . ex:r rdfs:domain ex:D . ex:a ex:q ex:b .");
+    let o = ql(None);
+    assert_eq!(
+        sorted(&s, "SELECT ?x ?y { ?x ex:r ?y }", &o),
+        vec![format!("{} {}", iri("a"), iri("b"))]
+    );
+    assert_eq!(sorted(&s, "SELECT ?x { ?x a ex:D }", &o), vec![iri("a")]);
+    let r = run(&s, "SELECT ?x { ?x a ex:D }", &o);
+    let warned = format!("{:?}", r.plan().warnings);
+    assert!(!warned.contains("not OWL axioms"), "{warned}");
+}
+
+fn reasoner_options(profile: Profile, inputs: Inputs) -> QueryOptions {
+    let r = QueryReasoner::new(profile, &Extras::default(), inputs).unwrap();
+    QueryOptions {
+        prefixes: vec![("ex".into(), EX.into())],
+        no_cache: true,
+        reasoning: Some(r.provider()),
+        ..Default::default()
+    }
+}
+
+/// Item 985: the rewritten patterns read the named input graphs, as the `owl-rl` demand
+/// program reads them, and no other named graph.
+#[test]
+fn rewritten_patterns_read_the_named_input_graphs() {
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        format!(
+            "{HEAD}
+             ex:Person a owl:Class . ex:Professor a owl:Class .
+             ex:teaches a owl:ObjectProperty ; rdfs:domain ex:Professor .
+             ex:Professor rdfs:subClassOf ex:Person .
+             ex:dan a ex:Professor .
+             GRAPH <{EX}g> {{ ex:ann a ex:Professor . ex:bob a ex:Person .
+                 ex:cy ex:teaches ex:c1 . }}
+             GRAPH <{EX}other> {{ ex:eve a ex:Professor . }}"
+        )
+        .into_bytes(),
+        RdfFormat::TriG,
+        None,
+    )])
+    .unwrap();
+    let inputs = Inputs {
+        data_graphs: vec![
+            sparkles_reasoner::GraphRef::Default,
+            sparkles_reasoner::GraphRef::Named(format!("{EX}g")),
+        ],
+        ..Inputs::default()
+    };
+    let q = "SELECT ?x { ?x a ex:Person }";
+    let want = ["ann", "bob", "cy", "dan"].map(iri).to_vec();
+    let got = run(&s, q, &reasoner_options(Profile::OwlQl, inputs.clone()));
+    assert_eq!(answers(&got), want);
+    assert_eq!(got.reasoning().unwrap().report.tables, 0);
+    // the owl-rl demand program derives the same facts from the named input graph, and
+    // adds to the query's view only those no input graph stores, so the stored fact of
+    // ex:bob is the rewriting's alone
+    let rl = sorted(&s, q, &reasoner_options(Profile::OwlRl, inputs.clone()));
+    eprintln!("owl-rl demand over the named input graph: {rl:?}");
+    assert!(rl.iter().all(|a| want.contains(a)), "{rl:?}");
+    for derived in ["ann", "cy", "dan"].map(iri) {
+        assert!(rl.contains(&derived), "{rl:?}");
+    }
+    // a join across the graphs: a stored fact of each
+    assert_eq!(
+        sorted(
+            &s,
+            "SELECT ?x { ?x a ex:Professor . ?x ex:teaches ?c }",
+            &reasoner_options(Profile::OwlQl, inputs)
+        ),
+        vec![iri("cy")]
+    );
+    // the default inputs read the default graph alone
+    assert_eq!(
+        sorted(&s, q, &reasoner_options(Profile::OwlQl, Inputs::default())),
+        vec![iri("dan")]
+    );
+}
+
+/// Item 985: which variables may stand for an unnamed individual follows their scope.
+#[test]
+fn an_unnamed_individual_follows_the_scope_of_its_variable() {
+    let s = store(&format!(
+        "{A8} ex:advises a owl:ObjectProperty . ex:bob ex:advises ex:cy ."
+    ));
+    let o = ql(None);
+    assert_eq!(
+        sorted(
+            &s,
+            "SELECT ?x { { ?x ex:teaches ?c } UNION { ?x ex:advises ?c } }",
+            &o
+        ),
+        ["ann", "bob"].map(iri).to_vec()
+    );
+    assert_eq!(
+        sorted(
+            &s,
+            "SELECT ?x ?c { { SELECT ?x { ?x ex:teaches ?c } } BIND(ex:k AS ?c) }",
+            &o
+        ),
+        vec![format!("{} {}", iri("ann"), iri("k"))]
+    );
+    // ?c read by the join stays a variable that stored facts bind
+    assert!(sorted(&s, "SELECT ?x { ?x ex:teaches ?c . ?c ex:advises ?d }", &o).is_empty());
+}
+
+/// Item 985: past `budget.maxUnion`, and for a pattern the rewriting cannot express, the
+/// demand program has the rules of the OWL 2 QL axioms, so an axiom outside the profile,
+/// such as a transitive property, derives nothing that the rewriting would not.
+#[test]
+fn the_fallback_reads_only_the_ql_axioms() {
+    let s = store(
+        "ex:p a owl:ObjectProperty , owl:TransitiveProperty .
+         ex:q a owl:ObjectProperty ; rdfs:subPropertyOf ex:p .
+         ex:a ex:p ex:b . ex:b ex:p ex:c . ex:x ex:q ex:y .",
+    );
+    let q = "SELECT ?s ?o { ?s ?prop ?o FILTER(?prop = ex:p) }";
+    let pair = |a: &str, b: &str| format!("{} {}", iri(a), iri(b));
+    let r = run(&s, q, &ql(None));
+    assert_eq!(
+        answers(&r),
+        vec![pair("a", "b"), pair("b", "c"), pair("x", "y")]
+    );
+    let warned = format!("{:?}", r.plan().warnings);
+    assert!(warned.contains("over the OWL 2 QL axioms"), "{warned}");
+    assert!(warned.contains("outside OWL 2 QL"), "{warned}");
+    // the owl-rl program reads the transitive property
+    let rl = reasoner_options(Profile::OwlRl, Inputs::default());
+    assert!(sorted(&s, q, &rl).contains(&pair("a", "c")));
+    // the same past the bound
+    let mut onto = String::from(
+        "ex:A a owl:Class . ex:B a owl:Class . ex:t a owl:ObjectProperty , owl:TransitiveProperty . ex:t rdfs:domain ex:A .\n",
+    );
+    for i in 0..12 {
+        onto.push_str(&format!(
+            "ex:p{i} a owl:ObjectProperty ; rdfs:domain ex:A . ex:q{i} a owl:ObjectProperty ; rdfs:domain ex:B .\n"
+        ));
+    }
+    onto.push_str("ex:x ex:p3 ex:u . ex:y ex:q7 ex:v . ex:z ex:t ex:w .\n");
+    let s = store(&onto);
+    let q = "SELECT ?x ?y { ?x a ex:A . ?y a ex:B }";
+    assert_eq!(
+        answers(&run(&s, q, &ql(None))),
+        answers(&run(&s, q, &ql(Some(50))))
+    );
+}
+
+/// Item 985: an edit of the ontology changes the answers at the next query, and the
+/// profile check of the axioms the rewriting reads is recorded with the commit of the
+/// change, which a commit of data alone leaves as it was.
+#[test]
+fn an_ontology_edit_runs_the_profile_check_again() {
+    use sparkles_core::sparql::reasoning::SessionRequest;
+    let s = store("ex:A a owl:Class . ex:B a owl:Class . ex:b a ex:B .");
+    let r = QueryReasoner::new(Profile::OwlQl, &Extras::default(), Inputs::default()).unwrap();
+    let o = QueryOptions {
+        prefixes: vec![("ex".into(), EX.into())],
+        reasoning: Some(r.provider()),
+        ..Default::default()
+    };
+    let check = || {
+        let req = SessionRequest {
+            snap: s.snapshot(),
+            readable: None,
+            stop: Arc::new(|| Ok(())),
+            max_memory: None,
+            memory_parent: None,
+            no_cache: false,
+        };
+        r.owl_ql_tbox(&req).unwrap().unwrap()
+    };
+    let update = |u: &str| {
+        sparkles_core::sparql::update::update(
+            &s,
+            &format!("{} {u}", "PREFIX ex: <http://ex.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+    };
+    let q = "SELECT ?x { ?x a ex:A }";
+    assert!(sorted(&s, q, &o).is_empty());
+    update("INSERT DATA { ex:B rdfs:subClassOf ex:A }");
+    let changed = s.snapshot().commit;
+    assert_eq!(sorted(&s, q, &o), vec![iri("b")]);
+    assert_eq!(check().checked_at, changed);
+    update("INSERT DATA { ex:c a ex:B }");
+    assert_eq!(sorted(&s, q, &o), ["b", "c"].map(iri).to_vec());
+    assert_eq!(check().checked_at, changed);
+    assert_eq!(check().outside_count, 0);
+    update("INSERT DATA { ex:B owl:equivalentClass [ owl:unionOf ( ex:A ex:C ) ] }");
+    let t = check();
+    assert_eq!(t.checked_at, s.snapshot().commit);
+    assert_eq!(t.outside_count, 1);
+}

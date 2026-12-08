@@ -193,10 +193,11 @@ fn unification_binds_distinguished_variables_again() {
 
 #[test]
 fn terminology_that_is_no_owl_axiom_is_reported() {
-    // an undeclared property's subproperty triple maps to no OWL axiom
+    // a restriction node without its property maps to no OWL axiom and states no
+    // inclusion between named classes or properties
     let r = rewritten(
-        "ex:q rdfs:subPropertyOf ex:r .",
-        "SELECT ?x ?y { ?x ex:r ?y }",
+        "ex:x owl:someValuesFrom ex:B .",
+        "SELECT ?x ?y { ?x ex:u ?y }",
         1024,
     );
     assert!(branches(&r).is_empty());
@@ -205,6 +206,355 @@ fn terminology_that_is_no_owl_axiom_is_reported() {
         "{:?}",
         r.warnings
     );
+}
+
+/// Item 985: a triple about an undeclared property still states a DL-Lite inclusion,
+/// which the rewriting uses instead of dropping it.
+#[test]
+fn a_triple_about_an_undeclared_property_is_used() {
+    let r = rewritten(
+        "ex:q rdfs:subPropertyOf ex:r .",
+        "SELECT ?x ?y { ?x ex:r ?y }",
+        1024,
+    );
+    assert_eq!(branches(&r), vec![2]);
+    assert!(
+        !r.warnings.iter().any(|w| w.contains("not OWL axioms")),
+        "{:?}",
+        r.warnings
+    );
+    let t = tbox(&format!(
+        "@prefix ex: <{EX}> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . \
+         @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> . \
+         ex:q rdfs:subPropertyOf ex:r . ex:u rdfs:domain ex:D . ex:u rdfs:range ex:R . \
+         ex:v rdfs:range xsd:integer . ex:w owl:inverseOf ex:u . \
+         ex:s a owl:SymmetricProperty ."
+    ));
+    // the reader types most of the properties from their use, and the subproperty
+    // triple of two properties it cannot type is read here
+    assert_eq!(t.unmapped, 0, "{t:?}");
+    assert!(t.untyped >= 1, "{t:?}");
+    // the domain, the range and the inverse are used, and the datatype range changes
+    // nothing
+    for (q, n) in [
+        ("SELECT ?x { ?x a ex:D }", 3),
+        ("SELECT ?x { ?x a ex:R }", 3),
+        ("SELECT ?x ?y { ?x ex:u ?y }", 2),
+        ("SELECT ?x ?y { ?x ex:s ?y }", 2),
+    ] {
+        let r = rewrite_query(
+            &parse(&format!("PREFIX ex: <{EX}> {q}")),
+            &[],
+            &t,
+            1024,
+            None,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(branches(&r), vec![n], "{q}");
+    }
+}
+
+fn rewrite_text(t: &Tbox, q: &str) -> Rewritten {
+    rewrite_query(
+        &parse(&format!(
+            "PREFIX ex: <{EX}> PREFIX owl: <http://www.w3.org/2002/07/owl#> {q}"
+        )),
+        &[],
+        t,
+        1024,
+        None,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+const PREFIXES: &str = "@prefix ex: <http://ex.org/> . \
+    @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+    @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . \
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> . ";
+
+/// Item 985: `P(x, y)` of a reflexive property `P` is also answered by every individual
+/// `x` with `y` bound to it, and `P(a, a)` of a named individual holds outright.
+#[test]
+fn a_reflexive_property_relates_every_individual_to_itself() {
+    let t = tbox(&format!(
+        "{PREFIXES} ex:knows a owl:ObjectProperty , owl:ReflexiveProperty ."
+    ));
+    assert!(t.extended && t.reflexive.len() == 1, "{t:?}");
+    assert!(t.unused.is_empty(), "{:?}", t.unused);
+    let r = rewrite_text(&t, "SELECT ?x ?y { ?x ex:knows ?y }");
+    assert_eq!(branches(&r), vec![2]);
+    let sse = r.query.to_sse();
+    // the individuals of the stored facts, and the second variable bound to the first
+    assert!(sse.contains("strstarts"), "{sse}");
+    assert!(
+        sse.contains("(extend ((?y ?x))") || sse.contains("(extend ((?x ?y))"),
+        "{sse}"
+    );
+    // a named individual is related to itself, whatever the data: the branch has no atom
+    let r = rewrite_text(&t, "ASK { ex:peter ex:knows ex:peter }");
+    assert_eq!(branches(&r), vec![1], "{}", r.query.to_sse());
+    // a subproperty of a reflexive property is not reflexive, and its super is
+    let t = tbox(&format!(
+        "{PREFIXES} ex:knows a owl:ObjectProperty , owl:ReflexiveProperty . \
+         ex:meets a owl:ObjectProperty . ex:knows rdfs:subPropertyOf ex:meets ."
+    ));
+    assert_eq!(
+        branches(&rewrite_text(&t, "SELECT ?x ?y { ?x ex:meets ?y }")),
+        vec![3]
+    );
+}
+
+/// Item 985: `owl:Thing ⊑ A` makes every individual an `A`, and an existential with
+/// `owl:Thing` on the left does the same for its property.
+#[test]
+fn owl_thing_on_the_left_answers_every_individual() {
+    let t = tbox(&format!(
+        "{PREFIXES} ex:A a owl:Class . owl:Thing rdfs:subClassOf ex:A . \
+         ex:p a owl:ObjectProperty . owl:Thing rdfs:subClassOf \
+         [ a owl:Restriction ; owl:onProperty ex:p ; owl:someValuesFrom owl:Thing ] ."
+    ));
+    assert!(t.unused.is_empty(), "{:?}", t.unused);
+    let r = rewrite_text(&t, "SELECT ?x { ?x a ex:A }");
+    assert_eq!(branches(&r), vec![2]);
+    assert!(r.query.to_sse().contains("strstarts"));
+    // every individual has an unnamed p-successor
+    let r = rewrite_text(&t, "SELECT ?x { ?x ex:p ?y }");
+    assert_eq!(branches(&r), vec![2]);
+    // a named individual is an A outright
+    let r = rewrite_text(&t, "ASK { ex:a a ex:A }");
+    assert_eq!(branches(&r), vec![1]);
+}
+
+/// Item 985: a data existential with a datatype on the left reads the values of the
+/// property, and of its subproperties, in that datatype's value space.
+#[test]
+fn a_datatype_existential_on_the_left_filters_its_values() {
+    let t = tbox(&format!(
+        "{PREFIXES} ex:age a owl:DatatypeProperty . ex:years a owl:DatatypeProperty ; \
+         rdfs:subPropertyOf ex:age . ex:Aged a owl:Class . \
+         [ a owl:Restriction ; owl:onProperty ex:age ; \
+           owl:someValuesFrom xsd:nonNegativeInteger ] rdfs:subClassOf ex:Aged ."
+    ));
+    assert!(t.unused.is_empty(), "{:?}", t.unused);
+    let r = rewrite_text(&t, "SELECT ?x { ?x a ex:Aged }");
+    // Aged(x), age(x, v ∈ nonNegativeInteger), years(x, v ∈ nonNegativeInteger)
+    assert_eq!(branches(&r), vec![3]);
+    let sse = r.query.to_sse();
+    assert!(sse.contains("datatype"), "{sse}");
+    assert!(
+        sse.contains("<http://www.w3.org/2001/XMLSchema#int>"),
+        "{sse}"
+    );
+    // a superclass's existential with the same datatype implies it
+    let t = tbox(&format!(
+        "{PREFIXES} ex:age a owl:DatatypeProperty . ex:Aged a owl:Class . ex:Adult a owl:Class . \
+         [ a owl:Restriction ; owl:onProperty ex:age ; owl:someValuesFrom xsd:integer ] \
+             rdfs:subClassOf ex:Aged . \
+         ex:Adult rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:age ; \
+             owl:someValuesFrom xsd:integer ] ."
+    ));
+    assert_eq!(
+        branches(&rewrite_text(&t, "SELECT ?x { ?x a ex:Aged }")),
+        vec![3]
+    );
+    let (members, range) = datatype_members("http://www.w3.org/2001/XMLSchema#byte");
+    assert!(members.contains(&"http://www.w3.org/2001/XMLSchema#integer".to_string()));
+    assert_eq!(range, Some((Some(-128), Some(127))));
+}
+
+/// Item 985: a variable is distinguished by the algebraic scope of its pattern, not by
+/// its name over the whole query.
+#[test]
+fn a_variable_is_distinguished_by_its_scope() {
+    let onto = "ex:Professor rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:teaches ; \
+                owl:someValuesFrom owl:Thing ] . \
+                ex:Professor rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:advises ; \
+                owl:someValuesFrom owl:Thing ] .";
+    // the two branches of a union do not join on ?c, which nothing above them reads
+    let r = rewritten(
+        onto,
+        "SELECT ?x { { ?x ex:teaches ?c } UNION { ?x ex:advises ?c } }",
+        1024,
+    );
+    assert_eq!(branches(&r), vec![2, 2]);
+    // ?c of a subquery is another variable than ?c outside it
+    let r = rewritten(
+        onto,
+        "SELECT ?x ?c { { SELECT ?x { ?x ex:teaches ?c } } BIND(ex:k AS ?c) }",
+        1024,
+    );
+    assert_eq!(branches(&r), vec![2]);
+    // EXISTS reads only the variables the row holds
+    let r = rewritten(
+        onto,
+        "SELECT ?x { ?x a ex:Professor FILTER EXISTS { ?x ex:teaches ?c } }",
+        1024,
+    );
+    assert_eq!(branches(&r), vec![2]);
+    // a join, an optional part, a filter, an ordering or a group reads the variable
+    for q in [
+        "SELECT ?x { ?x ex:teaches ?c . ?c ex:name ?n }",
+        "SELECT ?x { ?x ex:teaches ?c OPTIONAL { ?c ex:name ?n } }",
+        "SELECT ?x { ?x ex:teaches ?c FILTER(?c != ex:k) }",
+        "SELECT ?x { ?x ex:teaches ?c } ORDER BY ?c",
+        "SELECT ?x (COUNT(?c) AS ?n) { ?x ex:teaches ?c } GROUP BY ?x",
+        "SELECT (COUNT(*) AS ?n) { ?x ex:teaches ?c }",
+        "SELECT ?x { ?x ex:advises ?y { SELECT ?y ?c { ?y ex:teaches ?c } } }",
+    ] {
+        let r = rewritten(onto, q, 1024);
+        assert!(
+            branches(&r)
+                .iter()
+                .all(|&n| n != 2 || q.contains("advises")),
+            "{q}: {:?}",
+            branches(&r)
+        );
+        assert!(
+            !r.query.to_sse().contains("antijoin") || q.contains("advises"),
+            "{q}"
+        );
+    }
+    // a projection that drops ?c ends its scope, so a subquery that does not project it
+    // leaves it to unnamed individuals even when the outer query has a ?c
+    let r = rewritten(
+        onto,
+        "SELECT ?x ?c { { SELECT ?x { ?x ex:teaches ?c } } ?x ex:name ?c }",
+        1024,
+    );
+    assert_eq!(branches(&r), vec![2]);
+}
+
+/// Item 985: rows left to unnamed individuals are dropped by one anti-join against the
+/// values of the wider groups, not by a `NOT EXISTS` evaluated per row.
+#[test]
+fn rows_left_to_unnamed_individuals_take_one_anti_join() {
+    let r = rewritten(
+        "ex:Professor rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:teaches ; \
+         owl:someValuesFrom owl:Thing ] .",
+        "SELECT ?x { ?x ex:teaches ?c }",
+        1024,
+    );
+    let sse = r.query.to_sse();
+    assert!(sse.contains("(antijoin"), "{sse}");
+    assert!(!sse.contains("notexists"), "{sse}");
+}
+
+/// Item 985: the rewritten patterns read the named input graphs beside the default graph.
+#[test]
+fn rewritten_patterns_read_the_named_input_graphs() {
+    let t = subclass_tbox();
+    let g = NamedNode::new_unchecked("http://ex.org/g");
+    let r = rewrite_query_reading(
+        &parse(&format!("PREFIX ex: <{EX}> SELECT ?s {{ ?s a ex:A }}")),
+        &[],
+        &t,
+        std::slice::from_ref(&g),
+        1024,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let sse = r.query.to_sse();
+    assert!(sse.contains("(graph <http://ex.org/g>"), "{sse}");
+    assert_eq!(branches(&r), vec![2]);
+}
+
+/// Item 985: the fallback's rules are the inclusions of the OWL 2 QL axioms, and no
+/// axiom outside the profile gives one.
+#[test]
+fn the_fallback_rules_hold_only_the_ql_inclusions() {
+    let t = tbox(&format!(
+        "{PREFIXES} ex:A a owl:Class . ex:B a owl:Class . ex:p a owl:ObjectProperty . \
+         ex:q a owl:ObjectProperty . ex:t a owl:ObjectProperty , owl:TransitiveProperty . \
+         ex:B rdfs:subClassOf ex:A . ex:p rdfs:domain ex:A . ex:q rdfs:subPropertyOf ex:p . \
+         ex:q owl:inverseOf ex:r . ex:r a owl:ObjectProperty . \
+         ex:C owl:equivalentClass [ owl:intersectionOf ( ex:A ex:B ) ] ."
+    ));
+    assert!(t.outside_count >= 2, "{t:?}");
+    let f = t.fallback_rules();
+    assert!(
+        f.text
+            .contains("(?x rdf:type <http://ex.org/B>) -> (?x rdf:type <http://ex.org/A>)")
+    );
+    assert!(
+        f.text
+            .contains("(?x <http://ex.org/p> ?y) -> (?x rdf:type <http://ex.org/A>)")
+    );
+    assert!(
+        f.text
+            .contains("(?x <http://ex.org/q> ?y) -> (?x <http://ex.org/p> ?y)")
+    );
+    assert!(
+        f.text
+            .contains("(?x <http://ex.org/r> ?y) -> (?y <http://ex.org/q> ?x)")
+    );
+    assert!(!f.text.contains("ex.org/t>"), "{}", f.text);
+    assert!(!f.text.contains("ex.org/C>"), "{}", f.text);
+    assert_eq!(f.rules.len(), f.text.lines().count());
+    // made once per TBox
+    assert!(Arc::ptr_eq(&f, &t.fallback_rules()));
+}
+
+/// Item 985: the kept TBox serves the commits that change no terminology triple of the
+/// input graphs, and a commit that changes one reads the axioms again and records the
+/// commit of the check.
+#[test]
+fn the_profile_check_runs_again_on_each_ontology_change() {
+    let s = test_store(
+        "ex:A a owl:Class . ex:B a owl:Class . ex:B rdfs:subClassOf ex:A . ex:b a ex:B .",
+    );
+    let _kept = KEPT_TEST_LOCK.lock();
+    let pinned = s.snapshot();
+    let at = |snap: Arc<sparkles_core::store::Snapshot>| SessionRequest {
+        snap,
+        readable: None,
+        stop: Arc::new(|| Ok(())),
+        max_memory: None,
+        memory_parent: None,
+        no_cache: false,
+    };
+    let req = |s: &sparkles_core::store::Store| at(s.snapshot());
+    let budget = crate::budget::Budget::with_parent(None, None);
+    let inputs = crate::Inputs::default();
+    let first = tbox_charged(&req(&s), &inputs, &budget).unwrap();
+    let c0 = s.snapshot().commit;
+    assert_eq!(first.checked_at, c0);
+    // a data commit keeps the TBox and its check
+    let update = |s: &sparkles_core::store::Store, u: &str| {
+        sparkles_core::sparql::update::update(
+            s,
+            &format!("PREFIX ex: <{EX}> PREFIX owl: <http://www.w3.org/2002/07/owl#> {u}"),
+            &Default::default(),
+        )
+        .unwrap();
+    };
+    update(&s, "INSERT DATA { ex:c a ex:B . ex:c ex:p ex:d }");
+    let second = tbox_charged(&req(&s), &inputs, &budget).unwrap();
+    assert!(Arc::ptr_eq(&first.tbox, &second.tbox));
+    assert_eq!(second.checked_at, c0);
+    // a terminology commit runs the check again, which finds an axiom outside OWL 2 QL
+    update(&s, "INSERT DATA { ex:p a owl:TransitiveProperty }");
+    let c2 = s.snapshot().commit;
+    let third = tbox_charged(&req(&s), &inputs, &budget).unwrap();
+    assert!(!Arc::ptr_eq(&first.tbox, &third.tbox));
+    assert_eq!(third.checked_at, c2);
+    assert_eq!(third.outside_count, 1);
+    // and so does one that removes it
+    update(&s, "DELETE DATA { ex:p a owl:TransitiveProperty }");
+    let fourth = tbox_charged(&req(&s), &inputs, &budget).unwrap();
+    assert_eq!(fourth.outside_count, 0);
+    assert!(fourth.checked_at > c2);
+    let again = tbox_charged(&req(&s), &inputs, &budget).unwrap();
+    assert!(Arc::ptr_eq(&fourth.tbox, &again.tbox));
+    // a snapshot of an earlier commit gets the axioms of its own terminology
+    let back = tbox_charged(&at(pinned), &inputs, &budget).unwrap();
+    assert_eq!(back.outside_count, 0);
+    assert_eq!(back.checked_at, c0);
 }
 
 /// A rewriting that passes `budget.maxUnion` gives its memory back, so many such patterns
@@ -263,6 +613,8 @@ fn a_copy_is_charged_with_the_names_it_binds() {
             Expression::NamedNode(NamedNode::new_unchecked(format!("{EX}a"))),
         )],
         bind_names: long.len(),
+        extra: vec![],
+        filters: vec![],
     };
     rw_bytes += b.bytes();
     assert!(rw_bytes >= long.len(), "{rw_bytes}");
@@ -278,6 +630,8 @@ fn a_copy_is_charged_with_a_bound_literals_language() {
         values: vec![],
         binds: vec![(0, Expression::Literal(lit))],
         bind_names: 0,
+        extra: vec![],
+        filters: vec![],
     };
     assert!(b.bytes() >= tag.len(), "{}", b.bytes());
 }
@@ -313,7 +667,7 @@ fn temporary_branch_is_admitted_before_rendering_or_fresh_var_allocation() {
         extensions: None,
         bound: FxHashMap::default(),
         counts,
-        all_distinguished: false,
+        graphs: Vec::new(),
         fresh: 0,
         path_warned: false,
         derive: Vec::new(),
@@ -322,7 +676,9 @@ fn temporary_branch_is_admitted_before_rendering_or_fresh_var_allocation() {
         emitted_held: crate::budget::Held::new(&budget),
         budget: budget.clone(),
     };
-    let err = match rw.bgp(&patterns) {
+    let mut needed = Needed::default();
+    needed.vars.insert("s".into());
+    let err = match rw.bgp(&patterns, &needed) {
         Ok(_) => panic!("expected ServerMemory refusal on large temporary branch"),
         Err(err) => err,
     };

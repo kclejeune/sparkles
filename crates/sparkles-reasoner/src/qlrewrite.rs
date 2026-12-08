@@ -9,31 +9,35 @@
 //! form: `B1 ⊑ B2` between basic concepts, a class `A` or `∃R` for a property or inverse
 //! property `R`, and `R1 ⊑ R2` between properties. A qualified existential `B ⊑ ∃R.A` is
 //! normalized with a fresh property `Q`, as `Q ⊑ R`, `B ⊑ ∃Q` and `∃Q⁻ ⊑ A`. No stored fact
-//! uses `Q`, so a branch that still names it matches nothing and is dropped. Negative
+//! uses `Q`, so a branch that still names it matches nothing and is dropped. `owl:Thing`
+//! and a data existential with a datatype may stand on the left of an inclusion, and a
+//! property may be reflexive. A terminology triple of an undeclared property, which maps
+//! to no axiom, is read as the inclusion it would state with a declaration. Negative
 //! inclusions (disjointness, irreflexivity, asymmetry and complements) do not change the
-//! answers of a consistent ontology and are left out. Reflexive properties and inclusions
-//! into or out of `owl:Thing` are not used, and the TBox lists them with the axioms outside
-//! the profile.
+//! answers of a consistent ontology and are left out.
 //!
 //! **PerfectRef.** An atom is `A(t)` for a pattern `t rdf:type A` with a class `A`, or
 //! `P(t1, t2)` for a pattern `t1 P t2`. A term is a variable, a constant or `_`, a
-//! non-distinguished variable that occurs once. A variable is distinguished when the query
-//! uses it outside the pattern: in a projection, a filter, another pattern, a CONSTRUCT
-//! template or anything else, and every variable is when the query counts its solutions
-//! with `COUNT(*)`. The procedure replaces each atom by the atoms that imply it under an
-//! applicable inclusion, unifies pairs of atoms, and repeats until no new query appears.
-//! `A(x)` is implied through `B ⊑ A`, `P(x, _)` through `B ⊑ ∃P`, `P(_, x)` through
-//! `B ⊑ ∃P⁻` and `P(x, y)` through `R ⊑ P`. A distinguished variable that a unification
-//! binds to a constant or to another distinguished variable is bound again in the branch,
-//! with `BIND`, so that every branch gives the same variables.
+//! non-distinguished variable that occurs once. A variable is distinguished when the
+//! context of its pattern reads its value, which the algebra's scopes decide (`Needed`).
+//! The procedure replaces each atom by the atoms that imply it under an applicable
+//! inclusion, unifies pairs of atoms, and repeats until no new query appears. `A(x)` is
+//! implied through `B ⊑ A`, `P(x, _)` through `B ⊑ ∃P`, `P(_, x)` through `B ⊑ ∃P⁻` and
+//! `P(x, y)` through `R ⊑ P`. Two atoms carry what a triple pattern cannot state: the
+//! individual atom `owl:Thing(t)`, which `owl:Thing ⊑ B` and a reflexive property, whose
+//! two terms are unified, make, and the datatype atom `∃v. P(t, v) ∧ D(v)`, which a data
+//! existential on the left makes. A distinguished variable that a unification binds to a
+//! constant or to another distinguished variable is bound again in the branch, with
+//! `BIND`, so that every branch gives the same variables.
 //!
-//! **The result.** A rewritten pattern is `DISTINCT` over the projection of its
-//! distinguished variables of the union of its branches: an answer is a set of bindings of
-//! those variables, as the certain answers of an ontology are, so a solution counts once
-//! however many values its existential variables have. A pattern that no inclusion changes
-//! is left as it is. A pattern that the procedure cannot express, such as one with a
-//! variable predicate or class, a predicate or class of the RDF, RDFS or OWL vocabularies,
-//! or an RDF-star term, is left for the `owl-rl` demand program, and so is a pattern whose
+//! **The result.** A rewritten pattern is `DISTINCT` over the projection of its variables
+//! of the union of its branches, each read in the query's default graph and the named
+//! input graphs. A branch that leaves a variable to an unnamed individual adds a row only
+//! where one anti-join finds no branch that names more of them with the same values. A
+//! pattern that no inclusion changes is left as it is. A pattern that the procedure cannot
+//! express, such as one with a variable predicate or class, a predicate or class of the
+//! RDF, RDFS or OWL vocabularies, or an RDF-star term, is left for a demand program whose
+//! rules are the OWL 2 QL inclusions (`FallbackRules`), and so is a pattern whose
 //! rewriting passes the bound on branches. The union streams as the planner plans any
 //! union.
 
@@ -42,7 +46,9 @@ use oxrdf::{NamedNode, Term, Variable};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::Query;
-use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
+use spargebra::algebra::{
+    AggregateExpression, Expression, Function, GraphPattern, OrderExpression,
+};
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
 use sparkles_core::error::Result;
 use sparkles_core::id::Id;
@@ -53,6 +59,11 @@ use sparkles_core::store::{Chunk, Snapshot};
 use sparkles_owl::model::{
     AxiomKind, ClassExpression as Ce, DataRange, ObjectPropertyExpression as Ope,
     SubObjectPropertyExpression,
+};
+use sparkles_owl::vocab::{
+    OWL_EQUIVALENT_CLASS, OWL_EQUIVALENT_PROPERTY, OWL_INVERSE_OF, OWL_NAMED_INDIVIDUAL,
+    OWL_REFLEXIVE_PROPERTY, OWL_SYMMETRIC_PROPERTY, RDF_TYPE, RDFS_DATATYPE, RDFS_DOMAIN,
+    RDFS_RANGE, RDFS_SUB_CLASS_OF, RDFS_SUB_PROPERTY_OF, is_builtin_datatype as is_datatype,
 };
 use std::sync::Arc;
 
@@ -91,6 +102,9 @@ const TRIPLE_BYTES: usize = 512;
 /// The most axioms outside the profile that a TBox names in its warnings.
 const MAX_LISTED: usize = 20;
 
+/// An estimate of the bytes one rule of the fallback program takes, as text and parsed.
+const FALLBACK_RULE_BYTES: usize = 768;
+
 const OWL: &str = "http://www.w3.org/2002/07/owl#";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
@@ -114,11 +128,15 @@ impl Role {
     }
 }
 
-/// A basic concept of DL-Lite: a class, or the domain of a role.
+/// A basic concept of DL-Lite: a class, or the domain of a role. `Top` is `owl:Thing`,
+/// which only the left of an inclusion holds, and `DataExists(u, d)` is the domain of a
+/// data property `u` restricted to the values of the datatype `d`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Basic {
     Class(u32),
     Exists(Role),
+    Top,
+    DataExists(u32, u32),
 }
 
 /// The positive inclusions of an OWL 2 QL ontology in DL-Lite_R form (see the module
@@ -132,6 +150,21 @@ pub struct Tbox {
     concepts: FxHashMap<Basic, Vec<Basic>>,
     /// for a named property `p`, the roles `R` with `R ⊑ p`
     roles: FxHashMap<u32, Vec<Role>>,
+    /// the reflexive properties
+    reflexive: FxHashSet<u32>,
+    /// whether an inclusion has `owl:Thing` or a datatype existential on its left, or a
+    /// property is reflexive: the rewriting then makes atoms that the factored rewriting
+    /// does not hold
+    extended: bool,
+    /// the rules of the inclusions for the `owl-rl` demand program of a pattern the
+    /// rewriting leaves, made when a session first needs them
+    fallback: std::sync::OnceLock<Arc<FallbackRules>>,
+    /// the commit whose terminology these axioms were read from, by the cache, which
+    /// reads them again on a commit that changes a terminology triple of an input graph
+    pub checked_at: u64,
+    /// the length of that commit's delta vocabulary: an earlier commit with a shorter
+    /// one may not know the terms of a terminology triple that differs
+    dvocab_len: u64,
     /// the axioms of the terminology the profile allows
     pub axioms: usize,
     /// the axioms outside OWL 2 QL, as messages, at most [`MAX_LISTED`]
@@ -140,9 +173,13 @@ pub struct Tbox {
     pub outside_count: usize,
     /// the axioms of OWL 2 QL that the rewriting does not use, as messages
     pub unused: Vec<String>,
-    /// the terminology triples that map to no OWL axiom, such as the subproperty triple
-    /// of an undeclared property
+    /// the terminology triples that map to no OWL axiom and state no inclusion the
+    /// rewriting reads, such as a triple of a restriction without its property
     pub unmapped: usize,
+    /// the terminology triples about undeclared properties or classes that map to no OWL
+    /// axiom but state an inclusion between named classes or properties, which the
+    /// rewriting reads
+    pub untyped: usize,
 }
 
 impl Tbox {
@@ -172,6 +209,7 @@ impl Tbox {
     /// Whether any inclusion has `p` on its right: a pattern on `p` can change.
     fn affects_role(&self, p: u32) -> bool {
         self.roles.get(&p).is_some_and(|v| !v.is_empty())
+            || self.reflexive.contains(&p)
             || [false, true].into_iter().any(|inv| {
                 self.concepts
                     .get(&Basic::Exists(Role { p, inv }))
@@ -187,6 +225,7 @@ impl Tbox {
 
     fn add_concept(&mut self, sub: Basic, sup: Basic) {
         if sub != sup {
+            self.extended |= matches!(sub, Basic::Top | Basic::DataExists(..));
             let v = self.concepts.entry(sup).or_default();
             if !v.contains(&sub) {
                 v.push(sub);
@@ -223,22 +262,22 @@ impl Tbox {
     }
 
     /// The basic concept of a subclass expression, if OWL 2 QL allows it there and the
-    /// rewriting uses it.
+    /// rewriting uses it. `owl:Thing` is [`Basic::Top`], and a data existential whose
+    /// range is a datatype other than `rdfs:Literal` is [`Basic::DataExists`].
     fn sub_basic(&mut self, c: &Ce) -> Option<Basic> {
         match c {
-            Ce::Class(a) if a.as_str() == OWL_THING => None,
+            Ce::Class(a) if a.as_str() == OWL_THING => Some(Basic::Top),
             Ce::Class(a) => Some(Basic::Class(self.sym(a.as_str()))),
             Ce::ObjectSomeValuesFrom(r, f) if matches!(&**f, Ce::Class(t) if t.as_str() == OWL_THING) => {
                 Some(Basic::Exists(self.role(r)))
             }
-            Ce::DataSomeValuesFrom(us, d)
-                if us.len() == 1
-                    && matches!(d, DataRange::Datatype(t) if t.as_str() == RDFS_LITERAL) =>
-            {
-                Some(Basic::Exists(Role {
-                    p: self.sym(us[0].as_str()),
-                    inv: false,
-                }))
+            Ce::DataSomeValuesFrom(us, DataRange::Datatype(t)) if us.len() == 1 => {
+                let p = self.sym(us[0].as_str());
+                Some(if t.as_str() == RDFS_LITERAL {
+                    Basic::Exists(Role { p, inv: false })
+                } else {
+                    Basic::DataExists(p, self.sym(t.as_str()))
+                })
             }
             _ => None,
         }
@@ -284,13 +323,26 @@ impl Tbox {
                     _ => false,
                 }
             }
-            // the data range of a data property's values does not bind a variable
-            Ce::DataSomeValuesFrom(us, _) if us.len() == 1 => {
-                let u = Role {
-                    p: self.sym(us[0].as_str()),
-                    inv: false,
-                };
-                self.add_concept(sub, Basic::Exists(u));
+            // a value of the data property, and one in each datatype of its range, which a
+            // data existential with that datatype on the left of an inclusion reads
+            Ce::DataSomeValuesFrom(us, range) if us.len() == 1 => {
+                let p = self.sym(us[0].as_str());
+                self.add_concept(sub, Basic::Exists(Role { p, inv: false }));
+                let mut datatypes = Vec::new();
+                fn collect<'a>(r: &'a DataRange, out: &mut Vec<&'a str>) {
+                    match r {
+                        DataRange::Datatype(t) => out.push(t.as_str()),
+                        DataRange::IntersectionOf(rs) => rs.iter().for_each(|r| collect(r, out)),
+                        _ => {}
+                    }
+                }
+                collect(range, &mut datatypes);
+                for d in datatypes {
+                    if d != RDFS_LITERAL {
+                        let d = self.sym(d);
+                        self.add_concept(sub, Basic::DataExists(p, d));
+                    }
+                }
                 true
             }
             _ => false,
@@ -342,6 +394,14 @@ impl Tbox {
             K::SymmetricObjectProperty(r) => {
                 let r = self.role(r);
                 self.add_role(r, r.inverse());
+                true
+            }
+            // every individual is related to itself, which the rewriting answers with the
+            // individuals of the data (`Atom::Top`)
+            K::ReflexiveObjectProperty(r) => {
+                let r = self.role(r);
+                self.reflexive.insert(r.p);
+                self.extended = true;
                 true
             }
             K::ObjectPropertyDomain(r, c) => {
@@ -441,7 +501,109 @@ impl Tbox {
             t.add_axiom(&ax.kind);
         }
         stop()?;
+        // a triple that maps to no axiom, such as the subproperty triple of an undeclared
+        // property, still states a DL-Lite inclusion between named classes or properties
+        let datatypes: FxHashSet<&str> = ontology
+            .triples
+            .iter()
+            .filter(|x| {
+                x.predicate.as_ref() == oxrdf::vocab::rdf::TYPE
+                    && matches!(&x.object, Term::NamedNode(c) if c.as_str() == RDFS_DATATYPE)
+            })
+            .filter_map(|x| match &x.subject {
+                oxrdf::NamedOrBlankNode::NamedNode(n) => Some(n.as_str()),
+                _ => None,
+            })
+            .collect();
+        for (i, &ix) in ontology.unmapped.iter().enumerate() {
+            if i % 256 == 255 {
+                stop()?;
+            }
+            if let Some(x) = ontology.triples.get(ix)
+                && t.add_untyped(x, &datatypes)
+            {
+                t.unmapped -= 1;
+                t.untyped += 1;
+            }
+        }
+        stop()?;
         Ok(t)
+    }
+
+    /// The inclusion of a terminology triple that maps to no OWL axiom because its
+    /// property is not declared, read as OWL 2 QL reads the axiom it would be with a
+    /// declaration. A range that is a datatype makes the property a data property, whose
+    /// range changes no answer. Returns whether the triple stated such an inclusion.
+    fn add_untyped(&mut self, x: &oxrdf::Triple, datatypes: &FxHashSet<&str>) -> bool {
+        let oxrdf::NamedOrBlankNode::NamedNode(s) = &x.subject else {
+            return false;
+        };
+        let s = s.as_str();
+        let p = x.predicate.as_str();
+        let o = match &x.object {
+            Term::NamedNode(o) => o.as_str(),
+            _ => return false,
+        };
+        let named = |iri: &str| !reserved(iri);
+        let class = |iri: &str| named(iri) || iri == OWL_THING;
+        let role = |t: &mut Tbox, iri: &str| Role {
+            p: t.sym(iri),
+            inv: false,
+        };
+        match p {
+            RDFS_SUB_PROPERTY_OF if named(s) && named(o) => {
+                let (a, b) = (role(self, s), role(self, o));
+                self.add_role(a, b);
+            }
+            OWL_EQUIVALENT_PROPERTY if named(s) && named(o) => {
+                let (a, b) = (role(self, s), role(self, o));
+                self.add_role(a, b);
+                self.add_role(b, a);
+            }
+            OWL_INVERSE_OF if named(s) && named(o) => {
+                let (a, b) = (role(self, s), role(self, o));
+                self.add_role(a, b.inverse());
+                self.add_role(b, a.inverse());
+            }
+            RDFS_DOMAIN if named(s) && class(o) => {
+                let r = role(self, s);
+                if o != OWL_THING {
+                    let c = self.sym(o);
+                    self.add_concept(Basic::Exists(r), Basic::Class(c));
+                }
+            }
+            RDFS_RANGE if named(s) && (datatypes.contains(o) || is_datatype(o)) => {}
+            RDFS_RANGE if named(s) && class(o) => {
+                let r = role(self, s);
+                if o != OWL_THING {
+                    let c = self.sym(o);
+                    self.add_concept(Basic::Exists(r.inverse()), Basic::Class(c));
+                }
+            }
+            RDFS_SUB_CLASS_OF if named(s) && class(o) => {
+                let c = self.sym(s);
+                if o != OWL_THING {
+                    let d = self.sym(o);
+                    self.add_concept(Basic::Class(c), Basic::Class(d));
+                }
+            }
+            OWL_EQUIVALENT_CLASS if named(s) && named(o) => {
+                let (c, d) = (self.sym(s), self.sym(o));
+                self.add_concept(Basic::Class(c), Basic::Class(d));
+                self.add_concept(Basic::Class(d), Basic::Class(c));
+            }
+            RDF_TYPE if named(s) && o == OWL_SYMMETRIC_PROPERTY => {
+                let r = role(self, s);
+                self.add_role(r, r.inverse());
+            }
+            RDF_TYPE if named(s) && o == OWL_REFLEXIVE_PROPERTY => {
+                let r = role(self, s);
+                self.reflexive.insert(r.p);
+                self.extended = true;
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// The TBox of the terminology in `graphs` of `snap`: the triples of the structural
@@ -531,6 +693,7 @@ impl Tbox {
             + self.roles.values().map(|v| v.len() * 8 + 40).sum::<usize>();
         names
             + lists
+            + self.reflexive.len() * 16
             + self
                 .outside
                 .iter()
@@ -556,7 +719,7 @@ impl Tbox {
         if self.unmapped > 0 {
             out.push(format!(
                 "{} triples of the terminology are not OWL axioms and are ignored by the \
-                 rewriting, such as a triple about an undeclared property",
+                 rewriting, such as a triple of a restriction without its property",
                 self.unmapped
             ));
         }
@@ -571,8 +734,335 @@ impl Tbox {
     }
 }
 
-/// The TBoxes of recent snapshots and views, for queries on the same commit.
-static TBOXES: Mutex<Vec<(String, Arc<Tbox>)>> = Mutex::new(Vec::new());
+/// The `owl-rl`-style rules of a TBox's inclusions, which derive a pattern that the
+/// rewriting leaves (decision 4 of F17's OWL 2 QL rewriting). Each inclusion `B ⊑ A` with a
+/// class `A` and each `R ⊑ P` between properties is a rule, so the program reads the OWL 2
+/// QL axioms and no axiom outside the profile. An inclusion whose right side is an
+/// existential has no rule, since a rule cannot name the unnamed individual, and neither
+/// has one with `owl:Thing` on the left or a reflexive property.
+#[derive(Debug)]
+pub(crate) struct FallbackRules {
+    /// the rule text, which the digest of the program's tables names
+    pub(crate) text: String,
+    pub(crate) rules: Vec<crate::parser::Rule>,
+}
+
+impl FallbackRules {
+    fn of(t: &Tbox) -> FallbackRules {
+        let name = |s: u32| t.names.get(s as usize).and_then(|n| n.as_deref());
+        let mut lines: Vec<String> = Vec::new();
+        for (sup, subs) in &t.concepts {
+            let Basic::Class(a) = *sup else { continue };
+            let Some(a) = name(a) else { continue };
+            for &sub in subs {
+                let body = match sub {
+                    Basic::Class(c) => name(c).map(|c| format!("(?x rdf:type <{c}>)")),
+                    Basic::Exists(Role { p, inv: false }) => {
+                        name(p).map(|p| format!("(?x <{p}> ?y)"))
+                    }
+                    Basic::Exists(Role { p, inv: true }) => {
+                        name(p).map(|p| format!("(?y <{p}> ?x)"))
+                    }
+                    Basic::DataExists(p, d) => name(p)
+                        .zip(name(d))
+                        .map(|(p, d)| format!("(?x <{p}> ?y), isDType(?y, <{d}>)")),
+                    Basic::Top => None,
+                };
+                if let Some(body) = body {
+                    lines.push(format!("{body} -> (?x rdf:type <{a}>)"));
+                }
+            }
+        }
+        for (&p, subs) in &t.roles {
+            let Some(p) = name(p) else { continue };
+            for r in subs {
+                let Some(q) = name(r.p) else { continue };
+                lines.push(if r.inv {
+                    format!("(?x <{q}> ?y) -> (?y <{p}> ?x)")
+                } else {
+                    format!("(?x <{q}> ?y) -> (?x <{p}> ?y)")
+                });
+            }
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        let mut text = String::new();
+        for (i, l) in lines.iter().enumerate() {
+            text.push_str(&format!("[ql{i}: {l}]\n"));
+        }
+        // the IRIs come from the parsed ontology and the rules use only parsed syntax
+        let rules = crate::parser::parse_rules(&text).unwrap_or_default();
+        FallbackRules { text, rules }
+    }
+}
+
+impl Tbox {
+    /// An estimate of the bytes of the fallback program's rules, as text and parsed,
+    /// which a session admits before it makes or reads them.
+    pub(crate) fn fallback_bytes(&self) -> usize {
+        let inclusions = self.concepts.values().map(Vec::len).sum::<usize>()
+            + self.roles.values().map(Vec::len).sum::<usize>();
+        inclusions.saturating_mul(FALLBACK_RULE_BYTES)
+    }
+
+    /// The rules of the fallback program, made once per TBox.
+    pub(crate) fn fallback_rules(&self) -> Arc<FallbackRules> {
+        self.fallback
+            .get_or_init(|| Arc::new(FallbackRules::of(self)))
+            .clone()
+    }
+}
+
+/// The bounds of an integer datatype's values, each when it has one.
+type Bounds = Option<(Option<i128>, Option<i128>)>;
+
+const XSD_INTEGERS: [&str; 13] = [
+    "integer",
+    "nonNegativeInteger",
+    "positiveInteger",
+    "nonPositiveInteger",
+    "negativeInteger",
+    "long",
+    "int",
+    "short",
+    "byte",
+    "unsignedLong",
+    "unsignedInt",
+    "unsignedShort",
+    "unsignedByte",
+];
+
+/// The datatypes whose literals can hold a value of the datatype `dt`, with the bounds of
+/// an integer datatype's values, for the filter of a data existential: a value of
+/// `xsd:int` is one of `xsd:integer` and of `xsd:decimal`, and `"5"^^xsd:integer` one of
+/// `xsd:nonNegativeInteger`.
+fn datatype_members(dt: &str) -> (Vec<String>, Bounds) {
+    let xsd = |l: &str| format!("{XSD}{l}");
+    let ints = || XSD_INTEGERS.iter().map(|&l| xsd(l)).collect::<Vec<_>>();
+    let Some(local) = dt.strip_prefix(XSD).or_else(|| {
+        dt.strip_prefix(OWL)
+            .filter(|l| matches!(*l, "real" | "rational"))
+    }) else {
+        return match dt.strip_prefix(RDF) {
+            Some("PlainLiteral") => {
+                let mut v = datatype_members(&xsd("string")).0;
+                v.push(format!("{RDF}langString"));
+                (v, None)
+            }
+            _ => (vec![dt.to_string()], None),
+        };
+    };
+    let range = |lo: Option<i128>, hi: Option<i128>| (ints(), Some((lo, hi)));
+    match local {
+        "real" | "rational" | "decimal" => {
+            let mut v = vec![xsd("decimal")];
+            if local != "decimal" {
+                v.push(format!("{OWL}rational"));
+                if local == "real" {
+                    v.push(format!("{OWL}real"));
+                }
+            }
+            v.extend(ints());
+            (v, None)
+        }
+        "integer" => (ints(), None),
+        "nonNegativeInteger" => range(Some(0), None),
+        "positiveInteger" => range(Some(1), None),
+        "nonPositiveInteger" => range(None, Some(0)),
+        "negativeInteger" => range(None, Some(-1)),
+        "long" => range(Some(i64::MIN as i128), Some(i64::MAX as i128)),
+        "int" => range(Some(i32::MIN as i128), Some(i32::MAX as i128)),
+        "short" => range(Some(i16::MIN as i128), Some(i16::MAX as i128)),
+        "byte" => range(Some(i8::MIN as i128), Some(i8::MAX as i128)),
+        "unsignedLong" => range(Some(0), Some(u64::MAX as i128)),
+        "unsignedInt" => range(Some(0), Some(u32::MAX as i128)),
+        "unsignedShort" => range(Some(0), Some(u16::MAX as i128)),
+        "unsignedByte" => range(Some(0), Some(u8::MAX as i128)),
+        "string" | "normalizedString" | "token" => {
+            let chain = ["string", "normalizedString", "token"];
+            let at = chain.iter().position(|c| *c == local).unwrap_or(0);
+            let mut v: Vec<String> = chain[at..].iter().map(|&l| xsd(l)).collect();
+            v.extend(["language", "Name", "NCName", "NMTOKEN"].map(xsd));
+            (v, None)
+        }
+        "Name" => (vec![xsd("Name"), xsd("NCName")], None),
+        "dateTime" => (vec![xsd("dateTime"), xsd("dateTimeStamp")], None),
+        _ => (vec![dt.to_string()], None),
+    }
+}
+
+/// `DATATYPE(?v) IN (…)`, with the bounds of an integer datatype, for a data existential
+/// with the datatype `dt`.
+fn datatype_filter(v: &Variable, dt: &str) -> Expression {
+    let (members, range) = datatype_members(dt);
+    let var = || Box::new(Expression::Variable(v.clone()));
+    let mut e = Expression::In(
+        Box::new(Expression::FunctionCall(Function::Datatype, vec![*var()])),
+        members
+            .into_iter()
+            .map(|m| Expression::NamedNode(NamedNode::new_unchecked(m)))
+            .collect(),
+    );
+    let int = |n: i128| {
+        Box::new(Expression::Literal(oxrdf::Literal::new_typed_literal(
+            n.to_string(),
+            oxrdf::vocab::xsd::INTEGER,
+        )))
+    };
+    if let Some((lo, hi)) = range {
+        if let Some(lo) = lo {
+            e = Expression::And(
+                Box::new(e),
+                Box::new(Expression::GreaterOrEqual(var(), int(lo))),
+            );
+        }
+        if let Some(hi) = hi {
+            e = Expression::And(
+                Box::new(e),
+                Box::new(Expression::LessOrEqual(var(), int(hi))),
+            );
+        }
+    }
+    e
+}
+
+/// `STRSTARTS(STR(?v), ns)` for the RDF, RDFS and OWL namespaces, or'ed.
+fn reserved_test(v: &Variable) -> Expression {
+    [OWL, RDF, RDFS]
+        .into_iter()
+        .map(|ns| {
+            Expression::FunctionCall(
+                Function::StrStarts,
+                vec![
+                    Expression::FunctionCall(Function::Str, vec![Expression::Variable(v.clone())]),
+                    Expression::Literal(oxrdf::Literal::new_simple_literal(ns)),
+                ],
+            )
+        })
+        .reduce(|a, b| Expression::Or(Box::new(a), Box::new(b)))
+        .expect("three namespaces")
+}
+
+/// A pattern over the stored facts of the query's default graph and of the named input
+/// graphs `graphs`, as demand derivation reads the input graphs: each triple pattern is
+/// matched in each of them.
+fn read_in(patterns: Vec<TriplePattern>, graphs: &[NamedNode]) -> GraphPattern {
+    if graphs.is_empty() || patterns.is_empty() {
+        return GraphPattern::Bgp { patterns };
+    }
+    patterns
+        .into_iter()
+        .map(|tp| {
+            let one = || GraphPattern::Bgp {
+                patterns: vec![tp.clone()],
+            };
+            graphs
+                .iter()
+                .map(|g| GraphPattern::Graph {
+                    name: NamedNodePattern::NamedNode(g.clone()),
+                    inner: Box::new(one()),
+                })
+                .fold(one(), |l, r| GraphPattern::Union {
+                    left: Box::new(l),
+                    right: Box::new(r),
+                })
+        })
+        .reduce(|l, r| GraphPattern::Join {
+            left: Box::new(l),
+            right: Box::new(r),
+        })
+        .expect("a pattern")
+}
+
+/// The individuals of the stored facts, each once, as `x`: the subjects and the objects
+/// other than literals of the triples whose property is outside the RDF, RDFS and OWL
+/// vocabularies, and the members of the classes outside them, of `owl:Thing` and of
+/// `owl:NamedIndividual`. `fresh` names the pattern's other variables.
+fn individuals(
+    x: &Variable,
+    graphs: &[NamedNode],
+    mut fresh: impl FnMut() -> Variable,
+) -> GraphPattern {
+    let (p, o, s, c) = (fresh(), fresh(), fresh(), fresh());
+    let not = |e: Expression| Expression::Not(Box::new(e));
+    let var = |v: &Variable| TermPattern::Variable(v.clone());
+    let subjects = GraphPattern::Filter {
+        expr: not(reserved_test(&p)),
+        inner: Box::new(read_in(
+            vec![TriplePattern {
+                subject: var(x),
+                predicate: NamedNodePattern::Variable(p.clone()),
+                object: var(&o),
+            }],
+            graphs,
+        )),
+    };
+    let objects = GraphPattern::Filter {
+        expr: Expression::And(
+            Box::new(not(reserved_test(&p))),
+            Box::new(not(Expression::FunctionCall(
+                Function::IsLiteral,
+                vec![Expression::Variable(x.clone())],
+            ))),
+        ),
+        inner: Box::new(read_in(
+            vec![TriplePattern {
+                subject: var(&s),
+                predicate: NamedNodePattern::Variable(p.clone()),
+                object: var(x),
+            }],
+            graphs,
+        )),
+    };
+    let members = GraphPattern::Filter {
+        expr: Expression::Or(
+            Box::new(not(reserved_test(&c))),
+            Box::new(Expression::In(
+                Box::new(Expression::Variable(c.clone())),
+                [OWL_THING, OWL_NAMED_INDIVIDUAL]
+                    .map(|i| Expression::NamedNode(NamedNode::new_unchecked(i)))
+                    .to_vec(),
+            )),
+        ),
+        inner: Box::new(read_in(
+            vec![TriplePattern {
+                subject: var(x),
+                predicate: NamedNodePattern::NamedNode(oxrdf::vocab::rdf::TYPE.into()),
+                object: var(&c),
+            }],
+            graphs,
+        )),
+    };
+    let union = [subjects, objects, members]
+        .into_iter()
+        .reduce(|l, r| GraphPattern::Union {
+            left: Box::new(l),
+            right: Box::new(r),
+        })
+        .expect("three parts");
+    GraphPattern::Distinct {
+        inner: Box::new(GraphPattern::Project {
+            inner: Box::new(union),
+            variables: vec![x.clone()],
+        }),
+    }
+}
+
+/// An estimate of the bytes of the algebra of [`individuals`] over `graphs` named graphs.
+const INDIVIDUALS_BYTES: usize = 4096;
+
+/// A TBox kept for queries on a view: its key without the commit, the commit and delta
+/// of the snapshot it was last checked against, and the TBox.
+struct Kept {
+    key: String,
+    commit: u64,
+    delta: sparkles_core::store::Delta,
+    tbox: Arc<Tbox>,
+}
+
+/// The TBoxes of recent views. A TBox serves every commit of its view whose terminology
+/// triples in the input graphs are those of the commit it was read at.
+static TBOXES: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 const KEPT_TBOXES: usize = 8;
 
 /// Drop the kept TBoxes.
@@ -580,10 +1070,26 @@ pub fn clear() {
     TBOXES.lock().clear();
 }
 
+/// Held by a test that reads the kept TBoxes across several calls, which a test that
+/// drops them waits for.
+#[cfg(test)]
+pub(crate) static KEPT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// [`clear`] for a test, once no test reads the kept TBoxes.
+#[cfg(test)]
+pub(crate) fn clear_for_test() {
+    let _held = KEPT_TEST_LOCK.lock();
+    clear();
+}
+
 /// An active OWL 2 QL TBox whose estimated memory stays charged to the calling budget
 /// until this guard drops. Declared with `tbox` before `_held` so payload drops first.
 pub struct ChargedTbox {
     pub(crate) tbox: Arc<Tbox>,
+    /// the named input graphs the caller reads, whose stored facts the rewritten
+    /// patterns read beside the query's default graph, as demand derivation reads its
+    /// premises from them
+    pub(crate) graphs: Vec<NamedNode>,
     _held: crate::budget::Held,
 }
 
@@ -595,70 +1101,171 @@ impl std::ops::Deref for ChargedTbox {
     }
 }
 
-/// The TBox of the input graphs of `inputs` that the caller of `req` reads, from the
-/// TBoxes kept for the same generation, commit and view, or read from the snapshot,
-/// admitted against `budget` on both cache hits and misses.
+/// Whether a quad that differs between `snap` and the snapshot a kept TBox was checked
+/// against is a terminology triple of the input graphs `graphs`: a triple of a
+/// structural predicate or an `rdf:type` triple of a structural type. `None` when the
+/// walk passes [`crate::reuse::MAX_CHANGES`] or the query stops, which reads the TBox
+/// again.
+fn terminology_changed(
+    kept: &Kept,
+    snap: &Snapshot,
+    graphs: &[Id],
+    stop: &dyn Fn() -> Result<()>,
+) -> Option<bool> {
+    let preds: FxHashSet<Id> = sparkles_owl::vocab::STRUCTURAL_PREDICATES
+        .iter()
+        .filter_map(|p| snap.lookup_iri(p))
+        .collect();
+    let types: FxHashSet<Id> = sparkles_owl::vocab::STRUCTURAL_TYPES
+        .iter()
+        .filter_map(|c| snap.lookup_iri(c))
+        .collect();
+    let ty = snap.lookup_iri(oxrdf::vocab::rdf::TYPE.as_str());
+    let (mut n, mut changed, mut gave_up) = (0usize, false, false);
+    let whole = snap.delta.changes_since(&kept.delta, |q| {
+        n += 1;
+        if n > crate::reuse::MAX_CHANGES || (n.is_multiple_of(4096) && stop().is_err()) {
+            gave_up = true;
+            return false;
+        }
+        if graphs.contains(&q[3])
+            && (preds.contains(&q[1]) || (Some(q[1]) == ty && types.contains(&q[2])))
+        {
+            changed = true;
+            return false;
+        }
+        true
+    });
+    if gave_up || (!whole && !changed) {
+        return None;
+    }
+    Some(changed)
+}
+
+/// The TBox of the input graphs of `inputs` that the caller of `req` reads, admitted
+/// against `budget` on both cache hits and misses. A TBox kept for the same generation,
+/// view and input graphs answers every commit whose terminology triples in those graphs
+/// are the ones it was read from. A commit that changes one reads the axioms again and
+/// runs the profile check of F17 §7 on them, which records the commit in
+/// [`Tbox::checked_at`] and logs the axioms outside OWL 2 QL.
 pub(crate) fn tbox_charged(
     req: &SessionRequest,
     inputs: &Inputs,
     budget: &Arc<crate::budget::Budget>,
 ) -> Result<ChargedTbox> {
     let snap = &req.snap;
+    let readable = |g: &inputs::GraphRef| match &req.readable {
+        Some(access) if !access.reads_all() => match g {
+            inputs::GraphRef::Default => access.read.default_graph(),
+            inputs::GraphRef::Named(iri) => access.read.allows_named_iri(iri),
+        },
+        _ => true,
+    };
     let resolved = match &req.readable {
         Some(access) if !access.reads_all() => {
-            inputs::resolve_readable_iri(snap, inputs, &|g| match g {
-                inputs::GraphRef::Default => access.read.default_graph(),
-                inputs::GraphRef::Named(iri) => access.read.allows_named_iri(iri),
-            })
+            inputs::resolve_readable_iri(snap, inputs, &readable)
         }
         _ => inputs::resolve(snap, inputs),
     };
-    let graphs = match &req.readable {
-        Some(access) if !access.reads_all() => resolved.readable_ids(snap, &|g| match g {
-            inputs::GraphRef::Default => access.read.default_graph(),
-            inputs::GraphRef::Named(iri) => access.read.allows_named_iri(iri),
-        }),
+    let ids = match &req.readable {
+        Some(access) if !access.reads_all() => resolved.readable_ids(snap, &readable),
         _ => resolved.ids(snap),
     };
+    let named: Vec<NamedNode> = resolved
+        .graph_set()
+        .into_iter()
+        .filter(|g| readable(g) && g.id(snap).is_some())
+        .filter_map(|g| match g {
+            inputs::GraphRef::Named(iri) => Some(NamedNode::new_unchecked(iri)),
+            inputs::GraphRef::Default => None,
+        })
+        .collect();
     let key = (snap.cacheable && !req.no_cache).then(|| {
         format!(
-            "{}|{}|{}|{:?}",
+            "{}|{}|{:?}",
             snap.generation.uid,
-            snap.commit,
             snap.mask_key().unwrap_or(""),
-            graphs
+            ids
         )
     });
+    let mut replaced = false;
     if let Some(k) = &key {
-        let hit = {
+        let found = {
             let mut kept = TBOXES.lock();
-            kept.iter().position(|(x, _)| x == k).map(|i| {
-                let e = kept.remove(i);
-                let t = e.1.clone();
-                kept.push(e);
-                t
-            })
+            kept.iter()
+                .position(|e| e.key == *k)
+                .map(|i| kept.remove(i))
         };
-        if let Some(t) = hit {
-            let _held = crate::budget::Held::try_new(budget, t.approx_bytes())
-                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
-            return Ok(ChargedTbox { tbox: t, _held });
+        if let Some(mut e) = found {
+            let same = e.commit == snap.commit
+                || (snap.dvocab_len >= e.tbox.dvocab_len
+                    && terminology_changed(&e, snap, &ids, &*req.stop) == Some(false));
+            if same {
+                // the anchor moves to the latest commit, whose delta later walks start at
+                if snap.commit > e.commit {
+                    e.commit = snap.commit;
+                    e.delta = snap.delta.clone();
+                }
+                let t = e.tbox.clone();
+                TBOXES.lock().push(e);
+                let _held = crate::budget::Held::try_new(budget, t.approx_bytes())
+                    .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
+                return Ok(ChargedTbox {
+                    tbox: t,
+                    graphs: named,
+                    _held,
+                });
+            }
+            replaced = true;
         }
     }
     // the TBox and the triples it is read from live while the query plans, so the
     // query's memory budget bounds them
-    let t = Arc::new(Tbox::read(snap, &graphs, &*req.stop, budget)?);
+    let mut t = Tbox::read(snap, &ids, &*req.stop, budget)?;
+    t.checked_at = snap.commit;
+    t.dvocab_len = snap.dvocab_len;
+    let t = Arc::new(t);
+    if replaced {
+        if t.outside_count > 0 {
+            tracing::warn!(
+                target: "sparkles_reasoner::owl_ql",
+                commit = snap.commit,
+                outside = t.outside_count,
+                "the ontology changed: {} axioms are outside OWL 2 QL and the rewriting \
+                 ignores them{}",
+                t.outside_count,
+                t.outside.first().map(|m| format!(", such as: {m}")).unwrap_or_default()
+            );
+        } else {
+            tracing::info!(
+                target: "sparkles_reasoner::owl_ql",
+                commit = snap.commit,
+                axioms = t.axioms,
+                "the ontology changed: its {} axioms are in OWL 2 QL",
+                t.axioms
+            );
+        }
+    }
     let _held = crate::budget::Held::try_new(budget, t.approx_bytes())
         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
     if let Some(k) = key {
         let evicted = {
             let mut kept = TBOXES.lock();
-            kept.push((k, t.clone()));
+            kept.push(Kept {
+                key: k,
+                commit: snap.commit,
+                delta: snap.delta.clone(),
+                tbox: t.clone(),
+            });
             (kept.len() > KEPT_TBOXES).then(|| kept.remove(0))
         };
         drop(evicted);
     }
-    Ok(ChargedTbox { tbox: t, _held })
+    Ok(ChargedTbox {
+        tbox: t,
+        graphs: named,
+        _held,
+    })
 }
 
 // ------------------------------------------------------------------ the queries ------
@@ -676,12 +1283,20 @@ enum T {
 enum Atom {
     C(u32, T),
     R(u32, T, T),
+    /// `t` is an individual: `owl:Thing(t)`, which an inclusion with `owl:Thing` on its
+    /// left or a reflexive property makes, and which the individuals of the stored facts
+    /// answer
+    Top(T),
+    /// `∃v. P(t, v) ∧ v ∈ D` for a data property `P` and a datatype `D`, which a data
+    /// existential on the left of an inclusion makes, and which a datatype filter on the
+    /// value answers
+    Rd(u32, T, u32),
 }
 
 impl Atom {
     fn terms(&self) -> impl Iterator<Item = T> {
         let (a, b) = match *self {
-            Atom::C(_, t) => (t, None),
+            Atom::C(_, t) | Atom::Top(t) | Atom::Rd(_, t, _) => (t, None),
             Atom::R(_, s, o) => (s, Some(o)),
         };
         std::iter::once(a).chain(b)
@@ -691,6 +1306,17 @@ impl Atom {
         match *self {
             Atom::C(a, t) => Atom::C(a, f(t)),
             Atom::R(p, s, o) => Atom::R(p, f(s), f(o)),
+            Atom::Top(t) => Atom::Top(f(t)),
+            Atom::Rd(p, t, d) => Atom::Rd(p, f(t), d),
+        }
+    }
+
+    /// Whether `t` is an individual wherever the atom holds: the term of a class atom and
+    /// the subject of a property atom, which a literal cannot be.
+    fn names_individual(&self, t: T) -> bool {
+        match *self {
+            Atom::C(_, x) | Atom::Rd(_, x, _) | Atom::R(_, x, _) => x == t,
+            Atom::Top(_) => false,
         }
     }
 }
@@ -731,6 +1357,20 @@ impl Cq {
     }
 }
 
+/// A substitution of variables and the bindings of a query under it.
+type Unifier = (FxHashMap<u32, T>, Vec<(u32, T)>);
+
+/// The term a substitution gives `t`.
+fn find(sub: &FxHashMap<u32, T>, mut t: T) -> T {
+    while let T::Var(v) = t {
+        match sub.get(&v) {
+            Some(&n) => t = n,
+            None => break,
+        }
+    }
+    t
+}
+
 /// The variables and constants of one basic graph pattern.
 struct Bgp<'a> {
     tbox: &'a Tbox,
@@ -744,7 +1384,26 @@ struct Bgp<'a> {
 impl Bgp<'_> {
     /// Atoms and bindings sorted and each once. A variable keeps its name, so a branch
     /// gives the query's variables the values its stored facts bind them to.
+    /// An individual atom that adds nothing is left out: one of `_`, of an IRI, of a
+    /// term that another atom names as an individual, or of a variable that is not
+    /// distinguished and occurs nowhere else, since the domain is never empty.
     fn normalize(&self, mut q: Cq) -> Cq {
+        if q.atoms.iter().any(|a| matches!(a, Atom::Top(_))) {
+            let all = q.atoms.clone();
+            let binds = q.binds.clone();
+            q.atoms.retain(|a| match *a {
+                Atom::Top(T::Free) => false,
+                Atom::Top(T::Const(c)) => !matches!(self.consts[c as usize], Term::NamedNode(_)),
+                Atom::Top(t @ T::Var(v)) => {
+                    let named = all.iter().any(|b| b.names_individual(t));
+                    let held = all.iter().filter(|b| b.terms().any(|x| x == t)).count();
+                    let bound = binds.iter().any(|&(w, x)| w == v || x == t);
+                    let lone = held == 1 && !bound && !self.vars[v as usize].1;
+                    !(named || lone)
+                }
+                _ => true,
+            });
+        }
         q.atoms.sort_unstable();
         q.atoms.dedup();
         q.binds.sort_unstable();
@@ -780,6 +1439,8 @@ impl Bgp<'_> {
             Basic::Class(c) => out.push(Atom::C(c, x)),
             Basic::Exists(Role { p, inv: false }) => out.push(Atom::R(p, x, T::Free)),
             Basic::Exists(Role { p, inv: true }) => out.push(Atom::R(p, T::Free, x)),
+            Basic::DataExists(p, d) => out.push(Atom::Rd(p, x, d)),
+            Basic::Top => out.push(Atom::Top(x)),
         };
         match a {
             Atom::C(c, x) => {
@@ -787,6 +1448,25 @@ impl Bgp<'_> {
                     from_basic(b, x, out);
                 }
             }
+            // a value of a subproperty in the datatype, or an inclusion into the
+            // restricted existential
+            Atom::Rd(p, x, d) => {
+                for &r in t.roles.get(&p).into_iter().flatten() {
+                    if !r.inv {
+                        out.push(Atom::Rd(r.p, x, d));
+                    }
+                }
+                for &b in t
+                    .concepts
+                    .get(&Basic::DataExists(p, d))
+                    .into_iter()
+                    .flatten()
+                {
+                    from_basic(b, x, out);
+                }
+            }
+            // no inclusion has owl:Thing on its right
+            Atom::Top(_) => {}
             Atom::R(p, s, o) => {
                 for &r in t.roles.get(&p).into_iter().flatten() {
                     out.push(if r.inv {
@@ -811,27 +1491,12 @@ impl Bgp<'_> {
         }
     }
 
-    /// The query with atoms `i` and `j` unified by their most general unifier, if they
-    /// unify (`reduce` of PerfectRef).
-    fn reduce(&self, q: &Cq, i: usize, j: usize) -> Option<Cq> {
-        let (a, b) = (q.atoms[i], q.atoms[j]);
-        let pairs: Vec<(T, T)> = match (a, b) {
-            (Atom::C(x, s), Atom::C(y, t)) if x == y => vec![(s, t)],
-            (Atom::R(x, s1, o1), Atom::R(y, s2, o2)) if x == y => vec![(s1, s2), (o1, o2)],
-            _ => return None,
-        };
+    /// The most general unifier of the pairs of terms, as a substitution and the bindings
+    /// of `q` with the distinguished variables it binds, if the pairs unify.
+    fn unify(&self, q: &Cq, pairs: &[(T, T)]) -> Option<Unifier> {
         let mut sub: FxHashMap<u32, T> = FxHashMap::default();
         let mut binds = q.binds.clone();
-        let find = |sub: &FxHashMap<u32, T>, mut t: T| {
-            while let T::Var(v) = t {
-                match sub.get(&v) {
-                    Some(&n) => t = n,
-                    None => break,
-                }
-            }
-            t
-        };
-        for (x, y) in pairs {
+        for &(x, y) in pairs {
             let (x, y) = (find(&sub, x), find(&sub, y));
             match (x, y) {
                 _ if x == y => {}
@@ -875,6 +1540,43 @@ impl Bgp<'_> {
                 }
             }
         }
+        Some((sub, binds))
+    }
+
+    /// `q` with atom `i` replaced by `unified` and atom `j`, if any, left out, under the
+    /// substitution `sub` and with the bindings `binds`.
+    fn substituted(
+        &self,
+        q: &Cq,
+        i: usize,
+        j: Option<usize>,
+        unified: Atom,
+        sub: &FxHashMap<u32, T>,
+        binds: Vec<(u32, T)>,
+    ) -> Cq {
+        let mut atoms: Vec<Atom> = Vec::with_capacity(q.atoms.len());
+        for (k, at) in q.atoms.iter().enumerate() {
+            if k == i {
+                atoms.push(unified);
+            } else if Some(k) != j {
+                atoms.push(at.map(|t| find(sub, t)));
+            }
+        }
+        let binds = binds.into_iter().map(|(v, t)| (v, find(sub, t))).collect();
+        self.normalize(Cq { atoms, binds })
+    }
+
+    /// The query with atoms `i` and `j` unified by their most general unifier, if they
+    /// unify (`reduce` of PerfectRef). Individual and datatype atoms are not unified:
+    /// no inclusion reads a term of theirs as one an existential can stand for.
+    fn reduce(&self, q: &Cq, i: usize, j: usize) -> Option<Cq> {
+        let (a, b) = (q.atoms[i], q.atoms[j]);
+        let pairs: Vec<(T, T)> = match (a, b) {
+            (Atom::C(x, s), Atom::C(y, t)) if x == y => vec![(s, t)],
+            (Atom::R(x, s1, o1), Atom::R(y, s2, o2)) if x == y => vec![(s1, s2), (o1, o2)],
+            _ => return None,
+        };
+        let (sub, binds) = self.unify(q, &pairs)?;
         // the unified atom: a `_` gives way to the other side's term
         let merge = |x: T, y: T| {
             let (x, y) = (find(&sub, x), find(&sub, y));
@@ -885,16 +1587,20 @@ impl Bgp<'_> {
             (Atom::R(p, s1, o1), Atom::R(_, s2, o2)) => Atom::R(p, merge(s1, s2), merge(o1, o2)),
             _ => unreachable!("atoms of different kinds do not unify"),
         };
-        let mut atoms: Vec<Atom> = Vec::with_capacity(q.atoms.len() - 1);
-        for (k, at) in q.atoms.iter().enumerate() {
-            if k == i {
-                atoms.push(unified);
-            } else if k != j {
-                atoms.push(at.map(|t| find(&sub, t)));
-            }
-        }
-        let binds = binds.into_iter().map(|(v, t)| (v, find(&sub, t))).collect();
-        Some(self.normalize(Cq { atoms, binds }))
+        Some(self.substituted(q, i, Some(j), unified, &sub, binds))
+    }
+
+    /// The query with atom `i`, `P(s, o)` of a reflexive property `P`, replaced by
+    /// `owl:Thing(s)` with `s` and `o` unified, if they unify: every individual is
+    /// related to itself.
+    fn reflexive(&self, q: &Cq, i: usize) -> Option<Cq> {
+        let Atom::R(_, s, o) = q.atoms[i] else {
+            return None;
+        };
+        let (sub, binds) = self.unify(q, &[(s, o)])?;
+        let (x, y) = (find(&sub, s), find(&sub, o));
+        let t = if x == T::Free { y } else { x };
+        Some(self.substituted(q, i, None, Atom::Top(t), &sub, binds))
     }
 
     /// PerfectRef from `q0`, or `None` when the rewriting passes `max` queries. The
@@ -985,6 +1691,18 @@ impl Bgp<'_> {
                 }
             }
             for i in 0..q.atoms.len() {
+                if let Atom::R(p, ..) = q.atoms[i]
+                    && self.tbox.reflexive.contains(&p)
+                {
+                    attempt()?;
+                    if let Some(r) = self.reflexive(&q, i)
+                        && !add(r, &mut order)?
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            for i in 0..q.atoms.len() {
                 for j in i + 1..q.atoms.len() {
                     attempt()?;
                     if let Some(r) = self.reduce(&q, i, j)
@@ -995,13 +1713,15 @@ impl Bgp<'_> {
                 }
             }
         }
-        // a branch that names a property of the normalization matches no stored fact, and
-        // a branch whose atoms hold another's, with the same bindings and the same
-        // variables, adds no answer
+        // a branch that names a property of the normalization matches no stored fact, nor
+        // does one that takes a literal for an individual, and a branch whose atoms hold
+        // another's, with the same bindings and the same variables, adds no answer
         order.retain(|q| {
-            !q.atoms.iter().any(|a| match a {
-                Atom::C(..) => false,
-                Atom::R(p, ..) => self.tbox.is_aux(*p),
+            !q.atoms.iter().any(|a| match *a {
+                Atom::C(..) | Atom::Rd(..) => false,
+                Atom::R(p, ..) => self.tbox.is_aux(p),
+                Atom::Top(T::Const(c)) => !matches!(self.consts[c as usize], Term::NamedNode(_)),
+                Atom::Top(_) => false,
             })
         });
         let sets: Vec<FxHashSet<Atom>> = order
@@ -1303,6 +2023,8 @@ where
             Basic::Class(_) => class_cnt += 1,
             Basic::Exists(r) if tbox.is_aux(r.p) => aux_cnt += 1,
             Basic::Exists(_) => named_cnt += 1,
+            // an extended TBox is never factored
+            Basic::Top | Basic::DataExists(..) => {}
         }
     }
     let result_bytes = class_cnt.saturating_mul(size_of::<u32>()).saturating_add(
@@ -1321,6 +2043,7 @@ where
             Basic::Class(c) => classes.push(c),
             Basic::Exists(r) if tbox.is_aux(r.p) => exists_aux.push(r),
             Basic::Exists(r) => exists_named.push(r),
+            Basic::Top | Basic::DataExists(..) => {}
         }
     }
     held.shrink(all_charged);
@@ -1919,6 +2642,7 @@ impl Bgp<'_> {
                 let from_basic = |b: Basic, x: T, out: &mut Vec<FAtom>| match b {
                     Basic::Class(c) => out.push(FAtom::C(c, x)),
                     Basic::Exists(r) => from_exists_role(r, x, t.is_aux(r.p), out),
+                    Basic::Top | Basic::DataExists(..) => {}
                 };
                 if unbound.contains(&o) {
                     let e = Basic::Exists(Role { p: q, inv: false });
@@ -2304,6 +3028,10 @@ struct Rendered {
     binds: Vec<(u32, Expression)>,
     /// the bytes of the names of the variables the bindings give a value
     bind_names: usize,
+    /// the patterns of the individuals of its individual atoms, joined to the branch
+    extra: Vec<GraphPattern>,
+    /// the datatype filters of its datatype atoms
+    filters: Vec<Expression>,
 }
 
 impl Rendered {
@@ -2360,12 +3088,17 @@ impl Rendered {
             .saturating_add(values)
             .saturating_add(binds)
             .saturating_add(self.bind_names)
+            .saturating_add(self.extra.len().saturating_mul(INDIVIDUALS_BYTES))
+            .saturating_add(self.filters.len().saturating_mul(FILTER_BYTES))
             .saturating_add(64)
     }
 }
 
 // The prefix plus the largest decimal usize on supported targets.
 const FRESH_NAME_BYTES: usize = "__ql".len() + 20;
+
+/// An estimate of the bytes of a datatype filter, with the IRIs of its datatypes.
+const FILTER_BYTES: usize = 1024;
 
 /// Size the heap owned by a temporary branch and its group key, excluding the
 /// slots in the group vectors.
@@ -2401,6 +3134,12 @@ fn estimate_rendered_bytes(
                 .saturating_add(iri(p))
                 .saturating_add(term_len(o))
                 .saturating_add(pattern_slot),
+            Atom::Rd(p, s, _) => term_len(s)
+                .saturating_add(iri(p))
+                .saturating_add(FRESH_NAME_BYTES)
+                .saturating_add(pattern_slot)
+                .saturating_add(FILTER_BYTES),
+            Atom::Top(x) => term_len(x).saturating_add(INDIVIDUALS_BYTES),
         };
         acc.saturating_add(atom_bytes)
     });
@@ -2628,10 +3367,11 @@ struct Rewriter<'a> {
     extensions: Option<&'a sparkles_core::sparql::extensions::ExtensionRegistry>,
     /// the values of the query's initial bindings, by variable name
     bound: FxHashMap<String, Term>,
-    /// the occurrences of each name in the whole query
+    /// the occurrences of each name in the whole query, which generated names avoid
     counts: FxHashMap<String, i64>,
-    /// every variable is distinguished (`COUNT(*)`)
-    all_distinguished: bool,
+    /// the named input graphs whose stored facts the rewritten patterns read beside the
+    /// query's default graph
+    graphs: Vec<NamedNode>,
     fresh: usize,
     /// a property path's warning has been given
     path_warned: bool,
@@ -2675,20 +3415,11 @@ impl Rewriter<'_> {
         }
     }
 
-    fn bgp(&mut self, patterns: &[TriplePattern]) -> Result<Outcome> {
+    /// The rewriting of one basic graph pattern, whose variables in `needed` are
+    /// distinguished: the context of the pattern reads their values.
+    fn bgp(&mut self, patterns: &[TriplePattern], needed: &Needed) -> Result<Outcome> {
         let t0 = std::time::Instant::now();
         let tbox = self.tbox;
-        let mut own: FxHashMap<String, i64> = FxHashMap::default();
-        for t in patterns {
-            for x in [&t.subject, &t.object] {
-                if let Some(n) = name_of(x) {
-                    *own.entry(n).or_default() += 1;
-                }
-            }
-            if let NamedNodePattern::Variable(v) = &t.predicate {
-                *own.entry(format!("?{}", v.as_str())).or_default() += 1;
-            }
-        }
         let mut bgp = Bgp {
             tbox,
             vars: Vec::new(),
@@ -2701,10 +3432,12 @@ impl Rewriter<'_> {
             match x {
                 TermPattern::Variable(_) | TermPattern::BlankNode(_) => {
                     let n = name_of(x).expect("a variable or a blank node");
-                    let distinguished = matches!(x, TermPattern::Variable(_))
-                        && (self.all_distinguished
-                            || self.counts.get(&n).copied().unwrap_or(0)
-                                > own.get(&n).copied().unwrap_or(0));
+                    let distinguished = match x {
+                        TermPattern::Variable(v) => {
+                            needed.has(v.as_str()) || self.bound.contains_key(v.as_str())
+                        }
+                        _ => false,
+                    };
                     let ix = *var_ix.entry(n).or_insert_with(|| {
                         bgp.vars.push((x.clone(), distinguished));
                         (bgp.vars.len() - 1) as u32
@@ -2798,6 +3531,7 @@ impl Rewriter<'_> {
             match a {
                 Atom::C(c, _) => *c = s,
                 Atom::R(p, ..) => *p = s,
+                _ => unreachable!("a pattern makes class and property atoms"),
             }
         }
         let q0 = Cq {
@@ -2812,6 +3546,7 @@ impl Rewriter<'_> {
                     .map(|a| match *a {
                         Atom::C(c, x) => FAtom::C(c, x),
                         Atom::R(p, s, o) => FAtom::R(p, s, o),
+                        _ => unreachable!("a pattern makes class and property atoms"),
                     })
                     .collect(),
                 binds: q.binds.clone(),
@@ -2835,9 +3570,11 @@ impl Rewriter<'_> {
         // expansion when their flat product (including role hierarchies exposed by domain,
         // range, or existential replacements) crosses `FLAT_MULTI_ATOM_LIMIT` (multi-atom)
         // or `max_union` (any pattern). Skip allocating closures on small single-atom
-        // queries whose flat union cannot pass `max_union`.
+        // queries whose flat union cannot pass `max_union`. The factored rewriting holds
+        // no individual or datatype atom, so a TBox that makes them is not factored.
+        let factoring = factoring_enabled() && !tbox.extended;
         let may_pre_factor =
-            factoring_enabled() && (q0.atoms.len() > 1 || 3 * tbox.names.len() > self.max_union);
+            factoring && (q0.atoms.len() > 1 || 3 * tbox.names.len() > self.max_union);
         let mut pre_hier: Option<(Hierarchy<'_>, crate::budget::Held)> = None;
         if may_pre_factor {
             let mut hier_held = crate::budget::Held::new(&self.budget);
@@ -2913,6 +3650,9 @@ impl Rewriter<'_> {
                         }
                         (w, fac)
                     }
+                    Atom::Top(_) | Atom::Rd(..) => {
+                        unreachable!("a pattern makes class and property atoms")
+                    }
                 };
                 has_factorable |= atom_factorable;
                 if width > 1 {
@@ -2969,7 +3709,7 @@ impl Rewriter<'_> {
                     branches,
                     _branches_held: branches_held,
                 }
-            } else if factoring_enabled() {
+            } else if factoring {
                 // Flat expansion exceeded `max_union` (for instance through existentials
                 // unlocking deeper hierarchies); try factored rewriting before falling back.
                 let mut hier_held = crate::budget::Held::new(&self.budget);
@@ -3060,6 +3800,9 @@ impl Rewriter<'_> {
         // before their credit returns.
         let mut groups_held = crate::budget::Held::new(&self.budget);
         let mut groups: Vec<(Vec<u32>, Vec<Rendered>)> = Vec::new();
+        // each triple pattern is read in the default graph and each named input graph
+        let graphs = self.graphs.clone();
+        let graph_factor = 1 + graphs.len();
         let tp = |t: T, rw: &mut Self| -> TermPattern {
             match t {
                 T::Const(c) => match &bgp.consts[c as usize] {
@@ -3099,11 +3842,13 @@ impl Rewriter<'_> {
                 for q in branches {
                     (self.stop)()?;
                     let est_bytes =
-                        estimate_rendered_bytes(q, &bgp.consts, &names, |s| iri(s).len());
+                        estimate_rendered_bytes(q, &bgp.consts, &names, |s| iri(s).len())
+                            .saturating_mul(graph_factor);
                     groups_held
                         .try_grow(est_bytes)
                         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
                     let mut patterns = Vec::with_capacity(q.atoms.len());
+                    let (mut tops, mut filters) = (Vec::new(), Vec::new());
                     for a in &q.atoms {
                         patterns.push(match *a {
                             Atom::C(c, x) => TriplePattern {
@@ -3120,6 +3865,26 @@ impl Rewriter<'_> {
                                 )),
                                 object: tp(o, self),
                             },
+                            // a value of the property, in the datatype
+                            Atom::Rd(p, s, d) => {
+                                let v = self.fresh_var();
+                                filters.push(datatype_filter(&v, iri(d)));
+                                TriplePattern {
+                                    subject: tp(s, self),
+                                    predicate: NamedNodePattern::NamedNode(
+                                        NamedNode::new_unchecked(iri(p)),
+                                    ),
+                                    object: TermPattern::Variable(v),
+                                }
+                            }
+                            // an individual of the stored facts; normalization leaves no
+                            // other individual atom in a branch
+                            Atom::Top(T::Var(v)) => {
+                                let x = names[v as usize].clone();
+                                tops.push(individuals(&x, &graphs, || self.fresh_var()));
+                                continue;
+                            }
+                            Atom::Top(_) => continue,
                         });
                     }
                     let mut binds: Vec<(u32, Expression)> = Vec::with_capacity(q.binds.len());
@@ -3145,6 +3910,8 @@ impl Rewriter<'_> {
                         values: Vec::new(),
                         binds,
                         bind_names,
+                        extra: tops,
+                        filters,
                     };
                     push_group(&mut groups, &mut groups_held, set, b)?;
                 }
@@ -3197,7 +3964,8 @@ impl Rewriter<'_> {
                         let est_bytes =
                             estimate_factored_rendered_bytes(q, hier, &bgp.consts, &names, |s| {
                                 iri(s).len()
-                            });
+                            })
+                            .saturating_mul(graph_factor);
                         groups_held
                             .try_grow(est_bytes)
                             .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
@@ -3296,6 +4064,8 @@ impl Rewriter<'_> {
                             values,
                             binds,
                             bind_names,
+                            extra: Vec::new(),
+                            filters: Vec::new(),
                         };
                         push_group(&mut groups, &mut groups_held, set, b)?;
                         continue;
@@ -3573,6 +4343,8 @@ impl Rewriter<'_> {
                             values,
                             binds,
                             bind_names,
+                            extra: Vec::new(),
+                            filters: Vec::new(),
                         };
                         push_group(&mut groups, &mut groups_held, set, b)?;
                         // Advance odometer across atom choices.
@@ -3600,13 +4372,21 @@ impl Rewriter<'_> {
         }
         let n: usize = groups.iter().map(|(_, g)| g.len()).sum();
         drop(plan);
-        // a branch's bindings: `BIND` for a variable the branch gives its value, and a
-        // test of the value for one that the row of an outer `NOT EXISTS` already holds,
-        // since a substituted variable cannot be bound again
-        let render = |b: &Rendered, outer: &[u32]| -> GraphPattern {
-            let mut gp = GraphPattern::Bgp {
-                patterns: b.patterns.clone(),
-            };
+        // a branch: its triple patterns read in the default graph and the named input
+        // graphs, the individuals of its individual atoms, its `VALUES` tables, its datatype
+        // filters and a `BIND` for each variable unification gave a value
+        let render = |b: &Rendered| -> GraphPattern {
+            let mut gp = read_in(b.patterns.clone(), &graphs);
+            for e in &b.extra {
+                gp = if matches!(&gp, GraphPattern::Bgp { patterns } if patterns.is_empty()) {
+                    e.clone()
+                } else {
+                    GraphPattern::Join {
+                        left: Box::new(gp),
+                        right: Box::new(e.clone()),
+                    }
+                };
+            }
             for (var, vals) in &b.values {
                 gp = GraphPattern::Join {
                     left: Box::new(gp),
@@ -3619,22 +4399,17 @@ impl Rewriter<'_> {
                     }),
                 };
             }
+            for f in &b.filters {
+                gp = GraphPattern::Filter {
+                    expr: f.clone(),
+                    inner: Box::new(gp),
+                };
+            }
             for (v, e) in &b.binds {
-                let var = names[*v as usize].clone();
-                gp = if outer.contains(v) {
-                    GraphPattern::Filter {
-                        expr: Expression::SameTerm(
-                            Box::new(Expression::Variable(var)),
-                            Box::new(e.clone()),
-                        ),
-                        inner: Box::new(gp),
-                    }
-                } else {
-                    GraphPattern::Extend {
-                        inner: Box::new(gp),
-                        variable: var,
-                        expression: e.clone(),
-                    }
+                gp = GraphPattern::Extend {
+                    inner: Box::new(gp),
+                    variable: names[*v as usize].clone(),
+                    expression: e.clone(),
                 };
             }
             gp
@@ -3663,8 +4438,8 @@ impl Rewriter<'_> {
             )));
         }
         // Admit both the first emitted copy of every branch and every wider-group
-        // `NOT EXISTS` copy while `groups_held` stays charged for the overlapping
-        // temporary `Rendered` state.
+        // anti-join copy while `groups_held` stays charged for the overlapping temporary
+        // `Rendered` state. A copy reads each triple pattern in every input graph.
         let mut bytes = 0usize;
         for (set, group) in &groups {
             bytes = bytes.saturating_add(group.iter().map(Rendered::bytes).sum::<usize>());
@@ -3675,26 +4450,32 @@ impl Rewriter<'_> {
             }
         }
         self.emitted_held
-            .try_grow(bytes)
+            .try_grow(bytes.saturating_mul(graph_factor))
             .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
         let mut parts = Vec::with_capacity(groups.len());
         for (set, group) in &groups {
             (self.stop)()?;
-            let own = union_of(group.iter().map(|b| render(b, &[])).collect())
-                .expect("a group has a branch");
+            let own = union_of(group.iter().map(render).collect()).expect("a group has a branch");
             // the groups that name every variable of this one and more
             let wider: Vec<GraphPattern> = groups
                 .iter()
                 .filter(|(s, _)| s.len() > set.len() && set.iter().all(|v| s.contains(v)))
-                .flat_map(|(_, g)| g.iter().map(|b| render(b, set)))
+                .flat_map(|(_, g)| g.iter().map(render))
                 .collect();
             parts.push(match union_of(wider) {
                 None => own,
-                // NOT EXISTS reads the wider groups with this row's values, so a row that
-                // names nothing is dropped whenever a wider group has any row
-                Some(w) => GraphPattern::Filter {
-                    expr: Expression::Not(Box::new(Expression::Exists(Box::new(w)))),
-                    inner: Box::new(own),
+                // one anti-join against the values the wider groups give this group's
+                // variables, each once: a row is kept only where no wider row has the
+                // same values, and a row that names nothing is dropped whenever a wider
+                // group has any row, since it shares no variable with them
+                Some(w) => GraphPattern::AntiJoin {
+                    left: Box::new(own),
+                    right: Box::new(GraphPattern::Distinct {
+                        inner: Box::new(GraphPattern::Project {
+                            inner: Box::new(w),
+                            variables: set.iter().map(|&v| names[v as usize].clone()).collect(),
+                        }),
+                    }),
                 },
             });
         }
@@ -3746,12 +4527,12 @@ impl Rewriter<'_> {
         Ok(Outcome::Rewritten(gp))
     }
 
-    fn pattern(&mut self, gp: &GraphPattern) -> Result<GraphPattern> {
+    fn pattern(&mut self, gp: &GraphPattern, needed: &Needed) -> Result<GraphPattern> {
         use GraphPattern as G;
         let b = |x: GraphPattern| Box::new(x);
         Ok(match gp {
             G::Bgp { patterns } if patterns.is_empty() => gp.clone(),
-            G::Bgp { patterns } => match self.bgp(patterns)? {
+            G::Bgp { patterns } => match self.bgp(patterns, needed)? {
                 Outcome::Unchanged => gp.clone(),
                 Outcome::Rewritten(r) => r,
                 Outcome::Derive(why) => {
@@ -3765,8 +4546,8 @@ impl Rewriter<'_> {
                     });
                     self.warnings.push(format!(
                         "a basic graph pattern was not rewritten under OWL 2 QL, since {why}, \
-                         so the owl-rl demand program answered it, which may miss answers \
-                         that need unnamed individuals"
+                         so the owl-rl demand program over the OWL 2 QL axioms answered it, \
+                         which may miss answers that need unnamed individuals"
                     ));
                     self.derive.push(patterns.clone());
                     gp.clone()
@@ -3778,8 +4559,8 @@ impl Rewriter<'_> {
                     self.path_warned = true;
                     self.warnings.push(
                         "a property path is not rewritten under OWL 2 QL, so the owl-rl \
-                         demand program answered it, which may miss answers that need \
-                         unnamed individuals"
+                         demand program over the OWL 2 QL axioms answered it, which may miss \
+                         answers that need unnamed individuals"
                             .into(),
                     );
                 }
@@ -3789,181 +4570,519 @@ impl Rewriter<'_> {
             // the facts of named graphs and of remote services are read as stored, as
             // query-time reasoning reads them
             G::Graph { .. } | G::Service { .. } => gp.clone(),
-            G::Join { left, right } => G::Join {
-                left: b(self.pattern(left)?),
-                right: b(self.pattern(right)?),
-            },
-            G::Lateral { left, right } => G::Lateral {
-                left: b(self.pattern(left)?),
-                right: b(self.pattern(right)?),
-            },
+            // the variables two sides share are read by the join of their rows
+            G::Join { left, right } => {
+                let shared = in_scope(left).intersection(&in_scope(right));
+                let n = needed.with(&shared);
+                G::Join {
+                    left: b(self.pattern(left, &n)?),
+                    right: b(self.pattern(right, &n)?),
+                }
+            }
+            // the right side reads the values of the left side's variables
+            G::Lateral { left, right } => {
+                let mut used = FxHashSet::default();
+                mentioned_pattern(right, &mut used);
+                let shared = in_scope(left).intersection(&Needed::of(used));
+                let n = needed.with(&shared);
+                G::Lateral {
+                    left: b(self.pattern(left, &n)?),
+                    right: b(self.pattern(right, &n.with(&in_scope(left)))?),
+                }
+            }
             G::Union { left, right } => G::Union {
-                left: b(self.pattern(left)?),
-                right: b(self.pattern(right)?),
+                left: b(self.pattern(left, needed)?),
+                right: b(self.pattern(right, needed)?),
             },
-            G::Minus { left, right } => G::Minus {
-                left: b(self.pattern(left)?),
-                right: b(self.pattern(right)?),
-            },
-            G::SemiJoin { left, right } => G::SemiJoin {
-                left: b(self.pattern(left)?),
-                right: b(self.pattern(right)?),
-            },
-            G::AntiJoin { left, right } => G::AntiJoin {
-                left: b(self.pattern(left)?),
-                right: b(self.pattern(right)?),
-            },
+            // the right side of a difference gives no row, so only the variables it shares
+            // with the left side are read of it
+            G::Minus { left, right }
+            | G::SemiJoin { left, right }
+            | G::AntiJoin { left, right } => {
+                let shared = in_scope(left).intersection(&in_scope(right));
+                let l = b(self.pattern(left, &needed.with(&shared))?);
+                let r = b(self.pattern(right, &shared)?);
+                match gp {
+                    G::Minus { .. } => G::Minus { left: l, right: r },
+                    G::SemiJoin { .. } => G::SemiJoin { left: l, right: r },
+                    _ => G::AntiJoin { left: l, right: r },
+                }
+            }
             G::LeftJoin {
                 left,
                 right,
                 expression,
-            } => G::LeftJoin {
-                left: b(self.pattern(left)?),
-                right: b(self.pattern(right)?),
-                expression: match expression {
-                    Some(e) => Some(self.expr(e)?),
+            } => {
+                let (ls, rs) = (in_scope(left), in_scope(right));
+                let mut used = FxHashSet::default();
+                if let Some(e) = expression {
+                    mentioned_expr(e, &mut used);
+                }
+                let n = needed.with(&ls.intersection(&rs)).with(&Needed::of(used));
+                let e = match expression {
+                    Some(e) => Some(self.expr(e, &needed.with(&ls).with(&rs))?),
                     None => None,
-                },
-            },
-            G::Filter { expr, inner } => G::Filter {
-                expr: self.expr(expr)?,
-                inner: b(self.pattern(inner)?),
-            },
+                };
+                G::LeftJoin {
+                    left: b(self.pattern(left, &n)?),
+                    right: b(self.pattern(right, &n)?),
+                    expression: e,
+                }
+            }
+            G::Filter { expr, inner } => {
+                let n = needed.with(&mentioned(expr));
+                G::Filter {
+                    expr: self.expr(expr, &needed.with(&in_scope(inner)))?,
+                    inner: b(self.pattern(inner, &n)?),
+                }
+            }
             G::Extend {
                 inner,
                 variable,
                 expression,
-            } => G::Extend {
-                inner: b(self.pattern(inner)?),
-                variable: variable.clone(),
-                expression: self.expr(expression)?,
-            },
+            } => {
+                let n = needed.with(&mentioned(expression));
+                G::Extend {
+                    inner: b(self.pattern(inner, &n)?),
+                    variable: variable.clone(),
+                    expression: self.expr(expression, &needed.with(&in_scope(inner)))?,
+                }
+            }
             G::Assign {
                 inner,
                 variable,
                 expression,
-            } => G::Assign {
-                inner: b(self.pattern(inner)?),
-                variable: variable.clone(),
-                expression: self.expr(expression)?,
-            },
+            } => {
+                let n = needed.with(&mentioned(expression));
+                G::Assign {
+                    inner: b(self.pattern(inner, &n)?),
+                    variable: variable.clone(),
+                    expression: self.expr(expression, &needed.with(&in_scope(inner)))?,
+                }
+            }
             G::Unfold {
                 inner,
                 expression,
                 variable,
                 second,
-            } => G::Unfold {
-                inner: b(self.pattern(inner)?),
-                expression: self.expr(expression)?,
-                variable: variable.clone(),
-                second: second.clone(),
-            },
-            G::OrderBy { inner, expression } => G::OrderBy {
-                inner: b(self.pattern(inner)?),
-                expression: expression
-                    .iter()
-                    .map(|o| {
-                        Ok(match o {
-                            OrderExpression::Asc(e) => OrderExpression::Asc(self.expr(e)?),
-                            OrderExpression::Desc(e) => OrderExpression::Desc(self.expr(e)?),
+            } => {
+                let n = needed.with(&mentioned(expression));
+                G::Unfold {
+                    inner: b(self.pattern(inner, &n)?),
+                    expression: self.expr(expression, &needed.with(&in_scope(inner)))?,
+                    variable: variable.clone(),
+                    second: second.clone(),
+                }
+            }
+            G::OrderBy { inner, expression } => {
+                let mut used = FxHashSet::default();
+                for o in expression {
+                    let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = o;
+                    mentioned_expr(e, &mut used);
+                }
+                let n = needed.with(&Needed::of(used));
+                let ne = needed.with(&in_scope(inner));
+                G::OrderBy {
+                    inner: b(self.pattern(inner, &n)?),
+                    expression: expression
+                        .iter()
+                        .map(|o| {
+                            Ok(match o {
+                                OrderExpression::Asc(e) => OrderExpression::Asc(self.expr(e, &ne)?),
+                                OrderExpression::Desc(e) => {
+                                    OrderExpression::Desc(self.expr(e, &ne)?)
+                                }
+                            })
                         })
-                    })
-                    .collect::<Result<_>>()?,
-            },
+                        .collect::<Result<_>>()?,
+                }
+            }
+            // a projection's other variables are out of scope above it
             G::Project { inner, variables } => G::Project {
-                inner: b(self.pattern(inner)?),
+                inner: b(self.pattern(inner, &needed.project(variables))?),
                 variables: variables.clone(),
             },
             G::Distinct { inner } => G::Distinct {
-                inner: b(self.pattern(inner)?),
+                inner: b(self.pattern(inner, needed)?),
             },
             G::Reduced { inner } => G::Reduced {
-                inner: b(self.pattern(inner)?),
+                inner: b(self.pattern(inner, needed)?),
             },
             G::Slice {
                 inner,
                 start,
                 length,
             } => G::Slice {
-                inner: b(self.pattern(inner)?),
+                inner: b(self.pattern(inner, needed)?),
                 start: *start,
                 length: *length,
             },
+            // a group reads its keys and the variables of its aggregates, and `COUNT(*)`
+            // counts the solutions of every variable
             G::Group {
                 inner,
                 variables,
                 aggregates,
-            } => G::Group {
-                inner: b(self.pattern(inner)?),
-                variables: variables.clone(),
-                aggregates: aggregates
-                    .iter()
-                    .map(|(v, a)| {
-                        Ok((
-                            v.clone(),
-                            match a {
-                                AggregateExpression::CountSolutions { .. } => a.clone(),
-                                AggregateExpression::FunctionCall {
-                                    name,
-                                    expr,
-                                    distinct,
-                                } => AggregateExpression::FunctionCall {
-                                    name: name.clone(),
-                                    expr: self.expr(expr)?,
-                                    distinct: *distinct,
-                                },
-                                AggregateExpression::Fold { .. } => {
-                                    let mut fold = a.clone();
-                                    if let AggregateExpression::Fold { expr, value, .. } = &mut fold
-                                    {
-                                        *expr = self.expr(expr)?;
-                                        if let Some(v) = value {
-                                            *v = self.expr(v)?;
+            } => {
+                let mut used: FxHashSet<String> =
+                    variables.iter().map(|v| v.as_str().to_owned()).collect();
+                let mut all = false;
+                for (_, a) in aggregates {
+                    match a {
+                        AggregateExpression::CountSolutions { .. } => all = true,
+                        AggregateExpression::FunctionCall { expr, .. } => {
+                            mentioned_expr(expr, &mut used)
+                        }
+                        AggregateExpression::Fold {
+                            expr, value, order, ..
+                        } => {
+                            mentioned_expr(expr, &mut used);
+                            if let Some(v) = value {
+                                mentioned_expr(v, &mut used);
+                            }
+                            for o in order {
+                                let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = o;
+                                mentioned_expr(e, &mut used);
+                            }
+                        }
+                    }
+                }
+                let n = if all {
+                    Needed::everything()
+                } else {
+                    Needed::of(used)
+                };
+                let ne = in_scope(inner);
+                G::Group {
+                    inner: b(self.pattern(inner, &n)?),
+                    variables: variables.clone(),
+                    aggregates: aggregates
+                        .iter()
+                        .map(|(v, a)| {
+                            Ok((
+                                v.clone(),
+                                match a {
+                                    AggregateExpression::CountSolutions { .. } => a.clone(),
+                                    AggregateExpression::FunctionCall {
+                                        name,
+                                        expr,
+                                        distinct,
+                                    } => AggregateExpression::FunctionCall {
+                                        name: name.clone(),
+                                        expr: self.expr(expr, &ne)?,
+                                        distinct: *distinct,
+                                    },
+                                    AggregateExpression::Fold { .. } => {
+                                        let mut fold = a.clone();
+                                        if let AggregateExpression::Fold { expr, value, .. } =
+                                            &mut fold
+                                        {
+                                            *expr = self.expr(expr, &ne)?;
+                                            if let Some(v) = value {
+                                                *v = self.expr(v, &ne)?;
+                                            }
                                         }
+                                        fold
                                     }
-                                    fold
-                                }
-                            },
-                        ))
-                    })
-                    .collect::<Result<_>>()?,
-            },
+                                },
+                            ))
+                        })
+                        .collect::<Result<_>>()?,
+                }
+            }
         })
     }
 
-    /// The expression with the patterns of its `EXISTS` rewritten.
-    fn expr(&mut self, e: &Expression) -> Result<Expression> {
+    /// The expression with the patterns of its `EXISTS` rewritten. A pattern of `EXISTS`
+    /// reads the values the row gives the variables in `needed`, so they are
+    /// distinguished in it.
+    fn expr(&mut self, e: &Expression, needed: &Needed) -> Result<Expression> {
         use Expression as E;
         let b = |x: Expression| Box::new(x);
         Ok(match e {
-            E::Exists(p) => E::Exists(Box::new(self.pattern(p)?)),
-            E::Or(x, y) => E::Or(b(self.expr(x)?), b(self.expr(y)?)),
-            E::And(x, y) => E::And(b(self.expr(x)?), b(self.expr(y)?)),
-            E::Equal(x, y) => E::Equal(b(self.expr(x)?), b(self.expr(y)?)),
-            E::SameTerm(x, y) => E::SameTerm(b(self.expr(x)?), b(self.expr(y)?)),
-            E::Greater(x, y) => E::Greater(b(self.expr(x)?), b(self.expr(y)?)),
-            E::GreaterOrEqual(x, y) => E::GreaterOrEqual(b(self.expr(x)?), b(self.expr(y)?)),
-            E::Less(x, y) => E::Less(b(self.expr(x)?), b(self.expr(y)?)),
-            E::LessOrEqual(x, y) => E::LessOrEqual(b(self.expr(x)?), b(self.expr(y)?)),
-            E::Add(x, y) => E::Add(b(self.expr(x)?), b(self.expr(y)?)),
-            E::Subtract(x, y) => E::Subtract(b(self.expr(x)?), b(self.expr(y)?)),
-            E::Multiply(x, y) => E::Multiply(b(self.expr(x)?), b(self.expr(y)?)),
-            E::Divide(x, y) => E::Divide(b(self.expr(x)?), b(self.expr(y)?)),
+            E::Exists(p) => E::Exists(Box::new(self.pattern(p, needed)?)),
+            E::Or(x, y) => E::Or(b(self.expr(x, needed)?), b(self.expr(y, needed)?)),
+            E::And(x, y) => E::And(b(self.expr(x, needed)?), b(self.expr(y, needed)?)),
+            E::Equal(x, y) => E::Equal(b(self.expr(x, needed)?), b(self.expr(y, needed)?)),
+            E::SameTerm(x, y) => E::SameTerm(b(self.expr(x, needed)?), b(self.expr(y, needed)?)),
+            E::Greater(x, y) => E::Greater(b(self.expr(x, needed)?), b(self.expr(y, needed)?)),
+            E::GreaterOrEqual(x, y) => {
+                E::GreaterOrEqual(b(self.expr(x, needed)?), b(self.expr(y, needed)?))
+            }
+            E::Less(x, y) => E::Less(b(self.expr(x, needed)?), b(self.expr(y, needed)?)),
+            E::LessOrEqual(x, y) => {
+                E::LessOrEqual(b(self.expr(x, needed)?), b(self.expr(y, needed)?))
+            }
+            E::Add(x, y) => E::Add(b(self.expr(x, needed)?), b(self.expr(y, needed)?)),
+            E::Subtract(x, y) => E::Subtract(b(self.expr(x, needed)?), b(self.expr(y, needed)?)),
+            E::Multiply(x, y) => E::Multiply(b(self.expr(x, needed)?), b(self.expr(y, needed)?)),
+            E::Divide(x, y) => E::Divide(b(self.expr(x, needed)?), b(self.expr(y, needed)?)),
             E::In(x, l) => E::In(
-                b(self.expr(x)?),
-                l.iter().map(|y| self.expr(y)).collect::<Result<_>>()?,
+                b(self.expr(x, needed)?),
+                l.iter()
+                    .map(|y| self.expr(y, needed))
+                    .collect::<Result<_>>()?,
             ),
-            E::UnaryPlus(x) => E::UnaryPlus(b(self.expr(x)?)),
-            E::UnaryMinus(x) => E::UnaryMinus(b(self.expr(x)?)),
-            E::Not(x) => E::Not(b(self.expr(x)?)),
-            E::If(x, y, z) => E::If(b(self.expr(x)?), b(self.expr(y)?), b(self.expr(z)?)),
-            E::Coalesce(l) => E::Coalesce(l.iter().map(|y| self.expr(y)).collect::<Result<_>>()?),
+            E::UnaryPlus(x) => E::UnaryPlus(b(self.expr(x, needed)?)),
+            E::UnaryMinus(x) => E::UnaryMinus(b(self.expr(x, needed)?)),
+            E::Not(x) => E::Not(b(self.expr(x, needed)?)),
+            E::If(x, y, z) => E::If(
+                b(self.expr(x, needed)?),
+                b(self.expr(y, needed)?),
+                b(self.expr(z, needed)?),
+            ),
+            E::Coalesce(l) => E::Coalesce(
+                l.iter()
+                    .map(|y| self.expr(y, needed))
+                    .collect::<Result<_>>()?,
+            ),
             E::FunctionCall(f, l) => E::FunctionCall(
                 f.clone(),
-                l.iter().map(|y| self.expr(y)).collect::<Result<_>>()?,
+                l.iter()
+                    .map(|y| self.expr(y, needed))
+                    .collect::<Result<_>>()?,
             ),
             E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => e.clone(),
         })
+    }
+}
+
+/// The variables whose values the context of a pattern reads, which are distinguished in
+/// its basic graph patterns (decision 2 of F17's OWL 2 QL rewriting): those a projection
+/// above it keeps, a filter, a binding, an ordering or a group reads, a join shares with
+/// its other side, or, under `COUNT(*)`, every variable.
+#[derive(Clone, Debug, Default)]
+struct Needed {
+    all: bool,
+    vars: FxHashSet<String>,
+}
+
+impl Needed {
+    fn of(vars: FxHashSet<String>) -> Needed {
+        Needed { all: false, vars }
+    }
+
+    fn everything() -> Needed {
+        Needed {
+            all: true,
+            vars: FxHashSet::default(),
+        }
+    }
+
+    fn has(&self, v: &str) -> bool {
+        self.all || self.vars.contains(v)
+    }
+
+    /// These variables and those of `other`.
+    fn with(&self, other: &Needed) -> Needed {
+        if self.all || other.all {
+            return Needed::everything();
+        }
+        let mut vars = self.vars.clone();
+        vars.extend(other.vars.iter().cloned());
+        Needed::of(vars)
+    }
+
+    /// The variables of both.
+    fn intersection(&self, other: &Needed) -> Needed {
+        match (self.all, other.all) {
+            (true, _) => other.clone(),
+            (_, true) => self.clone(),
+            _ => Needed::of(self.vars.intersection(&other.vars).cloned().collect()),
+        }
+    }
+
+    /// Below a projection on `variables`: the others are other variables there.
+    fn project(&self, variables: &[Variable]) -> Needed {
+        Needed::of(
+            variables
+                .iter()
+                .filter(|v| self.has(v.as_str()))
+                .map(|v| v.as_str().to_owned())
+                .collect(),
+        )
+    }
+}
+
+/// The variables a pattern can bind, in scope above it.
+fn in_scope(gp: &GraphPattern) -> Needed {
+    let mut vars = FxHashSet::default();
+    gp.on_in_scope_variable(|v| {
+        vars.insert(v.as_str().to_owned());
+    });
+    Needed::of(vars)
+}
+
+/// The variables an expression reads, with those of the patterns of its `EXISTS`.
+fn mentioned(e: &Expression) -> Needed {
+    let mut vars = FxHashSet::default();
+    mentioned_expr(e, &mut vars);
+    Needed::of(vars)
+}
+
+fn mentioned_expr(e: &Expression, out: &mut FxHashSet<String>) {
+    use Expression as E;
+    match e {
+        E::Variable(v) | E::Bound(v) => {
+            out.insert(v.as_str().to_owned());
+        }
+        E::Exists(p) => mentioned_pattern(p, out),
+        E::Or(x, y)
+        | E::And(x, y)
+        | E::Equal(x, y)
+        | E::SameTerm(x, y)
+        | E::Greater(x, y)
+        | E::GreaterOrEqual(x, y)
+        | E::Less(x, y)
+        | E::LessOrEqual(x, y)
+        | E::Add(x, y)
+        | E::Subtract(x, y)
+        | E::Multiply(x, y)
+        | E::Divide(x, y) => {
+            mentioned_expr(x, out);
+            mentioned_expr(y, out);
+        }
+        E::In(x, l) => {
+            mentioned_expr(x, out);
+            l.iter().for_each(|y| mentioned_expr(y, out));
+        }
+        E::UnaryPlus(x) | E::UnaryMinus(x) | E::Not(x) => mentioned_expr(x, out),
+        E::If(x, y, z) => {
+            mentioned_expr(x, out);
+            mentioned_expr(y, out);
+            mentioned_expr(z, out);
+        }
+        E::Coalesce(l) | E::FunctionCall(_, l) => l.iter().for_each(|y| mentioned_expr(y, out)),
+        E::NamedNode(_) | E::Literal(_) => {}
+    }
+}
+
+/// Every variable a pattern names, in scope or not, which errs towards distinguished.
+fn mentioned_pattern(gp: &GraphPattern, out: &mut FxHashSet<String>) {
+    use GraphPattern as G;
+    let term = |t: &TermPattern, out: &mut FxHashSet<String>| {
+        if let TermPattern::Variable(v) = t {
+            out.insert(v.as_str().to_owned());
+        }
+    };
+    let add = |v: &Variable, out: &mut FxHashSet<String>| {
+        out.insert(v.as_str().to_owned());
+    };
+    match gp {
+        G::Bgp { patterns } => {
+            for t in patterns {
+                term(&t.subject, out);
+                term(&t.object, out);
+                if let NamedNodePattern::Variable(v) = &t.predicate {
+                    add(v, out);
+                }
+            }
+        }
+        G::Path {
+            subject, object, ..
+        } => {
+            term(subject, out);
+            term(object, out);
+        }
+        G::Join { left, right }
+        | G::Lateral { left, right }
+        | G::Union { left, right }
+        | G::Minus { left, right }
+        | G::SemiJoin { left, right }
+        | G::AntiJoin { left, right } => {
+            mentioned_pattern(left, out);
+            mentioned_pattern(right, out);
+        }
+        G::LeftJoin {
+            left,
+            right,
+            expression,
+        } => {
+            mentioned_pattern(left, out);
+            mentioned_pattern(right, out);
+            if let Some(e) = expression {
+                mentioned_expr(e, out);
+            }
+        }
+        G::Filter { expr, inner } => {
+            mentioned_expr(expr, out);
+            mentioned_pattern(inner, out);
+        }
+        G::Graph { name, inner } | G::Service { name, inner, .. } => {
+            if let NamedNodePattern::Variable(v) = name {
+                add(v, out);
+            }
+            mentioned_pattern(inner, out);
+        }
+        G::Extend {
+            inner,
+            variable,
+            expression,
+        }
+        | G::Assign {
+            inner,
+            variable,
+            expression,
+        } => {
+            add(variable, out);
+            mentioned_expr(expression, out);
+            mentioned_pattern(inner, out);
+        }
+        G::Unfold {
+            inner,
+            expression,
+            variable,
+            second,
+        } => {
+            add(variable, out);
+            if let Some(w) = second {
+                add(w, out);
+            }
+            mentioned_expr(expression, out);
+            mentioned_pattern(inner, out);
+        }
+        G::Values { variables, .. } => variables.iter().for_each(|v| add(v, out)),
+        G::OrderBy { inner, expression } => {
+            for o in expression {
+                let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = o;
+                mentioned_expr(e, out);
+            }
+            mentioned_pattern(inner, out);
+        }
+        G::Project { inner, variables } => {
+            variables.iter().for_each(|v| add(v, out));
+            mentioned_pattern(inner, out);
+        }
+        G::Distinct { inner } | G::Reduced { inner } | G::Slice { inner, .. } => {
+            mentioned_pattern(inner, out)
+        }
+        G::Group {
+            inner,
+            variables,
+            aggregates,
+        } => {
+            variables.iter().for_each(|v| add(v, out));
+            for (v, a) in aggregates {
+                add(v, out);
+                match a {
+                    AggregateExpression::CountSolutions { .. } => {}
+                    AggregateExpression::FunctionCall { expr, .. } => mentioned_expr(expr, out),
+                    AggregateExpression::Fold {
+                        expr, value, order, ..
+                    } => {
+                        mentioned_expr(expr, out);
+                        if let Some(v) = value {
+                            mentioned_expr(v, out);
+                        }
+                        for o in order {
+                            let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = o;
+                            mentioned_expr(e, out);
+                        }
+                    }
+                }
+            }
+            mentioned_pattern(inner, out);
+        }
     }
 }
 
@@ -4033,15 +5152,36 @@ pub(crate) fn rewrite_query_in_budget(
     budget: &Arc<crate::budget::Budget>,
     stop: &dyn Fn() -> Result<()>,
 ) -> Result<Option<GuardedRewritten>> {
-    rewrite_query_in_budget_with_extensions(query, bound, tbox, max_union, budget, None, stop)
+    rewrite_query_in_budget_with_extensions(query, bound, tbox, &[], max_union, budget, None, stop)
 }
 
-/// [`rewrite_query_in_budget`], also supplying any registered extension registry so
-/// application property functions remain constant predicates outside `VALUES` tables.
+/// [`rewrite_query`] with the named input graphs `graphs`, whose stored facts each
+/// rewritten triple pattern reads beside the query's default graph, as demand derivation
+/// reads the input graphs.
+pub fn rewrite_query_reading(
+    query: &Query,
+    bound: &[(String, Term)],
+    tbox: &Tbox,
+    graphs: &[NamedNode],
+    max_union: usize,
+    stop: &dyn Fn() -> Result<()>,
+) -> Result<Option<Rewritten>> {
+    let budget = crate::budget::Budget::with_parent(None, None);
+    Ok(rewrite_query_in_budget_with_extensions(
+        query, bound, tbox, graphs, max_union, &budget, None, stop,
+    )?
+    .map(GuardedRewritten::into_rewritten))
+}
+
+/// [`rewrite_query_in_budget`], also supplying the named input graphs the rewritten
+/// patterns read and any registered extension registry, so application property
+/// functions remain constant predicates outside `VALUES` tables.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rewrite_query_in_budget_with_extensions(
     query: &Query,
     bound: &[(String, Term)],
     tbox: &Tbox,
+    graphs: &[NamedNode],
     max_union: usize,
     budget: &Arc<crate::budget::Budget>,
     extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
@@ -4094,7 +5234,8 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
     });
     let mut names_held =
         crate::budget::Held::try_new(budget, binding_bytes).map_err(memory_error)?;
-    let (mut counts, all_distinguished) = {
+    // the names of the query, which generated variables do not take
+    let mut counts = {
         let _text_held = crate::budget::Held::try_new(budget, syntax.text).map_err(memory_error)?;
         let mut sse = String::with_capacity(syntax.text);
         query
@@ -4102,10 +5243,7 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
             .map_err(overflow)?;
         let mut counts = FxHashMap::default();
         count_names(&sse, &mut counts, &mut names_held)?;
-        (
-            counts,
-            sse.contains("(count)") || sse.contains("(count distinct)"),
-        )
+        counts
     };
     // Initial bindings make their variables visible outside their patterns.
     for (name, _) in bound {
@@ -4118,7 +5256,7 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
         extensions,
         bound: bound.iter().cloned().collect(),
         counts,
-        all_distinguished,
+        graphs: graphs.to_vec(),
         fresh: 0,
         path_warned: false,
         derive: Vec::new(),
@@ -4127,7 +5265,9 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
         emitted_held,
         budget: budget.clone(),
     };
-    let rewrite = |p: &GraphPattern, rw: &mut Rewriter| rw.pattern(p);
+    // the variables the result reads: those a SELECT projects, which its projection
+    // names, none of an ASK, and those of a CONSTRUCT template
+    let rewrite = |p: &GraphPattern, needed: Needed, rw: &mut Rewriter| rw.pattern(p, &needed);
     let query = match query {
         Query::Select {
             dataset,
@@ -4135,7 +5275,7 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
             base_iri,
         } => Query::Select {
             dataset: dataset.clone(),
-            pattern: rewrite(pattern, &mut rw)?,
+            pattern: rewrite(pattern, Needed::everything(), &mut rw)?,
             base_iri: base_iri.clone(),
         },
         Query::Ask {
@@ -4144,7 +5284,7 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
             base_iri,
         } => Query::Ask {
             dataset: dataset.clone(),
-            pattern: rewrite(pattern, &mut rw)?,
+            pattern: rewrite(pattern, Needed::default(), &mut rw)?,
             base_iri: base_iri.clone(),
         },
         Query::Construct {
@@ -4153,13 +5293,34 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
             dataset,
             pattern,
             base_iri,
-        } => Query::Construct {
-            template: template.clone(),
-            graph_templates: graph_templates.clone(),
-            dataset: dataset.clone(),
-            pattern: rewrite(pattern, &mut rw)?,
-            base_iri: base_iri.clone(),
-        },
+        } => {
+            let mut used = FxHashSet::default();
+            let mut term = |t: &TermPattern| {
+                if let TermPattern::Variable(v) = t {
+                    used.insert(v.as_str().to_owned());
+                }
+            };
+            for t in template
+                .iter()
+                .chain(graph_templates.iter().flat_map(|g| &g.triples))
+            {
+                term(&t.subject);
+                term(&t.object);
+                if let NamedNodePattern::Variable(v) = &t.predicate {
+                    term(&TermPattern::Variable(v.clone()));
+                }
+            }
+            for g in graph_templates {
+                term(&g.name);
+            }
+            Query::Construct {
+                template: template.clone(),
+                graph_templates: graph_templates.clone(),
+                dataset: dataset.clone(),
+                pattern: rewrite(pattern, Needed::of(used), &mut rw)?,
+                base_iri: base_iri.clone(),
+            }
+        }
         // query-time reasoning refuses DESCRIBE before it rewrites
         Query::Describe { .. } => return Ok(None),
     };

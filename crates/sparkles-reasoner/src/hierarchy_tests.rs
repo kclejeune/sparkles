@@ -479,7 +479,7 @@ fn demand_session_and_ql_rewrite_respect_parent_pool_and_return_credit() {
     assert_eq!(tight.granted(), 0);
 
     // OWL 2 QL TBox + rewrite_query_with_parent
-    crate::qlrewrite::clear();
+    crate::qlrewrite::clear_for_test();
     let ql = crate::query::QueryReasoner::new(
         crate::Profile::OwlQl,
         &crate::Extras::default(),
@@ -1045,7 +1045,7 @@ fn owl_ql_tbox_hit_combined_budget_and_rewritten_guard_stay_charged() {
     .with_pool(pool.clone());
 
     // 1. Warm the TBOXES cache (no_cache: false), then verify cache hit still admits budget.
-    crate::qlrewrite::clear();
+    crate::qlrewrite::clear_for_test();
     let warm_req = SessionRequest {
         snap: store.snapshot(),
         readable: None,
@@ -1114,7 +1114,7 @@ fn owl_ql_tbox_hit_combined_budget_and_rewritten_guard_stay_charged() {
     let combined_pool = QueryPool::new(combined_cap);
 
     // 3a. Cold TBox scan + ChargedTbox alone fits in `combined_cap`.
-    crate::qlrewrite::clear();
+    crate::qlrewrite::clear_for_test();
     let solo_tbox = ql
         .owl_ql_tbox(&SessionRequest {
             snap: store.snapshot(),
@@ -1146,7 +1146,7 @@ fn owl_ql_tbox_hit_combined_budget_and_rewritten_guard_stay_charged() {
     assert_eq!(combined_pool.granted(), 0);
 
     // 3c. Cold TBox + rewrite sharing one budget must refuse during rewriting.
-    crate::qlrewrite::clear();
+    crate::qlrewrite::clear_for_test();
     let combined_err = ql
         .rewrite_guarded(
             &parsed,

@@ -2156,6 +2156,9 @@ async fn owl_ql_rewriting_over_http() {
     let check = &r.json()["owlQl"];
     assert_eq!(check["outsideCount"], 1, "{check}");
     assert!(check["axioms"].as_u64().unwrap() >= 1, "{check}");
+    // the commit whose ontology was checked, and the triples of undeclared terms it read
+    assert!(check["checkedAt"].as_u64().is_some(), "{check}");
+    assert_eq!(check["untyped"], 0, "{check}");
     let ask = |q: &str| {
         let app = app.clone();
         let uri = format!(

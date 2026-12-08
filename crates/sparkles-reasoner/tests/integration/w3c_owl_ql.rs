@@ -17,11 +17,10 @@ use sparkles_reasoner::{Extras, Inputs, Profile};
 const TEST: &str = "http://www.w3.org/2007/OWL/testOntology#";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
-/// Cases whose answer differs, with the reason.
-const KNOWN: &[(&str, &str)] = &[(
-    "New-Feature-ReflexiveProperty-001",
-    "the rewriting does not use reflexive properties",
-)];
+/// Cases whose answer differs, with the reason. Roadmap item 985 removed the last one,
+/// `New-Feature-ReflexiveProperty-001`, which the rewriting answers with the individual
+/// atoms of reflexive properties.
+const KNOWN: &[(&str, &str)] = &[];
 
 /// The RDF/XML parser reads entity declarations with double quotes only, and the suite
 /// writes some with single quotes.

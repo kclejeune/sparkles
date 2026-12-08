@@ -10341,48 +10341,73 @@ measurements.
 the input graphs, and derives nothing. Each basic graph pattern becomes a union of basic
 graph patterns over the stored facts, with the PerfectRef procedure, so subclasses,
 subproperties, inverse properties, domains, ranges and existential restrictions on the
-right of an inclusion answer through the stored facts. The union streams as any union
-does.
+right of an inclusion answer through the stored facts. Reflexive properties, inclusions
+with `owl:Thing` on the left and data existentials on the left whose range is a datatype
+answer too, as the items below describe. The union streams as any union does.
 
 ```sh
 curl -G localhost:3030/ds/sparql --data-urlencode 'query=ASK { ex:ann ex:teaches ?c }' \
   --data-urlencode reasoning=demand --data-urlencode reasoningProfile=owl-ql
 ```
 
-* A variable is distinguished when the query uses it outside the pattern, in a
-  projection, a filter, another pattern or a CONSTRUCT template, and every variable is
-  under `COUNT(*)`. A distinguished variable is never bound to an unnamed individual. With
-  `ex:Professor rdfs:subClassOf [ owl:onProperty ex:teaches ; owl:someValuesFrom
-  owl:Thing ]` and `ex:ann a ex:Professor`, `ASK { ex:ann ex:teaches ?c }` is true and
-  `SELECT ?c { ex:ann ex:teaches ?c }` has no rows. A variable that an initial binding
-  gives a value is distinguished. The names are counted over the whole query, so a
-  variable local to a subquery is distinguished when another part of the query uses the
-  same name.
+* A variable is distinguished when the context of its pattern reads its value, and a
+  distinguished variable is never bound to an unnamed individual. The context reads a
+  variable that a projection above the pattern keeps, a filter, binding, ordering or
+  group reads, or the other side of a join, an optional part or a `MINUS` shares, and
+  every variable under `COUNT(*)`. A variable that an initial binding gives a value is
+  distinguished. With `ex:Professor rdfs:subClassOf [ owl:onProperty ex:teaches ;
+  owl:someValuesFrom owl:Thing ]` and `ex:ann a ex:Professor`, `ASK { ex:ann ex:teaches
+  ?c }` is true and `SELECT ?c { ex:ann ex:teaches ?c }` has no rows. Scope decides,
+  so `?c` of a subquery that does not project it, or of one branch of a union that
+  nothing above reads, may stand for an unnamed individual although another part of
+  the query uses the name.
 * A rewritten pattern keeps SPARQL's bag semantics. A variable that stored facts bind
   keeps its values even when the query does not project it, so the rows are those of
   plain SPARQL over the stored and derived facts and of the `owl-rl` modes. With `ex:q
   rdfs:subPropertyOf ex:p` and two stored `ex:p` objects of `ex:a`, `SELECT ?s { ?s ex:p
   ?o }` gives `ex:a` twice. A solution that leaves a variable to an unnamed individual
-  counts once, and only where no stored fact names that variable. Such solutions are
-  checked with `NOT EXISTS` against the branches that name more variables, and the copies
-  of those branches count against `budget.maxUnion`.
+  counts once, and only where no stored fact names that variable. One anti-join against
+  the values that the branches naming more variables give drops the other solutions, and
+  the copies of those branches count against `budget.maxUnion`.
+* A reflexive property relates every individual to itself, so `ASK { ex:peter ex:knows
+  ex:peter }` is true for a reflexive `ex:knows`, and `owl:Thing rdfs:subClassOf ex:A`
+  makes every individual an `ex:A`. A variable that such an inclusion leaves to any
+  individual reads the individuals of the stored facts, which are the subjects and the
+  objects other than literals of triples whose property is outside the RDF, RDFS and OWL
+  vocabularies, and the members of classes outside them and of `owl:NamedIndividual`.
+  That pattern reads every such triple of the input graphs.
+* A data existential on the left of an inclusion, such as `[ owl:onProperty ex:age ;
+  owl:someValuesFrom xsd:nonNegativeInteger ] rdfs:subClassOf ex:Aged`, reads the values
+  of the property and its subproperties in the datatype's value space. The filter takes
+  the datatypes derived from it, so `"7"^^xsd:int` counts for `xsd:integer`, and checks
+  the bounds of the integer datatypes, so `-3` does not count for
+  `xsd:nonNegativeInteger`.
 * `budget.maxUnion` in the query-time setting bounds the branches of one pattern's
   rewriting, 1,024 by default. A pattern past it, and one the rewriting cannot express,
   such as one with a variable predicate or class or a predicate of the RDF, RDFS or OWL
-  vocabularies, is derived with the `owl-rl` rules, and the response warns that answers
-  that need unnamed individuals may be missing. Property paths are derived the same way,
-  with the same warning, and patterns inside `GRAPH` read the stored facts. The `owl-rl`
-  rules of this fallback read the whole ontology, so they can use axioms outside OWL 2 QL
-  that the rewriting ignores, such as a transitive property.
-* Axioms outside OWL 2 QL are ignored, and so are reflexive properties, inclusions
-  that involve `owl:Thing` on the left and data existentials on the left whose range is a
-  datatype other than `rdfs:Literal`. A query's warnings count them, and `GET
+  vocabularies, is derived by a demand program whose rules are the inclusions of the
+  OWL 2 QL axioms, and the response warns that answers that need unnamed individuals may
+  be missing. The program reads no axiom outside OWL 2 QL, so a transitive property
+  derives nothing there either. It derives no fact of the RDF, RDFS or OWL vocabularies,
+  so a pattern such as `?c rdfs:subClassOf ?d` reads the stored triples. Property paths
+  are derived the same way, with the same warning, and patterns inside `GRAPH` read the
+  stored facts.
+* Axioms outside OWL 2 QL are ignored. A query's warnings count them, and `GET
   /$/reason/{ds}/query` lists them under `owlQl` for the graphs the caller reads, with the
-  number of axioms the rewriting reads and the terminology triples that map to no axiom,
-  such as the `rdfs:subPropertyOf` triple of an undeclared property.
-* The ontology is read from the input graphs, and the rewritten patterns read the query's
-  default graph. EXPLAIN shows a `Rewrite` node per basic graph pattern with its number
-  of branches, and the rewritten algebra.
+  number of axioms the rewriting reads, the triples about undeclared properties or
+  classes that it reads as inclusions (`untyped`), the terminology triples that map to no
+  axiom (`unmapped`), and `checkedAt`, the commit whose ontology was checked. An
+  `rdfs:subPropertyOf`, `rdfs:domain`, `rdfs:range`, `owl:inverseOf` or
+  `owl:equivalentProperty` triple of an undeclared property states the inclusion it would
+  with a declaration, and a range that is a datatype makes the property a data property.
+* The ontology is read from the input graphs. The rewritten patterns read the stored
+  facts of the query's default graph and of the named input graphs the caller reads, the
+  graphs demand derivation reads its premises from, and a pattern that no inclusion
+  changes reads the query's default graph as under the other modes. The axioms and their check are kept across commits that
+  change no terminology triple of the input graphs. A commit that changes one checks the
+  axioms again at the next query or status read, records its commit and logs the axioms
+  outside the profile. EXPLAIN shows a `Rewrite` node per basic graph pattern with its
+  number of branches, and the rewritten algebra.
 * A materialization refuses `owl-ql`, so `auto` with it never reads a materialization and
   behaves as `demand`.
 
