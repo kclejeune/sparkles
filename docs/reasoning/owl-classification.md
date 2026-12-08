@@ -30,6 +30,12 @@ OWL 2 Functional-Style Syntax (`.ofn`, `text/owl-functional`) streams into tripl
 
 Horn and disjunctive rules activate only when the ontology requires them. Any tier exceeding its budget falls back to the tier below and records overflow and omitted axioms in its coverage report.
 
+A complete Horn run can also classify certain ontologies with finite enumerations
+and union domains or ranges. The classifier checks that the reduced ontology
+preserves named-class and instance answers, then reports coverage against the
+original axioms. The [F24 projection rules](../specs/F24-owl-classification/SPEC.md#item-1706-model-projection-and-universal-propagation)
+describe which occurrences allow this reduction.
+
 ```mermaid
 flowchart TD
     input["Ontology and assertions"] --> el["OWL 2 EL rules · always on"]

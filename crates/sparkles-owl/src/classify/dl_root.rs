@@ -74,11 +74,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// context keeps the root's facts it received and the constants it registered for.
 #[derive(Default, Clone)]
 pub struct RootSt {
-    /// the processed clauses with a maximal ground atom `B(u)`, by u
-    by_const: FxHashMap<u32, Vec<u32>>,
+    /// Processed clauses with a maximal ground holder of a universal, by constant.
+    by_const: FxHashMap<u32, Vec<(u32, Lit)>>,
     /// the processed clauses with a maximal role atom that has the constant u at an end,
     /// by u
     roles_of: FxHashMap<u32, Vec<u32>>,
+    /// Maximal role pivots from x to a constant, by oriented role.
+    local_roles: FxHashMap<Role, Vec<(u32, Lit)>>,
     /// in the root, the contexts registered for each constant
     edges: FxHashMap<u32, Vec<Ex>>,
     /// in the root, the same registrations as pairs of context and constant
@@ -487,6 +489,7 @@ impl RootSt {
         Ok(std::mem::size_of::<RootSt>()
             + map_vec_bytes_poll(&self.by_const, tick)?
             + map_vec_bytes_poll(&self.roles_of, tick)?
+            + map_vec_bytes_poll(&self.local_roles, tick)?
             + map_vec_bytes_poll(&self.edges, tick)?
             + hash_table_bytes(self.edge_set.capacity(), std::mem::size_of::<(Ex, u32)>())
             + map_vec_bytes_poll(&self.ready, tick)?
@@ -589,10 +592,10 @@ impl RootSt {
     }
 
     /// Pre-admits and pushes `id` to the list of `k` in `map` unless already last.
-    fn push_admit<K: std::hash::Hash + Eq, S: Sink>(
-        map: &mut FxHashMap<K, Vec<u32>>,
+    fn push_admit<K: std::hash::Hash + Eq, T: PartialEq, S: Sink>(
+        map: &mut FxHashMap<K, Vec<T>>,
         k: K,
-        id: u32,
+        id: T,
         out: &mut S,
     ) -> bool {
         if map.get(&k).is_some_and(|v| v.last() == Some(&id)) {
@@ -1038,6 +1041,7 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
                 lits: &max_guard.dl().lits,
                 inv: &inv,
                 ground_total,
+                total_named: false,
             };
             x.store
                 .next_prepare_id(ix, Some(&o), id, &mut max, &max_guard.dl().lits)
@@ -1058,6 +1062,7 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
                 lits: &max_guard.dl().lits,
                 inv: &inv,
                 ground_total,
+                total_named: false,
             };
             x.store.next_commit(ix, Some(&o), id, &max, max_guard.dl())
         };
@@ -1479,19 +1484,29 @@ pub(super) fn index_consts<S: Sink>(
     out: &mut S,
 ) {
     let inv = inv_of(ix, dix(ix));
-    let Some(r) = root_admit(x, out) else {
-        x.store.interrupted = true;
-        return;
-    };
     for &l in max {
         match out.dl().lits.view(l, inv) {
-            XLit::Atom(_, RTerm::C(u)) => {
-                if !RootSt::push_admit(&mut r.by_const, u, id, out) {
+            XLit::Atom(b, RTerm::C(u)) if dix(ix).may_have_universal(b) => {
+                let Some(r) = root_admit(x, out) else {
+                    x.store.interrupted = true;
+                    return;
+                };
+                if !RootSt::push_admit(&mut r.by_const, u, (id, l), out) {
                     x.store.interrupted = true;
                     return;
                 }
             }
-            XLit::Role(_, a, b) => {
+            v @ XLit::Role(_, a, b) if matches!(a, RTerm::C(_)) || matches!(b, RTerm::C(_)) => {
+                let Some(r) = root_admit(x, out) else {
+                    x.store.interrupted = true;
+                    return;
+                };
+                if let Some((s, _)) = to_const(v, inv)
+                    && !RootSt::push_admit(&mut r.local_roles, s, (id, l), out)
+                {
+                    x.store.interrupted = true;
+                    return;
+                }
                 for t in [a, b] {
                     if let RTerm::C(u) = t
                         && !RootSt::push_admit(&mut r.roles_of, u, id, out)
@@ -1672,66 +1687,108 @@ fn univ_to_const<S: Sink>(
     found.rule = "univc";
     let dx = dix(ix);
     let meter = Meter::checks();
-    let over = |b: Ex,
-                pb: &[Lit],
-                ph: &[Lit],
-                without: Option<Lit>,
-                found: &mut Found,
-                out: &mut Guard<'_, S>|
-     -> bool {
-        for_each_all(ix, b, |t, c| {
-            if !meter.read(1, &*out) {
+    let supers: &[Role] = if s < dx.base {
+        ix.roles
+            .sup
+            .get(s as usize)
+            .filter(|v| !v.is_empty())
+            .map_or(std::slice::from_ref(&s), Vec::as_slice)
+    } else {
+        std::slice::from_ref(&s)
+    };
+    let store = dl(st).map(|d| &d.store);
+    let mut join = |holder: Ex, filler: Ex, out: &mut Guard<'_, S>| {
+        if !meter.read(1, &*out) {
+            return false;
+        }
+        if dx.is_top_pure_univ(filler) {
+            return true;
+        }
+        let mut emit = |body: &[Lit], head: &[Lit], pivot: Option<Lit>, out: &mut Guard<'_, S>| {
+            let Some(made) = lit_admitted(ix, out, XLit::Atom(filler, RTerm::C(u))) else {
                 return false;
-            }
-            if dx.sub(ix, s, t) && !dx.is_top_pure_univ(c) {
-                let Some(made) = lit_admitted(ix, out, XLit::Atom(c, RTerm::C(u))) else {
+            };
+            if let Made::Lit(m) = made {
+                let Some(bytes) = side_parts_bytes(prem, body, head, pivot, Some(m)) else {
+                    out.speculative_overflow();
                     return false;
                 };
-                if let Made::Lit(m) = made {
-                    let Some(bytes) = side_parts_bytes(prem, pb, ph, without, Some(m)) else {
-                        out.speculative_overflow();
-                        return false;
-                    };
-                    if !found.push_admitted(
-                        bytes,
-                        || merge_parts(prem, pb, ph, without, Some(m)),
-                        out,
-                    ) {
-                        return false;
-                    }
-                }
+                return found.push_admitted(
+                    bytes,
+                    || merge_parts(prem, body, head, pivot, Some(m)),
+                    out,
+                );
             }
             true
-        })
+        };
+        if holder == TOP || st.subs.contains(&holder) {
+            return emit(&[], &[], None, out);
+        }
+        if let Some(store) = store {
+            for &id in store.by_x.get(&holder).into_iter().flatten() {
+                if !meter.read(1, &*out) {
+                    return false;
+                }
+                let clause = &store.clauses[id as usize];
+                if !clause.dead
+                    && !emit(clause.c.body(), clause.c.head(), Some(Lit::x(holder)), out)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     };
-    if !over(TOP, &[], &[], None, found, out) {
-        return false;
-    }
-    for &b in &st.subs {
+    for &t in supers {
         if !meter.read(1, &*out) {
             return false;
         }
-        if b != TOP && !over(b, &[], &[], None, found, out) {
+        let first = dx.universal_rows.partition_point(|&(r, _, _)| r < t);
+        let tail = &dx.universal_rows[first..];
+        let rows = &tail[..tail.partition_point(|&(r, _, _)| r == t)];
+        if !visit_universal_postings(rows, st, &meter, out, &mut join) {
             return false;
         }
     }
-    let Some(d) = dl(st) else { return true };
-    let mut holders: Vec<Ex> = d.store.by_x.keys().copied().collect();
-    holders.sort_unstable();
-    for b in holders {
-        if !meter.read(1, &*out) {
-            return false;
+    true
+}
+
+/// Visits matching postings by role or by local holder, whichever side is smaller.
+fn visit_universal_postings<S: Sink>(
+    rows: &[(Role, Ex, Ex)],
+    st: &State,
+    meter: &Meter,
+    out: &mut Guard<'_, S>,
+    mut join: impl FnMut(Ex, Ex, &mut Guard<'_, S>) -> bool,
+) -> bool {
+    let store = dl(st).map(|d| &d.store);
+    let candidates = 1 + st.subs.len() + store.map_or(0, |store| store.by_x.len());
+    if rows.len() <= candidates {
+        for &(_, holder, filler) in rows {
+            if !join(holder, filler, out) {
+                return false;
+            }
         }
-        if st.subs.contains(&b) {
-            continue;
-        }
-        for i in d.store.with_x(b) {
+    } else {
+        // Probe the role's sorted postings once per distinct local holder.
+        let mut probe = |holder: Ex, out: &mut Guard<'_, S>| {
             if !meter.read(1, &*out) {
                 return false;
             }
-            let cl = &d.store.clauses[i as usize].c;
-            if !over(b, cl.body(), cl.head(), Some(Lit::x(b)), found, out) {
-                return false;
+            let first = rows.partition_point(|&(_, h, _)| h < holder);
+            rows[first..]
+                .iter()
+                .take_while(|&&(_, h, _)| h == holder)
+                .all(|&(_, _, filler)| join(holder, filler, out))
+        };
+        if !probe(TOP, out) || !st.subs.iter().all(|&h| h == TOP || probe(h, out)) {
+            return false;
+        }
+        if let Some(store) = store {
+            for &h in store.by_x.keys() {
+                if !meter.read(1, &*out) || (h != TOP && !st.subs.contains(&h) && !probe(h, out)) {
+                    return false;
+                }
             }
         }
     }
@@ -1765,55 +1822,49 @@ pub(super) fn univ_from_x<S: Sink>(
     };
     let inv = inv_of(ix, dx);
     let meter = Meter::checks();
-    let mut ids: Vec<u32> = r.roles_of.values().flatten().copied().collect();
-    ids.sort_unstable();
-    ids.dedup();
-    for i in ids {
-        if !meter.read(1, &*out) {
-            return false;
+    for_each_all(ix, d, |t, b| {
+        if dx.is_top_pure_univ(b) {
+            return true;
         }
-        let c = &x.store.clauses[i as usize];
-        if c.dead {
-            continue;
-        }
-        for &l in x.store.maxima(i) {
+        for (&s, pivots) in &r.local_roles {
             if !meter.read(1, &*out) {
                 return false;
             }
-            let Some((s, u)) = to_const(out.dl().lits.view(l, inv), inv) else {
+            if !dx.sub(ix, s, t) {
                 continue;
-            };
-            if !for_each_all(ix, d, |t, b| {
+            }
+            for &(i, l) in pivots {
                 if !meter.read(1, &*out) {
                     return false;
                 }
-                if dx.sub(ix, s, t) && !dx.is_top_pure_univ(b) {
-                    let Some(made) = lit_admitted(ix, out, XLit::Atom(b, RTerm::C(u))) else {
+                let c = &x.store.clauses[i as usize];
+                if c.dead {
+                    continue;
+                }
+                let (_, u) =
+                    to_const(out.dl().lits.view(l, inv), inv).expect("indexed local role pivot");
+                let Some(made) = lit_admitted(ix, out, XLit::Atom(b, RTerm::C(u))) else {
+                    return false;
+                };
+                if let Made::Lit(m) = made {
+                    let Some(bytes) =
+                        side_parts_bytes(prem, c.c.body(), c.c.head(), Some(l), Some(m))
+                    else {
+                        out.speculative_overflow();
                         return false;
                     };
-                    if let Made::Lit(m) = made {
-                        let Some(bytes) =
-                            side_parts_bytes(prem, c.c.body(), c.c.head(), Some(l), Some(m))
-                        else {
-                            out.speculative_overflow();
-                            return false;
-                        };
-                        if !found.push_admitted(
-                            bytes,
-                            || merge_parts(prem, c.c.body(), c.c.head(), Some(l), Some(m)),
-                            out,
-                        ) {
-                            return false;
-                        }
+                    if !found.push_admitted(
+                        bytes,
+                        || merge_parts(prem, c.c.body(), c.c.head(), Some(l), Some(m)),
+                        out,
+                    ) {
+                        return false;
                     }
                 }
-                true
-            }) {
-                return false;
             }
         }
-    }
-    true
+        true
+    })
 }
 
 /// Visits each live premise whose maximal literal is `l` directly from the borrowed store
@@ -3640,43 +3691,41 @@ fn on_role<S: Sink>(
     }
     let Some(x) = dl(st) else { return true };
     if let Some(r) = x.root.as_deref() {
-        for &i in r.by_const.get(&u).into_iter().flatten() {
+        for &(i, l) in r.by_const.get(&u).into_iter().flatten() {
             let c = &x.store.clauses[i as usize];
             if c.dead {
                 continue;
             }
-            for &l in x.store.maxima(i) {
-                let lv = out.dl().lits.view(l, inv);
-                if let XLit::Atom(b, RTerm::C(w)) = lv
-                    && w == u
-                {
-                    if ground && (gbody || c.gbody) && !prem_dom {
-                        let Some(dom) = super::dl_rules::has_dominated_local_head(
-                            &meter,
-                            &*out,
-                            ix,
-                            dx,
-                            &out.dl().lits,
-                            lv,
-                            c.c.head(),
-                            Some(l),
-                        ) else {
-                            return false;
-                        };
-                        if !dom {
-                            continue;
-                        }
-                    }
-                    if c.gbody && c.c.head() == [l] {
-                        match defer_ground_holder(ix, st, &*out, l, c.c.body()) {
-                            Some(true) => continue,
-                            Some(false) => {}
-                            None => return false,
-                        }
-                    }
-                    if !over(b, c.c.body(), c.c.head(), Some(l), c.fact, found, out) {
+            let lv = out.dl().lits.view(l, inv);
+            if let XLit::Atom(b, RTerm::C(w)) = lv
+                && w == u
+            {
+                if ground && (gbody || c.gbody) && !prem_dom {
+                    let Some(dom) = super::dl_rules::has_dominated_local_head(
+                        &meter,
+                        &*out,
+                        ix,
+                        dx,
+                        &out.dl().lits,
+                        lv,
+                        c.c.head(),
+                        Some(l),
+                    ) else {
                         return false;
+                    };
+                    if !dom {
+                        continue;
                     }
+                }
+                if c.gbody && c.c.head() == [l] {
+                    match defer_ground_holder(ix, st, &*out, l, c.c.body()) {
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => return false,
+                    }
+                }
+                if !over(b, c.c.body(), c.c.head(), Some(l), c.fact, found, out) {
+                    return false;
                 }
             }
         }
@@ -7659,6 +7708,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let mut max = Vec::new();
         while ds(&mut st)
@@ -10558,6 +10608,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let mut max = Vec::new();
         while ds(&mut st)
@@ -10917,6 +10968,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let mut max = Vec::new();
         while ds(&mut st)
@@ -11491,6 +11543,7 @@ pub(super) mod tests {
             lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         for l in [fa, fb] {
             ds(&mut st)
@@ -11560,6 +11613,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let mut max = Vec::new();
         assert!(
@@ -11635,6 +11689,7 @@ pub(super) mod tests {
             lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         // Two Fc-headed clauses with ground bodies: sel = false, gbody = true.
         for l in [fa, fb] {
@@ -11935,6 +11990,7 @@ pub(super) mod tests {
             lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
 
         // Helper: build a store containing one processed stored clause with chosen flags.
@@ -12334,6 +12390,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
 
         // Order 1: denial returned BEFORE eligible empty-body producer arrives.
@@ -13221,6 +13278,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let mut st = State::default();
         let mut out = Stops::new(run);
@@ -13592,6 +13650,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let mut st = State::default();
         let x = ds(&mut st);
@@ -13680,6 +13739,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let mut st = State::default();
         let store = &mut ds(&mut st).store;
@@ -14160,6 +14220,7 @@ pub(super) mod tests {
                 lits: &run.lits,
                 inv: &inv,
                 ground_total: true,
+                total_named: false,
             };
             let mut st = State::default();
             let store = &mut ds(&mut st).store;
@@ -14309,6 +14370,7 @@ pub(super) mod tests {
                 lits: &run.lits,
                 inv: &inv,
                 ground_total: true,
+                total_named: false,
             };
             for (old, old_max, given, given_max) in [
                 (&eq_clause, eq, &atom_clause, atom),
@@ -14392,6 +14454,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let eq = make(XLit::Eq(RTerm::X, u));
         let equality = Clause::new(vec![Lit::x(p)], vec![eq, Lit::y(a)]);
@@ -14613,6 +14676,7 @@ pub(super) mod tests {
                 lits: &run.lits,
                 inv: &inv,
                 ground_total: true,
+                total_named: false,
             };
             let eq = make(XLit::Eq(RTerm::X, u));
             let atom = make(XLit::Atom(qualified, RTerm::X));
@@ -15263,6 +15327,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let eqs = Eqs {
             ix: &ix,
@@ -15345,6 +15410,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let others = || {
             vec![
@@ -15515,6 +15581,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let eqs = Eqs {
             ix: &ix,
@@ -15582,6 +15649,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let eqs = Eqs {
             ix: &ix,
@@ -15853,6 +15921,113 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn mixed_universal_postings_preserve_both_conditional_premises() {
+        let mut sig = Sig::new();
+        let n = sig.ind("o");
+        let [b, g, h, side] = ["B", "G", "H", "Side"].map(|n| sig.class(n));
+        let (r, ri) = sig.role_with_inv("r");
+        let sup = sig.role("s");
+        let other = sig.role("t");
+        sig.role_sub(r, sup);
+        let holder = sig.all(sup, b);
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let o = c(n, &ix);
+        let RTerm::C(u) = o else { unreachable!() };
+        for role_first in [true, false] {
+            let run = DlRun::new(false, Default::default());
+            let mut out = Stops::new(&run);
+            let role = match lit(&ix, &out, XLit::Role(ri, o, RTerm::X)) {
+                Made::Lit(l) => l,
+                _ => unreachable!(),
+            };
+            let result = atom(&ix, &out, b, u);
+            let (stored, first, last) = if role_first {
+                (role, g, h)
+            } else {
+                (Lit::x(holder), h, g)
+            };
+            let mut st = State::default();
+            let order = Rooted {
+                ix: &ix,
+                lits: &run.lits,
+                inv: &inv,
+                ground_total: true,
+                total_named: false,
+            };
+            let store = &mut ds(&mut st).store;
+            store.add(Clause::new(vec![Lit::x(first)], vec![stored]));
+            let mut maxima = Vec::new();
+            let id = store.next(&ix, Some(&order), &mut maxima).unwrap();
+            index_consts(&ix, ds(&mut st), &maxima, id, &mut out);
+            let prem = (vec![Lit::x(last)], vec![Lit::x(side)]);
+            for retired in [false, true] {
+                ds(&mut st).store.clauses[id as usize].dead = retired;
+                let mut found = Found::default();
+                let mut guard = Guard::new(&mut out);
+                if role_first {
+                    assert!(univ_from_x(&ix, &st, holder, &prem, &mut found, &mut guard));
+                } else {
+                    assert!(univ_to_const(
+                        &ix, &st, &mut guard, other, u, &prem, &mut found
+                    ));
+                    assert!(found.one_sides().is_empty());
+                    assert!(univ_to_const(&ix, &st, &mut guard, r, u, &prem, &mut found));
+                }
+                let sides = found.one_sides();
+                if retired {
+                    assert!(sides.is_empty());
+                } else {
+                    assert_eq!(sides.len(), 1);
+                    assert_eq!(sides[0].0.len(), 2);
+                    assert!(sides[0].0.contains(&Lit::x(g)) && sides[0].0.contains(&Lit::x(h)));
+                    assert_eq!(sides[0].1.len(), 2);
+                    assert!(sides[0].1.contains(&result) && sides[0].1.contains(&Lit::x(side)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_universal_holders_probe_only_the_context() {
+        use super::super::dl_rules::meter_probe;
+        let mut sig = Sig::new();
+        let n = sig.ind("o");
+        let r = sig.role("r");
+        let filler = sig.class("F");
+        let holder = sig.all(r, filler);
+        for i in 0..512 {
+            let other = sig.class(&format!("Other{i}"));
+            sig.all(r, other);
+        }
+        let (ix, _) = probe_ix(sig);
+        let RTerm::C(u) = c(n, &ix) else {
+            unreachable!()
+        };
+        let run = DlRun::new(false, Default::default());
+        let mut out = Stops::new(&run);
+        let result = atom(&ix, &out, filler, u);
+        let mut st = State::default();
+        st.subs.insert(holder);
+        let mut found = Found::default();
+        let prem = (vec![], vec![]);
+        meter_probe::take();
+        assert!(univ_to_const(
+            &ix,
+            &st,
+            &mut Guard::new(&mut out),
+            r,
+            u,
+            &prem,
+            &mut found
+        ));
+        let reads = meter_probe::take().0;
+        assert!(reads < 32, "sparse context visited {reads} rows");
+        assert_eq!(found.one_sides(), vec![(vec![], vec![result])]);
+    }
+
+    #[test]
     fn a_universal_meets_a_role_atom_between_constants_from_either_end() {
         // ⊤ → r(a, b), ⊤ → (∀r.B)(a), ⊤ → (∀r⁻.C)(b): B(b) and C(a), in both arrival
         // orders of the role atom and the universal
@@ -15968,6 +16143,7 @@ pub(super) mod tests {
             lits: &run.lits,
             inv: &inv,
             ground_total: false,
+            total_named: false,
         };
         let clause = Clause::new(vec![b], vec![a, loop_lit]);
         let mut max = Vec::new();
@@ -16205,6 +16381,7 @@ pub(super) mod tests {
             lits: &lits,
             inv: &inv,
             ground_total: false,
+            total_named: false,
         };
         let Made::Lit(l) = lits.lit(XLit::Atom(TOP, RTerm::C(0)), inv) else {
             unreachable!()
@@ -21084,6 +21261,7 @@ Ontology(<http://example.org/g6>
             lits: &run.lits,
             inv: &inv,
             ground_total: super::super::dl_clause::ground_total(),
+            total_named: false,
         };
         for &d_cls in &ds_cls {
             let ld = Lit::x(d_cls);
@@ -21597,6 +21775,7 @@ Ontology(<http://example.org/g6>
             lits: &run.lits,
             inv: &inv,
             ground_total: super::super::dl_clause::ground_total(),
+            total_named: false,
         };
         for &d_cls in &ds_cls {
             let ld = Lit::x(d_cls);
@@ -21753,7 +21932,7 @@ Ontology(<http://example.org/g6>
         let mut root = RootSt::default();
         let entries = 200u32;
         for i in 0..entries {
-            root.by_const.insert(i, vec![i]);
+            root.by_const.insert(i, vec![(i, Lit::x(i))]);
             root.roles_of.insert(i, vec![i]);
             root.edges.insert(i, vec![i]);
             root.ready.insert(i, vec![i]);

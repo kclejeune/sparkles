@@ -1042,7 +1042,8 @@ impl Clause {
 /// Cuenca Grau and Horrocks (*Pay-As-You-Go Consequence-Based Reasoning for the Description
 /// Logic SROIQ*, Artificial Intelligence 2021), with the a-admissible order on function
 /// symbols and constants that puts every function symbol above every constant and orders
-/// each kind by id. Every context of the run uses it, the root's included.
+/// each kind by id. Every context of the run uses it, the root's included, apart from how
+/// the named classes over x compare, which [`Rooted::total_named`] sets per context.
 ///
 /// On a-terms it is the lexicographic path order with `f(x) ≻ g(x)` for f above g, `f(x)`
 /// above x, y and every constant, `x ≻ y`, constants by id, and `f(u) ≻ g(v)` when f is above
@@ -1059,12 +1060,13 @@ impl Clause {
 /// constant is above only the atoms that replacing its terms by smaller ones gives, which
 /// condition 5 asks of a function-free atom that mentions a constant. The atoms over x
 /// alone, `B(x)` and the loops `S(x, x)`, are above every atom that mentions y without a
-/// constant or a successor term. Among them the named classes are mutually incomparable and
-/// above no other atom over x, and the others are above every named class and ordered by
-/// [`rank`], the loops last. The atoms that mention y alone are above only what condition 5
-/// allows. So a named class over x is above only x, true and literals that mention y, which
-/// is condition C2 of the journal's Theorem 2 for every query of a named class, and a
-/// context's units of named classes are complete without the candidate tests.
+/// constant or a successor term. Among them the named classes are above no other atom over
+/// x, and the others are above every named class and ordered by [`rank`], the loops last.
+/// In a query context the named classes are mutually incomparable, and elsewhere they are
+/// ordered by id. The atoms that mention y alone are above only what condition 5 allows. So
+/// in a query context a named class over x is above only x, true and literals that mention
+/// y, which is condition C2 of the journal's Theorem 2 for every query of a named class, and
+/// a context's units of named classes are complete without the candidate tests.
 pub struct Rooted<'a> {
     pub ix: &'a Index,
     pub lits: &'a Lits,
@@ -1075,6 +1077,11 @@ pub struct Rooted<'a> {
     /// predicate above every equality and inequality of constants, and otherwise compares
     /// by the predicate's id and then the constants from the left
     pub ground_total: bool,
+    /// whether the context is no query context, so that its order ranks the named classes
+    /// over x by id, below every other atom over x, instead of leaving them incomparable
+    /// (F24, item 1705). Condition C2 of the journal's Theorem 2 constrains only the order
+    /// of a query context, and its Definition 3 gives each context an order of its own.
+    pub total_named: bool,
 }
 
 #[cfg(test)]
@@ -1230,14 +1237,20 @@ impl Rooted<'_> {
         }
     }
 
-    /// The key of the order on the atoms over x alone: none for a named class, which is
-    /// above no other, else above every named class by [`rank`], the loops last.
+    /// The key of the order on the atoms over x alone: none for a named class in a query
+    /// context, which is above no other, and the class's id below every other key in a
+    /// context that is no query context, else above every named class by [`rank`], the
+    /// loops last.
     fn x_key(&self, p: XLit) -> Option<(u8, Ex)> {
         match p {
             XLit::Atom(b, _) => {
                 // a rooted run ranks no atom lowest, so the ranks are 1, 2 and 3
                 let (r, b) = rank(self.ix, b);
-                (r != 2).then_some((r, b))
+                if r == 2 {
+                    self.total_named.then_some((0, b))
+                } else {
+                    Some((r, b))
+                }
             }
             XLit::Role(s, ..) => Some((4, s)),
             _ => None,
@@ -4337,6 +4350,7 @@ mod tests {
             lits: &lits,
             inv: &inv,
             ground_total,
+            total_named: false,
         };
         for u in universes(&[a, b, fresh, e]) {
             let gt: Vec<Vec<bool>> = u
@@ -4378,6 +4392,7 @@ mod tests {
             lits: &lits,
             inv: &inv,
             ground_total: false,
+            total_named: false,
         };
         let u = universe(&[a, b, fresh, e]);
         let consts = |l: &XLit| {
@@ -4448,12 +4463,14 @@ mod tests {
             lits: &lits,
             inv: &inv,
             ground_total: false,
+            total_named: false,
         };
         let total = Rooted {
             ix: &ix,
             lits: &lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let u = universe(&[a, b, fresh, e]);
         let mut ground = 0;
@@ -4495,6 +4512,7 @@ mod tests {
             lits: &lits,
             inv: &inv,
             ground_total: false,
+            total_named: false,
         };
         let l = |x: XLit| match lits.lit(x, inv) {
             Made::Lit(l) => l,
@@ -4608,6 +4626,7 @@ mod tests {
                 lits: &lits,
                 inv: &inv,
                 ground_total,
+                total_named: false,
             };
             let mut actual = vec![Lit::x(b)];
             let mut check = |head| {
@@ -4657,6 +4676,7 @@ mod tests {
             lits: &lits,
             inv: &inv,
             ground_total: false,
+            total_named: false,
         };
         let mut max = Vec::new();
         for x in [XLit::Ne(X, Y), XLit::Eq(X, Y)] {
@@ -4679,6 +4699,7 @@ mod tests {
             lits: &lits,
             inv: &inv,
             ground_total: false,
+            total_named: false,
         };
         let Made::Lit(g) = lits.lit(XLit::Atom(a, C(0)), inv) else {
             panic!()
@@ -4720,6 +4741,7 @@ mod tests {
             lits: &lits,
             inv: &inv,
             ground_total: false,
+            total_named: false,
         };
         let Made::Lit(g) = lits.lit(XLit::Atom(a, C(0)), inv) else {
             panic!()

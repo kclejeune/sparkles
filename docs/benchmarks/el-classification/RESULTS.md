@@ -1101,12 +1101,48 @@ diagnostic route.
 
 The remaining diagnostic failures divide into tracked follow-ups. Item 1410
 tracks `ore_ont_12698` and `ore_ont_9540`, and item 1666 tracks unrooted
-`ore_ont_15993`, which has no individuals after ablation. Item 1705 tracks the
-incomparable named-class cross-products on `ore_ont_5359` and ablated
-`ore_ont_13545` and `ore_ont_9890`. Item 1706 tracks the assertion-heavy and
-universal-heavy work and memory bounds on `ore_ont_1199`, `ore_ont_8480`,
-`ore_ont_13928`, `ore_ont_7914` and ablated `ore_ont_9654`, on all five of
-which HermiT itself times out or exhausts heap memory.
+`ore_ont_15993`, which has no individuals after ablation. With
+[item 1705's orders](../../specs/F24-owl-classification/SPEC.md#item-1705-inert-negative-existentials-and-orders-outside-query-contexts),
+`ore_ont_5359` finishes on one cautious thread at 208,565 DL conclusions
+under the fixed cap of 524,288. It matches HermiT's taxonomy. A strict
+comparison with Konclude 0.7.0-1138 also agreed on all 361 classes including
+top and bottom, all 445 direct edges, equivalences and unsatisfiable classes.
+Item 1705 tracks the counted equality work on ablated `ore_ont_13545` and
+`ore_ont_9890`.
+
+With item 1706's projection, the original `ore_ont_1199`, `ore_ont_8480`,
+`ore_ont_13928` and the pinned `ore_ont_9654` ablation each finish with
+zero excluded axioms, a consistent ontology and zero DL work. The Horn
+consequences are counted separately. The one-thread cautious runs on stanley
+used a fixed limit of 524,288 and the standard classifier memory settings.
+Each taxonomy matches both the separate run on the explicitly reduced ontology
+and Konclude 0.7.0-1138 on the original input. The strict comparison agreed on
+the full named signature, equivalences, direct edges and unsatisfiable classes.
+HermiT timed out or exhausted its heap on the original inputs.
+
+| Input | Peak estimated classifier bytes |
+|---|---:|
+| `ore_ont_1199` | 357,912,181 |
+| `ore_ont_8480` | 87,056,577 |
+| Ablated `ore_ont_9654` | 327,903,609 |
+| `ore_ont_13928` | 136,199,713 |
+
+`ore_ont_7914` still exceeds the work limit and leaves out 41 axioms.
+
+The same release replayed the 384 hash-verified Phase 8 DL inputs on stanley
+with four threads, default classifier settings and a 180-second timeout. It
+completed 131 of 197 held-out inputs and 126 of 187 final inputs. All 257
+complete taxonomies and consistency answers agreed with the archived Konclude
+references. HermiT had complete references for 236 and agreed on all 236.
+The 247 cases complete in both native sweeps retained identical taxonomies.
+
+Ten historical partial results became complete. Two historical complete
+results fell outside the replay. The unmodified development baseline and the
+current classifier both leave 20 axioms out on `ore_ont_15167`. The default
+replay timed out on `ore_ont_13912`. With a 512 MiB classifier memory limit
+both builds finish and reproduce its historical taxonomy. Two historically
+partial inputs, `ore_ont_2749` and `ore_ont_7052`, hit the 9 GiB process-group
+limit on both the Part 1 and final builds.
 
 ## Factored object keys in rooted classification
 

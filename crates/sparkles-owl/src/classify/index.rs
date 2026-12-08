@@ -2709,6 +2709,10 @@ pub struct Head {
     conj: Span,
     exist: Span,
     disj: Span,
+    /// whether the expression occurs in a positive position of a normalized axiom, a
+    /// disjunctive clause's head, a role's range or a conclusion of the algebraic
+    /// cardinality rules
+    pub pos: bool,
 }
 
 /// The rules each expression triggers.
@@ -2876,6 +2880,7 @@ impl Index {
                 conj: ac,
                 exist: ae,
                 disj: ad,
+                pos: apos,
             } = a;
             let Head {
                 node: bn,
@@ -2884,10 +2889,11 @@ impl Index {
                 conj: bc,
                 exist: be,
                 disj: bd,
+                pos: bpos,
             } = b;
             assert_eq!(
-                (an, asucc, span(at), span(ac), span(ae), span(ad)),
-                (bn, bsucc, span(bt), span(bc), span(be), span(bd)),
+                (an, asucc, span(at), span(ac), span(ae), span(ad), apos),
+                (bn, bsucc, span(bt), span(bc), span(be), span(bd), bpos),
                 "fixture head content"
             );
         }
@@ -2993,6 +2999,7 @@ const NO_HEAD: Head = Head {
     conj: Span { start: 0, len: 0 },
     exist: Span { start: 0, len: 0 },
     disj: Span { start: 0, len: 0 },
+    pos: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3568,6 +3575,8 @@ impl Index {
                     },
                     _ => false,
                 };
+            // `Head::pos` is read only by rooted runs, which never keep contexts (see
+            // `DlIx::same_tables_with_stop`), so a change of polarity alone is no change
             *changed = a.node != b.node
                 || succ_changed
                 || data_changed
@@ -4084,6 +4093,18 @@ impl Index {
         for &(e, succ) in b.succ.iter().chain(&data_succ) {
             ix.heads[e as usize].succ = succ;
         }
+        for (h, &p) in ix.heads.iter_mut().zip(&b.pos_seen.0) {
+            h.pos = p;
+        }
+        if let Some(d) = &ax.dl {
+            mark_cardinality_heads(
+                &mut ix.heads,
+                &d.card,
+                &mut IndexScratch::new(ax, it, limit),
+                it,
+                stop,
+            )?;
+        }
         told.extend(b.told.iter().copied());
         // told superexpressions, sorted and without duplicates
         told.sort_unstable();
@@ -4280,6 +4301,8 @@ impl Index {
                 };
                 let mut retained = 0usize;
                 if needs_top {
+                    retained =
+                        dx.build_universal_rows(&ix, it.nodes.len(), &mut tick, &mut admit)?;
                     let top_bytes = dx.build_top_universals(&ix, &mut tick, &mut admit, &stop)?;
                     retained = retained
                         .checked_add(top_bytes)
@@ -5245,6 +5268,56 @@ impl<'a> IndexScratch<'a> {
         self.sync_to(target, it)?;
         Ok(inserted)
     }
+}
+
+/// Cardinality rules can conclude target heads and signed-cube existentials even when
+/// no normalized axiom states them. Mark their nested expressions as positive too.
+fn mark_cardinality_heads(
+    heads: &mut [Head],
+    card: &super::dl_card::CardAx,
+    scratch: &mut IndexScratch<'_>,
+    it: &Interner,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), Halt> {
+    let mut ticks = 0;
+    let mut stack = Vec::new();
+    let seeds = card.targets.iter().map(|t| t.head.as_slice()).chain(
+        card.subset_exists
+            .iter()
+            .map(|s| std::slice::from_ref(&s.3)),
+    );
+    for group in seeds {
+        if tick_changed(&mut ticks, stop) {
+            return Err(Halt::Stopped);
+        }
+        for &seed in group {
+            scratch.push_vec(&mut stack, seed, it)?;
+            while let Some(e) = stack.pop() {
+                if tick_changed(&mut ticks, stop) {
+                    return Err(Halt::Stopped);
+                }
+                let Some(h) = heads.get_mut(e as usize) else {
+                    continue;
+                };
+                if std::mem::replace(&mut h.pos, true) {
+                    continue;
+                }
+                match h.node {
+                    Node::Conj(a, b) => {
+                        scratch.push_vec(&mut stack, a, it)?;
+                        scratch.push_vec(&mut stack, b, it)?;
+                    }
+                    Node::Exist(_, f) => {
+                        scratch.push_vec(&mut stack, f, it)?;
+                        scratch.push_vec(&mut stack, h.succ, it)?;
+                    }
+                    Node::Forall(_, f) => scratch.push_vec(&mut stack, f, it)?,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Indexed scratch state for Level 6 range-inverse deduplication (roadmap item 1620).
@@ -8577,6 +8650,67 @@ mod horn_subsumers_index_tests {
             "same cap must succeed without ranges, proving refusal came from level 6 scratch"
         );
         it_empty_cap.ranges.end();
+    }
+
+    #[test]
+    fn cardinality_polarity_admits_scratch_and_polls_seeds_and_descendants() {
+        use super::super::Limits;
+        use super::super::dl_card::CardAx;
+        use super::super::numeric::Budget;
+
+        let ax = Axioms::default();
+        let mut it = Interner::new();
+        let mut card = CardAx::default();
+        card.subset_exists
+            .resize(POLL_CHANGED, (0, vec![], vec![], 0));
+        let mut heads = vec![NO_HEAD; POLL_CHANGED];
+        let budget = Budget::new(&Limits::default(), 0, None);
+        it.ranges.begin(budget.clone());
+        let mark = |heads: &mut [Head], card: &CardAx, stop: &dyn Fn() -> bool| {
+            mark_cardinality_heads(
+                heads,
+                card,
+                &mut IndexScratch::new(&ax, &it, None),
+                &it,
+                stop,
+            )
+        };
+        assert_eq!(mark(&mut heads, &card, &|| true), Err(Halt::Stopped));
+        mark(&mut heads, &card, &|| false).unwrap();
+        // Repeated seeds share one worklist slot.
+        assert_eq!(budget.peak(), 4 * size_of::<Ex>());
+        assert_eq!(budget.retained_storage().1, 0);
+
+        card.subset_exists.truncate(1);
+        for (i, h) in heads.iter_mut().enumerate().skip(1) {
+            h.node = Node::Forall(0, (i - 1) as Ex);
+        }
+        card.subset_exists[0].3 = (heads.len() - 1) as Ex;
+        assert_eq!(mark(&mut heads, &card, &|| true), Err(Halt::Stopped));
+        assert!(!heads[1].pos);
+        assert_eq!(budget.retained_storage().1, 0);
+        it.ranges.end();
+
+        let tight = Budget::new(
+            &Limits {
+                max_memory: Some(1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it.ranges.begin(tight.clone());
+        assert!(matches!(
+            mark_cardinality_heads(
+                &mut heads,
+                &card,
+                &mut IndexScratch::new(&ax, &it, None),
+                &it,
+                &|| false
+            ),
+            Err(Halt::Memory(_))
+        ));
+        assert_eq!(tight.retained_storage().1, 0);
     }
 
     #[test]

@@ -133,6 +133,8 @@ mod retained_norm_tests;
 #[cfg(test)]
 mod rooted_adaptive_tests;
 #[cfg(test)]
+mod rooted_bounds_tests;
+#[cfg(test)]
 mod rooted_count_dispatch_tests;
 #[cfg(test)]
 mod rooted_lemma_tests;
@@ -4595,6 +4597,11 @@ fn scan_chunk_for_planner(
             }
             continue;
         }
+        if !limits.partial && dl_reduce::projection_trigger(k) {
+            saw_trigger.store(true, Ordering::Relaxed);
+            abort.store(true, Ordering::Relaxed);
+            return;
+        }
         let scan = profiles::el_breaks_and_top_with_anonymous_polled(
             k,
             allow_data_keys,
@@ -4971,21 +4978,16 @@ pub(super) fn el_breaks_polled(ax: &AxiomKind, budget: &impl ScratchBudget) -> R
 }
 
 /// The bytes of scratch that [`interchangeable`] counts for each class assertion it
-/// reads: the entry of its label and, at most, that of its class.
+/// reads. This covers the borrowed rows, fixed flags, type slices, groups and image.
 const LABEL_BYTES: usize = 96;
 
-/// The axioms without the class assertions that another one stands for, or `None` when
-/// there are none (roadmap item 1281). A class assertion `C(_:x)` of a named class whose
-/// anonymous individual occurs in no other logical axiom, and only once in it, says that
-/// `C` has an instance and no more. Two of them with the same class are interchangeable,
-/// since an element that stands for one stands for the other, so the one whose
-/// individual has the least label stands for every other, which adds nothing. The answer
-/// depends on the axioms alone, whatever their order. A class assertion of a named class
-/// is an axiom of OWL 2 EL that every run takes in full, so the one that stands for the
-/// others is never left out and the report needs none of them. Ontologies that reify
-/// axioms or cross-references as anonymous individuals, such as those with `oboInOwl`
-/// annotations, have hundreds of thousands of such assertions, and the run then holds
-/// one individual for each class instead of one for each assertion.
+/// Projects the unary assertions of isolated anonymous individuals (items 1281 and 1706).
+/// A subject is eligible when every logical occurrence is a positive assertion of a
+/// named class. Among eligible subjects with identical asserted classes, keep the
+/// least label. Given a model of the remaining axioms, assigning each omitted label
+/// the element of its representative satisfies every omitted row. Named individuals,
+/// predicate interpretations and the domain retain their interpretations. All retained
+/// representative rows belong to OWL 2 EL and are admitted on every classifier tier.
 ///
 /// The scratch holds an entry for each such assertion's label and class and the list of
 /// the axioms the run reads. It is admitted against `max_memory`, beside the `held`
@@ -5035,44 +5037,77 @@ fn interchangeable<'a>(
     if limits.charge.as_ref().is_some_and(|f| !f(scratch)) {
         return Ok((None, 0));
     }
-    // how often the label of each candidate occurs in the logical axioms
-    let mut count: FxHashMap<&str, u32> = FxHashMap::default();
-    count.reserve(n);
+    // A subject can move only if every occurrence is one of its positive
+    // unary rows. Keep a sorted relation so equal profiles can be checked
+    // against actual rows without allocating a set per individual.
+    let mut rows = Vec::with_capacity(n);
     for (i, k) in axioms.iter().enumerate() {
         if i % POLL_AXIOMS == 0 {
             poll(limits)?;
         }
-        if let Some((_, l)) = candidate(k) {
-            count.insert(l, 0);
+        if let Some((c, l)) = candidate(k) {
+            rows.push((l, c));
         }
     }
+    let mut steps = 0;
+    let mut tick = |n| {
+        steps += n;
+        if steps >= POLL_AXIOMS {
+            steps = 0;
+            poll(limits)?;
+        }
+        Ok::<_, Error>(())
+    };
+    dl_rules::sort_polled(&mut rows, &mut tick)?;
+    rows.dedup();
+    let mut fixed = vec![false; rows.len()];
+    let start = |label: &str| rows.partition_point(|&(l, _)| l < label);
     for (i, k) in axioms.iter().enumerate() {
         if i % POLL_AXIOMS == 0 {
             poll(limits)?;
         }
-        if !logical(k) {
+        if candidate(k).is_some() || !logical(k) {
             continue;
         }
         for ind in profiles::individuals(k) {
-            if let Individual::Anonymous(a) = ind
-                && let Some(c) = count.get_mut(a.label())
-            {
-                *c = c.saturating_add(1);
+            if let Individual::Anonymous(a) = ind {
+                let j = start(a.label());
+                if rows.get(j).is_some_and(|&(l, _)| l == a.label()) {
+                    fixed[j] = true;
+                }
             }
         }
     }
-    // the label that stands for each class: the least among its lone assertions
-    let lone = |k: &'a AxiomKind| candidate(k).filter(|(_, l)| count.get(l) == Some(&1));
-    let mut first: FxHashMap<&Class, &str> = FxHashMap::default();
-    for (i, &k) in axioms.iter().enumerate() {
-        if i % POLL_AXIOMS == 0 {
-            poll(limits)?;
+
+    let classes: Vec<_> = rows.iter().map(|&(_, c)| c).collect();
+    let mut groups = Vec::with_capacity(rows.len());
+    let mut offset = 0;
+    for group in rows.chunk_by(|a, b| a.0 == b.0) {
+        tick(group.len())?;
+        let end = offset + group.len();
+        if !fixed[offset] {
+            groups.push((&classes[offset..end], offset));
         }
-        if let Some((c, l)) = lone(k) {
-            first.entry(c).and_modify(|f| *f = (*f).min(l)).or_insert(l);
+        offset = end;
+    }
+    drop(fixed);
+    // Sorting by the complete class tuple, then label order, chooses an image
+    // independently of axiom order. Distinct names never enter an equality axiom.
+    dl_rules::sort_polled(&mut groups, &mut tick)?;
+    let mut image: Vec<_> = (0..rows.len()).collect();
+    for group in groups.chunk_by(|a, b| a.0 == b.0) {
+        let representative = group[0].1;
+        for &(_, j) in &group[1..] {
+            tick(1)?;
+            image[j] = representative;
         }
     }
-    let redundant = |k: &'a AxiomKind| lone(k).is_some_and(|(c, l)| first.get(c) != Some(&l));
+    let redundant = |k: &AxiomKind| {
+        candidate(k).is_some_and(|(_, l)| {
+            let j = start(l);
+            image[j] != j
+        })
+    };
     let mut dropped = 0usize;
     for (i, &k) in axioms.iter().enumerate() {
         if i % POLL_AXIOMS == 0 {
@@ -13241,6 +13276,9 @@ impl Saturation {
                     let mut declined = matches!(planned, dl_reduce::Plan::Declined);
                     match planned {
                         dl_reduce::Plan::NotNeeded | dl_reduce::Plan::Declined => {}
+                        // A projection certifies a complete answer only. If another
+                        // trigger reached the planner, keep partial runs on the originals.
+                        dl_reduce::Plan::Ready(red) if red.projection && limits.partial => {}
                         dl_reduce::Plan::Ready(mut red) => {
                             let all_bytes = red
                                 .all_len(axioms)
@@ -13325,9 +13363,13 @@ impl Saturation {
                                 let _chains = std::mem::take(&mut self.chain_ranged);
                                 match r {
                                     Some(Ok(ControlFlow::Continue(mut r)))
-                                        if self.dl_tried
-                                            || (r.2.tier != Tier::Disjunctive
-                                                && !self.rewritten_excluded) =>
+                                        if (!red.projection
+                                            || (self.excluded.is_empty()
+                                                && self.partial.is_none()
+                                                && r.2.tier != Tier::Disjunctive))
+                                            && (self.dl_tried
+                                                || (r.2.tier != Tier::Disjunctive
+                                                    && !self.rewritten_excluded)) =>
                                     {
                                         if red.data {
                                             self.kept = None;
@@ -15574,6 +15616,8 @@ impl Saturation {
         } else {
             &roots
         };
+        #[cfg(test)]
+        admission_test::hit(admission_test::Point::SaturationStart);
         let (sat_totals, sat_stop) = saturate::saturate_counted_tracked(
             &ix,
             &self.ctx,

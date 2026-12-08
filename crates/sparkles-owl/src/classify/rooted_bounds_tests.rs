@@ -1,0 +1,516 @@
+//! Item 1705's rooted bounds. Two changes keep a rooted run of the disjunctive rules
+//! within its work bound on ontologies whose frontier grew with every hypothesis of a
+//! successor: conditional clauses skip unfolding existentials with no positive occurrence,
+//! and a context that answers no query ranks the named classes over x by id. Each case
+//! runs on one thread with the changes on and with them off, and the taxonomies must
+//! agree, or match HermiT 1.4.5's where the old rules cannot finish.
+
+use super::dl_rules::{with_named_total, with_negative_exist_inert};
+use super::*;
+use std::sync::Arc;
+
+const EX: &str = "http://ex.org/";
+
+fn class(name: &str) -> crate::model::Class {
+    crate::model::Class::new(format!("{EX}{name}"))
+}
+
+fn axioms(body: &str) -> Vec<crate::model::Axiom> {
+    crate::ofn_read::parse(&format!(
+        "Prefix(:=<{EX}>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(\n{body}\n)"
+    ))
+    .unwrap_or_else(|e| panic!("parsing: {e:?}"))
+    .axioms
+}
+
+/// A two-level covering tree with disjoint siblings, the shape of BFO 1.1's top level.
+const TREE: &[(&str, &[&str])] = &[
+    ("Entity", &["Occ", "Cont"]),
+    ("Cont", &["DC", "IC", "SR"]),
+    ("IC", &["ME", "OB", "Site"]),
+    ("ME", &["FOP", "Obj", "OA"]),
+    ("Occ", &["PE", "STR", "TR"]),
+    ("PE", &["Proc", "PB", "PA"]),
+    ("DC", &["SDC", "GDC"]),
+    ("TR", &["CTR", "STR2"]),
+];
+
+fn tree(out: &mut String) {
+    for (parent, children) in TREE {
+        let cs: Vec<String> = children.iter().map(|c| format!(":{c}")).collect();
+        out.push_str(&format!(
+            "EquivalentClasses(:{parent} ObjectUnionOf({}))\nDisjointClasses({})\n",
+            cs.join(" "),
+            cs.join(" ")
+        ));
+    }
+}
+
+/// The leaves of [`TREE`], sorted.
+fn leaves() -> Vec<&'static str> {
+    let mut v: Vec<&str> = TREE
+        .iter()
+        .flat_map(|(_, cs)| cs.iter().copied())
+        .filter(|c| !TREE.iter().any(|(p, _)| p == c))
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// The shape of ore_ont_5359: processes defined by a universal over `hp` on their
+/// participants, participants that take `pi`, the inverse of `hp`, back to their process,
+/// and domains and ranges of both roles, so that every `hp`-successor holds `∃pi.⊤`,
+/// which no axiom asserts.
+fn participation(n: usize) -> String {
+    let mut s = String::from(
+        "InverseObjectProperties(:hp :pi)\n\
+         ObjectPropertyDomain(:hp :Occ)\nObjectPropertyRange(:hp :Cont)\n\
+         ObjectPropertyDomain(:pi :Cont)\nObjectPropertyRange(:pi :Occ)\n",
+    );
+    tree(&mut s);
+    for i in 0..n {
+        s.push_str(&format!(
+            "EquivalentClasses(:P{i} ObjectIntersectionOf(:Proc ObjectAllValuesFrom(:hp :A{i})))\n\
+             SubClassOf(:A{i} :Obj)\nSubClassOf(:A{i} ObjectAllValuesFrom(:pi :P{i}))\n"
+        ));
+        if i > 0 {
+            s.push_str(&format!("SubClassOf(:A{i} :A{})\n", i - 1));
+        }
+    }
+    s.push_str("ClassAssertion(:P0 :a)\n");
+    s
+}
+
+/// One hypothetical successor, of `∃r.T` with `T` under the covering tree, takes a marker
+/// `M_j` from each `K_j`, and each marker is disjoint from two leaves. Under each marker
+/// the incomparable named classes made one clause for every cut of the tree that the
+/// marker leaves open. From `K_12` on, the markers exclude every leaf, so the successor is
+/// unsatisfiable and `K_j ⊑ D_i` for every `i ≤ j`.
+fn markers(m: usize) -> String {
+    let mut s = String::new();
+    tree(&mut s);
+    let leaves = leaves();
+    s.push_str("SubClassOf(:T :Entity)\n");
+    for j in 0..m {
+        s.push_str(&format!(
+            "SubClassOf(:K{j} ObjectUnionOf(:D{j} ObjectSomeValuesFrom(:r :T)))\n\
+             SubClassOf(:K{j} ObjectAllValuesFrom(:r :M{j}))\n\
+             DisjointClasses(:M{j} :{})\nDisjointClasses(:M{j} :{})\n\
+             SubClassOf(:M{j} ObjectAllValuesFrom(ObjectInverseOf(:r) :G{}))\n",
+            leaves[j % leaves.len()],
+            leaves[(3 * j + 5) % leaves.len()],
+            j % 5
+        ));
+        if j > 0 {
+            s.push_str(&format!("SubClassOf(:K{j} :K{})\n", j - 1));
+        }
+    }
+    s.push_str(&format!("ClassAssertion(:K{} :a)\n", m - 1));
+    s
+}
+
+struct Run {
+    complete: bool,
+    rooted_over: bool,
+    work: usize,
+    taxonomy: Taxonomy,
+}
+
+/// One-thread classification with counting and the rooted rules, `new` setting both of
+/// item 1705's changes.
+fn run(ax: &[crate::model::Axiom], new: bool, work: Option<usize>, expansion: Expansion) -> Run {
+    with_named_total(new, || {
+        with_negative_exist_inert(new, || {
+            let mut k = Classifier::of(ax);
+            let out = k
+                .classify(&Limits {
+                    threads: 1,
+                    counting: true,
+                    rooted: true,
+                    dl_work: work,
+                    expansion,
+                    ..Limits::default()
+                })
+                .expect("a classification");
+            Run {
+                complete: out.complete,
+                rooted_over: out.stats.dl_rooted_over,
+                work: out.stats.dl_work,
+                taxonomy: out.taxonomy,
+            }
+        })
+    })
+}
+
+fn same_taxonomy(a: &Run, b: &Run, case: &str) {
+    assert_eq!(
+        format!("{:?}", a.taxonomy.axioms()),
+        format!("{:?}", b.taxonomy.axioms()),
+        "{case}: taxonomies differ"
+    );
+}
+
+#[test]
+fn participation_cycles_finish_within_two_thirds_of_the_old_work() {
+    let ax = axioms(&participation(8));
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        let case = format!("participation 8 {expansion:?}");
+        let old = run(&ax, false, None, expansion);
+        assert!(
+            old.complete && !old.rooted_over,
+            "{case}: the old rules finish"
+        );
+        let bound = old.work * 2 / 3;
+        let new = run(&ax, true, Some(bound), expansion);
+        assert!(
+            new.complete && !new.rooted_over,
+            "{case}: the new rules finish within {bound} of the old {}",
+            old.work
+        );
+        same_taxonomy(&old, &new, &case);
+        let old_bounded = run(&ax, false, Some(bound), expansion);
+        assert!(
+            old_bounded.rooted_over,
+            "{case}: the old rules pass {bound}"
+        );
+        // P_i ⊑ P_{i-1} through ∀hp.A_i ⊑ ∀hp.A_{i-1}
+        assert!(
+            new.taxonomy.is_subclass(&class("P7"), &class("P0")),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn hypotheses_over_a_covering_tree_finish_with_hermit_s_taxonomy() {
+    let ax = axioms(&markers(16));
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        let case = format!("markers 16 {expansion:?}");
+        let bound = 131_072;
+        let new = run(&ax, true, Some(bound), expansion);
+        assert!(
+            new.complete && !new.rooted_over,
+            "{case}: finishes within {bound}"
+        );
+        // the old rules pass 33,554,432 on this input
+        let old = run(&ax, false, Some(bound), expansion);
+        assert!(old.rooted_over, "{case}: the old rules pass {bound}");
+        let t = &new.taxonomy;
+        for i in 0..=12 {
+            assert!(
+                t.is_subclass(&class("K12"), &class(&format!("D{i}"))),
+                "{case}: K12 ⊑ D{i}"
+            );
+        }
+        assert!(
+            t.is_subclass(&class("K15"), &class("D15")),
+            "{case}: K15 ⊑ D15"
+        );
+        assert!(
+            !t.is_subclass(&class("K11"), &class("D0")),
+            "{case}: K11 ⋢ D0"
+        );
+        assert!(
+            !t.is_subclass(&class("K12"), &class("D13")),
+            "{case}: K12 ⋢ D13"
+        );
+    }
+}
+
+/// A hypothetical successor must split on a named disjunction that its order does not
+/// make maximal before Pred returns the consequence: `A ⊑ Z ⊔ ∃r.E` is conditional, so
+/// `E` reaches the successor as a marker. The variants give `E` a covering by two classes,
+/// a covering whose first class is covered again, and a covering by a class and a
+/// singleton, and the negative twins drop one consequence.
+#[test]
+fn a_hypothetical_successor_still_splits_on_every_named_disjunct() {
+    let common = "SubClassOf(:A ObjectUnionOf(:Z ObjectSomeValuesFrom(:r :E)))\n\
+                  SubClassOf(:Z :G)\nClassAssertion(:A :a)\n";
+    let back = |c: &str| format!("SubClassOf(:{c} ObjectAllValuesFrom(ObjectInverseOf(:r) :G))\n");
+    let cases: Vec<(&str, String, bool)> = vec![
+        (
+            "two",
+            format!(
+                "SubClassOf(:E ObjectUnionOf(:B :C))\n{}{}",
+                back("B"),
+                back("C")
+            ),
+            true,
+        ),
+        (
+            "two negative",
+            format!("SubClassOf(:E ObjectUnionOf(:B :C))\n{}", back("B")),
+            false,
+        ),
+        (
+            "nested",
+            format!(
+                "SubClassOf(:E ObjectUnionOf(:B :C))\nSubClassOf(:B ObjectUnionOf(:B1 :B2))\n{}{}{}",
+                back("B1"),
+                back("B2"),
+                back("C")
+            ),
+            true,
+        ),
+        (
+            "nested negative",
+            format!(
+                "SubClassOf(:E ObjectUnionOf(:B :C))\nSubClassOf(:B ObjectUnionOf(:B1 :B2))\n{}{}",
+                back("B1"),
+                back("C")
+            ),
+            false,
+        ),
+        (
+            "nominal",
+            format!(
+                "SubClassOf(:E ObjectUnionOf(:B ObjectOneOf(:o)))\n{}\
+                 ClassAssertion(ObjectAllValuesFrom(ObjectInverseOf(:r) :G) :o)\n",
+                back("B")
+            ),
+            true,
+        ),
+        (
+            "nominal negative",
+            format!(
+                "SubClassOf(:E ObjectUnionOf(:B ObjectOneOf(:o)))\n{}",
+                back("B")
+            ),
+            false,
+        ),
+    ];
+    for (name, body, holds) in cases {
+        let ax = axioms(&format!("{common}{body}"));
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            let case = format!("{name} {expansion:?}");
+            let new = run(&ax, true, None, expansion);
+            let old = run(&ax, false, None, expansion);
+            assert!(new.complete && old.complete, "{case}");
+            same_taxonomy(&old, &new, &case);
+            assert_eq!(
+                new.taxonomy.is_subclass(&class("A"), &class("G")),
+                holds,
+                "{case}"
+            );
+        }
+    }
+}
+
+/// `∃pi.⊤` occurs only negatively through the domain of `pi`, and every `hp`-successor
+/// holds it through the inverse link, where it gives the domain without a successor of
+/// its own. A positive occurrence of the same restriction still makes the successor, whose
+/// range gives its holder a universal's filler back over `hp`.
+#[test]
+fn an_existential_restriction_without_a_positive_occurrence_keeps_its_consequences() {
+    let common = "InverseObjectProperties(:hp :pi)\nObjectPropertyDomain(:pi :Cont)\n\
+                  SubClassOf(:Cont ObjectAllValuesFrom(:pi :Back))\n\
+                  SubClassOf(:J ObjectUnionOf(:Z ObjectSomeValuesFrom(:hp :W)))\n\
+                  SubClassOf(:Z :Back)\nClassAssertion(:J :a)\n";
+    let positive = "ObjectPropertyRange(:pi :Occ)\n\
+                    SubClassOf(:Occ ObjectAllValuesFrom(:hp :Mark))\n\
+                    SubClassOf(:K ObjectUnionOf(:X ObjectSomeValuesFrom(:pi owl:Thing)))\n\
+                    SubClassOf(:X :Mark)\nClassAssertion(:K :b)\n";
+    for (name, body) in [
+        ("negative only", String::new()),
+        ("positive", positive.to_string()),
+    ] {
+        let ax = axioms(&format!("{common}{body}"));
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            let case = format!("{name} {expansion:?}");
+            let new = run(&ax, true, None, expansion);
+            let old = run(&ax, false, None, expansion);
+            assert!(new.complete && old.complete, "{case}");
+            same_taxonomy(&old, &new, &case);
+            // the successor W is a Cont by the domain of pi, so J is a Back
+            assert!(
+                new.taxonomy.is_subclass(&class("J"), &class("Back")),
+                "{case}"
+            );
+            if !body.is_empty() {
+                // K's pi-successor is an Occ by the range, and its ∀hp.Mark reaches K
+                assert!(
+                    new.taxonomy.is_subclass(&class("K"), &class("Mark")),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// A full unary profile can be witnessed by one domain element. A role, an
+/// inequality or a queryable name fixes its subject even with the same profile.
+#[test]
+fn unary_assertion_retraction_checks_every_occurrence_and_type() {
+    let mut ax = axioms(
+        "ClassAssertion(:A _:a) ClassAssertion(:B _:a)
+        ClassAssertion(:B _:b) ClassAssertion(:A _:b)
+        ClassAssertion(:A _:c)
+        ClassAssertion(:A _:d) ClassAssertion(:B _:d) DifferentIndividuals(_:d _:c)
+        ClassAssertion(:A _:e) ClassAssertion(:B _:e) ObjectPropertyAssertion(:r _:e :i)
+        ClassAssertion(:A _:f) ClassAssertion(:B _:f) NegativeObjectPropertyAssertion(:r :i _:f)
+        ClassAssertion(:A :j) ClassAssertion(:B :j)",
+    );
+    for _ in 0..2 {
+        let refs: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+        let (kept, _) = interchangeable(&refs, 0, &Limits::default()).unwrap();
+        let kept = kept.expect("the two rows of b share a representative");
+        let omitted: Vec<_> = refs.iter().filter(|r| !kept.contains(r)).collect();
+        assert_eq!(omitted.len(), 2);
+        for k in omitted {
+            assert!(
+                matches!(k, AxiomKind::ClassAssertion(_, Individual::Anonymous(a)) if a.label() == "b")
+            );
+        }
+        ax.reverse();
+    }
+}
+
+/// Equality choices in a finite range retain their own witnesses. Two
+/// different IRIs in an enumeration can still denote the same object.
+#[test]
+fn functional_enumerated_ranges_preserve_aliases_and_distinct_witnesses() {
+    let common = "FunctionalObjectProperty(:r)
+        ObjectPropertyRange(:r ObjectOneOf(:u :v))
+        SubClassOf(:S ObjectHasValue(:r :b)) SubClassOf(:S ObjectHasValue(:r :c))
+        SubClassOf(:B ObjectHasValue(:r :b)) DifferentIndividuals(:b :u)
+        SubClassOf(:OnlyV ObjectHasValue(:r :v))
+        EquivalentClasses(:V ObjectHasValue(:r :v))
+        ClassAssertion(:Noise :n)";
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        for (suffix, clash) in [("", false), ("DifferentIndividuals(:b :c)", true)] {
+            let out = run(
+                &axioms(&format!("{common}\n{suffix}")),
+                true,
+                Some(524288),
+                expansion,
+            );
+            assert!(out.complete);
+            assert_eq!(
+                out.taxonomy
+                    .is_subclass(&class("S"), &crate::model::Class::nothing()),
+                clash
+            );
+            assert!(out.taxonomy.is_subclass(&class("B"), &class("V")));
+        }
+    }
+}
+
+#[test]
+fn the_projection_requires_a_private_enumerand_and_retained_types() {
+    let base = "EquivalentClasses(:C ObjectOneOf(:a :b)) ClassAssertion(:C :a)
+        ClassAssertion(:C :b) SubClassOf(:C :Parent) ClassAssertion(:Special :a)";
+    let planned = |text: &str| {
+        let ax = axioms(text);
+        let kinds: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+        dl_reduce::plan(&kinds, None, None).is_some_and(|r| r.projection)
+    };
+    assert!(planned(base));
+    for protected in [
+        "DifferentIndividuals(:a :b)",
+        "SubClassOf(:Other :C)",
+        "ClassAssertion(:C :outside)",
+        "ClassAssertion(:Other :b)",
+    ] {
+        assert!(!planned(&format!("{base} {protected}")), "{protected}");
+    }
+    assert!(!planned(&base.replace("ClassAssertion(:C :b)", "")));
+    let mut k = Classifier::of(&axioms(base));
+    let classified = k.classify(&Limits::default()).unwrap();
+    assert!(classified.complete);
+    assert!(
+        classified
+            .taxonomy
+            .is_subclass(&class("C"), &class("Parent"))
+    );
+    assert!(
+        !classified
+            .taxonomy
+            .is_subclass(&class("C"), &class("Special"))
+    );
+    let desc = k.describe(&class("Special")).unwrap();
+    assert!(
+        desc.instances
+            .iter()
+            .any(|n| n.as_str() == format!("{EX}a"))
+    );
+    assert!(
+        !desc
+            .instances
+            .iter()
+            .any(|n| n.as_str() == format!("{EX}b"))
+    );
+}
+
+#[test]
+fn projection_preserves_datatype_checker_inferences() {
+    let ax = axioms(
+        "EquivalentClasses(:C ObjectOneOf(:a :b)) ClassAssertion(:C :a) ClassAssertion(:C :b)
+         SubClassOf(:D DataSomeValuesFrom(:p <http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>))
+         DataPropertyRange(:p <http://www.w3.org/2001/XMLSchema#integer>)",
+    );
+    let mut k = Classifier::of(&ax);
+    let out = k.classify(&Limits::default()).unwrap();
+    assert!(out.taxonomy.is_subclass(&class("D"), &Class::nothing()));
+    assert!(!k.sat.reduced);
+}
+
+#[test]
+fn projection_preserves_a_taxonomy_when_saturation_is_cancelled() {
+    let ax = axioms(
+        "EquivalentClasses(:C ObjectOneOf(:a :b)) ClassAssertion(:C :a) ClassAssertion(:C :b)
+         SubClassOf(:C :Parent)",
+    );
+    let mut k = Classifier::of(&ax);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let arm = stop.clone();
+    let limits = Limits {
+        partial: true,
+        threads: 1,
+        cancelled: Some(Arc::new(move || stop.load(Ordering::Relaxed))),
+        ..Limits::default()
+    };
+    let out = admission_test::with_hook(
+        move |point| {
+            if point == admission_test::Point::SaturationStart {
+                arm.store(true, Ordering::Relaxed);
+            }
+        },
+        || k.classify(&limits),
+    )
+    .unwrap();
+    assert!(!out.complete_for_taken);
+    assert_eq!(out.consistency, Consistency::Unknown);
+    let complete = k.classify(&Limits::default()).unwrap();
+    assert!(complete.complete);
+    assert!(complete.taxonomy.is_subclass(&class("C"), &class("Parent")));
+}
+
+#[test]
+fn empty_role_projection_closes_inverses_subroles_and_chains() {
+    let base = "Declaration(Class(:C)) Declaration(Class(:D))
+        Declaration(ObjectProperty(:r)) Declaration(ObjectProperty(:s))
+        Declaration(ObjectProperty(:p)) Declaration(ObjectProperty(:q))
+        Declaration(ObjectProperty(:inverse))
+        ObjectPropertyDomain(:r ObjectUnionOf(:C :D))
+        InverseObjectProperties(:s :inverse) SubObjectPropertyOf(:inverse :r)
+        SubObjectPropertyOf(ObjectPropertyChain(:p :q) :s)
+        ObjectPropertyAssertion(:p :a :b) SubClassOf(:D ObjectAllValuesFrom(:q :C))";
+    for (extra, projected) in [
+        ("", true),
+        ("ObjectPropertyAssertion(:q :b :c)", false),
+        ("ReflexiveObjectProperty(:s)", false),
+        ("SubClassOf(:D ObjectSomeValuesFrom(:inverse :C))", false),
+        ("ObjectPropertyRange(:p ObjectSomeValuesFrom(:r :D))", false),
+    ] {
+        let mut ax = axioms(&format!("{base} {extra}"));
+        for _ in 0..2 {
+            let kinds: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+            assert_eq!(
+                dl_reduce::plan(&kinds, None, None).is_some_and(|r| r.projection),
+                projected,
+                "{extra}"
+            );
+            ax.reverse();
+        }
+    }
+}

@@ -48,6 +48,9 @@
 //! description's instances. The axioms the rewriting makes stand for the original axioms in
 //! the run's report.
 
+mod projection;
+pub(super) use projection::trigger as projection_trigger;
+
 use super::dl;
 use super::dtcheck::value::{self, DVal};
 use super::index::Gap;
@@ -104,6 +107,8 @@ pub struct Reduction {
     pub hub: Option<NamedIndividual>,
     /// The rewrite needs the rooted datatype checker attempt.
     pub data: bool,
+    /// Accept a class-query projection only after the entire reduced input was taken.
+    pub(super) projection: bool,
     /// A restricted key's original index and the original axiom that bounds its subjects.
     key_bounds: BTreeMap<usize, usize>,
     /// accumulated heap bytes owned inside `self.axioms` elements (strings, `BTreeSet`s,
@@ -3909,8 +3914,10 @@ fn plan_keyed<'a, E>(
     // as an axiom that adds nothing (roadmap item 1282)
     let mut needed = false;
     let mut has_keys = false;
+    let mut project = false;
     for &k in axioms {
         poller.tick()?;
+        project |= projection_trigger(k);
         if let AxiomKind::HasKey(_, ops, ds) = k {
             let object_key = !ops.is_empty() && ds.is_empty();
             let data_key = allow_data && !ds.is_empty();
@@ -3924,14 +3931,17 @@ fn plan_keyed<'a, E>(
             needed = !super::index::top_inclusion(k) && ax_has_top_polled(k, &mut poller)?;
         }
     }
-    if !needed {
-        return Ok(Plan::NotNeeded);
-    }
     let mut budget = PlanBudget {
         live_base,
         held: 0,
         admit,
     };
+    if !needed {
+        if project && canon.is_none() {
+            return projection::plan(axioms, &mut budget, &mut poller);
+        }
+        return Ok(Plan::NotNeeded);
+    }
     let mut data = allow_data.then_some(false);
     let mut inds: BTreeSet<&'a NamedIndividual> = BTreeSet::new();
     let mut bounds = KeyBounds::new();
@@ -4144,6 +4154,7 @@ fn plan_keyed<'a, E>(
         replaced: vec![false; axioms.len()],
         hub: None,
         data: data == Some(true),
+        projection: false,
         key_bounds: BTreeMap::new(),
         axiom_heap_bytes: 0,
     };

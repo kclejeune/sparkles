@@ -401,6 +401,7 @@ fn raw_queue_oracle_push_subsumed_refusal_dead_pop_and_underflow() {
         lits: &run.lits,
         inv: &inv,
         ground_total: true,
+        total_named: false,
     };
     let mut drain_unit = Vec::new();
     let _ = rooted_store

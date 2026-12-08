@@ -8645,11 +8645,15 @@ journal's Definition 7, built as its Appendix A builds it from one total order o
 symbols and constants, with one strengthening that item 804's departures below describe.
 Two ground literals are compared by one order that every context shares, and otherwise
 a function-free atom that mentions `y` or a constant is above only what Definition 7's
-fifth condition allows. Named classes over `x` are incomparable with one another and with
-every ground atom. Each context of a named class is then a query
+fifth condition allows. Named classes over `x` are incomparable with every ground atom.
+In the context of a named class, of `owl:Thing` or of a nominal they are also
+incomparable with one another. Each context of a named class is then a query
 context that meets condition C2 of the journal's Theorem 2, and under the journal's rules
 its unit subsumers are complete without the candidate tests of the rules above, whose
-model construction ignores ground atoms. With item 804's departures below that
+model construction ignores ground atoms. Every other context ranks the named classes
+over `x` by id below the other atoms over `x`, as
+[item 1705's orders](#item-1705-inert-negative-existentials-and-orders-outside-query-contexts)
+describe. With item 804's departures below that
 completeness is the open obligation they record. A clause can have several incomparable maximal literals, so the clause store
 indexes every one of them. A clause keeps a canonical literal order for hashing, apart from
 the order that selects its premises.
@@ -9703,6 +9707,179 @@ The [development results](../../benchmarks/el-classification/RESULTS.md#rooted-r
 record the full table and build provenance. Items 1705, 1706, 1410 and 1666 track the remaining development gaps.
 The [Phase 8 report](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8) records the separate held-out and final sets.
 
+#### Item 1705: inert negative existentials and orders outside query contexts
+
+A completed counted run of `ore_ont_5359` at a cap of 33,554,432 needs 11,929,566
+conclusions on `d63a01d1`, and 11.76 million of them fall in contexts whose core is a
+fresh class or a hypothetical successor. Two mechanisms account for that work, and item
+1705 removes both from rooted runs. Neither changes the unrooted rules, the root's rules
+or the ground order of item 804.
+
+The first mechanism is an existential restriction that occurs only negatively. The
+domain of `participates_in` becomes `∃participates_in.⊤ ⊑ Continuant`, and the inverse
+link gives the restriction's atom to every `has_participant` successor. The `unfold`
+rule then made a `participates_in` successor of its own for that atom, although the
+predecessor already witnesses it. That successor is a hypothetical context with an empty
+core, and it took a marker for every class that any process holds over its participants.
+The two such contexts of the file derived 2.94 million conclusions each, mostly Pred
+conclusions whose bodies join two to four of those markers. `Index::build` now records
+in `Head::pos` whether an expression occurs in a positive position of a normalized axiom,
+of a disjunctive clause's head or of a role's range, which is the set that
+`Builder::positive` visits. The heads of the algebraic cardinality targets and the
+existentials of their signed filler cubes count as positive too, together with the
+expressions nested in them, since the counting rules conclude them in a context although
+no normalized axiom states them. In a rooted run a conditional clause skips successor
+creation for an existential restriction without such an occurrence. Unit subsumers still
+follow the ordinary existential rules. The atom is a defined name. Its only clauses are the
+link `r(x, y) ∧ F(y) → ∃r.F(x)` and clauses that mention it in a body. Any model of
+those clauses stays a model when the atom shrinks to the extension of `∃r.F`, which
+makes the unfolding true. Both clause sets therefore have the same models over the
+ontology's own signature, and the journal's theorems apply to the smaller set unchanged.
+A traced audit on stanley ran the 219 matrix inputs that finish within 15 seconds, the
+synthetic generators and the cardinality case below on one cautious thread. It found the
+skip in 118 of them and traced where each skipped atom first entered a context. Every
+such atom came from a link, either by Pred at the predecessor or by the universal
+`d ⊑ ∀s⁻.∃s.d` that a negative existential stands for, applied at the successor or
+between two individuals of the root.
+A change of an expression's polarity alone does not mark it changed for the incremental
+index, because incremental reuse never applies to a run with the root and only such runs
+read `Head::pos`.
+
+The second mechanism is the frontier of named disjunctions that item 1705 names. Under
+each marker of a hypothetical successor, the incomparable named classes of BFO's covering
+tree gave one clause for every cut of the tree that the marker's disjointness left open.
+The journal's Definition 3 assigns each context its own order, and Theorem 2 asks only
+that every context order be admissible for the one order on function symbols and
+constants, while condition C2 names only the order of the query context. Definition 7
+constrains how atoms that mention `y` or a constant compare, and leaves the order among
+function-free atoms over `x` free beyond monotonicity and the subterm property. A rooted
+context therefore keeps the named classes incomparable only when it answers a query,
+that is the context of a named class, of `owl:Thing` or of a nominal, which realization
+reads. Every other context, a hypothetical successor or the context of a fresh class or a
+conjunction, ranks the named classes over `x` by id below every other atom over `x`.
+Only `flush` builds the order that selects a non-root context's premises, and it sets
+`Rooted::total_named` from the context's core. The domination checks compare a ground
+literal with the other literals of a head, so they never compare two named classes. The
+ground order and the order between groups of atoms are unchanged, so item 804's
+departures, the Eq and Factor forms of query contexts and the open obligations of item
+1220 apply as before.
+
+On `ore_ont_5359` the first change alone takes a counted run to 894,862 conclusions, and
+both together finish at the stock cap of 524,288 with 215,674 conclusions and HermiT's
+exact taxonomy. The default route finishes with 208,565 conclusions on one cautious
+thread and 207,716 on four eager threads, where `d63a01d1` passed both the counted and
+the rooted bound and left 135 axioms out. A matrix on stanley ran `d63a01d1` and the
+change over the 235 inputs of the rooted bound census, the census files, the controls of
+the development and final sets, the 50 `shoi` fixtures and the proof fixtures, on one
+cautious thread and four eager threads. Every input that finished on both builds gave a
+byte-identical taxonomy, 212 runs in all, and no input lost its complete answer. The
+matrix's shared memory limit killed a few runs of the largest controls on either build,
+and `ore_ont_7646` on four eager threads, the one such run that finished on `d63a01d1`,
+gives the same partial answer with 48 axioms left out when the change runs it alone. The 212
+runs need 41,514,763 conclusions in place of 44,314,883. `shoi-000` falls from 313,634 to
+119,765 and the proof fixture `pf3` from 68,019 to 6,508 on one thread. No one-thread run
+rises. Four four-thread eager runs rise, the largest being `ore_ont_13071` from 51 to 60
+conclusions and `ore_ont_16847` from 83,474 to 92,567. The work of four eager threads
+varies between runs, and repeated runs of `ore_ont_16847` gave 76,314 to 83,474
+conclusions on `d63a01d1` and 77,270 to 92,567 with the change. `ore_ont_1853` now finishes with HermiT's
+taxonomy in both configurations at 187,354 and 202,099 conclusions, where `d63a01d1`
+passed the counting bound and left 92 axioms out. One-thread `ore_ont_16462` no longer
+passes the rooted bound and leaves 2 axioms out in place of 12, and its partial
+taxonomy stays sound against HermiT. The wall times of the matrix shared the host with
+other work and support no timing claim.
+
+The tests in `rooted_bounds_tests.rs` force each change off for a comparison on one
+thread under both strategies. A generator of the participation shape finishes within
+two thirds of the old work with the old taxonomy, and the old rules pass that bound. A
+generator of 16 markers over the covering tree finishes within 131,072 conclusions with
+HermiT's taxonomy, including `K12 ⊑ D0` through `K12 ⊑ D12`, while the old rules pass
+33,554,432 on it. A hypothetical successor still splits on every named disjunct, with a
+nested covering and a singleton among the disjuncts, and its negative twins keep their
+non-subsumptions. A negative-only `∃pi.⊤` still gives its domain at a successor, and a
+positive occurrence of the same restriction still makes the successor. The conditional
+case of `r3_p1_2_signed_overlap_feedback_direct_and_conditional` in
+`crates/sparkles-owl/tests/dl_algebraic_cardinality.rs` concludes `∃r.(B ⊓ C ⊓ ¬D)` from a cardinality target
+and finds the ontology inconsistent only when that existential makes its successor.
+
+The ablated `ore_ont_13545` and `ore_ont_9890` keep their partial answers and the same 25
+missing HermiT subsumptions, since their remaining work is the counted equality
+reasoning over the functional wine properties and their enumerated ranges. Those two reductions alone also leave the five
+files of item 1706 at their former bounds. On `ore_ont_8480` at a cap of 4,194,304 the
+run stops at the DL memory budget with 1,317,504 conclusions in the query context of
+`IAO_0000078`, whose definition enumerates nine individuals. They are 1,088,133
+rewrites of facts at those individuals back over `x` and 225,267 further equality
+rewrites in that context, the mechanism that the item 1706 equality diagnostic traced.
+The marker generator at 32 markers finishes but needs 20,208,396 conclusions, so a
+growth beyond the covering cuts remains in that shape.
+
+On each wine ablation a separate lower approximation recovers all of HermiT's
+named subsumptions. It uses the subset relations between finite universal
+fillers and the value restrictions entailed by functional or locally at-most-one
+roles. An empty-signature bottom-locality module proves consistency in 62,351
+conclusions on `13545` and 65,472 on `9890`. The native classifiers on the
+original ablations still exceed the bound even with the reference hierarchy
+added as input. The lower approximation alone cannot certify non-subsumptions.
+
+#### Item 1706 model projection and universal propagation
+
+`ore_ont_8480`, `ore_ont_1199`, ablated `ore_ont_9654` and `ore_ont_13928`
+now finish at the fixed 524,288 DL work limit. Each input has three enumerated
+class definitions and nine union domains or ranges that admit the following
+model construction. The classifier checks the original axioms before taking the
+remaining ontology through the Horn rules. It reports coverage and tier against
+the original input and accepts the projection only after a complete lower-tier run.
+Requests for partial answers and inputs that may activate the datatype checker
+use the original axioms.
+
+For a definition `C ≡ {a₁, …, aₙ}`, every enumerand must already have a
+retained assertion of C. The only other allowed logical uses of C are as the
+source of a named subclass inclusion. At least one enumerand must occur only in
+the definition, its membership assertion and declarations. From a model of the
+retained axioms, shrink C to the interpretations of the enumerands. For a
+counterexample to a subsumption with source C, assign one private enumerand the
+counterexample element before shrinking C. For a counterexample to a named
+instance assertion, keep every name fixed. This preserves consistency, named
+class subsumption and named class membership in both directions. The construction
+declines ontologies with keys.
+
+A union domain or range on a role can be omitted if the role can simultaneously
+be given the empty interpretation with every other selected role. The scan
+protects roles used in assertions, existential restrictions, reflexivity and other
+axioms that can require their edges. It propagates that protection to superroles,
+inverses and equivalent properties and through chains whose members are all
+protected. It also protects roles inside the domain or range expression. Every
+named class in an omitted union remains in the signature through a declaration.
+
+When the rooted rules do run, the static universal index maps each required role
+to its holder and filler. A new edge from the context variable to a constant
+scans a superrole's rows or probes them by holder when the context has fewer
+candidates than the superrole has rows. A newly processed holder joins the stored
+role pivots in the other direction. Each conditional join keeps both residual
+heads and bodies and skips retired premises. A ground holder posting records its
+constant, clause and eligible pivot. The guarded top-universal rule retains its
+separate treatment of pure fillers.
+
+`ore_ont_7914` still exceeds the fixed work limit. Its partial answer leaves out
+27 qualified exact-cardinality restrictions and 14 unions of named classes.
+The assertion projection alone cannot close the case. HermiT has no completed
+full-input reference for any of these five files. Konclude agrees exactly on the
+four completed taxonomies. The
+[development results](../../benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
+record the bounded runs.
+
+A separate experiment establishes the complete named taxonomy of `7914` within
+the resource limits. A Horn lower bound replaces each positive exact count of two
+with an existential. Thirteen upper runs choose members for positive uses of
+the named unions and use qualified counts of one. Duplicating the domain and
+lifting each edge of the two counted roles to both copies of its target restores
+the original counts. Each upper run supplies countermodels for the original
+input under the checked role and class occurrence restrictions. Two subsumption
+queries remain. A bottom-locality module of their three names refutes both.
+All Horn runs together use zero DL conclusions and the module uses 172,924.
+The final taxonomy agrees with Konclude. The whole experiment, including module
+extraction, peaks at 455,245,824 bytes under a 512 MiB limit with swap disabled.
+The ordinary classification entry points still lack this certificate procedure.
+
 #### The shared root atom experiment
 
 Item 1410 tested storing each unconditional root atom `A(u)` once in the run's clause
@@ -10259,13 +10436,15 @@ without the rooted run take no individuals, so an ontology whose only individual
 anonymous, and which has axioms that need case analysis, now leaves those axioms out
 instead of its assertions. No file of the census is such an ontology, and the default rooted run takes it. Item 1220 tracks the residual proof.
 
-A class assertion of a named class whose anonymous individual occurs in no other
-logical axiom, and only once in it, says that the class has an instance and no more. Two
-of them over one class are interchangeable, so the one whose individual has the least
-label stands for the others, which the run does not read. A class assertion of a named
-class is an OWL 2 EL axiom that every run takes in full, so the run reports nothing for
-the assertions it does not read. Before the run, a scan counts the labels of these
-assertions in every logical axiom. Its scratch of 96 bytes for each assertion and a
+An anonymous individual whose only logical occurrences are positive assertions of named
+classes witnesses the intersection of those classes. Individuals with identical sets of
+asserted classes can share the least label as a representative. In a model of the
+retained axioms, assigning each omitted label the element of its representative
+satisfies every omitted assertion. This assignment leaves every named individual fixed.
+A role assertion, an inequality, a nominal or any other logical occurrence protects
+that label. Every retained representative assertion belongs to OWL 2 EL. The scan
+sorts the rows by individual and class and compares the complete sets of classes.
+Its scratch of 96 bytes for each assertion and a
 pointer for each axiom, which holds the list the run reads, is admitted against
 `Limits::max_memory` beside the caller's axioms and against the pool before it is
 allocated. A refusal leaves every assertion its own individual. The run draws first on

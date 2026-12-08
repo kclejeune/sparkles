@@ -628,7 +628,7 @@ fn builtin_el_range(r: &DataRange) -> bool {
     }
 }
 
-fn axiom_may_trigger(k: &AxiomKind) -> bool {
+pub(in crate::classify) fn axiom_may_trigger(k: &AxiomKind) -> bool {
     use AxiomKind as K;
     match k {
         K::SubClassOf(a, b) => class_may_trigger(a) || class_may_trigger(b),
