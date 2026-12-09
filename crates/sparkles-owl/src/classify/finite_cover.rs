@@ -682,6 +682,7 @@ pub(super) fn classify(
                 admitted,
                 held,
                 peak: Cell::new(*peak),
+                defer: Cell::new(false),
             };
             let live = sat.pre_plan_live_bytes_poll(held, limits)?;
             if !planning.accept(live.saturating_add(PLAN_BYTES)) {
@@ -699,6 +700,7 @@ pub(super) fn classify(
                 admitted,
                 held,
                 peak: Cell::new(*peak),
+                defer: Cell::new(false),
             };
             // The generated axioms can repeat even when the caller owns a distinct
             // input. The certificate always rebuilds its lower run after an edit.

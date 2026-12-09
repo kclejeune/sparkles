@@ -460,6 +460,7 @@ pub(in crate::classify) fn classify(
         admitted: session.admitted,
         held: session.held,
         peak: std::cell::Cell::new(session.peak.get()),
+        defer: std::cell::Cell::new(false),
     };
     let planning = start.elapsed();
     let result = arm.exact(&mut component, &plan.rows, None, beside, false);

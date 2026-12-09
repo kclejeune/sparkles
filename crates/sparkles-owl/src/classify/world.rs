@@ -3462,11 +3462,13 @@ impl<'a> World<'a> {
                     }
                     // R3 and R5 of the Horn rules wait for the activation's universals
                     // and at-most restrictions, as in the saturation (roadmap item 692)
-                    if data_halted.get()
-                        || self.halted
-                        || !horn
-                        || !super::horn_rules::flush(ix, e, &mut st, &mut sink)
-                    {
+                    if data_halted.get() || self.halted || !horn {
+                        break;
+                    }
+                    // a world defers no state of an automaton, so a context that the
+                    // saturation left one out of a successor of extends them all again
+                    super::horn_rules::undefer(&mut st);
+                    if !super::horn_rules::flush(ix, e, &mut st, &mut sink) {
                         break;
                     }
                 }

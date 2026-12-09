@@ -109,6 +109,200 @@ pub struct HornIx {
     /// spares every context a copy of the restriction in its subsumers, its Horn state
     /// and its pending merges (roadmap item 1620).
     pub top_atmost: Vec<(Role, Ex)>,
+    /// what a run that defers the states of the automata reads, which only the run that
+    /// starts again after the Horn rules passed their memory budget builds
+    /// ([`defer_states`])
+    pub defer: Option<Box<Defer>>,
+}
+
+/// A state of an automaton that a run defers (F24, "Deferred states of the Horn rules"):
+/// a fresh class of the unfolding of a negative existential restriction `∃t.Z ⊑ G`, or
+/// the node `∃t.Z` itself where a final state that no transition leaves stands for it.
+#[derive(Clone, Copy)]
+pub struct DeferState {
+    /// the roles of the transitions of the state's unfolding, as their place in
+    /// [`Defer::keys`]
+    pub key: u32,
+    /// the existential restriction `∃t.Z` that the unfolding's final states give
+    pub filler: Ex,
+}
+
+/// What the unfoldings of one shape share: the roles of their transitions, and the roles
+/// of the links along which a state can go to a successor and come back as another.
+struct DeferKey {
+    /// the roles of the transitions between the states, sorted
+    labels: Vec<Role>,
+    /// for each role, whether it is under one of `labels`
+    pass: Vec<bool>,
+    /// for each role `r`, whether two transitions `a → b` by a role above `r` and
+    /// `b → c` by a role above the inverse of `r` lead from a state to another one, so
+    /// that a context with a link by `r` holds states that the link's source did not
+    /// give it
+    zig: Vec<bool>,
+}
+
+/// The tables of a run that defers the states of the automata. R3 leaves a state out of
+/// the conjunction of a successor that cannot use it. A context publishes what makes a
+/// state of use to it as tokens, each a key with an expression, and a predecessor reads
+/// them. The token of an expression says that the context, or one it reaches through
+/// links under the key's roles, holds an expression that the restriction of a state is
+/// in a conjunction with. The token of `owl:Thing` says that such a context needs every
+/// state of the key.
+pub struct Defer {
+    /// for each expression, one more than the place in `states` of the state it is, or 0
+    state: Vec<u32>,
+    states: Vec<DeferState>,
+    /// for each expression, where its keys start in `watch`, with the end past the last
+    watch_at: Vec<u32>,
+    /// the keys of the states whose restriction is in a conjunction with each expression
+    watch: Vec<u32>,
+    keys: Vec<DeferKey>,
+    /// for each role, the keys whose states a link by the role turns into other states
+    zig_keys: Vec<Vec<u32>>,
+    /// for each role, the keys whose roles a loop by the role is under
+    loop_keys: Vec<Vec<u32>>,
+    /// for each role, whether a link by it can leave a state out: it is under the role of
+    /// a universal whose filler is a state, and neither it nor its inverse is under the
+    /// role of an at-most restriction, whose rules read the conjunctions of the
+    /// successors they count
+    carry: Vec<bool>,
+    /// for each role, whether it is under the role of a universal whose filler is a
+    /// state, so that the source of a link by it reads the profile of the link's target
+    under: Vec<bool>,
+}
+
+/// The token of an expression that the states of `key` wait for.
+#[inline]
+pub fn token(key: u32, y: Ex) -> u64 {
+    (key as u64) << 32 | y as u64
+}
+
+/// The key of a token.
+#[inline]
+pub fn token_key(t: u64) -> u32 {
+    (t >> 32) as u32
+}
+
+impl Defer {
+    /// The state that the expression is, when a run defers it.
+    #[inline]
+    pub fn state(&self, e: Ex) -> Option<DeferState> {
+        match self.state.get(e as usize).copied().unwrap_or(0) {
+            0 => None,
+            at => Some(self.states[at as usize - 1]),
+        }
+    }
+
+    /// The keys of the states that wait for the expression.
+    #[inline]
+    pub fn watch(&self, e: Ex) -> &[u32] {
+        let at = e as usize;
+        match (self.watch_at.get(at), self.watch_at.get(at + 1)) {
+            (Some(&a), Some(&b)) => &self.watch[a as usize..b as usize],
+            _ => &[],
+        }
+    }
+
+    /// The number of states the run defers.
+    #[cfg(test)]
+    pub fn states(&self) -> usize {
+        self.states.len()
+    }
+
+    /// The number of keys.
+    #[inline]
+    pub fn keys(&self) -> u32 {
+        self.keys.len() as u32
+    }
+
+    /// Whether `r` is under the role of a transition of the states of `key`, so that such
+    /// a state passes a link by `r`.
+    #[inline]
+    pub fn passes(&self, key: u32, r: Role) -> bool {
+        self.keys
+            .get(key as usize)
+            .and_then(|k| k.pass.get(r as usize))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The keys whose states go to the target of a link by `r` and come back as other
+    /// states, so that a context with such a link needs every state of them.
+    #[inline]
+    pub fn turns(&self, r: Role) -> &[u32] {
+        self.zig_keys.get(r as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// The keys whose states pass a loop by `r`, which a context with the loop needs.
+    #[inline]
+    pub fn loops(&self, r: Role) -> &[u32] {
+        self.loop_keys.get(r as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a link by `r` can leave a state out of its target's conjunction.
+    #[inline]
+    pub fn carries(&self, r: Role) -> bool {
+        self.carry.get(r as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether the source of a link by `r` reads the profile of the link's target.
+    #[inline]
+    pub fn reads(&self, r: Role) -> bool {
+        self.under.get(r as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether a context with the profile `prof` needs the state: the profile holds the
+    /// token of `owl:Thing` for the state's key, or the token of an expression that the
+    /// state's restriction is in a conjunction with.
+    pub fn needed(&self, ix: &super::index::Index, s: DeferState, prof: &[u64]) -> bool {
+        if prof.is_empty() {
+            return false;
+        }
+        let has = |y: Ex| prof.binary_search(&token(s.key, y)).is_ok();
+        has(TOP) || ix.conj_of(ix.head(s.filler)).iter().any(|&(p, _)| has(p))
+    }
+
+    pub fn bytes(&self) -> usize {
+        let lists = |v: &Vec<Vec<u32>>| {
+            v.capacity() * size_of::<Vec<u32>>() + v.iter().map(|k| k.capacity() * 4).sum::<usize>()
+        };
+        self.state.capacity() * 4
+            + self.states.capacity() * size_of::<DeferState>()
+            + self.watch_at.capacity() * 4
+            + self.watch.capacity() * 4
+            + self.keys.capacity() * size_of::<DeferKey>()
+            + self
+                .keys
+                .iter()
+                .map(|k| {
+                    k.labels.capacity() * size_of::<Role>() + k.pass.capacity() + k.zig.capacity()
+                })
+                .sum::<usize>()
+            + lists(&self.zig_keys)
+            + lists(&self.loop_keys)
+            + self.carry.capacity()
+            + self.under.capacity()
+    }
+
+    pub fn logical_bytes(&self) -> usize {
+        let lists = |v: &Vec<Vec<u32>>| {
+            v.len() * size_of::<Vec<u32>>() + v.iter().map(|k| k.len() * 4).sum::<usize>()
+        };
+        self.state.len() * 4
+            + self.states.len() * size_of::<DeferState>()
+            + self.watch_at.len() * 4
+            + self.watch.len() * 4
+            + self.keys.len() * size_of::<DeferKey>()
+            + self
+                .keys
+                .iter()
+                .map(|k| k.labels.len() * size_of::<Role>() + k.pass.len() + k.zig.len())
+                .sum::<usize>()
+            + lists(&self.zig_keys)
+            + lists(&self.loop_keys)
+            + self.carry.len()
+            + self.under.len()
+    }
 }
 
 impl HornIx {
@@ -139,6 +333,7 @@ impl HornIx {
             + self.dead.capacity() * size_of::<Role>()
             + self.uncounted.capacity()
             + self.top_atmost.capacity() * size_of::<(Role, Ex)>()
+            + self.defer.as_ref().map_or(0, |d| d.bytes())
     }
 
     pub fn logical_bytes(&self) -> usize {
@@ -146,6 +341,7 @@ impl HornIx {
             + self.dead.len() * size_of::<Role>()
             + self.uncounted.len()
             + self.top_atmost.len() * size_of::<(Role, Ex)>()
+            + self.defer.as_ref().map_or(0, |d| d.logical_bytes())
     }
 
     /// Whether an at-most restriction of the index can count a predecessor linked to its
@@ -180,6 +376,475 @@ impl HornIx {
                 .get(r as usize)
                 .is_some_and(|v| v.iter().any(|&i| dead(i)))
     }
+}
+
+/// The bytes that [`defer_states`] holds at most for an index of `nodes` expressions and
+/// `roles` roles, beside the lists of the states, the transitions and the watched
+/// expressions, which are no longer than the told subsumers and the conjunctions that
+/// the index holds already.
+pub fn defer_scratch(nodes: usize, roles: usize) -> usize {
+    nodes
+        .saturating_mul(6 * 4)
+        .saturating_add(roles.saturating_mul(2 + 2 * size_of::<Vec<u32>>()))
+}
+
+/// Builds the tables of a run that defers the states of the automata
+/// ([`HornIx::defer`]), or none when `stop` says the run's deadline or cancellation came
+/// or the index has no such state. The work is linear in the told subsumers and the
+/// conjunctions of the index, and for each unfolding in the pairs of its transitions.
+///
+/// The unfolding of a negative existential restriction `∃t.Z ⊑ G` gives `Z` universals
+/// whose fillers are fresh classes, the states of the automaton, each with universals on
+/// further states, and gives the final states the node `∃t.Z`, which is also the filler
+/// of the universal of a transition into a final state that no transition leaves. The
+/// run defers the states of an unfolding that the index reads in this way only.
+///
+/// - Each fresh class is in no conjunction, fills no negative existential restriction
+///   and no at-most restriction, and is in no set of disjoint classes. Its told
+///   subsumers are universals on states of the unfolding, which no automaton unfolds
+///   again and whose roles are not universal, and the one node `∃t.Z`.
+/// - Every expression outside the unfolding with a told subsumer that is a state, or a
+///   universal on a state or on the node, is `Z`, so that an element in a state reaches
+///   an element of `Z` along a path that implies `t`, as the automaton's construction
+///   gives, and is in `∃t.Z`.
+/// - The node has no told subsumer, fills no negative existential restriction and no
+///   at-most restriction, is in no set of disjoint classes, and each conjunction it is in
+///   has another operand that is no such node and holds none. The node's consequences at
+///   a context are then those conjunctions, which the context's other subsumers decide.
+pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
+    let Some(h) = ix.horn.as_ref() else { return };
+    let n = h.flags.len();
+    let mut work = 0usize;
+    let mut tick = |w: usize| {
+        let before = work;
+        work += w;
+        before / POLL_WORK != work / POLL_WORK && stop()
+    };
+    let flag = |e: Ex, f: u8| h.flags.get(e as usize).is_some_and(|&x| x & f != 0);
+    let unread = |e: Ex| {
+        let hd = ix.head(e);
+        ix.exist_of(hd).is_empty() && ix.disjoint_of(hd).is_empty() && !flag(e, HornIx::FILLER)
+    };
+    const NONE: u32 = u32::MAX;
+    // the fresh classes that can be states, each the root of its unfolding at first, and
+    // their transitions
+    let mut part: Vec<u32> = vec![NONE; n];
+    let mut members: Vec<Ex> = Vec::new();
+    let mut trans: Vec<(Ex, Role, Ex)> = Vec::new();
+    // the existential restriction among each state's told subsumers
+    let mut final_of: Vec<Ex> = vec![NONE; n];
+    for q in 0..n as Ex {
+        let hd = ix.head(q);
+        if !matches!(hd.node, Node::Fresh(_)) {
+            continue;
+        }
+        let told = ix.told_of(hd);
+        if tick(1 + told.len()) {
+            return;
+        }
+        if told.is_empty() || !ix.conj_of(hd).is_empty() || !unread(q) {
+            continue;
+        }
+        let at = trans.len();
+        let mut filler = NONE;
+        let mut ok = true;
+        for &t in told {
+            match ix.head(t).node {
+                Node::Forall(l, x) if !flag(t, HornIx::UNFOLDED | HornIx::GLOBAL) => {
+                    trans.push((q, l, x))
+                }
+                Node::Exist(..) if filler == NONE => filler = t,
+                _ => ok = false,
+            }
+        }
+        if !ok {
+            trans.truncate(at);
+            continue;
+        }
+        part[q as usize] = q;
+        final_of[q as usize] = filler;
+        members.push(q);
+    }
+    if members.is_empty() {
+        return;
+    }
+    fn find(part: &mut [u32], mut x: u32) -> u32 {
+        while part[x as usize] != x {
+            part[x as usize] = part[part[x as usize] as usize];
+            x = part[x as usize];
+        }
+        x
+    }
+    // a state whose transition leaves the states is in no unfolding the run defers,
+    // unless the transition's target is the unfolding's node
+    let mut bad: Vec<bool> = vec![false; n];
+    for &(q, _, x) in &trans {
+        if tick(1) {
+            return;
+        }
+        if part[x as usize] != NONE {
+            let (a, b) = (find(&mut part, q), find(&mut part, x));
+            if a != b {
+                part[a.max(b) as usize] = a.min(b);
+            }
+        }
+    }
+    // the node of each unfolding: the existential restriction of its final states and of
+    // its transitions that leave the states
+    let mut node_of: Vec<Ex> = vec![NONE; n];
+    let mut give = |part: &mut [u32], bad: &mut [bool], q: Ex, e: Ex| {
+        let root = find(part, q) as usize;
+        if !matches!(ix.head(e).node, Node::Exist(..))
+            || (node_of[root] != NONE && node_of[root] != e)
+        {
+            bad[root] = true;
+        } else {
+            node_of[root] = e;
+        }
+    };
+    for &q in &members {
+        if final_of[q as usize] != NONE {
+            give(&mut part, &mut bad, q, final_of[q as usize]);
+        }
+    }
+    for &(q, _, x) in &trans {
+        if part[x as usize] == NONE {
+            give(&mut part, &mut bad, q, x);
+        }
+    }
+    // the unfolding of each node: the states that reach one node are one unfolding, also
+    // when no transition joins them, as when the automaton's start has two branches
+    let mut owner: FxHashMap<Ex, u32> = FxHashMap::default();
+    for &q in &members {
+        let root = find(&mut part, q);
+        let e = node_of[root as usize];
+        if e == NONE {
+            bad[root as usize] = true;
+            continue;
+        }
+        match owner.get(&e).copied() {
+            Some(other) => {
+                let other = find(&mut part, other);
+                if other != root {
+                    let (to, from) = (root.min(other), root.max(other));
+                    part[from as usize] = to;
+                    node_of[to as usize] = e;
+                    bad[to as usize] |= bad[from as usize];
+                    owner.insert(e, to);
+                }
+            }
+            None => {
+                owner.insert(e, root);
+            }
+        }
+    }
+    // a part that was refused before it joined another refuses the whole
+    for &q in &members {
+        let (first, root) = (q, find(&mut part, q));
+        if bad[first as usize] {
+            bad[root as usize] = true;
+        }
+    }
+    for root in owner.values_mut() {
+        *root = find(&mut part, *root);
+    }
+    // an existential restriction that a universal gives beside no state is an unfolding
+    // of its own, whose root is the node
+    for p in 0..n as Ex {
+        let told = ix.told_of(ix.head(p));
+        if tick(1 + told.len()) {
+            return;
+        }
+        for &t in told {
+            if let Node::Forall(_, x) = ix.head(t).node
+                && !flag(t, HornIx::UNFOLDED | HornIx::GLOBAL)
+                && part[x as usize] == NONE
+                && part[p as usize] == NONE
+                && matches!(ix.head(x).node, Node::Exist(_, z) if z == p)
+                && !owner.contains_key(&x)
+            {
+                owner.insert(x, x);
+                node_of[x as usize] = x;
+            }
+        }
+    }
+    let is_node = |e: Ex| owner.contains_key(&e);
+    // the node's own conditions
+    let plain = |y: Ex| {
+        let mut stack = vec![y];
+        let mut steps = 0usize;
+        while let Some(x) = stack.pop() {
+            steps += 1;
+            if steps > 64 || is_node(x) {
+                return false;
+            }
+            if let Node::Conj(a, b) = ix.head(x).node {
+                stack.push(a);
+                stack.push(b);
+            }
+        }
+        true
+    };
+    for (&e, &root) in &owner {
+        let hd = ix.head(e);
+        let conj = ix.conj_of(hd);
+        if tick(1 + conj.len()) {
+            return;
+        }
+        if !ix.told_of(hd).is_empty() || !unread(e) || !conj.iter().all(|&(p, _)| plain(p)) {
+            bad[root as usize] = true;
+        }
+    }
+    // every other holder of a state, or of a universal on a state or on the node, is the
+    // filler of the node's restriction
+    let filler_of = |e: Ex| match ix.head(e).node {
+        Node::Exist(_, z) => z,
+        _ => NONE,
+    };
+    for p in 0..n as Ex {
+        let told = ix.told_of(ix.head(p));
+        if tick(1 + told.len()) {
+            return;
+        }
+        let mine = if part[p as usize] != NONE {
+            find(&mut part, p)
+        } else {
+            NONE
+        };
+        for &t in told {
+            let root = match ix.head(t).node {
+                _ if part[t as usize] != NONE => find(&mut part, t),
+                Node::Forall(_, x) if part[x as usize] != NONE => find(&mut part, x),
+                Node::Forall(_, x) => match owner.get(&x) {
+                    Some(&root) => root,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if root == mine {
+                continue;
+            }
+            let e = node_of[root as usize];
+            let unfolded = !flag(t, HornIx::UNFOLDED | HornIx::GLOBAL);
+            if e == NONE || filler_of(e) != p || !unfolded {
+                bad[root as usize] = true;
+            }
+        }
+    }
+    // the states the run defers, and the roles of each unfolding's transitions with the
+    // roles whose links turn a state into another
+    let roles = &ix.roles;
+    let count = roles.sup.len();
+    let mut by_root: FxHashMap<u32, Vec<(Ex, Role, Ex)>> = FxHashMap::default();
+    for &(q, l, x) in &trans {
+        let root = find(&mut part, q);
+        if !bad[root as usize] {
+            by_root.entry(root).or_default().push((q, l, x));
+        }
+    }
+    // for each pair of roles of transitions, the roles under the first whose inverse is
+    // under the second
+    let mut turn: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
+    let mut keys: Vec<DeferKey> = Vec::new();
+    let mut key_of: FxHashMap<(Vec<Role>, Vec<Role>), u32> = FxHashMap::default();
+    let mut state = vec![0u32; n];
+    let mut states: Vec<DeferState> = Vec::new();
+    let mut pairs: Vec<(Ex, u32)> = Vec::new();
+    let mut roots: Vec<u32> = owner.values().copied().collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let mut key_at: FxHashMap<u32, u32> = FxHashMap::default();
+    for &root in &roots {
+        if bad[root as usize] {
+            continue;
+        }
+        let ts = by_root.get(&root).map_or(&[][..], Vec::as_slice);
+        let mut labels: Vec<Role> = ts.iter().map(|t| t.1).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        // the roles of the links by which a state goes to a successor and comes back as
+        // another state
+        let mut zig: Vec<Role> = Vec::new();
+        for &(a, l, b) in ts {
+            for &(b2, l2, c) in ts {
+                if tick(1) {
+                    return;
+                }
+                if b2 != b || c == a {
+                    continue;
+                }
+                let found = turn.entry((l, l2)).or_insert_with(|| {
+                    (0..count as Role)
+                        .filter(|&r| {
+                            roles.sub(r, l) && roles.inv(r).is_some_and(|i| roles.sub(i, l2))
+                        })
+                        .collect()
+                });
+                zig.extend_from_slice(found);
+            }
+        }
+        zig.sort_unstable();
+        zig.dedup();
+        let key = match key_of.get(&(labels.clone(), zig.clone())) {
+            Some(&k) => k,
+            None => {
+                if tick(count * (1 + labels.len())) {
+                    return;
+                }
+                let k = keys.len() as u32;
+                let mut turns = vec![false; count];
+                for &r in &zig {
+                    turns[r as usize] = true;
+                }
+                keys.push(DeferKey {
+                    pass: (0..count as Role)
+                        .map(|r| labels.iter().any(|&l| roles.sub(r, l)))
+                        .collect(),
+                    zig: turns,
+                    labels: labels.clone(),
+                });
+                key_of.insert((labels, zig), k);
+                k
+            }
+        };
+        key_at.insert(root, key);
+        let e = node_of[root as usize];
+        pairs.extend(ix.conj_of(ix.head(e)).iter().map(|&(p, _)| (p, key)));
+        states.push(DeferState { key, filler: e });
+        state[e as usize] = states.len() as u32;
+    }
+    for &q in &members {
+        let root = find(&mut part, q);
+        if let Some(&key) = key_at.get(&root) {
+            states.push(DeferState {
+                key,
+                filler: node_of[root as usize],
+            });
+            state[q as usize] = states.len() as u32;
+        }
+    }
+    if states.is_empty() {
+        return;
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut watch_at = vec![0u32; n + 1];
+    for &(p, _) in &pairs {
+        watch_at[p as usize + 1] += 1;
+    }
+    for i in 0..n {
+        watch_at[i + 1] += watch_at[i];
+    }
+    let watch: Vec<u32> = pairs.iter().map(|&(_, k)| k).collect();
+    // the roles of the universals whose filler is a state, and those of the at-most
+    // restrictions
+    let mut offered: Vec<Role> = Vec::new();
+    let mut most: Vec<Role> = Vec::new();
+    for e in 0..n as Ex {
+        match ix.head(e).node {
+            Node::Forall(s, q) if state[q as usize] != 0 => offered.push(s),
+            Node::AtMost1(s, _) => most.push(s),
+            _ => {}
+        }
+    }
+    offered.sort_unstable();
+    offered.dedup();
+    most.sort_unstable();
+    most.dedup();
+    let mut carry = vec![false; count];
+    let mut under = vec![false; count];
+    let mut zig_keys: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut loop_keys: Vec<Vec<u32>> = vec![Vec::new(); count];
+    for r in 0..count as Role {
+        if tick(1 + offered.len() + most.len() + keys.len()) {
+            return;
+        }
+        let below = |r: Role, of: &[Role]| of.iter().any(|&s| roles.sub(r, s));
+        under[r as usize] = below(r, &offered);
+        carry[r as usize] =
+            under[r as usize] && !below(r, &most) && !roles.inv(r).is_some_and(|i| below(i, &most));
+        for (k, key) in keys.iter().enumerate() {
+            if key.zig[r as usize] {
+                zig_keys[r as usize].push(k as u32);
+            }
+            // a loop by a role is one by its inverse too
+            if key.pass[r as usize] || roles.inv(r).is_some_and(|i| key.pass[i as usize]) {
+                loop_keys[r as usize].push(k as u32);
+            }
+        }
+    }
+    let h = ix.horn.as_mut().expect("a run with the Horn rules");
+    h.defer = Some(Box::new(Defer {
+        state,
+        states,
+        watch_at,
+        watch,
+        keys,
+        zig_keys,
+        loop_keys,
+        carry,
+        under,
+    }));
+}
+
+/// When a run defers the states of the automata (F24, "Deferred states of the Horn
+/// rules").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeferStates {
+    /// the run that starts again after the Horn rules passed their memory budget, the
+    /// default
+    Retry,
+    /// every run of the Horn rules, for the tests that compare the answers
+    #[cfg(test)]
+    Always,
+    /// no run, for the tests that compare the answers
+    #[cfg(test)]
+    Never,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DEFER_OVERRIDE: std::cell::Cell<Option<DeferStates>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the deferring of `mode`, for the tests that compare the answers. The
+/// classification reads the mode on the calling thread, and a guard restores the earlier
+/// mode even when `f` panics.
+#[cfg(test)]
+pub fn with_defer_states<T>(mode: DeferStates, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<DeferStates>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFER_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(DEFER_OVERRIDE.with(|c| c.replace(Some(mode))));
+    f()
+}
+
+fn defer_mode() -> DeferStates {
+    #[cfg(test)]
+    if let Some(m) = DEFER_OVERRIDE.with(|c| c.get()) {
+        return m;
+    }
+    DeferStates::Retry
+}
+
+/// Whether every run of the Horn rules defers the states of the automata, which only a
+/// test asks for.
+pub fn defer_always() -> bool {
+    #[cfg(test)]
+    if defer_mode() == DeferStates::Always {
+        return true;
+    }
+    false
+}
+
+/// Whether a run whose Horn rules passed their memory budget starts again with the
+/// states of the automata deferred.
+pub fn defer_retries() -> bool {
+    defer_mode() == DeferStates::Retry
 }
 
 /// Marks the expressions that [`HornIx::ABSORBED`] describes, as the greatest set

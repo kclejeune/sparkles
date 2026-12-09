@@ -197,6 +197,7 @@ fn refused_memory_and_cancelled_replay_leave_no_evidence() {
             admitted: &paid,
             held: 0,
             peak: std::cell::Cell::new(0),
+            defer: std::cell::Cell::new(false),
         };
         let mut work = 0;
         assert!(
@@ -392,6 +393,7 @@ fn hybrid_attempt(
         admitted: &paid,
         held: 0,
         peak: 0.into(),
+        defer: std::cell::Cell::new(false),
     };
     let mut work = 0;
     let mut evidence = HybridEvidence::default();

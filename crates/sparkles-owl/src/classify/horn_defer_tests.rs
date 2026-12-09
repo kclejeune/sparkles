@@ -1,0 +1,611 @@
+//! The states of the automata that a run of the Horn rules defers once the rules passed
+//! their memory budget (F24, "Deferred states of the Horn rules"). Each ontology is
+//! classified with the states deferred in every run and in none, which must give the
+//! same taxonomy and the same types of the individuals, and the answers that a fixture is
+//! written for are checked by name.
+
+use super::horn::{DeferStates, with_defer_states};
+use super::{Classification, Classifier, Limits, Realization};
+use crate::model::*;
+use crate::ofn_read;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+fn doc(body: &str) -> Vec<Axiom> {
+    ofn_read::parse(&format!(
+        "Prefix(:=<http://ex.org/>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(\n{body}\n)"
+    ))
+    .unwrap()
+    .axioms
+}
+
+fn ex(n: &str) -> Class {
+    Class::new(format!("http://ex.org/{n}"))
+}
+
+/// What a classification in `mode` answers: the classification, the types of the
+/// individuals and the states the run's index defers.
+fn run(
+    axioms: &[Axiom],
+    limits: &Limits,
+    mode: DeferStates,
+) -> (Classification, Option<Realization>, usize) {
+    let mut k = Classifier::of(axioms);
+    let out = with_defer_states(mode, || k.classify(limits)).unwrap();
+    let states = k
+        .sat
+        .index
+        .as_ref()
+        .and_then(|ix| ix.horn.as_ref())
+        .and_then(|h| h.defer.as_ref())
+        .map_or(0, |d| d.states());
+    (out, k.realization(), states)
+}
+
+/// Classifies with the states deferred and without, on one and four threads, and gives
+/// the answers of the deferring run on one thread with the states its index defers.
+fn same_answers(name: &str, axioms: &[Axiom], limits: &Limits) -> (Classification, usize) {
+    let mut first = None;
+    for threads in [1, 4] {
+        let limits = Limits {
+            threads,
+            ..limits.clone()
+        };
+        let (eager, eager_types, none) = run(axioms, &limits, DeferStates::Never);
+        let (lazy, lazy_types, states) = run(axioms, &limits, DeferStates::Always);
+        assert_eq!(
+            none, 0,
+            "{name}: a run that defers no state builds no table"
+        );
+        assert_eq!(
+            eager.consistent, lazy.consistent,
+            "{name} on {threads} threads: the consistency"
+        );
+        assert!(
+            eager.taxonomy == lazy.taxonomy,
+            "{name} on {threads} threads: the taxonomies"
+        );
+        assert_eq!(
+            eager_types, lazy_types,
+            "{name} on {threads} threads: the types of the individuals"
+        );
+        assert_eq!(
+            eager.complete, lazy.complete,
+            "{name} on {threads} threads: the completeness"
+        );
+        assert!(
+            !lazy.stats.horn_deferred && !lazy.stats.horn_over_budget,
+            "{name}: a run that defers from the start reports no budget"
+        );
+        first.get_or_insert((lazy, states));
+    }
+    first.expect("two runs")
+}
+
+/// The fixtures, the subsumptions each is written for, and whether its index defers a
+/// state.
+struct Case {
+    name: &'static str,
+    body: &'static str,
+    want: &'static [(&'static str, &'static str)],
+    defers: bool,
+}
+
+const CASES: &[Case] = &[
+    // a part of a whole is part of what the whole is: the successor by the inverse
+    // property needs the state of the whole, since a conjunction reads it there
+    Case {
+        name: "part-of-the-whole",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Tcell :Cell)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+EquivalentClasses(:TcellNucleus ObjectIntersectionOf(:Nucleus ObjectSomeValuesFrom(:po :Tcell)))
+EquivalentClasses(:CellNucleus ObjectIntersectionOf(:Nucleus ObjectSomeValuesFrom(:po :Cell)))
+EquivalentClasses(:HasTcellNucleus ObjectSomeValuesFrom(:hp :TcellNucleus))
+EquivalentClasses(:HasCellNucleus ObjectSomeValuesFrom(:hp :CellNucleus))",
+        want: &[
+            ("Tcell", "HasTcellNucleus"),
+            ("Tcell", "HasCellNucleus"),
+            ("TcellNucleus", "CellNucleus"),
+        ],
+        defers: true,
+    },
+    // the state passes a successor that does not need it to one that does
+    Case {
+        name: "through-a-part",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+SubClassOf(:Nucleus ObjectSomeValuesFrom(:hp :Nucleolus))
+SubClassOf(:Nucleolus ObjectSomeValuesFrom(:hp :Core))
+EquivalentClasses(:TcellCore ObjectIntersectionOf(:Core ObjectSomeValuesFrom(:po :Tcell)))
+EquivalentClasses(:HasTcellCore ObjectSomeValuesFrom(:hp :TcellCore))
+EquivalentClasses(:Unused ObjectIntersectionOf(:Other ObjectSomeValuesFrom(:po :Tcell)))",
+        want: &[("Tcell", "HasTcellCore")],
+        defers: true,
+    },
+    // a symmetric transitive property: the context of a class with a link holds the
+    // restriction over itself, and its successor reads the classes of the context
+    Case {
+        name: "symmetric-transitive",
+        body: "SymmetricObjectProperty(:p)
+TransitiveObjectProperty(:p)
+SubClassOf(:A ObjectSomeValuesFrom(:p :B))
+SubClassOf(:A :Z)
+SubClassOf(:B ObjectSomeValuesFrom(:p :C))
+EquivalentClasses(:X ObjectIntersectionOf(:C ObjectSomeValuesFrom(:p :Z)))
+EquivalentClasses(:W ObjectSomeValuesFrom(:p :X))
+EquivalentClasses(:V ObjectSomeValuesFrom(:p :Z))
+EquivalentClasses(:U ObjectIntersectionOf(:Z ObjectSomeValuesFrom(:p :C)))",
+        want: &[("A", "W"), ("A", "V"), ("A", "U")],
+        defers: true,
+    },
+    // a chain into the restriction's property gives the state loops by two properties
+    Case {
+        name: "chain-into-the-property",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+InverseObjectProperties(:from :into)
+SubObjectPropertyOf(ObjectPropertyChain(:po :tax) :tax)
+SubObjectPropertyOf(ObjectPropertyChain(:from :tax) :tax)
+SubClassOf(:Org ObjectSomeValuesFrom(:tax :Human))
+SubClassOf(:Org ObjectSomeValuesFrom(:hp :Part))
+SubClassOf(:Part ObjectSomeValuesFrom(:into :Later))
+EquivalentClasses(:HumanPart ObjectIntersectionOf(:Part ObjectSomeValuesFrom(:tax :Human)))
+EquivalentClasses(:HumanLater ObjectIntersectionOf(:Later ObjectSomeValuesFrom(:tax :Human)))
+EquivalentClasses(:W ObjectSomeValuesFrom(:hp :HumanPart))
+EquivalentClasses(:V ObjectSomeValuesFrom(:into :HumanLater))
+EquivalentClasses(:T ObjectSomeValuesFrom(:hp :V))",
+        want: &[("Org", "W"), ("Org", "T")],
+        defers: true,
+    },
+    // the successor is unsatisfiable only as a part of the whole
+    Case {
+        name: "unsatisfiable-part",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Whole ObjectSomeValuesFrom(:hp :Part))
+SubClassOf(:Whole :Marked)
+SubClassOf(ObjectIntersectionOf(:Part ObjectSomeValuesFrom(:po :Marked)) owl:Nothing)
+SubClassOf(:Other ObjectSomeValuesFrom(:hp :Part))",
+        want: &[("Whole", "http://www.w3.org/2002/07/owl#Nothing")],
+        defers: true,
+    },
+    // an individual of the whole: its context stands for an element and takes every state
+    Case {
+        name: "an-individual-of-the-whole",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+EquivalentClasses(:TcellNucleus ObjectIntersectionOf(:Nucleus ObjectSomeValuesFrom(:po :Tcell)))
+EquivalentClasses(:HasTcellNucleus ObjectSomeValuesFrom(:hp :TcellNucleus))
+ClassAssertion(:Tcell :t)
+ClassAssertion(:Nucleus :n)
+ObjectPropertyAssertion(:hp :t :n)
+EquivalentClasses(:PartOfT ObjectSomeValuesFrom(:po ObjectOneOf(:t)))",
+        want: &[("Tcell", "HasTcellNucleus")],
+        defers: true,
+    },
+    // a functional property under the inverse: its links carry every state, since the
+    // at-most rules read the conjunctions of the successors they count
+    Case {
+        name: "a-functional-part",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubObjectPropertyOf(:core :hp)
+FunctionalObjectProperty(:core)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:core :Nucleus))
+SubClassOf(:Tcell ObjectSomeValuesFrom(:core :Dense))
+EquivalentClasses(:TcellNucleus ObjectIntersectionOf(:Nucleus ObjectSomeValuesFrom(:po :Tcell)))
+EquivalentClasses(:DenseNucleus ObjectIntersectionOf(:Nucleus :Dense))
+EquivalentClasses(:W ObjectSomeValuesFrom(:hp ObjectIntersectionOf(:TcellNucleus :DenseNucleus)))",
+        want: &[("Tcell", "W")],
+        defers: true,
+    },
+    // a restriction with a told subsumer keeps its state in every conjunction
+    Case {
+        name: "a-told-subsumer",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+SubClassOf(ObjectSomeValuesFrom(:po :Tcell) :InTcell)
+EquivalentClasses(:W ObjectSomeValuesFrom(:hp :InTcell))",
+        want: &[("Tcell", "W")],
+        defers: false,
+    },
+];
+
+#[test]
+fn the_fixtures_answer_the_same_with_the_states_deferred() {
+    for case in CASES {
+        let axioms = doc(case.body);
+        let (out, states) = same_answers(case.name, &axioms, &Limits::default());
+        assert_eq!(
+            states > 0,
+            case.defers,
+            "{}: {states} deferred states",
+            case.name
+        );
+        for (a, b) in case.want {
+            let sup = if b.starts_with("http") {
+                Class::new(b.to_string())
+            } else {
+                ex(b)
+            };
+            assert!(
+                out.taxonomy.is_subclass(&ex(a), &sup),
+                "{}: {a} ⊑ {b}",
+                case.name
+            );
+        }
+    }
+}
+
+/// A family whose conjunctions grow with the product of its wholes and its parts when
+/// every state goes to every successor: each of `wholes` classes is part of a chain of
+/// its own and has the same `parts` parts, and only the first part reads a state.
+fn family(wholes: usize, parts: usize, depth: usize) -> String {
+    use std::fmt::Write;
+    let mut body = String::from(
+        "TransitiveObjectProperty(:po)\nInverseObjectProperties(:po :hp)\n\
+         EquivalentClasses(:Marked ObjectIntersectionOf(:P0 ObjectSomeValuesFrom(:po :Root)))\n\
+         EquivalentClasses(:HasMarked ObjectSomeValuesFrom(:hp :Marked))\n",
+    );
+    for p in 0..parts {
+        writeln!(body, "SubClassOf(:P{p} :Part)").unwrap();
+        if p + 1 < parts {
+            writeln!(
+                body,
+                "SubClassOf(:P{p} ObjectSomeValuesFrom(:hp :P{}))",
+                p + 1
+            )
+            .unwrap();
+        }
+    }
+    for w in 0..wholes {
+        writeln!(body, "SubClassOf(:W{w} ObjectSomeValuesFrom(:hp :P0))").unwrap();
+        writeln!(body, "SubClassOf(:W{w} ObjectSomeValuesFrom(:po :W{w}L0))").unwrap();
+        for d in 0..depth {
+            // each level of the chain is the filler of a negative restriction of its own
+            writeln!(
+                body,
+                "EquivalentClasses(:In{w}L{d} ObjectIntersectionOf(:Never ObjectSomeValuesFrom(:po :W{w}L{d})))"
+            )
+            .unwrap();
+            if d + 1 < depth {
+                writeln!(
+                    body,
+                    "SubClassOf(:W{w}L{d} ObjectSomeValuesFrom(:po :W{w}L{}))",
+                    d + 1
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    body,
+                    "SubClassOf(:W{w}L{d} ObjectSomeValuesFrom(:po :Root))"
+                )
+                .unwrap();
+            }
+        }
+    }
+    body
+}
+
+#[test]
+fn deferred_states_make_fewer_conjunctions() {
+    let axioms = doc(&family(24, 6, 6));
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let (eager, _, _) = run(&axioms, &limits, DeferStates::Never);
+    let (lazy, _, states) = run(&axioms, &limits, DeferStates::Always);
+    assert!(states > 0);
+    assert!(eager.taxonomy == lazy.taxonomy);
+    for w in 0..24 {
+        assert!(
+            lazy.taxonomy
+                .is_subclass(&ex(&format!("W{w}")), &ex("HasMarked"))
+        );
+    }
+    // every whole gives each part a conjunction of its own when the states are not
+    // deferred, and the wholes share one conjunction of the part that reads a state
+    assert!(
+        eager.stats.conjunctions >= 24 * 6,
+        "{} conjunctions without deferring",
+        eager.stats.conjunctions
+    );
+    assert!(
+        lazy.stats.conjunctions * 8 <= eager.stats.conjunctions,
+        "{} conjunctions against {}",
+        lazy.stats.conjunctions,
+        eager.stats.conjunctions
+    );
+    assert!(lazy.stats.peak_memory < eager.stats.peak_memory);
+}
+
+/// A run whose Horn rules pass the caller's memory limit classifies again with the
+/// states deferred, takes every axiom and says so, where a run that defers none falls
+/// back to the EL rules and leaves the axioms outside OWL 2 EL out.
+#[test]
+fn a_run_past_its_budget_classifies_again_with_the_states_deferred() {
+    let axioms = doc(&family(48, 8, 8));
+    for threads in [1, 4] {
+        let free = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let (eager, _, _) = run(&axioms, &free, DeferStates::Never);
+        let (lazy, _, _) = run(&axioms, &free, DeferStates::Always);
+        assert!(
+            lazy.stats.peak_memory * 2 < eager.stats.peak_memory,
+            "{} bytes against {}",
+            lazy.stats.peak_memory,
+            eager.stats.peak_memory
+        );
+        let capped = Limits {
+            max_memory: Some(lazy.stats.peak_memory / 2 + eager.stats.peak_memory / 2),
+            ..free.clone()
+        };
+        let mut k = Classifier::of(&axioms);
+        let out = k.classify(&capped).unwrap();
+        assert!(out.stats.horn_deferred && !out.stats.horn_over_budget);
+        assert!(out.complete && k.excluded().is_empty());
+        assert!(out.taxonomy == eager.taxonomy);
+        // the next run starts again and takes the same path
+        let again = k.classify(&capped).unwrap();
+        assert!(again.taxonomy == eager.taxonomy);
+        let mut k = Classifier::of(&axioms);
+        let fell = with_defer_states(DeferStates::Never, || k.classify(&capped)).unwrap();
+        assert!(fell.stats.horn_over_budget && !fell.stats.horn_deferred);
+        assert!(!fell.complete && !k.excluded().is_empty());
+    }
+}
+
+/// An ontology without a state to defer keeps its fallback: the run that starts again
+/// finds none and the EL rules answer, as before.
+#[test]
+fn a_run_without_states_to_defer_falls_back_as_before() {
+    let axioms = doc("InverseObjectProperties(:r :s)
+SubClassOf(:A ObjectSomeValuesFrom(:r :B))
+SubClassOf(:B ObjectAllValuesFrom(:s :C))
+SubClassOf(:A ObjectSomeValuesFrom(:r :D))
+SubClassOf(:D ObjectAllValuesFrom(:s :E))");
+    let free = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let (eager, _, states) = run(&axioms, &free, DeferStates::Always);
+    assert_eq!(states, 0);
+    assert!(eager.taxonomy.is_subclass(&ex("A"), &ex("C")));
+    let mut cap = eager.stats.peak_memory;
+    // the largest limit that the Horn rules pass and the EL rules fit, when there is one
+    let mut fell = None;
+    while cap > 1024 {
+        cap -= cap / 16;
+        let limits = Limits {
+            max_memory: Some(cap),
+            ..free.clone()
+        };
+        let mut k = Classifier::of(&axioms);
+        match k.classify(&limits) {
+            Ok(out) if out.stats.horn_over_budget => {
+                fell = Some(out);
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    if let Some(out) = fell {
+        assert!(!out.stats.horn_deferred);
+        assert!(!out.taxonomy.is_subclass(&ex("A"), &ex("C")));
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.next() % 100 < percent
+    }
+}
+
+/// A small Horn ontology whose automata have states to defer: transitive properties
+/// with inverses, symmetric transitive ones, chains into a property, a property
+/// hierarchy, definitions by a class and a restriction, told subsumptions, and now and
+/// then a functional property, a disjointness, a universal restriction or individuals.
+fn generated(seed: u64) -> String {
+    use std::fmt::Write;
+    let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x5DEE_CE66);
+    let classes = 6 + rng.below(6);
+    let mut body = String::new();
+    // p0 and p1 are inverses and p0 is transitive, p2 is transitive and now and then
+    // symmetric, and p3 to p5 are plain, each with an inverse name
+    body.push_str("TransitiveObjectProperty(:p0)\nInverseObjectProperties(:p0 :p1)\n");
+    body.push_str("TransitiveObjectProperty(:p2)\nInverseObjectProperties(:p4 :p5)\n");
+    if rng.chance(50) {
+        body.push_str("SymmetricObjectProperty(:p2)\n");
+    }
+    if rng.chance(40) {
+        body.push_str("SubObjectPropertyOf(ObjectPropertyChain(:p0 :p3) :p3)\n");
+    }
+    if rng.chance(30) {
+        body.push_str("SubObjectPropertyOf(ObjectPropertyChain(:p4 :p3) :p3)\n");
+    }
+    if rng.chance(30) {
+        body.push_str("SubObjectPropertyOf(:p4 :p0)\n");
+    }
+    if rng.chance(20) {
+        body.push_str("SubObjectPropertyOf(:p5 :p2)\n");
+    }
+    if rng.chance(15) {
+        body.push_str("FunctionalObjectProperty(:p5)\n");
+    }
+    if rng.chance(10) {
+        body.push_str("InverseFunctionalObjectProperty(:p4)\n");
+    }
+    let class = |rng: &mut Rng| format!(":C{}", rng.below(classes));
+    let role = |rng: &mut Rng| format!(":p{}", rng.below(6));
+    for _ in 0..classes + rng.below(classes) {
+        let (a, r, b) = (class(&mut rng), role(&mut rng), class(&mut rng));
+        writeln!(body, "SubClassOf({a} ObjectSomeValuesFrom({r} {b}))").unwrap();
+    }
+    for d in 0..3 + rng.below(5) {
+        let (a, r, b) = (class(&mut rng), role(&mut rng), class(&mut rng));
+        if rng.chance(75) {
+            writeln!(
+                body,
+                "EquivalentClasses(:D{d} ObjectIntersectionOf({a} ObjectSomeValuesFrom({r} {b})))"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                body,
+                "EquivalentClasses(:D{d} ObjectSomeValuesFrom({r} {b}))"
+            )
+            .unwrap();
+        }
+        if rng.chance(50) {
+            let (c, s) = (class(&mut rng), role(&mut rng));
+            writeln!(body, "SubClassOf({c} ObjectSomeValuesFrom({s} :D{d}))").unwrap();
+        }
+        if rng.chance(25) {
+            let (c, s) = (class(&mut rng), role(&mut rng));
+            writeln!(
+                body,
+                "EquivalentClasses(:E{d} ObjectIntersectionOf({c} ObjectSomeValuesFrom({s} :D{d})))"
+            )
+            .unwrap();
+        }
+    }
+    for _ in 0..rng.below(4) {
+        let (a, b) = (class(&mut rng), class(&mut rng));
+        writeln!(body, "SubClassOf({a} {b})").unwrap();
+    }
+    if rng.chance(25) {
+        let (a, b) = (class(&mut rng), class(&mut rng));
+        writeln!(body, "DisjointClasses({a} :D0)\nSubClassOf({b} :D1)").unwrap();
+    }
+    if rng.chance(20) {
+        let (a, r, b) = (class(&mut rng), role(&mut rng), class(&mut rng));
+        writeln!(body, "SubClassOf({a} ObjectAllValuesFrom({r} {b}))").unwrap();
+    }
+    if rng.chance(25) {
+        for i in 0..1 + rng.below(3) {
+            let a = class(&mut rng);
+            writeln!(body, "ClassAssertion({a} :i{i})").unwrap();
+            if rng.chance(50) {
+                let r = role(&mut rng);
+                writeln!(body, "ObjectPropertyAssertion({r} :i{i} :i0)").unwrap();
+            }
+        }
+    }
+    body
+}
+
+/// The generated ontologies answer the same with the states deferred, on one and four
+/// threads. `SPARKLES_DEFER_SEEDS` sets how many are compared.
+#[test]
+fn generated_ontologies_answer_the_same_with_the_states_deferred() {
+    let seeds: u64 = std::env::var("SPARKLES_DEFER_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(400);
+    let mut deferring = 0usize;
+    let mut fewer = 0usize;
+    for seed in 0..seeds {
+        let body = generated(seed);
+        let axioms = doc(&body);
+        let threads = if seed % 4 == 0 { 4 } else { 1 };
+        let limits = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let (eager, eager_types, _) = run(&axioms, &limits, DeferStates::Never);
+        let (lazy, lazy_types, states) = run(&axioms, &limits, DeferStates::Always);
+        assert_eq!(eager.consistent, lazy.consistent, "seed {seed}:\n{body}");
+        assert!(eager.taxonomy == lazy.taxonomy, "seed {seed}:\n{body}");
+        assert_eq!(eager_types, lazy_types, "seed {seed}:\n{body}");
+        assert_eq!(eager.complete, lazy.complete, "seed {seed}:\n{body}");
+        deferring += usize::from(states > 0);
+        fewer += usize::from(lazy.stats.conjunctions < eager.stats.conjunctions);
+    }
+    // most of the default seeds have a state to defer, and many make fewer conjunctions
+    if seeds >= 400 {
+        assert!(deferring >= 200, "{deferring} of {seeds} defer a state");
+        assert!(fewer >= 40, "{fewer} of {seeds} make fewer conjunctions");
+    }
+}
+
+fn dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// The cases of the differential fixtures, of the range universals and of the Horn rules
+/// with individuals answer the same with the states deferred. The rooted run is off and
+/// the disjunctive attempt bounded, so that the Horn rules answer whatever they take.
+#[test]
+fn the_fixture_suites_answer_the_same_with_the_states_deferred() {
+    let mut cases: Vec<PathBuf> = ["dl603", "horn_ranges", "horn_individuals"]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(dir(d)).unwrap())
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".ofn") && n.matches('.').count() == 1)
+        })
+        .collect();
+    cases.sort();
+    let mut checked = BTreeSet::new();
+    for case in &cases {
+        let axioms = ofn_read::parse(&std::fs::read_to_string(case).unwrap())
+            .unwrap()
+            .axioms;
+        let limits = Limits {
+            threads: 1,
+            dl_attempt_work: Some(1),
+            rooted: false,
+            ..Limits::default()
+        };
+        let (lazy, lazy_types, states) = run(&axioms, &limits, DeferStates::Always);
+        if states == 0 {
+            continue;
+        }
+        let (eager, eager_types, _) = run(&axioms, &limits, DeferStates::Never);
+        assert_eq!(eager.consistent, lazy.consistent, "{}", case.display());
+        assert!(eager.taxonomy == lazy.taxonomy, "{}", case.display());
+        assert_eq!(eager_types, lazy_types, "{}", case.display());
+        let four = Limits {
+            threads: 4,
+            ..limits.clone()
+        };
+        let (lazy4, lazy4_types, _) = run(&axioms, &four, DeferStates::Always);
+        assert!(eager.taxonomy == lazy4.taxonomy, "{}", case.display());
+        assert_eq!(eager_types, lazy4_types, "{}", case.display());
+        checked.insert(case.clone());
+    }
+    // the suites hold few transitive properties with inverses, so the count is reported
+    // and not required
+    eprintln!(
+        "{} of {} fixtures defer a state",
+        checked.len(),
+        cases.len()
+    );
+}

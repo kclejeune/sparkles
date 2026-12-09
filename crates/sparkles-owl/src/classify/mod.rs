@@ -115,6 +115,8 @@ mod dtcheck;
 mod helpers;
 mod horn;
 #[cfg(test)]
+mod horn_defer_tests;
+#[cfg(test)]
 mod horn_exist_tests;
 #[cfg(test)]
 mod horn_range_tests;
@@ -1237,6 +1239,9 @@ pub struct Stats {
     /// the Horn rules passed their memory budget, so the run classified by the OWL 2 EL
     /// rules alone, as [`Limits::el_only`] does, and left the axioms outside OWL 2 EL out
     pub horn_over_budget: bool,
+    /// the Horn rules passed their memory budget and the run classified again with the
+    /// states of the automata deferred, which took every axiom that the Horn rules take
+    pub horn_deferred: bool,
     /// the ranges of properties that chains reach whose universal restriction the Horn
     /// rules leave out, since the ranges of the links that end every path of the
     /// property already hold there (roadmap item 693)
@@ -2566,6 +2571,12 @@ pub struct Saturation {
     dl_data_cap: Option<usize>,
     /// set while a run classifies again without Tier D, past Tier D's memory budget
     skip_dl: bool,
+    /// set while a run classifies again with the states of the automata deferred, past
+    /// the memory budget of the Horn rules (F24, "Deferred states of the Horn rules")
+    horn_defer: bool,
+    /// the last run was to defer the states of the automata and its index had none, so
+    /// it stopped with a memory error before its saturation
+    defer_found_none: bool,
     /// set while a run classifies again without counting, past Tier D's bound on derived
     /// conclusions, which leaves the axioms that need counting out
     no_counting: bool,
@@ -3950,6 +3961,9 @@ struct RuleKey {
     number_order: bool,
     eager: bool,
     skip_dl: bool,
+    /// whether the Horn rules defer the states of the automata, whose contexts hold
+    /// conjunctions and profiles that a run without it does not read
+    horn_defer: bool,
     no_counting: bool,
     no_per_holder: bool,
     no_rooted: bool,
@@ -6025,6 +6039,8 @@ impl Saturation {
             #[cfg(test)]
             index_builds: 0,
             skip_dl: false,
+            horn_defer: false,
+            defer_found_none: false,
             no_counting: false,
             no_per_holder: false,
             no_rooted: false,
@@ -10279,6 +10295,7 @@ impl Saturation {
                 admitted: &admitted,
                 held: held_bytes,
                 peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(false),
             };
             let answer = if shapes.island {
                 locality::classify(
@@ -10361,6 +10378,7 @@ impl Saturation {
                 admitted: &admitted,
                 held: held_bytes,
                 peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(false),
             };
             let result = individuals::classify(self, axioms, changes, &session, &mut abox_effort);
             call_peak = session.peak.get();
@@ -10396,6 +10414,7 @@ impl Saturation {
                 admitted: &admitted,
                 peak: std::cell::Cell::new(call_peak),
                 held: held_bytes,
+                defer: std::cell::Cell::new(false),
             };
             let answer = dl_core::classify(
                 self,
@@ -10466,6 +10485,7 @@ impl Saturation {
                     admitted: &admitted,
                     held: held_bytes,
                     peak: std::cell::Cell::new(call_peak),
+                    defer: std::cell::Cell::new(false),
                 };
                 let source = self.source_len;
                 let answer = shapes::classify(self, axioms, &session, &mut shape_effort);
@@ -10888,6 +10908,61 @@ impl Saturation {
                 (consistent, taxonomy, stats)
             });
         }
+        if let Err(Error::Memory { used, limit }) = r
+            && self.horn_tried
+            && !limits.el_only
+            && !self.partial_over
+            && !self.numeric_halt
+            && horn::defer_retries()
+        {
+            // The Horn rules passed their budget or the caller's: the run starts again
+            // with the states of the automata deferred, which takes the same axioms in
+            // fewer contexts of conjunctions (F24, "Deferred states of the Horn rules").
+            // The run that passed the budget took the Horn rules, with Tier D skipped or
+            // declined, so this one skips Tier D. The run that finds no state to defer,
+            // or passes the budget too, leaves the first run's error.
+            #[cfg(test)]
+            {
+                self.merge.clear();
+                self.canon_want = None;
+                self.merge_stop = None;
+            }
+            self.reset_empty();
+            self.skip_dl = true;
+            self.horn_defer = true;
+            let again = self.run(
+                axioms,
+                None,
+                held_bytes,
+                limits,
+                &admitted,
+                &mut call_peak,
+                with_taxonomy,
+                AttemptProvenance::Ineligible,
+            );
+            self.horn_defer = false;
+            self.skip_dl = false;
+            // the first run's Horn rules passed the budget, whatever stopped this one
+            self.horn_tried = true;
+            r = match again {
+                Ok((consistent, taxonomy, mut stats)) => {
+                    stats.horn_deferred = true;
+                    if let Some(d) = dl_over {
+                        stats.dl_over_budget = true;
+                        stats.dl_attempt_over = attempt_over;
+                        stats.peak_memory = stats.peak_memory.max(d);
+                    }
+                    // the first Horn run's high-water mark, which the run reached first
+                    stats.peak_memory = stats.peak_memory.max(used);
+                    Ok((consistent, taxonomy, stats))
+                }
+                Err(Error::Memory { used: again, .. }) => Err(Error::Memory {
+                    limit,
+                    used: used.max(again),
+                }),
+                Err(e) => Err(e),
+            };
+        }
         if let Err(Error::Memory { used, .. }) = r
             && self.horn_tried
             && !limits.el_only
@@ -10975,6 +11050,7 @@ impl Saturation {
                 admitted: &admitted,
                 held: held_bytes,
                 peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(old.horn_deferred),
             };
             let source = self.source_len;
             let answer = bounds::classify(
@@ -14518,6 +14594,7 @@ impl Saturation {
         self.dirty = true;
         self.clear_query_cache();
         self.horn_tried = false;
+        self.defer_found_none = false;
         self.dl_tried = false;
         self.partial_over = false;
         self.partial_memory = false;
@@ -14534,6 +14611,9 @@ impl Saturation {
         if !had_changes {
             self.cold_norm_disabled = true;
         }
+        // a run that defers the states of the automata: the one that starts again past
+        // the memory budget of the Horn rules, and every run of a test that asks for it
+        let horn_defer = self.horn_defer || horn::defer_always();
         let key = RuleKey {
             el_only: limits.el_only,
             #[cfg(test)]
@@ -14548,6 +14628,7 @@ impl Saturation {
             number_order: limits.number_order(),
             eager: limits.expansion == Expansion::Eager,
             skip_dl: self.skip_dl,
+            horn_defer,
             no_counting: self.no_counting,
             no_per_holder: self.no_per_holder,
             no_rooted: self.no_rooted,
@@ -15158,6 +15239,39 @@ impl Saturation {
             if let Some(e) = stopped.into_inner() {
                 return Err(e);
             }
+            if horn_defer {
+                // the tables' scratch is admitted beside the index before it is made
+                let scratch = horn::defer_scratch(n, ix.roles.sup.len());
+                let stopped = std::cell::RefCell::new(None);
+                let admitted_scratch = limits.max_memory.is_none_or(|m| {
+                    self.index_bytes(&ix)
+                        .saturating_add(held_bytes)
+                        .saturating_add(scratch)
+                        <= m
+                });
+                if admitted_scratch {
+                    horn::defer_states(&mut ix, &|| {
+                        let r = poll(limits);
+                        let stop = r.is_err();
+                        if let Err(e) = r {
+                            *stopped.borrow_mut() = Some(e);
+                        }
+                        stop
+                    });
+                }
+                if let Some(e) = stopped.into_inner() {
+                    return Err(e);
+                }
+                // a run that starts again to defer states and finds none would repeat
+                // the run that passed the budget
+                if self.horn_defer && ix.horn.as_ref().is_some_and(|h| h.defer.is_none()) {
+                    self.defer_found_none = true;
+                    return Err(Error::Memory {
+                        limit: limits.max_memory.unwrap_or(usize::MAX),
+                        used: 0,
+                    });
+                }
+            }
         }
         debug_assert!(ix.horn.as_ref().is_none_or(|h| h.base as usize == n));
         // Measure the rebuilt index and normalized axioms once with cooperative polling.
@@ -15325,7 +15439,11 @@ impl Saturation {
             }
         } else if let Some(h) = &ix.horn {
             debug_assert_eq!(h.base as usize, n);
-            Some(saturate::Dynamic::new(n as Ex))
+            if h.defer.is_some() {
+                Some(saturate::Dynamic::with_profiles(n as Ex))
+            } else {
+                Some(saturate::Dynamic::new(n as Ex))
+            }
         } else if disj || horn {
             // the test contexts of Tier D get ids above the index's, and a run whose
             // Horn normalization gave no rule has no conjunctions and an empty table,
@@ -19827,16 +19945,20 @@ impl Saturation {
         // a change after a run with the Horn normalization or Tier D saturates everything
         // again, unless the run's contexts depend on one another only in ways the
         // invalidation follows (roadmap item 753)
-        self.entangled |= (horn || disj) && tier.is_none();
-        let kept_now = tier.filter(|_| open.is_none()).map(|tier| Kept {
-            tier,
-            key,
-            outside: stats.outside_el.horn + stats.outside_el.disjunctive > 0,
-            disjunctive: tier_d_disjunctive,
-            nodes: kept.map_or(self.interner.len(), |k| k.nodes),
-            dynamic: kept.map_or(dynamic.as_ref().map_or(0, |d| d.len()), |k| k.dynamic),
-            table: kept.map_or(dl_run.as_ref().map_or(0, |d| d.table.len()), |k| k.table),
-        });
+        // a run that deferred the states of the automata leaves nothing for the next run,
+        // which would have to read profiles that its edit made stale
+        self.entangled |= (horn || disj) && (tier.is_none() || horn_defer);
+        let kept_now = tier
+            .filter(|_| open.is_none() && !horn_defer)
+            .map(|tier| Kept {
+                tier,
+                key,
+                outside: stats.outside_el.horn + stats.outside_el.disjunctive > 0,
+                disjunctive: tier_d_disjunctive,
+                nodes: kept.map_or(self.interner.len(), |k| k.nodes),
+                dynamic: kept.map_or(dynamic.as_ref().map_or(0, |d| d.len()), |k| k.dynamic),
+                table: kept.map_or(dl_run.as_ref().map_or(0, |d| d.table.len()), |k| k.table),
+            });
         if let Some(d) = dl_run.as_ref() {
             // the contexts made during the run, the tests and the keyed hypothetical
             // successors, count with the index's
