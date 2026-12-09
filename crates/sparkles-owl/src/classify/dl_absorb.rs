@@ -317,7 +317,11 @@ impl GuardIx {
 /// The entries that a binary search of `n` sorted entries reads at most.
 #[inline]
 fn search_probes(n: usize) -> usize {
-    (usize::BITS - n.leading_zeros()) as usize
+    if n == 0 {
+        0
+    } else {
+        n.next_power_of_two().trailing_zeros() as usize + 1
+    }
 }
 
 impl<'a> View<'a> {

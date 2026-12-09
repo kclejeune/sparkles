@@ -10916,6 +10916,9 @@ impl Saturation {
             self.canon_want = None;
             self.merge_stop = None;
         }
+        // Drop the first attempt's result (including any partial taxonomy) before
+        // running the plain-postings retry so its memory does not overlap the retry.
+        *r = Err(Error::Cancelled);
         self.reset_empty();
         self.el_track_memory_stop = None;
         *call_peak = floor.max(self.accepted_peak);
@@ -16271,12 +16274,14 @@ impl Saturation {
                     seeds,
                     &[],
                     &b,
-                    test_mod_slice.map(|m| saturate::ElTrack {
-                        real_parent: None,
-                        modified: Some(m),
-                        any_newly_real: None,
-                        track_admitted_peak: false,
-                    }),
+                    (test_mod_slice.is_some() || phase1_track_admitted).then_some(
+                        saturate::ElTrack {
+                            real_parent: None,
+                            modified: test_mod_slice,
+                            any_newly_real: None,
+                            track_admitted_peak: phase1_track_admitted,
+                        },
+                    ),
                 );
                 *totals = saturate::Totals {
                     conclusions: totals.conclusions + more.conclusions,
@@ -20401,7 +20406,11 @@ impl Saturation {
             // directory of guarded rows answers again with the plain postings
             if matches!(halted, Some(Error::Memory { .. })) {
                 self.partial_memory = true;
-                self.accepted_peak = self.accepted_peak.max(totals.admitted_peak).max(paid.get());
+                self.accepted_peak = self
+                    .accepted_peak
+                    .max(totals.admitted_peak)
+                    .max(tax_peak.get())
+                    .max(paid.get());
             }
             return Ok(ControlFlow::Continue((consistent, Some(taxonomy), stats)));
         }
