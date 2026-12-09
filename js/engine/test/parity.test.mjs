@@ -228,19 +228,24 @@ test('prepared queries preserve Auto streaming and strict allowMaterialization p
     await eager.close();
     await scanPq.close();
 
-    // Small Auto prepared SELECT preserves eager packaging (precomputed size & eager stats)
+    // A small Auto prepared SELECT streams as Dataset.select does, with the same statistics
     const smallQuery = 'SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o } LIMIT 5';
     const smallPq = await ds.prepare(smallQuery);
     const ordinarySmall = await ds.select(smallQuery);
     const autoDefault = await smallPq.select();
-    assert.equal(autoDefault.size, 5);
+    assert.equal(autoDefault.size, undefined);
     assert.equal(autoDefault.size, ordinarySmall.size);
+    assert.equal((await ordinarySmall.toArray()).length, 5);
+    assert.equal((await autoDefault.toArray()).length, 5);
+    // a drained cursor keeps its final statistics
     const ordinarySmallStats = await ordinarySmall.stats();
     const autoSmallStats = await autoDefault.stats();
     assert.deepEqual(Object.keys(autoSmallStats).sort(), Object.keys(ordinarySmallStats).sort());
-    assert.equal(autoSmallStats.rowsProduced, ordinarySmallStats.rowsProduced);
-    assert.notEqual(autoSmallStats.memoryPeakBytes, undefined);
-    assert.notEqual(autoSmallStats.rowsProduced, undefined);
+    assert.equal(autoSmallStats.sentRows, 5);
+    assert.equal(autoSmallStats.stats.status, 'complete');
+    assert.equal(autoSmallStats.stats.rowsProduced, ordinarySmallStats.stats.rowsProduced);
+    assert.notEqual(autoSmallStats.stats.memPeakBytes, undefined);
+    assert.notEqual(autoSmallStats.stats.rowsProduced, undefined);
     await ordinarySmall.close();
     await autoDefault.close();
 

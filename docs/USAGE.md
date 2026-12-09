@@ -628,21 +628,11 @@ running until its timeout. Once a run of a text is slow or fails, its later runs
 pool, where they stop on a disconnect, until a run of it is quick again. Everything else
 runs on the pool and stops on a disconnect.
 
-Automatic execution streams some groupings as cursors that an eager run answers faster,
-because eager execution spreads more of its work over the query threads. When such a
-text's cursor answers whole in 10 to 50 ms and no eager run of it is known, its next run
-is eager, on the pool. The server keeps the fastest eager run and the fastest cursor run
-of each text, and once both are known the text runs in the faster mode, so one slow run
-does not change it. The first run in each mode is slower than the later ones, so a text
-whose runs in both modes are quick settles only once the slower mode has run twice, and
-until then its next run goes to the mode that lost with one run. A text therefore runs
-at most twice in its slower mode. The remembered times do not age. The server remembers up to 4,096
-texts and forgets all of them at once when a new text arrives after that ([ROADMAP.md](ROADMAP.md),
-item 577). In local measurements on an Intel Core i5-13500, DBpedia's
-`births-by-decade` at 50M triples takes 3.2 ms as a cursor and 1.8 ms eagerly, and it
-runs eagerly after its first run. An eager trial that outgrows its memory budget runs
-again with automatic execution within the same deadline and budgets, and the text keeps
-automatic execution after it.
+Every query runs through the one cursor executor, so what the server remembers of a text
+decides only whether its next run starts on the receiving worker or on the pool. The
+server remembers whether the last run of each text was quick, slow or failed, and that
+record does not age. It remembers up to 4,096 texts and forgets all of them at once when
+a new text arrives after that ([ROADMAP.md](ROADMAP.md), item 577).
 
 ### Threads on hybrid processors
 
@@ -786,10 +776,9 @@ Spill, on by default, lets a streamed query that outgrows its memory budget fini
 writing to disk. A sort without LIMIT writes sorted runs and merges them, and a grouping
 or a DISTINCT keeps what fits and handles the rest in later passes over files
 partitioned by a hash. A hash join partitions both inputs by a hash of the key and joins
-a partition at a time, and a merge join writes a long run of equal keys to a file. With
-spill on, automatic execution also streams a query that eager execution would hold in
-more than half its memory budget, and runs an eager query that exceeds its budget once
-more as a cursor. The files go to `--spill-dir`, have no name while they are written,
+a partition at a time, and a merge join writes a long run of equal keys to a file.
+Automatic execution streams every query, so spill covers it as it covers a `streaming`
+one. The files go to `--spill-dir`, have no name while they are written,
 and disappear when the query ends or the process dies. `--spill encrypted` encrypts them
 under keys held only in memory, and `--spill off` keeps query data off the disk. Without
 `--spill`, a spill directory that cannot be used, such as one on tmpfs or on a read-only
@@ -6196,9 +6185,9 @@ unknown total when the cursor stops after the first N rows.
 plan fields.
 
 `sparkles query` takes `--execution eager`, `streaming` or `auto`, both locally and
-through `--server`. Without it, a local query runs in automatic mode and prints what an
-eager query prints when its plan stays eager, except that the `text` table, the default
-output, always runs eagerly because it measures every row before printing one. A query
+through `--server`. Without it, a local query runs in automatic mode and streams its
+answer, except that the `text` table, the default output, always runs eagerly because it
+measures every row before printing one. A query
 through `--server` runs in the server's default mode. A streamed `text` result is printed
 as TSV. A local `sparkles query --timeout` that streams its answer counts the time its
 output is blocked, for example by a slow pipe, because the command has no reader to

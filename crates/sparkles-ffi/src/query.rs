@@ -172,6 +172,54 @@ enum Rows {
     Cursor(Box<crate::FfiSelectCursor>, TermTable<u64>),
     /// CONSTRUCT and DESCRIBE quads: the result's triples, then its quads, read in place
     Quads(Box<QueryResult>, TermTable<GraphKey>),
+    /// the quads of a CONSTRUCT or DESCRIBE that automatic execution streams
+    Graph(Box<GraphRows>, TermTable<GraphKey>),
+}
+
+/// A streamed graph cursor and the rows of its current batch that remain to be sent.
+struct GraphRows {
+    cursor: sparkles::sparql::GraphCursor,
+    batch: Option<sparkles::sparql::GraphBatch>,
+    row: usize,
+}
+
+impl GraphRows {
+    /// Whether the cursor has ended and its last batch has been sent.
+    fn done(&self) -> bool {
+        self.cursor.status() != sparkles::sparql::CursorStatus::Open
+            && self.batch.as_ref().is_none_or(|b| self.row == b.len())
+    }
+}
+
+/// Write one quad as a row of four cells, the graph first.
+fn push_quad(
+    w: &mut RowWriter<'_, GraphKey>,
+    g: GraphNameRef<'_>,
+    s: oxrdf::TermRef<'_>,
+    p: oxrdf::TermRef<'_>,
+    o: oxrdf::TermRef<'_>,
+    label: &dyn Fn(&str) -> Option<Arc<str>>,
+) {
+    let gc = match g {
+        GraphNameRef::DefaultGraph => w.default_graph(GraphKey(None)),
+        GraphNameRef::NamedNode(n) => w.term_ref_cell(n.into(), label),
+        GraphNameRef::BlankNode(b) => w.term_ref_cell(b.into(), label),
+    };
+    let sc = w.term_ref_cell(s, label);
+    let pc = w.term_ref_cell(p, label);
+    let oc = w.term_ref_cell(o, label);
+    w.push_row(&[gc, sc, pc, oc]);
+}
+
+impl From<&sparkles::sparql::Timing> for Timing {
+    fn from(t: &sparkles::sparql::Timing) -> Self {
+        Timing {
+            parse_ms: t.parse_ms,
+            plan_ms: t.plan_ms,
+            exec_ms: t.exec_ms,
+            total_ms: t.total_ms,
+        }
+    }
 }
 
 struct State {
@@ -268,18 +316,12 @@ impl FfiQuery {
         self.state
             .lock()
             .as_ref()
-            .is_some_and(|st| matches!(st.rows, Rows::Cursor(..)))
+            .is_some_and(|st| matches!(st.rows, Rows::Cursor(..) | Rows::Graph(..)))
     }
 
     /// The execution of a materialized result, with its first `first_rows` rows.
     fn finish(&self, r: QueryResult, first_rows: u32) -> FfiResult<Execution> {
-        let t = &r.timing;
-        let timing = Timing {
-            parse_ms: t.parse_ms,
-            plan_ms: t.plan_ms,
-            exec_ms: t.exec_ms,
-            total_ms: t.total_ms,
-        };
+        let timing = Timing::from(&r.timing);
         let kind = FfiQueryKind::from(r.kind);
         let variables = r.variables().to_vec();
         let boolean = r.boolean;
@@ -362,33 +404,63 @@ impl FfiQuery {
                 let n = triples.len() + quads.len();
                 let mut w = RowWriter::new(table, 4);
                 while st.pos < n && (w.rows() as usize) < max && w.bytes() < MAX_BATCH_BYTES {
-                    let (g, s, p, o) = match triples.get(st.pos) {
-                        Some(t) => (
+                    match triples.get(st.pos) {
+                        Some(t) => push_quad(
+                            &mut w,
                             GraphNameRef::DefaultGraph,
-                            t.subject.as_ref(),
-                            t.predicate.as_ref(),
+                            t.subject.as_ref().into(),
+                            t.predicate.as_ref().into(),
                             t.object.as_ref(),
+                            label,
                         ),
                         None => {
                             let q = &quads[st.pos - triples.len()];
-                            (
+                            push_quad(
+                                &mut w,
                                 q.graph_name.as_ref(),
-                                q.subject.as_ref(),
-                                q.predicate.as_ref(),
+                                q.subject.as_ref().into(),
+                                q.predicate.as_ref().into(),
                                 q.object.as_ref(),
+                                label,
                             )
                         }
-                    };
-                    let gc = match g {
-                        GraphNameRef::DefaultGraph => w.default_graph(GraphKey(None)),
-                        GraphNameRef::NamedNode(n) => w.term_ref_cell(n.into(), label),
-                        GraphNameRef::BlankNode(b) => w.term_ref_cell(b.into(), label),
-                    };
-                    let sc = w.term_ref_cell(s.into(), label);
-                    let pc = w.term_ref_cell(p.into(), label);
-                    let oc = w.term_ref_cell(o, label);
-                    w.push_row(&[gc, sc, pc, oc]);
+                    }
                     st.pos += 1;
+                }
+                Ok(w.finish())
+            }
+            Rows::Graph(rows, table) => {
+                let mut w = RowWriter::new(table, 4);
+                while (w.rows() as usize) < max && w.bytes() < MAX_BATCH_BYTES {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        return Err(FfiError::from(sparkles::Error::Cancelled));
+                    }
+                    if rows.batch.as_ref().is_none_or(|b| rows.row == b.len()) {
+                        rows.batch = None;
+                        rows.row = 0;
+                        // an empty batch is passed over by the next turn of the loop
+                        match rows.cursor.next_batch()? {
+                            Some(batch) => {
+                                rows.batch = Some(batch);
+                                continue;
+                            }
+                            None => break,
+                        }
+                    }
+                    let Some(batch) = &rows.batch else { break };
+                    let q = &batch.quads()[rows.row];
+                    push_quad(
+                        &mut w,
+                        q.graph_name.as_ref(),
+                        q.subject.as_ref().into(),
+                        q.predicate.as_ref().into(),
+                        q.object.as_ref(),
+                        label,
+                    );
+                    rows.row += 1;
+                }
+                if rows.done() {
+                    rows.batch = None;
                 }
                 Ok(w.finish())
             }
@@ -401,6 +473,7 @@ impl FfiQuery {
         match &st.rows {
             Rows::Select(r, _) => st.pos < r.table().len(),
             Rows::Quads(r, _) => st.pos < r.triples().len() + r.quads().len(),
+            Rows::Graph(rows, _) => !rows.done(),
             Rows::Cursor(..) => true,
         }
     }
@@ -494,10 +567,12 @@ impl FfiQuery {
         })
     }
 
-    /// Run the query as `execute` does, or in [`ExecutionMode::Auto`] when `auto` is set
-    /// and the query is outside a write transaction. Automatic execution streams every
-    /// query, and `next_batch` then reads the cursor, so a failure can come from a later
-    /// batch as well as from this call.
+    /// Run the query as `execute` does, or in [`ExecutionMode::Auto`] when `auto` is set,
+    /// the query is outside a write transaction and it has no initial bindings. Automatic
+    /// execution streams every query and `next_batch` then reads the cursor, so a failure
+    /// can come from a later batch as well as from this call. The timing of a streamed query
+    /// covers the work done for its first batch, which is the whole query's when that
+    /// batch ends the rows.
     ///
     /// [`ExecutionMode::Auto`]: sparkles::sparql::ExecutionMode::Auto
     pub fn execute_with(&self, first_rows: u32, auto: bool) -> FfiResult<Execution> {
@@ -511,6 +586,8 @@ impl FfiQuery {
                 ExecutionMode::Eager
             },
             in_transaction: !self.cursor_allowed,
+            // as on the server, a query with initial bindings runs eagerly
+            initial_bindings: !self.opts.initial_bindings.is_empty(),
             ..Consumer::default()
         })
         .map_err(|e| FfiError::new(ErrorKind::Invalid, e.message()))?;
@@ -547,6 +624,9 @@ impl FfiQuery {
                 // the batches share one dictionary, as an eager result's do
                 let mut table = TermTable::new(self.term_cache);
                 let first = cursor.fill(first_rows, Some(&mut table))?;
+                // the timing of the work the first batch did, which is the whole query's
+                // when the batch ends the rows
+                let timing = Timing::from(&cursor.timing());
                 if !first.done {
                     *self.state.lock() = Some(State {
                         rows: Rows::Cursor(Box::new(cursor), table),
@@ -559,7 +639,39 @@ impl FfiQuery {
                     boolean: false,
                     batch: first.batch,
                     done: first.done,
-                    timing: Timing::default(),
+                    timing,
+                })
+            }
+            sparkles::sparql::QueryExecution::Graph(cursor) => {
+                let kind = FfiQueryKind::from(cursor.kind());
+                // the batches share one dictionary, as an eager result's do
+                let mut st = State {
+                    rows: Rows::Graph(
+                        Box::new(GraphRows {
+                            cursor: *cursor,
+                            batch: None,
+                            row: 0,
+                        }),
+                        TermTable::new(self.term_cache),
+                    ),
+                    pos: 0,
+                };
+                let batch = self.batch(&mut st, first_rows)?;
+                let Rows::Graph(rows, _) = &st.rows else {
+                    unreachable!("the state holds the graph cursor")
+                };
+                let timing = Timing::from(&rows.cursor.stats().timing);
+                let done = !Self::remaining(&st);
+                if !done {
+                    *self.state.lock() = Some(st);
+                }
+                Ok(Execution {
+                    kind,
+                    variables: Vec::new(),
+                    boolean: false,
+                    batch,
+                    done,
+                    timing,
                 })
             }
             sparkles::sparql::QueryExecution::Eager(result) => {
@@ -568,10 +680,6 @@ impl FfiQuery {
             sparkles::sparql::QueryExecution::Ask(result) => {
                 self.finish(result.into_result(), first_rows)
             }
-            sparkles::sparql::QueryExecution::Graph(_) => Err(FfiError::new(
-                ErrorKind::Invalid,
-                "automatic execution returned a graph cursor",
-            )),
         }
     }
 

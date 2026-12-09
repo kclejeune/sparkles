@@ -193,7 +193,10 @@ test('history, snapshots, settings, branches, guards and validation handles', as
     assert.equal(s.snapshot.seq, 1n);
     assert.equal((await ds.history.commit()).seq, 1n);
     await ds.update('INSERT DATA {<urn:t> <urn:p> 2}');
-    assert.equal((await ds.select('SELECT * {?s ?p ?o}', { at: 'snapshot:one' })).size, 1);
+    assert.equal(
+      (await (await ds.select('SELECT * {?s ?p ?o}', { at: 'snapshot:one' })).toArray()).length,
+      1,
+    );
     const changes = await ds.history.changes(1n);
     assert.equal(changes.commits.length, 1);
     assert.equal(changes.commits[0].changes[0].quad.subject.value, 'urn:t');

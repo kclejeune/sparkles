@@ -83,6 +83,11 @@ impl FfiSelectCursor {
 }
 
 impl FfiSelectCursor {
+    /// The cursor's timing so far, which is the whole query's once its rows have ended.
+    pub(crate) fn timing(&self) -> sparkles::sparql::Timing {
+        self.state.lock().cursor.stats().timing
+    }
+
     /// The next batch. With `shared`, the batch shares its term dictionary with the
     /// batches before it, as an eager result's batches do, up to the table's limit.
     /// Without, the batch restarts the dictionary.

@@ -24,6 +24,14 @@ operators to `sparkles_geo_candidates_total`, `sparkles_geo_refined_total` and
 1145 and 1221, which concerned the choice between executors or the eager retry, are
 closed.
 
+A Node.js result of an `auto` query, which is the default outside a transaction, has no
+`size`, as a `streaming` result has none. A caller that needs the count before reading
+passes `execution: 'eager'`. The JVM binding's automatic execution streams CONSTRUCT and
+DESCRIBE quads from a graph cursor, where it failed with `automatic execution returned a
+graph cursor`, and runs a query with initial bindings eagerly, as the server does. A
+streamed query's `Execution.timing` carries the cursor's parse, plan and execution times
+for the work of its first batch instead of zeros.
+
 ### Guarded Horn bounds settle individuals that split a union
 
 The Horn bounds that settle an ontology after Tier D falls back declined when no pick of

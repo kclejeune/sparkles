@@ -1864,9 +1864,16 @@ fn open_pattern_cursor_input(
     // A cursor can be opened on a smaller application thread than the eager
     // executor's usual worker. Protect parsing and destruction of its algebra,
     // not just planning/pulling. The parser still applies its own nesting limits.
-    let parser_depth = spargebra::nesting::measure(query)
-        .depth
-        .min(depth::MAX_ALGEBRA_DEPTH);
+    // A thread with PARSE_STACK left, such as a server worker, parses without
+    // measuring the text first, as collected execution does, since the measure
+    // scans the text a second time.
+    let parser_depth = if stacker::remaining_stack().is_some_and(|left| left >= PARSE_STACK) {
+        0
+    } else {
+        spargebra::nesting::measure(query)
+            .depth
+            .min(depth::MAX_ALGEBRA_DEPTH)
+    };
     depth::with_stack(parser_depth, || {
         let (parsed, unlisted) = super::parse_query_for(query, options)?;
         let options: &QueryOptions = &unlisted;

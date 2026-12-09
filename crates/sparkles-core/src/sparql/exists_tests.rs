@@ -709,3 +709,51 @@ fn an_eager_exists_memo_is_charged() {
         "{distinct} bytes with distinct keys against {shared} with one"
     );
 }
+
+#[test]
+fn depth_eight_exists_reports_decorrelation() {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..1000 {
+        ttl.push_str(&format!("ex:s{i} ex:e0 ex:n0_{} .\n", i % 50));
+    }
+    for level in 0..8 {
+        for j in 0..50 {
+            if level < 7 || j % 2 == 0 {
+                ttl.push_str(&format!(
+                    "ex:n{level}_{j} ex:e{} ex:n{}_{j} .\n",
+                    level + 1,
+                    level + 1
+                ));
+            }
+        }
+    }
+    let s = store(&ttl);
+    let keyset_only = Optimizations {
+        half_join_lower: false,
+        ..Optimizations::ALL
+    };
+    // Depth-8 nested FILTER EXISTS matches per-row evaluation and reports decorrelation cleanly.
+    let mut deep = String::from("SELECT ?s WHERE { ?s ex:e0 ?v0");
+    for level in 0..8 {
+        deep.push_str(&format!(
+            " FILTER EXISTS {{ ?v{level} ex:e{} ?v{}",
+            level + 1,
+            level + 1
+        ));
+    }
+    for _ in 0..8 {
+        deep.push_str(" }");
+    }
+    deep.push_str(" }");
+    let on = explain_of(&s, &deep, keyset_only);
+    let off = explain_of(&s, &deep, without());
+    assert_eq!(rows(&on, false), rows(&off, false));
+    assert_eq!(on.len(), 500);
+    assert!(
+        has_desc(on.plan(), "[EXISTS decorrelated on ?v0:"),
+        "depth-8 EXISTS should decorrelate cleanly: {:#?}",
+        on.plan()
+    );
+    assert_eq!(counter(on.plan(), "existsProbed"), Some(1000));
+    assert_eq!(counter(on.plan(), "existsPerRow"), Some(0));
+}
