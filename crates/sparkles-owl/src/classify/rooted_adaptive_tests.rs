@@ -51,6 +51,15 @@ fn rooted_index(body: &str) -> (Index, Ex) {
     (ix, root)
 }
 
+// These measurements exercise the ordinary rooted work limit and its stop
+// latches. Keep every generated individual in the measured DL run.
+fn ordinary_rooted_limits() -> Limits {
+    Limits {
+        individual_abstraction: false,
+        ..Limits::default()
+    }
+}
+
 fn rooted_disjunctive_ontology(individuals: usize, top_classes: usize) -> Vec<Axiom> {
     let mut body = String::from(
         "SubClassOf(:Seed ObjectUnionOf(:U0 :U1))\n\
@@ -298,7 +307,7 @@ fn classification_uses_the_memory_backed_rooted_bound() {
                 threads,
                 max_memory: Some(512 << 20),
                 dl_work,
-                ..Limits::default()
+                ..ordinary_rooted_limits()
             })
             .unwrap();
         assert!(out.complete && out.consistent);
@@ -900,7 +909,7 @@ fn observe_only_diag_tracks_without_latching_stop() {
         rooted: true,
         dl_steps: true,
         dl_work: Some(100_000),
-        ..Limits::default()
+        ..ordinary_rooted_limits()
     };
     let (out, snaps) = with_rooted_adaptive_policy(tight_policy, || {
         with_rooted_adaptive_bound(false, || {
@@ -933,7 +942,7 @@ fn observe_only_diag_tracks_without_latching_stop() {
         threads: 1,
         rooted: true,
         dl_steps: true,
-        ..Limits::default()
+        ..ordinary_rooted_limits()
     };
     let (out2, snaps2) = with_rooted_adaptive_policy(tight_policy, || {
         with_rooted_adaptive_bound(false, || {
@@ -1422,7 +1431,7 @@ fn determinism_t1_vs_t4_parallel_isolation_and_switch_off_parity() {
         threads: 1,
         rooted: true,
         dl_steps: true,
-        ..Limits::default()
+        ..ordinary_rooted_limits()
     };
     let (off_out, off_allow, off_snaps) = with_rooted_adaptive_bound(false, || {
         with_rooted_adaptive_diag(false, || {
@@ -1443,7 +1452,7 @@ fn determinism_t1_vs_t4_parallel_isolation_and_switch_off_parity() {
             threads,
             rooted: true,
             dl_steps: true,
-            ..Limits::default()
+            ..ordinary_rooted_limits()
         };
         with_rooted_adaptive_bound(true, || {
             let mut k = Classifier::of(&input);
@@ -1534,7 +1543,7 @@ fn counting_allocator_rooted_adaptive_init_and_fallback() {
         threads: 1,
         rooted: true,
         dl_steps: true,
-        ..Limits::default()
+        ..ordinary_rooted_limits()
     };
     let ((out, snaps), sample) = with_rooted_adaptive_policy(init_root_policy, || {
         with_rooted_adaptive_bound(true, || {
@@ -1576,7 +1585,7 @@ fn counting_allocator_rooted_adaptive_init_and_fallback() {
         threads: 1,
         rooted: true,
         dl_steps: true,
-        ..Limits::default()
+        ..ordinary_rooted_limits()
     };
     let pre_box_base = with_rooted_adaptive_bound(false, || {
         with_rooted_adaptive_diag(false, || {
@@ -1638,7 +1647,7 @@ fn counting_allocator_rooted_adaptive_init_and_fallback() {
         rooted: true,
         dl_steps: true,
         max_memory: Some(refuse_cap),
-        ..Limits::default()
+        ..ordinary_rooted_limits()
     };
     reset_adaptive_alloc_count();
     reset_adaptive_preadmit();
@@ -1710,7 +1719,7 @@ fn counting_allocator_rooted_adaptive_init_and_fallback() {
             });
             true
         })),
-        ..Limits::default()
+        ..ordinary_rooted_limits()
     };
     reset_adaptive_alloc_count();
     reset_adaptive_preadmit();
@@ -1800,7 +1809,7 @@ fn counting_allocator_rooted_adaptive_init_and_fallback() {
             });
             true
         })),
-        ..Limits::default()
+        ..ordinary_rooted_limits()
     };
     reset_adaptive_alloc_count();
     reset_adaptive_preadmit();
@@ -1963,7 +1972,7 @@ fn counting_allocator_rooted_adaptive_init_and_fallback() {
             );
             true
         })),
-        ..Limits::default()
+        ..ordinary_rooted_limits()
     };
     reset_adaptive_alloc_count();
     let ((res_tight, preadmit_b4, snaps_tight, allocs_tight), sample_tight) =

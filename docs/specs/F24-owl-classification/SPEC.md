@@ -10650,6 +10650,45 @@ conclusions. Konclude agrees on the full signature, equivalences, direct
 edges and unsatisfiable classes. The [development measurements](../../benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
 record the native replay.
 
+#### Retraction of repeated named individual assertions
+
+On disjunctive inputs with repeated atomic class assertions, the classifier
+can classify a subset of the original axioms. A movable individual occurs
+only in its declaration, positive atomic class assertions and positive named
+role assertions with a fixed endpoint. Its profile records the declaration,
+classes, directions, properties and fixed endpoints. Two profiles must agree
+entry for entry after duplicate removal. The least IRI represents the group.
+An edge between two candidates fixes both. Individuals in enumerations, value
+restrictions, equality, differences, negative assertions or complex class
+assertions stay fixed. The classifier declines this route for keys, data and
+anonymous individuals.
+
+Replacing each omitted subject by its representative sends every omitted
+axiom to an axiom in the subset. A model of the subset extends to the original
+ontology by assigning the omitted names those denotations. Every model of the
+original ontology satisfies the subset. This preserves consistency and the
+whole class taxonomy. Swapping either pair of twins also preserves the original
+logical axioms, so every named class has the same membership answer for both
+subjects. The query layer associates each omitted name with its representative's
+completed type row. The equality and counting rules receive only the retained
+axioms. Every original role axiom survives.
+
+The classifier admits profile and answer storage alongside the projected run
+and any retained original state. It budgets one unit per sixteen entry visits,
+including sorting, membership lookups and type-row mapping. The projected DL
+run receives the remaining allowance. A stopped or incomplete projection gives
+no answer. A fallback reads the original rows with their ordinary limits, and
+the statistics record work spent on the discarded attempt. A subsequent call
+rebuilds from the original assertions. Partial and saturation-only calls use
+the ordinary route.
+
+A release regression with 64 typed individuals gives each one the same
+outgoing edge to a value and the same incoming edge from an owner. The original
+run on wally used 78,394 DL work units. Retaining one representative used 73
+DL units and 1,453 units for discovery and mapping. The taxonomy and realization
+bytes matched in all four combinations of cautious or eager expansion and one
+or four threads.
+
 #### Budgeted work on deterministic rooted runs
 
 A full rooted run without counting can extend its default allowance when the

@@ -88,6 +88,7 @@ mod dl_eq;
 mod dl_norm;
 pub use copy::copy_axiom_checked;
 mod dl_reduce;
+use dl_reduce::individuals;
 mod finite_cover;
 mod locality;
 pub(crate) use dl_clause::{hash_table_bytes as hash_table_size, next_hash_table_bytes};
@@ -900,6 +901,8 @@ pub struct Limits {
     #[cfg(test)]
     pub(crate) locality: bool,
     #[cfg(test)]
+    pub(crate) individual_abstraction: bool,
+    #[cfg(test)]
     pub(crate) rooted: bool,
     #[cfg(test)]
     pub(crate) rooted_decline: bool,
@@ -1038,6 +1041,8 @@ impl Default for Limits {
             counting: true,
             #[cfg(test)]
             locality: true,
+            #[cfg(test)]
+            individual_abstraction: true,
             #[cfg(test)]
             rooted: true,
             #[cfg(test)]
@@ -1193,6 +1198,16 @@ pub struct Stats {
     pub locality_work: usize,
     /// Tier D work spent in speculative module runs before fallback.
     pub locality_discarded_dl_work: usize,
+    /// Original named individuals whose certified twin supplies their type row.
+    pub abox_individuals: usize,
+    /// Individuals with eligible complete profiles on an accepted projection.
+    pub abox_candidates: usize,
+    /// Profiles shared by at least two individuals on that projection.
+    pub abox_groups: usize,
+    /// Profile discovery and mapping work, in units of sixteen estimated entry visits.
+    pub abox_work: usize,
+    /// DL work in a projected run that did not supply the answer.
+    pub abox_discarded_dl_work: usize,
     /// prefix conclusions spent across merge restarts of the answering rooted attempt
     #[doc(hidden)]
     pub dl_rooted_spent: usize,
@@ -2611,6 +2626,7 @@ pub struct Saturation {
     /// genuine accepted peak rather than `max_memory`
     accepted_peak: usize,
     locality_rows: Option<certified::Rows>,
+    type_copies: individuals::Copies,
     module_work: Option<std::sync::Arc<AtomicUsize>>,
 }
 
@@ -5069,6 +5085,8 @@ fn interchangeable<'a>(
 struct RouteShapes {
     covers: bool,
     island: bool,
+    named_assertions: usize,
+    individual_choice: bool,
 }
 
 fn interchangeable_scan<'a>(
@@ -5095,6 +5113,11 @@ fn interchangeable_scan<'a>(
             poll(limits)?;
         }
         shapes.island |= locality::trigger(k);
+        shapes.named_assertions += usize::from(matches!(
+            k,
+            AxiomKind::ClassAssertion(ClassExpression::Class(_), Individual::Named(_))
+        ));
+        shapes.individual_choice |= individuals::trigger(k);
         shapes.covers |= matches!(
             k,
             AxiomKind::SubClassOf(_, ClassExpression::ObjectExactCardinality(2, _, Some(_)))
@@ -5921,6 +5944,7 @@ impl Saturation {
             cold_norm_disabled: false,
             accepted_peak: 0,
             locality_rows: None,
+            type_copies: individuals::Copies::default(),
             module_work: None,
         }
     }
@@ -6469,6 +6493,16 @@ impl Saturation {
         self.query_budget = query::QueryBudget::disabled();
         let caller_max_memory = limits.max_memory;
         let caller_had_charge = limits.charge.is_some();
+        // A projected index belongs to one immutable input. Even an empty
+        // caller delta is relative to the original rows, never to that index.
+        let original_changes = changes;
+        let had_copies = !self.type_copies.names.is_empty();
+        if had_copies {
+            self.reset_empty();
+            self.kept = None;
+            self.dirty = true;
+        }
+        let changes = original_changes.filter(|_| !had_copies);
         // the class assertions that another one stands for add nothing (roadmap item
         // 1281), and the run reads the other axioms, whose list it holds beside the
         // caller's
@@ -6552,6 +6586,10 @@ impl Saturation {
             }
         };
         if let Ok((_, _, stats)) = &mut r {
+            if had_copies && let Some(edit) = original_changes {
+                stats.added = edit.added.len();
+                stats.removed = edit.removed.len();
+            }
             stats.peak_memory = stats.peak_memory.max(
                 held_bytes
                     .saturating_add(reused_credit)
@@ -10154,6 +10192,38 @@ impl Saturation {
                 }
             }
         }
+        let mut abox_effort = individuals::Effort::default();
+        if shapes.named_assertions >= 8
+            && shapes.individual_choice
+            && self.source_len.is_none()
+            && with_taxonomy
+            && !limits.el_only
+            && !limits.partial
+            && limits.counting()
+            && limits.rooted()
+            && individuals::enabled(limits)
+        {
+            let session = certified::Session {
+                limits,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+            };
+            let result = individuals::classify(self, axioms, changes, &session, &mut abox_effort);
+            call_peak = session.peak.get();
+            match result {
+                Ok(Some((consistent, tax, mut stats))) => {
+                    stats.locality_work = locality_work;
+                    stats.locality_discarded_dl_work = module_dl_work;
+                    return Ok((consistent, Some(tax), stats));
+                }
+                Ok(None) | Err(Error::Memory { .. }) => (),
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
         let pre_attempt_peak = call_peak;
         let mut r = self.run_attempt(
             axioms,
@@ -10553,6 +10623,8 @@ impl Saturation {
         }
         if let Ok((_, _, stats)) = &mut r {
             stats.peak_memory = stats.peak_memory.max(call_peak);
+            stats.abox_work = abox_effort.planning;
+            stats.abox_discarded_dl_work = abox_effort.discarded;
             stats.locality_work = locality_work;
             stats.locality_discarded_dl_work = module_dl_work;
         }
@@ -10955,6 +11027,7 @@ impl Saturation {
     /// Drops all run state without allocating a replacement interner; the next
     /// [`Saturation::build`] pre-admits and initializes `Node::Top` / `Node::Bottom`.
     fn reset_empty(&mut self) {
+        self.type_copies = individuals::Copies::default();
         self.index = None;
         self.interner = Interner::default();
         self.worlds = PhysHashMap::default();

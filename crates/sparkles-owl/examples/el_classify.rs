@@ -535,6 +535,11 @@ fn measures(
         "dlTests": s.dl_tests,
         "dlStored": s.dl_stored,
         "dlWork": s.dl_work,
+        "aboxIndividuals": s.abox_individuals,
+        "aboxCandidates": s.abox_candidates,
+        "aboxGroups": s.abox_groups,
+        "aboxWork": s.abox_work,
+        "aboxDiscardedDlWork": s.abox_discarded_dl_work,
         "localityRows": s.locality_rows,
         "localityWork": s.locality_work,
         "localityDiscardedDlWork": s.locality_discarded_dl_work,
@@ -642,6 +647,11 @@ mod tests {
         let mut have: Vec<&str> = r.as_object().unwrap().keys().map(|k| k.as_str()).collect();
         have.sort_unstable();
         let mut want = vec![
+            "aboxIndividuals",
+            "aboxCandidates",
+            "aboxGroups",
+            "aboxWork",
+            "aboxDiscardedDlWork",
             "addMs",
             "axioms",
             "classes",

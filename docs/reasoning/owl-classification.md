@@ -44,6 +44,12 @@ A bottom-locality module checks any remaining disputed subsumptions. The
 certificate shares the run’s memory allowance, deadline and cancellation
 callback. An inconclusive certificate returns control to ordinary classification.
 
+For repeated named individuals, the DL classifier can share one type row among
+subjects with identical class assertions and identical role assertions to fixed
+individuals. Realization and class descriptions still list each original name.
+Enumerations, equality, differences and negative assertions fix the names they
+mention. Edits cause the classifier to check the original assertions again.
+
 A complete rooted run without counting normally has an allowance of at least
 524,288 conclusions, or 32 per visible named class when larger. With a memory
 limit and the deterministic driver, it can use one conclusion per 256 configured
