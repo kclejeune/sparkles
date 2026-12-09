@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Konclude 0.7.0-1138 reference answers (taxonomy reduced, realization) for the given inputs.
+# usage: kon-truth.sh MEMMAX [FILE...]; one worker, one process per task, under the heavy lock
+set -uo pipefail
+S=/home/kclejeune/lanes/ore-dl-shapes-konclude
+K=/nix/store/wdpc7cr8as4kscxmaxlf7wh9rhayd0r6-konclude-0.7.0-1138/bin/Konclude
+E=$S/repo/scripts/elk-compare
+MEM=$1; shift
+cd "$S"
+exec 8> /home/kclejeune/lanes/.heavy.lock
+flock 8
+echo "$(date -u +%FT%TZ) start mem=$MEM load=$(cut -d' ' -f1-3 /proc/loadavg)" >> log.txt
+scope() { systemd-run --user --scope --quiet -p MemoryMax="$MEM" -p MemorySwapMax=0 -p OOMPolicy=continue timeout "${TMO:-900}" "$@"; }
+files=("$@"); [ ${#files[@]} -gt 0 ] || mapfile -t files < <(ls -S -r in)
+for F in "${files[@]}"; do
+  rm -f kon/$F.* raw/$F.*
+  scope python3 $E/konclude.py run --konclude $K --task classification --threads 1 \
+    --taxonomy kon/$F.tax.ofn in/$F > kon/$F.class.json 2> kon/$F.class.err
+  c=$?
+  if [ $c = 0 ]; then
+    python3 $E/konclude.py convert --reduce --input in/$F kon/$F.tax.ofn.konclude.owx kon/$F.taxr.ofn > kon/$F.conv.json 2> kon/$F.conv.err
+  fi
+  scope $K realization -w 1 -v -i in/$F -o raw/$F.owx > raw/$F.log 2>&1
+  r=$?
+  v=NA
+  if [ $r = 0 ]; then
+    python3 $E/konclude.py convert --task realization raw/$F.owx kon/$F.real.ofn > kon/$F.real.json 2> kon/$F.real.err
+    v=$?
+  fi
+  echo "$(date -u +%FT%TZ) $F class=$c real=$r conv=$v" >> log.txt
+  rm -f kon/$F.tax.ofn.konclude.owx raw/$F.owx
+done
+echo "$(date -u +%FT%TZ) KONCLUDE-DONE" >> log.txt

@@ -12296,6 +12296,24 @@ and holds the lower bound's state beside the upper bound's, and one whose bounds
 decline pays for their runs before its own, which is the cost of the complete answers.
 An edit of a kept ontology with such a construct classifies again from nothing.
 
+On `forge` at four threads with a 180-second limit, `ore_ont_1270` completes with one
+run in 1.8 to 2.2 s against 1.4 s for the partial answer, since its 33 undefined
+datatypes are property ranges, and `ore_ont_9600` and `ore_ont_12955` complete with two
+runs in about 0.01 s and 0.36 s. `ore_ont_9600` restricts strings by five patterns in existential
+restrictions on the right of inclusions. `ore_ont_12955` asserts six literals of an
+unexpanded `xsd:dateTime`, and the bounded run of Tier D on each of its bounds falls
+back and is settled by the Horn bounds. `ore_ont_2669` asserts one literal of
+`rdfs:Literal`, and its lower bound is inconsistent, so the ontology is inconsistent
+whatever its eight SWRL rules add. The classifier reads no SWRL rule, and the
+`el_classify` example, which counts the rules a document holds as left out, reports an
+inconsistent answer as complete beside them. Konclude 0.7.0-1138 on `atlas` gives the
+same taxonomy, consistency and named types of every individual on `ore_ont_1270`,
+`ore_ont_9600` and `ore_ont_12955`, and finds `ore_ont_2669` inconsistent once its
+rules, which it does not parse, are taken out. The
+[run record](../../benchmarks/el-classification/runs/2026-12-09-shape-bounds-forge/record.json)
+holds each comparison, and [roadmap item 1750](../../ROADMAP.md) owns the cases that
+decline.
+
 ### Roadmap follow-ups
 
 #### Incremental native DL classification

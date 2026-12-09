@@ -135,6 +135,62 @@ asserted class and an asserted property value through one definition. The conver
 `konclude.py` rejects an input with anonymous individuals, so the realization of 31
 inputs was converted from Konclude's output alone, without the input's declarations.
 
+## Constructs outside the datatype checker and named data values on the ORE 2015 DL set
+
+The [bounds for constructs outside the datatype checker](../../specs/F24-owl-classification/SPEC.md#bounds-for-constructs-outside-the-datatype-checker)
+settle an ontology with a datatype that has no definition, a literal of a datatype
+outside the OWL 2 datatype map or a `pattern` facet, and the datatype checker decides a
+problem whose minimums name their values
+[without its search](../../specs/F24-owl-classification/SPEC.md#the-datatype-checker).
+On `forge` the release `el_classify` example classified the 384 held-out and final
+inputs at four threads with default settings and a 180-second limit, one input at a
+time, against the build of `464ea5551` in the same lane.
+
+| Build | Complete | Partial | Timeout | Sweep time |
+|---|---:|---:|---:|---:|
+| `464ea5551` | 322 | 61 | 1 | 810 s |
+| With the bounds and the named values | 328 | 56 | 0 | 642 s |
+
+No input that was complete lost its answer, and the 322 keep their taxonomy and
+realization bytes. The six inputs gained give the same bytes at one and four threads
+under both expansion strategies, with the sweep's binary and with the binary of the
+committed tree. The two sweeps ran in different sessions on a shared host, and 180 s of
+the difference is the limit that `ore_ont_16632` no longer reaches, so the sweep times
+are no timing comparison. Four inputs run the bounds, and the bounds settle each of
+them, so no input of the set pays for bounds that decline.
+
+| Input | Before | After | How it is settled |
+|---|---:|---:|---|
+| `ore_ont_16632` | Timeout at 180 s | 0.17 s | Named values. Inconsistent, since one individual holds an `xsd:integer` under a range of `xsd:string`. |
+| `ore_ont_3816` | 0.75 s, 24,998 axioms used in part | 0.62 s | Named values, then the first Horn lower bound. Inconsistent. |
+| `ore_ont_1270` | 1.4 s, 33 axioms used in part | 2.2 s | One bound: 33 undefined datatypes as property ranges. |
+| `ore_ont_12955` | 0.03 s, 8 axioms out | 0.36 s | Two bounds for six literals of an unexpanded `xsd:dateTime`, each settled by the Horn bounds. |
+| `ore_ont_9600` | 0.01 s, 5 axioms out | 0.02 s | Two bounds for five patterns. |
+| `ore_ont_2669` | 0.02 s, 18 axioms out | 0.25 s | A lower bound for one literal of `rdfs:Literal`, which the Horn bounds show inconsistent. |
+
+`ore_ont_2669` and `ore_ont_2526` hold SWRL rules, which the classifier does not read
+and the example counts as left out. `ore_ont_2669` is inconsistent without its rules,
+so the example reports its answer as complete, and `ore_ont_2526` stays partial for its
+three rules alone.
+
+Konclude 0.7.0-1138 classified and realized the inputs on `atlas` with one worker. It
+does not parse a document with a `DLSafeRule`, so `ore_ont_2669` and `ore_ont_2526`
+were given to it without their rules. The checks are those of the Horn bounds above.
+
+| Check | Inputs | Agree |
+|---|---:|---:|
+| Taxonomy | 7 | 7 |
+| Consistency | 7 | 7 |
+| Named types of individuals | 7 | 7 |
+
+Both reasoners find `ore_ont_16632`, `ore_ont_3816` and `ore_ont_2669` inconsistent.
+`ore_ont_1270` has 134,316 named types over 40,125 individuals and `ore_ont_12955` 903
+over 408, the same for both, and `ore_ont_2526` without its rules has the same 55. Of
+the nine inputs the change set out to settle, `ore_ont_2526` waits for SWRL rules
+(roadmap item 971), `ore_ont_15526` for a rooted data attempt without individuals (item
+1751) and `ore_ont_5107` for a minimum of 300 successors in the Horn bounds (item
+1752). Konclude classifies the last two in 0.19 s and 0.03 s.
+
 ## Incremental native DL classification
 
 The item 753 development comparison runs the release `incremental_classify`
@@ -4558,6 +4614,7 @@ The table below preserves the execution host, Boat worker identifier, build tool
 |---|---|---|---|---|
 | [ORE 2015 DL held-out & final set](#ore-2015-dl-held-out-and-final-set-item-603-phase-8) | Boat `bx_azx7qhs7` | Commit `d8c62b2128351aae5e5363701121db32e8208ed8`; EL Batch 87 baseline `bf77c294077ca308778f16b97657e3d8ec8194a7` | `ore2015_sample.zip` SHA-256 `775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`; release `el_classify` SHA-256 `69ff52941e13041363a17ef68a26e12475ad450323ebd085700f47e56d750cdc` | Working sweep ([F24 outcome](../../specs/F24-owl-classification/SPEC.md#outcome)) |
 | [Horn bounds on ORE 2015 DL](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set) | Sparkles on `forge` and Konclude on `atlas` (Intel Core i5-13500, `/home/kclejeune/lanes/.heavy.lock`) | Release `el_classify`, `crates` tree `92d82d78e30d65a47a6f291ee909ca1934b3b090`, Rust 1.99.1, Boxington 2.0.1; Konclude 0.7.0-1138 | 384 files of `ore2015_sample.zip`; sweep binary SHA-256 `2cee007ab94267695d64b99c8f98d2483dc0a60f5911d9e93024d823772ac624`; input digests in the record | [record.json](runs/2026-12-09-horn-bounds-konclude-atlas/record.json), [compare.jsonl](runs/2026-12-09-horn-bounds-konclude-atlas/compare.jsonl) |
+| [Constructs outside the datatype checker on ORE 2015 DL](#constructs-outside-the-datatype-checker-and-named-data-values-on-the-ore-2015-dl-set) | Sparkles on `forge` and Konclude on `atlas` (Intel Core i5-13500, `/home/kclejeune/lanes/.heavy.lock`) | Release `el_classify`, `crates` tree in the record, Rust 1.99.1, Boxington 2.0.1; Konclude 0.7.0-1138 | 384 files of `ore2015_sample.zip`; binary and input digests in the record | [record.json](runs/2026-12-09-shape-bounds-forge/record.json), [compare.jsonl](runs/2026-12-09-shape-bounds-forge/compare.jsonl) |
 | [Incremental native DL (Boat)](#incremental-native-dl-classification) | Boat `bx_z8s55a5v` (AMD Ryzen 9 9950X, 8 vCPU, Linux 6.8.0-117-generic) | Release `incremental_classify`, `crates` tree `325f4dfd273678cf44ab045513cb090cd0430ef1`, Rust 1.99.1, Boxington 1.29.1 | `horn_indiv_keys_univ_data.ofn` SHA-256 `0deb95d3a081060f85933e0eb64b691a4de485bb5165025d135c85ad54c52836`; `counting_alchiq.ofn` SHA-256 `16998d75cc05183c298a45576dcda1d0826707e8ba5480edc1c9c3d4b624ec48`; `tierd_data_disj.ofn` SHA-256 `e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4` | Boat development run (item 753) |
 | [Incremental native DL (Atlas)](#atlas-confirmation) | `atlas` (Intel Core i5-13500, 1 or 4 P-cores, both host locks) | Release `incremental_classify` (pinned in run record) | Same three generated workloads (`--edits 10 --seed 7 --check`) | [record.json](runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json) |
 | [Incremental EL against ELK](#incremental-classification-against-elk-item-793) | Parity: `stanley` (`0:80`) and `atlas` (`80:300`); timing: `atlas` (Intel Core i5-13500, `/home/kclejeune/lanes/.heavy.lock` and `/home/kclejeune/lanes/.bench.lock`, 12 GiB scope) | Commit `1c2b1bd0`, tree `39be3230`; ELK 0.6.0 (OWL API 5.1.20, Temurin 17.0.20+8, 4 GiB heap) | 300-case edit roster (298 ORE 2015 EL, GO `2026-07-26`, ChEBI lite 256); root and per-case SHA-256 manifests | [record.json](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json) |

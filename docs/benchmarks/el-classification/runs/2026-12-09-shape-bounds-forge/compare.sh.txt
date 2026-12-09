@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Sparkles's answers of the sweep on forge against Konclude's of kon-truth.sh on atlas:
+# the strict taxonomy comparison on Konclude's reduced hierarchy and the strict comparison
+# of the named types of every individual. A document with a DLSafeRule, which Konclude does
+# not parse, is compared with Konclude's answer for the document without its rules.
+# usage: compare.sh FILE[=REFERENCE]...
+set -uo pipefail
+S=/home/kclejeune/lanes/ore-dl-shapes-konclude
+E=$S/repo/scripts/elk-compare
+cd "$S"
+for A in "$@"; do
+  F=${A%%=*}; N=${A##*=}
+  python3 $S/repo/scripts/el-oracle.py --strict kon/$N.taxr.ofn ours/$F.tax > cmp/$N.tax.json 2> cmp/$N.tax.err
+  t=$?
+  python3 $E/dl-oracle.py realization --strict --ref-report kon/$N.real.json --other-report ours/$F.json \
+    kon/$N.real.ofn ours/$F.real > cmp/$N.real.json 2> cmp/$N.real.err
+  echo "$N tax=$t real=$?"
+done
