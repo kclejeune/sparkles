@@ -179,13 +179,182 @@ fn an_inconsistent_fallback_takes_one_lower_bound() {
     assert!(sat.excluded().is_empty());
 }
 
+/// A class that only counting empties, beside unions that make the run that counts pass
+/// a bound of one conclusion. The run then starts again without counting and leaves the
+/// axioms that need counting out.
+fn counted(extra: &str) -> Vec<Axiom> {
+    use std::fmt::Write;
+    let mut body = format!(
+        "SubClassOf(:A ObjectMaxCardinality(2 :r :B)) SubClassOf(:A ObjectMinCardinality(3 :r :B))
+         SubClassOf(:Y :U) SubClassOf(:Z :U) {extra}"
+    );
+    for i in 0..24 {
+        write!(body, " SubClassOf(:X{i} ObjectUnionOf(:Y :Z))").unwrap();
+    }
+    ontology(&body)
+}
+
+/// Everything is a Q or an R and neither has an element, which only case analysis finds:
+/// the lower bound that reads the union as owl:Thing has a model.
+const NO_CASE: &str = "SubClassOf(owl:Thing ObjectUnionOf(:Q :R))
+    SubClassOf(:Q owl:Nothing) SubClassOf(:R owl:Nothing)";
+
+/// A bound of one conclusion on the run that counts, whose fallback is the run of Tier D
+/// without counting.
+fn uncounted() -> Limits {
+    Limits {
+        dl_work: Some(1),
+        bounds: true,
+        ..Limits::default()
+    }
+}
+
+/// Classifies an ontology that needs counting on `sat` and checks that the run counts:
+/// it leaves no axiom out and gives the answer of a saturation of its own.
+fn counts_again(sat: &mut Saturation) {
+    let axioms = ontology(
+        "SubClassOf(:A ObjectMaxCardinality(2 :r :B)) SubClassOf(:A ObjectMinCardinality(3 :r :B))
+         SubClassOf(:C :A) SubClassOf(:C :D)",
+    );
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        bounds: false,
+        ..Limits::default()
+    };
+    let (reference, _) = classify(&rows, &limits);
+    assert!(reference.complete && reference.consistent);
+    assert!(reference.taxonomy.unsatisfiable().any(|c| *c == class("A")));
+    let again = sat.classify(&rows, None, &limits).unwrap();
+    assert!(again.complete && again.consistent && again.incomplete.is_empty());
+    assert!(sat.excluded().is_empty(), "{:?}", sat.excluded());
+    assert!(sat.dl_counted);
+    assert_eq!(lines(&again.taxonomy), lines(&reference.taxonomy));
+}
+
+#[test]
+fn an_inconsistent_fallback_beside_a_consistent_lower_bound_takes_a_run_of_tier_d() {
+    let axioms = counted(NO_CASE);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (reference, _) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            ..Limits::default()
+        },
+    );
+    assert!(!reference.consistent && reference.complete);
+    let (fallback, left) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            ..uncounted()
+        },
+    );
+    assert!(!fallback.consistent && !fallback.complete && fallback.stats.dl_counting_over);
+    assert!(!left.excluded().is_empty());
+    for threads in [1, 4] {
+        let (out, mut sat) = classify(
+            &rows,
+            &Limits {
+                threads,
+                ..uncounted()
+            },
+        );
+        assert!(!out.consistent && out.complete && out.stats.bounds_certified);
+        assert_eq!(out.consistency, Consistency::Inconsistent);
+        // the lower bound, which has a model, and the run of Tier D on the axioms that
+        // the fallback took
+        assert_eq!(out.stats.bounds_runs, 2);
+        assert!(sat.excluded().is_empty());
+        assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy));
+        // the run of Tier D went without counting, and the saturation that it leaves to
+        // the caller counts in its next run
+        assert!(!sat.no_counting);
+        counts_again(&mut sat);
+    }
+}
+
+/// A call of the bounds on the answer of a fallback, as the classifier makes it, with
+/// the verdict that the caller names for the fallback. The second value is the runs that
+/// the call started.
+fn bounds_after(
+    sat: &mut Saturation,
+    rows: &[&K],
+    limits: &Limits,
+    fallback_consistent: bool,
+) -> (Option<(bool, Taxonomy, Stats)>, usize) {
+    let admitted = std::sync::Arc::new(AtomicUsize::new(0));
+    let session = Session {
+        limits,
+        admitted: &admitted,
+        held: 0,
+        peak: Cell::new(0),
+    };
+    let mut effort = Effort::default();
+    let answer = super::classify(sat, rows, &session, 0, fallback_consistent, &mut effort).unwrap();
+    (answer, effort.runs)
+}
+
+#[test]
+fn a_run_of_tier_d_that_does_not_refute_a_fallback_declines() {
+    // a run of Tier D that passes its bound gives no certificate
+    let axioms = counted(NO_CASE);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (fallback, mut sat) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            ..uncounted()
+        },
+    );
+    assert!(!fallback.consistent && !sat.excluded().is_empty());
+    let left = sat.excluded().len();
+    let (answer, runs) = bounds_after(
+        &mut sat,
+        &rows,
+        &Limits {
+            dl_attempt_work: Some(1),
+            ..uncounted()
+        },
+        false,
+    );
+    assert!(answer.is_none());
+    assert_eq!(runs, 2);
+    // the fallback's answer stays, and the saturation counts in its next run
+    assert_eq!(sat.excluded().len(), left);
+    assert!(!sat.no_counting);
+    counts_again(&mut sat);
+
+    // a run of Tier D that finds a model of the axioms that the fallback took gives none
+    // either, whatever verdict the caller names for the fallback
+    let axioms = counted("");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (fallback, mut sat) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            ..uncounted()
+        },
+    );
+    assert!(fallback.consistent && fallback.stats.dl_counting_over);
+    assert!(!sat.excluded().is_empty());
+    let left = sat.excluded().len();
+    let (answer, runs) = bounds_after(&mut sat, &rows, &uncounted(), false);
+    assert!(answer.is_none());
+    assert_eq!(runs, 2);
+    assert_eq!(sat.excluded().len(), left);
+    assert!(!sat.no_counting);
+    counts_again(&mut sat);
+}
+
 /// Assertions that make the rooted run of the whole ontology pass a small bound, beside a
-/// corner of the terminology that only case analysis decides.
+/// corner of the terminology that only case analysis decides: a P is a Q or an R, and
+/// either way an S, which no disjunct states by itself.
 fn corner(extra: &str) -> Vec<Axiom> {
     use std::fmt::Write;
     let mut body = format!(
-        "SubClassOf(:P ObjectUnionOf(:Q :R)) SubClassOf(:P ObjectComplementOf(:Q))
-         SubClassOf(:R :S) SubClassOf(:Sub :P)
+        "SubClassOf(:P ObjectUnionOf(:Q :R)) SubClassOf(ObjectIntersectionOf(:P :Q) :S)
+         SubClassOf(ObjectIntersectionOf(:P :R) :S) SubClassOf(:Sub :P)
          SubClassOf(:Item ObjectSomeValuesFrom(:next :Item)) {extra}"
     );
     for i in 0..24 {
@@ -235,7 +404,7 @@ fn open_classes_take_their_rows_from_the_module() {
             },
         );
         assert!(out.complete && out.stats.bounds_certified);
-        // P and Sub, which the first pick of the union leaves unsatisfiable
+        // P and Sub, which every upper bound gives S and the lower bound does not
         assert_eq!(out.stats.bounds_settled, 2);
         assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy));
         assert_eq!(sat.realization(), whole.realization());
@@ -340,16 +509,235 @@ fn a_module_with_a_nominal_declines() {
     assert!(out.stats.bounds_runs > 0 && out.stats.bounds_settled == 0);
 }
 
+/// The answer under a bound that makes Tier D fall back is complete and equals the
+/// answer of the run without a bound, at one and four threads under both expansions.
+fn settled_as_whole_dl(body: &str) -> Classification {
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (reference, whole) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(reference.complete, "{body}");
+    let mut last = None;
+    for threads in [1, 4] {
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            let (out, sat) = classify(
+                &rows,
+                &Limits {
+                    threads,
+                    expansion,
+                    strict: true,
+                    ..tight()
+                },
+            );
+            assert!(out.complete && out.incomplete.is_empty(), "{body}");
+            assert!(out.stats.bounds_certified, "{body}");
+            assert_eq!(out.consistency, reference.consistency, "{body}");
+            assert!(sat.excluded().is_empty());
+            assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy), "{body}");
+            assert_eq!(sat.realization(), whole.realization(), "{body}");
+            for node in out.taxonomy.nodes() {
+                assert!(node.classes.iter().all(|c| !guarded::ours(c.as_str())));
+            }
+            last = Some(out);
+        }
+    }
+    last.unwrap()
+}
+
 #[test]
-fn types_that_the_bounds_leave_apart_decline() {
-    // i is a Q or an R, and only case analysis gives it S
-    let axioms = ontology(
+fn a_disjunct_that_a_disjointness_rules_out_leaves_the_other() {
+    // i is a Q or an R and no Q, so it is an R and an S, which a lemma of the lower
+    // bound states: P ⊓ P ⊑ R
+    let out = settled_as_whole_dl(
         "SubClassOf(:P ObjectUnionOf(:Q :R)) SubClassOf(:P ObjectComplementOf(:Q))
          SubClassOf(:R :S) ClassAssertion(:P :i)",
     );
+    assert!(out.taxonomy.is_subclass(&class("P"), &class("S")));
+}
+
+#[test]
+fn the_disjuncts_that_are_left_give_their_common_class() {
+    // e has something, so it is a Figure, a Kind, a Sort or a Lump. It is an Event,
+    // which is disjoint from Figure and Lump, so it is a Kind or a Sort and a Type.
+    let out = settled_as_whole_dl(
+        "ObjectPropertyDomain(:has ObjectUnionOf(:Figure :Kind :Sort :Lump))
+         SubClassOf(:Kind :Type) SubClassOf(:Sort :Type)
+         DisjointClasses(:Event :Figure) DisjointClasses(:Event :Lump)
+         ClassAssertion(:Event :e) ObjectPropertyAssertion(:has :e :o)
+         SubClassOf(:Flood :Event) SubClassOf(:Flood ObjectSomeValuesFrom(:has :Water))",
+    );
+    assert!(out.taxonomy.is_subclass(&class("Flood"), &class("Type")));
+    assert!(!out.taxonomy.is_subclass(&class("Flood"), &class("Kind")));
+}
+
+#[test]
+fn picks_that_follow_one_another_settle_a_cascade() {
+    // w is a Rank or a Value, and either has a function, whose holders are Additive,
+    // Rank or Value. A pick of Value for the first union and of Rank for the second
+    // makes w a Rank in every bound that picks by position.
+    let out = settled_as_whole_dl(
+        "ObjectPropertyDomain(:for ObjectUnionOf(:Rank :Value))
+         ObjectPropertyDomain(:fun ObjectUnionOf(:Additive :Rank :Value))
+         SubClassOf(:Rank ObjectSomeValuesFrom(:fun owl:Thing))
+         SubClassOf(:Value ObjectSomeValuesFrom(:fun owl:Thing))
+         ClassAssertion(:Weight :w) ObjectPropertyAssertion(:for :w :q)
+         ClassAssertion(:Rank :r) ClassAssertion(:Value :v)",
+    );
+    assert!(out.stats.bounds_guarded > 0);
+}
+
+#[test]
+fn a_universal_restriction_in_a_definition_has_another_pick() {
+    // x is a Whole when its part y has only Sound pieces, which nothing states. The
+    // upper bounds that read the restriction as owl:Thing make x a Whole, and the bound
+    // that gives y a piece outside Sound does not.
+    let out = settled_as_whole_dl(
+        "EquivalentClasses(:Whole ObjectSomeValuesFrom(:part
+             ObjectIntersectionOf(:Part ObjectAllValuesFrom(:piece :Sound))))
+         SubClassOf(:Whole :Good)
+         ClassAssertion(:Part :y) ObjectPropertyAssertion(:part :x :y)
+         ClassAssertion(:Thing :x)",
+    );
+    assert!(out.stats.bounds_guarded > 0);
+}
+
+#[test]
+fn a_successor_takes_the_exemptions_of_its_range() {
+    // each wine is made from a grape, a grape is a sweet fruit, and a fruit is sweet
+    // or not. The successor that the restriction makes is a grape by the range, so it
+    // takes no pick of the union, and no pick of NonSweet is consistent for it.
+    settled_as_whole_dl(
+        "EquivalentClasses(:Fruit ObjectUnionOf(:Sweet :NonSweet)) DisjointClasses(:Sweet :NonSweet)
+         SubClassOf(:Grape :Sweet) ObjectPropertyRange(:madeFrom :Grape)
+         ObjectPropertyRange(:madeFromFruit :Fruit) SubObjectPropertyOf(:madeFrom :madeFromFruit)
+         SubClassOf(:Wine ObjectMinCardinality(1 :madeFrom))
+         SubClassOf(:Lemon :NonSweet) ClassAssertion(:Lemon :l) ClassAssertion(:Grape :g)
+         ClassAssertion(:Wine :w)",
+    );
+}
+
+#[test]
+fn an_individual_without_a_name_takes_the_exemptions_of_its_classes() {
+    // the individual without a name is a Male, so it takes no pick of the union
+    settled_as_whole_dl(&format!("{SEXES} ClassAssertion(:Male _:someone)"));
+}
+
+#[test]
+fn the_top_object_property_passes_where_a_union_keeps_it() {
+    let keeps = |axiom: &str| {
+        let axioms = ontology(axiom);
+        union_keeps(&axioms[0].kind)
+    };
+    let top = "owl:topObjectProperty";
+    assert!(keeps(&format!(
+        "SubClassOf(:A ObjectSomeValuesFrom({top} :B))"
+    )));
+    assert!(keeps(&format!(
+        "SubClassOf(:A ObjectMinCardinality(2 {top} :B))"
+    )));
+    assert!(keeps(&format!(
+        "SubClassOf(ObjectAllValuesFrom({top} :B) :A)"
+    )));
+    assert!(keeps(&format!(
+        "SubClassOf(ObjectMaxCardinality(1 {top} :B) :A)"
+    )));
+    assert!(keeps(&format!("SubObjectPropertyOf(:r {top})")));
+    // a declaration of the property states nothing of an interpretation
+    assert!(keeps(&format!("Declaration(ObjectProperty({top}))")));
+    assert!(keeps(&format!(
+        "ClassAssertion(ObjectSomeValuesFrom({top} :B) :a)"
+    )));
+    assert!(keeps(&format!(
+        "DisjointClasses(:A ObjectAllValuesFrom({top} :B))"
+    )));
+    assert!(!keeps(&format!(
+        "SubClassOf(ObjectSomeValuesFrom({top} :B) :A)"
+    )));
+    assert!(!keeps(&format!(
+        "SubClassOf(:A ObjectAllValuesFrom({top} :B))"
+    )));
+    assert!(!keeps(&format!(
+        "SubClassOf(:A ObjectMaxCardinality(1 {top} :B))"
+    )));
+    assert!(!keeps(&format!(
+        "SubClassOf(:A ObjectComplementOf(ObjectSomeValuesFrom({top} :B)))"
+    )));
+    assert!(!keeps(&format!(
+        "EquivalentClasses(:A ObjectSomeValuesFrom({top} :B))"
+    )));
+    assert!(!keeps(&format!("SubObjectPropertyOf({top} :r)")));
+    assert!(!keeps(&format!("ObjectPropertyDomain({top} :A)")));
+    assert!(!keeps(&format!(
+        "SubClassOf(:A ObjectExactCardinality(1 {top} :B))"
+    )));
+}
+
+#[test]
+fn a_module_beside_the_top_object_property_is_read_where_a_union_keeps_it() {
+    let rooted = Limits {
+        dl_work: Some(16),
+        bounds: true,
+        ..Limits::default()
+    };
+    // an inclusion of a property in the top object property holds in every
+    // interpretation, so a disjoint union of two models of the ontology is one
+    let axioms = corner("SubObjectPropertyOf(:next owl:topObjectProperty)");
     let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
-    let (out, _) = classify(&rows, &tight());
-    assert!(!out.complete && !out.stats.bounds_certified);
+    let (reference, whole) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(reference.complete);
+    let (out, sat) = classify(&rows, &rooted);
+    assert!(out.complete && out.stats.bounds_certified && out.stats.bounds_settled > 0);
+    assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy));
+    assert_eq!(sat.realization(), whole.realization());
+    // on the left an existential restriction over the top object property reaches from
+    // one part of the union into the other, and the module then settles no class
+    let axioms = corner("SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :Item) :T)");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (out, _) = classify(&rows, &rooted);
+    assert!(out.stats.bounds_settled == 0);
+}
+
+#[test]
+fn types_that_the_bounds_leave_apart_decline() {
+    // i is a Q or an R, and only case analysis gives it S: every upper bound has i in
+    // S, no lower bound does, and the module of P settles no type of an individual
+    let axioms = ontology(
+        "SubClassOf(:P ObjectUnionOf(:Q :R)) SubClassOf(ObjectIntersectionOf(:P :Q) :S)
+         SubClassOf(ObjectIntersectionOf(:P :R) :S) ClassAssertion(:P :i)",
+    );
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (reference, whole) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            ..Limits::default()
+        },
+    );
+    assert!(reference.complete);
+    let types = whole.realization().unwrap().types;
+    let (_, of_i) = types
+        .iter()
+        .find(|(i, _)| i.as_str() == "urn:bounds:i")
+        .unwrap();
+    assert!(of_i.contains(&class("S")));
+    for threads in [1, 4] {
+        let (out, _) = classify(&rows, &Limits { threads, ..tight() });
+        assert!(!out.complete && !out.stats.bounds_certified);
+        assert!(out.stats.bounds_runs > 0);
+    }
 }
 
 fn kinds(body: &str) -> BTreeSet<K> {
@@ -725,6 +1113,125 @@ fn split(rng: &mut Rng, classes: usize, body: &mut String) {
     }
 }
 
+/// The shapes that the bounds of item 1745 read, over classes and properties of their
+/// own that a few axioms tie to the generated ones: unions in the domain of a property
+/// whose disjuncts make another union apply, a told disjointness that rules a disjunct
+/// out, a range that types the successors of a restriction, a definition with a
+/// universal restriction, a union under an existential restriction under a universal
+/// one, a restriction to an individual, an individual without a name and the top and
+/// bottom object properties.
+fn shaped(rng: &mut Rng, classes: usize, body: &mut String) {
+    use std::fmt::Write;
+    let class = |rng: &mut Rng| format!(":C{}", rng.below(classes));
+    write!(
+        body,
+        " ObjectPropertyDomain(:sp ObjectUnionOf(:Sa :Sb))
+         ObjectPropertyAssertion(:sp :t0 :t1) ClassAssertion({} :t0)
+         SubClassOf(:Sa {}) SubClassOf(:Sb {})",
+        class(rng),
+        class(rng),
+        class(rng)
+    )
+    .unwrap();
+    if rng.chance(60) {
+        write!(
+            body,
+            " ObjectPropertyDomain(:sq ObjectUnionOf(:Sb :Sc :Sd))
+             SubClassOf(:Sa ObjectSomeValuesFrom(:sq owl:Thing))
+             SubClassOf(:Sb ObjectSomeValuesFrom(:sq owl:Thing))"
+        )
+        .unwrap();
+    }
+    if rng.chance(50) {
+        write!(
+            body,
+            " DisjointClasses(:Sa :Event) ClassAssertion(:Event :t3)
+             ObjectPropertyAssertion(:sp :t3 :t1)"
+        )
+        .unwrap();
+    }
+    if rng.chance(40) {
+        write!(body, " DisjointClasses(:Sc {})", class(rng)).unwrap();
+    }
+    if rng.chance(50) {
+        write!(
+            body,
+            " ObjectPropertyRange(:sr :Sweet) SubClassOf(:Sweet :Fruit)
+             EquivalentClasses(:Fruit ObjectUnionOf(:Sweet :Sour)) DisjointClasses(:Sweet :Sour)
+             SubClassOf({} ObjectMinCardinality(1 :sr)) ClassAssertion(:Sour :t4)",
+            class(rng)
+        )
+        .unwrap();
+    }
+    if rng.chance(50) {
+        write!(
+            body,
+            " EquivalentClasses(:Whole ObjectSomeValuesFrom(:sp
+                 ObjectIntersectionOf(:Part ObjectAllValuesFrom(:piece :Sound))))
+             ClassAssertion(:Part :t1) SubClassOf(:Whole {})",
+            class(rng)
+        )
+        .unwrap();
+    }
+    if rng.chance(40) {
+        write!(
+            body,
+            " EquivalentClasses(:Each ObjectIntersectionOf({} ObjectAllValuesFrom(:piece :Sound)))
+             SubClassOf(:Each {})",
+            class(rng),
+            class(rng)
+        )
+        .unwrap();
+    }
+    if rng.chance(40) {
+        write!(
+            body,
+            " SubClassOf({} ObjectAllValuesFrom(:sp
+                 ObjectSomeValuesFrom(:st ObjectUnionOf(:Sa :Event))))
+             FunctionalObjectProperty(:st) ObjectPropertyAssertion(:st :t1 :t2)
+             ClassAssertion(:Sa :t2)",
+            class(rng)
+        )
+        .unwrap();
+    }
+    if rng.chance(40) {
+        write!(
+            body,
+            " SubClassOf({} ObjectHasValue(:sv :t5)) ObjectPropertyRange(:sv :Sb)
+             ClassAssertion(:Named :t5)",
+            class(rng)
+        )
+        .unwrap();
+    }
+    if rng.chance(30) {
+        write!(body, " ClassAssertion({} _:unnamed)", class(rng)).unwrap();
+    }
+    if rng.chance(30) {
+        write!(
+            body,
+            " SubClassOf({} ObjectSomeValuesFrom(owl:topObjectProperty :Sd))",
+            class(rng)
+        )
+        .unwrap();
+    }
+    if rng.chance(15) {
+        write!(
+            body,
+            " SubClassOf({} ObjectAllValuesFrom(owl:bottomObjectProperty :Sd))",
+            class(rng)
+        )
+        .unwrap();
+    }
+    if rng.chance(10) {
+        write!(
+            body,
+            " SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :Sd) {})",
+            class(rng)
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn seeded_alchoiq_answers_match_the_unbounded_run() {
     let seeds: u64 = std::env::var("SPARKLES_BOUNDS_SEEDS")
@@ -737,11 +1244,17 @@ fn seeded_alchoiq_answers_match_the_unbounded_run() {
     let mut rooted = Met::default();
     // individuals split a cover and an enumeration, so that the guarded bounds answer
     let mut parted = Met::default();
+    // the shapes of `shaped`, where the rooted run falls back at once and where a
+    // module's run settles the open classes
+    let mut formed = Met::default();
+    let mut formed_rooted = Met::default();
     for seed in 0..seeds {
         let mut generator = Alchoiq::new(seed);
         let mut body = generator.body();
         let mut with = body.clone();
         split(&mut generator.rng, generator.classes, &mut with);
+        let mut form = body.clone();
+        shaped(&mut generator.rng, generator.classes, &mut form);
         let threads = if seed % 8 == 0 { 4 } else { 1 };
         let expansion = if seed % 3 == 0 {
             Expansion::Eager
@@ -768,6 +1281,29 @@ fn seeded_alchoiq_answers_match_the_unbounded_run() {
             },
             &mut parted,
         );
+        differential(
+            seed,
+            &form,
+            &Limits {
+                threads,
+                expansion,
+                ..tight()
+            },
+            &mut formed,
+        );
+        ring(&mut form);
+        differential(
+            seed,
+            &form,
+            &Limits {
+                threads,
+                expansion,
+                dl_work: Some(48),
+                bounds: true,
+                ..Limits::default()
+            },
+            &mut formed_rooted,
+        );
         ring(&mut body);
         differential(
             seed,
@@ -783,22 +1319,26 @@ fn seeded_alchoiq_answers_match_the_unbounded_run() {
         );
     }
     if std::env::var_os("SPARKLES_BOUNDS_STATS").is_some() {
-        eprintln!("seeds={seeds} at_once={at_once:?} rooted={rooted:?} parted={parted:?}");
+        eprintln!(
+            "seeds={seeds} at_once={at_once:?} rooted={rooted:?} parted={parted:?} \
+             formed={formed:?} formed_rooted={formed_rooted:?}"
+        );
     }
-    // the default seeds certify 208, 245 and 177 answers, 1, 21 and none of them
-    // through a module, 20, 30 and 82 with a guarded bound, and 33, 33 and 95 of an
-    // inconsistent ontology
+    // the floors keep the comparison from passing on nothing
     if seeds >= 300 {
-        assert!(at_once.certified >= 140, "{at_once:?}");
+        assert!(at_once.certified >= 200, "{at_once:?}");
         assert!(at_once.inconsistent >= 15, "{at_once:?}");
-        assert!(at_once.declined >= 20, "{at_once:?}");
-        assert!(at_once.guarded >= 10, "{at_once:?}");
-        assert!(rooted.certified >= 160, "{rooted:?}");
+        assert!(at_once.declined >= 8, "{at_once:?}");
+        assert!(at_once.guarded >= 25, "{at_once:?}");
+        assert!(rooted.certified >= 200, "{rooted:?}");
         assert!(rooted.module >= 10, "{rooted:?}");
-        assert!(rooted.guarded >= 15, "{rooted:?}");
-        assert!(parted.certified >= 120, "{parted:?}");
-        assert!(parted.guarded >= 50, "{parted:?}");
+        assert!(rooted.guarded >= 20, "{rooted:?}");
+        assert!(parted.certified >= 200, "{parted:?}");
+        assert!(parted.guarded >= 100, "{parted:?}");
         assert!(parted.inconsistent >= 40, "{parted:?}");
+        assert!(formed.certified >= 100, "{formed:?}");
+        assert!(formed.guarded >= 20, "{formed:?}");
+        assert!(formed_rooted.certified >= 100, "{formed_rooted:?}");
     }
 }
 
@@ -819,7 +1359,7 @@ fn the_common_superclasses_are_metered_and_stop() {
         limits: &free,
         work: Cell::new(0),
     };
-    let above = closure(tax, &whole).unwrap().unwrap();
+    let above = closure(tax, false, &whole).unwrap().unwrap();
     // the read of one union under `limits`, an admission and the work spent before it
     let read = |limits: &Limits, admit: bool, work: usize| {
         let accept = move |_| admit;
@@ -1087,6 +1627,162 @@ fn values_of_an_enumerated_data_range_take_their_own_pick() {
 }
 
 #[test]
+fn a_value_of_an_enumerated_data_range_keeps_its_pick_in_every_bound() {
+    // s1 is on and s2 is off, so each takes the pick of its value in the bound of every
+    // pick, and a bound that moved a value's pick on with its own would have no model
+    let axioms = ontology(
+        "DataPropertyRange(:state DataOneOf(\"off\" \"on\"))
+         SubClassOf(DataHasValue(:state \"on\") :Live)
+         ClassAssertion(:Switch :s1) DataPropertyAssertion(:state :s1 \"on\")
+         ClassAssertion(:Switch :s2) DataPropertyAssertion(:state :s2 \"off\")
+         ClassAssertion(:Switch :s3)",
+    );
+    let free = Limits::default();
+    let open = Meter::new(None);
+    let s = Scratch {
+        meter: &open,
+        limits: &free,
+        work: Cell::new(0),
+    };
+    let admitted = std::sync::Arc::new(AtomicUsize::new(0));
+    let session = Session {
+        limits: &free,
+        admitted: &admitted,
+        held: 0,
+        peak: Cell::new(0),
+    };
+    let mut base: Vec<&K> = Vec::new();
+    let mut triggers: Vec<&K> = Vec::new();
+    let mut named = BTreeSet::new();
+    for ax in axioms.iter().map(|a| &a.kind) {
+        if !logical(ax) {
+            continue;
+        }
+        visit_axiom_entities(ax, &mut |e| {
+            if let EntityRef::NamedIndividual(n) = e {
+                named.insert(n);
+            }
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+        if dl::is_horn_polled(ax, &mut || Ok::<(), Error>(())).unwrap() {
+            base.push(ax);
+        } else {
+            triggers.push(ax);
+        }
+    }
+    let individuals: Vec<&NamedIndividual> = named.into_iter().collect();
+    // the enumeration is the one axiom that is not Horn, and its values are in the
+    // order of their picks
+    let [K::DataPropertyRange(_, DataRange::OneOf(values))] = triggers.as_slice() else {
+        panic!("{triggers:?}");
+    };
+    let values: Vec<_> = values.iter().collect();
+    let (lower, _) = variant(&triggers, false, 0, None, &s).unwrap().unwrap();
+    let mut clauses = guarded::clauses(&triggers, guarded::Deep::Nested, &s)
+        .unwrap()
+        .unwrap();
+    let witness = guarded::witnesses(&mut clauses, &s).unwrap().unwrap();
+    let plain: Vec<&K> = base.iter().copied().chain(lower.iter()).collect();
+    let with: Vec<&K> = plain
+        .iter()
+        .copied()
+        .chain(clauses.horn.iter())
+        .chain(witness.iter())
+        .collect();
+    let mut runs = 0;
+    let (sat, consistent, tax, _) = component(&session, &with, 0, true, true, &mut runs)
+        .unwrap()
+        .unwrap();
+    assert!(consistent);
+    let found = types(&sat, &tax, &individuals, false, &s).unwrap().unwrap();
+    let rows = closure(&tax, false, &s).unwrap().unwrap();
+    let profiles = guarded::profiles(
+        &tax,
+        &rows,
+        &found,
+        individuals.len(),
+        &clauses,
+        &[],
+        &[],
+        &[],
+        &s,
+    )
+    .unwrap()
+    .unwrap();
+    let fixed = guarded::fixed(
+        &plain,
+        &witness,
+        &clauses,
+        &profiles,
+        &tax,
+        rows.bottom as usize,
+        &individuals,
+        &[],
+        None,
+        true,
+        &s,
+    )
+    .unwrap()
+    .unwrap();
+    for pick in 0..GUARDED + AVOIDING {
+        let (owned, width) = guarded::assigned(
+            &triggers,
+            &clauses,
+            &profiles,
+            &tax,
+            &rows,
+            &individuals,
+            None,
+            pick,
+            None,
+            &s,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(width, 2);
+        // the guard of a pick states the value of that pick, in the bound of any pick
+        let mut guards = 0;
+        for k in &owned {
+            let K::SubClassOf(C::Class(guard), C::DataAllValuesFrom(_, DataRange::OneOf(vs))) = k
+            else {
+                continue;
+            };
+            let (_, at) = guard.as_str().rsplit_once('.').unwrap();
+            let value = values[at.parse::<usize>().unwrap() % values.len()];
+            assert_eq!(vs.iter().collect::<Vec<_>>(), [value], "pick {pick}: {k:?}");
+            guards += 1;
+        }
+        // the picks of the two values, which s1 and s2 take, and the bound's own for s3
+        // when it names neither
+        assert!((2..=3).contains(&guards), "pick {pick}: {owned:?}");
+        let bound: Vec<&K> = fixed
+            .kept
+            .iter()
+            .copied()
+            .chain(fixed.owned.iter())
+            .chain(owned.iter())
+            .collect();
+        let (up, consistent, up_tax, _) = component(&session, &bound, 0, true, true, &mut runs)
+            .unwrap()
+            .unwrap();
+        assert!(consistent, "pick {pick}");
+        let live = up_tax.node_of(&class("Live")).unwrap() as u64;
+        let up_types = types(&up, &up_tax, &individuals, true, &s)
+            .unwrap()
+            .unwrap();
+        let has = |name: &str| {
+            let i = individuals
+                .iter()
+                .position(|n| n.as_str() == format!("urn:bounds:{name}"))
+                .unwrap() as u64;
+            up_types.contains(&(i << 32 | live))
+        };
+        assert!(has("s1") && !has("s2"), "pick {pick}");
+    }
+}
+
+#[test]
 fn an_enumeration_beside_a_module_is_read_with_the_assertions() {
     // the equivalence of Kind and its members is in every module of the terminology,
     // and its inclusion of the members in Kind states their type as assertions do
@@ -1138,7 +1834,9 @@ fn read(axiom: &str) -> (BTreeSet<K>, usize) {
         limits: &free,
         work: Cell::new(0),
     };
-    let clauses = guarded::clauses(&refs, &s).unwrap().unwrap();
+    let clauses = guarded::clauses(&refs, guarded::Deep::Unions, &s)
+        .unwrap()
+        .unwrap();
     (clauses.horn.iter().cloned().collect(), clauses.rights.len())
 }
 

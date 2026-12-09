@@ -25,6 +25,11 @@
 //! `O` consistent and bounds the types of the individuals as an upper bound does, and
 //! it bounds the row of a class by the row of the class's probe.
 //!
+//! *Lemmas.* A lower bound also takes the Horn clauses that the axioms of `D` are read
+//! as in [`guarded`], and the lemmas of the clauses that are not Horn: an element of a
+//! class that the lower bound states disjoint from some disjuncts of a clause is in the
+//! least classes above the disjuncts that are left. `O` entails each of them.
+//!
 //! *The sandwich.* For a class `C` that some consistent upper bound leaves satisfiable,
 //! `L(C) ⊆ O(C) ⊆ U(C)` for every such bound, so `C` has its exact row in `L` when the
 //! intersection of those rows adds no class to `L(C)`. The same holds for the named
@@ -36,8 +41,8 @@
 //! assertions and keys of `O` with its inclusions of an enumeration in a class, which
 //! state a type of the members and hold wherever the enumeration is empty, and `M` the
 //! bottom module of `G` in `O \ A`. When some
-//! upper bound proved `O` consistent, no axiom of `O` holds a top or bottom object
-//! property and `M` holds no individual, the argument of layer 3 of
+//! upper bound proved `O` consistent, no axiom of `O` holds the top object property
+//! where a disjoint union can break it and `M` holds no individual, the argument of layer 3 of
 //! [`crate::transform`]'s coverage gives `O(C) = M(C)` for every `C` of `G`. Take a
 //! model `K` of `O` and a model `I` of `M` with an element of `C` outside `D`, and extend
 //! `I` to a model `J` of the axioms of `O \ A` by making every name outside the module's
@@ -46,7 +51,15 @@
 //! part the extension it has in `J` with every nominal empty. The axioms of `M` hold no
 //! nominal, and an axiom outside `M` is bottom-local, which no rule of locality bases on
 //! a nominal being inhabited, so both parts satisfy `O \ A`, and `K` satisfies `A`. A
-//! complete run of Tier D on `M`, which holds no assertion, then gives `G` its rows.
+//! complete run of Tier D on `M`, which holds no assertion, then gives `G` its rows. The
+//! top object property relates every two elements of the union, so an axiom that holds
+//! it must be one that [`union_keeps`], and the bottom object property is empty in both
+//! parts and in the union.
+//!
+//! *An inconsistent fallback.* A fallback that found its axioms inconsistent has the
+//! ontology's verdict. When the first lower bound is consistent, a run of Tier D on the
+//! axioms that the fallback took leaves no axiom out, and its inconsistency is the
+//! answer.
 //!
 //! *The answer.* The Horn rules classify the last lower bound again with the named
 //! hierarchy of `M` beside it. Every row and type they derive holds in `O`, the classes
@@ -69,12 +82,14 @@ pub(super) fn enabled(limits: &Limits) -> bool {
 const UPPERS: usize = 4;
 /// The most guarded upper bounds, each with its own pick of disjuncts.
 const GUARDED: usize = 4;
+/// The most guarded upper bounds whose picks avoid the classes that the bounds add.
+const AVOIDING: usize = 8;
 /// The most lower bounds refined by the common superclasses of an earlier one.
 const ROUNDS: usize = 4;
 /// The most nodes of one axiom's expressions that a rewrite visits.
 const EXPR_NODES: usize = 4096;
 /// The most entries of the rows that the closures and comparisons of one call read.
-const ROW_WORK: usize = 1 << 26;
+const ROW_WORK: usize = 1 << 28;
 
 fn thing() -> C {
     C::Class(Class::thing())
@@ -134,11 +149,26 @@ impl Scratch<'_> {
     }
 }
 
-fn closure(tax: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Closure>, Error> {
+/// The rows of a taxonomy. With `plain` a row leaves out the nodes that hold only
+/// classes that a guarded bound makes up, which no reader of a bound's rows asks for,
+/// and keeps what is above them.
+fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closure>, Error> {
     let nodes = tax.nodes();
     let n = nodes.len();
     if n >= u32::MAX as usize {
         return Ok(None);
+    }
+    let mut made_up: Vec<bool> = Vec::new();
+    if plain {
+        s.grow(n)?;
+        made_up = vec![false; n];
+        for (x, node) in nodes.iter().enumerate() {
+            if !s.spend(1 + node.classes.len())? {
+                return Ok(None);
+            }
+            made_up[x] =
+                !node.classes.is_empty() && node.classes.iter().all(|c| guarded::ours(c.as_str()));
+        }
     }
     let (Some(top), Some(bottom)) = (
         tax.node_of_iri(crate::vocab::OWL_THING),
@@ -193,7 +223,9 @@ fn closure(tax: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Closure>, Error> {
                     return Ok(None);
                 }
                 s.reserve(&mut row, 1 + above[p].len())?;
-                row.push(p as u32);
+                if !made_up.get(p).copied().unwrap_or(false) {
+                    row.push(p as u32);
+                }
                 row.extend_from_slice(&above[p]);
             }
             sort(&mut row, s.limits)?;
@@ -204,7 +236,11 @@ fn closure(tax: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Closure>, Error> {
             stack.pop();
         }
     }
-    s.meter.free(scratch.saturating_add(vec_bytes(&row)));
+    s.meter.free(
+        scratch
+            .saturating_add(vec_bytes(&row))
+            .saturating_add(made_up.len()),
+    );
     Ok(Some(Closure {
         above,
         top: top as u32,
@@ -708,32 +744,42 @@ struct Live<'m> {
 type Ran<'m> = (Live<'m>, bool, Taxonomy, Stats, usize);
 
 /// One complete run of a component in a saturation of its own. A run that leaves an
-/// axiom out, passes a bound or is refused memory gives no answer.
+/// axiom out, passes a bound or is refused memory gives no answer. Without `counting`
+/// the run of Tier D leaves out the axioms that need counting, as the fallback of a run
+/// that passed its counting bound does.
 fn component(
     session: &Session<'_>,
     rows: &[&K],
     beside: usize,
     horn: bool,
+    counting: bool,
     runs: &mut usize,
 ) -> Result<Option<(Saturation, bool, Taxonomy, Stats)>, Error> {
     *runs += 1;
     let mut sat = Saturation::new();
     // the run of Tier D on a module is the certificate's last step, with no fallback
     sat.settling = !horn;
-    match session.exact(&mut sat, rows, None, beside, horn) {
+    sat.no_counting = !counting;
+    let answer = session.exact(&mut sat, rows, None, beside, horn);
+    // the switches are this run's, and the saturation can become the caller's, whose next
+    // run counts and budgets normally again
+    sat.settling = false;
+    sat.no_counting = false;
+    match answer {
         Ok(Some((ok, tax, stats))) => Ok(Some((sat, ok, tax, stats))),
         Ok(None) | Err(Error::Memory { .. }) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// The named types of a run as pairs of an individual and a node of `tax`, sorted.
-/// `None` for a run that names an individual or a class the call does not hold, and past
-/// the work bound.
+/// The named types of a run as pairs of an individual and a node of `tax`, sorted. With
+/// `plain` the classes that a guarded bound makes up are left out. `None` for a run that
+/// names an individual or a class the call does not hold, and past the work bound.
 fn types(
     sat: &Saturation,
     tax: &Taxonomy,
     names: &[&NamedIndividual],
+    plain: bool,
     s: &Scratch<'_>,
 ) -> Result<Option<Vec<u64>>, Error> {
     let mut pairs = Vec::new();
@@ -745,7 +791,17 @@ fn types(
             declined = true;
             return false;
         };
-        for c in classes {
+        for (at, c) in classes.enumerate() {
+            // the classes that a guarded bound makes up are not the ontology's
+            if plain && guarded::ours(c) {
+                if at % RANGE_POLL_STEP == RANGE_POLL_STEP - 1
+                    && let Err(e) = poll(s.limits)
+                {
+                    failed = Some(e);
+                    return false;
+                }
+                continue;
+            }
             let Some(n) = tax.node_of_iri(c) else {
                 declined = true;
                 return false;
@@ -815,12 +871,14 @@ fn against(up: &Upper, low: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Against
             };
             class_of[i] = m as u32;
             node_of[i] = m as u32;
-            // a class that the lower bound proved empty has no probe and is not read
+            // A class that the lower bound proved empty has no probe and is not read. A
+            // class that only the witness run proved empty has none either, and the
+            // bound then says nothing of that class.
             if up.probed && empty != Some(i) {
-                let Some(m) = up.tax.node_of_iri(&guarded::probe(c.as_str())) else {
-                    return Ok(None);
+                node_of[i] = match up.tax.node_of_iri(&guarded::probe(c.as_str())) {
+                    Some(m) => m as u32,
+                    None => up.rows.bottom,
                 };
-                node_of[i] = m as u32;
             }
         }
     }
@@ -854,13 +912,16 @@ fn against(up: &Upper, low: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Against
 }
 
 /// The nodes of the lower bound whose rows the upper bounds do not close, and whether
-/// the bounds leave the types of some individual apart. `None` past the work bound.
+/// the bounds leave the types of some individual apart. `extra` takes the nodes that the
+/// upper bounds add to a row or to the types of an individual, sorted. `None` past the
+/// work bound.
 fn gaps(
     low: &Taxonomy,
     rows: &Closure,
     low_types: &[u64],
     uppers: &[Upper],
     s: &Scratch<'_>,
+    mut extra: Option<&mut Vec<u32>>,
 ) -> Result<Option<(Vec<u32>, bool)>, Error> {
     let mut read = Vec::new();
     for up in uppers {
@@ -904,7 +965,10 @@ fn gaps(
                 });
                 if all {
                     apart = true;
-                    break 'row;
+                    match extra.as_deref_mut() {
+                        Some(extra) => s.push(extra, l)?,
+                        None => break 'row,
+                    }
                 }
             }
         }
@@ -941,8 +1005,82 @@ fn gaps(
             }
         });
     }
+    if let (Some(extra), Some(shared)) = (extra.as_deref_mut(), &shared) {
+        for p in shared {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            if low_types.binary_search(p).is_err() {
+                s.push(extra, (p & u32::MAX as u64) as u32)?;
+            }
+        }
+    }
+    if let Some(extra) = extra {
+        sort(extra, s.limits)?;
+        extra.dedup();
+    }
     let apart = shared.is_none_or(|v| v.iter().any(|p| low_types.binary_search(p).is_err()));
     Ok(Some((open, apart)))
+}
+
+fn top(p: &ObjectPropertyExpression) -> bool {
+    p.named().as_str() == crate::vocab::OWL_TOP_OBJECT_PROPERTY
+}
+
+/// Whether a disjoint union of two interpretations moves the extension of `e` on each
+/// part only as the position allows, for its restrictions over the top object property:
+/// in a positive position an element of a part that has `e` in the part has it in the
+/// union, and in a negative one an element that has `e` in the union has it in the part.
+/// The top object property relates every two elements of the union, so an existential or
+/// an at-least restriction over it only gains elements and a universal or an at-most
+/// restriction over it only loses them. `false` past the bound on nodes.
+fn top_kept(e: &C, pos: bool, left: &mut usize) -> bool {
+    let Some(rest) = left.checked_sub(1) else {
+        return false;
+    };
+    *left = rest;
+    let filler = |f: &Option<Box<C>>, pos: bool, left: &mut usize| {
+        f.as_ref().is_none_or(|f| top_kept(f, pos, left))
+    };
+    match e {
+        C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+            cs.iter().all(|c| top_kept(c, pos, left))
+        }
+        C::ObjectComplementOf(c) => top_kept(c, !pos, left),
+        C::ObjectSomeValuesFrom(p, f) => (pos || !top(p)) && top_kept(f, pos, left),
+        C::ObjectAllValuesFrom(p, f) => (!pos || !top(p)) && top_kept(f, pos, left),
+        C::ObjectHasValue(p, _) => pos || !top(p),
+        C::ObjectHasSelf(p) => !top(p),
+        C::ObjectMinCardinality(_, p, f) => (pos || !top(p)) && filler(f, pos, left),
+        C::ObjectMaxCardinality(_, p, f) => (!pos || !top(p)) && filler(f, !pos, left),
+        C::ObjectExactCardinality(_, p, f) => {
+            !top(p) && filler(f, true, left) && filler(f, false, left)
+        }
+        _ => true,
+    }
+}
+
+/// Whether an axiom that holds the top object property holds in a disjoint union of two
+/// interpretations whenever it holds in both: each of its restrictions over that property
+/// stands where [`top_kept`] allows it. An inclusion of a property in the top object
+/// property and a declaration hold everywhere. An axiom of another form does not pass.
+fn union_keeps(ax: &K) -> bool {
+    let mut left = EXPR_NODES;
+    match ax {
+        K::SubClassOf(l, r) => top_kept(l, false, &mut left) && top_kept(r, true, &mut left),
+        K::EquivalentClasses(cs) => cs
+            .iter()
+            .all(|c| top_kept(c, false, &mut left) && top_kept(c, true, &mut left)),
+        K::DisjointClasses(cs) => cs.iter().all(|c| top_kept(c, false, &mut left)),
+        K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
+            !top(p) && top_kept(c, true, &mut left)
+        }
+        K::DataPropertyDomain(_, c) | K::ClassAssertion(c, _) => top_kept(c, true, &mut left),
+        K::SubObjectPropertyOf(_, sup) => top(sup),
+        // a declaration states nothing of an interpretation
+        K::Declaration(_) => true,
+        _ => false,
+    }
 }
 
 fn mentions_individual(ax: &K) -> bool {
@@ -1048,6 +1186,9 @@ pub(super) fn classify(
     let mut classes: Vec<&Class> = Vec::new();
     let mut individuals: Vec<&NamedIndividual> = Vec::new();
     let mut mentioned: Vec<&NamedIndividual> = Vec::new();
+    // whether a disjoint union of two models of the ontology's terminology is one: no
+    // axiom holds the top object property where the union can break it. The bottom
+    // object property is empty in every interpretation and in their union.
     let mut plain_roles = true;
     // a guarded bound makes up classes and gives each named individual a profile
     let mut guardable = true;
@@ -1062,6 +1203,7 @@ pub(super) fn classify(
         let horn = matches!(ax, K::Declaration(_)) || dl::is_horn_polled(ax, &mut || poll(limits))?;
         let mut ours = true;
         let mut unnamed = 0usize;
+        let mut tops = false;
         visit_axiom_entities(ax, &mut |e| {
             match e {
                 EntityRef::Class(c) => {
@@ -1085,13 +1227,9 @@ pub(super) fn classify(
                     }
                 }
                 EntityRef::ObjectProperty(p)
-                    if matches!(
-                        p.as_str(),
-                        crate::vocab::OWL_TOP_OBJECT_PROPERTY
-                            | crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY
-                    ) =>
+                    if p.as_str() == crate::vocab::OWL_TOP_OBJECT_PROPERTY =>
                 {
-                    plain_roles = false
+                    tops = true
                 }
                 EntityRef::AnonymousIndividual => unnamed += 1,
                 _ => {}
@@ -1100,6 +1238,9 @@ pub(super) fn classify(
         })?;
         if !ours {
             return Ok(None);
+        }
+        if tops && !union_keeps(ax) {
+            plain_roles = false;
         }
         if unnamed > 0 {
             // an individual without a name outside an assertion has no profile
@@ -1153,6 +1294,8 @@ pub(super) fn classify(
         s.push(&mut base, k)?;
     }
 
+    // whether a run of Tier D counts, which only the run on a fallback's axioms does not
+    let counting = Cell::new(true);
     let run_on = |first: &[&K],
                   owned: &[K],
                   extra: &[K],
@@ -1167,7 +1310,7 @@ pub(super) fn classify(
         refs.extend(owned.iter());
         refs.extend(extra.iter());
         let with = beside(&meter);
-        let answer = component(session, &refs, with, horn, runs);
+        let answer = component(session, &refs, with, horn, counting.get(), runs);
         drop(refs);
         meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
         let Some((sat, ok, tax, stats)) = answer? else {
@@ -1228,6 +1371,8 @@ pub(super) fn classify(
         answer.query_cache_parent = sat.query_cache_parent.clone();
         answer.distinct_axioms = sat.distinct_axioms;
         answer.incremental_intent = sat.incremental_intent;
+        // the switch of the run that made the answer is not the caller's
+        answer.no_counting = sat.no_counting;
         answer.projected = true;
         *sat = answer;
         drop(held);
@@ -1238,18 +1383,72 @@ pub(super) fn classify(
         return finish(sat, low, false, low_tax, low_stats, low_with);
     }
     if !fallback_consistent {
-        // the ontology has no model, so no upper bound has one, and this lower bound
-        // does not show it
-        return Ok(None);
+        // The ontology has no model, so no upper bound has one, and this lower bound
+        // does not show it. The fallback derived its verdict from the axioms it took,
+        // which every model of the ontology satisfies. A run of Tier D on those axioms
+        // alone, with the names of the ones it left out, leaves no axiom out, and an
+        // inconsistent run of it is the answer.
+        meter.free(heap(&lower) + vec_bytes(&lower));
+        drop((low, low_tax, low_stats, lower));
+        let mut left: Vec<&K> = Vec::new();
+        for e in &sat.excluded {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            s.push(&mut left, &e.axiom)?;
+        }
+        sort(&mut left, limits)?;
+        left.dedup();
+        let mut taken: Vec<&K> = Vec::new();
+        for (i, &ax) in rows.iter().enumerate() {
+            if i.is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            if logical(ax) && left.binary_search(&ax).is_err() {
+                s.push(&mut taken, ax)?;
+            }
+        }
+        if left.is_empty() || taken.is_empty() {
+            return Ok(None);
+        }
+        // the classes and individuals of the axioms left out stay in the answer
+        let mut named: Vec<K> = Vec::new();
+        for &ax in &left {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            visit_axiom_entities(ax, &mut |e| {
+                let k = match e {
+                    EntityRef::Class(c) => K::Declaration(Entity::Class(c.clone())),
+                    EntityRef::NamedIndividual(n) => {
+                        K::ClassAssertion(thing(), Individual::Named(n.clone()))
+                    }
+                    _ => return Ok(()),
+                };
+                s.grow(dl_reduce::axiom_retained_heap_bytes(&k))?;
+                s.push(&mut named, k)
+            })?;
+        }
+        sort(&mut named, limits)?;
+        named.dedup();
+        drop(left);
+        // the fallback of a run that passed its counting bound ran without counting
+        counting.set(false);
+        let Some((run, false, tax, stats, with)) =
+            run_on(&taken, &named, &[], false, &mut effort.runs)?
+        else {
+            return Ok(None);
+        };
+        return finish(sat, run, false, tax, stats, with);
     }
     // The types are read while the saturation lives, and the rows are closed after it
     // drops, so that the two are not held at once.
     s.grow(low_tax.estimated_bytes())?;
-    let Some(mut low_types) = types(&low.sat, &low_tax, &individuals, &s)? else {
+    let Some(mut low_types) = types(&low.sat, &low_tax, &individuals, false, &s)? else {
         return Ok(None);
     };
     drop((low, low_stats));
-    let Some(mut low_rows) = closure(&low_tax, &s)? else {
+    let Some(mut low_rows) = closure(&low_tax, false, &s)? else {
         return Ok(None);
     };
 
@@ -1270,11 +1469,11 @@ pub(super) fn classify(
             continue;
         };
         s.grow(tax.estimated_bytes())?;
-        let Some(types) = types(&up.sat, &tax, &individuals, &s)? else {
+        let Some(types) = types(&up.sat, &tax, &individuals, false, &s)? else {
             return Ok(None);
         };
         drop(up);
-        let Some(rows) = closure(&tax, &s)? else {
+        let Some(rows) = closure(&tax, false, &s)? else {
             return Ok(None);
         };
         s.push(
@@ -1294,12 +1493,14 @@ pub(super) fn classify(
     let (mut open, mut apart) = if uppers.is_empty() {
         (Vec::new(), true)
     } else {
-        let Some(found) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s)? else {
+        let Some(found) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s, None)? else {
             return Ok(None);
         };
         found
     };
-    for _ in 0..ROUNDS {
+    // the axioms that are not Horn, read as clauses once for the lower bounds
+    let mut read: Option<guarded::Clauses> = None;
+    for round in 0..ROUNDS {
         if open.is_empty() && !apart {
             break;
         }
@@ -1311,9 +1512,29 @@ pub(super) fn classify(
             s: &s,
             stopped: RefCell::new(None),
         };
-        let Some((refined, _)) = variant(&triggers, false, 0, Some(&common), &s)? else {
+        let Some((mut refined, _)) = variant(&triggers, false, 0, Some(&common), &s)? else {
             return Ok(None);
         };
+        // The clauses that are Horn, which the ontology entails as it entails the axioms
+        // they were read from, and the lemmas of the clauses that are not.
+        if round == 0 {
+            read = guarded::clauses(&triggers, guarded::Deep::Nested, &s)?;
+        }
+        if let Some(read) = &read {
+            if round == 0 {
+                for k in &read.horn {
+                    s.grow(dl_reduce::axiom_retained_heap_bytes(k))?;
+                    s.push(&mut refined, k.clone())?;
+                }
+            }
+            let lemmas =
+                guarded::lemmas(read, base.iter().copied().chain(lower.iter()), &common, &s)?;
+            if let Some(lemmas) = lemmas {
+                for k in lemmas {
+                    s.push(&mut refined, k)?;
+                }
+            }
+        }
         // a lower bound keeps what the earlier ones held, so that the bounds only grow
         let refined_bytes = heap(&refined) + vec_bytes(&refined);
         s.grow(lower.len() * size_of::<&K>())?;
@@ -1336,10 +1557,13 @@ pub(super) fn classify(
         if more.is_empty() {
             break;
         }
+        // a refinement whose run gives no answer is left out, and the bounds go on from
+        // the lower bound in hand
         let Some((next, consistent, tax, stats, with)) =
             run(&lower, &more, true, &mut effort.runs)?
         else {
-            return Ok(None);
+            meter.free(heap(&more) + vec_bytes(&more));
+            break;
         };
         if !consistent {
             // a model of the ontology would be a model of this bound, so no upper bound
@@ -1354,11 +1578,11 @@ pub(super) fn classify(
             return finish(sat, next, false, tax, stats, with);
         }
         s.grow(tax.estimated_bytes())?;
-        let Some(next_types) = types(&next.sat, &tax, &individuals, &s)? else {
+        let Some(next_types) = types(&next.sat, &tax, &individuals, false, &s)? else {
             return Ok(None);
         };
         drop(next);
-        let Some(rows) = closure(&tax, &s)? else {
+        let Some(rows) = closure(&tax, false, &s)? else {
             return Ok(None);
         };
         meter.free(low_tax.estimated_bytes());
@@ -1371,7 +1595,7 @@ pub(super) fn classify(
         if uppers.is_empty() {
             continue;
         }
-        let Some((now_open, now_apart)) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s)?
+        let Some((now_open, now_apart)) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s, None)?
         else {
             return Ok(None);
         };
@@ -1385,25 +1609,41 @@ pub(super) fn classify(
     // Guarded bounds, when no pick is consistent for every element or the picks leave
     // the types of an individual apart. The first keep every existential restriction,
     // so that the classes keep what the restrictions prove of them, and the next guard
-    // the restrictions, so that an individual with a known successor makes no other.
-    for guard_restrictions in [false, true] {
-        if !guardable || !(uppers.is_empty() || apart) {
-            break;
-        }
+    // the restrictions, so that an individual with a known successor makes no other. The
+    // last also gives each profile picks of its own.
+    // One round of guarded bounds, which says whether it added a bound.
+    let guard = |guard_restrictions: bool,
+                 assign: bool,
+                 uppers: &mut Vec<Upper>,
+                 runs: &mut usize|
+     -> Result<bool, Error> {
         let before = uppers.len();
         let mark = meter.mark();
         // what the bounds of this round keep on the meter
         let kept = Cell::new(0usize);
         let round = |uppers: &mut Vec<Upper>, runs: &mut usize| -> Result<Option<()>, Error> {
-            let Some(mut clauses) = guarded::clauses(&triggers, &s)? else {
+            let deep = if assign {
+                guarded::Deep::Nested
+            } else {
+                guarded::Deep::Unions
+            };
+            let Some(mut clauses) = guarded::clauses(&triggers, deep, &s)? else {
                 return Ok(None);
+            };
+            // a bound that assigns its picks also guards the restrictions of the Horn
+            // clauses that the axioms that are not Horn were read as
+            let split = if assign {
+                std::mem::take(&mut clauses.horn)
+            } else {
+                Vec::new()
             };
             let mut plain: Vec<&K> = Vec::new();
             if guard_restrictions {
                 let elected = guarded::elect(
-                    base.iter().copied().chain(lower.iter()),
+                    base.iter().copied().chain(lower.iter()).chain(split.iter()),
                     &mut clauses,
                     &mut plain,
+                    assign,
                     &s,
                 )?;
                 if elected.is_none() {
@@ -1417,34 +1657,86 @@ pub(super) fn classify(
             let Some(witness) = guarded::witnesses(&mut clauses, &s)? else {
                 return Ok(None);
             };
+            // the classes of the restrictions that make an element, which only the
+            // witness run holds
+            let mut sites = None;
+            let mut beside: Vec<K> = Vec::new();
+            if assign
+                && let Some((found, axioms)) = guarded::sites(
+                    plain.iter().copied().chain(clauses.horn.iter()),
+                    &clauses,
+                    &s,
+                )?
+            {
+                sites = Some(found);
+                beside = axioms;
+            }
             // the witness run: the lower bound with the witness axioms, less the
             // restrictions that the bound guards
-            let Some((plus, true, plus_tax, _, _)) =
+            let ran = if beside.is_empty() {
                 run_on(&plain, &clauses.horn, &witness, true, runs)?
-            else {
+            } else {
+                s.grow((plain.len() + beside.len()) * size_of::<&K>())?;
+                let with: Vec<&K> = plain.iter().copied().chain(beside.iter()).collect();
+                run_on(&with, &clauses.horn, &witness, true, runs)?
+            };
+            let Some((plus, true, plus_tax, _, _)) = ran else {
                 return Ok(None);
             };
             s.grow(plus_tax.estimated_bytes())?;
-            let Some(plus_types) = types(&plus.sat, &plus_tax, &individuals, &s)? else {
+            let Some(plus_types) = types(&plus.sat, &plus_tax, &individuals, false, &s)? else {
                 return Ok(None);
             };
             drop(plus);
-            let Some(plus_rows) = closure(&plus_tax, &s)? else {
+            let Some(plus_rows) = closure(&plus_tax, false, &s)? else {
                 return Ok(None);
             };
+            let mut refute = Vec::new();
+            let mut asserted = Vec::new();
+            let mut valued = Vec::new();
+            if assign {
+                let Some(found) =
+                    guarded::asserted(plain.iter().copied(), &nameless, &plus_tax, &s)?
+                else {
+                    return Ok(None);
+                };
+                asserted = found;
+                if let Some(sites) = &sites {
+                    let Some(found) = sites.valued(&individuals, &plus_tax, &s)? else {
+                        return Ok(None);
+                    };
+                    valued = found;
+                }
+                let Some(found) = guarded::refutations(
+                    plain.iter().copied(),
+                    &plus_tax,
+                    &plus_rows,
+                    &mut clauses,
+                    &s,
+                )?
+                else {
+                    return Ok(None);
+                };
+                refute = found;
+            }
             let Some(profiles) = guarded::profiles(
                 &plus_tax,
                 &plus_rows,
                 &plus_types,
                 individuals.len(),
                 &clauses,
+                &refute,
+                &asserted,
+                &valued,
                 &s,
             )?
             else {
                 return Ok(None);
             };
             let bottom = plus_rows.bottom as usize;
-            drop((plus_rows, plus_types));
+            // only the picks that a bound assigns read the rows again
+            let plus_rows = assign.then_some(plus_rows);
+            drop((plus_types, refute, asserted, valued));
             let Some(fixed) = guarded::fixed(
                 &plain,
                 &witness,
@@ -1454,50 +1746,40 @@ pub(super) fn classify(
                 bottom,
                 &individuals,
                 &nameless,
+                sites.as_ref(),
+                assign,
                 &s,
             )?
             else {
                 return Ok(None);
             };
-            let mut picks = 1;
-            let mut pick = 0;
-            while pick < picks {
-                let Some((owned, width)) = guarded::picked(
-                    &triggers,
-                    &clauses,
-                    &profiles,
-                    &plus_tax,
-                    bottom,
-                    &individuals,
-                    pick,
-                    &s,
-                )?
-                else {
-                    break;
-                };
-                picks = width.clamp(1, GUARDED);
-                pick += 1;
+            // One bound from the axioms of a pick. `Some(true)` for a bound that joins
+            // `uppers`, and `None` past the call's bound on rows.
+            let bound = |owned: Vec<K>,
+                         uppers: &mut Vec<Upper>,
+                         runs: &mut usize|
+             -> Result<Option<bool>, Error> {
                 let answer = run_on(&fixed.kept, &fixed.owned, &owned, true, runs)?;
                 meter.free(heap(&owned) + vec_bytes(&owned));
                 drop(owned);
                 let Some((up, true, tax, _, _)) = answer else {
-                    continue;
+                    return Ok(Some(false));
                 };
                 // the bound proves the ontology consistent from a model with an element
                 // that takes every pick, which an ontology without an individual needs
                 if tax.node_of_iri(&guarded::probe(crate::vocab::OWL_THING))
                     == tax.node_of_iri(crate::vocab::OWL_NOTHING)
                 {
-                    continue;
+                    return Ok(Some(false));
                 }
                 let from = meter.mark();
                 s.grow(tax.estimated_bytes())?;
-                let Some(types) = types(&up.sat, &tax, &individuals, &s)? else {
+                let Some(types) = types(&up.sat, &tax, &individuals, true, &s)? else {
                     return Ok(None);
                 };
                 let state = up.held.bytes;
                 drop(up);
-                let Some(rows) = closure(&tax, &s)? else {
+                let Some(rows) = closure(&tax, true, &s)? else {
                     return Ok(None);
                 };
                 s.push(
@@ -1512,41 +1794,124 @@ pub(super) fn classify(
                 // what this bound keeps: all that the meter took since `from`, and the
                 // saturation's state that it gave back since
                 kept.set(kept.get() + (meter.mark() + state).saturating_sub(from));
+                Ok(Some(true))
+            };
+            let mut picks = 1;
+            let mut pick = 0;
+            while pick < picks {
+                let made = if let Some(plus_rows) = &plus_rows {
+                    guarded::assigned(
+                        &triggers,
+                        &clauses,
+                        &profiles,
+                        &plus_tax,
+                        plus_rows,
+                        &individuals,
+                        sites.as_ref(),
+                        pick,
+                        None,
+                        &s,
+                    )?
+                } else {
+                    guarded::picked(
+                        &triggers,
+                        &clauses,
+                        &profiles,
+                        &plus_tax,
+                        bottom,
+                        &individuals,
+                        pick,
+                        &s,
+                    )?
+                };
+                let Some((owned, width)) = made else {
+                    break;
+                };
+                picks = width.clamp(1, GUARDED);
+                pick += 1;
+                if bound(owned, uppers, runs)?.is_none() {
+                    return Ok(None);
+                }
+            }
+            // Bounds whose picks avoid the classes that the bounds in hand still add to
+            // a row or to the types of an individual. A pick that is below such a class
+            // gives the class to every element that takes it, and another disjunct of
+            // the same right side may not.
+            let Some(plus_rows) = &plus_rows else {
+                return Ok(Some(()));
+            };
+            for turn in 0..AVOIDING {
+                if uppers.is_empty() {
+                    break;
+                }
+                let mut extra = Vec::new();
+                let Some((open, apart)) = gaps(
+                    &low_tax,
+                    &low_rows,
+                    &low_types,
+                    uppers,
+                    &s,
+                    Some(&mut extra),
+                )?
+                else {
+                    return Ok(None);
+                };
+                if (open.is_empty() && !apart) || extra.is_empty() {
+                    break;
+                }
+                let words = plus_tax.nodes().len().div_ceil(64);
+                s.grow(words * size_of::<u64>())?;
+                let mut shun = vec![0u64; words];
+                for &l in &extra {
+                    if let Some(class) = low_tax.node(l as usize).classes.first()
+                        && let Some(n) = plus_tax.node_of(class)
+                    {
+                        shun[n / 64] |= 1 << (n % 64);
+                    }
+                }
+                let made = guarded::assigned(
+                    &triggers,
+                    &clauses,
+                    &profiles,
+                    &plus_tax,
+                    plus_rows,
+                    &individuals,
+                    sites.as_ref(),
+                    turn,
+                    Some(&shun),
+                    &s,
+                )?;
+                let Some((owned, _)) = made else {
+                    break;
+                };
+                if bound(owned, uppers, runs)?.is_none() {
+                    return Ok(None);
+                }
             }
             Ok(Some(()))
         };
-        match round(&mut uppers, &mut effort.runs) {
+        let rr = round(uppers, runs);
+        match rr {
             // a refusal of memory ends the round and keeps the bounds it made
             Ok(_) | Err(Error::Memory { .. }) => {}
             Err(e) => return Err(e),
         }
         // the clauses, the witness run and the axioms of the bounds are dropped
         meter.settle(mark, 0, kept.get());
-        if uppers.len() > before {
-            let Some(found) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s)? else {
-                return Ok(None);
-            };
-            (open, apart) = found;
-        }
-    }
-    if uppers.is_empty() {
-        return Ok(None);
-    }
-    // the bounds decide no type of an individual that they leave apart
-    if apart {
-        return Ok(None);
-    }
-    effort.guarded = uppers.iter().filter(|up| up.probed).count();
-    drop((uppers, low_types));
+        Ok(uppers.len() > before)
+    };
 
-    // the classes left take their rows from a run of Tier D on their module
-    let mut generators = Rows::default();
-    if !open.is_empty() {
+    // The rows that a run of Tier D on the module of the classes left gives them, or
+    // `None` when the module does not settle them.
+    let settle = |open: &[u32],
+                  runs: &mut usize,
+                  settled: &mut usize|
+     -> Result<Option<Rows>, Error> {
         if !plain_roles {
             return Ok(None);
         }
         let mut seed: Vec<&Class> = Vec::new();
-        for &x in &open {
+        for &x in open {
             for c in &low_tax.node(x as usize).classes {
                 if !matches!(
                     c.as_str(),
@@ -1602,19 +1967,72 @@ pub(super) fn classify(
                 return Ok(None);
             }
         }
-        effort.settled = seed.len();
+        *settled = seed.len();
         drop((seed, terminology));
         // the module borrows the halves, which live until its run is done
         s.grow(Interner::EMPTY_INIT_BYTES + size_of::<Saturation>())?;
         let Some((_, true, hierarchy, _)) =
-            component(session, &module, beside(&meter), false, &mut effort.runs)?
+            component(session, &module, beside(&meter), false, true, runs)?
         else {
             return Ok(None);
         };
         drop(module);
         s.grow(hierarchy.estimated_bytes())?;
-        generators = Rows::from_taxonomy(&hierarchy, &meter, limits)?;
+        Ok(Some(Rows::from_taxonomy(&hierarchy, &meter, limits)?))
+    };
+
+    // The rounds of guarded bounds, each made once: while no bound is consistent or
+    // the bounds leave the types of an individual apart, and once more for the classes
+    // that a module does not settle.
+    let rounds = [(false, false), (true, false), (true, true)];
+    let mut round = 0;
+    let mut generators = Rows::default();
+    loop {
+        while round < rounds.len() && guardable && (uppers.is_empty() || apart) {
+            let (guard_restrictions, assign) = rounds[round];
+            round += 1;
+            if guard(guard_restrictions, assign, &mut uppers, &mut effort.runs)? {
+                let Some(found) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s, None)? else {
+                    return Ok(None);
+                };
+                (open, apart) = found;
+            }
+        }
+        if uppers.is_empty() {
+            return Ok(None);
+        }
+        // the bounds decide no type of an individual that they leave apart
+        if apart {
+            return Ok(None);
+        }
+        if open.is_empty() {
+            break;
+        }
+        // the classes left take their rows from a run of Tier D on their module
+        if let Some(rows) = settle(&open, &mut effort.runs, &mut effort.settled)? {
+            generators = rows;
+            break;
+        }
+        effort.settled = 0;
+        // the round that assigns its picks can still close rows that the module did not
+        if !guardable || round >= rounds.len() {
+            return Ok(None);
+        }
+        round = rounds.len();
+        let before = open.len();
+        if !guard(true, true, &mut uppers, &mut effort.runs)? {
+            return Ok(None);
+        }
+        let Some(found) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s, None)? else {
+            return Ok(None);
+        };
+        (open, apart) = found;
+        if open.len() >= before {
+            return Ok(None);
+        }
     }
+    effort.guarded = uppers.iter().filter(|up| up.probed).count();
+    drop((uppers, low_types));
     drop((low_rows, open));
 
     let Some((answer, true, tax, stats, with)) =

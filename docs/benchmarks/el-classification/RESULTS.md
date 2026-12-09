@@ -111,6 +111,7 @@ keeps its own figures, which a sweep with both references replaces.
 | `dc71e3d44`, without the bounds | 266 | 117 | 1 | 0 | 0 | 0 |
 | `d47b5392f` with the bounds | 322 | 61 | 1 | 55 | 21 | 2 |
 | `464ea5551` with the guarded bounds | 335 | 48 | 1 | 68 | 25 | 2 |
+| `18225ae6e` with the assigned picks and the lemmas | 345 | 38 | 1 | 78 | 27 | 3 |
 
 No input that was complete lost its answer, and the 320 inputs that the first build of
 the bounds completed keep their taxonomy and realization bytes. `ore_ont_1853` completes
@@ -123,19 +124,32 @@ a data restriction and a module's rows. The 322 inputs that were complete keep t
 taxonomy and realization bytes, and the 13 give the same bytes at one and four threads
 under both expansion strategies. The base of the comparison is the build of `464ea5551`
 on the same host in the same session. The 36 inputs whose bounds still decline take
-182 s in total against 159 s, and the whole sweep 858 s against 810 s. The 13 inputs
-have no reference comparison, which roadmap item 1745 tracks.
+182 s in total against 159 s, and the whole sweep 858 s against 810 s.
+
+The [assigned picks](../../specs/F24-owl-classification/SPEC.md#assigned-picks), the
+lemmas of the lower bound and the wider reading of the module step settle 10 more
+inputs, one of them inconsistent and three with a module's rows. The 335 inputs that
+were complete keep their taxonomy and realization bytes, and the 10 give the same bytes
+at one and four threads under both expansion strategies. The base of the comparison is
+the sweep of `18225ae6e` on the same host earlier the same day, so the times of the two
+are not a timing comparison. The 26 inputs whose bounds still decline take 192 s in
+total against 157 s, and the whole sweep 904 s against 858 s, which roadmap item 1745
+carries.
 
 Konclude 0.7.0-1138 classified and realized the 55 settled inputs and `ore_ont_1853` on
 `atlas` with one worker. The taxonomy check is the strict comparison of the Phase 8 sweep
 on Konclude's reduced hierarchy, and the realization check compares the named types of
-every individual and requires the same individuals.
+every individual and requires the same individuals. The second run compares the 13
+inputs that the guarded bounds settle and the 10 that the assigned picks settle.
 
 | Check | Inputs | Agree |
 |---|---:|---:|
 | Taxonomy | 56 | 56 |
 | Consistency | 56 | 56 |
 | Named types of individuals | 56 | 55 |
+| Taxonomy, guarded and assigned bounds | 23 | 23 |
+| Consistency, guarded and assigned bounds | 23 | 23 |
+| Named types of individuals, guarded and assigned bounds | 23 | 23 |
 
 The 55 settled inputs hold 327,439 classes and 124,284 individuals. Both reasoners find
 `ore_ont_12174` and `ore_ont_5753` inconsistent. On `ore_ont_10929` Konclude writes only
@@ -144,6 +158,9 @@ type Konclude gives and 3,633 more, of which 1,817 are asserted and 1,816 follow
 asserted class and an asserted property value through one definition. The converter of
 `konclude.py` rejects an input with anonymous individuals, so the realization of 31
 inputs was converted from Konclude's output alone, without the input's declarations.
+The 23 inputs of the second run hold 301,499 classes and 34,595 individuals with 263,102
+named types, and both reasoners find `ore_ont_13219` inconsistent. Konclude ends with a
+segmentation fault on `ore_ont_10860`, which stays partial and is not compared.
 
 ### A larger bound for the module's run and two Horn prunings
 
@@ -4667,6 +4684,7 @@ The table below preserves the execution host, Boat worker identifier, build tool
 |---|---|---|---|---|
 | [ORE 2015 DL held-out & final set](#ore-2015-dl-held-out-and-final-set-item-603-phase-8) | Boat `bx_azx7qhs7` | Commit `d8c62b2128351aae5e5363701121db32e8208ed8`; EL Batch 87 baseline `bf77c294077ca308778f16b97657e3d8ec8194a7` | `ore2015_sample.zip` SHA-256 `775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`; release `el_classify` SHA-256 `69ff52941e13041363a17ef68a26e12475ad450323ebd085700f47e56d750cdc` | Working sweep ([F24 outcome](../../specs/F24-owl-classification/SPEC.md#outcome)) |
 | [Horn bounds on ORE 2015 DL](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set) | Sparkles on `forge` and Konclude on `atlas` (Intel Core i5-13500, `/home/kclejeune/lanes/.heavy.lock`) | Release `el_classify`, `crates` tree `92d82d78e30d65a47a6f291ee909ca1934b3b090`, Rust 1.99.1, Boxington 2.0.1; Konclude 0.7.0-1138 | 384 files of `ore2015_sample.zip`; sweep binary SHA-256 `2cee007ab94267695d64b99c8f98d2483dc0a60f5911d9e93024d823772ac624`; input digests in the record | [record.json](runs/2026-12-09-horn-bounds-konclude-atlas/record.json), [compare.jsonl](runs/2026-12-09-horn-bounds-konclude-atlas/compare.jsonl) |
+| [Assigned picks on ORE 2015 DL](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set) | Sparkles on `forge` and Konclude on `atlas` (Intel Core i5-13500, `/home/kclejeune/lanes/.heavy.lock`) | Release `el_classify`, `crates` tree `721ba6879d9559d9baf96a8cf0453e4a1e0c3e17`, Rust 1.99.1, Boxington 2.0.1; Konclude 0.7.0-1138 | 384 files of `ore2015_sample.zip`; sweep binary SHA-256 `ca192c4dd6e68480d0f0d7efb24459d4a5af9261f6ad2b691a293c0f4deb1216`; input digests in the record | [record.json](runs/2026-12-09-assigned-bounds-konclude-atlas/record.json), [compare.jsonl](runs/2026-12-09-assigned-bounds-konclude-atlas/compare.jsonl) |
 | [Constructs outside the datatype checker on ORE 2015 DL](#constructs-outside-the-datatype-checker-and-named-data-values-on-the-ore-2015-dl-set) | Sparkles on `forge` and Konclude on `atlas` (Intel Core i5-13500, `/home/kclejeune/lanes/.heavy.lock`) | Release `el_classify`, `crates` tree in the record, Rust 1.99.1, Boxington 2.0.1; Konclude 0.7.0-1138 | 384 files of `ore2015_sample.zip`; binary and input digests in the record | [record.json](runs/2026-12-09-shape-bounds-forge/record.json), [compare.jsonl](runs/2026-12-09-shape-bounds-forge/compare.jsonl) |
 | [Incremental native DL (Boat)](#incremental-native-dl-classification) | Boat `bx_z8s55a5v` (AMD Ryzen 9 9950X, 8 vCPU, Linux 6.8.0-117-generic) | Release `incremental_classify`, `crates` tree `325f4dfd273678cf44ab045513cb090cd0430ef1`, Rust 1.99.1, Boxington 1.29.1 | `horn_indiv_keys_univ_data.ofn` SHA-256 `0deb95d3a081060f85933e0eb64b691a4de485bb5165025d135c85ad54c52836`; `counting_alchiq.ofn` SHA-256 `16998d75cc05183c298a45576dcda1d0826707e8ba5480edc1c9c3d4b624ec48`; `tierd_data_disj.ofn` SHA-256 `e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4` | Boat development run (item 753) |
 | [Incremental native DL (Atlas)](#atlas-confirmation) | `atlas` (Intel Core i5-13500, 1 or 4 P-cores, both host locks) | Release `incremental_classify` (pinned in run record) | Same three generated workloads (`--edits 10 --seed 7 --check`) | [record.json](runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json) |
