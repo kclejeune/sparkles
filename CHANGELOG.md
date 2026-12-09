@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Horn bounds settle an ontology after Tier D falls back
+
+A classification whose bounded run of Tier D fell back and left axioms out now tries to
+settle the whole ontology from Horn ontologies that bound it. A lower bound weakens each
+axiom that is not Horn and an upper bound strengthens it by choosing one disjunct, the
+Horn rules classify both in full, and a class or individual whose answers agree has its
+exact answer. Tier D classifies the bottom-locality module of the classes left open when
+that module names no individual, and a Horn run over the lower bound and that module's
+hierarchy gives the answer, which reports `complete` with the new
+`Stats::bounds_certified`, `bounds_runs` and `bounds_settled`. The bounds share the run's
+memory limit and cancellation and take at most half of the time a deadline leaves. They
+decline when no pick of a disjunct is consistent for the named individuals, which
+roadmap item 1745 tracks, and the fallback's answer then stays as it was. The new
+`Limits::bounds`, on by default, turns the step off.
+A fallback that is already inconsistent takes the first lower bound's run only. The state
+of each bound's saturation stays counted against the memory limit while it lives, with
+the rows and types read beside it, and the reads of a union's common superclasses poll
+the deadline and cancellation.
+On `forge` at four threads with a 180-second limit, 322 of the 384 held-out and final
+ORE 2015 DL inputs classify completely against 266 at `dc71e3d44`, 61 stay partial and
+one times out. The bounds settle 55 of them, which give the same taxonomy and realization
+at one and four threads under both expansion strategies. Konclude 0.7.0-1138 on `atlas`
+agrees with all 55 on the taxonomy and on consistency, and on the named types of every
+individual of 54. On `ore_ont_10929` it omits the asserted classes of 1,817 individuals,
+and Sparkles's answer holds every type Konclude gives. A seeded test compares the bounds
+with the unbounded run on 300 generated ALCHOIQ ontologies under two budgets. A fallback
+whose bounds decline pays for their Horn runs, which took the 49 such inputs from 150 s
+to 198 s in total on that shared host.
+
 ### Insertion scans of the DL clause store leave the work bound to conclusions
 
 The clause store of the OWL 2 DL classifier charged the work bound one unit for every 128

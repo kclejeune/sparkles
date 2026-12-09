@@ -106,7 +106,12 @@ fn an_attempt_past_its_bound_takes_the_answer_of_the_horn_rules() {
         // can derive more or fewer, so the bound there is one conclusion.
         let below = if threads == 1 { work - 1 } else { 1 };
         let mut k = Classifier::of(&held);
-        let out = k.classify(&limits(threads, Some(below))).unwrap();
+        let out = k
+            .classify(&Limits {
+                bounds: false,
+                ..limits(threads, Some(below))
+            })
+            .unwrap();
         assert!(out.stats.dl_attempt_over, "{threads} threads");
         assert!(out.stats.dl_over_budget);
         assert!(!out.stats.dl_counting_over && !out.stats.dl_rooted_over);
@@ -255,6 +260,7 @@ fn past_memory(held: &[Axiom], threads: usize) -> (Classifier, Classification) {
         let out = k.classify(&Limits {
             threads,
             max_memory: Some(limit),
+            bounds: false,
             ..Limits::default()
         });
         (k, out)

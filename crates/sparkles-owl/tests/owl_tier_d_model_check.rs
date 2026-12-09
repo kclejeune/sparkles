@@ -5653,12 +5653,15 @@ fn partial_answer_and_budget_contracts() {
         }
 
         // 4. Deterministic Tier D work/attempt step budgets (`dl_work`, `dl_attempt_work`, `dl_attempt_width`).
+        // The Horn bounds settle these small inputs after the fallback, so the runs keep them
+        // off and read the answer of the fallback itself.
         for (budget_label, lim) in [
             (
                 "dl_work_1",
                 Limits {
                     threads: 1,
                     dl_work: Some(1),
+                    bounds: false,
                     ..Limits::default()
                 },
             ),
@@ -5667,6 +5670,7 @@ fn partial_answer_and_budget_contracts() {
                 Limits {
                     threads: 1,
                     dl_attempt_work: Some(1),
+                    bounds: false,
                     ..Limits::default()
                 },
             ),
@@ -5675,6 +5679,7 @@ fn partial_answer_and_budget_contracts() {
                 Limits {
                     threads: 1,
                     dl_attempt_width: Some(1),
+                    bounds: false,
                     ..Limits::default()
                 },
             ),

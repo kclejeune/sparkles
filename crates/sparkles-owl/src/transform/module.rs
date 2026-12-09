@@ -446,6 +446,29 @@ impl<'m> Meter<'m> {
         true
     }
 
+    /// Makes room for `additional` more elements of `v`, admitting the growth and the
+    /// reallocation overlap before allocating when the vector's capacity is too small.
+    pub(crate) fn reserve<T>(&self, v: &mut Vec<T>, additional: usize) -> bool {
+        let Some(need) = v.len().checked_add(additional) else {
+            return false;
+        };
+        if need > v.capacity() {
+            let size = std::mem::size_of::<T>();
+            let old_cap = v.capacity();
+            let new_cap = need.max(next_cap(old_cap, size));
+            let new_bytes = new_cap.saturating_mul(size);
+            if !self.regrow(old_cap.saturating_mul(size), new_bytes) {
+                return false;
+            }
+            v.reserve_exact(new_cap - v.len());
+            let actual_bytes = v.capacity().saturating_mul(size);
+            if actual_bytes > new_bytes && !self.grow(actual_bytes - new_bytes) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Resizes `v` to `new_len` filled with `val`, admitting conservative growth and
     /// reallocation overlap before allocating when `new_len > v.capacity()`.
     pub(crate) fn resize_vec<T: Clone>(&self, v: &mut Vec<T>, new_len: usize, val: T) -> bool {

@@ -52,6 +52,7 @@ fn a_counting_attempt_past_its_bound_reports_the_excluded_axioms() {
         .classify(&Limits {
             threads: 1,
             dl_work: Some(1),
+            bounds: false,
             ..Limits::default()
         })
         .unwrap();
@@ -61,6 +62,26 @@ fn a_counting_attempt_past_its_bound_reports_the_excluded_axioms() {
     for a in ["A", "C"] {
         assert!(!out.taxonomy.is_subclass(&c(a), &Class::nothing()));
     }
+}
+
+/// The Horn bounds settle the answer after the counting attempt passed its bound: the
+/// upper bound leaves `A` unsatisfiable, and Tier D decides it on the module of `A`.
+#[test]
+fn horn_bounds_settle_a_counting_attempt_past_its_bound() {
+    let ax = axioms(CLASH);
+    let mut k = Classifier::of(&ax);
+    let out = k
+        .classify(&Limits {
+            threads: 1,
+            dl_work: Some(1),
+            ..Limits::default()
+        })
+        .unwrap();
+    assert!(out.stats.dl_counting_over && out.stats.bounds_certified);
+    assert_eq!(out.stats.bounds_settled, 1);
+    assert!(out.complete && k.excluded().is_empty());
+    assert!(out.taxonomy.is_subclass(&c("A"), &Class::nothing()));
+    assert!(!out.taxonomy.is_subclass(&c("C"), &Class::nothing()));
 }
 
 #[test]
