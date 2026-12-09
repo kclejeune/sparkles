@@ -3146,8 +3146,9 @@ async fn cursor_graph_and_ask_formats_use_the_negotiated_query_form() {
     .await;
     assert_eq!(pull.status, StatusCode::OK, "{}", pull.text());
     let doc = pull.json();
-    assert_eq!(doc["quads"].as_array().unwrap().len(), 1);
-    assert_eq!(doc["quads"][0].as_array().unwrap().len(), 4);
+    // a default-graph statement is a triple, as in the eager document
+    assert_eq!(doc["triples"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["triples"][0].as_array().unwrap().len(), 3);
     assert_eq!(doc["meta"]["status"], "stopped");
 }
 

@@ -2229,9 +2229,10 @@ fn native_graph_document_and_jena_writers_stream_and_fuse_failures() {
     let stats =
         results::write_cursor_graph_native_json(&mut cursor, &mut out, Some(2), None).unwrap();
     let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(doc["quads"].as_array().unwrap().len(), 2);
-    assert_eq!(doc["quads"][0].as_array().unwrap().len(), 4);
-    assert_eq!(doc["quads"][0][3], serde_json::Value::Null);
+    // default-graph statements are triples, as in the eager document
+    assert_eq!(doc["triples"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["triples"][0].as_array().unwrap().len(), 3);
+    assert!(doc.get("quads").is_none(), "{doc}");
     assert_eq!(doc["meta"]["totalRows"], serde_json::Value::Null);
     assert_eq!(stats.status, CursorStatus::Stopped);
     for format in [

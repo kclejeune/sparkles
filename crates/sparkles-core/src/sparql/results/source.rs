@@ -1080,8 +1080,10 @@ pub(super) trait StatementVisitor {
 pub(super) enum NativeGraphLayout {
     /// The triples in `triples`, then the quads in `quads` when the result has any.
     Split { quads: bool },
-    /// An empty `triples` and every statement in `quads`, with a null default graph.
-    Quads,
+    /// A cursor's statements, which are all quads: the default-graph ones in `triples`,
+    /// as the eager document holds a CONSTRUCT's, until the first named-graph quad, and
+    /// every statement from there on in `quads`.
+    Streamed,
 }
 
 /// The statements of a CONSTRUCT or DESCRIBE, with the checks, the accounting, the
@@ -1225,7 +1227,8 @@ pub(super) struct CursorCharge {
     pub(super) bytes: u64,
 }
 
-/// A CONSTRUCT or DESCRIBE cursor. Its statements are quads in production order, with
+/// A CONSTRUCT or DESCRIBE cursor. Its statements are quads in production order, the
+/// default-graph ones written as triples until the first named-graph quad, with
 /// the cancellation and deadline check every 1,024 statements and a cursor closed once
 /// `send` statements have been handed over.
 pub(super) struct CursorGraph<'c> {
@@ -1313,7 +1316,7 @@ impl GraphSource for CursorGraph<'_> {
     }
 
     fn native_layout(&self) -> NativeGraphLayout {
-        NativeGraphLayout::Quads
+        NativeGraphLayout::Streamed
     }
 
     fn native_trailer(

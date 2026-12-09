@@ -977,7 +977,10 @@ impl<S: GraphSource, W: Write, F: FnOnce() -> std::io::Result<()>> StatementVisi
         }
         match statement {
             Statement::Triple(t) => self.writer.triple(t).map_err(io)?,
-            Statement::Quad(q) if self.format.quads() => self.writer.quad(q).map_err(io)?,
+            // a default-graph statement is a triple whichever source produced it
+            Statement::Quad(q) if self.format.quads() && !q.graph_name.is_default_graph() => {
+                self.writer.quad(q).map_err(io)?
+            }
             Statement::Quad(q) if q.graph_name.is_default_graph() => self
                 .writer
                 .triple(&oxrdf::Triple::new(
@@ -1017,14 +1020,12 @@ fn native_graph<S: GraphSource>(
     let layout = source.native_layout();
     out.write_all(b"{\"queryType\":")?;
     json(&mut *out, &source.kind())?;
-    out.write_all(match layout {
-        NativeGraphLayout::Split { .. } => b",\"triples\":[",
-        NativeGraphLayout::Quads => b",\"triples\":[],\"quads\":[",
-    })?;
+    out.write_all(b",\"triples\":[")?;
     let mut rows = NativeGraphRows {
         out: &mut *out,
         staged,
-        in_triples: matches!(layout, NativeGraphLayout::Split { .. }),
+        in_triples: true,
+        fold_default: layout == NativeGraphLayout::Streamed,
         section: 0,
         sent: 0,
         flush: S::FLUSH_FIRST,
@@ -1043,6 +1044,8 @@ struct NativeGraphRows<'o, 'w> {
     staged: &'o Cell<u64>,
     /// the statements go into `triples`, until the first quad of a split layout
     in_triples: bool,
+    /// a default-graph quad goes into `triples` while it is open, for a cursor's layout
+    fold_default: bool,
     /// the statements written into the open array
     section: u64,
     sent: u64,
@@ -1080,6 +1083,23 @@ impl StatementVisitor for NativeGraphRows<'_, '_> {
                         ],
                     )?;
                 }
+            }
+            // a cursor's default-graph statement belongs in `triples` while it is open
+            Statement::Quad(q)
+                if self.fold_default && self.in_triples && q.graph_name.is_default_graph() =>
+            {
+                if self.section > 0 {
+                    out.write_all(b",")?;
+                }
+                let q = q.as_ref();
+                json(
+                    &mut *out,
+                    &[
+                        NativeTerm(q.subject.into()),
+                        NativeTerm(q.predicate.into()),
+                        NativeTerm(q.object),
+                    ],
+                )?;
             }
             Statement::Quad(q) => {
                 if std::mem::take(&mut self.in_triples) {
