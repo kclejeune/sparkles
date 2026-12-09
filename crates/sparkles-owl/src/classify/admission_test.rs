@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Point {
+    HybridIndexRows,
     BeforeDebit,
     Observed,
     #[allow(dead_code)] // The test-only parent snapshot has no admission lock.

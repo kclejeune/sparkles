@@ -482,3 +482,99 @@ fn exact_palette_budget_is_invariant_under_reordering() {
         }
     }
 }
+
+#[test]
+fn class_chain_stops_before_index_rows_at_the_exact_work_cutoff() {
+    use std::fmt::Write;
+    let mut src = String::from(
+        "ObjectPropertyRange(:p ObjectOneOf(:red :blue)) FunctionalObjectProperty(:p)",
+    );
+    for i in 0..40 {
+        write!(
+            src,
+            " SubClassOf(:C{i} :C{}) ClassAssertion(:C{i} :i{i})",
+            i + 1
+        )
+        .unwrap();
+    }
+    let ax = ontology(&src);
+    let rows: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+    // One unit pays for roles. With a second unit the row builder starts,
+    // then refuses the first inclusion scan before allocating its pair buffer.
+    for (cap, enters_rows) in [(1112, false), (1113, true)] {
+        let entered = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = entered.clone();
+        let (answer, work, evidence, _) = admission_test::with_hook(
+            move |point| {
+                if point == admission_test::Point::HybridIndexRows {
+                    seen.set(true);
+                }
+            },
+            || {
+                hybrid_attempt(
+                    &rows,
+                    &Limits {
+                        threads: 1,
+                        dl_work: Some(cap),
+                        ..Limits::default()
+                    },
+                )
+            },
+        );
+        assert!(answer.is_none());
+        assert_eq!(entered.get(), enters_rows);
+        assert_eq!((work, evidence.assembly), (1111, cap - 1111));
+    }
+}
+
+#[test]
+fn role_chain_fallback_stays_within_the_physical_heap_cap() {
+    let ax = role_chain();
+    let rows: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+    let cap = 1_416_000;
+    let limits = Limits {
+        threads: 1,
+        max_memory: Some(cap),
+        dl_work: Some(524_288),
+        ..Limits::default()
+    };
+    let (result, heap) =
+        numeric::tests::measure(|| Saturation::new().classify(&rows, None, &limits));
+    assert!(matches!(result, Err(Error::Memory { .. })));
+    assert!(
+        heap.peak <= cap,
+        "allocated {} bytes under a {cap}-byte cap",
+        heap.peak
+    );
+}
+
+#[test]
+fn unsupported_role_axiom_costs_the_same_at_either_end() {
+    use std::fmt::Write;
+    let mut src = String::from(
+        "ObjectPropertyRange(:p ObjectOneOf(:red :blue)) FunctionalObjectProperty(:p)",
+    );
+    for i in 0..100 {
+        write!(src, " SubObjectPropertyOf(:r{i} :r{})", i + 1).unwrap();
+    }
+    src.push_str(" DisjointObjectProperties(:p :q)");
+    let ax = ontology(&src);
+    let mut rows: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+    let attempt = |rows: &[&K]| {
+        let out = Saturation::new()
+            .classify(
+                rows,
+                None,
+                &Limits {
+                    threads: 1,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+        assert!(!out.stats.hybrid_certified && out.stats.hybrid_evidence.abandoned);
+        out.stats.hybrid_work
+    };
+    let last = attempt(&rows);
+    rows.rotate_right(1);
+    assert_eq!(attempt(&rows), last);
+}

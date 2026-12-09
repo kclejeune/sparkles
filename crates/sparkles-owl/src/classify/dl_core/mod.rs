@@ -79,12 +79,22 @@ fn canonical_rows<'a>(input: &[&'a K], b: &mut Budget) -> Result<Vec<&'a K>> {
         return Ok(Vec::new());
     };
     let mut rows = b.zeros(input.len(), (("", 0u64), first))?;
+    let mut unsupported = false;
     for (dst, &ax) in rows.iter_mut().zip(input) {
         b.read()?;
         // Validate recursive expressions before any structural comparison or
         // hashing. A bounded IRI prefix keeps related names near one another.
         if logical(ax) && !index::top_inclusion(ax) {
-            syntax::axiom(ax, b)?;
+            match syntax::axiom(ax, b) {
+                Ok(()) => {}
+                Err(Stop::Limit) => {
+                    // Skip recursive hashing of this row, but charge the remaining
+                    // rows identically wherever the unsupported row appeared.
+                    unsupported = true;
+                    continue;
+                }
+                Err(stop) => return Err(stop),
+            }
         }
         let first_iri = visit_axiom_entities(ax, &mut |e| {
             let iri = match e {
@@ -105,6 +115,9 @@ fn canonical_rows<'a>(input: &[&'a K], b: &mut Budget) -> Result<Vec<&'a K>> {
         )
         .map_err(diagnostic_stop)?;
         *dst = ((first_iri, hash.finish()), ax);
+    }
+    if unsupported {
+        return Err(Stop::Limit);
     }
     let mut scratch = b.zeros(rows.len(), (("", 0), first))?;
     let mut width = 1usize;

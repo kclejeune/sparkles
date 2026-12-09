@@ -1112,7 +1112,7 @@ impl std::error::Error for Error {}
 /// Counters for the bounded model and proof search before ordinary fallback.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HybridEvidence {
-    /// Native role-table work and conclusions admitted during assembly, including discarded attempts.
+    /// Native index work and conclusions admitted during assembly, including discarded attempts.
     pub assembly: usize,
     pub literals: usize,
     pub propagations: usize,

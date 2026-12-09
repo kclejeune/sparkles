@@ -10606,10 +10606,10 @@ ordinary classifier on the original axioms. The optional search shares one
 allowance across all bounds and queries. It charges for new clauses, decisions,
 resolution steps and each group of 16 elementary visits. The remaining
 allowance pays for the original profile diagnostics, the taxonomy built from
-the certified rows, the native role hierarchy and saturation of the named
+the certified rows, native index construction and saturation of the named
 results. The classifier orders borrowed source rows before collecting its
 signature. The example reports certificate work in `hybridWork` and native
-role-table work and assembly conclusions in `hybridEvidence.assembly`. Both
+index work and assembly conclusions in `hybridEvidence.assembly`. Both
 contribute to the 524,288 acceptance ceiling.
 Search scratch and decoded models use the caller's memory admission.
 
