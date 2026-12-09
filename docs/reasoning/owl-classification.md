@@ -30,6 +30,10 @@ OWL 2 Functional-Style Syntax (`.ofn`, `text/owl-functional`) streams into tripl
 
 Tier D checks large datatype components as their premises meet at one subject. Conflicts preserve premise conditions, and a cover can supply several alternative data values.
 
+Tier D keeps an inclusion with two classes on its left, such as `A ⊓ B ⊑ C ⊔ D`, under both classes, so it fires on whichever of the two a context derives last. A class that eight or more such inclusions share also gets a directory of them by their other class. A context or individual that derives the shared class then visits only the inclusions whose other class it already holds. The directory changes which inclusions a derivation step visits and never what the run derives. It takes 12 bytes for each inclusion it lists and a fixed header, which count against the classification's memory limit. The directory is optional. When the memory limit or the caller's pool refuses it, the run keeps the plain lists, and a run that kept the directory and then stopped on memory starts again without it before a lower tier takes over. The entries that a lookup in the directory reads count toward Tier D's work bound, as one derived conclusion for every 16 entries.
+
+An inclusion of the form `⊤ ⊑ ∀r.¬A ⊔ H`, where `A` is a named class and `H` is a union of named classes, is read as `∃r.A ⊑ H`. It then fires where an `r` edge reaches an `A` and no longer adds a universal restriction to every context. A run that counts successors keeps the first reading, since its cardinality rules use the universal restriction. A run over an ontology with individuals or nominals keeps the first reading too, since its rules for individuals can pass their work bound on the second reading where they finish on the first.
+
 Horn and disjunctive rules activate only when the ontology requires them. Any tier exceeding its budget falls back to the tier below and records overflow and omitted axioms in its coverage report.
 
 A complete Horn run can also classify certain ontologies with finite enumerations

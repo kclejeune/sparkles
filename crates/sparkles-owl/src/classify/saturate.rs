@@ -2120,6 +2120,9 @@ impl<S: Sink> Sink for Guard<'_, S> {
     fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
         self.out.card_reads()
     }
+    fn guard_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        self.out.guard_reads()
+    }
     fn busy(&self) -> bool {
         self.out.busy()
     }
@@ -2293,6 +2296,9 @@ impl<S: Sink> Sink for DlGuard<'_, S> {
     fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
         self.out.card_reads()
     }
+    fn guard_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        self.out.guard_reads()
+    }
     fn busy(&self) -> bool {
         self.out.busy()
     }
@@ -2430,6 +2436,9 @@ impl<S: Sink> Sink for CreditGuard<'_, S> {
     fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
         self.out.card_reads()
     }
+    fn guard_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        self.out.guard_reads()
+    }
     fn busy(&self) -> bool {
         self.out.busy()
     }
@@ -2525,6 +2534,8 @@ struct StepOut {
     /// final per-activation algebraic cardinality read remainders (`< WORK_READS`) collected
     /// during a `steps` activation phase for deterministic folding at the step boundary
     card_reads: usize,
+    /// as `card_reads`, for the reads of the guarded dispatch
+    guard_reads: usize,
 }
 
 /// What a worker counted since it last added to the totals.
@@ -2838,6 +2849,9 @@ struct ActivationMeter {
     /// carried remainder `< WORK_READS` of billed algebraic cardinality reads
     /// ([`Sink::card_reads`], item 603)
     card_reads: std::cell::Cell<usize>,
+    /// carried remainder `< WORK_READS` of the billed reads of the guarded dispatch
+    /// ([`Sink::guard_reads`])
+    guard_reads: std::cell::Cell<usize>,
 }
 
 /// Where a context's rules send their conclusions: to itself, applied in the same pass,
@@ -3199,6 +3213,13 @@ pub trait Sink {
     /// Carried remainder of billed algebraic cardinality reads for this activation (item 603),
     /// kept per-activation so parallel `dl_steps` threads never race on work billing.
     fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        None
+    }
+    /// Carried remainder of the reads that the guarded dispatch's lookups and merges
+    /// charge to the work bound ([`super::dl_rules::finish_guard_meter`]), kept for each
+    /// activation so that parallel activations never race on the charge and a lookup
+    /// touches no count that the run's threads share.
+    fn guard_reads(&self) -> Option<&std::cell::Cell<usize>> {
         None
     }
     /// what the contexts of Tier D share
@@ -3685,6 +3706,9 @@ impl Sink for Out<'_, '_> {
     }
     fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
         self.run.steps.then_some(&self.meter.card_reads)
+    }
+    fn guard_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        Some(&self.meter.guard_reads)
     }
 
     #[inline]
@@ -5298,6 +5322,7 @@ impl<'a> Run<'a> {
                 }
                 let mut woke: Vec<Ex> = Vec::new();
                 let mut step_card_reads = 0usize;
+                let mut step_guard_reads = 0usize;
                 for (o, w) in sh.outs.iter().zip(&sh.woke) {
                     let mut o = o.write();
                     later.extend(o.again.drain(..));
@@ -5305,7 +5330,14 @@ impl<'a> Run<'a> {
                     o.segs.clear();
                     step_card_reads =
                         step_card_reads.saturating_add(std::mem::take(&mut o.card_reads));
+                    step_guard_reads =
+                        step_guard_reads.saturating_add(std::mem::take(&mut o.guard_reads));
                     woke.append(&mut w.lock());
+                }
+                // the reads that the step's lookups left short of a conclusion join the
+                // run's, whose sum is the same on every schedule
+                if let Some(d) = self.bounds.dl {
+                    d.fold_guard_reads(step_guard_reads);
                 }
                 if step_card_reads > 0
                     && let Some(d) = self.bounds.dl
@@ -5367,7 +5399,8 @@ impl<'a> Run<'a> {
                 &mut o.outbox,
                 &mut o.marks,
             );
-            o.card_reads = o.card_reads.saturating_add(rem);
+            o.card_reads = o.card_reads.saturating_add(rem.0);
+            o.guard_reads = o.guard_reads.saturating_add(rem.1);
             o.segs.push((at as u32, o.outbox.steps.len()));
         }
         self.flush(&mut o.tally);
@@ -5857,7 +5890,7 @@ impl<'a> Run<'a> {
         local: &mut Vec<Concl>,
         outbox: &mut Outbox,
         marks: &mut Marks,
-    ) -> usize {
+    ) -> (usize, usize) {
         let ctx = self.get(me);
         let mut st = ctx.st.lock();
         local.clear();
@@ -6127,10 +6160,16 @@ impl<'a> Run<'a> {
         {
             word.fetch_or(1u64 << (me & 63), Ordering::Relaxed);
         }
-        let card_reads = if self.steps {
-            out.meter.card_reads.replace(0)
+        // the reads that the activation's lookups left short of a conclusion: a run in
+        // steps folds them into the run's as the step ends, and any other run here
+        let guard_reads = out.meter.guard_reads.replace(0);
+        let reads = if self.steps {
+            (out.meter.card_reads.replace(0), guard_reads)
         } else {
-            0
+            if let Some(d) = self.bounds.dl {
+                d.fold_guard_reads(guard_reads);
+            }
+            (0, 0)
         };
         // the activation charges what it kept as it ends
         #[cfg(test)]
@@ -6145,7 +6184,7 @@ impl<'a> Run<'a> {
         if !self.stopped() && (gave_way || !ctx.todo.lock().is_empty()) && self.mark(ctx) {
             mine.push_back(me);
         }
-        card_reads
+        reads
     }
 
     #[cold]

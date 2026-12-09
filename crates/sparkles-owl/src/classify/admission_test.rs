@@ -135,6 +135,20 @@ pub(super) enum Point {
     OriginalRangeFill,
     OriginalRangeAfterFill,
     BeforePanicWake,
+    /// The build allocated the directory of guarded rows: the bytes of the index that
+    /// the build's budget held before it admitted the directory, the directory's own
+    /// bytes, and the bytes of the index with the directory in it.
+    GuardDirectory {
+        charged: usize,
+        directory: usize,
+        index: usize,
+    },
+    /// The build kept the plain postings because the directory's admission, or the
+    /// admission of the index that only the directory asked for, was refused.
+    GuardRefused,
+    /// A run that kept the directory stopped on memory and starts again with the plain
+    /// postings.
+    GuardPlainRetry,
     RebaseAccountStart,
     RebaseAccountAxiomsStart,
     RebaseAccountEnd,
