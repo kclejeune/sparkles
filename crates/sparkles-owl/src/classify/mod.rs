@@ -74,6 +74,7 @@
 
 #[cfg(test)]
 mod admission_test;
+mod bounds;
 mod certified;
 mod copy;
 #[cfg(test)]
@@ -875,6 +876,12 @@ pub struct Limits {
     pub dl_work: Option<usize>,
     /// Try the checked finite-model and ground-refutation solver on counted palettes.
     pub hybrid: bool,
+    /// After a run of Tier D fell back and left axioms out, try to settle the ontology
+    /// from Horn lower and upper bounds of it ([`Stats::bounds_certified`]). On by
+    /// default. False keeps the answer of the fallback, with the axioms it left out. The
+    /// classifier's own unit tests take false by default, since they read the answers of
+    /// the fallbacks.
+    pub bounds: bool,
     /// the most conclusions, kept or redundant, that a run of Tier D without counting and
     /// without the rooted rules derives before it ends and the Horn rules answer, which
     /// leave the disjunctive axioms out and report them, as they do when the run passes
@@ -1055,6 +1062,7 @@ impl Default for Limits {
             expansion: Expansion::default(),
             dl_work: None,
             hybrid: true,
+            bounds: !cfg!(test),
             dl_attempt_work: None,
             dl_attempt_width: None,
             #[cfg(test)]
@@ -1259,6 +1267,15 @@ pub struct Stats {
     pub abox_work: usize,
     /// DL work in a projected run that did not supply the answer.
     pub abox_discarded_dl_work: usize,
+    /// The complete runs of Horn bounds and of the module of the classes they left open
+    /// that the run started after Tier D fell back, 0 for a run that tried none.
+    pub bounds_runs: usize,
+    /// The classes whose rows a run of Tier D on their module settled for the Horn
+    /// bounds.
+    pub bounds_settled: usize,
+    /// Horn lower and upper bounds settled the taxonomy and the realization after Tier D
+    /// fell back, so the answer is complete although the flags of the fallback are set.
+    pub bounds_certified: bool,
     /// the part of [`Stats::dl_work`] that the guarded dispatch charged for the reads of
     /// its lookups and merges, so that the rest is the conclusions the run derived
     #[cfg(test)]
@@ -2695,6 +2712,9 @@ pub struct Saturation {
     accepted_peak: usize,
     locality_rows: Option<certified::Rows>,
     type_copies: individuals::Copies,
+    /// The contexts are those of a Horn bound's axioms and not of the caller's, so the
+    /// next run starts again and reads no changes against them.
+    projected: bool,
     module_work: Option<std::sync::Arc<AtomicUsize>>,
     /// Maximum combined DL work across the speculative component's attempts.
     module_work_limit: Option<usize>,
@@ -6040,6 +6060,7 @@ impl Saturation {
             accepted_peak: 0,
             locality_rows: None,
             type_copies: individuals::Copies::default(),
+            projected: false,
             module_work: None,
             module_work_limit: None,
             assembly_work: None,
@@ -6593,7 +6614,7 @@ impl Saturation {
         // A projected index belongs to one immutable input. Even an empty
         // caller delta is relative to the original rows, never to that index.
         let original_changes = changes;
-        let had_copies = !self.type_copies.names.is_empty();
+        let had_copies = !self.type_copies.names.is_empty() || self.projected;
         // Dirty contexts cannot participate in the next saturation. A partial
         // run can leave messages in them, so release them before any planner
         // allocates or starts a second solver.
@@ -10818,6 +10839,67 @@ impl Saturation {
                     (consistent, taxonomy, stats)
                 });
         }
+        // An answer of a fallback that left axioms out can still be settled in full by
+        // Horn bounds of the ontology. The fallback's answer stays the run's when the
+        // bounds decline, pass a memory budget or meet the deadline.
+        let mut bounds_effort = bounds::Effort::default();
+        if (per_holder_over.is_some()
+            || counting_over.is_some()
+            || rooted_over.is_some()
+            || dl_over.is_some()
+            || declined.is_some())
+            && with_taxonomy
+            && !limits.el_only
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && bounds::enabled(limits)
+            && self.partial.is_none()
+            && !self.excluded.is_empty()
+            && let Ok((_, Some(fallback), old)) = &r
+            && !old.horn_over_budget
+        {
+            let held = fallback.estimated_bytes();
+            let (over, attempt) = (old.dl_over_budget, old.dl_attempt_over);
+            // The bounds take at most half of the time the deadline leaves, so that the
+            // modules' pass of the fallback's answer keeps the rest when they stop. They
+            // run beside the fallback's state, so they hold no more than the larger of
+            // the least Horn budget and the peak the call already reached, which keeps a
+            // run without a memory limit from growing past its attempt of Tier D.
+            let now = Instant::now();
+            let ceiling = call_peak.max(HORN_MEMORY_FLOOR);
+            let bounded = Limits {
+                deadline: limits
+                    .deadline
+                    .map(|d| now + d.saturating_duration_since(now) / 2),
+                max_memory: Some(limits.max_memory.map_or(ceiling, |m| m.min(ceiling))),
+                ..limits.clone()
+            };
+            let session = certified::Session {
+                limits: &bounded,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+            };
+            let source = self.source_len;
+            let answer = bounds::classify(self, axioms, &session, held, &mut bounds_effort);
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((consistent, tax, mut stats))) => {
+                    self.source_len = source;
+                    stats.added = source.unwrap_or(axioms.len());
+                    stats.dl_over_budget = over;
+                    stats.dl_attempt_over = attempt;
+                    stats.bounds_certified = true;
+                    r = Ok((consistent, Some(tax), stats));
+                }
+                Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => (),
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
         if r.is_err() && self.dirty {
             self.reset_empty();
         }
@@ -10831,6 +10913,12 @@ impl Saturation {
         }
         if let Ok((_, _, stats)) = &mut r {
             stats.peak_memory = stats.peak_memory.max(call_peak);
+            stats.bounds_runs = bounds_effort.runs;
+            stats.bounds_settled = if stats.bounds_certified {
+                bounds_effort.settled
+            } else {
+                0
+            };
             stats.abox_work = abox_effort.planning;
             stats.abox_discarded_dl_work = abox_effort.discarded;
             stats.hybrid_work = hybrid_work;
@@ -11366,6 +11454,7 @@ impl Saturation {
     /// [`Saturation::build`] pre-admits and initializes `Node::Top` / `Node::Bottom`.
     fn reset_empty(&mut self) {
         self.type_copies = individuals::Copies::default();
+        self.projected = false;
         self.index = None;
         self.interner = Interner::default();
         self.worlds = PhysHashMap::default();

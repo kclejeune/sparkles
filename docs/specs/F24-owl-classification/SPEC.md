@@ -76,7 +76,7 @@ both directions.
 
 ## Provenance
 
-This design derives from Sparkles' existing specs and code. Its phases also draw on the published papers, standards and public documentation of these sources: ELK (Kazakov, Kroetzsch and Simancik JAR 2014), Snorocket, ROBOT reason, OWL API, HermiT, Openllet, Konclude, Protégé reasoner plugins, ROBOT, Protégé Explanation Workbench, OWL API BlackBox, Protégé debugger plugins and OWL repair. The survey of OML models also reads the OML v2 specification and the Apache-2.0 source and documentation of openCAESAR's `owl-adapter` and `owl-tools`. No code from another project is copied.
+This design derives from Sparkles' existing specs and code. Its phases also draw on the published papers, standards and public documentation of these sources: ELK (Kazakov, Kroetzsch and Simancik JAR 2014), Snorocket, ROBOT reason, OWL API, HermiT, Openllet, Konclude, Protégé reasoner plugins, ROBOT, Protégé Explanation Workbench, OWL API BlackBox, Protégé debugger plugins, OWL repair and PAGOdA (Zhou, Cuenca Grau, Nenov, Kaminski and Horrocks, JAIR 2015), whose paper gives the lower and upper bounds. The survey of OML models also reads the OML v2 specification and the Apache-2.0 source and documentation of openCAESAR's `owl-adapter` and `owl-tools`. No code from another project is copied.
 
 ## Outcome
 
@@ -91,6 +91,26 @@ comparisons. All 300 EL taxonomies and their compared statuses matched Batch
 87. The 132 partial results, one Sparkles timeout and two final invalid-IRI
 parse rejects delimit coverage. Full coverage of accepted inputs, a global DL
 proof and qualified Intel timings remain separate requirements under item 603.
+
+[Horn bounds after a fallback](#horn-bounds-after-a-fallback) settle 54 more of the 384
+held-out and final ORE 2015 DL inputs. On `forge` at four threads with a 180-second limit,
+the working tree on `3985bc189` classifies 320 inputs completely against 266 at
+`dc71e3d44`, 63 stay partial and one times out, and no input that was complete lost its
+answer. Twenty of the 54 take rows from the module step and two are inconsistent. Their
+taxonomies and realizations are identical at one and four threads under both expansion
+strategies, and the nine that the earlier classifier completes with an unbounded counting
+bound have the same taxonomy and realization there. The host has no reference reasoner,
+so the comparison of the 54 with Konclude and HermiT stays open under item 1745, and the
+published Phase 8 sweep keeps its figures until that comparison runs. Of the 63 partial
+inputs, 33 have no consistent upper bound, 3 leave the types of an individual apart, 10
+have a module whose run of Tier D passes a bound, 2 hold a top or bottom object property
+beside open classes, 2 have a Horn lower bound that leaves axioms out, 4 pass the budget
+of the Horn rules themselves, 5 never ran Tier D and one is inconsistent with axioms left
+out. The other three, `ore_ont_4669`, `ore_ont_7646` and `ore_ont_15695`, stop before
+the bounds or in their first runs, where the memory the bounds may hold is the likely
+cause and was not confirmed. `ore_ont_16632` still times out in the Horn rules on 17,415 data property
+assertions under 74 data cardinality restrictions. The 52 inputs whose bounds declined
+took 210 s in total against 151 s before on that shared host, which item 1745 also owns.
 
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
 Horn and disjunctive rules, including counting, rooted classification and datatype-checker
@@ -11958,6 +11978,85 @@ no OWL API reasoner adapter and its `ClassifyQuery` names no reasoner, so its `s
 stays off by default as the opt-in. The content fingerprint of a retained classification is
 version 2, since it now covers both flags. The server computes it in memory and stores it
 nowhere, so only a client that kept an older fingerprint sees a new value.
+
+### Horn bounds after a fallback
+
+A run of Tier D that passes one of its bounds falls back, and the run that answers leaves
+axioms out. The classifier then tries to settle the whole ontology from Horn ontologies
+that bound it, after the lower and upper bounds of PAGOdA by Zhou, Cuenca Grau, Nenov,
+Kaminski and Horrocks (JAIR 2015), with the Horn rules in place of a Datalog engine. The
+work was built from that paper and the locality results this spec already cites.
+
+Let `O` be the ontology and `D` its axioms that are not Horn. Every bound keeps the
+axioms outside `D` and rewrites those of `D` by the polarity of each expression. A
+position is positive on the right of an inclusion, in a domain, a range or the class of
+an assertion, and it flips under a complement, on the left of an inclusion and in the
+qualifier of an at-most restriction.
+
+| Construct | Lower bound | Upper bound |
+|---|---|---|
+| Union or enumeration of two or more, positive | `owl:Thing`, or the least named classes that an earlier lower bound proved above every disjunct | One disjunct or one individual, chosen by the bound's pick |
+| At-most restriction of two or more, positive | `owl:Thing` | The at-most restriction of one |
+| Complement, universal restriction or at-most restriction, negative | `owl:Nothing` | `owl:Thing` |
+| At-least restriction of two or more, negative | `owl:Nothing` | The existential restriction |
+
+An equivalence is read as its inclusions, so `A ≡ B ⊔ C` keeps `B ⊔ C ⊑ A` in every
+bound. A rewritten axiom that the Horn test of the tiers still rejects is left out of a
+lower bound and makes an upper bound unusable. The ontology entails every axiom of a
+lower bound `L`, and an upper bound `U` entails every axiom of the ontology. A model of
+`U` is therefore a model of `O`.
+
+The Horn rules classify `L` and up to four upper bounds, which differ in the disjunct
+they pick, each in a saturation of its own that must leave no axiom out. An inconsistent
+`L` proves `O` inconsistent. A consistent `U` proves `O` consistent. For a class `C` that
+`U` leaves satisfiable, `L(C) ⊆ O(C) ⊆ U(C)`, so `C` has its exact row in `L` when the
+intersection of the rows of those upper bounds adds no class to `L(C)`. The named types
+of an individual are compared the same way. The lower bound is then refined up to four
+times: a union of named classes on the right becomes the least classes that the last
+lower bound proved above all its disjuncts, and each refinement keeps the axioms of the
+ones before it, so the bounds only grow. Refinement also runs when no upper bound is
+consistent, since a refined lower bound can still prove the ontology inconsistent.
+
+Classes whose rows stay apart are settled by Tier D on a module. Let `G` be those
+classes, `A` the assertions and keys of `O`, and `M` the bottom-locality module of `G`
+in `O \ A`. The step requires a consistent upper bound, no top or bottom object property
+in `O`, and no individual in `M`. It is the third layer of
+[the coverage](#completeness-for-the-whole-ontology) applied to one module instead of
+the whole terminology. In the disjoint union of a model `K` of `O` and a model of `M`
+extended by empty names, with the individuals where `K` has them, an expression keeps on
+each part the extension it has there, with every nominal empty on the second part. The
+axioms of `M` hold no nominal and the axioms outside `M` are bottom-local, which no
+locality rule bases on an inhabited nominal, so the union is a model of `O` that keeps
+any element of `C` outside `D`. So `O(C) = M(C)` for each `C` of `G`, and a complete run
+of Tier D on `M`, which holds no assertion, gives those rows.
+
+The answer is a Horn run over the last lower bound with the named hierarchy of `M`
+beside it. Every row and type it derives holds in `O`, the classes and individuals
+outside `G` already had their exact rows, and each class of `G` gets the row of `M`. The
+saturation keeps that run's state, so class descriptions and the realization read it as
+they read any run, and the next classification starts again instead of patching it.
+
+The bounds decline, and the fallback's answer stays, when a Horn run leaves an axiom
+out, when no upper bound is consistent and no lower bound is inconsistent, when the
+types of an individual stay apart, when the module of the open classes holds an
+individual, when the module's run passes a bound of Tier D, when the rows read pass
+67,108,864 entries, and when the memory limit refuses their state. They run beside the
+fallback's state, so they hold no more than the larger of 1 GiB and the peak the run had
+already reached, which keeps a run without a memory limit from growing past its attempt
+of Tier D. With a deadline they take at most half of the time it leaves, so the modules'
+pass of the fallback's answer keeps the rest. Cancellation ends the run. `Limits::bounds`, on by default, turns the step off and
+keeps the fallback's answer. `Stats::bounds_runs` counts the component
+runs started, `Stats::bounds_settled` the classes that the module's run settled, and
+`Stats::bounds_certified` marks an answer that the bounds supplied. Such an answer has
+`complete` true and keeps the flags of the fallback that preceded it, such as
+`dl_counting_over` and `dl_over_budget`. Every buffer of the bounds, the rewritten
+axioms and each component's saturation are admitted against the run's memory limit and
+pool grant.
+
+Unions and enumerations whose disjuncts named individuals are split across, such as
+`Person ⊑ Male ⊔ Female` with one asserted `Male` and one asserted `Female` under a
+disjointness, have no consistent uniform pick, so no upper bound is consistent and the
+bounds decline. [Roadmap item 1745](../../ROADMAP.md) owns that case.
 
 ### Classification with the assertions by default
 

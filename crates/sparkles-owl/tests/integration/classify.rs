@@ -213,6 +213,7 @@ fn axioms_outside_el_are_reported() {
     let out = k
         .classify(&Limits {
             dl_work: Some(1),
+            bounds: false,
             ..Limits::default()
         })
         .unwrap();
