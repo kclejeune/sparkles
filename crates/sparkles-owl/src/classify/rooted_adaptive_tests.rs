@@ -459,12 +459,16 @@ fn raw_queue_oracle_push_subsumed_refusal_dead_pop_and_underflow() {
 
     // Remaining 3 entries are all dead: `peek_live` drains all 3 to `None` without crediting memory.
     let bytes_before = store.bytes();
+    let credits_before = sink.credits;
     assert_eq!(store.peek_live(&run), None);
     assert_eq!(run.raw_queue(), 0);
     assert_eq!(store.queue_len(), 0);
     assert_eq!(store.bytes(), bytes_before);
     assert_eq!(store.bytes(), store.scan_bytes());
-    assert_eq!(sink.credits, 0, "dead pops must earn zero memory credit");
+    assert_eq!(
+        sink.credits, credits_before,
+        "dead pops must earn zero memory credit"
+    );
 
     // Dead prefix ahead of a live wide clause, followed by admission refusal in `next_admitted`!
     let mut rooted_store = Store::default();

@@ -170,7 +170,7 @@ impl Theory {
                     if !visit(None, scratch) {
                         return None;
                     }
-                    if x.store.clauses[id as usize].dead {
+                    if x.store.is_dead(id as usize) {
                         continue;
                     }
                     for &l in x.store.maxima(id) {
@@ -198,7 +198,7 @@ impl Theory {
                 for (&e, ids) in &x.store.by_x {
                     for &id in ids {
                         let c = &x.store.clauses[id as usize];
-                        if !c.dead && (sel_partners_x() || !c.sel) {
+                        if !x.store.is_dead(id as usize) && (sel_partners_x() || !c.sel) {
                             if !visit(Some(e), scratch) {
                                 return None;
                             }

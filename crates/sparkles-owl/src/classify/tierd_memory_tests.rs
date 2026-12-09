@@ -89,7 +89,10 @@ fn store_add_and_next_cover_counting_allocator_heap_and_subsumption() {
     });
 
     assert!(
-        store.clauses.iter().filter(|c| c.dead).count() >= 2048,
+        (0..store.clauses.len())
+            .filter(|&i| store.is_dead(i))
+            .count()
+            >= 2048,
         "expected high backward subsumption"
     );
     assert!(
@@ -963,7 +966,7 @@ fn store_add_parts_and_rooted_next_refuse_copy_and_maxima_scratch() {
     };
     assert!(rooted_store.add_parts_admitted(vec![], vec![extra, extra2], &mut unlimited));
     assert!(rooted_store.add_parts_admitted(vec![], vec![extra], &mut unlimited));
-    assert!(rooted_store.clauses.iter().any(|s| s.dead));
+    assert!((0..rooted_store.clauses.len()).any(|i| rooted_store.is_dead(i)));
     let ord = Rooted {
         ix: &ix,
         lits: &lits,
@@ -4691,7 +4694,7 @@ fn wide_conditional_trigger_admits_working_side_in_ordinary_and_rooted_process()
         let _ = x.store.add(Clause::new(Vec::new(), vec![la_fc]));
         let _ = super::dl_root::flush(&r_ix, &mut st, &mut setup_sink, 1);
         let x = super::dl_rules::ds(&mut st);
-        x.store.clauses[0].dead = true;
+        x.store.clauses[0].set_dead_for_test(true);
         x.pred_in.insert(hyp_w, vec![cid]);
         let ground_total = super::dl_clause::ground_total();
         let o = Rooted {

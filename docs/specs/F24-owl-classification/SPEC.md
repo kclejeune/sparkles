@@ -3983,9 +3983,21 @@ is dead. On BioTop the search reads 7.8 entries for each new clause, and 93% of 
 fail the signature test or are dead, 39% of all entries being dead. With the copies the
 search skips those entries without reading the clause. The hint is set only on a dead
 clause, by backward subsumption and by the retirement of a head, and the search still
-reads the clause's own dead flag when the hint says live, so a hint that was not set
-costs a read and never changes an answer. Each entry grows from 4 to 16 bytes, which
-the store's byte count carries. A product whose lists each hold one premise, 68% of
+checks the store's retirement state when the hint says live. Each entry grows from 4 to
+16 bytes, which the store's byte count carries.
+
+A backward retirement of more than 64 clauses prepares a bitmap up to the highest
+clause ID it needs. The store admits the replacement while the previous bitmap is still live. A
+successful insertion swaps in the bitmap and updates the equality count. A cancelled scan
+drops its private buffer. A shorter retirement fits between two checkpoints and sets the
+individual dead flags and posting hints directly.
+
+Head postings are visible once the store appends their clause. If insertion stops while
+staging the postings, readers skip the unpublished tail ID. The store charges the
+retained clause and posting capacity. Before reusing the ID, the next insertion removes
+the staged tails with cancellation checks and releases the clause.
+
+A product whose lists each hold one premise, 68% of
 BioTop's products, has one choice, and `fold_single` builds it in the base's own
 vectors without the candidate vectors, recorded copies and step lists of the general
 steps. It counts the same choices between checks of the run's bounds as the general

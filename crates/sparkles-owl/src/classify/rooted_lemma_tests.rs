@@ -849,8 +849,12 @@ mod rule_cases {
 
         fn live(&self, body: &[Lit], head: &[Lit]) -> Option<u32> {
             let want = clause(body, head);
-            let index = dl(&self.state)?.store.clauses.iter().position(|s| {
-                s.done && !s.dead && s.c.body() == want.body() && s.c.head() == want.head()
+            let store = &dl(&self.state)?.store;
+            let index = store.clauses.iter().enumerate().position(|(i, s)| {
+                s.done
+                    && !store.is_dead(i)
+                    && s.c.body() == want.body()
+                    && s.c.head() == want.head()
             })?;
             Some(index as u32)
         }
@@ -1687,9 +1691,8 @@ mod rule_cases {
                 assert!(holder.live(&[], &[ne, eq]).is_none());
                 assert!(
                     !store
-                        .clauses
-                        .iter()
-                        .any(|s| !s.dead && s.c.body().is_empty() && s.c.head().contains(&eq))
+                        .live_clauses()
+                        .any(|s| s.c.body().is_empty() && s.c.head().contains(&eq))
                 );
             }
         });

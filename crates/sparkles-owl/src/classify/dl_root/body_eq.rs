@@ -151,7 +151,8 @@ impl Descent {
                 return false;
             }
             let s = &d.store.clauses[posting.clause as usize];
-            if !s.dead && !self.products(ix, d, &s.c, found, out) {
+            if !d.store.is_dead(posting.clause as usize) && !self.products(ix, d, &s.c, found, out)
+            {
                 return false;
             }
         }

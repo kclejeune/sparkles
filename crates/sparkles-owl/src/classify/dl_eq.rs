@@ -158,7 +158,7 @@ impl Eqs<'_> {
                 return false;
             }
             let s = &d.store.clauses[id as usize];
-            if !s.dead
+            if !d.store.is_dead(id as usize)
                 && !self.push_parts(
                     st,
                     found,
@@ -439,7 +439,7 @@ impl Eqs<'_> {
         };
         for &i in by.any.get(&s1).into_iter().flatten() {
             let s = &d.store.clauses[i as usize];
-            if s.dead {
+            if d.store.is_dead(i as usize) {
                 continue;
             }
             for &l2 in d.store.maxima(i) {
@@ -743,7 +743,7 @@ impl Eqs<'_> {
                             return false;
                         }
                         let s = &d.store.clauses[i as usize];
-                        if s.dead {
+                        if d.store.is_dead(i as usize) {
                             continue;
                         }
                         for &l2 in d.store.maxima(i) {
@@ -899,8 +899,12 @@ impl Eqs<'_> {
                 {
                     #[cfg(debug_assertions)]
                     for &i in by.eqs.get(&s1).into_iter().flatten() {
-                        let s = &d.store.clauses[i as usize];
-                        for &e in d.store.maxima(i).iter().filter(|_| !s.dead) {
+                        for &e in d
+                            .store
+                            .maxima(i)
+                            .iter()
+                            .filter(|_| !d.store.is_dead(i as usize))
+                        {
                             if let XLit::Eq(a, b) = self.view(&guard.dl().lits, e)
                                 && (a == s1 || b == s1)
                             {
@@ -923,7 +927,7 @@ impl Eqs<'_> {
                         return false;
                     }
                     let s = &d.store.clauses[i as usize];
-                    if s.dead {
+                    if d.store.is_dead(i as usize) {
                         continue;
                     }
                     for &e in d.store.maxima(i) {
