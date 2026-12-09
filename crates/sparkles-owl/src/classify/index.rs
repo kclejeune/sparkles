@@ -3969,6 +3969,32 @@ impl Index {
             g.grow(told_bytes).map_err(dt_fires_halt)?;
         }
         let mut told: Vec<(Ex, Ex)> = Vec::with_capacity(ax.subs.len());
+        let reserve_told = |told: &mut Vec<(Ex, Ex)>,
+                            additional: usize,
+                            storage: &mut Option<super::numeric::ScratchGuard>|
+         -> Result<(), Halt> {
+            let needed = told
+                .len()
+                .checked_add(additional)
+                .ok_or(Halt::Memory(usize::MAX))?;
+            if needed <= told.capacity() {
+                return Ok(());
+            }
+            let old_cap = told.capacity();
+            let new_cap = needed.max(old_cap.saturating_mul(2)).max(4);
+            let old_bytes = old_cap.saturating_mul(size_of::<(Ex, Ex)>());
+            let new_bytes = new_cap
+                .checked_mul(size_of::<(Ex, Ex)>())
+                .ok_or(Halt::Memory(usize::MAX))?;
+            if let Some(g) = storage {
+                g.grow(new_bytes).map_err(dt_fires_halt)?;
+            }
+            told.reserve_exact(new_cap - told.len());
+            if let Some(g) = storage {
+                g.release(old_bytes);
+            }
+            Ok(())
+        };
         // the negative occurrences first, so that the data restrictions that occur
         // positively find every negative one they meet
         for &(a, _) in &ax.subs {
@@ -4044,6 +4070,7 @@ impl Index {
         for &(a, c) in &ax.subs {
             b.positive(c, it, &mut ix);
             if a != c {
+                reserve_told(&mut told, 1, &mut storage)?;
                 told.push((a, c));
             }
         }
@@ -4103,6 +4130,7 @@ impl Index {
                 return Err(Halt::Stopped);
             }
             b.positive(c, it, &mut ix);
+            reserve_told(&mut told, 1, &mut storage)?;
             told.push((TOP, c));
         }
         // the domain is never empty, so a universal role under the bottom role relates
@@ -4113,12 +4141,14 @@ impl Index {
             .chain(&top_data)
             .any(|&t| ix.roles.is_empty_role(t))
         {
+            reserve_told(&mut told, 1, &mut storage)?;
             told.push((TOP, BOTTOM));
         }
         ix.tops = [top, top_data];
         // every element is its own successor by a universal role
         for &(r, x) in &b.selfs {
             if top.is_some_and(|t| ix.roles.sub(t, r)) {
+                reserve_told(&mut told, 1, &mut storage)?;
                 told.push((TOP, x));
             }
         }
@@ -4173,6 +4203,7 @@ impl Index {
                 if ix.roles.sub(td, g) {
                     for &(w, x) in ns {
                         if !ix.vals[w as usize].is_empty() {
+                            reserve_told(&mut told, 1, &mut storage)?;
                             told.push((TOP, x));
                         }
                     }
@@ -4183,10 +4214,12 @@ impl Index {
             if let Some(w) = ix.roles.data_range[td as usize] {
                 let v = &ix.vals[w as usize];
                 if v.known != super::data::Known::Top {
+                    reserve_told(&mut told, 1, &mut storage)?;
                     told.push((TOP, BOTTOM));
                 }
             }
             if !ix.roles.functional(td).is_empty() {
+                reserve_told(&mut told, 1, &mut storage)?;
                 told.push((TOP, BOTTOM));
             }
         }
@@ -4259,6 +4292,7 @@ impl Index {
                 stop,
             )?;
         }
+        reserve_told(&mut told, b.told.len(), &mut storage)?;
         told.extend(b.told.iter().copied());
         // told superexpressions, sorted and without duplicates
         if assembly.is_some() {
@@ -6685,6 +6719,7 @@ fn roles(
     // A generation stamp marks a role when it enters the frontier. A role
     // appears at most once per root even in cyclic or diamond hierarchies.
     let directions = if binary.is_empty() { 1 } else { 2 };
+    tick(n.saturating_mul(1 + directions))?;
     check(memory.grow(
         n.saturating_mul((1 + directions) * size_of::<Vec<Role>>() + 2 * size_of::<Role>()),
     ))?;
