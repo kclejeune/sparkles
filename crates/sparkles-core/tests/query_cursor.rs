@@ -10045,6 +10045,298 @@ fn streamed_queries_read_and_fill_the_result_cache() {
     assert_eq!(cache.hits(), hits + 1);
     assert_eq!(first.application_rows(), second.application_rows());
     assert_eq!(first.len(), 50);
+    // the eager executor reads the entry the cursor stored
     let eager = query(s.snapshot(), text, &QueryOptions::default()).unwrap();
+    assert!(eager.plan().cached, "{:#?}", eager.plan());
+    assert_eq!(cache.hits(), hits + 2);
     assert_eq!(first.application_rows(), eager.application_rows());
+}
+
+/// A store of `n` subjects whose full-result cache has `cache_bytes` bytes and keeps
+/// every result, however quickly it was computed.
+fn cached_store(n: usize, cache_bytes: u64) -> Store {
+    let s = Store::in_memory(StoreOptions {
+        result_cache_bytes: cache_bytes,
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
+    let data = (0..n)
+        .map(|i| format!("<urn:s:{i}> <urn:p> {i} .\n"))
+        .collect::<String>();
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    s
+}
+
+/// A query whose whole plan the result cache keeps for a cursor: a BIND over the scan,
+/// which a cursor does not read in place from the index. Each row weighs 24 bytes.
+const BOUND_ROWS: &str = "SELECT ?s ?o ?x WHERE { ?s <urn:p> ?o BIND(?o + 1 AS ?x) }";
+
+/// The rows of a cursor run to its end.
+fn cache_cursor(s: &Store, text: &str, opts: &QueryOptions, batch_rows: usize) -> QueryCursor {
+    select_cursor(s.snapshot(), text, opts, &options(batch_rows)).unwrap()
+}
+
+/// A result the eager executor stored answers a cursor in the cursor's own columns and
+/// order, whatever order of columns and sort the entry has.
+#[test]
+fn an_eager_entry_answers_a_cursor() {
+    let s = cached_store(50, 256 << 20);
+    let cache = s.result_cache();
+    let text = "SELECT ?o ?s WHERE { ?s <urn:p> ?o } ORDER BY DESC(?o)";
+    let eager = query(s.snapshot(), text, &QueryOptions::default()).unwrap();
+    assert!(!eager.plan().cached);
+    assert!(cache.entries() >= 1);
+    let hits = cache.hits();
+    let c = cache_cursor(&s, text, &QueryOptions::default(), 8);
+    assert!(c.plan().operator.cached, "{:#?}", c.plan());
+    let answer = c.collect().unwrap();
+    assert_eq!(cache.hits(), hits + 1);
+    assert_eq!(answer.application_rows(), eager.application_rows());
+    // the same plan with the columns the other way round
+    let swapped = "SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY DESC(?o)";
+    let eager = query(
+        s.snapshot(),
+        swapped,
+        &QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let c = streamed_rows(&s, swapped);
+    assert_eq!(c, eager.application_rows());
+}
+
+fn streamed_rows(s: &Store, text: &str) -> Vec<Vec<Option<Term>>> {
+    cache_cursor(s, text, &QueryOptions::default(), 8)
+        .collect()
+        .unwrap()
+        .application_rows()
+}
+
+/// A cached answer the query's budget cannot hold runs the plan as a cursor. It counts
+/// as a miss, leaves the query's peak as an uncached run has it, and the cursor stores
+/// no second copy of the entry.
+#[test]
+fn a_cached_answer_the_budget_cannot_hold_runs_the_plan() {
+    let s = cached_store(20_000, 256 << 20);
+    let cache = s.result_cache();
+    let eager = query(s.snapshot(), BOUND_ROWS, &QueryOptions::default())
+        .unwrap()
+        .application_rows();
+    let (entries, bytes) = (cache.entries(), cache.bytes());
+    assert!(entries >= 1);
+    let (hits, misses) = (cache.hits(), cache.misses());
+    let budget = |no_cache| QueryOptions {
+        max_memory_bytes: Some(256 << 10),
+        no_cache,
+        ..Default::default()
+    };
+    let drain = |c: &mut QueryCursor| {
+        let mut rows = Vec::new();
+        while let Some(b) = c.next_batch().unwrap() {
+            rows.extend((0..b.len()).map(|i| b.row(i).unwrap().values().to_vec()));
+        }
+        rows
+    };
+    let mut c = cache_cursor(&s, BOUND_ROWS, &budget(false), 256);
+    assert!(!c.plan().operator.cached);
+    assert_eq!(drain(&mut c), eager);
+    assert_eq!((cache.hits(), cache.misses()), (hits, misses + 1));
+    assert_eq!((cache.entries(), cache.bytes()), (entries, bytes));
+    let mut plain = cache_cursor(&s, BOUND_ROWS, &budget(true), 256);
+    assert_eq!(drain(&mut plain), eager);
+    assert_eq!(c.stats().mem_peak_bytes, plain.stats().mem_peak_bytes);
+}
+
+/// A cursor gives its copy up once it outgrows the largest entry the cache keeps, an
+/// eighth of the cache, and stores a result within it.
+#[test]
+fn a_cursor_gives_its_copy_up_past_the_largest_entry() {
+    // 8 KiB entries at most, which is 341 rows of 24 bytes
+    let s = cached_store(2_000, 64 << 10);
+    let cache = s.result_cache();
+    let misses = cache.misses();
+    let rows = cache_cursor(&s, BOUND_ROWS, &QueryOptions::default(), 64)
+        .collect()
+        .unwrap();
+    assert_eq!(rows.len(), 2_000);
+    assert_eq!((cache.entries(), cache.misses()), (0, misses + 1));
+    let limited = format!("{BOUND_ROWS} LIMIT 300");
+    let rows = cache_cursor(&s, &limited, &QueryOptions::default(), 64)
+        .collect()
+        .unwrap();
+    assert_eq!(rows.len(), 300);
+    assert_eq!(cache.entries(), 1);
+    assert!(
+        cache_cursor(&s, &limited, &QueryOptions::default(), 64)
+            .plan()
+            .operator
+            .cached
+    );
+}
+
+/// A cursor that fails or is cancelled stores nothing, and one that completes does.
+#[test]
+fn a_cursor_that_fails_or_is_cancelled_stores_nothing() {
+    let s = cached_store(200, 256 << 20);
+    let cache = s.result_cache();
+    let opts = QueryOptions {
+        max_rows_produced: Some(50),
+        ..Default::default()
+    };
+    let mut failed = cache_cursor(&s, BOUND_ROWS, &opts, 16);
+    let error = loop {
+        match failed.next_batch() {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("a cursor past its rows completes"),
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(error, Error::BudgetExceeded(_)), "{error:?}");
+    assert_eq!(failed.status(), CursorStatus::Failed);
+    drop(failed);
+    assert_eq!(cache.entries(), 0);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let opts = QueryOptions {
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let mut cancelled = cache_cursor(&s, BOUND_ROWS, &opts, 16);
+    assert!(cancelled.next_batch().unwrap().is_some());
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(cancelled.next_batch(), Err(Error::Cancelled)));
+    drop(cancelled);
+    assert_eq!(cache.entries(), 0);
+
+    let rows = cache_cursor(&s, BOUND_ROWS, &QueryOptions::default(), 16)
+        .collect()
+        .unwrap();
+    assert_eq!(rows.len(), 200);
+    assert_eq!(cache.entries(), 1);
+}
+
+/// Initial bindings fill columns after the plan runs, which the plan's key does not
+/// describe, so a cursor with them neither reads nor fills the cache.
+#[test]
+fn initial_bindings_turn_a_cursors_cache_off() {
+    let s = cached_store(50, 256 << 20);
+    let cache = s.result_cache();
+    // an entry of the plan without the bindings, which must not answer them
+    query(s.snapshot(), BOUND_ROWS, &QueryOptions::default()).unwrap();
+    let opts = QueryOptions {
+        initial_bindings: vec![("o".into(), oxrdf::Literal::from(2).into())],
+        ..Default::default()
+    };
+    let eager = query(s.snapshot(), BOUND_ROWS, &opts)
+        .unwrap()
+        .application_rows();
+    assert_eq!(eager.len(), 1);
+    let (hits, misses, entries) = (cache.hits(), cache.misses(), cache.entries());
+    for _ in 0..2 {
+        let c = cache_cursor(&s, BOUND_ROWS, &opts, 8);
+        assert!(!c.plan().operator.cached);
+        assert_eq!(c.collect().unwrap().application_rows(), eager);
+    }
+    assert_eq!((cache.hits(), cache.misses()), (hits, misses));
+    assert_eq!(cache.entries(), entries);
+}
+
+/// A projection or a slice of one scan, which a SELECT cursor reads in place from the
+/// index, does not look the cache up or copy its rows.
+#[test]
+fn a_cursor_over_one_scan_skips_the_cache() {
+    let s = cached_store(50, 256 << 20);
+    let cache = s.result_cache();
+    let (hits, misses) = (cache.hits(), cache.misses());
+    for text in [
+        "SELECT ?s ?o WHERE { ?s <urn:p> ?o }",
+        "SELECT ?o WHERE { ?s <urn:p> ?o } LIMIT 10",
+    ] {
+        for _ in 0..2 {
+            let c = cache_cursor(&s, text, &QueryOptions::default(), 8);
+            assert!(!c.plan().operator.cached);
+            c.collect().unwrap();
+        }
+    }
+    assert_eq!((cache.hits(), cache.misses()), (hits, misses));
+    assert_eq!(cache.entries(), 0);
+}
+
+/// A cursor's copy for the cache is charged to the server's memory pool through the
+/// query's grant, not to the query's budget, and goes back when the cursor ends. A pool
+/// that cannot hold the copy leaves the answer as it is and stores nothing.
+#[test]
+fn a_cursors_cache_copy_is_charged_to_the_pool() {
+    use sparkles_core::sparql::pool::QueryPool;
+    let s = cached_store(20_000, 256 << 20);
+    let cache = s.result_cache();
+    let eager = query(
+        s.snapshot(),
+        BOUND_ROWS,
+        &QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .application_rows();
+    let drain = |c: &mut QueryCursor| {
+        let mut rows = Vec::new();
+        while let Some(b) = c.next_batch().unwrap() {
+            rows.extend((0..b.len()).map(|i| b.row(i).unwrap().values().to_vec()));
+        }
+        rows
+    };
+    // a pool of 512 KiB holds the cursor but not half of it for a copy of 480 KB
+    let small = QueryPool::new(512 << 10);
+    let grant = Arc::new(small.try_grant(0).unwrap());
+    let opts = QueryOptions {
+        grant: Some(grant.clone()),
+        ..Default::default()
+    };
+    let mut c = cache_cursor(&s, BOUND_ROWS, &opts, 1024);
+    assert_eq!(drain(&mut c), eager);
+    assert_eq!(c.status(), CursorStatus::Complete);
+    drop((c, opts));
+    assert_eq!(grant.used(), 0);
+    assert_eq!(cache.entries(), 0);
+
+    let pool = QueryPool::new(1 << 30);
+    let grant = Arc::new(pool.try_grant(0).unwrap());
+    let plain_grant = Arc::new(pool.try_grant(0).unwrap());
+    let opts = QueryOptions {
+        grant: Some(grant.clone()),
+        ..Default::default()
+    };
+    let plain_opts = QueryOptions {
+        grant: Some(plain_grant.clone()),
+        no_cache: true,
+        ..Default::default()
+    };
+    let mut c = cache_cursor(&s, BOUND_ROWS, &opts, 1024);
+    let mut plain = cache_cursor(&s, BOUND_ROWS, &plain_opts, 1024);
+    let mut copied = 0;
+    for _ in 0..8 {
+        copied += c.next_batch().unwrap().unwrap().len();
+        plain.next_batch().unwrap().unwrap();
+    }
+    assert!(
+        grant.used() >= plain_grant.used() + copied as u64 * 24,
+        "{} {} {copied}",
+        grant.used(),
+        plain_grant.used()
+    );
+    // the query's own budget and peak do not count the copy
+    assert_eq!(c.stats().mem_peak_bytes, plain.stats().mem_peak_bytes);
+    assert_eq!(drain(&mut c).len() + copied, eager.len());
+    drop((c, opts, plain, plain_opts));
+    assert_eq!((grant.used(), plain_grant.used()), (0, 0));
+    assert_eq!(cache.entries(), 1);
 }

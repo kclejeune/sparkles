@@ -4,25 +4,32 @@
 
 ### Streamed queries answer as eager ones do
 
-Seven differences between a cursor and the eager executor are gone, ahead of automatic
+Eight differences between a cursor and the eager executor are gone, ahead of automatic
 execution streaming every query. An algorithm call that is the whole pattern of an
 EXISTS no longer trips a debug check in a streamed query, which answered HTTP 500 under
 `execution=streaming`. A DESCRIBE answered whole from a cursor sets
-`Sparkles-Describe-Truncated`, and `CursorStats` has the new `describe_truncated`.
-A streamed request whose DESCRIBE limits its triples buffers its first bytes, so that a
-description that ends within the buffer carries the header too. A
-streamed query reads the full-result cache for its whole plan and fills it once it
+`Sparkles-Describe-Truncated`, and `CursorStats` has the new `describe_truncated`. A
+streamed request whose DESCRIBE limits its triples buffers its first bytes, so that a
+description that ends within the buffer carries the header too.
+
+A streamed query reads the full-result cache for its whole plan and fills it once it
 completes, so a repeated query gets its cache hits back. The copy is cache storage
-outside the query's budget, as the eager insertion copy is, and is given up past the
-cache's largest entry, so a streamed query holds up to an eighth of the cache more
-memory while it runs. An answer that a cursor writes has operator spans under
-`sparql.execute` with `--otel-plan-spans`, from its plan when the answer ended. RDF Thrift, RDF Protobuf and the native document write a cursor's
-default-graph statements as triples, as the eager writers do, and the native document
-starts `quads` at the first named-graph statement. A cursor operator asks for no row past
-the row budget, so a refusal names the row that passed it (6 under `max-rows=5`) rather
-than the end of a batch. An open cursor charges its query text once instead of 16 times,
-so a LIMIT 1 over a BIND that forms 64 KiB strings answers under a 1 MiB budget, and a
-streamed ASK that fails on a budget keeps its plan as far as it ran.
+outside the query's budget, as the eager insertion copy is. It is charged to the
+server's memory pool and given up when the pool cannot hold it or once it passes the
+cache's largest entry, an eighth of the cache. A cached answer that the query's budget
+cannot hold runs the plan, counts as a miss and leaves the entry as it is. A projection
+or a slice of one scan, which a SELECT cursor reads in place from the index, skips the
+cache.
+
+An answer that a cursor writes has operator spans under `sparql.execute` with
+`--otel-plan-spans`, from its plan when the answer ended. RDF Thrift, RDF Protobuf and
+the native document write a cursor's default-graph statements as triples, as the eager
+writers do, and the native document starts `quads` at the first named-graph statement.
+A cursor operator asks for no row past the row budget, so a refusal names the row that
+passed it (6 under `max-rows=5`) rather than the end of a batch. An open cursor charges
+its query text once instead of 16 times, so a LIMIT 1 over a BIND that forms 64 KiB
+strings answers under a 1 MiB budget. A streamed ASK that fails on a budget keeps its
+plan as far as it ran.
 
 ### Horn bounds settle an ontology after Tier D falls back
 

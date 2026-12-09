@@ -3757,9 +3757,9 @@ impl QueryCursor {
             match attempt {
                 Ok(SharedAttempt::Unsupported) => self.shared = false,
                 Ok(SharedAttempt::Ready(batch)) => {
-                    // The shared path reads a projection or a slice of one scan, which is
-                    // as cheap to run again as the scans the result cache leaves out.
-                    self.fill = None;
+                    // The shared path reads a projection or a slice of one scan, which the
+                    // result cache leaves out when the cursor opens.
+                    debug_assert!(self.fill.is_none(), "a shared scan fills no cache");
                     let root = self.root.as_mut().expect("open cursor");
                     root.update_plan(&mut self.plan);
                     let complete = root.done || batch.is_none();

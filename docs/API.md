@@ -3175,15 +3175,17 @@ Query parameters beyond the standard protocol:
   the native metadata reports `stopped` and an unknown total instead of the full count.
   Rows come in the same order as eagerly. A streamed answer reads the full-result cache
   for its whole plan and stores its rows there once it completes, as an eager answer
-  does, and the cache keeps no answer that stopped early. The copy it keeps for the cache
-  is cache storage, as the eager executor's insertion copy is, so it does not count
-  against the query's memory budget. It is dropped once it outgrows the largest entry
-  the cache keeps, an eighth of `--result-cache-mb`, so each streamed query can hold up
-  to that much more memory than without the cache. A cached answer that the query's
-  budget cannot hold runs as a cursor instead. The eager executor also caches the
-  subtrees below the whole plan, and a cursor does not. The access log entry and the metrics are
-  recorded once both the query and the
-  response body have finished. `execution=eager` restores the previous behaviour for one
+  does, and the cache keeps no answer that stopped early or failed. The copy it keeps
+  for the cache is cache storage, as the eager executor's insertion copy is, so it does
+  not count against the query's memory budget. It is charged to the server's memory pool
+  instead, and is dropped when the pool cannot hold it, when it would take more than half
+  of what the query could still take from the pool, or once it outgrows the largest
+  entry the cache keeps, an eighth of `--result-cache-mb`. A cached answer that the
+  query's budget cannot hold runs as a cursor instead and leaves the entry in place. The
+  eager executor also caches the subtrees below the whole plan, and a cursor does not. A
+  projection or a slice of one scan skips the cache, since a SELECT cursor reads it in
+  place from the index. The access log entry and the metrics are recorded once both the
+  query and the response body have finished. `execution=eager` restores the previous behaviour for one
   request, and stored-query runs accept the same option. The MCP tools, GraphQL, SPARQL
   diffs and `/{ds}/explain` always run eagerly, because each of them returns one
   document built from the whole result.

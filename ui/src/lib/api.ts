@@ -457,9 +457,10 @@ export type SparklesResult = {
   boolean?: boolean;
   triples?: [Term, Term, Term][];
   /**
-   * A streamed graph answer's statements: it sends `triples: []` and every statement here,
-   * with a null graph for the default graph. `normalizeResult` moves those into `triples`,
-   * as an eager answer has them, and keeps the named-graph quads here.
+   * The named-graph statements of a graph answer, after its default-graph `triples`. A
+   * streamed answer puts every statement from its first named-graph one on here, with a
+   * null graph for the default graph. `normalizeResult` moves those into `triples`, as
+   * an eager answer has them, and keeps the named-graph quads here.
    */
   quads?: [Term, Term, Term, Term | null][];
   meta: {

@@ -215,6 +215,46 @@ impl ResultCache {
         self.get_planned(key, Some(plan), ctx)
     }
 
+    /// [`get_with_plan`](Self::get_with_plan) for a cursor, which holds a hit under a
+    /// charge of its own. `admit` gets the shape of the copy a hit makes, as rows,
+    /// columns and sort variables, and returns the copy's charge, or `None` when the
+    /// query cannot hold it. The columns are copied only once the charge is taken, and
+    /// an entry that is refused counts as a miss, since the query computes its result.
+    pub(crate) fn probe_with_plan<C>(
+        &self,
+        key: &CacheKey,
+        plan: &KeyPlan<'_>,
+        ctx: &Ctx,
+        admit: impl FnOnce(usize, usize, usize) -> Option<C>,
+    ) -> crate::error::Result<Probe<C>> {
+        if self.store.cache.is_none() {
+            return Ok(Probe::Miss);
+        }
+        let Some(e) = self.lookup(key, Some(plan), ctx)? else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(Probe::Miss);
+        };
+        let charge = match ctx.check_output_rows(e.len) {
+            Ok(()) => admit(e.len, e.cols.len(), e.sorted.len()),
+            Err(crate::error::Error::BudgetExceeded(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let Some(charge) = charge else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(Probe::Refused);
+        };
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        let vars: Vec<VarId> = e.vars.iter().map(|n| ctx.var(key.resolve(n))).collect();
+        let sorted: Vec<VarId> = e.sorted.iter().map(|n| ctx.var(key.resolve(n))).collect();
+        let table = Table {
+            vars,
+            cols: (*e.cols).clone(),
+            len: e.len,
+            sorted,
+        };
+        Ok(Probe::Hit(table, charge))
+    }
+
     fn get_planned(
         &self,
         key: &CacheKey,
@@ -523,6 +563,16 @@ pub struct CacheKey {
 /// Where a cache key of a plain snapshot continues after its generation and commit.
 struct Stable {
     prefix: usize,
+}
+
+/// What [`ResultCache::probe_with_plan`] found.
+pub(crate) enum Probe<C> {
+    /// No entry answers the key.
+    Miss,
+    /// An entry answers the key, and the query cannot hold a copy of it.
+    Refused,
+    /// A copy of the entry, under the charge the caller took for it.
+    Hit(Table, C),
 }
 
 /// The subtree a cache key describes, with its footprint, built when a reuse proof or
