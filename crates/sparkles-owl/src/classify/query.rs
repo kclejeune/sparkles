@@ -95,12 +95,13 @@ impl Deref for ClosureRef<'_> {
     }
 }
 
-/// Reference to an individual's name stored either in `Saturation::interner.individuals`
-/// or in [`ReverseIndex::alias_names`].
+/// A name in the interner, the reverse index's canonical aliases, or the
+/// certified ABox type-row mapping.
 #[derive(Clone, Copy, Debug)]
 enum IndRef {
     Interned(u32),
     Alias(u32),
+    Twin(u32),
 }
 
 /// Compact CSR reverse taxonomy and instance index amortized across repeated
@@ -818,6 +819,7 @@ impl Saturation {
             .saturating_add(interner.individuals.name_bytes().saturating_mul(4))
             .saturating_add(interner.individuals.len().saturating_mul(96))
             .saturating_add(interner.canon_bytes().saturating_mul(4))
+            .saturating_add(self.type_copies.bytes.saturating_mul(4))
     }
 
     /// Attaches an owned [`sparkles_budget::ParentHandle`] to back lazy query caches
@@ -1030,7 +1032,7 @@ impl Saturation {
         Some(finished.then_some(true))
     }
 
-    fn has_context(&self, e: Ex) -> bool {
+    pub(super) fn has_context(&self, e: Ex) -> bool {
         self.worlds.contains_key(&e) || self.ctx.get(e as usize).and_then(|c| c.get()).is_some()
     }
 
@@ -1057,6 +1059,7 @@ impl Saturation {
         match r {
             IndRef::Interned(id) => self.interner.individuals[id as usize].as_str(),
             IndRef::Alias(id) => alias_names[id as usize].as_str(),
+            IndRef::Twin(id) => self.type_copies.names[id as usize].0.as_str(),
         }
     }
 
@@ -1064,6 +1067,7 @@ impl Saturation {
         match r {
             IndRef::Interned(id) => self.interner.individuals[id as usize].clone(),
             IndRef::Alias(id) => alias_names[id as usize].clone(),
+            IndRef::Twin(id) => self.type_copies.names[id as usize].0.clone(),
         }
     }
 
@@ -1077,9 +1081,14 @@ impl Saturation {
     }
 
     /// Visits each met named individual with a saturated context and its nominal, the
-    /// canonical individual map's aliases included, as [`met_individual_pairs`] lists them
+    /// certified twins and canonical individual aliases included, as [`met_individual_pairs`] lists them
     /// (`Self::met_individual_pairs`), without copying names. False when `f` stopped it.
     fn visit_met_individuals(&self, f: &mut dyn FnMut(Ex, &NamedIndividual) -> bool) -> bool {
+        for (name, ex) in &self.type_copies.names {
+            if !f(*ex, name) {
+                return false;
+            }
+        }
         for (i, m) in self.interner.met_individuals.iter().enumerate() {
             if !*m {
                 continue;
@@ -1590,7 +1599,7 @@ impl Saturation {
         }
 
         // 1. Collect met individuals and non-hub canonical aliases with contexts.
-        let mut raw_count = 0usize;
+        let mut raw_count = self.type_copies.names.len();
         let mut alias_count = 0usize;
         let mut alias_str_bytes = 0usize;
         for (i, &m) in self.interner.met_individuals.iter().enumerate() {
@@ -1631,6 +1640,9 @@ impl Saturation {
         }
         let mut alias_names: Vec<NamedIndividual> = meter.try_vec_exact(alias_count)?;
         let mut raw_pairs: Vec<(Ex, IndRef)> = meter.try_vec_exact(raw_count)?;
+        for (i, &(_, ex)) in self.type_copies.names.iter().enumerate() {
+            raw_pairs.push((ex, IndRef::Twin(u32::try_from(i).ok()?)));
+        }
         for (i, &m) in self.interner.met_individuals.iter().enumerate() {
             if m && let Some(e) = self.interner.get(&Node::Nominal(i as u32))
                 && self.has_context(e)

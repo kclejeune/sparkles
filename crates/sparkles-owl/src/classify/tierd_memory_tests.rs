@@ -257,15 +257,16 @@ fn tierd_charge_refusal_cleanup_and_fallback_reclamation() {
     }
     let input = axioms(&body);
 
+    // Keep all 200 contexts so the callback refuses during native Tier D saturation.
+    let native = Limits {
+        threads: 1,
+        rooted: true,
+        dl_steps: true,
+        individual_abstraction: false,
+        ..Limits::default()
+    };
     let mut fresh = Classifier::of(&input);
-    let expected = fresh
-        .classify(&Limits {
-            threads: 1,
-            rooted: true,
-            dl_steps: true,
-            ..Limits::default()
-        })
-        .expect("unrestricted rooted run");
+    let expected = fresh.classify(&native).expect("unrestricted rooted run");
 
     // Charge callback grants enough for normalization/base, then refuses mid-saturation.
     let granted = Arc::new(AtomicUsize::new(0));
@@ -274,9 +275,6 @@ fn tierd_charge_refusal_cleanup_and_fallback_reclamation() {
     let r = refused.clone();
     let cap = 768 << 10;
     let bounded = Limits {
-        threads: 1,
-        rooted: true,
-        dl_steps: true,
         charge: Some(Arc::new(move |bytes| {
             let prev = g.fetch_add(bytes, Ordering::Relaxed);
             if prev.saturating_add(bytes) > cap {
@@ -287,7 +285,7 @@ fn tierd_charge_refusal_cleanup_and_fallback_reclamation() {
                 true
             }
         })),
-        ..Limits::default()
+        ..native.clone()
     };
     let mut classifier = Classifier::of(&input);
     let (res, sample) = measure(|| classifier.classify(&bounded));
@@ -305,12 +303,7 @@ fn tierd_charge_refusal_cleanup_and_fallback_reclamation() {
         Err(other) => panic!("unexpected error: {other:?}"),
     }
     let recovered = classifier
-        .classify(&Limits {
-            threads: 1,
-            rooted: true,
-            dl_steps: true,
-            ..Limits::default()
-        })
+        .classify(&native)
         .expect("recovered unrestricted classification");
     assert_eq!(recovered.consistent, expected.consistent);
     assert_eq!(recovered.taxonomy, expected.taxonomy);

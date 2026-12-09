@@ -48,6 +48,7 @@
 //! description's instances. The axioms the rewriting makes stand for the original axioms in
 //! the run's report.
 
+pub(super) mod individuals;
 mod projection;
 pub(super) use projection::trigger as projection_trigger;
 

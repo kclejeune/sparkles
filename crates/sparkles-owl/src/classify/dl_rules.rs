@@ -2268,6 +2268,8 @@ pub struct DlRun {
     /// passes its budget, zero for no bound
     pub(super) work: AtomicUsize,
     work_limit: AtomicUsize,
+    /// Remaining speculative work at the start of this attempt, including a zero allowance.
+    pub(super) speculative_allowance: Option<usize>,
     /// the conclusions that the runs before this one derived since the last run that
     /// started again, whose contexts this run keeps, and which its bound counts with its
     /// own (roadmap item 990)
@@ -2883,12 +2885,31 @@ impl DlRun {
         self.work_limit.load(Ordering::Relaxed) != 0
     }
     /// Counts `n` derived conclusions.
-    pub(super) fn count(&self, n: usize) {
+    pub(super) fn count(&self, n: usize) -> bool {
+        if let Some(limit) = self.speculative_allowance {
+            let Ok(old) = self
+                .work
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
+                    w.checked_add(n).filter(|&total| total <= limit)
+                })
+            else {
+                self.exhaust_with(WorkStopGuard::TotalLimit);
+                return false;
+            };
+            if let Some(a) = self.adaptive.as_deref()
+                && n != 0
+                && !a.sampling_stopped.load(Ordering::Relaxed)
+            {
+                self.sample_count(a, old, old + n);
+            }
+            return true;
+        }
         let Some(a) = self.adaptive.as_deref() else {
             self.work.fetch_add(n, Ordering::Relaxed);
-            return;
+            return true;
         };
         self.count_adaptive(a, n);
+        true
     }
     #[inline]
     fn count_adaptive(&self, a: &AdaptiveState, n: usize) {
@@ -2905,7 +2926,10 @@ impl DlRun {
                 Some(w.saturating_add(n))
             })
             .unwrap_or(usize::MAX);
-        let new = old.saturating_add(n);
+        self.sample_count(a, old, old.saturating_add(n));
+    }
+    #[inline]
+    fn sample_count(&self, a: &AdaptiveState, old: usize, new: usize) {
         let old_total = self.carried.saturating_add(old);
         let new_total = self.carried.saturating_add(new);
         let crossed = (old_total >> a.policy.sample_shift) != (new_total >> a.policy.sample_shift);
