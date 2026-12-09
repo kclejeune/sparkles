@@ -897,7 +897,7 @@ pub(crate) fn run_eager(
         minus_skip: None,
         range: Some(&index),
     };
-    let (li, rj, candidates, _pairs_lease) = exec::hash_condition(ctx, &join, &lay, expr)?;
+    let (li, rj, candidates, _pairs_charge) = exec::hash_condition(ctx, &join, &lay, expr)?;
     drop(index);
     let _out_charge = ctx.charge(exec::materialize_bytes(li.len(), lay.vars.len()))?;
     *note = Some(format!(

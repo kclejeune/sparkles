@@ -1419,7 +1419,8 @@ mod tests {
             m: 8,
             ef_construction: 64,
             seed: 3,
-            sequential: false,
+            // Keep the recall check independent of the insertion schedule.
+            sequential: true,
         };
         let first = Points(all[..5000].to_vec());
         let g = Graph::build(&first, &p, &ctl()).unwrap();

@@ -5740,23 +5740,19 @@ pub(super) const KEYED_CHUNK: usize = 1 << 16;
 /// rows, build rows), with the number of candidate pairs the condition was tested on.
 /// The condition is tested on the merged rows of a chunk of candidates at a time, and a
 /// chunk takes at most a quarter of the room the query has left.
-pub(super) fn hash_condition(
-    ctx: &Ctx,
+pub(super) fn hash_condition<'a>(
+    ctx: &'a Ctx,
     join: &Join,
     lay: &JoinLayout,
     expr: &Expr,
-) -> Result<(
-    Vec<u32>,
-    Vec<u32>,
-    u64,
-    super::query_memory::QueryMemoryLease,
-)> {
+) -> Result<(Vec<u32>, Vec<u32>, u64, Charge<'a>)> {
     let w = lay.vars.len() + 1;
     let columns = hash::columns(&lay.vars, &join.probe.vars, &join.build.vars);
     let per_pair = 8 + w as u64 * 8 + 1;
     let mut at = Probe::new(0..join.probe.len());
     let (mut lp, mut rp): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
-    let mut pairs_lease = ctx.memory_lease(0)?;
+    ctx.check()?;
+    let pairs_charge = ctx.charge(0)?;
     let mut candidates = 0u64;
     let mut warmup = Warmup::default();
     while at.row < at.end {
@@ -5792,10 +5788,10 @@ pub(super) fn hash_condition(
             w,
             (&mut lp, &mut rp),
             (&chunk_lp, &chunk_rp),
-            &mut pairs_lease,
+            &pairs_charge,
         )?;
     }
-    Ok((lp, rp, candidates, pairs_lease))
+    Ok((lp, rp, candidates, pairs_charge))
 }
 
 /// Append a decided chunk, charging the retained pairs and the old and new backing
@@ -5805,7 +5801,7 @@ fn append_join_pairs(
     width: usize,
     (lp, rp): (&mut Vec<u32>, &mut Vec<u32>),
     (chunk_lp, chunk_rp): (&[u32], &[u32]),
-    pairs_lease: &mut super::query_memory::QueryMemoryLease,
+    pairs_charge: &Charge<'_>,
 ) -> Result<()> {
     let added = chunk_lp.len();
     if added > 0 {
@@ -5816,11 +5812,11 @@ fn append_join_pairs(
             let doubled = new_len.max(old_cap.saturating_mul(2));
             // Peak during Vec reallocation holds old + new buffers for both lp and rp.
             let doubled_peak = (old_cap.saturating_add(doubled) as u64).saturating_mul(8);
-            let target_cap = if pairs_lease.resize(ctx.mem_limit, doubled_peak).is_ok() {
+            let target_cap = if pairs_charge.try_resize_optional(doubled_peak) {
                 doubled
             } else {
                 let exact_peak = (old_cap.saturating_add(new_len) as u64).saturating_mul(8);
-                pairs_lease.resize(ctx.mem_limit, exact_peak)?;
+                pairs_charge.resize(exact_peak)?;
                 new_len
             };
             let extra = target_cap - lp.len();
@@ -5832,7 +5828,7 @@ fn append_join_pairs(
         lp.extend_from_slice(chunk_lp);
         rp.extend_from_slice(chunk_rp);
         let live_bytes = (lp.capacity().saturating_add(rp.capacity()) as u64).saturating_mul(4);
-        pairs_lease.resize(ctx.mem_limit, live_bytes)?;
+        pairs_charge.resize(live_bytes)?;
     }
     Ok(())
 }
@@ -7005,10 +7001,10 @@ pub(super) fn left_join(
     }
     let index = hash_index(ctx, l, r, &lay.shared, note)?;
     let join = index.join(Mode::Optional, l, r, &lay.shared);
-    let ((li, rj), _pairs_lease) = match expr {
+    let ((li, rj), _pairs_charge) = match expr {
         Some(e) => {
-            let (li, rj, _, pairs_lease) = hash_condition(ctx, &join, &lay, e)?;
-            ((li, rj), Some(pairs_lease))
+            let (li, rj, _, pairs_charge) = hash_condition(ctx, &join, &lay, e)?;
+            ((li, rj), Some(pairs_charge))
         }
         None => (hash_pairs(ctx, &join, lay.vars.len() + 1)?, None),
     };
@@ -7077,7 +7073,7 @@ fn keyed_join(
         minus_skip: None,
         range: None,
     };
-    let (li, rj, candidates, _pairs_lease) = hash_condition(ctx, &join, &lay, expr)?;
+    let (li, rj, candidates, _pairs_charge) = hash_condition(ctx, &join, &lay, expr)?;
     drop(index);
     let _out_charge = ctx.charge(materialize_bytes(li.len(), lay.vars.len()))?;
     *note = Some(format!(
@@ -7135,7 +7131,8 @@ fn conditional_merge_left_join(
     let fixed = merge::decide_fixed(ctx, width);
     let per_pair = merge::decide_row(width);
     let (mut li, mut rj) = (Vec::new(), Vec::new());
-    let mut pairs_lease = ctx.memory_lease(0)?;
+    ctx.check()?;
+    let pairs_charge = ctx.charge(0)?;
     let mut from = 0;
     let mut run = 0..0;
     let mut passed = false;
@@ -7192,7 +7189,7 @@ fn conditional_merge_left_join(
             Some(&mut warmup),
         )?;
         from += done.max(usize::from(run.is_empty()));
-        append_join_pairs(ctx, width, (&mut li, &mut rj), (&cl, &cr), &mut pairs_lease)?;
+        append_join_pairs(ctx, width, (&mut li, &mut rj), (&cl, &cr), &pairs_charge)?;
     }
     drop(warmup);
     drop(first);
@@ -7225,6 +7222,35 @@ mod conditional_merge_tests {
         assert_eq!(note.as_deref(), Some("[merge on ?key]"));
         assert_eq!(ctx.live_bytes(), 0);
         result
+    }
+
+    #[test]
+    fn pair_growth_uses_exact_capacity_under_a_tight_budget() {
+        let store = Store::in_memory(Default::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        // Four old pairs and five new pairs can coexist during growth.
+        ctx.mem_limit = 9 * 8;
+        let charge = ctx.charge(0).unwrap();
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        append_join_pairs(
+            &ctx,
+            1,
+            (&mut left, &mut right),
+            (&[0, 1, 2, 3], &[4, 5, 6, 7]),
+            &charge,
+        )
+        .unwrap();
+        append_join_pairs(&ctx, 1, (&mut left, &mut right), (&[4], &[8]), &charge).unwrap();
+        assert_eq!(left, [0, 1, 2, 3, 4]);
+        assert_eq!(right, [4, 5, 6, 7, 8]);
+        assert_eq!(ctx.live_bytes(), 5 * 8);
+        assert!(!ctx.has_ledger());
+        assert!(!ctx.has_mem_refusal());
+
+        let err = append_join_pairs(&ctx, 1, (&mut left, &mut right), (&[5], &[9]), &charge);
+        assert!(matches!(err, Err(Error::BudgetExceeded(_))));
+        assert_eq!(ctx.live_bytes(), 5 * 8);
+        assert_eq!((left.len(), right.len()), (5, 5));
     }
 
     #[test]
