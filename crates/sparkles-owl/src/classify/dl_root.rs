@@ -3303,7 +3303,7 @@ fn present_from_view_at<S: Sink>(
             if !meter.read_mut(1, out) {
                 return None;
             }
-            if !d.store.clauses[i as usize].dead {
+            if !d.store.is_dead(i as usize) {
                 live = true;
                 break;
             }
@@ -3342,7 +3342,7 @@ fn present_from_constant_at<S: Sink>(
         if !meter.read_mut(1, out) {
             return None;
         }
-        if d.store.clauses[i as usize].dead {
+        if d.store.is_dead(i as usize) {
             continue;
         }
         for l in d.store.maxes(i) {

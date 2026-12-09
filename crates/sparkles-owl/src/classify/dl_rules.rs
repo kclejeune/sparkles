@@ -9316,7 +9316,7 @@ fn holds_partner_x<S: Sink>(st: &State, out: &mut S, meter: &Meter, a: Ex) -> Op
             return None;
         }
         let s = &d.store.clauses[i as usize];
-        if !s.dead && (allow_sel || !s.sel) {
+        if !d.store.is_dead(i as usize) && (allow_sel || !s.sel) {
             return Some(true);
         }
     }

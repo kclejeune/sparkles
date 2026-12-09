@@ -7663,6 +7663,7 @@ mod tests {
                 data: false,
                 card_atoms: None,
                 values: Some(values),
+                role_schema: false,
                 budget: Some(&mut budget),
                 scratch_bytes: 0,
                 stop: &|| false,
