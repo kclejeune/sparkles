@@ -124,6 +124,14 @@ impl<W: Write + Send + 'static> CursorWriter<W> {
         }
     }
 
+    /// The cursor's plan as it stands.
+    pub fn plan(&self) -> &crate::sparql::CursorPlan {
+        match self {
+            Self::Select(s) => s.cursor.plan(),
+            Self::Graph(g) => g.cursor.plan(),
+        }
+    }
+
     /// Serialized cursor plan for a failed Sparkles native JSON response.
     pub fn plan_value(&self) -> Option<serde_json::Value> {
         match self {

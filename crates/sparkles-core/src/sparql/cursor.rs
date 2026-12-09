@@ -234,6 +234,10 @@ pub struct CursorStats {
     pub granted_bytes: Option<u64>,
     pub timing: Timing,
     pub error: Option<String>,
+    /// Whether a DESCRIBE stopped at its limit of triples, which the eager answer reports
+    /// as [`super::QueryResult::describe_truncated`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub describe_truncated: bool,
 }
 
 /// See [`QueryCursor::memory_meter`]. A meter keeps the query's context, and with it
@@ -3272,6 +3276,7 @@ impl QueryExecution {
                 granted_bytes: r.result().inner.ctx.grant().map(|g| g.peak()),
                 timing: r.result().timing.clone(),
                 error: None,
+                describe_truncated: r.result().describe_truncated,
             },
         }
     }
@@ -3462,6 +3467,7 @@ impl QueryCursor {
             granted_bytes: self.ctx.grant().map(|g| g.peak()),
             timing,
             error: self.failure.clone(),
+            describe_truncated: false,
         }
     }
 

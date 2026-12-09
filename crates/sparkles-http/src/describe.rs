@@ -213,6 +213,12 @@ ex:z ex:link ex:a .
         assert_eq!(h[super::SPARKLES_DESCRIBE_TRUNCATED], "true");
         let (_, h, _) = describe(&app, "").await;
         assert!(!h.contains_key(super::SPARKLES_DESCRIBE_TRUNCATED));
+        // a streamed description answered whole says so as the eager one does
+        let (s, h, lines) = describe(&app, "&describe-max-triples=1&execution=streaming").await;
+        assert_eq!((s, lines.len()), (StatusCode::OK, 1));
+        assert_eq!(h[super::SPARKLES_DESCRIBE_TRUNCATED], "true");
+        let (_, h, _) = describe(&app, "&execution=streaming").await;
+        assert!(!h.contains_key(super::SPARKLES_DESCRIBE_TRUNCATED));
         for bad in [
             "&describe=everything",
             "&describe-labels=maybe",

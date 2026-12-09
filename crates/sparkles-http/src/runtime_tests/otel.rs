@@ -84,10 +84,14 @@ struct Server {
 }
 
 fn server() -> Server {
+    server_with(|dir| AppState::new(dir, StoreOptions::default(), Duration::from_secs(30)).unwrap())
+}
+
+/// [`server`] over the state that `state` makes in its directory.
+fn server_with(state: impl FnOnce(&std::path::Path) -> AppState) -> Server {
     pipeline();
     let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    let mut st = state(dir.path());
     // SERVICE calls go to a stub on 127.0.0.1
     st.outbound.allow_private = true;
     // the requests name the server by its public host
@@ -318,6 +322,82 @@ async fn streamed_query_has_phase_spans() {
         attr(named(&spans, "sparql.execute"), "db.response.returned_rows"),
         Some(&Value::I64(2))
     );
+    assert_cursor_operator_spans(&spans);
+}
+
+/// The operator spans of a cursor's answer, under `sparql.execute`, as an eager answer
+/// has them.
+fn assert_cursor_operator_spans(spans: &[SpanData]) {
+    let exec = named(spans, "sparql.execute").span_context.span_id();
+    let ops: Vec<&SpanData> = spans
+        .iter()
+        .filter(|s| attr(s, "sparkles.operator").is_some())
+        .collect();
+    assert!(!ops.is_empty(), "no operator spans");
+    assert!(ops.iter().any(|o| o.parent_span_id == exec));
+    assert!(ops.iter().all(|o| attr(o, "sparkles.rows").is_some()));
+}
+
+/// A cursor that automatic execution runs in place and answers whole has the phase and
+/// operator spans of an eager answer. Work runs in place only on a multi-threaded
+/// runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_in_place_cursor_has_operator_spans() {
+    // a server memory pool, under which automatic execution admits cursors
+    let s = server_with(|dir| {
+        AppState::with_memory(
+            dir,
+            StoreOptions::default(),
+            Duration::from_secs(30),
+            Some(64 << 20),
+        )
+        .unwrap()
+    });
+    let nt: String = (0..2_000)
+        .map(|i| format!("<urn:span:{i}> <urn:span:p> \"{i}\" .\n"))
+        .collect();
+    s.state
+        .get("ds")
+        .unwrap()
+        .store
+        .load(&[Source::from_bytes(
+            nt.into_bytes(),
+            oxrdfio::RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    s.state.get("ds").unwrap().store.compact().unwrap();
+    let t = trace_id();
+    // a scan of thousands of rows that automatic execution streams, on its first run in
+    // place
+    let q = "SELECT ?s ?o WHERE { ?s <urn:span:p> ?o }";
+    let key = crate::inline::QuickQueries::key("ds", q);
+    crate::QUICK.ignore_time(key);
+    let uri = format!(
+        "/ds/sparql?query={}",
+        percent_encoding::utf8_percent_encode(q, percent_encoding::NON_ALPHANUMERIC)
+    );
+    let (status, _, _) = call(
+        &s.app,
+        HttpRequest::get(uri)
+            .header("traceparent", traceparent(t, true))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(crate::cursor::route_stats::in_place_whole(key), 1);
+    let spans = spans_of(t, 1).await;
+    let server = named(&spans, "GET /{ds}/sparql").span_context.span_id();
+    for name in [
+        "sparql.parse",
+        "sparql.plan",
+        "sparql.execute",
+        "sparql.serialize",
+    ] {
+        assert_eq!(named(&spans, name).parent_span_id, server, "{name}");
+    }
+    assert_cursor_operator_spans(&spans);
 }
 
 #[tokio::test]
