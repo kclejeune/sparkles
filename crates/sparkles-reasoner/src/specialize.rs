@@ -37,8 +37,9 @@ pub(crate) const MAX_BINDINGS: usize = 4096;
 /// The most specialized rules a program may have.
 pub(crate) const MAX_RULES: usize = 20_000;
 
-/// The builtins a schema join may evaluate: tests, and list reads that bind members.
-fn schema_builtin(k: BuiltinKind) -> bool {
+/// The builtins a schema join may evaluate: tests, list reads that bind members, and the
+/// reads of the columns of a relation fact's tail (item 839).
+pub(crate) fn schema_builtin(k: BuiltinKind) -> bool {
     use BuiltinKind::*;
     matches!(
         k,
@@ -61,6 +62,7 @@ fn schema_builtin(k: BuiltinKind) -> bool {
             | ListNotContains
             | ListLength
             | ListEntry
+            | RelTail
     )
 }
 

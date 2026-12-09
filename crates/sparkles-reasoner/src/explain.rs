@@ -1310,6 +1310,7 @@ fn program_search(
             closures: false,
             magic: None,
             sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
             cancel: opts.cancel.clone(),
             deadline: opts.deadline,
             progress: None,

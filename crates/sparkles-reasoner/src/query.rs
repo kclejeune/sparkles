@@ -71,6 +71,9 @@ struct Shared {
     /// `program` was given directly (by a test) and not made from the rule text, so the
     /// table cache's keys do not name it
     direct_program: bool,
+    /// for the built-in OWL program, its rules split so that a session compiles the Jena
+    /// rules as the profile path does and only the rules with relations as a program
+    split: Option<Arc<Split>>,
     /// whether the sessions close the adorned copies of transitive rules with closure
     /// operators (spec F23 Phase 2); `SPARKLES_DEMAND_CLOSURES=0` turns them off
     closures: bool,
@@ -86,6 +89,50 @@ impl Shared {
             .clone()
             .or_else(|| self.memory_parent.clone())
             .or_else(|| self.pool.as_ref().map(|p| p.work_parent()))
+    }
+}
+
+/// The rules of the built-in OWL program (items 517 and 1740) in two parts. Its rules with
+/// relations are few, and the rest are Jena rules, which the frontend would compile one by
+/// one, enter into the program, stratify, lower and flatten again in every session. A
+/// session compiles the Jena rules as the profile path does and the program of the rules
+/// with relations alone, and merges the two in the text's order. The program has no
+/// negation and keeps Jena's order of list reads, so the merged rules are those that the
+/// whole program lowers to.
+struct Split {
+    jena: Vec<Rule>,
+    /// the index in the whole text of each rule of `jena`
+    jena_index: Vec<usize>,
+    relations: Vec<Rule>,
+    /// the index in the whole text of each rule of `relations`
+    relations_index: Vec<usize>,
+    relations_checked: crate::engine::frontend::Checked,
+}
+
+impl Split {
+    fn of(rules: &[Rule]) -> anyhow::Result<Split> {
+        let mut split = Split {
+            jena: Vec::new(),
+            jena_index: Vec::new(),
+            relations: Vec::new(),
+            relations_index: Vec::new(),
+            relations_checked: crate::engine::frontend::Checked { owl: true },
+        };
+        for (i, r) in rules.iter().enumerate() {
+            if crate::parser::uses_program(std::slice::from_ref(r)) {
+                split.relations.push(r.clone());
+                split.relations_index.push(i);
+            } else {
+                split.jena.push(r.clone());
+                split.jena_index.push(i);
+            }
+        }
+        split.relations_checked = crate::engine::frontend::Checked::of(&split.relations)?;
+        anyhow::ensure!(
+            split.relations_checked.owl,
+            "the rules with relations of the OWL program are not the OWL set"
+        );
+        Ok(split)
     }
 }
 
@@ -121,14 +168,22 @@ impl QueryReasoner {
         }
         // a rule text with relations or `not` is a rule program, compiled by the frontend
         // over each session's terms (item 839's plan, §22.4)
-        crate::parser::check_program_includes(&rules)?;
+        // which depends only on the text, so the sessions do not check it again
+        let checked = crate::engine::frontend::Checked::of(&rules)?;
+        let split = match crate::parser::uses_program(&rules) && checked.owl {
+            true => Some(Arc::new(Split::of(&rules)?)),
+            false => None,
+        };
         let program: Option<ProgramSource> = crate::parser::uses_program(&rules).then(|| {
-            let parsed = Arc::new(rules.clone());
+            let (parsed, checked) = match &split {
+                Some(s) => (Arc::new(s.relations.clone()), s.relations_checked),
+                None => (Arc::new(rules.clone()), checked),
+            };
             let source: ProgramSource = Arc::new(
                 move |t: &Terms,
                       w: &mut WorkingWarnings,
                       check: &mut dyn FnMut() -> anyhow::Result<()>| {
-                    crate::engine::frontend::compile_controlled(&parsed, t, w, true, check)
+                    crate::engine::frontend::compile_checked(&parsed, checked, t, w, true, check)
                 },
             );
             source
@@ -150,6 +205,7 @@ impl QueryReasoner {
                 warnings,
                 program,
                 direct_program: false,
+                split,
                 closures: std::env::var("SPARKLES_DEMAND_CLOSURES").map_or(true, |v| v != "0"),
                 pool: None,
                 memory_parent: None,
@@ -207,6 +263,7 @@ impl QueryReasoner {
         s.sources = vec!["rules".to_string()];
         s.program = Some(source);
         s.direct_program = true;
+        s.split = None;
         QueryReasoner {
             shared: Arc::new(s),
         }
@@ -703,8 +760,13 @@ enum Compiled {
         /// the program runs as `engine::run_program` runs it: it has an IR feature, so
         /// its lists are read again when their cells arrive, in every stage
         replay: bool,
-        /// the charges of the rules, their infos and the lowering's buffers
-        _held: (crate::budget::Held, crate::ir::lower::Lowered),
+        /// the charges of the rules, their infos and the lowering's buffers, and of the
+        /// Jena rules compiled beside the program ([`Split`])
+        _held: (
+            crate::budget::Held,
+            crate::ir::lower::Lowered,
+            Option<(crate::budget::Held, crate::budget::Held)>,
+        ),
     },
 }
 
@@ -729,12 +791,21 @@ fn session_compile_error(e: anyhow::Error, what: &str) -> Error {
 /// [`demand::transform`]), so the strata's boundaries are not kept.
 fn program_rules(
     source: &ProgramSource,
+    split: Option<&Split>,
     terms: &Terms,
     budget: &Arc<Budget>,
     warnings: &mut WorkingWarnings,
     stop: &Arc<dyn Fn() -> Result<()> + Send + Sync>,
 ) -> Result<Compiled> {
     let mut check = session_check(stop);
+    // the Jena rules of a split program as the profile path compiles them
+    let jena = match split {
+        Some(s) => Some(
+            engine::compile_info_controlled(&s.jena, terms, warnings, true, &mut check)
+                .map_err(|e| session_compile_error(e, "the compiled rules"))?,
+        ),
+        None => None,
+    };
     let program = Box::new(
         source(terms, warnings, &mut check)
             .map_err(|e| session_compile_error(e, "the rule program"))?,
@@ -743,17 +814,81 @@ fn program_rules(
         crate::ir::lower::LowerError::Memory(m) => memory_error(m, "the rule program"),
         e => component(RULES_CODE, e.to_string()),
     })?;
-    let replay = lowered.shape != crate::ir::lower::Shape::Jena;
+    // the built-in OWL relations keep the Jena path's order of list reads (item 517)
+    let replay = lowered.shape != crate::ir::lower::Shape::Jena && !program.program.ordered;
     let mut held = crate::budget::Held::new(budget);
-    let (rules, infos) =
+    let (mut rules, mut infos) =
         crate::explain::flat_rules(&program.program, &mut lowered, &mut held, &program.lines)
             .map_err(|e| memory_error(e, "the rule program"))?;
+    let jena_held = match (split, jena) {
+        (Some(s), Some(jena)) => {
+            let (jrules, mut jinfos, mut jheld) = jena.into_parts();
+            for i in &mut infos {
+                i.parsed = s.relations_index[i.parsed];
+            }
+            for i in &mut jinfos {
+                i.parsed = s.jena_index[i.parsed];
+            }
+            // merge the two in the text's order, each already in it. The merged buffers
+            // are charged before they are allocated, since the four input buffers stay
+            // allocated in their iterators until the merge ends; then the input buffers'
+            // slots, which the charges of both parts hold, are given back
+            let n = rules.len() + jrules.len();
+            let slots =
+                |r: usize, i: usize| r * size_of::<CRule>() + i * size_of::<engine::RuleInfo>();
+            let program_slots = slots(rules.capacity(), infos.capacity());
+            let (jena_rule_slots, jena_info_slots) =
+                (slots(jrules.capacity(), 0), slots(0, jinfos.capacity()));
+            held.try_grow(slots(n, n))
+                .map_err(|e| memory_error(e, "the rule program"))?;
+            let mut merged_rules = Vec::with_capacity(n);
+            let mut merged_infos = Vec::with_capacity(n);
+            let mut a = rules.into_iter().zip(infos).peekable();
+            let mut b = jrules.into_iter().zip(jinfos).peekable();
+            // the origins of the builtins as the whole program numbers them: the
+            // builtins of the text in its order, and those that lowering adds after
+            // the body and head literals of every rule before theirs
+            let mut text = 0usize;
+            let mut shift = 0usize;
+            loop {
+                let take_a = match (a.peek(), b.peek()) {
+                    (Some((_, ia)), Some((_, ib))) => ia.parsed <= ib.parsed,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => break,
+                };
+                let (mut r, i) = if take_a { a.next() } else { b.next() }.expect("peeked");
+                for c in &mut r.builtins {
+                    if !take_a || c.origin < crate::ir::lower::ORIGIN_BASE {
+                        c.origin = text;
+                        text += 1;
+                    } else {
+                        c.origin += shift;
+                    }
+                }
+                if !take_a {
+                    shift += r.atoms.len() + r.builtins.len() + r.head.len();
+                }
+                merged_rules.push(r);
+                merged_infos.push(i);
+            }
+            drop(a);
+            drop(b);
+            held.shrink(program_slots);
+            jheld.0.shrink(jena_rule_slots);
+            jheld.1.shrink(jena_info_slots);
+            rules = merged_rules;
+            infos = merged_infos;
+            Some(jheld)
+        }
+        _ => None,
+    };
     Ok(Compiled::Program {
         rules,
         infos,
         program,
         replay,
-        _held: (held, lowered),
+        _held: (held, lowered, jena_held),
     })
 }
 
@@ -951,7 +1086,14 @@ impl Session {
                 )
                 .map_err(|e| session_compile_error(e, "the compiled rules"))?,
             ),
-            Some(source) => program_rules(source, &terms, &budget, &mut warnings, &req.stop)?,
+            Some(source) => program_rules(
+                source,
+                shared.split.as_deref(),
+                &terms,
+                &budget,
+                &mut warnings,
+                &req.stop,
+            )?,
         };
         let closures = (!shared.closures).then_some(false);
         // imports are followed only through the graphs the caller reads (spec F17 §4.5)
@@ -1140,9 +1282,11 @@ impl Session {
             None
         };
         let g = self.graph.as_mut().expect("graph made");
-        // magic facts are charged to the memory budget, not to the limit of facts, and
-        // the rows a restarted run killed are not counted again
-        let derived = g.inferred_since(g.offset()).saturating_sub(self.killed);
+        // the limit of derived facts counts every fact that is not a magic fact, the rows
+        // of declared relations among them, across the session's stages; magic facts are
+        // charged to the memory budget, not to the limit of facts, and the rows a
+        // restarted run killed are not counted again
+        let derived = g.facts_since(g.offset()).saturating_sub(self.killed);
         let max = self.shared.max_derived;
         if derived > max {
             let what = format_what(what, &self.demands, &self.keys, &self.consts);
@@ -1164,6 +1308,7 @@ impl Session {
             closures,
             magic,
             sampled_planning: false,
+            relations: engine::RelationRows::Counted,
         };
         let terms = &self.terms;
         let ends = &mut self.compact_rounds;
@@ -1442,7 +1587,7 @@ impl Session {
         // the bytes the session's rules hold charged while they live
         let mut w = WorkingWarnings::new(budget);
         let stop: Arc<dyn Fn() -> Result<()> + Send + Sync> = Arc::new(|| Ok(()));
-        program_rules(source, terms, budget, &mut w, &stop).map(|_compiled| budget.used())
+        program_rules(source, None, terms, budget, &mut w, &stop).map(|_compiled| budget.used())
     }
 
     fn equality_table(&self) -> Option<(Table, Held)> {
@@ -1566,8 +1711,10 @@ impl Session {
         {
             return Ok(false);
         }
+        // the key of a relation (item 517) names no RDF term, so the closure's bound
+        // below, over the terms the facts can hold, does not count it
         fn insert(ids: &mut [u64; 128], count: &mut usize, id: u64) -> bool {
-            if ids[..*count].contains(&id) {
+            if ids[..*count].contains(&id) || crate::ir::lower::is_key(id) {
                 return true;
             }
             if *count == ids.len() {
@@ -1877,7 +2024,7 @@ impl Session {
                 _sets = Some(
                     Held::try_new(
                         &self.budget,
-                        set_bytes(proof.preds.len() + proof.classes.len()),
+                        set_bytes(proof.preds.len() + proof.relations.len() + proof.classes.len()),
                     )
                     .map_err(|e| memory_error(e, "schema completeness"))?,
                 );
@@ -1886,6 +2033,7 @@ impl Session {
                         .preds
                         .iter()
                         .map(|t| self.id_of(t))
+                        .chain(proof.relations.iter().map(|&k| Ok(k)))
                         .collect::<Result<_>>()?,
                     classes: proof
                         .classes
@@ -1941,13 +2089,29 @@ impl Session {
                 );
                 let closed = complete.closed.clone();
                 if let Some((key, table)) = proof_key {
-                    let terms = |ids: &FxHashSet<u64>| -> Option<Vec<Term>> {
-                        ids.iter().map(|&x| self.terms.term(x)).collect()
+                    let terms = |ids: &mut dyn Iterator<Item = u64>| -> Option<Vec<Term>> {
+                        ids.map(|x| self.terms.term(x)).collect()
                     };
-                    if let (Some(preds), Some(classes)) =
-                        (terms(&closed.preds), terms(&closed.classes))
-                    {
-                        proofs::put(key, &table, proofs::Proof { preds, classes });
+                    let is_key = crate::ir::lower::is_key;
+                    let relations: Vec<u64> = closed
+                        .preds
+                        .iter()
+                        .copied()
+                        .filter(|&p| is_key(p))
+                        .collect();
+                    if let (Some(preds), Some(classes)) = (
+                        terms(&mut closed.preds.iter().copied().filter(|&p| !is_key(p))),
+                        terms(&mut closed.classes.iter().copied()),
+                    ) {
+                        proofs::put(
+                            key,
+                            &table,
+                            proofs::Proof {
+                                preds,
+                                classes,
+                                relations,
+                            },
+                        );
                     }
                 }
                 _admission = Some(complete);
@@ -2163,21 +2327,55 @@ impl Session {
         let mut facts: Vec<[u64; 3]> = Vec::new();
         let mut keys: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut seen: FxHashSet<u64> = FxHashSet::default();
+        // The local terms of a fact, a tail's after its columns, so that the session that
+        // reads the table interns every column before the tail that holds it.
+        let terms = &self.terms;
+        let note = |x: u64, keys: &mut Vec<(u64, Vec<u8>)>, seen: &mut FxHashSet<u64>| -> bool {
+            if Id(x).tag() != Tag::Local || !seen.insert(x) {
+                return true;
+            }
+            match terms.local(x) {
+                Some(LocalTerm::Key(k)) => keys.push((x, k)),
+                _ => return false,
+            }
+            true
+        };
         for (i, t) in g.facts_from(from).enumerate() {
             let t = &t;
-            if self.hidden.contains(&t[1]) || !self.terms.valid(t) || !live(g, from + i) {
+            if self.hidden.contains(&t[1]) || !live(g, from + i) {
                 continue;
             }
             let schema = || schema_fp.matches_triple(&[Id(t[0]), Id(t[1]), Id(t[2])]);
+            // The rows of the relations only the schema gives (item 839) belong to the
+            // schema, which their rules' specialization reads, and the other relations'
+            // rows to no table.
+            let relation = crate::ir::lower::is_key(t[1]);
+            if relation && !schema() || !relation && !self.terms.valid(t) {
+                continue;
+            }
             if from + i < lower_end && !schema() {
                 continue;
             }
             for &x in t {
-                if Id(x).tag() == Tag::Local && seen.insert(x) {
-                    match self.terms.local(x) {
-                        Some(LocalTerm::Key(k)) => keys.push((x, k.clone())),
-                        _ => return,
+                if relation && x == t[1] || x == crate::ir::lower::NIL {
+                    continue;
+                }
+                if let Some(entry) = self.terms.tail_entry(x) {
+                    if seen.contains(&x) {
+                        continue;
                     }
+                    let Some((_, cols)) = crate::terms::split_tail_key(&entry) else {
+                        return;
+                    };
+                    for c in cols {
+                        if !note(c, &mut keys, &mut seen) {
+                            return;
+                        }
+                    }
+                    seen.insert(x);
+                    keys.push((x, entry));
+                } else if !note(x, &mut keys, &mut seen) {
+                    return;
                 }
             }
             facts.push(*t);
@@ -2197,13 +2395,15 @@ impl Session {
     /// that holds a term the anchor's commit did not know is not kept: the key names that
     /// commit's view, whose sessions could not read the term's id (spec F17 §6.2).
     fn publish(&self, key: tables::Key, table: Arc<Table>) {
-        if let Some(known) = self.publish_limit
-            && table.facts().any(|t| {
-                t.iter()
-                    .any(|&x| Id(x).tag() == Tag::Delta && Id(x).payload() >= known)
-            })
-        {
-            return;
+        if let Some(known) = self.publish_limit {
+            let late = |x: u64| Id(x).tag() == Tag::Delta && Id(x).payload() >= known;
+            // a relation tail's columns are terms of the table too (item 839)
+            let late_tail = table.keys.iter().any(|(_, k)| {
+                crate::terms::split_tail_key(k).is_some_and(|(_, cols)| cols.into_iter().any(late))
+            });
+            if late_tail || table.facts().any(|t| t.iter().any(|&x| late(x))) {
+                return;
+            }
         }
         tables::put(key, table);
     }
@@ -2212,10 +2412,22 @@ impl Session {
     fn remap(&self, t: &Table) -> Result<Vec<[u64; 3]>> {
         let mut map: FxHashMap<u64, u64> = FxHashMap::default();
         for (old, key) in &t.keys {
-            let new = self
-                .terms
-                .try_id_for_key_controlled(key, session_check(&self.stop))
-                .map_err(|e| session_compile_error(e, "a cached table"))?;
+            // a relation tail's columns precede it in the keys
+            let new = match crate::terms::split_tail_key(key) {
+                Some((rel, cols)) => {
+                    let cols: Vec<u64> = cols
+                        .into_iter()
+                        .map(|c| map.get(&c).copied().unwrap_or(c))
+                        .collect();
+                    self.terms
+                        .try_tail(rel, &cols)
+                        .map_err(|e| memory_error(e, "a cached table"))?
+                }
+                None => self
+                    .terms
+                    .try_id_for_key_controlled(key, session_check(&self.stop))
+                    .map_err(|e| session_compile_error(e, "a cached table"))?,
+            };
             map.insert(*old, new);
         }
         Ok(t.facts()
@@ -2565,6 +2777,10 @@ impl Session {
 /// full materialization; explicit list-producing programs retain their stages.
 /// `canonicalValue` is no generator: a canonical literal is its own canonical
 /// form, so it adds at most one term for each literal of the closure.
+///
+/// The tail builtins of relations (the built-in OWL rule set's chains and keys,
+/// item 517) intern handles of tails over the facts' terms, a finite set, and
+/// make no RDF term.
 fn finite_positive(rules: &[CRule], terms: &Terms) -> bool {
     use crate::builtins::BuiltinKind::*;
     rules.iter().all(|rule| {
@@ -2596,6 +2812,8 @@ fn finite_positive(rules: &[CRule], terms: &Terms) -> bool {
                     | ListContains
                     | ListForAll
                     | CanonicalValue
+                    | RelTail
+                    | RelTuple
             )
         })
     })
@@ -3413,6 +3631,10 @@ mod proofs {
     pub(super) struct Proof {
         pub preds: Vec<Term>,
         pub classes: Vec<Term>,
+        /// the keys of the schema relations (item 839) the proof closed, which have no
+        /// term: a key names the same relation in every session of the rules' digest,
+        /// which the proof's key holds
+        pub relations: Vec<u64>,
     }
 
     type Key = (String, u64);
@@ -3471,6 +3693,7 @@ mod proof_cache_tests {
         Proof {
             preds: Vec::new(),
             classes: Vec::new(),
+            relations: Vec::new(),
         }
     }
 
@@ -3504,6 +3727,68 @@ mod program_identity_tests {
     use super::*;
     use sparkles_core::io::{RdfFormat, Source};
     use sparkles_core::store::{Store, StoreOptions};
+
+    /// A session of the OWL program compiles its Jena rules on the profile path and its
+    /// rules with relations as a program ([`Split`]), and gets the rules, in the same
+    /// order and with the same infos, that the whole program lowers to.
+    #[test]
+    fn the_split_owl_program_compiles_to_the_whole_programs_rules() {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                  ex:c owl:propertyChainAxiom ( ex:p ex:q ex:r ) . ex:a ex:p ex:b ."
+                    .to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let reasoner = QueryReasoner::new(
+            Profile::OwlRl,
+            &crate::Extras::default(),
+            crate::Inputs::default(),
+        )
+        .unwrap();
+        assert!(reasoner.shared.split.is_some());
+        let rules = crate::profile_rules(&Profile::OwlRl, &crate::Extras::default()).unwrap();
+        let budget = Budget::new(None);
+        let terms = Terms::new_in(store.snapshot(), &budget).unwrap();
+        let whole: ProgramSource = Arc::new(move |t, w, check| {
+            crate::engine::frontend::compile_controlled(&rules, t, w, true, check)
+        });
+        let stop: Arc<dyn Fn() -> Result<()> + Send + Sync> = Arc::new(|| Ok(()));
+        let mut w = WorkingWarnings::new(&budget);
+        let one = program_rules(&whole, None, &terms, &budget, &mut w, &stop).unwrap();
+        let mut w2 = WorkingWarnings::new(&budget);
+        let two = program_rules(
+            reasoner.shared.program.as_ref().unwrap(),
+            reasoner.shared.split.as_deref(),
+            &terms,
+            &budget,
+            &mut w2,
+            &stop,
+        )
+        .unwrap();
+        let show = |c: &Compiled| -> Vec<String> {
+            c.rules()
+                .iter()
+                .zip(c.infos())
+                .map(|(r, i)| {
+                    format!(
+                        "{r:?} {:?} {:?} {} {}",
+                        i.vars, i.builtins, i.line, i.parsed
+                    )
+                })
+                .collect()
+        };
+        assert!(one.rules().len() > 100);
+        assert_eq!(show(&one), show(&two));
+        assert_eq!(one.replays_lists(), two.replays_lists());
+        assert_eq!(
+            format!("{:?}", one.relations().map(|r| r.len())),
+            format!("{:?}", two.relations().map(|r| r.len()))
+        );
+    }
 
     /// The demand programs of `rdfs` and `owl-rl` for LUBM-style patterns, printed rule by
     /// rule, to compare two builds (item 839's plan, §20.6). Run with `--ignored

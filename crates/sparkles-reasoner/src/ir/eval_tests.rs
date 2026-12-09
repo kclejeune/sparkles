@@ -37,6 +37,7 @@ fn limits() -> Limits {
         closures: false,
         magic: None,
         sampled_planning: false,
+        relations: Default::default(),
         cancel: None,
         deadline: None,
         progress: None,
@@ -657,7 +658,9 @@ fn a_negation_reads_a_complete_lower_stratum() {
     assert_eq!(got, reference(&p, &facts));
 }
 
-/// Two strata that each fit the limit of inferred facts and together exceed it.
+/// Two strata whose relation rows each fit their bound and together exceed it. The rows
+/// do not count against the limit of inferred triples, and have a bound of four for each
+/// triple of it ([`crate::graph::relation_row_bound`]).
 #[test]
 fn the_limit_of_inferred_facts_counts_across_strata() {
     let t = terms();
@@ -680,10 +683,13 @@ fn the_limit_of_inferred_facts_counts_across_strata() {
     let mut facts: Vec<Fact> = (0..10).map(|i| (Some(0), vec![n(i)])).collect();
     facts.extend((10..20).map(|i| (Some(2), vec![n(i)])));
     let mut lim = limits();
-    lim.max_inferred = 15;
+    // 16 rows: each stratum's 10 fit, and the second stratum passes the bound
+    lim.max_inferred = 4;
     let e = run_with(&t, &p, &facts, &lim).unwrap_err();
     assert!(e.is::<crate::InferredLimitExceeded>(), "{e}");
-    lim.max_inferred = 20;
+    assert!(format!("{e}").contains("relation rows"), "{e}");
+    // 20 rows, and no triple: the 20 rows fit
+    lim.max_inferred = 5;
     assert_eq!(run_with(&t, &p, &facts, &lim).unwrap().0.len(), 40);
 }
 

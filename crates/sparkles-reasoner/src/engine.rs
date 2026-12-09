@@ -173,6 +173,16 @@ impl CompiledInfo {
     pub fn infos(&self) -> &[RuleInfo] {
         &self.infos
     }
+    /// The rules, their infos and the charges of both, for a caller that merges them
+    /// with the lowered rules of a program.
+    pub fn into_parts(self) -> (Vec<CRule>, Vec<RuleInfo>, (Held, Held)) {
+        let Self {
+            rules: CompiledRules { rules, _held },
+            infos,
+            _infos_held,
+        } = self;
+        (rules, infos, (_held, _infos_held))
+    }
     pub fn into_rules(self) -> CompiledRules {
         let Self {
             rules,
@@ -204,7 +214,13 @@ pub(crate) fn compile_info(
     warnings: &mut WorkingWarnings,
     backward: bool,
 ) -> Result<CompiledInfo, BudgetFailure> {
-    match compile_with(rules, terms, warnings, backward, ConstantMode::Uncontrolled) {
+    match compile_with(
+        rules,
+        terms,
+        warnings,
+        backward,
+        ConstantMode::new(Control::Uncontrolled),
+    ) {
         Ok(compiled) => Ok(compiled),
         Err(CompileError::Memory(error)) => Err(error),
         Err(CompileError::Control(_)) => {
@@ -227,7 +243,7 @@ pub(crate) fn compile_info_controlled(
         terms,
         warnings,
         backward,
-        ConstantMode::Controlled(check),
+        ConstantMode::controlled(check),
     ) {
         Ok(compiled) => Ok(compiled),
         Err(CompileError::Memory(error)) => Err(error.into()),
@@ -254,14 +270,47 @@ enum CompileError {
     Control(anyhow::Error),
 }
 
-enum ConstantMode<'a> {
+/// How one compile resolves the constants of its rules: with or without live controls,
+/// and with the ids of the IRIs it has resolved already, so that an IRI that many rules
+/// name, such as `rdf:type`, is looked up in the vocabulary once per compile.
+pub(super) struct ConstantMode<'a> {
+    control: Control<'a>,
+    /// the ids of the IRIs resolved so far, charged to the term table's budget; an IRI
+    /// that does not fit is looked up again the next time instead
+    memo: FxHashMap<oxrdf::NamedNode, u64>,
+    memo_held: Option<Held>,
+}
+
+pub(super) enum Control<'a> {
     Uncontrolled,
     Controlled(&'a mut dyn FnMut() -> anyhow::Result<()>),
 }
 
+impl<'a> ConstantMode<'a> {
+    pub(super) fn new(control: Control<'a>) -> ConstantMode<'a> {
+        ConstantMode {
+            control,
+            memo: FxHashMap::default(),
+            memo_held: None,
+        }
+    }
+
+    pub(super) fn controlled(check: &'a mut dyn FnMut() -> anyhow::Result<()>) -> ConstantMode<'a> {
+        ConstantMode::new(Control::Controlled(check))
+    }
+
+    /// The live controls, when the compile has them.
+    pub(super) fn check(&mut self) -> Option<&mut (dyn FnMut() -> anyhow::Result<()> + 'a)> {
+        match &mut self.control {
+            Control::Uncontrolled => None,
+            Control::Controlled(check) => Some(&mut **check),
+        }
+    }
+}
+
 impl ConstantMode<'_> {
     fn poll(&mut self) -> Result<(), CompileError> {
-        if let Self::Controlled(check) = self {
+        if let Control::Controlled(check) = &mut self.control {
             check().map_err(CompileError::Control)?;
         }
         Ok(())
@@ -275,7 +324,7 @@ impl ConstantMode<'_> {
     }
 
     fn poll_anyhow(&mut self) -> anyhow::Result<()> {
-        if let Self::Controlled(check) = self {
+        if let Control::Controlled(check) = &mut self.control {
             check()?;
         }
         Ok(())
@@ -289,17 +338,38 @@ impl ConstantMode<'_> {
     }
 
     fn lookup_rule(&mut self, terms: &Terms, term: &Term) -> Result<u64, CompileFailure> {
-        match self {
-            Self::Uncontrolled => terms.id_for_rule(term).map_err(CompileFailure::Memory),
-            Self::Controlled(check) => {
-                terms
+        if let Term::NamedNode(iri) = term
+            && let Some(&id) = self.memo.get(iri)
+        {
+            if let Control::Controlled(check) = &mut self.control {
+                check().map_err(CompileFailure::Control)?;
+            }
+            return Ok(id);
+        }
+        let id =
+            match &mut self.control {
+                Control::Uncontrolled => terms.id_for_rule(term).map_err(CompileFailure::Memory)?,
+                Control::Controlled(check) => terms
                     .try_id_for_rule_controlled(term, check)
                     .map_err(|error| match BudgetFailure::from_anyhow(&error) {
                         Some(memory) => CompileFailure::Memory(memory),
                         None => CompileFailure::Control(error),
-                    })
+                    })?,
+            };
+        if let Term::NamedNode(iri) = term {
+            // an entry holds the IRI's bytes, its id and the map's slot
+            let bytes = iri
+                .as_str()
+                .len()
+                .saturating_add(size_of::<(oxrdf::NamedNode, u64)>() + 8);
+            let held = self
+                .memo_held
+                .get_or_insert_with(|| Held::new(&terms.budget()));
+            if held.try_grow(bytes).is_ok() {
+                self.memo.insert(iri.clone(), id);
             }
         }
+        Ok(id)
     }
 }
 
@@ -2209,9 +2279,43 @@ pub(crate) struct Limits {
     /// order rule bodies from sampled bindings ([`sampled`]) where the sample makes an
     /// order clearly cheaper than the greedy one
     pub sampled_planning: bool,
+    /// how `max_inferred` counts the facts of declared relations
+    pub relations: RelationRows,
+}
+
+/// How a run's limit of inferred facts ([`Limits::max_inferred`]) counts the facts of
+/// declared relations, which are internal rows that no output holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RelationRows {
+    /// the limit counts triples, and the relation rows have their own bound
+    /// ([`crate::graph::relation_row_bound`]): materialization's `--max-inferred`
+    #[default]
+    Bounded,
+    /// the limit counts the relation rows with the triples: query-time reasoning's
+    /// `maxDerived`, which caps every fact that is not a magic fact
+    Counted,
+    /// as [`Counted`](Self::Counted), and an iteration whose new facts would pass the
+    /// limit fails before it merges them, so the graph never holds more than the limit:
+    /// the relation rebuild of a cache candidate, within what the cache's limit leaves
+    Exact,
 }
 
 impl Limits {
+    /// The facts from id `lo` on that count against `max_inferred`.
+    pub(crate) fn counted_since(&self, g: &Graph, lo: u32) -> usize {
+        match self.relations {
+            RelationRows::Bounded => g.inferred_since(lo),
+            RelationRows::Counted | RelationRows::Exact => g.facts_since(lo),
+        }
+    }
+
+    /// The bound of the relation rows from id `lo` on, when they have their own: `None`
+    /// when the limit counts them, or the graph holds no declared relations.
+    pub(crate) fn relation_row_bound(&self, g: &Graph) -> Option<usize> {
+        (self.relations == RelationRows::Bounded && g.has_relations())
+            .then(|| crate::graph::relation_row_bound(self.max_inferred))
+    }
+
     /// Whether the run is cancelled or past its deadline.
     pub(crate) fn stopped(&self) -> bool {
         self.cancel
@@ -2822,7 +2926,9 @@ pub(crate) fn run(
 /// and a warning names each rule of Jena's form whose `noValue` is read that way. The
 /// strata share the run's limits: the inferred facts and the iterations count across
 /// them. In the lowered rules, a rule that reads lists is replayed when list cells
-/// arrive.
+/// arrive, unless the program is [`ordered`](crate::ir::Program::ordered), as the OWL 2 RL
+/// rules are, and keeps Jena's list order, in which the caller restarts the run when a
+/// derived list fact appears.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_program(
     g: &mut Graph,
@@ -2835,7 +2941,7 @@ pub(crate) fn run_program(
     let lowered = program
         .lower(&limits.budget)
         .map_err(crate::ir::lower::LowerError::into_anyhow)?;
-    if lowered.shape != Shape::Jena || !program.relations.is_empty() {
+    if !program.relations.is_empty() {
         g.set_relations();
     }
     for &ri in &lowered.stratified_novalue {
@@ -2850,7 +2956,8 @@ pub(crate) fn run_program(
             ))?,
         }
     }
-    let lists = Some((terms.rdf_first, terms.rdf_rest));
+    // the built-in OWL relations keep the Jena path's order of list reads
+    let lists = (!program.ordered).then_some((terms.rdf_first, terms.rdf_rest));
     match lowered.shape {
         Shape::Jena => run(g, &lowered.strata[0], terms, limits, None),
         Shape::Monotone => run_from(
@@ -2919,6 +3026,40 @@ pub(crate) struct Origin {
     /// `Graph` without expanding `EquivTable` or catching `RestartSameAs`; high-level
     /// entry points (`derive_here`) pass `Some(...)` explicitly.
     pub same_as_compression: Option<bool>,
+}
+
+/// Whether the candidates of an iteration hold more than `left` facts that `g` does not,
+/// counted before the merge ([`RelationRows::Exact`]). The set of new facts it keeps is
+/// charged to the run's memory and holds `left + 1` facts at most, since the count stops
+/// there.
+fn new_facts_pass(
+    g: &Graph,
+    results: &[(usize, Vec<Triple>)],
+    left: usize,
+    limits: &Limits,
+) -> anyhow::Result<bool> {
+    let mut held = Held::new(&limits.budget);
+    let mut fresh: FxHashSet<Triple> = FxHashSet::default();
+    for (k, &t) in results.iter().flat_map(|(_, out)| out).enumerate() {
+        if k % 4096 == 0 && limits.stopped() {
+            return Err(limits.stop_error());
+        }
+        if g.contains(&t) || fresh.contains(&t) {
+            continue;
+        }
+        if fresh.len() == left {
+            return Ok(true);
+        }
+        let (cap, len) = (fresh.capacity(), fresh.len());
+        let to = table_grown(cap, len, 1);
+        if to != cap {
+            held.try_grow(table_bytes(to, size_of::<Triple>()))?;
+            fresh.reserve(1);
+            held.shrink(table_bytes(cap, size_of::<Triple>()));
+        }
+        fresh.insert(t);
+    }
+    Ok(false)
 }
 
 /// [`run_observed`] from `origin`.
@@ -3223,12 +3364,20 @@ pub(crate) fn run_from_with_dirty(
         let produced = AtomicUsize::new(0);
         let budget = limits
             .max_inferred
-            .saturating_sub(gr.inferred_since(base_len));
-        // the candidates an evaluation may produce for the limit of inferred triples, with
-        // room for the magic facts of a demand program, which the limit does not count;
-        // memory is checked by the charges as the candidates arrive
+            .saturating_sub(limits.counted_since(gr, base_len));
+        // the relation rows the run may still add under their own bound: none when the
+        // limit counts them or the graph holds no declared relations, so a program of
+        // triples alone keeps its ceiling of candidates
+        let relation_budget = limits
+            .relation_row_bound(gr)
+            .map_or(0, |b| b.saturating_sub(gr.relation_rows(base_len)));
+        // the candidates an evaluation may produce for the limit of inferred facts, with
+        // room for the magic facts of a demand program and the relation rows with their
+        // own bound, which the limit does not count; memory is checked by the charges as
+        // the candidates arrive
         let max_out = budget
             .saturating_add(gr.hidden_rows(0))
+            .saturating_add(relation_budget)
             .saturating_mul(4)
             .saturating_add(1 << 20);
         let timed = tracing::enabled!(tracing::Level::TRACE);
@@ -3417,11 +3566,33 @@ pub(crate) fn run_from_with_dirty(
             }
             .into());
         }
-        let overflow = if g.inferred_since(base_len) + candidates > limits.max_inferred {
+        let overflow = if limits.counted_since(g, base_len) + candidates > limits.max_inferred {
             top_rule(&results)
         } else {
             String::new()
         };
+        // a run that must not hold more facts than its limit counts the new facts among
+        // the candidates before it merges and indexes them
+        if limits.relations == RelationRows::Exact {
+            let left = limits
+                .max_inferred
+                .saturating_sub(limits.counted_since(g, base_len));
+            if new_facts_pass(g, &results, left, limits).map_err(|e| {
+                match BudgetFailure::from_anyhow(&e) {
+                    Some(m) => memory(m, iteration),
+                    None => e,
+                }
+            })? {
+                return Err(crate::InferredLimitExceeded {
+                    limit: limits.max_inferred,
+                    context: format!(
+                        " (iteration {} would derive more than the {left} facts left){overflow}",
+                        iteration + 1
+                    ),
+                }
+                .into());
+            }
+        }
         // ---- merge: the work items borrow the graph, and the merge changes it
         drop(work);
         let eval_ms = t_iter.elapsed().as_millis() as u64;
@@ -3519,12 +3690,24 @@ pub(crate) fn run_from_with_dirty(
             index_cap_min,
             "reasoner iteration"
         );
-        if g.inferred_since(base_len) > limits.max_inferred {
+        if limits.counted_since(g, base_len) > limits.max_inferred {
             return Err(crate::InferredLimitExceeded {
                 limit: limits.max_inferred,
                 context: overflow,
             }
             .into());
+        }
+        if let Some(relation_bound) = limits.relation_row_bound(g) {
+            let relation_rows = g.relation_rows(base_len);
+            if relation_rows > relation_bound {
+                return Err(crate::InferredLimitExceeded {
+                    limit: limits.max_inferred,
+                    context: format!(
+                        " (the rules derived {relation_rows} relation rows, past their bound of {relation_bound}, four for each inferred triple of the limit){overflow}"
+                    ),
+                }
+                .into());
+            }
         }
         limits
             .budget
@@ -3849,6 +4032,19 @@ fn apply_same_as_edges(
         if !rewritten.is_empty() {
             g.merge(vec![rewritten], held)?;
         }
+        // a relation fact whose tail holds a demoted term is rewritten too (item 517):
+        // a rule that binds a tail column joins it with the canonical facts
+        if g.has_relations() {
+            let mut demoted: FxHashSet<u64> = FxHashSet::default();
+            scratch_held.try_grow(table_bytes(newly_demoted.len(), size_of::<u64>()))?;
+            demoted.extend(newly_demoted.iter().copied());
+            let eq = g.equiv().expect("same_as compression active");
+            let (moved, _moved_held) = terms.canonical_tails(&demoted, &|x| eq.rep(x))?;
+            let (rewritten, held) = g.recanonicalize_tails(&moved, &|| limits.stopped())?;
+            if !rewritten.is_empty() {
+                g.merge(vec![rewritten], held)?;
+            }
+        }
     }
     if saw_any_same_as
         && let Some(rdf1_t) = plan.rdf1_triple
@@ -4128,6 +4324,7 @@ mod tests {
                         closures: false,
                         magic: None,
                         sampled_planning: false,
+                        relations: crate::engine::RelationRows::Bounded,
                     };
                     run(&mut g, &[r], &t, &lim, None).unwrap();
                     let list = g
@@ -4305,6 +4502,7 @@ mod tests {
                         closures: false,
                         magic: None,
                         sampled_planning: false,
+                        relations: crate::engine::RelationRows::Bounded,
                     };
                     run(&mut g, &rules, &t, &lim, None).unwrap();
                     let in_order: Vec<Triple> = g.live_facts().collect();
@@ -4363,6 +4561,7 @@ mod tests {
             closures: false,
             magic: None,
             sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
         };
         let err = run(&mut g, std::slice::from_ref(&rule), &t, &lim, None)
             .expect_err("cancelled run must fail");
@@ -4434,6 +4633,7 @@ mod tests {
             closures: false,
             magic: None,
             sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
         };
         let err = run(&mut g, &[rule], &t, &lim, None)
             .expect_err("32 KiB budget must refuse 10,000 derived triples");
@@ -4619,6 +4819,7 @@ mod index_tests {
             closures: true,
             magic: None,
             sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
         };
         let mut results = make_edges();
         let err = extract_same_as_events(&mut results, &plan, &guard, &tight_limits)

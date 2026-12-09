@@ -1210,46 +1210,28 @@ fn rl(ds: &Dataset) -> Vec<String> {
     .unwrap()
 }
 
-/// spec F21 §7: an axiom in OWL 2 RL whose rule the subset covers only up to a size is
-/// named, from the gap table beside the rules.
+/// spec F21 §7: the subset covers property chains and keys of every length, so an
+/// ontology in OWL 2 RL with a long chain and a long key draws no warning.
 #[test]
-fn owl_rl_runs_warn_about_rules_the_subset_lacks() {
+fn owl_rl_runs_warn_about_no_chain_or_key_of_any_length() {
     let ds = dataset(
         ":o a owl:Ontology . :p a owl:ObjectProperty . :q a owl:ObjectProperty .
         :r a owl:ObjectProperty . :s a owl:ObjectProperty . :t a owl:ObjectProperty .
         :t owl:propertyChainAxiom ( :p :q :r :s ) .
-        :u owl:propertyChainAxiom ( :p :q ) . :u a owl:ObjectProperty .",
+        :u owl:propertyChainAxiom ( :p :q ) . :u a owl:ObjectProperty .
+        :K a owl:Class . :K owl:hasKey ( :p :q :r ) .",
     );
     let w = rl(&ds);
-    assert_eq!(w.len(), 1, "{w:?}");
-    assert!(
-        w[0].starts_with("1 axiom in OWL 2 RL needs rule prp-spo2 for more than 3"),
-        "{}",
-        w[0]
-    );
+    assert!(w.is_empty(), "{w:?}");
     let clean =
         dataset(":o a owl:Ontology . :A a owl:Class . :B a owl:Class . :A rdfs:subClassOf :B .");
     assert!(rl(&clean).is_empty());
 }
 
-/// The gap table names rules whose sizes up to its limit, and no larger one, are in the
-/// rules file.
+/// The gap table is empty: no rule of the subset is limited to a size.
 #[test]
-fn the_gap_table_matches_the_rules() {
-    let gaps = rl_gaps();
-    assert_eq!(
-        gaps.iter().map(|g| g.0).collect::<Vec<_>>(),
-        vec!["prp-spo2", "prp-key"]
-    );
-    for (rule, max, what) in gaps {
-        assert!(!what.is_empty());
-        let sizes: Vec<usize> = sparkles_reasoner::OWL_RL_RULES
-            .lines()
-            .filter_map(|l| l.trim_start().strip_prefix(&format!("[{rule}-")))
-            .filter_map(|l| l.split(':').next()?.parse().ok())
-            .collect();
-        assert_eq!(sizes.iter().max(), Some(&max), "{rule}: {sizes:?}");
-    }
+fn the_gap_table_is_empty() {
+    assert_eq!(rl_gaps(), Vec::<(&str, usize, &str)>::new());
 }
 
 /// The JSON operations the bindings call answer as the HTTP routes do.

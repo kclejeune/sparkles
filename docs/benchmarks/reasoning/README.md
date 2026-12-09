@@ -113,7 +113,9 @@ RDFS rules that make every property an `rdf:Property` and every class a subclass
 itself and of `rdfs:Resource`, the symmetry of `owl:inverseOf` with the domains, ranges
 and functional characteristics it carries over, functional and inverse functional
 subproperties, and the `owl:equivalentClass` and `owl:equivalentProperty` of classes and
-properties that are `owl:sameAs`. Sparkles states a reflexive `owl:equivalentClass` and
+properties that are `owl:sameAs`, and the subsumption of the OWL 2 RL datatypes by their
+value spaces, through which a datatype range entails the ranges of the datatypes that
+contain it. Sparkles states a reflexive `owl:equivalentClass` and
 `owl:equivalentProperty` only for declared classes and properties, so the aligned program
 also leaves out the cases of scm-eqc2 and scm-eqp2 whose two classes or properties are the
 same. The aligned closure must equal Sparkles' closure. The core comparison runs the W3C

@@ -610,7 +610,10 @@ fn the_jena_frontend_keeps_every_rule() {
         crate::RDFS_SIMPLE_RULES,
         crate::OWL_RL_RULES,
     ] {
-        let rules = crate::parse_rules(text).unwrap();
+        // the OWL rule set's relation rules (item 517) are compiled by the program
+        // frontend, and its other rules are Jena rules
+        let mut rules = crate::parse_rules(text).unwrap();
+        rules.retain(|r| !crate::parser::uses_program(std::slice::from_ref(r)));
         let mut w = crate::budget::WorkingWarnings::new(&t.budget());
         let c = crate::engine::compile(&rules, &t, &mut w).unwrap();
         for r in c.iter() {
@@ -664,6 +667,8 @@ fn the_jena_frontend_keeps_every_rule() {
 
 /// The built-in profiles have no negation and form one stratum, and `owl-rl`'s negative
 /// list builtins are open, since its heads with a variable predicate may give list cells.
+/// `owl-rl` is a program of the frontend, whose relations are its own (item 517), and it
+/// runs in the Jena path's order of list reads.
 #[test]
 fn the_profiles_form_one_stratum() {
     let t = terms();
@@ -673,8 +678,17 @@ fn the_profiles_form_one_stratum() {
         (crate::RDFS_SIMPLE_RULES, false),
         (crate::OWL_RL_RULES, true),
     ] {
-        let rules = compiled(text, &t);
-        let p = Program::new(Relations::default(), rules, &v, &t.budget()).unwrap();
+        let parsed = crate::parse_rules(text).unwrap();
+        let p = if crate::parser::uses_program(&parsed) {
+            let mut w = crate::budget::WorkingWarnings::new(&t.budget());
+            let info = crate::engine::frontend::compile(&parsed, &t, &mut w, true).unwrap();
+            assert!(info.program.ordered);
+            assert_eq!(info.program.shape(), crate::ir::lower::Shape::Monotone);
+            info.program
+        } else {
+            let rules = compiled(text, &t);
+            Program::new(Relations::default(), rules, &v, &t.budget()).unwrap()
+        };
         assert_eq!(p.strata.stratified, Ok(()));
         assert!(!p.strata.has_negation);
         assert_eq!(p.strata.count, 1);

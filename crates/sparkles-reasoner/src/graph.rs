@@ -167,6 +167,15 @@ impl Default for Graph {
     }
 }
 
+/// The bound of the facts of declared relations that a run with `max_inferred` as its
+/// limit of inferred triples may derive: four rows for each triple of the limit. Relation
+/// facts are internal rows that no output holds, such as the cells and suffix paths of
+/// property chains and the datatype tables of `owl-rl`, so the public limit counts only
+/// triples, and the rows are charged to the memory budget as they arrive.
+pub(crate) fn relation_row_bound(max_inferred: usize) -> usize {
+    max_inferred.saturating_mul(4)
+}
+
 impl Graph {
     /// Hide the facts with these predicates from atoms and `noValue` builtins whose
     /// predicate is a variable.
@@ -403,6 +412,62 @@ impl Graph {
         Ok((rewritten, held))
     }
 
+    /// Replace each live derived relation fact `(c0, key, h)` whose tail handle `h` is the
+    /// old handle of a pair of `moved` with `(rep(c0), key, new)`, and return the
+    /// replacements, charged, for the caller to merge as new delta facts (item 517). The
+    /// pairs come from [`Terms::canonical_tails`](crate::terms::Terms::canonical_tails)
+    /// after an `owl:sameAs` merge demoted a term that a tail holds, which
+    /// [`recanonicalize_demoted`](Self::recanonicalize_demoted) does not read.
+    pub(crate) fn recanonicalize_tails(
+        &mut self,
+        moved: &[(u64, u64)],
+        stopped: &dyn Fn() -> bool,
+    ) -> anyhow::Result<(Vec<Triple>, Held)> {
+        let budget = self.held.budget().clone();
+        let mut held = Held::new(&budget);
+        if moved.is_empty() || self.equiv.is_none() || self.live == 0 {
+            return Ok((Vec::new(), held));
+        }
+        self.ensure_index(true, true)?;
+        self.ensure_index(false, true)?;
+        let mut rewritten: Vec<Triple> = Vec::new();
+        let mut to_kill: Vec<Triple> = Vec::new();
+        let mut kill_held = Held::new(&budget);
+        let end = self.len();
+        for (i, &(old, new)) in moved.iter().enumerate() {
+            if i & 0x3FF == 0 && stopped() {
+                anyhow::bail!("reasoning cancelled");
+            }
+            let eq = self.equiv.as_ref().expect("checked");
+            let cands = self.cands(None, None, Some(old), self.offset(), end);
+            for r in cands.iter() {
+                if !self.alive(r) {
+                    continue;
+                }
+                let t = self.triple(r);
+                if t[2] != old || !crate::ir::lower::is_key(t[1]) {
+                    continue;
+                }
+                if to_kill.len() == to_kill.capacity() {
+                    let next = (to_kill.capacity() * 2).max(16);
+                    kill_held.try_grow((next - to_kill.capacity()) * size_of::<Triple>())?;
+                    to_kill.reserve_exact(next - to_kill.len());
+                }
+                to_kill.push(t);
+                if rewritten.len() == rewritten.capacity() {
+                    let next = (rewritten.capacity() * 2).max(16);
+                    held.try_grow((next - rewritten.capacity()) * size_of::<Triple>())?;
+                    rewritten.reserve_exact(next - rewritten.len());
+                }
+                rewritten.push([eq.rep(t[0]), t[1], new]);
+            }
+        }
+        for t in &to_kill {
+            self.kill(t)?;
+        }
+        Ok((rewritten, held))
+    }
+
     /// Say that the graph may hold the facts of declared relations, which every atom and
     /// `noValue` with a variable predicate must then skip. A run of a program with
     /// relations sets it before it adds a relation fact, and a graph without it pays one
@@ -410,6 +475,20 @@ impl Graph {
     pub fn set_relations(&mut self) {
         self.relations = true;
         self.hides = true;
+    }
+
+    /// Whether [`set_relations`](Self::set_relations) said that the graph may hold the
+    /// facts of declared relations.
+    pub(crate) fn has_relations(&self) -> bool {
+        self.relations
+    }
+
+    /// Whether `p` is one of the predicates [`set_hidden`](Self::set_hidden) names, such
+    /// as a demand program's magic predicates, apart from the relation keys that
+    /// [`is_hidden`](Self::is_hidden) also hides from atoms with a variable predicate.
+    #[inline]
+    pub(crate) fn hides_pred(&self, p: u64) -> bool {
+        self.hides && self.hidden.as_ref().is_some_and(|h| h.contains(&p))
     }
 
     /// Whether facts with predicate `p` are hidden from a variable predicate: the facts
@@ -1508,6 +1587,17 @@ impl Graph {
         self.live
     }
 
+    /// The live derived facts that are triples: [`live`](Self::live) without the facts of
+    /// declared relations, which a graph without relations does not count again.
+    pub(crate) fn live_triples(&self) -> usize {
+        if !self.relations {
+            return self.live;
+        }
+        self.live_facts()
+            .filter(|t| !crate::ir::lower::is_key(t[1]))
+            .count()
+    }
+
     /// Whether derived fact `id` is flagged explicit (see [`crate::incremental::Closure`]).
     #[inline]
     pub fn flagged(&self, id: u32) -> bool {
@@ -1586,19 +1676,43 @@ impl Graph {
         base + self.tier.count_p(p, lo, hi)
     }
 
-    /// The derived facts from id `lo` on whose predicate is hidden (magic facts), which
-    /// the limit of inferred facts does not count.
+    /// The derived facts from id `lo` on whose predicate is hidden (magic facts), dead
+    /// ones included, which the limit of inferred facts does not count. The count is
+    /// exact after a compaction drops dead facts from the indexes, since their rows stay.
     pub fn hidden_rows(&self, lo: u32) -> usize {
         let Some(h) = &self.hidden else {
             return 0;
         };
-        let len = self.len();
-        h.iter().map(|&p| self.tier.count_p(p, lo, len)).sum()
+        self.tier
+            .count_rows_where(lo, self.len(), |p| h.contains(&p))
     }
 
-    /// The facts inferred from id `lo` on, without the hidden ones.
+    /// The derived facts of declared relations from id `lo` on, dead ones included and
+    /// hidden ones left out. They are internal rows, which the limit of inferred triples
+    /// does not count and [`relation_row_bound`] bounds instead. The count is exact after
+    /// a compaction drops dead rows from the indexes, such as the rows an `owl:sameAs`
+    /// merge rewrote, so those rows never count as triples.
+    pub fn relation_rows(&self, lo: u32) -> usize {
+        if !self.relations {
+            return 0;
+        }
+        let hidden = self.hidden.as_deref();
+        self.tier.count_rows_where(lo, self.len(), |p| {
+            crate::ir::lower::is_key(p) && !hidden.is_some_and(|h| h.contains(&p))
+        })
+    }
+
+    /// The facts inferred from id `lo` on that are not hidden, dead ones included: the
+    /// triples and the facts of declared relations together, which query-time reasoning's
+    /// limit of derived facts counts.
+    pub fn facts_since(&self, lo: u32) -> usize {
+        ((self.len() - lo) as usize).saturating_sub(self.hidden_rows(lo))
+    }
+
+    /// The triples inferred from id `lo` on, without the hidden facts and the facts of
+    /// declared relations.
     pub fn inferred_since(&self, lo: u32) -> usize {
-        (self.len() - lo) as usize - self.hidden_rows(lo)
+        self.facts_since(lo).saturating_sub(self.relation_rows(lo))
     }
 
     /// (distinct subjects, distinct objects) of predicate `p`

@@ -586,6 +586,7 @@ pub(crate) fn derive_for_cache(
         defaults: None,
         base_scans: base.scans(),
         threads: 1,
+        relation_part: None,
     };
     Ok((d, groups, kept, blocker))
 }
@@ -1628,6 +1629,7 @@ pub(crate) fn maintain_checked(
         defaults: None,
         base_scans: base.scans(),
         threads: 1,
+        relation_part: None,
     };
     Ok(Ok((d, report, kept, work)))
 }

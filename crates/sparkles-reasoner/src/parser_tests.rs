@@ -277,8 +277,9 @@ fn rule_program_refusals() {
     assert!(!uses_program(&rs));
 }
 
-/// An included rule set's rules carry its name, and no built-in rule set uses the
-/// new syntax.
+/// An included rule set's rules carry its name. The RDFS rule sets do not use the new
+/// syntax, and the OWL rule set uses it only for its own relations (item 517), so a text
+/// that includes it and adds Jena rules may, and one with relations of its own may not.
 #[test]
 fn includes_are_named() {
     let rs = program("@include <rdfs> .\n.decl r(a)\nr(?x) :- (?x rdf:type ex:C).");
@@ -288,11 +289,19 @@ fn includes_are_named() {
             .all(|r| r.include.as_deref() == Some("rdfs"))
     );
     assert_eq!(rs.last().unwrap().include, None);
-    for text in [
-        crate::RDFS_RULES,
-        crate::RDFS_SIMPLE_RULES,
-        crate::OWL_RL_RULES,
-    ] {
+    for text in [crate::RDFS_RULES, crate::RDFS_SIMPLE_RULES] {
         assert!(!uses_program(&parse_rules(text).unwrap()));
     }
+    let owl = parse_rules(crate::OWL_RL_RULES).unwrap();
+    assert!(uses_program(&owl) && owl_program(&owl));
+    let jena = program("@include <owl-rl> .\n[j: (?x ex:p ?y) -> (?y ex:q ?x)]");
+    assert!(uses_program(&jena) && owl_program(&jena));
+    check_program_includes(&jena).unwrap();
+    let own = program("@include <owl> .\n.decl r(a)\nr(?x) :- (?x rdf:type ex:C).");
+    assert!(!owl_program(&own));
+    let e = check_program_includes(&own).unwrap_err().to_string();
+    assert!(e.contains("cannot include <owl>"), "{e}");
+    // a rule of the user's that only looks like one of the set's is the user's own
+    let copy = program(".decl chainCell(c)\n[prp-spo2-cell: (?p ex:chain ?l) -> chainCell(?l)]");
+    assert!(!owl_program(&copy));
 }

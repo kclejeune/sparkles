@@ -86,3 +86,106 @@ t(?q, rdf:type, owl:InverseFunctionalProperty) :- t(?p, rdf:type, owl:InverseFun
 
 t(?x, owl:equivalentClass, ?y) :- t(?x, owl:sameAs, ?y), ?x != ?y, t(?x, rdf:type, owl:Class) .
 t(?x, owl:equivalentProperty, ?y) :- t(?x, owl:sameAs, ?y), ?x != ?y, t(?x, rdf:type, owl:ObjectProperty) .
+
+% ---------------------------------------------------------------- datatype subsumption
+
+% The subsumption of the datatypes of OWL 2 RL by their value spaces (dt-rng-sub and
+% dt-rng-meet in owl-rl.rules): dtSub(?d, ?e) when the value space of ?d is contained in
+% that of ?e, and dtMeet(?d, ?e, ?f) when ?f is a least integer type that contains the
+% intersection of two integer types that overlap without either containing the other.
+dtSub(xsd:byte, xsd:decimal) .
+dtSub(xsd:byte, xsd:int) .
+dtSub(xsd:byte, xsd:integer) .
+dtSub(xsd:byte, xsd:long) .
+dtSub(xsd:byte, xsd:short) .
+dtSub(xsd:int, xsd:decimal) .
+dtSub(xsd:int, xsd:integer) .
+dtSub(xsd:int, xsd:long) .
+dtSub(xsd:integer, xsd:decimal) .
+dtSub(xsd:long, xsd:decimal) .
+dtSub(xsd:long, xsd:integer) .
+dtSub(xsd:negativeInteger, xsd:decimal) .
+dtSub(xsd:negativeInteger, xsd:integer) .
+dtSub(xsd:negativeInteger, xsd:nonPositiveInteger) .
+dtSub(xsd:nonNegativeInteger, xsd:decimal) .
+dtSub(xsd:nonNegativeInteger, xsd:integer) .
+dtSub(xsd:nonPositiveInteger, xsd:decimal) .
+dtSub(xsd:nonPositiveInteger, xsd:integer) .
+dtSub(xsd:positiveInteger, xsd:decimal) .
+dtSub(xsd:positiveInteger, xsd:integer) .
+dtSub(xsd:positiveInteger, xsd:nonNegativeInteger) .
+dtSub(xsd:short, xsd:decimal) .
+dtSub(xsd:short, xsd:int) .
+dtSub(xsd:short, xsd:integer) .
+dtSub(xsd:short, xsd:long) .
+dtSub(xsd:unsignedByte, xsd:decimal) .
+dtSub(xsd:unsignedByte, xsd:int) .
+dtSub(xsd:unsignedByte, xsd:integer) .
+dtSub(xsd:unsignedByte, xsd:long) .
+dtSub(xsd:unsignedByte, xsd:nonNegativeInteger) .
+dtSub(xsd:unsignedByte, xsd:short) .
+dtSub(xsd:unsignedByte, xsd:unsignedInt) .
+dtSub(xsd:unsignedByte, xsd:unsignedLong) .
+dtSub(xsd:unsignedByte, xsd:unsignedShort) .
+dtSub(xsd:unsignedInt, xsd:decimal) .
+dtSub(xsd:unsignedInt, xsd:integer) .
+dtSub(xsd:unsignedInt, xsd:long) .
+dtSub(xsd:unsignedInt, xsd:nonNegativeInteger) .
+dtSub(xsd:unsignedInt, xsd:unsignedLong) .
+dtSub(xsd:unsignedLong, xsd:decimal) .
+dtSub(xsd:unsignedLong, xsd:integer) .
+dtSub(xsd:unsignedLong, xsd:nonNegativeInteger) .
+dtSub(xsd:unsignedShort, xsd:decimal) .
+dtSub(xsd:unsignedShort, xsd:int) .
+dtSub(xsd:unsignedShort, xsd:integer) .
+dtSub(xsd:unsignedShort, xsd:long) .
+dtSub(xsd:unsignedShort, xsd:nonNegativeInteger) .
+dtSub(xsd:unsignedShort, xsd:unsignedInt) .
+dtSub(xsd:unsignedShort, xsd:unsignedLong) .
+dtSub(xsd:language, xsd:NCName) .
+dtSub(xsd:language, xsd:Name) .
+dtSub(xsd:language, xsd:NMTOKEN) .
+dtSub(xsd:language, xsd:token) .
+dtSub(xsd:language, xsd:normalizedString) .
+dtSub(xsd:language, xsd:string) .
+dtSub(xsd:NCName, xsd:Name) .
+dtSub(xsd:NCName, xsd:NMTOKEN) .
+dtSub(xsd:NCName, xsd:token) .
+dtSub(xsd:NCName, xsd:normalizedString) .
+dtSub(xsd:NCName, xsd:string) .
+dtSub(xsd:Name, xsd:NMTOKEN) .
+dtSub(xsd:Name, xsd:token) .
+dtSub(xsd:Name, xsd:normalizedString) .
+dtSub(xsd:Name, xsd:string) .
+dtSub(xsd:NMTOKEN, xsd:token) .
+dtSub(xsd:NMTOKEN, xsd:normalizedString) .
+dtSub(xsd:NMTOKEN, xsd:string) .
+dtSub(xsd:token, xsd:normalizedString) .
+dtSub(xsd:token, xsd:string) .
+dtSub(xsd:normalizedString, xsd:string) .
+dtSub(xsd:dateTimeStamp, xsd:dateTime) .
+dtMeet(xsd:long, xsd:nonNegativeInteger, xsd:unsignedLong) .
+dtMeet(xsd:long, xsd:positiveInteger, xsd:unsignedLong) .
+dtMeet(xsd:int, xsd:nonNegativeInteger, xsd:unsignedInt) .
+dtMeet(xsd:int, xsd:positiveInteger, xsd:unsignedInt) .
+dtMeet(xsd:int, xsd:unsignedLong, xsd:unsignedInt) .
+dtMeet(xsd:short, xsd:nonNegativeInteger, xsd:unsignedShort) .
+dtMeet(xsd:short, xsd:positiveInteger, xsd:unsignedShort) .
+dtMeet(xsd:short, xsd:unsignedLong, xsd:unsignedShort) .
+dtMeet(xsd:short, xsd:unsignedInt, xsd:unsignedShort) .
+dtMeet(xsd:byte, xsd:nonNegativeInteger, xsd:unsignedByte) .
+dtMeet(xsd:byte, xsd:positiveInteger, xsd:unsignedByte) .
+dtMeet(xsd:byte, xsd:unsignedLong, xsd:unsignedByte) .
+dtMeet(xsd:byte, xsd:unsignedInt, xsd:unsignedByte) .
+dtMeet(xsd:byte, xsd:unsignedShort, xsd:unsignedByte) .
+dtMeet(xsd:nonNegativeInteger, xsd:nonPositiveInteger, xsd:byte) .
+dtMeet(xsd:nonNegativeInteger, xsd:nonPositiveInteger, xsd:unsignedByte) .
+dtMeet(xsd:nonPositiveInteger, xsd:unsignedLong, xsd:byte) .
+dtMeet(xsd:nonPositiveInteger, xsd:unsignedLong, xsd:unsignedByte) .
+dtMeet(xsd:nonPositiveInteger, xsd:unsignedInt, xsd:byte) .
+dtMeet(xsd:nonPositiveInteger, xsd:unsignedInt, xsd:unsignedByte) .
+dtMeet(xsd:nonPositiveInteger, xsd:unsignedShort, xsd:byte) .
+dtMeet(xsd:nonPositiveInteger, xsd:unsignedShort, xsd:unsignedByte) .
+dtMeet(xsd:nonPositiveInteger, xsd:unsignedByte, xsd:byte) .
+t(?p, rdfs:range, ?e) :- range(?p, ?d), dtSub(?d, ?e) .
+t(?p, rdfs:range, ?f) :- range(?p, ?d), range(?p, ?e), dtMeet(?d, ?e, ?f) .

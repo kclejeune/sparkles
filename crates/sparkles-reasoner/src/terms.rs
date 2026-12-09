@@ -12,7 +12,7 @@ mod key;
 mod regex;
 use oxrdf::{BlankNode, Literal, NamedNode, Term};
 pub(crate) use regex::BudgetRegex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::{self, Id, Tag};
 use sparkles_core::sparql::value::Value;
 use sparkles_core::store::Snapshot;
@@ -139,6 +139,19 @@ fn tail_key(rel: u64, cols: &[u64]) -> Option<Vec<u8>> {
         key.extend_from_slice(&c.to_le_bytes());
     }
     Some(key)
+}
+
+/// The relation key and the columns of a tail's key, or `None` when `key` is not one.
+pub(crate) fn split_tail_key(key: &[u8]) -> Option<(u64, Vec<u64>)> {
+    let rest = key.strip_prefix(TAIL)?;
+    let (words, extra) = rest.as_chunks::<8>();
+    let (rel, cols) = words.split_first()?;
+    extra.is_empty().then(|| {
+        (
+            u64::from_le_bytes(*rel),
+            cols.iter().map(|c| u64::from_le_bytes(*c)).collect(),
+        )
+    })
 }
 
 fn rule_bnode_label_len(key: &[u8]) -> usize {
@@ -887,6 +900,14 @@ impl Terms {
         self.local_keyed(Some(temporary), key, LocalTerm::Tail(Vec::new()), true)
     }
 
+    /// The key of the tail with handle `h`, which [`split_tail_key`] reads back, or `None`
+    /// when `h` is not a tail.
+    pub(crate) fn tail_entry(&self, h: u64) -> Option<Vec<u8>> {
+        let (rel, cols) = self.tail(h)?;
+        let cols: Vec<u64> = cols.collect();
+        tail_key(rel, &cols)
+    }
+
     /// Whether any local blank node (`LocalTerm::BNode` or `LocalTerm::RuleBNode`) has been
     /// allocated in this term table.
     pub(crate) fn has_local_blank_nodes(&self) -> bool {
@@ -1275,6 +1296,49 @@ impl Terms {
         drop(held);
         self.release(freed);
         Ok(())
+    }
+
+    /// The interned tails whose columns hold a term of `demoted`, each with the handle of
+    /// the tail whose columns are their representatives under `rep`, interned when it is
+    /// new (item 517, `owl:sameAs` compression). The old tails stay interned, for the rows
+    /// that still hold them until the caller replaces those rows.
+    pub(crate) fn canonical_tails(
+        &self,
+        demoted: &FxHashSet<u64>,
+        rep: &dyn Fn(u64) -> u64,
+    ) -> Result<(Vec<(u64, u64)>, Held), BudgetFailure> {
+        let mut held = Held::new(&self.budget());
+        if demoted.is_empty() {
+            return Ok((Vec::new(), held));
+        }
+        // the hits are copied out, charged first, before any new tail is interned
+        let hit: Vec<(u64, smallvec::SmallVec<[u64; 8]>)> = {
+            let l = self.locals.read().unwrap();
+            let tails = l.map.iter().filter(|(k, _)| k.starts_with(TAIL));
+            let hit = tails.filter(|(k, _)| {
+                let (words, _) = k[TAIL.len()..].as_chunks::<8>();
+                words[1..]
+                    .iter()
+                    .any(|w| demoted.contains(&u64::from_le_bytes(*w)))
+            });
+            let n = hit.clone().count();
+            held.try_grow(
+                n * (size_of::<(u64, smallvec::SmallVec<[u64; 8]>)>() + size_of::<(u64, u64)>()),
+            )?;
+            hit.map(|(k, &h)| {
+                let (words, _) = k[TAIL.len()..].as_chunks::<8>();
+                let cols = words.iter().map(|w| u64::from_le_bytes(*w)).collect();
+                (h, cols)
+            })
+            .collect()
+        };
+        let mut out = Vec::with_capacity(hit.len());
+        for (old, words) in hit {
+            let (rel, cols) = words.split_first().expect("a tail names its relation");
+            let cols: smallvec::SmallVec<[u64; 8]> = cols.iter().map(|&c| rep(c)).collect();
+            out.push((old, self.try_tail(*rel, &cols)?));
+        }
+        Ok((out, held))
     }
 
     /// [`rebase`](Self::rebase) for the keyed local terms only.

@@ -21,6 +21,51 @@ fn add_rows_charges_the_final_buffers() {
     );
 }
 
+/// The rows of a relation that deletions kill and a compaction then drops from the
+/// relation's list of ids still count as relation rows, from any id on, and never as
+/// inferred triples, and hidden rows likewise stay hidden rows.
+#[test]
+fn compacted_rows_keep_their_kind() {
+    let b = Budget::unlimited();
+    let mut g = Graph::try_with_capacity(0, &b).unwrap();
+    g.set_relations();
+    let key = crate::ir::lower::key(crate::ir::RelId(0));
+    let magic = 2u64;
+    g.set_hidden(Arc::new([magic].into_iter().collect()));
+    let rows: Vec<Triple> = (0..100u64).map(|i| [i + 10, key, i + 1000]).collect();
+    let hidden: Vec<Triple> = (0..100u64).map(|i| [i + 10, magic, i + 1000]).collect();
+    g.try_add_batch(rows.iter().copied()).unwrap();
+    g.try_add_batch(hidden.iter().copied()).unwrap();
+    g.try_add_batch((0..10u64).map(|i| [i + 10, 1, i + 7]))
+        .unwrap();
+    for t in rows[..60].iter().chain(&hidden[..60]) {
+        assert!(g.kill(t).unwrap());
+    }
+    // the next batch of each predicate compacts its dead facts out of the lists of ids,
+    // with no delta of a run to protect
+    g.set_compaction_floor(u32::MAX);
+    g.try_add_batch([[5000, key, 5001], [5000, magic, 5001]])
+        .unwrap();
+    let len = g.len();
+    assert_eq!(
+        g.count_p(key, 0, len),
+        41,
+        "the compaction dropped the dead rows"
+    );
+    assert_eq!(g.count_p(magic, 0, len), 41);
+    assert_eq!(g.relation_rows(0), 101);
+    assert_eq!(g.hidden_rows(0), 101);
+    assert_eq!(g.inferred_since(0), 10);
+    assert_eq!(g.facts_since(0), 111);
+    // from an id within the dropped rows: rows 50 to 99 and the last batch's row
+    assert_eq!(g.relation_rows(50), 51);
+    assert_eq!(g.hidden_rows(150), 51);
+    assert_eq!(g.inferred_since(50), 10);
+    // from the last batch on, which no compaction reached
+    assert_eq!(g.relation_rows(210), 1);
+    assert_eq!(g.inferred_since(210), 0);
+}
+
 /// Room made ahead is charged, later facts fit it without growing the buffers, and
 /// a reservation the budget refuses fails without a charge.
 #[test]

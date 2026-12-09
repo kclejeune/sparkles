@@ -143,9 +143,15 @@ const ENTAILS: &[(&str, &str, &str)] = &[
         "prp-spo2",
         "ex:p owl:propertyChainAxiom ( ex:p1 ex:p2 ) .
          ex:q owl:propertyChainAxiom ( ex:p1 ex:p2 ex:p3 ) .
+         ex:r owl:propertyChainAxiom ( ex:p1 ex:p2 ex:p3 ex:p4 ) .
+         ex:s owl:propertyChainAxiom ( ex:p2 ex:p3 ex:p4 ex:p5 ex:p6 ) .
+         ex:t owl:propertyChainAxiom ( ex:p1 ex:p2 ex:p3 ex:p4 ex:p5 ex:p6 ex:p7 ex:p8 ) .
          ex:u0 ex:p1 ex:u1 . ex:u1 ex:p2 ex:u2 . ex:u2 ex:p3 ex:u3 . ex:u3 ex:p4 ex:u4 .
          ex:u4 ex:p5 ex:u5 . ex:u5 ex:p6 ex:u6 . ex:u6 ex:p7 ex:u7 . ex:u7 ex:p8 ex:u8 .",
-        "ex:u0 ex:p ex:u2 . ex:u0 ex:q ex:u3",
+        "ex:u0 ex:p ex:u2 . ex:u0 ex:q ex:u3 . ex:u0 ex:r ex:u4 . ex:u1 ex:s ex:u6 .
+         ex:u0 ex:t ex:u8 .
+         FILTER NOT EXISTS { ex:u0 ex:s ?any }
+         FILTER NOT EXISTS { ex:u1 ex:t ?any2 }",
     ),
     (
         "prp-eqp1",
@@ -163,8 +169,18 @@ const ENTAILS: &[(&str, &str, &str)] = &[
         "prp-key",
         "ex:C owl:hasKey ( ex:id ) . ex:a a ex:C ; ex:id \"7\" . ex:b a ex:C ; ex:id \"7\" .
          ex:D owl:hasKey ( ex:k1 ex:k2 ) . ex:c a ex:D ; ex:k1 ex:v1 ; ex:k2 ex:v2 .
-         ex:d a ex:D ; ex:k1 ex:v1 ; ex:k2 ex:v2 . ex:e a ex:D ; ex:k1 ex:v1 ; ex:k2 ex:v3 .",
-        "ex:a owl:sameAs ex:b . ex:c owl:sameAs ex:d . FILTER NOT EXISTS { ex:c owl:sameAs ex:e }",
+         ex:d a ex:D ; ex:k1 ex:v1 ; ex:k2 ex:v2 . ex:e a ex:D ; ex:k1 ex:v1 ; ex:k2 ex:v3 .
+         ex:E owl:hasKey ( ex:k1 ex:k2 ex:k3 ) .
+         ex:f a ex:E ; ex:k1 ex:w1 ; ex:k2 ex:w2 ; ex:k3 \"3\" .
+         ex:g a ex:E ; ex:k1 ex:w1 ; ex:k2 ex:w2 ; ex:k3 \"3\" .
+         ex:h a ex:E ; ex:k1 ex:w1 ; ex:k2 ex:w2 ; ex:k3 \"4\" .
+         ex:F owl:hasKey ( ex:k1 ex:k2 ex:k3 ex:k4 ) .
+         ex:i a ex:F ; ex:k1 ex:x1 ; ex:k2 ex:x2 ; ex:k3 ex:x3 ; ex:k4 ex:x4 .
+         ex:j a ex:F ; ex:k1 ex:x1 ; ex:k2 ex:x2 ; ex:k3 ex:x3 ; ex:k4 ex:x4 .
+         ex:k a ex:F ; ex:k1 ex:x1 ; ex:k2 ex:x2 ; ex:k3 ex:x3 .",
+        "ex:a owl:sameAs ex:b . ex:c owl:sameAs ex:d . FILTER NOT EXISTS { ex:c owl:sameAs ex:e }
+         ex:f owl:sameAs ex:g . FILTER NOT EXISTS { ex:f owl:sameAs ex:h }
+         ex:i owl:sameAs ex:j . FILTER NOT EXISTS { ex:i owl:sameAs ex:k }",
     ),
     ("cls-thing", "ex:a ex:p ex:b .", "owl:Thing a owl:Class"),
     ("cls-nothing1", "ex:a ex:p ex:b .", "owl:Nothing a owl:Class"),

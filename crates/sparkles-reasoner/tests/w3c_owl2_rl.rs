@@ -171,30 +171,6 @@ const KNOWN: &[(&str, Kind, Gap, &str)] = &[
          suite. crates/sparkles-owl/tests/w3c_owl_known.txt lists the same case, and no \
          roadmap item applies.",
     ),
-    (
-        "WebOnt-I5.8-006",
-        Kind::Positive,
-        Gap::Fails,
-        "A range of xsd:byte entails a range of xsd:short only through the subsumption of \
-         the two datatypes, and the OWL 2 RL/RDF rules relate no two datatypes. Roadmap \
-         item 1740.",
-    ),
-    (
-        "WebOnt-I5.8-008",
-        Kind::Positive,
-        Gap::Fails,
-        "Ranges of xsd:short and xsd:unsignedInt entail a range of xsd:unsignedShort only \
-         through the intersection of the two value spaces, which no OWL 2 RL/RDF rule \
-         computes. Roadmap item 1740.",
-    ),
-    (
-        "WebOnt-I5.8-009",
-        Kind::Positive,
-        Gap::Fails,
-        "Ranges of xsd:nonNegativeInteger and xsd:nonPositiveInteger entail a range of \
-         xsd:short only through the intersection of the two value spaces, which no OWL 2 \
-         RL/RDF rule computes. Roadmap item 1740.",
-    ),
 ];
 
 /// The predicates that describe a class, property or data range expression, a facet

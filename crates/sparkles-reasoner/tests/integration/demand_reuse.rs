@@ -291,6 +291,136 @@ fn a_changed_list_derives_again() {
     assert_eq!(r.cached, 0);
 }
 
+/// A chain whose list is written with IRIs, so a commit can edit its cells.
+const CHAIN: &str = "ex:c owl:propertyChainAxiom ex:l1 .
+    ex:l1 rdf:first ex:p1 ; rdf:rest ex:l2 . ex:l2 rdf:first ex:p2 ; rdf:rest rdf:nil .
+    ex:a ex:p1 ex:b . ex:b ex:p2 ex:d . ex:d ex:p3 ex:e . ex:u ex:knows ex:v .";
+
+/// With a property chain in the schema, a commit of facts no chain names keeps the
+/// tables: the chain's rules, specialized to the cells of its list, read only its
+/// properties.
+#[test]
+fn an_unrelated_commit_keeps_the_tables_of_a_chain() {
+    let r = case(
+        &Profile::OwlRl,
+        CHAIN,
+        "INSERT DATA { ex:y ex:knows ex:w }",
+        &format!("{CHAIN} ex:y ex:knows ex:w ."),
+        "SELECT ?x ?y { ?x ex:c ?y }",
+    );
+    assert!(
+        r.tables > 0 && r.cached == r.tables,
+        "{} {}",
+        r.tables,
+        r.cached
+    );
+}
+
+/// A commit that lengthens a chain's list changes the cells its rules were specialized
+/// to, so it derives again and the answer follows the longer chain.
+#[test]
+fn a_changed_chain_list_derives_again() {
+    let after = CHAIN.replace(
+        "ex:l2 rdf:first ex:p2 ; rdf:rest rdf:nil .",
+        "ex:l2 rdf:first ex:p2 ; rdf:rest ex:l3 . ex:l3 rdf:first ex:p3 ; rdf:rest rdf:nil .",
+    );
+    let r = case(
+        &Profile::OwlRl,
+        CHAIN,
+        "DELETE DATA { ex:l2 rdf:rest rdf:nil } ;
+         INSERT DATA { ex:l2 rdf:rest ex:l3 . ex:l3 rdf:first ex:p3 ; rdf:rest rdf:nil }",
+        &after,
+        "SELECT ?x ?y { ?x ex:c ?y }",
+    );
+    assert_eq!(r.cached, 0);
+}
+
+/// A key that a commit adds derives again, and its `owl:sameAs` merges the instances.
+#[test]
+fn an_added_key_derives_again() {
+    let before = "ex:a a ex:K ; ex:k1 ex:v ; ex:k2 ex:w . ex:b a ex:K ; ex:k1 ex:v ; ex:k2 ex:w .
+        ex:a ex:knows ex:z .";
+    let r = case(
+        &Profile::OwlRl,
+        before,
+        "INSERT DATA { ex:K owl:hasKey ( ex:k1 ex:k2 ) }",
+        &format!("{before} ex:K owl:hasKey ( ex:k1 ex:k2 ) ."),
+        "SELECT ?y { ex:b ex:knows ?y }",
+    );
+    assert_eq!(r.cached, 0);
+}
+
+/// The data of a chain of three properties and of a key of three, without the chain and
+/// the key, so that no IRI of either is in the store's vocabulary.
+const NO_CHAIN_OR_KEY: &str = "ex:a ex:p1 ex:b . ex:b ex:p2 ex:d . ex:d ex:p3 ex:e .
+    ex:m a ex:K ; ex:k1 ex:v1 ; ex:k2 ex:v2 ; ex:k3 ex:v3 ; ex:knows ex:z .
+    ex:n a ex:K ; ex:k1 ex:v1 ; ex:k2 ex:v2 ; ex:k3 ex:v3 .
+    ex:age rdfs:range <http://www.w3.org/2001/XMLSchema#byte> . ex:u ex:knows ex:v .";
+
+/// The commit that adds the first chain of three properties to a store derives again, and
+/// the next session follows the chain.
+#[test]
+fn the_first_chain_of_a_store_derives_again() {
+    let chain = "ex:c owl:propertyChainAxiom ( ex:p1 ex:p2 ex:p3 ) .";
+    let r = case(
+        &Profile::OwlRl,
+        NO_CHAIN_OR_KEY,
+        &format!("INSERT DATA {{ {chain} }}"),
+        &format!("{NO_CHAIN_OR_KEY} {chain}"),
+        "SELECT ?x ?y { ?x ex:c ?y }",
+    );
+    assert_eq!(r.cached, 0);
+    let s = store(&format!("{NO_CHAIN_OR_KEY} {chain}"));
+    let got = rows(&run(
+        &s,
+        "SELECT ?x ?y { ?x ex:c ?y }",
+        &demand(&reasoner(&Profile::OwlRl)),
+    ));
+    assert_eq!(got, ["<http://ex.org/a> <http://ex.org/e>"]);
+}
+
+/// The first key of three properties merges the instances it identifies in the next
+/// session.
+#[test]
+fn the_first_key_of_a_store_derives_again() {
+    let key = "ex:K owl:hasKey ( ex:k1 ex:k2 ex:k3 ) .";
+    let q = "SELECT ?y { ex:n ex:knows ?y }";
+    let r = case(
+        &Profile::OwlRl,
+        NO_CHAIN_OR_KEY,
+        &format!("INSERT DATA {{ {key} }}"),
+        &format!("{NO_CHAIN_OR_KEY} {key}"),
+        q,
+    );
+    assert_eq!(r.cached, 0);
+    let s = store(&format!("{NO_CHAIN_OR_KEY} {key}"));
+    let got = rows(&run(&s, q, &demand(&reasoner(&Profile::OwlRl))));
+    assert_eq!(got, ["<http://ex.org/z>"]);
+}
+
+/// Datatype ranges entail the ranges of their supertypes after a commit, as before it.
+#[test]
+fn datatype_ranges_hold_across_a_commit() {
+    let q = "SELECT ?d { ex:age <http://www.w3.org/2000/01/rdf-schema#range> ?d }";
+    case(
+        &Profile::OwlRl,
+        NO_CHAIN_OR_KEY,
+        "INSERT DATA { ex:y ex:knows ex:w }",
+        &format!("{NO_CHAIN_OR_KEY} ex:y ex:knows ex:w ."),
+        q,
+    );
+    let s = store(NO_CHAIN_OR_KEY);
+    let got = rows(&run(&s, q, &demand(&reasoner(&Profile::OwlRl))));
+    for t in ["byte", "short", "int", "long", "integer", "decimal"] {
+        let want = format!("<http://www.w3.org/2001/XMLSchema#{t}>");
+        assert!(got.contains(&want), "{want} in {got:?}");
+    }
+    assert!(
+        !got.iter().any(|d| d.ends_with("#unsignedByte>")),
+        "{got:?}"
+    );
+}
+
 /// A rule whose every head is a schema relation that the proof closed is left out of the
 /// specialized program, and what its body reads still changes the schema (Codex review
 /// qtr-step2 #1). The terms the change holds are all in the store before it.

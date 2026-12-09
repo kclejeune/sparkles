@@ -70,7 +70,9 @@ impl Program {
         // `Program::new` charges the copy before it allocates anything, so the credit
         // passes to it with no allocation between
         drop(held);
-        Program::new(relations, rules, vocab, budget).map(Some)
+        let mut part = Program::new(relations, rules, vocab, budget)?;
+        part.ordered = self.ordered;
+        Ok(Some(part))
     }
 }
 

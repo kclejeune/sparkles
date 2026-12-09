@@ -1110,8 +1110,8 @@ pub(crate) struct TierProgram<'a> {
     /// the first row the insertion added
     start: u32,
     /// the first row of the rebuilt relation facts, from which the insertion evaluates,
-    /// and the facts the rebuild derived, which the insertion's limit of inferred facts
-    /// counts
+    /// and the triples the rebuild derived, which the insertion's limit of inferred
+    /// triples counts
     rebuilt: Option<(u32, usize)>,
     /// whether the rules read RDF lists
     lists: bool,
@@ -1510,7 +1510,9 @@ impl<'a> Program for TierProgram<'a> {
             drop(lowered);
             let lo = c.graph.len();
             crate::ir::rebuild::rebuild_relations(&mut c.graph, part, &c.terms, cx.limits)?;
-            self.rebuilt = Some((lo, (c.graph.len() - lo) as usize));
+            // the triples the rebuild derived, which the insertion's limit counts; its
+            // relation rows have their bound in the rebuild's own run
+            self.rebuilt = Some((lo, c.graph.inferred_since(lo)));
         }
         if let Some(f) = cx.before_delete.as_mut() {
             (*f)(c)?;
@@ -1726,6 +1728,7 @@ impl<'a> Program for TierProgram<'a> {
                     closures: limits.closures,
                     magic: None,
                     sampled_planning: limits.sampled_planning,
+                    relations: limits.relations,
                 };
                 &narrowed
             }
@@ -3824,6 +3827,10 @@ fn eval_list_rules_new(
             .list_probe
             .enter_phase(crate::graph::ListProbePhase::Replay);
         let already = g.inferred_since(inferred_origin);
+        // relation rows count against their own bound, not the limit of triples
+        let already_rows = g.relation_rows(inferred_origin);
+        let row_bound = crate::graph::relation_row_bound(limits.max_inferred);
+        let mut fresh_rows = 0usize;
         let mut seen_held = Held::new(&limits.budget);
         let mut seen: FxHashSet<Triple> = FxHashSet::default();
         let mut memo = Memo::default();
@@ -3846,7 +3853,20 @@ fn eval_list_rules_new(
                     if !insert_set_charged(&mut seen, t, &mut seen_held)? {
                         return Ok(());
                     }
-                    if already.saturating_add(fresh.len()) >= limits.max_inferred {
+                    if crate::ir::lower::is_key(t[1]) {
+                        if already_rows.saturating_add(fresh_rows) >= row_bound {
+                            return Err(crate::InferredLimitExceeded {
+                                limit: limits.max_inferred,
+                                context: format!(
+                                    " (relation rows of rule '{rule_name}' past their bound of {row_bound})"
+                                ),
+                            }
+                            .into());
+                        }
+                        fresh_rows += 1;
+                    } else if already.saturating_add(fresh.len() - fresh_rows)
+                        >= limits.max_inferred
+                    {
                         return Err(crate::InferredLimitExceeded {
                             limit: limits.max_inferred,
                             context: format!(" (in rule '{rule_name}')"),
@@ -4245,6 +4265,10 @@ fn revive_overdeleted(
         {
             let g = &c.graph;
             let already = g.inferred_since(inferred_origin);
+            // relation rows count against their own bound, not the limit of triples
+            let already_rows = g.relation_rows(inferred_origin);
+            let row_bound = crate::graph::relation_row_bound(limits.max_inferred);
+            let mut revived_rows = 0usize;
             for &t in candidates.iter() {
                 if cancelled(limits) {
                     anyhow::bail!("reasoning cancelled");
@@ -4290,7 +4314,20 @@ fn revive_overdeleted(
                     }
                 }
                 if found {
-                    if already.saturating_add(revived.len()) >= limits.max_inferred {
+                    if crate::ir::lower::is_key(t[1]) {
+                        if already_rows.saturating_add(revived_rows) >= row_bound {
+                            return Err(crate::InferredLimitExceeded {
+                                limit: limits.max_inferred,
+                                context: format!(
+                                    " (reviving over-deleted relation rows past their bound of {row_bound})"
+                                ),
+                            }
+                            .into());
+                        }
+                        revived_rows += 1;
+                    } else if already.saturating_add(revived.len() - revived_rows)
+                        >= limits.max_inferred
+                    {
                         return Err(crate::InferredLimitExceeded {
                             limit: limits.max_inferred,
                             context: " (reviving over-deleted facts)".into(),

@@ -2070,21 +2070,37 @@ pub(crate) fn limits() -> Limits {
         closures: false,
         magic: None,
         sampled_planning: false,
+        relations: Default::default(),
         cancel: None,
         deadline: None,
         progress: None,
     }
 }
 
-pub(crate) fn compiled(text: &str, terms: &Terms) -> engine::CompiledRules {
+/// The rules of `text` as a run takes them: Jena rules, or the lowered program of the
+/// built-in OWL rule set, whose chains and keys are relations (item 517).
+pub(crate) fn compiled(text: &str, terms: &Terms) -> crate::RunRules {
     let rules = crate::parse_rules(text).unwrap();
     let mut w = crate::budget::WorkingWarnings::new(&terms.budget());
-    let c = engine::compile(&rules, terms, &mut w).unwrap();
+    let c = crate::RunRules::new(&rules, terms, &mut w).unwrap();
     assert!(
         c.iter()
             .all(|r| engine::incremental_blocker(r, terms).is_none())
     );
     c
+}
+
+/// Let `g` hold the relation facts of `rules`, hidden from every atom with a variable
+/// predicate, when the rules have any, as a run of the built-in OWL rule set does.
+pub(crate) fn with_relations(g: &mut Graph, rules: &[engine::CRule]) {
+    if rules.iter().any(|r| {
+        r.head.iter().any(|h| {
+            matches!(h, engine::CHead::Triple(_, engine::Slot::Const(p), _)
+                if crate::ir::lower::is_key(*p))
+        })
+    }) {
+        g.set_relations();
+    }
 }
 
 /// Make the default graph hold exactly `base`, and return its snapshot.
@@ -2122,6 +2138,7 @@ pub(crate) fn full(v: &Vocab, text: &str, base: &FxHashSet<Triple>) -> Closure {
     let rules = compiled(text, &terms);
     let b = Base::new(snap, &[Id::DEFAULT_GRAPH]).unwrap();
     let mut g = Graph::with_base(Arc::new(b));
+    with_relations(&mut g, &rules);
     engine::run(&mut g, &rules, &terms, &limits(), None).unwrap();
     Closure::new(g, terms).unwrap()
 }
@@ -2362,6 +2379,7 @@ fn grouped_head_probes_match_one_at_a_time() {
         let rules = compiled(text, &terms);
         let b = Base::new(snap, &[Id::DEFAULT_GRAPH]).unwrap();
         let mut g = Graph::with_base(Arc::new(b));
+        with_relations(&mut g, &rules);
         let mut lim = limits();
         lim.max_inferred = cap;
         engine::AHEAD_OFF.store(off, Ordering::Relaxed);

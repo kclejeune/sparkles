@@ -6,7 +6,7 @@ use super::*;
 use crate::facts::Base;
 use crate::graph::Graph;
 use crate::incremental::tests::{
-    OWL, RDF, RDFS, Rng, Vocab, compiled, full, limits, set_default_graph,
+    OWL, RDF, RDFS, Rng, Vocab, compiled, full, limits, set_default_graph, with_relations,
 };
 use crate::incremental::{Fallback, update};
 use crate::terms::Terms;
@@ -61,9 +61,11 @@ fn full_operators(v: &Vocab, text: &str, base: &FxHashSet<Triple>) -> Closure {
     lim.closures = true;
     let b = Arc::new(Base::new(snap, &[Id::DEFAULT_GRAPH]).unwrap());
     let mut g = Graph::with_base(b.clone());
+    with_relations(&mut g, &rules);
     if let Err(e) = engine::run(&mut g, &rules, &terms, &lim, None) {
         assert!(e.is::<crate::closure::Restart>(), "{e:#}");
         g = Graph::with_base(b);
+        with_relations(&mut g, &rules);
         engine::run(&mut g, &rules, &terms, &limits(), None).unwrap();
     }
     Closure::new(g, terms).unwrap()
@@ -103,10 +105,12 @@ fn oracle(v: &Vocab, rule_text: &str, base: &[Triple]) -> Oracle {
     let mut closures = Vec::with_capacity(1 << n);
     for mask in 0u32..(1 << n) {
         let mut g = Graph::with_capacity(16);
+        with_relations(&mut g, &rules);
         g.add_batch((0..n).filter(|i| mask & (1 << i) != 0).map(|i| base[i]));
         engine::run(&mut g, &rules, &terms, &limits(), None).unwrap();
+        // relation facts have no witnesses (item 839)
         let set: FxHashSet<String> = (0..g.len())
-            .filter(|&r| g.alive(r))
+            .filter(|&r| g.alive(r) && !crate::ir::lower::is_key(g.triple(r)[1]))
             .map(|r| text(&terms, &g.triple(r)))
             .collect();
         closures.push(set);
@@ -131,8 +135,12 @@ fn oracle(v: &Vocab, rule_text: &str, base: &[Triple]) -> Oracle {
 
 /// The facts of both tiers, by their text.
 fn facts(c: &Closure) -> FxHashMap<String, Triple> {
-    let mut out: FxHashMap<String, Triple> =
-        c.live().map(|(t, _)| (text(&c.terms, &t), t)).collect();
+    // relation facts have no witnesses (item 839)
+    let mut out: FxHashMap<String, Triple> = c
+        .live()
+        .filter(|(t, _)| !crate::ir::lower::is_key(t[1]))
+        .map(|(t, _)| (text(&c.terms, &t), t))
+        .collect();
     c.graph
         .base()
         .unwrap()

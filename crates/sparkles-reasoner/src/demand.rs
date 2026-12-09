@@ -84,6 +84,14 @@ pub(crate) struct Key {
     /// the constant subject and object of a `noValue` pattern a lower stage completes:
     /// a head with another constant there cannot give its facts
     pub fixed: [Option<u64>; 2],
+    /// the bound columns of the tail of a relation of arity three or more (item 1102),
+    /// bit `j` for column `j + 1`: the magic fact holds their values after the first
+    /// column's
+    pub tail: u32,
+    /// constant columns of such a tail, `(j, c)` for column `j + 1`, which split the key
+    /// as a class splits a type key: a head with another constant there cannot give its
+    /// facts, and a head with a variable there is specialized to the constant
+    pub tail_fixed: [Option<(u8, u64)>; 2],
 }
 
 impl Key {
@@ -97,7 +105,25 @@ impl Key {
             neq: false,
             class: None,
             fixed: [None; 2],
+            tail: 0,
+            tail_fixed: [None; 2],
         }
+    }
+
+    /// The key with the tail columns `vars` of bound variables bound too. A magic fact
+    /// holds two values, so with the first column bound only the first of `vars` is
+    /// kept, and without it the first two, which asks for more facts than needed and
+    /// never fewer.
+    fn with_tail(self, mut vars: u32) -> Key {
+        let mut room = if self.s { 1 } else { 2 };
+        let mut out = 0;
+        while vars != 0 && room > 0 {
+            let low = vars.isolate_lowest_one();
+            out |= low;
+            vars &= !low;
+            room -= 1;
+        }
+        Key { tail: out, ..self }
     }
 
     fn with_neq(self, neq: bool) -> Key {
@@ -117,15 +143,44 @@ impl Key {
     /// subject, predicate, object (a constant predicate counts as bound).
     pub fn adornment(&self) -> String {
         let c = |b: bool| if b { 'b' } else { 'f' };
-        [c(self.s), c(self.p != KeyP::Free), c(self.o)]
+        let mut a: String = [c(self.s), c(self.p != KeyP::Free), c(self.o)]
             .into_iter()
-            .collect()
+            .collect();
+        if self.tail != 0 || self.tail_fixed[0].is_some() {
+            // the tail's columns, after the lowered atom's three positions: `c` for a
+            // constant that splits the key
+            a.push(':');
+            let fixed = |j: u32| {
+                self.tail_fixed
+                    .iter()
+                    .flatten()
+                    .any(|&(f, _)| f as u32 == j)
+            };
+            let width = self
+                .tail_fixed
+                .iter()
+                .flatten()
+                .map(|&(j, _)| j as u32 + 1)
+                .chain([32 - self.tail.leading_zeros()])
+                .max()
+                .unwrap_or(0);
+            a.extend((0..width).map(|j| {
+                if fixed(j) {
+                    'c'
+                } else {
+                    c(self.tail >> j & 1 == 1)
+                }
+            }));
+        }
+        a
     }
 }
 
 /// The key of a pattern whose positions `bound` says are bound: constants, and variables
 /// bound before it. An `rdf:type` pattern with a constant class is split by the class.
-fn key_of(a: &Atom, bound: &[bool], rdf_type: u64) -> Key {
+/// `tail` holds the tail's columns of a lowered relation atom of arity three or more,
+/// whose bound columns the key binds too (item 1102).
+fn key_of(a: &Atom, tail: &[Slot], bound: &[bool], rdf_type: u64) -> Key {
     let b = |s: Slot| match s {
         Slot::Const(_) => true,
         Slot::Var(v) => bound[v],
@@ -137,10 +192,59 @@ fn key_of(a: &Atom, bound: &[bool], rdf_type: u64) -> Key {
         _ => KeyP::Free,
     };
     let k = Key::new(b(a.s), p, b(a.o));
+    #[cfg(test)]
+    let tail = if FIRST_COLUMN_ONLY.with(std::cell::Cell::get) {
+        &[]
+    } else {
+        tail
+    };
+    if !tail.is_empty() {
+        // the bound variables' columns go in the magic fact, and the first two constant
+        // columns split the key, so neither takes the other's place
+        let vars = tail
+            .iter()
+            .take(32)
+            .enumerate()
+            .filter(|(_, s)| matches!(s, Slot::Var(v) if bound[*v]))
+            .fold(0u32, |m, (j, _)| m | 1 << j);
+        let mut k = k.with_tail(vars);
+        let consts = tail
+            .iter()
+            .take(255)
+            .enumerate()
+            .filter_map(|(j, s)| match s {
+                Slot::Const(c) => Some((j as u8, *c)),
+                _ => None,
+            });
+        for (slot, c) in k.tail_fixed.iter_mut().zip(consts) {
+            *slot = Some(c);
+        }
+        return k;
+    }
     match (a.p, a.o) {
         (Slot::Const(t), Slot::Const(c)) if t == rdf_type => k.with_class(c),
         _ => k,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Demands bind only the first column of a relation of arity three or more, as before
+    /// item 1102, so a test can compare the two.
+    pub(crate) static FIRST_COLUMN_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The columns of the tail of the lowered relation atom whose tail handle is `h`, which a
+/// builtin of `kind` of `r` decodes (`RelTail`, for a body atom) or interns (`RelTuple`,
+/// for a head), or none when the atom has no tail.
+fn tail_slots(r: &CRule, p: Slot, h: Slot, kind: BuiltinKind) -> &[Slot] {
+    if !is_key(p) || !matches!(h, Slot::Var(_)) {
+        return &[];
+    }
+    r.builtins
+        .iter()
+        .find(|b| b.kind == kind && b.args.len() > 2 && b.args[0] == h && b.args[1] == p)
+        .map_or(&[], |b| &b.args[2..])
 }
 
 /// Whether body atom `i` of `body` needs only facts whose subject and object differ: the
@@ -250,7 +354,20 @@ pub(crate) fn cone_indices(rules: &[CRule], terms: &Terms, a: (Slot, Slot, Slot)
     let mut seen = vec![false; rules.len()];
     let mut todo = vec![a];
     let mut out = Vec::new();
+    // `unifies` tells only constants apart, so a pattern asked before can match no rule
+    // that is not already seen, and the rule set is not scanned for it again
+    let wild = |s: Slot| {
+        if matches!(s, Slot::Const(_)) {
+            s
+        } else {
+            Slot::Any
+        }
+    };
+    let mut asked: FxHashSet<(Slot, Slot, Slot)> = FxHashSet::default();
     while let Some(p) = todo.pop() {
+        if out.len() == rules.len() || !asked.insert((wild(p.0), wild(p.1), wild(p.2))) {
+            continue;
+        }
         for (i, r) in rules.iter().enumerate() {
             if !seen[i] && r.head.iter().any(|h| unifies(p, head_slots(h))) {
                 seen[i] = true;
@@ -612,9 +729,24 @@ pub(crate) fn magic_fact(k: &Key, m: u64, dummy: u64, s: u64, p: u64, o: u64) ->
     }
 }
 
-/// The magic atom of key `k` over the slots `(s, p, o)`, with the predicate `m`.
-fn magic_atom(k: &Key, m: u64, dummy: u64, (s, p, o): (Slot, Slot, Slot)) -> Atom {
+/// The magic atom of key `k` over the slots `(s, p, o)` and the tail's columns `tail`
+/// of a relation atom, with the predicate `m`.
+fn magic_atom(k: &Key, m: u64, dummy: u64, (s, p, o): (Slot, Slot, Slot), tail: &[Slot]) -> Atom {
     let d = Slot::Const(dummy);
+    if k.tail != 0 {
+        // the first column when bound, then the bound columns of the tail
+        let mut vals = k.s.then_some(s).into_iter().chain(
+            (0..tail.len().min(32))
+                .filter(|j| k.tail >> j & 1 == 1)
+                .map(|j| tail[j]),
+        );
+        let first = vals.next().unwrap_or(d);
+        return Atom {
+            s: first,
+            p: Slot::Const(m),
+            o: vals.next().unwrap_or(d),
+        };
+    }
     match k.p {
         KeyP::Bound => {
             let vals: Vec<Slot> = [k.s.then_some(s), Some(p), k.o.then_some(o)]
@@ -770,7 +902,17 @@ fn sip(
             break;
         }
         let cost = |i: usize| {
-            let a = &rule.atoms[i];
+            let mut a = rule.atoms[i].clone();
+            // a relation atom with a bound variable in its tail is asked for by its
+            // value (item 1102), so it is estimated as with its object bound. A constant
+            // of the tail is bound whatever the order, so it does not move the atom.
+            if let Some(&c) = tail_slots(rule, a.p, a.o, BuiltinKind::RelTail)
+                .iter()
+                .find(|s| matches!(s, Slot::Var(v) if bound[*v]))
+            {
+                a.o = c;
+            }
+            let a = &a;
             let (stored, unknown) = est(a, &bound);
             if !derived(a) {
                 return stored;
@@ -805,7 +947,10 @@ fn sip(
 
 /// The schema vocabulary of a program: the RDFS and OWL predicates its rules name, apart
 /// from equality and annotations, and the RDF, RDFS and OWL classes of properties and
-/// classes it names as types.
+/// classes it names as types. The keys of the relations (item 839) that only the schema
+/// gives count as schema predicates too: a relation whose every rule reads nothing but
+/// schema facts, RDF lists, such relations and the builtins a schema join evaluates, as
+/// the cells of OWL 2 RL's property chains and keys and its datatype tables are.
 pub(crate) struct Vocab {
     pub schema: FxHashSet<u64>,
     pub meta: FxHashSet<u64>,
@@ -840,10 +985,13 @@ impl Vocab {
         const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
         const OWL: &str = "http://www.w3.org/2002/07/owl#";
         const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
+        const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
         #[derive(Clone, Copy)]
         enum PredClass {
             Schema,
             RdfType,
+            List,
             Other,
         }
         let is_schema = |i: &str| {
@@ -875,6 +1023,8 @@ impl Vocab {
             schema: FxHashSet::default(),
             meta: FxHashSet::default(),
         };
+        let mut lists: FxHashSet<u64> = FxHashSet::default();
+        let mut rdf_type: Option<u64> = None;
         let mut see = |p: Slot, o: Slot| -> anyhow::Result<()> {
             check()?;
             let Slot::Const(p) = p else {
@@ -885,6 +1035,8 @@ impl Vocab {
                     PredClass::Schema
                 } else if pi == RDF_TYPE {
                     PredClass::RdfType
+                } else if pi == RDF_FIRST || pi == RDF_REST {
+                    PredClass::List
                 } else {
                     PredClass::Other
                 }
@@ -896,7 +1048,11 @@ impl Vocab {
                 PredClass::Schema => {
                     v.schema.insert(p);
                 }
+                PredClass::List => {
+                    lists.insert(p);
+                }
                 PredClass::RdfType => {
+                    rdf_type = Some(p);
                     if let Slot::Const(c) = o
                         && terms
                             .with_iri_controlled(c, &mut check, is_meta)?
@@ -918,7 +1074,70 @@ impl Vocab {
                 see(p, o)?;
             }
         }
+        v.schema_relations(rules, &lists, rdf_type, &mut check)?;
         Ok(v)
+    }
+
+    /// Add to the schema the keys of the relations only the schema gives: the greatest
+    /// set of relations whose every rule reads only schema predicates, meta-class types,
+    /// the list predicates `lists`, relations of the set, and builtins a schema join
+    /// evaluates. A relation read through a variable predicate, or by a rule with an
+    /// instance atom, stays out with every relation that reads it.
+    fn schema_relations(
+        &mut self,
+        rules: &[CRule],
+        lists: &FxHashSet<u64>,
+        rdf_type: Option<u64>,
+        check: &mut impl FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let head_key = |h: &CHead| match head_slots(h).1 {
+            Slot::Const(p) if crate::ir::lower::is_key(p) => Some(p),
+            _ => None,
+        };
+        let mut rels: FxHashSet<u64> = rules
+            .iter()
+            .flat_map(|r| r.head.iter().filter_map(head_key))
+            .collect();
+        if rels.is_empty() {
+            return Ok(());
+        }
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for r in rules {
+                check()?;
+                let keys: Vec<u64> = r
+                    .head
+                    .iter()
+                    .filter_map(head_key)
+                    .filter(|k| rels.contains(k))
+                    .collect();
+                if keys.is_empty() {
+                    continue;
+                }
+                let reads = |a: &Atom| match a.p {
+                    Slot::Const(p) if p == rdf_type.unwrap_or(u64::MAX) => {
+                        matches!(a.o, Slot::Const(c) if self.meta.contains(&c))
+                    }
+                    Slot::Const(p) => {
+                        self.schema.contains(&p) || lists.contains(&p) || rels.contains(&p)
+                    }
+                    _ => false,
+                };
+                let schema = r.atoms.iter().all(reads)
+                    && r.builtins.iter().all(|b| {
+                        crate::specialize::schema_builtin(b.kind) || b.kind == BuiltinKind::RelTuple
+                    });
+                if !schema {
+                    for k in keys {
+                        rels.remove(&k);
+                    }
+                    grew = true;
+                }
+            }
+        }
+        self.schema.extend(rels);
+        Ok(())
     }
 }
 
@@ -1030,11 +1249,12 @@ impl StageBuilder<'_> {
                 Step::Atom { atom, .. } => {
                     let a = body.atoms[atom].clone();
                     if self.asks(&a, schema_copy) {
-                        let ka = key_of(&a, &bound, self.rdf_type)
+                        let tail = tail_slots(&body, a.p, a.o, BuiltinKind::RelTail);
+                        let ka = key_of(&a, tail, &bound, self.rdf_type)
                             .with_neq(irreflexive(&body, atom, &head));
                         let ma = self.magic_of(ka)?;
                         asks.push(ka);
-                        let mh = magic_atom(&ka, ma, self.dummy, (a.s, a.p, a.o));
+                        let mh = magic_atom(&ka, ma, self.dummy, (a.s, a.p, a.o), tail);
                         // the demand the guard already is
                         let trivial = before_atoms.is_empty()
                             && before_builtins.is_empty()
@@ -1183,9 +1403,9 @@ impl StageBuilder<'_> {
             if !self.intensional(&at) {
                 continue;
             }
-            let k = key_of(&at, bound, self.rdf_type);
+            let k = key_of(&at, &[], bound, self.rdf_type);
             let m = self.magic_of(k)?;
-            let mh = magic_atom(&k, m, self.dummy, (at.s, at.p, at.o));
+            let mh = magic_atom(&k, m, self.dummy, (at.s, at.p, at.o), &[]);
             let mut atoms = vec![guard.clone()];
             atoms.extend(before_atoms.iter().map(|&i| body.atoms[i].clone()));
             self.stage.rules.push(CRule {
@@ -1263,8 +1483,30 @@ impl StageBuilder<'_> {
                         _ => {}
                     }
                 }
+                // and the constant columns of a tail key
+                let mut other_constant = false;
+                for (j, c) in k.tail_fixed.into_iter().flatten() {
+                    let x = owned.as_ref().unwrap_or(r);
+                    let hs = head_slots(&x.head[hi]);
+                    match tail_slots(x, hs.1, hs.2, BuiltinKind::RelTuple).get(j as usize) {
+                        Some(&Slot::Var(v)) => owned = Some(specialize(x, v, c)),
+                        Some(&Slot::Const(d)) if d == c => {}
+                        _ => other_constant = true,
+                    }
+                    if other_constant {
+                        break;
+                    }
+                }
+                if other_constant {
+                    continue;
+                }
                 let r: &CRule = owned.as_ref().unwrap_or(r);
                 let hs = head_slots(&r.head[hi]);
+                // the columns of a relation head's tail, which its `RelTuple` interns
+                let tail = tail_slots(r, hs.1, hs.2, BuiltinKind::RelTuple);
+                if k.tail != 0 && tail.len() < 32 - k.tail.leading_zeros() as usize {
+                    continue;
+                }
                 // the head's variables in the positions the key binds
                 let mut prebound = Vec::new();
                 let mut bind = |s: Slot, on: bool| {
@@ -1275,7 +1517,10 @@ impl StageBuilder<'_> {
                 bind(hs.0, k.s);
                 bind(hs.1, k.p == KeyP::Bound);
                 bind(hs.2, k.o);
-                let guard = magic_atom(&k, m, self.dummy, hs);
+                for (j, &c) in tail.iter().enumerate().take(32) {
+                    bind(c, k.tail >> j & 1 == 1);
+                }
+                let guard = magic_atom(&k, m, self.dummy, hs, tail);
                 let head = r.head.iter().map(clone_head).collect();
                 self.emit(k, r, guard, &prebound, None, head, r.nvars)?;
             }
@@ -1297,7 +1542,7 @@ impl StageBuilder<'_> {
         let KeyP::Const(p) = k.p else {
             return Ok(false);
         };
-        if k.class.is_some() {
+        if k.class.is_some() || k.tail != 0 || k.tail_fixed[0].is_some() {
             return Ok(false);
         }
         // the bound end: the subject (right-linear rules) or the object (left-linear)
@@ -2049,7 +2294,7 @@ fn visit_visible_graph(
                                 cols[1][s..e].iter().zip(&cols[2][s..e]).zip(&cols[3][s..e])
                             {
                                 let t = [subj, pred, obj];
-                                if !graph.is_hidden(t[1]) && !f(t) {
+                                if !graph.hides_pred(t[1]) && !f(t) {
                                     stopped = true;
                                     return Ok(false);
                                 }
@@ -2057,7 +2302,7 @@ fn visit_visible_graph(
                         }
                         sparkles_core::store::Chunk::Row(k) => {
                             let t = [k[1], k[2], k[3]];
-                            if !graph.is_hidden(t[1]) && !f(t) {
+                            if !graph.hides_pred(t[1]) && !f(t) {
                                 stopped = true;
                                 return Ok(false);
                             }
@@ -2081,7 +2326,7 @@ fn visit_visible_graph(
             return Ok(false);
         }
         let t = graph.triple(row);
-        if graph.alive(row) && !graph.is_hidden(t[1]) && !f(t) {
+        if graph.alive(row) && !graph.hides_pred(t[1]) && !f(t) {
             return Ok(false);
         }
     }
@@ -2166,7 +2411,7 @@ fn collect_pass1_indexed(
                 base.add_scans(memo.scans);
                 return Ok(PassOutcome::Aborted);
             }
-            if graph.is_hidden(p) {
+            if graph.hides_pred(p) {
                 continue;
             }
             match probe_base_metered(
@@ -2195,7 +2440,7 @@ fn collect_pass1_indexed(
         let rdf_type_scanned = vocab.schema.contains(&rdf_type)
             || rdf_type == terms.rdf_first
             || rdf_type == terms.rdf_rest;
-        if !graph.is_hidden(rdf_type) && !rdf_type_scanned {
+        if !graph.hides_pred(rdf_type) && !rdf_type_scanned {
             for &c in &vocab.meta {
                 if cancel.load(Ordering::Relaxed) {
                     base.add_scans(memo.scans);
@@ -2233,7 +2478,7 @@ fn collect_pass1_indexed(
             return Ok(PassOutcome::Aborted);
         }
         let t = graph.triple(row);
-        if graph.alive(row) && !graph.is_hidden(t[1]) && !handle(t) {
+        if graph.alive(row) && !graph.hides_pred(t[1]) && !handle(t) {
             return Ok(PassOutcome::Aborted);
         }
     }
@@ -2324,7 +2569,7 @@ fn collect_pass2_indexed(
                         aborted = true;
                         return false;
                     }
-                    if graph.is_hidden(t[1]) {
+                    if graph.hides_pred(t[1]) {
                         return true;
                     }
                     let a = [
@@ -2354,7 +2599,7 @@ fn collect_pass2_indexed(
         }
 
         // Subset 2: s not in `critical`, p == rdf_type -> [None, Some(rdf_type), Some(o)].
-        if !graph.is_hidden(rdf_type) && !is_schema_or_list_pred(rdf_type) {
+        if !graph.hides_pred(rdf_type) && !is_schema_or_list_pred(rdf_type) {
             let mut from_o = 0u64;
             while let Some(o) = next_col1(
                 &base.snap,
@@ -2449,7 +2694,7 @@ fn collect_pass2_indexed(
                     base.add_scans(memo.scans);
                     return Ok(PassOutcome::FallbackScan);
                 }
-                if p != rdf_type && !graph.is_hidden(p) && !is_schema_or_list_pred(p) {
+                if p != rdf_type && !graph.hides_pred(p) && !is_schema_or_list_pred(p) {
                     let mut checked = 0usize;
                     let mut has_non_critical = false;
                     let mut cancelled = false;
@@ -2522,7 +2767,7 @@ fn collect_pass2_indexed(
                 base.add_scans(memo.scans);
                 return Ok(PassOutcome::FallbackScan);
             }
-            if p != rdf_type && !graph.is_hidden(p) && !is_schema_or_list_pred(p) {
+            if p != rdf_type && !graph.hides_pred(p) && !is_schema_or_list_pred(p) {
                 let mut checked = 0usize;
                 let mut has_non_critical = false;
                 let mut cancelled = false;
@@ -2591,7 +2836,7 @@ fn collect_pass2_indexed(
             return Ok(PassOutcome::Aborted);
         }
         let t = graph.triple(row);
-        if graph.alive(row) && !graph.is_hidden(t[1]) {
+        if graph.alive(row) && !graph.hides_pred(t[1]) {
             let a = [
                 critical.contains(&t[0]).then_some(t[0]),
                 Some(t[1]),
@@ -2764,6 +3009,13 @@ pub(crate) fn refine_schema(
                         if cancel.load(Ordering::Relaxed) {
                             return Ok(());
                         }
+                        // an atom with a variable predicate reads no relation row, as
+                        // in evaluation (item 839)
+                        if matches!(a.p, Slot::Var(_))
+                            && fact[1].is_some_and(crate::ir::lower::is_key)
+                        {
+                            continue;
+                        }
                         let mut candidate = binding.clone();
                         let mut matches = true;
                         for (slot, value) in [a.s, a.p, a.o].into_iter().zip(*fact) {
@@ -2858,6 +3110,48 @@ pub(crate) fn refine_schema(
                     }
                 }
                 bindings = next;
+            }
+            // A relation tail's columns are read from its handle, and a head's tail is
+            // the interned handle of its columns. An unknown handle or column leaves the
+            // outputs wildcards, and a tail no derivation interned yet is a wildcard too.
+            for builtin in &r.builtins {
+                if !matches!(builtin.kind, BuiltinKind::RelTail | BuiltinKind::RelTuple) {
+                    continue;
+                }
+                for binding in &mut bindings {
+                    let value = |s: Slot, binding: &[Option<u64>]| match s {
+                        Slot::Const(c) => Some(c),
+                        Slot::Var(v) => binding[v],
+                        Slot::Any => None,
+                    };
+                    let key = builtin.args.get(1).and_then(|&s| value(s, binding));
+                    if builtin.kind == BuiltinKind::RelTail {
+                        let cols: Option<Vec<u64>> = builtin
+                            .args
+                            .first()
+                            .and_then(|&h| value(h, binding))
+                            .and_then(|h| terms.tail(h))
+                            .filter(|(k, _)| Some(*k) == key)
+                            .map(|(_, cols)| cols.collect());
+                        for (j, &slot) in builtin.args.iter().enumerate().skip(2) {
+                            if let Slot::Var(v) = slot
+                                && binding[v].is_none()
+                            {
+                                binding[v] = cols.as_ref().and_then(|c| c.get(j - 2).copied());
+                            }
+                        }
+                    } else if let Some(Slot::Var(v)) = builtin.args.first().copied()
+                        && binding[v].is_none()
+                    {
+                        let cols: Option<Vec<u64>> = builtin.args[2..]
+                            .iter()
+                            .map(|&c| value(c, binding))
+                            .collect();
+                        binding[v] = key
+                            .zip(cols)
+                            .and_then(|(k, cols)| terms.find_tail(k, &cols));
+                    }
+                }
             }
             for binding in bindings {
                 let value = |s: Slot| match s {
