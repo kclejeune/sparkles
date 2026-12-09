@@ -2941,7 +2941,7 @@ pub(crate) fn run_program(
     let lowered = program
         .lower(&limits.budget)
         .map_err(crate::ir::lower::LowerError::into_anyhow)?;
-    if lowered.shape != Shape::Jena || !program.relations.is_empty() {
+    if !program.relations.is_empty() {
         g.set_relations();
     }
     for &ri in &lowered.stratified_novalue {

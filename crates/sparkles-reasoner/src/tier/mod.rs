@@ -362,21 +362,26 @@ pub(crate) struct Rel {
     /// count of the relation's facts over a range that reaches below it reads the rows
     /// ([`Tier::count_rows_where`])
     pub dropped_hi: u32,
+    /// number of dead ids dropped from `ids` by compaction, so whole-tier counts stay O(1)
+    pub dropped: u32,
 }
 
 impl Rel {
     /// Drop the dead ids from `ids`, noting the largest in
-    /// [`dropped_hi`](Self::dropped_hi).
+    /// [`dropped_hi`](Self::dropped_hi) and the count in [`dropped`](Self::dropped).
     fn retain_alive(&mut self, keep: impl Fn(u32) -> bool) {
         let mut hi = self.dropped_hi;
+        let mut dropped = self.dropped;
         self.ids.retain(|&id| {
             let alive = keep(id);
             if !alive {
                 hi = hi.max(id + 1);
+                dropped += 1;
             }
             alive
         });
         self.dropped_hi = hi;
+        self.dropped = dropped;
     }
 
     /// The ids in `[lo, hi)`.
@@ -554,6 +559,7 @@ impl Tier {
                     obj: Order::default(),
                     dead: 0,
                     dropped_hi: 0,
+                    dropped: 0,
                 });
                 self.preds.push(t[1]);
                 self.rel_of.insert(t[1], i);
@@ -675,31 +681,29 @@ impl Tier {
         if lo >= hi {
             return 0;
         }
+        let whole_tier = lo == self.offset && hi == self.len();
         let mut n = 0;
-        // the relations counted from the rows, by index, as a bitset
-        let mut scan: SmallVec<[u64; 4]> = SmallVec::new();
-        for (ri, r) in self.rels.iter().enumerate() {
+        let mut any_dropped = false;
+        for r in &self.rels {
             if !keep(r.p) {
                 continue;
             }
-            if r.dropped_hi > lo {
-                if scan.len() <= ri / 64 {
-                    scan.resize(ri / 64 + 1, 0);
-                }
-                scan[ri / 64] |= 1 << (ri % 64);
+            if whole_tier {
+                n += r.ids.len() + r.dropped as usize;
+            } else if r.dropped_hi > lo {
+                any_dropped = true;
             } else {
                 n += r.ids_in(lo, hi).len();
             }
         }
-        if !scan.is_empty() {
+        if any_dropped {
             let rows = &self.rows[(lo - self.offset) as usize..(hi - self.offset) as usize];
-            n += rows
-                .iter()
-                .filter(|row| {
-                    let ri = row.ri as usize;
-                    scan.get(ri / 64).is_some_and(|w| w & (1 << (ri % 64)) != 0)
-                })
-                .count();
+            for row in rows {
+                let r = &self.rels[row.ri as usize];
+                if r.dropped_hi > lo && keep(r.p) {
+                    n += 1;
+                }
+            }
         }
         n
     }
