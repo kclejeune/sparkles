@@ -2516,6 +2516,11 @@ pub struct Saturation {
     /// set when a classification requesting partial answers cannot fit its completed or
     /// stopped result, so the error does not silently fall back to a weaker tier
     partial_over: bool,
+    /// set by a run that answers in part because the memory limit or the pool stopped it,
+    /// and not the deadline, a cancellation or a bound on derived conclusions. A run that
+    /// kept the directory of guarded rows ([`dl_absorb`]) reads it to start again with the
+    /// plain postings, as it does after a memory error.
+    partial_memory: bool,
     /// A normalization resource halt must survive Horn/DL fallback unchanged.
     numeric_halt: bool,
     /// what the last run's partial answer leaves open: the classes not complete and the
@@ -5890,6 +5895,7 @@ impl Saturation {
             dl_attempt: false,
             dl_worked: Default::default(),
             partial_over: false,
+            partial_memory: false,
             numeric_halt: false,
             partial: None,
             last_paid: 0,
@@ -10852,6 +10858,11 @@ impl Saturation {
     /// rooted answer or stopped on the budget of exact numeric values is not such a run
     /// and keeps its own fallback.
     ///
+    /// A run that answers in part ([`Limits::partial`]) starts again too, whether the
+    /// memory stop came back as a partial answer (`partial_memory`) or as the error of a
+    /// result that does not fit (`partial_over`). The plain postings may answer in full
+    /// under the same limit, and the new run sets both flags for itself.
+    ///
     /// `floor` is the call's peak before the run that stopped. The new run's peak starts
     /// from it and from the highest estimate that the budget accepted, and never from
     /// the request that the limit refused. Its charges draw first on what the pool
@@ -10872,12 +10883,19 @@ impl Saturation {
         whole: bool,
     ) {
         let kept = std::mem::take(&mut self.dl_guards);
-        if !(matches!(r, Err(Error::Memory { .. }))
+        // a run that answers in part stops on memory with a partial answer, or with the
+        // error of a result that does not fit (`partial_over`). The new run is the same
+        // tier with less memory held, so neither is a fallback to a weaker tier.
+        let memory = match r {
+            Err(Error::Memory { .. }) => true,
+            Ok(_) => self.partial_memory,
+            Err(_) => false,
+        };
+        if !(memory
             && kept
             && !self.no_guards
             && self.dl_tried
             && !limits.el_only
-            && !self.partial_over
             && !self.numeric_halt
             && !self.rooted_declined
             && !self.dl_worked.load(Ordering::Relaxed))
@@ -14012,6 +14030,7 @@ impl Saturation {
         self.horn_tried = false;
         self.dl_tried = false;
         self.partial_over = false;
+        self.partial_memory = false;
         self.partial = None;
         self.numeric_halt = false;
         self.last_paid = 0;
@@ -15991,7 +16010,10 @@ impl Saturation {
         let phase1_has_sheddable_cache = self.retained_norm.is_some()
             || self.cold_norm_attempted
             || prev_taxonomy.is_some()
-            || self.retained_coverage.is_some();
+            || self.retained_coverage.is_some()
+            // the directory of guarded rows is given up by a run that starts again with
+            // the plain postings, which keeps this run's admitted high-water mark
+            || self.dl_guards;
         let phase1_track_admitted = (phase1_has_sheddable_el || phase1_has_sheddable_cache)
             && (max_memory.is_some() || charge_fn.is_some());
         let phase1_mod_slice = if !modified_atomics.is_empty() {
@@ -16150,6 +16172,13 @@ impl Saturation {
                     self.el_track_memory_stop =
                         Some(peak_after_pre.max(t.admitted_peak).max(t.paid));
                     return Err(stopped(s));
+                }
+                if phase1_has_sheddable_cache && matches!(s, Stop::Memory { .. }) {
+                    self.accepted_peak = self
+                        .accepted_peak
+                        .max(peak_after_pre)
+                        .max(t.admitted_peak)
+                        .max(t.paid);
                 }
                 #[cfg(test)]
                 if let Some(d) = &dl_run {
@@ -20368,6 +20397,12 @@ impl Saturation {
         self.last_paid = paid.get();
         if let Some(partial_answer) = partial_classes {
             self.partial = Some(partial_answer);
+            // a partial answer that memory stopped, which a run that kept the optional
+            // directory of guarded rows answers again with the plain postings
+            if matches!(halted, Some(Error::Memory { .. })) {
+                self.partial_memory = true;
+                self.accepted_peak = self.accepted_peak.max(totals.admitted_peak).max(paid.get());
+            }
             return Ok(ControlFlow::Continue((consistent, Some(taxonomy), stats)));
         }
         poll(limits)?;

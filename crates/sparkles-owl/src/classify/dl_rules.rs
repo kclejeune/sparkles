@@ -967,6 +967,18 @@ impl DlIx {
         Ok(bytes)
     }
 
+    /// The entries that [`DlIx::guard_view`] reads at most for the dispatch that `bit`
+    /// names, zero when the run does not take that dispatch or keeps no directory.
+    #[inline]
+    pub(super) fn guard_probes(&self, bit: u8) -> usize {
+        if self.absorb & bit == 0 {
+            return 0;
+        }
+        self.guards
+            .as_deref()
+            .map_or(0, super::dl_absorb::GuardIx::probes)
+    }
+
     /// Whether the index holds a directory of guarded rows.
     pub(super) fn has_guards(&self) -> bool {
         self.guards.is_some()
@@ -8900,10 +8912,32 @@ fn hyper_x<S: Sink>(
     out: &mut Guard<'_, S>,
 ) -> bool {
     let dx = dix(ix);
-    if let Some(view) = dx.guard_view(super::dl_absorb::LOCAL, d) {
+    let probes = dx.guard_probes(super::dl_absorb::LOCAL);
+    if probes > 0 {
+        // the search of the directory's atoms is charged to the work bound before the
+        // lookup makes it, whether or not the atom has a directory
+        let meter = Meter::new(Bill::Guard);
+        if !meter.read_mut(probes, out) {
+            finish_guard_meter(meter, out);
+            return false;
+        }
+        let Some(view) = dx.guard_view(super::dl_absorb::LOCAL, d) else {
+            return finish_guard_meter(meter, out)
+                && with_hyper_rows(
+                    ix,
+                    st,
+                    ids,
+                    d,
+                    None,
+                    found,
+                    out,
+                    |st, out, found, body, head| {
+                        hyper_clause(ix, st, body, head, d, prem, found, out)
+                    },
+                );
+        };
         found.rule = "hyper";
         // the reads of the lookup and of the merge are charged to the work bound
-        let meter = Meter::new(Bill::Guard);
         let mut present = [0u32; super::dl_absorb::PRESENT];
         let narrowed = match present_partners_x(dx, st, &view, &mut present, out, &meter) {
             // a check of the bounds stopped the lookup, as it stops a row's handler
@@ -9122,8 +9156,11 @@ fn present_from_context_x<S: Sink>(
     meter: &Meter,
 ) -> Option<usize> {
     let mut n = 0usize;
+    // each search of the view counts the entries of the directory that it reads, beside
+    // the entry of the context that asks for it
+    let probes = view.probes();
     for &a in st.subs.iter() {
-        if !meter.read_mut(1, out) {
+        if !meter.read_mut(1 + probes, out) {
             return None;
         }
         if let Some(g) = view.find(a)
@@ -9139,6 +9176,9 @@ fn present_from_context_x<S: Sink>(
         // a unit of the atom gave its group above
         if st.subs.contains(&a) {
             continue;
+        }
+        if !meter.read_mut(probes, out) {
+            return None;
         }
         let Some(g) = view.find(a) else {
             continue;

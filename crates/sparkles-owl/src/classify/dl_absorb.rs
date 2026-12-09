@@ -270,6 +270,14 @@ impl GuardIx {
         Ok(Some(g))
     }
 
+    /// The entries that [`GuardIx::of`] reads at most: the probes of its binary search
+    /// of the atoms. A dispatch counts them on its meter before the lookup, whether or
+    /// not the atom has a directory.
+    #[inline]
+    pub(super) fn probes(&self) -> usize {
+        search_probes(self.atoms.len().saturating_sub(1))
+    }
+
     /// The directory of atom `d`, if it has one.
     #[inline]
     pub(super) fn of(&self, d: Ex) -> Option<View<'_>> {
@@ -306,6 +314,12 @@ impl GuardIx {
     }
 }
 
+/// The entries that a binary search of `n` sorted entries reads at most.
+#[inline]
+fn search_probes(n: usize) -> usize {
+    (usize::BITS - n.leading_zeros()) as usize
+}
+
 impl<'a> View<'a> {
     /// The number of groups, one for each partner.
     #[inline]
@@ -317,6 +331,14 @@ impl<'a> View<'a> {
     #[inline]
     pub(super) fn partner(&self, g: usize) -> Ex {
         self.groups[g].0
+    }
+
+    /// The entries that [`View::find`] reads at most: the probes of its binary search of
+    /// the groups. A lookup from the context's side counts them on its meter before each
+    /// search.
+    #[inline]
+    pub(super) fn probes(&self) -> usize {
+        search_probes(self.len())
     }
 
     /// The group of partner `p`, if a guarded row of the atom has it.

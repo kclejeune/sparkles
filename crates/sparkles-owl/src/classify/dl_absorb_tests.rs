@@ -1652,6 +1652,85 @@ fn the_directory_never_costs_an_answer_under_a_cap_or_a_pool() {
     );
 }
 
+/// A run that answers in part gives the directory up as a run that answers in full does.
+/// Under every memory limit of the sweep across the room that the directory needs, a run
+/// that asks for a partial answer and takes the guarded dispatch starts again with the
+/// plain postings once the directory's memory stops it, whether the stop came back as a
+/// partial answer or as the error of a result that does not fit. It then answers as the
+/// plain postings answer under the same limit, and in full wherever they do.
+#[test]
+fn a_partial_run_gives_the_directory_up_for_the_plain_postings() {
+    let text = include_str!("../../tests/fixtures/dl_absorb/guard-memory.ofn");
+    let mode = LOCAL | GROUND;
+    let plain_free = classify_file(text, &limits(0, 1, Expansion::Cautious)).unwrap();
+    let guarded_free = classify_file(text, &limits(mode, 1, Expansion::Cautious)).unwrap();
+    let want = answer(&plain_free);
+    let (low, high) = (plain_free.stats.peak_memory, guarded_free.stats.peak_memory);
+    assert!(high > low);
+    let room = high - low;
+    let mut total = Directory::default();
+    let (mut full, mut full_after_retry) = (0, 0);
+    let steps = 96;
+    for step in 0..=steps {
+        let cap = low - room / 4 + (room + room / 2) * step / steps;
+        let capped = |mode: u8| Limits {
+            max_memory: Some(cap),
+            partial: true,
+            ..limits(mode, 1, Expansion::Cautious)
+        };
+        let plain = classify_file(text, &capped(0));
+        let (guarded, seen) = watching(|| classify_file(text, &capped(mode)));
+        total.built += seen.built;
+        total.refused += seen.refused;
+        total.retried += seen.retried;
+        match (&plain, &guarded) {
+            (Ok(p), Ok(g)) => {
+                assert_eq!(
+                    g.complete, p.complete,
+                    "cap {cap}: the directory's arm answers in part after {seen:?}"
+                );
+                assert_eq!(answer(g), answer(p), "cap {cap}");
+                assert!(
+                    g.stats.peak_memory <= cap,
+                    "cap {cap}: {}",
+                    g.stats.peak_memory
+                );
+                if p.complete {
+                    assert_eq!(answer(g), want, "cap {cap}");
+                    full += 1;
+                    if seen.retried > 0 {
+                        full_after_retry += 1;
+                    }
+                }
+            }
+            (Ok(p), Err(e)) => panic!(
+                "cap {cap}: the plain postings answer (complete {}) and the directory's arm \
+                 stops with {e:?} after {seen:?}",
+                p.complete
+            ),
+            (Err(Error::Memory { .. }), Ok(g)) => {
+                for (c, up) in &answer(g).supers {
+                    assert!(up.is_subset(&want.supers[c]), "cap {cap} class {c}");
+                }
+                assert!(g.stats.peak_memory <= cap, "cap {cap}");
+            }
+            (Err(Error::Memory { .. }), Err(Error::Memory { .. })) => {}
+            (p, g) => panic!(
+                "cap {cap}: {:?} and {:?}",
+                p.as_ref().err(),
+                g.as_ref().err()
+            ),
+        }
+    }
+    assert!(full > 0, "no cap answered in full");
+    // the fixture's peak comes after the build, so some cap that the plain postings fit
+    // stops the run that kept the directory, which then starts again and answers in full
+    assert!(
+        full_after_retry > 0,
+        "no partial run gave the directory up and answered in full: {total:?}"
+    );
+}
+
 /// A refused admission of the directory is no refusal of the run. A pool that refuses
 /// one grant and gives every other one is asked, in turn, to refuse each grant that the
 /// build asks before it has the directory. Where the refused grant is the directory's

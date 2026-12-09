@@ -3065,20 +3065,33 @@ pub(super) fn hyper_at<S: Sink>(
         // lookup and of the merge are charged to the work bound on a meter of their own,
         // and the rows' handler keeps the meter that only checks the bounds.
         let mut narrowed = None;
-        if let Some(view) = dx.guard_view(super::dl_absorb::GROUND, d) {
+        let probes = dx.guard_probes(super::dl_absorb::GROUND);
+        if probes > 0 {
             let lookup = Meter::new(super::dl_rules::Bill::Guard);
-            match present_partners_at(ix, st, out, &lookup, &view, u, &mut present) {
+            // the search of the directory's atoms counts before the lookup makes it,
+            // whether or not the atom has a directory
+            if !lookup.read_mut(probes, out) {
+                super::dl_rules::finish_guard_meter(lookup, out);
+                mark_interrupted(st);
+                return false;
+            }
+            let partners = dx.guard_view(super::dl_absorb::GROUND, d).map(|view| {
+                let n = present_partners_at(ix, st, out, &lookup, &view, u, &mut present);
+                (view, n)
+            });
+            match partners {
                 // a check of the bounds stopped the lookup, as it stops a row's handler
-                None => {
+                Some((_, None)) => {
                     super::dl_rules::finish_guard_meter(lookup, out);
                     mark_interrupted(st);
                     return false;
                 }
-                Some(n) if n <= present.len() && n < view.len() => {
+                Some((view, Some(n))) if n <= present.len() && n < view.len() => {
                     narrowed = Some((view, n, lookup));
                 }
-                // the constant holds every partner, or more than one dispatch merges
-                Some(_) => {
+                // the atom has no directory, the constant holds every partner, or more
+                // than one dispatch merges
+                _ => {
                     if !super::dl_rules::finish_guard_meter(lookup, out) {
                         mark_interrupted(st);
                         return false;
@@ -3345,6 +3358,10 @@ fn present_from_constant_at<S: Sink>(
             };
             if v != u {
                 continue;
+            }
+            // the search of the view counts the entries of the directory that it reads
+            if !meter.read_mut(view.probes(), out) {
+                return None;
             }
             let Some(g) = view.find(a) else {
                 continue;
