@@ -796,17 +796,75 @@ fn group(st: &State, b: &Body) -> Group {
     }
 }
 
-/// The rule's answer for a key, with the problem restricted to the roles of its atoms
-/// and the roles above them, since the bound on properties counts every role it holds.
+/// The rule's answer for a key, with the problem restricted to the roles of its held
+/// atoms, of the body atoms that a check can entail and the roles above them, since the
+/// bound on properties counts every role it holds.
 /// Also returns the bytes reserved for the returned `Units` vectors, held until `publish`
 /// transfers or drops the answer.
 fn solve<S: Sink>(ix: &Index, dt: &DtIx, key: &Key, out: &mut S) -> (Result<Units, Why>, usize) {
     let (_, held, body) = key;
     let reserve = |out: &mut S, n| n == 0 || out.admit_data(n);
     let mut setup_reserved = 0usize;
-    let mut roles: Vec<Role> = Vec::new();
-    for &e in held.iter().chain(body.iter().map(|(e, _)| e)) {
+    // The roles that an edge of a model must hold: those of the at-least atoms that a
+    // check asks for, which are the held ones and the negations of the at-most body
+    // atoms, and the roles above them.
+    let active_est = held
+        .len()
+        .saturating_add(body.len())
+        .saturating_mul(std::mem::size_of::<Role>() + 1)
+        .saturating_add(dt.roles.len().saturating_mul(std::mem::size_of::<Role>()));
+    if !reserve(out, active_est) {
+        return (Err(Why::Stopped), 0);
+    }
+    setup_reserved = setup_reserved.saturating_add(active_est);
+    let mut active: Vec<Role> = Vec::new();
+    let asks = |k: &DtKey, is_held: bool| {
+        if is_held {
+            k.at_least && k.n >= 1
+        } else {
+            !k.at_least || k.n == 0
+        }
+    };
+    for (e, is_held) in held
+        .iter()
+        .map(|&e| (e, true))
+        .chain(body.iter().map(|&(e, _)| (e, false)))
+    {
         if let Some(k) = key_of(ix, dt, e)
+            && asks(&k, is_held)
+            && !active.contains(&k.role)
+        {
+            active.push(k.role);
+        }
+    }
+    let mut next = 0;
+    while let Some(&r) = active.get(next) {
+        next += 1;
+        if let Some(ri) = dt.roles.get(&r) {
+            for &s in &ri.supers {
+                if !active.contains(&s) {
+                    active.push(s);
+                }
+            }
+        }
+    }
+    // A body atom `≥n d.R`, n ≥ 1, whose role is not among them is one that no check can
+    // entail and that no cover needs. From a model of the held atoms and the negations of
+    // the other body atoms of a check, take the roles outside the active ones off every
+    // edge. They are closed under the roles below them, so each edge still holds the
+    // roles above the ones it keeps, every at-least atom of the check keeps its edges, an
+    // at-most atom, a range, a functional role and a disjoint pair only lose edges, and no
+    // edge holds `d`. The check leaves such an atom out, with its role and the roles above
+    // it, which the bound on properties would count.
+    let kept = |k: &DtKey| !k.at_least || k.n == 0 || active.contains(&k.role);
+    let mut roles: Vec<Role> = Vec::new();
+    for (e, is_held) in held
+        .iter()
+        .map(|&e| (e, true))
+        .chain(body.iter().map(|&(e, _)| (e, false)))
+    {
+        if let Some(k) = key_of(ix, dt, e)
+            && (is_held || kept(&k))
             && !roles.contains(&k.role)
         {
             let supers_len = dt.roles.get(&k.role).map_or(0, |ri| ri.supers.len());
@@ -839,6 +897,8 @@ fn solve<S: Sink>(ix: &Index, dt: &DtIx, key: &Key, out: &mut S) -> (Result<Unit
     let at_backing = map_buckets_for(roles.len())
         .saturating_mul(std::mem::size_of::<(Role, usize)>() + 1)
         .saturating_add(16);
+    // a body atom that the check reads, and its place in the key's body
+    let test_bytes = std::mem::size_of::<(Atom, Group)>() + std::mem::size_of::<usize>();
     let build_est = at_backing
         .saturating_add(props_bytes)
         .saturating_add(
@@ -851,10 +911,7 @@ fn solve<S: Sink>(ix: &Index, dt: &DtIx, key: &Key, out: &mut S) -> (Result<Unit
                 .saturating_add(roles.len())
                 .saturating_mul(std::mem::size_of::<Atom>()),
         )
-        .saturating_add(
-            body.len()
-                .saturating_mul(std::mem::size_of::<(Atom, Group)>()),
-        )
+        .saturating_add(body.len().saturating_mul(test_bytes))
         .saturating_add(128);
     if !reserve(out, build_est) {
         out.release_data(setup_reserved);
@@ -901,13 +958,19 @@ fn solve<S: Sink>(ix: &Index, dt: &DtIx, key: &Key, out: &mut S) -> (Result<Unit
             p.atoms.push(dt.atom(k, &at));
         }
     }
+    // the body atoms that the check reads, and the place of each in the key's body
     let mut tests: Vec<(Atom, Group)> = Vec::with_capacity(body.len());
-    for &(e, g) in body.iter() {
-        if let Some(k) = key_of(ix, dt, e) {
+    let mut places: Vec<usize> = Vec::with_capacity(body.len());
+    for (i, &(e, g)) in body.iter().enumerate() {
+        let k = key_of(ix, dt, e);
+        debug_assert!(k.is_some());
+        if let Some(k) = k
+            && kept(&k)
+        {
             tests.push((dt.atom(k, &at), g));
+            places.push(i);
         }
     }
-    debug_assert_eq!(tests.len(), body.len());
     let mut ranges = dt.ranges.lock();
     let before = ranges.bytes();
     // the run's own check, which publishes the stop it sees with its reason
@@ -960,6 +1023,13 @@ fn solve<S: Sink>(ix: &Index, dt: &DtIx, key: &Key, out: &mut S) -> (Result<Unit
         &temp_mem,
         &admit_out,
     );
+    // the rule names a body atom by its place among the ones it read
+    let a = a.map(|mut u| {
+        for i in &mut u.entailed {
+            *i = places[*i];
+        }
+        u
+    });
     let out = out.into_inner();
     let grown = ranges.bytes().saturating_sub(before);
     drop(ranges);

@@ -165,6 +165,30 @@ where the memory the bounds may hold is the likely cause and was not confirmed.
 under 74 data cardinality restrictions. The 49 inputs whose bounds decline take 198 s in
 total against 150 s at `dc71e3d44` on that shared host, which item 1745 also owns.
 
+Three changes to the runs that the bounds make settle three more of the 384 inputs. The
+run of Tier D on the module of the open classes takes
+[four times its default bound](#horn-bounds-after-a-fallback) on derived conclusions,
+the Horn rules unfold a minimum of any size with
+[two witnesses](#two-witnesses-for-every-minimum), and the datatype rule of the Horn tier
+[leaves a body atom out of a check](#the-datatype-checker) when no at-least atom of the
+check is on its property or below it. On `forge` at four threads with a 180-second
+limit, 325 inputs classify completely against 322 at `464ea5551` on the same host, 58
+stay partial and one times out. No complete input lost its answer, and the 322 keep
+their taxonomy and realization bytes. `ore_ont_12653` and `ore_ont_7712` take the rows
+of their modules. `ore_ont_3816` is inconsistent: a functional data property with the
+range `xsd:boolean` has a plain literal such as `"true"` as its value in 4,749
+assertions. Its
+27 data properties are one component of the checker, 16 of them have a domain, and each
+check held those 16 and passed the bound of 12 properties, so the lower bound's run
+left 24,993 axioms out. The three answers are the same at one and four threads
+under both expansion strategies, and Konclude 0.7.0-1138 on `atlas` agrees with the
+taxonomy, the consistency and the named types of all three, as the
+[run record](../../benchmarks/el-classification/runs/2026-12-09-settling-run-konclude-atlas/record.json)
+holds. The 46 inputs whose bounds decline take 207 s in total against 202 s, and the
+whole sweep took 820 s and 836 s in two runs against 810 s. `ore_ont_5107` holds `≥300 together_with`, which the
+Horn rules left out, so its lower bound gave no answer. The run now answers, and the
+bounds decline later, where no pick of an enumeration of 24 individuals is consistent.
+
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
 Horn and disjunctive rules, including counting, rooted classification and datatype-checker
 attempts. Tier D uses the entailment order for number restrictions where its encoding
@@ -535,8 +559,8 @@ omits the write arguments and marks the tool read-only. `ontology_classify` belo
 `admin` MCP tool profile only.
 
 Item 867 enables at-least restrictions above one beside individuals in the Horn rules,
-using Kazakov's Lemma 2 unfolding into fresh, pairwise disjoint subclasses of the filler
-up to `MAX_AT_LEAST`. For Horn ontologies with individuals, nominals, at-most-one
+using Kazakov's Lemma 2 unfolding into fresh, pairwise disjoint subclasses of the filler,
+two of them for a minimum of any size. For Horn ontologies with individuals, nominals, at-most-one
 restrictions, keys, top properties and OWL 2 EL data axioms, the unfolding preserves
 satisfiability and all named-class subsumptions, including named-class unsatisfiability,
 by a direct-power argument over `I^κ` in which every tuple whose coordinates all satisfy
@@ -5857,7 +5881,7 @@ changes nothing for them. `Limits::rooted` lifts the refusal of individuals for 
 disjunctive rules under the further conditions of its section, as it does today. When the
 disjunctive rules decline an ontology, the Horn rules take what they can of it, with its
 individuals, and leave out and report the axioms that need case analysis and the axioms
-they left out before, which are at-least restrictions above 64, data restrictions that
+they left out before, which are data restrictions that
 neither OWL 2 EL nor the datatype checker accepts, and axioms over property hierarchies
 that are not regular or whose automata pass the bound. Chains through the top property
 stay partial, as item 663 records.
@@ -5881,9 +5905,11 @@ normalization takes a class assertion `C(a)` as `{a} ⊑ C`, so that a Horn clas
 expression in an assertion reaches the rules, and an object property assertion over an
 inverse property as the assertion over the property the other way round. The other
 assertions are EL axioms already. A run with individuals takes a positive at-least
-restriction above one, up to `MAX_AT_LEAST` over a simple role, by unfolding `≥n r.C`
-into `n` existential restrictions `∃r.B_1 ⊓ … ⊓ ∃r.B_n` with fresh, pairwise disjoint
-subclasses `B_i ⊑ C`, as Kazakov's Lemma 2 does without individuals.
+restriction above one over a simple role by unfolding `≥n r.C` into existential
+restrictions `∃r.B_1 ⊓ … ⊓ ∃r.B_n` with fresh, pairwise disjoint subclasses `B_i ⊑ C`,
+as Kazakov's Lemma 2 does without individuals. The normalization makes two of them for
+every `n ≥ 2`, as [two witnesses for every minimum](#two-witnesses-for-every-minimum)
+explains, and the argument below is written for `n` witnesses.
 
 Every model of the unfolding is a model of the original ontology, because pairwise
 disjointness forces the `n` successors to be distinct. For the converse in the Horn
@@ -5960,6 +5986,26 @@ checker atom with a fresh atomic class interpreted coordinatewise as a unary pre
 from `I` rather than from concrete OWL data values, and replacing the checker axioms with
 the finite set of emitted Horn implications, yields a pure Horn ontology satisfied by `I`
 whose unfolding `I^κ` models, so every Horn derivation stays sound.
+
+#### Two witnesses for every minimum
+
+The Horn rules read `≥n r.C` with `n ≥ 2` as `≥2 r.C` and unfold it into two
+existential restrictions. Let `O_2` be the ontology with each such restriction replaced
+by `≥2 r.C`. Every model of `O` is a model of `O_2`. For a model `I` of `O_2` with two
+or more elements, the direct power `I^κ` of the argument above satisfies every other
+axiom of `O`, and a tuple whose coordinates all satisfy `≥2 r.C` in `I` has at least
+`2^κ` distinct `r`-successors in `(C^I)^κ`, which is `n` or more, so `I^κ` is a model of
+`O`. A model with one element satisfies no minimum above one. A counterexample to a
+named-class subsumption or to a type of an individual lifts to its constant tuple, so
+`O` and `O_2` have the same consistency, named-class subsumptions and named types. The
+step is the one that the unfolding already takes, in the other direction: no Horn axiom
+tells two distinct successors from more, since a positive at-most restriction has a
+bound of one at most and a minimum above one does not occur in a negative position.
+
+The unfolding therefore has no bound on `n`, where the earlier one made `n` successors
+and left a minimum above 64 out, and a minimum of three or more makes two contexts of
+successors instead of `n`. The rules of Tier D keep their own unfolding and its bound of
+64, since an at-most restriction of two or more counts the witnesses there.
 
 Three mechanisms of the EL rules of individuals have to reach the links and contexts of
 the Horn rules.
@@ -6582,7 +6628,7 @@ certificate's, so that the equalities of products of counting restrictions are n
 An at-most clause that would equate more than 12 terms, make more than 16,384 subsets or
 hold more than 65,536 literals in its products passes the work bound at once. A number
 restriction on a role that is not simple declines the rules, as does an irreflexive role
-that is not simple. A minimum above 64 is left out and reported, as in the Horn tier.
+that is not simple. A minimum above 64 is left out and reported.
 
 The equalities can make a context derive millions of conclusions that subsumption
 discards, which the memory budget does not see. A run that counts therefore has a bound
@@ -9113,7 +9159,20 @@ subsumptions by C or by units of the context is unsatisfiable, as for a Boolean 
 whose two values both give C, and those atoms become free. A cover remains when S with
 the negations of the remaining atoms that are not free is unsatisfiable. It needs a case
 analysis, so the Horn tier reports its axioms as used in part and a run that Tier D takes
-decides them there. With these rules the Horn tier is complete when it reports nothing.
+decides them there. A check holds the properties of S and of the body atoms it reads
+with the properties above them, and it answers that a bound was passed when they are
+more than 12. It reads a body atom `≥n d.R` with `n ≥ 1` only when `d` is a property of an
+at-least atom of S or of an at-most body atom, whose negation is an at-least atom, or is
+above one. No check can entail any other such atom, and no cover needs it. In a model of
+S and of the negations of the other body atoms of a check, the properties that are not
+among these or above them can be taken off every edge. They are closed under the
+properties below them, so each edge still holds the properties above the ones it keeps,
+every at-least atom of the check keeps its edges, and an at-most atom, a range, a
+functional property and a disjoint pair only lose edges. No edge then holds `d`, so the
+atom is false in a model of the rest. A component of many properties that each have a
+domain, whose `∃d.rdfs:Literal` is a body atom, therefore passes the bound only in a
+context that holds values of many of them, where each context passed it before. With
+these rules the Horn tier is complete when it reports nothing.
 Kazakov's canonical model has an element for each context, whose atoms are the
 context's units. When no cover remains, each element can be given data values that
 satisfy S and falsify every remaining atom that is not free. A data atom in a negative
@@ -12169,6 +12228,27 @@ axioms of `M` hold no nominal and the axioms outside `M` are bottom-local, which
 locality rule bases on an inhabited nominal, so the union is a model of `O` that keeps
 any element of `C` outside `D`. So `O(C) = M(C)` for each `C` of `G`, and a complete run
 of Tier D on `M`, which holds no assertion, gives those rows.
+
+The run on `M` is a settling run. It is the last step of the certificate and no cheaper
+run follows it, where the default bounds on derived conclusions are those of a first
+attempt that a run without counting and the Horn rules follow. A settling run of Tier D
+that counts takes four times its default bound, 1,048,576 conclusions, and one with
+neither counting nor the rooted rules four times its own, the larger of 8,388,608 and
+1,536 for each class of the module's signature. A bound that the caller set through
+`Limits::dl_work` or `Limits::dl_attempt_work` stays as it is, and the memory limit and
+the deadline of the bounds are unchanged, so the factor adds time only. A module whose
+run still passes its bound costs up to four times the conclusions it cost before.
+On the 384 ORE 2015 DL inputs the nine modules whose runs passed a bound at the default
+are the measure. Two finish within the factor: the module of `ore_ont_12653`, 65 axioms
+with exact cardinalities of two, three and four over a property and its inverse, derives
+333,729 conclusions against 262,144, and the module of `ore_ont_7712`, 22,049 axioms
+with 11 unions, derives 3.28 million against 2,097,152. Of the other seven,
+`ore_ont_11554` needs 20.8 million conclusions and 75 s, `ore_ont_1603` passes 100
+million, the module of `ore_ont_7532` holds reflexive properties and a self restriction,
+which Tier D takes only in a rooted run, and needs 9.8 million conclusions in one, and
+the four modules of `ore_ont_11695`, `ore_ont_13229`, `ore_ont_5162` and `ore_ont_9791`
+pass the memory the bounds may hold, also at 6 GiB. [Roadmap item 1748](../../ROADMAP.md)
+owns them.
 
 The answer is a Horn run over the last lower bound with the named hierarchy of `M`
 beside it. Every row and type it derives holds in `O`, the classes and individuals

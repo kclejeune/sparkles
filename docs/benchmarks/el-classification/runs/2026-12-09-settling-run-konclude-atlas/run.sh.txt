@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Konclude 0.7.0-1138 against Sparkles's answers on the three ORE 2015 DL inputs
+# that the change newly completes: taxonomy (strict, Konclude's hierarchy reduced, as in the
+# Phase 8 sweep), consistency and realization. One Konclude worker, one process per task.
+# usage: run.sh MEMMAX [FILE...]
+set -uo pipefail
+S=/home/kclejeune/lanes/tierd-horn-konclude-20261209
+K=$S/konclude-root/bin/Konclude
+E=$S/repo/scripts/elk-compare
+MEM=$1; shift
+cd "$S"
+mkdir -p kon cmp
+exec 8> /home/kclejeune/lanes/.heavy.lock
+flock 8
+echo "$(date -u +%FT%TZ) start mem=$MEM load=$(cut -d' ' -f1-3 /proc/loadavg)" >> log.txt
+scope() { systemd-run --user --scope --quiet -p MemoryMax="$MEM" -p MemorySwapMax=0 -p OOMPolicy=continue timeout "${TMO:-900}" "$@"; }
+files=("$@"); [ ${#files[@]} -gt 0 ] || mapfile -t files < <(ls in)
+for F in "${files[@]}"; do
+  rm -f kon/$F.* cmp/$F.*
+  scope python3 $E/konclude.py run --konclude $K --task classification --threads 1 \
+    --taxonomy kon/$F.tax.ofn in/$F > kon/$F.class.json 2> kon/$F.class.err
+  c=$?
+  if [ $c = 0 ]; then
+    python3 $E/konclude.py convert --reduce --input in/$F kon/$F.tax.ofn.konclude.owx kon/$F.taxr.ofn > kon/$F.conv.json 2> kon/$F.conv.err
+    python3 $S/repo/scripts/el-oracle.py --strict kon/$F.taxr.ofn ours/$F.tax > cmp/$F.tax.json 2> cmp/$F.tax.err
+    t=$?
+  else t=NA; fi
+  scope python3 $E/konclude.py run --konclude $K --task realization --threads 1 \
+    --realization kon/$F.real.ofn in/$F > kon/$F.real.json 2> kon/$F.real.err
+  r=$?
+  if [ $r = 0 ]; then
+    python3 $E/dl-oracle.py realization --strict --ref-report kon/$F.real.json --other-report ours/$F.json \
+      kon/$F.real.ofn ours/$F.real > cmp/$F.real.json 2> cmp/$F.real.err
+    d=$?
+  else d=NA; fi
+  echo "$(date -u +%FT%TZ) $F class=$c tax=$t real=$r realcmp=$d" >> log.txt
+  rm -f kon/$F.tax.ofn.konclude.owx kon/$F.real.ofn.konclude.owx
+done
+echo "$(date -u +%FT%TZ) KONCLUDE-DONE" >> log.txt

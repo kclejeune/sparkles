@@ -1,0 +1,165 @@
+{
+ "suite": "el-classification",
+ "scale": "The 384 ORE 2015 DL held-out and final inputs, and the three that the settling bound and the two Horn prunings newly complete",
+ "kind": "agreement",
+ "checks": [
+  {
+   "name": "konclude/taxonomy-strict",
+   "detail": "3 of 3, with the same classes, nodes, unsatisfiable classes and direct edges",
+   "ok": true
+  },
+  {
+   "name": "konclude/consistency",
+   "detail": "3 of 3, with ore_ont_3816 inconsistent for both reasoners",
+   "ok": true
+  },
+  {
+   "name": "konclude/realization-strict",
+   "detail": "3 of 3. ore_ont_12653 and ore_ont_7712 hold no individual, and ore_ont_3816 is inconsistent with the same 5,162 individuals",
+   "ok": true
+  },
+  {
+   "name": "forge/no-complete-input-lost",
+   "detail": {
+    "status": {
+     "complete": 325,
+     "partial": 58,
+     "timeout": 1
+    },
+    "statusAt464ea5551": {
+     "complete": 322,
+     "partial": 61,
+     "timeout": 1
+    },
+    "gained": [
+     "ore_ont_12653.owl",
+     "ore_ont_3816.owl",
+     "ore_ont_7712.owl"
+    ],
+    "lost": []
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/complete-in-both-byte-identical",
+   "detail": {
+    "inputs": 322,
+    "differ": []
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/threads-and-expansion-parity",
+   "detail": {
+    "gain-1t-cautious": {
+     "ran": 3,
+     "mismatch": [],
+     "notComplete": []
+    },
+    "gain-1t-eager": {
+     "ran": 3,
+     "mismatch": [],
+     "notComplete": []
+    },
+    "gain-4t-eager": {
+     "ran": 3,
+     "mismatch": [],
+     "notComplete": []
+    }
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/sweep-binary-agrees-with-final-binary",
+   "detail": {
+    "status": {
+     "complete": 325,
+     "partial": 58,
+     "timeout": 1
+    },
+    "gained": [
+     "ore_ont_12653.owl",
+     "ore_ont_3816.owl",
+     "ore_ont_7712.owl"
+    ],
+    "lost": [],
+    "completeInBothAnswersDiffer": [],
+    "gainedBytes": "the taxonomy and realization files of the three gained inputs are the same for both binaries"
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/merged-with-the-guarded-bounds",
+   "detail": {
+    "inputs": 62,
+    "complete": 16,
+    "gainedOverTheGuardedBounds": [
+     "ore_ont_12653.owl",
+     "ore_ont_3816.owl",
+     "ore_ont_7712.owl"
+    ],
+    "lostAgainstTheGuardedBounds": [],
+    "completeOfAll384": 338
+   },
+   "ok": true
+  }
+ ],
+ "totals": {
+  "settledByBounds": 58,
+  "withModuleRows": 23,
+  "inconsistentAmongThem": 3,
+  "declinedInputs": 46,
+  "declinedClassifySeconds": 207,
+  "declinedClassifySecondsAt464ea5551": 202,
+  "sweepSeconds": 836,
+  "sweepSecondsAt464ea5551": 810,
+  "gainedMs": {
+   "ore_ont_12653.owl": {
+    "ms": 1193,
+    "msAt464ea5551": 1039
+   },
+   "ore_ont_3816.owl": {
+    "ms": 800,
+    "msAt464ea5551": 750
+   },
+   "ore_ont_7712.owl": {
+    "ms": 6627,
+    "msAt464ea5551": 4847
+   }
+  }
+ },
+ "hosts": {
+  "sparkles": {
+   "name": "forge",
+   "cpu": "Intel Core i5-13500",
+   "kernel": "Linux forge 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC x86_64",
+   "locks": "/home/kclejeune/lanes/.heavy.lock, 12 GiB scope"
+  },
+  "reference": {
+   "name": "atlas",
+   "cpu": "Intel Core i5-13500",
+   "kernel": "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC x86_64",
+   "locks": "/home/kclejeune/lanes/.heavy.lock, 8 GiB scope, so Konclude's times are not measurements"
+  }
+ },
+ "manifest": {
+  "base_commit": "464ea5551d855af6cd516e35f25dfcfed0de0da3",
+  "crates_tree": "39d9ad980f1b5018a4b6b0abfac727860935c5af",
+  "build": "mbx build --release -p sparkles-owl --example el_classify on forge, the repository's Rust toolchain, Boxington 2.0.1",
+  "final_binary_sha256": "849c0e1138ff6a9656fc80414830886c115e8484955fdcc76418bc173af3ddb8",
+  "final_binary_source": "the crates tree above less a type alias in one test, which leaves the release code as it is",
+  "sweep_binary_sha256": "78332b0a13622feedbcaee14f3bdd4f3b541a420c2734f28914a51d7ec1f2872",
+  "sweep_binary_source": "this change before formatting and before one estimate of the datatype rule was written with a named term of the same value",
+  "base_binary_sha256": "99dec626fa9128f402b9dd2b02a1505715875e13741420a042df8d2b57405cb2",
+  "base_sweep": "the sweep of 464ea5551 on forge earlier on the same day, with the same settings",
+  "merged_binary_sha256": "4b6ac683f1ab63ae6ee8852de704c82303a5fd3bb5b74b57b8eaa72f02a85fe9",
+  "merged_binary_source": "the sweep binary's source with the crates diff 464ea5551..18225ae6e of the guarded upper bounds applied, which applies without a conflict",
+  "reference": "Konclude 0.7.0-1138 (500e11d9, Jun 19 2021), the flake's konclude package, one worker",
+  "inputs": "inputs.sha256 lists the three functional-style files of ore2015_sample.zip that Konclude read"
+ },
+ "settings": {
+  "sparkles": "default limits, four threads, cautious expansion, 180-second limit, one input at a time. The parity arms use one and four threads with cautious and eager expansion.",
+  "konclude": "classification and realization, -w 1, 900-second limit"
+ },
+ "method": "The final binary classified all 384 inputs on forge, and its taxonomy and realization files were compared byte for byte with those of the build of 464ea5551 and, for the three gained inputs, with its own under the three other arms. The sweep binary ran the same sweep and arms first. run.sh.txt ran Konclude on atlas against the sweep binary's answers of the three gained inputs, which have the same bytes as the final binary's. The taxonomy check is scripts/el-oracle.py --strict on Konclude's hierarchy converted with --reduce, and the realization check is scripts/elk-compare/dl-oracle.py realization --strict. The merged binary classified the 62 inputs that 464ea5551 leaves incomplete. compare.jsonl holds one row for each gained input."
+}

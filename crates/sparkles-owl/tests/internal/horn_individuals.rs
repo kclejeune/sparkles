@@ -941,9 +941,9 @@ fn at_least_above_one_beside_individuals_keeps_simple_role_and_bound_guards() {
     assert_eq!(ex.len(), 1, "{ex:#?}");
     assert_eq!(out.stats.tier, Tier::Horn);
 
-    // Cardinality above MAX_AT_LEAST (64) stays left out and reported on Tier::Horn when
-    // algebraic counting is disabled, and is taken whole by algebraic cardinality under
-    // default counting (item 603) while still rejecting non-simple roles.
+    // The Horn rules take a cardinality of any size with two distinct successors, also
+    // when algebraic counting is disabled, and algebraic cardinality takes one above 64
+    // whole under default counting (item 603). Both still reject non-simple roles.
     let over_max = axioms(
         "SubClassOf(:A ObjectMinCardinality(65 :r :C))
          ClassAssertion(:A :a)",
@@ -957,8 +957,9 @@ fn at_least_above_one_beside_individuals_keeps_simple_role_and_bound_guards() {
                 ..Limits::default()
             })
             .unwrap();
-        assert_eq!(k.excluded().len(), 1, "{:#?}", k.excluded());
+        assert!(k.excluded().is_empty(), "{:#?}", k.excluded());
         assert_eq!(out.stats.tier, Tier::Horn);
+        assert_eq!(out.consistency, Consistency::Consistent);
     }
     let (out, ex) = run("SubClassOf(:A ObjectMinCardinality(65 :r :C))
          ClassAssertion(:A :a)");
@@ -1420,4 +1421,112 @@ fn r3_nominal_fast_path_handles_r4_covered_uncovered_multi_flush_and_nominal_fil
     assert!(ex.is_empty(), "left out: {ex:#?}");
     assert_eq!(out.stats.tier, Tier::Horn, "the Horn rules ran");
     assert_eq!(out.consistency, Consistency::Inconsistent);
+}
+
+/// The Horn rules unfold `≥n r.C` with two distinct successors for every n ≥ 2, since no
+/// Horn axiom tells two distinct successors from more: a positive at-most restriction is
+/// of one at most, and a minimum above one does not occur in a negative position. Each
+/// case gives what the semantics entails, and every n gives the answer of n = 2, also
+/// above 64, which the unfolding into n successors left out.
+#[test]
+fn at_least_of_any_size_answers_as_at_least_two() {
+    /// The axioms beside `A ⊑ ≥n r.C`, the classes that are empty and the entailed pairs.
+    type Case = (
+        &'static str,
+        &'static [&'static str],
+        &'static [(&'static str, &'static str)],
+    );
+    let cases: &[Case] = &[
+        (
+            "SubClassOf(ObjectSomeValuesFrom(:r :C) :D)
+             ClassAssertion(:A :a)",
+            &[],
+            &[("A", "D")],
+        ),
+        ("SubClassOf(:A ObjectMaxCardinality(1 :r))", &["A"], &[]),
+        (
+            "SubObjectPropertyOf(:r :s)
+             FunctionalObjectProperty(:s)
+             ClassAssertion(:B :b)",
+            &["A"],
+            &[],
+        ),
+        (
+            "SubClassOf(:A ObjectMaxCardinality(1 :r :E))
+             SubClassOf(:E :F)",
+            &[],
+            &[],
+        ),
+        (
+            "SubClassOf(:A ObjectMaxCardinality(1 :r :E))
+             SubClassOf(:C :E)",
+            &["A"],
+            &[],
+        ),
+        (
+            "InverseObjectProperties(:r :q)
+             SubClassOf(:C ObjectAllValuesFrom(:q :G))
+             SubClassOf(:G ObjectMaxCardinality(1 :r :C))",
+            &["A"],
+            &[],
+        ),
+        (
+            "SubClassOf(:C ObjectOneOf(:o))
+             ClassAssertion(:B :o)",
+            &["A"],
+            &[],
+        ),
+    ];
+    let names = ["A", "B", "C", "D", "E", "F", "G"];
+    for (beside, empty, pairs) in cases {
+        let mut first: Option<Vec<(String, String)>> = None;
+        for n in [2u32, 3, 7, 64, 65, 300, 4_000_000] {
+            let ax = axioms(&format!(
+                "SubClassOf(:A ObjectMinCardinality({n} :r :C))\n{beside}"
+            ));
+            let mut seen = Vec::new();
+            for threads in [1, 8] {
+                let mut k = Classifier::of(&ax);
+                let out = k
+                    .classify(&Limits {
+                        threads,
+                        counting: false,
+                        ..Limits::default()
+                    })
+                    .unwrap();
+                assert!(
+                    k.excluded().is_empty(),
+                    "n={n} {beside}: {:#?}",
+                    k.excluded()
+                );
+                assert_eq!(out.stats.tier, Tier::Horn, "n={n} {beside}");
+                assert_eq!(out.consistency, Consistency::Consistent, "n={n} {beside}");
+                let t = &out.taxonomy;
+                for a in names {
+                    assert_eq!(
+                        t.is_unsatisfiable(&c(a)),
+                        empty.contains(&a),
+                        "n={n} {beside}: {a}"
+                    );
+                }
+                for (a, b) in *pairs {
+                    assert!(t.is_subclass(&c(a), &c(b)), "n={n} {beside}: {a} ⊑ {b}");
+                }
+                let mut got = Vec::new();
+                for x in names {
+                    for y in names {
+                        if t.is_subclass(&c(x), &c(y)) {
+                            got.push((x.to_string(), y.to_string()));
+                        }
+                    }
+                }
+                seen.push(got);
+            }
+            assert_eq!(seen[0], seen[1], "n={n} {beside}: one and eight threads");
+            match &first {
+                None => first = seen.pop(),
+                Some(want) => assert_eq!(&seen[0], want, "n={n} {beside}"),
+            }
+        }
+    }
 }

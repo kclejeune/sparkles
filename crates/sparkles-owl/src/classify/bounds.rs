@@ -718,6 +718,8 @@ fn component(
 ) -> Result<Option<(Saturation, bool, Taxonomy, Stats)>, Error> {
     *runs += 1;
     let mut sat = Saturation::new();
+    // the run of Tier D on a module is the certificate's last step, with no fallback
+    sat.settling = !horn;
     match session.exact(&mut sat, rows, None, beside, horn) {
         Ok(Some((ok, tax, stats))) => Ok(Some((sat, ok, tax, stats))),
         Ok(None) | Err(Error::Memory { .. }) => Ok(None),
