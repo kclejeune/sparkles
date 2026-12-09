@@ -654,6 +654,39 @@ fn covered_edges_and_held_truths_change_no_taxonomy_and_save_work() {
     }
 }
 
+/// Item 1705, review of `3e2a34597`: the equivalence that enumerates the range holds a
+/// maximum that the run does not count, so the run leaves the axiom out and reports it
+/// as excluded. The enumeration then decides no subsumption. With a maximum that the
+/// run counts, the same axioms entail it.
+#[test]
+fn an_excluded_enumeration_decides_no_subsumption() {
+    let ontology = |most: u32| {
+        axioms(&format!(
+            "FunctionalObjectProperty(:r)
+             ObjectPropertyRange(:r :V)
+             EquivalentClasses(:V ObjectOneOf(:a :b) ObjectMaxCardinality({most} :s))
+             SubClassOf(:A ObjectMinCardinality(1 :r))
+             EquivalentClasses(:B ObjectUnionOf(ObjectHasValue(:r :a) ObjectHasValue(:r :b)))"
+        ))
+    };
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        for cases in [false, true] {
+            let case = format!("{expansion:?}, value cases {cases}");
+            let kept = run_values(&ontology(3), [cases; 3], Some(VALUES_OLD), expansion);
+            assert!(kept.complete, "{case}");
+            assert!(
+                kept.taxonomy.is_subclass(&class("A"), &class("B")),
+                "{case}: the kept enumeration"
+            );
+            let excluded = run_values(&ontology(u32::MAX), [cases; 3], Some(VALUES_OLD), expansion);
+            assert!(
+                !excluded.taxonomy.is_subclass(&class("A"), &class("B")),
+                "{case}: the excluded enumeration"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_projection_requires_a_private_enumerand_and_retained_types() {
     let base = "EquivalentClasses(:C ObjectOneOf(:a :b)) ClassAssertion(:C :a)

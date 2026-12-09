@@ -994,32 +994,31 @@ enum FoundRange<'e> {
     Class(&'e str),
 }
 
+/// The bytes that a hash table of `entry` byte entries takes for `n` entries reserved in
+/// one step, by the growth bound that the rooted stores admit their tables with. A
+/// table's buckets are a power of two, so this is up to twice what `n` entries fill.
+fn table_reserve_bytes(n: usize, entry: usize) -> usize {
+    super::dl_clause::hash_table_grow_bound(0, 0, n, entry).unwrap_or(usize::MAX)
+}
+
 impl ValueRanges {
     /// Reads the taken functional property axioms from `all`, which holds the role
-    /// axioms alone, and the ranges from the axioms outside OWL 2 EL and from the
-    /// normalized ranges of `ax`. A range is an enumeration when it is an
-    /// `ObjectOneOf` or a class that an equivalence or an inclusion of `axioms` puts
-    /// below one. Individuals are compared by name alone, so only one enumeration is
-    /// used for a role and never an intersection of two, whose individuals can be equal.
-    fn build<'e>(
-        axioms: &[&'e AxiomKind],
-        it: &'e Interner,
-        ax: &Axioms,
+    /// axioms alone.
+    fn functional(
+        it: &Interner,
         all: &Out,
         budget: &mut super::horn::PairBudget<'_>,
         work: &mut usize,
         stop: &dyn Fn() -> bool,
     ) -> Result<ValueRanges, Halt> {
-        use super::saturate::table_bytes_saturating as table_bytes;
-        use AxiomKind as K;
-        use ClassExpression as C;
+        use super::dl_clause::hash_table_bytes;
         let mut out = ValueRanges::default();
         if all.atmost.is_empty() {
             return Ok(out);
         }
         // a functional property is `⊤ ⊑ M` with `M ⊑ ≤1 r`, which the role pass adds
         // together
-        budget.check(it, table_bytes(all.atmost.len(), size_of::<Role>()))?;
+        budget.check(it, table_reserve_bytes(all.atmost.len(), size_of::<Role>()))?;
         out.functional.reserve(all.atmost.len());
         for (&(m, n, r, b), &sub) in all.atmost.iter().zip(&all.subs) {
             poll_step(work, stop)?;
@@ -1027,10 +1026,46 @@ impl ValueRanges {
                 out.functional.insert(r);
             }
         }
-        out.bytes = table_bytes(out.functional.capacity(), size_of::<Role>());
         if out.functional.is_empty() {
-            return Ok(out);
+            // no functional property, so the reserved table is released and nothing is held
+            return Ok(ValueRanges::default());
         }
+        out.bytes = hash_table_bytes(out.functional.capacity(), size_of::<Role>());
+        Ok(out)
+    }
+
+    /// Reads the ranges of the functional roles from the axioms outside OWL 2 EL and
+    /// from the normalized ranges of `ax`. A range is an enumeration when it is an
+    /// `ObjectOneOf` or a class that an equivalence or an inclusion of `axioms` puts
+    /// below one. Individuals are compared by name alone, so only one enumeration is
+    /// used for a role and never an intersection of two, whose individuals can be equal.
+    ///
+    /// The run reports an axiom that its normalization does not take as excluded, and
+    /// the value cases follow from the range and the enumeration, so both must be axioms
+    /// that the run keeps. With `sources`, the read fills no table and marks each axiom
+    /// that a value case could read, a range or an enumeration, which the caller then
+    /// normalizes before the others. Without it, the read uses the axioms that `taken`
+    /// marks and no other, and fills [`ValueRanges::values`].
+    #[allow(clippy::too_many_arguments)]
+    fn read<'e>(
+        &mut self,
+        axioms: &[&'e AxiomKind],
+        taken: &[bool],
+        mut sources: Option<&mut [bool]>,
+        it: &'e Interner,
+        ax: &Axioms,
+        budget: &mut super::horn::PairBudget<'_>,
+        work: &mut usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), Halt> {
+        use super::dl_clause::hash_table_bytes;
+        use AxiomKind as K;
+        use ClassExpression as C;
+        let out = self;
+        if out.functional.is_empty() {
+            return Ok(());
+        }
+        let marking = sources.is_some();
         let known = |p: &ObjectPropertyExpression| {
             let name = p.named().clone();
             it.role_id(&match p {
@@ -1039,17 +1074,23 @@ impl ValueRanges {
             })
         };
         let mut ranges: Vec<(Role, FoundRange<'e>)> = Vec::new();
-        for &k in axioms {
+        for (i, &k) in axioms.iter().enumerate() {
             poll_step(work, stop)?;
+            if !marking && !taken[i] {
+                continue;
+            }
             if let K::ObjectPropertyRange(p, c) = k
                 && let Some(r) = known(p)
                 && out.functional.contains(&r)
             {
                 let found = match c {
-                    C::ObjectOneOf(is) => FoundRange::Values(is),
+                    C::ObjectOneOf(is) if usable_values(is) => FoundRange::Values(is),
                     C::Class(d) => FoundRange::Class(d.as_str()),
                     _ => continue,
                 };
+                if let Some(marks) = sources.as_deref_mut() {
+                    marks[i] = true;
+                }
                 grow_checked(&ranges, out.bytes, it, budget)?;
                 ranges.push((r, found));
             }
@@ -1065,7 +1106,7 @@ impl ValueRanges {
             }
         }
         if ranges.is_empty() {
-            return Ok(out);
+            return Ok(());
         }
         let scratch = ranges
             .capacity()
@@ -1080,7 +1121,7 @@ impl ValueRanges {
         if classes != 0 {
             let need = classes
                 .saturating_mul(size_of::<&str>())
-                .saturating_add(table_bytes(classes, size_of::<(&str, &Values)>()));
+                .saturating_add(table_reserve_bytes(classes, size_of::<(&str, &Values)>()));
             budget.check(it, out.bytes.saturating_add(scratch).saturating_add(need))?;
             wanted.reserve_exact(classes);
             for (_, r) in &ranges {
@@ -1091,6 +1132,7 @@ impl ValueRanges {
             wanted.sort_unstable();
             wanted.dedup();
             enums.reserve(wanted.len());
+            // whether the enumeration is one of a wanted class
             let mut note = |d: &Class, is: &'e Values| {
                 if let Ok(k) = wanted.binary_search(&d.as_str())
                     && usable_values(is)
@@ -1099,41 +1141,56 @@ impl ValueRanges {
                     if smaller_values(is, slot) {
                         *slot = is;
                     }
+                    true
+                } else {
+                    false
                 }
             };
-            for &k in axioms {
+            for (i, &k) in axioms.iter().enumerate() {
                 poll_step(work, stop)?;
+                if !marking && !taken[i] {
+                    continue;
+                }
+                let mut read = false;
                 match k {
-                    K::SubClassOf(C::Class(d), C::ObjectOneOf(is)) => note(d, is),
+                    K::SubClassOf(C::Class(d), C::ObjectOneOf(is)) => read = note(d, is),
                     K::EquivalentClasses(cs) => {
                         for c in cs {
                             let C::ObjectOneOf(is) = c else { continue };
                             for d in cs {
                                 poll_step(work, stop)?;
                                 if let C::Class(d) = d {
-                                    note(d, is);
+                                    read |= note(d, is);
                                 }
                             }
                         }
                     }
                     _ => {}
                 }
+                if read && let Some(marks) = sources.as_deref_mut() {
+                    marks[i] = true;
+                }
             }
+        }
+        if marking {
+            return Ok(());
         }
         // each role's smallest enumeration, whatever order the axioms come in
         let held = out
             .bytes
             .saturating_add(scratch)
             .saturating_add(wanted.capacity().saturating_mul(size_of::<&str>()))
-            .saturating_add(table_bytes(enums.capacity(), size_of::<(&str, &Values)>()));
+            .saturating_add(hash_table_bytes(
+                enums.capacity(),
+                size_of::<(&str, &Values)>(),
+            ));
         let best_bytes = ranges.len().saturating_mul(size_of::<(Role, &Values)>());
         budget.check(it, held.saturating_add(best_bytes))?;
         let mut best: Vec<(Role, &'e Values)> = Vec::with_capacity(ranges.len());
         for (r, range) in &ranges {
             poll_step(work, stop)?;
             let is = match range {
-                FoundRange::Values(is) if usable_values(is) => *is,
-                FoundRange::Values(_) => continue,
+                FoundRange::Values(is) => *is,
                 FoundRange::Class(d) => match enums.get(d) {
                     Some(is) => *is,
                     None => continue,
@@ -1143,7 +1200,9 @@ impl ValueRanges {
         }
         best.sort_unstable_by(|a, b| (a.0, a.1.len(), a.1).cmp(&(b.0, b.1.len(), b.1)));
         best.dedup_by_key(|e| e.0);
-        let mut owned = table_bytes(best.len(), size_of::<(Role, Vec<Individual>)>());
+        // the table's buckets as its reservation makes them, and each role's values
+        let entry = size_of::<(Role, Vec<Individual>)>();
+        let mut owned = 0usize;
         for (_, is) in &best {
             poll_step(work, stop)?;
             owned = owned.saturating_add(is.len().saturating_mul(size_of::<Individual>()));
@@ -1151,7 +1210,12 @@ impl ValueRanges {
                 owned = owned.saturating_add(super::dl_reduce::ind_retained_bytes(i));
             }
         }
-        budget.check(it, held.saturating_add(best_bytes).saturating_add(owned))?;
+        budget.check(
+            it,
+            held.saturating_add(best_bytes)
+                .saturating_add(table_reserve_bytes(best.len(), entry))
+                .saturating_add(owned),
+        )?;
         out.values.reserve(best.len());
         for (r, is) in best {
             poll_step(work, stop)?;
@@ -1159,8 +1223,11 @@ impl ValueRanges {
             values.extend(is.iter().cloned());
             out.values.insert(r, values);
         }
-        out.bytes = out.bytes.saturating_add(owned);
-        Ok(out)
+        out.bytes = out
+            .bytes
+            .saturating_add(hash_table_bytes(out.values.capacity(), entry))
+            .saturating_add(owned);
+        Ok(())
     }
 }
 
@@ -1594,6 +1661,18 @@ impl Norm<'_, '_> {
         Ok(self.it.fresh_class())
     }
 
+    /// The nominal of `i`, whose growth of the interner the budget admits first.
+    fn individual_checked(&mut self, i: &Individual, temp_bytes: Option<usize>) -> Result<Ex, Why> {
+        if self.is_bounded() {
+            let growth = self
+                .it
+                .individual_growth(i)
+                .and_then(|g| g.checked_add(temp_bytes?));
+            self.check_budget(growth)?;
+        }
+        Ok(self.it.individual(i))
+    }
+
     fn node_checked(&mut self, node: Node, temp_bytes: Option<usize>) -> Result<Ex, Why> {
         if self.is_bounded() {
             let growth = self
@@ -1937,7 +2016,7 @@ impl Norm<'_, '_> {
         let es_bytes = vec_bytes(&es);
         for i in is {
             self.poll()?;
-            let n = self.it.individual(i);
+            let n = self.individual_checked(i, es_bytes)?;
             es.push(self.node_checked(Node::Exist(r, n), es_bytes)?);
         }
         es.sort_unstable();
@@ -4360,14 +4439,35 @@ fn normalize_within(
         }
     }
     // item 1705: `all` holds the role axioms alone here, so its maxima are the
-    // functional properties
-    let values = if rooted && counting && value_cases() {
-        let values = ValueRanges::build(axioms, it, ax, &all, &mut budget, &mut work, stop)?;
+    // functional properties. A value case follows from a range and an enumeration, so
+    // the class axioms that could be either are normalized first, and the cases read
+    // only those that the run took. An axiom that the run leaves out is reported as
+    // excluded and decides nothing.
+    let mut values = ValueRanges::default();
+    let mut sources: Vec<bool> = Vec::new();
+    if rooted && counting && value_cases() {
+        values = ValueRanges::functional(it, &all, &mut budget, &mut work, stop)?;
         budget.set_fixed(taken_bytes.saturating_add(values.bytes));
-        values
-    } else {
-        ValueRanges::default()
-    };
+        if !values.functional.is_empty() {
+            budget.check(it, axioms.len())?;
+            sources.resize(axioms.len(), false);
+            budget.set_fixed(
+                taken_bytes
+                    .saturating_add(values.bytes)
+                    .saturating_add(sources.capacity()),
+            );
+            values.read(
+                axioms,
+                &taken,
+                Some(&mut sources),
+                it,
+                ax,
+                &mut budget,
+                &mut work,
+                stop,
+            )?;
+        }
+    }
     let mut disjunctive = 0;
     #[cfg(test)]
     if per_holder {
@@ -4376,65 +4476,81 @@ fn normalize_within(
     #[cfg(test)]
     let mut pass2_class_axioms = 0usize;
     let mut comparison_steps = 0;
-    for (i, k) in axioms.iter().enumerate() {
-        poll_step(&mut work, stop)?;
-        if taken[i] || Norm::is_role_axiom(k) {
+    for early in [true, false] {
+        if early && sources.is_empty() {
             continue;
         }
-        #[cfg(test)]
-        if per_holder {
-            pass2_class_axioms += 1;
-            emit_per_holder_phase(PerHolderPhase::ClassAxiom(pass2_class_axioms));
-        }
-        if budget.is_bounded() {
-            budget.check(it, it.scope_axiom_growth(k).unwrap_or(usize::MAX))?;
-        }
-        let scope = Scope::Dl(it.scope_axiom(k));
-        it.begin_scope(scope);
-        let mut n = Norm {
-            it,
-            out: Out::default(),
-            counting,
-            rooted,
-            diagonals_allowed,
-            per_holder,
-            order,
-            data: allowed.data,
-            card_atoms: card_atoms.as_mut(),
-            values: Some(&values),
-            budget: Some(&mut budget),
-            scratch_bytes: 0,
-            stop,
-            work: &mut work,
-            halt: None,
-        };
-        let ok = n.axiom(k, &mut comparison_steps).is_ok();
-        let halted = n.halt;
-        n.it.end_scope();
-        if let Some(h) = halted {
-            return Err(h);
-        }
-        if ok {
-            if !super::dl::shape(k).horn {
-                disjunctive += 1;
+        for (i, k) in axioms.iter().enumerate() {
+            poll_step(&mut work, stop)?;
+            if taken[i] || Norm::is_role_axiom(k) {
+                continue;
             }
-            let out = n.out;
+            if early && !sources[i] {
+                continue;
+            }
+            #[cfg(test)]
+            if per_holder {
+                pass2_class_axioms += 1;
+                emit_per_holder_phase(PerHolderPhase::ClassAxiom(pass2_class_axioms));
+            }
             if budget.is_bounded() {
-                let extra = all
-                    .extend_overlap_bytes(&out)
-                    .and_then(|g| out.bytes_fast().checked_add(g))
-                    .unwrap_or(usize::MAX);
-                budget.check(it, extra)?;
+                budget.check(it, it.scope_axiom_growth(k).unwrap_or(usize::MAX))?;
             }
-            all.extend(out);
-            if budget.is_bounded() {
-                budget.set_accum(
-                    all.bytes_fast()
-                        .saturating_add(irreflexive.capacity().saturating_mul(size_of::<Role>()))
-                        .saturating_add(card_atoms.as_ref().map_or(0, CardAtomInterner::bytes)),
-                );
+            let scope = Scope::Dl(it.scope_axiom(k));
+            it.begin_scope(scope);
+            let mut n = Norm {
+                it,
+                out: Out::default(),
+                counting,
+                rooted,
+                diagonals_allowed,
+                per_holder,
+                order,
+                data: allowed.data,
+                card_atoms: card_atoms.as_mut(),
+                values: Some(&values),
+                budget: Some(&mut budget),
+                scratch_bytes: 0,
+                stop,
+                work: &mut work,
+                halt: None,
+            };
+            let ok = n.axiom(k, &mut comparison_steps).is_ok();
+            let halted = n.halt;
+            n.it.end_scope();
+            if let Some(h) = halted {
+                return Err(h);
             }
-            taken[i] = true;
+            if ok {
+                if !super::dl::shape(k).horn {
+                    disjunctive += 1;
+                }
+                let out = n.out;
+                if budget.is_bounded() {
+                    let extra = all
+                        .extend_overlap_bytes(&out)
+                        .and_then(|g| out.bytes_fast().checked_add(g))
+                        .unwrap_or(usize::MAX);
+                    budget.check(it, extra)?;
+                }
+                all.extend(out);
+                if budget.is_bounded() {
+                    budget.set_accum(
+                        all.bytes_fast()
+                            .saturating_add(
+                                irreflexive.capacity().saturating_mul(size_of::<Role>()),
+                            )
+                            .saturating_add(card_atoms.as_ref().map_or(0, CardAtomInterner::bytes)),
+                    );
+                }
+                taken[i] = true;
+            }
+        }
+        if early {
+            sources = Vec::new();
+            budget.set_fixed(taken_bytes.saturating_add(values.bytes));
+            values.read(axioms, &taken, None, it, ax, &mut budget, &mut work, stop)?;
+            budget.set_fixed(taken_bytes.saturating_add(values.bytes));
         }
     }
     #[cfg(debug_assertions)]
@@ -7219,6 +7335,21 @@ mod tests {
         assert_eq!(value_clauses(&d, &it, r, 2), 1);
     }
 
+    /// The heap bytes that the tables of `v` take, by their capacities.
+    fn value_ranges_heap(v: &ValueRanges) -> usize {
+        use super::super::dl_clause::hash_table_bytes;
+        let mut heap = hash_table_bytes(v.functional.capacity(), size_of::<Role>())
+            + hash_table_bytes(v.values.capacity(), size_of::<(Role, Vec<Individual>)>());
+        for is in v.values.values() {
+            heap += is.capacity() * size_of::<Individual>();
+            heap += is
+                .iter()
+                .map(super::super::dl_reduce::ind_retained_bytes)
+                .sum::<usize>();
+        }
+        heap
+    }
+
     #[test]
     fn value_ranges_admit_their_tables_and_answer_a_stop() {
         use super::super::horn::PairBudget;
@@ -7238,15 +7369,26 @@ mod tests {
         axioms
             .extend((0..2 * NORM_POLL).map(|i| AxiomKind::SubClassOf(c(&format!("A{i}")), c("B"))));
         let refs: Vec<&AxiomKind> = axioms.iter().collect();
-        let build = |limit: Option<usize>, stop: &dyn Fn() -> bool| {
+        let taken = vec![true; refs.len()];
+        let build = |all: &Out, limit: Option<usize>, stop: &dyn Fn() -> bool| {
             let mut budget = PairBudget::new(limit, &ax);
             let mut work = 0;
-            ValueRanges::build(&refs, &it, &ax, &all, &mut budget, &mut work, stop)
-                .map(|v| (v.functional.len(), v.values.get(&r).map(Vec::len), v.bytes))
+            let mut v = ValueRanges::functional(&it, all, &mut budget, &mut work, stop)?;
+            budget.set_fixed(v.bytes);
+            v.read(&refs, &taken, None, &it, &ax, &mut budget, &mut work, stop)?;
+            let heap = value_ranges_heap(&v);
+            Ok::<_, Halt>((
+                v.functional.len(),
+                v.values.get(&r).map(Vec::len),
+                v.bytes,
+                heap,
+            ))
         };
-        let (functional, values, bytes) = build(None, &|| false).unwrap();
+        let (functional, values, bytes, heap) = build(&all, None, &|| false).unwrap();
         assert_eq!((functional, values), (1, Some(2)));
-        assert!(bytes > 0);
+        // a table's buckets are a power of two, which the entries asked for undercount
+        assert!(bytes >= heap, "{bytes} {heap}");
+        assert!(heap > 0);
         // the least limit that admits the interner and the axioms alone
         let admits = |limit: usize| PairBudget::new(Some(limit), &ax).check(&it, 0).is_ok();
         let least = |ok: &dyn Fn(usize) -> bool| {
@@ -7266,18 +7408,219 @@ mod tests {
             high
         };
         let base = least(&admits);
-        let fits = least(&|limit| build(Some(limit), &|| false).is_ok());
+        let fits = least(&|limit| build(&all, Some(limit), &|| false).is_ok());
         assert!(fits >= base + bytes, "{fits} {base} {bytes}");
+        assert!(fits >= base + heap, "{fits} {base} {heap}");
         assert!(matches!(
-            build(Some(fits - 1), &|| false),
+            build(&all, Some(fits - 1), &|| false),
             Err(Halt::Memory(_))
         ));
-        assert_eq!(build(None, &|| true), Err(Halt::Stopped));
+        assert_eq!(build(&all, None, &|| true), Err(Halt::Stopped));
         // a maximum that is no functional property axiom reads nothing
-        all.subs[0] = (m, TOP);
-        let mut budget = PairBudget::new(None, &ax);
-        let none = ValueRanges::build(&refs, &it, &ax, &all, &mut budget, &mut 0, &|| false);
-        assert!(none.is_ok_and(|v| v.functional.is_empty() && v.values.is_empty()));
+        let mut other = Out::default();
+        other.atmost.push((m, 1, r, TOP));
+        other.subs.push((m, TOP));
+        assert_eq!(build(&other, None, &|| false), Ok((0, None, 0, 0)));
+    }
+
+    #[test]
+    fn value_ranges_charge_the_buckets_of_many_functional_roles() {
+        use super::super::horn::PairBudget;
+        // each count leaves its table with more buckets than the entries fill
+        for count in [1usize, 3, 5, 9, 17, 100] {
+            let mut it = Interner::new();
+            let ax = Axioms::default();
+            let mut all = Out::default();
+            let mut axioms = Vec::new();
+            for i in 0..count {
+                let name = format!("r{i}");
+                let r = it.role(RoleName::Object(ObjectProperty::new(format!(
+                    "http://ex.org/{name}"
+                ))));
+                let m = it.fresh_class();
+                all.atmost.push((m, 1, r, TOP));
+                all.subs.push((TOP, m));
+                axioms.push(AxiomKind::ObjectPropertyRange(role(&name), c(&name)));
+                axioms.push(AxiomKind::SubClassOf(c(&name), one_of(&["a", "b", "c"])));
+            }
+            let refs: Vec<&AxiomKind> = axioms.iter().collect();
+            let taken = vec![true; refs.len()];
+            let mut budget = PairBudget::new(None, &ax);
+            let mut work = 0;
+            let stop = || false;
+            let mut v = ValueRanges::functional(&it, &all, &mut budget, &mut work, &stop).unwrap();
+            assert_eq!(value_ranges_heap(&v), v.bytes, "{count} functional roles");
+            v.read(&refs, &taken, None, &it, &ax, &mut budget, &mut work, &stop)
+                .unwrap();
+            assert_eq!((v.functional.len(), v.values.len()), (count, count));
+            assert_eq!(value_ranges_heap(&v), v.bytes, "{count} roles with values");
+        }
+    }
+
+    #[test]
+    fn value_ranges_read_only_the_axioms_that_the_run_took() {
+        use super::super::horn::PairBudget;
+        let mut it = Interner::new();
+        let ax = Axioms::default();
+        let r = it.role(RoleName::Object(ObjectProperty::new("http://ex.org/r")));
+        let m = it.fresh_class();
+        let mut all = Out::default();
+        all.atmost.push((m, 1, r, TOP));
+        all.subs.push((TOP, m));
+        let axioms = [
+            AxiomKind::ObjectPropertyRange(role("r"), c("V")),
+            AxiomKind::EquivalentClasses([c("V"), one_of(&["a", "b"])].into()),
+            AxiomKind::SubClassOf(c("V"), one_of(&["a", "b", "c"])),
+            // neither a range of a functional role nor an enumeration of such a range
+            AxiomKind::ObjectPropertyRange(role("s"), c("W")),
+            AxiomKind::SubClassOf(c("W"), one_of(&["a"])),
+            AxiomKind::SubClassOf(c("V"), c("W")),
+        ];
+        let refs: Vec<&AxiomKind> = axioms.iter().collect();
+        let read = |taken: [bool; 6], marks: Option<&mut [bool]>| {
+            let mut budget = PairBudget::new(None, &ax);
+            let mut work = 0;
+            let stop = || false;
+            let mut v = ValueRanges::functional(&it, &all, &mut budget, &mut work, &stop).unwrap();
+            v.read(
+                &refs,
+                &taken,
+                marks,
+                &it,
+                &ax,
+                &mut budget,
+                &mut work,
+                &stop,
+            )
+            .unwrap();
+            v.values.get(&r).map(Vec::len)
+        };
+        // the first read marks the axioms that a value case could read and fills nothing
+        let mut marks = [false; 6];
+        assert_eq!(read([false; 6], Some(&mut marks)), None);
+        assert_eq!(marks, [true, true, true, false, false, false]);
+        assert_eq!(read([true; 6], None), Some(2));
+        // without the equivalence, the wider enumeration is the one that the run kept
+        assert_eq!(read([true, false, true, true, true, true], None), Some(3));
+        // no enumeration that the run kept, or no range
+        assert_eq!(read([true, false, false, true, true, true], None), None);
+        assert_eq!(read([false, true, true, true, true, true], None), None);
+    }
+
+    /// Item 1705, review of `3e2a34597`: the normalization leaves the equivalence out,
+    /// since it holds a maximum that the run does not count, and reports it as excluded.
+    /// Its enumeration then decides nothing, so `∃r.⊤` keeps its successor.
+    #[test]
+    fn an_excluded_enumeration_gives_no_value_cases() {
+        use ClassExpression as C;
+        let axioms = |most: u32| {
+            [
+                union(),
+                AxiomKind::FunctionalObjectProperty(role("r")),
+                AxiomKind::ObjectPropertyRange(role("r"), c("V")),
+                AxiomKind::EquivalentClasses(
+                    [
+                        c("V"),
+                        one_of(&["a", "b"]),
+                        C::ObjectMaxCardinality(most, role("s"), None),
+                    ]
+                    .into(),
+                ),
+                AxiomKind::SubClassOf(c("D"), C::ObjectMinCardinality(1, role("r"), None)),
+            ]
+        };
+        let equivalence = |axioms: &[AxiomKind]| {
+            axioms
+                .iter()
+                .position(|k| matches!(k, AxiomKind::EquivalentClasses(_)))
+                .unwrap()
+        };
+        let excluded = axioms(u32::MAX);
+        let (t, d, _, it) = run_rooted(&excluded).unwrap();
+        let at = equivalence(&excluded);
+        assert!(!t[at], "the equivalence is left out");
+        assert!(
+            t.iter().enumerate().all(|(i, &taken)| taken || i == at),
+            "{t:?}"
+        );
+        let r = role_id(&it, "r");
+        assert_eq!(value_clauses(&d, &it, r, 2), 0);
+        assert!(it.get(&Node::Exist(r, TOP)).is_some());
+        // the same axioms with a maximum that the run counts
+        let kept = axioms(3);
+        let (t, d, _, it) = run_rooted(&kept).unwrap();
+        assert!(t.iter().all(|&taken| taken));
+        let r = role_id(&it, "r");
+        assert_eq!(value_clauses(&d, &it, r, 2), 1);
+        assert!(it.get(&Node::Exist(r, TOP)).is_none());
+    }
+
+    #[test]
+    fn value_cases_admit_each_nominal_before_interning_it() {
+        use super::super::horn::PairBudget;
+        let mut values = ValueRanges::default();
+        let run = |values: &ValueRanges, r: Role, it: &mut Interner, headroom: Option<usize>| {
+            let ax = Axioms::default();
+            let limit = headroom.map(|h| it.core_bytes() + ax.bytes() + h);
+            let mut budget = PairBudget::new(limit, &ax);
+            let mut work = 0usize;
+            let mut n = Norm {
+                it,
+                out: Out::default(),
+                counting: true,
+                rooted: true,
+                diagonals_allowed: false,
+                per_holder: false,
+                order: false,
+                data: false,
+                card_atoms: None,
+                values: Some(values),
+                budget: Some(&mut budget),
+                scratch_bytes: 0,
+                stop: &|| false,
+                work: &mut work,
+                halt: None,
+            };
+            let made = n.value_cases(r);
+            (made.is_ok(), n.halt)
+        };
+        let mut it = Interner::new();
+        let r = it.role(RoleName::Object(ObjectProperty::new("http://ex.org/r")));
+        values.functional.insert(r);
+        values.values.insert(r, vec![ind("a"), ind("b")]);
+        it.reserve_nodes(64);
+        // room for the scratch vector and not for the first individual's tables
+        let first = it.individual_growth(&ind("a")).unwrap();
+        assert!(first > 64, "{first}");
+        let (ok, halt) = run(&values, r, &mut it, Some(64));
+        assert!(!ok);
+        assert!(matches!(halt, Some(Halt::Memory(_))), "{halt:?}");
+        assert!(
+            it.individuals.is_empty(),
+            "a refused nominal is not interned"
+        );
+        let (ok, halt) = run(&values, r, &mut it, None);
+        assert!(ok && halt.is_none());
+        assert_eq!(it.individuals.len(), 2);
+    }
+
+    #[test]
+    fn the_growth_of_an_individual_bounds_what_its_nominal_adds() {
+        let mut it = Interner::new();
+        for i in 0..300 {
+            let named = ind(&format!("i{i}"));
+            let growth = it.individual_growth(&named).unwrap();
+            let before = it.core_bytes();
+            it.individual(&named);
+            let added = it.core_bytes() - before;
+            assert!(growth >= added && growth > 0, "{i}: {growth} {added}");
+            assert_eq!(it.individual_growth(&named), Some(0));
+        }
+        let anonymous = Individual::Anonymous(crate::model::AnonymousIndividual::new("b0"));
+        let growth = it.individual_growth(&anonymous).unwrap();
+        let before = it.core_bytes();
+        it.individual(&anonymous);
+        assert!(growth >= it.core_bytes() - before && growth > 0);
     }
 
     #[test]

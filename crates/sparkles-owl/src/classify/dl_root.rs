@@ -15094,6 +15094,172 @@ pub(super) mod tests {
         }
     }
 
+    /// The heads of the live clauses of the context's store.
+    fn live_heads(st: &mut State) -> Vec<Vec<Lit>> {
+        ds(st)
+            .store
+            .clauses
+            .iter()
+            .filter(|s| !s.dead)
+            .map(|s| s.c.head().to_vec())
+            .collect()
+    }
+
+    /// Item 1705, review of `3e2a34597`: `({u} ⊓ B)(u)` says what `B(u)` says, whether
+    /// or not another context of the run has interned `B(u)`. The shorter atom is
+    /// interned through the admitted path.
+    #[test]
+    fn a_ground_conjunction_shortens_whatever_the_run_has_interned() {
+        use super::super::dl_rules::derive;
+        for shared in [false, true] {
+            let mut s = Sig::new();
+            s.dl.counting = true;
+            let [other, b] = ["O", "B"].map(|n| s.class(n));
+            let nu = s.ind("u");
+            let both = s.it.node(Node::Conj(nu.min(b), nu.max(b)));
+            let (ix, _) = probe_ix(s);
+            let run = DlRun::new(false, Default::default());
+            let inv = inv_of(&ix, dix(&ix));
+            let u = c(nu, &ix);
+            let Made::Lit(long) = run.lits.lit(XLit::Atom(both, u), inv) else {
+                panic!("a literal")
+            };
+            if shared {
+                // as a context on another worker would have made it
+                run.lits.lit(XLit::Atom(b, u), inv);
+            }
+            let mut st = State::default();
+            ds(&mut st);
+            let mut out = Stops::new(&run);
+            out.grant = true;
+            derive(&ix, &mut st, (vec![], vec![Lit::x(other), long]), &mut out);
+            assert!(!st.interrupted, "shared {shared}");
+            let short = run
+                .lits
+                .get(XLit::Atom(b, u), inv)
+                .expect("the shorter atom is interned");
+            let mut want = vec![Lit::x(other), short];
+            want.sort_unstable();
+            assert_eq!(live_heads(&mut st), [want], "shared {shared}");
+        }
+    }
+
+    /// Item 1705, review of `3e2a34597`: the scan of a conclusion's ground atoms is
+    /// charged beyond the conclusion's own unit of work and answers a stop.
+    #[test]
+    fn the_ground_atoms_of_a_conclusion_are_read_within_the_meter() {
+        use super::super::dl_rules::{derive, with_ground_truths};
+        let n = 5 * WORK_READS / 2;
+        let mut s = Sig::new();
+        s.dl.counting = true;
+        let other = s.class("O");
+        let bs: Vec<Ex> = (0..n).map(|i| s.class(&format!("B{i}"))).collect();
+        let nu = s.ind("u");
+        let (ix, _) = probe_ix(s);
+        let run = DlRun::new(false, Default::default());
+        let mut head = vec![Lit::x(other)];
+        head.extend(bs.iter().map(|&b| glit(&run, &ix, b, nu)));
+        let attempt = |truths: bool, refuse: bool| {
+            let mut st = State::default();
+            ds(&mut st);
+            let mut out = Stops::new(&run);
+            out.grant = true;
+            out.refuse = refuse;
+            with_ground_truths(truths, || {
+                derive(&ix, &mut st, (vec![], head.clone()), &mut out)
+            });
+            (st.interrupted, live_heads(&mut st).len(), out.polls.get())
+        };
+        let (interrupted, stored, without) = attempt(false, false);
+        assert!(!interrupted && stored == 1);
+        let (interrupted, stored, with) = attempt(true, false);
+        assert!(!interrupted && stored == 1);
+        // the conclusion's unit of work covers the first reads and each further block
+        // checks the bounds
+        assert!(with >= without + 2, "{with} {without}");
+        // a refusal at the first of them stops the scan with nothing stored
+        let (interrupted, stored, _) = attempt(true, true);
+        assert!(interrupted && stored == 0);
+    }
+
+    /// Item 1705, review of `3e2a34597`: a stored edge whose clause holds the new edge
+    /// is covered when the new premise holds no equality, which reads the premise's
+    /// whole head. A wide head is charged and checks the bounds.
+    #[test]
+    fn a_covered_edge_reads_its_wide_premise_within_the_meter() {
+        use super::super::dl_clause::Rooted;
+        use super::count::local_edges;
+        let n = 4096;
+        let mut s = Sig::new();
+        s.dl.counting = true;
+        let r = s.role("r");
+        let ws: Vec<Ex> = (0..n).map(|i| s.class(&format!("W{i}"))).collect();
+        let [na, nb] = ["a", "b"].map(|name| s.ind(name));
+        let (ix, _) = probe_ix(s);
+        let run = DlRun::new(false, Default::default());
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let edge = |to: Ex| match run.lits.lit(XLit::Role(r, RTerm::X, c(to, &ix)), inv) {
+            Made::Lit(l) => l,
+            _ => panic!("a literal"),
+        };
+        let (to_a, to_b) = (edge(na), edge(nb));
+        let o = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: true,
+            total_named: false,
+        };
+        let mut st = State::default();
+        let mut both = vec![to_a, to_b];
+        both.sort_unstable();
+        assert!(ds(&mut st).store.add(Clause::new(vec![], both)).is_some());
+        let mut maxima = Vec::new();
+        while ds(&mut st).store.next(&ix, Some(&o), &mut maxima).is_some() {}
+        // the stored clause is listed under its maximal edge, and the other is the new one
+        let listed: Vec<Lit> = ds(&mut st).store.by_xl.keys().copied().collect();
+        assert_eq!(listed.len(), 1);
+        let given = if listed[0] == to_a { to_b } else { to_a };
+        let mut wide: Vec<Lit> = ws.iter().map(|&w| Lit::x(w)).collect();
+        wide.sort_unstable();
+        let prem: Side = (vec![], wide);
+        let attempt = |beside: bool, refuse: Option<usize>| {
+            let mut out = Stops::new(&run);
+            out.refuse = refuse.is_some();
+            out.after = refuse.unwrap_or(0);
+            let mut found = Found::default();
+            let mut seen = 0;
+            let go = {
+                let mut guard = Guard::new(&mut out);
+                local_edges(
+                    &ix,
+                    &st,
+                    r,
+                    beside.then_some((given, &prem)),
+                    &mut found,
+                    &mut guard,
+                    |_, _, _| {
+                        seen += 1;
+                        true
+                    },
+                )
+            };
+            (go, seen, out.polls.get())
+        };
+        let (go, seen, plain) = attempt(false, None);
+        assert!(go);
+        assert_eq!(seen, 1, "the stored edge is visited");
+        let (go, seen, polls) = attempt(true, None);
+        assert!(go);
+        assert_eq!(seen, 0, "the stored edge is covered");
+        assert!(polls >= plain + n / WORK_READS - 1, "{polls} {plain}");
+        for k in 0..polls {
+            let (go, seen, _) = attempt(true, Some(k));
+            assert!(!go && seen == 0, "refused after {k}");
+        }
+    }
+
     #[test]
     fn dead_premises_of_the_diagonal_check_the_bounds() {
         // 2 · METER_CHECK premises Q(x) ∧ K_i(x) → D(x) die when Q(x) → D(x) arrives, and

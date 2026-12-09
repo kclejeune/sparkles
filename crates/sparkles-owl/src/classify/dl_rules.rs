@@ -8023,10 +8023,11 @@ const GROUND_REDUCE_DEPTH: u8 = 8;
 pub(super) enum Reduced {
     /// The atom follows from the context's units.
     Held,
-    /// The atom and the units together say exactly what this literal says.
-    To(Lit),
-    /// The atom stays as it is.
-    Kept,
+    /// The atom and the units together say exactly what the atom of this expression at
+    /// the same constant says. It is the atom's own expression when nothing shortens it.
+    /// The choice reads the context's own premises and never whether the run's shared
+    /// literal interner holds the shorter atom, which the schedule of the workers decides.
+    To(Ex),
 }
 
 /// Whether the rules read the expression `e` only through its told subsumers and, for
@@ -8054,34 +8055,49 @@ fn told_only(ix: &Index, dx: &DlIx, e: Ex) -> bool {
 /// says what its one open subsumer says. Each rewriting replaces a literal by one that
 /// follows from it, and every inference on the replaced literal concludes the new one
 /// or a literal that holds.
+///
+/// Every opened expression and every told subsumer is one read of `reads_left`, which
+/// charges a unit of work for each [`WORK_READS`] of them and checks the run's bounds
+/// then. The scan answers `None` when the run stops.
 #[allow(clippy::too_many_arguments)]
-fn ground_reduce(
+fn ground_reduce<S: Sink>(
     ix: &Index,
     dx: &DlIx,
     store: &Store,
-    lits: &Lits,
     inv: impl Fn(Role) -> Option<Role> + Copy,
     e: Ex,
     u: u32,
     depth: u8,
-) -> Reduced {
+    reads_left: &mut u8,
+    out: &mut S,
+) -> Option<Reduced> {
+    use super::dl_root::count::scanning_n;
+    if !scanning_n(reads_left, 1, out) {
+        return None;
+    }
     if e == TOP {
-        return Reduced::Held;
+        return Some(Reduced::Held);
     }
-    let own = lits.get(XLit::Atom(e, RTerm::C(u)), inv);
+    // a unit of this context's store has its literal interned, so the lookup decides
+    // the same whatever the other contexts have interned
+    let own = out.dl().lits.get(XLit::Atom(e, RTerm::C(u)), inv);
     if own.is_some_and(|l| store.holds_unit(l, false)) {
-        return Reduced::Held;
+        return Some(Reduced::Held);
     }
-    let kept = own.map_or(Reduced::Kept, Reduced::To);
+    let kept = Reduced::To(e);
     let h = ix.head(e);
-    match h.node {
+    Some(match h.node {
         Node::Nominal(k) if k == u => Reduced::Held,
         Node::Conj(a, b) if depth < GROUND_REDUCE_DEPTH && told_only(ix, dx, e) => {
-            if !ix.told_of(h).iter().all(|&t| t == a || t == b) {
-                return kept;
+            let told = ix.told_of(h);
+            if !scanning_n(reads_left, told.len(), out) {
+                return None;
             }
-            let ra = ground_reduce(ix, dx, store, lits, inv, a, u, depth + 1);
-            let rb = ground_reduce(ix, dx, store, lits, inv, b, u, depth + 1);
+            if !told.iter().all(|&t| t == a || t == b) {
+                return Some(kept);
+            }
+            let ra = ground_reduce(ix, dx, store, inv, a, u, depth + 1, reads_left, out)?;
+            let rb = ground_reduce(ix, dx, store, inv, b, u, depth + 1, reads_left, out)?;
             match (ra, rb) {
                 (Reduced::Held, r) | (r, Reduced::Held) => r,
                 _ => kept,
@@ -8095,19 +8111,22 @@ fn ground_reduce(
         {
             let mut open = Reduced::Held;
             for &t in ix.told_of(h) {
+                if !scanning_n(reads_left, 1, out) {
+                    return None;
+                }
                 if dx.is_top_pure_univ(t) {
                     continue;
                 }
-                match ground_reduce(ix, dx, store, lits, inv, t, u, depth + 1) {
+                match ground_reduce(ix, dx, store, inv, t, u, depth + 1, reads_left, out)? {
                     Reduced::Held => {}
                     r if open == Reduced::Held => open = r,
-                    _ => return kept,
+                    _ => return Some(kept),
                 }
             }
             open
         }
         _ => kept,
-    }
+    })
 }
 
 /// Adds a clause the rules derived in this context: a unit over x goes to the EL rules, an
@@ -8191,25 +8210,53 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
             && ground_truths()
             && !can_promote(dx, st)
             && body.len() + head.len() > 1
-            && let Some(x) = dl(st)
         {
             let mut own = None;
-            for l in &mut head {
-                if l.kind() != XL {
-                    continue;
+            let mut stopped = false;
+            // the unit of work that this conclusion charged covers the first reads
+            let mut reads_left = WORK_READS as u8;
+            if let Some(x) = dl(st) {
+                for slot in &mut head {
+                    let l = *slot;
+                    if l.kind() != XL {
+                        continue;
+                    }
+                    let XLit::Atom(e, RTerm::C(u)) = out.dl().lits.view(l, inv) else {
+                        continue;
+                    };
+                    if matches!(ix.head(e).node, Node::Nominal(k) if k == u) {
+                        own = Some(l);
+                        break;
+                    }
+                    let Some(reduced) =
+                        ground_reduce(ix, dx, &x.store, inv, e, u, 0, &mut reads_left, out)
+                    else {
+                        stopped = true;
+                        break;
+                    };
+                    match reduced {
+                        Reduced::Held => holds = true,
+                        // a clause that holds is left out, so it interns nothing
+                        Reduced::To(to) if to != e && !holds => {
+                            // the shorter atom is interned through the admitted path,
+                            // whether or not another context has made it
+                            match admit_lit(XLit::Atom(to, RTerm::C(u)), inv, out) {
+                                Some(Made::Lit(shorter)) => *slot = shorter,
+                                Some(Made::True | Made::False) => {}
+                                None => {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Reduced::To(_) => {}
+                    }
                 }
-                let XLit::Atom(e, RTerm::C(u)) = lits.view(*l, inv) else {
-                    continue;
-                };
-                if matches!(ix.head(e).node, Node::Nominal(k) if k == u) {
-                    own = Some(*l);
-                    break;
-                }
-                match ground_reduce(ix, dx, &x.store, lits, inv, e, u, 0) {
-                    Reduced::Held => holds = true,
-                    Reduced::To(to) => *l = to,
-                    Reduced::Kept => {}
-                }
+            }
+            if stopped {
+                // the run stops, and the conclusion is not stored
+                mark_interrupted(st);
+                return;
             }
             if let Some(l) = own {
                 // the clause follows from the unit, which Hyper then reads at the constant
@@ -8220,6 +8267,7 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
                 return;
             }
         }
+        let lits = &out.dl().lits;
         head.retain(|&l| {
             if l.kind() != XL {
                 return true;
