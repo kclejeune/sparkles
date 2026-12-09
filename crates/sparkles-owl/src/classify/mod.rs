@@ -1273,6 +1273,9 @@ pub struct Stats {
     /// The classes whose rows a run of Tier D on their module settled for the Horn
     /// bounds.
     pub bounds_settled: usize,
+    /// The guarded upper bounds among the Horn bounds that settled the answer, which
+    /// apply a pick only to the elements that are not known to satisfy an axiom.
+    pub bounds_guarded: usize,
     /// Horn lower and upper bounds settled the taxonomy and the realization after Tier D
     /// fell back, so the answer is complete although the flags of the fallback are set.
     pub bounds_certified: bool,
@@ -10924,6 +10927,11 @@ impl Saturation {
             stats.bounds_runs = bounds_effort.runs;
             stats.bounds_settled = if stats.bounds_certified {
                 bounds_effort.settled
+            } else {
+                0
+            };
+            stats.bounds_guarded = if stats.bounds_certified {
+                bounds_effort.guarded
             } else {
                 0
             };

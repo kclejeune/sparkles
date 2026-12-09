@@ -2011,6 +2011,7 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
         abox_discarded_dl_work: 0,
         bounds_runs: 0,
         bounds_settled: 0,
+        bounds_guarded: 0,
         bounds_certified: false,
         dl_rooted_spent: 0,
         dl_rooted_restarts: 0,

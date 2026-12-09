@@ -125,6 +125,35 @@ open classes. Every complete answer has the reference's consistency, taxonomy an
 realization, which covers 403 answers that the bounds certify, 21 of them through a
 module and 66 of an inconsistent ontology.
 
+The [guarded upper bounds](#guarded-upper-bounds) settle 13 more of the 384 inputs. On
+`forge` at four threads with a 180-second limit, 335 inputs classify completely against
+322 at `464ea5551` in the same session, 48 stay partial and one times out. No complete
+input lost its answer, and the 322 keep their taxonomy and realization bytes. Twelve of
+the 13 use a guarded bound. Six hold an enumeration whose members differ or a union that
+named individuals split, `ore_ont_15226`, `ore_ont_2632`, `ore_ont_3282`,
+`ore_ont_7409`, `ore_ont_8294` and `ore_ont_7339`, and `ore_ont_9783` had types that the
+plain bounds left apart. `ore_ont_10908` and `ore_ont_11016` also take one class each
+from a module that an enumeration's inclusion no longer enters. `ore_ont_8460` and
+`ore_ont_10874` need the round that guards the existential restrictions, and
+`ore_ont_2504` and `ore_ont_10874` the hints of an enumerated data range. `ore_ont_6999`
+needs no guarded bound, and completes with the pick of a data at-most restriction and a
+module's rows. The 13 give the same taxonomy and realization at one and four threads
+under both expansion strategies. They have no comparison with Konclude or HermiT, which
+item 1745 tracks. The 36 inputs whose bounds still decline take 182 s in total against
+159 s. The seeded test now classifies each of its 300 ontologies under a third setting
+that splits a union and an enumeration across individuals, and it certifies 208, 245
+and 177 answers under the three settings, 132 of them with a guarded bound. A run of
+4,000 seeds certified 8,342 answers, 1,603 with a guarded bound, each equal to the
+reference.
+
+Of the 48 partial inputs, 8 have no consistent bound of either kind, 8 leave the types
+of an individual apart, 9 have a module whose run of Tier D passes a bound, 5 hold a top
+or bottom object property or an individual beside open classes, 2 have a Horn lower
+bound that leaves axioms out, 2 have a bound whose Horn run gives no answer, 4 pass the
+budget of the Horn rules themselves, 6 never run Tier D, one is inconsistent with axioms
+left out, and 3 stop on the memory the bounds may hold or before the bounds, among them
+`ore_ont_7729`, whose guarded bound passes the 1 GiB ceiling.
+
 On the first build, of the 63 partial inputs, 33 had no consistent upper bound, 3 left
 the types of an individual apart, 10 had a module whose run of Tier D passed a bound, 2
 held a top or bottom object property beside open classes, 2 had a Horn lower bound that
@@ -12019,8 +12048,11 @@ qualifier of an at-most restriction.
 
 | Construct | Lower bound | Upper bound |
 |---|---|---|
-| Union or enumeration of two or more, positive | `owl:Thing`, or the least named classes that an earlier lower bound proved above every disjunct | One disjunct or one individual, chosen by the bound's pick |
+| Union of two or more, positive | `owl:Thing`, or the least named classes that an earlier lower bound proved above every disjunct | One disjunct, chosen by the bound's pick |
+| Enumeration of two or more, positive | `owl:Thing`, or the least named classes that an earlier lower bound proved of every member | One individual, chosen by the bound's pick |
 | At-most restriction of two or more, positive | `owl:Thing` | The at-most restriction of one |
+| Enumeration of data values or union of data ranges, positive | The axiom is left out | One value or one operand, chosen by the bound's pick |
+| Data at-most restriction of two or more, positive | The axiom is left out | The data at-most restriction of one |
 | Complement, universal restriction or at-most restriction, negative | `owl:Nothing` | `owl:Thing` |
 | At-least restriction of two or more, negative | `owl:Nothing` | The existential restriction |
 
@@ -12037,8 +12069,9 @@ they pick, each in a saturation of its own that must leave no axiom out. An inco
 intersection of the rows of those upper bounds adds no class to `L(C)`. The named types
 of an individual are compared the same way. The lower bound is then refined up to four
 times: a union of named classes on the right becomes the least classes that the last
-lower bound proved above all its disjuncts, and each refinement keeps the axioms of the
-ones before it, so the bounds only grow. Refinement also runs when no upper bound is
+lower bound proved above all its disjuncts, an enumeration on the right becomes the least
+classes that the last lower bound proved of all its members, and each refinement keeps
+the axioms of the ones before it, so the bounds only grow. Refinement also runs when no upper bound is
 consistent, since a refined lower bound can still prove the ontology inconsistent.
 
 A fallback that found its axioms inconsistent already has the ontology's verdict, and no
@@ -12046,9 +12079,87 @@ upper bound of an inconsistent ontology has a model. The bounds then make the fi
 bound's run only. An inconsistent run of that bound, which leaves no axiom out, makes the
 answer complete, and the bounds decline when the run is consistent.
 
+#### Guarded upper bounds
+
+An upper bound picks one disjunct of each axiom for every element. A union
+`Person ⊑ Male ⊔ Female` beside one asserted `Male` and one asserted `Female` under a
+disjointness, and an enumeration whose members differ, then have no consistent pick.
+When no upper bound is consistent, or when the bounds leave the types of an individual
+apart, the classifier builds guarded upper bounds, which apply a pick only to the
+elements that are not known to satisfy the axiom already.
+
+Each axiom that is not Horn is read as clauses `⊓left ⊑ ⊔right` whose conjunction
+entails it. A conjunction on the right gives one clause for each conjunct. A complement,
+a universal restriction or an at-most restriction on the left moves to the right as its
+negation, so `A ⊓ ¬B ⊑ C` is the clause `A ⊑ B ⊔ C`. A universal restriction on the right
+whose filler holds a disjunction moves to the left as the existential restriction over
+the inverse property, so `A ⊑ ∀R.(B ⊔ C)` is the clause `∃R⁻.A ⊑ B ⊔ C`, which states the
+disjunction of the successor it is about. A clause that is Horn keeps its form, and an
+axiom whose reading passes 4,096 steps is strengthened as a plain upper bound
+strengthens it.
+
+A right side that is not Horn gets a fresh witness class `W` and the axioms `D' ⊑ W` for
+each of its disjuncts `D`, where `D'` is a Horn expression below `D`. `W` occurs nowhere
+else, so an interpretation can take it as the union of those expressions, and an element
+of `W` then satisfies every clause with that right side. The lower bound with these
+axioms and the Horn clauses is classified once. A named individual with the type `W`,
+and a named class with `W` above it, is exempt from the clauses of that right side.
+
+The guarded bound `U` holds the Horn axioms of the ontology, the last lower bound, the
+witness axioms and the Horn clauses. For each clause that is not Horn it holds
+`⊓left ⊓ G ⊑ D`, for the disjunct `D` of the bound's pick and a fresh guard class `G` of
+the right side. A profile class stands for a set of right sides that an element is
+exempt from and is below the guard of every other right side. Each named individual is
+asserted in the profile of its exemptions, and an individual without a name in the
+profile of no exemption. Each named class `X` has a probe `X° ⊑ X` below the profile of
+its exemptions. Every restriction that makes an element, an existential or an at-least
+restriction in a positive position, has its filler replaced by the filler's probe, or by
+the filler beside a profile. A Horn axiom with a universal or an at-most restriction in a
+negative position is read as its clauses first, which state the restriction in a
+positive position, and the bound declines when one remains. A right side that is one
+enumeration of data values also gets a hint class above `∃P.{v}` for each value `v`, and
+an element with a hint takes the pick of that value.
+
+The bound is an upper bound by the following argument. Let `M` be a model of `U`. Choose
+a witness for each existential and at-least restriction in a positive position at each
+element, and let `M*` be the part of `M` that the individuals, and one given element of a
+probe or of the profile of no exemption, reach through chosen witnesses. `U` holds no
+universal or at-most restriction in a negative position, so an expression in a positive
+position holds in `M*` wherever it holds in `M`, an expression in a negative position
+holds in `M` wherever it holds in `M*`, and `M*` is a model of `U`. Taking each witness
+class in `M*` as the union of its expressions keeps `M*` a model of `U`. Every element
+of `M*` is an individual, a chosen witness or the given element, so for each right side
+it is in the guard, where the guarded axiom gives the clause, or it is exempt. The
+exemptions were read from axioms that `U` holds, so an exempt element is in the witness
+class and satisfies the clause. `M*` is therefore a model of the ontology. A consistent
+`U` in which the profile of no exemption is satisfiable proves the ontology consistent,
+every named type of an individual in the ontology is one in `U`, and every named class
+above `X` in the ontology is above the probe `X°` in `U`. The classes of the sandwich
+read a guarded bound through the probes.
+
+A first round of up to four guarded bounds keeps every existential restriction, so the
+classes keep what the restrictions prove of them. When that round gives no bound that
+settles the types, a second round also guards each clause `⊓left ⊑ ∃R.F` of a Horn axiom
+whose filler is a class or a conjunction of classes. Its witness is `∃R.F`, and the
+witness run leaves these clauses out, so an individual with a known successor in `F` is
+exempt and makes no other successor. Without this, a successor that the restriction
+makes takes a pick, and a functional property merges it with a named successor that
+took another. A refusal of memory inside a round ends that round and keeps the bounds
+it made. `Stats::bounds_guarded` counts the guarded bounds of a certified answer.
+
+A guarded bound still declines when a named individual has two or more successors under
+a positive at-most restriction of two or more, when an individual holds two values of
+one enumerated data range, and when the elements that are not exempt need different
+picks of one union. [Roadmap item 1745](../../ROADMAP.md) owns these cases.
+
+#### Open classes and the answer
+
 Classes whose rows stay apart are settled by Tier D on a module. Let `G` be those
-classes, `A` the assertions and keys of `O`, and `M` the bottom-locality module of `G`
-in `O \ A`. The step requires a consistent upper bound, no top or bottom object property
+classes, `A` the assertions and keys of `O` with the inclusions of an enumeration in a
+class, and `M` the bottom-locality module of `G` in `O \ A`. An inclusion `{a, b} ⊑ C`
+states a type of its members as assertions do, and an equivalence `C ≡ {a, b}` keeps the
+inclusion `C ⊑ {a, b}` in the terminology. In the disjoint union below the enumeration
+is empty on the second part, where the inclusion then holds. The step requires a consistent upper bound, no top or bottom object property
 in `O`, and no individual in `M`. It is the third layer of
 [the coverage](#completeness-for-the-whole-ontology) applied to one module instead of
 the whole terminology. In the disjoint union of a model `K` of `O` and a model of `M`
@@ -12066,7 +12177,8 @@ saturation keeps that run's state, so class descriptions and the realization rea
 they read any run, and the next classification starts again instead of patching it.
 
 The bounds decline, and the fallback's answer stays, when a Horn run leaves an axiom
-out, when no upper bound is consistent and no lower bound is inconsistent, when the
+out, when no upper bound and no guarded bound is consistent and no lower bound is
+inconsistent, when the
 types of an individual stay apart, when the module of the open classes holds an
 individual, when the module's run passes a bound of Tier D, when the rows read pass
 67,108,864 entries, and when the memory limit refuses their state. They run beside the
@@ -12089,8 +12201,8 @@ poll the deadline and cancellation as the other reads do.
 
 Unions and enumerations whose disjuncts named individuals are split across, such as
 `Person ⊑ Male ⊔ Female` with one asserted `Male` and one asserted `Female` under a
-disjointness, have no consistent uniform pick, so no upper bound is consistent and the
-bounds decline. [Roadmap item 1745](../../ROADMAP.md) owns that case.
+disjointness, have no consistent uniform pick, and the
+[guarded upper bounds](#guarded-upper-bounds) answer for them.
 
 ### Classification with the assertions by default
 
