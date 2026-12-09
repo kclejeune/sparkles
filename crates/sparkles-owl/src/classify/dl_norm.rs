@@ -97,6 +97,10 @@ pub struct DlAx {
     pub self_counts: Vec<(Role, Ex, Ex)>,
     /// Algebraic cardinality premises, negative targets, and filler atom table (item 603).
     pub(crate) card: CardAx,
+    /// The guarded dispatch that the index builds for the run, as the bits of
+    /// [`super::dl_absorb`]. None by default, so an index made without the normalization
+    /// keeps the plain postings.
+    pub absorb: u8,
 }
 
 impl DlAx {
@@ -967,6 +971,9 @@ struct Norm<'a, 'b> {
     /// When `Some`, records algebraic cardinality premises/targets and accepts large
     /// cardinality bounds (`n > MAX_MIN`) via compact algebraic encoding.
     card_atoms: Option<&'a mut CardAtomInterner>,
+    /// whether the global role schema `⊤ ⊑ ∀r.¬A ⊔ H` is normalized as `∃r.A ⊑ H`
+    /// ([`Norm::role_guard`])
+    role_schema: bool,
     budget: Option<&'a mut super::horn::PairBudget<'b>>,
     /// Live scratch buffer bytes held by enclosing normalization frames on the call stack.
     scratch_bytes: usize,
@@ -2754,6 +2761,49 @@ impl Norm<'_, '_> {
         })
     }
 
+    /// The role schema of a flattened inclusion `⊤ ⊑ ∀p.¬A ⊔ H` (F24, guarded concept
+    /// inclusions): no conjunct on the left, one disjunct `∀p.¬A` with a class name A,
+    /// and every other disjunct a class name. The answer is that disjunct's position with
+    /// p and A, and the inclusion is then normalized as `∃p.A ⊑ H`, exactly as the axiom
+    /// written that way is. The two are equivalent, since an element lacks `∀p.¬A` just
+    /// when it has a p-successor in A, and the rewrite names no fresh class. The plain
+    /// form is a clause of every context with the universal in its head. The rewritten
+    /// form fires only where the restriction holds.
+    ///
+    /// A run that counts keeps the plain form, since its cardinality index records the
+    /// universal, and so does a schema with a second universal, a filler or a disjunct
+    /// that is no class name, or the filler `owl:Nothing`, which makes a tautology.
+    fn role_guard<'e>(
+        &self,
+        left_empty: bool,
+        right: &[SubRhs<'e>],
+    ) -> Option<(usize, &'e ObjectPropertyExpression, &'e ClassExpression)> {
+        use ClassExpression as C;
+        if !self.role_schema || self.counting || self.card_atoms.is_some() || !left_empty {
+            return None;
+        }
+        let mut found = None;
+        for (i, item) in right.iter().enumerate() {
+            match *item {
+                SubRhs::Expr(C::Class(k))
+                    if !matches!(k.as_str(), vocab::OWL_THING | vocab::OWL_NOTHING) => {}
+                SubRhs::Expr(C::ObjectAllValuesFrom(p, f)) if found.is_none() => {
+                    let C::ObjectComplementOf(a) = f.as_ref() else {
+                        return None;
+                    };
+                    match a.as_ref() {
+                        C::Class(k) if k.as_str() != vocab::OWL_NOTHING => {
+                            found = Some((i, p, a.as_ref()));
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        found
+    }
+
     /// `⊓lhs ⊑ ⊔rhs`.
     fn sub(&mut self, lhs: &[&ClassExpression], rhs: &[&ClassExpression]) -> Result<(), Why> {
         if self.order {
@@ -2827,13 +2877,22 @@ impl Norm<'_, '_> {
         }
         drop(todo_l);
         drop(todo_r);
+        // the role schema's universal moves to the body as its existential restriction
+        let schema = self.role_guard(left.is_empty(), &right);
+        if let Some((at, _, _)) = schema {
+            right.remove(at);
+        }
         let mut body =
             self.with_scratch(sum_bytes(&[vec_bytes(&left), vec_bytes(&right)]), |this| {
-                let mut body = this.alloc_vec(left.len())?;
+                let mut body = this.alloc_vec(left.len() + usize::from(schema.is_some()))?;
                 let body_bytes = vec_bytes(&body);
                 this.with_scratch(body_bytes, |this| {
                     for &c in &left {
                         body.push(this.neg(c, 0)?);
+                    }
+                    if let Some((_, p, a)) = schema {
+                        // as `neg` normalizes `∃p.A` on the left of an inclusion
+                        body.push(this.neg_some(p, Some(a), 1)?);
                     }
                     Ok(())
                 })?;
@@ -3830,6 +3889,10 @@ pub struct Allowed {
     pub data: bool,
     /// Enable algebraic cardinality reasoning and compact encoding of large cardinalities (`n > MAX_MIN`).
     pub algebraic: bool,
+    /// The guarded dispatch and the role schema that the run takes, as the bits of
+    /// [`super::dl_absorb`]: the normalization reads the role schema's bit, and the index
+    /// reads the others from [`DlAx::absorb`].
+    pub absorb: u8,
 }
 
 impl Default for Allowed {
@@ -3842,6 +3905,7 @@ impl Default for Allowed {
             automata: 2,
             data: false,
             algebraic: false,
+            absorb: super::dl_absorb::process_mode(),
         }
     }
 }
@@ -4010,6 +4074,7 @@ fn normalize_within(
             order,
             data: allowed.data,
             card_atoms: card_atoms.as_mut(),
+            role_schema: allowed.absorb & super::dl_absorb::ROLE != 0,
             budget: Some(&mut budget),
             scratch_bytes: 0,
             stop,
@@ -4091,6 +4156,7 @@ fn normalize_within(
             order,
             data: allowed.data,
             card_atoms: card_atoms.as_mut(),
+            role_schema: allowed.absorb & super::dl_absorb::ROLE != 0,
             budget: Some(&mut budget),
             scratch_bytes: 0,
             stop,
@@ -5189,6 +5255,7 @@ fn normalize_within(
         self_counts,
         card,
         per_holder,
+        absorb: allowed.absorb,
         ..DlAx::default()
     };
     // the hypothetical successor of each existential restriction
@@ -9300,6 +9367,7 @@ mod tests {
             order: false,
             data: false,
             card_atoms: None,
+            role_schema: false,
             budget: Some(&mut budget_u),
             scratch_bytes: 0,
             stop: &|| false,
@@ -9340,6 +9408,7 @@ mod tests {
             order: false,
             data: false,
             card_atoms: None,
+            role_schema: false,
             budget: Some(&mut budget_ur),
             scratch_bytes: 0,
             stop: &|| false,
@@ -9379,6 +9448,7 @@ mod tests {
             order: false,
             data: false,
             card_atoms: None,
+            role_schema: false,
             budget: Some(&mut budget_o),
             scratch_bytes: 0,
             stop: &|| false,
@@ -9435,6 +9505,7 @@ mod tests {
             order: false,
             data: false,
             card_atoms: None,
+            role_schema: false,
             budget: Some(&mut budget_p),
             scratch_bytes: 0,
             stop: &|| false,

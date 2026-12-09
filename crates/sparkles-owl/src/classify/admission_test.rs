@@ -135,6 +135,14 @@ pub(super) enum Point {
     OriginalRangeFill,
     OriginalRangeAfterFill,
     BeforePanicWake,
+    /// The build allocated the directory of guarded rows: the bytes of the index that
+    /// the build's budget held before it admitted the directory, the directory's own
+    /// bytes, and the bytes of the index with the directory in it.
+    GuardDirectory {
+        charged: usize,
+        directory: usize,
+        index: usize,
+    },
     RebaseAccountStart,
     RebaseAccountAxiomsStart,
     RebaseAccountEnd,

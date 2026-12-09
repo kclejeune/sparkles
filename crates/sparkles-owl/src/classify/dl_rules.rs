@@ -212,6 +212,12 @@ pub struct DlIx {
     pub clauses: Vec<AxClause>,
     /// for each body atom, the clauses whose body has it
     pub by_body: FxHashMap<Ex, Vec<u32>>,
+    /// the guarded dispatch that the run takes, as the bits of [`super::dl_absorb`]
+    pub(super) absorb: u8,
+    /// for the atoms with many guarded rows, their postings of `by_body` grouped by the
+    /// row's other atom ([`super::dl_absorb::GuardIx`]), which a dispatch reads in place
+    /// of the posting and every other reader ignores
+    guards: Option<Box<super::dl_absorb::GuardIx>>,
     /// the disjointness sets, by the index's numbering
     pub sets: Vec<Vec<Ex>>,
     /// the hypothetical successor of each existential restriction, and back
@@ -604,6 +610,7 @@ impl DlIx {
             counting: dl.counting,
             root: dl.root,
             ne_of: dl.ne.iter().cloned().collect(),
+            absorb: dl.absorb,
             ..DlIx::default()
         };
         for (b, h) in &dl.clauses {
@@ -923,6 +930,49 @@ impl DlIx {
         } else {
             Ok(0)
         }
+    }
+
+    /// Whether the run takes a guarded dispatch and some atom has enough guarded rows for
+    /// a directory. A run that answers false admits and builds nothing.
+    pub(super) fn wants_guards(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), super::index::Halt>,
+    ) -> Result<bool, super::index::Halt> {
+        use super::dl_absorb::{FORCE, GROUND, GuardIx, LOCAL};
+        if self.absorb & (LOCAL | GROUND) == 0 {
+            return Ok(false);
+        }
+        GuardIx::wanted(&self.clauses, &self.by_body, self.absorb & FORCE != 0, tick)
+    }
+
+    /// Builds the directory of guarded rows ([`super::dl_absorb::GuardIx`]) when the run
+    /// takes a guarded dispatch and some atom has enough guarded rows. The directory's
+    /// lists and its scratch are admitted before they are allocated, and the answer is
+    /// the bytes retained, zero without a directory.
+    pub(super) fn build_guards(
+        &mut self,
+        tick: &mut impl FnMut(usize) -> Result<(), super::index::Halt>,
+        admit: &mut impl FnMut(usize, bool) -> Result<(), super::index::Halt>,
+    ) -> Result<usize, super::index::Halt> {
+        use super::dl_absorb::{FORCE, GROUND, GuardIx, LOCAL};
+        if self.absorb & (LOCAL | GROUND) == 0 {
+            return Ok(0);
+        }
+        let force = self.absorb & FORCE != 0;
+        let built = GuardIx::build(&self.clauses, &self.by_body, force, tick, admit)?;
+        let bytes = built.as_ref().map_or(0, GuardIx::bytes);
+        self.guards = built.map(Box::new);
+        Ok(bytes)
+    }
+
+    /// The directory of atom `d` for the dispatch that `bit` of [`super::dl_absorb`]
+    /// names, when the run takes that dispatch and the atom has a directory.
+    #[inline]
+    pub(super) fn guard_view(&self, bit: u8, d: Ex) -> Option<super::dl_absorb::View<'_>> {
+        if self.absorb & bit == 0 {
+            return None;
+        }
+        self.guards.as_deref()?.of(d)
     }
 
     /// Build one shared reverse directory for role arrivals. The two passes reserve
@@ -1610,7 +1660,11 @@ impl DlIx {
             + self.least.capacity()
             + self.top_pure_univ.capacity() * 4
             + self.top_emit.capacity() * 4
-            + self.top_alls.capacity() * 8;
+            + self.top_alls.capacity() * 8
+            + self
+                .guards
+                .as_deref()
+                .map_or(0, super::dl_absorb::GuardIx::bytes);
         if let Some(card) = self.card.as_deref() {
             total = total.saturating_add(card.bytes_poll(tick)?);
         }
@@ -1733,6 +1787,10 @@ impl DlIx {
                 .card
                 .as_deref()
                 .map_or(0, super::dl_card::CardIx::logical_bytes)
+            + self
+                .guards
+                .as_deref()
+                .map_or(0, super::dl_absorb::GuardIx::logical_bytes)
     }
 
     /// Whether the optional generated weakening `d → t` is skipped on non-unit premises.
@@ -8788,6 +8846,39 @@ fn hyper_x<S: Sink>(
     found: &mut Found,
     out: &mut Guard<'_, S>,
 ) -> bool {
+    let dx = dix(ix);
+    if let Some(view) = dx.guard_view(super::dl_absorb::LOCAL, d) {
+        found.rule = "hyper";
+        let mut present = [0u32; super::dl_absorb::PRESENT];
+        match present_partners_x(dx, st, &view, &mut present, &*out) {
+            // a check of the bounds stopped the lookup, as it stops a row's handler
+            None => return false,
+            // a context that holds every partner visits the whole posting
+            Some(n) if n <= present.len() && n < view.len() => {
+                let done = view.merge(&present[..n], |id| {
+                    with_hyper_rows(
+                        ix,
+                        st,
+                        std::slice::from_ref(&id),
+                        d,
+                        None,
+                        found,
+                        out,
+                        |st, out, found, body, head| {
+                            hyper_clause(ix, st, body, head, d, prem, found, out)
+                        },
+                    )
+                });
+                #[cfg(debug_assertions)]
+                if done {
+                    same_present_x(dx, st, &view, &present[..n], &*out);
+                }
+                return done;
+            }
+            // the context holds every partner, or more than one dispatch merges
+            Some(_) => {}
+        }
+    }
     with_hyper_rows(
         ix,
         st,
@@ -8798,6 +8889,190 @@ fn hyper_x<S: Sink>(
         out,
         |st, out, found, body, head| hyper_clause(ix, st, body, head, d, prem, found, out),
     )
+}
+
+/// Whether the context holds a premise of `a(x)` that [`hyper_clause`] would take as the
+/// partner of a body atom: a unit, or a live stored clause whose maximal literal is the
+/// atom, under the same policy for selected clauses as [`for_each_partner_x`]. Each stored
+/// entry it passes is a read of `meter`. `None` once a check of the bounds stopped it.
+#[inline]
+fn holds_partner_x<S: Sink + ?Sized>(st: &State, out: &S, meter: &Meter, a: Ex) -> Option<bool> {
+    if st.subs.contains(&a) {
+        return Some(true);
+    }
+    let Some(entries) = dl(st).and_then(|d| d.store.by_x.get(&a).map(|v| (d, v))) else {
+        return Some(false);
+    };
+    let (d, entries) = entries;
+    let allow_sel = sel_partners_x();
+    for &i in entries {
+        if !meter.read(1, out) {
+            return None;
+        }
+        let s = &d.store.clauses[i as usize];
+        if !s.dead && (allow_sel || !s.sel) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// The groups of `view` whose partner the context holds a premise of, written to
+/// `present` in no particular order, and their number. The answer is one more than the
+/// room of `present` as soon as the context holds more, and `None` once a check of the
+/// bounds stopped the lookup.
+///
+/// A view with many more groups than the context has atoms is read from the context's
+/// side, with one search of the view for each atom the context holds. Any other view is
+/// read from its own side, with one probe of the context for each group. Both read the
+/// same test, [`holds_partner_x`], and a debug build checks that they find the same groups.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn present_partners_x<S: Sink + ?Sized>(
+    dx: &DlIx,
+    st: &State,
+    view: &super::dl_absorb::View<'_>,
+    present: &mut [u32; super::dl_absorb::PRESENT],
+    out: &S,
+) -> Option<usize> {
+    #[cfg(test)]
+    if dx.absorb & super::dl_absorb::ONE_WAY != 0 {
+        // the unsound variant that the tests must tell apart: the common atom never
+        // looks for its partners, so a row fires only when its rare atom arrives last
+        return Some(0);
+    }
+    let meter = Meter::checks();
+    let held = st.subs.len() + dl(st).map_or(0, |d| d.store.by_x.len());
+    let from_context = view.len() / 2 > held;
+    #[cfg(test)]
+    let from_context = {
+        use super::dl_absorb::{FROM_CONTEXT, FROM_VIEW};
+        match dx.absorb & (FROM_VIEW | FROM_CONTEXT) {
+            FROM_VIEW => false,
+            FROM_CONTEXT => true,
+            _ => from_context,
+        }
+    };
+    if !from_context {
+        return present_from_view_x(st, view, present, out, &meter);
+    }
+    let n = present_from_context_x(st, view, present, out, &meter)?;
+    #[cfg(debug_assertions)]
+    {
+        let check = Meter::checks();
+        let mut other = [0u32; super::dl_absorb::PRESENT];
+        if let Some(m) = present_from_view_x(st, view, &mut other, out, &check) {
+            let room = present.len();
+            let (mut a, mut b) = (
+                present[..n.min(room)].to_vec(),
+                other[..m.min(room)].to_vec(),
+            );
+            a.sort_unstable();
+            b.sort_unstable();
+            debug_assert!(
+                (n > room && m > room) || a == b,
+                "the two sides of the lookup over x differ: {a:?} against {b:?}"
+            );
+        }
+    }
+    Some(n)
+}
+
+/// A debug build's check that a dispatch left the context's premises of the partners as
+/// the lookup found them. The rows are chosen before the first of them runs, so a premise
+/// that a row's handler added to the context would be one the plain posting reads and
+/// the dispatch does not.
+#[cfg(debug_assertions)]
+#[cfg_attr(not(test), allow(unused_variables))]
+fn same_present_x<S: Sink + ?Sized>(
+    dx: &DlIx,
+    st: &State,
+    view: &super::dl_absorb::View<'_>,
+    before: &[u32],
+    out: &S,
+) {
+    #[cfg(test)]
+    if dx.absorb & super::dl_absorb::ONE_WAY != 0 {
+        return;
+    }
+    let mut after = [0u32; super::dl_absorb::PRESENT];
+    let Some(m) = present_from_view_x(st, view, &mut after, out, &Meter::checks()) else {
+        return;
+    };
+    let (mut a, mut b) = (before.to_vec(), after[..m.min(after.len())].to_vec());
+    a.sort_unstable();
+    b.sort_unstable();
+    debug_assert!(
+        m <= after.len() && a == b,
+        "a dispatch changed the partners that the context holds: {a:?} became {b:?}"
+    );
+}
+
+/// Adds group `g` to the first `n` of `present`, false once they pass its room.
+#[inline]
+fn put_present(present: &mut [u32; super::dl_absorb::PRESENT], n: &mut usize, g: usize) -> bool {
+    if *n < present.len() {
+        present[*n] = g as u32;
+    }
+    *n += 1;
+    *n <= present.len()
+}
+
+/// [`present_partners_x`] from the directory's side.
+fn present_from_view_x<S: Sink + ?Sized>(
+    st: &State,
+    view: &super::dl_absorb::View<'_>,
+    present: &mut [u32; super::dl_absorb::PRESENT],
+    out: &S,
+    meter: &Meter,
+) -> Option<usize> {
+    let mut n = 0usize;
+    for g in 0..view.len() {
+        if !meter.read(1, out) {
+            return None;
+        }
+        if holds_partner_x(st, out, meter, view.partner(g))? && !put_present(present, &mut n, g) {
+            break;
+        }
+    }
+    Some(n)
+}
+
+/// [`present_partners_x`] from the context's side: its units, and the atoms that its
+/// store indexes a processed clause under.
+fn present_from_context_x<S: Sink + ?Sized>(
+    st: &State,
+    view: &super::dl_absorb::View<'_>,
+    present: &mut [u32; super::dl_absorb::PRESENT],
+    out: &S,
+    meter: &Meter,
+) -> Option<usize> {
+    let mut n = 0usize;
+    for &a in st.subs.iter() {
+        if !meter.read(1, out) {
+            return None;
+        }
+        if let Some(g) = view.find(a)
+            && !put_present(present, &mut n, g)
+        {
+            return Some(n);
+        }
+    }
+    for &a in dl(st).into_iter().flat_map(|d| d.store.by_x.keys()) {
+        if !meter.read(1, out) {
+            return None;
+        }
+        // a unit of the atom gave its group above
+        if st.subs.contains(&a) {
+            continue;
+        }
+        let Some(g) = view.find(a) else {
+            continue;
+        };
+        if holds_partner_x(st, out, meter, a)? && !put_present(present, &mut n, g) {
+            return Some(n);
+        }
+    }
+    Some(n)
 }
 
 /// Hyper with a clause of case analysis, with `prem` as the premise of its body atom

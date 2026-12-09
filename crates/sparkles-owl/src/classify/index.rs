@@ -4346,12 +4346,17 @@ impl Index {
             let mut dl_committed = 0usize;
             let needs_top = dx.root.is_some();
             let needs_card = dx.counting && !d.card.is_empty();
-            if needs_top || needs_card {
+            let needs_guards = dx.wants_guards(&mut tick)?;
+            if needs_top || needs_card || needs_guards {
                 if stop() {
                     return Err(Halt::Stopped);
                 }
                 let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
                 let mut pair_budget = super::horn::PairBudget::new(limit, ax);
+                // The side tables and the directory of guarded rows are admitted on top
+                // of the index built so far, which the caller admits only after the build.
+                #[cfg(test)]
+                let mut index_charged = 0usize;
                 if charge.is_some() || limit.is_some() {
                     let base_index = ix
                         .bytes_poll(&mut tick)?
@@ -4363,6 +4368,10 @@ impl Index {
                         pair_budget.init_baseline_poll(it, &mut tick)?;
                         pair_budget.set_fixed(base_index);
                         pair_budget.check(it, 0)?;
+                    }
+                    #[cfg(test)]
+                    {
+                        index_charged = base_index;
                     }
                 }
                 let mut live_scratch = 0usize;
@@ -4402,6 +4411,21 @@ impl Index {
                         dx.build_card(d, &ix, &ax.disjoint, it.nodes.len(), &mut tick, &mut admit)?;
                     retained = retained
                         .checked_add(card_bytes)
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                }
+                if needs_guards {
+                    let guard_bytes = dx.build_guards(&mut tick, &mut admit)?;
+                    #[cfg(test)]
+                    super::admission_test::hit(super::admission_test::Point::GuardDirectory {
+                        charged: index_charged,
+                        directory: guard_bytes,
+                        index: ix.bytes().saturating_add(
+                            dx.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+                                .unwrap_or_else(|e| match e {}),
+                        ),
+                    });
+                    retained = retained
+                        .checked_add(guard_bytes)
                         .ok_or(Halt::Memory(usize::MAX))?;
                 }
                 if let Some(g) = charge {

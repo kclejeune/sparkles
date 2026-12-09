@@ -3059,20 +3059,63 @@ pub(super) fn hyper_at<S: Sink>(
     }
     if let Some(ids) = dx.by_body.get(&d) {
         let meter = Meter::checks();
-        if !super::dl_rules::with_hyper_rows(
-            ix,
-            st,
-            ids,
-            d,
-            Some(u),
-            found,
-            out,
-            |st, out, found, body, head| {
-                hyper_row_at(
-                    ix, st, out, d, u, prem, found, cut_prem, prem_dom, body, head, &meter,
-                )
-            },
-        ) {
+        let mut present = [0u32; super::dl_absorb::PRESENT];
+        // the guarded rows of the atom whose partner has a premise at the constant, when
+        // the atom has a directory and one dispatch can merge them
+        let mut narrowed = None;
+        if let Some(view) = dx.guard_view(super::dl_absorb::GROUND, d) {
+            match present_partners_at(ix, st, &*out, &meter, &view, u, &mut present) {
+                // a check of the bounds stopped the lookup, as it stops a row's handler
+                None => {
+                    mark_interrupted(st);
+                    return false;
+                }
+                Some(n) if n <= present.len() && n < view.len() => narrowed = Some((view, n)),
+                // the constant holds every partner, or more than one dispatch merges
+                Some(_) => {}
+            }
+        }
+        let done = match narrowed {
+            Some((view, n)) => {
+                let done = view.merge(&present[..n], |id| {
+                    super::dl_rules::with_hyper_rows(
+                        ix,
+                        st,
+                        std::slice::from_ref(&id),
+                        d,
+                        Some(u),
+                        found,
+                        out,
+                        |st, out, found, body, head| {
+                            hyper_row_at(
+                                ix, st, out, d, u, prem, found, cut_prem, prem_dom, body, head,
+                                &meter,
+                            )
+                        },
+                    )
+                });
+                #[cfg(debug_assertions)]
+                if done {
+                    same_present_at(ix, st, &*out, &view, u, &present[..n]);
+                }
+                done
+            }
+            None => super::dl_rules::with_hyper_rows(
+                ix,
+                st,
+                ids,
+                d,
+                Some(u),
+                found,
+                out,
+                |st, out, found, body, head| {
+                    hyper_row_at(
+                        ix, st, out, d, u, prem, found, cut_prem, prem_dom, body, head, &meter,
+                    )
+                },
+            ),
+        };
+        if !done {
             mark_interrupted(st);
             return false;
         }
@@ -3091,6 +3134,211 @@ pub(super) fn hyper_at<S: Sink>(
         }
     }
     hyper_roles(ix, st, out, d, u, prem, found, raw_gbody)
+}
+
+/// The groups of `view` whose partner has a premise at the constant `u`, written to
+/// `present` in no particular order, and their number, which is one more than the room of
+/// `present` as soon as the constant holds more. `None` once a check of the bounds stopped
+/// the lookup.
+///
+/// A partner has a premise when its literal at `u` is interned and the store holds a live
+/// clause with that maximal literal. Every lookup that [`hyper_row_at`] makes for a body
+/// atom, [`has_fact_at`] and [`for_each_partner_at_mode`] in each of its modes, reads a
+/// subset of those clauses, so a row whose partner fails the test has an empty body
+/// position and gives nothing.
+///
+/// A view with many more groups than the store has processed clauses over `u` is read
+/// from the constant's side, through the store's index of clauses by term. Any other view
+/// is read from its own side, with one probe of the store for each group. A debug build
+/// checks that the two sides find the same groups.
+fn present_partners_at<S: Sink>(
+    ix: &Index,
+    st: &State,
+    out: &S,
+    meter: &Meter,
+    view: &super::dl_absorb::View<'_>,
+    u: u32,
+    present: &mut [u32; super::dl_absorb::PRESENT],
+) -> Option<usize> {
+    let Some(d) = dl(st) else {
+        return Some(0);
+    };
+    #[cfg(test)]
+    if dix(ix).absorb & super::dl_absorb::ONE_WAY != 0 {
+        // the unsound variant that the tests must tell apart from this lookup
+        return Some(0);
+    }
+    let held = d
+        .store
+        .terms
+        .as_deref()
+        .and_then(|t| t.any.get(&RTerm::C(u)));
+    let from_constant = held.is_some_and(|list| view.len() / 4 > list.len());
+    #[cfg(test)]
+    let from_constant = {
+        use super::dl_absorb::{FROM_CONTEXT, FROM_VIEW};
+        match dix(ix).absorb & (FROM_VIEW | FROM_CONTEXT) {
+            FROM_VIEW => false,
+            FROM_CONTEXT => held.is_some(),
+            _ => from_constant,
+        }
+    };
+    let Some(list) = held.filter(|_| from_constant) else {
+        return present_from_view_at(ix, d, out, meter, view, u, present);
+    };
+    let n = present_from_constant_at(ix, d, out, meter, view, u, list, present)?;
+    #[cfg(debug_assertions)]
+    {
+        let check = Meter::checks();
+        let mut other = [0u32; super::dl_absorb::PRESENT];
+        if let Some(m) = present_from_view_at(ix, d, out, &check, view, u, &mut other) {
+            let room = present.len();
+            let (mut a, mut b) = (
+                present[..n.min(room)].to_vec(),
+                other[..m.min(room)].to_vec(),
+            );
+            a.sort_unstable();
+            b.sort_unstable();
+            debug_assert!(
+                (n > room && m > room) || a == b,
+                "the two sides of the ground lookup differ at constant {u}: {a:?} against {b:?}"
+            );
+        }
+    }
+    Some(n)
+}
+
+/// A debug build's check that a ground dispatch left the premises of the partners at the
+/// constant as the lookup found them. The rows are chosen before the first of them runs,
+/// so a premise that a row's handler added to the store would be one the plain posting
+/// reads and the dispatch does not.
+#[cfg(debug_assertions)]
+fn same_present_at<S: Sink>(
+    ix: &Index,
+    st: &State,
+    out: &S,
+    view: &super::dl_absorb::View<'_>,
+    u: u32,
+    before: &[u32],
+) {
+    #[cfg(test)]
+    if dix(ix).absorb & super::dl_absorb::ONE_WAY != 0 {
+        return;
+    }
+    let Some(d) = dl(st) else {
+        return;
+    };
+    let mut after = [0u32; super::dl_absorb::PRESENT];
+    let Some(m) = present_from_view_at(ix, d, out, &Meter::checks(), view, u, &mut after) else {
+        return;
+    };
+    let (mut a, mut b) = (before.to_vec(), after[..m.min(after.len())].to_vec());
+    a.sort_unstable();
+    b.sort_unstable();
+    debug_assert!(
+        m <= after.len() && a == b,
+        "a ground dispatch changed the partners held at constant {u}: {a:?} became {b:?}"
+    );
+}
+
+/// [`present_partners_at`] from the directory's side: one probe of the interned literals
+/// and of the store for each group.
+fn present_from_view_at<S: Sink>(
+    ix: &Index,
+    d: &DlSt,
+    out: &S,
+    meter: &Meter,
+    view: &super::dl_absorb::View<'_>,
+    u: u32,
+    present: &mut [u32; super::dl_absorb::PRESENT],
+) -> Option<usize> {
+    let mut n = 0usize;
+    let inv = inv_of(ix, dix(ix));
+    for g in 0..view.len() {
+        if !meter.read(1, out) {
+            return None;
+        }
+        let Some(l) = out
+            .dl()
+            .lits
+            .get(XLit::Atom(view.partner(g), RTerm::C(u)), inv)
+        else {
+            continue;
+        };
+        let mut live = false;
+        for &i in d.store.by_xl.get(&l).into_iter().flatten() {
+            if !meter.read(1, out) {
+                return None;
+            }
+            if !d.store.clauses[i as usize].dead {
+                live = true;
+                break;
+            }
+        }
+        if live {
+            if n < present.len() {
+                present[n] = g as u32;
+            }
+            n += 1;
+            if n > present.len() {
+                return Some(n);
+            }
+        }
+    }
+    Some(n)
+}
+
+/// [`present_partners_at`] from the constant's side: `list` is the store's processed
+/// clauses with a maximal literal over a term of `u`, which holds every clause that the
+/// store indexes under a maximal atom at `u`, and each live one gives the group of each
+/// such atom.
+#[allow(clippy::too_many_arguments)]
+fn present_from_constant_at<S: Sink>(
+    ix: &Index,
+    d: &DlSt,
+    out: &S,
+    meter: &Meter,
+    view: &super::dl_absorb::View<'_>,
+    u: u32,
+    list: &[u32],
+    present: &mut [u32; super::dl_absorb::PRESENT],
+) -> Option<usize> {
+    let mut n = 0usize;
+    let inv = inv_of(ix, dix(ix));
+    for &i in list {
+        if !meter.read(1, out) {
+            return None;
+        }
+        if d.store.clauses[i as usize].dead {
+            continue;
+        }
+        for l in d.store.maxes(i) {
+            if !meter.read(1, out) {
+                return None;
+            }
+            let XLit::Atom(a, RTerm::C(v)) = out.dl().lits.view(l, inv) else {
+                continue;
+            };
+            if v != u {
+                continue;
+            }
+            let Some(g) = view.find(a) else {
+                continue;
+            };
+            // several clauses can have the atom as a maximal literal
+            if present[..n.min(present.len())].contains(&(g as u32)) {
+                continue;
+            }
+            if n < present.len() {
+                present[n] = g as u32;
+            }
+            n += 1;
+            if n > present.len() {
+                return Some(n);
+            }
+        }
+    }
+    Some(n)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11592,6 +11840,7 @@ pub(super) mod tests {
             lits: &d.run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let fork = [atom, XLit::Eq(b, f).canon(inv), XLit::Eq(c, f).canon(inv)];
         let mut stage = d.clauses();

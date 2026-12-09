@@ -80,6 +80,9 @@ mod coverage_memory_tests;
 mod data;
 mod diff_el;
 mod dl;
+mod dl_absorb;
+#[cfg(test)]
+mod dl_absorb_tests;
 mod dl_card;
 mod dl_clause;
 mod dl_data;
@@ -912,6 +915,9 @@ pub struct Limits {
     pub(crate) dl_steps: bool,
     #[cfg(test)]
     pub(crate) dl_automata: Option<u8>,
+    /// The bits of [`dl_absorb`] that the run takes, in place of the process's.
+    #[cfg(test)]
+    pub(crate) dl_absorb: Option<u8>,
 }
 
 impl Limits {
@@ -1002,6 +1008,16 @@ impl Limits {
         }
     }
 
+    /// The guarded dispatch and the role schema that the run takes, as the bits of
+    /// [`dl_absorb`]. The index carries them to every worker thread.
+    fn dl_absorb(&self) -> u8 {
+        #[cfg(test)]
+        if let Some(mode) = self.dl_absorb {
+            return mode;
+        }
+        dl_absorb::process_mode()
+    }
+
     fn dl_automata_level(&self) -> u8 {
         #[cfg(test)]
         if let Some(level) = self.dl_automata {
@@ -1049,6 +1065,8 @@ impl Default for Limits {
             dl_steps: true,
             #[cfg(test)]
             dl_automata: None,
+            #[cfg(test)]
+            dl_absorb: None,
         }
     }
 }
@@ -3806,6 +3824,9 @@ struct RuleKey {
     /// the reduction of Tier D's automata, which numbers the fresh classes of an unfolding
     #[cfg(test)]
     dl_automata: u8,
+    /// the guarded dispatch and the role schema, whose normal form the kept contexts name
+    #[cfg(test)]
+    dl_absorb: u8,
 }
 
 /// What a run whose saturation ended leaves for the decision of the next one.
@@ -12397,6 +12418,7 @@ impl Saturation {
                     automata: limits.dl_automata_level(),
                     data: data_attempt,
                     algebraic: counts,
+                    absorb: limits.dl_absorb(),
                 },
             );
             if let Some(err) = stopped.into_inner() {
@@ -13832,6 +13854,8 @@ impl Saturation {
             no_rooted: self.no_rooted,
             #[cfg(test)]
             dl_automata: limits.dl_automata_level(),
+            #[cfg(test)]
+            dl_absorb: limits.dl_absorb(),
         };
         // what the last run left, when this run may keep its contexts
         let kept = self.kept.take().filter(|k| !again && k.key == key);
@@ -32337,9 +32361,14 @@ Ontology(
         )
         .unwrap();
 
+        // The 48 inclusions over `:B` would get a directory of guarded rows, whose build
+        // admits the whole index beside it and so pays for more than the rebase scratch
+        // before the rebase asks. The run turns the directory off so that the scratch is
+        // the grant under test.
         let eager = Limits {
             threads: 1,
             expansion: Expansion::Eager,
+            dl_absorb: Some(0),
             ..Limits::default()
         };
         let mut k = Classifier::of(&base_doc.axioms);
