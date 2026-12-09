@@ -4832,6 +4832,62 @@ mod calls_algorithm_tests {
         }
     }
 
+    /// An algorithm call inside EXISTS over a group without a pattern reads the row it
+    /// is asked about. A streamed query answers as the eager one does, with or without
+    /// outer rows, and never trips the check on the input of the call.
+    #[test]
+    fn an_algorithm_inside_exists_streams_as_it_runs_eagerly() {
+        use crate::io::Source;
+        use crate::sparql::{CursorOptions, ExecutionMode, QueryExecution, query_execution};
+        let empty = Store::in_memory(StoreOptions::default());
+        let full = Store::in_memory(StoreOptions::default());
+        full.load(&[Source::from_bytes(
+            b"<urn:a> <urn:t> <urn:b> .\n<urn:b> <urn:t> <urn:c> .\n<urn:c> <urn:u> \"1\" .\n"
+                .to_vec(),
+            oxrdfio::RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+        for store in [&empty, &full] {
+            for body in [
+                format!(
+                    "SELECT ?s WHERE {{ ?s <urn:t> ?o FILTER EXISTS {{ {CALL} }} }} ORDER BY ?s"
+                ),
+                format!(
+                    "SELECT ?s WHERE {{ ?s <urn:t> ?o FILTER NOT EXISTS {{ {CALL} }} }} ORDER BY ?s"
+                ),
+                format!(
+                    "SELECT ?s ?b WHERE {{ ?s <urn:t> ?o BIND(EXISTS {{ {CALL} }} AS ?b) }} ORDER BY ?s"
+                ),
+                format!("SELECT ?s WHERE {{ ?s <urn:no:rows> ?o FILTER EXISTS {{ {CALL} }} }}"),
+            ] {
+                let q = format!("PREFIX algo: <urn:x-sparkles:algo#> {body}");
+                let eager = query(store.snapshot(), &q, &QueryOptions::default())
+                    .unwrap_or_else(|e| panic!("{q}: {e}"));
+                let exec = query_execution(
+                    store.snapshot(),
+                    &q,
+                    &QueryOptions::default(),
+                    &CursorOptions::default(),
+                    ExecutionMode::Streaming,
+                )
+                .unwrap_or_else(|e| panic!("{q}: {e}"));
+                let QueryExecution::Select(cursor) = exec else {
+                    panic!("{q}: a SELECT streams");
+                };
+                let streamed = cursor.collect().unwrap_or_else(|e| panic!("{q}: {e}"));
+                let rows = |r: &crate::sparql::QueryResult| {
+                    r.rows()
+                        .unwrap()
+                        .iter()
+                        .map(|row| row.values().to_vec())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(rows(&streamed), rows(&eager), "{q}");
+            }
+        }
+    }
+
     /// A plain query is not flagged, and the walk runs once for each query.
     #[test]
     fn a_plain_query_is_not_flagged_and_the_walk_runs_once() {
