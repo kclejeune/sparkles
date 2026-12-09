@@ -2628,6 +2628,8 @@ pub struct Saturation {
     locality_rows: Option<certified::Rows>,
     type_copies: individuals::Copies,
     module_work: Option<std::sync::Arc<AtomicUsize>>,
+    /// Maximum combined DL work across the speculative component's attempts.
+    module_work_limit: Option<usize>,
 }
 
 /// Payload transferred from a winning `Stop::Merge` out of `run_once` into `run_merging`.
@@ -5946,6 +5948,7 @@ impl Saturation {
             locality_rows: None,
             type_copies: individuals::Copies::default(),
             module_work: None,
+            module_work_limit: None,
         }
     }
 
@@ -6497,7 +6500,10 @@ impl Saturation {
         // caller delta is relative to the original rows, never to that index.
         let original_changes = changes;
         let had_copies = !self.type_copies.names.is_empty();
-        if had_copies {
+        // Dirty contexts cannot participate in the next saturation. A partial
+        // run can leave messages in them, so release them before any planner
+        // allocates or starts a second solver.
+        if had_copies || (self.dirty && !self.ctx.is_empty()) {
             self.reset_empty();
             self.kept = None;
             self.dirty = true;
@@ -14644,6 +14650,10 @@ impl Saturation {
             _ => dl_rules::DlRun::new(limits.expansion == Expansion::Eager, self.dl_worked.clone()),
         });
         let dl_run = dl_run.map(|mut d| {
+            d.speculative_allowance = self
+                .module_work_limit
+                .zip(self.module_work.as_ref())
+                .map(|(limit, spent)| limit.saturating_sub(spent.load(Ordering::Relaxed)));
             d.mrepair = dl_root::marker_repair(limits.rooted_marker_repair());
             d.weight_clause_heads = ix.dl.as_deref().is_some_and(|index| index.root.is_some())
                 && dl_rules::weight_rooted_clause_heads();
@@ -26338,7 +26348,74 @@ mod admission_handoff_tests {
                 }
             }
         }
-        for mut stopped in [classifier, retained_run, taxonomy_run] {
+        // The partial run still owns context queues. A full projected run must
+        // fit at the same peak as a cold projection after releasing them.
+        let mut twins = axioms.clone();
+        for i in 0..64 {
+            twins.push(Axiom::new(AxiomKind::ClassAssertion(
+                Class::new("urn:handoff:A").into(),
+                Individual::Named(NamedIndividual::new(format!("urn:handoff:n{i}"))),
+            )));
+        }
+        let twin_rows: Vec<_> = twins.iter().map(|a| &a.kind).collect();
+        let paid = Arc::new(AtomicUsize::new(0));
+        let pool = paid.clone();
+        let full_limits = Limits {
+            partial: false,
+            charge: Some(Arc::new(move |n| {
+                pool.fetch_add(n, Ordering::Relaxed);
+                true
+            })),
+            ..limits.clone()
+        };
+        let cold = Saturation::new()
+            .classify(&twin_rows, None, &full_limits)
+            .unwrap();
+        assert!(cold.complete);
+        assert_eq!(cold.stats.abox_individuals, 63);
+        // The old public exclusion report survives until the next answer.
+        let cap = paid.load(Ordering::Relaxed) + excluded_copy_bytes(&classifier.excluded);
+        let remaining = AtomicUsize::new(cap);
+        assert!(cap > 0);
+        assert!(classifier.dirty);
+        let (address, capacity) = classifier
+            .ctx
+            .iter()
+            .find_map(|slot| {
+                let todo = slot.get()?.todo.lock();
+                (todo.len() >= MESSAGES).then(|| (todo.as_ptr().addr(), todo.capacity()))
+            })
+            .expect("pending-message probe queue");
+        numeric::tests::watch_deallocation(
+            address,
+            std::alloc::Layout::array::<saturate::Concl>(capacity).unwrap(),
+        );
+        let tight = Limits {
+            charge: Some(Arc::new(move |more| {
+                // The caller thread makes the first planning reservation.
+                if let Some(frees) = numeric::tests::watched_deallocations() {
+                    assert!(frees > 0, "old queue still live during admission");
+                }
+                remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        left.checked_sub(more)
+                    })
+                    .is_ok()
+            })),
+            ..full_limits
+        };
+        let recovered = classifier.classify(&twin_rows, None, &tight);
+        assert!(numeric::tests::take_watched_deallocations().unwrap() > 0);
+        let recovered = recovered.unwrap();
+        assert!(
+            recovered.complete,
+            "cold pool cap {cap}, {:?}",
+            recovered.stats
+        );
+        assert_eq!(recovered.stats.abox_individuals, 63);
+        assert_eq!(recovered.taxonomy, cold.taxonomy);
+
+        for mut stopped in [retained_run, taxonomy_run] {
             assert!(stopped.dirty);
             let recovered = stopped.classify(&kinds, None, &limits).unwrap();
             assert!(recovered.complete);

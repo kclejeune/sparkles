@@ -3720,8 +3720,11 @@ impl Sink for Out<'_, '_> {
 
     #[inline]
     fn worked(&mut self, n: usize) {
-        self.work = self.work.saturating_add(n);
-        self.dl().count(n);
+        if self.dl().count(n) {
+            self.work = self.work.saturating_add(n);
+        } else {
+            self.run.halt(STOP_WORK);
+        }
     }
 
     #[inline]
@@ -5312,8 +5315,8 @@ impl<'a> Run<'a> {
                     d.card_reads
                         .store(total % super::dl_rules::WORK_READS, Ordering::Relaxed);
                     let billed = total / super::dl_rules::WORK_READS;
-                    if billed > 0 {
-                        d.count(billed);
+                    if billed > 0 && !d.count(billed) {
+                        self.halt(STOP_WORK);
                     }
                 }
                 // a context that gave way and has messages goes on with the others

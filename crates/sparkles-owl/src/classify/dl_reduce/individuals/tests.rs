@@ -13,7 +13,9 @@ fn ontology(n: usize, extra: &str, edges: bool) -> Vec<Axiom> {
             " Declaration(NamedIndividual(:n{i})) ClassAssertion(:A :n{i})"
         )
         .unwrap();
-        if edges {
+    }
+    if edges {
+        for i in 0..n {
             write!(
                 s,
                 " ObjectPropertyAssertion(:r :n{i} :red) ObjectPropertyAssertion(:s :owner :n{i})"
@@ -328,6 +330,58 @@ fn repeated_individuals_reduce_rooted_dl_work() {
 }
 
 #[test]
+fn projected_work_at_the_completion_cutoff_is_independent_of_axiom_order() {
+    let axs = ontology(64, "", true);
+    let rows: Vec<_> = axs.iter().map(|a| &a.kind).collect();
+    let reversed: Vec<_> = rows.iter().rev().copied().collect();
+    let (full, _) = run(
+        &rows,
+        &Limits {
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(full.complete);
+    assert_eq!(full.stats.abox_individuals, 63);
+    let planning = full.stats.abox_work;
+    let dl = full.stats.dl_work;
+    let cutoff = planning + dl;
+    assert!(cutoff <= 1526, "64-subject star needs {cutoff} work units");
+    for threads in [1, 4] {
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            for input in [&rows, &reversed] {
+                let limits = Limits {
+                    threads,
+                    expansion,
+                    dl_work: Some(cutoff),
+                    dl_attempt_work: Some(cutoff),
+                    ..Limits::default()
+                };
+                let (answer, _) = run(input, &limits);
+                assert!(answer.complete, "threads={threads}, cutoff={cutoff}");
+                assert_eq!(answer.stats.abox_individuals, 63);
+                assert_eq!(answer.stats.abox_work, planning);
+                assert_eq!(answer.stats.dl_work, dl);
+                assert_eq!(answer.stats.abox_discarded_dl_work, 0);
+                assert_eq!(answer.taxonomy, full.taxonomy);
+
+                let (below, _) = run(
+                    input,
+                    &Limits {
+                        dl_work: Some(cutoff - 1),
+                        dl_attempt_work: Some(cutoff - 1),
+                        ..limits
+                    },
+                );
+                assert_eq!(below.stats.abox_individuals, 0);
+                assert_eq!(below.stats.abox_work, planning);
+                assert!(below.stats.abox_discarded_dl_work < dl);
+            }
+        }
+    }
+}
+
+#[test]
 fn profiles_use_only_individual_positions_and_the_complete_incidence_set() {
     // The class :n5 shares its spelling with an individual. The inverse
     // assertion fixes both endpoints. Changing only the direction of a
@@ -352,20 +406,22 @@ fn profiles_use_only_individual_positions_and_the_complete_incidence_set() {
 
 #[test]
 fn projected_work_refusal_preserves_the_original_attempt() {
-    let axs = ontology(16, "", true);
+    let axs = ontology(64, "", true);
     let rows: Vec<_> = axs.iter().map(|a| &a.kind).collect();
     let limits = Limits {
         threads: 1,
         ..Limits::default()
     };
     let (full, _) = run(&rows, &limits);
-    assert_eq!(full.stats.abox_individuals, 15);
+    assert_eq!(full.stats.abox_individuals, 63);
     let tight = Limits {
         dl_work: Some(full.stats.abox_work + 1),
+        dl_attempt_work: Some(full.stats.abox_work + 1),
         ..limits.clone()
     };
     let (answer, _) = compare(&rows, &tight, 0);
-    assert!(answer.stats.abox_discarded_dl_work > 0);
+    assert_eq!(answer.stats.abox_work, full.stats.abox_work);
+    assert!(answer.stats.abox_discarded_dl_work <= 1);
     let (cold, _) = run(&rows, &limits);
     assert_eq!(cold.taxonomy, full.taxonomy);
 }

@@ -10674,20 +10674,22 @@ completed type row. The equality and counting rules receive only the retained
 axioms. Every original role axiom survives.
 
 The classifier admits profile and answer storage alongside the projected run
-and any retained original state. It budgets one unit per sixteen entry visits,
-including sorting, membership lookups and type-row mapping. The projected DL
-run receives the remaining allowance. A stopped or incomplete projection gives
-no answer. A fallback reads the original rows with their ordinary limits, and
-the statistics record work spent on the discarded attempt. A subsequent call
-rebuilds from the original assertions. Partial and saturation-only calls use
-the ordinary route.
+and any reusable original state. It releases the dirty contexts of a partial
+run before planning. It budgets one unit per sixteen entry visits, including
+membership lookups and type-row mapping. Each sort charges a bound based on
+the length and entry width. The solver reads the retained logical rows in
+structural order and admits each inference batch against the remaining work.
+If the projection stops or returns an incomplete result, the classifier records
+its work and retries the original rows with their ordinary limits. A subsequent
+call rebuilds from the original assertions. Partial and saturation-only calls
+use the ordinary route.
 
 A release regression with 64 typed individuals gives each one the same
 outgoing edge to a value and the same incoming edge from an owner. The original
 run on wally used 78,394 DL work units. Retaining one representative used 73
-DL units and 1,453 units for discovery and mapping. The taxonomy and realization
-bytes matched in all four combinations of cautious or eager expansion and one
-or four threads.
+DL units. Discovery and mapping charge 1,351 units in either axiom order.
+The taxonomy and realization bytes matched in all four combinations of
+cautious or eager expansion and one or four threads.
 
 #### Budgeted work on deterministic rooted runs
 

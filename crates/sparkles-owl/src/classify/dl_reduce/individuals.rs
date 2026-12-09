@@ -83,7 +83,20 @@ impl Work<'_> {
     }
 
     fn sort<T: Ord>(&mut self, v: &mut [T], entries: usize) -> Result<(), Stop> {
-        dl_rules::sort_polled(v, &mut |n| self.tick(n * (2 * entries + 1)))
+        let n = v.len();
+        if n < 2 {
+            return Ok(());
+        }
+        // Heap construction descends at most the sum of the node heights,
+        // less than n. Removing each root descends at most floor(log2(end))
+        // levels in the remaining heap. Count those levels by depth.
+        let mut levels = n;
+        for depth in 1..=n.ilog2() {
+            levels = levels.saturating_add(n - (1 << depth));
+        }
+        let per_level = entries.saturating_mul(2).saturating_add(1);
+        self.tick(levels.saturating_mul(per_level).saturating_add(n - 1))?;
+        certified::sort(v, self.limits).map_err(Stop::Caller)
     }
 
     fn find<T: Ord>(&mut self, v: &[T], key: &T) -> Result<Option<usize>, Stop> {
@@ -141,6 +154,7 @@ struct Plan<'a> {
 fn plan<'a>(rows: &[&'a K], mem: &Meter<'_>, work: &mut Work<'_>) -> Result<Plan<'a>, Stop> {
     let mut typed = Vec::new();
     let mut pinned = Vec::new();
+    let mut max_row_entries = 0;
     for &ax in rows {
         work.tick(1)?;
         if !logical(ax) {
@@ -201,8 +215,10 @@ fn plan<'a>(rows: &[&'a K], mem: &Meter<'_>, work: &mut Work<'_>) -> Result<Plan
             | K::TransitiveObjectProperty(_) => false,
             _ => return Err(Stop::Decline),
         };
+        let mut row_entries = 1 + (64 - left);
         visit_axiom_entities(ax, &mut |e| {
             work.tick(1)?;
+            row_entries += 1;
             if e.iri_str().is_some_and(|s| {
                 s.len() > 256
                     || s.starts_with(super::PREFIX)
@@ -221,6 +237,7 @@ fn plan<'a>(rows: &[&'a K], mem: &Meter<'_>, work: &mut Work<'_>) -> Result<Plan
                 _ => Ok(()),
             }
         })?;
+        max_row_entries = max_row_entries.max(row_entries);
     }
     work.sort(&mut typed, 1)?;
     work.sort(&mut pinned, 1)?;
@@ -322,8 +339,12 @@ fn plan<'a>(rows: &[&'a K], mem: &Meter<'_>, work: &mut Work<'_>) -> Result<Plan
     if members.is_empty() || members.len() < typed_names.div_ceil(4) {
         return Err(Stop::Decline);
     }
-    work.sort(&mut members, 1)?;
+    // Within a profile, the members already follow name order.
+    if groups > 1 {
+        work.sort(&mut members, 1)?;
+    }
     let mut kept = Vec::new();
+    let mut omitted = 0;
     for &ax in rows {
         work.tick(1)?;
         let mut moved = |n: &NamedIndividual| -> Result<bool, Stop> {
@@ -336,13 +357,17 @@ fn plan<'a>(rows: &[&'a K], mem: &Meter<'_>, work: &mut Work<'_>) -> Result<Plan
             K::ObjectPropertyAssertion(_, Named(a), Named(b)) => moved(a)? || moved(b)?,
             _ => false,
         };
-        if !omit {
+        if omit {
+            omitted += 1;
+        } else if logical(ax) {
             work.push(mem, &mut kept, ax)?;
         }
     }
-    if rows.len() - kept.len() < rows.len().div_ceil(16) {
+    if omitted < rows.len().div_ceil(16) {
         return Err(Stop::Decline);
     }
+    // Interning and inference order in the projected solver follow these rows.
+    work.sort(&mut kept, max_row_entries)?;
     Ok(Plan {
         rows: kept,
         members,
@@ -428,6 +453,7 @@ pub(in crate::classify) fn classify(
     let spent = std::sync::Arc::new(AtomicUsize::new(0));
     let mut component = Saturation::new();
     component.module_work = Some(spent.clone());
+    component.module_work_limit = Some(remaining);
     let beside = retained - session.held + mem.mark();
     let arm = Session {
         limits: &bounded,
@@ -443,7 +469,8 @@ pub(in crate::classify) fn classify(
     let Some((ok, tax, mut stats)) = result? else {
         return Ok(None);
     };
-    if effort.discarded > remaining || stats.dl_work == 0 {
+    debug_assert!(effort.discarded <= remaining);
+    if stats.dl_work == 0 {
         return Ok(None);
     }
     for (i, ((_, ex), &(_, rep))) in copies.names.iter_mut().zip(&plan.members).enumerate() {
@@ -474,6 +501,7 @@ pub(in crate::classify) fn classify(
     stats.removed = changes.map_or(0, |c| c.removed.len());
     component.type_copies = copies;
     component.module_work = None;
+    component.module_work_limit = None;
     component.query_cache_parent = sat.query_cache_parent.clone();
     component.distinct_axioms = sat.distinct_axioms;
     component.incremental_intent = sat.incremental_intent;
