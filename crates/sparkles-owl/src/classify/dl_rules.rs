@@ -3699,8 +3699,8 @@ pub fn candidates(
         }
         let Some(d) = dl(&st) else { continue };
         let mut cs: Vec<((u8, Ex), &Clause)> = Vec::new();
-        for s in &d.store.clauses {
-            if s.dead || !s.c.body().is_empty() {
+        for (clause_id, s) in d.store.clauses.iter().enumerate() {
+            if d.store.is_dead(clause_id) || !s.c.body().is_empty() {
                 continue;
             }
             s.c.maximal(ix, &mut max);
@@ -3755,8 +3755,8 @@ pub(super) fn has_pending_candidate(
     };
     let mut eligible = 0usize;
     let mut max_head = 0usize;
-    for s in &d.store.clauses {
-        if !s.dead && s.c.body().is_empty() {
+    for (clause_id, s) in d.store.clauses.iter().enumerate() {
+        if !d.store.is_dead(clause_id) && s.c.body().is_empty() {
             eligible += 1;
             max_head = max_head.max(s.c.head().len());
         }
@@ -3787,8 +3787,8 @@ pub(super) fn has_pending_candidate(
     if cs.try_reserve_exact(eligible).is_err() {
         return true;
     }
-    for s in &d.store.clauses {
-        if s.dead || !s.c.body().is_empty() {
+    for (clause_id, s) in d.store.clauses.iter().enumerate() {
+        if d.store.is_dead(clause_id) || !s.c.body().is_empty() {
             continue;
         }
         s.c.maximal(ix, &mut max);
@@ -4077,7 +4077,10 @@ fn for_each_partner_x_read<S: Sink + ?Sized>(
             return false;
         }
         let s = &d.store.clauses[i as usize];
-        if !s.dead && (allow_sel || !s.sel) && !f(s.c.body(), s.c.head(), Some(lit)) {
+        if !d.store.is_dead(i as usize)
+            && (allow_sel || !s.sel)
+            && !f(s.c.body(), s.c.head(), Some(lit))
+        {
             return false;
         }
     }
@@ -4106,7 +4109,10 @@ fn for_each_partner_x_metered<S: Sink>(
             return false;
         }
         let s = &d.store.clauses[i as usize];
-        if !s.dead && (allow_sel || !s.sel) && !f(s.c.body(), s.c.head(), Some(lit), guard) {
+        if !d.store.is_dead(i as usize)
+            && (allow_sel || !s.sel)
+            && !f(s.c.body(), s.c.head(), Some(lit), guard)
+        {
             return false;
         }
     }
@@ -4368,11 +4374,7 @@ fn partners_rf(ix: &Index, st: &State, t: Role, allow_uncarried: bool) -> Vec<(E
         let mut ids: Vec<u32> = Vec::new();
         for (&s, v) in &d.store.by_rl {
             if dx.sub(ix, s, t) {
-                ids.extend(
-                    v.iter()
-                        .copied()
-                        .filter(|&i| !d.store.clauses[i as usize].dead),
-                );
+                ids.extend(v.iter().copied().filter(|&i| !d.store.is_dead(i as usize)));
             }
         }
         // by successor term, then in the order the clauses came
@@ -8175,7 +8177,7 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
             let mut head_opt = Some(head);
             let Some(cid) =
                 super::dl_clause::push_clause_admitted(&mut prom_guard, clause_bytes, || {
-                    Clause::new(Vec::new(), head_opt.as_ref().unwrap().clone())
+                    Clause::from_sorted(Vec::new(), head_opt.as_ref().unwrap().clone())
                 })
             else {
                 x.store.interrupted = true;
@@ -8284,9 +8286,13 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
         let root_id = x
             .taking_root_id
             .filter(|_| out.dl().forwards_facts() && unit_fact && exact_root);
-        let _ =
-            x.store
-                .add_parts_admitted_with_fact(body, head, unit_fact, is_from_root, root_id, out);
+        let _ = x.store.add_sorted_parts_admitted(
+            body,
+            head,
+            0,
+            (unit_fact, is_from_root, root_id),
+            out,
+        );
     }
 }
 
@@ -8315,7 +8321,9 @@ fn known(
         read = certs.len();
         for &i in certs {
             let s = &d.store.clauses[i as usize];
-            if s.dead || !s.c.body().iter().all(|m| body.binary_search(m).is_ok()) {
+            if d.store.is_dead(i as usize)
+                || !s.c.body().iter().all(|m| body.binary_search(m).is_ok())
+            {
                 continue;
             }
             let mut cert = None;
@@ -8361,9 +8369,9 @@ fn again<S: Sink>(
     keys.sort_unstable();
     keys.dedup();
     for k in keys {
-        for &j in d.store.by_eq.get(&k).map_or(&[][..], |v| v.as_slice()) {
+        for &j in d.store.equality_ids(k) {
             let s = &d.store.clauses[j as usize];
-            if !s.dead && j != id {
+            if !d.store.is_dead(j as usize) && j != id {
                 let Some(bytes) = side_exact_bytes(s.c.body().len(), s.c.head().len()) else {
                     guard.speculative_overflow();
                     return false;
@@ -9221,7 +9229,7 @@ pub(super) fn at_most<S: Sink>(
         for (&s, v) in &d.store.by_rl {
             if dx.sub(ix, s, q) {
                 for &i in v {
-                    if d.store.clauses[i as usize].dead {
+                    if d.store.is_dead(i as usize) {
                         continue;
                     }
                     let Some(l) = d.store.max_of(i, |l| l.kind() == RL) else {
@@ -9284,7 +9292,7 @@ pub(super) fn at_most<S: Sink>(
         for (&s, v) in &d.store.by_rl {
             if dx.sub(ix, s, q) {
                 for &i in v {
-                    if d.store.clauses[i as usize].dead {
+                    if d.store.is_dead(i as usize) {
                         continue;
                     }
                     let Some(l) = d.store.max_of(i, |l| l.kind() == RL) else {
@@ -11264,7 +11272,7 @@ fn collect_active_card_state<S: Sink>(
                     return None;
                 }
                 let s = &d.store.clauses[ci as usize];
-                if s.dead || !s.c.body().is_empty() || s.c.head().len() != 1 {
+                if d.store.is_dead(ci as usize) || !s.c.body().is_empty() || s.c.head().len() != 1 {
                     continue;
                 }
                 let lit = s.c.head()[0];
@@ -11437,7 +11445,10 @@ fn collect_active_card_state<S: Sink>(
                         return None;
                     }
                     let cs = &d.store.clauses[cci as usize];
-                    if cs.dead || !cs.c.body().is_empty() || cs.c.head().len() != 1 {
+                    if d.store.is_dead(cci as usize)
+                        || !cs.c.body().is_empty()
+                        || cs.c.head().len() != 1
+                    {
                         continue;
                     }
                     let cl = cs.c.head()[0];
@@ -12201,7 +12212,7 @@ fn collect_active_card_state<S: Sink>(
                     guard.release_to(state_mark);
                     return None;
                 }
-                if s.dead || !s.c.body().is_empty() || s.c.head().len() < 2 {
+                if d.store.is_dead(ci) || !s.c.body().is_empty() || s.c.head().len() < 2 {
                     continue;
                 }
                 let mut all_tracked = true;
@@ -12316,7 +12327,7 @@ fn clause_already_covered<S: Sink>(
             if (ci & 31) == 31 && !meter.read_mut(32, guard) {
                 return None;
             }
-            if s.dead {
+            if d.store.is_dead(ci) {
                 continue;
             }
             if s.c.body().len() <= body.len()
@@ -12418,7 +12429,7 @@ fn resolve_conditional_holders<S: Sink>(
             guard.release_to(cond_mark);
             return AlgebraicOutcome::Stopped;
         }
-        if s.dead || s.c.head().len() < 2 {
+        if d.store.is_dead(ci) || s.c.head().len() < 2 {
             continue;
         }
         // Skip clauses already satisfied unconditionally in `st.subs`.
@@ -14108,7 +14119,7 @@ fn pred_msg(me: Ex, cid: u32, fact: bool) -> Concl {
 /// The table id of a stored clause over the predecessor, `None` once it is dead or on
 /// admission refusal.
 pub(super) fn pred_id<S: Sink>(x: &mut DlSt, i: u32, out: &mut S) -> Option<u32> {
-    if x.store.clauses[i as usize].dead {
+    if x.store.is_dead(i as usize) {
         return None;
     }
     if let Some(id) = x.store.clauses[i as usize].sent {
@@ -16698,7 +16709,7 @@ mod tests {
                 let ids = &store.by_x[&plain];
                 assert_eq!(ids.len(), 3);
                 store.clauses[ids[0] as usize].sel = true;
-                store.clauses[ids[1] as usize].dead = true;
+                store.clauses[ids[1] as usize].set_dead_for_test(true);
                 st.subs.insert(unit);
 
                 let prem = (vec![Lit::x(a)], vec![Lit::x(b)]);
@@ -18586,7 +18597,7 @@ mod tests {
                 vec![Lit::x(p)],
                 vec![Lit::x(q), Lit::x(r), Lit::x(g1)],
             ));
-            x.store.clauses.last_mut().unwrap().dead = true;
+            x.store.clauses.last_mut().unwrap().set_dead_for_test(true);
             let c = Clause::new(vec![Lit::x(p)], vec![Lit::x(q), Lit::x(g2)]);
             let mut sink = Charges {
                 limit: Some(0),
@@ -18635,7 +18646,7 @@ mod tests {
                     let sig = cl.sig();
                     x.store.add(cl);
                     if let Some(last) = x.store.clauses.last_mut() {
-                        last.dead = true;
+                        last.set_dead_for_test(true);
                     }
                     // Ensure dead clauses keep growing `by_lit[G1]` even if identical.
                     let _ = (id, sig);
@@ -18683,9 +18694,8 @@ mod tests {
             let interrupted = x.store.interrupted;
             let emitted_w2 = x
                 .store
-                .clauses
-                .iter()
-                .any(|s| !s.dead && s.c.head().contains(&Lit::x(w2)));
+                .live_clauses()
+                .any(|s| s.c.head().contains(&Lit::x(w2)));
             (stop, dl_run.work(), interrupted, emitted_w2)
         };
 
@@ -19746,7 +19756,7 @@ mod tests {
             let mut max = Vec::new();
             while store.next(&ix, None, &mut max).is_some() {}
             for s in &mut store.clauses[dead_start..] {
-                s.dead = true;
+                s.set_dead_for_test(true);
             }
         }
 

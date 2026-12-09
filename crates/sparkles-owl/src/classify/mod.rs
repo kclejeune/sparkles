@@ -20316,11 +20316,12 @@ impl Saturation {
             let Some(d_st) = st.extra.as_ref().and_then(|x| x.dl.as_deref()) else {
                 continue;
             };
-            for s in &d_st.store.clauses {
+            for (clause_id, s) in d_st.store.clauses.iter().enumerate() {
                 #[cfg(test)]
                 publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClauseTick);
                 tick(1)?;
-                if s.dead || !s.c.body().is_empty() || s.c.head().len() != 1 {
+                if d_st.store.is_dead(clause_id) || !s.c.body().is_empty() || s.c.head().len() != 1
+                {
                     continue;
                 }
                 let l = s.c.head()[0];

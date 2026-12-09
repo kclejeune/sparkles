@@ -4707,7 +4707,7 @@ impl<'a> Run<'a> {
                 && x.store
                     .clauses
                     .get(c.clause_id as usize)
-                    .is_some_and(|s| !s.dead)
+                    .is_some_and(|_| !x.store.is_dead(c.clause_id as usize))
             {
                 if eq_due(c.prio) {
                     #[cfg(test)]
@@ -11105,7 +11105,7 @@ mod horn_accounting_tests {
                     "STOP_SPLIT must already be published before root_st is released"
                 );
                 let x = st.extra.as_mut().unwrap().dl.as_mut().unwrap();
-                x.store.clauses[0].dead = true;
+                x.store.clauses[0].set_dead_for_test(true);
                 let rescanned = rescan_split_cand(ix, x, &dl, &mut || true);
                 assert!(rescanned.is_none());
                 {
@@ -11144,7 +11144,7 @@ mod horn_accounting_tests {
             let _ = dl_st.store.add(Clause::new(Vec::new(), vec![eq01, atom]));
             assert_eq!(dl_st.store.clauses.len(), 2);
             // Slot 0 (prio 2) is dead; slot 1 (prio 1 mixed) is live.
-            dl_st.store.clauses[0].dead = true;
+            dl_st.store.clauses[0].set_dead_for_test(true);
             dl.record_split_cand(SplitCand {
                 epoch: 9,
                 prio: 2,

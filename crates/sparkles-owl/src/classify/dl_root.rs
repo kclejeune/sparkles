@@ -1255,11 +1255,11 @@ fn harvest_and_halt_merge<S: Sink>(
 ) -> bool {
     let mut count = 0usize;
     let mut scan = Scan(0);
-    for s in &x.store.clauses {
+    for (clause_id, s) in x.store.clauses.iter().enumerate() {
         if !scan.read(1, out) {
             return false;
         }
-        if !s.dead && const_eq(out, &s.c, inv, aux).is_some() {
+        if !x.store.is_dead(clause_id) && const_eq(out, &s.c, inv, aux).is_some() {
             count += 1;
         }
     }
@@ -1277,11 +1277,11 @@ fn harvest_and_halt_merge<S: Sink>(
     }
     let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(count);
     let mut scan2 = Scan(0);
-    for s in &x.store.clauses {
+    for (clause_id, s) in x.store.clauses.iter().enumerate() {
         if !scan2.read(1, &mut pair_guard) {
             return false;
         }
-        if !s.dead
+        if !x.store.is_dead(clause_id)
             && let Some(p) = const_eq(&pair_guard, &s.c, inv, aux)
         {
             debug_assert!(pairs.len() < count);
@@ -1458,7 +1458,7 @@ pub(super) fn rescan_split_cand(
         if scan.0 >= M_SCAN && !charge_reads(&mut scan.0) {
             return None;
         }
-        if s.dead {
+        if x.store.is_dead(slot_id) {
             continue;
         }
         if let Some(cand) = disj_const_eq(&s.c, slot_id, dl, inv, &mut scan, &mut charge_reads)
@@ -1733,7 +1733,7 @@ fn univ_to_const<S: Sink>(
                     return false;
                 }
                 let clause = &store.clauses[id as usize];
-                if !clause.dead
+                if !store.is_dead(id as usize)
                     && !emit(clause.c.body(), clause.c.head(), Some(Lit::x(holder)), out)
                 {
                     return false;
@@ -1841,7 +1841,7 @@ pub(super) fn univ_from_x<S: Sink>(
                     return false;
                 }
                 let c = &x.store.clauses[i as usize];
-                if c.dead {
+                if x.store.is_dead(i as usize) {
                     continue;
                 }
                 let (_, u) =
@@ -1884,7 +1884,7 @@ fn for_each_partner_of(
     };
     for &i in d.store.by_xl.get(&l).into_iter().flatten() {
         let s = &d.store.clauses[i as usize];
-        if !s.dead && (sel || !s.sel) && !cb(s.c.body(), s.c.head(), Some(l)) {
+        if !d.store.is_dead(i as usize) && (sel || !s.sel) && !cb(s.c.body(), s.c.head(), Some(l)) {
             return false;
         }
     }
@@ -1967,7 +1967,7 @@ fn for_each_partner_at_mode<S: Sink>(
             return false;
         }
         let s = &d.store.clauses[i as usize];
-        if s.dead {
+        if d.store.is_dead(i as usize) {
             continue;
         }
         let allowed = match mode {
@@ -2075,7 +2075,7 @@ fn has_dominated_partner_at<S: Sink>(
             return None;
         }
         let s = &d.store.clauses[i as usize];
-        if s.dead {
+        if d.store.is_dead(i as usize) {
             continue;
         }
         if super::dl_rules::has_dominated_local_head(
@@ -2665,7 +2665,7 @@ fn has_fact_at<S: Sink>(ix: &Index, st: &State, out: &S, meter: &Meter, a: Ex, u
             return false;
         }
         let s = &d.store.clauses[i as usize];
-        if !s.dead && !s.gbody && s.fact {
+        if !d.store.is_dead(i as usize) && !s.gbody && s.fact {
             return true;
         }
     }
@@ -2821,7 +2821,7 @@ fn defer_ground_holder<S: Sink>(
             return None;
         }
         let s = &d.store.clauses[id as usize];
-        if !s.dead && is_marker(&s.c) {
+        if !d.store.is_dead(id as usize) && is_marker(&s.c) {
             return Some(true);
         }
     }
@@ -3494,7 +3494,7 @@ fn hyper_roles<S: Sink>(
                 break 'outer;
             }
             let s = &x.store.clauses[i as usize];
-            if s.dead {
+            if x.store.is_dead(i as usize) {
                 continue;
             }
             for &l in x.store.maxima(i) {
@@ -3731,7 +3731,7 @@ fn on_role<S: Sink>(
     if let Some(r) = x.root.as_deref() {
         for &(i, l) in r.by_const.get(&u).into_iter().flatten() {
             let c = &x.store.clauses[i as usize];
-            if c.dead {
+            if x.store.is_dead(i as usize) {
                 continue;
             }
             let lv = out.dl().lits.view(l, inv);
@@ -3773,7 +3773,7 @@ fn on_role<S: Sink>(
             }
             for &i in r.roles_of.get(&u).into_iter().flatten() {
                 let c = &x.store.clauses[i as usize];
-                if c.dead {
+                if x.store.is_dead(i as usize) {
                     continue;
                 }
                 for &l in x.store.maxima(i) {
@@ -3894,7 +3894,7 @@ fn derive_covered<S: Sink>(
     }
     if let Some(x) = ds_admit(st, out) {
         x.store
-            .add_parts_admitted_covered(body, head, covered_payload, out)
+            .add_sorted_parts_admitted(body, head, covered_payload, (false, false, None), out)
             .1
     } else {
         false
@@ -3944,7 +3944,7 @@ pub(super) fn join_head<S: Sink>(
     let Some(x) = dl(st) else { return true };
     for &i in x.store.by_ground.get(&l).into_iter().flatten() {
         let s = &x.store.clauses[i as usize];
-        if s.dead || is_marker(&s.c) {
+        if x.store.is_dead(i as usize) || is_marker(&s.c) {
             continue;
         }
         if super::dl_rules::join_restricted_parts(
@@ -4024,7 +4024,7 @@ pub(super) fn join_body<S: Sink>(
                 return false;
             }
             let s = &x.store.clauses[i as usize];
-            if !s.dead && !s.gbody && !is_marker(&s.c) {
+            if !x.store.is_dead(i as usize) && !s.gbody && !is_marker(&s.c) {
                 let o: &Guard<'_, S> = out;
                 match join_restricted_parts_read(
                     &meter,
@@ -4386,7 +4386,7 @@ fn register<S: Sink>(st: &mut State, v: Ex, mut us: Vec<u32>, out: &mut S) -> bo
         let r = x.root.as_deref().expect("made above");
         for &u in &new {
             for &i in r.ready.get(&u).into_iter().flatten() {
-                if !x.store.clauses[i as usize].dead {
+                if !x.store.is_dead(i as usize) {
                     ids.push(i);
                 }
             }
@@ -5155,7 +5155,7 @@ fn root_pred_of_admitted<S: Sink>(
             };
             for &i in t.any.get(&f).into_iter().flatten() {
                 let sc = &x.store.clauses[i as usize];
-                if sc.dead {
+                if x.store.is_dead(i as usize) {
                     continue;
                 }
                 for &m in x.store.maxima(i) {
@@ -5779,7 +5779,7 @@ fn root_unit_t<S: Sink>(x: &DlSt, out: &S, l: Lit) -> bool {
 fn root_unit(x: &DlSt, m: &MRep, l: Lit) -> bool {
     m.units
         .get(&l)
-        .is_some_and(|v| v.iter().any(|&i| !x.store.clauses[i as usize].dead))
+        .is_some_and(|v| v.iter().any(|&i| !x.store.is_dead(i as usize)))
 }
 
 /// The root sends the marker of `l` to the context `d`, once. Returns `false` if pre-admission
@@ -6129,7 +6129,7 @@ fn m_offer<S: Sink>(ix: &Index, st: &mut State, id: u32, c: &Clause, out: &mut S
             if !RootSt::push_admit(&mut m.units, l, id, out)
                 || (mode & MREPAIR_UNITS == 0
                     && !x.store.interrupted
-                    && !x.store.clauses[id as usize].dead
+                    && !x.store.is_dead(id as usize)
                     && !m.gbody.contains_key(&l)
                     && ground_trigger(out.dl().lits.view(l, inv_of(ix, dix(ix))))
                     && !m.tab.open_unit(l, out))
@@ -6571,7 +6571,7 @@ fn ret_premises<'s>(
             return false;
         }
         let s = &d.store.clauses[i as usize];
-        if s.dead {
+        if d.store.is_dead(i as usize) {
             continue;
         }
         // the clause l → l, whose premise is l's own unit, and the head's literals other
@@ -6936,11 +6936,11 @@ pub(super) fn marker_ctx(
                 edges.push((u, w));
             }
         }
-        for s in &x.store.clauses {
+        for (clause_id, s) in x.store.clauses.iter().enumerate() {
             if !rd.read(1) {
                 return Err(());
             }
-            if !s.dead && s.c.body().is_empty() && s.c.head().len() == 1 {
+            if !x.store.is_dead(clause_id) && s.c.body().is_empty() && s.c.head().len() == 1 {
                 units.push(s.c.head()[0]);
             }
         }
@@ -6981,12 +6981,12 @@ pub(super) fn marker_root_gbody(
     };
     let mut rd = Reads::new(poll);
     let mut rg = Vec::new();
-    for s in &x.store.clauses {
+    for (clause_id, s) in x.store.clauses.iter().enumerate() {
         // a read for the clause and one for each literal of its body
         if !rd.read(1) {
             return None;
         }
-        let mut triggers = !s.dead && !s.c.body().is_empty();
+        let mut triggers = !x.store.is_dead(clause_id) && !s.c.body().is_empty();
         for &l in s.c.body() {
             if !rd.read(1) {
                 return None;
@@ -7038,11 +7038,11 @@ pub(super) fn marker_def(
         }
         marks.push(Lit::xl(xid));
     }
-    for s in &x.store.clauses {
+    for (clause_id, s) in x.store.clauses.iter().enumerate() {
         if !rd.read(1) {
             return Err(());
         }
-        if s.dead {
+        if x.store.is_dead(clause_id) {
             continue;
         }
         let (b, h) = (s.c.body(), s.c.head());
@@ -10582,7 +10582,7 @@ pub(super) mod tests {
                 .insert(cu, vec![0, 1]);
             assert!(root_unit_t(dl(&st).unwrap(), &out, ga), "mode {mode}");
             assert!(!root_unit_t(dl(&st).unwrap(), &out, gb), "mode {mode}");
-            ds(&mut st).store.clauses[0].dead = true;
+            ds(&mut st).store.clauses[0].set_dead_for_test(true);
             assert!(!root_unit_t(dl(&st).unwrap(), &out, ga), "mode {mode}");
             let mut fresh = State::default();
             rst(&mut fresh, &out);
@@ -11082,7 +11082,7 @@ pub(super) mod tests {
         {}
         let n = ds(&mut st).store.clauses.len();
         for s in &mut ds(&mut st).store.clauses[n - dead..] {
-            s.dead = true;
+            s.set_dead_for_test(true);
         }
         let m = MarkerCtx {
             me: k,
@@ -11432,9 +11432,7 @@ pub(super) mod tests {
             let st = c.st.lock();
             let Some(d) = dl(&st) else { return Vec::new() };
             d.store
-                .clauses
-                .iter()
-                .filter(|s| !s.dead)
+                .live_clauses()
                 .map(|s| {
                     let v = |ls: &[Lit]| ls.iter().map(|&l| self.run.lits.view(l, inv)).collect();
                     (v(s.c.body()), v(s.c.head()))
@@ -11673,7 +11671,8 @@ pub(super) mod tests {
             let id = store
                 .clauses
                 .iter()
-                .position(|s| s.done && !s.dead && s.c == clause)
+                .enumerate()
+                .position(|(i, s)| s.done && !store.is_dead(i) && s.c == clause)
                 .expect("the local choice and its ground spelling are both stored");
             assert_eq!(store.maxima(id as u32), &[as_lit(greater)]);
         }
@@ -12116,11 +12115,19 @@ pub(super) mod tests {
             s.sel = false;
             s.gbody = has_gbody;
         }
-        let clauses = &dl(&st).unwrap().store.clauses;
+        let store = &dl(&st).unwrap().store;
+        let clauses = &store.clauses;
         let prod_clean = &clauses[prod_clean_id];
         let prod_gbody = &clauses[prod_gbody_id];
-        assert!(prod_clean.done && !prod_clean.dead && !prod_clean.gbody && !prod_clean.sel);
-        assert!(prod_gbody.done && !prod_gbody.dead && prod_gbody.gbody && !prod_gbody.sel);
+        assert!(
+            prod_clean.done
+                && !store.is_dead(prod_clean_id)
+                && !prod_clean.gbody
+                && !prod_clean.sel
+        );
+        assert!(
+            prod_gbody.done && !store.is_dead(prod_gbody_id) && prod_gbody.gbody && !prod_gbody.sel
+        );
 
         // 1. Fc Pred with sel=false, gbody=true, include_selected=false STILL takes both
         //    partners: no fixed premise, first fixed, and second fixed.
@@ -12716,9 +12723,8 @@ pub(super) mod tests {
         assert_eq!(store.bytes(), store.scan_bytes());
         assert!(
             store
-                .clauses
-                .iter()
-                .any(|s| s.done && !s.dead && !s.c.body().is_empty()),
+                .live_clauses()
+                .any(|s| s.done && !s.c.body().is_empty()),
             "root store must have processed a live ground-bodied clause"
         );
         assert!(
@@ -14727,9 +14733,7 @@ pub(super) mod tests {
             let mut live: Vec<String> = dl(&st)
                 .unwrap()
                 .store
-                .clauses
-                .iter()
-                .filter(|s| !s.dead)
+                .live_clauses()
                 .map(|s| format!("{:?}", s.c))
                 .collect();
             live.sort();
@@ -15479,7 +15483,12 @@ pub(super) mod tests {
                     .is_some()
             );
             while store.next(&ix, None, &mut max).is_some() {}
-            assert_eq!(store.clauses.iter().filter(|c| c.dead).count(), ks.len());
+            assert_eq!(
+                (0..store.clauses.len())
+                    .filter(|&i| store.is_dead(i))
+                    .count(),
+                ks.len()
+            );
             let holder = unit();
             let mut out = Stops::new(&run);
             out.refuse = refuse;
@@ -16372,7 +16381,7 @@ pub(super) mod tests {
             index_consts(&ix, ds(&mut st), &maxima, id, &mut out);
             let prem = (vec![Lit::x(last)], vec![Lit::x(side)]);
             for retired in [false, true] {
-                ds(&mut st).store.clauses[id as usize].dead = retired;
+                ds(&mut st).store.clauses[id as usize].set_dead_for_test(retired);
                 let mut found = Found::default();
                 let mut guard = Guard::new(&mut out);
                 if role_first {
@@ -17373,7 +17382,7 @@ pub(super) mod tests {
             let body = if retired { Vec::new() } else { vec![gate] };
             let store = &mut ds(&mut st).store;
             assert!(store.add(Clause::new(body, vec![a])).is_some());
-            store.clauses[0].dead = retired;
+            store.clauses[0].set_dead_for_test(retired);
             let mut out = Stops::new(&run);
             let work = run.work();
             assert!(rfact(&ix, &mut st, cid, &mut out));
@@ -17456,8 +17465,8 @@ pub(super) mod tests {
         let tb = l(XLit::Role(t, RTerm::X, ub));
         let gb = l(XLit::Atom(g, ub));
         let kept = |st: &State, head: &[Lit]| {
-            dl(st).unwrap().store.clauses.iter().any(|c| {
-                !c.dead && c.c.body().is_empty() && {
+            dl(st).unwrap().store.live_clauses().any(|c| {
+                c.c.body().is_empty() && {
                     let mut h = c.c.head().to_vec();
                     h.sort_unstable();
                     let mut w = head.to_vec();
@@ -17779,9 +17788,7 @@ pub(super) mod tests {
         dl(&st)
             .unwrap()
             .store
-            .clauses
-            .iter()
-            .filter(|c| !c.dead)
+            .live_clauses()
             .map(|c| (v(c.c.body()), v(c.c.head())))
             .collect()
     }
@@ -18595,9 +18602,7 @@ pub(super) mod tests {
         }
         let x = dl(&st).unwrap();
         x.store
-            .clauses
-            .iter()
-            .filter(|s| !s.dead)
+            .live_clauses()
             .map(|s| {
                 let v = |ls: &[Lit]| ls.iter().map(|&l| run.lits.view(l, inv)).collect();
                 (v(s.c.body()), v(s.c.head()))
@@ -18755,9 +18760,8 @@ pub(super) mod tests {
             let disj_clause = dl(&st)
                 .unwrap()
                 .store
-                .clauses
-                .iter()
-                .find(|cl| !cl.dead && cl.c.body().is_empty() && cl.c.head().len() == 2)
+                .live_clauses()
+                .find(|cl| cl.c.body().is_empty() && cl.c.head().len() == 2)
                 .expect("disjunctive root clause stored");
             assert!(
                 !disj_clause.fact,
@@ -18825,9 +18829,8 @@ pub(super) mod tests {
                     let x = dl(st).unwrap();
                     let live: Vec<_> = x
                         .store
-                        .clauses
-                        .iter()
-                        .filter(|cl| !cl.dead && cl.c.body().is_empty() && cl.c.head() == [la])
+                        .live_clauses()
+                        .filter(|cl| cl.c.body().is_empty() && cl.c.head() == [la])
                         .map(|cl| (cl.fact, cl.sent))
                         .collect();
                     assert_eq!(live.len(), 1, "one live copy of → A(a)");
@@ -18952,9 +18955,8 @@ pub(super) mod tests {
             let has_b = dl(&st)
                 .unwrap()
                 .store
-                .clauses
-                .iter()
-                .any(|cl| !cl.dead && cl.c.body().is_empty() && cl.c.head() == [lb]);
+                .live_clauses()
+                .any(|cl| cl.c.body().is_empty() && cl.c.head() == [lb]);
             assert_eq!(
                 has_b, want_b,
                 "shared_on={shared_on}, via_rpred={via_rpred}"
@@ -19025,13 +19027,11 @@ pub(super) mod tests {
                 dl(&st)
                     .unwrap()
                     .store
-                    .clauses
-                    .iter()
-                    .any(|cl| !cl.dead && cl.c.body().is_empty() && cl.c.head() == [l])
+                    .live_clauses()
+                    .any(|cl| cl.c.body().is_empty() && cl.c.head() == [l])
             };
-            let has_disj = dl(&st).unwrap().store.clauses.iter().any(|cl| {
-                !cl.dead
-                    && cl.c.body().is_empty()
+            let has_disj = dl(&st).unwrap().store.live_clauses().any(|cl| {
+                cl.c.body().is_empty()
                     && cl.c.head().len() == 2
                     && cl.c.head().contains(&ld1)
                     && cl.c.head().contains(&ld2)
@@ -19124,9 +19124,8 @@ pub(super) mod tests {
             let has_eq = dl(&st)
                 .unwrap()
                 .store
-                .clauses
-                .iter()
-                .any(|cl| !cl.dead && cl.c.body().is_empty() && cl.c.head() == [eq_uv]);
+                .live_clauses()
+                .any(|cl| cl.c.body().is_empty() && cl.c.head() == [eq_uv]);
             assert_eq!(has_eq, !pre_register_v, "pre_register_v={pre_register_v}");
         }
     }
@@ -19191,9 +19190,8 @@ pub(super) mod tests {
             let has_av = dl(&st)
                 .unwrap()
                 .store
-                .clauses
-                .iter()
-                .any(|cl| !cl.dead && cl.c.body().is_empty() && cl.c.head() == [av]);
+                .live_clauses()
+                .any(|cl| cl.c.body().is_empty() && cl.c.head() == [av]);
             assert_eq!(
                 has_av,
                 !(eq_root && a_root),
@@ -20153,9 +20151,8 @@ Ontology(<http://example.org/g6>
                 let unit = |st: &State, l: Lit| {
                     dl(st).and_then(|x| {
                         x.store
-                            .clauses
-                            .iter()
-                            .find(|cl| !cl.dead && cl.c.body().is_empty() && cl.c.head() == [l])
+                            .live_clauses()
+                            .find(|cl| cl.c.body().is_empty() && cl.c.head() == [l])
                             .map(|cl| cl.fact)
                     })
                 };
@@ -20867,7 +20864,7 @@ Ontology(<http://example.org/g6>
         }
         // Mark half dead to confirm dead slots are metered too.
         for s in x.store.clauses.iter_mut().step_by(2) {
-            s.dead = true;
+            s.set_dead_for_test(true);
         }
         let _ = x.store.add(Clause::new(Vec::new(), vec![eq01]));
         let _ = x.store.add(Clause::new(Vec::new(), vec![eq23]));
@@ -21100,7 +21097,7 @@ Ontology(<http://example.org/g6>
             let b = mk(XLit::Atom(5000 + i, RTerm::C(0)));
             let _ = x.store.add(Clause::new(vec![b], vec![atom]));
         }
-        x.store.clauses[id_pure].dead = true;
+        x.store.clauses[id_pure].set_dead_for_test(true);
         let mut rescan_polls = 0usize;
         let rescanned = rescan_split_cand(&ix, &x, &run, &mut || {
             rescan_polls += 1;
@@ -21124,7 +21121,7 @@ Ontology(<http://example.org/g6>
             1
         );
 
-        x.store.clauses[id_mixed].dead = true;
+        x.store.clauses[id_mixed].set_dead_for_test(true);
         let empty = rescan_split_cand(&ix, &x, &run, &mut || true);
         assert!(empty.is_none());
         {
@@ -21200,7 +21197,7 @@ Ontology(<http://example.org/g6>
                     st.store
                         .clauses
                         .get(c.clause_id as usize)
-                        .is_some_and(|s| !s.dead)
+                        .is_some_and(|_| !st.store.is_dead(c.clause_id as usize))
                 });
                 if let Some(c) = live {
                     slot.winner = Some(c);
@@ -21216,7 +21213,7 @@ Ontology(<http://example.org/g6>
         after_publish.wait();
         {
             let mut st = root_st.lock();
-            st.store.clauses[0].dead = true;
+            st.store.clauses[0].set_dead_for_test(true);
             let rescanned = rescan_split_cand(&ix, &st, &run, &mut || true);
             assert!(rescanned.is_none());
             let mut slot = run.split_slot.lock();
@@ -22363,9 +22360,8 @@ Ontology(<http://example.org/g6>
         );
         assert!(
             x.store
-                .clauses
-                .iter()
-                .any(|e| !e.dead && e.c.body().is_empty() && e.c.head() == [lm]),
+                .live_clauses()
+                .any(|e| e.c.body().is_empty() && e.c.head() == [lm]),
             "dl_root::flush must seed owl:Thing consequence M({aux}) into the root store"
         );
     }

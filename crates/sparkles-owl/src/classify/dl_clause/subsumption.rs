@@ -190,12 +190,30 @@ impl Scan {
             literals.dedup();
             return true;
         }
-        if crate::classify::dl_rules::sort_polled(literals, &mut |n| {
-            self.read(n, out).then_some(()).ok_or(())
-        })
-        .is_err()
-        {
-            return false;
+        // A freshly assembled side may already be ordered, including when a rule
+        // rebuilds just the other side of its conclusion.
+        let mut repeats = false;
+        let mut unordered = false;
+        for pair in literals.windows(2) {
+            if !self.read(1, out) {
+                return false;
+            }
+            if pair[0] > pair[1] {
+                unordered = true;
+                break;
+            }
+            repeats |= pair[0] == pair[1];
+        }
+        if unordered {
+            if crate::classify::dl_rules::sort_polled(literals, &mut |n| {
+                self.read(n, out).then_some(()).ok_or(())
+            })
+            .is_err()
+            {
+                return false;
+            }
+        } else if !repeats {
+            return true;
         }
         let mut unique = 0;
         for i in 0..literals.len() {
@@ -296,8 +314,12 @@ impl RetirementPlan {
             let Some(v) = store.by_lit.get(&l) else {
                 return Some(());
             };
+            let v = Store::published_ids(v, store.clauses.len());
+            if v.is_empty() {
+                return Some(());
+            }
             if pick.is_none_or(|(_, p): (Lit, &[u32])| v.len() < p.len()) {
-                pick = Some((l, v.as_slice()));
+                pick = Some((l, v));
             }
         }
         let mut visit = |id: u32, scan: &mut Scan, out: &mut S| -> Option<()> {
@@ -305,7 +327,7 @@ impl RetirementPlan {
                 return None;
             }
             let s = &store.clauses[id as usize];
-            if s.dead || sig & !s.sig != 0 {
+            if store.is_dead(id as usize) || sig & !s.sig != 0 {
                 return Some(());
             }
             let mut step = |n| scan.read(n, out);
@@ -314,8 +336,7 @@ impl RetirementPlan {
             {
                 return Some(());
             }
-            // Save the exact posting location so both commit and rollback are
-            // O(1) per match. No posting can move while this store is borrowed.
+            // A short batch updates the hint in constant time per match.
             let mut locate = |v: &[Cand]| -> Option<Option<usize>> {
                 if !scan.read(1, out) {
                     return None;
@@ -407,17 +428,58 @@ impl RetirementPlan {
         }
     }
 
-    /// The context has one owner. If a poll refuses the commit, undo its
-    /// prefix before the caller can inspect a partial result or retry.
+    /// Short batches fit between checkpoints. Larger batches build a private
+    /// bitmap so refusal at any position drops one flat buffer.
     pub(super) fn retire<S: Sink>(&self, store: &mut Store, scan: &mut Scan, out: &mut S) -> bool {
-        for (i, r) in self.matches.iter().enumerate() {
-            if !scan.read(1, out) {
-                for prev in &self.matches[..i] {
-                    prev.apply(store, false);
-                }
+        if self.matches.len() <= BLOCK {
+            if !self.matches.is_empty() && !scan.read(self.matches.len(), out) {
                 return false;
             }
-            r.apply(store, true);
+            for r in &self.matches {
+                r.apply(store);
+            }
+            return true;
+        }
+        // Both the head posting and the all-clauses scan visit IDs in order.
+        let last = self.matches.last().unwrap().id as usize;
+        let words = store.retired.len().max(last / 64 + 1);
+        let bytes = words * size_of::<u64>();
+        if !out.admit_dl(bytes) {
+            return false;
+        }
+        let mut retired = Vec::with_capacity(words);
+        let mut eqs = 0;
+        let ready = (|| {
+            for i in 0..words {
+                if !scan.read(1, out) {
+                    return false;
+                }
+                retired.push(store.retired.get(i).copied().unwrap_or(0));
+            }
+            for r in &self.matches {
+                if !scan.read(1, out) {
+                    return false;
+                }
+                let id = r.id as usize;
+                retired[id / 64] |= 1 << (id % 64);
+                eqs += usize::from(r.x_succ_eq);
+            }
+            true
+        })();
+        if !ready {
+            drop(retired);
+            out.commit_dl(bytes, 0);
+            return false;
+        }
+        let old = store.retired.capacity() * size_of::<u64>();
+        store.retired = retired;
+        store.owned_bytes = store.owned_bytes - old + bytes;
+        if let Some(terms) = &mut store.terms {
+            terms.x_succ_eqs -= eqs;
+        }
+        out.commit_dl(bytes, bytes);
+        if old != 0 {
+            out.credit_dl(old);
         }
         true
     }
@@ -428,17 +490,12 @@ impl RetirementPlan {
 }
 
 impl Retire {
-    fn apply(self, store: &mut Store, dead: bool) {
+    fn apply(self, store: &mut Store) {
+        #[cfg(test)]
+        crate::classify::dl_rules::meter_probe::visit(1);
         let s = &mut store.clauses[self.id as usize];
-        s.dead = dead;
-        if self.x_succ_eq {
-            if dead {
-                retire_x_succ(s, store.terms.as_deref_mut());
-            } else if let Some(t) = &mut store.terms {
-                t.x_succ_eqs += 1;
-                s.x_succ_eq = true;
-            }
-        }
+        s.dead = true;
+        retire_x_succ(s, store.terms.as_deref_mut());
         let bucket = if let Some(l) = s.c.head().last() {
             &mut store.by_last.get_mut(l).unwrap()[..]
         } else if let Some(l) = self.anchor {
@@ -447,7 +504,7 @@ impl Retire {
             &mut store.empty[..]
         };
         debug_assert_eq!(bucket[self.slot].id, self.id);
-        bucket[self.slot].dead = dead;
+        bucket[self.slot].dead = true;
     }
 }
 
@@ -466,6 +523,7 @@ mod tests {
         refuse: Option<usize>,
         cadence: Cell<usize>,
         stop: bool,
+        checks_left: Cell<Option<usize>>,
     }
     impl Sink for Budget {
         fn send(&mut self, _: Ex, _: Concl) {}
@@ -477,6 +535,10 @@ mod tests {
             Some(&self.cadence)
         }
         fn go_on(&self) -> bool {
+            if let Some(n) = self.checks_left.get() {
+                self.checks_left.set(Some(n.saturating_sub(1)));
+                return n != 0;
+            }
             !self.stop
         }
         fn admit_dl(&mut self, n: usize) -> bool {
@@ -571,7 +633,12 @@ mod tests {
         eprintln!("backward lookup reads {back_slow} -> {back_fast}");
         assert!(back_fast * 8 < back_slow);
         assert!(indexed.add_admitted(query.clone(), &mut budget));
-        assert_eq!(indexed.clauses.iter().filter(|s| !s.dead).count(), 1);
+        assert_eq!(
+            (0..indexed.clauses.len())
+                .filter(|&i| !indexed.is_dead(i))
+                .count(),
+            1
+        );
         assert_eq!(indexed.bytes(), budget.live);
         assert!(indexed.add_parts_admitted_with_fact(
             vec![],
@@ -636,9 +703,9 @@ mod tests {
         let mut proper = wide.body().to_vec();
         proper.remove(0);
         assert!(store.add_parts_admitted(proper, vec![a, key], &mut budget));
-        assert!(store.clauses[PROMOTE - 1].dead);
+        assert!(store.is_dead(PROMOTE - 1));
         assert!(store.add_parts_admitted(vec![b], vec![], &mut budget));
-        assert!(!store.clauses.last().unwrap().dead);
+        assert!(!store.is_dead(store.clauses.len() - 1));
         let query = Clause::new(vec![a], vec![key]);
         assert_eq!(
             store.subsumed_with(query.body(), query.head(), query.sig(), &mut |_| true),
@@ -656,7 +723,7 @@ mod tests {
             assert!(!store.add_admitted(Clause::new(vec![], vec![]), &mut budget));
             assert!(store.interrupted);
             assert_eq!(store.clauses.len(), 12);
-            assert!(store.clauses.iter().all(|s| !s.dead));
+            assert!((0..store.clauses.len()).all(|i| !store.is_dead(i)));
             assert_eq!(budget.live, before);
             assert_eq!(store.scan_bytes(), before);
             store.check_cands();
@@ -705,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_during_retirement_rolls_back_hints_and_equality_counts() {
+    fn cancellation_before_a_short_commit_preserves_hints_and_equality_counts() {
         let (mut store, mut budget) = build(40, true);
         store.terms = Some(Box::default());
         // Simulate the processed equality marker counter as well as queued clauses.
@@ -720,14 +787,133 @@ mod tests {
         assert!(!plan.retire(&mut store, &mut scan, &mut budget));
         plan.release(&mut budget);
         assert_eq!(budget.live, before);
-        assert!(store.clauses.iter().all(|s| !s.dead));
+        assert!((0..store.clauses.len()).all(|i| !store.is_dead(i)));
         assert!(store.clauses[0].x_succ_eq);
         assert_eq!(store.terms.as_ref().unwrap().x_succ_eqs, 1);
         store.check_cands();
         budget.stop = false;
         assert!(store.add_parts_admitted(vec![], vec![], &mut budget));
-        assert_eq!(store.clauses.iter().filter(|s| !s.dead).count(), 1);
+        assert_eq!(
+            (0..store.clauses.len())
+                .filter(|&i| !store.is_dead(i))
+                .count(),
+            1
+        );
         assert_eq!(store.terms.as_ref().unwrap().x_succ_eqs, 0);
+    }
+
+    #[test]
+    fn refusing_a_large_retirement_drops_the_staged_bitmap_without_undoing_clauses() {
+        use crate::classify::dl_rules::meter_probe;
+        let mut store = Store::default();
+        let mut out = Budget::default();
+        for i in 0..4096 {
+            assert!(store.add_admitted(Clause::new(vec![], vec![Lit::x(i)]), &mut out));
+        }
+        store.clauses[0].x_succ_eq = true;
+        store.terms = Some(Box::default());
+        store.terms.as_mut().unwrap().x_succ_eqs = 1;
+        let plan =
+            RetirementPlan::prepare(&store, &[], &[], 0, &mut Scan::new(), &mut out).unwrap();
+        let before = out.live;
+        out.cadence.set(0);
+        out.checks_left.set(Some(24));
+        meter_probe::take();
+        meter_probe::take_gap();
+        assert!(!plan.retire(&mut store, &mut Scan::new(), &mut out));
+        let reads = meter_probe::take().0;
+        assert!((2048..4096).contains(&reads), "{reads} reads");
+        assert_eq!(
+            meter_probe::take_gap(),
+            0,
+            "a staged batch wrote a live clause"
+        );
+        assert_eq!(out.live, before);
+        assert_eq!(store.terms.as_ref().unwrap().x_succ_eqs, 1);
+        assert!((0..4096).all(|i| !store.is_dead(i)));
+        store.check_cands();
+        out.checks_left.set(None);
+        assert!(plan.retire(&mut store, &mut Scan::new(), &mut out));
+        assert!((0..4096).all(|i| store.is_dead(i)));
+        assert_eq!(store.terms.as_ref().unwrap().x_succ_eqs, 0);
+        plan.release(&mut out);
+    }
+
+    #[test]
+    fn wide_index_preflight_and_postings_stop_before_publication() {
+        let mut store = Store::default();
+        let mut out = Budget::default();
+        let shared = 7;
+        let head = (100..4196)
+            .map(|i| {
+                let Made::Lit(l) = Lit::eq(Term::Fun(shared), Term::Fun(i)) else {
+                    unreachable!()
+                };
+                l
+            })
+            .collect();
+        let c = Clause::new(vec![], head);
+        out.stop = true;
+        assert!(
+            store
+                .index_preflight(&[], c.head(), &mut Scan::new(), &mut out)
+                .is_none()
+        );
+        out.stop = false;
+        let (anchor, bound) = store
+            .index_preflight(&[], c.head(), &mut Scan::new(), &mut out)
+            .unwrap();
+        let bound = bound + size_of_val(&*c.lits);
+        assert!(out.admit_dl(bound));
+        out.checks_left.set(Some(16));
+        let sig = c.sig();
+        assert!(!store.stage_and_publish(
+            c,
+            sig,
+            (false, false, None),
+            &mut RetirementPlan::default(),
+            anchor,
+            bound,
+            &mut Scan::new(),
+            &mut out
+        ));
+        let (partial, n) = store.staged_head.as_ref().unwrap();
+        assert!((1024..4096).contains(n));
+        let first = partial.head()[0];
+        assert!(store.equality_ids(shared).is_empty());
+        assert!(Store::published_ids(&store.by_lit[&first], store.clauses.len()).is_empty());
+        store.kill_head(first);
+        assert!(store.clauses.is_empty() && store.by_last.is_empty() && store.queue.is_empty());
+        assert_eq!(out.live, store.scan_bytes());
+
+        out.cadence.set(METER_CHECK - 2);
+        let retry = Clause::new(vec![], vec![Lit::x(99)]);
+        assert!(!store.add_admitted(retry.clone(), &mut out));
+        assert!(store.equality_ids(shared).is_empty());
+        out.checks_left.set(None);
+        assert!(store.add_admitted(retry, &mut out));
+        assert!(store.equality_ids(shared).is_empty());
+        assert!(store.by_lit[&first].is_empty());
+        assert_eq!(store.by_lit[&Lit::x(99)], [0]);
+        assert_eq!(out.live, store.scan_bytes());
+    }
+
+    #[test]
+    fn canonical_parts_enter_the_store_without_a_second_sort() {
+        use crate::classify::dl_rules::meter_probe;
+        let mut head: Vec<_> = (0..4096).map(Lit::x).collect();
+        let mut store = Store::default();
+        let mut out = Budget::default();
+        meter_probe::take();
+        assert!(Scan::new().normalize(&mut head, &mut out));
+        assert_eq!(meter_probe::take().0, head.len() - 1);
+        assert!(
+            store
+                .add_sorted_parts_admitted(Vec::new(), head, 0, (false, false, None), &mut out)
+                .0
+        );
+        let reads = meter_probe::take().0;
+        assert!(reads < 8 * 4096, "{reads} reads for canonical input");
     }
 
     #[test]
@@ -740,8 +926,8 @@ mod tests {
         let victim = store.clauses.len() - 1;
         let strong = Clause::new(vec![guard], vec![key]);
         assert!(store.add_admitted(strong, &mut budget));
-        assert!(store.clauses[victim].dead);
-        assert!(store.clauses[..victim].iter().all(|s| !s.dead));
+        assert!(store.is_dead(victim));
+        assert!((0..victim).all(|i| !store.is_dead(i)));
         store.check_cands();
     }
 
@@ -754,13 +940,18 @@ mod tests {
         assert!(!store.add_parts_admitted(vec![], vec![], &mut budget));
         assert!(store.interrupted);
         assert_eq!(store.clauses.len(), 150);
-        assert!(store.clauses.iter().all(|s| !s.dead));
+        assert!((0..store.clauses.len()).all(|i| !store.is_dead(i)));
         assert_eq!(budget.live, before);
         store.check_cands();
         budget.stop = false;
         store.interrupted = false;
         assert!(store.add_parts_admitted(vec![], vec![], &mut budget));
-        assert_eq!(store.clauses.iter().filter(|s| !s.dead).count(), 1);
+        assert_eq!(
+            (0..store.clauses.len())
+                .filter(|&i| !store.is_dead(i))
+                .count(),
+            1
+        );
         assert_eq!(budget.live, store.scan_bytes());
     }
 
@@ -768,18 +959,37 @@ mod tests {
     fn kept_classification_rederives_weaker_disjunction_after_removing_unit() {
         use crate::classify::{Classifier, Expansion, Limits};
         use crate::ofn_read::parse;
-        let mut base = String::from("Prefix(:=<urn:subsumption:>)\nOntology(\n");
-        for i in 0..300 {
-            base.push_str(&format!(
-                "SubClassOf(:Start ObjectUnionOf(:A :X{i}))\nSubClassOf(:X{i} :Goal)\n"
-            ));
+        // Whichever of the 14 alternatives sorts last, 286 different heads
+        // contain it. If A sorts last, all 364 heads share that posting.
+        let mut base = String::from(
+            "Prefix(:=<urn:subsumption:>) Ontology(\nSubClassOf(:Start ObjectIntersectionOf(\n",
+        );
+        for a in 0..14 {
+            for b in a + 1..14 {
+                for c in b + 1..14 {
+                    base.push_str("ObjectUnionOf(:A");
+                    for i in 0..14 {
+                        if ![a, b, c].contains(&i) {
+                            base.push_str(&format!(" :X{i}"));
+                        }
+                    }
+                    base.push_str(")\n");
+                }
+            }
         }
-        base.push_str("SubClassOf(:A :Goal)\nClassAssertion(:Start :i)\n)");
+        base.push_str(concat!(
+            "))\nSubClassOf(:Start ObjectUnionOf(:A :B))\n",
+            "SubClassOf(:B :Goal)\nSubClassOf(:A :Goal)\nClassAssertion(:Start :i)\n)"
+        ));
         let axioms = parse(&base).unwrap().axioms;
         let unit = parse("Prefix(:=<urn:subsumption:>) Ontology(SubClassOf(:Start :A))")
             .unwrap()
             .axioms;
-        for (threads, expansion) in [(1, Expansion::Cautious), (4, Expansion::Eager)] {
+        let mut expected = None;
+        for (threads, expansion) in [1, 4]
+            .into_iter()
+            .flat_map(|n| [Expansion::Cautious, Expansion::Eager].map(|strategy| (n, strategy)))
+        {
             let limits = Limits {
                 threads,
                 expansion,
@@ -787,11 +997,25 @@ mod tests {
             };
             let mut kept = Classifier::of(&axioms);
             let original = kept.classify(&limits).unwrap();
+            assert!(
+                kept.sat.ctx.iter().filter_map(|c| c.get()).any(|ctx| {
+                    let st = ctx.st.lock();
+                    crate::classify::dl_rules::dl(&st).is_some_and(|d| d.store.hot.is_some())
+                }),
+                "no promoted posting with {threads} threads and {expansion:?}"
+            );
             let goal = crate::model::Class::new("urn:subsumption:Goal");
+            let start = crate::model::Class::new("urn:subsumption:Start");
+            let a = crate::model::Class::new("urn:subsumption:A");
+            assert!(original.taxonomy.is_subclass(&start, &goal));
+            assert!(!original.taxonomy.is_subclass(&start, &a));
             let description = kept.describe(&goal);
             let realization = kept.realization();
             kept.add(&unit);
             let with = kept.classify(&limits).unwrap();
+            assert!(with.taxonomy.is_subclass(&start, &a));
+            let with_description = kept.describe(&goal);
+            let with_realization = kept.realization();
             let mut all = axioms.clone();
             all.extend(unit.iter().cloned());
             assert_eq!(
@@ -817,6 +1041,15 @@ mod tests {
             assert!(original.complete && with.complete && again.complete);
             assert_ne!(with.taxonomy, original.taxonomy);
             assert_eq!(again.taxonomy, original.taxonomy);
+            let result = (
+                original.taxonomy,
+                with.taxonomy,
+                description,
+                realization,
+                with_description,
+                with_realization,
+            );
+            assert_eq!(&result, expected.get_or_insert_with(|| result.clone()));
         }
     }
 }

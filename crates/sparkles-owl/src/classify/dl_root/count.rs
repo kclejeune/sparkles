@@ -112,8 +112,11 @@ fn roles_at(d: &DlSt, t: RTerm) -> &[u32] {
 /// The term index also lists literals mentioning the constant inside f(u). Test
 /// the maximal literal itself in each caller before treating it as a premise.
 fn maxima(d: &DlSt, i: u32) -> &[Lit] {
-    let s = &d.store.clauses[i as usize];
-    if s.dead { &[] } else { d.store.maxima(i) }
+    if d.store.is_dead(i as usize) {
+        &[]
+    } else {
+        d.store.maxima(i)
+    }
 }
 
 fn pivots(d: &DlSt, lit: Lit) -> &[u32] {
@@ -126,7 +129,7 @@ fn has_unit<S: Sink>(d: &DlSt, l: Lit, found: &mut Found, out: &mut S) -> Option
             return None;
         }
         let s = &d.store.clauses[i as usize];
-        if !s.dead && s.c.body().is_empty() && s.c.head().len() == 1 {
+        if !d.store.is_dead(i as usize) && s.c.body().is_empty() && s.c.head().len() == 1 {
             return Some(true);
         }
     }
@@ -152,7 +155,7 @@ fn reduced_value<S: Sink>(
             return None;
         }
         let s = &d.store.clauses[i as usize];
-        if s.dead || !s.c.body().is_empty() || s.c.head().len() != 1 {
+        if d.store.is_dead(i as usize) || !s.c.body().is_empty() || s.c.head().len() != 1 {
             continue;
         }
         if let XLit::Eq(a, b) = out.dl().lits.view(s.c.head()[0], inv) {
@@ -381,7 +384,7 @@ pub(in crate::classify) fn on_max<S: Sink>(
                         return Break(false);
                     }
                     let s = &d.store.clauses[i as usize];
-                    if s.dead {
+                    if d.store.is_dead(i as usize) {
                         continue;
                     }
                     if pure && (gbody || s.gbody) && !prem_dom {
@@ -667,7 +670,7 @@ fn on_self_filler<S: Sink>(
                 return false;
             }
             let s = &d.store.clauses[i as usize];
-            if s.dead {
+            if d.store.is_dead(i as usize) {
                 continue;
             }
             if (gbody || s.gbody) && !prem_dom {
@@ -908,7 +911,7 @@ impl Maximum {
                     if !scanning(found, out) {
                         return false;
                     }
-                    if !d.store.clauses[i as usize].dead && !visit(found, out, u, (i, l)) {
+                    if !d.store.is_dead(i as usize) && !visit(found, out, u, (i, l)) {
                         return false;
                     }
                 }
@@ -953,7 +956,7 @@ impl Maximum {
                     return false;
                 }
                 let s = &d.store.clauses[i as usize];
-                if !s.dead {
+                if !d.store.is_dead(i as usize) {
                     let Some(dom) = super::super::dl_rules::has_dominated_local_head_scanning(
                         ix,
                         dx,
@@ -985,7 +988,7 @@ impl Maximum {
         }
         let eligible = |i: u32| {
             let s = &d.store.clauses[i as usize];
-            !s.dead && (allow_gbody || !s.gbody)
+            !d.store.is_dead(i as usize) && (allow_gbody || !s.gbody)
         };
         if refs_count < k {
             return true;
@@ -1600,7 +1603,7 @@ pub(in crate::classify) fn nom<S: Sink>(
                     if !scanning(found, out) {
                         return false;
                     }
-                    if d.store.clauses[i as usize].dead {
+                    if d.store.is_dead(i as usize) {
                         continue;
                     }
                     for &l in maxima(d, i) {
@@ -1681,7 +1684,7 @@ pub(in crate::classify) fn nom<S: Sink>(
                             if !scanning(found, out) {
                                 return false;
                             }
-                            count += usize::from(!d.store.clauses[i as usize].dead);
+                            count += usize::from(!d.store.is_dead(i as usize));
                         }
                         if count == 0 {
                             continue;
@@ -1701,7 +1704,7 @@ pub(in crate::classify) fn nom<S: Sink>(
                             if !scanning(found, out) {
                                 return false;
                             }
-                            if !d.store.clauses[i as usize].dead {
+                            if !d.store.is_dead(i as usize) {
                                 holders.push((i, l));
                             }
                         }
