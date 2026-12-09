@@ -1549,7 +1549,9 @@ mod tests {
         let old_init_underest = 33_000usize;
         let held897 = std::cell::Cell::new(0isize);
         let peak897 = std::cell::Cell::new(0usize);
-        let ans897 = super::super::dtcheck::solve::check_bounded(
+        // The search's workspace is read on the search alone, since the named values of
+        // this problem settle it before the search starts.
+        let ans897 = super::super::dtcheck::solve::check_counted(
             &mut r897,
             &p897,
             &Bounds::default(),
@@ -1577,7 +1579,7 @@ mod tests {
         assert_eq!(held897.get(), 0);
         // Verify exact planned initial reservation covers the 2048-bucket map + 897 Vec.
         let first_admit = std::cell::Cell::new(0usize);
-        let _ = super::super::dtcheck::solve::check_bounded(
+        let _ = super::super::dtcheck::solve::check_counted(
             &mut r897,
             &p897,
             &Bounds::default(),
@@ -1887,7 +1889,9 @@ mod tests {
             + (1usize << 10) * std::mem::size_of::<u64>()
             + 512 * std::mem::size_of::<(usize, u64)>();
         let live2 = std::cell::Cell::new(0isize);
-        let ans = super::super::dtcheck::solve::check_bounded(
+        // A problem without an atom has a model at once, so the cap on types is read on
+        // the search alone.
+        let ans = super::super::dtcheck::solve::check_counted(
             &mut r,
             &p10,
             &bounds512,

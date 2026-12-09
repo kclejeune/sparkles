@@ -132,8 +132,9 @@ left axioms out, 4 passed the budget of the Horn rules themselves, 5 never ran T
 one was inconsistent with axioms left out. The other three, `ore_ont_4669`,
 `ore_ont_7646` and `ore_ont_15695`, stopped before the bounds or in their first runs,
 where the memory the bounds may hold is the likely cause and was not confirmed.
-`ore_ont_16632` still times out in the Horn rules on 17,415 data property assertions
-under 74 data cardinality restrictions. The 49 inputs whose bounds decline take 198 s in
+`ore_ont_16632` timed out on 17,415 data property assertions under 74 data cardinality
+restrictions, in the search of the datatype checker, until the checker tested
+[named values](#the-datatype-checker) first. The 49 inputs whose bounds decline take 198 s in
 total against 150 s at `dc71e3d44` on that shared host, which item 1745 also owns.
 
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
@@ -8999,6 +9000,33 @@ bound answers that the bound was passed, which the callers treat as their work b
 The search polls for cancellation and deadline expiry at entry and after at most 1,024
 visits, with one interval across nodes and the scans within each node. A stop uses the
 classifier's cancellation or deadline handling.
+
+**Named values.** A minimum of one over a range of exactly one value names that value,
+as each data property assertion of an individual does. Let `P` hold a pair of a property
+and a value for each such minimum and each property at or above its own. Every model of
+the problem relates the element to the values of `P`. The ranges of the properties, the
+disjointness of two properties and the maximums only forbid values, so a problem whose
+`P` breaks one of them has no model, and a problem whose `P` breaks none and gives
+every other minimum its number of distinct values has `P` as a model. The checker tests
+this before it counts by type. It reads whether a named value lies in a range, and
+whether two named values are the same, from the emptiness of a meet, and it counts the
+distinct values of a property in the range of a maximum or a minimum. The test takes
+time polynomial in the atoms and enumerates no set of properties, so the bound of 12
+properties on a problem does not apply to it. A minimum that the values of `P` do not
+reach may need a value that no atom names, and the problem then goes to the search, as
+does one with a meet whose size the checker has not counted or one past 4,194,304
+steps. The test polls the stop flag every 1,024 steps and admits its pairs and the
+meets it adds to the table as the search admits its buffers.
+
+The search explores counts from the largest down, which on an individual with many
+asserted values first gives one value to every property and then backtracks through
+each maximum of one. `ore_ont_16632` asserts 17,415 data values of 312 individuals
+under 74 maximums of one. Stack samples of its run showed the search alone, and the
+run passed a 180-second limit on `forge` at four threads. With the test of named values
+it classifies in 0.16 s. The ontology is inconsistent, since one individual holds the
+value `"401"^^xsd:integer` of a property under `hasCode`, whose range is `xsd:string`.
+`ore_ont_3816` left 24,998 axioms out for data checks past the search's bound, and its
+first Horn lower bound now shows it inconsistent.
 
 **The theory rule.** A context's clauses hold data atoms like any other atoms over x, and
 the context's units held in the EL index count as clauses with an empty body. The rule
