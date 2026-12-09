@@ -21,11 +21,20 @@ use sparkles_core::spill::{Spill, SpillOptions};
 use sparkles_core::store::{Store, StoreOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
 
+/// A store without the full-result cache, so that every run of a query in these tests
+/// exercises its operators, whichever run came before it.
+fn uncached() -> StoreOptions {
+    StoreOptions {
+        result_cache_bytes: 0,
+        ..Default::default()
+    }
+}
+
 const K: u64 = 1 << 10;
 
 /// `n` subjects, each with an integer `p` and one to four `q` objects.
 fn store(n: usize) -> Store {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let mut data = String::new();
     for i in 0..n {
         data.push_str(&format!(
@@ -95,7 +104,8 @@ const FIXTURES: &[Fixture] = &[
         spill: false,
         range: (64 * K, 512 * K, 4 * K),
         before: &[(126976, 520192)],
-        gained: &[],
+        // an open cursor charges its query text once
+        gained: &[(122880, 122880)],
         answer: (3000, 11144957503537614256),
         ordered: false,
         numbered: false,

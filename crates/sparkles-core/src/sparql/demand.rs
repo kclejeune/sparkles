@@ -716,9 +716,9 @@ mod tests {
 
     /// An input that evaluates an expression is pulled, since the terms an expression
     /// forms take memory that no row count bounds: a LIMIT 1 over a BIND that forms a
-    /// 64 KiB string for each of 100 rows answers within a 1 MiB budget in eager and
-    /// automatic execution (review round 3). A streaming cursor evaluates the BIND for
-    /// a batch of rows, as it did before.
+    /// 64 KiB string for each of 100 rows answers within a 1 MiB budget in every
+    /// execution mode (review round 3). A streaming cursor asks the BIND for the one row
+    /// the LIMIT wants, and its opening charge counts the 64 KiB of query text once.
     #[test]
     fn expressions_keep_a_small_input_pulled() {
         use super::super::cursor::{CursorOptions, ExecutionMode, QueryExecution, query_execution};
@@ -732,7 +732,11 @@ mod tests {
             max_memory_bytes: Some(1 << 20),
             ..options()
         };
-        for mode in [ExecutionMode::Eager, ExecutionMode::Auto] {
+        for mode in [
+            ExecutionMode::Eager,
+            ExecutionMode::Auto,
+            ExecutionMode::Streaming,
+        ] {
             let rows = match query_execution(
                 store.snapshot(),
                 &text,
@@ -744,7 +748,10 @@ mod tests {
             {
                 QueryExecution::Select(mut c) => {
                     let mut n = 0;
-                    while let Some(b) = c.next_batch().unwrap() {
+                    while let Some(b) = c
+                        .next_batch()
+                        .unwrap_or_else(|e| panic!("{mode:?}: {e}\n{:#?}", c.plan()))
+                    {
                         n += b.len();
                     }
                     n

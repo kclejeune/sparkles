@@ -190,6 +190,12 @@ impl ResultCache {
         self.ns
     }
 
+    /// The weight of the largest result the cache keeps, as [`ResultCache::put`] weighs
+    /// a table: eight bytes a cell.
+    pub(crate) fn max_entry_bytes(&self) -> u64 {
+        self.store.max_entry_bytes
+    }
+
     /// Look up a cached result stored under exactly `key`. The request's row and memory
     /// budgets apply before the columns are copied, exactly as they would to recomputing
     /// the result.
@@ -523,22 +529,33 @@ struct Stable {
 /// an insertion first needs it. The executor keeps it beside the key for one evaluation
 /// of the subtree, so the key itself stays plain shared data.
 pub(crate) struct KeyPlan<'n> {
-    node: &'n Node,
+    /// The subtree, or `None` once only its footprint is kept.
+    node: Option<&'n Node>,
     footprint: std::cell::OnceCell<Option<Footprint>>,
 }
 
 impl<'n> KeyPlan<'n> {
     pub(crate) fn new(node: &'n Node) -> KeyPlan<'n> {
         KeyPlan {
-            node,
+            node: Some(node),
             footprint: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The plan of a subtree that is no longer at hand, by the footprint taken from it
+    /// with [`KeyPlan::take_footprint`]. A cursor keeps it while it pulls the subtree's
+    /// rows, to store them when they are all out.
+    pub(crate) fn of_footprint(footprint: Option<Footprint>) -> KeyPlan<'static> {
+        KeyPlan {
+            node: None,
+            footprint: std::cell::OnceCell::from(footprint),
         }
     }
 
     /// The footprint of the subtree.
     fn footprint(&self) -> Option<&Footprint> {
         self.footprint
-            .get_or_init(|| footprint_of(self.node))
+            .get_or_init(|| self.node.and_then(footprint_of))
             .as_ref()
     }
 
@@ -547,7 +564,12 @@ impl<'n> KeyPlan<'n> {
         let node = self.node;
         self.footprint
             .into_inner()
-            .unwrap_or_else(|| footprint_of(node))
+            .unwrap_or_else(|| node.and_then(footprint_of))
+    }
+
+    /// [`KeyPlan::into_footprint`], for [`KeyPlan::of_footprint`].
+    pub(crate) fn take_footprint(self) -> Option<Footprint> {
+        self.into_footprint()
     }
 }
 

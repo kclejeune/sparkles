@@ -13,9 +13,18 @@ use sparkles_core::store::{Store, StoreOptions};
 use sparkles_core::{BudgetKind, Error};
 use std::sync::Arc;
 
+/// A store without the full-result cache, so that every run of a query in these tests
+/// exercises its operators, whichever run came before it.
+fn uncached() -> StoreOptions {
+    StoreOptions {
+        result_cache_bytes: 0,
+        ..Default::default()
+    }
+}
+
 /// Objects of every kind, with many ties, in an order unrelated to the sort.
 fn store(n: usize) -> Store {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = (0..n)
         .map(|i| {
             let k = (i * 7919) % n;

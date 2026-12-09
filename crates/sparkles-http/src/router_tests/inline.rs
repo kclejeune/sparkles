@@ -144,6 +144,44 @@ async fn an_algorithm_inside_exists_over_an_empty_pattern_is_never_run_in_place(
     }
 }
 
+/// The same queries asked for as streams answer as the eager ones do, with no row,
+/// where an algorithm call planned without a group once tripped the cursor's check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_algorithm_inside_exists_over_an_empty_pattern_streams() {
+    let s = server();
+    for q in [
+        "PREFIX algo: <urn:x-sparkles:algo#> SELECT ?s WHERE { ?s <urn:no:rows> ?o FILTER EXISTS { SERVICE algo:bfs { [] algo:source ?s ; algo:node ?n } } }",
+        "PREFIX algo: <urn:x-sparkles:algo#> SELECT ?s WHERE { ?s <urn:no:rows> ?o FILTER NOT EXISTS { SERVICE algo:bfs { [] algo:source ?s ; algo:node ?n } } }",
+        "PREFIX algo: <urn:x-sparkles:algo#> SELECT ?s WHERE { ?s ?p ?o FILTER EXISTS { SERVICE algo:bfs { [] algo:source ?s ; algo:node ?n } } }",
+    ] {
+        let req = Request::post("/ds/sparql?execution=streaming")
+            .header(header::CONTENT_TYPE, "application/sparql-query")
+            .header(header::ACCEPT, "application/sparql-results+json")
+            .body(Body::from(q.to_string()))
+            .unwrap();
+        let streamed = send(&s.app, req).await;
+        assert_eq!(streamed.status, StatusCode::OK, "{q}: {}", streamed.text());
+        let req = Request::post("/ds/sparql?execution=eager")
+            .header(header::CONTENT_TYPE, "application/sparql-query")
+            .header(header::ACCEPT, "application/sparql-results+json")
+            .body(Body::from(q.to_string()))
+            .unwrap();
+        let eager = send(&s.app, req).await;
+        assert_eq!(eager.status, StatusCode::OK, "{q}: {}", eager.text());
+        let rows = |r: &Resp| {
+            let mut rows = r.json()["results"]["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        assert_eq!(rows(&streamed), rows(&eager), "{q}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_quick_query_reports_its_error_and_runs_on_the_pool_next() {
     let s = server();

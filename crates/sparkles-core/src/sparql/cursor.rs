@@ -21,6 +21,7 @@ use std::time::Instant;
 
 pub(super) mod binary;
 mod bind;
+mod cached;
 mod countjoin;
 mod distinct;
 mod expand;
@@ -1544,6 +1545,13 @@ fn batch_cap(ctx: &Ctx, options: &CursorOptions, want: usize, width: usize) -> u
         .min(ctx.rows_within_budget(width).max(1))
 }
 
+/// `cap`, or fewer rows for an operator that has produced `rows`: no more than the row
+/// past the row budget, so that a refusal names the row that passed the budget, as an
+/// eager operator's does, and not the end of a batch.
+fn row_budget_cap(ctx: &Ctx, rows: usize, cap: usize) -> usize {
+    cap.min(ctx.max_rows.saturating_sub(rows).saturating_add(1))
+}
+
 fn capacity_bytes(table: &Table) -> u64 {
     let columns = table
         .cols
@@ -1736,6 +1744,10 @@ pub struct QueryCursor {
     timing: Timing,
     depth: usize,
     shared: bool,
+    /// The copy of the root's batches for the result cache, until the cursor completes.
+    fill: Option<Box<cached::Fill>>,
+    /// The result a cache hit serves, charged until the cursor ends.
+    _cached: Option<OwnedCharge>,
     _plan_charge: OwnedCharge,
 }
 
@@ -1958,7 +1970,11 @@ fn from_prepared(
     kind: QueryKind,
 ) -> Result<(QueryCursor, Option<graph::Spec>, QueryKind)> {
     let ctx = prepared.ctx;
-    let bytes = plan_bytes(&prepared.node).saturating_add(query.len() as u64 * 16);
+    // The plan holds the terms and tables the text names, which `plan_bytes` counts. What
+    // an open cursor keeps of the text itself, such as a graph template or the names of
+    // its variables, is at most the text, so a long literal is not charged many times
+    // over and a LIMIT over it answers within the budget it does eagerly.
+    let bytes = plan_bytes(&prepared.node).saturating_add(query.len() as u64);
     let charge = OwnedCharge::new(&ctx, bytes)?;
     let variables = Variables::new(&ctx, &prepared.pattern, &prepared.node.vars, query)?;
     let spec = graph::Spec::from_parsed(parsed, options)?;
@@ -1966,8 +1982,36 @@ fn from_prepared(
         ctx.strict_cursor
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let root = Operator::build_for(&ctx, prepared.node, cursor.fallback, false)?;
-    let plan = root.describe_with_graph_branches(&ctx)?;
+    let (root, plan, fill, cached) =
+        match cached::open(&ctx, &prepared.node, !prepared.bound.is_empty())? {
+            cached::Lookup::Hit(table, charge) => {
+                // the cached rows, under the plan they were computed from
+                let plan = cached_plan(&ctx, &prepared.node);
+                let rows = table.len;
+                let node = Node::leaf(
+                    Kind::Values(table),
+                    prepared.node.vars.clone(),
+                    rows as f64,
+                    "the result cache".into(),
+                );
+                drop(prepared.node);
+                let mut root = Operator::build_for(&ctx, node, cursor.fallback, false)?;
+                // The lookup checked the rows against the output limit, and they count as
+                // produced once, as an eager hit's do, not as an operator's rows.
+                ctx.produced(rows)?;
+                root.count_pairs = Some(false);
+                (root, plan, None, Some(charge))
+            }
+            lookup => {
+                let root = Operator::build_for(&ctx, prepared.node, cursor.fallback, false)?;
+                let plan = root.describe_with_graph_branches(&ctx)?;
+                let fill = match lookup {
+                    cached::Lookup::Fill(fill) => Some(fill),
+                    _ => None,
+                };
+                (root, plan, fill, None)
+            }
+        };
     ctx.check()?;
     let shared = kind == QueryKind::Select && prepared.bound.is_empty();
     Ok((
@@ -1990,11 +2034,47 @@ fn from_prepared(
             },
             depth: levels,
             shared,
+            fill,
+            _cached: cached,
             _plan_charge: charge,
         },
         spec,
         kind,
     ))
+}
+
+/// The plan of a cursor that the result cache answers: the plan the result was computed
+/// from, marked cached at its root, with the operators below it never run, as an eager
+/// plan shows a cache hit.
+fn cached_plan(ctx: &Ctx, node: &Node) -> CursorPlan {
+    const WHY: &str = "the result of a parent was read from the result cache";
+    fn skipped(mut operator: PlanInfo) -> CursorPlan {
+        let children = std::mem::take(&mut operator.children);
+        CursorPlan {
+            operator,
+            materializes: false,
+            full_input_before_output: false,
+            growing_state: false,
+            complete: true,
+            reason: None,
+            children: children.into_iter().map(skipped).collect(),
+        }
+    }
+    let mut operator = exec::describe(ctx, node);
+    if ctx.should_redact_plan() {
+        operator.redact();
+    }
+    operator.cached = true;
+    let children = std::mem::take(&mut operator.children);
+    CursorPlan {
+        operator,
+        materializes: false,
+        full_input_before_output: false,
+        growing_state: false,
+        complete: false,
+        reason: None,
+        children: children.into_iter().map(|c| skipped(c.skip(WHY))).collect(),
+    }
 }
 
 pub fn ask_streaming(
@@ -2394,8 +2474,8 @@ fn cursor_fits(
 
 /// Fixed and peak opening memory charges that [`from_prepared`] acquires before any
 /// cursor batch is pulled:
-/// - `retained`: `plan_bytes(node) + query.len() * 16 + Variables` credit, held for
-///   both the opening and pull phases.
+/// - `retained`: `plan_bytes(node) + query.len() + Variables` credit, held for both the
+///   opening and pull phases.
 /// - `open_peak`: `retained + max(star_workspace, validation_clone_peak(node))`, the
 ///   peak during `Variables::new` and `Operator::build_for` (transient validation clones
 ///   drop before pulling begins).
@@ -2405,7 +2485,7 @@ fn cursor_open_bytes(
     pattern: Option<&spargebra::algebra::GraphPattern>,
     query: &str,
 ) -> Result<(u64, u64)> {
-    let plan = plan_bytes(node).saturating_add((query.len() as u64).saturating_mul(16));
+    let plan = plan_bytes(node).saturating_add(query.len() as u64);
     let (var_retained, var_workspace) = Variables::estimate_bytes(ctx, pattern, &node.vars, query)?;
     let retained = plan.saturating_add(var_retained);
     let transient = var_workspace.max(validation_clone_peak(node));
@@ -2843,7 +2923,7 @@ pub fn query_execution_with_plan(
     if mode == ExecutionMode::Streaming
         || (mode == ExecutionMode::Auto && cursor.fallback == FallbackPolicy::RejectMaterialization)
     {
-        return Ok(query_cursor(snapshot, query, options, cursor)?);
+        return query_cursor_with_plan(snapshot, query, options, cursor);
     }
     let started = Instant::now();
     // The parser recurses once per bracket, and spargebra refuses a text with more than
@@ -2894,7 +2974,7 @@ pub fn query_execution_parsed_with_plan(
     if mode == ExecutionMode::Streaming
         || (mode == ExecutionMode::Auto && cursor.fallback == FallbackPolicy::RejectMaterialization)
     {
-        return Ok(query_cursor_from_parsed(
+        return query_cursor_from_parsed(
             snapshot,
             parsed.query(),
             levels,
@@ -2903,7 +2983,7 @@ pub fn query_execution_parsed_with_plan(
             cursor,
             started,
             parse_ms,
-        )?);
+        );
     }
     depth::with_stack(levels, || {
         query_execution_parsed_inner(
@@ -3142,11 +3222,9 @@ fn query_cursor_from_parsed(
     cursor: &CursorOptions,
     started: Instant,
     parse_ms: f64,
-) -> Result<QueryExecution> {
+) -> std::result::Result<QueryExecution, Box<super::Failed>> {
     if cursor.batch_rows == 0 || cursor.batch_bytes == 0 {
-        return Err(Error::invalid(
-            "cursor batch rows and bytes must be positive",
-        ));
+        return Err(Error::invalid("cursor batch rows and bytes must be positive").into());
     }
     let (where_cursor, spec, kind) = open_parsed_cursor_input(
         snapshot,
@@ -3162,24 +3240,7 @@ fn query_cursor_from_parsed(
         Some(levels),
         None,
     )?;
-    match kind {
-        QueryKind::Select => Ok(QueryExecution::Select(Box::new(where_cursor))),
-        QueryKind::Ask => {
-            let levels = where_cursor.depth;
-            finish_ask(where_cursor).map(|result| {
-                QueryExecution::Ask(Box::new(AskResult {
-                    result: Some(result),
-                    depth: levels,
-                }))
-            })
-        }
-        _ => graph::from_pattern(
-            where_cursor,
-            spec.expect("graph specification"),
-            query.len(),
-        )
-        .map(|cursor| QueryExecution::Graph(Box::new(cursor))),
-    }
+    execution_of(where_cursor, spec, kind, query.len())
 }
 
 /// Explicit execution of any query form. SELECT and graph output are pull
@@ -3277,24 +3338,43 @@ pub fn query_cursor(
     options: &QueryOptions,
     cursor: &CursorOptions,
 ) -> Result<QueryExecution> {
+    query_cursor_with_plan(snapshot, query, options, cursor).map_err(|f| f.error)
+}
+
+/// [`query_cursor`], with the plan as far as it ran of an ASK that failed while it
+/// pulled its answer, as an eager query that fails keeps its plan.
+fn query_cursor_with_plan(
+    snapshot: Arc<Snapshot>,
+    query: &str,
+    options: &QueryOptions,
+    cursor: &CursorOptions,
+) -> std::result::Result<QueryExecution, Box<super::Failed>> {
     let (where_cursor, spec, kind) = open_pattern_cursor(snapshot, query, options, cursor, None)?;
+    execution_of(where_cursor, spec, kind, query.len())
+}
+
+/// The execution of an opened pattern cursor of `kind`: the cursor of a SELECT or a
+/// graph query, or the answer of an ASK, which keeps its partial plan when it fails.
+fn execution_of(
+    where_cursor: QueryCursor,
+    spec: Option<graph::Spec>,
+    kind: QueryKind,
+    text_len: usize,
+) -> std::result::Result<QueryExecution, Box<super::Failed>> {
     match kind {
         QueryKind::Select => Ok(QueryExecution::Select(Box::new(where_cursor))),
         QueryKind::Ask => {
             let levels = where_cursor.depth;
-            finish_ask(where_cursor).map(|result| {
+            finish_ask_with_plan(where_cursor).map(|result| {
                 QueryExecution::Ask(Box::new(AskResult {
                     result: Some(result),
                     depth: levels,
                 }))
             })
         }
-        _ => graph::from_pattern(
-            where_cursor,
-            spec.expect("graph specification"),
-            query.len(),
-        )
-        .map(|cursor| QueryExecution::Graph(Box::new(cursor))),
+        _ => graph::from_pattern(where_cursor, spec.expect("graph specification"), text_len)
+            .map(|cursor| QueryExecution::Graph(Box::new(cursor)))
+            .map_err(Into::into),
     }
 }
 
@@ -3671,6 +3751,9 @@ impl QueryCursor {
             match attempt {
                 Ok(SharedAttempt::Unsupported) => self.shared = false,
                 Ok(SharedAttempt::Ready(batch)) => {
+                    // The shared path reads a projection or a slice of one scan, which is
+                    // as cheap to run again as the scans the result cache leaves out.
+                    self.fill = None;
                     let root = self.root.as_mut().expect("open cursor");
                     root.update_plan(&mut self.plan);
                     let complete = root.done || batch.is_none();
@@ -3729,6 +3812,11 @@ impl QueryCursor {
             self.ctx.check()?;
             let root = self.root.as_mut().expect("an open cursor has an operator");
             let mut batch = root.next(&self.ctx, &self.options, rows)?;
+            if let (Some(b), Some(fill)) = (&batch, &mut self.fill)
+                && !fill.push(&b.table)
+            {
+                self.fill = None;
+            }
             if let Some(b) = &mut batch {
                 b.project(&self.variables.ids)?;
                 for (var, id) in &self.bound {
@@ -3751,6 +3839,9 @@ impl QueryCursor {
                     self.emitted = self.emitted.saturating_add(b.table.len as u64);
                 }
                 if batch.is_none() || self.root.as_ref().is_some_and(|r| r.done) {
+                    if let Some(fill) = self.fill.take() {
+                        fill.finish(&self.ctx, self.timing.exec_ms);
+                    }
                     self.terminate(CursorStatus::Complete);
                 }
                 Ok(batch)
@@ -3779,6 +3870,8 @@ impl QueryCursor {
         }
         self.status = status;
         self.ended = Some(Instant::now());
+        // a cursor that did not complete keeps nothing in the result cache
+        self.fill = None;
         // Destruction stays on the depth-protected calling thread.
         depth::with_stack(self.depth, || {
             self.root = None;
@@ -6223,10 +6316,13 @@ impl Operator {
         }
         ctx.check()?;
         let began = Instant::now();
-        let cap = want
+        let mut cap = want
             .min(options.batch_rows)
             .min(crate::index::BLOCK_ROWS)
             .min((options.batch_bytes / self.vars.len().max(1).saturating_mul(8)).max(1));
+        if self.count_pairs.is_none() {
+            cap = row_budget_cap(ctx, self.rows, cap);
+        }
         let result = match &mut self.state {
             State::Scan(scan) => {
                 let result = scan.next_shared(ctx, vars, cap);
@@ -6313,7 +6409,10 @@ impl Operator {
         }
         ctx.check()?;
         let began = Instant::now();
-        let cap = batch_cap(ctx, options, want, self.vars.len());
+        let mut cap = batch_cap(ctx, options, want, self.vars.len());
+        if self.count_pairs.is_none() {
+            cap = row_budget_cap(ctx, self.rows, cap);
+        }
         let result = (|| {
             let result = self.next_inner(ctx, options, cap);
             self.info.time_ms += began.elapsed().as_secs_f64() * 1000.0;
@@ -11333,8 +11432,11 @@ mod retained_variable_tests {
             values.push_str(&format!("{i} "));
         }
         values.push('}');
+        // A comment as long as sixteen times the VALUES text keeps the text's opening
+        // charge, which counts each byte once, past the cursor's headroom.
         let q = format!(
-            "SELECT (COUNT(*) AS ?n) {{ <urn:s0> <urn:e0> ?v0 FILTER (IF(false, EXISTS {{ ?v0 <urn:e1> ?v1 . {values} }}, false)) }}"
+            "SELECT (COUNT(*) AS ?n) {{ <urn:s0> <urn:e0> ?v0 FILTER (IF(false, EXISTS {{ ?v0 <urn:e1> ?v1 . {values} }}, false)) }}\n#{}",
+            "padding".repeat(16 * values.len() / 7)
         );
         let parsed = super::super::parse_query(&q, None, &[]).unwrap();
 
@@ -11382,8 +11484,8 @@ mod retained_variable_tests {
         let (open_retained, open_peak) =
             cursor_open_bytes(&probe_p.ctx, &probe_p.node, Some(&probe_p.pattern), &q).unwrap();
         assert!(
-            open_retained > outer_plan.saturating_add((q.len() as u64) * 16),
-            "open_retained ({open_retained}) must include query text * 16 + Variables credit"
+            open_retained > outer_plan.saturating_add(q.len() as u64),
+            "open_retained ({open_retained}) must include query text + Variables credit"
         );
         assert!(
             open_peak >= open_retained.saturating_add(one_copy),
@@ -11393,7 +11495,7 @@ mod retained_variable_tests {
         drop(probe_p);
 
         // 1. Large query text + opening charges: budget that fits cached plan + outer
-        //    plan_bytes + validation_clone_peak + headroom, but NOT query.len() * 16 +
+        //    plan_bytes + validation_clone_peak + headroom, but NOT query.len() +
         //    Variables credit, must refuse in auto_streaming_lease.
         let text_limit = cached_bytes
             .saturating_add(outer_plan)
@@ -11401,7 +11503,7 @@ mod retained_variable_tests {
             .saturating_add(base_headroom);
         assert!(
             text_limit < cached_bytes.saturating_add(open_peak),
-            "expected query text * 16 to push open_peak past text_limit"
+            "expected query text to push open_peak past text_limit"
         );
         let pool = super::super::pool::QueryPool::new(text_limit);
         let opts = QueryOptions {
@@ -11600,9 +11702,9 @@ mod retained_variable_tests {
         };
         assert!(!result.value());
 
-        let padded = format!("{ask}\n#{}", "padding".repeat(1 << 16));
+        let padded = format!("{ask}\n#{}", "padding".repeat(1 << 20));
         let tight = prepare_ask(&padded);
-        assert!((padded.len() as u64) * 16 > clone_limit);
+        assert!(padded.len() as u64 > clone_limit);
         assert!(!tight.ctx.streams(), "the fixed opening costs do not fit");
     }
 
@@ -12216,8 +12318,8 @@ mod retained_variable_tests {
             group = &mut group.children[0];
         }
         group.children[0].est = AUTO_GROUP_ROWS;
-        let padded = format!("{query}\n#{}", "padding".repeat(32_000));
-        assert!(padded.len() as u64 * 16 > limit);
+        let padded = format!("{query}\n#{}", "padding".repeat(320_000));
+        assert!(padded.len() as u64 > limit);
         assert!(!prepared.ctx.has_sampled());
         let baseline = prepared.ctx.live_bytes();
         EXISTS_PLANS_BUILT.with(|n| n.set(0));
@@ -12255,10 +12357,10 @@ mod retained_variable_tests {
         assert!(snapshot.delta.is_empty());
         let query = "SELECT ?s { ?s <urn:p> ?o
             FILTER EXISTS { ?o <urn:q> ?y FILTER(isLITERAL(?y)) } }";
-        let padded = format!("{query}\n#{}", "padding".repeat(32_000));
+        let padded = format!("{query}\n#{}", "padding".repeat(320_000));
         let parsed = super::super::parse_query(&padded, None, &[]).unwrap();
         let limit = 2 << 20;
-        assert!(padded.len() as u64 * 16 > limit);
+        assert!(padded.len() as u64 > limit);
         let opts = QueryOptions {
             max_memory_bytes: Some(limit),
             optimizations: Some(super::super::ctx::Optimizations {

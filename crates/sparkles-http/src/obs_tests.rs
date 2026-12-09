@@ -1862,6 +1862,18 @@ async fn row_limit_keeps_507() {
         // the scan is refused at its sixth row, before the whole table is built
         (Some("rows"), Some(5), Some(6))
     );
+    // and so is a streamed scan, which asks for no row past the budget
+    let r = tsv(&s.app, &format!("{ALL}&execution=streaming")).await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+    let j = r.json();
+    assert_eq!(
+        (
+            j["budget"].as_str(),
+            j["limit"].as_u64(),
+            j["requested"].as_u64()
+        ),
+        (Some("rows"), Some(5), Some(6))
+    );
 }
 
 // ------------------------------------------------------------------- access log ------
