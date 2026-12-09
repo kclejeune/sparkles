@@ -190,6 +190,12 @@ impl ResultCache {
         self.ns
     }
 
+    /// The weight of the largest result the cache keeps, as [`ResultCache::put`] weighs
+    /// a table: eight bytes a cell.
+    pub(crate) fn max_entry_bytes(&self) -> u64 {
+        self.store.max_entry_bytes
+    }
+
     /// Look up a cached result stored under exactly `key`. The request's row and memory
     /// budgets apply before the columns are copied, exactly as they would to recomputing
     /// the result.
@@ -207,6 +213,46 @@ impl ResultCache {
         ctx: &Ctx,
     ) -> crate::error::Result<Option<Table>> {
         self.get_planned(key, Some(plan), ctx)
+    }
+
+    /// [`get_with_plan`](Self::get_with_plan) for a cursor, which holds a hit under a
+    /// charge of its own. `admit` gets the shape of the copy a hit makes, as rows,
+    /// columns and sort variables, and returns the copy's charge, or `None` when the
+    /// query cannot hold it. The columns are copied only once the charge is taken, and
+    /// an entry that is refused counts as a miss, since the query computes its result.
+    pub(crate) fn probe_with_plan<C>(
+        &self,
+        key: &CacheKey,
+        plan: &KeyPlan<'_>,
+        ctx: &Ctx,
+        admit: impl FnOnce(usize, usize, usize) -> Option<C>,
+    ) -> crate::error::Result<Probe<C>> {
+        if self.store.cache.is_none() {
+            return Ok(Probe::Miss);
+        }
+        let Some(e) = self.lookup(key, Some(plan), ctx)? else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(Probe::Miss);
+        };
+        let charge = match ctx.check_output_rows(e.len) {
+            Ok(()) => admit(e.len, e.cols.len(), e.sorted.len()),
+            Err(crate::error::Error::BudgetExceeded(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let Some(charge) = charge else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(Probe::Refused);
+        };
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        let vars: Vec<VarId> = e.vars.iter().map(|n| ctx.var(key.resolve(n))).collect();
+        let sorted: Vec<VarId> = e.sorted.iter().map(|n| ctx.var(key.resolve(n))).collect();
+        let table = Table {
+            vars,
+            cols: (*e.cols).clone(),
+            len: e.len,
+            sorted,
+        };
+        Ok(Probe::Hit(table, charge))
     }
 
     fn get_planned(
@@ -519,26 +565,47 @@ struct Stable {
     prefix: usize,
 }
 
+/// What [`ResultCache::probe_with_plan`] found.
+pub(crate) enum Probe<C> {
+    /// No entry answers the key.
+    Miss,
+    /// An entry answers the key, and the query cannot hold a copy of it.
+    Refused,
+    /// A copy of the entry, under the charge the caller took for it.
+    Hit(Table, C),
+}
+
 /// The subtree a cache key describes, with its footprint, built when a reuse proof or
 /// an insertion first needs it. The executor keeps it beside the key for one evaluation
 /// of the subtree, so the key itself stays plain shared data.
 pub(crate) struct KeyPlan<'n> {
-    node: &'n Node,
+    /// The subtree, or `None` once only its footprint is kept.
+    node: Option<&'n Node>,
     footprint: std::cell::OnceCell<Option<Footprint>>,
 }
 
 impl<'n> KeyPlan<'n> {
     pub(crate) fn new(node: &'n Node) -> KeyPlan<'n> {
         KeyPlan {
-            node,
+            node: Some(node),
             footprint: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The plan of a subtree that is no longer at hand, by the footprint taken from it
+    /// with [`KeyPlan::take_footprint`]. A cursor keeps it while it pulls the subtree's
+    /// rows, to store them when they are all out.
+    pub(crate) fn of_footprint(footprint: Option<Footprint>) -> KeyPlan<'static> {
+        KeyPlan {
+            node: None,
+            footprint: std::cell::OnceCell::from(footprint),
         }
     }
 
     /// The footprint of the subtree.
     fn footprint(&self) -> Option<&Footprint> {
         self.footprint
-            .get_or_init(|| footprint_of(self.node))
+            .get_or_init(|| self.node.and_then(footprint_of))
             .as_ref()
     }
 
@@ -547,7 +614,12 @@ impl<'n> KeyPlan<'n> {
         let node = self.node;
         self.footprint
             .into_inner()
-            .unwrap_or_else(|| footprint_of(node))
+            .unwrap_or_else(|| node.and_then(footprint_of))
+    }
+
+    /// [`KeyPlan::into_footprint`], for [`KeyPlan::of_footprint`].
+    pub(crate) fn take_footprint(self) -> Option<Footprint> {
+        self.into_footprint()
     }
 }
 

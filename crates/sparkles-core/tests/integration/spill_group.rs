@@ -8,10 +8,19 @@ use sparkles_core::store::{Store, StoreOptions};
 use sparkles_core::{BudgetKind, Error};
 use std::sync::Arc;
 
+/// A store without the full-result cache, so that every run of a query in these tests
+/// exercises its operators, whichever run came before it.
+fn uncached() -> StoreOptions {
+    StoreOptions {
+        result_cache_bytes: 0,
+        ..Default::default()
+    }
+}
+
 /// `groups` subjects with three values each, written in an order unrelated to the
 /// subjects, and a label on every other subject.
 fn store(groups: usize) -> Store {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let n = groups * 3;
     let data = (0..n)
         .map(|i| {
@@ -474,7 +483,7 @@ fn sorted(mut rows: Vec<String>) -> Vec<String> {
 /// unbound in one order and 1 in another.
 #[test]
 fn integer_sums_do_not_depend_on_the_order_of_their_rows() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let max = i64::MAX;
     let orders = [
         format!("-{max} {max} 1"),
@@ -513,7 +522,7 @@ fn integer_sums_do_not_depend_on_the_order_of_their_rows() {
 /// DISTINCT set or a GROUP_CONCAT text, exceeds the budget cannot be split and fails.
 #[test]
 fn a_group_larger_than_its_partition_is_aggregated_whole() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let small = 20_000;
     let big = 300_000;
     let n = small * 3 + big;
@@ -607,7 +616,7 @@ fn parallel_eager_grouping_hands_off_cleanly_to_spill() {
     // 2. Non-inline tiny-double AVG(?v) eager grouping (8,192 groups × 2 rows = 16,384 rows):
     // tight memory forces `group_or_spill` retry; unlatched fallible interning lets spill
     // complete cleanly and match the unconstrained eager result.
-    let ds = Store::in_memory(StoreOptions::default());
+    let ds = Store::in_memory(uncached());
     let tiny_base = (1e-250_f64).to_bits();
     let mut data = String::new();
     for k in 0..8_192usize {

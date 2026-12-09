@@ -1115,24 +1115,7 @@ fn execute_owned_with_diagnostics<'ctx>(
     ctx.check()
         .inspect_err(|_| fail(ctx, n, Instant::now(), Vec::new()))?;
     let results = &ctx.snap.results;
-    let cacheable = ctx.snap.cacheable
-        && ctx.use_cache
-        && results.enabled()
-        && !matches!(
-            n.kind,
-            Kind::Scan(_)
-                | Kind::RangeScan(..)
-                | Kind::Values(_)
-                | Kind::SharedValues(_)
-                | Kind::GraphNames(_)
-                | Kind::GraphBranches(_)
-                | Kind::Empty
-                | Kind::CountScan { .. }
-                | Kind::CountDistinctScan { .. }
-                | Kind::GroupCountScan { .. }
-                | Kind::CountJoinRuns { .. }
-        );
-    // (spatial operators are cached: an index search is not cheap to repeat)
+    let cacheable = ctx.snap.cacheable && ctx.use_cache && results.enabled() && caches(&n.kind);
     let key = if cacheable {
         super::cache::key(n, ctx)
     } else {
@@ -1176,6 +1159,26 @@ fn execute_owned_with_diagnostics<'ctx>(
         }
     }
     Ok((t, info))
+}
+
+/// Whether the result cache keeps the result of a node of `kind`. Leaf scans and value
+/// tables are cheap to recompute and bypass it, and spatial operators are cached, since
+/// an index search is not cheap to repeat.
+pub(super) fn caches(kind: &Kind) -> bool {
+    !matches!(
+        kind,
+        Kind::Scan(_)
+            | Kind::RangeScan(..)
+            | Kind::Values(_)
+            | Kind::SharedValues(_)
+            | Kind::GraphNames(_)
+            | Kind::GraphBranches(_)
+            | Kind::Empty
+            | Kind::CountScan { .. }
+            | Kind::CountDistinctScan { .. }
+            | Kind::GroupCountScan { .. }
+            | Kind::CountJoinRuns { .. }
+    )
 }
 
 /// The inputs of an operator, from a caller that produces each child's table itself.

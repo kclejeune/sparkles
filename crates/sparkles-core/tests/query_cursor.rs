@@ -13,6 +13,15 @@ use std::sync::{
 };
 use std::time::Duration;
 
+/// A store without the full-result cache, so that every run of a query in these tests
+/// exercises its operators, whichever run came before it.
+fn uncached() -> StoreOptions {
+    StoreOptions {
+        result_cache_bytes: 0,
+        ..Default::default()
+    }
+}
+
 // The test-only reference evaluator (roadmap item 512), the oracle of the seeded
 // differential queries.
 #[path = "support/reference/mod.rs"]
@@ -34,7 +43,7 @@ impl ApplicationQueryRows for sparkles_core::sparql::QueryResult {
 }
 
 fn store(n: usize) -> Store {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = (0..n)
         .map(|i| format!("<urn:s:{i}> <urn:p> {i} .\n"))
         .collect::<String>();
@@ -99,7 +108,7 @@ fn inline_and_dictionary_scalars_match_eager_across_batches() {
 
 #[test]
 fn computed_id_reuse_respects_budgets_options_and_impure_expressions() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = (0..10_000)
         .map(|i| format!("<urn:s:{i}> <urn:p> {} .\n", i % 7))
         .collect::<String>();
@@ -146,7 +155,7 @@ fn computed_id_reuse_respects_budgets_options_and_impure_expressions() {
 
 #[test]
 fn batch_filter_reuse_preserves_term_errors_local_values_and_budget_fallback() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let terms = [
         "\"Ada Lovelace\"",
         "\"Ada\"@en",
@@ -206,7 +215,7 @@ fn batch_filter_reuse_preserves_term_errors_local_values_and_budget_fallback() {
 
 #[test]
 fn buffered_key_filters_preserve_batches_pending_rows_and_controls() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = (0..40_001)
         .map(|i| {
             format!(
@@ -284,7 +293,7 @@ fn buffered_key_filters_preserve_batches_pending_rows_and_controls() {
 
 #[test]
 fn merge_interiors_preserve_gaps_duplicates_boundaries_and_shared_compatibility() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let mut data = String::new();
     for i in 0..12_001 {
         if i % 3 != 0 || (4000..4100).contains(&i) {
@@ -362,7 +371,7 @@ fn batch_filter_does_not_cache_application_callbacks() {
         ExtensionRegistry, ScalarContext, ScalarDescriptor, ScalarError,
     };
     use std::sync::atomic::AtomicUsize;
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = (0..10_000)
         .map(|i| format!("<urn:s:{i}> <urn:p> \"same\" .\n"))
         .collect::<String>();
@@ -403,7 +412,7 @@ fn batch_filter_does_not_cache_application_callbacks() {
 #[test]
 fn key_filters_borrow_large_delta_terms_without_decoding_them() {
     use sparkles_core::id::{Id, Tag};
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let mut tx = s.write();
     let p = tx
         .intern(&oxrdf::NamedNode::new_unchecked("urn:p").into())
@@ -513,7 +522,7 @@ fn bags_match_for_filters_bind_offsets_range_and_union() {
 
 #[test]
 fn graph_union_dedup_and_repeated_variables_survive_boundaries() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     s.load(&[Source::from_bytes(
         br#"
       <urn:g:a> { <urn:a> <urn:p> <urn:a> . <urn:b> <urn:p> <urn:b> . }
@@ -758,7 +767,7 @@ fn generated_vocabulary_is_budgeted_even_with_single_row_batches() {
 
 #[test]
 fn large_term_decode_fails_without_truncating_the_literal() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = format!("<urn:s> <urn:p> \"{}\" .", "x".repeat(32 << 10));
     s.load(&[Source::from_bytes(
         data.into_bytes(),
@@ -800,7 +809,7 @@ fn charged_regex_key_filters_cover_planning_and_count_fallbacks() {
         .unwrap()
         .install(|| {
             let dir = tempfile::tempdir().unwrap();
-            let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            let s = Store::open(dir.path(), uncached()).unwrap();
             let data = (0..5000)
                 .map(|i| format!("<urn:s:{i}> <urn:p> \"Ada {i}\" .\n"))
                 .collect::<String>();
@@ -1043,7 +1052,7 @@ fn non_select_and_invalid_caps_are_rejected_at_open() {
 #[test]
 fn access_views_and_plan_redaction_match_eager() {
     use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     s.load(&[Source::from_bytes(
         b"<urn:allowed> { <urn:a> <urn:p> 1 } <urn:hidden> { <urn:b> <urn:p> 2 }".to_vec(),
         RdfFormat::TriG,
@@ -1323,7 +1332,7 @@ fn batch_writer_decoding_matches_eager_and_declines_under_a_tight_budget() {
         SolutionsFormat, write_cursor_solutions, write_solutions,
     };
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let s = Store::open(dir.path(), uncached()).unwrap();
     let terms = [
         "\"Ada\\\"\\nLovelace\"",
         "\"adá\"@en",
@@ -1461,7 +1470,7 @@ fn native_cursor_json_has_final_metadata_and_unknown_total_when_stopped() {
 #[test]
 fn persistent_snapshot_survives_compaction_and_store_drop() {
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let s = Store::open(dir.path(), uncached()).unwrap();
     s.load(&[Source::from_bytes(
         b"<urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 .".to_vec(),
         RdfFormat::Turtle,
@@ -2220,9 +2229,10 @@ fn native_graph_document_and_jena_writers_stream_and_fuse_failures() {
     let stats =
         results::write_cursor_graph_native_json(&mut cursor, &mut out, Some(2), None).unwrap();
     let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(doc["quads"].as_array().unwrap().len(), 2);
-    assert_eq!(doc["quads"][0].as_array().unwrap().len(), 4);
-    assert_eq!(doc["quads"][0][3], serde_json::Value::Null);
+    // default-graph statements are triples, as in the eager document
+    assert_eq!(doc["triples"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["triples"][0].as_array().unwrap().len(), 3);
+    assert!(doc.get("quads").is_none(), "{doc}");
     assert_eq!(doc["meta"]["totalRows"], serde_json::Value::Null);
     assert_eq!(stats.status, CursorStatus::Stopped);
     for format in [
@@ -2649,7 +2659,7 @@ fn shared_scan_projection_limit_and_offset_preserve_order_and_work_limits() {
 
 #[test]
 fn dictionary_filters_keep_exact_values_with_tight_budgets() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = (0..3000)
         .map(|i| {
             format!(
@@ -2707,7 +2717,7 @@ fn dictionary_filters_keep_exact_values_with_tight_budgets() {
 
 #[test]
 fn parallel_dictionary_order_preserves_lexical_values_and_budget_decline() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = (0..20_000)
         .map(|i| {
             format!(
@@ -2747,7 +2757,7 @@ fn parallel_dictionary_order_preserves_lexical_values_and_budget_decline() {
 
 #[test]
 fn optional_count_merges_preserve_multiplicity_with_short_and_long_key_gaps() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let mut data = String::new();
     for i in 0..5000 {
         data.push_str(&format!("<urn:s:{i}> <urn:a> 1, 2 .\n"));
@@ -2836,7 +2846,7 @@ fn cursor_reads_its_generation_after_compactions_retire_it() {
 /// concatenated arms must be sorted again, or the join misses matches.
 #[test]
 fn sort_over_union_arms_reorders_their_concatenation() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     s.load(&[Source::from_bytes(
         b"@prefix : <http://www.example.org/> . :a :p1 :b . :b :p4 :c . :a :p2 :d . :d :p3 :c . :a :p1 :e .".to_vec(),
         RdfFormat::Turtle,
@@ -3523,7 +3533,7 @@ const SEEDS: u64 = 300;
 /// aggregates, ORDER BY, LIMIT and OFFSET.
 #[test]
 fn random_queries_agree_between_cursor_and_eager_on_a_compacted_base() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     load_triples(&s, &differential_triples(0x5eed_cafe_f00d_d00d));
     s.compact().unwrap();
     let snapshot = s.snapshot();
@@ -3535,7 +3545,7 @@ fn random_queries_agree_between_cursor_and_eager_on_a_compacted_base() {
 /// The same over a base with a pending delta of inserts and deletes.
 #[test]
 fn random_queries_agree_between_cursor_and_eager_over_a_pending_delta() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let triples = differential_triples(0xdead_beef_1234_5678);
     let (old, new) = triples.split_at(triples.len() / 2);
     load_triples(&s, old);
@@ -3560,7 +3570,7 @@ fn random_queries_agree_between_cursor_and_eager_over_a_pending_delta() {
 /// the default graph cross block boundaries.
 #[test]
 fn random_queries_agree_between_cursor_and_eager_across_index_blocks() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let triples = differential_triples(0x0b10_c4ed_0000_0001);
     let copies = (sparkles_core::index::BLOCK_ROWS * 2).div_ceil(triples.len());
     let mut data = String::new();
@@ -3593,7 +3603,7 @@ fn random_queries_agree_between_cursor_and_eager_through_a_masked_view() {
     use sparkles_core::access::{
         Caller, GraphAccess, Graphs, Limits, Protection, Rule, TripleRules,
     };
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let mut triples = differential_triples(0x0a11_0ced_0000_0002);
     triples.push("<urn:s:1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Hidden>".into());
     let extra = triples.split_off(triples.len() - 4);
@@ -4361,7 +4371,7 @@ fn mixed_order_store(seed: u64, n: usize) -> Store {
             data.push_str(&format!("<urn:s:{subject}> <urn:w> {} .\n", small * 7));
         }
     }
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     s.load(&[Source::from_bytes(
         data.into_bytes(),
         RdfFormat::Turtle,
@@ -4416,7 +4426,7 @@ fn streaming_top_k_matches_eager_in_order_at_every_batch_size() {
 
 #[test]
 fn streaming_top_k_matches_eager_with_compacted_iris_and_offset() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     s.load(&[Source::from_bytes(
         b"<urn:a> <urn:p> <urn:b> . <urn:c> <urn:p> <urn:d> . <urn:e> <urn:p> <urn:f> .".to_vec(),
         RdfFormat::Turtle,
@@ -4544,7 +4554,7 @@ fn work_that_copies_the_deadline_takes_the_paused_one() {
 /// A store of `n` subjects with a name, of which every seventh contains "Ada", and an
 /// integer that repeats every 100 subjects.
 fn named(n: usize) -> Store {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = (0..n)
         .map(|i| {
             let name = if i % 7 == 0 { "Ada" } else { "Grace" };
@@ -4714,7 +4724,7 @@ fn top_k_keeps_the_callers_byte_cap_when_its_input_does_not_grow() {
 /// before, which a row entering the heap does not change.
 #[test]
 fn top_k_over_improving_input_with_repeated_values_matches_eager() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let n = 60_000;
     let data = (0..n)
         .map(|i| format!("<urn:s:{i:07}> <urn:v> \"v{:07}\" .\n", i / 2))
@@ -4837,7 +4847,7 @@ fn decoding_ahead_under_tight_budgets_and_failing_writers() {
 /// key, because a later heap can rank it again, so every batch size gives eager's answer.
 #[test]
 fn top_k_over_a_cycle_of_partially_ordered_keys_matches_eager_at_every_batch_size() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let dt = |v: &str| format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#dateTime>");
     let (p, q, a) = (
         dt("2020-01-02T01:00:00+05:00"),
@@ -4889,7 +4899,7 @@ fn top_k_over_a_cycle_of_partially_ordered_keys_matches_eager_at_every_batch_siz
 #[test]
 fn decoding_ahead_with_growing_batches_under_tight_budgets() {
     use sparkles_core::sparql::results::{SolutionsFormat, write_cursor_solutions};
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let pad = "x".repeat(200);
     let data = (0..20_000)
         .map(|i| {
@@ -5047,7 +5057,7 @@ fn plan_has(p: &sparkles_core::sparql::PlanInfo, op: &str) -> bool {
 /// dictionary, where ids say nothing of value order. Values repeat, so ties break by the
 /// subject.
 fn decimal_store(n: usize, every: usize, extra: &str) -> Store {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let mut data = (0..n)
         .map(|i| {
             let (whole, cents) = ((i * 7919) % 5000, i % 100);
@@ -5183,7 +5193,7 @@ fn ordered_top_k_memory_does_not_grow_with_its_unordered_pieces() {
 /// same value come first, so the pairs of copies sit at either parity against the block
 /// grid.
 fn union_store(graphs: usize, shift: usize) -> Store {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let dec = "<http://www.w3.org/2001/XMLSchema#decimal>";
     let mut data = String::new();
     for i in 0..400_000 {
@@ -5304,7 +5314,7 @@ fn mixed_store(n: usize, seed: u64, delta: bool) -> Store {
         triples.push(format!("<urn:s:{i}> <urn:o> {}", term(next())));
         triples.push(format!("<urn:s:{i}> <urn:v> {}", decimal(i, next())));
     }
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let (base, added) = if delta {
         triples.split_at(triples.len() * 9 / 10)
     } else {
@@ -5530,7 +5540,7 @@ fn temporal_bind_reuse_matches_an_independent_calendar_oracle() {
         ("2000-01-01", xsd::STRING, None),
         ("1999-12-31-00:00", xsd::DATE, Some(1999)),
     ];
-    let store = Store::in_memory(StoreOptions::default());
+    let store = Store::in_memory(uncached());
     let repeats = 256;
     let mut data = String::new();
     let delta_case = cases.len() - 1;
@@ -5677,7 +5687,7 @@ fn temporal_bind_reuse_matches_an_independent_calendar_oracle() {
 
 #[test]
 fn arq_uuid_aliases_and_dynamic_calls_stay_volatile_across_cursor_morsels() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = (0..5000)
         .map(|i| format!("<urn:uuid:{i}> <urn:key> \"repeated string\" .\n"))
         .collect::<String>();
@@ -8445,7 +8455,7 @@ fn reference_str_1093_r5_keeps_min_max_fixed_across_strict_term_classes() {
 /// solution that LATERAL substitutes, BNODE across a join and its sort order.
 #[test]
 fn reference_evaluator_notes_open_choices_and_keeps_scopes() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     load_triples(
         &s,
         &[
@@ -8598,7 +8608,7 @@ fn a_refused_decode_mid_answer_keeps_the_budget_error_in_every_writer() {
         self, Format, RowCount, SolutionsFormat, WriteOptions, write,
     };
     let load = |long: bool| {
-        let s = Store::in_memory(StoreOptions::default());
+        let s = Store::in_memory(uncached());
         let data = (0..1000)
             .map(|i| {
                 if i == 600 && long {
@@ -8716,7 +8726,7 @@ fn xsd_float_double_lexical_forms_string_casts_and_xpath_regex_dot() {
     use oxrdf::Literal;
 
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let store = Store::open(dir.path(), uncached()).unwrap();
     let ttl = r#"
 @prefix ex: <http://ex.org/> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
@@ -9204,7 +9214,7 @@ ex:d_pinf_upper ex:v "+INF"^^xsd:double .
 ex:d_num ex:v "1.50"^^xsd:double .
 "#;
     {
-        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let store = Store::open(dir.path(), uncached()).unwrap();
         store
             .load(&[Source::from_bytes(
                 ttl.as_bytes().to_vec(),
@@ -9292,7 +9302,7 @@ ex:d_num ex:v "1.50"^^xsd:double .
         report.to_text()
     );
 
-    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let store = Store::open(dir.path(), uncached()).unwrap();
     assert!(
         store.snapshot().generation.vocab.numeric().is_none(),
         "legacy SPKVNUM2 must not be loaded"
@@ -9393,7 +9403,7 @@ ex:d_num ex:v "1.50"^^xsd:double .
     let clean = check(dir.path(), &CheckOptions { quick: false }).unwrap();
     assert_eq!(clean.status, Status::Ok, "{}", clean.to_text());
 
-    let reopened = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let reopened = Store::open(dir.path(), uncached()).unwrap();
     assert!(reopened.snapshot().generation.vocab.numeric().is_some());
     assert_eq!(reopened.add_numeric_column().unwrap(), None);
     verify_queries(&reopened);
@@ -9418,7 +9428,7 @@ ex:f_ninf_lower ex:v "-inf"^^xsd:float .
 "#;
     let gen_dir;
     {
-        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let store = Store::open(dir.path(), uncached()).unwrap();
         store
             .load(&[Source::from_bytes(
                 ttl.as_bytes().to_vec(),
@@ -9494,7 +9504,7 @@ ex:f_ninf_lower ex:v "-inf"^^xsd:float .
     let report = check(dir.path(), &CheckOptions { quick: false }).unwrap();
     assert_eq!(report.status, Status::Warning, "{}", report.to_text());
 
-    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let store = Store::open(dir.path(), uncached()).unwrap();
     assert_eq!(store.add_numeric_column().unwrap(), Some(0));
     assert!(
         !gen_dir.join(FILE).exists(),
@@ -9515,7 +9525,7 @@ fn directional_string_function_compatibility_and_results() {
     use oxrdf::{BaseDirection, Literal, Term};
     use sparkles_core::sparql::Optimizations;
 
-    let store = Store::in_memory(StoreOptions::default());
+    let store = Store::in_memory(uncached());
     // Populate >4,096 rows so cursor Morsels, CountFilterFromRuns and filter_scan_runs
     // all activate on the compacted base vocabulary.
     let mut nt = String::new();
@@ -9623,7 +9633,7 @@ fn directional_string_function_compatibility_and_results() {
 
     // 1. Scalar / BIND / SELECT expression compatibility matrix for all 5 functions across
     //    all 6 argument pairs (both in eager and streaming cursor execution).
-    let small = Store::in_memory(StoreOptions::default());
+    let small = Store::in_memory(uncached());
     small
         .load(&[Source::from_bytes(
             b"<urn:x> <urn:p> \"seed\" .\n".to_vec(),
@@ -9870,7 +9880,7 @@ fn directional_string_function_compatibility_and_results() {
 #[test]
 fn bind_reuse_across_batches_matches_eager_for_sparse_dense_and_unique_keys() {
     const ROWS: usize = 40_960;
-    let store = Store::in_memory(StoreOptions::default());
+    let store = Store::in_memory(uncached());
     let mut data = String::new();
     for i in 0..ROWS {
         data += &format!(
@@ -9947,4 +9957,395 @@ fn bind_reuse_across_batches_matches_eager_for_sparse_dense_and_unique_keys() {
             }
         }
     }
+}
+
+/// A streamed scan that the row budget refuses names the row that passed the budget, as
+/// an eager scan that reaches it does (`obs_tests::row_limit_keeps_507`), and not the end
+/// of the batch it was pulling.
+#[test]
+fn a_streamed_row_budget_refusal_names_the_row_past_the_budget() {
+    let s = store(9);
+    let text = "SELECT * WHERE { ?s ?p ?o }";
+    let options = QueryOptions {
+        max_rows: Some(5),
+        ..Default::default()
+    };
+    let mut c = select_cursor(s.snapshot(), text, &options, &CursorOptions::default()).unwrap();
+    let e = loop {
+        match c.next_batch() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("nine rows pass a budget of five"),
+            Err(e) => break e,
+        }
+    };
+    assert!(
+        matches!(e, Error::BudgetExceeded(b)
+            if b.kind == BudgetKind::Rows && b.limit == 5 && b.requested == 6),
+        "{e:?}"
+    );
+}
+
+/// A streamed query reads the full-result cache and fills it once it completes, as an
+/// eager query does. A cursor that stops early fills nothing.
+#[test]
+fn streamed_queries_read_and_fill_the_result_cache() {
+    use sparkles_core::sparql::{ExecutionMode, QueryExecution, query_execution};
+    let s = Store::in_memory(StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
+    let data = (0..50)
+        .map(|i| format!("<urn:s:{i}> <urn:p> {i} .\n"))
+        .collect::<String>();
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY DESC(?o)";
+    let open = || {
+        let QueryExecution::Select(c) = query_execution(
+            s.snapshot(),
+            text,
+            &QueryOptions::default(),
+            &CursorOptions {
+                batch_rows: 8,
+                ..Default::default()
+            },
+            ExecutionMode::Streaming,
+        )
+        .unwrap() else {
+            panic!("a streamed SELECT is a cursor")
+        };
+        *c
+    };
+    let cache = s.result_cache();
+    // a cursor closed after its first batch keeps nothing
+    let (hits, misses) = (cache.hits(), cache.misses());
+    let mut stopped = open();
+    assert!(stopped.next_batch().unwrap().is_some());
+    stopped.close();
+    assert_eq!(cache.misses(), misses + 1);
+    let first = open();
+    assert!(!first.plan().operator.cached);
+    let first = first.collect().unwrap();
+    assert_eq!((cache.hits(), cache.misses()), (hits, misses + 2));
+    // the second run is the cached answer, under the plan it was computed from
+    let second = open();
+    assert!(second.plan().operator.cached, "{:#?}", second.plan());
+    assert!(
+        second
+            .plan()
+            .children
+            .iter()
+            .all(|c| c.operator.fidelity().skipped.is_some())
+    );
+    let second = second.collect().unwrap();
+    assert_eq!(cache.hits(), hits + 1);
+    assert_eq!(first.application_rows(), second.application_rows());
+    assert_eq!(first.len(), 50);
+    // the eager executor reads the entry the cursor stored
+    let eager = query(s.snapshot(), text, &QueryOptions::default()).unwrap();
+    assert!(eager.plan().cached, "{:#?}", eager.plan());
+    assert_eq!(cache.hits(), hits + 2);
+    assert_eq!(first.application_rows(), eager.application_rows());
+}
+
+/// A store of `n` subjects whose full-result cache has `cache_bytes` bytes and keeps
+/// every result, however quickly it was computed.
+fn cached_store(n: usize, cache_bytes: u64) -> Store {
+    let s = Store::in_memory(StoreOptions {
+        result_cache_bytes: cache_bytes,
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
+    let data = (0..n)
+        .map(|i| format!("<urn:s:{i}> <urn:p> {i} .\n"))
+        .collect::<String>();
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    s
+}
+
+/// A query whose whole plan the result cache keeps for a cursor: a BIND over the scan,
+/// which a cursor does not read in place from the index. Each row weighs 24 bytes.
+const BOUND_ROWS: &str = "SELECT ?s ?o ?x WHERE { ?s <urn:p> ?o BIND(?o + 1 AS ?x) }";
+
+/// The rows of a cursor run to its end.
+fn cache_cursor(s: &Store, text: &str, opts: &QueryOptions, batch_rows: usize) -> QueryCursor {
+    select_cursor(s.snapshot(), text, opts, &options(batch_rows)).unwrap()
+}
+
+/// A result the eager executor stored answers a cursor in the cursor's own columns and
+/// order, whatever order of columns and sort the entry has.
+#[test]
+fn an_eager_entry_answers_a_cursor() {
+    let s = cached_store(50, 256 << 20);
+    let cache = s.result_cache();
+    let text = "SELECT ?o ?s WHERE { ?s <urn:p> ?o } ORDER BY DESC(?o)";
+    let eager = query(s.snapshot(), text, &QueryOptions::default()).unwrap();
+    assert!(!eager.plan().cached);
+    assert!(cache.entries() >= 1);
+    let hits = cache.hits();
+    let c = cache_cursor(&s, text, &QueryOptions::default(), 8);
+    assert!(c.plan().operator.cached, "{:#?}", c.plan());
+    let answer = c.collect().unwrap();
+    assert_eq!(cache.hits(), hits + 1);
+    assert_eq!(answer.application_rows(), eager.application_rows());
+    // the same plan with the columns the other way round
+    let swapped = "SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY DESC(?o)";
+    let eager = query(
+        s.snapshot(),
+        swapped,
+        &QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let c = streamed_rows(&s, swapped);
+    assert_eq!(c, eager.application_rows());
+}
+
+fn streamed_rows(s: &Store, text: &str) -> Vec<Vec<Option<Term>>> {
+    cache_cursor(s, text, &QueryOptions::default(), 8)
+        .collect()
+        .unwrap()
+        .application_rows()
+}
+
+/// A cached answer the query's budget cannot hold runs the plan as a cursor. It counts
+/// as a miss, leaves the query's peak as an uncached run has it, and the cursor stores
+/// no second copy of the entry.
+#[test]
+fn a_cached_answer_the_budget_cannot_hold_runs_the_plan() {
+    let s = cached_store(20_000, 256 << 20);
+    let cache = s.result_cache();
+    let eager = query(s.snapshot(), BOUND_ROWS, &QueryOptions::default())
+        .unwrap()
+        .application_rows();
+    let (entries, bytes) = (cache.entries(), cache.bytes());
+    assert!(entries >= 1);
+    let (hits, misses) = (cache.hits(), cache.misses());
+    let budget = |no_cache| QueryOptions {
+        max_memory_bytes: Some(256 << 10),
+        no_cache,
+        ..Default::default()
+    };
+    let drain = |c: &mut QueryCursor| {
+        let mut rows = Vec::new();
+        while let Some(b) = c.next_batch().unwrap() {
+            rows.extend((0..b.len()).map(|i| b.row(i).unwrap().values().to_vec()));
+        }
+        rows
+    };
+    let mut c = cache_cursor(&s, BOUND_ROWS, &budget(false), 256);
+    assert!(!c.plan().operator.cached);
+    assert_eq!(drain(&mut c), eager);
+    assert_eq!((cache.hits(), cache.misses()), (hits, misses + 1));
+    assert_eq!((cache.entries(), cache.bytes()), (entries, bytes));
+    let mut plain = cache_cursor(&s, BOUND_ROWS, &budget(true), 256);
+    assert_eq!(drain(&mut plain), eager);
+    assert_eq!(c.stats().mem_peak_bytes, plain.stats().mem_peak_bytes);
+}
+
+/// A cursor gives its copy up once it outgrows the largest entry the cache keeps, an
+/// eighth of the cache, and stores a result within it.
+#[test]
+fn a_cursor_gives_its_copy_up_past_the_largest_entry() {
+    // 8 KiB entries at most, which is 341 rows of 24 bytes
+    let s = cached_store(2_000, 64 << 10);
+    let cache = s.result_cache();
+    let misses = cache.misses();
+    let rows = cache_cursor(&s, BOUND_ROWS, &QueryOptions::default(), 64)
+        .collect()
+        .unwrap();
+    assert_eq!(rows.len(), 2_000);
+    assert_eq!((cache.entries(), cache.misses()), (0, misses + 1));
+    let limited = format!("{BOUND_ROWS} LIMIT 300");
+    let rows = cache_cursor(&s, &limited, &QueryOptions::default(), 64)
+        .collect()
+        .unwrap();
+    assert_eq!(rows.len(), 300);
+    assert_eq!(cache.entries(), 1);
+    assert!(
+        cache_cursor(&s, &limited, &QueryOptions::default(), 64)
+            .plan()
+            .operator
+            .cached
+    );
+}
+
+/// A cursor that fails or is cancelled stores nothing, and one that completes does.
+#[test]
+fn a_cursor_that_fails_or_is_cancelled_stores_nothing() {
+    let s = cached_store(200, 256 << 20);
+    let cache = s.result_cache();
+    let opts = QueryOptions {
+        max_rows_produced: Some(50),
+        ..Default::default()
+    };
+    let mut failed = cache_cursor(&s, BOUND_ROWS, &opts, 16);
+    let error = loop {
+        match failed.next_batch() {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("a cursor past its rows completes"),
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(error, Error::BudgetExceeded(_)), "{error:?}");
+    assert_eq!(failed.status(), CursorStatus::Failed);
+    drop(failed);
+    assert_eq!(cache.entries(), 0);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let opts = QueryOptions {
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let mut cancelled = cache_cursor(&s, BOUND_ROWS, &opts, 16);
+    assert!(cancelled.next_batch().unwrap().is_some());
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(cancelled.next_batch(), Err(Error::Cancelled)));
+    drop(cancelled);
+    assert_eq!(cache.entries(), 0);
+
+    let rows = cache_cursor(&s, BOUND_ROWS, &QueryOptions::default(), 16)
+        .collect()
+        .unwrap();
+    assert_eq!(rows.len(), 200);
+    assert_eq!(cache.entries(), 1);
+}
+
+/// Initial bindings fill columns after the plan runs, which the plan's key does not
+/// describe, so a cursor with them neither reads nor fills the cache.
+#[test]
+fn initial_bindings_turn_a_cursors_cache_off() {
+    let s = cached_store(50, 256 << 20);
+    let cache = s.result_cache();
+    // an entry of the plan without the bindings, which must not answer them
+    query(s.snapshot(), BOUND_ROWS, &QueryOptions::default()).unwrap();
+    let opts = QueryOptions {
+        initial_bindings: vec![("o".into(), oxrdf::Literal::from(2).into())],
+        ..Default::default()
+    };
+    let eager = query(s.snapshot(), BOUND_ROWS, &opts)
+        .unwrap()
+        .application_rows();
+    assert_eq!(eager.len(), 1);
+    let (hits, misses, entries) = (cache.hits(), cache.misses(), cache.entries());
+    for _ in 0..2 {
+        let c = cache_cursor(&s, BOUND_ROWS, &opts, 8);
+        assert!(!c.plan().operator.cached);
+        assert_eq!(c.collect().unwrap().application_rows(), eager);
+    }
+    assert_eq!((cache.hits(), cache.misses()), (hits, misses));
+    assert_eq!(cache.entries(), entries);
+}
+
+/// A projection or a slice of one scan, which a SELECT cursor reads in place from the
+/// index, does not look the cache up or copy its rows.
+#[test]
+fn a_cursor_over_one_scan_skips_the_cache() {
+    let s = cached_store(50, 256 << 20);
+    let cache = s.result_cache();
+    let (hits, misses) = (cache.hits(), cache.misses());
+    for text in [
+        "SELECT ?s ?o WHERE { ?s <urn:p> ?o }",
+        "SELECT ?o WHERE { ?s <urn:p> ?o } LIMIT 10",
+    ] {
+        for _ in 0..2 {
+            let c = cache_cursor(&s, text, &QueryOptions::default(), 8);
+            assert!(!c.plan().operator.cached);
+            c.collect().unwrap();
+        }
+    }
+    assert_eq!((cache.hits(), cache.misses()), (hits, misses));
+    assert_eq!(cache.entries(), 0);
+}
+
+/// A cursor's copy for the cache is charged to the server's memory pool through the
+/// query's grant, not to the query's budget, and goes back when the cursor ends. A pool
+/// that cannot hold the copy leaves the answer as it is and stores nothing.
+#[test]
+fn a_cursors_cache_copy_is_charged_to_the_pool() {
+    use sparkles_core::sparql::pool::QueryPool;
+    let s = cached_store(20_000, 256 << 20);
+    let cache = s.result_cache();
+    let eager = query(
+        s.snapshot(),
+        BOUND_ROWS,
+        &QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .application_rows();
+    let drain = |c: &mut QueryCursor| {
+        let mut rows = Vec::new();
+        while let Some(b) = c.next_batch().unwrap() {
+            rows.extend((0..b.len()).map(|i| b.row(i).unwrap().values().to_vec()));
+        }
+        rows
+    };
+    // a pool of 512 KiB holds the cursor but not half of it for a copy of 480 KB
+    let small = QueryPool::new(512 << 10);
+    let grant = Arc::new(small.try_grant(0).unwrap());
+    let opts = QueryOptions {
+        grant: Some(grant.clone()),
+        ..Default::default()
+    };
+    let mut c = cache_cursor(&s, BOUND_ROWS, &opts, 1024);
+    assert_eq!(drain(&mut c), eager);
+    assert_eq!(c.status(), CursorStatus::Complete);
+    drop((c, opts));
+    assert_eq!(grant.used(), 0);
+    assert_eq!(cache.entries(), 0);
+
+    let pool = QueryPool::new(1 << 30);
+    let grant = Arc::new(pool.try_grant(0).unwrap());
+    let plain_grant = Arc::new(pool.try_grant(0).unwrap());
+    let opts = QueryOptions {
+        grant: Some(grant.clone()),
+        ..Default::default()
+    };
+    let plain_opts = QueryOptions {
+        grant: Some(plain_grant.clone()),
+        no_cache: true,
+        ..Default::default()
+    };
+    let mut c = cache_cursor(&s, BOUND_ROWS, &opts, 1024);
+    let mut plain = cache_cursor(&s, BOUND_ROWS, &plain_opts, 1024);
+    let mut copied = 0;
+    for _ in 0..8 {
+        copied += c.next_batch().unwrap().unwrap().len();
+        plain.next_batch().unwrap().unwrap();
+    }
+    assert!(
+        grant.used() >= plain_grant.used() + copied as u64 * 24,
+        "{} {} {copied}",
+        grant.used(),
+        plain_grant.used()
+    );
+    // the query's own budget and peak do not count the copy
+    assert_eq!(c.stats().mem_peak_bytes, plain.stats().mem_peak_bytes);
+    assert_eq!(drain(&mut c).len() + copied, eager.len());
+    drop((c, opts, plain, plain_opts));
+    assert_eq!((grant.used(), plain_grant.used()), (0, 0));
+    assert_eq!(cache.entries(), 1);
+}
+
+#[test]
+fn limit_zero_cursor_with_result_cache_returns_empty_without_panicking() {
+    let s = cached_store(32, 1 << 20);
+    let q = format!("{BOUND_ROWS} LIMIT 0");
+    let mut c = cache_cursor(&s, &q, &QueryOptions::default(), 16);
+    assert!(c.next_batch().unwrap().is_none());
+    assert_eq!(s.result_cache().entries(), 0);
 }

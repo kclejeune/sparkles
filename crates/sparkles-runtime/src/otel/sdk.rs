@@ -621,7 +621,7 @@ pub fn query_done(
     plan_spans: bool,
     descriptions: bool,
 ) {
-    let plan = plan_spans.then_some((r.plan(), descriptions));
+    let plan = plan_spans.then_some((Plan::Eager(r.plan()), descriptions));
     phases(
         span,
         t0,
@@ -634,13 +634,14 @@ pub fn query_done(
     );
 }
 
-/// Phase spans of an answer written from a cursor. A cursor's plan changes shape as the
-/// answer is produced, so these answers have the phases but no operator spans.
+/// Phase spans of an answer written from a cursor, with the operator spans of its plan
+/// as it stood when the answer ended, when the caller passes it.
 pub fn cursor_done(
     span: &Span,
     t0: SystemTime,
     kind: sparkles::sparql::QueryKind,
     stats: &sparkles::sparql::CursorStats,
+    plan: Option<(&sparkles::sparql::CursorPlan, bool)>,
     serialize_ms: f64,
 ) {
     phases(
@@ -651,8 +652,31 @@ pub fn cursor_done(
         stats.emitted_rows,
         stats.mem_peak_bytes,
         serialize_ms,
-        None,
+        plan.map(|(p, descriptions)| (Plan::Cursor(p), descriptions)),
     );
+}
+
+/// The plan whose operators become spans: an eager plan, or a cursor's.
+#[derive(Clone, Copy)]
+enum Plan<'p> {
+    Eager(&'p sparkles::sparql::PlanInfo),
+    Cursor(&'p sparkles::sparql::CursorPlan),
+}
+
+impl<'p> Plan<'p> {
+    fn operator(self) -> &'p sparkles::sparql::PlanInfo {
+        match self {
+            Plan::Eager(p) => p,
+            Plan::Cursor(p) => &p.operator,
+        }
+    }
+
+    fn children(self) -> Vec<Plan<'p>> {
+        match self {
+            Plan::Eager(p) => p.children.iter().map(Plan::Eager).collect(),
+            Plan::Cursor(p) => p.children.iter().map(Plan::Cursor).collect(),
+        }
+    }
 }
 
 /// The parse, plan, execute and serialize spans of a query, and the operator spans of
@@ -666,7 +690,7 @@ fn phases(
     rows: u64,
     mem_peak_bytes: u64,
     serialize_ms: f64,
-    plan: Option<(&sparkles::sparql::PlanInfo, bool)>,
+    plan: Option<(Plan<'_>, bool)>,
 ) {
     let kind = match kind {
         sparkles::sparql::QueryKind::Select => "SELECT",
@@ -714,7 +738,7 @@ fn phases(
 fn plan_tree(
     tracer: &SdkTracer,
     parent: &Context,
-    p: &sparkles::sparql::PlanInfo,
+    node: Plan<'_>,
     start: SystemTime,
     descriptions: bool,
     budget: &mut usize,
@@ -723,6 +747,7 @@ fn plan_tree(
         return;
     }
     *budget -= 1;
+    let p = node.operator();
     let mut attrs = vec![
         KeyValue::new("sparkles.operator", p.operator.clone()),
         KeyValue::new("sparkles.rows", p.actual_rows),
@@ -741,9 +766,9 @@ fn plan_tree(
     let end = start + ms(p.time_ms);
     let cx = child(tracer, parent, p.operator.clone(), start, end, attrs);
     let mut at = start;
-    for c in &p.children {
+    for c in node.children() {
         plan_tree(tracer, &cx, c, at, descriptions, budget);
-        at += ms(c.time_ms);
+        at += ms(c.operator().time_ms);
     }
 }
 

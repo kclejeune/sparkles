@@ -540,6 +540,8 @@ fn the_cursor_describes_batch_by_batch() {
     }
     assert_eq!(count, 4);
     assert!(c.describe_truncated());
+    // the statistics say so too, which a server reads once the cursor ends
+    assert!(c.stats().describe_truncated);
 }
 
 /// A streamed description under a small memory budget either matches the eager one or

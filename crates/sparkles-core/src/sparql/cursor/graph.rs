@@ -437,6 +437,7 @@ impl GraphCursor {
         stats.status = self.status;
         stats.emitted_rows = self.emitted;
         stats.error = self.failure.clone();
+        stats.describe_truncated = self.truncated;
         stats.timing.exec_ms += self.transform_ms;
         stats.timing.total_ms = self
             .ended

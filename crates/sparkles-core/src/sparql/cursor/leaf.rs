@@ -52,7 +52,10 @@ pub(super) fn reads_group(node: &Node) -> bool {
             // A variable end may be an output the search binds, so a search that
             // may take input need not have any.
             Kind::PathSearch(spec) => !reads || spec.needs_input(),
-            Kind::AlgoCall(spec) => reads == spec.needs_input(),
+            // A call planned on its own, such as the whole pattern of an EXISTS planned
+            // before substitution, has a variable source and no group to read. Its
+            // kernel then has no source, as `exec::run_node` runs it.
+            Kind::AlgoCall(spec) => !reads || spec.needs_input(),
             Kind::TextSearch(spec) => reads == spec.needs_input(),
             Kind::VectorSearch(spec) if !spec.order_fallback => reads == spec.needs_input(),
             Kind::HybridSearch(spec) => reads == spec.needs_input(),

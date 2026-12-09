@@ -286,19 +286,36 @@ pub fn query_done(t0: Option<SystemTime>, r: &sparkles::sparql::QueryResult, ser
     let _ = (t0, r, serialize_ms);
 }
 
-/// Phase spans of a query answered from a cursor, which has no operator spans.
+/// Whether the spans of a query that started at `t0` include its operators, so that a
+/// caller that writes a cursor keeps the cursor's plan for [`cursor_done`].
+pub fn wants_plan(t0: Option<SystemTime>) -> bool {
+    #[cfg(feature = "otel")]
+    return t0.is_some() && PLAN_SPANS.load(Ordering::Relaxed);
+    #[cfg(not(feature = "otel"))]
+    {
+        let _ = t0;
+        false
+    }
+}
+
+/// Phase spans of a query answered from a cursor, and the operator spans of its final
+/// `plan` when the caller kept it, as [`query_done`] gives them for an eager answer.
 pub fn cursor_done(
     t0: Option<SystemTime>,
     kind: sparkles::sparql::QueryKind,
     stats: &sparkles::sparql::CursorStats,
+    plan: Option<&sparkles::sparql::CursorPlan>,
     serialize_ms: f64,
 ) {
     #[cfg(feature = "otel")]
     if let Some(t0) = t0 {
-        sdk::cursor_done(&Span::current(), t0, kind, stats, serialize_ms);
+        let plan = plan
+            .filter(|_| PLAN_SPANS.load(Ordering::Relaxed))
+            .map(|p| (p, QUERY_TEXT.load(Ordering::Relaxed)));
+        sdk::cursor_done(&Span::current(), t0, kind, stats, plan, serialize_ms);
     }
     #[cfg(not(feature = "otel"))]
-    let _ = (t0, kind, stats, serialize_ms);
+    let _ = (t0, kind, stats, plan, serialize_ms);
 }
 
 /// Phase spans and counts of an update that just finished executing. `parse` is the

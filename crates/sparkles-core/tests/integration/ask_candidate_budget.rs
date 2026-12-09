@@ -308,6 +308,57 @@ fn automatic_ask_budget_failure_keeps_its_partial_execution_plan() {
     assert!(plan.fidelity().incomplete);
 }
 
+/// A streamed ASK that fails on a budget keeps its plan as far as it ran, as an eager
+/// query and an automatic ASK do.
+#[test]
+fn streamed_ask_budget_failure_keeps_its_partial_execution_plan() {
+    use sparkles_core::sparql::{query_execution_parsed_with_plan, query_execution_with_plan};
+    let store = fixture(64, "\"left\"", "\"right\"");
+    let options = QueryOptions {
+        max_rows: Some(32),
+        no_cache: true,
+        ..cross_options()
+    };
+    let check = |failed: Box<sparkles_core::sparql::Failed>| {
+        assert!(matches!(failed.error, Error::BudgetExceeded(b) if b.kind == BudgetKind::Rows));
+        let plan = failed
+            .plan
+            .expect("the streamed ASK keeps the plan as far as it ran");
+        assert!(!plan.children.is_empty());
+        let mut todo = vec![&plan];
+        let mut incomplete = false;
+        while let Some(node) = todo.pop() {
+            incomplete |= node.fidelity().incomplete;
+            todo.extend(&node.children);
+        }
+        assert!(incomplete, "{plan:#?}");
+    };
+    let failed = query_execution_with_plan(
+        store.snapshot(),
+        ASK,
+        &options,
+        &Default::default(),
+        ExecutionMode::Streaming,
+    )
+    .err()
+    .expect("the build scan exceeds its row budget");
+    check(failed);
+    let parsed = sparkles_core::sparql::ParsedQuery::parse(ASK, None, &[]).unwrap();
+    let failed = query_execution_parsed_with_plan(
+        store.snapshot(),
+        &parsed,
+        ASK,
+        &options,
+        &Default::default(),
+        ExecutionMode::Streaming,
+        std::time::Instant::now(),
+        0.0,
+    )
+    .err()
+    .expect("the build scan exceeds its row budget");
+    check(failed);
+}
+
 #[test]
 fn admitted_ask_builds_the_smaller_pure_input_without_renaming_values() {
     let store = fixture_sizes(1, 2048, "\"same\"", "\"same\"");

@@ -1862,6 +1862,18 @@ async fn row_limit_keeps_507() {
         // the scan is refused at its sixth row, before the whole table is built
         (Some("rows"), Some(5), Some(6))
     );
+    // and so is a streamed scan, which asks for no row past the budget
+    let r = tsv(&s.app, &format!("{ALL}&execution=streaming")).await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+    let j = r.json();
+    assert_eq!(
+        (
+            j["budget"].as_str(),
+            j["limit"].as_u64(),
+            j["requested"].as_u64()
+        ),
+        (Some("rows"), Some(5), Some(6))
+    );
 }
 
 // ------------------------------------------------------------------- access log ------
@@ -3134,8 +3146,9 @@ async fn cursor_graph_and_ask_formats_use_the_negotiated_query_form() {
     .await;
     assert_eq!(pull.status, StatusCode::OK, "{}", pull.text());
     let doc = pull.json();
-    assert_eq!(doc["quads"].as_array().unwrap().len(), 1);
-    assert_eq!(doc["quads"][0].as_array().unwrap().len(), 4);
+    // a default-graph statement is a triple, as in the eager document
+    assert_eq!(doc["triples"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["triples"][0].as_array().unwrap().len(), 3);
     assert_eq!(doc["meta"]["status"], "stopped");
 }
 

@@ -524,7 +524,9 @@ span has these children:
   operator gets one span, up to 256, with `sparkles.operator`, `sparkles.rows`,
   `sparkles.rows.estimated`, `sparkles.cost.estimated` and `sparkles.cached`. Durations
   are the recorded ones. Children are laid out one after another from their parent's
-  start, so their offsets are approximate.
+  start, so their offsets are approximate. A streamed answer's operator tree is its
+  cursor plan as it stood when the answer ended, and a cursor plan deeper than 64
+  levels has no operator spans.
 * `commit` for every commit, with `seq`, `kind`, `inserted` and `deleted`.
 * `sparql.service`, a client span, for each SERVICE call.
 * `shacl.validate`, `shex.compile` and `shex.validate`.
@@ -3171,9 +3173,19 @@ Query parameters beyond the standard protocol:
   not part of the interface, so an answer that passes the budget near that point can get
   either outcome. Treat a failed or truncated transfer as an error. The clients Sparkles ships do. With `send`,
   the native metadata reports `stopped` and an unknown total instead of the full count.
-  Rows come in the same order as eagerly. Streamed answers skip the full-result cache,
-  and the access log entry and the metrics are recorded once both the query and the
-  response body have finished. `execution=eager` restores the previous behaviour for one
+  Rows come in the same order as eagerly. A streamed answer reads the full-result cache
+  for its whole plan and stores its rows there once it completes, as an eager answer
+  does, and the cache keeps no answer that stopped early or failed. The copy it keeps
+  for the cache is cache storage, as the eager executor's insertion copy is, so it does
+  not count against the query's memory budget. It is charged to the server's memory pool
+  instead, and is dropped when the pool cannot hold it, when it would take more than half
+  of what the query could still take from the pool, or once it outgrows the largest
+  entry the cache keeps, an eighth of `--result-cache-mb`. A cached answer that the
+  query's budget cannot hold runs as a cursor instead and leaves the entry in place. The
+  eager executor also caches the subtrees below the whole plan, and a cursor does not. A
+  projection or a slice of one scan skips the cache, since a SELECT cursor reads it in
+  place from the index. The access log entry and the metrics are recorded once both the
+  query and the response body have finished. `execution=eager` restores the previous behaviour for one
   request, and stored-query runs accept the same option. The MCP tools, GraphQL, SPARQL
   diffs and `/{ds}/explain` always run eagerly, because each of them returns one
   document built from the whole result.
@@ -3927,7 +3939,7 @@ rdf:object o`, counts as well. Four options refine the mode.
 |---|---|---|
 | `labels` | `false` | Adds the `rdfs:label` and `skos:prefLabel` triples of the IRIs in the description. |
 | `reifiers` | `true` | Includes the descriptions of reifiers in `cbd` and `scbd`. |
-| `maxTriples` | none | Stops the result at this many triples. The response then has the header `Sparkles-Describe-Truncated: true`, and the plan has the warning `describe-truncated`. |
+| `maxTriples` | none | Stops the result at this many triples. The response then has the header `Sparkles-Describe-Truncated: true`, unless it was streamed before the limit was reached, and the plan has the warning `describe-truncated`. |
 | `maxDepth` | none | Follows at most this many levels. The resource's own triples are level 1, and each blank node or reifier followed adds a level. |
 
 The description is read from the query's dataset the way Jena's default handler reads
@@ -4861,7 +4873,7 @@ type SparklesResult = {
   rows?: (Term | null)[][];               // SELECT; null = unbound
   boolean?: boolean;                      // ASK
   triples?: [Term, Term, Term][];         // CONSTRUCT / DESCRIBE
-  quads?: [Term, Term, Term, Term | null][]; // streaming graph results; null default graph
+  quads?: [Term, Term, Term, Term | null][]; // named-graph statements; null default graph
   meta: {
     totalRows: number | null; sentRows: number;
     status?: "complete" | "stopped";        // streaming only; totalRows null when stopped

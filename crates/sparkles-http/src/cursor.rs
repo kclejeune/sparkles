@@ -17,7 +17,7 @@ use futures_util::Stream;
 use sparkles::sparql::results::{
     CursorWriteOptions, CursorWriter, LimitedWriter, OwnedNativeJsonMetadata, WriteStep,
 };
-use sparkles::sparql::{CursorStats, CursorStatus, ExecutionMode, QueryExecution};
+use sparkles::sparql::{CursorPlan, CursorStats, CursorStatus, ExecutionMode, QueryExecution};
 use sparkles_runtime::obs::DeferredReport;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -160,7 +160,27 @@ struct OpenState {
     cursor: QueryExecution,
     seq: u64,
     fmt: ResolvedFormat,
+    /// whether the answer's spans include the cursor's operators
+    keep_plan: bool,
     _claim: Option<Arc<TrialClaim>>,
+}
+
+/// How a cursor's answer ended: its statistics, and its final plan when the answer's
+/// spans include its operators.
+type Ended = (CursorStats, Option<CursorPlan>);
+
+/// The plan of a cursor whose spans [`sparkles_runtime::otel::cursor_done`] writes, when
+/// `keep` and the plan is shallow enough for its spans. A deeper plan has none.
+fn span_plan(keep: bool, plan: &CursorPlan) -> Option<CursorPlan> {
+    (keep && plan.depth() <= SPAN_PLAN_DEPTH).then(|| plan.clone())
+}
+
+/// The deepest cursor plan whose operators become spans.
+const SPAN_PLAN_DEPTH: usize = 64;
+
+/// [`span_plan`] for a cursor whose plan is still at hand when its spans are written.
+fn spans_of(t0: Option<std::time::SystemTime>, plan: &CursorPlan) -> Option<&CursorPlan> {
+    (sparkles_runtime::otel::wants_plan(t0) && plan.depth() <= SPAN_PLAN_DEPTH).then_some(plan)
 }
 
 struct SharedReportState {
@@ -186,7 +206,8 @@ fn write_cursor_execution(
     fmt: &ResolvedFormat,
     sent_slot: &parking_lot::Mutex<Option<u64>>,
     plan_slot: &parking_lot::Mutex<Option<serde_json::Value>>,
-    stats_slot: &parking_lot::Mutex<Option<CursorStats>>,
+    stats_slot: &parking_lot::Mutex<Option<Ended>>,
+    keep_plan: bool,
 ) -> sparkles::Result<()> {
     let metadata = Some(results::NativeJsonMetadata {
         commit: seq,
@@ -258,26 +279,41 @@ fn write_cursor_execution(
             _ => None,
         };
     }
-    *stats_slot.lock() = Some(cursor.stats());
+    let plan = match &*cursor {
+        QueryExecution::Select(c) => span_plan(keep_plan, c.plan()),
+        QueryExecution::Graph(c) => span_plan(keep_plan, c.plan()),
+        _ => None,
+    };
+    *stats_slot.lock() = Some((cursor.stats(), plan));
     result
 }
 
 fn finish_stream_end(
     end: stream::StreamEnd,
-    stats: Option<CursorStats>,
+    ended: Option<Ended>,
     sent_rows: Option<u64>,
-    ended_slot: &parking_lot::Mutex<Option<CursorStatus>>,
+    ended_slot: &parking_lot::Mutex<Option<CursorStats>>,
     final_report: &DeferredReport,
     shared: &SharedReportState,
 ) {
-    *ended_slot.lock() = stats.as_ref().map(|s| s.status);
+    let (stats, plan) = match ended {
+        Some((stats, plan)) => (Some(stats), plan),
+        None => (None, None),
+    };
+    ended_slot.lock().clone_from(&stats);
     let wait_ms = shared.waits.wait_ms();
     let exec_ms = stats.as_ref().map_or(0.0, |s| s.timing.exec_ms);
     let serialize_ms = (shared.began.elapsed().as_secs_f64() * 1000.0 - exec_ms - wait_ms).max(0.0);
     let (outcome, budget) = end.outcome();
     let rows = end.reported_rows(sent_rows, stats.as_ref().map(|s| s.emitted_rows));
     if let Some(stats) = &stats {
-        sparkles_runtime::otel::cursor_done(shared.t0, shared.kind, stats, serialize_ms);
+        sparkles_runtime::otel::cursor_done(
+            shared.t0,
+            shared.kind,
+            stats,
+            plan.as_ref(),
+            serialize_ms,
+        );
     }
     let mut timing = stats.as_ref().map(|s| s.timing.clone());
     if let Some(t) = &mut timing {
@@ -309,6 +345,7 @@ fn build_cursor_headers(
     resolved: Option<&sparkles::history::Resolved>,
     derived: Option<&sparkles::sparql::reasoning::Applied>,
     content_type: &'static str,
+    describe_truncated: bool,
     body: Body,
 ) -> axum::response::Response {
     let ct = if params.has("force-accept") {
@@ -316,11 +353,19 @@ fn build_cursor_headers(
     } else {
         content_type
     };
-    let response = with_commit(
+    let mut response = with_commit(
         ([(header::CONTENT_TYPE, ct)], body).into_response(),
         ds,
         seq,
     );
+    // a DESCRIBE that stopped at its limit, as the eager route reports it; a streamed
+    // answer's headers go out before the cursor knows
+    if describe_truncated {
+        response.headers_mut().insert(
+            describe::SPARKLES_DESCRIBE_TRUNCATED,
+            header::HeaderValue::from_static("true"),
+        );
+    }
     let response = history::history_headers(response, resolved, uri);
     let response = super::with_reasoning(response, derived);
     match resolved {
@@ -345,7 +390,7 @@ fn finish_serialized_response(
     meta: OpenMeta,
     quick: Option<(u64, Instant)>,
     serialized: ApiResult<stream::Serialized>,
-    ended: &parking_lot::Mutex<Option<CursorStatus>>,
+    ended: &parking_lot::Mutex<Option<CursorStats>>,
     failed_plan: &parking_lot::Mutex<Option<serde_json::Value>>,
     deferred: DeferredReport,
 ) -> ApiResult {
@@ -366,12 +411,14 @@ fn finish_serialized_response(
         }
     };
     let abort = serialized.abort_handle();
+    let mut describe_truncated = false;
     let body = match serialized {
         stream::Serialized::Whole { body, .. } => {
+            describe_truncated = ended.lock().as_ref().is_some_and(|s| s.describe_truncated);
             if let Some((key, began)) = quick {
                 if meta.algorithmic {
                     QUICK.record(key, f64::INFINITY);
-                } else if *ended.lock() == Some(CursorStatus::Complete) {
+                } else if ended.lock().as_ref().map(|s| s.status) == Some(CursorStatus::Complete) {
                     let ms = began.elapsed().as_secs_f64() * 1000.0;
                     if meta.fmt.kind == QueryKind::Ask {
                         QUICK.record_ask(key, ms);
@@ -402,6 +449,7 @@ fn finish_serialized_response(
         meta.resolved.as_ref(),
         meta.derived.as_deref(),
         meta.fmt.content_type,
+        describe_truncated,
         body,
     );
     response.extensions_mut().insert(deferred);
@@ -409,6 +457,15 @@ fn finish_serialized_response(
         response.extensions_mut().insert(abort);
     }
     Ok(response)
+}
+
+/// Whether the text of a query has the keyword DESCRIBE, in any case, which every
+/// DESCRIBE query has.
+fn names_describe(query: &str) -> bool {
+    query
+        .as_bytes()
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"describe"))
 }
 
 /// Explicit `execution=streaming`: opens and writes the cursor in one blocking-pool task
@@ -442,9 +499,9 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
         .collect::<Vec<_>>();
     let dataset_id = ds.store.dataset_id().to_string();
 
-    let completed: Arc<parking_lot::Mutex<Option<CursorStats>>> = Default::default();
+    let completed: Arc<parking_lot::Mutex<Option<Ended>>> = Default::default();
     let stats_slot = completed.clone();
-    let ended: Arc<parking_lot::Mutex<Option<CursorStatus>>> = Default::default();
+    let ended: Arc<parking_lot::Mutex<Option<CursorStats>>> = Default::default();
     let ended_slot = ended.clone();
     let failed_plan: Arc<parking_lot::Mutex<Option<serde_json::Value>>> = Default::default();
     let plan_slot = failed_plan.clone();
@@ -455,10 +512,14 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
     let deferred = DeferredReport::default();
     let final_report = deferred.clone();
 
+    // A DESCRIBE that may stop at its limit of triples buffers its first bytes as an
+    // automatic answer does, so that a description that ends within the buffer carries
+    // `Sparkles-Describe-Truncated` as the eager answer does.
+    let early = !(options.describe.max_triples.is_some() && names_describe(&query));
     let open_ds = ds.clone();
     let opened = stream::open_and_serialize_controlled::<(), OpenMeta, OpenState, _, _, _>(
         limit,
-        /* early */ true,
+        early,
         timeouts,
         move || {
             let quick_began = Instant::now();
@@ -503,6 +564,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
                     cursor,
                     seq,
                     fmt,
+                    keep_plan: sparkles_runtime::otel::wants_plan(t0),
                     _claim: None,
                 },
             })
@@ -525,6 +587,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
                 &sent_slot,
                 &plan_slot,
                 &stats_slot,
+                state.keep_plan,
             )
         },
         move |end| {
@@ -602,9 +665,9 @@ pub(super) async fn run_auto_pool(
     let eager_prefixes = prefix_map.clone();
     let dataset_id = ds.store.dataset_id().to_string();
 
-    let completed: Arc<parking_lot::Mutex<Option<CursorStats>>> = Default::default();
+    let completed: Arc<parking_lot::Mutex<Option<Ended>>> = Default::default();
     let stats_slot = completed.clone();
-    let ended: Arc<parking_lot::Mutex<Option<CursorStatus>>> = Default::default();
+    let ended: Arc<parking_lot::Mutex<Option<CursorStats>>> = Default::default();
     let ended_slot = ended.clone();
     let failed_plan: Arc<parking_lot::Mutex<Option<serde_json::Value>>> = Default::default();
     let plan_slot = failed_plan.clone();
@@ -705,6 +768,7 @@ pub(super) async fn run_auto_pool(
                             cursor,
                             seq,
                             fmt,
+                            keep_plan: sparkles_runtime::otel::wants_plan(t0),
                             _claim: open_claim,
                         },
                     })
@@ -730,6 +794,7 @@ pub(super) async fn run_auto_pool(
                 &sent_slot,
                 &plan_slot,
                 &stats_slot,
+                state.keep_plan,
             )
         },
         move |end| {
@@ -970,12 +1035,9 @@ async fn run_in_place_mode(
                     Ok(()) if w.written() <= threshold as u64 => {
                         let bytes = w.written();
                         let body = w.into_inner().into_whole_body();
-                        sparkles_runtime::otel::cursor_done(
-                            t0,
-                            meta.fmt.kind,
-                            &stats,
-                            serialize_ms,
-                        );
+                        if let QueryExecution::Ask(answer) = &exec_stats {
+                            sparkles_runtime::otel::query_done(t0, answer.result(), serialize_ms);
+                        }
                         InPlaceWork::CursorWhole {
                             body,
                             bytes,
@@ -989,12 +1051,9 @@ async fn run_in_place_mode(
                         meta,
                     },
                     Err(error) => {
-                        sparkles_runtime::otel::cursor_done(
-                            t0,
-                            meta.fmt.kind,
-                            &stats,
-                            serialize_ms,
-                        );
+                        if let QueryExecution::Ask(answer) = &exec_stats {
+                            sparkles_runtime::otel::query_done(t0, answer.result(), serialize_ms);
+                        }
                         InPlaceWork::CursorFailed {
                             error,
                             plan: None,
@@ -1037,6 +1096,7 @@ async fn run_in_place_mode(
                             t0,
                             meta.fmt.kind,
                             &stats,
+                            spans_of(t0, cursor_writer.plan()),
                             serialize_ms,
                         );
                         InPlaceWork::CursorWhole {
@@ -1069,6 +1129,7 @@ async fn run_in_place_mode(
                             t0,
                             meta.fmt.kind,
                             &stats,
+                            spans_of(t0, cursor_writer.plan()),
                             serialize_ms,
                         );
                         InPlaceWork::CursorFailed {
@@ -1118,6 +1179,7 @@ async fn run_in_place_mode(
                             t0,
                             meta.fmt.kind,
                             &stats,
+                            spans_of(t0, cursor_writer.plan()),
                             serialize_ms,
                         );
                         InPlaceWork::CursorWhole {
@@ -1150,6 +1212,7 @@ async fn run_in_place_mode(
                             t0,
                             meta.fmt.kind,
                             &stats,
+                            spans_of(t0, cursor_writer.plan()),
                             serialize_ms,
                         );
                         InPlaceWork::CursorFailed {
@@ -1232,6 +1295,7 @@ async fn run_in_place_mode(
                 meta.resolved.as_ref(),
                 meta.derived.as_deref(),
                 meta.fmt.content_type,
+                stats.describe_truncated,
                 Body::from(body),
             );
             response.extensions_mut().insert(deferred);
@@ -1299,9 +1363,9 @@ async fn run_in_place_mode(
         } => {
             #[cfg(test)]
             route_stats::note_in_place_handoff(quick_key);
-            let completed: Arc<parking_lot::Mutex<Option<CursorStats>>> = Default::default();
+            let completed: Arc<parking_lot::Mutex<Option<Ended>>> = Default::default();
             let stats_slot = completed.clone();
-            let ended: Arc<parking_lot::Mutex<Option<CursorStatus>>> = Default::default();
+            let ended: Arc<parking_lot::Mutex<Option<CursorStats>>> = Default::default();
             let ended_slot = ended.clone();
             let failed_plan: Arc<parking_lot::Mutex<Option<serde_json::Value>>> =
                 Default::default();
@@ -1311,6 +1375,7 @@ async fn run_in_place_mode(
             let deferred = DeferredReport::default();
             let final_report = deferred.clone();
             let sparkles_error_plan = meta.fmt.sparkles_error_plan;
+            let keep_plan = sparkles_runtime::otel::wants_plan(meta.t0);
             let shared = SharedReportState {
                 began,
                 kind: meta.fmt.kind,
@@ -1330,7 +1395,8 @@ async fn run_in_place_mode(
                         if sparkles_error_plan {
                             *plan_slot.lock() = writer.plan_value();
                         }
-                        *stats_slot.lock() = Some(writer.stats());
+                        *stats_slot.lock() =
+                            Some((writer.stats(), span_plan(keep_plan, writer.plan())));
                         return Err(error);
                     }
                     let res = writer.finish(w);
@@ -1341,7 +1407,8 @@ async fn run_in_place_mode(
                     if res.is_err() && sparkles_error_plan {
                         *plan_slot.lock() = writer.plan_value();
                     }
-                    *stats_slot.lock() = Some(writer.stats());
+                    *stats_slot.lock() =
+                        Some((writer.stats(), span_plan(keep_plan, writer.plan())));
                     res
                 },
                 move |end| {
@@ -1457,9 +1524,9 @@ pub(super) async fn serve(
         cursor.deadline_pause(),
         timeout,
     );
-    let completed: Arc<parking_lot::Mutex<Option<CursorStats>>> = Default::default();
+    let completed: Arc<parking_lot::Mutex<Option<Ended>>> = Default::default();
     let stats_slot = completed.clone();
-    let ended: Arc<parking_lot::Mutex<Option<CursorStatus>>> = Default::default();
+    let ended: Arc<parking_lot::Mutex<Option<CursorStats>>> = Default::default();
     let ended_slot = ended.clone();
     let failed_plan: Arc<parking_lot::Mutex<Option<serde_json::Value>>> = Default::default();
     let plan_slot = failed_plan.clone();
@@ -1468,6 +1535,7 @@ pub(super) async fn serve(
     let deferred = DeferredReport::default();
     let final_report = deferred.clone();
     let began = Instant::now();
+    let keep_plan = sparkles_runtime::otel::wants_plan(t0);
     let shared = SharedReportState {
         began,
         kind,
@@ -1499,6 +1567,7 @@ pub(super) async fn serve(
                 &sent_slot,
                 &plan_slot,
                 &stats_slot,
+                keep_plan,
             )
         },
         move |end| {

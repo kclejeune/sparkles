@@ -133,8 +133,9 @@ below an ORDER BY as a numbered DISTINCT when spill is available. The planner re
 mode in one place, where `has_predicate` declines `PatternScan` for a cursor. Because
 automatic execution plans before it enables cursor accounting, an automatically admitted
 plan may use `PatternScan` and sample its filters where an explicit streaming request may
-not, so EXPLAIN differs between the two ways of reaching the cursor. The result cache and
-sampled filters are off for explicit cursors. The unit test of the mode checks counts six
+not, so EXPLAIN differs between the two ways of reaching the cursor. Sampled filters are
+off for explicit cursors. A cursor reads and fills the result cache for the root of its
+plan alone, unless the root is a projection or a slice of one scan. The unit test of the mode checks counts six
 textual `streams()` calls and has no headroom. Three direct reads of the `streams` field
 in `ctx.rs`, in `cursor_owner`, `retained_charge` and `shrink_retained`, are not
 counted.
