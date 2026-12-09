@@ -150,7 +150,7 @@ pub(in crate::classify) fn local_edges<S: Sink>(
                 if !scanning(found, out) {
                     return false;
                 }
-                if d.store.clauses[i as usize].dead {
+                if d.store.is_dead(i as usize) {
                     continue;
                 }
                 if let Some(given) = beside {

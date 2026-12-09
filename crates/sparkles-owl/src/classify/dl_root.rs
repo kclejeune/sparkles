@@ -15534,12 +15534,13 @@ pub(super) mod tests {
 
     /// The heads of the live clauses of the context's store.
     fn live_heads(st: &mut State) -> Vec<Vec<Lit>> {
-        ds(st)
-            .store
+        let store = &ds(st).store;
+        store
             .clauses
             .iter()
-            .filter(|s| !s.dead)
-            .map(|s| s.c.head().to_vec())
+            .enumerate()
+            .filter(|&(i, _)| !store.is_dead(i))
+            .map(|(_, s)| s.c.head().to_vec())
             .collect()
     }
 
