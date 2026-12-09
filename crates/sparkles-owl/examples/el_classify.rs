@@ -169,8 +169,19 @@ fn realization_lines(
     (lines, ind_count, assertions)
 }
 
+/// The SWRL rules that leave the answer open. A rule only adds consequences, so an
+/// ontology that is inconsistent without its rules is inconsistent with them, and its
+/// answer needs none of them.
+fn open_rules(out: &sparkles_owl::classify::Classification, rules: usize) -> usize {
+    if out.consistency == sparkles_owl::classify::Consistency::Inconsistent {
+        0
+    } else {
+        rules
+    }
+}
+
 fn consistency_verdict(out: &sparkles_owl::classify::Classification, rules: usize) -> &'static str {
-    if rules > 0 {
+    if open_rules(out, rules) > 0 {
         return "unknown";
     }
     match out.consistency {
@@ -604,8 +615,10 @@ fn answer(
         }
     }
     // the SWRL rules the reader passed over are outside what the coverage can test, so
-    // they leave the consistency unknown and every class incomplete
-    let incomplete: Vec<&str> = if rules > 0 {
+    // they leave the consistency unknown and every class incomplete, unless the axioms
+    // are inconsistent without them
+    let open = open_rules(out, rules);
+    let incomplete: Vec<&str> = if open > 0 {
         out.taxonomy
             .classes()
             .map(|c| c.as_str())
@@ -617,11 +630,11 @@ fn answer(
         out.incomplete.iter().map(|c| c.as_str()).collect()
     };
     serde_json::json!({
-        "complete": out.complete && rules == 0,
+        "complete": out.complete && open == 0,
         "completeForTaken": out.complete_for_taken,
         "incomplete": incomplete,
         "consistency": consistency_verdict(out, rules),
-        "outside": outside + rules,
+        "outside": outside + open,
         "rules": rules,
         "tier": s.tier.as_str(),
         "outsideHorn": s.outside_el.horn,
@@ -848,5 +861,14 @@ mod tests {
         assert_eq!(consistency_verdict(&out, 0), "consistent");
         assert_eq!(consistency_verdict(&out, 1), "unknown");
         assert_eq!(consistency_verdict(&out_i, 0), "inconsistent");
+        // a rule cannot make inconsistent axioms consistent, so it leaves that answer whole
+        assert_eq!(consistency_verdict(&out_i, 1), "inconsistent");
+        let with_rule = answer(&out_i, &[], 1);
+        assert_eq!(with_rule["complete"], serde_json::json!(true));
+        assert_eq!(with_rule["outside"], serde_json::json!(0));
+        assert_eq!(with_rule["rules"], serde_json::json!(1));
+        let open = answer(&out, &[], 1);
+        assert_eq!(open["complete"], serde_json::json!(false));
+        assert_eq!(open["outside"], serde_json::json!(1));
     }
 }
