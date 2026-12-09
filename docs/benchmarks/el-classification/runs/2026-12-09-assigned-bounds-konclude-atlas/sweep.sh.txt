@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# usage: sweep.sh NAME BIN LIST PAR TMO [el_classify args...]
+# writes out/NAME/<file>.json (raw el_classify JSON line), .err and .rc; holds the heavy
+# lock and a memory-capped scope for the whole sweep.
+set -u
+NAME=$1; BIN=$2; LIST=$3; PAR=$4; TMO=$5; shift 5
+L=/home/kclejeune/lanes/ore-dl-wave4-bounds
+D=/home/kclejeune/lanes/ore-dl-baseline-166174038/data
+mkdir -p $L/out/$NAME
+rm -f $L/out/$NAME/DONE
+export BIN TMO L D NAME
+export OUTS=${OUTS:-}
+one() {
+  F=$1; shift
+  P=$D/sanitized/$F; [ -f $P ] || P=$D/final/$F; [ -f $P ] || P=$D/heldout/$F
+  S=$(date +%s%N)
+  X=()
+  if [ -n "${OUTS:-}" ]; then X=(--taxonomy $L/out/$NAME/$F.tax --realization $L/out/$NAME/$F.real); fi
+  timeout $TMO "$BIN" "$@" "${X[@]}" "$P" > $L/out/$NAME/$F.json 2> $L/out/$NAME/$F.err
+  RC=$?
+  E=$(date +%s%N)
+  echo "$RC $(( (E-S)/1000000 ))" > $L/out/$NAME/$F.rc
+}
+export -f one
+if [ -z "${INNER:-}" ]; then
+  INNER=1 exec flock /home/kclejeune/lanes/.heavy.lock systemd-run --user --scope --quiet -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue "$0" "$NAME" "$BIN" "$LIST" "$PAR" "$TMO" "$@"
+fi
+cat $LIST | xargs -P $PAR -I{} bash -c "one {} $*"
+echo done > $L/out/$NAME/DONE

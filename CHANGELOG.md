@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Horn bounds assign their picks and take lemmas into the lower bound
+
+The Horn bounds settle ten more of the 384 held-out and final ORE 2015 DL inputs. A
+third round of guarded upper bounds gives each profile picks of its own. The successor
+of a restriction takes the exemptions that the restriction's filler and the range of its
+property give it, an individual without a name those of the classes it is asserted in,
+and a profile leaves out the disjuncts that a told disjointness rules out for its
+classes. The picks of a profile follow one another, so a pick that makes a second union
+apply takes a disjunct of it that fits, and the bounds of a round take the disjuncts
+that are left in turn. Further bounds avoid the classes that the earlier ones still add.
+A universal restriction over a restriction that makes an element is read as a clause of
+the successor, and a definition with a universal restriction gets a second pick through
+a fresh class that stands for a complement.
+The lower bound now also takes the Horn clauses that the axioms outside Horn are read
+as, and lemmas: when a class is disjoint from some disjuncts of a clause, its elements
+are in the least classes above the disjuncts that are left. A fallback that is
+inconsistent beside a consistent Horn lower bound is settled by a run of Tier D on the
+axioms that the fallback took. The module of the open classes is read beside an axiom
+that holds the top object property where a disjoint union keeps it, such as an inclusion
+of a property in it, and beside the bottom object property. When the module does not
+settle the open classes, the assigning round runs once and the module of the classes
+then left is tried again. The bounds read at most 268,435,456 row entries in one call,
+up from 67,108,864.
+On `forge` at four threads with a 180-second limit, 345 of the 384 inputs classify
+completely against 335 at `18225ae6e`, 38 stay partial and one times out. No complete
+input lost its answer, the 335 keep their taxonomy and realization bytes, and the ten
+new answers are the same at one and four threads under both expansion strategies.
+Konclude 0.7.0-1138 on `atlas` agrees with the ten and with the 13 inputs of the guarded
+bounds, on the reduced hierarchy and on the named types of the individuals. The seeded
+test compares the bounds with the unbounded run under five settings, two of them over
+the shapes that this change reads. The 26 inputs whose bounds still decline take 192 s
+in total against 157 s, which roadmap item 1745 carries with the cases that still
+decline.
+
 ### Guarded Horn bounds settle individuals that split a union
 
 The Horn bounds that settle an ontology after Tier D falls back declined when no pick of
@@ -26,8 +60,9 @@ one times out. No complete input lost its answer, the 322 keep their taxonomy an
 realization bytes, and the 13 new answers are the same at one and four threads under
 both expansion strategies. A seeded test compares the bounds with the unbounded run on
 300 generated ALCHOIQ ontologies under three settings, one of which splits a union and
-an enumeration across individuals. The comparison of the 13 inputs with Konclude stays
-under roadmap item 1745, with the cases that still decline. A fallback whose bounds
+an enumeration across individuals. Konclude 0.7.0-1138 on `atlas` agrees with the 13
+inputs, on the reduced hierarchy and on the named types of the individuals, and roadmap
+item 1745 tracks the cases that still decline. A fallback whose bounds
 decline pays for their Horn runs, which took the 36 such inputs from 159 s to 182 s in
 total on that host. Roadmap item 1746 records a type that a run of Tier D without a
 bound misses for a named successor under a universal restriction over a union, which

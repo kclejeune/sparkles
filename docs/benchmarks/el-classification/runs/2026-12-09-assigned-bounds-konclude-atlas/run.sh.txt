@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Konclude 0.7.0-1138 against Sparkles's answers on the given ORE 2015 DL inputs: taxonomy
+# (strict, Konclude's hierarchy reduced), consistency and realization (strict). One Konclude
+# worker, one process per task, under the heavy lock and a memory cap.
+# usage: kon-verify.sh MEMMAX FILE...   (inputs in in/, our answers in ours/)
+set -uo pipefail
+S=/home/kclejeune/lanes/wave4-bounds-konclude-20261209
+K=/nix/store/wdpc7cr8as4kscxmaxlf7wh9rhayd0r6-konclude-0.7.0-1138/bin/Konclude
+E=$S/repo/scripts/elk-compare
+MEM=$1; shift
+cd "$S"
+mkdir -p kon cmp raw
+exec 8> /home/kclejeune/lanes/.heavy.lock
+flock 8
+echo "$(date -u +%FT%TZ) verify start mem=$MEM load=$(cut -d' ' -f1-3 /proc/loadavg)" >> verify.log
+scope() { systemd-run --user --scope --quiet -p MemoryMax="$MEM" -p MemorySwapMax=0 -p OOMPolicy=continue timeout "${TMO:-900}" "$@"; }
+for F in "$@"; do
+  rm -f cmp/$F.*
+  c=cached
+  if [ ! -s kon/$F.taxr.ofn ]; then
+    scope python3 $E/konclude.py run --konclude $K --task classification --threads 1 \
+      --taxonomy kon/$F.tax.ofn in/$F > kon/$F.class.json 2> kon/$F.class.err
+    c=$?
+    [ $c = 0 ] && python3 $E/konclude.py convert --reduce --input in/$F kon/$F.tax.ofn.konclude.owx kon/$F.taxr.ofn > kon/$F.conv.json 2> kon/$F.conv.err
+    rm -f kon/$F.tax.ofn.konclude.owx
+  fi
+  t=NA
+  if [ -s kon/$F.taxr.ofn ]; then
+    python3 $S/repo/scripts/el-oracle.py --strict kon/$F.taxr.ofn ours/$F.tax > cmp/$F.tax.json 2> cmp/$F.tax.err
+    t=$?
+  fi
+  r=cached
+  if [ ! -s kon/$F.real.json ]; then
+    scope $K realization -w 1 -v -i in/$F -o raw/$F.owx > raw/$F.log 2>&1
+    r=$?
+    [ $r = 0 ] && python3 $E/konclude.py convert --task realization raw/$F.owx kon/$F.real.ofn > kon/$F.real.json 2> kon/$F.real.err
+    rm -f raw/$F.owx
+  fi
+  d=NA
+  if [ -s kon/$F.real.json ]; then
+    python3 $E/dl-oracle.py realization --strict --ref-report kon/$F.real.json --other-report ours/$F.json \
+      kon/$F.real.ofn ours/$F.real > cmp/$F.real.json 2> cmp/$F.real.err
+    d=$?
+  fi
+  echo "$(date -u +%FT%TZ) $F class=$c tax=$t real=$r realcmp=$d" >> verify.log
+done
+echo "$(date -u +%FT%TZ) VERIFY-DONE" >> verify.log

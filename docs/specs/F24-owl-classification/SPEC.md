@@ -138,8 +138,9 @@ from a module that an enumeration's inclusion no longer enters. `ore_ont_8460` a
 `ore_ont_2504` and `ore_ont_10874` the hints of an enumerated data range. `ore_ont_6999`
 needs no guarded bound, and completes with the pick of a data at-most restriction and a
 module's rows. The 13 give the same taxonomy and realization at one and four threads
-under both expansion strategies. They have no comparison with Konclude or HermiT, which
-item 1745 tracks. The 36 inputs whose bounds still decline take 182 s in total against
+under both expansion strategies. Konclude 0.7.0-1138 on `atlas` agrees with all 13, on
+its reduced hierarchy and on the named types of the individuals, and the comparison with
+HermiT stays open under item 1745. The 36 inputs whose bounds still decline take 182 s in total against
 159 s. The seeded test now classifies each of its 300 ontologies under a third setting
 that splits a union and an enumeration across individuals, and it certifies 208, 245
 and 177 answers under the three settings, 132 of them with a guarded bound. A run of
@@ -153,6 +154,43 @@ bound that leaves axioms out, 2 have a bound whose Horn run gives no answer, 4 p
 budget of the Horn rules themselves, 6 never run Tier D, one is inconsistent with axioms
 left out, and 3 stop on the memory the bounds may hold or before the bounds, among them
 `ore_ont_7729`, whose guarded bound passes the 1 GiB ceiling.
+
+The [lemmas of the lower bound](#horn-bounds-after-a-fallback), the
+[assigned picks](#assigned-picks) and the wider reading of the
+[module step](#open-classes-and-the-answer) settle 10 more of the 384 inputs. On `forge`
+at four threads with a 180-second limit, 345 inputs classify completely against 335 at
+`18225ae6e`, 38 stay partial and one times out. No complete input lost its answer, and
+the 335 keep their taxonomy and realization bytes. `ore_ont_13219` has an inconsistent
+fallback beside a consistent Horn lower bound, and a run of Tier D on the axioms that the
+fallback took settles it. `ore_ont_10080`, `ore_ont_13299` and `ore_ont_2738` hold an
+inclusion of a property in the top object property, which the module step now passes,
+and `ore_ont_2738` takes the rows of 2,708 classes from its module. `ore_ont_13704`,
+`ore_ont_12342`, `ore_ont_2860`, `ore_ont_6934`, `ore_ont_3077` and `ore_ont_699` need
+the round that assigns picks. In `ore_ont_13704` the pick of one union makes a second
+union apply, in `ore_ont_2860` and `ore_ont_6934` a restriction under a universal
+restriction makes a successor that a functional property merges with a named one, in
+`ore_ont_12342` an individual without a name is of a class that exempts it, and in
+`ore_ont_3077` and `ore_ont_699` a told disjointness rules out most disjuncts of a
+six-way union in the domain of a property, where the lemmas give the lower bound the
+class above the rest and the bounds take the rest in turn. The 10 give the same taxonomy
+and realization at one and four threads under both expansion strategies. Konclude
+0.7.0-1138 on `atlas` agrees with each of them and with the 13 inputs of the guarded
+bounds, on 301,499 classes and on the 263,102 named types of 34,595 individuals, and both
+reasoners find `ore_ont_13219` inconsistent. The
+[run record](../../benchmarks/el-classification/runs/2026-12-09-assigned-bounds-konclude-atlas/record.json)
+holds each comparison. The 26 inputs whose bounds still decline take 192 s in total
+against 157 s, which item 1745 carries. The seeded test classifies each of its 300
+ontologies under five settings, two of them over the shapes that this change reads, and
+certifies 239, 252, 246, 221 and 190 answers, 48, 35, 151, 131 and 100 of them with a
+guarded bound, each equal to the reference. A run of 3,000 seeds certified 11,300
+answers, 4,330 with a guarded bound, each equal to the reference.
+
+Of the 38 partial inputs, 5 have a module of the open classes that names an individual,
+11 have a module whose run of Tier D passes a bound, 3 leave the types of an individual
+apart, 2 have no consistent bound of any kind, 2 have a Horn lower bound that leaves
+axioms out, 2 have a bound whose Horn run gives no answer, 4 pass the budget of the Horn
+rules themselves, 6 never run Tier D, and 3 stop on the memory the bounds may hold or
+before the bounds.
 
 On the first build, of the 63 partial inputs, 33 had no consistent upper bound, 3 left
 the types of an individual apart, 10 had a module whose run of Tier D passed a bound, 2
@@ -12074,10 +12112,29 @@ classes that the last lower bound proved of all its members, and each refinement
 the axioms of the ones before it, so the bounds only grow. Refinement also runs when no upper bound is
 consistent, since a refined lower bound can still prove the ontology inconsistent.
 
+A refinement also adds the Horn clauses that the axioms outside Horn are
+[read as](#guarded-upper-bounds), which the ontology entails as it entails those axioms,
+and lemmas of the clauses that are not Horn. Take a clause `⊓left ⊑ ⊔right` and a named
+class `B` that the lower bound states disjoint from a class above some of the disjuncts.
+No element of `B` is in those disjuncts, so the ontology entails `⊓left ⊓ B ⊑ E`, where
+`E` is `owl:Nothing` when no disjunct is left, the disjunct that is left, or the least
+named classes that the lower bound proved above all the disjuncts that are left. The
+disjointness is read from a `DisjointClasses` axiom of up to 64 members, an inclusion of
+two named classes in `owl:Nothing` and an inclusion of a named class in the complement of
+another. The clause of an assertion gives its individual `E` when the lower bound gave
+it `B`. Each lemma is weakened to a Horn axiom as the table above weakens an axiom. A
+right side of more than 16 disjuncts gets no lemma, and a lower bound of more than 16,384
+lemmas takes none. A refinement whose run gives no answer is left out, and the bounds go
+on from the lower bound in hand.
+
 A fallback that found its axioms inconsistent already has the ontology's verdict, and no
 upper bound of an inconsistent ontology has a model. The bounds then make the first lower
 bound's run only. An inconsistent run of that bound, which leaves no axiom out, makes the
-answer complete, and the bounds decline when the run is consistent.
+answer complete. When the run is consistent, the fallback derived its verdict from a
+disjunction, and the bounds run Tier D once on the axioms that the fallback took, with
+the classes and individuals of the axioms it left out and without counting. Every model
+of the ontology satisfies those axioms, so an inconsistent run of them that leaves no
+axiom out makes the answer complete, and the bounds decline when it gives no answer.
 
 #### Guarded upper bounds
 
@@ -12147,10 +12204,69 @@ makes takes a pick, and a functional property merges it with a named successor t
 took another. A refusal of memory inside a round ends that round and keeps the bounds
 it made. `Stats::bounds_guarded` counts the guarded bounds of a certified answer.
 
-A guarded bound still declines when a named individual has two or more successors under
-a positive at-most restriction of two or more, when an individual holds two values of
-one enumerated data range, and when the elements that are not exempt need different
-picks of one union. [Roadmap item 1745](../../ROADMAP.md) owns these cases.
+The bounds of these two rounds take one pick of each right side for every element that
+is not exempt, so they decline when such elements need different picks of one union. The
+[assigned picks](#assigned-picks) of a third round answer for them.
+
+#### Assigned picks
+
+A third round runs when the first two leave no consistent bound or leave the types of an
+individual apart, and once when the module of the open classes does not settle them. It
+guards the existential restrictions as the second round does, with a filler of any form
+and in the Horn clauses that the axioms outside Horn were read as. It differs from that
+round as follows.
+
+A universal restriction on the right of a clause moves to the left also when its filler
+holds a disjunction under an existential restriction, and in a Horn axiom when its
+filler holds a restriction that makes an element, so `A ⊑ ∀R.∃S.(B ⊔ C)` is the clause
+`∃R⁻.A ⊑ ∃S.(B ⊔ C)` of the successor, which a known successor over `S` exempts. The one
+existential restriction on the left whose filler holds a complement, a universal or an
+at-most restriction is stated of the successor, so `∃R.(B ⊓ ∀S.C) ⊑ A` is the clause
+`B ⊑ ∀R⁻.A ⊔ ∃S.¬C`. A disjunct `∃S.¬C` is not Horn. A pick strengthens it to `∃S.N`
+for a fresh class `N` that the bound states disjoint from `C`, so `N` is below `¬C`. An
+upper bound that reads the universal restriction on the left as `owl:Thing` makes every
+element with a successor in `B` an `A`, and this pick does not.
+
+Each restriction that makes an element, an existential or an at-least restriction or a
+restriction to an individual, gets a class `S` in the witness run. `S` is below the
+filler, in the form that a lower bound gives it, and below `∃R⁻.⊤`, and it occurs nowhere
+else. The run therefore proves `S ⊑ W` only when every element of the filler with a
+predecessor over `R` is in `W`. The element that the restriction makes is one, so in the
+bound its filler stands beside the profile of `S`, and a range of `R` exempts the
+successor as a class of the filler does. The classes `S` stay out of the bound, whose
+restrictions each carry a profile already. Up to 65,536 restrictions get a class, and
+past that a filler keeps the profile of the first two rounds. An individual without a
+name takes the exemptions of the named classes it is asserted in.
+
+A profile also holds the disjuncts that its classes rule out. A told disjointness of two
+named classes rules a disjunct out for every element of one of them when the other is
+the disjunct, a named conjunct of it, or above one in the witness run. A named individual
+that is the value of a restriction `∃R.{a}` takes the disjuncts that the class `S` of
+that restriction rules out, and none of its exemptions, since the restriction may have
+no element. These readings choose among picks and exempt nothing.
+
+The bound places each profile below the guard of one disjunct of each right side that
+the profile is not exempt from, and it holds each guarded clause strengthened to each
+disjunct that some profile chose, under the guard of that disjunct. Every element of
+`M*` is then in a guard of each right side or exempt from it, so the bound is an upper
+bound by the argument above, whatever the picks are. A profile takes the pick that its
+hint names. Otherwise its right sides are taken in order. A right side takes a disjunct
+that the pick of an earlier right side is below, which an element that took that pick
+has already. Else it takes the disjunct that the bound's pick names among those that a
+pick can strengthen to a Horn axiom and that the profile's classes do not rule out, so
+the bounds of a round take those disjuncts in turn. Every other bound also sets aside
+the disjuncts that a class above an earlier pick rules out, which fits two right sides
+that apply to one element and misleads where the earlier one does not apply. Up to four
+bounds are made this way. Up to eight more each read the classes that the bounds in hand
+still add to a row or to the types of an individual, and prefer a disjunct that is below
+none of them.
+
+The bounds still decline when only reasoning over a functional property or an individual
+rules a disjunct out for an element, when two successors of one at-least restriction
+need different picks of one union, when a named individual has two or more successors
+under a positive at-most restriction of two or more, and when an individual holds two
+values of one enumerated data range. [Roadmap item 1745](../../ROADMAP.md) owns these
+cases.
 
 #### Open classes and the answer
 
@@ -12159,8 +12275,9 @@ classes, `A` the assertions and keys of `O` with the inclusions of an enumeratio
 class, and `M` the bottom-locality module of `G` in `O \ A`. An inclusion `{a, b} ⊑ C`
 states a type of its members as assertions do, and an equivalence `C ≡ {a, b}` keeps the
 inclusion `C ⊑ {a, b}` in the terminology. In the disjoint union below the enumeration
-is empty on the second part, where the inclusion then holds. The step requires a consistent upper bound, no top or bottom object property
-in `O`, and no individual in `M`. It is the third layer of
+is empty on the second part, where the inclusion then holds. The step requires a consistent upper bound, no axiom of `O`
+that holds the top object property where a disjoint union can break it, and no individual
+in `M`. It is the third layer of
 [the coverage](#completeness-for-the-whole-ontology) applied to one module instead of
 the whole terminology. In the disjoint union of a model `K` of `O` and a model of `M`
 extended by empty names, with the individuals where `K` has them, an expression keeps on
@@ -12169,6 +12286,22 @@ axioms of `M` hold no nominal and the axioms outside `M` are bottom-local, which
 locality rule bases on an inhabited nominal, so the union is a model of `O` that keeps
 any element of `C` outside `D`. So `O(C) = M(C)` for each `C` of `G`, and a complete run
 of Tier D on `M`, which holds no assertion, gives those rows.
+
+The top object property relates every two elements of the union, so a restriction over
+it reads across the two parts. An existential or an at-least restriction over it only
+gains elements in the union, and a universal or an at-most restriction only loses them.
+An axiom therefore still holds in the union when each such restriction stands where that
+change is allowed: the first kind in a positive position and the second in a negative
+one, counted through complements, the left of an inclusion and the qualifier of an
+at-most restriction. An inclusion of a property in the top object property holds
+everywhere. An axiom that holds the property in any other place, such as an equivalence,
+a domain of the property or an inclusion of it in another property, keeps the step from
+running. The bottom object property is empty in every interpretation and in their
+union, so it sets no condition.
+
+When the module does not settle the open classes, the round of
+[assigned picks](#assigned-picks) runs once if it has not, and the module of the classes
+that are then left is tried again. The bounds decline when that round closes no row.
 
 The answer is a Horn run over the last lower bound with the named hierarchy of `M`
 beside it. Every row and type it derives holds in `O`, the classes and individuals
@@ -12181,7 +12314,7 @@ out, when no upper bound and no guarded bound is consistent and no lower bound i
 inconsistent, when the
 types of an individual stay apart, when the module of the open classes holds an
 individual, when the module's run passes a bound of Tier D, when the rows read pass
-67,108,864 entries, and when the memory limit refuses their state. They run beside the
+268,435,456 entries, and when the memory limit refuses their state. They run beside the
 fallback's state, so they hold no more than the larger of 1 GiB and the peak the run had
 already reached, which keeps a run without a memory limit from growing past its attempt
 of Tier D. With a deadline they take at most half of the time it leaves, so the modules'

@@ -1,0 +1,178 @@
+{
+ "suite": "el-classification",
+ "scale": "The 10 ORE 2015 DL held-out and final inputs that this change settles and the 13 that the guarded bounds of 18225ae6e settled",
+ "kind": "agreement",
+ "checks": [
+  {
+   "name": "konclude/taxonomy-strict",
+   "detail": "23 of 23, with the same classes, nodes, unsatisfiable classes and direct edges",
+   "ok": true
+  },
+  {
+   "name": "konclude/consistency",
+   "detail": "23 of 23, with ore_ont_13219 inconsistent for both reasoners",
+   "ok": true
+  },
+  {
+   "name": "konclude/realization-strict",
+   "detail": {
+    "agree": 23,
+    "of": 23,
+    "individuals": 34595,
+    "types": 263102
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/no-complete-input-lost",
+   "detail": {
+    "status": {
+     "complete": 345,
+     "partial": 38,
+     "timeout": 1
+    },
+    "statusAt18225ae6e": {
+     "complete": 335,
+     "partial": 48,
+     "timeout": 1
+    },
+    "gained": [
+     "ore_ont_10080.owl",
+     "ore_ont_12342.owl",
+     "ore_ont_13219.owl",
+     "ore_ont_13299.owl",
+     "ore_ont_13704.owl",
+     "ore_ont_2738.owl",
+     "ore_ont_2860.owl",
+     "ore_ont_3077.owl",
+     "ore_ont_6934.owl",
+     "ore_ont_699.owl"
+    ],
+    "lost": []
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/complete-in-both-byte-identical",
+   "detail": {
+    "inputs": 335,
+    "taxonomyOrRealizationDiffers": []
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/threads-and-expansion-parity",
+   "detail": {
+    "w2-all-4t-cautious": {
+     "ran": 10,
+     "mismatch": []
+    },
+    "w2-gain-1t-cautious": {
+     "ran": 10,
+     "mismatch": []
+    },
+    "w2-gain-1t-eager": {
+     "ran": 10,
+     "mismatch": []
+    },
+    "w2-gain-4t-eager": {
+     "ran": 10,
+     "mismatch": []
+    }
+   },
+   "ok": true
+  },
+  {
+   "name": "sparkles-owl/seeded-differential",
+   "detail": {
+    "seeds": 300,
+    "settings": 5,
+    "certified": [
+     239,
+     252,
+     246,
+     221,
+     190
+    ],
+    "withAGuardedBound": [
+     48,
+     35,
+     151,
+     131,
+     100
+    ],
+    "mismatches": 0,
+    "deepRun": {
+     "seeds": 3000,
+     "certified": [
+      2355,
+      2494,
+      2405,
+      2166,
+      1880
+     ],
+     "withAGuardedBound": [
+      414,
+      301,
+      1434,
+      1235,
+      946
+     ],
+     "mismatches": 0
+    }
+   },
+   "ok": true
+  }
+ ],
+ "totals": {
+  "settledByThisChange": 10,
+  "settledByTheBounds": 78,
+  "withAModulesRows": 27,
+  "inconsistentAmongThem": 3,
+  "classes": 301499,
+  "individuals": 34595,
+  "koncludeTypes": 263102,
+  "sparklesTypes": 263102,
+  "declinedInputs": 26,
+  "declinedClassifySeconds": 191.9,
+  "declinedClassifySecondsAt18225ae6e": 157.4,
+  "sweepSeconds": 904.3,
+  "sweepSecondsAt18225ae6e": 858.1,
+  "completeInBothSeconds": 379.6,
+  "completeInBothSecondsAt18225ae6e": 382.2
+ },
+ "hosts": {
+  "sparkles": {
+   "name": "forge",
+   "cpu": "Intel Core i5-13500",
+   "kernel": "Linux forge 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC x86_64",
+   "locks": "/home/kclejeune/lanes/.heavy.lock, 12 GiB scope, shared with the sweeps of two other lanes between inputs"
+  },
+  "reference": {
+   "name": "atlas",
+   "cpu": "Intel Core i5-13500",
+   "kernel": "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC x86_64",
+   "locks": "/home/kclejeune/lanes/.heavy.lock, 12 GiB scope"
+  }
+ },
+ "manifest": {
+  "base_commit": "682b12fb1fc393644e42a7ae2e666130db3171af",
+  "crates_tree": "721ba6879d9559d9baf96a8cf0453e4a1e0c3e17",
+  "build": "mbx build --release -p sparkles-owl --example el_classify on forge, Rust 1.99.1, Boxington 2.0.1",
+  "sweep_binary_sha256": "ca192c4dd6e68480d0f0d7efb24459d4a5af9261f6ad2b691a293c0f4deb1216",
+  "sweep_binary_source": "the crates tree above",
+  "base_binary_sha256": "0e44e21122a704d11de6abc09f1b097771a40c038b5d166c4f7bf83742a0c3ab",
+  "base_binary_source": "18225ae6e3f6f5568e6196f66a6d3f8901c1a4d3, swept on forge earlier the same day",
+  "reference": "Konclude 0.7.0-1138, the flake's konclude package, one worker",
+  "inputs": "inputs.sha256 lists the 23 files of ore2015_sample.zip"
+ },
+ "settings": {
+  "sparkles": "default limits, four threads, cautious expansion, 180-second limit, one input at a time. The parity arms use one and four threads with cautious and eager expansion.",
+  "konclude": "classification and realization, -w 1, 900-second limit"
+ },
+ "method": "The sweep binary classified all 384 inputs on forge with sweep.sh.txt, and its taxonomy and realization files were compared byte for byte with those of the 18225ae6e build and, for the 10 gained inputs, across the four arms. run.sh.txt ran Konclude on atlas and compared its reduced hierarchy and its named types with the answers of the sweep binary, with el-oracle.py --strict and dl-oracle.py realization --strict. The realization was converted from Konclude's output alone. compare.jsonl holds one line for each input.",
+ "notes": [
+  "Konclude 0.7.0-1138 ends with a segmentation fault on ore_ont_10860, which stays partial and was not compared.",
+  "The times of the two sweeps come from different sessions on one host and are not a timing comparison."
+ ]
+}
