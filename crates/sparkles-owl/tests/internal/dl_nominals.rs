@@ -3783,6 +3783,33 @@ fn rewritten_horn_keeps_result_when_only_an_unchanged_axiom_is_excluded() {
     no_internal_names(&k, &out, &[Class::thing(), c("A"), c("B"), c("C")]);
 }
 
+/// The rewritten `¬(≥n r.∃U.A) ⊑ ⊥` is Horn-shaped, and the Horn rules take a minimum of
+/// any size with two distinct successors, so the lower tier answers a minimum of 65, which
+/// it left out before, as it answers a minimum of two.
+#[test]
+fn a_complemented_minimum_of_any_size_keeps_the_lower_tier_result() {
+    let run = |n: u32| {
+        let ax = direct_axioms(&format!(
+            "DisjointClasses(
+                 ObjectComplementOf(ObjectMinCardinality({n} :r ObjectSomeValuesFrom(owl:topObjectProperty :A)))
+                 ObjectComplementOf(ObjectMinCardinality({n} :r ObjectMinCardinality(1 owl:topObjectProperty :A))))
+             ClassAssertion(:B :b)"
+        ));
+        let mut k = Classifier::of(&ax);
+        let out = k.classify(&rooted_limits()).unwrap();
+        assert!(out.complete, "{n}: {:#?}", k.excluded());
+        assert!(k.excluded().is_empty(), "{n}: {:#?}", k.excluded());
+        assert_eq!(out.consistency, Consistency::Consistent, "{n}");
+        assert!(!out.taxonomy.is_unsatisfiable(&c("A")), "{n}");
+        no_internal_names(&k, &out, &[Class::thing(), c("A"), c("B")]);
+        out.taxonomy
+    };
+    let two = run(2);
+    for n in [3, 64, 65, 4_000] {
+        assert_eq!(run(n), two, "{n}");
+    }
+}
+
 /// Ineligible lower-tier rewrites must still be discarded and reported on the original
 /// axioms when the lower-tier reduction contract does not hold (row 1313).
 #[test]
@@ -3807,15 +3834,6 @@ fn ineligible_lower_tier_rewrites_still_fall_back_to_original_axioms() {
                  ObjectHasSelf(:s)
                  ObjectSomeValuesFrom(owl:topObjectProperty :A)
                  ObjectMinCardinality(1 owl:topObjectProperty :A))
-             ClassAssertion(:B :b)",
-        ),
-        // Rewritten ¬(≥65 r.∃U.A) ⊑ ⊥ is Horn-shaped but exceeds the minimum
-        // cardinality supported by the Horn rules.
-        (
-            "complemented at-least-65 beside individuals",
-            "DisjointClasses(
-                 ObjectComplementOf(ObjectMinCardinality(65 :r ObjectSomeValuesFrom(owl:topObjectProperty :A)))
-                 ObjectComplementOf(ObjectMinCardinality(65 :r ObjectMinCardinality(1 owl:topObjectProperty :A))))
              ClassAssertion(:B :b)",
         ),
         // Rewritten ≥3 r.∃U.A ⊑ ⊥ remains non-Horn (Tier::Disjunctive) and Tier D declines

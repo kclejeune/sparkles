@@ -506,8 +506,8 @@ omits the write arguments and marks the tool read-only. `ontology_classify` belo
 `admin` MCP tool profile only.
 
 Item 867 enables at-least restrictions above one beside individuals in the Horn rules,
-using Kazakov's Lemma 2 unfolding into fresh, pairwise disjoint subclasses of the filler
-up to `MAX_AT_LEAST`. For Horn ontologies with individuals, nominals, at-most-one
+using Kazakov's Lemma 2 unfolding into fresh, pairwise disjoint subclasses of the filler,
+two of them for a minimum of any size. For Horn ontologies with individuals, nominals, at-most-one
 restrictions, keys, top properties and OWL 2 EL data axioms, the unfolding preserves
 satisfiability and all named-class subsumptions, including named-class unsatisfiability,
 by a direct-power argument over `I^κ` in which every tuple whose coordinates all satisfy
@@ -5828,7 +5828,7 @@ changes nothing for them. `Limits::rooted` lifts the refusal of individuals for 
 disjunctive rules under the further conditions of its section, as it does today. When the
 disjunctive rules decline an ontology, the Horn rules take what they can of it, with its
 individuals, and leave out and report the axioms that need case analysis and the axioms
-they left out before, which are at-least restrictions above 64, data restrictions that
+they left out before, which are data restrictions that
 neither OWL 2 EL nor the datatype checker accepts, and axioms over property hierarchies
 that are not regular or whose automata pass the bound. Chains through the top property
 stay partial, as item 663 records.
@@ -5852,9 +5852,11 @@ normalization takes a class assertion `C(a)` as `{a} ⊑ C`, so that a Horn clas
 expression in an assertion reaches the rules, and an object property assertion over an
 inverse property as the assertion over the property the other way round. The other
 assertions are EL axioms already. A run with individuals takes a positive at-least
-restriction above one, up to `MAX_AT_LEAST` over a simple role, by unfolding `≥n r.C`
-into `n` existential restrictions `∃r.B_1 ⊓ … ⊓ ∃r.B_n` with fresh, pairwise disjoint
-subclasses `B_i ⊑ C`, as Kazakov's Lemma 2 does without individuals.
+restriction above one over a simple role by unfolding `≥n r.C` into existential
+restrictions `∃r.B_1 ⊓ … ⊓ ∃r.B_n` with fresh, pairwise disjoint subclasses `B_i ⊑ C`,
+as Kazakov's Lemma 2 does without individuals. The normalization makes two of them for
+every `n ≥ 2`, as [two witnesses for every minimum](#two-witnesses-for-every-minimum)
+explains, and the argument below is written for `n` witnesses.
 
 Every model of the unfolding is a model of the original ontology, because pairwise
 disjointness forces the `n` successors to be distinct. For the converse in the Horn
@@ -5931,6 +5933,26 @@ checker atom with a fresh atomic class interpreted coordinatewise as a unary pre
 from `I` rather than from concrete OWL data values, and replacing the checker axioms with
 the finite set of emitted Horn implications, yields a pure Horn ontology satisfied by `I`
 whose unfolding `I^κ` models, so every Horn derivation stays sound.
+
+#### Two witnesses for every minimum
+
+The Horn rules read `≥n r.C` with `n ≥ 2` as `≥2 r.C` and unfold it into two
+existential restrictions. Let `O_2` be the ontology with each such restriction replaced
+by `≥2 r.C`. Every model of `O` is a model of `O_2`. For a model `I` of `O_2` with two
+or more elements, the direct power `I^κ` of the argument above satisfies every other
+axiom of `O`, and a tuple whose coordinates all satisfy `≥2 r.C` in `I` has at least
+`2^κ` distinct `r`-successors in `(C^I)^κ`, which is `n` or more, so `I^κ` is a model of
+`O`. A model with one element satisfies no minimum above one. A counterexample to a
+named-class subsumption or to a type of an individual lifts to its constant tuple, so
+`O` and `O_2` have the same consistency, named-class subsumptions and named types. The
+step is the one that the unfolding already takes, in the other direction: no Horn axiom
+tells two distinct successors from more, since a positive at-most restriction has a
+bound of one at most and a minimum above one does not occur in a negative position.
+
+The unfolding therefore has no bound on `n`, where the earlier one made `n` successors
+and left a minimum above 64 out, and a minimum of three or more makes two contexts of
+successors instead of `n`. The rules of Tier D keep their own unfolding and its bound of
+64, since an at-most restriction of two or more counts the witnesses there.
 
 Three mechanisms of the EL rules of individuals have to reach the links and contexts of
 the Horn rules.
@@ -6553,7 +6575,7 @@ certificate's, so that the equalities of products of counting restrictions are n
 An at-most clause that would equate more than 12 terms, make more than 16,384 subsets or
 hold more than 65,536 literals in its products passes the work bound at once. A number
 restriction on a role that is not simple declines the rules, as does an irreflexive role
-that is not simple. A minimum above 64 is left out and reported, as in the Horn tier.
+that is not simple. A minimum above 64 is left out and reported.
 
 The equalities can make a context derive millions of conclusions that subsumption
 discards, which the memory budget does not see. A run that counts therefore has a bound

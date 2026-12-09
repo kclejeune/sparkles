@@ -7,9 +7,10 @@
 //! one in a negative position an expression `y` with `E ⊑ y`, by the polarity rules of the
 //! structural transformation, with fresh classes for what the index cannot read in place.
 //! The forms are those of the EL index with three more nodes: `∀R.A` and `≤1 S.B` in
-//! positive positions and the fresh classes. A positive `≥n S.C` becomes n existential
-//! restrictions to fresh, pairwise disjoint subclasses of C, as the paper's Lemma 2 does,
-//! so that the at-most rule merges two of them only to find the merge unsatisfiable. A
+//! positive positions and the fresh classes. A positive `≥n S.C`, n ≥ 2, becomes two
+//! existential restrictions to fresh, disjoint subclasses of C, as the paper's Lemma 2
+//! does for `≥2 S.C`, so that the at-most rule merges them only to find the merge
+//! unsatisfiable. No Horn axiom tells two distinct successors from more. A
 //! negation, a universal or a number restriction on the left side moves to the right side
 //! as its dual, which keeps an axiom such as `DisjointClasses(¬A B)` Horn.
 //!
@@ -36,8 +37,11 @@ use std::collections::BTreeSet;
 
 /// The most states the automata of a run may have together.
 pub const MAX_STATES: usize = 1 << 16;
-/// The largest minimum cardinality the normalization unfolds into distinct successors.
-pub const MAX_AT_LEAST: u32 = 64;
+/// The distinct successors that the normalization makes for a minimum cardinality of two
+/// or more. The Horn rules hold no at-most restriction above one in a positive position
+/// and no minimum above one in a negative one, so nothing they take tells two distinct
+/// successors from more.
+pub const AT_LEAST_WITNESSES: u32 = 2;
 
 /// What the Horn normalization adds to the normalized axioms.
 #[derive(Default)]
@@ -1668,12 +1672,15 @@ impl Norm<'_, '_> {
         Ok(self.it.node(Node::Exist(r, n)))
     }
 
-    /// Unfolds `≥n p.f` into `n` existential restrictions with fresh, pairwise disjoint
-    /// subclasses of `f` (Kazakov's Lemma 2). This preserves satisfiability and named-class
-    /// subsumptions beside individuals in the Horn fragment, as the direct power `I^κ`
-    /// preserves every Horn axiom, nominals and EL data axioms while giving each tuple whose
-    /// coordinates satisfy `≥n p.f` in `I` at least `2^κ` distinct successors to colour
-    /// (F24, "The Horn rules with individuals", roadmap item 867).
+    /// Unfolds `≥n p.f`, n ≥ 2, into two existential restrictions with fresh, disjoint
+    /// subclasses of `f`, which is Kazakov's Lemma 2 for `≥2 p.f`. This preserves
+    /// satisfiability and named-class subsumptions beside individuals in the Horn
+    /// fragment, as the direct power `I^κ` preserves every Horn axiom, nominals and EL
+    /// data axioms while giving each tuple whose coordinates satisfy `≥2 p.f` in `I` at
+    /// least `2^κ` distinct successors, which is `n` or more of them to count and enough
+    /// to colour (F24, "The Horn rules with individuals", roadmap item 867). The
+    /// ontology with `≥2 p.f` in place of `≥n p.f` is therefore one with the same
+    /// consequences, and the unfolding needs no bound on `n`.
     fn at_least(
         &mut self,
         n: u32,
@@ -1699,13 +1706,10 @@ impl Norm<'_, '_> {
         if n == 1 {
             return Ok(self.it.node(Node::Exist(r, f)));
         }
-        if n > MAX_AT_LEAST {
-            return Err("a minimum cardinality above the limit the normalization unfolds");
-        }
-        // n distinct successors: fresh, pairwise disjoint subclasses of the filler
-        let mut parts = Vec::with_capacity(n as usize);
-        let mut fresh = Vec::with_capacity(n as usize);
-        for _ in 0..n {
+        // two distinct successors: fresh, disjoint subclasses of the filler
+        let mut parts = Vec::with_capacity(AT_LEAST_WITNESSES as usize);
+        let mut fresh = Vec::with_capacity(AT_LEAST_WITNESSES as usize);
+        for _ in 0..AT_LEAST_WITNESSES {
             let b = self.it.fresh_class();
             if f != TOP {
                 self.out.subs.push((b, f));

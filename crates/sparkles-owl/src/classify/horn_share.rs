@@ -13,14 +13,13 @@
 //! only for an axiom that the Tier D normalization without counting leaves out for a
 //! construct that needs counting and for no other reason, and that the Horn normalization
 //! takes. Each half mirrors its normalization structurally, with the bound on the minimums
-//! that each one unfolds and the repeats that the Horn normalization removes from a
+//! that the Tier D normalization unfolds and the repeats that the Horn normalization removes from a
 //! disjunction once it has interned its disjuncts. Where the mirror cannot tell, as with a
 //! role whose simplicity its bounded search does not settle or two disjuncts whose
 //! normalized forms it does not compare, it answers that the axiom does not refuse, which
 //! keeps the rooted run's answer as it was before the item.
 
 use super::dl_norm::MAX_MIN;
-use super::horn::MAX_AT_LEAST;
 use super::index::{Axioms, Halt, Interner, Role, RoleName};
 use crate::model::*;
 use crate::vocab;
@@ -1408,7 +1407,7 @@ impl<'a> Scan<'a> {
         if fill == V::Bottom {
             return Some(V::Bottom);
         }
-        (n <= MAX_AT_LEAST).then_some(V::Other)
+        Some(V::Other)
     }
 
     /// `horn::Norm::at_most`.

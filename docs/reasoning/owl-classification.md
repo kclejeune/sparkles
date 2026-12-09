@@ -25,7 +25,7 @@ OWL 2 Functional-Style Syntax (`.ofn`, `text/owl-functional`) streams into tripl
 | Tier | Covered constructs | Defaults and fallback |
 |---|---|---|
 | **OWL 2 EL** | Intersections, existentials, `owl:Thing`/`owl:Nothing`, individuals, property hierarchy, chains, transitivity, reflexivity, domains, ranges, disjointness, `ObjectHasSelf`, EL datatypes and keys, negative assertions, and anonymous individuals. | Always active. `--el-only`, `elOnly`, or `--reasoner ELK` restricts runs to EL alone. |
-| **Horn-SHIQ** | Inverses, universals, positive `≤1` maxima, `2 ≤ n ≤ 64` simple-role object minima beside individuals, property characteristics, dualizable complements, and OWL 2 DL datatypes. | Active by default (64× input budget, 1 GiB floor). Overflow falls back to EL (`horn_over_budget`). |
+| **Horn-SHIQ** | Inverses, universals, positive `≤1` maxima, simple-role object minima of two or more beside individuals, property characteristics, dualizable complements, and OWL 2 DL datatypes. | Active by default (64× input budget, 1 GiB floor). Overflow falls back to EL (`horn_over_budget`). |
 | **Disjunctive Tier D** | Unions, complements, left-hand universals, self restrictions, reflexive properties, data restrictions, functionality, datatype definitions, plus bounded counting and rooted runs for nominals, assertions, and keys. | Active by default under bounded work and width limits. Overflow falls back to Horn (`dl_over_budget`; roadmap [item 1011](../ROADMAP.md)). |
 
 Tier D checks large datatype components as their premises meet at one subject. Conflicts preserve premise conditions, and a cover can supply several alternative data values.

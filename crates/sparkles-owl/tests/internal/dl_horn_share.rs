@@ -613,10 +613,12 @@ fn a_refusal_after_axioms_with_fresh_classes_holds_what_the_default_run_holds() 
     same_under_budgets(&axioms, &classes);
 }
 
-/// A minimum that the Horn rules unfold refuses, while one above their limit of 64, which
-/// both rules leave out, does not, and the rooted run keeps the union and `D ⊑ G`.
+/// A minimum that the rooted rules with counting would unfold refuses. One above their
+/// bound of 64 does not, since counting would not let them take it either, and the rooted
+/// run keeps the union and `D ⊑ G` and leaves the minimum out. The Horn rules take a
+/// minimum of any size, so the default run takes it and leaves out the union.
 #[test]
-fn a_minimum_the_horn_rules_leave_out_does_not_refuse() {
+fn a_minimum_past_the_tier_d_bound_does_not_refuse() {
     let classes = ex(&["A", "D", "E", "F", "G"]);
     let d_below_g = pair("D", "G");
     for n in [2, 64, 65] {
@@ -641,8 +643,10 @@ fn a_minimum_the_horn_rules_leave_out_does_not_refuse() {
             assert!(got.subsumptions.contains(&d_below_g));
             assert_eq!(got.left_out.len(), 1, "{:?}", got.left_out);
             assert!(got.left_out.iter().all(|a| a.contains("MinCardinality(65")));
-            // the default run leaves out the union too, and the minimum
-            assert!(want.left_out.len() > got.left_out.len());
+            // the default run leaves out the union and takes the minimum
+            assert_eq!(want.left_out.len(), 1, "{:?}", want.left_out);
+            assert!(want.left_out.iter().all(|a| a.contains("UnionOf")));
+            assert!(!want.subsumptions.contains(&d_below_g));
         }
     }
 }

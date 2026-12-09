@@ -5727,7 +5727,7 @@ fn normalize_within(
 }
 
 /// Whether `k` contains a compact object minimum/exact cardinality (`n > MAX_MIN`) that
-/// Horn unfolding (`MAX_AT_LEAST = 64`) cannot unfold and that Tier D algebraic cardinality handles.
+/// Tier D algebraic cardinality handles.
 pub(super) fn has_compact_min_card(k: &AxiomKind) -> bool {
     let mut stack: Vec<&ClassExpression> = Vec::new();
     match k {
