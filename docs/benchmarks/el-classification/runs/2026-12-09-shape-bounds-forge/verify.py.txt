@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Compare a wave 3 sweep on forge with the base sweep of 464ea5551 (el_classify.b of the
+wave 2 r2 lane). usage: verify.py TAG [arms]"""
+import json, os, sys, filecmp, collections
+L = "/home/kclejeune/lanes/ore-dl-shapes/out/"
+tag = sys.argv[1]
+
+def load(d):
+    out = {}
+    if not os.path.isdir(d):
+        return out
+    for fn in os.listdir(d):
+        if fn.endswith(".rc"):
+            f = fn[:-3]
+            rc = open(d + "/" + fn).read().split()
+            try:
+                j = json.load(open(d + "/" + f + ".json"))
+            except Exception:
+                j = None
+            out[f] = (rc[0], int(rc[1]) if len(rc) > 1 else 0, j)
+    return out
+
+def status(e):
+    rc, _, j = e
+    if j is None:
+        return "timeout" if rc == "124" else "error"
+    return "complete" if j["complete"] else "partial"
+
+def same(a, b):
+    return os.path.exists(a) and os.path.exists(b) and filecmp.cmp(a, b, shallow=False)
+
+res = {"tag": tag}
+old = load(L + "base-all-4t-cautious")
+main = tag + "-all-4t-cautious"
+new = load(L + main)
+res["ran"] = len(new)
+res["status"] = dict(collections.Counter(status(e) for e in new.values()))
+res["baseStatus"] = dict(collections.Counter(status(old[f]) for f in new))
+gained = sorted(f for f, e in new.items() if status(e) == "complete" and status(old[f]) != "complete")
+res["gained"] = gained
+res["lost"] = sorted((f, status(e)) for f, e in new.items() if status(e) != "complete" and status(old[f]) == "complete")
+cert = sorted(f for f, e in new.items() if e[2] and e[2].get("boundsCertified"))
+res["boundsCertified"] = len(cert)
+res["guarded"] = sorted(f for f in cert if new[f][2].get("boundsGuarded", 0) > 0)
+res["gainedDetail"] = {f: {k: new[f][2].get(k) for k in ("boundsRuns", "boundsSettled", "boundsGuarded", "consistency", "classes", "individuals")} | {"ms": new[f][1], "baseMs": old[f][1]} for f in gained}
+diff = []
+n = 0
+for f, e in new.items():
+    if status(e) == "complete" and status(old[f]) == "complete":
+        n += 1
+        for ext in (".tax", ".real"):
+            a, b = L + main + "/" + f + ext, L + "base-all-4t-cautious/" + f + ext
+            if not same(a, b):
+                diff.append(f + ext)
+res["completeInBoth"] = n
+res["completeInBothAnswersDiffer"] = diff
+dec = [f for f, e in new.items() if e[2] and not e[2]["complete"] and e[2].get("boundsRuns", 0) > 0]
+res["declined"] = len(dec)
+res["declinedMs"] = sum(new[f][1] for f in dec)
+res["declinedMsBase"] = sum(old[f][1] for f in dec)
+res["totalMs"] = sum(e[1] for e in new.values())
+res["totalMsBase"] = sum(old[f][1] for f in new)
+res["completeBothMs"] = sum(e[1] for f, e in new.items() if status(e) == "complete" and status(old[f]) == "complete")
+res["completeBothMsBase"] = sum(old[f][1] for f, e in new.items() if status(e) == "complete" and status(old[f]) == "complete")
+slow = sorted(((new[f][1] - old[f][1], f, old[f][1], new[f][1]) for f in new), reverse=True)[:8]
+res["slowest"] = [(f, a, b) for _, f, a, b in slow]
+for arm in ("gain-1t-cautious", "gain-1t-eager", "gain-4t-eager", "gain-4t-cautious"):
+    r = load(L + tag + "-" + arm)
+    if not r:
+        continue
+    bad, notc = [], []
+    for f in gained:
+        if f not in r:
+            continue
+        if status(r[f]) != "complete":
+            notc.append((f, status(r[f])))
+            continue
+        for ext in (".tax", ".real"):
+            if not same(L + main + "/" + f + ext, L + tag + "-" + arm + "/" + f + ext):
+                bad.append(f + ext)
+    res["parity:" + arm] = {"ran": len(r), "mismatch": bad, "notComplete": notc}
+print(json.dumps(res, indent=1))

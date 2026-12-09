@@ -4,7 +4,9 @@
 
 use super::range::{Ranges, Rid, string_cell};
 use super::sets::{CAP, Size};
-use super::solve::{Answer, Atom, Bounds, Problem, Prop, check};
+use super::solve::{
+    Answer, Atom, Bounds, Problem, Prop, Why, check, check_bounded, check_counted, check_stopping,
+};
 use super::value::{DVal, Unsupported, of_literal};
 use crate::model::{DataRange, Datatype, FacetRestriction, Literal, iri};
 use crate::vocab;
@@ -494,6 +496,215 @@ impl P {
 
 fn lit_top() -> DataRange {
     dt_iri(vocab::RDFS_LITERAL)
+}
+
+// ------------------------------------------------------------ ground problems ----
+
+/// The search over counts by type alone, without the ground case.
+fn counted(p: &mut P) -> Answer {
+    check_counted(
+        &mut p.t.r,
+        &p.p,
+        &Bounds::default(),
+        &|| false,
+        &|_| true,
+        &|_| true,
+    )
+}
+
+#[test]
+fn named_values_are_decided_without_the_search() {
+    use Answer::*;
+    let i = |s: &str| lit(s, "integer");
+    // forty properties under one, each with a value and a maximum of one, which is
+    // past the properties whose sets the search enumerates
+    let mut p = P::new(41);
+    for d in 1..41 {
+        p.p.props[d].supers.push(0);
+        p.value(d, i(&d.to_string()));
+        p.max(d, 1, &lit_top());
+    }
+    assert_eq!(p.check(), Sat);
+    assert_eq!(counted(&mut p), Unknown(Why::Bound));
+    // the property above them has forty values
+    p.max(0, 40, &lit_top());
+    assert_eq!(p.check(), Sat);
+    // a minimum that the named values reach, and one that needs a value beyond them
+    p.min(0, 40, &dt("integer"));
+    assert_eq!(p.check(), Sat);
+    p.min(0, 41, &dt("integer"));
+    assert_eq!(p.check(), Unknown(Why::Bound));
+    p.p.atoms.pop();
+    p.max(0, 39, &lit_top());
+    assert_eq!(p.check(), Unsat);
+    // a broken maximum decides the problem beside a minimum that is not reached
+    p.min(0, 41, &dt("integer"));
+    assert_eq!(p.check(), Unsat);
+
+    // two values of a property with a maximum of one
+    let mut p = P::new(1);
+    p.value(0, i("1")).value(0, i("2")).max(0, 1, &lit_top());
+    assert_eq!(p.check(), Unsat);
+    assert_eq!(counted(&mut p), Unsat);
+    // one value written with two datatypes
+    let mut p = P::new(1);
+    p.value(0, i("1"))
+        .value(0, lit("01", "int"))
+        .max(0, 1, &lit_top());
+    assert_eq!(p.check(), Sat);
+    assert_eq!(counted(&mut p), Sat);
+    // a maximum counts the values in its range
+    let mut p = P::new(1);
+    p.value(0, i("1"))
+        .value(0, Literal::simple("a"))
+        .max(0, 1, &dt("integer"));
+    assert_eq!(p.check(), Sat);
+    p.value(0, i("2"));
+    assert_eq!(p.check(), Unsat);
+    assert_eq!(counted(&mut p), Unsat);
+
+    // a value outside the range of its property, and of a property above it
+    let mut p = P::new(2);
+    p.value(0, Literal::simple("a")).range(0, &dt("integer"));
+    assert_eq!(p.check(), Unsat);
+    let mut p = P::new(2);
+    p.p.props[0].supers.push(1);
+    p.value(0, Literal::simple("a")).range(1, &dt("integer"));
+    assert_eq!(p.check(), Unsat);
+    assert_eq!(counted(&mut p), Unsat);
+    p.p.props[1].ranges.clear();
+    p.range(1, &dt("string"));
+    assert_eq!(p.check(), Sat);
+
+    // a value of two disjoint properties
+    let mut p = P::new(2);
+    p.p.disjoint.push((0, 1));
+    p.value(0, i("1")).value(1, i("2"));
+    assert_eq!(p.check(), Sat);
+    p.value(1, lit("1", "byte"));
+    assert_eq!(p.check(), Unsat);
+    assert_eq!(counted(&mut p), Unsat);
+
+    // two values of a range that holds one, and a value of the empty range
+    let mut p = P::new(1);
+    p.min(0, 2, &one(&[i("1")]));
+    assert_eq!(p.check(), Unsat);
+    let mut p = P::new(1);
+    p.min(0, 1, &and(vec![dt("integer"), dt("string")]));
+    assert_eq!(p.check(), Unsat);
+    // no minimum at all
+    let mut p = P::new(1);
+    p.max(0, 0, &lit_top()).range(0, &dt("integer"));
+    assert_eq!(p.check(), Sat);
+    // a minimum over two values is left to the search
+    let mut p = P::new(1);
+    p.min(0, 1, &one(&[i("1"), i("2")]))
+        .max(0, 0, &one(&[i("1")]))
+        .max(0, 0, &one(&[i("2")]));
+    assert_eq!(p.check(), Unsat);
+    // beside a named value that reaches it, the minimum holds
+    let mut p = P::new(1);
+    p.value(0, i("1"))
+        .min(0, 1, &one(&[i("1"), i("2")]))
+        .min(0, 1, &lit_top())
+        .max(0, 1, &lit_top());
+    assert_eq!(p.check(), Sat);
+    assert_eq!(counted(&mut p), Sat);
+    // and one that asks for a second value contradicts the maximum, which the search finds
+    p.min(0, 1, &one(&[i("2")]));
+    assert_eq!(p.check(), Unsat);
+}
+
+#[test]
+fn a_ground_problem_reads_the_stop_flag_and_the_admission() {
+    let i = |n: usize| lit(&n.to_string(), "integer");
+    let mut p = P::new(1);
+    for n in 0..3000 {
+        p.value(0, i(n));
+    }
+    p.range(0, &dt("integer"));
+    // the flag is set once the problem has taken some steps
+    let polls = std::cell::Cell::new(0u32);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 3
+    };
+    let got = check_stopping(&mut p.t.r, &p.p, &Bounds::default(), &stop);
+    assert_eq!(got, Answer::Unknown(Why::Stopped));
+    // a refusal of the problem's scratch
+    let got = check_bounded(
+        &mut p.t.r,
+        &p.p,
+        &Bounds::default(),
+        &|| false,
+        &|_| true,
+        &|n| n <= 0,
+    );
+    assert_eq!(got, Answer::Unknown(Why::Stopped));
+    // a refusal of a meet that the table does not hold yet
+    let mut q = P::new(1);
+    q.value(0, i(7)).range(0, &dt("integer"));
+    let got = check_bounded(
+        &mut q.t.r,
+        &q.p,
+        &Bounds::default(),
+        &|| false,
+        &|_| false,
+        &|_| true,
+    );
+    assert_eq!(got, Answer::Unknown(Why::Stopped));
+    assert_eq!(p.check(), Answer::Sat);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(400))]
+
+    /// A problem with named values has the answer of the search, with and without
+    /// minimums over other ranges.
+    #[test]
+    fn ground_problems_match_the_search(
+        values in proptest::collection::vec((0usize..4, arb_v()), 0..6),
+        maxima in proptest::collection::vec((0usize..4, 0u64..=2, arb_r()), 0..4),
+        minima in proptest::collection::vec((0usize..4, 0u64..=2, arb_r()), 0..2),
+        supers in proptest::collection::vec((0usize..4, 0usize..4), 0..4),
+        ranges in proptest::collection::vec((0usize..4, arb_r()), 0..3),
+        disjoint in proptest::collection::vec((0usize..4, 0usize..4), 0..2),
+    ) {
+        let mut t = T::new();
+        let mut p = Problem { props: vec![Prop::default(); 4], ..Problem::default() };
+        for (a, b) in supers {
+            if a != b {
+                p.props[a].supers.push(b);
+            }
+        }
+        for (d, r) in &ranges {
+            let x = t.of(&to_range(r));
+            p.props[*d].ranges.push(x);
+        }
+        for (a, b) in disjoint {
+            p.disjoint.push((a, b));
+        }
+        for (d, v) in &values {
+            let x = t.of(&one(&[v_lit(v)]));
+            p.atoms.push(Atom::AtLeast(*d, 1, x));
+        }
+        for (d, n, r) in &maxima {
+            let x = t.of(&to_range(r));
+            p.atoms.push(Atom::AtMost(*d, *n, x));
+        }
+        for (d, n, r) in &minima {
+            let x = t.of(&to_range(r));
+            p.atoms.push(Atom::AtLeast(*d, *n, x));
+        }
+        let got = check(&mut t.r, &p, &Bounds::default());
+        let want = check_counted(&mut t.r, &p, &Bounds::default(), &|| false, &|_| true, &|_| true);
+        if minima.is_empty() {
+            prop_assert!(matches!(got, Answer::Sat | Answer::Unsat), "{:?}", got);
+        }
+        if matches!(want, Answer::Sat | Answer::Unsat) {
+            prop_assert_eq!(got, want);
+        }
+    }
 }
 
 #[test]
@@ -1203,8 +1414,11 @@ fn edge_api() {
         props: 64,
         ..Bounds::default()
     };
+    // an element without an atom has a model, whatever the number of properties, and
+    // the search alone enumerates sets of at most 63
+    assert_eq!(check(&mut r, &p, &b), Answer::Sat);
     assert_eq!(
-        check(&mut r, &p, &b),
+        check_counted(&mut r, &p, &b, &|| false, &|_| true, &|_| true),
         Answer::Unknown(super::solve::Why::Bound)
     );
 }

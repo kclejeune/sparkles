@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Builds el_classify from the rsynced wave 3 source on forge under the heavy lock and
+# copies the binary out in the same step, since the managed target can be collected.
+set -u
+L=/home/kclejeune/lanes/ore-dl-shapes
+TAG=$1
+cd $L/src && flock /home/kclejeune/lanes/.heavy.lock systemd-run --user --scope --quiet -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue \
+  mbx build --release -p sparkles-owl --example el_classify > $L/out/build-$TAG.log 2>&1 \
+  && cp target/release/examples/el_classify $L/bin/el_classify.$TAG && sha256sum $L/bin/el_classify.$TAG > $L/out/BUILD-$TAG \
+  || echo BUILD-FAILED > $L/out/BUILD-$TAG
+tail -3 $L/out/build-$TAG.log | cut -c1-300; cat $L/out/BUILD-$TAG

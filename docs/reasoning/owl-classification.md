@@ -61,6 +61,16 @@ and reports `bounds_certified`, and the bounds share the run's memory limit,
 deadline and cancellation. The [F24 bounds](../specs/F24-owl-classification/SPEC.md#horn-bounds-after-a-fallback)
 give the rewriting and the cases that decline.
 
+An axiom with a literal of a datatype outside the OWL 2 datatype map, with a datatype
+that has no definition or with a `pattern` facet is outside the datatype checker. The
+classifier bounds such an ontology from below and above by two ontologies that the
+checker reads, and their equal answers are the ontology's complete answer, which
+reports `shape_certified`. A datatype without a definition is read as a set of values
+that no axiom fixes, and a literal of a datatype outside the map as some value. An
+ontology whose bounds differ keeps the answer of its own run, with those axioms left
+out. The [F24 bounds](../specs/F24-owl-classification/SPEC.md#bounds-for-constructs-outside-the-datatype-checker)
+give the rewriting and the cases that decline.
+
 For repeated named individuals, the DL classifier can share one type row among
 subjects with identical class assertions and identical role assertions to fixed
 individuals. Realization and class descriptions still list each original name.
@@ -141,3 +151,4 @@ Sparkles reads openCAESAR OWL 2 exports from files or named graphs while followi
 | Reads and ROBOT | Only the summary and check reads fetch missing `owl:imports`, and reads lack a dedicated size budget and full cold-read cancellation. Ill-typed literal semantics remain open, and ROBOT commands lack `--server` and `--prevent-invalid-references true`. | [Items 539, 559, 663, 685, 687](../ROADMAP.md) |
 | Classification coverage | Bounded rooted and counting runs can fall back to Horn (132 partial inputs and 1 timeout remain on the 384-file ORE 2015 DL sweep). Horn bounds do not settle a fallback whose named individuals need different choices of one union that no assertion decides, or hold several successors under an at-most restriction of two or more. Rooted edits and edits touching keys, data properties, datatypes, anonymous individuals, or role ranges rebuild in full; the editor frames do not read kept property and individual entailments, a restart reload drops them, and explanation links and typed Python/Node kept selectors remain open. | [Items 603, 954, 955, 1011, 1220, 1339, 1365, 1380, 1381, 1670, 1745, 1746](../ROADMAP.md) |
 | OML and SWRL | SWRL rules do not execute and count as unmapped. Lenient reads skip `owl:AllDisjointClasses` with undeclared members, large `all-disjoint-classes` lists hit row limits, closed-world cardinality checks and OML textual syntax are absent, and Jena rule `@prefix` IRIs require angle brackets. | [Items 970, 971, 973–977, 1020, 1302](../ROADMAP.md) |
+| Datatypes outside the checker | The bounds for undefined datatypes, literals without a value and patterns decline when an axiom tells two such values or patterns apart, and an ontology whose bounds decline pays for their runs. A pattern has no automaton, and an edit of a kept ontology with such a construct classifies from nothing. | [Item 1750](../ROADMAP.md) |

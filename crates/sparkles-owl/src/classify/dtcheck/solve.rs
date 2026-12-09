@@ -615,6 +615,289 @@ fn search(
     out
 }
 
+/// The most steps [`ground`] takes before it leaves a problem to the search.
+const GROUND_WORK: usize = 1 << 22;
+
+/// The steps of [`ground`] between two reads of the stop flag.
+const GROUND_POLL: usize = 1024;
+
+/// Why [`ground`] ends without an answer of its own.
+enum Leave {
+    /// the problem is outside the ground case or past [`GROUND_WORK`], so the search
+    /// decides it
+    Search,
+    /// the caller's stop flag was set or an admission was refused
+    Stopped,
+}
+
+/// The work and the admissions of one call of [`ground`].
+struct Ground<'a> {
+    stop: &'a dyn Fn() -> bool,
+    admit: &'a dyn Fn(usize) -> bool,
+    work: usize,
+}
+
+impl Ground<'_> {
+    fn spend(&mut self, n: usize) -> Result<(), Leave> {
+        let before = self.work;
+        self.work = before.saturating_add(n);
+        if self.work > GROUND_WORK {
+            return Err(Leave::Search);
+        }
+        if before / GROUND_POLL != self.work / GROUND_POLL && (self.stop)() {
+            return Err(Leave::Stopped);
+        }
+        Ok(())
+    }
+
+    /// Whether the one value of `v` is a value of `x`. A size the checker has not
+    /// counted leaves the problem to the search.
+    fn holds(&mut self, r: &mut Ranges, v: Rid, x: Rid) -> Result<bool, Leave> {
+        self.spend(1)?;
+        if x == Ranges::FULL || x == v {
+            return Ok(true);
+        }
+        if x == Ranges::EMPTY {
+            return Ok(false);
+        }
+        let m = r
+            .meet_bounded(v, x, self.admit)
+            .map_err(|_| Leave::Stopped)?;
+        match r
+            .is_empty_bounded(m, self.admit)
+            .map_err(|_| Leave::Stopped)?
+        {
+            Some(empty) => Ok(!empty),
+            None => Err(Leave::Search),
+        }
+    }
+}
+
+/// Decides a problem whose minimums the named values of the element settle, as the
+/// data property assertions of an individual do, without the search over counts by
+/// type.
+///
+/// Let `P` hold a pair of a property and a value for each minimum `≥ 1 d.{v}` and each
+/// property `d'` at or above `d`. Every model of the problem relates the element to the
+/// values of `P`. The ranges of the properties, the disjointness of two properties and
+/// the maximums only forbid values, so a problem whose `P` breaks one of them has no
+/// model. When `P` breaks none and gives every other minimum its number of distinct
+/// values, `P` is a model. The function tests this in time polynomial in the atoms:
+/// each value of `P` lies in the ranges of its property, no value is shared by two
+/// disjoint properties, each maximum counts at most its number of distinct values of `P`
+/// in its range, and each minimum at least its number. Two values are the same when the
+/// meet of their ranges is not empty.
+///
+/// `None` leaves the problem to the search: a minimum that the values of `P` do not
+/// reach, which may need a value that no atom names, a meet whose size the checker has
+/// not counted, or a problem past [`GROUND_WORK`] steps. The function needs no bound on
+/// the number of properties, since it enumerates no set of them.
+fn ground(
+    r: &mut Ranges,
+    p: &Problem,
+    stop: &dyn Fn() -> bool,
+    admit_ranges: &dyn Fn(usize) -> bool,
+    mem: &dyn Fn(isize) -> bool,
+) -> Option<Answer> {
+    let mut g = Ground {
+        stop,
+        admit: admit_ranges,
+        work: 0,
+    };
+    match ground_run(r, p, &mut g, mem) {
+        Ok(sat) => Some(if sat { Answer::Sat } else { Answer::Unsat }),
+        Err(Leave::Search) => None,
+        Err(Leave::Stopped) => Some(Answer::Unknown(Why::Stopped)),
+    }
+}
+
+/// Whether the range of a minimum holds exactly one value, which the minimum names.
+fn names_one(r: &mut Ranges, x: Rid, g: &mut Ground<'_>) -> Result<bool, Leave> {
+    let s = r.size_bounded(x, g.admit).map_err(|_| Leave::Stopped)?;
+    Ok(s.lo == 1 && s.hi == Some(1))
+}
+
+fn ground_run(
+    r: &mut Ranges,
+    p: &Problem,
+    g: &mut Ground<'_>,
+    mem: &dyn Fn(isize) -> bool,
+) -> Result<bool, Leave> {
+    let np = p.props.len();
+    // the minimums that name one value, and whether another minimum asks for a value
+    let mut named = 0usize;
+    let mut open = false;
+    for a in &p.atoms {
+        g.spend(1)?;
+        let Atom::AtLeast(d, n, x) = *a else { continue };
+        if n == 0 {
+            continue;
+        }
+        if d >= np {
+            return Err(Leave::Search);
+        }
+        let s = r.size_bounded(x, g.admit).map_err(|_| Leave::Stopped)?;
+        if s.hi.is_some_and(|hi| hi < u128::from(n)) {
+            // more values than the range holds
+            return Ok(false);
+        }
+        if n == 1 && s.lo == 1 && s.hi == Some(1) {
+            named += 1;
+        } else {
+            open = true;
+        }
+    }
+    if named == 0 {
+        // the element without a value satisfies every range, disjointness and maximum,
+        // and a minimum that no value reaches is the search's
+        return if open { Err(Leave::Search) } else { Ok(true) };
+    }
+    let cap = named.checked_mul(np).ok_or(Leave::Search)?;
+    if cap > GROUND_WORK {
+        return Err(Leave::Search);
+    }
+    let mut scope = MemScope::new(mem);
+    let bytes = cap
+        .saturating_mul(std::mem::size_of::<(usize, Rid)>())
+        .saturating_add(np.saturating_mul(
+            2 * std::mem::size_of::<usize>() + std::mem::size_of::<(usize, usize)>(),
+        ))
+        .saturating_add(named.saturating_mul(std::mem::size_of::<Rid>()))
+        .saturating_add(64);
+    if !scope.take(bytes) {
+        return Err(Leave::Stopped);
+    }
+    // the pairs of `P`: each named value with every property at or above its own
+    let mut pairs: Vec<(usize, Rid)> = Vec::with_capacity(cap);
+    let mut seen = vec![usize::MAX; np];
+    let mut stack: Vec<usize> = Vec::with_capacity(np);
+    let mut round = 0usize;
+    for a in &p.atoms {
+        let Atom::AtLeast(d, 1, x) = *a else { continue };
+        if !names_one(r, x, g)? {
+            continue;
+        }
+        stack.clear();
+        stack.push(d);
+        seen[d] = round;
+        while let Some(q) = stack.pop() {
+            g.spend(1 + p.props[q].supers.len())?;
+            pairs.push((q, x));
+            for &s in &p.props[q].supers {
+                if s >= np {
+                    return Err(Leave::Search);
+                }
+                if seen[s] != round {
+                    seen[s] = round;
+                    stack.push(s);
+                }
+            }
+        }
+        round += 1;
+    }
+    g.spend(pairs.len())?;
+    pairs.sort_unstable();
+    pairs.dedup();
+    // the pairs of each property, as a part of the sorted list
+    let mut span = vec![(0usize, 0usize); np];
+    let mut i = 0;
+    while i < pairs.len() {
+        let d = pairs[i].0;
+        let mut j = i;
+        while j < pairs.len() && pairs[j].0 == d {
+            j += 1;
+        }
+        span[d] = (i, j);
+        i = j;
+    }
+    // each value lies in the ranges of its property
+    for &(d, v) in &pairs {
+        for &x in &p.props[d].ranges {
+            if !g.holds(r, v, x)? {
+                return Ok(false);
+            }
+        }
+    }
+    // no value is shared by two disjoint properties
+    for &(a, b) in &p.disjoint {
+        if a >= np || b >= np {
+            return Err(Leave::Search);
+        }
+        let (a0, a1) = span[a];
+        let (b0, b1) = span[b];
+        for &(_, v) in &pairs[a0..a1] {
+            for &(_, w) in &pairs[b0..b1] {
+                if g.holds(r, v, w)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    // each maximum counts at most its number of distinct values in its range, and each
+    // other minimum at least its number
+    let mut distinct: Vec<Rid> = Vec::with_capacity(named);
+    let mut reached = true;
+    for a in &p.atoms {
+        let (d, n, x, least) = match *a {
+            Atom::AtMost(d, n, x) => (d, n, x, false),
+            Atom::AtLeast(_, 0, _) => continue,
+            Atom::AtLeast(d, n, x) => (d, n, x, true),
+        };
+        if d >= np {
+            return Err(Leave::Search);
+        }
+        if least && n == 1 && names_one(r, x, g)? {
+            // the value it names is in `P`
+            continue;
+        }
+        let (d0, d1) = span[d];
+        let held = (d1 - d0) as u64;
+        // the values of one property have distinct ids, and no more values than ids
+        if !least && held <= n {
+            g.spend(1)?;
+            continue;
+        }
+        if least && held < n {
+            g.spend(1)?;
+            reached = false;
+            continue;
+        }
+        // a minimum needs `n` distinct values and a maximum is broken by `n + 1`
+        let enough = if least { n } else { n.saturating_add(1) };
+        distinct.clear();
+        for &(_, v) in &pairs[d0..d1] {
+            if distinct.len() as u64 >= enough {
+                break;
+            }
+            if !g.holds(r, v, x)? {
+                continue;
+            }
+            let mut fresh = true;
+            for &w in &distinct {
+                if g.holds(r, v, w)? {
+                    fresh = false;
+                    break;
+                }
+            }
+            if fresh {
+                distinct.push(v);
+            }
+        }
+        let full = distinct.len() as u64 >= enough;
+        if !least && full {
+            return Ok(false);
+        }
+        if least && !full {
+            reached = false;
+        }
+    }
+    if !reached {
+        // `P` breaks nothing, and a minimum may need a value that no atom names
+        return Err(Leave::Search);
+    }
+    Ok(true)
+}
+
 /// Decides the problem.
 pub fn check(r: &mut Ranges, p: &Problem, b: &Bounds) -> Answer {
     check_stopping(r, p, b, &|| false)
@@ -653,6 +936,22 @@ pub fn check_bounded(
     if stop() {
         return Answer::Unknown(Why::Stopped);
     }
+    if let Some(answer) = ground(r, p, stop, admit_ranges, mem) {
+        return answer;
+    }
+    check_counted(r, p, b, stop, admit_ranges, mem)
+}
+
+/// [`check_bounded`] by the search over counts by type alone, which decides every
+/// problem within its bounds and which the tests compare [`ground`] with.
+pub fn check_counted(
+    r: &mut Ranges,
+    p: &Problem,
+    b: &Bounds,
+    stop: &dyn Fn() -> bool,
+    admit_ranges: &dyn Fn(usize) -> bool,
+    mem: &dyn Fn(isize) -> bool,
+) -> Answer {
     let np = p.props.len();
     // sets of properties are bit sets of a u64
     if np > b.props.min(63) {

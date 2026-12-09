@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# build TAG, sweep the gained inputs under the four settings, then all 384 at 4T cautious
+set -u
+L=/home/kclejeune/lanes/ore-dl-shapes
+TAG=$1
+bash $L/scripts/build.sh $TAG > $L/out/final-$TAG.log 2>&1
+grep -q BUILD-FAILED $L/out/BUILD-$TAG && exit 1
+B=$L/bin/el_classify.$TAG
+OUTS=1 bash $L/scripts/sweep.sh $TAG-gain-4t-cautious $B $L/scripts/gained.txt 1 180 --threads 4 >> $L/out/final-$TAG.log 2>&1
+OUTS=1 bash $L/scripts/sweep.sh $TAG-gain-1t-cautious $B $L/scripts/gained.txt 1 180 --threads 1 >> $L/out/final-$TAG.log 2>&1
+OUTS=1 bash $L/scripts/sweep.sh $TAG-gain-1t-eager $B $L/scripts/gained.txt 1 180 --threads 1 --expansion eager >> $L/out/final-$TAG.log 2>&1
+OUTS=1 bash $L/scripts/sweep.sh $TAG-gain-4t-eager $B $L/scripts/gained.txt 1 180 --threads 4 --expansion eager >> $L/out/final-$TAG.log 2>&1
+OUTS=1 bash $L/scripts/sweep.sh $TAG-all-4t-cautious $B $L/scripts/all.txt 1 180 --threads 4 >> $L/out/final-$TAG.log 2>&1
+echo FINAL-DONE >> $L/out/final-$TAG.log

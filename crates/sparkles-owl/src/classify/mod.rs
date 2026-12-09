@@ -152,6 +152,7 @@ mod rooted_lemma_tests;
 mod saturate;
 #[cfg(test)]
 mod scratch_admission_tests;
+mod shapes;
 #[cfg(test)]
 mod shared_world_found_row_tests;
 mod taxonomy;
@@ -1240,6 +1241,14 @@ pub struct Stats {
     /// rules leave out, since the ranges of the links that end every path of the
     /// property already hold there (roadmap item 693)
     pub horn_ranges_left_out: usize,
+    /// The complete runs of the bounds for literals, datatypes and patterns that the
+    /// datatype checker does not read, which the run started after it left an axiom
+    /// with one out, 0 for a run that tried none.
+    pub shape_runs: usize,
+    /// Those bounds settled the taxonomy and the realization, so the answer is complete
+    /// although the ontology holds a literal of a datatype outside the OWL 2 datatype
+    /// map, a datatype without a definition or a `pattern` facet.
+    pub shape_certified: bool,
     /// the clauses with two or more disjuncts that Tier D took, 0 for a run without it
     pub clauses: usize,
     /// the contexts that held clauses of Tier D
@@ -2724,6 +2733,9 @@ pub struct Saturation {
     /// The contexts are those of a Horn bound's axioms and not of the caller's, so the
     /// next run starts again and reads no changes against them.
     projected: bool,
+    /// The run classifies a bound of [`shapes`], whose axioms hold nothing that the
+    /// bounds rewrite, so it tries no bound of its own.
+    no_shapes: bool,
     module_work: Option<std::sync::Arc<AtomicUsize>>,
     /// The run gives a certificate its rows and has no fallback of its own, as the run of
     /// Tier D on the module of the classes that the Horn bounds leave open. A run of
@@ -6076,6 +6088,7 @@ impl Saturation {
             locality_rows: None,
             type_copies: individuals::Copies::default(),
             projected: false,
+            no_shapes: false,
             module_work: None,
             settling: false,
             module_work_limit: None,
@@ -10415,6 +10428,71 @@ impl Saturation {
                 }
             }
         }
+        // An ontology with a literal of a datatype outside the OWL 2 datatype map, a
+        // datatype without a definition or a `pattern` facet is settled in full, where
+        // it can be, by a lower and an upper bound that the datatype checker reads. The
+        // bounds run first, since the run of the ontology itself would leave those axioms
+        // out, and each bound takes every fallback that a run of its own would. The
+        // ordinary run follows when the bounds decline, pass a memory budget or meet
+        // their deadline, which is half of the time the caller's deadline leaves. A run
+        // that reads changes against kept contexts tries the bounds too, so that it
+        // answers as a run from nothing does, and keeps its contexts when they decline.
+        let mut shape_effort = shapes::Effort::default();
+        if !self.no_shapes
+            && with_taxonomy
+            && !limits.el_only
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && bounds::enabled(limits)
+        {
+            let applies = match shapes::applies(axioms, limits) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            };
+            if applies {
+                let now = Instant::now();
+                let bounded = Limits {
+                    deadline: limits
+                        .deadline
+                        .map(|d| now + d.saturating_duration_since(now) / 2),
+                    ..limits.clone()
+                };
+                let session = certified::Session {
+                    limits: &bounded,
+                    admitted: &admitted,
+                    held: held_bytes,
+                    peak: std::cell::Cell::new(call_peak),
+                };
+                let source = self.source_len;
+                let answer = shapes::classify(self, axioms, &session, &mut shape_effort);
+                call_peak = session.peak.get();
+                match answer {
+                    Ok(Some((consistent, tax, mut stats))) => {
+                        self.source_len = source;
+                        stats.added = source.unwrap_or(axioms.len());
+                        stats.shape_certified = true;
+                        stats.shape_runs = shape_effort.runs;
+                        stats.peak_memory = stats.peak_memory.max(call_peak);
+                        stats.locality_work = locality_work;
+                        stats.locality_discarded_dl_work = module_dl_work;
+                        stats.abox_work = abox_effort.planning;
+                        stats.abox_discarded_dl_work = abox_effort.discarded;
+                        stats.hybrid_work = hybrid_work;
+                        stats.hybrid_evidence = hybrid_evidence;
+                        return Ok((consistent, Some(tax), stats));
+                    }
+                    Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => (),
+                    Err(e) => {
+                        self.invalidate_for_error();
+                        return Err(e);
+                    }
+                }
+            }
+        }
         let pre_attempt_peak = call_peak;
         let mut r = self.run_attempt(
             axioms,
@@ -10937,6 +11015,7 @@ impl Saturation {
         }
         if let Ok((_, _, stats)) = &mut r {
             stats.peak_memory = stats.peak_memory.max(call_peak);
+            stats.shape_runs = shape_effort.runs;
             stats.bounds_runs = bounds_effort.runs;
             stats.bounds_settled = if stats.bounds_certified {
                 bounds_effort.settled

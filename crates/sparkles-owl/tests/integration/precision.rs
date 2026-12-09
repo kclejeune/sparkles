@@ -166,8 +166,19 @@ fn opaque_controls_and_small_values_keep_their_contract() {
             ),
         );
         let mut k = Classifier::of(&[ax]);
-        k.classify(&Limits::default()).unwrap();
+        // the run of the ontology itself leaves each literal without a value out
+        k.classify(&Limits {
+            bounds: false,
+            ..Limits::default()
+        })
+        .unwrap();
         assert_eq!(k.excluded().is_empty(), checker, "{text} {dt}");
+        // the bounds settle the literal of a datatype outside the map, which may be any
+        // value, and leave a lexical form outside its datatype's lexical space out
+        let unmapped = dt == "urn:unknown-datatype";
+        let out = k.classify(&Limits::default()).unwrap();
+        assert_eq!(k.excluded().is_empty(), checker || unmapped, "{text} {dt}");
+        assert_eq!(out.stats.shape_certified, unmapped, "{text} {dt}");
     }
     for (left, right) in [
         ("-0", "+0.000"),

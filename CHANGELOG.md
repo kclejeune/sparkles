@@ -117,6 +117,45 @@ costs up to four times the conclusions, which took the 46 inputs whose bounds de
 from 202 s to 207 s in total. Roadmap item 1748 tracks the modules and the Horn runs
 that still pass a bound.
 
+### Bounds for literals, datatypes and patterns outside the datatype checker
+
+The datatype checker leaves out an axiom with a literal of a datatype outside the OWL 2
+datatype map, with a datatype that is neither in the map nor defined, or with a
+`pattern` facet, and the classification was then incomplete. The classifier now tries to
+settle such an ontology from a lower and an upper bound that the checker reads in full.
+A datatype without a definition is a set of values that no axiom fixes, as the Direct
+Semantics reads it, and a literal of a datatype outside the map denotes some value, the
+same for the same lexical form and datatype. The lower bound widens or empties such a
+datatype by the polarity of each occurrence, reads an assertion of such a literal as
+some value of its property and drops a pattern. The upper bound gives each datatype and
+each literal one reading for every axiom and replaces a pattern by one string that it
+matches. When complete runs of both give the same taxonomy and the same types, that is
+the ontology's answer, and an ontology whose two bounds are the same axioms takes one
+run. The new `Stats::shape_certified` and `Stats::shape_runs` report it, and
+`Limits::bounds` turns the step off with the Horn bounds. The bounds run before the
+ontology's own run and take at most half of the time a deadline leaves. An ontology
+whose bounds decline pays for their runs before its own, which
+[roadmap item 1750](docs/ROADMAP.md) tracks with the cases that decline. The
+`el_classify` example reports an inconsistent ontology as complete beside SWRL rules it
+passed over, since a rule cannot make inconsistent axioms consistent.
+
+### Named data values are checked without the search over counts
+
+The datatype checker decided every local problem by a search over counts of values by
+type. On an individual with many asserted values the search first gave one value to
+every property and then backtracked through each maximum of one, so `ore_ont_16632`,
+with 17,415 data property assertions under 74 maximums of one, passed a 180-second
+limit. A minimum over a range of exactly one value now names that value. The values
+that a problem names, with the properties above theirs, are a model of the problem
+exactly when they break no range, disjointness or maximum and reach every other
+minimum, which the checker tests in polynomial time before it counts. The test has no
+bound on the number of properties, where the search takes at most 12. A problem that
+needs a value no atom names goes to the search as before. On `forge` at four threads
+`ore_ont_16632` classifies in 0.16 s and is inconsistent, since one individual holds an
+`xsd:integer` under a property whose range is `xsd:string`. `ore_ont_3816`, which left
+24,998 axioms out for data checks past the search's bound, is inconsistent too, which
+its first Horn lower bound now shows in 0.6 s.
+
 ### Insertion scans of the DL clause store leave the work bound to conclusions
 
 The clause store of the OWL 2 DL classifier charged the work bound one unit for every 128
