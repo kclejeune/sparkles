@@ -12134,7 +12134,9 @@ answer complete. When the run is consistent, the fallback derived its verdict fr
 disjunction, and the bounds run Tier D once on the axioms that the fallback took, with
 the classes and individuals of the axioms it left out and without counting. Every model
 of the ontology satisfies those axioms, so an inconsistent run of them that leaves no
-axiom out makes the answer complete, and the bounds decline when it gives no answer.
+axiom out makes the answer complete, and the bounds decline when it gives no answer. Only
+that run goes without counting, and the saturation that the answer leaves counts in its
+next run.
 
 #### Guarded upper bounds
 
@@ -12175,7 +12177,7 @@ the filler beside a profile. A Horn axiom with a universal or an at-most restric
 negative position is read as its clauses first, which state the restriction in a
 positive position, and the bound declines when one remains. A right side that is one
 enumeration of data values also gets a hint class above `∃P.{v}` for each value `v`, and
-an element with a hint takes the pick of that value.
+an element with a hint takes the pick of that value in the bound of every pick.
 
 The bound is an upper bound by the following argument. Let `M` be a model of `U`. Choose
 a witness for each existential and at-least restriction in a positive position at each
@@ -12294,7 +12296,8 @@ An axiom therefore still holds in the union when each such restriction stands wh
 change is allowed: the first kind in a positive position and the second in a negative
 one, counted through complements, the left of an inclusion and the qualifier of an
 at-most restriction. An inclusion of a property in the top object property holds
-everywhere. An axiom that holds the property in any other place, such as an equivalence,
+everywhere, and a declaration of the property states nothing of an interpretation. An
+axiom that holds the property in any other place, such as an equivalence,
 a domain of the property or an inclusion of it in another property, keeps the step from
 running. The bottom object property is empty in every interpretation and in their
 union, so it sets no condition.

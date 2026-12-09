@@ -2460,7 +2460,9 @@ impl Picks<'_> {
 
     /// The pick of `profile` for each right side of [`Picks::live`], into `cur`, and
     /// [`NONE`] for one that the profile is exempt from. A profile takes the pick that
-    /// its hint names. An element that takes a pick is in the disjunct, so the picks
+    /// its hint names. A right side of one disjunct has no disjunct to choose, and its
+    /// pick is the one within the disjunct: the hint's, and else the bound's, as
+    /// [`turn`] reads it. An element that takes a pick is in the disjunct, so the picks
     /// follow one another in the order of the right sides: a right side takes a
     /// disjunct that the pick of an earlier one is below, which the element then has
     /// already, and else the disjunct of [`Picks::first`]. In a bound that follows its
@@ -2487,7 +2489,8 @@ impl Picks<'_> {
         let mut within = true;
         for &c in self.live {
             let k = self.width(c);
-            if !s.spend(1 + k.min(64))? {
+            // [`Picks::first`] reads every disjunct
+            if !s.spend(1 + k)? {
                 within = false;
                 break;
             }
@@ -2497,7 +2500,8 @@ impl Picks<'_> {
             } else if let Some(hint) = self.profiles.hinted(profile, c as usize, self.clauses) {
                 hint
             } else if k < 2 {
-                0
+                // one disjunct leaves the pick within it, which is the bound's
+                self.pick as u32
             } else {
                 let met = (0..k.min(64)).find(|&i| {
                     let d = self.named[from + i];
@@ -2516,7 +2520,9 @@ impl Picks<'_> {
             if j == NONE {
                 continue;
             }
-            let Some(&d) = self.named.get(from + j as usize) else {
+            // the pick of a right side of one disjunct names no other disjunct
+            let chosen = if k < 2 { 0 } else { j as usize };
+            let Some(&d) = self.named.get(from + chosen) else {
                 continue;
             };
             if d == NONE {
@@ -2560,6 +2566,19 @@ impl Picks<'_> {
             ruled[r as usize / 64] &= !(1 << (r % 64));
         }
         Ok(within)
+    }
+}
+
+/// The pick that [`strengthened`] takes for the choice `j` of a right side of `k`
+/// disjuncts in the bound of `pick`: disjunct `j`, and the bound's pick within it. A
+/// right side of one disjunct has no disjunct to choose, so `j` is its pick within the
+/// disjunct, which a hint or the bound names, and a hint's pick stays the hint's in
+/// every bound.
+fn turn(j: u32, k: usize, pick: usize) -> usize {
+    if k < 2 {
+        j as usize
+    } else {
+        j as usize + k * pick
     }
 }
 
@@ -2676,6 +2695,10 @@ pub(super) fn assigned(
                 _ => None,
             };
             s.push(&mut named, node.unwrap_or(NONE))?;
+            // every disjunct is charged, the ones past the bits of a right side too
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             if j >= 64 {
                 continue;
             }
@@ -2809,13 +2832,14 @@ pub(super) fn assigned(
                 Ok(x) => choice[profile as usize * each + x],
                 Err(_) => match profiles.hinted(profile, c as usize, clauses) {
                     Some(hint) => hint,
+                    None if k < 2 => pick as u32,
                     None => picks.first(&profiles.sets[profile as usize], &[], c),
                 },
             };
             let Some((ax, picks)) = strengthened(
                 clause,
                 disjuncts,
-                j as usize + k * pick,
+                turn(j, k, pick),
                 guard_of(c as usize, j),
                 Some(&mut complements),
                 s,
@@ -2839,7 +2863,7 @@ pub(super) fn assigned(
             let Some((ax, picks)) = strengthened(
                 clause,
                 disjuncts,
-                j as usize + k * pick,
+                turn(j, k, pick),
                 guard_of(c as usize, j),
                 Some(&mut complements),
                 s,

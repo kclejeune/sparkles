@@ -21,7 +21,7 @@ are in the least classes above the disjuncts that are left. A fallback that is
 inconsistent beside a consistent Horn lower bound is settled by a run of Tier D on the
 axioms that the fallback took. The module of the open classes is read beside an axiom
 that holds the top object property where a disjoint union keeps it, such as an inclusion
-of a property in it, and beside the bottom object property. When the module does not
+of a property in it or a declaration of it, and beside the bottom object property. When the module does not
 settle the open classes, the assigning round runs once and the module of the classes
 then left is tried again. The bounds read at most 268,435,456 row entries in one call,
 up from 67,108,864.

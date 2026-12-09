@@ -758,7 +758,11 @@ fn component(
     *runs += 1;
     let mut sat = Saturation::new();
     sat.no_counting = !counting;
-    match session.exact(&mut sat, rows, None, beside, horn) {
+    let answer = session.exact(&mut sat, rows, None, beside, horn);
+    // the switch is this run's, and the saturation can become the caller's, whose next
+    // run counts again
+    sat.no_counting = false;
+    match answer {
         Ok(Some((ok, tax, stats))) => Ok(Some((sat, ok, tax, stats))),
         Ok(None) | Err(Error::Memory { .. }) => Ok(None),
         Err(e) => Err(e),
@@ -1056,7 +1060,7 @@ fn top_kept(e: &C, pos: bool, left: &mut usize) -> bool {
 /// Whether an axiom that holds the top object property holds in a disjoint union of two
 /// interpretations whenever it holds in both: each of its restrictions over that property
 /// stands where [`top_kept`] allows it. An inclusion of a property in the top object
-/// property holds everywhere. An axiom of another form does not pass.
+/// property and a declaration hold everywhere. An axiom of another form does not pass.
 fn union_keeps(ax: &K) -> bool {
     let mut left = EXPR_NODES;
     match ax {
@@ -1070,6 +1074,8 @@ fn union_keeps(ax: &K) -> bool {
         }
         K::DataPropertyDomain(_, c) | K::ClassAssertion(c, _) => top_kept(c, true, &mut left),
         K::SubObjectPropertyOf(_, sup) => top(sup),
+        // a declaration states nothing of an interpretation
+        K::Declaration(_) => true,
         _ => false,
     }
 }
@@ -1362,6 +1368,8 @@ pub(super) fn classify(
         answer.query_cache_parent = sat.query_cache_parent.clone();
         answer.distinct_axioms = sat.distinct_axioms;
         answer.incremental_intent = sat.incremental_intent;
+        // the switch of the run that made the answer is not the caller's
+        answer.no_counting = sat.no_counting;
         answer.projected = true;
         *sat = answer;
         drop(held);
@@ -1381,6 +1389,9 @@ pub(super) fn classify(
         drop((low, low_tax, low_stats, lower));
         let mut left: Vec<&K> = Vec::new();
         for e in &sat.excluded {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             s.push(&mut left, &e.axiom)?;
         }
         sort(&mut left, limits)?;
@@ -1400,6 +1411,9 @@ pub(super) fn classify(
         // the classes and individuals of the axioms left out stay in the answer
         let mut named: Vec<K> = Vec::new();
         for &ax in &left {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             visit_axiom_entities(ax, &mut |e| {
                 let k = match e {
                     EntityRef::Class(c) => K::Declaration(Entity::Class(c.clone())),
