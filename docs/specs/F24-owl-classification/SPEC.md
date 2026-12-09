@@ -10688,9 +10688,49 @@ a unit once every alternative has linked it. The at-most rule then equates it wi
 each value. A further 620,855 and 1,360,421 are at-most conclusions. The rest of each
 context is the chain from a value restriction through its intersection with `Wine` to
 the class that the intersection defines, once for each alternative.
-Closing the ablations needs the unit of a restriction with no positive occurrence to
-go without a successor, as its conditional atom does, and a way to keep the
-consequences of one alternative from selecting literals of another.
+The rooted unit rule now uses the link that entailed the negative restriction. Its
+atom can still participate in conjunctions, domain rules and disjunctive clauses.
+The ordinary existential rule sends no second backward link. The counting and
+equality rules also omit the implicit edge and filler facts of that second witness.
+
+On one cautious thread the single-descriptor control fell from 130,376 to 98,343
+work units and the three-descriptor control fell from 146,940 to 78,664. Both taxonomies
+were byte-identical to their previous results. Across 1,364 runnable fixtures all
+taxonomies and completion statuses stayed the same under both expansion strategies
+with one and four threads. Both ablations still exceeded 524,288 in all four configurations
+and 33,554,432 on one cautious thread. The partial taxonomies retained the same
+25 missing and 11 extra direct edges. The remaining equality work includes the
+positive grape existential and the existential restrictions in the complements of
+descriptor universals. At the same 8,388,608 cutoff, successor-to-constant
+equality rewrites fell to 428,975 on `9890` and 704,478 on `13545`.
+The at-most rule reached 1,420,733 and 1,328,823 conclusions respectively.
+Both counted attempts exhausted the bound.
+
+A separate finite-model experiment recovers the named taxonomy of each ablation.
+An EL weakening supplies the lower bound. For the upper bound, each individual in
+the wine class chooses one of four successor sets per descriptor, including the empty
+set. The grape role has 22 candidate sets. Propositional clauses over the observed
+restrictions express which combinations of positive requirements and negative
+observations a set can meet. Giving the grape names distinct interpretations is a
+strengthening in this construction. The lower bound does not assume that they differ.
+
+For each role, a propositional check finds no assignment satisfying those clauses
+that excludes every candidate set. Separate checks cover the source and target
+types, role inclusions, inverse roles and the 206 affected inclusions outside the
+wine class, where the reconstructed roles are empty. The upper bound adds four
+named subsumptions to the lower one. An interpretation of the original axioms with
+empty proper roles refutes all four. It assigns a member of each descriptor
+enumeration outside the range class of the descriptor's superproperty.
+
+The EL runs take 12,897 and 38,637 Horn conclusions on `9890` and `13545`.
+The upper runs take 413,126 and 210,892 units of DL work under cautious expansion
+and 429,167 and 210,883 under eager expansion, with the same counts on one and four
+threads. The reconstructed taxonomies agree with both references on their full
+named signatures. The experiment constructs its inputs outside the classifier.
+These counts exclude construction and certificate verification. A production
+reduction still needs general eligibility checks, a shared work and memory budget
+for the construction and both classifications, and the original input's coverage
+and fallback behavior.
 
 #### Item 1706 model projection and universal propagation
 

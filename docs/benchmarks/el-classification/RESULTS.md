@@ -1136,6 +1136,24 @@ top and bottom, all 445 direct edges, equivalences and unsatisfiable classes.
 Item 1705 tracks the counted equality work on ablated `ore_ont_13545` and
 `ore_ont_9890`.
 
+On wally, reusing the existing witness for a negative-only existential unit reduced
+counted work on the single-descriptor control from 130,376 to 98,343 and on the
+three-descriptor control from 146,940 to 78,664. Both comparisons used one cautious
+thread against `3e2a34597` and returned identical taxonomy bytes. Both wine ablations
+still exhausted the default limit in every combination of one or four threads and
+cautious or eager expansion.
+
+The finite role-state experiment gave the exact named taxonomies against HermiT and
+Konclude for both inputs. Its upper classifications took at most 429,167 DL work units.
+Its lower classifications used only EL rules. Construction and verification took
+place outside those runs. The [work counts and taxonomy comparisons](runs/2026-12-08-rooted-wine-witness/record.json)
+give the eight native configurations, the experimental bounds and the fixture controls.
+The [paired rule counts](runs/2026-12-08-rooted-wine-witness/trace.json) cover the
+counted attempt up to 8,388,608 work units on one cautious thread.
+The [reproduction archive](runs/2026-12-08-rooted-wine-witness/finite-role-experiment.tar.gz)
+contains the input generator, model checks and expected results. Its `projection.md`
+describes the required inputs and the reconstruction.
+
 With item 1706's projection, the original `ore_ont_1199`, `ore_ont_8480`,
 `ore_ont_13928` and the pinned `ore_ont_9654` ablation each finish with
 zero excluded axioms, a consistent ontology and zero DL work. The Horn

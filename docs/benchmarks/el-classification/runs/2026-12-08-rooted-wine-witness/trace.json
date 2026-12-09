@@ -1,0 +1,40 @@
+{
+  "threads": 1,
+  "expansion": "cautious",
+  "dl_work_limit": 8388608,
+  "attempt": "first, counted, rooted",
+  "counts": {
+    "9890": {
+      "base": {
+        "eqinto:fx>c": 341626,
+        "eq:fx>c": 409470,
+        "hyperc": 237836,
+        "atmost": 620855,
+        "univc": 82902
+      },
+      "witness": {
+        "eqinto:fx>c": 163882,
+        "eq:fx>c": 265093,
+        "hyperc": 161521,
+        "atmost": 1420733,
+        "univc": 365149
+      }
+    },
+    "13545": {
+      "base": {
+        "atmost": 1360421,
+        "eqinto:fx>c": 746174,
+        "hyperc": 162655,
+        "eq:fx>c": 882912,
+        "univc": 153915
+      },
+      "witness": {
+        "atmost": 1328823,
+        "eqinto:fx>c": 270504,
+        "hyperc": 96044,
+        "eq:fx>c": 433974,
+        "univc": 569823
+      }
+    }
+  }
+}
