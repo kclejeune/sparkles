@@ -10856,9 +10856,10 @@ impl Saturation {
             && bounds::enabled(limits)
             && self.partial.is_none()
             && !self.excluded.is_empty()
-            && let Ok((_, Some(fallback), old)) = &r
+            && let Ok((fallback_consistent, Some(fallback), old)) = &r
             && !old.horn_over_budget
         {
+            let fallback_consistent = *fallback_consistent;
             let held = fallback.estimated_bytes();
             let (over, attempt) = (old.dl_over_budget, old.dl_attempt_over);
             // The bounds take at most half of the time the deadline leaves, so that the
@@ -10882,7 +10883,14 @@ impl Saturation {
                 peak: std::cell::Cell::new(call_peak),
             };
             let source = self.source_len;
-            let answer = bounds::classify(self, axioms, &session, held, &mut bounds_effort);
+            let answer = bounds::classify(
+                self,
+                axioms,
+                &session,
+                held,
+                fallback_consistent,
+                &mut bounds_effort,
+            );
             call_peak = session.peak.get();
             match answer {
                 Ok(Some((consistent, tax, mut stats))) => {

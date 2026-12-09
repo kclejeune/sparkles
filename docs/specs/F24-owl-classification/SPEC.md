@@ -92,25 +92,49 @@ comparisons. All 300 EL taxonomies and their compared statuses matched Batch
 parse rejects delimit coverage. Full coverage of accepted inputs, a global DL
 proof and qualified Intel timings remain separate requirements under item 603.
 
-[Horn bounds after a fallback](#horn-bounds-after-a-fallback) settle 54 more of the 384
+[Horn bounds after a fallback](#horn-bounds-after-a-fallback) settle 55 of the 384
 held-out and final ORE 2015 DL inputs. On `forge` at four threads with a 180-second limit,
-the working tree on `3985bc189` classifies 320 inputs completely against 266 at
-`dc71e3d44`, 63 stay partial and one times out, and no input that was complete lost its
-answer. Twenty of the 54 take rows from the module step and two are inconsistent. Their
-taxonomies and realizations are identical at one and four threads under both expansion
-strategies, and the nine that the earlier classifier completes with an unbounded counting
-bound have the same taxonomy and realization there. The host has no reference reasoner,
-so the comparison of the 54 with Konclude and HermiT stays open under item 1745, and the
-published Phase 8 sweep keeps its figures until that comparison runs. Of the 63 partial
-inputs, 33 have no consistent upper bound, 3 leave the types of an individual apart, 10
-have a module whose run of Tier D passes a bound, 2 hold a top or bottom object property
-beside open classes, 2 have a Horn lower bound that leaves axioms out, 4 pass the budget
-of the Horn rules themselves, 5 never ran Tier D and one is inconsistent with axioms left
-out. The other three, `ore_ont_4669`, `ore_ont_7646` and `ore_ont_15695`, stop before
-the bounds or in their first runs, where the memory the bounds may hold is the likely
-cause and was not confirmed. `ore_ont_16632` still times out in the Horn rules on 17,415 data property
-assertions under 74 data cardinality restrictions. The 52 inputs whose bounds declined
-took 210 s in total against 151 s before on that shared host, which item 1745 also owns.
+the build of `d47b5392f` with the bounds classifies 322 inputs completely against 266 at
+`dc71e3d44`, 61 stay partial and one times out, and no input that was complete lost its
+answer. The bounds settle 55 of the 56 inputs gained, 21 of them with rows from the
+module step and two as inconsistent, and `ore_ont_1853` completes in Tier D itself since
+its clause store stopped charging insertion scans. The first build of the bounds, on
+`3985bc189`, settled 54 of them, and `ore_ont_15167` followed when its module's run of
+Tier D fit the same bound without that charge. The taxonomies and realizations of the 54
+are byte-identical between the two builds and at one and four threads under both
+expansion strategies, and the nine that the earlier classifier completes with an
+unbounded counting bound have the same taxonomy and realization there.
+
+Konclude 0.7.0-1138 on `atlas`, with one worker, agrees with the 55 inputs and with
+`ore_ont_1853`. The strict comparison with its reduced hierarchy finds the same classes,
+the same nodes and the same direct edges on every input, 327,439 classes over the 55, and
+both reasoners find `ore_ont_12174` and `ore_ont_5753` inconsistent and the others
+consistent. The named types of the individuals are equal on 54 of the 55 inputs, over
+124,284 individuals. On `ore_ont_10929` Konclude writes only `owl:Thing` for 1,817
+individuals that have an asserted class, so Sparkles answers 3,633 more types and none
+fewer: 1,817 are asserted, and 1,816 are `CoreFrameElement`, which follows from an
+asserted `FrameElement` and an asserted `FE_coreType` to a member of the enumeration that
+defines the class. The [run record](../../benchmarks/el-classification/runs/2026-12-09-horn-bounds-konclude-atlas/record.json)
+holds each comparison. The comparison with HermiT stays open under item 1745, and the
+published Phase 8 sweep keeps its figures until it runs again with both references.
+
+A seeded test compares the bounds with the run that has no bound on Tier D. It
+classifies 300 generated ALCHOIQ ontologies under two budgets that make Tier D fall back,
+one where the bounds read the whole ontology and one where a module's run settles the
+open classes. Every complete answer has the reference's consistency, taxonomy and
+realization, which covers 403 answers that the bounds certify, 21 of them through a
+module and 66 of an inconsistent ontology.
+
+On the first build, of the 63 partial inputs, 33 had no consistent upper bound, 3 left
+the types of an individual apart, 10 had a module whose run of Tier D passed a bound, 2
+held a top or bottom object property beside open classes, 2 had a Horn lower bound that
+left axioms out, 4 passed the budget of the Horn rules themselves, 5 never ran Tier D and
+one was inconsistent with axioms left out. The other three, `ore_ont_4669`,
+`ore_ont_7646` and `ore_ont_15695`, stopped before the bounds or in their first runs,
+where the memory the bounds may hold is the likely cause and was not confirmed.
+`ore_ont_16632` still times out in the Horn rules on 17,415 data property assertions
+under 74 data cardinality restrictions. The 49 inputs whose bounds decline take 198 s in
+total against 150 s at `dc71e3d44` on that shared host, which item 1745 also owns.
 
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
 Horn and disjunctive rules, including counting, rooted classification and datatype-checker
@@ -12017,6 +12041,11 @@ lower bound proved above all its disjuncts, and each refinement keeps the axioms
 ones before it, so the bounds only grow. Refinement also runs when no upper bound is
 consistent, since a refined lower bound can still prove the ontology inconsistent.
 
+A fallback that found its axioms inconsistent already has the ontology's verdict, and no
+upper bound of an inconsistent ontology has a model. The bounds then make the first lower
+bound's run only. An inconsistent run of that bound, which leaves no axiom out, makes the
+answer complete, and the bounds decline when the run is consistent.
+
 Classes whose rows stay apart are settled by Tier D on a module. Let `G` be those
 classes, `A` the assertions and keys of `O`, and `M` the bottom-locality module of `G`
 in `O \ A`. The step requires a consistent upper bound, no top or bottom object property
@@ -12051,7 +12080,12 @@ runs started, `Stats::bounds_settled` the classes that the module's run settled,
 `complete` true and keeps the flags of the fallback that preceded it, such as
 `dl_counting_over` and `dl_over_budget`. Every buffer of the bounds, the rewritten
 axioms and each component's saturation are admitted against the run's memory limit and
-pool grant.
+pool grant. The state of a component's saturation stays counted for as long as the
+saturation lives, so the types read from it, the buffers beside it and the count of the
+axioms outside EL are admitted beside it. The types of a bound are read first and its
+rows are closed after its saturation is dropped, so the two are not held at once. The
+reads of the common superclasses of a union count against the same bound on rows and
+poll the deadline and cancellation as the other reads do.
 
 Unions and enumerations whose disjuncts named individuals are split across, such as
 `Person ⊑ Male ⊔ Female` with one asserted `Male` and one asserted `Female` under a

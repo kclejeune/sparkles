@@ -1,0 +1,131 @@
+{
+ "suite": "el-classification",
+ "scale": "The 55 ORE 2015 DL held-out and final inputs that the Horn bounds settle, and ore_ont_1853",
+ "kind": "agreement",
+ "checks": [
+  {
+   "name": "konclude/taxonomy-strict",
+   "detail": "56 of 56, with the same classes, nodes, unsatisfiable classes and direct edges",
+   "ok": true
+  },
+  {
+   "name": "konclude/consistency",
+   "detail": "56 of 56, with ore_ont_12174 and ore_ont_5753 inconsistent for both reasoners",
+   "ok": true
+  },
+  {
+   "name": "konclude/realization-strict",
+   "detail": {
+    "agree": 55,
+    "of": 56,
+    "ore_ont_10929": "Konclude writes only owl:Thing for 1,817 individuals with an asserted class. Sparkles answers every type Konclude writes and 3,633 more: 1,817 asserted class assertions, and 1,816 CoreFrameElement types of individuals with an asserted FrameElement and an asserted FE_coreType to CT_Core or CT_Core-Unexpressed."
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/no-complete-input-lost",
+   "detail": {
+    "status": {
+     "complete": 322,
+     "partial": 61,
+     "timeout": 1
+    },
+    "statusAtF12502a3a": {
+     "complete": 320,
+     "partial": 63,
+     "timeout": 1
+    },
+    "gained": [
+     "ore_ont_15167.owl",
+     "ore_ont_1853.owl"
+    ],
+    "lost": []
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/settled-answers-byte-identical-to-f12502a3a",
+   "detail": {
+    "settled": 55,
+    "throughModule": 21,
+    "inconsistent": [
+     "ore_ont_12174.owl",
+     "ore_ont_5753.owl"
+    ],
+    "differ": []
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/complete-in-both-byte-identical",
+   "detail": {
+    "inputs": 320,
+    "differ": []
+   },
+   "ok": true
+  },
+  {
+   "name": "forge/threads-and-expansion-parity",
+   "detail": {
+    "b-cert-4t-cautious": {
+     "ran": 55,
+     "mismatch": []
+    },
+    "b-cert-1t-cautious": {
+     "ran": 55,
+     "mismatch": []
+    },
+    "b-cert-1t-eager": {
+     "ran": 55,
+     "mismatch": []
+    },
+    "b-cert-4t-eager": {
+     "ran": 55,
+     "mismatch": []
+    }
+   },
+   "ok": true
+  }
+ ],
+ "totals": {
+  "settledInputs": 55,
+  "classes": 327439,
+  "individuals": 124284,
+  "koncludeTypes": 362249,
+  "sparklesTypes": 365882,
+  "declinedInputs": 49,
+  "declinedClassifySeconds": 198,
+  "declinedClassifySecondsAtDc71e3d44": 150
+ },
+ "hosts": {
+  "sparkles": {
+   "name": "forge",
+   "cpu": "Intel Core i5-13500",
+   "kernel": "Linux forge 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC x86_64",
+   "locks": "/home/kclejeune/lanes/.heavy.lock, 12 GiB scope"
+  },
+  "reference": {
+   "name": "atlas",
+   "cpu": "Intel Core i5-13500",
+   "kernel": "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC x86_64",
+   "locks": "/home/kclejeune/lanes/.heavy.lock, 8 GiB scope beside another lane's evaluation, so Konclude's times are not measurements"
+  }
+ },
+ "manifest": {
+  "base_commit": "ecf57f7a47f56b1d979054077ddec5d4d3863cdc",
+  "crates_tree": "92d82d78e30d65a47a6f291ee909ca1934b3b090",
+  "build": "mbx build --release -p sparkles-owl --example el_classify on forge, Rust 1.99.1 (58cf8f9c3), Boxington 2.0.1",
+  "sweep_binary_sha256": "2cee007ab94267695d64b99c8f98d2483dc0a60f5911d9e93024d823772ac624",
+  "sweep_binary_source": "this change before formatting, one debug assertion, a doc comment and the last tests, which leave the release code as it is",
+  "final_binary_sha256": "99dec626fa9128f402b9dd2b02a1505715875e13741420a042df8d2b57405cb2",
+  "final_binary_source": "the crates tree above",
+  "f12502a3a_binary_sha256": "bfa01ee0e72d45c38b3a99f57e0eee3329978681e29367dc95cfdc914c88d861",
+  "reference": "Konclude 0.7.0-1138 (500e11d9, Jun 19 2021), the flake's konclude package, one worker",
+  "inputs": "inputs.sha256 lists the 56 functional-style files of ore2015_sample.zip, with the sanitized copy of ore_ont_5753"
+ },
+ "settings": {
+  "sparkles": "default limits, four threads, cautious expansion, 180-second limit, one input at a time. The parity arms use one and four threads with cautious and eager expansion.",
+  "konclude": "classification and realization, -w 1, 900-second limit"
+ },
+ "method": "The sweep binary classified all 384 inputs on forge, and its taxonomy and realization files were compared byte for byte with those of the f12502a3a build and of the final binary under four arms. run.sh.txt ran Konclude on atlas against the f12502a3a answers of 54 inputs and against this change's answers of ore_ont_15167 and ore_ont_1853, which have the same bytes where both builds answer. The taxonomy check is scripts/el-oracle.py --strict on Konclude's hierarchy converted with --reduce, and the realization check is scripts/elk-compare/dl-oracle.py realization --strict. The converter of konclude.py rejects an input with anonymous individuals, so run-real.sh.txt converted the realization of 31 inputs from Konclude's output without the input's declarations. compare.jsonl holds one row for each input."
+}

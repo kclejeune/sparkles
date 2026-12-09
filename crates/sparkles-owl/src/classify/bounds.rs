@@ -48,7 +48,7 @@ use super::*;
 use crate::transform::{Meter, Stopped, bottom_module_refs};
 use AxiomKind as K;
 use ClassExpression as C;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeSet;
 
 pub(super) fn enabled(limits: &Limits) -> bool {
@@ -116,6 +116,10 @@ impl Scratch<'_> {
     fn push<T>(&self, v: &mut Vec<T>, x: T) -> Result<(), Error> {
         admit(self.meter.push(v, x), self.limits)
     }
+
+    fn reserve<T>(&self, v: &mut Vec<T>, additional: usize) -> Result<(), Error> {
+        admit(self.meter.reserve(v, additional), self.limits)
+    }
 }
 
 fn closure(tax: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Closure>, Error> {
@@ -130,7 +134,13 @@ fn closure(tax: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Closure>, Error> {
     ) else {
         return Ok(None);
     };
-    s.grow(n.saturating_mul(size_of::<Box<[u32]>>() + 1 + size_of::<(u32, u32)>()))?;
+    // the state of each node and a stack no deeper than the nodes, freed with the row
+    // in hand when the rows are done
+    let scratch = n.saturating_mul(1 + size_of::<(u32, u32)>());
+    s.grow(
+        n.saturating_mul(size_of::<Box<[u32]>>())
+            .saturating_add(scratch),
+    )?;
     let mut above: Vec<Box<[u32]>> = vec![Box::default(); n];
     // 0 not met, 1 on the stack, 2 done
     let mut state = vec![0u8; n];
@@ -170,6 +180,7 @@ fn closure(tax: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Closure>, Error> {
                 if !s.spend(1 + above[p].len())? {
                     return Ok(None);
                 }
+                s.reserve(&mut row, 1 + above[p].len())?;
                 row.push(p as u32);
                 row.extend_from_slice(&above[p]);
             }
@@ -181,6 +192,7 @@ fn closure(tax: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Closure>, Error> {
             stack.pop();
         }
     }
+    s.meter.free(scratch.saturating_add(vec_bytes(&row)));
     Ok(Some(Closure {
         above,
         top: top as u32,
@@ -192,28 +204,50 @@ fn closure(tax: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Closure>, Error> {
 struct Common<'t> {
     tax: &'t Taxonomy,
     rows: &'t Closure,
-    left: Cell<usize>,
+    s: &'t Scratch<'t>,
+    /// what stopped the read of a union, a cancellation, a deadline or a refusal of
+    /// memory, for the rewrite's caller to return
+    stopped: RefCell<Option<Error>>,
 }
 
 impl Common<'_> {
+    /// The classes above every disjunct of `cs`, or `None` for a union that has none
+    /// below `owl:Thing`, that a disjunct of another form keeps open or whose rows pass
+    /// the call's bound. A stop is kept in [`Common::stopped`].
     fn of(&self, cs: &BTreeSet<C>) -> Option<C> {
+        let mut held = 0;
+        let found = self.least(cs, &mut held);
+        self.s.meter.free(held);
+        found.unwrap_or_else(|e| {
+            self.stopped.borrow_mut().get_or_insert(e);
+            None
+        })
+    }
+
+    /// `held` takes the bytes of the row in hand, which the caller frees.
+    fn least(&self, cs: &BTreeSet<C>, held: &mut usize) -> Result<Option<C>, Error> {
         let mut common: Option<Vec<u32>> = None;
         for c in cs {
-            let C::Class(k) = c else { return None };
-            let n = self.tax.node_of(k)? as u32;
+            let C::Class(k) = c else { return Ok(None) };
+            let Some(n) = self.tax.node_of(k) else {
+                return Ok(None);
+            };
+            let n = n as u32;
             // a disjunct that the lower bound proved empty adds nothing to the union
             if n == self.rows.bottom {
                 continue;
             }
             let above = &self.rows.above[n as usize];
-            let cost = above.len() + 1;
-            if self.left.get() < cost {
-                return None;
+            if !self.s.spend(above.len() + 1)? {
+                return Ok(None);
             }
-            self.left.set(self.left.get() - cost);
             common = Some(match common {
                 None => {
-                    let mut v = above.to_vec();
+                    let bytes = (above.len() + 1) * size_of::<u32>();
+                    self.s.grow(bytes)?;
+                    *held = bytes;
+                    let mut v = Vec::with_capacity(above.len() + 1);
+                    v.extend_from_slice(above);
                     if let Err(at) = v.binary_search(&n) {
                         v.insert(at, n);
                     }
@@ -226,31 +260,32 @@ impl Common<'_> {
             });
         }
         let Some(common) = common else {
-            return Some(nothing());
+            return Ok(Some(nothing()));
         };
         let mut least = Vec::new();
         for &m in &common {
             if m == self.rows.top {
                 continue;
             }
-            let cost = common.len();
-            if self.left.get() < cost {
-                return None;
+            if !self.s.spend(common.len())? {
+                return Ok(None);
             }
-            self.left.set(self.left.get() - cost);
             // a common class with another common class below it adds nothing
             let covered = common
                 .iter()
                 .any(|&o| o != m && self.rows.above[o as usize].binary_search(&m).is_ok());
             if !covered {
-                least.push(C::Class(self.tax.node(m as usize).classes.first()?.clone()));
+                let Some(class) = self.tax.node(m as usize).classes.first() else {
+                    return Ok(None);
+                };
+                least.push(C::Class(class.clone()));
             }
         }
-        match least.len() {
+        Ok(match least.len() {
             0 => None,
             1 => least.pop(),
             _ => Some(C::ObjectIntersectionOf(least.into_iter().collect())),
-        }
+        })
     }
 }
 
@@ -459,7 +494,12 @@ fn variant(
         made.clear();
         let covered = rw.axiom(ax, &mut made).is_some();
         width = width.max(rw.width);
-        s.spend(EXPR_NODES - rw.left)?;
+        if let Some(e) = common.and_then(|c| c.stopped.borrow_mut().take()) {
+            return Err(e);
+        }
+        if !s.spend(EXPR_NODES - rw.left)? {
+            return Ok(None);
+        }
         if !covered {
             if up {
                 return Ok(None);
@@ -488,9 +528,30 @@ fn heap(owned: &[K]) -> usize {
         .sum::<usize>()
 }
 
+/// Bytes that the meter holds for a saturation, given back when the saturation drops.
+struct Held<'m> {
+    meter: &'m Meter<'m>,
+    bytes: usize,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.meter.free(self.bytes);
+    }
+}
+
+/// The saturation of a bound's complete run. The run admitted its state against the
+/// memory limit, and the meter holds that state for as long as the saturation lives, so
+/// that what the call reads and builds beside it is admitted beside it.
+struct Live<'m> {
+    sat: Saturation,
+    held: Held<'m>,
+}
+
 /// A complete run of a bound: its saturation, whether it is consistent, its taxonomy and
-/// statistics, and the bytes that were live beside it.
-type Ran = (Saturation, bool, Taxonomy, Stats, usize);
+/// statistics, and the bytes that were live beside it. The meter does not hold the
+/// taxonomy, which the caller admits when it keeps it.
+type Ran<'m> = (Live<'m>, bool, Taxonomy, Stats, usize);
 
 /// One complete run of a component in a saturation of its own. A run that leaves an
 /// axiom out, passes a bound or is refused memory gives no answer.
@@ -511,6 +572,8 @@ fn component(
 }
 
 /// The named types of a run as pairs of an individual and a node of `tax`, sorted.
+/// `None` for a run that names an individual or a class the call does not hold, and past
+/// the work bound.
 fn types(
     sat: &Saturation,
     tax: &Taxonomy,
@@ -519,22 +582,30 @@ fn types(
 ) -> Result<Option<Vec<u64>>, Error> {
     let mut pairs = Vec::new();
     let mut failed: Option<Error> = None;
-    let mut unknown = false;
+    // a name that the bound's taxonomy or the call does not hold, or the call's work bound
+    let mut declined = false;
     let visited = sat.visit_realization(&mut |ind, classes| {
         let Ok(i) = names.binary_search_by(|n| n.as_str().cmp(ind)) else {
-            unknown = true;
+            declined = true;
             return false;
         };
         for c in classes {
             let Some(n) = tax.node_of_iri(c) else {
-                unknown = true;
+                declined = true;
                 return false;
             };
-            let step = s
-                .spend(1)
-                .and_then(|within| admit(within, s.limits))
-                .and_then(|()| s.push(&mut pairs, (i as u64) << 32 | n as u64));
-            if let Err(e) = step {
+            match s.spend(1) {
+                Ok(true) => {}
+                Ok(false) => {
+                    declined = true;
+                    return false;
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    return false;
+                }
+            }
+            if let Err(e) = s.push(&mut pairs, (i as u64) << 32 | n as u64) {
                 failed = Some(e);
                 return false;
             }
@@ -544,7 +615,7 @@ fn types(
     if let Some(e) = failed {
         return Err(e);
     }
-    if unknown || visited != Some(Some(true)) {
+    if declined || visited != Some(Some(true)) {
         return Ok(None);
     }
     sort(&mut pairs, s.limits)?;
@@ -728,13 +799,20 @@ pub(super) struct Effort {
 }
 
 /// Classifies `rows` in full from Horn bounds, or declines. `held` is the answer of the
-/// fallback, which stays live beside the call. On an answer the saturation holds the
-/// state of the last lower bound's run, as it would after a run on those axioms.
+/// fallback, which stays live beside the call, and `fallback_consistent` is its verdict.
+/// On an answer the saturation holds the state of the last lower bound's run, as it
+/// would after a run on those axioms.
+///
+/// A fallback that found its axioms inconsistent already has the ontology's verdict, and
+/// no upper bound of an inconsistent ontology has a model. The call then makes the first
+/// lower bound's run only. An inconsistent run of that bound leaves no axiom out and is
+/// the answer, and the call declines when the run is consistent.
 pub(super) fn classify(
     sat: &mut Saturation,
     rows: &[&K],
     session: &Session<'_>,
     held: usize,
+    fallback_consistent: bool,
     effort: &mut Effort,
 ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
     let limits = session.limits;
@@ -842,39 +920,60 @@ pub(super) fn classify(
         s.push(&mut base, k)?;
     }
 
-    let run =
-        |owned: &[K], extra: &[K], horn: bool, runs: &mut usize| -> Result<Option<Ran>, Error> {
-            let len = base.len() + owned.len() + extra.len();
-            let bytes = len * size_of::<&K>();
-            s.grow(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>())?;
-            let mut refs: Vec<&K> = Vec::with_capacity(len);
-            refs.extend(base.iter().copied());
-            refs.extend(owned.iter());
-            refs.extend(extra.iter());
-            let with = beside(&meter);
-            let answer = component(session, &refs, with, horn, runs);
-            drop(refs);
-            meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
-            Ok(answer?.map(|(sat, ok, tax, stats)| (sat, ok, tax, stats, with)))
+    let run = |owned: &[K],
+               extra: &[K],
+               horn: bool,
+               runs: &mut usize|
+     -> Result<Option<Ran<'_>>, Error> {
+        let len = base.len() + owned.len() + extra.len();
+        let bytes = len * size_of::<&K>();
+        s.grow(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>())?;
+        let mut refs: Vec<&K> = Vec::with_capacity(len);
+        refs.extend(base.iter().copied());
+        refs.extend(owned.iter());
+        refs.extend(extra.iter());
+        let with = beside(&meter);
+        let answer = component(session, &refs, with, horn, runs);
+        drop(refs);
+        meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
+        let Some((sat, ok, tax, stats)) = answer? else {
+            return Ok(None);
         };
+        // The run counts what it keeps above the bytes it was given, the session's and
+        // `with`, and its taxonomy within that. The rest is the saturation's state.
+        debug_assert!(stats.memory >= session.held.saturating_add(with));
+        let state = stats
+            .memory
+            .saturating_sub(session.held.saturating_add(with))
+            .saturating_sub(stats.taxonomy_memory)
+            .saturating_add(size_of::<Saturation>());
+        s.grow(state)?;
+        let held = Held {
+            meter: s.meter,
+            bytes: state,
+        };
+        Ok(Some((Live { sat, held }, ok, tax, stats, with)))
+    };
 
     // the first lower bound
     let Some((mut lower, _)) = variant(&triggers, false, 0, None, &s)? else {
         return Ok(None);
     };
-    let Some((low_sat, consistent, mut low_tax, low_stats, low_with)) =
+    let Some((low, consistent, mut low_tax, low_stats, low_with)) =
         run(&lower, &[], true, &mut effort.runs)?
     else {
         return Ok(None);
     };
     let finish = |sat: &mut Saturation,
-                  mut answer: Saturation,
+                  live: Live<'_>,
                   consistent: bool,
                   tax: Taxonomy,
                   mut stats: Stats,
                   with: usize|
      -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
-        let mut outside = session.outside(rows, beside(&meter))?;
+        // the meter holds the answer's saturation, and its taxonomy is live beside it
+        let live_bytes = beside(&meter).saturating_add(tax.estimated_bytes());
+        let mut outside = session.outside(rows, live_bytes)?;
         outside.taken = outside.horn + outside.disjunctive;
         stats.outside_el = outside;
         stats.tier = outside.tier();
@@ -885,25 +984,37 @@ pub(super) fn classify(
         stats.index += start
             .elapsed()
             .saturating_sub(stats.index + stats.saturation + stats.marking + stats.taxonomy);
+        let Live {
+            sat: mut answer,
+            held,
+        } = live;
         answer.query_cache_parent = sat.query_cache_parent.clone();
         answer.distinct_axioms = sat.distinct_axioms;
         answer.incremental_intent = sat.incremental_intent;
         answer.projected = true;
         *sat = answer;
+        drop(held);
         Ok(Some((consistent, tax, stats)))
     };
     if !consistent {
         // the lower bound has no model, so the ontology has none
-        return finish(sat, low_sat, false, low_tax, low_stats, low_with);
+        return finish(sat, low, false, low_tax, low_stats, low_with);
     }
+    if !fallback_consistent {
+        // the ontology has no model, so no upper bound has one, and this lower bound
+        // does not show it
+        return Ok(None);
+    }
+    // The types are read while the saturation lives, and the rows are closed after it
+    // drops, so that the two are not held at once.
     s.grow(low_tax.estimated_bytes())?;
+    let Some(mut low_types) = types(&low.sat, &low_tax, &individuals, &s)? else {
+        return Ok(None);
+    };
+    drop((low, low_stats));
     let Some(mut low_rows) = closure(&low_tax, &s)? else {
         return Ok(None);
     };
-    let Some(mut low_types) = types(&low_sat, &low_tax, &individuals, &s)? else {
-        return Ok(None);
-    };
-    drop((low_sat, low_stats));
 
     // the upper bounds, one for each pick until the picks repeat
     let mut uppers: Vec<Upper> = Vec::new();
@@ -918,14 +1029,15 @@ pub(super) fn classify(
         let answer = run(&owned, &[], true, &mut effort.runs)?;
         meter.free(heap(&owned) + vec_bytes(&owned));
         drop(owned);
-        let Some((up_sat, true, tax, _, _)) = answer else {
+        let Some((up, true, tax, _, _)) = answer else {
             continue;
         };
         s.grow(tax.estimated_bytes())?;
-        let Some(rows) = closure(&tax, &s)? else {
+        let Some(types) = types(&up.sat, &tax, &individuals, &s)? else {
             return Ok(None);
         };
-        let Some(types) = types(&up_sat, &tax, &individuals, &s)? else {
+        drop(up);
+        let Some(rows) = closure(&tax, &s)? else {
             return Ok(None);
         };
         s.push(&mut uppers, Upper { tax, rows, types })?;
@@ -949,12 +1061,12 @@ pub(super) fn classify(
         let common = Common {
             tax: &low_tax,
             rows: &low_rows,
-            left: Cell::new(ROW_WORK),
+            s: &s,
+            stopped: RefCell::new(None),
         };
         let Some((refined, _)) = variant(&triggers, false, 0, Some(&common), &s)? else {
             return Ok(None);
         };
-        s.spend(ROW_WORK - common.left.get())?;
         // a lower bound keeps what the earlier ones held, so that the bounds only grow
         let refined_bytes = heap(&refined) + vec_bytes(&refined);
         s.grow(lower.len() * size_of::<&K>())?;
@@ -977,27 +1089,31 @@ pub(super) fn classify(
         if more.is_empty() {
             break;
         }
-        let Some((next_sat, consistent, tax, stats, with)) =
+        let Some((next, consistent, tax, stats, with)) =
             run(&lower, &more, true, &mut effort.runs)?
         else {
             return Ok(None);
         };
         if !consistent {
             // a model of the ontology would be a model of this bound, so no upper bound
-            // can have had one
+            // can have had one, and the call declines if one claims to
+            debug_assert!(
+                uppers.is_empty(),
+                "a refined lower bound is inconsistent beside a consistent upper bound"
+            );
             if !uppers.is_empty() {
                 return Ok(None);
             }
-            return finish(sat, next_sat, false, tax, stats, with);
+            return finish(sat, next, false, tax, stats, with);
         }
         s.grow(tax.estimated_bytes())?;
+        let Some(next_types) = types(&next.sat, &tax, &individuals, &s)? else {
+            return Ok(None);
+        };
+        drop(next);
         let Some(rows) = closure(&tax, &s)? else {
             return Ok(None);
         };
-        let Some(next_types) = types(&next_sat, &tax, &individuals, &s)? else {
-            return Ok(None);
-        };
-        drop(next_sat);
         meter.free(low_tax.estimated_bytes());
         for k in more {
             s.push(&mut lower, k)?;

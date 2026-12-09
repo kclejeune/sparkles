@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Realization of the inputs whose anonymous individuals (`_:genidN`) the converter of
+# konclude.py cannot read from the input: Konclude's raw output is converted without
+# `--input`, so the named individuals are those that Konclude declares.
+# usage: run-real.sh MEMMAX FILE...
+set -uo pipefail
+S=/home/kclejeune/lanes/wave2-r2-konclude-20261209
+K=$S/konclude-root/bin/Konclude
+E=$S/repo/scripts/elk-compare
+MEM=$1; shift
+cd "$S"
+mkdir -p raw
+exec 8> /home/kclejeune/lanes/.heavy.lock
+flock 8
+echo "$(date -u +%FT%TZ) start-real mem=$MEM load=$(cut -d' ' -f1-3 /proc/loadavg)" >> log-real.txt
+for F in "$@"; do
+  rm -f raw/$F.* kon/$F.real2.* cmp/$F.real2.*
+  systemd-run --user --scope --quiet -p MemoryMax="$MEM" -p MemorySwapMax=0 -p OOMPolicy=continue \
+    timeout 900 $K realization -w 1 -v -i in/$F -o raw/$F.owx > raw/$F.log 2>&1
+  r=$?
+  d=NA; c=NA
+  if [ $r = 0 ]; then
+    python3 $E/konclude.py convert --task realization raw/$F.owx kon/$F.real2.ofn > kon/$F.real2.json 2> kon/$F.real2.err
+    c=$?
+    if [ $c = 0 ]; then
+      python3 $E/dl-oracle.py realization --strict --ref-report kon/$F.real2.json --other-report ours/$F.json \
+        kon/$F.real2.ofn ours/$F.real > cmp/$F.real2.json 2> cmp/$F.real2.err
+      d=$?
+    fi
+  fi
+  echo "$(date -u +%FT%TZ) $F real=$r conv=$c realcmp=$d" >> log-real.txt
+  rm -f raw/$F.owx
+done
+echo "$(date -u +%FT%TZ) REAL-DONE" >> log-real.txt

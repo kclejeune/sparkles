@@ -16,12 +16,20 @@ memory limit and cancellation and take at most half of the time a deadline leave
 decline when no pick of a disjunct is consistent for the named individuals, which
 roadmap item 1745 tracks, and the fallback's answer then stays as it was. The new
 `Limits::bounds`, on by default, turns the step off.
-On `forge` at four threads with a 180-second limit, 320 of the 384 held-out and final
-ORE 2015 DL inputs classify completely against 266 at `dc71e3d44`, 63 stay partial and
-one times out. The 54 inputs the bounds settle give the same taxonomy and realization at
-one and four threads under both expansion strategies. A fallback whose bounds decline
-pays for their Horn runs, which took the 52 such inputs from 151 s to 210 s in total on
-that shared host.
+A fallback that is already inconsistent takes the first lower bound's run only. The state
+of each bound's saturation stays counted against the memory limit while it lives, with
+the rows and types read beside it, and the reads of a union's common superclasses poll
+the deadline and cancellation.
+On `forge` at four threads with a 180-second limit, 322 of the 384 held-out and final
+ORE 2015 DL inputs classify completely against 266 at `dc71e3d44`, 61 stay partial and
+one times out. The bounds settle 55 of them, which give the same taxonomy and realization
+at one and four threads under both expansion strategies. Konclude 0.7.0-1138 on `atlas`
+agrees with all 55 on the taxonomy and on consistency, and on the named types of every
+individual of 54. On `ore_ont_10929` it omits the asserted classes of 1,817 individuals,
+and Sparkles's answer holds every type Konclude gives. A seeded test compares the bounds
+with the unbounded run on 300 generated ALCHOIQ ontologies under two budgets. A fallback
+whose bounds decline pays for their Horn runs, which took the 49 such inputs from 150 s
+to 198 s in total on that shared host.
 
 ### Insertion scans of the DL clause store leave the work bound to conclusions
 

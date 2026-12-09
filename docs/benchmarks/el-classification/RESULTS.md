@@ -14,7 +14,7 @@ selects its execution tier and bounded attempts from the input.
 
 ## Result index
 
-- [ELK comparison](#against-elk) and [Phase 8 held-out and final DL parity](#ore-2015-dl-held-out-and-final-set-item-603-phase-8).
+- [ELK comparison](#against-elk), [Phase 8 held-out and final DL parity](#ore-2015-dl-held-out-and-final-set-item-603-phase-8) and [Horn bounds 1745](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set).
 - [Rooted default 823](#rooted-classification-by-default), [counting default 896](#counting-by-default-on-ore-2015-dl-development-files), [data attempts 1386](#data-attempts-in-counting-classification) and [recovered bounds 1220](#recovered-bounds-after-repaired-selection).
 - [Rooted pruning 1435](#pre-derivation-subsumption-pruning-in-rooted-runs), [universal probes 1500](#universal-property-cases-in-rooted-classification), [redundancy reductions 1284](#rooted-redundancy-elision-and-pure-top-universals-on-development-files) and [Horn subsumers 1620](#subsumers-in-the-horn-rules-with-individuals).
 - [Incremental DL 753](#incremental-native-dl-classification), [incremental EL against ELK 793](#incremental-classification-against-elk-item-793), [kept assertions 590](#kept-classification-with-assertions), [restart reload 1495](#kept-classification-reload-after-a-restart) and [incremental EL 1365](#incremental-el-index-and-assertion-edits-item-1365).
@@ -97,6 +97,43 @@ results disclose omitted axioms or unresolved classes, so agreement on the
 complete cases establishes the sampled parity result. Item 603 still tracks
 the residual coverage, proof obligations and Intel timing requirements.
 See the [classification spec](../../specs/F24-owl-classification/SPEC.md#outcome).
+
+## Horn bounds on the ORE 2015 DL held-out and final set
+
+The [Horn bounds](../../specs/F24-owl-classification/SPEC.md#horn-bounds-after-a-fallback)
+settle an ontology after a bounded run of Tier D falls back. On `forge` the release
+`el_classify` example classified the 384 held-out and final inputs at four threads with
+default settings and a 180-second limit, one input at a time. The Phase 8 table above
+keeps its own figures, which a sweep with both references replaces.
+
+| Build | Complete | Partial | Timeout | Settled by the bounds | With a module's rows | Inconsistent among them |
+|---|---:|---:|---:|---:|---:|---:|
+| `dc71e3d44`, without the bounds | 266 | 117 | 1 | 0 | 0 | 0 |
+| `d47b5392f` with the bounds | 322 | 61 | 1 | 55 | 21 | 2 |
+
+No input that was complete lost its answer, and the 320 inputs that the first build of
+the bounds completed keep their taxonomy and realization bytes. `ore_ont_1853` completes
+in Tier D itself. The 49 inputs whose bounds decline take 198 s in total against 150 s
+without the bounds.
+
+Konclude 0.7.0-1138 classified and realized the 55 settled inputs and `ore_ont_1853` on
+`atlas` with one worker. The taxonomy check is the strict comparison of the Phase 8 sweep
+on Konclude's reduced hierarchy, and the realization check compares the named types of
+every individual and requires the same individuals.
+
+| Check | Inputs | Agree |
+|---|---:|---:|
+| Taxonomy | 56 | 56 |
+| Consistency | 56 | 56 |
+| Named types of individuals | 56 | 55 |
+
+The 55 settled inputs hold 327,439 classes and 124,284 individuals. Both reasoners find
+`ore_ont_12174` and `ore_ont_5753` inconsistent. On `ore_ont_10929` Konclude writes only
+`owl:Thing` for 1,817 individuals that have an asserted class. Sparkles answers every
+type Konclude gives and 3,633 more, of which 1,817 are asserted and 1,816 follow from an
+asserted class and an asserted property value through one definition. The converter of
+`konclude.py` rejects an input with anonymous individuals, so the realization of 31
+inputs was converted from Konclude's output alone, without the input's declarations.
 
 ## Incremental native DL classification
 
@@ -4520,6 +4557,7 @@ The table below preserves the execution host, Boat worker identifier, build tool
 | Run / Section | Host | Build / Commit | Inputs & Digests | Record |
 |---|---|---|---|---|
 | [ORE 2015 DL held-out & final set](#ore-2015-dl-held-out-and-final-set-item-603-phase-8) | Boat `bx_azx7qhs7` | Commit `d8c62b2128351aae5e5363701121db32e8208ed8`; EL Batch 87 baseline `bf77c294077ca308778f16b97657e3d8ec8194a7` | `ore2015_sample.zip` SHA-256 `775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`; release `el_classify` SHA-256 `69ff52941e13041363a17ef68a26e12475ad450323ebd085700f47e56d750cdc` | Working sweep ([F24 outcome](../../specs/F24-owl-classification/SPEC.md#outcome)) |
+| [Horn bounds on ORE 2015 DL](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set) | Sparkles on `forge` and Konclude on `atlas` (Intel Core i5-13500, `/home/kclejeune/lanes/.heavy.lock`) | Release `el_classify`, `crates` tree `92d82d78e30d65a47a6f291ee909ca1934b3b090`, Rust 1.99.1, Boxington 2.0.1; Konclude 0.7.0-1138 | 384 files of `ore2015_sample.zip`; sweep binary SHA-256 `2cee007ab94267695d64b99c8f98d2483dc0a60f5911d9e93024d823772ac624`; input digests in the record | [record.json](runs/2026-12-09-horn-bounds-konclude-atlas/record.json), [compare.jsonl](runs/2026-12-09-horn-bounds-konclude-atlas/compare.jsonl) |
 | [Incremental native DL (Boat)](#incremental-native-dl-classification) | Boat `bx_z8s55a5v` (AMD Ryzen 9 9950X, 8 vCPU, Linux 6.8.0-117-generic) | Release `incremental_classify`, `crates` tree `325f4dfd273678cf44ab045513cb090cd0430ef1`, Rust 1.99.1, Boxington 1.29.1 | `horn_indiv_keys_univ_data.ofn` SHA-256 `0deb95d3a081060f85933e0eb64b691a4de485bb5165025d135c85ad54c52836`; `counting_alchiq.ofn` SHA-256 `16998d75cc05183c298a45576dcda1d0826707e8ba5480edc1c9c3d4b624ec48`; `tierd_data_disj.ofn` SHA-256 `e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4` | Boat development run (item 753) |
 | [Incremental native DL (Atlas)](#atlas-confirmation) | `atlas` (Intel Core i5-13500, 1 or 4 P-cores, both host locks) | Release `incremental_classify` (pinned in run record) | Same three generated workloads (`--edits 10 --seed 7 --check`) | [record.json](runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json) |
 | [Incremental EL against ELK](#incremental-classification-against-elk-item-793) | Parity: `stanley` (`0:80`) and `atlas` (`80:300`); timing: `atlas` (Intel Core i5-13500, `/home/kclejeune/lanes/.heavy.lock` and `/home/kclejeune/lanes/.bench.lock`, 12 GiB scope) | Commit `1c2b1bd0`, tree `39be3230`; ELK 0.6.0 (OWL API 5.1.20, Temurin 17.0.20+8, 4 GiB heap) | 300-case edit roster (298 ORE 2015 EL, GO `2026-07-26`, ChEBI lite 256); root and per-case SHA-256 manifests | [record.json](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json) |
