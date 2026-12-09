@@ -2279,9 +2279,43 @@ pub(crate) struct Limits {
     /// order rule bodies from sampled bindings ([`sampled`]) where the sample makes an
     /// order clearly cheaper than the greedy one
     pub sampled_planning: bool,
+    /// how `max_inferred` counts the facts of declared relations
+    pub relations: RelationRows,
+}
+
+/// How a run's limit of inferred facts ([`Limits::max_inferred`]) counts the facts of
+/// declared relations, which are internal rows that no output holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RelationRows {
+    /// the limit counts triples, and the relation rows have their own bound
+    /// ([`crate::graph::relation_row_bound`]): materialization's `--max-inferred`
+    #[default]
+    Bounded,
+    /// the limit counts the relation rows with the triples: query-time reasoning's
+    /// `maxDerived`, which caps every fact that is not a magic fact
+    Counted,
+    /// as [`Counted`](Self::Counted), and an iteration whose new facts would pass the
+    /// limit fails before it merges them, so the graph never holds more than the limit:
+    /// the relation rebuild of a cache candidate, within what the cache's limit leaves
+    Exact,
 }
 
 impl Limits {
+    /// The facts from id `lo` on that count against `max_inferred`.
+    pub(crate) fn counted_since(&self, g: &Graph, lo: u32) -> usize {
+        match self.relations {
+            RelationRows::Bounded => g.inferred_since(lo),
+            RelationRows::Counted | RelationRows::Exact => g.facts_since(lo),
+        }
+    }
+
+    /// The bound of the relation rows from id `lo` on, when they have their own: `None`
+    /// when the limit counts them, or the graph holds no declared relations.
+    pub(crate) fn relation_row_bound(&self, g: &Graph) -> Option<usize> {
+        (self.relations == RelationRows::Bounded && g.has_relations())
+            .then(|| crate::graph::relation_row_bound(self.max_inferred))
+    }
+
     /// Whether the run is cancelled or past its deadline.
     pub(crate) fn stopped(&self) -> bool {
         self.cancel
@@ -2994,6 +3028,40 @@ pub(crate) struct Origin {
     pub same_as_compression: Option<bool>,
 }
 
+/// Whether the candidates of an iteration hold more than `left` facts that `g` does not,
+/// counted before the merge ([`RelationRows::Exact`]). The set of new facts it keeps is
+/// charged to the run's memory and holds `left + 1` facts at most, since the count stops
+/// there.
+fn new_facts_pass(
+    g: &Graph,
+    results: &[(usize, Vec<Triple>)],
+    left: usize,
+    limits: &Limits,
+) -> anyhow::Result<bool> {
+    let mut held = Held::new(&limits.budget);
+    let mut fresh: FxHashSet<Triple> = FxHashSet::default();
+    for (k, &t) in results.iter().flat_map(|(_, out)| out).enumerate() {
+        if k % 4096 == 0 && limits.stopped() {
+            return Err(limits.stop_error());
+        }
+        if g.contains(&t) || fresh.contains(&t) {
+            continue;
+        }
+        if fresh.len() == left {
+            return Ok(true);
+        }
+        let (cap, len) = (fresh.capacity(), fresh.len());
+        let to = table_grown(cap, len, 1);
+        if to != cap {
+            held.try_grow(table_bytes(to, size_of::<Triple>()))?;
+            fresh.reserve(1);
+            held.shrink(table_bytes(cap, size_of::<Triple>()));
+        }
+        fresh.insert(t);
+    }
+    Ok(false)
+}
+
 /// [`run_observed`] from `origin`.
 pub(crate) fn run_from(
     g: &mut Graph,
@@ -3296,13 +3364,17 @@ pub(crate) fn run_from_with_dirty(
         let produced = AtomicUsize::new(0);
         let budget = limits
             .max_inferred
-            .saturating_sub(gr.inferred_since(base_len));
-        // the relation rows the run may still add under their own bound
-        let relation_budget = crate::graph::relation_row_bound(limits.max_inferred)
-            .saturating_sub(gr.relation_rows(base_len));
-        // the candidates an evaluation may produce for the limit of inferred triples, with
-        // room for the magic facts of a demand program and the relation rows, which the
-        // limit does not count; memory is checked by the charges as the candidates arrive
+            .saturating_sub(limits.counted_since(gr, base_len));
+        // the relation rows the run may still add under their own bound: none when the
+        // limit counts them or the graph holds no declared relations, so a program of
+        // triples alone keeps its ceiling of candidates
+        let relation_budget = limits
+            .relation_row_bound(gr)
+            .map_or(0, |b| b.saturating_sub(gr.relation_rows(base_len)));
+        // the candidates an evaluation may produce for the limit of inferred facts, with
+        // room for the magic facts of a demand program and the relation rows with their
+        // own bound, which the limit does not count; memory is checked by the charges as
+        // the candidates arrive
         let max_out = budget
             .saturating_add(gr.hidden_rows(0))
             .saturating_add(relation_budget)
@@ -3494,11 +3566,33 @@ pub(crate) fn run_from_with_dirty(
             }
             .into());
         }
-        let overflow = if g.inferred_since(base_len) + candidates > limits.max_inferred {
+        let overflow = if limits.counted_since(g, base_len) + candidates > limits.max_inferred {
             top_rule(&results)
         } else {
             String::new()
         };
+        // a run that must not hold more facts than its limit counts the new facts among
+        // the candidates before it merges and indexes them
+        if limits.relations == RelationRows::Exact {
+            let left = limits
+                .max_inferred
+                .saturating_sub(limits.counted_since(g, base_len));
+            if new_facts_pass(g, &results, left, limits).map_err(|e| {
+                match BudgetFailure::from_anyhow(&e) {
+                    Some(m) => memory(m, iteration),
+                    None => e,
+                }
+            })? {
+                return Err(crate::InferredLimitExceeded {
+                    limit: limits.max_inferred,
+                    context: format!(
+                        " (iteration {} would derive more than the {left} facts left){overflow}",
+                        iteration + 1
+                    ),
+                }
+                .into());
+            }
+        }
         // ---- merge: the work items borrow the graph, and the merge changes it
         drop(work);
         let eval_ms = t_iter.elapsed().as_millis() as u64;
@@ -3596,23 +3690,24 @@ pub(crate) fn run_from_with_dirty(
             index_cap_min,
             "reasoner iteration"
         );
-        if g.inferred_since(base_len) > limits.max_inferred {
+        if limits.counted_since(g, base_len) > limits.max_inferred {
             return Err(crate::InferredLimitExceeded {
                 limit: limits.max_inferred,
                 context: overflow,
             }
             .into());
         }
-        let relation_bound = crate::graph::relation_row_bound(limits.max_inferred);
-        let relation_rows = g.relation_rows(base_len);
-        if relation_rows > relation_bound {
-            return Err(crate::InferredLimitExceeded {
-                limit: limits.max_inferred,
-                context: format!(
-                    " (the rules derived {relation_rows} relation rows, past their bound of {relation_bound}, four for each inferred triple of the limit){overflow}"
-                ),
+        if let Some(relation_bound) = limits.relation_row_bound(g) {
+            let relation_rows = g.relation_rows(base_len);
+            if relation_rows > relation_bound {
+                return Err(crate::InferredLimitExceeded {
+                    limit: limits.max_inferred,
+                    context: format!(
+                        " (the rules derived {relation_rows} relation rows, past their bound of {relation_bound}, four for each inferred triple of the limit){overflow}"
+                    ),
+                }
+                .into());
             }
-            .into());
         }
         limits
             .budget
@@ -4229,6 +4324,7 @@ mod tests {
                         closures: false,
                         magic: None,
                         sampled_planning: false,
+                        relations: crate::engine::RelationRows::Bounded,
                     };
                     run(&mut g, &[r], &t, &lim, None).unwrap();
                     let list = g
@@ -4406,6 +4502,7 @@ mod tests {
                         closures: false,
                         magic: None,
                         sampled_planning: false,
+                        relations: crate::engine::RelationRows::Bounded,
                     };
                     run(&mut g, &rules, &t, &lim, None).unwrap();
                     let in_order: Vec<Triple> = g.live_facts().collect();
@@ -4464,6 +4561,7 @@ mod tests {
             closures: false,
             magic: None,
             sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
         };
         let err = run(&mut g, std::slice::from_ref(&rule), &t, &lim, None)
             .expect_err("cancelled run must fail");
@@ -4535,6 +4633,7 @@ mod tests {
             closures: false,
             magic: None,
             sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
         };
         let err = run(&mut g, &[rule], &t, &lim, None)
             .expect_err("32 KiB budget must refuse 10,000 derived triples");
@@ -4720,6 +4819,7 @@ mod index_tests {
             closures: true,
             magic: None,
             sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
         };
         let mut results = make_edges();
         let err = extract_same_as_events(&mut results, &plan, &guard, &tight_limits)

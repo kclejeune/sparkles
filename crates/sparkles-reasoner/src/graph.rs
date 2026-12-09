@@ -1676,35 +1676,43 @@ impl Graph {
         base + self.tier.count_p(p, lo, hi)
     }
 
-    /// The derived facts from id `lo` on whose predicate is hidden (magic facts), which
-    /// the limit of inferred facts does not count.
+    /// The derived facts from id `lo` on whose predicate is hidden (magic facts), dead
+    /// ones included, which the limit of inferred facts does not count. The count is
+    /// exact after a compaction drops dead facts from the indexes, since their rows stay.
     pub fn hidden_rows(&self, lo: u32) -> usize {
         let Some(h) = &self.hidden else {
             return 0;
         };
-        let len = self.len();
-        h.iter().map(|&p| self.tier.count_p(p, lo, len)).sum()
+        self.tier
+            .count_rows_where(lo, self.len(), |p| h.contains(&p))
     }
 
     /// The derived facts of declared relations from id `lo` on, dead ones included and
     /// hidden ones left out. They are internal rows, which the limit of inferred triples
-    /// does not count and [`relation_row_bound`] bounds instead.
+    /// does not count and [`relation_row_bound`] bounds instead. The count is exact after
+    /// a compaction drops dead rows from the indexes, such as the rows an `owl:sameAs`
+    /// merge rewrote, so those rows never count as triples.
     pub fn relation_rows(&self, lo: u32) -> usize {
         if !self.relations {
             return 0;
         }
         let hidden = self.hidden.as_deref();
-        self.tier.count_where(lo, self.len(), |p| {
+        self.tier.count_rows_where(lo, self.len(), |p| {
             crate::ir::lower::is_key(p) && !hidden.is_some_and(|h| h.contains(&p))
         })
+    }
+
+    /// The facts inferred from id `lo` on that are not hidden, dead ones included: the
+    /// triples and the facts of declared relations together, which query-time reasoning's
+    /// limit of derived facts counts.
+    pub fn facts_since(&self, lo: u32) -> usize {
+        ((self.len() - lo) as usize).saturating_sub(self.hidden_rows(lo))
     }
 
     /// The triples inferred from id `lo` on, without the hidden facts and the facts of
     /// declared relations.
     pub fn inferred_since(&self, lo: u32) -> usize {
-        ((self.len() - lo) as usize)
-            .saturating_sub(self.hidden_rows(lo))
-            .saturating_sub(self.relation_rows(lo))
+        self.facts_since(lo).saturating_sub(self.relation_rows(lo))
     }
 
     /// (distinct subjects, distinct objects) of predicate `p`

@@ -2070,6 +2070,7 @@ pub(crate) fn limits() -> Limits {
         closures: false,
         magic: None,
         sampled_planning: false,
+        relations: Default::default(),
         cancel: None,
         deadline: None,
         progress: None,

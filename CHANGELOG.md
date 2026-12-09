@@ -20,8 +20,11 @@ the least integer types that contain their intersection, which the W3C cases
 `WebOnt-I5.8-006`, `-008` and `-009` check. The limit of inferred triples counts triples
 only, and relation facts have a bound of their own, four for each triple of the limit,
 so the relations of `owl-rl` leave a run's count against `--max-inferred` as it was. The
-closure kept for the incremental cache rebuilds its relation facts under the run's cancel
-flag and within what the cache's limit leaves, and a rule text that includes `owl-rl`
+count stays exact after `owl:sameAs` merges rewrite relation facts and a compaction drops
+the dead ones from the indexes. Query-time reasoning's `maxDerived` counts relation facts
+with the triples across a query's stages. The closure kept for the incremental cache
+rebuilds its relation facts under the run's cancel flag and never holds more facts than
+the cache's limit leaves, and a rule text that includes `owl-rl`
 may still read a list and call `makeTemp` in a Jena rule. The rule
 parser now resolves the relation declarations of an included rule set, and a rule text may
 include `owl-rl` beside Jena rules. A query session compiles the Jena rules of the OWL 2

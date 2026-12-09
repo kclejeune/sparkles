@@ -579,6 +579,7 @@ fn derive_here(
             closures: false,
             magic: None,
             sampled_planning: opts.sampled_planning,
+            relations: crate::engine::RelationRows::Bounded,
         };
         progress(opts, 0.1, "reasoning");
         let out = engine::run_program(&mut g, &info.program, &terms, &limits, &mut warnings)?;
@@ -617,6 +618,7 @@ fn derive_here(
         closures: opts.closure_operators && opts.analysis.is_none(),
         magic: None,
         sampled_planning: opts.sampled_planning,
+        relations: crate::engine::RelationRows::Bounded,
     };
     let mut same_as_compression = opts.same_as_compression && limits.closures;
     progress(opts, 0.1, "reasoning");
@@ -2204,7 +2206,10 @@ enum RebuildAllowance {
     Run(usize),
     /// a cache candidate with this many facts left of the cache's limit after the
     /// expanded triples, which the rebuilt relation rows count against as the cache
-    /// counts every live fact; a candidate that passes it or is cancelled is dropped
+    /// counts every live fact. The rebuild never holds more than that: it does not start
+    /// when nothing is left, and an iteration that would pass it stops before it merges
+    /// ([`engine::RelationRows::Exact`]). A candidate that passes it or is cancelled is
+    /// dropped
     Cache(usize),
 }
 
@@ -2231,11 +2236,16 @@ fn rebuild_expanded_relations(
     allowance: RebuildAllowance,
 ) -> anyhow::Result<bool> {
     let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-    let (max_inferred, cache_left) = match allowance {
-        RebuildAllowance::Run(limit) => (limit, None),
-        // the relation rows of a cache candidate may reach four times what is left (their
-        // bound for a limit of that many triples), and the candidate is dropped past it
-        RebuildAllowance::Cache(left) => (left, Some(left)),
+    let (max_inferred, cache_left, relations) = match allowance {
+        RebuildAllowance::Run(limit) => (limit, None, engine::RelationRows::Bounded),
+        // nothing of the cache's limit is left for the rows the rebuild would add
+        RebuildAllowance::Cache(0) => {
+            tracing::debug!("no room in the cache's limit for the rebuilt relations");
+            return Ok(false);
+        }
+        // the facts the rebuild adds count against exactly what is left, each iteration's
+        // before it merges them
+        RebuildAllowance::Cache(left) => (left, Some(left), engine::RelationRows::Exact),
     };
     let start = explicit.len();
     let limits = engine::Limits {
@@ -2248,6 +2258,7 @@ fn rebuild_expanded_relations(
         closures: false,
         magic: None,
         sampled_planning: false,
+        relations,
     };
     match ir::rebuild::rebuild_relations(explicit, part, terms, &limits) {
         Ok(_) => {}
@@ -2264,7 +2275,7 @@ fn rebuild_expanded_relations(
         anyhow::bail!("reasoning cancelled");
     }
     if let Some(left) = cache_left
-        && explicit.relation_rows(start) > left
+        && explicit.facts_since(start) > left
     {
         tracing::debug!(left, "the rebuilt relations pass the cache's limit");
         return Ok(false);
@@ -3810,6 +3821,7 @@ fn witness_limits(budget: &Arc<Budget>, opts: &ReasonOptions) -> engine::Limits 
         closures: false,
         magic: None,
         sampled_planning: false,
+        relations: crate::engine::RelationRows::Bounded,
     }
 }
 
@@ -4821,6 +4833,7 @@ fn update_closure(
         closures: true,
         magic: None,
         sampled_planning: opts.sampled_planning,
+        relations: crate::engine::RelationRows::Bounded,
     };
     let ch = &ch;
     // the witnesses of the previous closure, when the run keeps witnesses with the same
@@ -5475,6 +5488,7 @@ pub fn dred_overdeletion(
         closures: false,
         magic: None,
         sampled_planning: false,
+        relations: crate::engine::RelationRows::Bounded,
     };
     let mut c = d.into_closure(None, None)?;
     incremental::dred_overdeletion(&mut c, &rules, &limits, &removed)
@@ -5898,6 +5912,91 @@ mod derivation_tests {
         d
     }
 
+    /// An `owl-rl` derivation of `ttl` with `owl:sameAs` compression, on one thread,
+    /// under `max_inferred`.
+    fn owl_rl_derivation(ttl: &str, max_inferred: usize) -> anyhow::Result<Derivation> {
+        let store = Store::in_memory(sparkles_core::store::StoreOptions::default());
+        store
+            .load(&[sparkles_core::io::Source::from_bytes(
+                format!(
+                    "@prefix ex: <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . {ttl}"
+                )
+                .into_bytes(),
+                sparkles_core::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let opts = ReasonOptions {
+            threads: Some(1),
+            max_inferred,
+            ..ReasonOptions::default()
+        };
+        let resolved = inputs::resolve(&snap, &opts.inputs);
+        let ids = resolved.ids(&snap);
+        admitted(&opts, |exec| {
+            derive(exec, snap, &Profile::OwlRl, &Extras::default(), &ids, &opts)
+        })
+    }
+
+    /// Late `owl:sameAs` merges of the individuals that chain cells name: the merges
+    /// rewrite the cells, and a later batch compacts the dead cells out of the indexes.
+    fn late_merges_of_chain_cells() -> String {
+        let mut ttl = String::from(
+            "ex:c owl:propertyChainAxiom ( ex:p1 ex:p2 ex:p3 ex:p4 ) .
+             ex:g owl:propertyChainAxiom ( ex:q1 ex:q2 ex:q3 ) .
+             ex:g rdfs:subPropertyOf ex:f . ex:f a owl:FunctionalProperty .
+             ex:hub ex:q1 ex:m1 . ex:m1 ex:q2 ex:m2 .\n",
+        );
+        for i in 0..64 {
+            ttl.push_str(&format!(
+                "ex:s{i} ex:p1 ex:a{i} . ex:a{i} ex:p2 ex:b{i} . ex:b{i} ex:p3 ex:d{i} .
+                 ex:d{i} ex:p4 ex:e{i} . ex:m2 ex:q3 ex:a{i} . ex:m2 ex:q3 ex:b{i} .\n"
+            ));
+        }
+        ttl
+    }
+
+    /// The relation rows that `owl:sameAs` merges kill and a compaction drops from the
+    /// indexes still count as relation rows and never as inferred triples, so a run whose
+    /// triples meet its limit exactly passes, and one a triple short fails.
+    #[test]
+    fn compacted_relation_rows_never_count_against_the_limit_of_inferred_triples() {
+        let ttl = late_merges_of_chain_cells();
+        let d = owl_rl_derivation(&ttl, usize::MAX).unwrap_or_else(|e| panic!("{e:#}"));
+        let g = &d.graph;
+        let (lo, len) = (g.offset(), g.len());
+        assert!(
+            g.equiv().is_some_and(|e| !e.is_empty()),
+            "the merges happen"
+        );
+        // the relation rows that the relations' lists of ids still hold
+        let mut listed = 0;
+        g.predicates_since(lo, |p| {
+            if ir::lower::is_key(p) {
+                listed += g.count_p(p, lo, len);
+            }
+        });
+        let rows = g.relation_rows(lo);
+        // the triples, counted from the rows themselves
+        let triples = (lo..len)
+            .filter(|&i| !ir::lower::is_key(g.triple(i)[1]))
+            .count();
+        assert!(
+            listed < rows,
+            "a compaction dropped dead relation rows: {listed} of {rows}"
+        );
+        assert_eq!(g.inferred_since(lo), triples);
+        assert_eq!(rows + triples, (len - lo) as usize);
+        drop(d);
+        owl_rl_derivation(&ttl, triples).unwrap_or_else(|e| panic!("{e:#}"));
+        let e = owl_rl_derivation(&ttl, triples - 1)
+            .err()
+            .expect("one triple short");
+        assert!(e.is::<InferredLimitExceeded>(), "{e:#}");
+    }
+
     /// The cache's limit counts the relation facts that the rebuild after the expansion
     /// adds: a limit that holds the expanded triples but not those rows drops the
     /// candidate, and one that holds both keeps it.
@@ -5930,6 +6029,63 @@ mod derivation_tests {
             .unwrap()
             .expect("a candidate within the limit is kept");
         assert_eq!(kept.graph.live(), live);
+    }
+
+    /// A cache candidate's relation rebuild holds no more facts than the cache's limit
+    /// leaves at any point: with nothing left it does not start, with exactly the facts it
+    /// derives left it keeps the candidate, and with one fact fewer it stops before the
+    /// iteration that would pass the allowance merges, so the graph never holds more.
+    #[test]
+    fn the_relation_rebuild_of_a_cache_candidate_keeps_to_its_exact_allowance() {
+        let d = compressed_owl_rl();
+        let part = d.relation_part.as_deref().unwrap();
+        let base = d.graph.base_arc().unwrap();
+        let fresh = || {
+            let mut g = graph::Graph::try_with_base_capacity(base.clone(), 0, &d.budget).unwrap();
+            g.set_relations();
+            g
+        };
+        let rebuild = |g: &mut graph::Graph, left: usize| {
+            rebuild_expanded_relations(
+                g,
+                part,
+                &d.terms,
+                &d.budget,
+                None,
+                RebuildAllowance::Cache(left),
+            )
+            .unwrap()
+        };
+        let mut g = fresh();
+        let start = g.len();
+        assert!(rebuild(&mut g, usize::MAX));
+        let facts = g.facts_since(start);
+        assert!(facts > 1, "the rebuild derives facts");
+        assert_eq!(
+            g.relation_rows(start),
+            facts,
+            "the rebuild derives relation rows"
+        );
+        // nothing left: the rebuild does not start
+        let mut g = fresh();
+        assert!(!rebuild(&mut g, 0));
+        assert_eq!(g.len(), start, "nothing was merged");
+        // exactly what it derives: the candidate is kept
+        let mut g = fresh();
+        assert!(rebuild(&mut g, facts));
+        assert_eq!(g.facts_since(start), facts);
+        // one fact fewer: dropped, and the graph never held more than was left
+        let mut g = fresh();
+        assert!(!rebuild(&mut g, facts - 1));
+        assert!(
+            g.facts_since(start) < facts,
+            "{} facts",
+            g.facts_since(start)
+        );
+        // a single fact left: no iteration that derives more merges
+        let mut g = fresh();
+        assert!(!rebuild(&mut g, 1));
+        assert!(g.facts_since(start) <= 1, "{} facts", g.facts_since(start));
     }
 
     /// The rebuild reads the run's cancel flag: a cache candidate is dropped, and a run's

@@ -403,7 +403,8 @@ Every derivation runs under the query's budgets (C01):
   inside long iterations, as `engine::run` checks `Limits::cancel` today.
 - **Memory.** Derived facts and magic facts are charged to the query's memory budget.
 - **Facts.** `budget.maxDerived` caps the facts derived for one query (1,000,000 by
-  default). The engine's `Limits::max_inferred` carries it.
+  default), across all of its stages. The engine's `Limits::max_inferred` carries it,
+  and the facts of declared relations count against it with the triples.
 - **Iterations.** `Limits::max_iterations` as in materialization.
 
 A derivation that passes a limit fails the query with `422` and the code

@@ -358,9 +358,27 @@ pub(crate) struct Rel {
     pub obj: Order,
     /// dead facts still in the orders and the ids
     pub dead: u32,
+    /// one past the largest id a compaction dropped from `ids`, or 0 when none was: a
+    /// count of the relation's facts over a range that reaches below it reads the rows
+    /// ([`Tier::count_rows_where`])
+    pub dropped_hi: u32,
 }
 
 impl Rel {
+    /// Drop the dead ids from `ids`, noting the largest in
+    /// [`dropped_hi`](Self::dropped_hi).
+    fn retain_alive(&mut self, keep: impl Fn(u32) -> bool) {
+        let mut hi = self.dropped_hi;
+        self.ids.retain(|&id| {
+            let alive = keep(id);
+            if !alive {
+                hi = hi.max(id + 1);
+            }
+            alive
+        });
+        self.dropped_hi = hi;
+    }
+
     /// The ids in `[lo, hi)`.
     #[inline]
     fn ids_in(&self, lo: u32, hi: u32) -> &[u32] {
@@ -535,6 +553,7 @@ impl Tier {
                     subj: Order::default(),
                     obj: Order::default(),
                     dead: 0,
+                    dropped_hi: 0,
                 });
                 self.preds.push(t[1]);
                 self.rel_of.insert(t[1], i);
@@ -646,17 +665,43 @@ impl Tier {
     }
 
     /// Facts whose predicate satisfies `keep` and whose id is in `[lo, hi)`, dead ones
-    /// included.
-    pub fn count_where(&self, lo: u32, hi: u32, mut keep: impl FnMut(u64) -> bool) -> usize {
+    /// included, also those a compaction dropped from their relation's list of ids.
+    /// A relation whose list is whole over the range is counted from the list, and the
+    /// others from the rows, in one pass over the range: a compaction drops ids only
+    /// after deletions, such as the rewrites of an `owl:sameAs` merge.
+    pub fn count_rows_where(&self, lo: u32, hi: u32, mut keep: impl FnMut(u64) -> bool) -> usize {
         let lo = lo.max(self.offset);
+        let hi = hi.min(self.len());
         if lo >= hi {
             return 0;
         }
-        self.rels
-            .iter()
-            .filter(|r| keep(r.p))
-            .map(|r| r.ids_in(lo, hi).len())
-            .sum()
+        let mut n = 0;
+        // the relations counted from the rows, by index, as a bitset
+        let mut scan: SmallVec<[u64; 4]> = SmallVec::new();
+        for (ri, r) in self.rels.iter().enumerate() {
+            if !keep(r.p) {
+                continue;
+            }
+            if r.dropped_hi > lo {
+                if scan.len() <= ri / 64 {
+                    scan.resize(ri / 64 + 1, 0);
+                }
+                scan[ri / 64] |= 1 << (ri % 64);
+            } else {
+                n += r.ids_in(lo, hi).len();
+            }
+        }
+        if !scan.is_empty() {
+            let rows = &self.rows[(lo - self.offset) as usize..(hi - self.offset) as usize];
+            n += rows
+                .iter()
+                .filter(|row| {
+                    let ri = row.ri as usize;
+                    scan.get(ri / 64).is_some_and(|w| w & (1 << (ri % 64)) != 0)
+                })
+                .count();
+        }
+        n
     }
 
     /// Facts with predicate `p` and an id in `[lo, hi)`, dead ones included.
@@ -850,7 +895,7 @@ impl Tier {
                 // a relation with a quarter of its facts dead is rebuilt without them
                 let all = rel.dead > 0 && rel.dead as usize * 4 >= rel.subj.len();
                 if all {
-                    rel.ids.retain(|&id| keep(id));
+                    rel.retain_alive(keep);
                 }
                 let (d, w) = compaction(&mut rel.subj, floor, all, &key_s, &keep, &mut meter)?;
                 rewrote += w;
@@ -1175,7 +1220,7 @@ impl Tier {
         let dead = &self.dead;
         let rel = &mut self.rels[ri];
         if batch.ids_retain_alive {
-            rel.ids.retain(|&id| alive_in(dead, (id - off) as usize));
+            rel.retain_alive(|id| alive_in(dead, (id - off) as usize));
         }
         if batch.ids_next_cap > 0 {
             rel.ids.reserve_exact(batch.ids_next_cap - rel.ids.len());

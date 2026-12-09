@@ -321,6 +321,45 @@ fn budget_stops_a_runaway_rule() {
     }
 }
 
+/// `maxDerived` caps every derived fact that is not a magic fact across the session's
+/// stages, the rows of declared relations among them: a program that derives two rows of
+/// a relation and one triple fails under a limit of one fact and of two, and passes under
+/// a limit of three.
+#[test]
+fn max_derived_counts_relation_rows() {
+    let s = store("ex:a ex:p ex:b .");
+    let rules = Profile::Rules(
+        "@prefix ex: <http://ex.org/> .
+.decl r(x)
+r(?x) :- (?x ex:p ?y).
+r(?y) :- (?x ex:p ?y).
+(?x ex:q ?y) :- r(?x), r(?y), (?x ex:p ?y).
+"
+        .into(),
+    );
+    let q = "SELECT ?y { ex:a ex:q ?y }";
+    for max in [1, 2] {
+        let qr = reasoner(&rules).with_max_derived(max);
+        let Err(e) = query(s.snapshot(), q, &demand(&qr)) else {
+            panic!("the derivation should pass its limit of {max}");
+        };
+        match &e {
+            sparkles_core::Error::Component(c) => {
+                assert_eq!(c.code, "reasoning-budget", "{}", c.message);
+                assert!(
+                    c.message.contains(&format!("limit of {max} derived facts")),
+                    "{}",
+                    c.message
+                );
+            }
+            e => panic!("{e}"),
+        }
+    }
+    let qr = reasoner(&rules).with_max_derived(3);
+    let r = run(&s, q, &demand(&qr));
+    assert_eq!(rows(&r), vec!["<http://ex.org/b>".to_string()]);
+}
+
 /// A program whose `noValue` depends on its own rule is refused.
 #[test]
 fn unstratified_rules_are_refused() {

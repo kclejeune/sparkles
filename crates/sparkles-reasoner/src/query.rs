@@ -1197,9 +1197,11 @@ impl Session {
             None
         };
         let g = self.graph.as_mut().expect("graph made");
-        // magic facts are charged to the memory budget, not to the limit of facts, and
-        // the rows a restarted run killed are not counted again
-        let derived = g.inferred_since(g.offset()).saturating_sub(self.killed);
+        // the limit of derived facts counts every fact that is not a magic fact, the rows
+        // of declared relations among them, across the session's stages; magic facts are
+        // charged to the memory budget, not to the limit of facts, and the rows a
+        // restarted run killed are not counted again
+        let derived = g.facts_since(g.offset()).saturating_sub(self.killed);
         let max = self.shared.max_derived;
         if derived > max {
             let what = format_what(what, &self.demands, &self.keys, &self.consts);
@@ -1221,6 +1223,7 @@ impl Session {
             closures,
             magic,
             sampled_planning: false,
+            relations: engine::RelationRows::Counted,
         };
         let terms = &self.terms;
         let ends = &mut self.compact_rounds;

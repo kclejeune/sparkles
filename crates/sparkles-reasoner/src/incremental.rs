@@ -1728,6 +1728,7 @@ impl<'a> Program for TierProgram<'a> {
                     closures: limits.closures,
                     magic: None,
                     sampled_planning: limits.sampled_planning,
+                    relations: limits.relations,
                 };
                 &narrowed
             }
