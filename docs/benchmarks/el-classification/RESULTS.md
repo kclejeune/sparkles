@@ -135,6 +135,49 @@ asserted class and an asserted property value through one definition. The conver
 `konclude.py` rejects an input with anonymous individuals, so the realization of 31
 inputs was converted from Konclude's output alone, without the input's declarations.
 
+### A larger bound for the module's run and two Horn prunings
+
+The run of Tier D on the module of the open classes takes
+[four times its default bound](../../specs/F24-owl-classification/SPEC.md#horn-bounds-after-a-fallback),
+the Horn rules unfold a minimum of any size with two witnesses, and the datatype rule
+leaves a body atom out of a check that cannot entail it. On `forge`, with the settings
+of the table above, the sweep gives these counts beside those of the build of
+`464ea5551`, which was swept on the same host earlier on the same day.
+
+| Build | Complete | Partial | Timeout | Settled by the bounds | With a module's rows | Inconsistent among them |
+|---|---:|---:|---:|---:|---:|---:|
+| `464ea5551` | 322 | 61 | 1 | 55 | 21 | 2 |
+| `464ea5551` with the three changes | 325 | 58 | 1 | 58 | 23 | 3 |
+
+The 322 inputs that were complete keep their taxonomy and realization bytes.
+`ore_ont_12653`, `ore_ont_7712` and `ore_ont_3816` are new, and they give the same bytes
+at one and four threads under both expansion strategies. Konclude 0.7.0-1138 on `atlas`
+agrees with the three on the taxonomy, the consistency and the named types, and finds
+`ore_ont_3816` inconsistent as Sparkles does. The
+[run record](runs/2026-12-09-settling-run-konclude-atlas/record.json) holds the
+comparison.
+
+| Input | Classes | Result | Time at `464ea5551` | Time with the changes |
+|---|---:|---|---:|---:|
+| `ore_ont_12653` | 21 | 7 classes from the module, 333,729 conclusions | 1.04 s | 1.19 s |
+| `ore_ont_7712` | 5,784 | 2,097 classes from the module, 3.28 million conclusions | 4.85 s | 6.63 s |
+| `ore_ont_3816` | 346 | Inconsistent in the first lower bound | 0.75 s | 0.80 s |
+
+The 46 inputs whose bounds decline take 207 s in total against 202 s. The whole sweep
+took 836 s against 810 s, and 820 s in an earlier run of the same code, so the host's
+variation between sweeps is of the size of the difference. Among the inputs that the
+change reaches, `ore_ont_9791`, `ore_ont_11695` and `ore_ont_13229`, whose modules pass
+the memory the bounds may hold, take 1.8 to 2.4 s more, and `ore_ont_7712` 1.8 s more. Measured with bounds that the caller set,
+the modules that still decline need the work below, which
+[roadmap item 1748](../../ROADMAP.md) owns.
+
+| Module of | Axioms | What its run of Tier D needs |
+|---|---:|---|
+| `ore_ont_11554` | 668 | 20.8 million conclusions with counting, 75 s |
+| `ore_ont_1603` | 1,086 | More than 100 million conclusions with counting |
+| `ore_ont_7532` | 3,228 | A rooted run, for its reflexive properties and self restriction, and 9.8 million conclusions, 12 s |
+| `ore_ont_11695`, `ore_ont_13229`, `ore_ont_5162`, `ore_ont_9791` | 43,592 to 43,991 | More than 6 GiB with counting, where the bounds hold 1 to 1.6 GiB |
+
 ## Incremental native DL classification
 
 The item 753 development comparison runs the release `incremental_classify`

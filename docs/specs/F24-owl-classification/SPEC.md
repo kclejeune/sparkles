@@ -136,6 +136,30 @@ where the memory the bounds may hold is the likely cause and was not confirmed.
 under 74 data cardinality restrictions. The 49 inputs whose bounds decline take 198 s in
 total against 150 s at `dc71e3d44` on that shared host, which item 1745 also owns.
 
+Three changes to the runs that the bounds make settle three more of the 384 inputs. The
+run of Tier D on the module of the open classes takes
+[four times its default bound](#horn-bounds-after-a-fallback) on derived conclusions,
+the Horn rules unfold a minimum of any size with
+[two witnesses](#two-witnesses-for-every-minimum), and the datatype rule of the Horn tier
+[leaves a body atom out of a check](#the-datatype-checker) when no at-least atom of the
+check is on its property or below it. On `forge` at four threads with a 180-second
+limit, 325 inputs classify completely against 322 at `464ea5551` on the same host, 58
+stay partial and one times out. No complete input lost its answer, and the 322 keep
+their taxonomy and realization bytes. `ore_ont_12653` and `ore_ont_7712` take the rows
+of their modules. `ore_ont_3816` is inconsistent: a functional data property with the
+range `xsd:boolean` has a plain literal such as `"true"` as its value in 4,749
+assertions. Its
+27 data properties are one component of the checker, 16 of them have a domain, and each
+check held those 16 and passed the bound of 12 properties, so the lower bound's run
+left 24,993 axioms out. The three answers are the same at one and four threads
+under both expansion strategies, and Konclude 0.7.0-1138 on `atlas` agrees with the
+taxonomy, the consistency and the named types of all three, as the
+[run record](../../benchmarks/el-classification/runs/2026-12-09-settling-run-konclude-atlas/record.json)
+holds. The 46 inputs whose bounds decline take 207 s in total against 202 s, and the
+whole sweep took 820 s and 836 s in two runs against 810 s. `ore_ont_5107` holds `≥300 together_with`, which the
+Horn rules left out, so its lower bound gave no answer. The run now answers, and the
+bounds decline later, where no pick of an enumeration of 24 individuals is consistent.
+
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
 Horn and disjunctive rules, including counting, rooted classification and datatype-checker
 attempts. Tier D uses the entailment order for number restrictions where its encoding

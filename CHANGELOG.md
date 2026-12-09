@@ -31,6 +31,32 @@ with the unbounded run on 300 generated ALCHOIQ ontologies under two budgets. A 
 whose bounds decline pays for their Horn runs, which took the 49 such inputs from 150 s
 to 198 s in total on that shared host.
 
+### The Horn rules take a minimum of any size, and a module's run a larger bound
+
+The Horn rules unfolded `≥n r.C` into `n` successors and left a minimum above 64 out. No
+Horn axiom tells two distinct successors from more, since a positive at-most restriction
+has a bound of one at most, so the normalization now makes two successors for every
+minimum of two or more. A minimum above 64 is taken, and one between 3 and 64 makes two
+contexts instead of `n`. The answers are those of the earlier unfolding.
+The datatype rule of the Horn tier held every body atom of a checker component in each
+check, so a component with domains on more than 12 properties passed the checker's bound
+on properties in every context and its data axioms were left out. A check now reads a
+body atom `≥n d.R` only when an at-least atom of the check is on `d` or below it, since
+no other such atom can be entailed or belong to a cover.
+The run of Tier D on the module of the classes that the Horn bounds leave open takes four
+times the default bound on derived conclusions. It is the last step of the certificate,
+and the defaults are those of a first attempt that a cheaper run follows. A bound that
+the caller set stays as it is, and the memory limit and the deadline do not change.
+On `forge` at four threads with a 180-second limit, 325 of the 384 held-out and final
+ORE 2015 DL inputs classify completely against 322 at `464ea5551`. `ore_ont_12653` and
+`ore_ont_7712` take the rows of their modules, and `ore_ont_3816` is found inconsistent
+through its data ranges. The 322 keep their taxonomy and realization bytes, the three
+give the same answer at one and four threads under both expansion strategies, and
+Konclude 0.7.0-1138 agrees with all three. A module whose run still passes its bound
+costs up to four times the conclusions, which took the 46 inputs whose bounds decline
+from 202 s to 207 s in total. Roadmap item 1748 tracks the modules and the Horn runs
+that still pass a bound.
+
 ### Insertion scans of the DL clause store leave the work bound to conclusions
 
 The clause store of the OWL 2 DL classifier charged the work bound one unit for every 128
