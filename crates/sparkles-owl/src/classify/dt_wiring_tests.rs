@@ -3696,3 +3696,65 @@ fn rooted_counting_data_keys_meet_a_functional_object_property() {
         }
     }
 }
+
+/// Fourteen data properties below one root make one checker component, and each has a
+/// domain, so each gives the component a body atom. A context that holds atoms of two of
+/// them asks only about those two and the root, which is within the bound on properties,
+/// since no model needs an edge of a property that no at-least atom of the check is
+/// below. The run leaves nothing out and gives the domains of the properties held and of
+/// the root, and of no other property.
+#[test]
+fn body_atoms_of_unheld_properties_stay_out_of_the_check() {
+    let mut body = String::new();
+    for i in 0..14 {
+        body.push_str(&format!(
+            "SubDataPropertyOf(:p{i} :top)\nDataPropertyDomain(:p{i} :D{i})\n"
+        ));
+    }
+    body.push_str(
+        "DataPropertyDomain(:top :T)
+         FunctionalDataProperty(:p0)
+         DataPropertyRange(:p0 xsd:integer)
+         SubClassOf(:A DataSomeValuesFrom(:p0 xsd:integer))
+         SubClassOf(:A DataHasValue(:p1 \"x\"))
+         SubClassOf(:B DataHasValue(:p0 \"1\"^^xsd:integer))
+         SubClassOf(:B DataHasValue(:p0 \"2\"^^xsd:integer))
+         DataPropertyAssertion(:p2 :a \"y\")
+         ClassAssertion(:C :a)",
+    );
+    for threads in [1, 4] {
+        let ax = axioms(&body);
+        let all: Vec<&AxiomKind> = ax.iter().collect();
+        let mut sat = Saturation::new();
+        let out = sat
+            .saturate(
+                &all,
+                None,
+                &Limits {
+                    threads,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+        assert!(out.consistent);
+        assert!(sat.excluded().is_empty(), "{:#?}", sat.excluded());
+        for d in ["D0", "D1", "T"] {
+            assert!(sub(&sat, "A", d), "A ⊑ {d}");
+        }
+        for d in ["D2", "D13"] {
+            assert!(!sub(&sat, "A", d), "A ⋢ {d}");
+        }
+        // two values of a functional property
+        assert!(sub(&sat, "B", "D5"), "B is empty");
+        let real = sat.realization().expect("a saturated run");
+        let types = &real
+            .types
+            .iter()
+            .find(|(i, _)| i.as_str() == "urn:dt:a")
+            .expect("the individual")
+            .1;
+        let has = |c: &str| types.iter().any(|t| t.as_str() == format!("urn:dt:{c}"));
+        assert!(has("C") && has("D2") && has("T"), "{types:?}");
+        assert!(!has("D0") && !has("D1"), "{types:?}");
+    }
+}

@@ -9106,7 +9106,20 @@ subsumptions by C or by units of the context is unsatisfiable, as for a Boolean 
 whose two values both give C, and those atoms become free. A cover remains when S with
 the negations of the remaining atoms that are not free is unsatisfiable. It needs a case
 analysis, so the Horn tier reports its axioms as used in part and a run that Tier D takes
-decides them there. With these rules the Horn tier is complete when it reports nothing.
+decides them there. A check holds the properties of S and of the body atoms it reads
+with the properties above them, and it answers that a bound was passed when they are
+more than 12. It reads a body atom `≥n d.R` with `n ≥ 1` only when `d` is a property of an
+at-least atom of S or of an at-most body atom, whose negation is an at-least atom, or is
+above one. No check can entail any other such atom, and no cover needs it. In a model of
+S and of the negations of the other body atoms of a check, the properties that are not
+among these or above them can be taken off every edge. They are closed under the
+properties below them, so each edge still holds the properties above the ones it keeps,
+every at-least atom of the check keeps its edges, and an at-most atom, a range, a
+functional property and a disjoint pair only lose edges. No edge then holds `d`, so the
+atom is false in a model of the rest. A component of many properties that each have a
+domain, whose `∃d.rdfs:Literal` is a body atom, therefore passes the bound only in a
+context that holds values of many of them, where each context passed it before. With
+these rules the Horn tier is complete when it reports nothing.
 Kazakov's canonical model has an element for each context, whose atoms are the
 context's units. When no cover remains, each element can be given data values that
 satisfy S and falsify every remaining atom that is not free. A data atom in a negative
