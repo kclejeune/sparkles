@@ -2000,7 +2000,6 @@ pub struct Store {
     /// A stopped insertion can leave its unpublished ID at posting tails. Readers
     /// exclude it, and a later insertion removes those tails before reusing the ID.
     staged_head: Option<(Clause, usize)>,
-    subsumption_reads: u8,
     /// the clauses with an empty head that [`Store::by_anchor`] does not hold: those with
     /// an empty body too, and every clause with an empty head that a store inserted while
     /// [`anchor_contradictions`] was off
@@ -2045,7 +2044,6 @@ impl Clone for Store {
             hot: self.hot.clone(),
             retired: self.retired.clone(),
             staged_head: self.staged_head.clone(),
-            subsumption_reads: self.subsumption_reads,
             empty: self.empty.clone(),
             by_anchor: self.by_anchor.clone(),
             owned_bytes: 0,
@@ -2999,7 +2997,7 @@ impl Store {
     /// Inserts an already constructed clause after admitting the retirement
     /// journal and all retained growth.
     pub fn add_admitted<S: Sink>(&mut self, c: Clause, out: &mut S) -> bool {
-        self.insertion_scan(false, |store, scan| store.add_scanned(c, out, scan))
+        self.insertion_scan(|store, scan| store.add_scanned(c, out, scan))
     }
 
     fn add_scanned<S: Sink>(&mut self, c: Clause, out: &mut S, scan: &mut Scan) -> bool {
@@ -3147,7 +3145,7 @@ impl Store {
         root_id: Option<u32>,
         out: &mut S,
     ) -> (bool, bool) {
-        self.insertion_scan(true, |store, scan| {
+        self.insertion_scan(|store, scan| {
             if !scan.normalize(&mut body, out) || !scan.normalize(&mut head, out) {
                 store.interrupted = true;
                 return (false, false);
@@ -3172,7 +3170,7 @@ impl Store {
         provenance: (bool, bool, Option<u32>),
         out: &mut S,
     ) -> (bool, bool) {
-        self.insertion_scan(true, |store, scan| {
+        self.insertion_scan(|store, scan| {
             store.add_sorted_parts_scanned(body, head, covered_payload, provenance, out, scan)
         })
     }

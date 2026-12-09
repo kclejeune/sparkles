@@ -3997,6 +3997,22 @@ staging the postings, readers skip the unpublished tail ID. The store charges th
 retained clause and posting capacity. Before reusing the ID, the next insertion removes
 the staged tails with cancellation checks and releases the clause.
 
+The scans of an insertion count their reads on one meter, which checks the run's bounds
+every 1,024 reads, and they charge nothing to the work bound. The forward search for a
+subsuming clause, the backward search for the clauses to retire and the staging of the
+postings all read through it. The work bound counts the conclusions a run derives, and
+the rule that derived a clause has counted it before the store reads it, so the bound's
+defaults keep the counts they were sized from. A charge of one unit for every 128 reads
+of an insertion past its first 128 had raised the work of `ore_ont_5303` of the ORE 2015
+DL set on one thread from the 739,258 units that its rules charge to 1,309,894. It had
+also put the counting run of `ore_ont_1853` past its bound of 262,144, at 309,798 units
+where its rules charge 160,273, so that the classification left its 92 disjunctive
+axioms out. Without the charge both runs count the units of their rules alone and
+classify in full.
+The search for a stable subsumer that a rooted run makes before a derivation still
+charges a unit for every 128 reads, since it stands in for a conclusion that the run
+then neither derives nor counts.
+
 A product whose lists each hold one premise, 68% of
 BioTop's products, has one choice, and `fold_single` builds it in the base's own
 vectors without the candidate vectors, recorded copies and step lists of the general
