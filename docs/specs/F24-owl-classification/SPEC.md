@@ -12094,6 +12094,27 @@ locality rule bases on an inhabited nominal, so the union is a model of `O` that
 any element of `C` outside `D`. So `O(C) = M(C)` for each `C` of `G`, and a complete run
 of Tier D on `M`, which holds no assertion, gives those rows.
 
+The run on `M` is a settling run. It is the last step of the certificate and no cheaper
+run follows it, where the default bounds on derived conclusions are those of a first
+attempt that a run without counting and the Horn rules follow. A settling run of Tier D
+that counts takes four times its default bound, 1,048,576 conclusions, and one with
+neither counting nor the rooted rules four times its own, the larger of 8,388,608 and
+1,536 for each class of the module's signature. A bound that the caller set through
+`Limits::dl_work` or `Limits::dl_attempt_work` stays as it is, and the memory limit and
+the deadline of the bounds are unchanged, so the factor adds time only. A module whose
+run still passes its bound costs up to four times the conclusions it cost before.
+On the 384 ORE 2015 DL inputs the nine modules whose runs passed a bound at the default
+are the measure. Two finish within the factor: the module of `ore_ont_12653`, 65 axioms
+with exact cardinalities of two, three and four over a property and its inverse, derives
+333,729 conclusions against 262,144, and the module of `ore_ont_7712`, 22,049 axioms
+with 11 unions, derives 3.28 million against 2,097,152. Of the other seven,
+`ore_ont_11554` needs 20.8 million conclusions and 75 s, `ore_ont_1603` passes 100
+million, the module of `ore_ont_7532` holds reflexive properties and a self restriction,
+which Tier D takes only in a rooted run, and needs 9.8 million conclusions in one, and
+the four modules of `ore_ont_11695`, `ore_ont_13229`, `ore_ont_5162` and `ore_ont_9791`
+pass the memory the bounds may hold, also at 6 GiB. [Roadmap item 1748](../../ROADMAP.md)
+owns them.
+
 The answer is a Horn run over the last lower bound with the named hierarchy of `M`
 beside it. Every row and type it derives holds in `O`, the classes and individuals
 outside `G` already had their exact rows, and each class of `G` gets the row of `M`. The

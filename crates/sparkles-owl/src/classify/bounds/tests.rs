@@ -242,6 +242,87 @@ fn open_classes_take_their_rows_from_the_module() {
     }
 }
 
+/// The bounds that the runs of Tier D took since the last call, as
+/// [`DL_WORK_LIMITS`] records them.
+fn work_limits() -> Vec<(bool, bool, usize)> {
+    DL_WORK_LIMITS.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
+#[test]
+fn the_run_on_the_module_takes_the_settling_bound() {
+    let axioms = corner("");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let rooted = Limits {
+        dl_work: Some(16),
+        bounds: true,
+        threads: 1,
+        ..Limits::default()
+    };
+    work_limits();
+    let (out, _) = classify(&rows, &rooted);
+    assert!(out.complete && out.stats.bounds_settled == 2);
+    // the module's run neither counts nor is rooted, and it is the only such run
+    assert_eq!(
+        work_limits(),
+        [(true, false, SETTLING_WORK_FACTOR * DL_ATTEMPT_FLOOR)]
+    );
+    // a bound that the caller set stays as it is
+    let (out, _) = classify(
+        &rows,
+        &Limits {
+            dl_attempt_work: Some(1 << 12),
+            ..rooted.clone()
+        },
+    );
+    assert!(out.complete);
+    assert_eq!(work_limits(), [(true, false, 1 << 12)]);
+    // and one that the module's run passes leaves the answer of the fallback
+    let (out, _) = classify(
+        &rows,
+        &Limits {
+            dl_attempt_work: Some(1),
+            ..rooted
+        },
+    );
+    assert!(!out.complete && !out.stats.bounds_certified);
+    assert_eq!(work_limits(), [(true, false, 1)]);
+}
+
+#[test]
+fn a_settling_run_that_counts_takes_the_settling_bound() {
+    let axioms = ontology(
+        "SubClassOf(:P ObjectUnionOf(:Q :R)) SubClassOf(:P ObjectComplementOf(:Q))
+         SubClassOf(:R ObjectMinCardinality(3 :t :T)) SubClassOf(:S ObjectMaxCardinality(2 :t :T))
+         SubClassOf(:Sub :P) SubClassOf(:Sub :S)",
+    );
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        bounds: false,
+        threads: 1,
+        ..Limits::default()
+    };
+    let run = |settling: bool, limits: &Limits| {
+        work_limits();
+        let mut s = Saturation::new();
+        s.settling = settling;
+        let out = s.classify(&rows, None, limits).unwrap();
+        assert!(out.complete);
+        assert!(out.taxonomy.is_unsatisfiable(&class("Sub")));
+        assert!(!out.taxonomy.is_unsatisfiable(&class("P")));
+        work_limits()
+    };
+    assert_eq!(run(false, &limits), [(false, true, DL_WORK_BOUND)]);
+    assert_eq!(
+        run(true, &limits),
+        [(true, true, SETTLING_WORK_FACTOR * DL_WORK_BOUND)]
+    );
+    let set = Limits {
+        dl_work: Some(1 << 14),
+        ..limits
+    };
+    assert_eq!(run(true, &set), [(true, true, 1 << 14)]);
+}
+
 #[test]
 fn a_module_with_a_nominal_declines() {
     // the module of P reaches an individual, so a model of it need not extend

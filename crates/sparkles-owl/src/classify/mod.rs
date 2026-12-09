@@ -755,6 +755,12 @@ fn with_merge_root_first<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// one passes 8 million.
 const DL_WORK_BOUND: usize = 1 << 18;
 
+/// How many times its default bound on derived conclusions a settling run of Tier D
+/// takes ([`Saturation::settling`]). The default bounds are those of a first attempt
+/// that a cheaper run follows, and a settling run is the last step of a certificate
+/// with nothing after it.
+const SETTLING_WORK_FACTOR: usize = 4;
+
 /// The least bound on the conclusions that a run of Tier D without counting or the rooted
 /// rules derives before it ends and the Horn rules answer (roadmap item 990). The largest
 /// such run among the 2,166 generated ontologies of item 969 with a union derives 536,000
@@ -2716,6 +2722,12 @@ pub struct Saturation {
     /// next run starts again and reads no changes against them.
     projected: bool,
     module_work: Option<std::sync::Arc<AtomicUsize>>,
+    /// The run gives a certificate its rows and has no fallback of its own, as the run of
+    /// Tier D on the module of the classes that the Horn bounds leave open. A run of
+    /// Tier D that counts, and one with neither counting nor the rooted rules, then takes
+    /// [`SETTLING_WORK_FACTOR`] times its default bound on derived conclusions. A bound
+    /// that the caller set stays as it is.
+    settling: bool,
     /// Maximum combined DL work across the speculative component's attempts.
     module_work_limit: Option<usize>,
     /// One remaining-conclusion counter shared by all rounds assembling certified named rows.
@@ -6062,6 +6074,7 @@ impl Saturation {
             type_copies: individuals::Copies::default(),
             projected: false,
             module_work: None,
+            settling: false,
             module_work_limit: None,
             assembly_work: None,
         }
@@ -13686,6 +13699,15 @@ impl Saturation {
                 .is_none()
     }
 
+    /// The multiple of its default bound on derived conclusions that this run takes.
+    fn settling_factor(&self) -> usize {
+        if self.settling {
+            SETTLING_WORK_FACTOR
+        } else {
+            1
+        }
+    }
+
     /// Ends a data attempt: the build goes on, and [`Saturation::run`] runs again without
     /// the attempt once it ends.
     fn decline_data(&mut self, why: String) {
@@ -16085,7 +16107,10 @@ impl Saturation {
                     }
                 }
             } else if self.dl_counted {
-                let bound = limits.dl_work.unwrap_or(DL_WORK_BOUND).max(1);
+                let bound = limits
+                    .dl_work
+                    .unwrap_or(DL_WORK_BOUND.saturating_mul(self.settling_factor()))
+                    .max(1);
                 if ix.dl.as_ref().is_some_and(|dx| dx.theory.is_some()) && tierd_data_diag() {
                     eprintln!(
                         "tierd-data: counting with work limit {bound}, rooted {}",
@@ -16094,6 +16119,8 @@ impl Saturation {
                 }
                 #[cfg(test)]
                 let bound = self.record_dl_work_phase(threads, bound);
+                #[cfg(test)]
+                DL_WORK_LIMITS.with(|t| t.borrow_mut().push((self.settling, true, bound)));
                 d.set_work_limit(bound);
             } else {
                 #[cfg(test)]
@@ -16116,9 +16143,14 @@ impl Saturation {
                 // on the width of a product and the driver without steps, so that it has
                 // the attempt policy of a run without counting (item 1395).
                 let classes = roots.len();
-                d.set_work_limit(limits.dl_attempt_work.unwrap_or_else(|| {
-                    DL_ATTEMPT_FLOOR.max(DL_ATTEMPT_PER_CLASS.saturating_mul(classes))
-                }));
+                let bound = limits.dl_attempt_work.unwrap_or_else(|| {
+                    DL_ATTEMPT_FLOOR
+                        .max(DL_ATTEMPT_PER_CLASS.saturating_mul(classes))
+                        .saturating_mul(self.settling_factor())
+                });
+                #[cfg(test)]
+                DL_WORK_LIMITS.with(|t| t.borrow_mut().push((self.settling, false, bound)));
+                d.set_work_limit(bound);
                 // and on one thread, whose order is fixed, a product of more choices than
                 // any attempt that finishes makes ends it too (roadmap item 1011)
                 if threads == 1 {
@@ -25833,6 +25865,11 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
     /// Attempt trace captured at Tier D work-limit setup.
     static DL_WORK_PHASE_TRACE: std::cell::RefCell<Vec<DlWorkAttempt>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The bound on derived conclusions that each run of Tier D that counts, and each
+    /// with neither counting nor the rooted rules, took: whether the run was a settling
+    /// one, whether it counted, and the bound.
+    static DL_WORK_LIMITS: std::cell::RefCell<Vec<(bool, bool, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
