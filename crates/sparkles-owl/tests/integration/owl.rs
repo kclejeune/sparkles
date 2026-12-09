@@ -889,7 +889,10 @@ fn xml_literal_namespaces_import_headers_report_section57() {
 
 #[test]
 fn xml_literal_namespaces_keep_accepted_legacy_fragments_in_all_literal_positions() {
-    let literal = xml_literal_namespaces_turtle("<a xmlns='urn:u' xmlns:p='urn:u' x='1' p:x='2'/>");
+    // the canonical spelling of `<a xmlns='urn:u' xmlns:p='urn:u' x='1' p:x='2'/>`
+    let literal = xml_literal_namespaces_turtle(
+        "<a xmlns=\"urn:u\" xmlns:p=\"urn:u\" x=\"1\" p:x=\"2\"></a>",
+    );
     let o = strict(&decl(&format!(
         ":a :d {literal} .\n\
          :A rdfs:comment {literal} .\n\
@@ -902,6 +905,176 @@ fn xml_literal_namespaces_keep_accepted_legacy_fragments_in_all_literal_position
         "{:?}",
         r.violations
     );
+}
+
+/// RDF Concepts 2004 §5.1 admits only exclusive canonical content in the lexical space
+/// of `rdf:XMLLiteral` (item 1743), so a namespace-well-formed spelling in Turtle that is
+/// not canonical is ill-typed wherever it occurs, and its canonical spelling is not.
+#[test]
+fn noncanonical_xml_literals_in_turtle_are_ill_typed() {
+    for xml in [
+        "<a/>",
+        "<a y='2' x='1'></a>",
+        "<a  x=\"1\"></a>",
+        "<a xmlns:p=\"urn:unused\"></a>",
+        "<![CDATA[x]]>",
+        "a &#x61;",
+    ] {
+        let literal = xml_literal_namespaces_turtle(xml);
+        let o = strict(&decl(&format!(
+            ":a :d {literal} .\n<http://example.org/onto> rdfs:comment {literal} ."
+        )));
+        let r = report(&o, Profile::Dl);
+        assert!(!r.conforms, "{xml:?}");
+        assert!(
+            r.violations.iter().any(|v| v.rule.ends_with("§5.7")),
+            "{xml:?}: {:?}",
+            r.violations
+        );
+        let canonical = sparkles_owl::datatypes::xml_literal_value(xml).expect("a value");
+        let literal = xml_literal_namespaces_turtle(&canonical);
+        let o = strict(&decl(&format!(":a :d {literal} .")));
+        let r = report(&o, Profile::Dl);
+        assert!(r.conforms, "{canonical:?}: {:?}", rules(&r));
+    }
+}
+
+/// The RDF/XML reader writes the content of `rdf:parseType="Literal"` that inherits
+/// namespaces and lists its attributes out of order as its exclusive canonical form
+/// (RDF/XML 2004 §7.2.17, item 1743), so the literal is well-typed and equal to the
+/// canonical spelling written in Turtle.
+#[test]
+fn rdf_xml_parse_type_literal_content_is_canonical_at_ingest() {
+    let xhtml = "http://www.w3.org/1999/xhtml";
+    let doc = format!(
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"\n\
+           xmlns:owl=\"http://www.w3.org/2002/07/owl#\" xmlns:h=\"{xhtml}\"\n\
+           xmlns:ex=\"http://example.org/\">\n\
+         <owl:Ontology rdf:about=\"http://example.org/onto\"/>\n\
+         <owl:DatatypeProperty rdf:about=\"http://example.org/d\"/>\n\
+         <owl:NamedIndividual rdf:about=\"http://example.org/a\">\n\
+           <ex:d rdf:parseType=\"Literal\"><h:img title='Venn' src=\"vn.png\"\n\
+             alt=\"Venn diagram\"/><h:br/></ex:d>\n\
+         </owl:NamedIndividual>\n\
+         </rdf:RDF>"
+    );
+    let canonical = format!(
+        "<h:img xmlns:h=\"{xhtml}\" alt=\"Venn diagram\" src=\"vn.png\" title=\"Venn\"></h:img>\
+         <h:br xmlns:h=\"{xhtml}\"></h:br>"
+    );
+    let triples = rdf_xml_triples(&doc);
+    assert_eq!(xml_object(&triples), canonical);
+    assert_eq!(
+        datatypes::lexical(vocab::RDF_XML_LITERAL, &canonical),
+        Some(true)
+    );
+    let o = read::read_graph(
+        triples,
+        ReadOptions {
+            mode: Mode::Strict,
+            ..Default::default()
+        },
+    );
+    let r = report(&o, Profile::Dl);
+    assert!(r.conforms, "{:?}", rules(&r));
+    let turtle = strict(&format!(
+        "<http://example.org/onto> a owl:Ontology .\n\
+         :d a owl:DatatypeProperty .\n:a a owl:NamedIndividual ; :d {} .",
+        xml_literal_namespaces_turtle(&canonical)
+    ));
+    let axioms = |o: &read::Ontology| o.axioms.keys().cloned().collect::<BTreeSet<_>>();
+    assert_eq!(axioms(&o), axioms(&turtle));
+}
+
+fn rdf_xml_triples(doc: &str) -> Vec<Triple> {
+    RdfParser::from_format(RdfFormat::RdfXml)
+        .for_reader(doc.as_bytes())
+        .map(|q| q.expect("rdf/xml").into())
+        .collect()
+}
+
+fn xml_object(ts: &[Triple]) -> String {
+    ts.iter()
+        .find_map(|t| match &t.object {
+            oxrdf::Term::Literal(l) if l.datatype().as_str() == vocab::RDF_XML_LITERAL => {
+                Some(l.value().to_string())
+            }
+            _ => None,
+        })
+        .expect("an XML literal")
+}
+
+/// Only `rdf:parseType="Literal"` content is canonicalized (RDF/XML 2004 §7.2.17). An
+/// explicit `rdf:datatype` literal keeps its lexical form (§7.2.16), so a noncanonical
+/// spelling is the same term, and as ill-typed, as it is in Turtle or N-Triples.
+#[test]
+fn rdf_xml_datatype_xml_literals_keep_their_lexical_form() {
+    let doc = |object: &str| {
+        format!(
+            "<!DOCTYPE rdf:RDF [<!ENTITY rdf \"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">]>\n\
+             <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"\n\
+               xmlns:owl=\"http://www.w3.org/2002/07/owl#\"\n\
+               xmlns:ex=\"http://example.org/\">\n\
+             <owl:Ontology rdf:about=\"http://example.org/onto\"/>\n\
+             <owl:DatatypeProperty rdf:about=\"http://example.org/d\"/>\n\
+             <owl:NamedIndividual rdf:about=\"http://example.org/a\">\n\
+               {object}\n\
+             </owl:NamedIndividual>\n\
+             </rdf:RDF>"
+        )
+    };
+    let check = |triples: Vec<Triple>| {
+        let o = read::read_graph(
+            triples,
+            ReadOptions {
+                mode: Mode::Strict,
+                ..Default::default()
+            },
+        );
+        report(&o, Profile::Dl).conforms
+    };
+    let turtle = |xml: &str| {
+        let t = strict(&format!(
+            "<http://example.org/onto> a owl:Ontology .\n\
+             :d a owl:DatatypeProperty .\n:a a owl:NamedIndividual ; :d {} .",
+            xml_literal_namespaces_turtle(xml)
+        ));
+        report(&t, Profile::Dl).conforms
+    };
+    let ntriples = |xml: &str| -> Vec<Triple> {
+        let nt = format!(
+            "<http://example.org/onto> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Ontology> .\n\
+             <http://example.org/d> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#DatatypeProperty> .\n\
+             <http://example.org/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#NamedIndividual> .\n\
+             <http://example.org/a> <http://example.org/d> {}^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral> .\n",
+            serde_json::to_string(xml).expect("hand-built XML literal string")
+        );
+        RdfParser::from_format(RdfFormat::NTriples)
+            .for_reader(nt.as_bytes())
+            .map(|q| q.expect("n-triples").into())
+            .collect()
+    };
+    // the noncanonical `<a/>`, spelled explicitly, is kept and ill-typed in every syntax
+    let typed = rdf_xml_triples(&doc(
+        "<ex:d rdf:datatype=\"&rdf;XMLLiteral\">&lt;a/&gt;</ex:d>",
+    ));
+    assert_eq!(xml_object(&typed), "<a/>");
+    assert_eq!(xml_object(&ntriples("<a/>")), "<a/>");
+    assert!(!check(typed));
+    assert!(!check(ntriples("<a/>")));
+    assert!(!turtle("<a/>"));
+    // the same content as `rdf:parseType="Literal"` is canonicalized and well-typed
+    let parsed = rdf_xml_triples(&doc("<ex:d rdf:parseType=\"Literal\"><a/></ex:d>"));
+    assert_eq!(xml_object(&parsed), "<a></a>");
+    assert!(check(parsed));
+    // and the canonical spelling is one well-typed term in every syntax
+    let typed = rdf_xml_triples(&doc(
+        "<ex:d rdf:datatype=\"&rdf;XMLLiteral\">&lt;a&gt;&lt;/a&gt;</ex:d>",
+    ));
+    assert_eq!(xml_object(&typed), "<a></a>");
+    assert!(check(typed));
+    assert!(check(ntriples("<a></a>")));
+    assert!(turtle("<a></a>"));
 }
 
 #[test]

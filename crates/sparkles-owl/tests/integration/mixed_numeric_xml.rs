@@ -1,12 +1,13 @@
 //! Supplemental source identity for the numeric/XML baseline. An XML literal's value is
-//! its exclusive canonical form (item 663), so two spellings of one form are one value.
+//! its exclusive canonical form (item 663), which is the only spelling in its lexical
+//! space (item 1743), which the RDF/XML reader writes for `rdf:parseType="Literal"`.
 use sparkles_owl::classify::{Classifier, Excluded, Gap, Limits};
 use sparkles_owl::profiles::{self, CheckOptions, Profile};
 use sparkles_owl::read::{Mode, Ontology};
 use sparkles_owl::{model::*, ofn_read, vocab};
 use std::time::{Duration, Instant};
 
-const VALID_XML: &str = "<p:a xmlns:p='urn:mixed:element'/>";
+const VALID_XML: &str = "<p:a xmlns:p=\"urn:mixed:element\"></p:a>";
 const INVALID_XML: &str = "<p:a/>";
 
 fn class(name: &str) -> Class {
@@ -74,8 +75,8 @@ fn mixed_valid_xml_is_compared_while_huge_numeric_equality_entails_named_class()
             .is_subclass(&class("A"), &class("Different"))
     );
     assert!(!result.taxonomy.unsatisfiable().any(|c| c == &class("A")));
-    // the spelling's canonical form equals the canonical literal's, and differs from a
-    // different element's, and no axiom is used in part
+    // the canonical literal equals itself and differs from a different element's, and
+    // no axiom is used in part
     assert!(
         result
             .taxonomy
@@ -91,7 +92,9 @@ fn mixed_valid_xml_is_compared_while_huge_numeric_equality_entails_named_class()
 
 /// A functional data property with two values that are one XML value, as in
 /// WebOnt-miscellaneous-202, is consistent, and with two values that differ in leading
-/// text, as in WebOnt-miscellaneous-203, is not, in the EL-only and default runs.
+/// text, as in WebOnt-miscellaneous-203, is not, in the EL-only and default runs. The
+/// spellings are those the RDF/XML reader writes, taken to their canonical form as the
+/// loaders take them (item 1743).
 #[test]
 fn functional_xml_values_compare_by_canonical_form() {
     let doc = |a: &str, b: &str| {
@@ -114,6 +117,13 @@ fn functional_xml_values_compare_by_canonical_form() {
         "<br xmlns=\"{xhtml}\"\n/>\n<img xmlns='{xhtml}' alt\n= 'Venn diagram' src=\"vn.png\" />"
     );
     let leading = format!("\n{first}");
+    let ingest = |s: &str| {
+        sparkles_owl::datatypes::xml_literal_value(s)
+            .expect("an XML value")
+            .into_owned()
+    };
+    assert_eq!(ingest(&first), ingest(&second));
+    let (first, second, leading) = (ingest(&first), ingest(&second), ingest(&leading));
     for el_only in [true, false] {
         let limits = Limits {
             el_only,

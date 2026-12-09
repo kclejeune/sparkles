@@ -707,13 +707,14 @@ mod tests {
 
     #[test]
     fn xml_values_charge_their_canonical_form() {
-        // a short spelling whose canonical form is several times longer
-        let spelling = format!("<r>{}</r>", "<a/>".repeat(200));
+        // a well-typed spelling is its own canonical form (item 1743), and its value and
+        // the scratch of checking it are charged as before
+        let spelling = format!("<r>{}</r>", "<a></a>".repeat(200));
         let l = Literal::typed(spelling.as_str(), vocab::RDF_XML_LITERAL);
         let (v, opaque) = Ranges::default().literal(&l);
         assert!(!opaque);
         let form = v.known.xml().expect("an XML value").clone();
-        assert!(form.len() > spelling.len());
+        assert_eq!(form, spelling);
         assert!(v.owned_bytes() >= form.capacity());
         assert_eq!(v.logical_owned_bytes(), form.len());
         // the copy of a value list counts the form

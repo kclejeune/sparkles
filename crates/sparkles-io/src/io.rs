@@ -3831,4 +3831,142 @@ mod tests {
         let held = stalled.load(Ordering::Relaxed);
         assert!(held <= 3 * workers + 2, "{held} quads of 1 MiB were held");
     }
+
+    // item 1743: the RDF/XML reader (vendor/oxrdfxml) writes `rdf:parseType="Literal"`
+    // content as its exclusive canonical form from the events it reads (RDF/XML 2004
+    // §7.2.17), on every loader path. Comments, processing instructions and character
+    // references are kept, a literal line break is normalized, and a namespace declared on
+    // the literal's own element is written once. An `rdf:datatype` literal keeps its
+    // lexical form (§7.2.16), as Turtle and N-Triples keep theirs.
+    #[test]
+    fn rdf_xml_parse_type_literal_content_is_canonical_on_every_path() {
+        use sparkles_ontology::xml_literal::lexical;
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let xhtml = "http://www.w3.org/1999/xhtml";
+        let doc = format!(
+            "<?xml version=\"1.0\"?>\n\
+             <!DOCTYPE rdf:RDF [<!ENTITY rdf \"{rdf}\">]>\n\
+             <rdf:RDF xmlns:rdf=\"{rdf}\" xmlns:ex=\"http://example.org/\" xmlns:h=\"{xhtml}\">\n\
+               <rdf:Description rdf:about=\"http://example.org/s\">\n\
+                 <ex:img rdf:parseType=\"Literal\"><h:img  title='Venn' src=\"vn.png\"\n\
+                   alt=\"Venn diagram\"/> &#x61; <h:b>x</h:b></ex:img>\n\
+                 <ex:kept rdf:parseType=\"Literal\"><a><!--keep--><?pi  data?>&#xD;\r\n<![CDATA[<&>]]></a></ex:kept>\n\
+                 <ex:local rdf:parseType=\"Literal\"><p:a xmlns:p=\"urn:p\" p:y=\"2\" x=\"1\"><p:b/></p:a></ex:local>\n\
+                 <ex:default rdf:parseType=\"Literal\"><a xmlns=\"urn:d\"><b xmlns=\"\"/></a></ex:default>\n\
+                 <ex:typed rdf:datatype=\"&rdf;XMLLiteral\">&lt;a/&gt;</ex:typed>\n\
+               </rdf:Description>\n\
+             </rdf:RDF>\n"
+        );
+        let xml = |p: &str, v: &str| {
+            let l = oxrdf::Literal::new_typed_literal(v, oxrdf::vocab::rdf::XML_LITERAL);
+            format!("<http://example.org/s> <http://example.org/{p}> {l}")
+        };
+        let canonical = [
+            (
+                "img",
+                format!(
+                    "<h:img xmlns:h=\"{xhtml}\" alt=\"Venn diagram\" src=\"vn.png\" \
+                     title=\"Venn\"></h:img> a <h:b xmlns:h=\"{xhtml}\">x</h:b>"
+                ),
+            ),
+            (
+                "kept",
+                "<a><!--keep--><?pi data?>&#xD;\n&lt;&amp;&gt;</a>".to_owned(),
+            ),
+            (
+                "local",
+                "<p:a xmlns:p=\"urn:p\" x=\"1\" p:y=\"2\"><p:b></p:b></p:a>".to_owned(),
+            ),
+            (
+                "default",
+                "<a xmlns=\"urn:d\"><b xmlns=\"\"></b></a>".to_owned(),
+            ),
+        ];
+        for (_, form) in &canonical {
+            assert!(lexical(form), "{form:?}");
+        }
+        assert!(!lexical("<a/>"));
+        let mut want: Vec<String> = canonical.iter().map(|(p, v)| xml(p, v)).collect();
+        want.push(xml("typed", "<a/>"));
+        want.sort();
+        let sorted = |quads: Vec<Quad>| {
+            let mut got: Vec<String> = quads.iter().map(ToString::to_string).collect();
+            got.sort();
+            got
+        };
+        for mode in [ParseMode::Auto, ParseMode::Streaming, ParseMode::Buffered] {
+            let mut src = Source::from_bytes(doc.clone().into_bytes(), RdfFormat::RdfXml, None);
+            src.parse_mode = mode;
+            let (quads, _) = parse_to_vec(&src).unwrap();
+            assert_eq!(sorted(quads), want, "{mode:?}");
+            let mut src =
+                Source::from_reader(trickle(doc.clone().into_bytes()), RdfFormat::RdfXml, None);
+            src.parse_mode = mode;
+            let (got, _) = collect_reader(&src, 2).unwrap();
+            assert_eq!(got, want, "{mode:?}");
+        }
+        let src = Source::from_bytes(doc.clone().into_bytes(), RdfFormat::RdfXml, None);
+        let (triples, _) = parse_triples(&src, 4).unwrap();
+        let mut got: Vec<String> = triples.iter().map(ToString::to_string).collect();
+        got.sort();
+        assert_eq!(got, want);
+        let mut quads = Vec::new();
+        parse_rdf_reader(doc.as_bytes(), RdfFormat::RdfXml, None, "doc", |q| {
+            quads.push(q);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sorted(quads), want);
+        // the explicit spelling in Turtle and N-Triples is the same term as in RDF/XML
+        let typed = format!(
+            "<http://example.org/s> <http://example.org/typed> \"<a/>\"^^<{rdf}XMLLiteral> ."
+        );
+        for format in [RdfFormat::Turtle, RdfFormat::NTriples] {
+            let src = Source::from_bytes(typed.clone().into_bytes(), format, None);
+            let (quads, _) = parse_to_vec(&src).unwrap();
+            assert_eq!(sorted(quads), [xml("typed", "<a/>")], "{format:?}");
+        }
+    }
+
+    // where canonicalization fails, on a relative namespace URI (Canonical XML 1.0 §2.1)
+    // or past the size bound of four times the content plus 1,024 bytes, the literal keeps
+    // the spelling the upstream reader writes, which is outside the lexical space
+    #[test]
+    fn rdf_xml_literal_content_without_a_canonical_form_keeps_its_spelling() {
+        use sparkles_ontology::xml_literal::lexical;
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let long = format!("urn:{}", "n".repeat(200));
+        let doc = format!(
+            "<rdf:RDF xmlns:rdf=\"{rdf}\" xmlns:ex=\"http://example.org/\" xmlns:p=\"{long}\">\n\
+               <rdf:Description rdf:about=\"http://example.org/s\">\n\
+                 <ex:rel rdf:parseType=\"Literal\"><q:a xmlns:q=\"relative\"/></ex:rel>\n\
+                 <ex:big rdf:parseType=\"Literal\"><x>{}</x></ex:big>\n\
+               </rdf:Description>\n\
+             </rdf:RDF>\n",
+            "<p:b/>".repeat(100)
+        );
+        let (quads, _) = parse_to_vec(&Source::from_bytes(
+            doc.into_bytes(),
+            RdfFormat::RdfXml,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(quads.len(), 2);
+        for q in quads {
+            let oxrdf::Term::Literal(l) = &q.object else {
+                panic!("a literal");
+            };
+            let v = l.value();
+            assert!(!lexical(v), "{v:?}");
+            if q.predicate.as_str().ends_with("rel") {
+                assert!(v.starts_with("<q:a xmlns:q=\"relative\""), "{v:?}");
+                assert_eq!(v.matches("xmlns:q=").count(), 1, "{v:?}");
+            } else {
+                // the declarations in scope are written once, on the top element
+                assert!(v.starts_with("<x xmlns:"), "{v:?}");
+                assert_eq!(v.matches(&long).count(), 1, "{v:?}");
+                assert_eq!(v.matches("<p:b>").count(), 100, "{v:?}");
+            }
+        }
+    }
 }

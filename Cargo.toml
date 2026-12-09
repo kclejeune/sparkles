@@ -255,5 +255,7 @@ strip = true
 panic = "abort"
 
 # spargebra 0.4.8 with Sparkles parser fixes and guards (see vendor/spargebra/PATCHED.md)
+# and oxrdfxml 0.2.5 with canonical rdf:parseType="Literal" content (see vendor/oxrdfxml/PATCHED.md)
 [patch.crates-io]
 spargebra = { path = "vendor/spargebra" }
+oxrdfxml = { path = "vendor/oxrdfxml" }

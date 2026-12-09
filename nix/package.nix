@@ -5,9 +5,9 @@
 # The build is layered in four Crane derivations using incremental zstd artifacts
 # (`target.tar.zst` + `.prev` chains on Linux):
 #   0. `deps3p` (`sparkles-3p-deps`): third-party crates from Cargo.lock and manifests
-#      alone, with every workspace crate and `vendor/spargebra` stubbed.
+#      alone, with every workspace crate and the vendored crates stubbed.
 #   1. `depsFoundation` (`sparkles-deps-foundation`): builds on `deps3p` and compiles
-#      `vendor/spargebra` plus all upstream and independent workspace crates that do not
+#      the vendored crates plus all upstream and independent workspace crates that do not
 #      depend on `sparkles-core` (`sparkles-ontology`, `sparkles-owl`, `sparkles-geometry`,
 #      `sparkles-text`, `sparkles-graph`, `sparkles-fmt`, `sparkles-embed`,
 #      `sparkles-office`, `sparkles-openapi`, `sparkles-lsp`, etc.). Editing
@@ -69,7 +69,7 @@ let
     }
   );
 
-  # Layer 1: foundation crates (vendor/spargebra + workspace crates independent of
+  # Layer 1: foundation crates (vendored crates + workspace crates independent of
   # sparkles-core, including sparkles-owl). Running the exact `-p sparkles-server` command
   # keeps Cargo feature unification identical across all four layers while stubbed upper
   # crates compile in fractions of a second.

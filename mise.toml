@@ -697,7 +697,7 @@ tools = { "github:PyO3/maturin" = "1.15.0" }
 run = "mbx sparkles-task -- maturin build --release --locked --manifest-path crates/sparkles-py/Cargo.toml --target-dir target --out target/wheels"
 
 [tasks."py:sdist"]
-description = "Build the Python bindings' source distribution into target/wheels, with the vendored spargebra that maturin leaves out"
+description = "Build the Python bindings' source distribution into target/wheels, with the vendored crates that maturin leaves out"
 tools = { "github:PyO3/maturin" = "1.15.0" }
 run = "mbx sparkles-task -- python3 scripts/py-sdist.py target/wheels"
 

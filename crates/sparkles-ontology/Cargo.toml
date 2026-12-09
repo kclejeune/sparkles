@@ -6,7 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+oxiri.workspace = true
 oxrdf.workspace = true
+sparkles-budget.workspace = true
 
 [lints]
 workspace = true

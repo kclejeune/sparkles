@@ -11,6 +11,7 @@ pub mod validate;
 pub mod vocab;
 pub mod write;
 pub mod write_common;
+pub mod xml_literal;
 
 pub use model::*;
 pub use write_common::{MAX_REPORTED_SKIPPED, SkippedAxiom, WriteError, WriteOptions, WriteReport};

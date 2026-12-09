@@ -530,9 +530,11 @@ fn a_literal_check_stays_within_its_scratch_bound() {
     let base64 = base64.trim_end();
     let cases = [
         (xml.to_string(), deep.as_str(), true),
-        (xml.to_string(), wide.as_str(), true),
-        (xml.to_string(), prefixed.as_str(), true),
-        (xml.to_string(), default.as_str(), true),
+        // noncanonical shapes are outside the strict lexical space (item 1743), and the
+        // check and their canonical form stay within the same bound
+        (xml.to_string(), wide.as_str(), false),
+        (xml.to_string(), prefixed.as_str(), false),
+        (xml.to_string(), default.as_str(), false),
         (xml.to_string(), wide_c.as_str(), true),
         (xml.to_string(), prefixed_c.as_str(), true),
         (xml.to_string(), default_c.as_str(), true),

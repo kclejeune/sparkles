@@ -124,6 +124,10 @@ Read the [provenance record](shared/PROVENANCE.md#trix).
 Read the [provenance record](shared/PROVENANCE.md#patched-spargebra-vendored), which
 records the current 0.4.8 copy and its original 0.4.7 sources.
 
+## Patched oxrdfxml (vendored)
+
+Read the [provenance record](shared/PROVENANCE.md#patched-oxrdfxml-vendored).
+
 ## GeoSPARQL
 
 Read the [provenance record](G01-geosparql/PROVENANCE.md#geosparql).

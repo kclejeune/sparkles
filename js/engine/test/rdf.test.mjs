@@ -127,6 +127,33 @@ test('RDF syntax, base resolution, custom factories and format errors are preser
   await assert.rejects(all(parse(nq, { baseIri: 'not-an-iri' })), InvalidInputError);
 });
 
+test('RDF/XML parseType Literal content is exclusive canonical XML and rdf:datatype keeps its form', async () => {
+  const rdf = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
+  const doc =
+    `<!DOCTYPE rdf:RDF [<!ENTITY rdf "${rdf}">]>\n` +
+    `<rdf:RDF xmlns:rdf="${rdf}" xmlns:ex="http://example.org/">\n` +
+    '<rdf:Description rdf:about="http://example.org/s">\n' +
+    '<ex:kept rdf:parseType="Literal"><a><!--keep--><?pi  data?>&#xD;</a></ex:kept>\n' +
+    '<ex:local rdf:parseType="Literal"><p:a xmlns:p="urn:p" p:y="2" x="1"/></ex:local>\n' +
+    '<ex:typed rdf:datatype="&rdf;XMLLiteral">&lt;a/&gt;</ex:typed>\n' +
+    '</rdf:Description>\n</rdf:RDF>\n';
+  const rows = await all(parse(doc, { format: 'rdfxml' }));
+  const objects = Object.fromEntries(
+    rows.map((r) => [r.predicate.value.replace('http://example.org/', ''), r.object]),
+  );
+  for (const o of Object.values(objects)) assert.equal(o.datatype.value, `${rdf}XMLLiteral`);
+  assert.equal(objects.kept.value, '<a><!--keep--><?pi data?>&#xD;</a>');
+  assert.equal(objects.local.value, '<p:a xmlns:p="urn:p" x="1" p:y="2"></p:a>');
+  assert.equal(objects.typed.value, '<a/>');
+  // the explicit spelling is the same term in N-Triples
+  const [nt] = await all(
+    parse(`<http://example.org/s> <http://example.org/typed> "<a/>"^^<${rdf}XMLLiteral> .`, {
+      format: 'nt',
+    }),
+  );
+  assert.equal(nt.object.value, objects.typed.value);
+});
+
 test('standalone serialization round trips supported RDF syntaxes and codecs', async () => {
   for (const format of ['nq', 'nt', 'ttl', 'trig', 'rdfxml', 'jsonld']) {
     const output = await bytes(serialize([q(1), q(2)], { format }));

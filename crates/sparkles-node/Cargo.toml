@@ -102,3 +102,4 @@ opt-level = 1
 
 [patch.crates-io]
 spargebra = { path = "../../vendor/spargebra" }
+oxrdfxml = { path = "../../vendor/oxrdfxml" }

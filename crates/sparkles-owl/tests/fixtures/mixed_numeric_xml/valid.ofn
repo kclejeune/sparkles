@@ -15,5 +15,5 @@ SubClassOf(DataHasValue(:number "170141183460469231731687303715884105728.0"^^xsd
 SubClassOf(DataHasValue(:number "170141183460469231731687303715884105729"^^xsd:integer) :Different)
 SubClassOf(DataHasValue(:xml "<p:a xmlns:p=\"urn:mixed:element\"></p:a>"^^rdf:XMLLiteral) :SameXml)
 SubClassOf(DataHasValue(:xml "<p:b xmlns:p=\"urn:mixed:element\"></p:b>"^^rdf:XMLLiteral) :OtherXml)
-SubClassOf(:Xml DataHasValue(:xml "<p:a xmlns:p='urn:mixed:element'/>"^^rdf:XMLLiteral))
+SubClassOf(:Xml DataHasValue(:xml "<p:a xmlns:p=\"urn:mixed:element\"></p:a>"^^rdf:XMLLiteral))
 )

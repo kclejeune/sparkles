@@ -71,6 +71,26 @@ adoption record below preserves the sources used to write those patches.
 - **Rejected:** waiting for an upstream release, and porting the rewritten parser of
   Oxigraph's development version.
 
+## Patched oxrdfxml (vendored)
+
+- **Adopted:** `oxrdfxml` 0.2.5 from crates.io (2026-12-09) for item 1743. Its
+  `Cargo.toml` gives the license as MIT OR Apache-2.0, and the copyright belongs to the
+  Oxigraph developers. The crate is copied to `vendor/oxrdfxml` and used through
+  `[patch.crates-io]` in the workspace `Cargo.toml` and the binding manifests.
+- **Changes** (`vendor/oxrdfxml/PATCHED.md`): the parser writes the content of
+  `rdf:parseType="Literal"` as its exclusive canonical form from the events it reads,
+  keeps the upstream spelling where canonicalization fails or passes its size bound, and
+  writes each prefix once in that spelling. The canonicalizer was written from RDF/XML
+  Syntax 2004 §7.2.17, RDF Concepts 2004 §5.1, Canonical XML 1.0 and Exclusive XML
+  Canonicalization 1.0, and no canonicalization library source was read or copied.
+- **Notes:** like the published crate, the copy has no `LICENSE` files. The license is
+  the `Cargo.toml` field. The copy will be dropped once an oxrdfxml release canonicalizes
+  this content.
+- **Rejected:** rewriting each `rdf:XMLLiteral` that the reader returns, which cannot
+  tell `rdf:parseType="Literal"` content from an `rdf:datatype` literal and starts from a
+  spelling that has already lost comments, processing instructions and character
+  references.
+
 ## Evidence, durable work and maintained analysis
 
 The new specifications are [C25](../C25-evidence-and-assessments.md),
