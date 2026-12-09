@@ -52,8 +52,11 @@ When a bounded run of Tier D falls back and leaves axioms out, the classifier
 tries to settle the ontology from Horn ontologies that bound it. A lower bound
 weakens each axiom that is not Horn, and up to four upper bounds strengthen it
 by choosing one disjunct, so a class or individual whose answers agree in both
-has its exact answer. Tier D then classifies the bottom-locality module of the
-classes left open, when that module names no individual. The answer is complete
+has its exact answer. When named individuals take different disjuncts of one
+axiom, or are the distinct members of an enumeration, guarded upper bounds
+apply a choice only to the elements that are not known to satisfy the axiom
+already. Tier D then classifies the bottom-locality module of the classes left
+open, when that module names no individual. The answer is complete
 and reports `bounds_certified`, and the bounds share the run's memory limit,
 deadline and cancellation. The [F24 bounds](../specs/F24-owl-classification/SPEC.md#horn-bounds-after-a-fallback)
 give the rewriting and the cases that decline.
@@ -136,5 +139,5 @@ Sparkles reads openCAESAR OWL 2 exports from files or named graphs while followi
 | Area | Current limitation | Roadmap |
 |---|---|---|
 | Reads and ROBOT | Only the summary and check reads fetch missing `owl:imports`, and reads lack a dedicated size budget and full cold-read cancellation. Ill-typed literal semantics remain open, and ROBOT commands lack `--server` and `--prevent-invalid-references true`. | [Items 539, 559, 663, 685, 687](../ROADMAP.md) |
-| Classification coverage | Bounded rooted and counting runs can fall back to Horn (132 partial inputs and 1 timeout remain on the 384-file ORE 2015 DL sweep). Horn bounds do not settle a fallback whose unions or enumerations split named individuals. Rooted edits and edits touching keys, data properties, datatypes, anonymous individuals, or role ranges rebuild in full; the editor frames do not read kept property and individual entailments, a restart reload drops them, and explanation links and typed Python/Node kept selectors remain open. | [Items 603, 954, 955, 1011, 1220, 1339, 1365, 1380, 1381, 1670, 1745](../ROADMAP.md) |
+| Classification coverage | Bounded rooted and counting runs can fall back to Horn (132 partial inputs and 1 timeout remain on the 384-file ORE 2015 DL sweep). Horn bounds do not settle a fallback whose named individuals need different choices of one union that no assertion decides, or hold several successors under an at-most restriction of two or more. Rooted edits and edits touching keys, data properties, datatypes, anonymous individuals, or role ranges rebuild in full; the editor frames do not read kept property and individual entailments, a restart reload drops them, and explanation links and typed Python/Node kept selectors remain open. | [Items 603, 954, 955, 1011, 1220, 1339, 1365, 1380, 1381, 1670, 1745, 1746](../ROADMAP.md) |
 | OML and SWRL | SWRL rules do not execute and count as unmapped. Lenient reads skip `owl:AllDisjointClasses` with undeclared members, large `all-disjoint-classes` lists hit row limits, closed-world cardinality checks and OML textual syntax are absent, and Jena rule `@prefix` IRIs require angle brackets. | [Items 970, 971, 973–977, 1020, 1302](../ROADMAP.md) |

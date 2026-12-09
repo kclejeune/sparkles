@@ -110,11 +110,21 @@ keeps its own figures, which a sweep with both references replaces.
 |---|---:|---:|---:|---:|---:|---:|
 | `dc71e3d44`, without the bounds | 266 | 117 | 1 | 0 | 0 | 0 |
 | `d47b5392f` with the bounds | 322 | 61 | 1 | 55 | 21 | 2 |
+| `464ea5551` with the guarded bounds | 335 | 48 | 1 | 68 | 25 | 2 |
 
 No input that was complete lost its answer, and the 320 inputs that the first build of
 the bounds completed keep their taxonomy and realization bytes. `ore_ont_1853` completes
 in Tier D itself. The 49 inputs whose bounds decline take 198 s in total against 150 s
 without the bounds.
+
+The [guarded upper bounds](../../specs/F24-owl-classification/SPEC.md#guarded-upper-bounds)
+settle 13 more inputs, 12 of them with a guarded bound and `ore_ont_6999` with a pick of
+a data restriction and a module's rows. The 322 inputs that were complete keep their
+taxonomy and realization bytes, and the 13 give the same bytes at one and four threads
+under both expansion strategies. The base of the comparison is the build of `464ea5551`
+on the same host in the same session. The 36 inputs whose bounds still decline take
+182 s in total against 159 s, and the whole sweep 858 s against 810 s. The 13 inputs
+have no reference comparison, which roadmap item 1745 tracks.
 
 Konclude 0.7.0-1138 classified and realized the 55 settled inputs and `ore_ont_1853` on
 `atlas` with one worker. The taxonomy check is the strict comparison of the Phase 8 sweep

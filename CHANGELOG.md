@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Guarded Horn bounds settle individuals that split a union
+
+The Horn bounds that settle an ontology after Tier D falls back declined when no pick of
+a disjunct was consistent for every element, as with `Person ⊑ Male ⊔ Female` beside one
+asserted `Male` and one asserted `Female`, or with an enumeration whose members differ.
+The classifier now builds guarded upper bounds for such an ontology. Each axiom that is
+not Horn is read as clauses, and a clause is strengthened to one disjunct only for the
+elements that are not known to satisfy it already. A named individual or class is exempt
+when a run of the lower bound proves a witness of the clause for it. Every restriction
+that makes an element gives the element the guards of its class, and a second round
+applies an existential restriction only to an individual without a known successor.
+`Stats::bounds_guarded` counts the guarded bounds of a certified answer.
+An upper bound also picks one value of an enumerated data range and one operand of a
+union of data ranges, and an element with a value of such a range takes the pick of
+that value. A lower bound replaces an enumeration on the right of an inclusion by the
+classes it proved of every member. The module of the classes left open reads an
+inclusion of an enumeration in a class with the assertions, so an ontology with such an
+enumeration can still settle its open classes on a module without an individual.
+On `forge` at four threads with a 180-second limit, 335 of the 384 held-out and final
+ORE 2015 DL inputs classify completely against 322 at `464ea5551`, 48 stay partial and
+one times out. No complete input lost its answer, the 322 keep their taxonomy and
+realization bytes, and the 13 new answers are the same at one and four threads under
+both expansion strategies. A seeded test compares the bounds with the unbounded run on
+300 generated ALCHOIQ ontologies under three settings, one of which splits a union and
+an enumeration across individuals. The comparison of the 13 inputs with Konclude stays
+under roadmap item 1745, with the cases that still decline. A fallback whose bounds
+decline pays for their Horn runs, which took the 36 such inputs from 159 s to 182 s in
+total on that host. Roadmap item 1746 records a type that a run of Tier D without a
+bound misses for a named successor under a universal restriction over a union, which
+the comparison found.
+
 ### Horn bounds settle an ontology after Tier D falls back
 
 A classification whose bounded run of Tier D fell back and left axioms out now tries to
