@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Insertion scans of the DL clause store leave the work bound to conclusions
+
+The clause store of the OWL 2 DL classifier charged the work bound one unit for every 128
+entries that an insertion's subsumption scans read past its first 128. The bound counts
+derived conclusions and its defaults are sized from such counts, so the charge raised the
+counted work of a run without changing what it derives. On `ore_ont_5303` of the ORE 2015
+DL set the work on one thread rose from 739,258 to 1,309,894. The counting run of
+`ore_ont_1853` reached 309,798 units where its rules charge 160,273, passed its bound of
+262,144 and left the ontology's 92 disjunctive axioms out, and the rooted run of the
+fixture `dl1324/part022-p01` without weighted clause heads passed the rooted bound. The
+scans now check the run's bounds every 1,024 reads and charge nothing. `ore_ont_1853`
+classifies in full again with the taxonomy it had before the charge, on one and four
+threads with cautious and eager expansion, and `ore_ont_5303` counts 739,258 units. On
+`forge`, `ore_ont_5303` classifies in 1,089 ms on one thread, against 1,292 ms with the
+charge and 767 ms at `166174038`, whose store scanned without a meter. Roadmap item 1744
+holds that remaining difference.
+
 ### OWL 2 RL property chains and keys of any length, and datatype subsumption
 
 The `owl-rl` profile covers `owl:propertyChainAxiom` and `owl:hasKey` lists of every

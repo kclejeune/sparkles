@@ -29873,7 +29873,13 @@ Ontology(
         assert_eq!(after_rooted.stats.outside_el.horn, 1);
         assert_eq!(after_rooted.stats.outside_el.taken, 2);
 
-        // 3. Pool refusal specifically at an admission inside OriginalRangeScan.
+        // 3. Pool refusal specifically at an admission inside OriginalRangeScan. The scan
+        // resolves the 4,001 superproperties of `:s`, and the pool hears of its sets only
+        // when they pass what the call has been granted. The superproperties are
+        // therefore siblings, whose closure is linear. A path of 4,000 nested
+        // subproperties has a closure of 8 million pairs, and the index build counts the
+        // 32 MB of reverse rows that it holds while it closes a hierarchy with a chain
+        // axiom, so its grant would cover the scan's sets without a request to the pool.
         let mut wide_ofn = String::from(
             "Prefix(:=<http://ex.org/>)
              Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
@@ -29882,12 +29888,11 @@ Ontology(
                      ObjectSomeValuesFrom(:r owl:Thing)
                      ObjectSomeValuesFrom(:r ObjectMinCardinality(0 owl:topObjectProperty :X)))
                  SubObjectPropertyOf(ObjectPropertyChain(:p :q) :s)
-                 SubObjectPropertyOf(:s :chain0)\n",
+                 SubObjectPropertyOf(:s owl:topObjectProperty)\n",
         );
-        for i in 0..3999 {
-            wide_ofn.push_str(&format!("SubObjectPropertyOf(:chain{i} :chain{})\n", i + 1));
+        for i in 0..4000 {
+            wide_ofn.push_str(&format!("SubObjectPropertyOf(:s :wide{i})\n"));
         }
-        wide_ofn.push_str("SubObjectPropertyOf(:chain3999 owl:topObjectProperty)\n");
         wide_ofn.push_str("ObjectPropertyRange(owl:topObjectProperty :T0)\n");
         wide_ofn.push(')');
         let wide_doc = crate::ofn_read::parse(&wide_ofn).unwrap();

@@ -3634,6 +3634,20 @@ fn first_counted_build_preadmits_counts_under_real_cap_and_pool() {
             ));
         }
     }
+    // The index build admits its buffers as it fills them, and it releases the buffer of
+    // told pairs, 8 bytes a pair and up to twice that at its grown capacity, before it
+    // asks for the counts, 8 bytes an expression. A cap can therefore refuse the counts
+    // and nothing before them only where the counts take more than the buffers released
+    // by then. Each of these axioms adds one told pair and a path of 16 restrictions over
+    // a class of its own, so the expressions outnumber the told pairs by about three to
+    // one.
+    for i in 0..400 {
+        let mut lhs = format!(":Deep{i}");
+        for d in 0..16 {
+            lhs = format!("ObjectSomeValuesFrom(:p{} {lhs})", d % 20);
+        }
+        body.push_str(&format!("SubClassOf({lhs} :C1)\n"));
+    }
     let base = kinds(&body);
     let mut next_body = body.clone();
     next_body.push_str("SubClassOf(:Probe :C0)\n");

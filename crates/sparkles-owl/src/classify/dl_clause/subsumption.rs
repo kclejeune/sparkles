@@ -1,7 +1,7 @@
 //! Exact subsumption scans within a single context. Summaries cover one long
 //! last-head posting. A stale dead member can only weaken a block rejection.
 use super::*;
-use crate::classify::dl_rules::{Meter, SUBSUME_WORK_READS};
+use crate::classify::dl_rules::Meter;
 
 const BLOCK: usize = 64;
 const PROMOTE: usize = 4 * BLOCK;
@@ -62,19 +62,9 @@ impl HotPosting {
 }
 
 impl Store {
-    /// A context can change workers between activations. Keep partially billed
-    /// insertion reads with its store, including on duplicate and refusal exits.
-    pub(super) fn insertion_scan<R>(
-        &mut self,
-        conclusion: bool,
-        f: impl FnOnce(&mut Self, &mut Scan) -> R,
-    ) -> R {
-        let mut scan = Scan::new();
-        scan.prepaid = if conclusion { SUBSUME_WORK_READS } else { 0 };
-        scan.remainder = usize::from(self.subsumption_reads);
-        let result = f(self, &mut scan);
-        self.subsumption_reads = scan.remainder as u8;
-        result
+    /// Runs one insertion with the meter of its scans ([`Scan`]).
+    pub(super) fn insertion_scan<R>(&mut self, f: impl FnOnce(&mut Self, &mut Scan) -> R) -> R {
+        f(self, &mut Scan::new())
     }
 
     pub(super) fn groups<'a, T>(
@@ -165,20 +155,29 @@ impl Promotion {
     }
 }
 
-/// A conclusion already accounts for a short insertion. Bill additional scan
-/// work at the same rate as skipped products and poll even the prepaid reads.
+/// The meter of one insertion's scans: the forward search for a clause that subsumes the
+/// new one, the backward search for the clauses it retires, and the staging of its
+/// postings. Every read counts toward the meter's cadence, so a long scan checks the
+/// run's bounds every [`crate::classify::dl_rules::METER_CHECK`] reads and answers a
+/// stop.
+///
+/// The scans charge nothing to the work bound. That bound counts the conclusions a run
+/// derives, kept or redundant, and the rule that derived the clause has counted it. The
+/// default bounds are sized from such counts. A charge for the reads of the insertions
+/// as well raised the work of `ore_ont_5303` of the ORE 2015 DL set on one thread from
+/// the 739,258 units that its rules charge to 1,309,894, and it put the counting run of
+/// `ore_ont_1853`, whose rules charge 160,273, past its bound of 262,144. The search for
+/// a stable subsumer that the rooted rules make before a derivation
+/// ([`crate::classify::dl_rules::stably_subsumed_with`]) charges its reads, since it
+/// stands in for a conclusion that the run then neither derives nor counts.
 pub(super) struct Scan {
     meter: Meter,
-    prepaid: usize,
-    remainder: usize,
 }
 
 impl Scan {
     pub(super) fn new() -> Self {
         Self {
             meter: Meter::checks(),
-            prepaid: 0,
-            remainder: 0,
         }
     }
 
@@ -245,19 +244,11 @@ impl Scan {
         Some(sig)
     }
 
+    /// Counts `n` reads of the insertion, false once a check of the run's bounds stopped
+    /// the scan.
+    #[inline]
     pub(super) fn read<S: Sink>(&mut self, n: usize, out: &mut S) -> bool {
-        let paid = self.prepaid.min(n);
-        self.prepaid -= paid;
-        if !self.meter.read(n, out) {
-            return false;
-        }
-        let total = self.remainder.saturating_add(n - paid);
-        self.remainder = total % SUBSUME_WORK_READS;
-        if total >= SUBSUME_WORK_READS {
-            out.worked(total / SUBSUME_WORK_READS);
-            return out.go_on();
-        }
-        true
+        self.meter.read(n, out)
     }
 }
 
@@ -573,18 +564,54 @@ mod tests {
         (store, budget)
     }
 
+    /// An insertion's scans check the run's bounds at the meter's cadence and charge the
+    /// work bound nothing, whatever they read: the bound counts conclusions, and the rule
+    /// that derived the clause has counted it. With a charge for the reads, the counting
+    /// run of `ore_ont_1853` passed its bound of 262,144 where its rules charge 160,273.
     #[test]
-    fn fractional_reads_follow_the_store_between_activations() {
-        let mut store = Store::default();
-        let mut first = Budget::default();
-        let mut next = Budget::default();
-        assert!(store.insertion_scan(false, |_, scan| {
-            scan.read(SUBSUME_WORK_READS - 1, &mut first)
-        }));
-        assert_eq!(first.run.work(), 0);
-        assert!(store.insertion_scan(true, |_, scan| scan.read(SUBSUME_WORK_READS + 1, &mut next)));
-        assert_eq!(next.run.work(), 1);
-        assert_eq!(store.subsumption_reads, 0);
+    fn insertion_scans_check_the_bounds_and_charge_no_work() {
+        use crate::classify::dl_rules::{SUBSUME_WORK_READS, meter_probe};
+        // every clause shares its last head literal, and the plain posting has no block
+        // summaries, so the forward search of one more reads them all
+        let n = 4 * METER_CHECK;
+        assert!(n > 8 * SUBSUME_WORK_READS);
+        meter_probe::take();
+        let (mut store, mut budget) = build(n, false);
+        let (reads, checks, most) = meter_probe::take();
+        assert!(reads >= n * (n - 1) / 2, "{reads} reads of {n} insertions");
+        assert!(
+            checks >= reads / METER_CHECK,
+            "{checks} checks of {reads} reads"
+        );
+        assert!(most <= METER_CHECK, "{most} reads between two checks");
+        assert_eq!(budget.run.work(), 0);
+        assert_eq!(budget.run.guard_work(), 0);
+        // one more insertion with a new body: the forward and the backward search both
+        // read the whole posting, and a stop at the first check ends them
+        let one = |store: &mut Store, budget: &mut Budget| {
+            store.add_parts_admitted(
+                vec![Lit::x(n as u32)],
+                vec![Lit::x(9000), Lit::x(9001)],
+                budget,
+            )
+        };
+        budget.checks_left.set(Some(0));
+        assert!(!one(&mut store, &mut budget));
+        assert!(store.interrupted);
+        assert_eq!(store.clauses.len(), n);
+        assert_eq!(budget.run.work(), 0);
+        store.interrupted = false;
+        budget.checks_left.set(None);
+        meter_probe::take();
+        assert!(one(&mut store, &mut budget));
+        let (reads, checks, _) = meter_probe::take();
+        assert!(
+            reads >= 2 * n && checks >= 2,
+            "{reads} reads, {checks} checks"
+        );
+        assert_eq!(store.clauses.len(), n + 1);
+        assert_eq!(budget.run.work(), 0);
+        assert_eq!(store.bytes(), budget.live);
     }
 
     #[test]
@@ -817,7 +844,8 @@ mod tests {
             RetirementPlan::prepare(&store, &[], &[], 0, &mut Scan::new(), &mut out).unwrap();
         let before = out.live;
         out.cadence.set(0);
-        out.checks_left.set(Some(24));
+        // the third check of the bounds, after 3,072 of the 4,160 reads, stops the batch
+        out.checks_left.set(Some(2));
         meter_probe::take();
         meter_probe::take_gap();
         assert!(!plan.retire(&mut store, &mut Scan::new(), &mut out));
@@ -865,7 +893,8 @@ mod tests {
             .unwrap();
         let bound = bound + size_of_val(&*c.lits);
         assert!(out.admit_dl(bound));
-        out.checks_left.set(Some(16));
+        // the third check of the bounds stops the staging of the 4,096 postings
+        out.checks_left.set(Some(2));
         let sig = c.sig();
         assert!(!store.stage_and_publish(
             c,
