@@ -214,6 +214,43 @@ EquivalentClasses(:W ObjectSomeValuesFrom(:hp :InTcell))",
         want: &[("Tcell", "W")],
         defers: false,
     },
+    // a told subsumer of the restriction whose only use is a conjunction: the profile
+    // watches the conjunction's other operand
+    Case {
+        name: "a-told-subsumer-in-a-conjunction",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+EquivalentClasses(:InTcell ObjectSomeValuesFrom(:po :Tcell))
+EquivalentClasses(:TcellNucleus ObjectIntersectionOf(:Nucleus :InTcell))
+EquivalentClasses(:W ObjectSomeValuesFrom(:hp :TcellNucleus))",
+        want: &[("Tcell", "W")],
+        defers: true,
+    },
+    // a conjunction of two restrictions: one defers its states, the other is derived
+    Case {
+        name: "two-restrictions-in-a-conjunction",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Organ ObjectSomeValuesFrom(:hp :Tcell))
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+EquivalentClasses(:Both ObjectIntersectionOf(ObjectSomeValuesFrom(:po :Tcell) ObjectSomeValuesFrom(:po :Organ)))
+EquivalentClasses(:W ObjectSomeValuesFrom(:hp ObjectSomeValuesFrom(:hp :Both)))",
+        want: &[("Organ", "W")],
+        defers: true,
+    },
+    // a restriction disjoint with a class: every member of the set publishes the token
+    Case {
+        name: "a-restriction-in-a-disjointness",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+SubClassOf(:Nucleus :Plant)
+SubClassOf(:Cell ObjectSomeValuesFrom(:hp :Other))
+DisjointClasses(:Plant ObjectSomeValuesFrom(:po :Tcell))",
+        want: &[("Tcell", "http://www.w3.org/2002/07/owl#Nothing")],
+        defers: true,
+    },
 ];
 
 #[test]
@@ -239,6 +276,87 @@ fn the_fixtures_answer_the_same_with_the_states_deferred() {
                 case.name
             );
         }
+    }
+}
+
+/// The repros of the first review of the deferred states, each with the subsumption the
+/// eager rules derive and an earlier deferring run missed.
+const REPROS: &[(&str, &str, &str, &str)] = &[
+    // a context that is its own successor hears of its own new profile and extends the
+    // link to itself again
+    (
+        "a-link-to-itself",
+        "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+InverseObjectProperties(:s :sinv)
+SubClassOf(:A ObjectSomeValuesFrom(:hp :A))
+SubClassOf(:A :Tcell)
+SubClassOf(:A ObjectSomeValuesFrom(:s :Trigger))
+SubClassOf(:Trigger ObjectAllValuesFrom(:sinv :W))
+EquivalentClasses(:Goal ObjectIntersectionOf(:W ObjectSomeValuesFrom(:po :Tcell)))
+EquivalentClasses(:HasGoal ObjectSomeValuesFrom(:hp :Goal))",
+        "A",
+        "HasGoal",
+    ),
+    // `Z ⊑ ∀s.(∃r.Z)` with `s` no inverse of a role under `r` gives a new successor,
+    // which no deferred state stands for
+    (
+        "a-universal-on-the-node-by-another-role",
+        "SubClassOf(:Z ObjectAllValuesFrom(:s ObjectSomeValuesFrom(:r :Z)))
+SubClassOf(:Z ObjectSomeValuesFrom(:s :B))
+SubClassOf(:B ObjectAllValuesFrom(:r :Bad))
+SubClassOf(ObjectIntersectionOf(:Z :Bad) owl:Nothing)
+EquivalentClasses(:Unused ObjectIntersectionOf(:Other ObjectSomeValuesFrom(:r :Z)))",
+        "Z",
+        "http://www.w3.org/2002/07/owl#Nothing",
+    ),
+    // a world wakes a lazy individual of the global state whose successor it changes
+    (
+        "a-world-wakes-a-lazy-individual",
+        "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+InverseObjectProperties(:r :rinv)
+ClassAssertion(:Tcell :a)
+ClassAssertion(owl:Thing :o)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :B))
+SubClassOf(:B ObjectSomeValuesFrom(:r ObjectOneOf(:o)))
+SubClassOf(:C ObjectOneOf(:o))
+SubClassOf(:C ObjectAllValuesFrom(:rinv :Part))
+SubClassOf(ObjectIntersectionOf(:Part ObjectSomeValuesFrom(:po :Tcell)) owl:Nothing)",
+        "C",
+        "http://www.w3.org/2002/07/owl#Nothing",
+    ),
+    // the lazy individual is two links above the context the world changes, and the
+    // context between them never held the state
+    (
+        "a-world-wakes-a-lazy-individual-two-links-up",
+        "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+InverseObjectProperties(:r :rinv)
+ClassAssertion(:Tcell :a)
+ClassAssertion(owl:Thing :o)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :B))
+SubClassOf(:B ObjectSomeValuesFrom(:hp :B2))
+SubClassOf(:B2 ObjectSomeValuesFrom(:r ObjectOneOf(:o)))
+SubClassOf(:C ObjectOneOf(:o))
+SubClassOf(:C ObjectAllValuesFrom(:rinv :Part))
+SubClassOf(ObjectIntersectionOf(:Part ObjectSomeValuesFrom(:po :Tcell)) owl:Nothing)",
+        "C",
+        "http://www.w3.org/2002/07/owl#Nothing",
+    ),
+];
+
+#[test]
+fn the_review_repros_answer_the_same_with_the_states_deferred() {
+    for &(name, body, a, b) in REPROS {
+        let axioms = doc(body);
+        let (out, _) = same_answers(name, &axioms, &Limits::default());
+        let sup = if b.starts_with("http") {
+            Class::new(b.to_string())
+        } else {
+            ex(b)
+        };
+        assert!(out.taxonomy.is_subclass(&ex(a), &sup), "{name}: {a} ⊑ {b}");
     }
 }
 
@@ -513,6 +631,33 @@ fn generated(seed: u64) -> String {
                 writeln!(body, "ObjectPropertyAssertion({r} :i{i} :i0)").unwrap();
             }
         }
+    }
+    // the shapes that the tables join or watch: a conjunction of two restrictions, a
+    // restriction in a set of disjoint classes, alone or with another, and a told
+    // subsumer of a restriction in a conjunction
+    let some = |rng: &mut Rng| {
+        let (r, b) = (role(rng), class(rng));
+        format!("ObjectSomeValuesFrom({r} {b})")
+    };
+    if rng.chance(30) {
+        let (x, y) = (some(&mut rng), some(&mut rng));
+        writeln!(body, "EquivalentClasses(:F0 ObjectIntersectionOf({x} {y}))").unwrap();
+    }
+    if rng.chance(25) {
+        let (x, c) = (some(&mut rng), class(&mut rng));
+        writeln!(body, "DisjointClasses({x} {c})").unwrap();
+    }
+    if rng.chance(15) {
+        let (x, y, c) = (some(&mut rng), some(&mut rng), class(&mut rng));
+        writeln!(body, "DisjointClasses({x} {y} {c})").unwrap();
+    }
+    if rng.chance(30) {
+        let (x, c) = (some(&mut rng), class(&mut rng));
+        writeln!(
+            body,
+            "SubClassOf({x} :X0)\nEquivalentClasses(:G0 ObjectIntersectionOf(:X0 {c}))"
+        )
+        .unwrap();
     }
     body
 }

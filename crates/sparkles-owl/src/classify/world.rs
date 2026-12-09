@@ -23,7 +23,7 @@
 //! the classes it needs are found by the same closure over links.
 
 use super::data::Value;
-use super::index::{BOTTOM, Ex, Halt, Index, Node, Role};
+use super::index::{BOTTOM, Ex, Halt, Index, Node, Role, TOP};
 use super::saturate::{
     CONCLUSION_BYTES, CONTEXT_BYTES, Concl, Contexts, Dynamic, REAL_ROOT, Sink, State, apply,
     flatten, init, init_conjunction,
@@ -2549,6 +2549,9 @@ pub struct World<'a> {
     global_real: &'a [Ex],
     slots: FxHashMap<Ex, Slot>,
     queue: Vec<Ex>,
+    /// the real contexts of the global state whose backward links a world walked to wake
+    /// the lazy contexts of a run that deferred the states of the automata
+    defer_seen: FxHashSet<Ex>,
     pending: Vec<(Ex, Concl)>,
     /// the facts of universal roles that hold in this world alone
     universal: Vec<Ex>,
@@ -3094,6 +3097,7 @@ impl<'a> World<'a> {
             global_real,
             slots: FxHashMap::default(),
             queue: Vec::new(),
+            defer_seen: FxHashSet::default(),
             pending: Vec::new(),
             universal: Vec::new(),
             held: Cell::new(0),
@@ -3187,6 +3191,32 @@ impl<'a> World<'a> {
                 ..Slot::default()
             },
         );
+    }
+
+    /// Activates a context of the global state in the world although no conclusion it
+    /// lacks arrives, which [`World::deliver_one`] would drop: a lazy context of a run
+    /// that deferred the states of the automata then extends its successors again with
+    /// every state ([`super::horn_rules::undefer`]).
+    fn wake(&mut self, to: Ex) {
+        if !self.slots.contains_key(&to) {
+            if self.ix.top_chain.is_some() {
+                self.admit_slot(to);
+                if self.halted {
+                    return;
+                }
+            } else {
+                let real = self.global_real(to);
+                self.held.set(self.held.get() + SLOT_BYTES);
+                self.insert_slot(to, real);
+            }
+        }
+        let slot = self.slots.get_mut(&to).expect("slot");
+        slot.todo.push(Concl::Sub(TOP));
+        self.waiting += 1;
+        if slot.real && !slot.queued {
+            slot.queued = true;
+            self.queue.push(to);
+        }
     }
 
     fn deliver_one(&mut self, to: Ex, c: Concl) {
@@ -3364,6 +3394,37 @@ impl<'a> World<'a> {
                     st.real |= real && st.init;
                     if !copied {
                         self.held.set(self.held.get() + CONTEXT_BYTES);
+                    }
+                    // a real context of the global state that a run deferring the states
+                    // of the automata left lazy is activated in no world unless woken, so
+                    // a state it left out of a successor would never reach this context
+                    // here, which can lie further along real contexts that never held
+                    // the state: the world walks the backward links through the real
+                    // contexts and wakes the lazy ones, each context once
+                    if copied {
+                        let mut stack = super::horn_rules::deferring_sources(ix, e, &st);
+                        let mut wake: Vec<Ex> = Vec::new();
+                        while let Some(src) = stack.pop() {
+                            if !self.defer_seen.insert(src)
+                                || self.slots.get(&src).is_some_and(|s| s.st.is_some())
+                            {
+                                continue;
+                            }
+                            global.with(src, &mut |s, real| {
+                                if real {
+                                    if super::horn_rules::is_lazy(s) {
+                                        wake.push(src);
+                                    }
+                                    stack.extend(super::horn_rules::deferring_sources(ix, src, s));
+                                }
+                            });
+                        }
+                        for src in wake {
+                            self.wake(src);
+                            if self.halted {
+                                return;
+                            }
+                        }
                     }
                     self.checkpoint(todo.len());
                     st

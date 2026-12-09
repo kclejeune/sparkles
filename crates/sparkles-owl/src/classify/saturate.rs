@@ -4058,7 +4058,9 @@ impl Profiles {
             Overflow,
         }
         let set_slot = std::mem::size_of::<OnceLock<Box<[u64]>>>();
-        let mut held = 0usize;
+        // the bytes admitted and not yet kept go back to the budget on every way out,
+        // a panic included
+        let mut guard = DynamicCredit { held: 0, budget };
         let id = if tokens.is_empty() {
             0
         } else {
@@ -4079,12 +4081,14 @@ impl Profiles {
                                 if self.sets[k].get().is_some() {
                                     Some(n)
                                 } else {
-                                    (SEG0 << k).checked_mul(set_slot)?.checked_add(n)
+                                    SEG0.checked_shl(k as u32)?
+                                        .checked_mul(set_slot)?
+                                        .checked_add(n)
                                 }
                             });
                         match total {
                             None => Step::Overflow,
-                            Some(total) if total <= held => {
+                            Some(total) if total <= guard.held => {
                                 let seg = self.sets[k].get_or_init(|| {
                                     (0..SEG0 << k).map(|_| OnceLock::new()).collect()
                                 });
@@ -4092,37 +4096,25 @@ impl Profiles {
                                 ids.insert(tokens.into(), id as u32);
                                 Step::New(id as u32, total)
                             }
-                            Some(total) => Step::Need(total - held),
+                            Some(total) => Step::Need(total - guard.held),
                         }
                     }
                 };
                 match step {
-                    Step::Have(id) => {
-                        if held > 0 {
-                            budget.credit(held);
-                            held = 0;
-                        }
-                        break id;
-                    }
+                    Step::Have(id) => break id,
                     Step::New(id, used) => {
                         kept.fetch_add(used, Ordering::Relaxed);
-                        held -= used;
+                        guard.held -= used;
                         break id;
                     }
                     Step::Need(more) => {
-                        if !budget.admit(more) {
-                            if held > 0 {
-                                budget.credit(held);
-                            }
+                        if !guard.budget.admit(more) {
                             return None;
                         }
-                        held += more;
+                        guard.held += more;
                     }
                     Step::Overflow => {
-                        if held > 0 {
-                            budget.credit(held);
-                        }
-                        budget.on_overflow();
+                        guard.budget.on_overflow();
                         return None;
                     }
                 }
@@ -4134,23 +4126,17 @@ impl Profiles {
             None => {
                 let (k, at) = seg_of((e - self.base) as usize);
                 let bytes = (k < self.conj.len())
-                    .then(|| (SEG0 << k).checked_mul(4))
+                    .then(|| SEG0.checked_shl(k as u32)?.checked_mul(4))
                     .flatten();
                 let Some(bytes) = bytes else {
-                    if held > 0 {
-                        budget.credit(held);
-                    }
-                    budget.on_overflow();
+                    guard.budget.on_overflow();
                     return None;
                 };
-                if held < bytes {
-                    if !budget.admit(bytes - held) {
-                        if held > 0 {
-                            budget.credit(held);
-                        }
+                if guard.held < bytes {
+                    if !guard.budget.admit(bytes - guard.held) {
                         return None;
                     }
-                    held = bytes;
+                    guard.held = bytes;
                 }
                 let mut made = false;
                 let seg = self.conj[k].get_or_init(|| {
@@ -4159,14 +4145,11 @@ impl Profiles {
                 });
                 if made {
                     kept.fetch_add(bytes, Ordering::Relaxed);
-                    held -= bytes;
+                    guard.held -= bytes;
                 }
                 &seg[at]
             }
         };
-        if held > 0 {
-            budget.credit(held);
-        }
         slot.store(id, Ordering::Release);
         Some(true)
     }
@@ -6389,7 +6372,9 @@ impl<'a> Run<'a> {
                         if horn_rules::flush_defer(self.ix, me, &mut st, &mut out) {
                             continue;
                         }
-                        horn_rules::publish(self.ix, me, &st, &mut out);
+                        if horn_rules::publish(self.ix, me, &st, &mut out) {
+                            continue;
+                        }
                     } else if R::HORN && horn_rules::flush(self.ix, me, &mut st, &mut out) {
                         continue;
                     }

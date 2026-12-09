@@ -11069,6 +11069,9 @@ impl Saturation {
                     stats.dl_over_budget = over;
                     stats.dl_attempt_over = attempt;
                     stats.bounds_certified = true;
+                    // a run of the bounds starts with the states deferred when the
+                    // classification's own Horn run deferred them
+                    stats.horn_deferred |= old.horn_deferred || session.defer.get();
                     r = Ok((consistent, Some(tax), stats));
                 }
                 Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => (),
@@ -15440,6 +15443,24 @@ impl Saturation {
         } else if let Some(h) = &ix.horn {
             debug_assert_eq!(h.base as usize, n);
             if h.defer.is_some() {
+                // the profiles' index, one id of four bytes for each context of the
+                // index, is admitted beside the index before it is made
+                let index = n.saturating_mul(4);
+                if limits.max_memory.is_some_and(|m| {
+                    rebuilt_ix_bytes
+                        .saturating_add(rebuilt_ax_bytes)
+                        .saturating_add(held_bytes)
+                        .saturating_add(index)
+                        > m
+                }) {
+                    return Err(Error::Memory {
+                        limit: limits.max_memory.unwrap_or(usize::MAX),
+                        used: rebuilt_ix_bytes
+                            .saturating_add(rebuilt_ax_bytes)
+                            .saturating_add(held_bytes)
+                            .saturating_add(index),
+                    });
+                }
                 Some(saturate::Dynamic::with_profiles(n as Ex))
             } else {
                 Some(saturate::Dynamic::new(n as Ex))

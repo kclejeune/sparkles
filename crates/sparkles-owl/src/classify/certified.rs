@@ -84,6 +84,8 @@ impl Session<'_> {
             }
             _ => None,
         };
+        // whether the run whose answer the component keeps deferred the states
+        let mut deferred = first;
         if let Some(defer) = again {
             sat.reset_empty();
             sat.horn_defer = defer;
@@ -105,6 +107,7 @@ impl Session<'_> {
                     if defer && next.is_ok() {
                         self.defer.set(true);
                     }
+                    deferred = defer;
                     r = next;
                 }
             }
@@ -112,13 +115,14 @@ impl Session<'_> {
         sat.skip_dl = false;
         self.peak.set(peak.max(sat.accepted_peak));
         match r {
-            Ok((consistent, t, stats))
+            Ok((consistent, t, mut stats))
                 if sat.excluded.is_empty()
                     && sat.partial.is_none()
                     && !sat.rooted_declined
                     && (!horn || stats.dl_work == 0) =>
             {
                 self.peak.set(self.peak.get().max(stats.peak_memory));
+                stats.horn_deferred |= deferred;
                 Ok(t.or(certified_taxonomy).map(|t| (consistent, t, stats)))
             }
             Ok(_) | Err(Error::Incomplete(_)) => Ok(None),

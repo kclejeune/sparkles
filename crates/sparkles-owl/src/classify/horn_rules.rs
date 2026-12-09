@@ -835,7 +835,7 @@ pub fn profile_sub(ix: &Index, d: Ex) {
     let Some(df) = defer(ix) else { return };
     let watch = df.watch(d);
     if !watch.is_empty() {
-        PROFILE_LOCAL.with(|v| v.borrow_mut().extend(watch.iter().map(|&k| token(k, d))));
+        PROFILE_LOCAL.with(|v| v.borrow_mut().extend_from_slice(watch));
     }
 }
 
@@ -932,10 +932,13 @@ fn shares_element(ix: &Index, me: Ex, st: &State) -> bool {
 /// the states of the automata: the tokens of the watched expressions it holds, and the
 /// tokens of each successor's profile whose role the link is under, so that a token
 /// reaches every context from which links under its role lead to the expression. A
-/// profile only grows. The predecessors that read it are told when it changed.
+/// profile only grows. The predecessors that read it are told when it changed. A link
+/// from the context to itself makes it its own predecessor, which hears of the new
+/// profile through `PROFILE_SUCC` and extends the link again: the call then returns
+/// true, and the activation goes on to flush.
 #[inline(never)]
-pub fn publish<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) {
-    let Some(d) = defer(ix) else { return };
+pub fn publish<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) -> bool {
+    let Some(d) = defer(ix) else { return false };
     let mut add = PROFILE_LOCAL.with(|v| std::mem::take(&mut *v.borrow_mut()));
     let mut changed = PROFILE_SUCC.with(|v| std::mem::take(&mut *v.borrow_mut()));
     PROFILE_NEW.with(|v| changed.append(&mut v.borrow_mut()));
@@ -955,7 +958,7 @@ pub fn publish<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) {
             if work >= POLL {
                 work = 0;
                 if !out.go_on() {
-                    return;
+                    return false;
                 }
             }
             add.extend(
@@ -970,31 +973,38 @@ pub fn publish<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) {
         add.extend((0..d.keys()).map(|k| token(k, TOP)));
     }
     if add.is_empty() {
-        return;
+        return false;
     }
     let mine = out.profile(me);
     add.sort_unstable();
     add.dedup();
     add.retain(|t| mine.binary_search(t).is_err());
     if add.is_empty() {
-        return;
+        return false;
     }
     let mut all = Vec::with_capacity(mine.len() + add.len());
     all.extend_from_slice(mine);
     all.extend_from_slice(&add);
     all.sort_unstable();
     if out.publish_profile(me, &all) != Some(true) {
-        return;
+        return false;
     }
+    let mut own = false;
     for (r, srcs) in &st.back {
         if d.reads(*r) {
             for &e in &srcs.list {
                 if e != me {
                     out.send(e, Concl::SuccIn(me, TOP));
+                } else {
+                    own = true;
                 }
             }
         }
     }
+    if own {
+        profile_changed(me);
+    }
+    own
 }
 
 /// The fillers of `fs` that R3 gives the successor by `r` in `n` in a run that defers
@@ -1039,7 +1049,7 @@ fn deferred<S: Sink>(
                             }
                         }
                     }
-                    if d.needed(ix, s, prof) {
+                    if d.needed(s, prof) {
                         kept.push(a);
                     }
                 }
@@ -1055,6 +1065,33 @@ fn deferred<S: Sink>(
     }
     DEFER_SKIPPED.with(|c| c.set(true));
     Some(kept)
+}
+
+/// The sources of the context's backward links along which a run that defers the
+/// states of the automata can have left a state out of this context. A world that takes
+/// a copy of the context wakes those of them that are lazy and real, since it activates
+/// no other context of the global state and a state that such a source left out would
+/// otherwise never reach this context there.
+pub fn deferring_sources(ix: &Index, me: Ex, st: &State) -> Vec<Ex> {
+    let Some(d) = defer(ix) else {
+        return Vec::new();
+    };
+    let mut srcs: Vec<Ex> = st
+        .back
+        .iter()
+        .filter(|(r, _)| d.carries(*r))
+        .flat_map(|(_, s)| s.list.iter().copied())
+        .filter(|&e| e != me)
+        .collect();
+    srcs.sort_unstable();
+    srcs.dedup();
+    srcs
+}
+
+/// Whether a flush of a run that deferred the states of the automata left a state out of
+/// one of the context's successors.
+pub fn is_lazy(st: &State) -> bool {
+    st.extra.as_ref().is_some_and(|x| x.horn.lazy)
 }
 
 /// Makes the next flush of a context extend every successor again with every filler,
