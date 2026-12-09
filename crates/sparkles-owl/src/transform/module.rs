@@ -147,6 +147,157 @@ pub(crate) fn bottom_module_refs<'a>(
     Ok(Some(out))
 }
 
+pub(crate) struct SourceModuleLimits {
+    pub(crate) work: usize,
+    pub(crate) rows: usize,
+}
+
+/// Builds one original-row index and collects the union of M(∅), the omitted rows,
+/// and the singleton bottom modules that intersect an omitted row. Each remaining
+/// source has its entire module in the retained ontology. A class in the signature
+/// of a finished module has its singleton module inside that module by monotonicity.
+pub(crate) fn source_modules<'a>(
+    rows: &[&'a AxiomKind],
+    sources: &[&Class],
+    omitted: impl Fn(&AxiomKind) -> bool,
+    bounds: SourceModuleLimits,
+    reads: &mut usize,
+    stop: &dyn Fn() -> bool,
+    meter: &Meter<'_>,
+) -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
+    let mark = meter.mark();
+    let work = Work {
+        done: Cell::new(0),
+        budget: bounds.work,
+        stop,
+        halted: Cell::new(None),
+        meter,
+    };
+    let result = (|| {
+        let ix = Index::build(rows, Some(meter), stop).map_err(|h| match h {
+            Halt::Stopped => Stopped::Caller,
+            _ => Stopped::Memory,
+        })?;
+        source_union(&ix, sources, omitted, bounds.rows, &work)
+    })();
+    *reads = work.done.get();
+    meter.settle(
+        mark,
+        0,
+        result
+            .as_ref()
+            .ok()
+            .and_then(|r| r.as_ref())
+            .map_or(0, |v| v.capacity() * size_of::<&AxiomKind>()),
+    );
+    result
+}
+
+fn source_union<'a>(
+    ix: &Index<'a>,
+    sources: &[&Class],
+    omitted: impl Fn(&AxiomKind) -> bool,
+    max_rows: usize,
+    work: &Work<'_>,
+) -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
+    let meter = work.meter;
+    let stop = work.stop;
+    let mut x = Extraction::new(ix, Mode::Bottom, None, work);
+    x.count_postings = true;
+    if !meter.grow(ix.axioms.len().saturating_add(ix.names.len())) {
+        return Err(Stopped::Memory);
+    }
+    let mut member = Vec::with_capacity(ix.axioms.len());
+    let mut count = 0;
+    for (i, ax) in ix.axioms.iter().enumerate() {
+        if polled(i, stop) {
+            return Err(Stopped::Caller);
+        }
+        let selected = omitted(ax);
+        member.push(selected);
+        count += usize::from(selected);
+    }
+    let mut seen = vec![false; ix.names.len()];
+    let mut global_hit = false;
+    let mut take = |j: usize| {
+        global_hit |= omitted(ix.axioms[j]);
+        count += usize::from(!member[j]);
+        member[j] = true;
+        Step::Go
+    };
+    x.extend(&[], &mut take, &mut |_| Step::Go);
+    if work.halted.get().is_none() && !x.freeze() {
+        return Err(Stopped::Memory);
+    }
+    let mut visited = Vec::new();
+    for (i, src) in sources.iter().enumerate() {
+        if polled(i, stop) {
+            return Err(Stopped::Caller);
+        }
+        if work.halted.get().is_some() || count > max_rows {
+            break;
+        }
+        let Some(id) = ix.id(src.as_str()) else {
+            continue;
+        };
+        if seen[id as usize] {
+            continue;
+        }
+        x.begin();
+        visited.clear();
+        let mut dirty = false;
+        x.extend(
+            &[id],
+            &mut |j| {
+                dirty |= omitted(ix.axioms[j]);
+                if work.push(&mut visited, j) {
+                    Step::Go
+                } else {
+                    Step::Stop
+                }
+            },
+            &mut |_| Step::Go,
+        );
+        // Rows shared with the empty module are already in the union. If it
+        // intersects L, every singleton needs certification by its full module.
+        if dirty || global_hit {
+            for (k, &j) in visited.iter().enumerate() {
+                if polled(k, stop) {
+                    return Err(Stopped::Caller);
+                }
+                count += usize::from(!member[j]);
+                member[j] = true;
+            }
+        }
+        for (k, e) in x.added().enumerate() {
+            if polled(k, stop) {
+                return Err(Stopped::Caller);
+            }
+            seen[e as usize] = true;
+        }
+        seen[id as usize] = true;
+    }
+    match work.halted.get() {
+        Some(Halt::Stopped) => return Err(Stopped::Caller),
+        Some(Halt::Memory) => return Err(Stopped::Memory),
+        Some(Halt::Budget) => return Ok(None),
+        None => {}
+    }
+    if count > max_rows {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for (i, (&ax, selected)) in ix.axioms.iter().zip(member).enumerate() {
+        if polled(i, stop) {
+            return Err(Stopped::Caller);
+        }
+        if selected && !meter.push(&mut out, ax) {
+            return Err(Stopped::Memory);
+        }
+    }
+    Ok(Some(out))
+}
+
 /// What a classification that left axioms out still answers in full.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Coverage {
@@ -1072,6 +1223,7 @@ struct Extraction<'i> {
     mod_stamp: Vec<u32>,
     stamp: u32,
     frozen: bool,
+    count_postings: bool,
     added: Vec<u32>,
 }
 
@@ -1101,6 +1253,7 @@ impl<'i> Extraction<'i> {
             mod_stamp: Vec::new(),
             stamp: 0,
             frozen: false,
+            count_postings: false,
             added: Vec::new(),
         }
     }
@@ -1298,13 +1451,15 @@ impl<'i> Extraction<'i> {
         entity: &mut dyn FnMut(u32) -> Step,
         queue: &mut Vec<u32>,
     ) -> bool {
-        if self.include.is_some_and(|m| !m[j]) || self.in_module(j) {
-            return true;
-        }
+        let skip = self.include.is_some_and(|m| !m[j]) || self.in_module(j);
         if let Some(w) = self.work
+            && (!skip || self.count_postings)
             && !w.step()
         {
             return false;
+        }
+        if skip {
+            return true;
         }
         // the cheap necessary condition first, then the rules
         if self.mode == Mode::Bottom

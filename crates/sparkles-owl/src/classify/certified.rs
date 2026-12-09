@@ -1,0 +1,234 @@
+//! Shared admission and exact component runs for certified classifications.
+use super::*;
+use std::cell::Cell;
+
+pub(super) struct Session<'l> {
+    pub(super) limits: &'l Limits,
+    pub(super) admitted: &'l std::sync::Arc<AtomicUsize>,
+    pub(super) peak: Cell<usize>,
+    pub(super) held: usize,
+}
+impl Session<'_> {
+    pub(super) fn accept(&self, used: usize) -> bool {
+        let mut paid = self.admitted.load(Ordering::Relaxed);
+        let f = self
+            .limits
+            .charge
+            .as_deref()
+            .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+        if !cover_memory(used, self.limits.max_memory, f, &mut paid) {
+            return false;
+        }
+        self.admitted.store(paid, Ordering::Relaxed);
+        self.peak.set(self.peak.get().max(used));
+        true
+    }
+
+    /// Classifies a component without reentering the optional planner. The caller
+    /// includes every other live buffer in `beside`. Only a complete run can
+    /// supply positive and negative rows. An inconsistent subset is a certificate too.
+    pub(super) fn exact(
+        &self,
+        sat: &mut Saturation,
+        rows: &[&AxiomKind],
+        changes: Option<Changes<'_>>,
+        beside: usize,
+        horn: bool,
+    ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
+        let mut peak = self.peak.get();
+        sat.skip_dl = horn;
+        let r = sat.run(
+            rows,
+            changes,
+            self.held.saturating_add(beside),
+            self.limits,
+            self.admitted,
+            &mut peak,
+            true,
+            AttemptProvenance::Ineligible,
+        );
+        sat.skip_dl = false;
+        self.peak.set(peak.max(sat.accepted_peak));
+        match r {
+            Ok((consistent, Some(t), stats))
+                if sat.excluded.is_empty()
+                    && sat.partial.is_none()
+                    && !sat.rooted_declined
+                    && (!horn || stats.dl_work == 0) =>
+            {
+                self.peak.set(self.peak.get().max(stats.peak_memory));
+                Ok(Some((consistent, t, stats)))
+            }
+            Ok(_) | Err(Error::Incomplete(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn outside(&self, rows: &[&AxiomKind], beside: usize) -> Result<OutsideEl, Error> {
+        let mut paid = self.admitted.load(Ordering::Relaxed);
+        let mut peak = self.peak.get();
+        let mut scratch = PostRunScratch {
+            base: self.held.saturating_add(beside),
+            peak: &mut peak,
+            paid: &mut paid,
+            limits: self.limits,
+            charge: self.limits.charge.as_deref().map(|f| f as _),
+            check_stop: true,
+            scratch: 0,
+        };
+        let outside = dl_reduce::Reduction::outside_el(rows, &[], &mut scratch);
+        self.admitted.store(paid, Ordering::Relaxed);
+        self.peak.set(peak);
+        outside
+    }
+}
+
+/// Entailed named inclusions whose reflexive-transitive closure is the certified
+/// hierarchy. Re-saturating the retained original axioms with these generators
+/// computes equivalence and direct edges globally and backs all ordinary query APIs.
+/// This adapter requires a separate proof of row completeness, consistency,
+/// original name coverage, individual answers and the original role hierarchy.
+#[derive(Default)]
+pub(super) struct Rows {
+    pub(super) axioms: Vec<AxiomKind>,
+    heap: usize,
+}
+
+impl Rows {
+    pub(super) fn bytes(&self) -> usize {
+        vec_bytes(&self.axioms).saturating_add(self.heap)
+    }
+
+    pub(super) fn from_taxonomy(
+        tax: &Taxonomy,
+        meter: &crate::transform::Meter<'_>,
+        limits: &Limits,
+    ) -> Result<Self, Error> {
+        let mut out = Self::default();
+        let mut steps = 0usize;
+        let mut insert = |c: &Class, parent: Option<&Class>| -> Result<(), Error> {
+            if steps.is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            steps += 1;
+            let heap = c.as_str().len() + parent.map_or(0, |p| p.as_str().len());
+            admit(meter.grow(heap), limits)?;
+            let ax = match parent {
+                Some(p) => AxiomKind::SubClassOf(c.clone().into(), p.clone().into()),
+                None => AxiomKind::Declaration(Entity::Class(c.clone())),
+            };
+            admit(meter.push(&mut out.axioms, ax), limits)?;
+            out.heap += heap;
+            Ok(())
+        };
+        for node in tax.nodes() {
+            let Some(first) = node.classes.first() else {
+                continue;
+            };
+            // Preserve isolated names even when their only logical occurrence
+            // was in an omitted axiom. Built-ins are present in every taxonomy.
+            if node.classes.len() == 1
+                && node.parents.is_empty()
+                && !matches!(
+                    first.as_str(),
+                    crate::vocab::OWL_THING | crate::vocab::OWL_NOTHING
+                )
+            {
+                insert(first, None)?;
+            }
+            for c in &node.classes[1..] {
+                insert(c, Some(first))?;
+                insert(first, Some(c))?;
+            }
+            for &p in &node.parents {
+                insert(first, Some(&tax.node(p).classes[0]))?;
+            }
+        }
+        sort(&mut out.axioms, limits)?;
+        Ok(out)
+    }
+
+    /// The original retained rows may already assert a generator. Give that
+    /// occurrence to the original input so removing it on a later edit creates
+    /// the right structural difference for the EL normalization.
+    pub(super) fn remove_asserted(
+        &mut self,
+        retained: &[&AxiomKind],
+        meter: &crate::transform::Meter<'_>,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        admit(meter.grow(self.axioms.len()), limits)?;
+        let mut asserted = vec![false; self.axioms.len()];
+        for (i, ax) in retained.iter().enumerate() {
+            if i.is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            if let Ok(j) = self.axioms.binary_search(ax) {
+                asserted[j] = true;
+            }
+        }
+        let mut kept = 0;
+        let mut heap = 0;
+        for (i, present) in asserted.iter().enumerate() {
+            if i.is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            if !present {
+                self.axioms.swap(kept, i);
+                heap += axiom_retained_heap_bytes(&self.axioms[kept]);
+                kept += 1;
+            }
+        }
+        while self.axioms.len() > kept {
+            if self.axioms.len().is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            self.axioms.pop();
+        }
+        meter.free(asserted.len() + self.heap.saturating_sub(heap));
+        self.heap = heap;
+        Ok(())
+    }
+}
+
+pub(super) fn admit(ok: bool, limits: &Limits) -> Result<(), Error> {
+    ok.then_some(()).ok_or(Error::Memory {
+        limit: limits.max_memory.unwrap_or(usize::MAX),
+        used: usize::MAX,
+    })
+}
+
+pub(super) fn sort<T: Ord>(rows: &mut [T], limits: &Limits) -> Result<(), Error> {
+    let mut work = 0;
+    dl_rules::sort_polled(rows, &mut |n| {
+        work += n;
+        if work >= RANGE_POLL_STEP {
+            work = 0;
+            poll(limits)?;
+        }
+        Ok(())
+    })
+}
+
+/// Records work even if a speculative component leaves the saturation through
+/// cancellation, admission refusal or a late restart. Reads the existing
+/// counter once after the workers join, including when the contexts are kept.
+pub(super) struct Attempt {
+    pub(super) run: Option<dl_rules::DlRun>,
+    pub(super) spent: Option<std::sync::Arc<AtomicUsize>>,
+}
+
+impl Attempt {
+    pub(super) fn take(&mut self) -> Option<dl_rules::DlRun> {
+        if let (Some(run), Some(spent)) = (&self.run, &self.spent) {
+            spent.fetch_add(run.work(), Ordering::Relaxed);
+        }
+        self.run.take()
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.take();
+    }
+}
