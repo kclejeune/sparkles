@@ -172,10 +172,9 @@ impl NativePreparedQuery {
         // Preserve ordinary automatic streaming and strict materialization refusal:
         // - Explicit Streaming always opens a cursor.
         // - Auto with `allowMaterialization: false` routes through strict cursor admission.
-        // - Auto without bindings routes through `query_execution` so large scans stream
-        //   and OOM-retryable queries fall back to a cursor.
-        // - Eager (and Auto with bindings when materialization is allowed, where core
-        //   never auto-streams) executes the retained parsed AST directly (`parseMs == 0`).
+        // - Auto without bindings routes through `query_execution`, which streams it.
+        // - Eager, and Auto with bindings when materialization is allowed, as the server's
+        //   policy runs them, executes the retained parsed AST directly (`parseMs == 0`).
         let use_policy_cursor = mode == sparkles::sparql::ExecutionMode::Streaming
             || (mode == sparkles::sparql::ExecutionMode::Auto && (strict || !has_bindings));
 

@@ -58,15 +58,13 @@ pub struct AutoRequest<'a> {
     pub prefixes: std::collections::BTreeMap<String, String>,
     pub io: Option<Arc<sparkles::ioacct::Profile>>,
     pub quick_key: u64,
-    pub auto: bool,
-    pub trial: bool,
-    pub claim: Option<Arc<TrialClaim>>,
 }
 
 /// Outcome of [`run_in_place`] or [`run_auto_pool`].
 #[allow(clippy::large_enum_variant)]
 pub enum AutoOutcome {
-    /// Automatic execution (or eager trial) produced a materialized result.
+    /// A collected result, which the automatic route no longer produces but whose
+    /// response path the in-place eager route of tests shares.
     Eager {
         result: sparkles::sparql::QueryResult,
         seq: u64,
@@ -162,12 +160,26 @@ struct OpenState {
     fmt: ResolvedFormat,
     /// whether the answer's spans include the cursor's operators
     keep_plan: bool,
-    _claim: Option<Arc<TrialClaim>>,
 }
 
 /// How a cursor's answer ended: its statistics, and its final plan when the answer's
 /// spans include its operators.
-type Ended = (CursorStats, Option<CursorPlan>);
+type Ended = (
+    CursorStats,
+    Option<CursorPlan>,
+    Option<sparkles_runtime::geo::Work>,
+);
+
+/// The work of the spatial operators of `execution`, for the request's metrics.
+fn execution_geo(execution: &QueryExecution) -> Option<sparkles_runtime::geo::Work> {
+    match execution {
+        QueryExecution::Select(c) => sparkles_runtime::geo::cursor_plan_work(c.plan()),
+        QueryExecution::Graph(c) => sparkles_runtime::geo::cursor_plan_work(c.plan()),
+        QueryExecution::Ask(r) | QueryExecution::Eager(r) => {
+            sparkles_runtime::geo::plan_work(r.result().plan())
+        }
+    }
+}
 
 /// The plan of a cursor whose spans [`sparkles_runtime::otel::cursor_done`] writes, when
 /// `keep` and the plan is shallow enough for its spans. A deeper plan has none.
@@ -284,7 +296,7 @@ fn write_cursor_execution(
         QueryExecution::Graph(c) => span_plan(keep_plan, c.plan()),
         _ => None,
     };
-    *stats_slot.lock() = Some((cursor.stats(), plan));
+    *stats_slot.lock() = Some((cursor.stats(), plan, execution_geo(cursor)));
     result
 }
 
@@ -296,9 +308,9 @@ fn finish_stream_end(
     final_report: &DeferredReport,
     shared: &SharedReportState,
 ) {
-    let (stats, plan) = match ended {
-        Some((stats, plan)) => (Some(stats), plan),
-        None => (None, None),
+    let (stats, plan, geo_work) = match ended {
+        Some((stats, plan, geo)) => (Some(stats), plan, geo),
+        None => (None, None, None),
     };
     ended_slot.lock().clone_from(&stats);
     let wait_ms = shared.waits.wait_ms();
@@ -331,6 +343,7 @@ fn finish_stream_end(
         rows_produced: stats.as_ref().map(|s| s.rows_produced),
         cursor_status: stats.as_ref().map(|s| s.status),
         transport_wait_ms: Some(wait_ms),
+        geo_work,
         ..Default::default()
     });
 }
@@ -413,33 +426,31 @@ fn finish_serialized_response(
     let abort = serialized.abort_handle();
     let mut describe_truncated = false;
     let body = match serialized {
+        // An automatic answer whose whole body is known is sent with its length, as an
+        // eager one is, and has no query left to cancel.
+        stream::Serialized::Whole { body, .. } if quick.is_some() => {
+            describe_truncated = ended.lock().as_ref().is_some_and(|s| s.describe_truncated);
+            record_whole(quick, &meta, ended);
+            drop(guard);
+            Body::from(body)
+        }
         stream::Serialized::Whole { body, .. } => {
             describe_truncated = ended.lock().as_ref().is_some_and(|s| s.describe_truncated);
-            if let Some((key, began)) = quick {
-                if meta.algorithmic {
-                    QUICK.record(key, f64::INFINITY);
-                } else if ended.lock().as_ref().map(|s| s.status) == Some(CursorStatus::Complete) {
-                    let ms = began.elapsed().as_secs_f64() * 1000.0;
-                    if meta.fmt.kind == QueryKind::Ask {
-                        QUICK.record_ask(key, ms);
-                    } else {
-                        QUICK.record_cursor(key, ms);
-                    }
-                }
-            }
-            Body::from(body)
+            Body::from_stream(CancelBody {
+                inner: Body::from(body).into_data_stream(),
+                _guard: guard,
+            })
         }
         stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => {
             if let Some((key, _)) = quick {
                 QUICK.record(key, f64::INFINITY);
             }
-            body
+            Body::from_stream(CancelBody {
+                inner: body.into_data_stream(),
+                _guard: guard,
+            })
         }
     };
-    let body = Body::from_stream(CancelBody {
-        inner: body.into_data_stream(),
-        _guard: guard,
-    });
     let mut response = build_cursor_headers(
         ds,
         params,
@@ -457,6 +468,23 @@ fn finish_serialized_response(
         response.extensions_mut().insert(abort);
     }
     Ok(response)
+}
+
+/// Remember how long an automatic query whose whole body is known took, unless it called
+/// an algorithm or did not complete.
+fn record_whole(
+    quick: Option<(u64, Instant)>,
+    meta: &OpenMeta,
+    ended: &parking_lot::Mutex<Option<CursorStats>>,
+) {
+    if let Some((key, began)) = quick {
+        if meta.algorithmic {
+            QUICK.record(key, f64::INFINITY);
+        } else if ended.lock().as_ref().map(|s| s.status) == Some(CursorStatus::Complete) {
+            let ms = began.elapsed().as_secs_f64() * 1000.0;
+            QUICK.record(key, ms);
+        }
+    }
 }
 
 /// Whether the text of a query has the keyword DESCRIBE, in any case, which every
@@ -565,12 +593,10 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
                     seq,
                     fmt,
                     keep_plan: sparkles_runtime::otel::wants_plan(t0),
-                    _claim: None,
                 },
             })
         },
         move |mut state, writer| {
-            let _claim = state._claim;
             write_cursor_execution(
                 &mut state.cursor,
                 writer,
@@ -627,9 +653,8 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
     }
 }
 
-/// Pool route for `execution=auto` (or an eager trial) when not running in place: opens
-/// the query and, if automatic execution selects a cursor, writes its body in the same
-/// blocking-pool task (item 534).
+/// Pool route for `execution=auto` when not running in place: opens the query's cursor and
+/// writes its body in the same blocking-pool task (item 534).
 pub(super) async fn run_auto_pool(
     ds: Arc<Dataset>,
     req: AutoRequest<'_>,
@@ -650,9 +675,6 @@ pub(super) async fn run_auto_pool(
         prefixes: prefix_map,
         io,
         quick_key,
-        auto,
-        trial,
-        claim,
     } = req;
     let timeout = options.timeout;
     let with_extra = !options.default_graph_extra.is_empty();
@@ -679,7 +701,6 @@ pub(super) async fn run_auto_pool(
     let final_report = deferred.clone();
 
     let open_ds = ds.clone();
-    let open_claim = claim.clone();
     let opened = stream::open_and_serialize_controlled(
         limit,
         /* early */ false,
@@ -689,37 +710,17 @@ pub(super) async fn run_auto_pool(
             let t0 = sparkles_runtime::otel::start();
             let (snap, resolved) = history::snapshot_for(&open_ds, at.as_ref(), &options)?;
             let seq = snap.commit;
-            let automatic = |snap, opts: &QueryOptions| {
-                super::sparql::parse_cache::query_execution_with_plan_cached(
-                    snap,
-                    &query,
-                    opts,
-                    &Default::default(),
-                    ExecutionMode::Auto,
-                )
-                .map(|execution| match execution {
-                    QueryExecution::Eager(r) => Ran::Eager(r.into_result()),
-                    cursor => Ran::Cursor(Box::new(cursor)),
-                })
-            };
-            let ran = if auto {
-                automatic(snap, &options)
-            } else if trial {
-                let shared = one_request(&options);
-                match super::sparql::parse_cache::query_with_plan_cached(
-                    snap.clone(),
-                    &query,
-                    &shared,
-                ) {
-                    Err(f) if outgrew_memory(&f.error) => {
-                        QUICK.record_eager_failure(quick_key);
-                        automatic(snap, &shared)
-                    }
-                    ran => ran.map(Ran::Eager),
-                }
-            } else {
-                unreachable!("run_auto_pool handles auto or trial")
-            };
+            let ran = super::sparql::parse_cache::query_execution_with_plan_cached(
+                snap,
+                &query,
+                &options,
+                &Default::default(),
+                ExecutionMode::Auto,
+            )
+            .map(|execution| match execution {
+                QueryExecution::Eager(r) => Ran::Eager(r.into_result()),
+                cursor => Ran::Cursor(Box::new(cursor)),
+            });
             match ran {
                 Ok(Ran::Eager(r)) => {
                     tracing::debug!(target: "sparkles::http::cursor", "query executed in {:?} ({} results)", t.elapsed(), r.len());
@@ -769,7 +770,6 @@ pub(super) async fn run_auto_pool(
                             seq,
                             fmt,
                             keep_plan: sparkles_runtime::otel::wants_plan(t0),
-                            _claim: open_claim,
                         },
                     })
                 }
@@ -777,7 +777,6 @@ pub(super) async fn run_auto_pool(
             }
         },
         move |mut state, writer| {
-            let _claim = state._claim;
             write_cursor_execution(
                 &mut state.cursor,
                 writer,
@@ -849,7 +848,6 @@ pub(super) async fn run_auto_pool(
                 &failed_plan,
                 deferred,
             )?;
-            drop(claim);
             Ok(AutoOutcome::Responded(resp))
         }
     }
@@ -871,6 +869,7 @@ enum InPlaceWork {
         meta: OpenMeta,
         stats: CursorStats,
         serialize_ms: f64,
+        geo: Option<sparkles_runtime::geo::Work>,
     },
     CursorFailed {
         error: Error,
@@ -879,6 +878,7 @@ enum InPlaceWork {
         meta: OpenMeta,
         stats: Option<CursorStats>,
         serialize_ms: f64,
+        geo: Option<sparkles_runtime::geo::Work>,
     },
     CursorHandoff {
         writer: CursorWriter<LimitedWriter<stream::SwitchWriter>>,
@@ -934,7 +934,6 @@ async fn run_in_place_mode(
         prefixes: prefix_map,
         io,
         quick_key,
-        claim,
         ..
     } = req;
     let timeout = options.timeout;
@@ -1044,6 +1043,7 @@ async fn run_in_place_mode(
                             meta,
                             stats,
                             serialize_ms,
+                            geo: execution_geo(&exec_stats),
                         }
                     }
                     Ok(()) => InPlaceWork::CursorFallback {
@@ -1061,6 +1061,7 @@ async fn run_in_place_mode(
                             meta,
                             stats: Some(stats),
                             serialize_ms,
+                            geo: execution_geo(&exec_stats),
                         }
                     }
                 }
@@ -1105,6 +1106,7 @@ async fn run_in_place_mode(
                             meta,
                             stats,
                             serialize_ms,
+                            geo: sparkles_runtime::geo::cursor_plan_work(cursor_writer.plan()),
                         }
                     }
                     Ok(WriteStep::Paused) | Ok(WriteStep::Done(_)) => InPlaceWork::CursorHandoff {
@@ -1139,6 +1141,7 @@ async fn run_in_place_mode(
                             meta,
                             stats: Some(stats),
                             serialize_ms,
+                            geo: sparkles_runtime::geo::cursor_plan_work(cursor_writer.plan()),
                         }
                     }
                 }
@@ -1188,6 +1191,7 @@ async fn run_in_place_mode(
                             meta,
                             stats,
                             serialize_ms,
+                            geo: sparkles_runtime::geo::cursor_plan_work(cursor_writer.plan()),
                         }
                     }
                     Ok(WriteStep::Paused) | Ok(WriteStep::Done(_)) => InPlaceWork::CursorHandoff {
@@ -1222,6 +1226,7 @@ async fn run_in_place_mode(
                             meta,
                             stats: Some(stats),
                             serialize_ms,
+                            geo: sparkles_runtime::geo::cursor_plan_work(cursor_writer.plan()),
                         }
                     }
                 }
@@ -1256,6 +1261,7 @@ async fn run_in_place_mode(
             meta,
             stats,
             serialize_ms,
+            geo,
         } => {
             #[cfg(test)]
             route_stats::note_in_place_whole(quick_key);
@@ -1263,13 +1269,8 @@ async fn run_in_place_mode(
                 QUICK.record(quick_key, f64::INFINITY);
             } else if stats.status == CursorStatus::Complete {
                 let ms = meta.quick_began.elapsed().as_secs_f64() * 1000.0;
-                if meta.fmt.kind == QueryKind::Ask {
-                    QUICK.record_ask(quick_key, ms);
-                } else {
-                    QUICK.record_cursor(quick_key, ms);
-                }
+                QUICK.record(quick_key, ms);
             }
-            drop(claim);
             let mut timing = stats.timing.clone();
             timing.serialize_ms = serialize_ms;
             let report = RequestReport {
@@ -1282,6 +1283,7 @@ async fn run_in_place_mode(
                 rows_produced: Some(stats.rows_produced),
                 cursor_status: Some(stats.status),
                 transport_wait_ms: Some(0.0),
+                geo_work: geo,
                 ..Default::default()
             };
             let deferred = DeferredReport::default();
@@ -1308,9 +1310,9 @@ async fn run_in_place_mode(
             meta,
             stats,
             serialize_ms,
+            geo,
         } => {
             QUICK.record(quick_key, f64::INFINITY);
-            drop(claim);
             let end = stream::StreamEnd {
                 bytes,
                 serialize_ms,
@@ -1341,6 +1343,7 @@ async fn run_in_place_mode(
                 rows_produced: stats.as_ref().map(|s| s.rows_produced),
                 cursor_status: stats.as_ref().map(|s| s.status),
                 transport_wait_ms: Some(0.0),
+                geo_work: geo,
                 ..Default::default()
             };
             let deferred = DeferredReport::default();
@@ -1388,15 +1391,17 @@ async fn run_in_place_mode(
                 timeouts,
                 began,
                 move |switched, w| {
-                    let _claim = claim;
                     if let Err(error) = switched {
                         writer.fail_output(&error);
                         *sent_slot.lock() = Some(writer.rows_written());
                         if sparkles_error_plan {
                             *plan_slot.lock() = writer.plan_value();
                         }
-                        *stats_slot.lock() =
-                            Some((writer.stats(), span_plan(keep_plan, writer.plan())));
+                        *stats_slot.lock() = Some((
+                            writer.stats(),
+                            span_plan(keep_plan, writer.plan()),
+                            sparkles_runtime::geo::cursor_plan_work(writer.plan()),
+                        ));
                         return Err(error);
                     }
                     let res = writer.finish(w);
@@ -1407,8 +1412,11 @@ async fn run_in_place_mode(
                     if res.is_err() && sparkles_error_plan {
                         *plan_slot.lock() = writer.plan_value();
                     }
-                    *stats_slot.lock() =
-                        Some((writer.stats(), span_plan(keep_plan, writer.plan())));
+                    *stats_slot.lock() = Some((
+                        writer.stats(),
+                        span_plan(keep_plan, writer.plan()),
+                        sparkles_runtime::geo::cursor_plan_work(writer.plan()),
+                    ));
                     res
                 },
                 move |end| {
@@ -1465,7 +1473,6 @@ async fn run_in_place_mode(
                 },
             )
             .await?;
-            drop(claim);
             Ok(AutoOutcome::Responded(resp))
         }
     }

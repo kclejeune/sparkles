@@ -1092,9 +1092,6 @@ async fn graph_cursor_over_threshold_in_place_handoff_and_http_parity() {
                 prefixes: Default::default(),
                 io: None,
                 quick_key: key,
-                auto: true,
-                trial: false,
-                claim: None,
             },
             ExecutionMode::Streaming,
         )
@@ -1174,9 +1171,6 @@ async fn graph_cursor_over_threshold_in_place_handoff_and_http_parity() {
             prefixes: Default::default(),
             io: None,
             quick_key: desc_key,
-            auto: true,
-            trial: false,
-            claim: None,
         },
         ExecutionMode::Streaming,
     )
@@ -1214,9 +1208,6 @@ async fn graph_cursor_over_threshold_in_place_handoff_and_http_parity() {
             prefixes: Default::default(),
             io: None,
             quick_key: lim_key,
-            auto: true,
-            trial: false,
-            claim: None,
         },
         ExecutionMode::Streaming,
     )
@@ -1391,9 +1382,6 @@ async fn algorithm_select_and_construct_cursors_report_uses_algorithms_and_never
                 prefixes: Default::default(),
                 io: None,
                 quick_key: key,
-                auto: true,
-                trial: false,
-                claim: None,
             },
             ExecutionMode::Streaming,
         )
@@ -1424,13 +1412,12 @@ async fn algorithm_select_and_construct_cursors_report_uses_algorithms_and_never
     assert!(wait_pool_zero(&s.state, Duration::from_secs(2)).await);
 }
 
-/// A cursor whose history settles to `PreserveAuto` (for example after an eager memory
-/// refusal) stays on the in-place whole cursor route on subsequent `execution=auto` runs
-/// without waking the blocking pool, with exact parity against eager and streaming output.
+/// A cursor whose last run was slow runs on the blocking pool, and once a run there is
+/// quick and whole it stays on the in-place whole cursor route on subsequent
+/// `execution=auto` runs without waking the blocking pool, with exact parity against eager
+/// and streaming output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settled_quick_cursor_stays_in_place_on_subsequent_runs() {
-    use crate::inline::QuickExecution;
-
     let s = pool_server(None, None);
     let mut data = String::new();
     for i in 0..2000 {
@@ -1440,9 +1427,9 @@ async fn settled_quick_cursor_stays_in_place_on_subsequent_runs() {
 
     let q = "SELECT ?s ?o WHERE { ?s <urn:set:p> ?o }";
     let key = QuickQueries::key("settled_cur", q);
+    // a slow last run sends the next one to the blocking pool
+    crate::QUICK.record(key, f64::INFINITY);
     crate::QUICK.ignore_time(key);
-    // Record an eager memory failure so quick cursor runs settle in PreserveAuto.
-    crate::QUICK.record_eager_failure(key);
 
     let (st1, _, body1) = post_query(
         &s.app,
@@ -1454,13 +1441,13 @@ async fn settled_quick_cursor_stays_in_place_on_subsequent_runs() {
     assert_eq!(st1, StatusCode::OK);
     assert_eq!(
         crate::QUICK.history(key),
-        History::Quick(QuickExecution::PreserveAuto),
-        "quick cursor after eager failure must settle to PreserveAuto"
+        History::Quick,
+        "a quick whole cursor run is remembered as quick"
     );
     assert_eq!(route_stats::pool_auto(key), 1);
     assert_eq!(route_stats::in_place_whole(key), 0);
 
-    // Subsequent runs with PreserveAuto must stay on the in-place whole cursor route.
+    // Subsequent quick runs must stay on the in-place whole cursor route.
     for expected_in_place in 1..=2 {
         let (st, headers, body) = post_query(
             &s.app,
@@ -1568,9 +1555,6 @@ async fn row_budget_enforced_pre_commit_and_post_handoff() {
             prefixes: Default::default(),
             io: None,
             quick_key: key_ip_fail,
-            auto: true,
-            trial: false,
-            claim: None,
         },
         ExecutionMode::Streaming,
     )
@@ -1629,9 +1613,6 @@ async fn row_budget_enforced_pre_commit_and_post_handoff() {
             prefixes: Default::default(),
             io: None,
             quick_key: key_mid,
-            auto: true,
-            trial: false,
-            claim: None,
         },
         ExecutionMode::Streaming,
     )
@@ -1736,9 +1717,6 @@ async fn row_budget_enforced_pre_commit_and_post_handoff() {
             prefixes: Default::default(),
             io: None,
             quick_key: key_mid_prod,
-            auto: true,
-            trial: false,
-            claim: None,
         },
         ExecutionMode::Streaming,
     )

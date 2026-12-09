@@ -339,6 +339,23 @@ pub fn plan_work(plan: &sparkles::sparql::PlanInfo) -> Option<Work> {
     sum
 }
 
+/// [`plan_work`] of a cursor's plan, whose operators keep their own counters and hold
+/// their inputs as the cursor plan's children.
+pub fn cursor_plan_work(plan: &sparkles::sparql::CursorPlan) -> Option<Work> {
+    let mut sum: Option<Work> = None;
+    let mut todo = vec![plan];
+    while let Some(p) = todo.pop() {
+        if let Some(w) = plan_work(&p.operator) {
+            let s = sum.get_or_insert([0; WORK.len()]);
+            for (x, n) in s.iter_mut().zip(w) {
+                *x += n;
+            }
+        }
+        todo.extend(&p.children);
+    }
+    sum
+}
+
 /// The spatial index series of one dataset label (datasets past `--metrics-max-datasets`
 /// share `$other`).
 #[derive(Clone, Debug, Default, PartialEq)]

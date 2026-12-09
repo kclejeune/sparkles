@@ -257,8 +257,9 @@ public object SparklesJni {
     }
 
     /**
-     * Run a prepared query. With `auto`, Sparkles streams the plans that measured faster
-     * as cursors, and the query's later batches can then fail as the rows are read.
+     * Run a prepared query. With `auto`, Sparkles streams every query outside a write
+     * transaction that has no initial bindings, and the query's later batches can then fail
+     * as the rows are read.
      */
     public fun execute(q: FfiQuery, firstRows: Int, auto: Boolean = false): Execution {
         if (!QUERY) return q.executeWith(firstRows.toUInt(), auto)

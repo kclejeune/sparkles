@@ -935,8 +935,9 @@ kernel for a count over a merge join on two or more variables, so streamed execu
 longer takes the path measured here. The streamed count of
 `?a foaf:knows ?b FILTER(?a != ?b) ?b ex:worksFor ?o` took 0.151 of the eager time, 8.4 ms
 against 55.3 ms, and `two-hop-count`, which counts from key runs in both modes, read
-0.991. Automatic execution keeps both counts eager, item 1221 decides when it should
-stream the filtered one, and the record keeps the plans of both queries in each mode.
+0.991. Automatic execution kept both counts eager when this was measured and has
+streamed both since it streams every query, and the record keeps the plans of both
+queries in each mode.
 
 ### Per-query floor cache
 

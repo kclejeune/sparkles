@@ -231,6 +231,28 @@ and hierarchical budget have shipped. Stage 5's join-kernel library has shipped,
 other phases follow the [plan](PLAN.md#order-of-work). [Item 453](../../ROADMAP.md) tracks
 the rest of the work.
 
+The first part of the executor merge removes the choice between executors from automatic
+execution, after eight differences between a cursor's answer and the eager one were fixed.
+`query_execution` opens a cursor for `ExecutionMode::Streaming` and `Auto` and collects the
+answer for `Eager`, so automatic execution always streams and the HTTP server's `auto` and
+`streaming` differ only in the response's commit point. The admission layer from
+`auto_streaming` to `fits_without_spill`, the speculative EXISTS planning it needed,
+`retry_as_cursor` with the `eagerMemoryRetry` counter and the
+`sparkles_spill_eager_retries_total` metric are deleted, and the in-place quick runner
+keeps only its choice between the receiving worker and the blocking pool. An `auto` answer
+that fits the response buffer keeps its `Content-Length`, and a cursor's answer reports the
+work of its spatial operators to the server's metrics, as eager answers did. The HTTP
+policy still runs a request with initial bindings eagerly. The eager query APIs still run
+`run_node`. A trial that collected every query through cursor operators behind the result
+cache failed 80 of the 3,447 unit tests of `sparkles-core`, on operator descriptions that
+only the eager kernels write, on budgets that the cursor's batch buffers exceed, on
+`rowsProduced`, on the early stop of LIMIT and ASK, and on 34 ledger operations for a plain
+count that eager execution answers with none. Collection also pulls batches of the cursor's
+default size, since `Buffer::new` reserves each batch's columns up front and unbounded
+demand needs buffers that grow. The merge's next part settles these before it moves the
+eager APIs, deletes `run_node` and `Accounting::Collect`, and runs the forge rule, the
+Intel rule and the memory benchmarks.
+
 Item 1153 verifies the range top-k wave bound for item 7. The scheduler test counts live
 morsel results in one- and two-thread pools and checks ordered consumption and release
 before the next wave. The [X05 outcome](../X05-streaming-query-execution.md#streaming-range-top-k-2026-10-18)
@@ -450,7 +472,8 @@ and 2.7% in streaming execution, `str-filter-two` 2.1% and 1.8%, and streaming
 `distinct-join` 1.9%, in all five rounds, while `employee-docs` showed no cost. Profiles
 of item 678's costs on the laptop found no function the item changed above 0.14% of the
 samples and the same instruction counts for `lang-filter`. Automatic `str-filter-two`
-changes mode between server processes, which item 1087 holds.
+changed mode between server processes, until automatic execution stopped choosing a
+mode in stage 6.
 
 The test-only reference evaluator of item 512 has shipped in
 `crates/sparkles-core/tests/support/reference`. It reads a list of quads and a parsed

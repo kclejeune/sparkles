@@ -1350,10 +1350,10 @@ impl Dataset {
         )
     }
 
-    /// Run a query in the default [`ExecutionMode::Auto`](crate::sparql::ExecutionMode):
-    /// the plans that measured faster as cursors return
-    /// [`QueryExecution::Select`](crate::sparql::QueryExecution), and every other plan
-    /// runs eagerly. [`Dataset::query`] always runs eagerly.
+    /// Run a query in the default [`ExecutionMode::Auto`](crate::sparql::ExecutionMode),
+    /// which opens a cursor for every query, as
+    /// [`QueryExecution`](crate::sparql::QueryExecution) describes.
+    /// [`Dataset::query`] always runs eagerly.
     pub fn query_execution(&self, query: &str) -> Result<crate::sparql::QueryExecution> {
         self.query_execution_with(
             query,

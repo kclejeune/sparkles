@@ -1250,7 +1250,7 @@ fn native_json_writer_matches_document_values_for_all_result_kinds() {
     )
     .unwrap();
     let options = QueryOptions::default();
-    let prepared = super::prepare_query(s.snapshot(), &parsed, &options, None, None).unwrap();
+    let prepared = super::prepare_query(s.snapshot(), &parsed, &options, None).unwrap();
     let mut parts = super::execute_prepared_parts(&parsed, &options, 0.0, 0.0, prepared).unwrap();
     let context = parts.ctx.clone();
     let t = &parts.triples[0];
@@ -1346,7 +1346,7 @@ fn native_json_streaming_stops_on_writer_error_and_cancel() {
     )
     .unwrap();
     let options = QueryOptions::default();
-    let prepared = super::prepare_query(s.snapshot(), &parsed, &options, None, None).unwrap();
+    let prepared = super::prepare_query(s.snapshot(), &parsed, &options, None).unwrap();
     let mut parts = super::execute_prepared_parts(&parsed, &options, 0.0, 0.0, prepared).unwrap();
     // The inaccessible second row remains the exact first-I/O/cancel sentinel.
     // Only the private test builder can create this deliberately malformed shape.
@@ -1373,7 +1373,7 @@ fn native_json_streaming_stops_on_writer_error_and_cancel() {
         &[],
     )
     .unwrap();
-    let prepared = super::prepare_query(s.snapshot(), &many, &options, None, None).unwrap();
+    let prepared = super::prepare_query(s.snapshot(), &many, &options, None).unwrap();
     let r = super::execute_prepared_parts(&many, &options, 0.0, 0.0, prepared)
         .unwrap()
         .freeze()

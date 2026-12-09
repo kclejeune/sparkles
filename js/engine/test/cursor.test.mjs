@@ -170,12 +170,16 @@ test(
   },
 );
 
-test('automatic small queries retain collected result semantics', { timeout: 30000 }, async () => {
+test('automatic small queries stream the collected rows', { timeout: 30000 }, async () => {
   const ds = Dataset.memory();
   try {
+    // automatic execution streams every query, so its result has no size
     const result = await ds.select('SELECT ?x { VALUES ?x { 1 2 3 } }', { execution: 'auto' });
-    assert.equal(result.size, 3);
+    assert.equal(result.size, undefined);
     assert.equal((await result.toArray()).length, 3);
+    const eager = await ds.select('SELECT ?x { VALUES ?x { 1 2 3 } }', { execution: 'eager' });
+    assert.equal(eager.size, 3);
+    await eager.close();
     assert.equal(await ds.ask('ASK {}', { execution: 'auto' }), true);
   } finally {
     await ds.close();
@@ -185,11 +189,13 @@ test('automatic small queries retain collected result semantics', { timeout: 300
 test('queries run automatically by default and eager opts out', { timeout: 300000 }, async () => {
   const ds = Dataset.memory();
   try {
-    // a small query keeps its collected result, outside and inside a transaction
+    // a small query streams too, and a transaction collects its result
     const small = await ds.select('SELECT ?x { VALUES ?x { 1 2 3 } }');
-    assert.equal(small.size, 3);
+    assert.equal(small.size, undefined);
+    assert.equal((await small.toArray()).length, 3);
     await ds.transaction(async (tx) => {
       const rows = await tx.select('SELECT ?x { VALUES ?x { 1 2 } }');
+      assert.equal(rows.size, 2);
       assert.equal((await rows.toArray()).length, 2);
     });
     // a scan of a million rows from immutable blocks streams by default
@@ -226,7 +232,7 @@ test('idle streaming cursors do not hold query permits', { timeout: 30000 }, asy
       cursors.push(cursor);
     }
     // With one permit, this query runs only if the idle cursors gave theirs back.
-    assert.equal((await ds.select(q, { timeout: 5000 })).size, 3);
+    assert.equal((await (await ds.select(q, { timeout: 5000 })).toArray()).length, 3);
     for (const cursor of cursors) assert.equal((await cursor.toArray()).length, 2);
   } finally {
     configure({ maxConcurrentQueries: availableParallelism() });
@@ -251,6 +257,9 @@ test(
       // than the poll, so it cannot end before the poll sees its permit held.
       slow = ds
         .select('SELECT (COUNT(*) AS ?n) { ?a <urn:p> ?x . ?b <urn:p> ?y FILTER(?x + ?y < 0) }', {
+          // an eager run holds the permit for the whole join, where a cursor would hold
+          // it only while it computes a batch
+          execution: 'eager',
           timeout: 20000,
           signal: controller.signal,
         })
@@ -278,6 +287,8 @@ test('graph overview waits for a query permit', { timeout: 30000 }, async () => 
     // than the poll, so it cannot end before the poll sees its permit held.
     slow = ds
       .select('SELECT (COUNT(*) AS ?n) { ?a <urn:p> ?x . ?b <urn:p> ?y FILTER(?x + ?y < 0) }', {
+        // an eager run holds the permit for the whole join
+        execution: 'eager',
         timeout: 20000,
         signal: controller.signal,
       })
@@ -321,6 +332,8 @@ test('existing cursors use the query limit after reconfiguration', { timeout: 30
     configure({ maxConcurrentQueries: 1 });
     slow = ds
       .select('SELECT (COUNT(*) AS ?n) { ?a <urn:p> ?x . ?b <urn:p> ?y FILTER(?x + ?y < 0) }', {
+        // an eager run holds the permit for the whole join
+        execution: 'eager',
         // Longer than the 10 s poll below, so the slow query cannot time out before it.
         timeout: 20000,
         signal: controller.signal,

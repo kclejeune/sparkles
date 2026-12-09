@@ -302,7 +302,7 @@ async fn dropping_profiled_streaming_body_releases_its_query_grant() {
 #[tokio::test]
 async fn dropping_a_default_streamed_body_releases_its_query_grant() {
     let s = server(256, Duration::from_secs(2));
-    // 1,200 rows exceed `AUTO_SCAN_ROWS` (1,000) so automatic execution streams, and a
+    // Automatic execution streams the 1,200 rows, and a
     // shared 3 KiB literal yields ~3.7 MiB of TSV, filling the 1 MiB switch buffer and
     // bounded channel so the producer holds its grant while the response stays unpolled.
     let payload = "x".repeat(3 << 10);

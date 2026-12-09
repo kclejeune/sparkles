@@ -498,7 +498,7 @@ so every flag parses as before.
 | `--timeout S` | `60` | Default query timeout in seconds. `timeout=` sets it per request. |
 | `--stream-idle-timeout S` | `60` | Stop a finite streamed response when ready application data or its final end remains unread for this many seconds. This is separate from the query timeout. |
 | `--stream-transfer-timeout S` | unset | Optional whole-transfer deadline in seconds, measured from publication of a streamed response. Progress does not reset it. |
-| `--default-execution MODE` | `auto` | Advanced, and left out of `--help`. How a query runs when its request has no `execution=`. `auto` streams the plain scans of a thousand rows or more and the groupings of 20,000 input rows or more, which measured faster as cursors, and runs the rest eagerly. `eager` runs every query eagerly. See [incremental query execution](#incremental-query-execution). |
+| `--default-execution MODE` | `auto` | Advanced, and left out of `--help`. How a query runs when its request has no `execution=`. `auto` streams every query and commits the response after 1 MiB. `eager` runs every query eagerly. See [incremental query execution](#incremental-query-execution). |
 | `--request-cpus MODE` | `auto` | Advanced, and left out of `--help`. `auto` runs request work on the performance cores of a hybrid processor on Linux while at most one request per performance core is in flight, and leaves one CPU free of query threads for every four efficiency cores. `all` lets every thread run on every CPU. See [Threads on hybrid processors](#threads-on-hybrid-processors). |
 | `--update-timeout S` | `0` | Default SPARQL update timeout in seconds; `0` means none. `timeout=` sets it per request. An update that times out changes nothing. |
 | `--max-timeout S` | `1800` | Largest `timeout=` a query or update may ask for; `0` means unlimited. Never below `--timeout` or `--update-timeout`. |
@@ -628,21 +628,11 @@ running until its timeout. Once a run of a text is slow or fails, its later runs
 pool, where they stop on a disconnect, until a run of it is quick again. Everything else
 runs on the pool and stops on a disconnect.
 
-Automatic execution streams some groupings as cursors that an eager run answers faster,
-because eager execution spreads more of its work over the query threads. When such a
-text's cursor answers whole in 10 to 50 ms and no eager run of it is known, its next run
-is eager, on the pool. The server keeps the fastest eager run and the fastest cursor run
-of each text, and once both are known the text runs in the faster mode, so one slow run
-does not change it. The first run in each mode is slower than the later ones, so a text
-whose runs in both modes are quick settles only once the slower mode has run twice, and
-until then its next run goes to the mode that lost with one run. A text therefore runs
-at most twice in its slower mode. The remembered times do not age. The server remembers up to 4,096
-texts and forgets all of them at once when a new text arrives after that ([ROADMAP.md](ROADMAP.md),
-item 577). In local measurements on an Intel Core i5-13500, DBpedia's
-`births-by-decade` at 50M triples takes 3.2 ms as a cursor and 1.8 ms eagerly, and it
-runs eagerly after its first run. An eager trial that outgrows its memory budget runs
-again with automatic execution within the same deadline and budgets, and the text keeps
-automatic execution after it.
+Every query runs through the one cursor executor, so what the server remembers of a text
+decides only whether its next run starts on the receiving worker or on the pool. The
+server remembers whether the last run of each text was quick, slow or failed, and that
+record does not age. It remembers up to 4,096 texts and forgets all of them at once when
+a new text arrives after that ([ROADMAP.md](ROADMAP.md), item 577).
 
 ### Threads on hybrid processors
 
@@ -786,10 +776,9 @@ Spill, on by default, lets a streamed query that outgrows its memory budget fini
 writing to disk. A sort without LIMIT writes sorted runs and merges them, and a grouping
 or a DISTINCT keeps what fits and handles the rest in later passes over files
 partitioned by a hash. A hash join partitions both inputs by a hash of the key and joins
-a partition at a time, and a merge join writes a long run of equal keys to a file. With
-spill on, automatic execution also streams a query that eager execution would hold in
-more than half its memory budget, and runs an eager query that exceeds its budget once
-more as a cursor. The files go to `--spill-dir`, have no name while they are written,
+a partition at a time, and a merge join writes a long run of equal keys to a file.
+Automatic execution streams every query, so spill covers it as it covers a `streaming`
+one. The files go to `--spill-dir`, have no name while they are written,
 and disappear when the query ends or the process dies. `--spill encrypted` encrypts them
 under keys held only in memory, and `--spill off` keeps query data off the disk. Without
 `--spill`, a spill directory that cannot be used, such as one on tmpfs or on a read-only
@@ -6146,20 +6135,12 @@ result it returns. `results::write_cursor_native_json` also writes the native sn
 metadata.
 
 HTTP queries run in automatic mode unless they ask otherwise. Automatic execution
-streams a plain SELECT of scans and projections when it expects at least a thousand
-rows. The data must come from immutable blocks with no pending changes, any graph
-restriction must cover whole blocks, the query must have no restored initial bindings
-or offset, and its row budgets must cover the estimate. There must also be enough memory
-to own the blocks and to hold batches of at least 4,096 rows and 128 KiB. It also
-streams a grouping, counts over OPTIONAL and MINUS among them, that reads an estimated
-20,000 rows or more when every operator has a cursor implementation, since such
-groupings measured 0.50 to 0.91 times the eager time. Every other plan runs eagerly and
-answers exactly as `execution=eager` does, except on a server with spill on, described
-under [Memory and caches](#memory-and-caches). A streamed grouping can concatenate a
-`GROUP_CONCAT` in another order than an eager one when its input comes from a join,
-since SPARQL leaves that order open. Concatenating over an ordered subquery fixes the
-order in both. `execution=streaming` streams
-every query, and `execution=eager` streams none:
+streams every query from its cursor and starts the response once the body is known or
+passes 1 MiB, so an error within the first 1 MiB still gets its status. A streamed
+grouping can concatenate a `GROUP_CONCAT` in another order than an eager one when its
+input comes from a join, since SPARQL leaves that order open. Concatenating over an
+ordered subquery fixes the order in both. `execution=streaming` starts the response at
+the first batch, and `execution=eager` streams none:
 
 ```sh
 curl --fail --get http://localhost:3030/ds/sparql \
@@ -6204,9 +6185,9 @@ unknown total when the cursor stops after the first N rows.
 plan fields.
 
 `sparkles query` takes `--execution eager`, `streaming` or `auto`, both locally and
-through `--server`. Without it, a local query runs in automatic mode and prints what an
-eager query prints when its plan stays eager, except that the `text` table, the default
-output, always runs eagerly because it measures every row before printing one. A query
+through `--server`. Without it, a local query runs in automatic mode and streams its
+answer, except that the `text` table, the default output, always runs eagerly because it
+measures every row before printing one. A query
 through `--server` runs in the server's default mode. A streamed `text` result is printed
 as TSV. A local `sparkles query --timeout` that streams its answer counts the time its
 output is blocked, for example by a slow pipe, because the command has no reader to

@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### Automatic execution always streams
+
+`ExecutionMode::Auto` now opens a cursor for every query, as `Streaming` does, and
+`ExecutionMode::Eager` collects the whole answer. The HTTP server commits an `auto`
+response once its body is known or passes 1 MiB, and a `streaming` response at its first
+batch, so the two differ only in the response's commit point. The automatic admission
+layer, the eager memory retry with its `eagerMemoryRetry` plan counter, the
+`sparkles_spill_eager_retries_total` metric and the eager-against-cursor history of the
+in-place quick runner are gone. The quick runner still runs a text that was quick last
+time on the worker that received it. A request with initial bindings, such as a stored
+query run with parameter values, still runs eagerly under `auto`. A query that automatic
+execution used to keep eager for speed now streams, which the forge and atlas matrices of
+the executor merge measure.
+
+An `auto` answer whose whole body fits the 1 MiB response buffer is sent with its
+`Content-Length`, as an eager answer is, also when it ran on the blocking pool. An answer
+written from a cursor, under `auto` or `streaming`, adds the work of its spatial
+operators to `sparkles_geo_candidates_total`, `sparkles_geo_refined_total` and
+`sparkles_geo_matches_total`, which only eager answers counted. Roadmap items 498, 1087,
+1145 and 1221, which concerned the choice between executors or the eager retry, are
+closed.
+
+A Node.js result of an `auto` query, which is the default outside a transaction, has no
+`size`, as a `streaming` result has none. A caller that needs the count before reading
+passes `execution: 'eager'`. The JVM binding's automatic execution streams CONSTRUCT and
+DESCRIBE quads from a graph cursor, where it failed with `automatic execution returned a
+graph cursor`, and runs a query with initial bindings eagerly, as the server does. A
+streamed query's `Execution.timing` carries the cursor's parse, plan and execution times
+for the work of its first batch instead of zeros.
+
 ### Horn bounds assign their picks and take lemmas into the lower bound
 
 The Horn bounds settle ten more of the 384 held-out and final ORE 2015 DL inputs. A

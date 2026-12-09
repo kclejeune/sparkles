@@ -1,11 +1,11 @@
-//! An automatic SELECT whose eager run exceeds its memory budget runs again as a cursor
-//! without disk spill when automatic admission would have streamed it had its estimates
-//! foreseen the failure: every operator streams and the cursor's state is expected to
-//! fit. SP2Bench v1.01 q4 joins articles of the same journal before a FILTER and a
-//! DISTINCT keep few of the pairs. Eager execution holds the whole join, and the cursor
-//! holds only the smaller join input and the distinct pairs. As at 10M, the journals'
-//! sizes are skewed, so the join is much larger than the planner estimates and automatic
-//! admission keeps the query eager.
+//! An automatic SELECT whose eager run exceeds its memory budget answers within it,
+//! without disk spill, because automatic execution always streams (X14 stage 6) and the
+//! cursor holds less than the eager join. SP2Bench v1.01 q4 joins articles of the same
+//! journal before a FILTER and a DISTINCT keep few of the pairs. Eager execution holds the
+//! whole join, and the cursor holds only the smaller join input and the distinct pairs.
+//! As at 10M, the journals' sizes are skewed, so the join is much larger than the planner
+//! estimates. Automatic execution used to run such a query eagerly and then retry it as a
+//! cursor, and the retry and its `eagerMemoryRetry` counter are gone.
 use oxrdf::Term;
 use oxrdfio::RdfFormat;
 use sparkles_core::io::Source;
@@ -98,7 +98,7 @@ fn automatic(s: &Store, q: &str, opts: &QueryOptions) -> Result<(Rows, Option<St
 const MEMORY: u64 = 12 << 20;
 
 #[test]
-fn q4_eager_memory_failure_runs_again_as_a_cursor_without_spill() {
+fn q4_beyond_the_eager_budget_streams_within_it_without_spill() {
     let s = fixture();
     let expected = sorted(
         query(s.snapshot(), Q4, &Default::default())
@@ -121,15 +121,15 @@ fn q4_eager_memory_failure_runs_again_as_a_cursor_without_spill() {
     );
     let (rows, plan) = automatic(&s, Q4, &opts).unwrap();
     assert_eq!(sorted(rows), expected);
-    let plan = plan.expect("a retried cursor");
-    assert!(plan.contains("\"eagerMemoryRetry\":1"), "{plan}");
+    let plan = plan.expect("automatic execution streams");
+    assert!(!plan.contains("eagerMemoryRetry"), "{plan}");
 }
 
 #[test]
-fn a_retry_that_the_cursor_cannot_hold_still_fails_within_the_budget() {
+fn a_cursor_that_cannot_hold_the_join_still_fails_within_the_budget() {
     let s = fixture();
     // ORDER BY over the join holds every row in the cursor's sort too, and without
-    // spill the retried cursor exceeds the same budget.
+    // spill the cursor exceeds the same budget.
     let q = Q4.replace("SELECT DISTINCT", "SELECT").replace(
         "FILTER (?name1<?name2)\n}",
         "FILTER (?name1<?name2)\n} ORDER BY (CONCAT(?name1, ?name2))",
@@ -145,27 +145,23 @@ fn a_retry_that_the_cursor_cannot_hold_still_fails_within_the_budget() {
     ));
 }
 
-/// The retry asks what automatic admission asks of a cursor without spill. When the
-/// cursor's estimated state and batch headroom do not fit in half of the budget, the
-/// eager failure is the answer and no cursor starts.
+/// The cursor holds the smaller join input and the distinct pairs, which fit a budget
+/// of 2 MiB, a sixth of the one that the eager join exceeds.
 #[test]
-fn no_cursor_starts_when_its_estimated_state_does_not_fit() {
+fn the_cursor_answers_within_a_budget_far_below_the_eager_join() {
     let s = fixture();
+    let expected = sorted(
+        query(s.snapshot(), Q4, &Default::default())
+            .unwrap()
+            .rows()
+            .unwrap(),
+    );
     let opts = QueryOptions {
         max_memory_bytes: Some(2 << 20),
         no_cache: true,
         ..Default::default()
     };
-    let started = query_execution(
-        s.snapshot(),
-        Q4,
-        &opts,
-        &CursorOptions::default(),
-        ExecutionMode::Auto,
-    );
-    assert!(
-        matches!(&started, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-        "{:?}",
-        started.as_ref().err()
-    );
+    let (rows, plan) = automatic(&s, Q4, &opts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(plan.is_some(), "automatic execution streams");
+    assert_eq!(sorted(rows), expected);
 }

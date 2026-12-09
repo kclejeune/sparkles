@@ -115,11 +115,8 @@ queries on the same store, one of four rounds and one of eight rounds of 50 requ
 eager and streaming execution, each of a different binary, gave intervals within 1.6% of 1
 for queries under 2 million instructions per request and within 0.32% for larger queries.
 A count on `wally` therefore flags a query outside 1 ± 2% below 2 million instructions per
-request, or outside 1 ± 0.4% at or above it. Under automatic execution a query can run on a different executor in different
-processes, so its counts split into two groups. `str-filter-two` ran 225 or 272 million
-instructions per request in different processes of one binary, and other automatic
-queries spread by 20% to 90%. A flag on such a query is rerun under explicit modes before
-it counts.
+request, or outside 1 ± 0.4% at or above it. Automatic execution streams every query, so
+its counts follow the cursor executor in every process.
 
 Counts are a one-sided screen. A flag sends the change to timing, and counts never size an
 effect. Item 678's slower string floors added 13% to the instructions of `str-pair-lt` and

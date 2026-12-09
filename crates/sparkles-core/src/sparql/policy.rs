@@ -29,8 +29,8 @@ pub struct Consumer {
     /// reads. A query that asked for no mode runs eagerly, and one that asked for a
     /// cursor or for automatic execution is refused.
     pub in_transaction: bool,
-    /// The query has initial bindings, which rule out every automatic plan, so automatic
-    /// execution runs eagerly.
+    /// The query has initial bindings, such as a stored query's parameter values, and
+    /// automatic execution runs it eagerly.
     pub initial_bindings: bool,
 }
 
@@ -123,8 +123,8 @@ impl ExecutionMode {
 ///
 /// A requested mode wins over the default and over the needs that only steer the
 /// default. Inside a write transaction a requested cursor or automatic execution is
-/// refused. Automatic execution then runs eagerly when the answer's format has no cursor
-/// writer or the query has initial bindings, since no automatic plan would stream.
+/// refused. Automatic execution, which otherwise streams every query, then runs eagerly
+/// when the query has initial bindings.
 pub fn choose_execution(consumer: &Consumer) -> Result<ExecutionMode, PolicyError> {
     let mode = match consumer.requested {
         Some(ExecutionMode::Eager) => return Ok(ExecutionMode::Eager),

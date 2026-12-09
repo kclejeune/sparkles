@@ -807,17 +807,13 @@ fn automatic_execution_streams_large_scans_with_the_rows_of_eager() {
     assert!(streamed, "a scan of 5000 rows streams");
     assert_eq!((auto_vars, auto.len()), (vars, 5000));
     assert_eq!(auto, eager);
-    // a small result and an ASK stay eager
-    let (_, small, streamed) = run(
-        &ds.prepare_query(
-            "SELECT ?s { ?s <http://ex.org/p> 3 } LIMIT 20".into(),
-            qopts(),
-        )
-        .unwrap(),
-        true,
-    );
-    assert!(!streamed);
-    assert_eq!(small.len(), 20);
+    // automatic execution streams a small result too, with the rows of eager
+    let small = "SELECT ?s { ?s <http://ex.org/p> 3 } LIMIT 20";
+    let (_, small_eager, _) = run(&ds.prepare_query(small.into(), qopts()).unwrap(), false);
+    let (_, small_auto, streamed) = run(&ds.prepare_query(small.into(), qopts()).unwrap(), true);
+    assert!(streamed, "automatic execution streams every query");
+    assert_eq!(small_auto.len(), 20);
+    assert_eq!(small_auto, small_eager);
     let ask = ds
         .prepare_query("ASK { ?s <http://ex.org/p> 3 }".into(), qopts())
         .unwrap();
@@ -840,6 +836,152 @@ fn automatic_execution_streams_large_scans_with_the_rows_of_eager() {
     q.release();
     assert!(!q.streams());
     assert!(q.next_batch(10).unwrap().done);
+}
+
+/// Automatic CONSTRUCT and DESCRIBE stream their quads from a graph cursor, and the quads
+/// read back are those of eager execution.
+#[test]
+fn automatic_construct_and_describe_stream_the_quads_of_eager() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let data = (0..3000)
+        .map(|i| format!("<http://ex.org/s{i}> <http://ex.org/p> {} .\n", i % 7))
+        .collect::<String>();
+    ds.load_bytes(data.into_bytes(), "text/turtle".into(), None, None)
+        .unwrap();
+    let run = |text: &str, auto: bool| {
+        let q = ds.prepare_query(text.into(), qopts()).unwrap();
+        let e = q.execute_with(10, auto).unwrap();
+        let streams = q.streams();
+        assert!(e.variables.is_empty());
+        let mut table = Vec::new();
+        let mut out = rows(&e.batch, &mut table);
+        let mut done = e.done;
+        while !done {
+            let b = q.next_batch(333).unwrap();
+            out.extend(rows(&b.batch, &mut table));
+            done = b.done;
+        }
+        assert!(!q.streams(), "the last batch frees the cursor");
+        out.sort_by_key(|row| format!("{row:?}"));
+        (e.kind, out, streams)
+    };
+    let construct = "CONSTRUCT { ?s <http://ex.org/q> ?o . GRAPH <http://ex.org/g> { ?s <http://ex.org/r> ?o } } WHERE { ?s <http://ex.org/p> ?o }";
+    let describe = "DESCRIBE ?s WHERE { ?s <http://ex.org/p> ?o }";
+    for (text, kind, len) in [
+        (construct, FfiQueryKind::Construct, 6000),
+        (describe, FfiQueryKind::Describe, 3000),
+    ] {
+        let (eager_kind, eager, streamed) = run(text, false);
+        assert!(!streamed);
+        assert_eq!((eager_kind, eager.len()), (kind, len));
+        let (auto_kind, auto, streamed) = run(text, true);
+        assert!(streamed, "automatic {kind:?} streams its quads");
+        assert_eq!(auto_kind, kind);
+        assert_eq!(auto, eager);
+        assert!(auto.iter().all(|q| q.len() == 4));
+    }
+    assert!(
+        run(construct, true)
+            .1
+            .iter()
+            .any(|q| q[0] == Some(iri("g")))
+    );
+    // a graph whose quads fit the first batch ends in the call, with its timing
+    let q = ds
+        .prepare_query(
+            "CONSTRUCT { ?s <http://ex.org/q> 3 } WHERE { ?s <http://ex.org/p> 3 } LIMIT 5".into(),
+            qopts(),
+        )
+        .unwrap();
+    let e = q.execute_with(100, true).unwrap();
+    assert!(e.done && !q.streams());
+    let mut table = Vec::new();
+    assert_eq!(rows(&e.batch, &mut table).len(), 5);
+    assert!(e.timing.total_ms > 0.0);
+    // cancelling a streamed graph fails its next batch, after which the quads end
+    let q = ds.prepare_query(construct.into(), qopts()).unwrap();
+    assert!(!q.execute_with(10, true).unwrap().done);
+    q.cancel();
+    assert_eq!(q.next_batch(10).err().unwrap().kind(), ErrorKind::Cancelled);
+    assert!(q.next_batch(10).unwrap().done);
+    // releasing a streamed graph closes its cursor
+    let q = ds.prepare_query(describe.into(), qopts()).unwrap();
+    assert!(!q.execute_with(10, true).unwrap().done);
+    q.release();
+    assert!(!q.streams());
+    assert!(q.next_batch(10).unwrap().done);
+}
+
+/// Automatic execution runs a query with initial bindings eagerly, as the server does,
+/// and its rows are those of eager execution.
+#[test]
+fn automatic_execution_runs_initial_bindings_eagerly() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let data = (0..700)
+        .map(|i| format!("<http://ex.org/s{i}> <http://ex.org/p> {} .\n", i % 7))
+        .collect::<String>();
+    ds.load_bytes(data.into_bytes(), "text/turtle".into(), None, None)
+        .unwrap();
+    let bound = || {
+        let mut o = qopts();
+        o.binding_names = vec!["o".into()];
+        write_term(&mut o.binding_values, &Literal::from(3).into(), &|_| None);
+        o
+    };
+    for text in [
+        "SELECT ?s ?o { ?s <http://ex.org/p> ?o }",
+        // the template leaves out the bound variable, which only a prepared plan
+        // promotes into it
+        "CONSTRUCT { ?s <http://ex.org/q> <http://ex.org/x> } WHERE { ?s <http://ex.org/p> ?o }",
+    ] {
+        let run = |auto: bool| {
+            let q = ds.prepare_query(text.into(), bound()).unwrap();
+            let e = q.execute_with(10, auto).unwrap();
+            assert!(!e.done, "{text} with auto={auto}");
+            assert!(
+                !q.streams(),
+                "{text}: a query with initial bindings runs eagerly"
+            );
+            let mut table = Vec::new();
+            let mut out = rows(&e.batch, &mut table);
+            let mut done = e.done;
+            while !done {
+                let b = q.next_batch(50).unwrap();
+                out.extend(rows(&b.batch, &mut table));
+                done = b.done;
+            }
+            out.sort_by_key(|row| format!("{row:?}"));
+            out
+        };
+        let eager = run(false);
+        assert_eq!(eager.len(), 100, "{text}");
+        assert_eq!(run(true), eager);
+    }
+}
+
+/// A SELECT that automatic execution streams reports the cursor's timing, which is the
+/// whole query's when the first batch ends its rows.
+#[test]
+fn automatic_select_reports_the_cursor_timing() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let data = (0..64)
+        .map(|i| format!("<http://ex.org/s{i}> <http://ex.org/p> {i} .\n"))
+        .collect::<String>();
+    ds.load_bytes(data.into_bytes(), "text/turtle".into(), None, None)
+        .unwrap();
+    let text = "SELECT ?s ?o { ?s <http://ex.org/p> ?o } ORDER BY ?o";
+    let q = ds.prepare_query(text.into(), qopts()).unwrap();
+    let e = q.execute_with(100, true).unwrap();
+    assert!(e.done && !q.streams());
+    let t = &e.timing;
+    assert!(t.total_ms > 0.0, "{t:?}");
+    assert!(t.parse_ms + t.plan_ms + t.exec_ms > 0.0, "{t:?}");
+    assert!(t.total_ms >= t.exec_ms, "{t:?}");
+    // an open cursor reports the work of its first batch
+    let q = ds.prepare_query(text.into(), qopts()).unwrap();
+    let e = q.execute_with(10, true).unwrap();
+    assert!(!e.done && q.streams());
+    assert!(e.timing.total_ms > 0.0, "{:?}", e.timing);
 }
 
 /// A streamed query's batches share one term dictionary up to the dataset's term cache

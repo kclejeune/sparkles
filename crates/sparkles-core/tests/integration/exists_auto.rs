@@ -1,6 +1,6 @@
-//! Automatic execution of plans that evaluate EXISTS (roadmap item 7). A grouping or
-//! count over a large input whose EXISTS patterns have cursor plans streams, and its
-//! answers match eager execution exactly.
+//! Automatic execution of plans that evaluate EXISTS (roadmap item 7). Automatic
+//! execution streams every plan (X14 stage 6), and its answers match eager execution
+//! exactly.
 
 include!("../support/retained_rows_eq.rs");
 
@@ -188,20 +188,15 @@ fn large_groupings_with_exists_stream_and_match_eager() {
     }
 }
 
-/// Eligible single-key OPTIONALs whose condition holds an EXISTS stream automatically
-/// when `merge_left_join` and `merge_pair_conditions` are on, stay eager when either
-/// switch is off, and match eager execution at several batch sizes including strict
-/// cursors.
+/// Single-key OPTIONALs whose condition holds an EXISTS stream automatically whether
+/// `merge_left_join` and `merge_pair_conditions` are on or off, and match eager execution
+/// at several batch sizes including strict cursors.
 #[test]
 fn optional_exists_streams_and_matches_eager() {
     use sparkles_core::sparql::{FallbackPolicy, select_cursor};
     let s = store();
     for q in OPTIONAL_CONDITION {
-        for (merge, pair_cond, expect_streamed) in [
-            (true, true, true),
-            (false, true, false),
-            (true, false, false),
-        ] {
+        for (merge, pair_cond) in [(true, true), (false, true), (true, false)] {
             let opts = QueryOptions {
                 optimizations: Some(sparkles_core::sparql::Optimizations {
                     merge_left_join: merge,
@@ -218,10 +213,7 @@ fn optional_exists_streams_and_matches_eager() {
                 };
                 let (got, streamed) =
                     automatic(&s, q, &opts, &cursor).unwrap_or_else(|e| panic!("{q}: {e}"));
-                assert_eq!(
-                    streamed, expect_streamed,
-                    "{q}; merge {merge}; pair_cond {pair_cond}: streamed={streamed}"
-                );
+                assert!(streamed, "{q}; merge {merge}; pair_cond {pair_cond}");
                 assert_eq!(
                     ordered(got),
                     ordered(expected.clone()),
@@ -302,28 +294,33 @@ fn nested_exists_streams_and_matches_eager() {
     }
 }
 
+/// An EXISTS over a SERVICE that the request forbids and one over a few hundred input
+/// rows stream, with the eager answer.
 #[test]
-fn exists_over_a_service_or_a_small_input_stays_eager() {
+fn exists_over_a_service_or_a_small_input_streams() {
     let s = store();
+    let opts = QueryOptions {
+        allow_service: false,
+        ..Default::default()
+    };
     for q in [
         "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v FILTER EXISTS { SERVICE <http://example.org/sparql> { ?s ?p ?o } } }",
-        // a few hundred input rows do not repay the cursor
         "SELECT (COUNT(*) AS ?n) { ?o <urn:r> ?k FILTER EXISTS { ?s <urn:q> ?o } }",
     ] {
-        let opts = QueryOptions {
-            allow_service: false,
-            ..Default::default()
-        };
-        let execution = query_execution(
-            s.snapshot(),
-            q,
-            &opts,
-            &Default::default(),
-            ExecutionMode::Auto,
-        );
-        match execution {
-            Ok(QueryExecution::Eager(_)) | Err(_) => {}
-            Ok(_) => panic!("{q}: streamed"),
+        let expected = query(s.snapshot(), q, &opts).map(|r| {
+            r.rows()
+                .unwrap()
+                .iter()
+                .map(|row| row.values().to_vec())
+                .collect::<Vec<_>>()
+        });
+        match (automatic(&s, q, &opts, &Default::default()), expected) {
+            (Ok((got, streamed)), Ok(expected)) => {
+                assert!(streamed, "{q}");
+                assert_eq!(got, expected, "{q}");
+            }
+            (Err(_), Err(_)) => {}
+            (got, expected) => panic!("{q}: {got:?} against {expected:?}"),
         }
     }
 }
@@ -528,8 +525,8 @@ fn order_keys_with_exists_stream_from_the_key_set() {
 
 /// 75,000 subjects connected through a 16-level chain (`<urn:e0>` .. `<urn:e16>`) with
 /// selective breaks, named graphs, and optional/union side edges so deep EXISTS queries
-/// trigger `AUTO_GROUP_ROWS` (even after 0.3 default filter selectivity) and exercise
-/// both empty and non-empty branches at every depth.
+/// group tens of thousands of rows (even after 0.3 default filter selectivity) and
+/// exercise both empty and non-empty branches at every depth.
 fn deep_chain_store() -> Store {
     let s = Store::in_memory(StoreOptions::default());
     let mut data = String::new();
@@ -921,8 +918,8 @@ fn deep_exists_enforces_tight_memory_budget_and_cancellation() {
 
 /// Higher-fan-out `knows-exists` and `knows-mixed` fixtures (roadmap item 570):
 /// verifies that automatic execution routes eligible single-key merge OPTIONALs through
-/// the native cursor conditional merge (`[merge on ?p]`, zero materialization), keeps
-/// non-mergeable (`class-exists`) and switch-disabled plans eager, preserves exact
+/// the native cursor conditional merge (`[merge on ?p]`, zero materialization), streams
+/// non-mergeable (`class-exists`) and switch-disabled plans too, preserves exact
 /// SPARQL semantics across bound, unmatched, and type-error pairs, and honors
 /// cancellation and memory budgets.
 #[test]
@@ -940,7 +937,7 @@ fn knows_exists_and_knows_mixed_auto_route_and_semantics() {
         plan.materializes || plan.children.iter().any(any_materializes)
     }
 
-    // 25,000 people so the grouped counts exceed AUTO_GROUP_ROWS (20,000), with
+    // 25,000 people so the grouped counts read more than 20,000 rows, with
     // fan-out 0 (unmatched), 1, 3, and 5 foaf:knows edges per person, mixed string
     // and integer foaf:name values to exercise error pairs, and classes for the
     // non-mergeable hash OPTIONAL control.
@@ -1103,14 +1100,14 @@ fn knows_exists_and_knows_mixed_auto_route_and_semantics() {
         );
 
         // Disabling merge_left_join, pair-condition testing, or EXISTS decorrelation
-        // keeps Auto eager.
+        // still streams under Auto, with the same answer.
         for (tag, opts) in [
             ("no-merge-left", &no_merge_left),
             ("no-pair-cond", &no_pair_cond),
             ("per-key", &per_key),
         ] {
             let (rows, streamed) = automatic(&s, q, opts, &CursorOptions::default()).unwrap();
-            assert!(!streamed, "{label} ({tag}): must stay eager");
+            assert!(streamed, "{label} ({tag}): automatic execution streams");
             assert_eq!(ordered(rows), ordered(expected.clone()), "{label} ({tag})");
         }
 
@@ -1226,7 +1223,7 @@ fn knows_exists_and_knows_mixed_auto_route_and_semantics() {
     }
 
     // Non-mergeable hash OPTIONAL (`class-exists`) and an observable OPTIONAL EXISTS
-    // condition stay eager under Auto with `merge_left_join` both enabled and disabled.
+    // condition stream under Auto with `merge_left_join` both enabled and disabled.
     let knows_observable = "PREFIX ex: <http://example.org/> \
         PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
         SELECT (COUNT(*) AS ?c) (COUNT(?f) AS ?w) WHERE { \
@@ -1246,7 +1243,7 @@ fn knows_exists_and_knows_mixed_auto_route_and_semantics() {
             ("no-merge-left", no_merge_left.clone()),
         ] {
             let (got, streamed) = automatic(&s, q, &opts, &CursorOptions::default()).unwrap();
-            assert!(!streamed, "{label} ({tag}) must stay eager under Auto");
+            assert!(streamed, "{label} ({tag}) streams under Auto");
             assert_eq!(ordered(got), ordered(expected.clone()), "{label} ({tag})");
         }
     }

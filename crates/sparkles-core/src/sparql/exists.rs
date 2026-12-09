@@ -179,9 +179,6 @@ pub(super) struct PlanCache {
     /// its retained memory charge. Cleared once `Decor` consumes or rejects it, or when
     /// automatic admission keeps the query eager.
     admit: Mutex<Option<CachedAdmit>>,
-    /// Cached result of `cursor::streams_natively` on this spec's unsubstituted plan:
-    /// 0 = unknown, 1 = false, 2 = true.
-    native: AtomicU8,
     /// Cached result of `cursor::exists_streams` (strict `Operator::build`) on this spec:
     /// 0 = unknown, 1 = false, 2 = true.
     strict: AtomicU8,
@@ -229,19 +226,6 @@ fn admit_bytes(result: &std::result::Result<Arc<AdmitMeta>, Arc<str>>) -> u64 {
 }
 
 impl PlanCache {
-    pub(super) fn native(&self) -> Option<bool> {
-        match self.native.load(Ordering::Acquire) {
-            1 => Some(false),
-            2 => Some(true),
-            _ => None,
-        }
-    }
-
-    pub(super) fn set_native(&self, value: bool) {
-        self.native
-            .store(if value { 2 } else { 1 }, Ordering::Release);
-    }
-
     pub(super) fn strict(&self) -> Option<bool> {
         match self.strict.load(Ordering::Acquire) {
             1 => Some(false),
@@ -255,10 +239,6 @@ impl PlanCache {
             .store(if value { 2 } else { 1 }, Ordering::Release);
     }
 
-    pub(super) fn cached_plan(&self) -> Option<Arc<Node>> {
-        self.plan.lock().as_ref().map(|cached| cached.node.clone())
-    }
-
     pub(super) fn release_plan(&self) {
         *self.plan.lock() = None;
         *self.admit.lock() = None;
@@ -270,16 +250,6 @@ impl PlanCache {
             .as_ref()
             .filter(|cached| cached.charge.is_none())
             .map_or(0, |cached| cached.bytes)
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_cached_plan(&self) -> bool {
-        self.plan.lock().is_some()
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_cached_admit(&self) -> bool {
-        self.admit.lock().is_some()
     }
 }
 
@@ -536,16 +506,6 @@ pub(super) fn unsubstituted_plan(ctx: &Ctx, spec: &ExistsSpec) -> Result<Arc<Nod
     cache_unsubstituted_plan(ctx, spec, None, true)
 }
 
-/// Plan for cursor eligibility. Probes can discard their plans, so use existing
-/// filter selectivities without evaluating or recording new samples.
-pub(super) fn speculative_plan(
-    ctx: &Ctx,
-    spec: &ExistsSpec,
-    admission: Option<&Charge<'_>>,
-) -> Result<Arc<Node>> {
-    cache_unsubstituted_plan(ctx, spec, admission, false)
-}
-
 /// Plan `(spec.pattern(), spec.graph)` unsubstituted at most once per [`ExistsSpec`],
 /// returning a shared `Arc<Node>` cached in [`ExistsSpec::plan_cache`].
 ///
@@ -623,177 +583,6 @@ fn cache_unsubstituted_plan(
         }
     });
     Ok(node)
-}
-
-fn visit_exists_specs(
-    node: &Node,
-    seen: &mut FxHashSet<usize>,
-    f: &mut impl FnMut(&Arc<ExistsSpec>),
-) {
-    let mut specs = Vec::new();
-    for expr in super::cursor::own_exprs(&node.kind) {
-        expr.exists_specs(&mut specs);
-    }
-    for spec in specs {
-        if seen.insert(Arc::as_ptr(spec) as usize) {
-            f(spec);
-        }
-    }
-    match &node.kind {
-        super::plan::Kind::GraphBranches(branches) => {
-            for branch in &branches.inputs {
-                visit_exists_specs(branch, seen, f);
-            }
-        }
-        super::plan::Kind::OrderedTopK(top) => {
-            let mut extra = Vec::new();
-            for expr in top.filter.iter().chain(&top.range_filter) {
-                expr.exists_specs(&mut extra);
-            }
-            for spec in extra {
-                if seen.insert(Arc::as_ptr(spec) as usize) {
-                    f(spec);
-                }
-            }
-            visit_exists_specs(&top.fallback, seen, f);
-        }
-        _ => {}
-    }
-    for child in &node.children {
-        visit_exists_specs(child, seen, f);
-    }
-}
-
-/// Drop uncharged admission-cached EXISTS plans and structural admission metadata when
-/// automatic admission keeps a query eager or aborts on error, so unreached EXISTS
-/// branches retain zero overhead and preserve eager peaks.
-pub(super) fn clear_cached_plans(node: &Node) {
-    fn clear(node: &Node, seen: &mut FxHashSet<usize>) {
-        let mut specs = Vec::new();
-        visit_exists_specs(node, seen, &mut |spec| specs.push(spec.clone()));
-        for spec in specs {
-            *spec.plan_cache.admit.lock() = None;
-            if let Some(cached) = spec.plan_cache.plan.lock().take() {
-                super::depth::guard_exists(|| clear(&cached.node, seen));
-            }
-        }
-    }
-    let mut seen = FxHashSet::default();
-    clear(node, &mut seen);
-}
-
-/// Upgrade every admission-cached EXISTS plan and structural admission metadata under
-/// `node` to a [`RetainedCharge`] once `ctx.attach_owner()` has run, splitting directly
-/// out of `admission_lease` when present so no pool bytes are released in between.
-/// Clears all cached plans and metadata on error.
-pub(super) fn charge_cached_plans(
-    ctx: &Ctx,
-    node: &Node,
-    mut admission_lease: Option<&mut super::query_memory::QueryMemoryLease>,
-) -> Result<()> {
-    fn charge_bytes(
-        ctx: &Ctx,
-        lease: &mut Option<&mut super::query_memory::QueryMemoryLease>,
-        bytes: u64,
-    ) -> Result<Option<RetainedCharge>> {
-        match lease.as_deref_mut() {
-            Some(lease) => ctx.retained_charge_from_lease(lease, bytes),
-            None => ctx.retained_charge(bytes),
-        }
-    }
-    fn charge(
-        ctx: &Ctx,
-        node: &Node,
-        seen: &mut FxHashSet<usize>,
-        lease: &mut Option<&mut super::query_memory::QueryMemoryLease>,
-    ) -> Result<()> {
-        let mut specs = Vec::new();
-        visit_exists_specs(node, seen, &mut |spec| specs.push(spec.clone()));
-        for spec in specs {
-            ctx.check()?;
-            {
-                let mut admit_slot = spec.plan_cache.admit.lock();
-                if let Some(admit) = admit_slot.as_mut()
-                    && admit.charge.is_none()
-                {
-                    admit.charge = charge_bytes(ctx, lease, admit.bytes)?;
-                }
-            }
-            let inner = {
-                let mut slot = spec.plan_cache.plan.lock();
-                if let Some(cached) = slot.as_mut() {
-                    if cached.charge.is_none() {
-                        cached.charge = charge_bytes(ctx, lease, cached.bytes)?;
-                    }
-                    Some(cached.node.clone())
-                } else {
-                    None
-                }
-            };
-            if let Some(inner) = inner {
-                super::depth::guard_exists(|| charge(ctx, &inner, seen, lease))?;
-            }
-        }
-        Ok(())
-    }
-    let mut seen = FxHashSet::default();
-    if let Err(err) = charge(ctx, node, &mut seen, &mut admission_lease) {
-        clear_cached_plans(node);
-        return Err(err);
-    }
-    Ok(())
-}
-
-/// The unsubstituted plan of the key set that would answer the EXISTS of `spec`, when
-/// its pattern `P` is in the admitted algebra, wherever the EXISTS appears in an
-/// expression. Any other EXISTS is evaluated once per distinct outer key.
-///
-/// `vars` are the variables of the rows `e` tests and `certain` those that every such
-/// row binds. The key set cannot answer a row that binds a risky variable, one that a
-/// FILTER inside `P` reads, so a risky variable that a constant or every row binds
-/// forces evaluation per key, as do rows that bind none of the key variables. Both are
-/// rejected here. A risky variable that only some rows bind stays admitted, since the
-/// rows that leave it unbound use the key set.
-pub(super) fn keyed_plan(
-    ctx: &Ctx,
-    spec: &ExistsSpec,
-    vars: &[VarId],
-    certain: &[VarId],
-    admission: Option<&Charge<'_>>,
-) -> Result<Option<Arc<Node>>> {
-    if !ctx.opt.decorrelate_exists {
-        return Ok(None);
-    }
-    let meta = match admit_meta(ctx, spec, admission, true) {
-        Ok((Ok(meta), _)) => meta,
-        Ok((Err(_), _)) | Err(Error::BudgetExceeded(_)) => return Ok(None),
-        Err(e @ (Error::Cancelled | Error::Timeout | Error::Io(_) | Error::Corrupt(_))) => {
-            return Err(e);
-        }
-        Err(_) => return Ok(None),
-    };
-    let constant = |v: &VarId| spec.bound.iter().any(|(b, _)| b == v);
-    if meta
-        .risky
-        .iter()
-        .any(|v| constant(v) || certain.contains(v))
-    {
-        return Ok(None);
-    }
-    if !meta.keys.iter().any(|v| constant(v) || vars.contains(v)) {
-        return Ok(None);
-    }
-    let node = match speculative_plan(ctx, spec, admission) {
-        Ok(node) => node,
-        Err(e @ (Error::Cancelled | Error::Timeout | Error::Io(_) | Error::Corrupt(_))) => {
-            return Err(e);
-        }
-        Err(_) => return Ok(None),
-    };
-    if meta.keys.iter().any(|v| !node.vars.contains(v)) {
-        return Ok(None);
-    }
-    Ok(Some(node))
 }
 
 /// Apply the filter conjuncts `EXISTS { P }` / `NOT EXISTS { P }` that can be answered
@@ -1234,11 +1023,6 @@ impl Decor {
     #[cfg(test)]
     pub(super) fn is_planned(&self) -> bool {
         matches!(*self.state.lock(), State::Planned(_))
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_built(&self) -> bool {
-        matches!(*self.state.lock(), State::Built(_))
     }
 }
 

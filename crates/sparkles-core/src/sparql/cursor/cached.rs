@@ -111,7 +111,11 @@ fn over_one_scan(node: &Node) -> bool {
 fn copy_bytes(rows: usize, width: usize, sorted: usize) -> u64 {
     let cells = (rows as u64).saturating_mul(width as u64).saturating_mul(8);
     cells
-        .max((rows as u64).saturating_mul(8).saturating_mul(u64::from(width == 0)))
+        .max(
+            (rows as u64)
+                .saturating_mul(8)
+                .saturating_mul(u64::from(width == 0)),
+        )
         .saturating_add(width as u64 * 4)
         .saturating_add(sorted as u64 * 4)
         .saturating_add(width as u64 * 24)

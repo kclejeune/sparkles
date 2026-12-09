@@ -305,7 +305,7 @@ async fn metrics_report_the_index() {
         Request::post("/ds/sparql")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::ACCEPT, "application/sparql-results+json")
-            .body(Body::from(body))
+            .body(Body::from(body.clone()))
             .unwrap(),
     )
     .await;
@@ -337,6 +337,28 @@ async fn metrics_report_the_index() {
     assert_eq!(ds["geo"]["candidates"], candidates);
     assert_eq!(ds["geo"]["matches"], 2);
     assert!(ds["geo"]["buildSeconds"].as_f64().is_some());
+    // An answer written from a cursor counts its spatial work as an eager one does. The
+    // result cache would answer a repeated query without any.
+    for mode in ["eager", "streaming", "auto"] {
+        let r = send(
+            &s.app,
+            Request::post(format!("/ds/sparql?execution={mode}&nocache=true"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::ACCEPT, "application/sparql-results+json")
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{mode}: {}", r.text());
+        assert_eq!(
+            r.json()["results"]["bindings"].as_array().unwrap().len(),
+            2,
+            "{mode}"
+        );
+    }
+    let m = send(&s.app, get("/$/metrics")).await.text();
+    assert_eq!(value(&m, "sparkles_geo_matches_total"), 8, "{m}");
+    assert!(value(&m, "sparkles_geo_refined_total") >= 8, "{m}");
 }
 
 #[test]
