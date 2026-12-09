@@ -167,7 +167,22 @@ struct OpenState {
 
 /// How a cursor's answer ended: its statistics, and its final plan when the answer's
 /// spans include its operators.
-type Ended = (CursorStats, Option<CursorPlan>);
+type Ended = (
+    CursorStats,
+    Option<CursorPlan>,
+    Option<sparkles_runtime::geo::Work>,
+);
+
+/// The work of the spatial operators of `execution`, for the request's metrics.
+fn execution_geo(execution: &QueryExecution) -> Option<sparkles_runtime::geo::Work> {
+    match execution {
+        QueryExecution::Select(c) => sparkles_runtime::geo::cursor_plan_work(c.plan()),
+        QueryExecution::Graph(c) => sparkles_runtime::geo::cursor_plan_work(c.plan()),
+        QueryExecution::Ask(r) | QueryExecution::Eager(r) => {
+            sparkles_runtime::geo::plan_work(r.result().plan())
+        }
+    }
+}
 
 /// The plan of a cursor whose spans [`sparkles_runtime::otel::cursor_done`] writes, when
 /// `keep` and the plan is shallow enough for its spans. A deeper plan has none.
@@ -284,7 +299,7 @@ fn write_cursor_execution(
         QueryExecution::Graph(c) => span_plan(keep_plan, c.plan()),
         _ => None,
     };
-    *stats_slot.lock() = Some((cursor.stats(), plan));
+    *stats_slot.lock() = Some((cursor.stats(), plan, execution_geo(cursor)));
     result
 }
 
@@ -296,9 +311,9 @@ fn finish_stream_end(
     final_report: &DeferredReport,
     shared: &SharedReportState,
 ) {
-    let (stats, plan) = match ended {
-        Some((stats, plan)) => (Some(stats), plan),
-        None => (None, None),
+    let (stats, plan, geo_work) = match ended {
+        Some((stats, plan, geo)) => (Some(stats), plan, geo),
+        None => (None, None, None),
     };
     ended_slot.lock().clone_from(&stats);
     let wait_ms = shared.waits.wait_ms();
@@ -331,6 +346,7 @@ fn finish_stream_end(
         rows_produced: stats.as_ref().map(|s| s.rows_produced),
         cursor_status: stats.as_ref().map(|s| s.status),
         transport_wait_ms: Some(wait_ms),
+        geo_work,
         ..Default::default()
     });
 }
@@ -413,33 +429,31 @@ fn finish_serialized_response(
     let abort = serialized.abort_handle();
     let mut describe_truncated = false;
     let body = match serialized {
+        // An automatic answer whose whole body is known is sent with its length, as an
+        // eager one is, and has no query left to cancel.
+        stream::Serialized::Whole { body, .. } if quick.is_some() => {
+            describe_truncated = ended.lock().as_ref().is_some_and(|s| s.describe_truncated);
+            record_whole(quick, &meta, ended);
+            drop(guard);
+            Body::from(body)
+        }
         stream::Serialized::Whole { body, .. } => {
             describe_truncated = ended.lock().as_ref().is_some_and(|s| s.describe_truncated);
-            if let Some((key, began)) = quick {
-                if meta.algorithmic {
-                    QUICK.record(key, f64::INFINITY);
-                } else if ended.lock().as_ref().map(|s| s.status) == Some(CursorStatus::Complete) {
-                    let ms = began.elapsed().as_secs_f64() * 1000.0;
-                    if meta.fmt.kind == QueryKind::Ask {
-                        QUICK.record_ask(key, ms);
-                    } else {
-                        QUICK.record_cursor(key, ms);
-                    }
-                }
-            }
-            Body::from(body)
+            Body::from_stream(CancelBody {
+                inner: Body::from(body).into_data_stream(),
+                _guard: guard,
+            })
         }
         stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => {
             if let Some((key, _)) = quick {
                 QUICK.record(key, f64::INFINITY);
             }
-            body
+            Body::from_stream(CancelBody {
+                inner: body.into_data_stream(),
+                _guard: guard,
+            })
         }
     };
-    let body = Body::from_stream(CancelBody {
-        inner: body.into_data_stream(),
-        _guard: guard,
-    });
     let mut response = build_cursor_headers(
         ds,
         params,
@@ -457,6 +471,27 @@ fn finish_serialized_response(
         response.extensions_mut().insert(abort);
     }
     Ok(response)
+}
+
+/// Remember how long an automatic query whose whole body is known took, unless it called
+/// an algorithm or did not complete.
+fn record_whole(
+    quick: Option<(u64, Instant)>,
+    meta: &OpenMeta,
+    ended: &parking_lot::Mutex<Option<CursorStats>>,
+) {
+    if let Some((key, began)) = quick {
+        if meta.algorithmic {
+            QUICK.record(key, f64::INFINITY);
+        } else if ended.lock().as_ref().map(|s| s.status) == Some(CursorStatus::Complete) {
+            let ms = began.elapsed().as_secs_f64() * 1000.0;
+            if meta.fmt.kind == QueryKind::Ask {
+                QUICK.record_ask(key, ms);
+            } else {
+                QUICK.record_cursor(key, ms);
+            }
+        }
+    }
 }
 
 /// Whether the text of a query has the keyword DESCRIBE, in any case, which every
@@ -871,6 +906,7 @@ enum InPlaceWork {
         meta: OpenMeta,
         stats: CursorStats,
         serialize_ms: f64,
+        geo: Option<sparkles_runtime::geo::Work>,
     },
     CursorFailed {
         error: Error,
@@ -879,6 +915,7 @@ enum InPlaceWork {
         meta: OpenMeta,
         stats: Option<CursorStats>,
         serialize_ms: f64,
+        geo: Option<sparkles_runtime::geo::Work>,
     },
     CursorHandoff {
         writer: CursorWriter<LimitedWriter<stream::SwitchWriter>>,
@@ -1044,6 +1081,7 @@ async fn run_in_place_mode(
                             meta,
                             stats,
                             serialize_ms,
+                            geo: execution_geo(&exec_stats),
                         }
                     }
                     Ok(()) => InPlaceWork::CursorFallback {
@@ -1061,6 +1099,7 @@ async fn run_in_place_mode(
                             meta,
                             stats: Some(stats),
                             serialize_ms,
+                            geo: execution_geo(&exec_stats),
                         }
                     }
                 }
@@ -1105,6 +1144,7 @@ async fn run_in_place_mode(
                             meta,
                             stats,
                             serialize_ms,
+                            geo: sparkles_runtime::geo::cursor_plan_work(cursor_writer.plan()),
                         }
                     }
                     Ok(WriteStep::Paused) | Ok(WriteStep::Done(_)) => InPlaceWork::CursorHandoff {
@@ -1139,6 +1179,7 @@ async fn run_in_place_mode(
                             meta,
                             stats: Some(stats),
                             serialize_ms,
+                            geo: sparkles_runtime::geo::cursor_plan_work(cursor_writer.plan()),
                         }
                     }
                 }
@@ -1188,6 +1229,7 @@ async fn run_in_place_mode(
                             meta,
                             stats,
                             serialize_ms,
+                            geo: sparkles_runtime::geo::cursor_plan_work(cursor_writer.plan()),
                         }
                     }
                     Ok(WriteStep::Paused) | Ok(WriteStep::Done(_)) => InPlaceWork::CursorHandoff {
@@ -1222,6 +1264,7 @@ async fn run_in_place_mode(
                             meta,
                             stats: Some(stats),
                             serialize_ms,
+                            geo: sparkles_runtime::geo::cursor_plan_work(cursor_writer.plan()),
                         }
                     }
                 }
@@ -1256,6 +1299,7 @@ async fn run_in_place_mode(
             meta,
             stats,
             serialize_ms,
+            geo,
         } => {
             #[cfg(test)]
             route_stats::note_in_place_whole(quick_key);
@@ -1282,6 +1326,7 @@ async fn run_in_place_mode(
                 rows_produced: Some(stats.rows_produced),
                 cursor_status: Some(stats.status),
                 transport_wait_ms: Some(0.0),
+                geo_work: geo,
                 ..Default::default()
             };
             let deferred = DeferredReport::default();
@@ -1308,6 +1353,7 @@ async fn run_in_place_mode(
             meta,
             stats,
             serialize_ms,
+            geo,
         } => {
             QUICK.record(quick_key, f64::INFINITY);
             drop(claim);
@@ -1341,6 +1387,7 @@ async fn run_in_place_mode(
                 rows_produced: stats.as_ref().map(|s| s.rows_produced),
                 cursor_status: stats.as_ref().map(|s| s.status),
                 transport_wait_ms: Some(0.0),
+                geo_work: geo,
                 ..Default::default()
             };
             let deferred = DeferredReport::default();
@@ -1395,8 +1442,11 @@ async fn run_in_place_mode(
                         if sparkles_error_plan {
                             *plan_slot.lock() = writer.plan_value();
                         }
-                        *stats_slot.lock() =
-                            Some((writer.stats(), span_plan(keep_plan, writer.plan())));
+                        *stats_slot.lock() = Some((
+                            writer.stats(),
+                            span_plan(keep_plan, writer.plan()),
+                            sparkles_runtime::geo::cursor_plan_work(writer.plan()),
+                        ));
                         return Err(error);
                     }
                     let res = writer.finish(w);
@@ -1407,8 +1457,11 @@ async fn run_in_place_mode(
                     if res.is_err() && sparkles_error_plan {
                         *plan_slot.lock() = writer.plan_value();
                     }
-                    *stats_slot.lock() =
-                        Some((writer.stats(), span_plan(keep_plan, writer.plan())));
+                    *stats_slot.lock() = Some((
+                        writer.stats(),
+                        span_plan(keep_plan, writer.plan()),
+                        sparkles_runtime::geo::cursor_plan_work(writer.plan()),
+                    ));
                     res
                 },
                 move |end| {
