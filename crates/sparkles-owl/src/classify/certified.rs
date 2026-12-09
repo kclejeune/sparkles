@@ -35,6 +35,18 @@ impl Session<'_> {
         beside: usize,
         horn: bool,
     ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
+        self.component(sat, rows, changes, beside, horn, None)
+    }
+
+    pub(super) fn component(
+        &self,
+        sat: &mut Saturation,
+        rows: &[&AxiomKind],
+        changes: Option<Changes<'_>>,
+        beside: usize,
+        horn: bool,
+        certified_taxonomy: Option<Taxonomy>,
+    ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
         let mut peak = self.peak.get();
         sat.skip_dl = horn;
         let r = sat.run(
@@ -44,20 +56,20 @@ impl Session<'_> {
             self.limits,
             self.admitted,
             &mut peak,
-            true,
+            certified_taxonomy.is_none(),
             AttemptProvenance::Ineligible,
         );
         sat.skip_dl = false;
         self.peak.set(peak.max(sat.accepted_peak));
         match r {
-            Ok((consistent, Some(t), stats))
+            Ok((consistent, t, stats))
                 if sat.excluded.is_empty()
                     && sat.partial.is_none()
                     && !sat.rooted_declined
                     && (!horn || stats.dl_work == 0) =>
             {
                 self.peak.set(self.peak.get().max(stats.peak_memory));
-                Ok(Some((consistent, t, stats)))
+                Ok(t.or(certified_taxonomy).map(|t| (consistent, t, stats)))
             }
             Ok(_) | Err(Error::Incomplete(_)) => Ok(None),
             Err(e) => Err(e),

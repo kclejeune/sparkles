@@ -20,6 +20,34 @@ selects its execution tier and bounded attempts from the input.
 - [Incremental DL 753](#incremental-native-dl-classification), [incremental EL against ELK 793](#incremental-classification-against-elk-item-793), [kept assertions 590](#kept-classification-with-assertions), [restart reload 1495](#kept-classification-reload-after-a-restart) and [incremental EL 1365](#incremental-el-index-and-assertion-edits-item-1365).
 - [Layout and timing 722, 1224 and 1288](#page-aligned-hot-sections-and-four-element-list-checks) and [run environment and provenance](#run-environment-and-provenance).
 
+## Checked finite models on the rooted wine ablations
+
+On wally, the release `el_classify` example used an explicit work allowance
+of 524,288 on the two item 1705 ablations. One and four threads with cautious
+and eager expansion produced the same taxonomy bytes and certificate counts.
+The search reached its allowance in every configuration. The ordinary classifier
+then returned its partial taxonomy and reported consistency as unknown.
+
+| Ablated input | Checked models | Excluded axioms | Missing direct edges | Extra direct edges |
+|---|---:|---:|---:|---:|
+| `ore_ont_9890` | 5 | 87 | 25 | 11 |
+| `ore_ont_13545` | 16 | 61 | 25 | 11 |
+
+HermiT 1.4.5.519 and Konclude 0.7.0-1138 independently produced the same
+reference taxonomy for each input. Reference and native taxonomies agree on
+signature, equivalence nodes and unsatisfiable classes. Each partial taxonomy
+misses 72 subclass pairs after transitive closure. The release executable had
+SHA-256 `92f546cfaaf4b1e2ff4715d697fc491ff4257d66a16bc28119e58e41f3af5e7a`.
+The ablated input digests were `5ba013ac17cf83868fcf5efcd214aa71b359a3a0012de3d8f10b6a9c1f2ab349`
+for `9890` and `7347c22705ae9d5e8254d84d005ceaa59512f36ef7e26d37442b8cc7df5e3a28`
+for `13545`.
+
+Compared with `219887967`, all 1,386 fixture taxonomies kept identical bytes,
+coverage counts, consistency and completion status in all four configurations.
+The historical 1,364-fixture subset retained its 1,332 completions per
+configuration. The [F24 checker outcome](../../specs/F24-owl-classification/SPEC.md#checked-finite-models-for-counted-frontiers)
+identifies the outstanding queries.
+
 ## ORE 2015 DL held-out and final set (item 603 Phase 8)
 
 The sweep recorded all 384 inputs from `ore2015_sample.zip` on a Boat worker

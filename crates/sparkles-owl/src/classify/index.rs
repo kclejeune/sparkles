@@ -17,7 +17,6 @@ use crate::model::*;
 use crate::vocab;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
-use std::collections::BTreeSet;
 
 mod patch;
 pub(super) use patch::{AdditiveDelta, Edit, Miss, Patched};
@@ -1648,9 +1647,11 @@ pub const NO_ROLE: Role = Role::MAX;
 impl Roles {
     /// The bytes the tables take, roughly, polling `tick` across each per-role table walk.
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
-        let mut total = self.right.len()
+        let mut total = super::vec_bytes(&self.inv)
+            + super::vec_bytes(&self.clash)
+            + self.right.len()
             + self.left.len()
-            + self.reflexive.len() * 4
+            + super::vec_bytes(&self.reflexive)
             + self.range.len() * 8
             + self.data_range.len() * 8
             + self.empty.len()
@@ -3206,11 +3207,19 @@ fn group<T: Copy>(
     pairs: &[(Ex, T)],
     span: impl Fn(&mut Head) -> &mut Span,
     heads: &mut [Head],
+    storage: &mut Option<super::numeric::ScratchGuard>,
+    tick: &impl Fn(usize) -> Result<(), Halt>,
 ) -> Result<Vec<T>, Halt> {
     checked_span_len(pairs.len(), SpanGuard::GroupTable)?;
     let Some(&(_, fill)) = pairs.first() else {
         return Ok(Vec::new());
     };
+    tick(3 * pairs.len() + 2 * heads.len())?;
+    let cursors = heads.len() * size_of::<u32>();
+    if let Some(g) = storage {
+        g.grow(pairs.len() * size_of::<T>() + cursors)
+            .map_err(dt_fires_halt)?;
+    }
     let mut next = vec![0u32; heads.len()];
     for &(k, _) in pairs {
         next[k as usize] = next[k as usize]
@@ -3223,6 +3232,10 @@ fn group<T: Copy>(
         out[next[k as usize] as usize] = v;
         next[k as usize] += 1;
     }
+    drop(next);
+    if let Some(g) = storage {
+        g.release(cursors);
+    }
     Ok(out)
 }
 
@@ -3232,13 +3245,18 @@ fn group_sorted<T: Copy + Ord>(
     pairs: &[(Ex, T)],
     span: impl Fn(&mut Head) -> &mut Span,
     heads: &mut [Head],
+    storage: &mut Option<super::numeric::ScratchGuard>,
+    tick: &impl Fn(usize) -> Result<(), Halt>,
 ) -> Result<Vec<T>, Halt> {
-    let mut out = group(pairs, &span, heads)?;
+    let mut out = group(pairs, &span, heads, storage, tick)?;
+    tick(heads.len())?;
     for h in heads.iter_mut() {
         let s = *span(h);
         if s.len > 1 {
             let start = s.start as usize;
-            out[start..start + s.len as usize].sort_unstable();
+            let len = s.len as usize;
+            tick(len.saturating_mul(super::horn::log_steps(len)))?;
+            out[start..start + len].sort_unstable();
         }
     }
     Ok(out)
@@ -3951,7 +3969,7 @@ impl Index {
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Index, Halt> {
-        let mut ix = Self::build_tables(ax, it, limit, stop, false)?;
+        let mut ix = Self::build_tables(ax, it, limit, stop, false, None)?;
         if let (Some(d), Some(dx)) = (&ax.dl, &mut ix.dl) {
             dx.theory = d.theory.clone();
         }
@@ -3961,6 +3979,7 @@ impl Index {
     /// [`Index::build`], which with `counted` also keeps the occurrence counts that let
     /// a kept OWL 2 EL run patch the index (roadmap item 1365), when the index has no
     /// rules of the Horn tier, Tier D or the datatype checker and no universal role.
+    #[cfg(test)]
     pub fn build_counted(
         ax: &mut Axioms,
         it: &mut Interner,
@@ -3968,9 +3987,20 @@ impl Index {
         stop: &dyn Fn() -> bool,
         counted: bool,
     ) -> Result<Index, Halt> {
+        Self::build_for_run(ax, it, limit, stop, counted, None)
+    }
+
+    pub fn build_for_run(
+        ax: &mut Axioms,
+        it: &mut Interner,
+        limit: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        counted: bool,
+        assembly: Assembly<'_>,
+    ) -> Result<Index, Halt> {
         // The normalized axioms pay for the theory during every build admission.
         // Transfer it only after success so the returned index owns its charge.
-        let mut ix = Self::build_tables(ax, it, limit, stop, counted)?;
+        let mut ix = Self::build_tables(ax, it, limit, stop, counted, assembly)?;
         if let (Some(d), Some(dx)) = (&mut ax.dl, &mut ix.dl) {
             dx.theory = d.theory.take();
         }
@@ -3986,17 +4016,56 @@ impl Index {
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
         counted: bool,
+        assembly: Assembly<'_>,
     ) -> Result<Index, Halt> {
         super::saturate::pin_page_layout();
         it.guards_built = false;
         let counted = counted && ax.horn.is_none() && ax.dl.is_none() && it.dt_run.is_none();
         let interner_before = if counted { it.bytes() } else { 0 };
+        let (roles, mut storage) = roles(ax, it, limit, stop, assembly)?;
+        let tick = index_tick(assembly, stop);
+        tick(1)?;
         let mut ix = Index {
-            roles: roles(ax, it, limit, stop)?,
+            roles,
             ..Index::default()
         };
+        #[cfg(test)]
+        if assembly.is_some() {
+            super::admission_test::hit(super::admission_test::Point::HybridIndexRows);
+        }
         let mut b = Builder::default();
+        tick(ax.subs.len())?;
+        let told_bytes = ax.subs.len() * size_of::<(Ex, Ex)>();
+        if let Some(g) = &mut storage {
+            g.grow(told_bytes).map_err(dt_fires_halt)?;
+        }
         let mut told: Vec<(Ex, Ex)> = Vec::with_capacity(ax.subs.len());
+        let reserve_told = |told: &mut Vec<(Ex, Ex)>,
+                            additional: usize,
+                            storage: &mut Option<super::numeric::ScratchGuard>|
+         -> Result<(), Halt> {
+            let needed = told
+                .len()
+                .checked_add(additional)
+                .ok_or(Halt::Memory(usize::MAX))?;
+            if needed <= told.capacity() {
+                return Ok(());
+            }
+            let old_cap = told.capacity();
+            let new_cap = needed.max(old_cap.saturating_mul(2)).max(4);
+            let old_bytes = old_cap.saturating_mul(size_of::<(Ex, Ex)>());
+            let new_bytes = new_cap
+                .checked_mul(size_of::<(Ex, Ex)>())
+                .ok_or(Halt::Memory(usize::MAX))?;
+            if let Some(g) = storage {
+                g.grow(new_bytes).map_err(dt_fires_halt)?;
+            }
+            told.reserve_exact(new_cap - told.len());
+            if let Some(g) = storage {
+                g.release(old_bytes);
+            }
+            Ok(())
+        };
         // the negative occurrences first, so that the data restrictions that occur
         // positively find every negative one they meet
         for &(a, _) in &ax.subs {
@@ -4058,6 +4127,7 @@ impl Index {
         // successor, where the context of `{b} ⊓ range` would derive `b` and repeat
         // everything `b` holds (roadmap item 1025). The same restriction under a class
         // gets that successor too, which holds the range by the told subsumption.
+        tick(ax.subs.len())?;
         for &(a, c) in &ax.subs {
             if let Node::Nominal(_) = it.nodes[a as usize]
                 && let Node::Exist(r, f) = it.nodes[c as usize]
@@ -4067,9 +4137,11 @@ impl Index {
                 b.asserted.insert(c);
             }
         }
+        tick(ax.subs.len())?;
         for &(a, c) in &ax.subs {
             b.positive(c, it, &mut ix);
             if a != c {
+                reserve_told(&mut told, 1, &mut storage)?;
                 told.push((a, c));
             }
         }
@@ -4101,6 +4173,7 @@ impl Index {
         // of its existentials with their roles' ranges, their heads and successor
         // entries and the told subsumers of its data restrictions, but no context is
         // saturated for it.
+        tick(ix.roles.range.len())?;
         let ranges: Vec<Ex> = ix.roles.range.iter().flatten().copied().collect();
         for c in ranges {
             b.positive(c, it, &mut ix);
@@ -4128,6 +4201,7 @@ impl Index {
                 return Err(Halt::Stopped);
             }
             b.positive(c, it, &mut ix);
+            reserve_told(&mut told, 1, &mut storage)?;
             told.push((TOP, c));
         }
         // the domain is never empty, so a universal role under the bottom role relates
@@ -4138,16 +4212,19 @@ impl Index {
             .chain(&top_data)
             .any(|&t| ix.roles.is_empty_role(t))
         {
+            reserve_told(&mut told, 1, &mut storage)?;
             told.push((TOP, BOTTOM));
         }
         ix.tops = [top, top_data];
         // every element is its own successor by a universal role
         for &(r, x) in &b.selfs {
             if top.is_some_and(|t| ix.roles.sub(t, r)) {
+                reserve_told(&mut told, 1, &mut storage)?;
                 told.push((TOP, x));
             }
         }
         // the negative restrictions on a universal role
+        tick(b.exist.len())?;
         for &(f, (r, x)) in &b.exist {
             if top.is_some_and(|t| ix.roles.sub(t, r)) {
                 ix.universal.push((f, x));
@@ -4164,9 +4241,15 @@ impl Index {
                 }
             }
         }
-        ix.universal.sort_unstable();
+        if assembly.is_some() {
+            super::dl_rules::sort_polled(&mut ix.universal, &mut &tick)?;
+            tick(ix.universal.len())?;
+        } else {
+            ix.universal.sort_unstable();
+        }
         ix.universal.dedup();
         // the data value of a data restriction is in its range and the role's
+        tick(it.nodes.len())?;
         let datas: Vec<(Ex, Role, u32)> = it
             .nodes
             .iter()
@@ -4191,6 +4274,7 @@ impl Index {
                 if ix.roles.sub(td, g) {
                     for &(w, x) in ns {
                         if !ix.vals[w as usize].is_empty() {
+                            reserve_told(&mut told, 1, &mut storage)?;
                             told.push((TOP, x));
                         }
                     }
@@ -4201,10 +4285,12 @@ impl Index {
             if let Some(w) = ix.roles.data_range[td as usize] {
                 let v = &ix.vals[w as usize];
                 if v.known != super::data::Known::Top {
+                    reserve_told(&mut told, 1, &mut storage)?;
                     told.push((TOP, BOTTOM));
                 }
             }
             if !ix.roles.functional(td).is_empty() {
+                reserve_told(&mut told, 1, &mut storage)?;
                 told.push((TOP, BOTTOM));
             }
         }
@@ -4225,9 +4311,16 @@ impl Index {
         };
         it.dt_run = run;
         if let Some(h) = &ax.horn {
-            // the run takes the Horn rules only when one can fire: without universals,
-            // at-most restrictions, loops or role clashes the EL rules derive all
+            // Certified rows have only named conclusions and tautological domains.
+            // Horn construction scans the nodes, roles and negative domain entries.
+            if assembly.is_some() {
+                for automaton in h.autos.values() {
+                    tick(1 + automaton.trans.len())?;
+                }
+                tick(6 * it.nodes.len() + 5 * it.roles.len() + 3 * b.exist.len())?;
+            }
             let hi = horn_index(ax, h, it, &mut ix, &mut b, &mut told, limit, stop)?;
+            // Without universals, at-most restrictions, loops or role clashes the EL rules derive all.
             let fires = !ix.roles.clash.is_empty()
                 || !ix.roles.reflexive.is_empty()
                 || it
@@ -4237,6 +4330,11 @@ impl Index {
             if fires {
                 ix.horn = Some(Box::new(hi));
             }
+        }
+        tick(it.nodes.len() + b.succ.len() + data_succ.len() + b.pos_seen.0.len())?;
+        if let Some(g) = &mut storage {
+            g.grow(it.nodes.len() * size_of::<Head>())
+                .map_err(dt_fires_halt)?;
         }
         ix.heads = it
             .nodes
@@ -4265,9 +4363,15 @@ impl Index {
                 stop,
             )?;
         }
+        reserve_told(&mut told, b.told.len(), &mut storage)?;
         told.extend(b.told.iter().copied());
         // told superexpressions, sorted and without duplicates
-        told.sort_unstable();
+        if assembly.is_some() {
+            super::dl_rules::sort_polled(&mut told, &mut &tick)?;
+            tick(told.len())?;
+        } else {
+            told.sort_unstable();
+        }
         told.dedup();
         // Keep the live backing capacity of `hi.top_atmost` charged through the rest
         // of `Index::build` (including `copy_values` and `dt_index` admission) and
@@ -4374,15 +4478,29 @@ impl Index {
                 }
             }
         }
-        ix.told = group(&told, |h| &mut h.told, &mut ix.heads)?;
-        ix.conj = group_sorted(&b.conj, |h| &mut h.conj, &mut ix.heads)?;
-        ix.exist = group_sorted(&b.exist, |h| &mut h.exist, &mut ix.heads)?;
-        ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads)?;
+        ix.told = group(&told, |h| &mut h.told, &mut ix.heads, &mut storage, &tick)?;
+        let final_told_bytes = told.capacity().saturating_mul(size_of::<(Ex, Ex)>());
+        drop(told);
+        if let Some(g) = &mut storage {
+            g.release(final_told_bytes);
+        }
+        ix.conj = group_sorted(&b.conj, |h| &mut h.conj, &mut ix.heads, &mut storage, &tick)?;
+        ix.exist = group_sorted(
+            &b.exist,
+            |h| &mut h.exist,
+            &mut ix.heads,
+            &mut storage,
+            &tick,
+        )?;
+        ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads, &mut storage, &tick)?;
         ix.selfs = std::mem::take(&mut b.selfs);
         ix.selfs.sort_unstable();
-        drop(told);
         drop(disj);
         drop(data_succ);
+        if assembly.is_some() {
+            let n = it.individuals.len();
+            tick(n.saturating_mul(2 * (1 + super::horn::log_steps(n))))?;
+        }
         ix.keys = ax.keys.clone();
         if ax.horn.is_none() && ax.dl.is_none() {
             let nominals = it.met_nominals();
@@ -4397,6 +4515,9 @@ impl Index {
         }
         ix.vals = it.copy_values()?;
         ix.numeric_ledger = it.ranges.ledger.clone();
+        // Later admissions include the whole index in their estimate. These
+        // role tables, heads and grouped output buffers already have a grant.
+        let assembled_bytes = storage.as_ref().map_or(0, |g| g.bytes());
         if let Some(d) = &ax.dl {
             let mut dx = super::dl_rules::DlIx::new(d, &ax.disjoint, &ix, it.nodes.len());
             let mut reads = 0usize;
@@ -4414,7 +4535,7 @@ impl Index {
                 super::Error::Memory { used, .. } => Halt::Memory(used),
                 _ => Halt::Stopped,
             };
-            let mut dl_committed = 0usize;
+            let mut dl_committed = assembled_bytes;
             let needs_top = dx.root.is_some();
             let needs_card = dx.counting && !d.card.is_empty();
             let needs_guards = dx.wants_guards(&mut tick)?;
@@ -4440,7 +4561,8 @@ impl Index {
                         .checked_add(dx.bytes_poll(&mut tick)?)
                         .ok_or(Halt::Memory(usize::MAX))?;
                     let admitted = if let Some(g) = &mut charge {
-                        g.grow(base_index).map_err(halt)
+                        g.grow(base_index.saturating_sub(assembled_bytes))
+                            .map_err(halt)
                     } else {
                         pair_budget.init_baseline_poll(it, &mut tick)?;
                         pair_budget.set_fixed(base_index);
@@ -4532,7 +4654,7 @@ impl Index {
                 it.guards_built = dx.has_guards();
                 if let Some(g) = charge {
                     g.commit_retained(retained).map_err(halt)?;
-                    dl_committed = retained;
+                    dl_committed += retained;
                 }
             }
             ix.dl = Some(Box::new(dx));
@@ -4693,7 +4815,7 @@ impl Index {
             let interner_growth = it.bytes().saturating_sub(interner_before);
             let total_admit = counts_bytes
                 .and_then(|c| extra_told_bytes.and_then(|e| c.checked_add(e)))
-                .and_then(|n| n.checked_add(ix_bytes))
+                .and_then(|n| n.checked_add(ix_bytes.saturating_sub(assembled_bytes)))
                 .and_then(|n| n.checked_add(interner_growth));
             let mut guard = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
             let admitted = match (guard.as_mut(), total_admit) {
@@ -6602,12 +6724,49 @@ pub enum Halt {
 /// cancellation, where a step visits one edge or one entry.
 pub(super) const POLL_WORK: usize = 65_536;
 
+type Assembly<'a> = Option<(&'a super::AtomicUsize, &'a Cell<bool>)>;
+
+/// Debits a group of sixteen visits before its first read. Each construction
+/// phase starts a fresh group so it cannot begin on a previous phase's credit.
+fn index_tick<'a>(
+    assembly: Assembly<'a>,
+    stop: &'a dyn Fn() -> bool,
+) -> impl Fn(usize) -> Result<(), Halt> + 'a {
+    let work = Cell::new(0usize);
+    move |w: usize| -> Result<(), Halt> {
+        let before = work.get();
+        let after = before.saturating_add(w);
+        work.set(after);
+        if let Some((left, exhausted)) = assembly {
+            let units = after.div_ceil(16) - before.div_ceil(16);
+            if units != 0 {
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                let available = left.load(super::Ordering::Relaxed);
+                // Index construction is serial and precedes saturation workers.
+                left.store(available.saturating_sub(units), super::Ordering::Relaxed);
+                if units > available {
+                    exhausted.set(true);
+                    return Err(Halt::Stopped);
+                }
+            }
+            return Ok(());
+        }
+        if before / POLL_WORK != after / POLL_WORK && stop() {
+            return Err(Halt::Stopped);
+        }
+        Ok(())
+    }
+}
+
 fn roles(
     ax: &Axioms,
     it: &mut Interner,
     limit: Option<usize>,
     stop: &dyn Fn() -> bool,
-) -> Result<Roles, Halt> {
+    assembly: Assembly<'_>,
+) -> Result<(Roles, Option<super::numeric::ScratchGuard>), Halt> {
     let bytes = Cell::new(0usize);
     let grow = |b: usize| -> Result<(), Halt> {
         bytes.set(bytes.get() + b);
@@ -6616,22 +6775,15 @@ fn roles(
         }
         Ok(())
     };
-    let work = Cell::new(0usize);
-    let tick = |w: usize| -> Result<(), Halt> {
-        let before = work.get();
-        work.set(before + w);
-        if before / POLL_WORK != (before + w) / POLL_WORK && stop() {
-            return Err(Halt::Stopped);
-        }
-        Ok(())
-    };
+    let tick = index_tick(assembly, stop);
+    tick(1)?;
     // binarize chains: r1 ∘ r2 ∘ … ∘ rn ⊑ s becomes r1 ∘ r2 ⊑ u1, u1 ∘ r3 ⊑ u2, …
     let mut binary: Vec<(Role, Role, Role)> = Vec::new();
     let mut prefixes: FxHashMap<(Role, Role), Role> = FxHashMap::default();
     // with the Horn rules, a chain holds in its mirror image too, r1⁻ ∘ … ∘ rn⁻ ⊑ s⁻ for
     // r1 ∘ … ∘ rn ⊑ s reversed, which composes the links a told chain over inverses gives
     let mirrors: Vec<(Vec<Role>, Role)> = match &ax.horn {
-        Some(_) => {
+        Some(_) if !ax.chains.is_empty() => {
             let told: FxHashSet<&(Vec<Role>, Role)> = ax.chains.iter().collect();
             let inv = super::horn::inverses(it);
             let inv = |r: Role| Some(inv[r as usize]).filter(|&i| i != NO_ROLE);
@@ -6648,7 +6800,7 @@ fn roles(
             m.dedup();
             m
         }
-        None => Vec::new(),
+        _ => Vec::new(),
     };
     for (rs, s) in ax.chains.iter().chain(&mirrors) {
         let mut left = rs[0];
@@ -6669,55 +6821,113 @@ fn roles(
         }
     }
     let n = it.roles.len();
+    // Temporary closure rows and the reverse postings coexist with the interner
+    // and normalized axioms. Use the build's aggregate grant and charge moving
+    // vector growth at its old-plus-new peak.
+    let reservation = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+    let reservation = std::cell::RefCell::new(reservation);
+    let refused = Cell::new(Halt::Memory(usize::MAX));
+    let admit = |total: usize| {
+        let mut guard = reservation.borrow_mut();
+        if let Some(g) = guard.as_mut() {
+            let more = total.saturating_sub(g.bytes());
+            if let Err(e) = g.grow(more) {
+                refused.set(match e {
+                    super::Error::Memory { used, .. } => Halt::Memory(used),
+                    _ => Halt::Stopped,
+                });
+                return false;
+            }
+        }
+        true
+    };
+    let memory = crate::transform::Meter::new(Some(&admit));
+    let check = |ok: bool| ok.then_some(()).ok_or_else(|| refused.get());
+    // A generation stamp marks a role when it enters the frontier. A role
+    // appears at most once per root even in cyclic or diamond hierarchies.
+    let directions = if binary.is_empty() { 1 } else { 2 };
+    tick(n.saturating_mul(1 + directions))?;
+    check(memory.grow(
+        n.saturating_mul((1 + directions) * size_of::<Vec<Role>>() + 2 * size_of::<Role>()),
+    ))?;
     let mut direct: Vec<Vec<Role>> = vec![Vec::new(); n];
     for &(r, s) in &ax.role_subs {
-        direct[r as usize].push(s);
+        tick(1)?;
+        check(memory.push(&mut direct[r as usize], s))?;
     }
-    // every object property is a subproperty of the top object property, and every
-    // data property of the top data property
-    if let Some(top) = it.role_id(&RoleName::Object(ObjectProperty::top())) {
-        for (r, name) in it.roles.iter().enumerate() {
-            if matches!(name, RoleName::Object(_)) && r as Role != top {
-                direct[r].push(top);
-            }
+    let object_top = it.role_id(&RoleName::Object(ObjectProperty::top()));
+    let data_top = it.role_id(&RoleName::Data(DataProperty::top()));
+    for (r, name) in it.roles.iter().enumerate() {
+        tick(1)?;
+        let top = match name {
+            RoleName::Object(_) => object_top,
+            RoleName::Data(_) => data_top,
+            _ => None,
+        };
+        if let Some(top) = top
+            && r as Role != top
+        {
+            check(memory.push(&mut direct[r], top))?;
         }
     }
-    if let Some(top) = it.role_id(&RoleName::Data(DataProperty::top())) {
-        for (r, name) in it.roles.iter().enumerate() {
-            if matches!(name, RoleName::Data(_)) && r as Role != top {
-                direct[r].push(top);
-            }
-        }
-    }
-    let mut sup: Vec<Vec<Role>> = Vec::with_capacity(n);
+    // The direct lists, stamps and frontier all drop after the closure. The
+    // outer sup/sub arrays are the part of the initial reservation that stays.
+    let temporary = memory.mark() - directions * n * size_of::<Vec<Role>>();
+    let mut sup = Vec::with_capacity(n);
+    let mut seen = vec![NO_ROLE; n];
+    let mut frontier = Vec::with_capacity(n);
+    // Only a binary chain reads the inverse postings.
+    let mut sub: Vec<Vec<Role>> = if binary.is_empty() {
+        Vec::new()
+    } else {
+        vec![Vec::new(); n]
+    };
     for r in 0..n as Role {
-        let mut seen: BTreeSet<Role> = BTreeSet::new();
-        let mut stack = vec![r];
-        while let Some(x) = stack.pop() {
+        frontier.clear();
+        frontier.push(r);
+        seen[r as usize] = r;
+        let mut i = 0;
+        while i < frontier.len() {
             tick(1)?;
-            if seen.insert(x) {
-                stack.extend(direct[x as usize].iter().copied());
+            for &s in &direct[frontier[i] as usize] {
+                tick(1)?;
+                if seen[s as usize] != r {
+                    seen[s as usize] = r;
+                    frontier.push(s);
+                }
+            }
+            i += 1;
+        }
+        if assembly.is_some() {
+            super::dl_rules::sort_polled(&mut frontier, &mut &tick)?;
+        } else {
+            frontier.sort_unstable();
+        }
+        grow(directions * (size_of::<Vec<Role>>() + frontier.len() * size_of::<Role>()))?;
+        check(memory.grow(frontier.len() * size_of::<Role>()))?;
+        let mut row = Vec::with_capacity(frontier.len());
+        for &s in &frontier {
+            tick(1)?;
+            row.push(s);
+            if let Some(postings) = sub.get_mut(s as usize) {
+                check(memory.push(postings, r))?;
             }
         }
-        // the closure and its inverse, which the chains read
-        grow(48 + seen.len() * 8)?;
-        sup.push(seen.into_iter().collect());
+        sup.push(row);
     }
-    let mut sub: Vec<Vec<Role>> = vec![Vec::new(); n];
-    for (r, ss) in sup.iter().enumerate() {
-        tick(1 + ss.len())?;
-        for &s in ss {
-            sub[s as usize].push(r as Role);
-        }
-    }
+    drop((direct, frontier, seen));
+    memory.free(temporary);
+    check(memory.grow(2 * n * size_of::<bool>()))?;
     let mut comp: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
     let mut left = vec![false; n];
     let mut right = vec![false; n];
     for &(s1, s2, t) in &binary {
         for &r1 in &sub[s1 as usize] {
+            tick(1)?;
             left[r1 as usize] = true;
             let mut b = 0;
             for &r2 in &sub[s2 as usize] {
+                tick(1)?;
                 right[r2 as usize] = true;
                 let v = comp.entry((r1, r2)).or_insert_with(|| {
                     b += 40;
@@ -6727,28 +6937,47 @@ fn roles(
                 b += 4;
             }
             grow(b)?;
-            tick(1 + sub[s2 as usize].len())?;
         }
     }
     for v in comp.values_mut() {
         minimal_roles(v, |r| sup[r as usize].as_slice(), &tick)?;
     }
-    let mut reflexive: BTreeSet<Role> = BTreeSet::new();
-    for &r in &ax.reflexive {
-        tick(1 + sup[r as usize].len())?;
-        reflexive.extend(sup[r as usize].iter().copied());
+    let mut reflexive = Vec::new();
+    if !ax.reflexive.is_empty() {
+        check(memory.grow(n * size_of::<bool>()))?;
+        let mut marked = vec![false; n];
+        for &r in &ax.reflexive {
+            tick(1 + sup[r as usize].len())?;
+            for &s in &sup[r as usize] {
+                marked[s as usize] = true;
+            }
+        }
+        tick(n)?;
+        for (r, present) in marked.into_iter().enumerate() {
+            if present {
+                check(memory.push(&mut reflexive, r as Role))?;
+            }
+        }
+        memory.free(n * size_of::<bool>());
     }
+    let before_ranges = memory.mark();
+    check(memory.grow(n * size_of::<Vec<Ex>>()))?;
     let mut direct_ranges: Vec<Vec<Ex>> = vec![Vec::new(); n];
     for &(r, c) in &ax.ranges {
-        direct_ranges[r as usize].push(c);
+        check(memory.push(&mut direct_ranges[r as usize], c))?;
     }
+    let ranges_scratch = memory.mark() - before_ranges;
+    check(memory.grow(n * size_of::<Option<Ex>>()))?;
     let mut range = vec![None; n];
     for r in 0..n {
-        tick(1 + sup[r].len())?;
-        let mut cs: Vec<Ex> = sup[r]
-            .iter()
-            .flat_map(|&s| direct_ranges[s as usize].iter().copied())
-            .collect();
+        let mut cs = Vec::new();
+        for &s in &sup[r] {
+            tick(1)?;
+            for &c in &direct_ranges[s as usize] {
+                tick(1)?;
+                check(memory.push(&mut cs, c))?;
+            }
+        }
         cs.sort_unstable();
         cs.dedup();
         cs.retain(|&c| c != TOP);
@@ -6759,11 +6988,20 @@ fn roles(
             }
             range[r] = Some(acc);
         }
+        memory.free(cs.capacity() * size_of::<Ex>());
     }
+    drop(direct_ranges);
+    memory.free(ranges_scratch);
+    let before_data = memory.mark();
+    check(memory.grow(n * size_of::<Vec<u32>>()))?;
     let mut direct_data: Vec<Vec<u32>> = vec![Vec::new(); n];
     for &(r, v) in &ax.data_ranges {
-        direct_data[r as usize].push(v);
+        check(memory.push(&mut direct_data[r as usize], v))?;
     }
+    let data_scratch = memory.mark() - before_data + n * size_of::<bool>();
+    check(
+        memory.grow(n * (size_of::<Option<u32>>() + size_of::<bool>() + size_of::<Vec<Role>>())),
+    )?;
     let mut data_range = vec![None; n];
     let mut is_functional = vec![false; n];
     for &r in &ax.functional {
@@ -6786,7 +7024,7 @@ fn roles(
                 });
             }
             if is_functional[s as usize] {
-                functional[r].push(s);
+                check(memory.push(&mut functional[r], s))?;
                 any_functional = true;
             }
         }
@@ -6795,7 +7033,10 @@ fn roles(
             it.ranges.check_halt()?;
         }
     }
+    drop((direct_data, is_functional));
+    memory.free(data_scratch);
     // a role under the bottom property relates nothing
+    check(memory.grow(n * size_of::<bool>()))?;
     let mut empty = vec![false; n];
     for bottom in [
         RoleName::Object(ObjectProperty::bottom()),
@@ -6811,18 +7052,25 @@ fn roles(
     }
     // with the Horn rules: the inverses, and the roles that clash with themselves, which
     // relate nothing
-    let (inv, mut clash) = match &ax.horn {
-        Some(h) => (super::horn::inverses(it), h.clash.clone()),
-        None if ax.dl.is_some() => (super::horn::inverses(it), Vec::new()),
-        None => (Vec::new(), Vec::new()),
+    let inv = if ax.horn.is_some() || ax.dl.is_some() {
+        tick(n)?;
+        check(memory.grow(n * size_of::<Role>()))?;
+        super::horn::inverses(it)
+    } else {
+        Vec::new()
     };
-    // two roles that clash clash on their inverses too
-    let mirrored: Vec<(Role, Role)> = clash
-        .iter()
-        .filter_map(|&(s, t)| Some((*inv.get(s as usize)?, *inv.get(t as usize)?)))
-        .filter(|&(s, t)| s != NO_ROLE && t != NO_ROLE)
-        .collect();
-    clash.extend(mirrored);
+    let mut clash = Vec::new();
+    if let Some(h) = &ax.horn {
+        for &(s, t) in &h.clash {
+            check(memory.push(&mut clash, (s, t)))?;
+            if let (Some(&i), Some(&j)) = (inv.get(s as usize), inv.get(t as usize))
+                && i != NO_ROLE
+                && j != NO_ROLE
+            {
+                check(memory.push(&mut clash, (i, j)))?;
+            }
+        }
+    }
     clash.sort_unstable();
     clash.dedup();
     let mut roles = Roles {
@@ -6830,7 +7078,7 @@ fn roles(
         comp,
         right,
         left,
-        reflexive: reflexive.into_iter().collect(),
+        reflexive,
         range,
         data_range,
         functional,
@@ -6851,8 +7099,17 @@ fn roles(
     }
     roles.any_empty = roles.empty.contains(&true);
     // the products of the chains read the empty roles
+    tick(n)?;
+    check(memory.grow(n * size_of::<bool>()))?;
     roles.finish_chains(grow)?;
-    Ok(roles)
+    let mut guard = reservation.into_inner();
+    if let Some(g) = &mut guard {
+        let retained = roles.bytes_poll(&mut &tick)?;
+        g.grow(retained.saturating_sub(g.bytes()))
+            .map_err(dt_fires_halt)?;
+        g.release(g.bytes().saturating_sub(retained));
+    }
+    Ok((roles, guard))
 }
 
 // Count real opaque ownership reads. K needs no such accounting and never calls record.
@@ -8782,6 +9039,11 @@ mod horn_subsumers_index_tests {
                  ObjectPropertyRange(:p{k} :R{k})\n\
                  ObjectPropertyAssertion(:q{k} :a :b)\n"
             ));
+            // Make range-dedup scratch exceed role closure's independent peak
+            // without adding any roles to the hierarchy.
+            for j in 0..8 {
+                body.push_str(&format!("ObjectPropertyDomain(:q{k} :D{k}_{j})\n"));
+            }
         }
 
         let uncap = Budget::new(&Limits::default(), 0, None);
@@ -8835,18 +9097,19 @@ mod horn_subsumers_index_tests {
             err.err()
         );
 
-        // With empty ranges, level 6 skips preparation and needs zero range-dedup scratch,
-        // so the same tight cap succeeds.
+        // With empty ranges, role closure still uses scratch. Level 6 must
+        // make no lookups and the same tight cap must succeed.
         let uncap_empty = Budget::new(&Limits::default(), 0, None);
         let (mut ax_no_ranges, mut it_empty) = normalize_horn(&body);
         ax_no_ranges.ranges.clear();
         it_empty.ranges.begin(uncap_empty.clone());
+        reset_range_lookup_visits();
         assert!(Index::build(&ax_no_ranges, &mut it_empty, None, &|| false).is_ok());
         it_empty.ranges.end();
-        assert_eq!(
-            uncap_empty.peak(),
-            0,
-            "empty ax.ranges must skip level 6 scratch preparation"
+        assert_eq!(range_lookup_visits(), 0);
+        assert!(
+            uncap_empty.peak() < peak,
+            "range-dedup scratch must exceed the role closure peak on this fixture"
         );
 
         let under_empty = Budget::new(

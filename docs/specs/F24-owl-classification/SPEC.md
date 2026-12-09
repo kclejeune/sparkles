@@ -10732,6 +10732,55 @@ reduction still needs general eligibility checks, a shared work and memory budge
 for the construction and both classifications, and the original input's coverage
 and fallback behavior.
 
+##### Checked finite models for counted frontiers
+
+For a counted ontology with an enumerated range or class, the classifier can
+prove a named inclusion by forward reasoning or by propositional resolution
+over unrestricted ground consequences of the source. The ground table includes
+the named denotations and a query witness. Names can coincide. An unrepresented
+successor can satisfy an existential or violate a universal unless the filler
+or a range axiom proves that every qualifying successor is represented.
+The resolution checker builds each learned clause from its parents and its
+signed pivot. A separate premise checker binds the ground atoms and replays
+each original axiom against its interval of initial clauses. It also checks
+the representation constraints and query assumptions. A derivation of the
+empty clause settles a positive query after its premises pass replay.
+
+A separate finite search assigns classes, roles and individual denotations.
+The model checker evaluates the original class expressions, role axioms,
+individual assertions and query on the interpretation. One interpretation
+can witness many failed subsumptions. On larger signatures the checker can
+also validate isolated points in groups of 64. Every original name must have
+a denotation. An anonymous point with empty incident roles can be omitted
+when it fails a source axiom. For a remaining query, a finite component may
+replace some isolated named points. Unmoved names keep their distinct
+denotations and empty incident roles. The checker re-evaluates every source
+axiom on the component and checks assertions about the moved names. Memberships
+derived solely from choices in a union are used only in a checked countermodel.
+
+The classifier assembles the taxonomy and realization after deciding
+consistency and every named row, including top and bottom. Finite search
+exhaustion leaves the query open. An unfinished attempt returns to the
+ordinary classifier on the original axioms. The optional search shares one
+allowance across all bounds and queries. It charges for new clauses, decisions,
+resolution steps and each group of 16 elementary visits. The remaining
+allowance pays for the original profile diagnostics, the taxonomy built from
+the certified rows, native index construction and saturation of the named
+results. The classifier orders borrowed source rows before collecting its
+signature. The example reports certificate work in `hybridWork` and native
+index work and assembly conclusions in `hybridEvidence.assembly`. Both
+contribute to the 524,288 acceptance ceiling.
+Search scratch and decoded models use the caller's memory admission.
+
+At 524,288 work units the search validated five models for ablated
+`ore_ont_9890`. Its first undecided query was satisfiability of `IDO_0000404`,
+which requires an `inheres_in` successor with a `located_in` successor of its
+own. On ablated `ore_ont_13545` the search validated 16 models. It still needed
+a model of `AmericanWine` outside `WhiteWine`. The source definition fixes a
+location, while the target definition fixes a color. Both constructors complete
+on small controls. Repeated searches for witnesses on the full inputs use the
+allowance before the coverage pass finishes. Item 1705 remains open.
+
 #### Item 1706 model projection and universal propagation
 
 `ore_ont_8480`, `ore_ont_1199`, ablated `ore_ont_9654` and `ore_ont_13928`

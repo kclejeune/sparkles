@@ -285,10 +285,10 @@ impl Reduction {
     /// report of the axioms the run left out.
     /// Original chains outside OWL 2 EL for their ranges alone are determined from the
     /// original axioms with the ordinary range check and counted as Horn.
-    pub(super) fn outside_el(
+    pub(super) fn outside_el<B: super::ScratchBudget>(
         axioms: &[&AxiomKind],
         excluded: &[Excluded],
-        budget: &mut impl super::ScratchBudget,
+        budget: &mut B,
     ) -> Result<dl::OutsideEl, super::Error> {
         let mut work = super::ScopedScratch::new(budget);
         work.poll()?;
@@ -303,7 +303,7 @@ impl Reduction {
         }
         let mut steps = 0usize;
         for (i, &k) in axioms.iter().enumerate() {
-            if i.is_multiple_of(super::RANGE_POLL_STEP) {
+            if i.is_multiple_of(B::POLL_EVERY) {
                 work.poll()?;
             }
             if super::logical(k) && super::el_breaks_polled(k, &work)? {
@@ -311,9 +311,7 @@ impl Reduction {
                 if seen.insert_polled(k, &mut steps, &mut work)? {
                     #[cfg(test)]
                     super::admission_test::hit(super::admission_test::Point::OutsideElBeforeShape);
-                    out.add(dl::shape_polled(k, super::RANGE_POLL_STEP, &mut || {
-                        work.poll()
-                    })?);
+                    out.add(dl::shape_polled(k, B::POLL_EVERY, &mut || work.poll())?);
                 }
             } else if matches!(
                 k,
@@ -341,7 +339,7 @@ impl Reduction {
             super::admission_test::hit(super::admission_test::Point::OutsideElAfterDropBits);
             let missing_bytes = super::vec_bytes(&missing);
             for (i, (&k, miss)) in chains.iter().zip(missing.iter()).enumerate() {
-                if i.is_multiple_of(super::RANGE_POLL_STEP) {
+                if i.is_multiple_of(B::POLL_EVERY) {
                     work.poll()?;
                 }
                 if miss.is_some() && seen.insert_polled(k, &mut steps, &mut work)? {
@@ -372,7 +370,7 @@ impl Reduction {
         super::admission_test::hit(super::admission_test::Point::OutsideElAfterDropChains);
         let mut left: super::polled::PolledSet<'_, AxiomKind> = super::polled::PolledSet::new();
         for (i, e) in excluded.iter().enumerate() {
-            if i.is_multiple_of(super::RANGE_POLL_STEP) {
+            if i.is_multiple_of(B::POLL_EVERY) {
                 work.poll()?;
             }
             if matches!(e.gap, Gap::Outside { .. })
