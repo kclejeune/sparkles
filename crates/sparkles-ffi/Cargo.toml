@@ -5,7 +5,7 @@
 # UniFFI's bindings generator brings in a template engine and an object-file reader that
 # neither the server nor the root workspace's lint and test runs should compile. It has its
 # own Cargo.lock, refreshed from the root lock with `mise run jvm:lock`, and repeats the
-# root's spargebra patch and profiles. `mise run jvm:build` builds it and the jar.
+# root's spargebra and oxrdfxml patches and profiles. `mise run jvm:build` builds it and the jar.
 [package]
 name = "sparkles-ffi"
 description = "The native library of the Sparkles JVM bindings (UniFFI)"
@@ -121,6 +121,8 @@ opt-level = 1
 [profile.dev.package.sparkles-ontology]
 opt-level = 1
 
-# the root workspace's patch (see vendor/spargebra/PATCHED.md)
+# the root workspace's patches (see vendor/spargebra/PATCHED.md and
+# vendor/oxrdfxml/PATCHED.md)
 [patch.crates-io]
 spargebra = { path = "../../vendor/spargebra" }
+oxrdfxml = { path = "../../vendor/oxrdfxml" }

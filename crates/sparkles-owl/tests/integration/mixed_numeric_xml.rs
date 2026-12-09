@@ -1,6 +1,6 @@
 //! Supplemental source identity for the numeric/XML baseline. An XML literal's value is
 //! its exclusive canonical form (item 663), which is the only spelling in its lexical
-//! space (item 1743), and the loaders rewrite RDF/XML literal content to it.
+//! space (item 1743), which the RDF/XML reader writes for `rdf:parseType="Literal"`.
 use sparkles_owl::classify::{Classifier, Excluded, Gap, Limits};
 use sparkles_owl::profiles::{self, CheckOptions, Profile};
 use sparkles_owl::read::{Mode, Ontology};

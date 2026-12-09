@@ -4172,18 +4172,18 @@ OWL 2 §4.8 takes the lexical and value spaces of `rdf:XMLLiteral` from RDF Conc
 2004 §5.1, which maps exclusive canonical XML with comments one-to-one onto XML values
 that are disjoint from strings and from every XML Schema value space. Item 663 kept
 every namespace-well-formed spelling well-typed and compared spellings by their
-canonical forms. Item 1743 made the lexical space the strict one, since the loaders now
-rewrite the `rdf:parseType="Literal"` content of RDF/XML to its canonical form, as the
-F21 [decisions](../F21-ontology-api.md#decisions-and-departures-from-the-design)
-explain. `sparkles_owl::datatypes::xml_literal_value` gives the value of a well-typed
+canonical forms. Item 1743 made the lexical space the strict one, since the RDF/XML
+reader now writes `rdf:parseType="Literal"` content in its canonical form, as the F21
+[decisions](../F21-ontology-api.md#decisions-and-departures-from-the-design) explain. `sparkles_owl::datatypes::xml_literal_value` gives the value of a well-typed
 spelling as the spelling itself, and it still computes the exclusive canonical form of
 other namespace-well-formed content. `"<a></a>"` is well-typed, `"<a/>"` is ill-typed,
 and a leading line break makes another value.
 
 A canonical form is computed only up to four times its spelling's bytes plus 1,024
 bytes, since declarations that the source shares through an ancestor are repeated on
-each element that uses them. Content past that bound keeps its spelling at ingest and is
-ill-typed. The scratch bound of a literal check that the coverage pass admits now
+each element that uses them. `rdf:parseType="Literal"` content past that bound keeps the
+reader's upstream spelling and is ill-typed. A spelling that declares a relative
+namespace URI has no canonical form and is ill-typed too. The scratch bound of a literal check that the coverage pass admits now
 covers the canonical form and its working state, which raises the bound of an XML
 literal to about twelve times its spelling's bytes plus state for each tag and
 attribute. That memory buys exact comparison of XML values.

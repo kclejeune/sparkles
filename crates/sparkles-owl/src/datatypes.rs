@@ -1658,10 +1658,10 @@ mod tests {
         "&nbsp;",
     ];
 
-    /// A relative namespace URI keeps a canonical spelling in the lexical space, for the
-    /// RDF/XML readers that write it, but canonicalization fails on it, so it has no
-    /// value to compare and stays opaque to reasoning. A noncanonical spelling is outside
-    /// the lexical space (item 1743).
+    /// Canonicalization fails on a relative namespace URI (Canonical XML 1.0 §2.1), so
+    /// content that declares one has no canonical form, no value to compare and no
+    /// spelling in the lexical space, even when it is written the way a canonical form
+    /// would be (item 1743).
     #[test]
     fn relative_namespace_names_have_no_xml_value() {
         for xml in [
@@ -1670,17 +1670,13 @@ mod tests {
             "<a xmlns:p='#fragment' p:x='1'/>",
             "<p:a xmlns:p='relative/path'></p:a>",
             "<a xmlns='urn:u'><b xmlns='rel'/></a>",
-        ] {
-            assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(false), "{xml:?}");
-            assert_eq!(xml_literal_value(xml), None, "{xml:?}");
-        }
-        for xml in [
             "<p:a xmlns:p=\"relative/path\"></p:a>",
+            "<p:a xmlns:p=\"relative\"></p:a>",
             "<a xmlns=\"../relative\"></a>",
             "<a xmlns:p=\"#fragment\" p:x=\"1\"></a>",
             "<a xmlns=\"urn:u\"><b xmlns=\"rel\"></b></a>",
         ] {
-            assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(true), "{xml:?}");
+            assert_eq!(lexical(vocab::RDF_XML_LITERAL, xml), Some(false), "{xml:?}");
             assert_eq!(xml_literal_value(xml), None, "{xml:?}");
         }
         // an absolute name and the undeclaration of the default keep their value
@@ -1771,8 +1767,8 @@ mod tests {
             form(&span),
             format!("<span xmlns=\"{xhtml}\" xml:lang=\"en\">\n  <b>Bad!</b></span>")
         );
-        // the reader's spelling is outside the strict lexical space (item 1743), and the
-        // loaders rewrite it to the canonical form, which is inside it
+        // the upstream reader's spelling is outside the strict lexical space (item 1743),
+        // and the patched reader writes the canonical form, which is inside it
         assert_eq!(lexical(vocab::RDF_XML_LITERAL, &reader), Some(false));
         assert_eq!(lexical(vocab::RDF_XML_LITERAL, &expected), Some(true));
     }

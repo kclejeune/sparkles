@@ -7,7 +7,7 @@
 # wasm32-unknown-unknown with the `fmt-wasm` profile from the manifests and Cargo.lock
 # alone, then the script, which compiles the workspace crates and runs wasm-bindgen. The
 # script's source has every workspace crate stubbed but the formatter, its WebAssembly
-# crate, the SHACLC parser it calls and the vendored spargebra, so an edit to another
+# crate, the SHACLC parser it calls and the vendored crates, so an edit to another
 # crate, tests, or fuzz targets changes neither layer.
 {
   lib,
@@ -56,7 +56,7 @@ let
   );
 
   # The workspace with every crate stubbed except the formatter, its WebAssembly crate,
-  # the SHACLC parser, and vendored spargebra (excluding tests and fuzz targets).
+  # the SHACLC parser, and the vendored crates (excluding tests and fuzz targets).
   src = sources.mkWorkspaceLayerSrc {
     crates = sources.fmtWasmCrates;
     extraFilesets = [ ../scripts/build-fmt-wasm.sh ];

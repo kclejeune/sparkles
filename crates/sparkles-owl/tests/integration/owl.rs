@@ -939,9 +939,10 @@ fn noncanonical_xml_literals_in_turtle_are_ill_typed() {
     }
 }
 
-/// The content of `rdf:parseType="Literal"` that inherits namespaces and lists its
-/// attributes out of order reads as its canonical form at ingest (item 1743), so the
-/// literal is well-typed and equal to the canonical spelling written in Turtle.
+/// The RDF/XML reader writes the content of `rdf:parseType="Literal"` that inherits
+/// namespaces and lists its attributes out of order as its exclusive canonical form
+/// (RDF/XML 2004 §7.2.17, item 1743), so the literal is well-typed and equal to the
+/// canonical spelling written in Turtle.
 #[test]
 fn rdf_xml_parse_type_literal_content_is_canonical_at_ingest() {
     let xhtml = "http://www.w3.org/1999/xhtml";
@@ -961,42 +962,19 @@ fn rdf_xml_parse_type_literal_content_is_canonical_at_ingest() {
         "<h:img xmlns:h=\"{xhtml}\" alt=\"Venn diagram\" src=\"vn.png\" title=\"Venn\"></h:img>\
          <h:br xmlns:h=\"{xhtml}\"></h:br>"
     );
-    let raw: Vec<Triple> = RdfParser::from_format(RdfFormat::RdfXml)
-        .for_reader(doc.as_bytes())
-        .map(|q| q.expect("rdf/xml").into())
-        .collect();
-    let xml_object = |ts: &[Triple]| {
-        ts.iter()
-            .find_map(|t| match &t.object {
-                oxrdf::Term::Literal(l) if l.datatype().as_str() == vocab::RDF_XML_LITERAL => {
-                    Some(l.value().to_string())
-                }
-                _ => None,
-            })
-            .expect("an XML literal")
-    };
-    // the reader writes the inherited declarations and the source's attribute order
-    let spelled = xml_object(&raw);
-    assert_ne!(spelled, canonical);
+    let triples = rdf_xml_triples(&doc);
+    assert_eq!(xml_object(&triples), canonical);
     assert_eq!(
-        datatypes::lexical(vocab::RDF_XML_LITERAL, &spelled),
-        Some(false)
+        datatypes::lexical(vocab::RDF_XML_LITERAL, &canonical),
+        Some(true)
     );
-    let ingested: Vec<Triple> = raw
-        .into_iter()
-        .map(sparkles_ontology::xml_literal::canonical_triple)
-        .collect();
-    assert_eq!(xml_object(&ingested), canonical);
-    let read = |triples: Vec<Triple>| {
-        read::read_graph(
-            triples,
-            ReadOptions {
-                mode: Mode::Strict,
-                ..Default::default()
-            },
-        )
-    };
-    let o = read(ingested);
+    let o = read::read_graph(
+        triples,
+        ReadOptions {
+            mode: Mode::Strict,
+            ..Default::default()
+        },
+    );
     let r = report(&o, Profile::Dl);
     assert!(r.conforms, "{:?}", rules(&r));
     let turtle = strict(&format!(
@@ -1006,6 +984,97 @@ fn rdf_xml_parse_type_literal_content_is_canonical_at_ingest() {
     ));
     let axioms = |o: &read::Ontology| o.axioms.keys().cloned().collect::<BTreeSet<_>>();
     assert_eq!(axioms(&o), axioms(&turtle));
+}
+
+fn rdf_xml_triples(doc: &str) -> Vec<Triple> {
+    RdfParser::from_format(RdfFormat::RdfXml)
+        .for_reader(doc.as_bytes())
+        .map(|q| q.expect("rdf/xml").into())
+        .collect()
+}
+
+fn xml_object(ts: &[Triple]) -> String {
+    ts.iter()
+        .find_map(|t| match &t.object {
+            oxrdf::Term::Literal(l) if l.datatype().as_str() == vocab::RDF_XML_LITERAL => {
+                Some(l.value().to_string())
+            }
+            _ => None,
+        })
+        .expect("an XML literal")
+}
+
+/// Only `rdf:parseType="Literal"` content is canonicalized (RDF/XML 2004 §7.2.17). An
+/// explicit `rdf:datatype` literal keeps its lexical form (§7.2.16), so a noncanonical
+/// spelling is the same term, and as ill-typed, as it is in Turtle or N-Triples.
+#[test]
+fn rdf_xml_datatype_xml_literals_keep_their_lexical_form() {
+    let doc = |object: &str| {
+        format!(
+            "<!DOCTYPE rdf:RDF [<!ENTITY rdf \"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">]>\n\
+             <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"\n\
+               xmlns:owl=\"http://www.w3.org/2002/07/owl#\"\n\
+               xmlns:ex=\"http://example.org/\">\n\
+             <owl:Ontology rdf:about=\"http://example.org/onto\"/>\n\
+             <owl:DatatypeProperty rdf:about=\"http://example.org/d\"/>\n\
+             <owl:NamedIndividual rdf:about=\"http://example.org/a\">\n\
+               {object}\n\
+             </owl:NamedIndividual>\n\
+             </rdf:RDF>"
+        )
+    };
+    let check = |triples: Vec<Triple>| {
+        let o = read::read_graph(
+            triples,
+            ReadOptions {
+                mode: Mode::Strict,
+                ..Default::default()
+            },
+        );
+        report(&o, Profile::Dl).conforms
+    };
+    let turtle = |xml: &str| {
+        let t = strict(&format!(
+            "<http://example.org/onto> a owl:Ontology .\n\
+             :d a owl:DatatypeProperty .\n:a a owl:NamedIndividual ; :d {} .",
+            xml_literal_namespaces_turtle(xml)
+        ));
+        report(&t, Profile::Dl).conforms
+    };
+    let ntriples = |xml: &str| -> Vec<Triple> {
+        let nt = format!(
+            "<http://example.org/onto> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Ontology> .\n\
+             <http://example.org/d> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#DatatypeProperty> .\n\
+             <http://example.org/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#NamedIndividual> .\n\
+             <http://example.org/a> <http://example.org/d> {}^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral> .\n",
+            serde_json::to_string(xml).expect("hand-built XML literal string")
+        );
+        RdfParser::from_format(RdfFormat::NTriples)
+            .for_reader(nt.as_bytes())
+            .map(|q| q.expect("n-triples").into())
+            .collect()
+    };
+    // the noncanonical `<a/>`, spelled explicitly, is kept and ill-typed in every syntax
+    let typed = rdf_xml_triples(&doc(
+        "<ex:d rdf:datatype=\"&rdf;XMLLiteral\">&lt;a/&gt;</ex:d>",
+    ));
+    assert_eq!(xml_object(&typed), "<a/>");
+    assert_eq!(xml_object(&ntriples("<a/>")), "<a/>");
+    assert!(!check(typed));
+    assert!(!check(ntriples("<a/>")));
+    assert!(!turtle("<a/>"));
+    // the same content as `rdf:parseType="Literal"` is canonicalized and well-typed
+    let parsed = rdf_xml_triples(&doc("<ex:d rdf:parseType=\"Literal\"><a/></ex:d>"));
+    assert_eq!(xml_object(&parsed), "<a></a>");
+    assert!(check(parsed));
+    // and the canonical spelling is one well-typed term in every syntax
+    let typed = rdf_xml_triples(&doc(
+        "<ex:d rdf:datatype=\"&rdf;XMLLiteral\">&lt;a&gt;&lt;/a&gt;</ex:d>",
+    ));
+    assert_eq!(xml_object(&typed), "<a></a>");
+    assert!(check(typed));
+    assert!(check(ntriples("<a></a>")));
+    assert!(turtle("<a></a>"));
 }
 
 #[test]

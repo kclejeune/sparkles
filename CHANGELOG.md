@@ -5,16 +5,18 @@
 ### Canonical XML literals at ingest
 
 The lexical space of `rdf:XMLLiteral` is now the strict one of RDF Concepts 2004 §5.1,
-which holds only content in exclusive canonical XML form, so `"<a/>"^^rdf:XMLLiteral` is
-ill-typed in the OWL 2 DL literal check and `"<a></a>"^^rdf:XMLLiteral` is well-typed.
-The RDF/XML reader writes `rdf:parseType="Literal"` content with every namespace
-declaration in scope and the source's attribute order, so the loaders, SPARQL Update's
-`LOAD` and the Python quad stream rewrite each `rdf:XMLLiteral` it writes to its
-canonical form. Content that is not namespace-well-formed, or whose canonical form
-would pass four times its spelling plus 1,024 bytes, keeps its spelling. Other syntaxes
-keep the spelling the document writes. The canonicalizer moved from `sparkles-owl` to
-`sparkles_ontology::xml_literal`, and `sparkles_owl::datatypes` re-exports its value
-functions.
+which holds only content in exclusive canonical XML form with absolute namespace URIs,
+so `"<a/>"^^rdf:XMLLiteral` is ill-typed in the OWL 2 DL literal check and
+`"<a></a>"^^rdf:XMLLiteral` is well-typed. The RDF/XML reader is a patched copy of
+`oxrdfxml` 0.2.5 in `vendor/oxrdfxml` that writes `rdf:parseType="Literal"` content in
+its exclusive canonical form from the events it reads, keeping comments, processing
+instructions and character references, so every loader and binding reads the same
+term. An `rdf:datatype` literal keeps its lexical form, as it does in Turtle and
+N-Triples. Content whose canonicalization fails, or whose canonical form would pass four
+times its source plus 1,024 bytes, keeps the upstream reader's spelling. The
+canonicalizer of values moved from `sparkles-owl` to `sparkles_ontology::xml_literal`,
+and `sparkles_owl::datatypes` re-exports its value functions. The canonicalizer refuses
+an append past its size bound before it allocates for it.
 
 ### The W3C OWL 2 RL test cases
 

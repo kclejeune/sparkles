@@ -86,15 +86,25 @@ let
       ++ (crateExtraRuntimePaths.${name} or [ ])
     );
 
-  vendorManifestFileset = lib.fileset.unions [
-    ../vendor/spargebra/Cargo.toml
-    ../vendor/spargebra/src/lib.rs
+  # The patched crates under `vendor/` that `[patch.crates-io]` names.
+  vendoredCrates = [
+    "spargebra"
+    "oxrdfxml"
   ];
 
-  vendorSourceFileset = lib.fileset.unions [
-    ../vendor/spargebra/Cargo.toml
-    ../vendor/spargebra/src
-  ];
+  vendorManifestFileset = lib.fileset.unions (
+    lib.concatMap (name: [
+      (../vendor + "/${name}/Cargo.toml")
+      (../vendor + "/${name}/src/lib.rs")
+    ]) vendoredCrates
+  );
+
+  vendorSourceFileset = lib.fileset.unions (
+    lib.concatMap (name: [
+      (../vendor + "/${name}/Cargo.toml")
+      (../vendor + "/${name}/src")
+    ]) vendoredCrates
+  );
 
   # Minimal root-workspace fileset for `craneLib.mkDummySrc` / `buildDepsOnly`.
   workspaceDepsSrc = lib.fileset.toSource {
@@ -109,7 +119,7 @@ let
     );
   };
 
-  # Shared dummy workspace source with every workspace crate and `vendor/spargebra` stubbed.
+  # Shared dummy workspace source with every workspace crate and vendored crate stubbed.
   workspaceDummySrc = craneLib.mkDummySrc {
     src = workspaceDepsSrc;
     cargoLock = ../Cargo.lock;
@@ -1121,7 +1131,7 @@ let
     ++ lib.intersectLists engineCrates serverCrates
   );
 
-  # Overlay the real files of `crates` (and optionally `vendor/spargebra` plus extra
+  # Overlay the real files of `crates` (and optionally the vendored crates plus extra
   # filesets) onto the shared root-workspace `mkDummySrc` base.
   #
   # Replacing a crate removes only its dummy `Cargo.toml`, `src`, and `build.rs`, keeping
@@ -1158,10 +1168,12 @@ let
         rm -f "$out/Cargo.toml"
         cp --no-preserve=mode "${real}/Cargo.toml" "$out/Cargo.toml"
       ''
-      + lib.optionalString includeVendor ''
-        rm -rf "$out/vendor/spargebra/Cargo.toml" "$out/vendor/spargebra/src"
-        cp -r --no-preserve=mode "${real}/vendor/spargebra/." "$out/vendor/spargebra/"
-      ''
+      + lib.optionalString includeVendor (
+        lib.concatMapStrings (name: ''
+          rm -rf "$out/vendor/${name}/Cargo.toml" "$out/vendor/${name}/src"
+          cp -r --no-preserve=mode "${real}/vendor/${name}/." "$out/vendor/${name}/"
+        '') vendoredCrates
+      )
       + lib.concatMapStrings overlayCrate crates
       + (extraCopyScript real);
     };
@@ -1199,7 +1211,7 @@ let
 
   # Strict runtime source for an excluded binding workspace (`crates/sparkles-ffi`,
   # `crates/sparkles-node`, or `crates/sparkles-py`), containing only its `binding-deps`
-  # crate closure, `vendor/spargebra`, root `Cargo.toml`, and the binding crate itself.
+  # crate closure, the vendored crates, root `Cargo.toml`, and the binding crate itself.
   mkBindingSrc =
     {
       bindingCrate,

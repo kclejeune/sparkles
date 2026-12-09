@@ -4,7 +4,7 @@
 # installed package (`checks.python-bindings`).
 #
 # Its fileset includes only the binding's transitive `binding-deps` crate closure,
-# `vendor/spargebra`, `crates/sparkles/bindings.toml` (read by `test_parity.py`), and
+# the vendored crates, `crates/sparkles/bindings.toml` (read by `test_parity.py`), and
 # `crates/sparkles-py`, so edits to `sparkles-server`, other bindings, docs, or unrelated
 # tests never invalidate the wheel build.
 {

@@ -4,8 +4,7 @@
 pub use oxrdfio::RdfFormat;
 pub use sparkles_io::io::{
     DataIssue, DataSyntax, OFN_MEDIA_TYPE, RdfSyntax, ReaderSource, SPARKLES_PREFIXES, SourceData,
-    check_data, format_for_media_type, ingest_quad, standard_prefixes, well_known_prefixes,
-    with_prefixes,
+    check_data, format_for_media_type, standard_prefixes, well_known_prefixes, with_prefixes,
 };
 
 use crate::codec::Codec;

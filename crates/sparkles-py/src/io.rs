@@ -566,7 +566,6 @@ type StreamParser = oxrdfio::ReaderQuadParser<sparkles::nesting::Guarded<Box<dyn
 /// its codec.
 pub struct QuadStream {
     parser: StreamParser,
-    format: RdfFormat,
     name: String,
 }
 
@@ -575,13 +574,10 @@ impl Iterator for QuadStream {
 
     fn next(&mut self) -> Option<Self::Item> {
         let r = self.parser.next()?;
-        Some(
-            r.map(|q| sparkles::io::ingest_quad(self.format, q))
-                .map_err(|e| match e {
-                    oxrdfio::RdfParseError::Io(io) => sparkles::codec::io_error(io),
-                    e => sparkles::Error::RdfParse(format!("{}: {e}", self.name)),
-                }),
-        )
+        Some(r.map_err(|e| match e {
+            oxrdfio::RdfParseError::Io(io) => sparkles::codec::io_error(io),
+            e => sparkles::Error::RdfParse(format!("{}: {e}", self.name)),
+        }))
     }
 }
 
@@ -733,7 +729,6 @@ fn stream_of(
     let guarded = sparkles::nesting::Guarded::rdf(reader, format, &name);
     Ok(QuadStream {
         parser: parser.for_reader(guarded),
-        format,
         name,
     })
 }

@@ -46,8 +46,7 @@ fn parse(data: &str, base: &str) -> Result<Vec<Triple>, String> {
         .with_base_iri(base)
         .map_err(|e| e.to_string())?;
     for q in parser.for_slice(data.as_bytes()) {
-        // the loaders' reading of `rdf:parseType="Literal"` content (item 1743)
-        let q = sparkles_ontology::xml_literal::canonical_quad(q.map_err(|e| e.to_string())?);
+        let q = q.map_err(|e| e.to_string())?;
         out.push(Triple::new(q.subject, q.predicate, q.object));
     }
     Ok(out)

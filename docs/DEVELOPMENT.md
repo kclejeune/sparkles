@@ -74,6 +74,7 @@ between commits without a migration path.
 | `crates/sparkles-ffi`, `jvm/` | JVM bindings: UniFFI/JNI native library and Kotlin `sparkles-jena` SDK | jena-tdb2 `DatasetGraphTDB` |
 | `crates/sparkles-node`, `js/` | Node-API addon, RDF/JS contracts and TypeScript engine and client packages | — |
 | `vendor/spargebra` | Oxigraph's SPARQL parser, vendored with fixes ([PATCHED.md](../vendor/spargebra/PATCHED.md)) | ARQ grammar |
+| `vendor/oxrdfxml` | Oxigraph's RDF/XML parser, vendored to write canonical XML literals ([PATCHED.md](../vendor/oxrdfxml/PATCHED.md)) | RIOT RDF/XML |
 | `ui/` | SvelteKit web UI | jena-fuseki-ui |
 
 ## Building from source
@@ -805,8 +806,8 @@ compiles the crate and the engine for the Python build, and later runs take seco
 
 `mise run py:sdist` writes the source distribution to `target/wheels` with
 `scripts/py-sdist.py`. `maturin sdist` copies the crate and its path dependencies but not
-the vendored spargebra that the crate's `[patch.crates-io]` names, so the script adds it
-to the archive and points the patch at it. `mise run py:wheel-test -- <wheel or sdist>
+the vendored crates that the crate's `[patch.crates-io]` names, so the script adds them
+to the archive and points the patches at them. `mise run py:wheel-test -- <wheel or sdist>
 <python>...` installs a package into a fresh virtual environment for each interpreter
 and runs the pytest suite against the installation (`scripts/py-wheel-test.sh`).
 
@@ -1857,9 +1858,9 @@ crane builds `sparkles` and `sparkles-cli` in four derivations chained through z
 on Darwin it writes full archives. The first derivation (`sparkles-deps`, `passthru.deps3p`)
 compiles only third-party crates from `Cargo.lock`, workspace manifests and target-discovery
 entrypoints (`src/lib.rs`, `src/main.rs` and `src/bin`), with every workspace crate and
-vendored `spargebra` stubbed, so it rebuilds only when a `Cargo.toml`, `Cargo.lock` or
+vendored crates stubbed, so it rebuilds only when a `Cargo.toml`, `Cargo.lock` or
 discovered target entrypoint changes. The second derivation (`sparkles-deps-foundation`,
-`passthru.depsFoundation`) overlays and compiles `vendor/spargebra` together with the
+`passthru.depsFoundation`) overlays and compiles the vendored crates together with the
 upstream and independent workspace crates that do not depend on `sparkles-core`
 (`sparkles-budget`, `sparkles-alloc`, `sparkles-shaclc`, `sparkles-ontology`,
 `sparkles-owl`, `sparkles-geometry`, `sparkles-text`, `sparkles-graph`, `sparkles-fmt`,
@@ -1896,7 +1897,7 @@ The JVM native library (`nix/jvm.nix`, `sparkles-ffi`) and the Node-API addon
 `Cargo.lock`: a third-party dependency layer (`sparkles-ffi-deps` and
 `sparkles-node-native-deps`) and the binding derivation itself. Both bindings and the
 Python package (`nix/python.nix`, `sparkles-py`) use a strict `lib.fileset` limited to
-their transitive `binding-deps` workspace closure and vendored `spargebra`, excluding
+their transitive `binding-deps` workspace closure and the vendored crates, excluding
 `sparkles-server`, `sparkles-fmt-wasm`, server-only crates and unrelated tests. In
 `nix/node.nix`, the TypeScript packaging derivation (`sparkles-node`) uses a separate `js/`
 fileset so TypeScript edits do not rebuild `sparkles-node-native`.
@@ -1904,8 +1905,8 @@ fileset so TypeScript edits do not rebuild `sparkles-node-native`.
 The formatter's WebAssembly module (`nix/fmt-wasm.nix`) uses the same manifest-only dummy
 workspace for its dependency derivation (`wasm32-unknown-unknown` with the `fmt-wasm`
 profile from `Cargo.toml`, which `scripts/build-fmt-wasm.sh` also uses). Its second
-derivation overlays only `sparkles-fmt`, `sparkles-fmt-wasm`, `sparkles-shaclc`, vendored
-`spargebra` and `scripts/build-fmt-wasm.sh` without tests or fuzz targets, so an edit to
+derivation overlays only `sparkles-fmt`, `sparkles-fmt-wasm`, `sparkles-shaclc`, the
+vendored crates and `scripts/build-fmt-wasm.sh` without tests or fuzz targets, so an edit to
 another crate or to formatter tests changes neither layer.
 
 Dependency updates need no hash in the Nix files. crane reads `Cargo.lock` and fetches

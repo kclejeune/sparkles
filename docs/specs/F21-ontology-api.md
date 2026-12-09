@@ -587,7 +587,8 @@ capabilities and remaining work are described by the spec status and Outcome.
   from strings and from every XML Schema value space. The canonicalizer and the
   recognizer of canonical spellings were written from these recommendations, and no
   canonicalization library source was read or copied. Item 1743 moved them to
-  `sparkles_ontology::xml_literal` so that the loaders can apply them, and took the
+  `sparkles_ontology::xml_literal`, wrote the event canonicalizer of the patched RDF/XML
+  reader in `vendor/oxrdfxml` from the same recommendations, and took the
   canonicalization of `rdf:parseType="Literal"` content from
   [RDF/XML Syntax 2004 §7.2.17](https://www.w3.org/TR/2004/REC-rdf-syntax-grammar-20040210/#parseTypeLiteralPropertyElt),
   cited from working knowledge.
@@ -919,9 +920,10 @@ and unique expanded attribute names, and it requires the content to be its own
 exclusive canonical form, the only spelling in the lexical space of RDF Concepts 2004
 §5.1 (item 1743). Namespace values undergo XML attribute-value
 normalization, with character references and the five predefined entities. A nonempty
-normalized namespace name must be an RFC 3986 URI reference. Relative and
-same-document references remain accepted, and names retain their case and percent
-spelling for comparison. The value of an accepted literal is its spelling, which is
+normalized namespace name must be an RFC 3986 URI reference, and names retain their case
+and percent spelling for comparison. Canonical XML 1.0 §2.1 fails on a relative or
+same-document reference, so content that declares one has no canonical form and is
+ill-typed, as it has no value. The value of an accepted literal is its spelling, which is
 its exclusive canonical form with comments, as RDF Concepts 2004 §5.1 defines the value
 space that OWL 2 §4.8 takes (item 663). The canonical form of other content puts empty
 elements as start and end tag pairs, and its start tags
@@ -932,11 +934,11 @@ attribute uses its prefix, when the nearest output ancestor that uses the prefix
 already bind it to the same value. Text and attribute values use only the character
 references canonical XML writes, CDATA sections become text and line breaks are
 normalized. `"<a></a>"^^rdf:XMLLiteral` is therefore well-typed and
-`"<a/>"^^rdf:XMLLiteral` is ill-typed. The loaders rewrite each `rdf:XMLLiteral` that the
-RDF/XML reader writes to its canonical form, so `rdf:parseType="Literal"` content is
-well-typed whatever namespaces it inherits and whatever order its attributes take. A
-canonical form that would take more than four times its spelling's bytes plus 1,024
-bytes is not computed, and such content keeps its spelling. Each pair of a datatype restriction
+`"<a/>"^^rdf:XMLLiteral` is ill-typed. The RDF/XML reader writes `rdf:parseType="Literal"`
+content in its canonical form, so that content is well-typed whatever namespaces it
+inherits and whatever order its attributes take. A canonical form that would take more
+than four times its spelling's bytes plus 1,024 bytes is not computed, and such a
+literal has no value. Each pair of a datatype restriction
 must be in the facet space of its datatype (§7.5), so the facet must be one of the datatype's normative facets and its
 value must be in the value space the facet ranges over. The value is judged by its data
 value, so `"3.0"^^xsd:decimal` is a valid length and an `xsd:token` is a valid pattern.
@@ -999,20 +1001,23 @@ reverting it instead.
 **Canonical XML literals at ingest.** RDF Concepts 2004 §5.1 admits only exclusive
 canonical XML in the lexical space of `rdf:XMLLiteral`, and RDF/XML 2004 §7.2.17 makes
 the literal of `rdf:parseType="Literal"` content its exclusive canonicalization. The
-RDF/XML reader writes that content with every namespace declaration in scope and the
-source's attribute order, so the loaders rewrite each `rdf:XMLLiteral` it writes to the
-canonical form (item 1743). Item 663 kept every namespace-well-formed spelling
-well-typed until the loaders did this, since WebOnt-miscellaneous-202, 203 and 204 would
-otherwise be ill-typed although the W3C suite places them in OWL 2 DL. The lexical
-space is now the strict one. The rewrite departs from RDF/XML in one case. The reader does not say
-which literals came from `rdf:parseType="Literal"`, so an `rdf:datatype` spelling of an
-XML literal in RDF/XML is rewritten too, to the canonical spelling of the same XML
-value, where RDF/XML would keep it and the check would call it ill-typed. Turtle,
-N-Triples, TriX, functional-style syntax and the other syntaxes keep the spelling the
-document writes, and a noncanonical one is ill-typed. Content that is not
-namespace-well-formed, or whose canonical form passes the size bound, keeps its
-spelling and is ill-typed. The sparkles-io loaders, SPARQL Update's `LOAD` and the
-Python quad stream apply the rewrite.
+upstream RDF/XML reader wrote that content with every namespace declaration in scope and
+the source's attribute order, and dropped comments, processing instructions and
+character references on the way. Sparkles therefore reads RDF/XML with a patched copy of
+`oxrdfxml` in `vendor/oxrdfxml`, whose parser writes the canonical form from the events
+it reads (item 1743), so every loader, SPARQL Update's `LOAD` and the Python, Node and
+JVM bindings read the same terms. Item 663 kept every namespace-well-formed spelling
+well-typed until the reader did this, since WebOnt-miscellaneous-202, 203 and 204 would
+otherwise be ill-typed although the W3C suite places them in OWL 2 DL. The lexical space
+is now the strict one. An `rdf:datatype` literal keeps the lexical form of its text, as
+RDF/XML 2004 §7.2.16 says, so `rdf:datatype="&rdf;XMLLiteral"` content is the same term
+as the same spelling in Turtle, N-Triples, TriX, functional-style syntax and the other
+syntaxes, and a noncanonical one is ill-typed in all of them. Content whose
+canonicalization fails, on a relative namespace URI or because it is not
+namespace-well-formed, or whose canonical form passes four times the bytes of its source
+or of the upstream spelling plus 1,024 bytes, keeps the upstream spelling and is
+ill-typed. The reader holds both spellings while it reads a literal, which can double
+the memory that one literal's content takes while it is read.
 
 **Shared expressions in strict mode.** The first design made a blank node structure used
 more than once unmapped in a strict read. The W3C test case Restriction-002 shares a
