@@ -978,6 +978,22 @@ fn rdf_parser(format: RdfFormat, base: Option<&str>) -> Result<RdfParser> {
     Ok(parser)
 }
 
+/// The quad a loader keeps of a quad the parser of `format` wrote. The RDF/XML reader
+/// writes `rdf:parseType="Literal"` content with every namespace declaration in scope
+/// and the source's attribute order, so each `rdf:XMLLiteral` it writes is rewritten to
+/// its exclusive canonical form, the only spelling in the lexical space that RDF
+/// Concepts 2004 §5.1 defines (item 1743). Content that is not namespace-well-formed,
+/// or whose canonical form passes
+/// [`xml_canonical_cap`](sparkles_ontology::xml_literal::xml_canonical_cap), keeps its
+/// spelling. The other syntaxes write the spelling of the document, which is kept.
+pub fn ingest_quad(format: RdfFormat, q: Quad) -> Quad {
+    if format == RdfFormat::RdfXml {
+        sparkles_ontology::xml_literal::canonical_quad(q)
+    } else {
+        q
+    }
+}
+
 fn source_reader<'a>(src: &'a SourceRef<'a>, codec: Codec) -> Result<Box<dyn Read + 'a>> {
     let raw: Box<dyn Read + 'a> = match src.data {
         SourceData::File(p) => Box::new(File::open(p)?),
@@ -1055,7 +1071,10 @@ pub fn parse_triples_ref<E: FromIoError>(
     crate::nesting::check(format, slice, src.name)?;
     let parser = source_parser(src)?;
     let err = |e: &dyn std::fmt::Display| E::from(Error::RdfParse(format!("{}: {e}", src.name)));
-    let triple = |q: Quad| oxrdf::Triple::new(q.subject, q.predicate, q.object);
+    let triple = |q: Quad| {
+        let q = ingest_quad(format, q);
+        oxrdf::Triple::new(q.subject, q.predicate, q.object)
+    };
     let whole = |parser: RdfParser| -> std::result::Result<(Vec<oxrdf::Triple>, BTreeMap<String, String>), E> {
         let mut p = parser.for_slice(slice);
         let mut out = Vec::new();
@@ -1526,7 +1545,7 @@ fn parse_rdf_reader_with<E: FromIoError>(
             oxrdfio::RdfParseError::Io(e) => E::from_io_error(e),
             e => E::from(Error::RdfParse(format!("{name}: {e}"))),
         })?;
-        sink(q)?;
+        sink(ingest_quad(format, q))?;
     }
     Ok(parsed
         .prefixes()
@@ -1562,7 +1581,7 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
             .try_for_each(|mut p| -> std::result::Result<(), E> {
                 let mut sink = make_sink();
                 for q in p.by_ref() {
-                    sink.quad(q.map_err(|e| err(&e))?)?;
+                    sink.quad(ingest_quad(format, q.map_err(|e| err(&e))?))?;
                 }
                 let mut pm = prefixes.lock();
                 for (k, v) in p.prefixes() {
@@ -1587,9 +1606,11 @@ fn parse_whole_slice<E: FromIoError>(
     slice: &[u8],
     mut sink: impl FnMut(Quad) -> std::result::Result<(), E>,
 ) -> std::result::Result<BTreeMap<String, String>, E> {
+    let format = src.rdf_format()?;
     let mut parsed = parser.for_slice(slice);
     for q in parsed.by_ref() {
-        sink(q.map_err(|e| E::from(Error::RdfParse(format!("{}: {e}", src.name))))?)?;
+        let q = q.map_err(|e| E::from(Error::RdfParse(format!("{}: {e}", src.name))))?;
+        sink(ingest_quad(format, q))?;
     }
     Ok(parsed
         .prefixes()
@@ -3830,5 +3851,64 @@ mod tests {
         // the channel, a batch in each sink and the one being filled
         let held = stalled.load(Ordering::Relaxed);
         assert!(held <= 3 * workers + 2, "{held} quads of 1 MiB were held");
+    }
+
+    // item 1743: the RDF/XML reader writes `rdf:parseType="Literal"` content with every
+    // namespace in scope and the source's attribute order, and every loader path keeps
+    // its exclusive canonical form, while another syntax keeps its spelling
+    #[test]
+    fn rdf_xml_literals_are_canonical_at_ingest() {
+        let xhtml = "http://www.w3.org/1999/xhtml";
+        let doc = format!(
+            "<?xml version=\"1.0\"?>\n\
+             <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"\n\
+                      xmlns:ex=\"http://example.org/\" xmlns:h=\"{xhtml}\">\n\
+               <rdf:Description rdf:about=\"http://example.org/s\">\n\
+                 <ex:p rdf:parseType=\"Literal\"><h:img  title='Venn' src=\"vn.png\"\n\
+                   alt=\"Venn diagram\"/> &#x61; <h:b>x</h:b></ex:p>\n\
+               </rdf:Description>\n\
+             </rdf:RDF>\n"
+        );
+        let canonical = format!(
+            "<h:img xmlns:h=\"{xhtml}\" alt=\"Venn diagram\" src=\"vn.png\" title=\"Venn\"></h:img> \
+             a <h:b xmlns:h=\"{xhtml}\">x</h:b>"
+        );
+        let want = oxrdf::Literal::new_typed_literal(&canonical, oxrdf::vocab::rdf::XML_LITERAL);
+        let want = format!("<http://example.org/s> <http://example.org/p> {want}");
+        for mode in [ParseMode::Auto, ParseMode::Streaming, ParseMode::Buffered] {
+            let mut src = Source::from_bytes(doc.clone().into_bytes(), RdfFormat::RdfXml, None);
+            src.parse_mode = mode;
+            let (quads, _) = parse_to_vec(&src).unwrap();
+            assert_eq!(quads.len(), 1, "{mode:?}");
+            assert_eq!(quads[0].to_string(), want, "{mode:?}");
+            let mut src =
+                Source::from_reader(trickle(doc.clone().into_bytes()), RdfFormat::RdfXml, None);
+            src.parse_mode = mode;
+            let (got, _) = collect_reader(&src, 2).unwrap();
+            assert_eq!(got.len(), 1, "{mode:?}");
+        }
+        let src = Source::from_bytes(doc.clone().into_bytes(), RdfFormat::RdfXml, None);
+        let (triples, _) = parse_triples(&src, 4).unwrap();
+        assert_eq!(triples.len(), 1);
+        assert_eq!(triples[0].to_string(), want);
+        let mut quads = Vec::new();
+        parse_rdf_reader(doc.as_bytes(), RdfFormat::RdfXml, None, "doc", |q| {
+            quads.push(q);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(quads[0].to_string(), want);
+        // an explicit spelling in Turtle is kept, so a check can judge it
+        let ttl = "<http://e/s> <http://e/p> \"<a y='2' x='1'/>\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral> .";
+        let (quads, _) = parse_to_vec(&Source::from_bytes(
+            ttl.as_bytes().to_vec(),
+            RdfFormat::Turtle,
+            None,
+        ))
+        .unwrap();
+        let oxrdf::Term::Literal(l) = &quads[0].object else {
+            panic!("a literal");
+        };
+        assert_eq!(l.value(), "<a y='2' x='1'/>");
     }
 }

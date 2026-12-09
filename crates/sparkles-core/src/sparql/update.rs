@@ -3492,10 +3492,11 @@ fn insert_parsed(
             }
             let r = crate::nesting::Guarded::rdf(r, format, name);
             for q in parser.for_reader(r) {
-                insert(q.map_err(|e| match e {
+                let q = q.map_err(|e| match e {
                     RdfParseError::Io(e) => crate::codec::io_error(e),
                     RdfParseError::Syntax(e) => Error::RdfParse(format!("{name}: {e}")),
-                })?)?;
+                })?;
+                insert(crate::io::ingest_quad(format, q))?;
             }
         }
         RdfSyntax::Jena(format) => {

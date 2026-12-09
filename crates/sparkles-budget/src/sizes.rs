@@ -150,6 +150,16 @@ pub fn btree_map_bytes<K, V>(len: usize) -> usize {
     )
 }
 
+/// Safe upper bound on heap bytes owned by a `BTreeSet<T>` of `len` elements at any height.
+///
+/// With Rust's `B = 6` (`MIN_LEN = 5`, `CAPACITY = 11`), inserting 12 ordered items and
+/// removing one leaves 5 + 1 + 5 keys across 2 leaves and 1 internal root, a 3-node shape
+/// preserved by `clone()`. Only `len <= 10` is guaranteed to fit in a single leaf.
+#[inline]
+pub fn btree_set_bytes<T>(len: usize) -> usize {
+    btree_map_bytes::<T, ()>(len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

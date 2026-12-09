@@ -403,10 +403,11 @@ fn date_times() {
 fn opaque_and_complement() {
     let mut t = T::new();
     assert_eq!(of_literal(&lit("x", "integer")), Err(Unsupported::IllTyped));
-    // an XML literal's value is its canonical form, whatever its spelling
+    // an XML literal's value is its canonical spelling, and another spelling is
+    // ill-typed (item 1743)
     assert_eq!(
         of_literal(&Literal::typed("<a/>", vocab::RDF_XML_LITERAL)),
-        Ok(DVal::Xml("<a></a>".into()))
+        Err(Unsupported::IllTyped)
     );
     assert_eq!(
         of_literal(&Literal::typed("<a>", vocab::RDF_XML_LITERAL)),

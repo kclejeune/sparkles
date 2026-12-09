@@ -6197,7 +6197,9 @@ dependencies = [
 name = "sparkles-ontology"
 version = "0.1.0"
 dependencies = [
+ "oxiri",
  "oxrdf",
+ "sparkles-budget",
 ]
 
 [[package]]

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Canonical XML literals at ingest
+
+The lexical space of `rdf:XMLLiteral` is now the strict one of RDF Concepts 2004 §5.1,
+which holds only content in exclusive canonical XML form, so `"<a/>"^^rdf:XMLLiteral` is
+ill-typed in the OWL 2 DL literal check and `"<a></a>"^^rdf:XMLLiteral` is well-typed.
+The RDF/XML reader writes `rdf:parseType="Literal"` content with every namespace
+declaration in scope and the source's attribute order, so the loaders, SPARQL Update's
+`LOAD` and the Python quad stream rewrite each `rdf:XMLLiteral` it writes to its
+canonical form. Content that is not namespace-well-formed, or whose canonical form
+would pass four times its spelling plus 1,024 bytes, keeps its spelling. Other syntaxes
+keep the spelling the document writes. The canonicalizer moved from `sparkles-owl` to
+`sparkles_ontology::xml_literal`, and `sparkles_owl::datatypes` re-exports its value
+functions.
+
 ### The W3C OWL 2 RL test cases
 
 `crates/sparkles-reasoner/tests/w3c_owl2_rl.rs` runs the 70 approved OWL 2 RL cases of
