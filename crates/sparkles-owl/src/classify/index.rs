@@ -178,6 +178,23 @@ impl<T: Named> Names<T> {
         id
     }
 
+    /// Peak additional storage for [`Names::id`] on an entity that the table does not
+    /// hold: the new buffers of the two vectors and of the table when they are full,
+    /// which live beside the old ones while their entries move, and the name.
+    fn push_growth(&self, x: &T) -> Option<usize> {
+        use super::dl_clause::{next_hash_table_bytes, vec_grow_bound};
+        let table = if self.table.len() == self.table.capacity() {
+            next_hash_table_bytes(self.table.capacity(), std::mem::size_of::<u32>())?
+        } else {
+            0
+        };
+        vec_grow_bound(&self.items)?
+            .checked_add(vec_grow_bound(&self.hashes)?)?
+            .checked_add(table)?
+            .checked_add(x.name().len())?
+            .checked_add(16)
+    }
+
     /// The bytes of the IRIs, each counted with a pointer and a length.
     pub fn name_bytes(&self) -> usize {
         self.name_bytes
@@ -905,6 +922,55 @@ impl Interner {
             return Some(0);
         }
         self.new_node_growth()
+    }
+
+    /// Peak additional storage for [`Interner::individual`] on `i`, 0 when the interner
+    /// holds its nominal: the growth of the individuals' names, of the two tables by
+    /// individual id and of the node table. An anonymous individual's name is made for
+    /// the lookup and again for the insertion, so it is counted for both.
+    pub(super) fn individual_growth(&self, i: &Individual) -> Option<usize> {
+        /// The new buffer of a table by id that `resize` grows to hold `id`.
+        fn by_id_growth<T>(v: &Vec<T>, id: usize) -> Option<usize> {
+            let need = id.checked_add(1)?;
+            if need <= v.capacity() {
+                return Some(0);
+            }
+            let size = std::mem::size_of::<T>();
+            let least = super::dl_clause::next_vec_cap(v.capacity(), size)?;
+            need.max(least).checked_mul(size)
+        }
+        let (made, transient);
+        let named = match i {
+            Individual::Named(n) => {
+                transient = 0;
+                n
+            }
+            Individual::Anonymous(a) => {
+                made = anon_individual(a);
+                transient = made.as_str().len().checked_mul(2)?;
+                &made
+            }
+        };
+        let named = self
+            .canon
+            .as_ref()
+            .and_then(|m| m.get(named))
+            .unwrap_or(named);
+        let (id, names) = match self.individuals.get(named) {
+            Some(id) => {
+                let id = id as usize;
+                if self.individual_nodes.get(id).is_some_and(|&e| e != NO_EX) {
+                    return Some(transient);
+                }
+                (id, 0)
+            }
+            None => (self.individuals.len(), self.individuals.push_growth(named)?),
+        };
+        names
+            .checked_add(by_id_growth(&self.met_individuals, id)?)?
+            .checked_add(by_id_growth(&self.individual_nodes, id)?)?
+            .checked_add(self.new_node_growth()?)?
+            .checked_add(transient)
     }
 
     /// Peak additional storage for the next [`Interner::fresh_class`] call, including

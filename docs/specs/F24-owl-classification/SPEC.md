@@ -10576,14 +10576,121 @@ Summed over all DL attempts, including attempts that hit the bound before fallba
 metered work fell from 13,932,737 to 11,677,856 on one cautious thread and from
 14,086,051 to 11,794,039 on four eager threads.
 
+A functional property whose asserted range is a finite enumeration gets two
+rewritings in the normalization of a rooted run that counts. `ValueRanges` in
+`dl_norm.rs` reads the functional property axioms that the pass over the role axioms
+took. It reads the ranges among the axioms outside OWL 2 EL and the ranges that the EL
+normalization took. For a range class it reads the enumeration that an equivalence or
+an inclusion puts the class below. An unqualified existential restriction over such a
+property in a positive position, written as `∃r.⊤`, as `≥1 r` or as the minimum of
+`=1 r`, becomes the disjunction of the value restrictions `∃r.{c}` over the
+enumeration. The range puts every value of the property among the enumerated
+individuals, so the two expressions have the same extension in every model of the range
+and the enumeration, and both axioms stay in the run. The rewriting assumes no unique
+names and adds no individual. Each value restriction then takes the direct edge to its
+constant that the counting rules read, in place of a successor term whose equalities
+with the constants the run would derive. A maximum of one or more over a property with
+a functional property axiom is `owl:Thing` whatever its filler, because the holder of
+that axiom bounds every element. An exact cardinality of one therefore adds no second
+holder, and the at-most rule makes each of its products once.
+
+The rewriting keeps three limits. The enumeration has at most eight named individuals.
+Of several enumerated ranges of one property the smallest is used whole and never an
+intersection, because enumerations with different names can denote the same
+individuals. The ranges of super-properties, the domains of inverses and qualified
+restrictions are left as they are, which loses rewritings and no entailment. The
+tables are charged to the normalization's budget before they are allocated, and their
+scans of the axioms answer a stop.
+
+The at-most rule of a rooted context pairs a new edge from `x` with every stored edge
+to another term. For a new edge `l` of the premise `l ∨ R` and a stored edge `l'` of
+the clause `l' ∨ R'`, a conclusion is `R ∨ R'` with the equality of the two neighbours.
+When `R'` holds `l`, the conclusion holds every literal of the new premise. When `R`
+holds `l'`, it holds every literal of the stored clause. Both premises are live clauses
+of the context, so the store discards such a conclusion after the bound has counted
+it. The rule now leaves these stored edges out of its candidates. `derive` can remove
+an equality of successor terms from a conclusion before the store reads it, so the
+subsuming premise must hold no equality or inequality of successor terms. A context
+that sends its ground conclusions to the root keeps every pair. The rule also reads
+its edges from `x` to ground terms through the store's index of maximal literals when
+that index has fewer entries than the context has processed clauses over `x`. Both
+paths visit the same edges, and the charge follows the entries read.
+
+A conditional edge to a constant brings that constant's own facts into the context
+under the same condition. The context derives `{c}(c)` and the told types of `c` once
+for every residue of every alternative, although they hold in every model. In a run
+that counts, `derive` in a context other than the root now reads three things from a
+conclusion that is no unit. A conclusion that holds `{c}(c)` becomes that unit, and
+Hyper at the constant then gives the context the told types of `c` as units. A ground
+intersection that the rules read only through its operands holds when both operands
+hold as units, and is replaced by the literal of one operand when the other holds. The
+atom of an existential restriction with no positive occurrence, which only a link
+derives and which makes no successor at a constant, holds once every told subsumer of
+it holds, and is replaced by its one open subsumer. Each replacement is a consequence
+of the literal it replaces, and every inference with the replaced literal as a premise
+concludes the new literal or one that holds. An intersection or a restriction that is
+an operand of a negative intersection, a member of a disjointness set, an atom of a
+clause body, the filler of a negative restriction, or a qualifier of a counting rule
+is left as it is. A unit keeps its literal, since the algebraic cardinality solver reads
+unit atoms. A context that sends its ground conclusions to the root, and a clause that
+arrives from the root, are left as they are. A run without counting is unchanged,
+because its subsumption checks compare each conclusion with the store as derived.
+
+After the redundancy reductions and the narrower cardinality triggers alone, both wine
+ablations exceeded the 524,288 bound under cautious and eager expansion with one and
+four threads. At the stock bound the counted attempt traced 7,826 at-most conclusions
+on `9890` and 33,330 on `13545`, and ground Hyper added 6,684 and 34,850.
+
+The value cases, the covered edges and the held ground atoms were measured together on
+wally against `ab76450d3`, with a release build of each. Two regression ontologies in
+`rooted_bounds_tests.rs` show the effect in isolation. One has a single functional
+descriptor below a property with a domain and a range of its own. The other has three
+functional descriptors with universals over their values. On one cautious thread the
+counted run needs 130,376 units of DL work on the first and 146,940 on the second,
+where `ab76450d3` needs 5,512,200 and 15,310,706, and the taxonomies are the same
+bytes. Both now finish within the counting bound of 262,144. The tests force each
+change off in turn and check the taxonomy and the work against the run before it.
+
+Over the 1,364 fixtures no complete answer is lost and three are gained, to 1,293 on
+one cautious thread and on four eager threads. The gains are `dl603/sroiq-015`,
+`sroiq-023` and `sroiq-024`, whose counted runs passed the bound before, and each
+matches its HermiT reference. Every other fixture keeps its taxonomy bytes. Summed over
+all DL attempts, metered work falls from 11,677,856 to 10,482,761 on one cautious
+thread and from 11,794,039 to 10,599,852 on four eager threads. On one cautious thread
+38 fixtures use less work and 9 use more. The largest rise is `dl603/sroiq-037`, from
+183,451 to 201,926, whose counted run now derives the told types of its constants as
+units in each context. Of the 1,248 fixtures of `dl603`, `el587` and `dl712` with a
+HermiT reference, 1,190 complete, up from 1,187. One complete answer,
+`dl712/hand-equivalent-roles`, has one extra direct edge against its reference in both
+builds.
+
 Both wine ablations still exceed the 524,288 bound under cautious and eager expansion
 with one and four threads. The fallback leaves out 61 axioms on `13545` and 87 on
 `9890`. Each partial taxonomy misses 25 direct edges and has 11 extra direct edges
 against the matching HermiT and Konclude references. The nodes and unsatisfiable
-classes agree in all eight comparisons. On one cautious thread the same gaps remain
-at 8,388,608 work units. At the stock bound the counted attempt traces 7,826 at-most
-conclusions on `9890` and 33,330 on `13545`. Ground Hyper adds 6,684 and 34,850
-conclusions respectively.
+classes agree in all eight comparisons. On one cautious thread the same gaps remain at
+2,097,152 and at 8,388,608 work units.
+
+The remaining work is the case frontier itself. A wine class without a told value
+keeps three alternatives for each of its four descriptors, and the rooted order leaves
+an atom over `x`, an edge from `x` to a constant and a ground atom mutually
+incomparable. Each clause of the frontier therefore selects one literal of each kind,
+and the consequences of the three alternatives multiply. The held ground atoms remove
+the constants' own types from that product. In the ablations the range of
+`hasQuality`, a super-property of every descriptor, is a class that no told subsumer
+gives the values, so one conditional atom for each value stays. At a bound of
+8,388,608 on one cautious thread, the counted attempt traces 2,440,335 conclusions on
+`9890` and 4,225,849 on `13545`, and the busiest wine contexts have processed 2,000
+to 2,900 clauses each. Of these conclusions, 751,096 and 1,629,086 are equality
+rewritings of a successor term into a constant. The term is the successor of the unit
+`∃hasWineColor.⊤`, which occurs only on the left of the property's domain and becomes
+a unit once every alternative has linked it. The at-most rule then equates it with
+each value. A further 620,855 and 1,360,421 are at-most conclusions. The rest of each
+context is the chain from a value restriction through its intersection with `Wine` to
+the class that the intersection defines, once for each alternative.
+Closing the ablations needs the unit of a restriction with no positive occurrence to
+go without a successor, as its conditional atom does, and a way to keep the
+consequences of one alternative from selecting literals of another.
 
 #### Item 1706 model projection and universal propagation
 

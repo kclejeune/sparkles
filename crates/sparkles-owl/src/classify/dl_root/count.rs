@@ -2,6 +2,7 @@
 //! maximal literal in this context. Its body and its other head literals travel
 //! together into the result, including when a query assumption conditions a merge.
 
+use super::super::dl_clause::{EQ, NE};
 use super::super::dl_rules::{
     AT_MOST_PAYLOAD, AT_MOST_SUBSETS, AT_MOST_WIDEST, RuleRows, choose, side_bytes,
 };
@@ -53,11 +54,75 @@ fn qualification_directions(
     directions(v, inv).chain(local_edge(v, inv).map(|(s, t)| (RTerm::X, s, t)))
 }
 
+/// Whether every at-most conclusion that pairs the stored edge `l` of clause `i` with
+/// the new edge `given`, whose premise is `given ∨ prem`, holds one of the two premises
+/// (F24, item 1705). A conclusion is the union of the chosen premises without their
+/// edges, with the equalities of the neighbours. When the stored clause holds `given`
+/// beside its own edge, the conclusion holds every literal of the new premise. When
+/// `prem` holds `l`, it holds every literal of the stored clause. Both premises are live
+/// clauses of this context, so the store would discard the conclusion. `derive` can
+/// remove an equality of successor terms from a conclusion before the store reads it,
+/// so a subsuming premise must hold no such equality or inequality.
+///
+/// Both heads are sorted, as `derive` stores them, and an order that a search misses
+/// only keeps the pair. The searches are within the read that the caller charged for
+/// this stored edge, and each literal of a head that the test walks is a read of its
+/// own, so a wide head is charged and the run's bounds are checked within it. The new premise is the same for every stored
+/// edge of one visit, so `prem_plain` keeps what its walk found and the walk is made
+/// and charged once. The answer is `None` when the run stops.
+fn covered<S: Sink>(
+    d: &DlSt,
+    i: u32,
+    l: Lit,
+    (given, prem): (Lit, &Side),
+    prem_plain: &mut Option<bool>,
+    found: &mut Found,
+    out: &mut S,
+) -> Option<bool> {
+    /// Whether `head` holds no equality or inequality, `None` when the run stops.
+    fn plain<S: Sink>(head: &[Lit], found: &mut Found, out: &mut S) -> Option<bool> {
+        for m in head {
+            if !scanning(found, out) {
+                return None;
+            }
+            if matches!(m.kind(), EQ | NE) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+    if l == given {
+        return Some(false);
+    }
+    let c = &d.store.clauses[i as usize].c;
+    if c.head().binary_search(&given).is_ok() {
+        let holds = match *prem_plain {
+            Some(holds) => holds,
+            None => {
+                let holds = plain(&prem.1, found, out)?;
+                *prem_plain = Some(holds);
+                holds
+            }
+        };
+        if holds {
+            return Some(true);
+        }
+    }
+    Some(prem.1.binary_search(&l).is_ok() && plain(c.head(), found, out)?)
+}
+
 /// Visit processed maximal role atoms from x to constants or their successor terms.
+/// With a new edge `beside`, an edge that [`covered`] accepts is left out.
+///
+/// Every such atom is an interned maximal literal, so the store lists its clauses under
+/// it. When the store has fewer such literals than processed clauses over x, the visit
+/// reads that index, and otherwise it scans the clauses over x. Both read the same
+/// edges. Their order differs, and each caller counts or sorts what it is given.
 pub(in crate::classify) fn local_edges<S: Sink>(
     ix: &Index,
     st: &State,
     q: Role,
+    beside: Option<(Lit, &Side)>,
     found: &mut Found,
     out: &mut Guard<'_, S>,
     mut visit: impl FnMut(RTerm, u32, Lit) -> bool,
@@ -68,6 +133,40 @@ pub(in crate::classify) fn local_edges<S: Sink>(
     }
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
+    // what the walk of the new premise's head found, made on its first use
+    let mut prem_plain = None;
+    if d.store.by_xl.len() < with_term(d, RTerm::X).len() {
+        for (&l, ids) in &d.store.by_xl {
+            if !scanning(found, out) {
+                return false;
+            }
+            let Some((s, t)) = local_edge(out.dl().lits.view(l, inv), inv) else {
+                continue;
+            };
+            if !dx.sub(ix, s, q) {
+                continue;
+            }
+            for &i in ids {
+                if !scanning(found, out) {
+                    return false;
+                }
+                if d.store.clauses[i as usize].dead {
+                    continue;
+                }
+                if let Some(given) = beside {
+                    match covered(d, i, l, given, &mut prem_plain, found, out) {
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => return false,
+                    }
+                }
+                if !visit(t, i, l) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
     for &i in with_term(d, RTerm::X) {
         if !scanning(found, out) {
             return false;
@@ -79,9 +178,17 @@ pub(in crate::classify) fn local_edges<S: Sink>(
             if l.kind() == XL
                 && let Some((s, t)) = local_edge(out.dl().lits.view(l, inv), inv)
                 && dx.sub(ix, s, q)
-                && !visit(t, i, l)
             {
-                return false;
+                if let Some(given) = beside {
+                    match covered(d, i, l, given, &mut prem_plain, found, out) {
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => return false,
+                    }
+                }
+                if !visit(t, i, l) {
+                    return false;
+                }
             }
         }
     }
@@ -171,7 +278,11 @@ fn reduced_value<S: Sink>(
 /// Prepay a block on its first read. All scans for this given share the unused
 /// reads, including partner lookups and successive subsets. The last partial
 /// block is therefore charged even if the rule exits early.
-fn scanning_n<S: Sink>(reads_left: &mut u8, mut n: usize, out: &mut S) -> bool {
+pub(in crate::classify) fn scanning_n<S: Sink>(
+    reads_left: &mut u8,
+    mut n: usize,
+    out: &mut S,
+) -> bool {
     if out.stopped() {
         return false;
     }

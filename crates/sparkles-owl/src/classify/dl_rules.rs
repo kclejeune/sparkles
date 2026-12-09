@@ -3985,7 +3985,7 @@ pub(super) fn at_most_self<S: Sink>(
             n,
             q,
             holder,
-            Some(AtMostFixed::Edge(RTerm::X, prem)),
+            Some(AtMostFixed::Edge(RTerm::X, prem, None)),
             head,
             found,
             guard,
@@ -8067,6 +8067,151 @@ pub(super) fn simplify_rooted_head<S: Sink>(
     needed
 }
 
+#[cfg(test)]
+thread_local! {
+    static GROUND_TRUTHS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`ground_truths`] forced on or off on the current thread, for the
+/// comparisons of the tests.
+#[cfg(test)]
+pub(crate) fn with_ground_truths<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GROUND_TRUTHS_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = GROUND_TRUTHS_TEST.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether [`derive`] reads a constant's own singleton class as a unit and leaves out
+/// the ground atoms that the context's units decide (F24, item 1705).
+#[inline]
+pub(super) fn ground_truths() -> bool {
+    #[cfg(test)]
+    if let Some(v) = GROUND_TRUTHS_TEST.with(|c| c.get()) {
+        return v;
+    }
+    true
+}
+
+/// The conjunctions and told subsumers that [`ground_reduce`] opens below one atom.
+const GROUND_REDUCE_DEPTH: u8 = 8;
+
+/// What the context's units make of a ground atom, for [`ground_reduce`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Reduced {
+    /// The atom follows from the context's units.
+    Held,
+    /// The atom and the units together say exactly what the atom of this expression at
+    /// the same constant says. It is the atom's own expression when nothing shortens it.
+    /// The choice reads the context's own premises and never whether the run's shared
+    /// literal interner holds the shorter atom, which the schedule of the workers decides.
+    To(Ex),
+}
+
+/// Whether the rules read the expression `e` only through its told subsumers and, for
+/// an intersection, its operands: it is in no negative intersection, no disjointness
+/// set and no clause body, fills no negative existential restriction, and no counting
+/// rule reads its atoms in a clause that is no unit.
+fn told_only(ix: &Index, dx: &DlIx, e: Ex) -> bool {
+    let h = ix.head(e);
+    ix.conj_of(h).is_empty()
+        && ix.exist_of(h).is_empty()
+        && ix.disjoint_of(h).is_empty()
+        && !dx.by_body.contains_key(&e)
+        && !dx.ne_of.contains_key(&e)
+        && !dx.quals_of.contains_key(&e)
+        && dx.self_atoms.binary_search(&e).is_err()
+}
+
+/// Reads the ground atom `e(u)` of a clause that is no unit against the live units of
+/// the context (F24, item 1705). A constant is in its own singleton class and a unit
+/// of the store holds. An intersection that the rules read only through its operands
+/// holds when both operands hold, and says what one operand says when the other holds.
+/// The atom of an existential restriction with no positive occurrence is a defined name
+/// that only a link derives, and Hyper at a constant makes no successor for it. When
+/// the rules read it only through its told subsumers, it holds once they all hold, and
+/// says what its one open subsumer says. Each rewriting replaces a literal by one that
+/// follows from it, and every inference on the replaced literal concludes the new one
+/// or a literal that holds.
+///
+/// Every opened expression and every told subsumer is one read of `reads_left`, which
+/// charges a unit of work for each [`WORK_READS`] of them and checks the run's bounds
+/// then. The scan answers `None` when the run stops.
+#[allow(clippy::too_many_arguments)]
+fn ground_reduce<S: Sink>(
+    ix: &Index,
+    dx: &DlIx,
+    store: &Store,
+    inv: impl Fn(Role) -> Option<Role> + Copy,
+    e: Ex,
+    u: u32,
+    depth: u8,
+    reads_left: &mut u8,
+    out: &mut S,
+) -> Option<Reduced> {
+    use super::dl_root::count::scanning_n;
+    if !scanning_n(reads_left, 1, out) {
+        return None;
+    }
+    if e == TOP {
+        return Some(Reduced::Held);
+    }
+    // a unit of this context's store has its literal interned, so the lookup decides
+    // the same whatever the other contexts have interned
+    let own = out.dl().lits.get(XLit::Atom(e, RTerm::C(u)), inv);
+    if own.is_some_and(|l| store.holds_unit(l, false)) {
+        return Some(Reduced::Held);
+    }
+    let kept = Reduced::To(e);
+    let h = ix.head(e);
+    Some(match h.node {
+        Node::Nominal(k) if k == u => Reduced::Held,
+        Node::Conj(a, b) if depth < GROUND_REDUCE_DEPTH && told_only(ix, dx, e) => {
+            let told = ix.told_of(h);
+            if !scanning_n(reads_left, told.len(), out) {
+                return None;
+            }
+            if !told.iter().all(|&t| t == a || t == b) {
+                return Some(kept);
+            }
+            let ra = ground_reduce(ix, dx, store, inv, a, u, depth + 1, reads_left, out)?;
+            let rb = ground_reduce(ix, dx, store, inv, b, u, depth + 1, reads_left, out)?;
+            match (ra, rb) {
+                (Reduced::Held, r) | (r, Reduced::Held) => r,
+                _ => kept,
+            }
+        }
+        Node::Exist(..)
+            if depth < GROUND_REDUCE_DEPTH
+                && !h.pos
+                && negative_exist_inert()
+                && told_only(ix, dx, e) =>
+        {
+            let mut open = Reduced::Held;
+            for &t in ix.told_of(h) {
+                if !scanning_n(reads_left, 1, out) {
+                    return None;
+                }
+                if dx.is_top_pure_univ(t) {
+                    continue;
+                }
+                match ground_reduce(ix, dx, store, inv, t, u, depth + 1, reads_left, out)? {
+                    Reduced::Held => {}
+                    r if open == Reduced::Held => open = r,
+                    _ => return Some(kept),
+                }
+            }
+            open
+        }
+        _ => kept,
+    })
+}
+
 /// Adds a clause the rules derived in this context: a unit over x goes to the EL rules, an
 /// empty clause makes the context unsatisfiable, and any other clause goes to the store
 /// unless it is redundant.
@@ -8137,6 +8282,74 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
         body.retain(|&l| !is(l, TOP));
         if !simplify_rooted_head(ix, st, &mut head, false, out) {
             return;
+        }
+        // item 1705: a constant is in its own singleton class in every model, and the
+        // context's units decide or shorten the ground atoms that follow from them. A
+        // unit keeps its literal, which the counting rules read. Only a run that counts
+        // reads them, since the checks of a run without counting compare each
+        // conclusion with the store as it is derived.
+        if dx.counting
+            && !incoming_root_clause
+            && ground_truths()
+            && !can_promote(dx, st)
+            && body.len() + head.len() > 1
+        {
+            let mut own = None;
+            let mut holds = false;
+            let mut stopped = false;
+            // the unit of work that this conclusion charged covers the first reads
+            let mut reads_left = WORK_READS as u8;
+            if let Some(x) = dl(st) {
+                for slot in &mut head {
+                    let l = *slot;
+                    if l.kind() != XL {
+                        continue;
+                    }
+                    let XLit::Atom(e, RTerm::C(u)) = out.dl().lits.view(l, inv) else {
+                        continue;
+                    };
+                    if matches!(ix.head(e).node, Node::Nominal(k) if k == u) {
+                        own = Some(l);
+                        break;
+                    }
+                    let Some(reduced) =
+                        ground_reduce(ix, dx, &x.store, inv, e, u, 0, &mut reads_left, out)
+                    else {
+                        stopped = true;
+                        break;
+                    };
+                    match reduced {
+                        Reduced::Held => holds = true,
+                        // a clause that holds is left out, so it interns nothing
+                        Reduced::To(to) if to != e && !holds => {
+                            // the shorter atom is interned through the admitted path,
+                            // whether or not another context has made it
+                            match admit_lit(XLit::Atom(to, RTerm::C(u)), inv, out) {
+                                Some(Made::Lit(shorter)) => *slot = shorter,
+                                Some(Made::True | Made::False) => {}
+                                None => {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Reduced::To(_) => {}
+                    }
+                }
+            }
+            if stopped {
+                // the run stops, and the conclusion is not stored
+                mark_interrupted(st);
+                return;
+            }
+            if let Some(l) = own {
+                // the clause follows from the unit, which Hyper then reads at the constant
+                body.clear();
+                head.clear();
+                head.push(l);
+            } else if holds {
+                return;
+            }
         }
     }
     body.sort_unstable();
@@ -9121,8 +9334,41 @@ fn for_each_holder(
 
 #[derive(Clone, Copy)]
 pub(super) enum AtMostFixed<'a> {
-    Edge(RTerm, &'a Side),
+    /// The neighbour and the rest of its premise, with the premise's own literal when
+    /// it is a rooted edge from x to a ground term.
+    Edge(RTerm, &'a Side, Option<Lit>),
     Predecessor,
+}
+
+#[cfg(test)]
+thread_local! {
+    static AT_MOST_COVER_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`at_most_cover`] forced on or off on the current thread, for the
+/// comparisons of the tests.
+#[cfg(test)]
+pub(crate) fn with_at_most_cover<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AT_MOST_COVER_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = AT_MOST_COVER_TEST.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether the at-most rule of a rooted run leaves out a stored edge whose conclusions
+/// with a new edge all hold one of the two premises (F24, item 1705).
+#[inline]
+pub(super) fn at_most_cover() -> bool {
+    #[cfg(test)]
+    if let Some(v) = AT_MOST_COVER_TEST.with(|c| c.get()) {
+        return v;
+    }
+    true
 }
 
 fn has_predecessor(st: &State) -> bool {
@@ -9209,8 +9455,16 @@ pub(super) fn at_most<S: Sink>(
     };
 
     let predecessor_only = matches!(fixed, Some(AtMostFixed::Predecessor));
+    // A context that sends its ground conclusions to the root stores none of them, so
+    // only the other contexts leave out an edge whose conclusions a premise subsumes.
+    let beside = match fixed {
+        Some(AtMostFixed::Edge(_, p, Some(l))) if at_most_cover() && !can_promote(dx, st) => {
+            Some((l, p))
+        }
+        _ => None,
+    };
     let fixed = match fixed {
-        Some(AtMostFixed::Edge(t, p)) => Some((t, p)),
+        Some(AtMostFixed::Edge(t, p, _)) => Some((t, p)),
         _ => None,
     };
     let fixed_bytes = if let Some((_, p)) = fixed {
@@ -9302,7 +9556,7 @@ pub(super) fn at_most<S: Sink>(
     let rf_refs_len = refs_len;
     let mut mixed_overflow = false;
     if mixed
-        && !super::dl_root::count::local_edges(ix, st, q, found, guard, |t, _, _| {
+        && !super::dl_root::count::local_edges(ix, st, q, beside, found, guard, |t, _, _| {
             if fixed.is_some_and(|(g, _)| g == t) {
                 return true;
             }
@@ -9356,7 +9610,7 @@ pub(super) fn at_most<S: Sink>(
     }
     if mixed
         && refs.len() < refs_len
-        && !super::dl_root::count::local_edges(ix, st, q, found, guard, |t, i, l| {
+        && !super::dl_root::count::local_edges(ix, st, q, beside, found, guard, |t, i, l| {
             if fixed.is_none_or(|(g, _)| g != t) {
                 refs.push((t, i, l));
             }
@@ -9847,7 +10101,7 @@ fn on_rl<S: Sink>(
     if !dx.counting {
         return true;
     }
-    if !at_most_edge(ix, st, s, RTerm::Fx(f), prem, found, guard) {
+    if !at_most_edge(ix, st, s, RTerm::Fx(f), None, prem, found, guard) {
         return false;
     }
     found.rule = "qual";
@@ -9886,12 +10140,15 @@ fn on_rl<S: Sink>(
     true
 }
 
-/// An edge from x arrived after the holder or the other neighbours.
+/// An edge from x arrived after the holder or the other neighbours. `edge` is the
+/// premise's literal for a rooted edge to a ground term.
+#[allow(clippy::too_many_arguments)]
 fn at_most_edge<S: Sink>(
     ix: &Index,
     st: &State,
     s: Role,
     term: RTerm,
+    edge: Option<Lit>,
     prem: &Side,
     found: &mut Found,
     guard: &mut Guard<'_, S>,
@@ -9907,7 +10164,7 @@ fn at_most_edge<S: Sink>(
                     n,
                     q,
                     Holder::Class(m),
-                    Some(AtMostFixed::Edge(term, prem)),
+                    Some(AtMostFixed::Edge(term, prem, edge)),
                     &[],
                     found,
                     guard,
@@ -9930,7 +10187,7 @@ fn at_most_edge<S: Sink>(
                     *n,
                     *q,
                     holder,
-                    Some(AtMostFixed::Edge(term, prem)),
+                    Some(AtMostFixed::Edge(term, prem, edge)),
                     head,
                     found,
                     guard,
@@ -10612,7 +10869,7 @@ fn rooted_max<S: Sink>(
     if dx.counting && l.kind() == XL {
         let inv = |s| dx.inv(ix, s);
         if let Some((s, t)) = super::dl_root::count::local_edge(guard.dl().lits.view(l, inv), inv)
-            && !at_most_edge(ix, st, s, t, prem, found, guard)
+            && !at_most_edge(ix, st, s, t, Some(l), prem, found, guard)
         {
             return false;
         }
