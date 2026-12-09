@@ -1,8 +1,9 @@
-//! Automatic execution streams a plan without spill when eager execution is expected to
-//! outgrow the query's memory and the cursor's own state is expected to fit (roadmap item
-//! 96). The estimate of that state must count everything the cursor keeps, or a plan that
-//! eager execution answers fails as a cursor, or a cursor fails after it has yielded rows
-//! where eager execution refuses the query before answering.
+//! Automatic execution streams every plan (X14 stage 6), without spill as with it. A
+//! cursor holds what its operators keep, so a plan whose state does not fit fails with a
+//! memory refusal, before or after it has yielded rows, and a plan whose state fits
+//! answers within a budget that its eager form outgrows. Automatic execution used to
+//! admit a cursor without spill only when its estimated state fit (roadmap item 96), and
+//! that admission is gone with the choice between executors.
 
 use oxrdf::Term;
 use oxrdfio::RdfFormat;
@@ -47,10 +48,10 @@ enum Auto {
     Eager(Vec<Vec<Option<Term>>>),
     /// It chose a cursor, which answered these rows.
     Streamed(Vec<Vec<Option<Term>>>),
-    /// It refused the query before choosing a cursor, as eager execution does.
-    Refused,
-    /// It chose a cursor, which failed after yielding this many rows.
-    CursorFailed(usize),
+    /// It refused the query before opening a cursor, with this error.
+    Refused(sparkles_core::Error),
+    /// It opened a cursor, which failed after yielding this many rows with this error.
+    CursorFailed(usize, sparkles_core::Error),
 }
 
 fn automatic(s: &Store, q: &str, opts: &QueryOptions) -> Auto {
@@ -71,10 +72,7 @@ fn automatic(s: &Store, q: &str, opts: &QueryOptions) -> Auto {
                         }
                     }
                     Ok(None) => return Auto::Streamed(rows),
-                    Err(e) => {
-                        eprintln!("the cursor failed after {} rows: {e}", rows.len());
-                        return Auto::CursorFailed(rows.len());
-                    }
+                    Err(e) => return Auto::CursorFailed(rows.len(), e),
                 }
             }
         }
@@ -88,30 +86,32 @@ fn automatic(s: &Store, q: &str, opts: &QueryOptions) -> Auto {
                 .collect(),
         ),
         Ok(_) => panic!("{q}: not a SELECT"),
-        Err(e) => {
-            eprintln!("refused before a cursor: {e}");
-            Auto::Refused
-        }
+        Err(e) => Auto::Refused(e),
     }
 }
 
-/// A query that does not fit must be refused, or answered, but never admitted as a
-/// cursor that then fails.
-fn assert_not_admitted_to_fail(outcome: Auto, rows: usize) {
+/// Whether `e` refuses the query's memory budget or the server pool's.
+fn refused_for_memory(e: &sparkles_core::Error) -> bool {
+    use sparkles_core::BudgetKind::{Memory, ServerMemory};
+    matches!(e, sparkles_core::Error::BudgetExceeded(b) if matches!(b.kind, Memory | ServerMemory))
+}
+
+/// A query whose state does not fit fails with a memory refusal, before its first row or
+/// after some, and never with another error or a wrong answer.
+fn assert_answered_or_refused_for_memory(outcome: Auto, rows: usize) {
     match outcome {
-        Auto::CursorFailed(n) => panic!("a cursor was admitted and failed after {n} rows"),
         Auto::Eager(r) | Auto::Streamed(r) => assert_eq!(r.len(), rows),
-        Auto::Refused => {}
+        Auto::Refused(e) => assert!(refused_for_memory(&e), "{e}"),
+        Auto::CursorFailed(n, e) => assert!(refused_for_memory(&e), "{e} after {n} rows"),
     }
 }
 
 /// A hash join keeps its build rows and a hash index over them, whose buckets and row
-/// arrays outweigh the rows. A plan that eager execution answers within the budget must
-/// not be streamed on an estimate that counts only the rows. A LIMIT pulls its input in
-/// both modes (item 827), so both hold the index of one whole input: neither answers
-/// within a pool too small for it, and both answer within one that holds it.
+/// arrays outweigh the rows. A LIMIT pulls its input in both modes (item 827), so both
+/// hold the index of one whole input: neither answers within a pool too small for it,
+/// and both answer within one that holds it.
 #[test]
-fn a_hash_join_whose_index_does_not_fit_is_not_streamed_without_spill() {
+fn a_hash_join_whose_index_does_not_fit_fails_for_memory_without_spill() {
     let mut data = String::new();
     // each UNION below has 65,537 rows, four to a key
     for i in 0..65_537 {
@@ -127,7 +127,7 @@ fn a_hash_join_whose_index_does_not_fit_is_not_streamed_without_spill() {
     // the index of one 65,537-row input alone takes about 4 MiB
     let small = pooled(4 << 20);
     assert!(query(s.snapshot(), q, &small).is_err());
-    assert_not_admitted_to_fail(automatic(&s, q, &small), 1);
+    assert_answered_or_refused_for_memory(automatic(&s, q, &small), 1);
     let opts = pooled(10 << 20);
     // the eager result holds its pool memory until it drops
     let eager = query(s.snapshot(), q, &opts)
@@ -223,11 +223,9 @@ fn a_pulled_limit_charges_its_copy_of_the_plan() {
 }
 
 /// A COUNT(DISTINCT *) keeps every distinct input row although it answers one row, so a
-/// million-row input does not fit a small pool whether it streams or not. Under a UNION,
-/// where the rule for groupings does not stream it, only the memory estimate could admit
-/// it as a cursor, which would fail at its first pull.
+/// million-row input does not fit a small pool whether it streams or not.
 #[test]
-fn a_distinct_aggregate_over_a_large_input_is_not_streamed_without_spill() {
+fn a_distinct_aggregate_over_a_large_input_fails_for_memory_without_spill() {
     let mut data = String::new();
     for i in 0..1_000 {
         data.push_str(&format!("<urn:s:{i}> <urn:p> {i} .\n"));
@@ -236,13 +234,13 @@ fn a_distinct_aggregate_over_a_large_input_is_not_streamed_without_spill() {
     let q = "SELECT ?n {
         { SELECT (COUNT(DISTINCT *) AS ?n) { ?a <urn:p> ?b . ?c <urn:p> ?d } }
         UNION { VALUES ?n { 0 } } }";
-    assert_not_admitted_to_fail(automatic(&s, q, &pooled(16 << 20)), 2);
+    assert_answered_or_refused_for_memory(automatic(&s, q, &pooled(16 << 20)), 2);
 }
 
-/// GROUP_CONCAT keeps text whose length the row estimates do not tell, so its plans are
-/// not admitted on the estimate.
+/// GROUP_CONCAT keeps text whose length the row estimates do not tell, and a
+/// concatenation that outgrows the pool fails for memory.
 #[test]
-fn a_group_concat_over_a_large_input_is_not_streamed_without_spill() {
+fn a_group_concat_over_a_large_input_fails_for_memory_without_spill() {
     let mut data = String::new();
     for i in 0..1_000 {
         data.push_str(&format!(
@@ -253,21 +251,21 @@ fn a_group_concat_over_a_large_input_is_not_streamed_without_spill() {
     let q = "SELECT ?all {
         { SELECT (GROUP_CONCAT(?b) AS ?all) { ?a <urn:p> ?b . ?c <urn:p> ?d } }
         UNION { VALUES ?all { 0 } } }";
-    assert_not_admitted_to_fail(automatic(&s, q, &pooled(16 << 20)), 2);
+    assert_answered_or_refused_for_memory(automatic(&s, q, &pooled(16 << 20)), 2);
 }
 
 /// A BIND that generates a new term for every row grows the query-local vocabulary by a
 /// term per row, which the query keeps until it ends. A million such rows do not fit a
-/// small budget, so the query must fail before it answers instead of after 100,000 rows.
+/// small budget, so the cursor fails for memory once the vocabulary outgrows it.
 #[test]
-fn a_bind_that_generates_a_term_per_row_is_not_streamed_without_spill() {
+fn a_bind_that_generates_a_term_per_row_fails_for_memory_without_spill() {
     let mut data = String::new();
     for i in 0..1_000 {
         data.push_str(&format!("<urn:s:{i}> <urn:p> <urn:o:{i}> .\n"));
     }
     let s = store(data);
     let q = "SELECT (STRUUID() AS ?u) { ?a <urn:p> ?b . ?c <urn:p> ?d }";
-    assert_not_admitted_to_fail(automatic(&s, q, &pooled(16 << 20)), 1_000_000);
+    assert_answered_or_refused_for_memory(automatic(&s, q, &pooled(16 << 20)), 1_000_000);
 }
 
 /// A BIND of a variable generates no term, so the product it extends still streams

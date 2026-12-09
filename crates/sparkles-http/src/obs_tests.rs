@@ -2755,7 +2755,7 @@ fn http1_fixed_length_cursor_responses_keep_their_status() {
             )])
             .unwrap();
 
-        // Exercise the in-place cursor response path independently of auto admission.
+        // Exercise the in-place cursor response path directly.
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let app = Router::new()
             .route(
@@ -2785,9 +2785,6 @@ fn http1_fixed_length_cursor_responses_keep_their_status() {
                                     prefixes: Default::default(),
                                     io: None,
                                     quick_key: key,
-                                    auto: true,
-                                    trial: false,
-                                    claim: None,
                                 },
                                 ExecutionMode::Streaming,
                             )
@@ -3195,11 +3192,11 @@ async fn cache_capacities_are_server_wide_and_unlabelled() {
     assert!(!m.contains("sparkles_block_cache_capacity_bytes{"));
 }
 
-/// Row count above `AUTO_SCAN_ROWS` (1,000) so automatic execution streams the scan.
+/// Rows of the scan that automatic execution streams, which used to need 1,000 or more.
 const AUTO_SCAN_TEST_ROWS: usize = 1_200;
 
 /// A dataset `big` of `AUTO_SCAN_TEST_ROWS` `<urn:s{i}> <urn:p> {i}` triples in one
-/// immutable base, enough for automatic execution to open a cursor.
+/// immutable base.
 fn auto_scan_integers(s: &Server) {
     let mut data = String::with_capacity(AUTO_SCAN_TEST_ROWS * 32);
     for i in 0..AUTO_SCAN_TEST_ROWS {
@@ -3216,8 +3213,8 @@ fn auto_scan_integers(s: &Server) {
 }
 
 /// A dataset `big` of `AUTO_SCAN_TEST_ROWS` triples whose shared 3 KiB literal produces
-/// ~3.7 MiB of TSV, crossing both `AUTO_SCAN_ROWS` and the 1 MiB + 15×64 KiB stream
-/// channel buffer without loading a million triples.
+/// ~3.7 MiB of TSV, crossing the 1 MiB + 15×64 KiB stream channel buffer without loading
+/// a million triples.
 fn auto_scan_wide(s: &Server) {
     let payload = "x".repeat(3 << 10);
     let mut data = String::with_capacity(AUTO_SCAN_TEST_ROWS * ((3 << 10) + 32));

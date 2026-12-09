@@ -181,45 +181,6 @@ pub(super) enum Ran {
     Cursor(Box<sparkles::sparql::QueryExecution>),
 }
 
-/// The eager trial of a text that [`inline::QuickQueries::claim_trial`] gave a request,
-/// released when the last clone drops: the request's own once it has recorded the run, and
-/// the blocking work's once that work has ended, even after its client left.
-pub struct TrialClaim {
-    key: u64,
-    token: u64,
-}
-
-impl Drop for TrialClaim {
-    fn drop(&mut self) {
-        QUICK.end_trial(self.key, self.token);
-    }
-}
-
-/// `opts` for runs that count as one request: a relative timeout becomes one deadline from
-/// now, and the runs share one count of rows produced and one outbound budget. A timeout
-/// too large for a deadline stays relative, so that the run refuses it as it would alone.
-pub fn one_request(opts: &sparkles::sparql::QueryOptions) -> sparkles::sparql::QueryOptions {
-    let mut shared = opts.clone();
-    if let Some(timeout) = shared.timeout
-        && let Some(deadline) = std::time::Instant::now().checked_add(timeout)
-    {
-        shared.timeout = None;
-        shared.deadline = Some(shared.deadline.map_or(deadline, |d| d.min(deadline)));
-    }
-    shared.work.get_or_insert_with(Default::default);
-    if shared.outbound_budget.is_none() {
-        shared.outbound_budget = Some(sparkles::outbound::RequestBudget::new(&shared.outbound));
-    }
-    shared
-}
-
-/// Whether a run failed for want of query memory, the failure after which a cursor that
-/// keeps to the budget may still answer.
-pub(super) fn outgrew_memory(e: &sparkles::Error) -> bool {
-    matches!(e, sparkles::Error::BudgetExceeded(b)
-        if matches!(b.kind, BudgetKind::Memory | BudgetKind::ServerMemory))
-}
-
 /// Run a query as `/{ds}/sparql` does: the request's budgets, graph view, result format
 /// and history parameters, with `bindings` as initial bindings (stored queries).
 #[allow(clippy::too_many_arguments)]
@@ -268,9 +229,9 @@ pub async fn run_query(
     // Any other answer leaves out the plan's patterns, which a plain query would
     // otherwise name for nobody (item 180).
     opts.no_plan_patterns = sfmt != SolutionsFormat::Sparkles && !params_wants_sparkles(&headers);
-    // Automatic execution decides once the query is planned, and a plan it keeps eager
-    // continues below exactly as an eager request does. The policy runs a request with
-    // initial bindings eagerly without asking, since they rule out every automatic plan.
+    // Automatic execution streams every query from its cursor and commits the response
+    // once the body is known or outgrows the response buffer. The policy runs a request
+    // with initial bindings eagerly, as it did when they ruled out every automatic plan.
     let execution = sparkles::sparql::choose_execution(&sparkles::sparql::Consumer {
         requested,
         default: st.default_execution,
@@ -344,10 +305,7 @@ pub async fn run_query(
     } else {
         inline::History::Slow
     };
-    let quick = match history {
-        inline::History::Quick(execution) => Some(execution),
-        inline::History::Unseen | inline::History::Slow | inline::History::TryEager => None,
-    };
+    let quick = history == inline::History::Quick;
     // The first run of a text the server has not seen runs in place too when a timeout
     // bounds it, since the blocking pool costs a first request about 2 ms (see
     // `inline`). It cannot be cancelled when its client disconnects, only by its
@@ -356,36 +314,13 @@ pub async fn run_query(
         && timeout.is_some()
         && inline::first_run_in_place(&query)
         && inline::idle_for_first_run();
-    let in_place = quick.is_some() || first_run;
+    let in_place = quick || first_run;
     if first_run {
         // Until a run of the text ends quick and whole, it counts as slow, so a first run
         // that fails, stops early or fails to serialize sends the next runs to the pool,
         // and so does a concurrent request for the same text.
         QUICK.record(quick_key, f64::INFINITY);
     }
-    // SELECT and graph queries retain their quick eager shortcut. ASK can be quick
-    // because its native execution avoids eager candidate storage, so it must keep
-    // automatic admission even when scheduled in place. A first run has no history, so
-    // it keeps automatic execution as on the blocking pool.
-    // A text whose automatic cursor answered whole but slowly runs eagerly once, on the
-    // blocking pool, so that it settles in the faster mode (see `inline`). One request
-    // claims the trial, and requests that overlap it keep automatic execution.
-    // The claim ends when both this request and its blocking work are done, whether the
-    // request answers, fails or its client leaves.
-    let claim = if auto && history == inline::History::TryEager {
-        QUICK.claim_trial(quick_key).map(|token| {
-            Arc::new(TrialClaim {
-                key: quick_key,
-                token,
-            })
-        })
-    } else {
-        None
-    };
-    let trial = claim.is_some();
-    let auto = auto
-        && !trial
-        && (first_run || !in_place || quick == Some(inline::QuickExecution::PreserveAuto));
     #[cfg(test)]
     let force_pool = {
         let probe = algo::probe::current();
@@ -393,7 +328,7 @@ pub async fn run_query(
     };
     #[cfg(not(test))]
     let force_pool = false;
-    let (r, seq, resolved, t0, _began, cancel_guard, prefixes) = if auto || trial {
+    let (r, seq, resolved, t0, _began, cancel_guard, prefixes) = if auto {
         let native_graph = params_wants_sparkles(&headers);
         let auto_req = cursor::AutoRequest {
             timeouts: stream_timeouts(&st),
@@ -411,9 +346,6 @@ pub async fn run_query(
             prefixes,
             io: io.clone(),
             quick_key,
-            auto,
-            trial,
-            claim: claim.clone(),
         };
         let outcome = if in_place && !force_pool {
             inline::note_in_place(quick_key);
@@ -434,24 +366,16 @@ pub async fn run_query(
             } => (result, seq, resolved, t0, began, guard, prefixes),
         }
     } else {
-        // Eager execution (either explicit `execution=eager` or quick eager shortcut).
+        // Collected execution, which `execution=eager` asks for.
         let failed_plan = sfmt == SolutionsFormat::Sparkles;
         let run = {
             let ds = ds.clone();
-            let claim = claim.clone();
             move || {
-                let _claim = claim;
                 let t = std::time::Instant::now();
                 let t0 = sparkles_runtime::otel::start();
                 let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
                 let seq = snap.commit;
                 let ran = parse_cache::query_with_plan_cached(snap, &query, &opts);
-                if let Err(f) = &ran
-                    && outgrew_memory(&f.error)
-                {
-                    // a cursor that keeps to the budget stays the text's mode
-                    QUICK.record_eager_failure(quick_key);
-                }
                 let r = match ran {
                     Ok(r) => r,
                     Err(f) => {
@@ -491,7 +415,6 @@ pub async fn run_query(
     let derived = metadata.reasoning();
     let query_ms = r.timing.total_ms;
     let cells = r.len().saturating_mul(r.variables().len().max(3));
-    let is_ask = r.kind == QueryKind::Ask;
     let is_graph = !matches!(r.kind, QueryKind::Select | QueryKind::Ask);
     let truncated = r.describe_truncated;
     let sparkles_doc =
@@ -618,11 +541,7 @@ pub async fn run_query(
             } else {
                 query_ms + serialize_ms
             };
-            if is_ask {
-                QUICK.record_ask(quick_key, ms);
-            } else {
-                QUICK.record(quick_key, ms);
-            }
+            QUICK.record(quick_key, ms);
             let report = RequestReport {
                 response_bytes: Some(body.len() as u64),
                 serialize_ms: Some(serialize_ms),

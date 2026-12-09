@@ -479,8 +479,11 @@ async fn query(app: &Router, params: &str) -> J {
     r.json()
 }
 
+/// Whether an eager plan, or a cursor plan whose nodes hold their operator, read a
+/// result from the cache.
 fn plan_cached(p: &J) -> bool {
     p["cached"] == true
+        || p["operator"]["cached"] == true
         || p["children"]
             .as_array()
             .is_some_and(|c| c.iter().any(plan_cached))
@@ -500,7 +503,7 @@ async fn result_cache_nocache_and_clear() {
     assert!(c1["bytes"].as_u64().unwrap() > 0, "{c1}");
 
     let b = query(&s.app, "").await;
-    assert!(plan_cached(&b["meta"]["plan"]));
+    assert!(plan_cached(&b["meta"]["plan"]), "{}", b["meta"]["plan"]);
     assert_eq!(a["rows"], b["rows"]);
     let c2 = stats(&s.app).await;
     assert!(c2["hits"].as_u64().unwrap() > c1["hits"].as_u64().unwrap());

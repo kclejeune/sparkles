@@ -505,8 +505,8 @@ async fn streamed_sorts_spill_within_the_memory_budget_and_fail_with_the_spill_b
         "{metrics}"
     );
     assert!(
-        metrics.contains("sparkles_spill_eager_retries_total 0"),
-        "{metrics}"
+        !metrics.contains("sparkles_spill_eager_retries_total"),
+        "the eager memory retry is gone with the eager executor: {metrics}"
     );
     // The run files take about 260 KiB, which `spill-mb=1` holds.
     let r = query(

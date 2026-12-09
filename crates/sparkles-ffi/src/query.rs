@@ -495,9 +495,9 @@ impl FfiQuery {
     }
 
     /// Run the query as `execute` does, or in [`ExecutionMode::Auto`] when `auto` is set
-    /// and the query is outside a write transaction. Automatic execution streams the plans
-    /// that measured faster as cursors, and `next_batch` then reads the cursor, so a
-    /// failure can come from a later batch as well as from this call.
+    /// and the query is outside a write transaction. Automatic execution streams every
+    /// query, and `next_batch` then reads the cursor, so a failure can come from a later
+    /// batch as well as from this call.
     ///
     /// [`ExecutionMode::Auto`]: sparkles::sparql::ExecutionMode::Auto
     pub fn execute_with(&self, first_rows: u32, auto: bool) -> FfiResult<Execution> {

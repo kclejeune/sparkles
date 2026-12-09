@@ -207,12 +207,10 @@ use reasoning::{
 pub use shacl::MAX_FOCUS_NODES;
 use shacl::{forms_check, forms_model, forms_save, shacl, skos_shapes};
 
-pub use sparql::{
-    QUICK, TrialClaim, execute_update, io_profile, one_request, run_query, warm_up_query,
-};
+pub use sparql::{QUICK, execute_update, io_profile, run_query, warm_up_query};
 use sparql::{
-    Ran, dataset_root, explain, outgrew_memory, params_wants_sparkles, query_endpoint,
-    serialize_result, stream_end_log, update_endpoint,
+    Ran, dataset_root, explain, params_wants_sparkles, query_endpoint, serialize_result,
+    stream_end_log, update_endpoint,
 };
 
 pub use tasks::{algo_view_metrics, backup, redact_json_paths, redact_paths, task_start_check};

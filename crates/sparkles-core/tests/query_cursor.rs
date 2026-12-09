@@ -1530,9 +1530,9 @@ fn nested_cursor_plans_pull_serialize_and_drop_on_a_small_stack() {
                 None,
             )
             .unwrap();
-            use sparkles_core::sparql::{ExecutionMode, query_execution};
+            use sparkles_core::sparql::{ExecutionMode, QueryExecution, query_execution};
             for mode in [ExecutionMode::Eager, ExecutionMode::Auto] {
-                let result = query_execution(
+                let mut result = query_execution(
                     s.snapshot(),
                     &q,
                     &Default::default(),
@@ -1540,7 +1540,15 @@ fn nested_cursor_plans_pull_serialize_and_drop_on_a_small_stack() {
                     mode,
                 )
                 .unwrap();
-                assert_eq!(result.stats().emitted_rows, 81);
+                // automatic execution returns a cursor, pulled on the same small stack
+                if let QueryExecution::Select(c) = &mut result {
+                    let mut rows = 0;
+                    while let Some(b) = c.next_batch().unwrap() {
+                        rows += b.len();
+                    }
+                    assert_eq!(rows, 81);
+                }
+                assert_eq!(result.stats().emitted_rows, 81, "{mode:?}");
                 assert!(!result.plan_json().unwrap().is_empty());
                 drop(result);
             }
@@ -2156,8 +2164,8 @@ fn streaming_ask_stops_after_a_qualifying_solution() {
 }
 
 /// Automatic and eager execution pull every ASK through cursor operators as a
-/// streaming request does (item 827). Automatic execution reports the cursor's plan, and
-/// an ASK with initial bindings, which runs eagerly, still stops at its first solution.
+/// streaming request does (item 827). Automatic execution answers from a cursor and
+/// reports its plan, and an ASK with initial bindings still stops at its first solution.
 #[test]
 fn every_mode_pulls_an_ask_through_the_cursor() {
     use sparkles_core::sparql::{ExecutionMode, QueryExecution, query_execution};
@@ -2190,10 +2198,9 @@ fn every_mode_pulls_an_ask_through_the_cursor() {
             };
             assert_eq!(result.value(), expected, "{q} under {mode:?}");
             assert!(result.result().rows_produced < 20, "{q} under {mode:?}");
-            // an absent pattern has no rows, so the planner runs it whole and
-            // automatic execution keeps it eager
+            // automatic execution always answers an ASK from its cursor
             if mode == ExecutionMode::Auto {
-                assert_eq!(matches!(execution, QueryExecution::Ask(_)), expected, "{q}");
+                assert!(matches!(execution, QueryExecution::Ask(_)), "{q}");
             }
         }
     }
@@ -2441,8 +2448,10 @@ fn ordered_optional_unique_and_duplicate_runs_resume_across_batch_boundaries() {
     }
 }
 
+/// Automatic execution streams every query (X14 stage 6), small and stateful ones
+/// included, with the eager answer.
 #[test]
-fn automatic_execution_keeps_small_and_stateful_queries_eager() {
+fn automatic_execution_streams_small_and_stateful_queries() {
     use sparkles_core::sparql::{ExecutionMode, QueryExecution, query_execution};
     let s = store(10);
     for q in [
@@ -2458,16 +2467,26 @@ fn automatic_execution_keeps_small_and_stateful_queries_eager() {
             ExecutionMode::Auto,
         )
         .unwrap();
-        let QueryExecution::Eager(result) = execution else {
-            panic!("small query must remain eager")
-        };
         let expected = query(s.snapshot(), q, &Default::default()).unwrap();
-        assert_eq!(result.result().kind, expected.kind);
-        assert_eq!(result.result().len(), expected.len());
-        assert_eq!(result.result().boolean, expected.boolean);
+        match execution {
+            QueryExecution::Select(c) => {
+                assert_eq!(
+                    expected.kind,
+                    sparkles_core::sparql::QueryKind::Select,
+                    "{q}"
+                );
+                assert_eq!(bag(all(*c)), bag(expected.application_rows()), "{q}");
+            }
+            QueryExecution::Graph(mut c) => {
+                let mut triples = 0;
+                while let Some(b) = c.next_batch().unwrap() {
+                    triples += b.len();
+                }
+                assert_eq!(triples, expected.len(), "{q}");
+            }
+            _ => panic!("{q}: automatic execution streams"),
+        }
     }
-    // An ASK over an input that the planner runs whole, because it is small, stays
-    // eager too (item 827).
     let q = "ASK {?s ?p ?o}";
     let execution = query_execution(
         s.snapshot(),
@@ -2477,8 +2496,8 @@ fn automatic_execution_keeps_small_and_stateful_queries_eager() {
         ExecutionMode::Auto,
     )
     .unwrap();
-    let QueryExecution::Eager(answer) = execution else {
-        panic!("a small ASK must remain eager")
+    let QueryExecution::Ask(answer) = execution else {
+        panic!("an automatic ASK answers from its cursor")
     };
     let expected = query(s.snapshot(), q, &Default::default()).unwrap();
     assert!(expected.boolean);
@@ -2486,10 +2505,13 @@ fn automatic_execution_keeps_small_and_stateful_queries_eager() {
 }
 
 #[test]
-fn automatic_execution_keeps_the_plan_of_an_eager_failure() {
-    use sparkles_core::sparql::{ExecutionMode, query_execution_with_plan, query_with_plan};
-    // The default mode is automatic, and a plan it keeps eager fails as an eager query
-    // does: with the plan as far as it ran, which the native error body reports.
+fn automatic_execution_keeps_the_plan_of_a_failure() {
+    use sparkles_core::sparql::{
+        ExecutionMode, QueryExecution, query_execution_with_plan, query_with_plan,
+    };
+    // An eager failure keeps the plan as far as it ran, which the native error body
+    // reports. The default mode is automatic, which streams, and its cursor fails while
+    // it is pulled and keeps its plan too.
     assert_eq!(ExecutionMode::default(), ExecutionMode::Auto);
     let s = store(10);
     let q = "SELECT * {?s ?p ?o . ?t ?q ?u}";
@@ -2501,13 +2523,38 @@ fn automatic_execution_keeps_the_plan_of_an_eager_failure() {
         .err()
         .expect("the row budget fails the cross product");
     assert!(eager.plan.is_some());
-    for mode in [ExecutionMode::Eager, ExecutionMode::Auto] {
-        let failed = query_execution_with_plan(s.snapshot(), q, &opts, &Default::default(), mode)
-            .err()
-            .expect("the row budget fails the cross product");
-        assert!(matches!(failed.error, Error::BudgetExceeded(_)), "{mode:?}");
-        assert_eq!(failed.plan.is_some(), eager.plan.is_some(), "{mode:?}");
-    }
+    let failed = query_execution_with_plan(
+        s.snapshot(),
+        q,
+        &opts,
+        &Default::default(),
+        ExecutionMode::Eager,
+    )
+    .err()
+    .expect("the row budget fails the cross product");
+    assert!(matches!(failed.error, Error::BudgetExceeded(_)));
+    assert!(failed.plan.is_some());
+    let Ok(QueryExecution::Select(mut cursor)) = query_execution_with_plan(
+        s.snapshot(),
+        q,
+        &opts,
+        &Default::default(),
+        ExecutionMode::Auto,
+    ) else {
+        panic!("automatic execution opens a cursor")
+    };
+    let pulled = loop {
+        match cursor.next_batch() {
+            Ok(Some(_)) => {}
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    assert!(
+        matches!(pulled, Err(Error::BudgetExceeded(_))),
+        "{pulled:?}"
+    );
+    assert!(!cursor.plan_json().unwrap().is_empty());
 }
 
 #[test]

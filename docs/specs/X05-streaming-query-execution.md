@@ -1859,8 +1859,9 @@ conditional OPTIONAL honours `merge_left_join` and names its algorithm in both p
 The cursor's EXPLAIN reports EXISTS counters only on a FILTER in the internal pull path
 for an eager ASK or LIMIT, so its merge OPTIONAL and its ordinary streaming SELECT plan
 show none, which item 1106 covers. Without spill,
-the eager memory retry of automatic execution uses the admission check and so does not
-retry an OPTIONAL whose condition holds an EXISTS as a cursor, which item 1145 covers.
+the eager memory retry of automatic execution used the admission check and so did not
+retry an OPTIONAL whose condition holds an EXISTS as a cursor. X14 stage 6 removed the
+retry, since automatic execution now streams every query.
 
 ### Finite HTTP body limits
 

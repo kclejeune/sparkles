@@ -47,19 +47,6 @@ pub(super) fn ordered_input(mut node: &Node) -> bool {
     false
 }
 
-/// Whether `node` is a LIMIT, under projections, whose input the planner chose to run
-/// whole.
-pub(super) fn whole_slice(mut node: &Node) -> bool {
-    for _ in 0..8 {
-        match &node.kind {
-            Kind::Project(_) if node.children.len() == 1 => node = &node.children[0],
-            Kind::Slice { whole, .. } => return *whole,
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// The node below projections, which keep every row.
 fn below_projections(mut node: &mut Node) -> &mut Node {
     for _ in 0..8 {
@@ -620,7 +607,7 @@ mod tests {
 
     fn whole_with(store: &Store, text: &str, options: &QueryOptions) -> bool {
         let parsed = parse_query(text, None, &options.prefixes).unwrap();
-        let prepared = prepare_query(store.snapshot(), &parsed, options, None, None).unwrap();
+        let prepared = prepare_query(store.snapshot(), &parsed, options, None).unwrap();
         fn find(node: &Node) -> bool {
             matches!(node.kind, Kind::Slice { whole: true, .. }) || node.children.iter().any(find)
         }
@@ -779,7 +766,7 @@ mod tests {
         };
         let text = "SELECT ?p WHERE { { ?p ex:name ?n } UNION { ?p ex:age ?a } } LIMIT 1";
         let parsed = parse_query(text, None, &options.prefixes).unwrap();
-        let mut prepared = prepare_query(store.snapshot(), &parsed, &options, None, None).unwrap();
+        let mut prepared = prepare_query(store.snapshot(), &parsed, &options, None).unwrap();
         fn mark(node: &mut Node) -> bool {
             if let Kind::Slice { whole, .. } = &mut node.kind {
                 *whole = true;
@@ -800,8 +787,7 @@ mod tests {
         let ask = "ASK { ?p ex:age ?a FILTER(?a > 80) }";
         let ranged = |store: &Store| {
             let parsed = parse_query(ask, None, &options().prefixes).unwrap();
-            let prepared =
-                prepare_query(store.snapshot(), &parsed, &options(), None, None).unwrap();
+            let prepared = prepare_query(store.snapshot(), &parsed, &options(), None).unwrap();
             fn find(node: &Node) -> Option<bool> {
                 if let Kind::RangeScan(_, range) = &node.kind {
                     return Some(range.ranges.iter().all(|r| r.exact));

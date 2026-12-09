@@ -615,8 +615,8 @@ impl NativeDataset {
         match mode {
             sparkles::sparql::ExecutionMode::Eager => {}
             sparkles::sparql::ExecutionMode::Auto => {
-                // A plan that automatic execution keeps eager returns the same result as
-                // an eager query, with its first batch computed in this call.
+                // Automatic execution opens a cursor for every query. An eager answer,
+                // which it no longer returns, would carry its first batch from this call.
                 let permit = query_permit(&v, &flag).await?;
                 let first = first_batch_option(&v);
                 let cancellation = flag.clone();

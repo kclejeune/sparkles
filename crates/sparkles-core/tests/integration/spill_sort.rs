@@ -561,7 +561,7 @@ fn automatic(s: &Store, q: &str, opts: &QueryOptions) -> Result<(Rows, Option<St
 }
 
 #[test]
-fn automatic_execution_streams_or_retries_sorts_that_outgrow_memory() {
+fn automatic_execution_streams_sorts_that_outgrow_memory() {
     let s = store(60_000);
     let tmp = tempfile::tempdir().unwrap();
     let spill = spill(tmp.path());
@@ -575,13 +575,13 @@ fn automatic_execution_streams_or_retries_sorts_that_outgrow_memory() {
         spill: Some(spill.clone()),
         ..Default::default()
     };
-    // Eager execution would hold more than half the budget, so the query streams.
+    // Automatic execution streams the sort, which spills what does not fit.
     let (rows, plan) = automatic(&s, q, &opts).unwrap();
     assert_fixture_rows_eq!(&expected, &rows);
     let plan = plan.expect("a cursor");
     assert!(!plan.contains("eagerMemoryRetry"), "{plan}");
     assert!(plan.contains("spilledBytes"), "{plan}");
-    // Without spill the query stays eager and fails within its budget.
+    // Without spill the sort fails within its budget.
     let without = QueryOptions {
         spill: None,
         ..opts.clone()
@@ -590,8 +590,8 @@ fn automatic_execution_streams_or_retries_sorts_that_outgrow_memory() {
         automatic(&s, q, &without),
         Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
     ));
-    // A store with uncompacted changes keeps automatic execution eager, and the eager
-    // run that exceeds its budget runs again as a cursor.
+    // A store with uncompacted changes streams and spills the same way, since every
+    // query runs through the one cursor executor (X14 stage 6).
     sparkles_core::sparql::update::update(
         &s,
         "INSERT DATA { <urn:x> <urn:q> 1 }",
@@ -600,26 +600,34 @@ fn automatic_execution_streams_or_retries_sorts_that_outgrow_memory() {
     .unwrap();
     let (rows, plan) = automatic(&s, q, &opts).unwrap();
     assert_fixture_rows_eq!(&expected, &rows);
-    let plan = plan.expect("a retried cursor");
-    assert!(plan.contains("\"eagerMemoryRetry\":1"), "{plan}");
-    assert_eq!(spill.eager_retries(), 1);
+    let plan = plan.expect("a cursor");
+    assert!(!plan.contains("eagerMemoryRetry"), "{plan}");
+    assert!(plan.contains("spilledBytes"), "{plan}");
     assert_eq!(spill.reserved_bytes(), 0);
     assert!(leftovers(tmp.path()).is_empty());
-    // A small sort stays eager.
+    // A small sort streams too, with the eager answer and without spilling.
     let small = "SELECT ?s ?o WHERE { ?s <urn:p> ?o FILTER(?s = <urn:s:5>) } ORDER BY ?o";
-    let (_, plan) = automatic(&s, small, &opts).unwrap();
-    assert!(plan.is_none());
+    let expected = query(s.snapshot(), small, &Default::default())
+        .unwrap()
+        .rows()
+        .unwrap();
+    let (rows, plan) = automatic(&s, small, &opts).unwrap();
+    assert_fixture_rows_eq!(&expected, &rows);
+    let plan = plan.expect("a cursor");
+    assert!(!plan.contains("spilledBytes"), "{plan}");
 }
 
-/// A query that calls a SERVICE anywhere, even inside an EXISTS, is not run a second
-/// time after its eager run exceeds the memory budget, since the retry would call the
-/// service again.
+/// A query that calls a SERVICE anywhere, even inside an EXISTS, runs once as a cursor
+/// and calls the service as often as one eager run does. Automatic execution used to
+/// run such a query eagerly and never retried it as a cursor after it exceeded its
+/// budget, since the retry would call the service again. A cursor without spill fails
+/// within its budget, and one with spill answers as the eager run does.
 #[test]
-fn automatic_execution_never_retries_a_query_that_calls_a_service() {
+fn automatic_execution_calls_a_service_once_per_evaluation() {
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let s = store(60_000);
-    // A store with uncompacted changes keeps automatic execution eager.
+    // a store with uncompacted changes, which automatic execution once kept eager
     sparkles_core::sparql::update::update(
         &s,
         "INSERT DATA { <urn:x> <urn:q> 1 }",
@@ -667,8 +675,20 @@ fn automatic_execution_never_retries_a_query_that_calls_a_service() {
              ORDER BY DESC(?o) ?s"
         ),
     ] {
-        // The calls of the eager run alone, without spill and so without a retry.
+        // The calls of one eager run without a budget.
         let before = calls.load(Ordering::SeqCst);
+        let unbounded = QueryOptions {
+            max_memory_bytes: None,
+            spill: None,
+            ..opts.clone()
+        };
+        let expected = query(s.snapshot(), &q, &unbounded)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+            .rows()
+            .unwrap();
+        let eager_calls = calls.load(Ordering::SeqCst) - before;
+        assert!(eager_calls >= 1, "{q}: the service was never called");
+        // Without spill the cursor's sort fails within its budget.
         let without = QueryOptions {
             spill: None,
             ..opts.clone()
@@ -677,19 +697,12 @@ fn automatic_execution_never_retries_a_query_that_calls_a_service() {
             automatic(&s, &q, &without),
             Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
         ));
-        let eager_calls = calls.load(Ordering::SeqCst) - before;
-        assert!(eager_calls >= 1, "{q}: the service was never called");
+        // With spill it answers as the eager run does, calling the service as often.
         let before = calls.load(Ordering::SeqCst);
-        match automatic(&s, &q, &opts) {
-            Err(Error::BudgetExceeded(b)) => assert_eq!(b.kind, BudgetKind::Memory, "{q}"),
-            Ok((rows, plan)) => panic!(
-                "{q}: expected the eager memory failure, got {} rows from {plan:?}",
-                rows.len()
-            ),
-            Err(e) => panic!("{q}: {e}"),
-        }
+        let (rows, plan) = automatic(&s, &q, &opts).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_fixture_rows_eq!(&expected, &rows);
+        assert!(plan.is_some(), "{q}: automatic execution streams");
         assert_eq!(calls.load(Ordering::SeqCst) - before, eager_calls, "{q}");
     }
-    assert_eq!(spill.eager_retries(), 0);
     assert_eq!(spill.reserved_bytes(), 0);
 }

@@ -3109,10 +3109,10 @@ Query parameters beyond the standard protocol:
   result. It needs the `metrics` permission, which every caller has without authentication,
   and answers `403` otherwise. Any other value of `profile` answers `400`. See
   [the I/O profile](#the-io-profile).
-* `execution=eager|streaming|auto` chooses how the query runs. The default is `auto`, or
-  `eager` on a server started with `--default-execution eager`. `eager` materializes the
-  whole result before the response starts, and `streaming` writes every query from a
-  cursor. `streaming` supports SELECT in JSON, XML, CSV, TSV and native Sparkles JSON, ASK,
+* `execution=eager|streaming|auto` chooses how the query runs and when the response
+  commits. The default is `auto`, or `eager` on a server started with
+  `--default-execution eager`. `eager` collects the whole result before the response
+  starts, and `streaming` and `auto` write every query from its cursor. `streaming` supports SELECT in JSON, XML, CSV, TSV and native Sparkles JSON, ASK,
   and CONSTRUCT and DESCRIBE in RDF or native Sparkles JSON. The query reads from a
   snapshot taken when it starts, produces bounded batches, and pauses when the response
   buffers are full. Scans, FILTER and BIND without EXISTS, projection, OFFSET, LIMIT,
@@ -3127,29 +3127,15 @@ Query parameters beyond the standard protocol:
   otherwise fails, so streaming does not keep every query in constant memory. SELECT in SPARQL
   Results Thrift streams in the same bytes as the eager answer. An invalid mode returns `400`.
 
-  `auto` streams a plain SELECT of scans and projections when it expects at least a
-  thousand rows and the data comes from immutable blocks with no pending changes. Any graph
-  restriction must cover whole blocks, the query must have no restored initial bindings
-  or offset, and there must be enough memory to own the blocks and to hold batches of at
-  least 4,096 rows and 128 KiB. It also streams a SELECT whose grouping, with or without
-  ORDER BY, LIMIT, HAVING or BIND above it, reads an estimated 20,000 rows or more when
-  every operator of the query has a cursor implementation. That covers counts over
-  OPTIONAL and MINUS. Such groupings measured 0.50 to 0.91 times the eager time. On a
-  server with spill on, a SELECT of cursor operators that eager execution would hold in
-  more than half its memory budget streams too, an eager hash join whose table does not
-  fit the budget partitions its inputs to disk through the cursor's join, and an eager
-  SELECT that still exceeds its memory budget runs once more as a cursor within the same
-  deadline, unless it calls SERVICE anywhere, inside an EXISTS included, a graph
-  algorithm or an extension function. The cursor plan then counts `eagerMemoryRetry`. A plan whose estimate exceeds the
-  request's row budgets (`max-rows` or `max-rows-produced`) runs eagerly, so that the
-  budget fails it with a status before any output. Every other plan runs eagerly, with the
-  same response as `execution=eager`. A query that ran in under 10 ms the last time also
-  runs eagerly without being planned for the decision, also when its last run streamed and
-  its answer fit in one 1 MiB body. A stored-query run with
-  parameter values also runs eagerly, because initial bindings rule out every automatic
-  plan. A streamed answer that passes a lowered `max-result-mb` within its first
-  1 MiB is refused with a status before any output, as an eager one is. The policy is
-  deliberately narrow, and it can widen as more query shapes prove faster when streamed.
+  `auto` writes the answer from the cursor and starts the response after 1 MiB, as a
+  collected body does, so an error or a budget that fails within the first 1 MiB gets its
+  status before any output. `streaming` starts the response after the cursor's first batch.
+  A request with initial bindings, such as a stored-query run with parameter values, runs
+  eagerly under `auto`. A query that ran in under 10 ms the last time runs on the thread
+  that received the request, and other queries run on the blocking pool. On a server with
+  spill on, a sort without LIMIT, a grouping, a DISTINCT and a join of `auto` or
+  `streaming` write what does not fit to disk, and an eager hash join whose table does not
+  fit partitions its inputs to disk through the cursor's join.
 
   A streamed answer differs from an eager one in what the caller sees. The memory and
   work budgets cover the whole cursor, including batches it still holds and terms it
@@ -3193,10 +3179,10 @@ Query parameters beyond the standard protocol:
   not hang the browser. Its result table leaves the mode to the server's default and
   shows an unknown total for a streamed answer that `send` stopped, and its comparisons
   ask for eager execution, because they compare exact counts.
-  With eager execution, the native metadata reports the full count. With streaming,
-  including a scan that `auto` streams, the query stops after the first n rows. `meta.status` is then
-  `stopped`, and `meta.totalRows` is `null` unless the cursor had already reached the
-  end. A SPARQL LIMIT ends the query normally.
+  With eager execution, the native metadata reports the full count. With `streaming` and
+  `auto`, the query stops after the first n rows. `meta.status` is then `stopped`, and
+  `meta.totalRows` is `null` unless the cursor had already reached the end. A SPARQL
+  LIMIT ends the query normally.
 * `reasoning=true|false` includes or excludes materialized inferences. The default is
   `true` if the dataset has any. `reasoning=false` also turns [RDFS on read](#rdfs-on-read)
   off for the request, so that it reads the asserted data alone. `reasoning=demand`
@@ -12082,8 +12068,7 @@ and either `spillRuns` and `mergePasses` for a sort, `spillPasses` for a groupin
 DISTINCT, `spillPartitions`, `spillLevels`, `spillChunks` and `spillMergePasses` for a
 hash join, or `spooledRuns` for a merge join. `/$/server/memory` reports the directory's use, and `/$/metrics` adds
 `sparkles_spill_capacity_bytes`, `sparkles_spill_reserved_bytes`,
-`sparkles_spill_written_bytes_total`, `sparkles_spill_queries_total` and
-`sparkles_spill_eager_retries_total`, the eager queries that ran again as cursors.
+`sparkles_spill_written_bytes_total` and `sparkles_spill_queries_total`.
 
 Spill files hold ids, and inline ids carry literal values such as numbers and dates. With
 `--spill encrypted` every frame is sealed with AES-256-GCM under a random key for each

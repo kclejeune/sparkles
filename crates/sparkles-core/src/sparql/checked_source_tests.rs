@@ -1267,8 +1267,7 @@ fn checked_source_protected_failed_plan_remains_redacted() {
     .unwrap();
     let source = view.read_source();
     let snapshot = source.query_input().0.clone();
-    let prepared =
-        prepare_query_input(snapshot, &parsed, &options, None, None, Some(source)).unwrap();
+    let prepared = prepare_query_input(snapshot, &parsed, &options, None, Some(source)).unwrap();
     let failure = execute_prepared(&parsed, &options, 0.0, 0.0, prepared)
         .err()
         .expect("zero-row cap refuses a real nonempty scan");
@@ -2573,15 +2572,8 @@ fn checked_graph_r12_eager_limit_zero_admits_and_refuses_skipped_diagnostics() {
     let parsed_tight = parse_query(q, None, &[]).unwrap();
     let source_tight = view_tight.read_source();
     let snap_tight = source_tight.query_input().0.clone();
-    let prepared_tight = prepare_query_input(
-        snap_tight,
-        &parsed_tight,
-        &opts(),
-        None,
-        None,
-        Some(source_tight),
-    )
-    .unwrap();
+    let prepared_tight =
+        prepare_query_input(snap_tight, &parsed_tight, &opts(), None, Some(source_tight)).unwrap();
     let failure = execute_prepared(&parsed_tight, &opts(), 0.0, 0.0, prepared_tight)
         .err()
         .expect("expected BudgetExceeded when skipped diagnostics exceed tight cap");

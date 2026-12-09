@@ -188,9 +188,9 @@ flowchart LR
     ast["SPARQL AST · spargebra"] --> planner["Cost Planner · Rewrites and Join Order"]
     ctx["Access View, Stats and Budgets"] --> planner
     planner --> router{"Execution Mode Router"}
-    router -->|"Small or selective plan"| eager["Eager · Columnar Tables"]
-    router -->|"Large scan or resumable join"| cursor["Streaming Cursor · Batches"]
-    router -->|"Exceeds memory budget"| spill["Disk-Spill Execution"]
+    router -->|"execution=eager or initial bindings"| eager["Eager · Columnar Tables"]
+    router -->|"auto or streaming"| cursor["Streaming Cursor · Batches"]
+    cursor -->|"Exceeds memory budget"| spill["Disk-Spill Execution"]
     eager --> out["Resolve Terms and Serialize"]
     cursor --> out
     spill --> out
@@ -219,8 +219,8 @@ All optimizations live inside `sparkles-core` so embedded callers share them. [`
 
 | Mode | Selection and behavior | Memory and barrier rules |
 |---|---|---|
-| Eager | Default for small plans and non-streamable operators; materializes columnar intermediate tables. | Charges engine state against query memory budgets until completion. |
-| Streaming cursor | Explicit via [X05](specs/X05-streaming-query-execution.md) or chosen automatically for plain immutable scans of at least 1,000 estimated rows. | Pulls bounded batches and shares read-only decoded columns; hash builds, `DISTINCT`, aggregates, top-k heaps, full sorts and `DESCRIBE` retain required state. |
+| Eager | Explicit with `execution=eager` and for requests with initial bindings; materializes columnar intermediate tables. | Charges engine state against query memory budgets until completion. |
+| Streaming cursor | Runs every query under automatic execution and explicit streaming ([X05](specs/X05-streaming-query-execution.md)). | Pulls bounded batches and shares read-only decoded columns; hash builds, `DISTINCT`, aggregates, top-k heaps, full sorts and `DESCRIBE` retain required state. |
 | Disk spill | Enabled by default on the server ([X08](specs/X08-disk-spill-and-server-memory.md)); disables with `--spill off`. | Writes excess cursor sort, grouping, `DISTINCT`, hash join and merge join runs to disk when memory budgets fill. |
 
 Automatic execution is the default over HTTP, in the CLI, in Node and in the JVM library. Unsupported operators materialize within the same budgets unless the caller sets `RejectMaterialization`.

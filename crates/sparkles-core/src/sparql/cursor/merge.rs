@@ -54,19 +54,6 @@ pub(super) fn eligible_key(
         .then_some(key)
 }
 
-/// Whether a conditional merge OPTIONAL over `node` can test `expr` on its pairs before
-/// copying output rows: `merge_pair_conditions` is enabled, the merge key is the only
-/// shared variable between its two inputs, and `expr` has no observable effects or
-/// volatility.
-pub(super) fn pair_condition_eligible(ctx: &Ctx, node: &Node, expr: &Expr) -> bool {
-    let [left, right] = node.children.as_slice() else {
-        return false;
-    };
-    ctx.opt.merge_pair_conditions
-        && left.vars.iter().filter(|v| right.vars.contains(v)).count() == 1
-        && crate::sparql::exprcache::observable(ctx, expr).is_none()
-}
-
 #[derive(Default)]
 struct Input {
     buffer: Option<Buffer>,
@@ -1641,7 +1628,7 @@ impl Merge {
 mod tests {
     use super::*;
     use crate::sparql::{
-        cursor::{FallbackPolicy, native_merge_key, streams_natively},
+        cursor::{FallbackPolicy, native_merge_key},
         exec,
     };
     use crate::store::{Store, StoreOptions};
@@ -3445,7 +3432,6 @@ mod tests {
         });
         for spill in [None, Some(&spill)] {
             let ctx = context_with_spill(1 << 20, spill);
-            assert!(streams_natively(&ctx, &optional).unwrap());
             let mut op = Operator::build(
                 &ctx,
                 optional.clone(),
@@ -3461,25 +3447,6 @@ mod tests {
             assert_eq!(result, expected);
             assert_eq!(native_merge_key(&ctx, &optional), None);
         }
-
-        // A conditional OPTIONAL holding an EXISTS over that concatenated UNION must NOT
-        // be admitted by `streams_natively` when `merge_left_join` is on, because the
-        // cursor drops the planner's sort hint and hashes the join instead of merging.
-        let mut optional_exists = optional;
-        let bgp = spargebra::algebra::GraphPattern::Bgp {
-            patterns: Vec::new(),
-        };
-        optional_exists.kind = Kind::LeftJoin {
-            expr: Some(Expr::Exists(Arc::new(
-                crate::sparql::expr::ExistsSpec::new(
-                    bgp,
-                    crate::sparql::plan::ActiveGraph::Default,
-                    vec![2],
-                    Vec::new(),
-                ),
-            ))),
-        };
-        assert!(!streams_natively(&context(1 << 20), &optional_exists).unwrap());
     }
 
     #[test]

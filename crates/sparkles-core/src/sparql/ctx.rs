@@ -2596,45 +2596,6 @@ impl Ctx {
         Ok(Some(RetainedCharge { owner, id, bytes }))
     }
 
-    /// Split `bytes` out of a live [`QueryMemoryLease`] belonging to this attached context
-    /// into a [`RetainedCharge`] without releasing or re-acquiring from the pool. If the
-    /// lease holds fewer than `bytes`, only the shortfall is reserved.
-    pub(super) fn retained_charge_from_lease(
-        &self,
-        lease: &mut QueryMemoryLease,
-        bytes: u64,
-    ) -> Result<Option<RetainedCharge>> {
-        if lease.service.is_some() || !self.owns_ledger(&lease.ledger) {
-            return Err(Error::invalid(
-                "admission lease belongs to another query account",
-            ));
-        }
-        let Some(owner) = self.retained_owner()? else {
-            return Ok(None);
-        };
-        if bytes == 0 {
-            return Ok(Some(RetainedCharge {
-                owner,
-                id: None,
-                bytes: 0,
-            }));
-        }
-        if bytes <= lease.bytes {
-            lease.bytes -= bytes;
-        } else {
-            let extra = bytes - lease.bytes;
-            lease
-                .ledger
-                .reserve(&lease.owner, self.mem_limit, extra, false)?;
-            lease.bytes = 0;
-        }
-        Ok(Some(RetainedCharge {
-            owner,
-            id: Some(lease.owner.id),
-            bytes,
-        }))
-    }
-
     /// The query's program of a regular expression, compiled and charged on first use.
     /// `Ok(None)` for a pattern or flags that do not compile.
     pub(super) fn regex(

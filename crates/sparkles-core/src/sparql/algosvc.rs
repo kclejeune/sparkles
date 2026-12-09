@@ -3205,7 +3205,7 @@ mod projection_capacity_tests {
         }
         let parsed = super::super::parse_query(&query, None, &[]).unwrap();
         let prepared =
-            super::super::prepare_query(snapshot.clone(), &parsed, &Default::default(), None, None)
+            super::super::prepare_query(snapshot.clone(), &parsed, &Default::default(), None)
                 .unwrap();
         let mut nodes = Vec::new();
         algo_nodes(&prepared.node, &mut nodes);
@@ -4151,7 +4151,6 @@ mod projection_capacity_tests {
                     ..Default::default()
                 },
                 None,
-                None,
             )
             .unwrap();
             let (out, _) =
@@ -4197,8 +4196,7 @@ mod projection_capacity_tests {
         let expected = first.test_table().clone();
         drop(first);
         assert_eq!(grant.used(), 0);
-        let prepared =
-            super::super::prepare_query(s.snapshot(), &parsed, &options, None, None).unwrap();
+        let prepared = super::super::prepare_query(s.snapshot(), &parsed, &options, None).unwrap();
         let (out, info) = super::super::exec::execute_owned(&prepared.ctx, &prepared.node).unwrap();
         assert!(info.cached);
         assert_eq!(out.table.cols, expected.cols);

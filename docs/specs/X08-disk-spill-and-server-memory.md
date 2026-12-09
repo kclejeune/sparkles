@@ -2071,7 +2071,7 @@ A DISTINCT over input ordered on its first column now holds one run of that colu
 its ledger peak fell from 479 MB to 1.2 MB for the scan and from 32 MB to 2.4 MB for
 the join. The `pdistinct-scan` query ran
 4.6 times as fast as the base cursor and 5.5 times as fast as the eager plan. Automatic
-execution still runs it eagerly, which item 498 takes.
+execution then ran it eagerly, and it has streamed it since X14 stage 6.
 
 The default was measured on the lane build 890c60ef, run once as `serve --spill off`
 and once as `serve --spill on`, so that one binary supplied both sides. A and B started fresh servers on one shared store for each of eight rounds

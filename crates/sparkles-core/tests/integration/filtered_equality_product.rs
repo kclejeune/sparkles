@@ -444,18 +444,40 @@ fn automatic_execution_uses_the_same_result_without_changing_explicit_streaming(
         no_cache: true,
         ..Default::default()
     };
-    let auto = query_execution(
-        store.snapshot(),
-        Q5A,
-        &opts,
-        &Default::default(),
-        ExecutionMode::Auto,
-    )
-    .unwrap();
-    let QueryExecution::Eager(result) = auto else {
-        panic!("this SELECT keeps ordinary automatic policy")
+    // The legacy filtered-product kernel answers eagerly within 512 rows.
+    assert_eq!(
+        bag(query(store.snapshot(), Q5A, &opts).unwrap().rows().unwrap()),
+        expected(1)
+    );
+    // Automatic execution streams. With the keyed rewrite on, as by default, it answers
+    // within the same row budget. With it off, the cursor runs the product that the eager
+    // kernel filters, so it needs the larger budget that explicit streaming has below.
+    let keyed = QueryOptions {
+        optimizations: None,
+        ..opts.clone()
     };
-    assert_eq!(bag(result.result().rows().unwrap()), expected(1));
+    let legacy = QueryOptions {
+        max_rows: Some(10_000),
+        ..opts.clone()
+    };
+    for opts in [&keyed, &legacy] {
+        let auto = query_execution(
+            store.snapshot(),
+            Q5A,
+            opts,
+            &Default::default(),
+            ExecutionMode::Auto,
+        )
+        .unwrap();
+        let QueryExecution::Select(mut cursor) = auto else {
+            panic!("automatic execution streams a SELECT")
+        };
+        let mut rows = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            rows.extend((0..batch.len()).map(|i| batch.row(i).unwrap().values().to_vec()));
+        }
+        assert_eq!(bag(rows), expected(1), "{:?}", opts.optimizations);
+    }
     for batch_rows in [1, 7, 4096] {
         let mut cursor = select_cursor(
             store.snapshot(),
