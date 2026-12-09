@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 364" role="img" aria-label="Storage and write path: incoming writes pass through write guards, a checksummed WAL, and an in-memory delta overlay before atomic ArcSwap MVCC commit publication to concurrent readers, while online compaction folds deltas into immutable gen-NNNN base generations in the background.">
+  <style>
+    :root {
+      --sp-card: #ffffff;
+      --sp-muted: #f7f7f7;
+      --sp-accent: #f0f0f0;
+      --sp-fg: #181818;
+      --sp-muted-fg: #666666;
+      --sp-border: #e5e5e5;
+      --sp-border-strong: #cfcfcf;
+      --sp-brand: #985c00;
+      --sp-brand-wash: #fdf6ea;
+      --sp-danger: #c10007;
+      --sp-danger-wash: #fdf2f2;
+      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sp-card: #0f0f0f;
+        --sp-muted: #060606;
+        --sp-accent: #1c1c1c;
+        --sp-fg: #f5f5f5;
+        --sp-muted-fg: #a1a1a1;
+        --sp-border: #262626;
+        --sp-border-strong: #404040;
+        --sp-brand: #f5c761;
+        --sp-brand-wash: #241e12;
+        --sp-danger: #ff6467;
+        --sp-danger-wash: #291617;
+      }
+    }
+    text { font-family: var(--sp-sans); }
+    .mono { font-family: var(--sp-mono); }
+  </style>
+
+  <rect x="8" y="8" width="944" height="348" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+
+  <!-- Top band: Transactional write & MVCC publish path -->
+  <!-- Zone 1: Incoming Writes -->
+  <rect x="28" y="30" width="174" height="142" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" />
+  <text x="115" y="55" text-anchor="middle" fill="var(--sp-fg)" font-size="13" font-weight="600">Incoming Writes</text>
+  <rect x="42" y="68" width="146" height="26" rx="6" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="115" y="85" text-anchor="middle" fill="var(--sp-fg)" font-size="11">SPARQL Update / GSP</text>
+  <rect x="42" y="100" width="146" height="26" rx="6" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="115" y="117" text-anchor="middle" fill="var(--sp-fg)" font-size="11">RDF Patch / Merges</text>
+  <rect x="42" y="132" width="146" height="26" rx="6" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="115" y="149" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="10" class="mono">SHACL / ShEx guard</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="206" y1="101" x2="244" y2="101" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="242,95 254,101 242,107" fill="var(--sp-brand)" />
+  <text x="229" y="90" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">write</text>
+
+  <!-- Zone 2: WAL + Delta Overlay -->
+  <rect x="256" y="30" width="224" height="142" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.5" />
+  <text x="368" y="55" text-anchor="middle" fill="var(--sp-fg)" font-size="13" font-weight="600">WAL &amp; Delta Overlay</text>
+  <rect x="272" y="68" width="192" height="42" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.1" />
+  <text x="284" y="86" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Checksummed WAL</text>
+  <text x="284" y="102" fill="var(--sp-brand)" font-size="9.5" class="mono">group commit · fsync fence</text>
+  <rect x="272" y="118" width="192" height="42" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.1" />
+  <text x="284" y="136" fill="var(--sp-fg)" font-size="11.5" font-weight="600">In-Memory Delta Overlay</text>
+  <text x="284" y="152" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">ordered inserts &amp; deletes</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="484" y1="101" x2="522" y2="101" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="520,95 532,101 520,107" fill="var(--sp-brand)" />
+  <text x="507" y="90" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">publish</text>
+
+  <!-- Zone 3: Atomic MVCC Commit -->
+  <rect x="534" y="30" width="192" height="142" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.5" />
+  <text x="630" y="55" text-anchor="middle" fill="var(--sp-fg)" font-size="13" font-weight="600">MVCC Publication</text>
+  <rect x="557" y="66" width="146" height="22" rx="11" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="630" y="81" text-anchor="middle" fill="var(--sp-brand)" font-size="10" font-weight="600" class="mono">ATOMIC ARCSWAP</text>
+  <rect x="548" y="98" width="164" height="62" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.1" />
+  <text x="630" y="118" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Snapshot + Commit ID</text>
+  <text x="630" y="135" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">base gen + active delta</text>
+  <text x="630" y="150" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">Sparkles-Commit header</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="730" y1="101" x2="766" y2="101" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="764,95 776,101 764,107" fill="var(--sp-brand)" />
+  <text x="752" y="90" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">read</text>
+
+  <!-- Zone 4: Concurrent Readers -->
+  <rect x="778" y="30" width="154" height="142" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" />
+  <text x="855" y="55" text-anchor="middle" fill="var(--sp-fg)" font-size="13" font-weight="600">Readers</text>
+  <rect x="792" y="68" width="126" height="42" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="855" y="86" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="500">Queries &amp; Cursors</text>
+  <text x="855" y="102" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">lock-free MVCC</text>
+  <rect x="792" y="118" width="126" height="42" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="855" y="136" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="500">AS OF History</text>
+  <text x="855" y="152" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">pinned snapshots</text>
+
+  <!-- Horizontal dashed boundary: Background Compaction -->
+  <line x1="28" y1="202" x2="932" y2="202" stroke="var(--sp-brand)" stroke-width="1.8" stroke-dasharray="6 5" />
+  <rect x="356" y="191" width="248" height="22" rx="11" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="480" y="206" text-anchor="middle" fill="var(--sp-brand)" font-size="10" font-weight="600" class="mono">BACKGROUND COMPACTION BOUNDARY</text>
+
+  <!-- Vertical connector: WAL & Delta -> Online Compaction (x=288) -->
+  <line x1="288" y1="174" x2="288" y2="225" stroke="var(--sp-brand)" stroke-width="1.8" stroke-dasharray="4 3" />
+  <polygon points="282,223 288,234 294,223" fill="var(--sp-brand)" />
+  <rect x="204" y="180" width="78" height="16" rx="4" fill="var(--sp-card)" />
+  <text x="243" y="191" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">fold deltas</text>
+
+  <!-- Vertical connector: Immutable Base -> MVCC Publication (x=630) -->
+  <line x1="630" y1="234" x2="630" y2="183" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="624,185 630,174 636,185" fill="var(--sp-brand)" />
+  <rect x="638" y="180" width="76" height="16" rx="4" fill="var(--sp-card)" />
+  <text x="676" y="191" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">base state</text>
+
+  <!-- Bottom band: Online Compaction, Immutable Base, Bulk Build -->
+  <!-- Bottom Left: Online Compaction -->
+  <rect x="28" y="236" width="290" height="100" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" />
+  <text x="46" y="261" fill="var(--sp-fg)" font-size="13" font-weight="600">Online Compaction</text>
+  <text x="46" y="282" fill="var(--sp-muted-fg)" font-size="11">Rebuilds replacement base without writer lock</text>
+  <text x="46" y="301" fill="var(--sp-muted-fg)" font-size="11">Translates IDs and replays concurrent WAL</text>
+  <text x="46" y="321" fill="var(--sp-brand)" font-size="9.5" class="mono">atomic CURRENT swap · no logical commit</text>
+
+  <!-- Arrow: Online Compaction -> Immutable Base -->
+  <line x1="322" y1="286" x2="366" y2="286" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="364,280 376,286 364,292" fill="var(--sp-brand)" />
+  <text x="348" y="275" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">swap</text>
+
+  <!-- Bottom Center: Immutable gen-NNNN -->
+  <rect x="378" y="236" width="294" height="100" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" />
+  <text x="396" y="261" fill="var(--sp-fg)" font-size="13" font-weight="600">Immutable Base (gen-NNNN)</text>
+  <text x="396" y="282" fill="var(--sp-muted-fg)" font-size="11">7 sorted permutations · 32K blocks · LZ4 frames</text>
+  <text x="396" y="301" fill="var(--sp-muted-fg)" font-size="11">Front-coded vocabulary · .seg bounds metadata</text>
+  <text x="396" y="321" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">retained while pinned by snapshots &amp; branches</text>
+
+  <!-- Arrow: Bulk Build -> Immutable Base -->
+  <line x1="726" y1="286" x2="684" y2="286" stroke="var(--sp-border-strong)" stroke-width="2" />
+  <polygon points="686,280 674,286 686,292" fill="var(--sp-border-strong)" />
+  <text x="701" y="275" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">build</text>
+
+  <!-- Bottom Right: Parallel Bulk Build -->
+  <rect x="728" y="236" width="204" height="100" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" />
+  <text x="744" y="261" fill="var(--sp-fg)" font-size="13" font-weight="600">Parallel Bulk Build</text>
+  <text x="744" y="282" fill="var(--sp-muted-fg)" font-size="11">Rayon external sort chunks</text>
+  <text x="744" y="301" fill="var(--sp-muted-fg)" font-size="11">Bypasses per-quad WAL</text>
+  <text x="744" y="321" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">replaces generation directly</text>
+</svg>

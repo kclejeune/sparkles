@@ -31,6 +31,12 @@ See the [Web UI highlights](#web-ui) below or browse every workflow in the
 | Versioned graphs, live views, and governance | Platform and compliance teams requiring commit history, `AS OF` time travel, branches, SSE views, and access control. | [Storage and history](docs/storage/README.md) |
 | Embedded libraries and operations | Library and platform developers embedding Sparkles in Rust, Python, JVM, or Node.js, or deploying via Docker, NixOS, and Helm. | [Libraries and integrations](docs/integrations/README.md) |
 
+## Architecture
+
+Every interface calls the same synchronous Rust core, which plans and executes queries over seven compressed quad permutations and a durable MVCC commit layer. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for crate boundaries, storage internals, and design decisions.
+
+![Sparkles architecture: CLI, Fuseki HTTP and SPARQL, Web UI, MCP, and Python, JVM, and Node bindings call Sparkles Core for planning, reasoning, and search over the columnar MVCC store](docs/images/architecture-overview.svg)
+
 ## Philosophy
 
 Sparkles is built around five engineering goals:

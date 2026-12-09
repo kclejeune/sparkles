@@ -138,22 +138,7 @@ Primary implementations and specifications live in [facade](../crates/sparkles/s
 
 ## Storage: immutable indexes with transactional overlays
 
-```mermaid
-flowchart LR
-    subgraph writes["Transactional write path"]
-        write["Write"] --> wal["Checksummed WAL"]
-        wal --> gc["Group Commit"]
-        gc --> delta["Delta Overlay · Inserts and Deletes"]
-    end
-    subgraph base["Immutable generation"]
-        bulk["Parallel Bulk Build"] --> gen["Segmented Permutations and Vocabulary"]
-        delta --> compact["Partial or Full Compaction"]
-        compact --> gen
-    end
-    delta --> snap["MVCC Snapshot · ArcSwap"]
-    gen --> snap
-    snap --> readers["Concurrent Readers and Cursors"]
-```
+![Storage and write path: incoming writes pass through write guards, a checksummed WAL, and an in-memory delta overlay before atomic ArcSwap MVCC commit publication to concurrent readers, while online compaction folds deltas into immutable gen-NNNN base generations in the background](images/storage-write-path.svg)
 
 ### Terms stay compact without losing RDF identity
 

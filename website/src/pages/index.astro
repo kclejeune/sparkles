@@ -464,6 +464,29 @@ const surfaces = [
   { icon: "ph:coffee", label: "JVM / Jena", href: "/usage/#jvm-apache-jena" },
   { icon: "ph:file-ts", label: "Node.js", href: "/usage/#javascript-and-typescript" },
 ];
+
+const architectureLayers = [
+  {
+    step: "01",
+    title: "Storage",
+    body: "Seven sorted, LZ4-compressed quad permutations store 64-bit term IDs without lossy literal folding, layered under a checksummed WAL and delta overlay.",
+  },
+  {
+    step: "02",
+    title: "Execution",
+    body: "A cost-based planner selects pruned DP joins, Leapfrog Triejoin, and streaming cursors that spill excess sort, group, and join state to disk.",
+  },
+  {
+    step: "03",
+    title: "Reasoning & guards",
+    body: "Incremental RDFS, OWL 2 RL, Datalog, and concurrent OWL 2 EL and DL classification run beside SHACL and ShEx write guards enforced at the commit boundary.",
+  },
+  {
+    step: "04",
+    title: "History & branches",
+    body: "Immutable generations and monotonic commits support AS OF time travel, zero-copy linked branches, conflict-checked merges, and deduplicated backups.",
+  },
+];
 ---
 
 <BaseLayout
@@ -548,8 +571,111 @@ const surfaces = [
         </div>
       </section>
 
+      {/* ---- Architecture ---- */}
+      <section aria-labelledby="architecture-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6 sm:py-16">
+          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+            <div class="max-w-3xl">
+              <p class="sp-eyebrow">System design</p>
+              <h2 id="architecture-heading" class="sp-h2 mt-2">
+                Architecture
+              </h2>
+              <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
+                Every interface calls the same synchronous Rust core, which plans and executes queries over seven
+                compressed quad permutations and a durable MVCC commit layer.
+              </p>
+            </div>
+            <a href={href("/architecture/")} class="sp-link shrink-0 text-sm">
+              System design →
+            </a>
+          </div>
+
+          <div class="mt-8 overflow-x-auto rounded-2xl border border-border bg-card p-5 shadow-sm sm:p-8">
+            <svg
+              viewBox="0 0 920 280"
+              class="mx-auto block h-auto w-full min-w-[640px] max-w-[920px]"
+              role="img"
+              aria-label="Sparkles architecture: CLI, Fuseki HTTP and SPARQL, Web UI, MCP, and Python, JVM, and Node bindings call Sparkles Core for cost-based planning, streaming execution, OWL 2, Datalog, SHACL, and text, vector, and spatial indexing over the columnar MVCC store."
+            >
+              {/* Left zone: Interfaces */}
+              <rect x="12" y="16" width="186" height="248" rx="12" fill="var(--nb-muted)" stroke="var(--nb-border-strong)" stroke-width="1.5" />
+              <text x="105" y="44" text-anchor="middle" fill="var(--nb-foreground)" font-size="13.5" font-weight="600" font-family="var(--nb-font-sans)">Interfaces</text>
+
+              <rect x="26" y="58" width="158" height="32" rx="7" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
+              <text x="105" y="78" text-anchor="middle" fill="var(--nb-foreground)" font-size="11.5" font-weight="500" font-family="var(--nb-font-sans)">CLI</text>
+
+              <rect x="26" y="98" width="158" height="32" rx="7" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
+              <text x="105" y="118" text-anchor="middle" fill="var(--nb-foreground)" font-size="11.5" font-weight="500" font-family="var(--nb-font-sans)">Fuseki HTTP / SPARQL</text>
+
+              <rect x="26" y="138" width="158" height="32" rx="7" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
+              <text x="105" y="158" text-anchor="middle" fill="var(--nb-foreground)" font-size="11.5" font-weight="500" font-family="var(--nb-font-sans)">Web UI</text>
+
+              <rect x="26" y="178" width="158" height="32" rx="7" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
+              <text x="105" y="198" text-anchor="middle" fill="var(--nb-foreground)" font-size="11.5" font-weight="500" font-family="var(--nb-font-sans)">MCP</text>
+
+              <rect x="26" y="218" width="158" height="32" rx="7" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
+              <text x="105" y="238" text-anchor="middle" fill="var(--nb-foreground)" font-size="11.5" font-weight="500" font-family="var(--nb-font-sans)">Python / JVM / Node</text>
+
+              {/* Connector: Interfaces -> Core */}
+              <line x1="202" y1="140" x2="248" y2="140" stroke="var(--nb-brand)" stroke-width="2.2" />
+              <polygon points="246,133 259,140 246,147" fill="var(--nb-brand)" />
+              <text x="229" y="128" text-anchor="middle" fill="var(--nb-brand)" font-size="10" font-weight="600" font-family="var(--nb-font-mono)">API</text>
+
+              {/* Center hero zone: Sparkles Core */}
+              <rect x="262" y="16" width="322" height="248" rx="12" fill="var(--nb-muted)" stroke="var(--nb-brand)" stroke-width="1.5" />
+              <text x="423" y="42" text-anchor="middle" fill="var(--nb-foreground)" font-size="14" font-weight="600" font-family="var(--nb-font-sans)">Sparkles Core</text>
+              <text x="423" y="59" text-anchor="middle" fill="var(--nb-muted-foreground)" font-size="10.5" font-family="var(--nb-font-mono)">sync Rust library · shared public API</text>
+
+              <rect x="278" y="74" width="290" height="52" rx="9" fill="var(--nb-card)" stroke="var(--nb-border-strong)" stroke-width="1.2" />
+              <text x="294" y="96" fill="var(--nb-foreground)" font-size="12" font-weight="600" font-family="var(--nb-font-sans)">Cost planner &amp; streaming executor</text>
+              <text x="294" y="114" fill="var(--nb-brand)" font-size="10.5" font-family="var(--nb-font-mono)">DP joins · WCOJ · disk spill</text>
+
+              <rect x="278" y="136" width="290" height="52" rx="9" fill="var(--nb-card)" stroke="var(--nb-border-strong)" stroke-width="1.2" />
+              <text x="294" y="158" fill="var(--nb-foreground)" font-size="12" font-weight="600" font-family="var(--nb-font-sans)">OWL 2 / Datalog / SHACL engine</text>
+              <text x="294" y="176" fill="var(--nb-brand)" font-size="10.5" font-family="var(--nb-font-mono)">EL/DL classifier · rules · write guards</text>
+
+              <rect x="278" y="198" width="290" height="52" rx="9" fill="var(--nb-card)" stroke="var(--nb-border-strong)" stroke-width="1.2" />
+              <text x="294" y="220" fill="var(--nb-foreground)" font-size="12" font-weight="600" font-family="var(--nb-font-sans)">Text, vector &amp; spatial indexes</text>
+              <text x="294" y="238" fill="var(--nb-brand)" font-size="10.5" font-family="var(--nb-font-mono)">BM25 · HNSW vectors · GeoSPARQL R-tree</text>
+
+              {/* Connector: Core -> Store */}
+              <line x1="588" y1="140" x2="634" y2="140" stroke="var(--nb-brand)" stroke-width="2.2" />
+              <polygon points="632,133 645,140 632,147" fill="var(--nb-brand)" />
+              <text x="615" y="128" text-anchor="middle" fill="var(--nb-muted-foreground)" font-size="10" font-weight="600" font-family="var(--nb-font-mono)">MVCC</text>
+
+              {/* Right zone: Columnar MVCC Store */}
+              <rect x="648" y="16" width="260" height="248" rx="12" fill="var(--nb-muted)" stroke="var(--nb-border-strong)" stroke-width="1.5" />
+              <text x="778" y="42" text-anchor="middle" fill="var(--nb-foreground)" font-size="13.5" font-weight="600" font-family="var(--nb-font-sans)">Columnar MVCC Store</text>
+              <text x="778" y="59" text-anchor="middle" fill="var(--nb-muted-foreground)" font-size="10.5" font-family="var(--nb-font-mono)">64-bit term IDs · ACID</text>
+
+              <rect x="664" y="74" width="228" height="52" rx="9" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
+              <text x="678" y="96" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">7 quad permutations</text>
+              <text x="678" y="114" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-mono)">SPO..OPS, GSPO · LZ4 blocks</text>
+
+              <rect x="664" y="136" width="228" height="52" rx="9" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
+              <text x="678" y="158" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">WAL + delta overlay</text>
+              <text x="678" y="176" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-mono)">group commit · compaction</text>
+
+              <rect x="664" y="198" width="228" height="52" rx="9" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
+              <text x="678" y="220" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">Commits, branches &amp; snapshots</text>
+              <text x="678" y="238" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-mono)">AS OF time travel · 3-way merge</text>
+            </svg>
+          </div>
+
+          <div class="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {architectureLayers.map((layer) => (
+              <div class="rounded-xl border border-border bg-card p-5">
+                <span class="font-mono text-xs font-medium text-brand">{layer.step}</span>
+                <h3 class="mt-2 text-sm font-semibold text-foreground">{layer.title}</h3>
+                <p class="mt-1.5 text-xs leading-relaxed text-muted-foreground">{layer.body}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
       {/* ---- AI, Graph & Time Travel ---- */}
-      <section aria-labelledby="platform-heading" class="border-b border-border bg-muted">
+      <section aria-labelledby="platform-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
           <div class="max-w-3xl">
             <p class="sp-eyebrow">AI, Graph &amp; Time Travel</p>
@@ -617,7 +743,7 @@ const surfaces = [
       </section>
 
       {/* ---- Ontology & Vocabulary Workbench ---- */}
-      <section aria-labelledby="workbench-heading" class="border-b border-border">
+      <section aria-labelledby="workbench-heading" class="border-b border-border bg-muted">
         <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
           <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
             <div class="max-w-3xl">
@@ -697,7 +823,7 @@ const surfaces = [
       </section>
 
       {/* ---- Benchmark strip ---- */}
-      <section aria-labelledby="results-heading" class="border-b border-border bg-muted">
+      <section aria-labelledby="results-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
           <div class="flex flex-wrap items-end justify-between gap-4">
             <div>
@@ -782,7 +908,7 @@ const surfaces = [
       </section>
 
       {/* ---- Capability cards ---- */}
-      <section aria-labelledby="capabilities-heading" class="border-b border-border">
+      <section aria-labelledby="capabilities-heading" class="border-b border-border bg-muted">
         <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
           <p class="sp-eyebrow">Capabilities</p>
           <h2 id="capabilities-heading" class="sp-h2 mt-2 max-w-2xl">Ontologies, AI agents, SPARQL, search and versioned graphs in one engine</h2>
@@ -807,7 +933,7 @@ const surfaces = [
       </section>
 
       {/* ---- Conformance + surfaces ---- */}
-      <section aria-labelledby="conformance-heading" class="border-b border-border bg-muted">
+      <section aria-labelledby="conformance-heading" class="border-b border-border">
         <div class="mx-auto grid max-w-6xl gap-12 px-4 py-16 sm:px-6 lg:grid-cols-2">
           <div>
             <p class="sp-eyebrow">Conformance</p>

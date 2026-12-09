@@ -15,6 +15,8 @@ Sparkles pairs Apache Jena's dataset model and Fuseki's HTTP interface with QLev
 | Derived indexes | Maintains full-text, vector, spatial, schema and inference views with explicit freshness rules. | [Derived data](ARCHITECTURE.md#derived-data-search-schema-and-inference) |
 | Access views and budgets | Filters graphs and triples at the engine layer and bounds memory, rows and time per query. | [Query execution](ARCHITECTURE.md#query-execution-and-where-optimizations-live) |
 
+![64-bit Term ID layout distinguishing inline canonical literals from vocabulary IDs, alongside the MVCC generation, branch, and snapshot timeline](images/term-id-mvcc.svg)
+
 ## Datasets and graphs
 
 ```mermaid

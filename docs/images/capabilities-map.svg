@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 364" role="img" aria-label="Sparkles capabilities map showing how nine capability areas compose across three architectural layers: delivery surfaces (Visualization and editing, AI and agents, Server and security, Libraries and integrations), engine capabilities (Querying, Reasoning validation and schema, Search and graph analysis), and the shared foundation (Storage and history, Deployment and operations).">
+  <style>
+    :root {
+      --sp-card: #ffffff;
+      --sp-muted: #f7f7f7;
+      --sp-accent: #f0f0f0;
+      --sp-fg: #181818;
+      --sp-muted-fg: #666666;
+      --sp-border: #e5e5e5;
+      --sp-border-strong: #cfcfcf;
+      --sp-brand: #985c00;
+      --sp-brand-wash: #fdf6ea;
+      --sp-danger: #c10007;
+      --sp-danger-wash: #fdf2f2;
+      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sp-card: #0f0f0f;
+        --sp-muted: #060606;
+        --sp-accent: #1c1c1c;
+        --sp-fg: #f5f5f5;
+        --sp-muted-fg: #a1a1a1;
+        --sp-border: #262626;
+        --sp-border-strong: #404040;
+        --sp-brand: #f5c761;
+        --sp-brand-wash: #241e12;
+        --sp-danger: #ff6467;
+        --sp-danger-wash: #291617;
+      }
+    }
+    text { font-family: var(--sp-sans); }
+    .mono { font-family: var(--sp-mono); }
+  </style>
+
+  <rect x="8" y="8" width="944" height="348" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+
+  <!-- Layer 1: Delivery & Interfaces (4 capability areas) -->
+  <rect x="28" y="24" width="904" height="92" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="44" y="44" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">SURFACES &amp; INTERFACES</text>
+
+  <rect x="44" y="54" width="208" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="56" y="74" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Visualization &amp; editing</text>
+  <text x="56" y="91" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">Web UI · OWL/SKOS/SHACL</text>
+
+  <rect x="265" y="54" width="208" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="277" y="74" fill="var(--sp-fg)" font-size="11.5" font-weight="600">AI &amp; agents</text>
+  <text x="277" y="91" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">MCP · Ask · memory · GraphRAG</text>
+
+  <rect x="486" y="54" width="208" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="498" y="74" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Server &amp; security</text>
+  <text x="498" y="91" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">Fuseki · GraphQL · grants</text>
+
+  <rect x="707" y="54" width="209" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="719" y="74" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Libraries &amp; integrations</text>
+  <text x="719" y="91" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">Rust · Python · JVM · Node</text>
+
+  <!-- Vertical connectors Layer 1 -> Layer 2 -->
+  <line x1="186" y1="116" x2="186" y2="132" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="181,130 186,138 191,130" fill="var(--sp-border-strong)" />
+  <line x1="480" y1="116" x2="480" y2="132" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="475,130 480,138 485,130" fill="var(--sp-border-strong)" />
+  <line x1="774" y1="116" x2="774" y2="132" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="769,130 774,138 779,130" fill="var(--sp-border-strong)" />
+
+  <!-- Layer 2: Execution, Reasoning & Search (3 capability areas) -->
+  <rect x="28" y="140" width="904" height="92" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="44" y="160" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">EXECUTION, REASONING &amp; DERIVED INDEXES</text>
+
+  <rect x="44" y="170" width="282" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.1" />
+  <text x="58" y="190" fill="var(--sp-fg)" font-size="12" font-weight="600">Querying</text>
+  <text x="58" y="207" fill="var(--sp-brand)" font-size="10" class="mono">SPARQL 1.0–1.2 · ARQ · spill · views</text>
+
+  <rect x="339" y="170" width="282" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.1" />
+  <text x="353" y="190" fill="var(--sp-fg)" font-size="12" font-weight="600">Reasoning, validation &amp; schema</text>
+  <text x="353" y="207" fill="var(--sp-brand)" font-size="10" class="mono">RDFS · OWL 2 EL/DL · SHACL · ShEx</text>
+
+  <rect x="634" y="170" width="282" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.1" />
+  <text x="648" y="190" fill="var(--sp-fg)" font-size="12" font-weight="600">Search &amp; graph analysis</text>
+  <text x="648" y="207" fill="var(--sp-brand)" font-size="10" class="mono">BM25 · HNSW · GeoSPARQL · paths</text>
+
+  <!-- Vertical connectors Layer 2 -> Layer 3 -->
+  <line x1="256" y1="232" x2="256" y2="248" stroke="var(--sp-brand)" stroke-width="1.8" />
+  <polygon points="251,246 256,254 261,246" fill="var(--sp-brand)" />
+  <line x1="704" y1="232" x2="704" y2="248" stroke="var(--sp-brand)" stroke-width="1.8" />
+  <polygon points="699,246 704,254 709,246" fill="var(--sp-brand)" />
+
+  <!-- Layer 3: Shared Store & Operations (2 capability areas, brand-outlined) -->
+  <rect x="28" y="256" width="904" height="84" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.5" />
+  <rect x="44" y="246" width="256" height="20" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="172" y="260" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">SHARED STORE &amp; RUNTIME FOUNDATION</text>
+
+  <rect x="44" y="276" width="428" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.2" />
+  <text x="58" y="296" fill="var(--sp-fg)" font-size="12" font-weight="600">Storage &amp; history</text>
+  <text x="58" y="313" fill="var(--sp-muted-fg)" font-size="10" class="mono">7 LZ4 permutations · 64-bit IDs · WAL · MVCC · branches</text>
+
+  <rect x="488" y="276" width="428" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.2" />
+  <text x="502" y="296" fill="var(--sp-fg)" font-size="12" font-weight="600">Deployment &amp; operations</text>
+  <text x="502" y="313" fill="var(--sp-muted-fg)" font-size="10" class="mono">Single binary · Docker · NixOS · Helm · backups · replicas</text>
+</svg>
