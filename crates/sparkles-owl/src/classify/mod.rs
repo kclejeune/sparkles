@@ -83,6 +83,7 @@ mod diff_el;
 mod dl;
 mod dl_card;
 mod dl_clause;
+mod dl_core;
 mod dl_data;
 mod dl_eq;
 mod dl_norm;
@@ -868,6 +869,8 @@ pub struct Limits {
     /// run crosses because the two schedules can derive different amounts of work.
     /// A rooted run that starts again keeps the rooted bound.
     pub dl_work: Option<usize>,
+    /// Try the checked finite-model and ground-refutation solver on counted palettes.
+    pub hybrid: bool,
     /// the most conclusions, kept or redundant, that a run of Tier D without counting and
     /// without the rooted rules derives before it ends and the Horn rules answer, which
     /// leave the disjunctive axioms out and report them, as they do when the run passes
@@ -1032,6 +1035,7 @@ impl Default for Limits {
             cover_later: false,
             expansion: Expansion::default(),
             dl_work: None,
+            hybrid: true,
             dl_attempt_work: None,
             dl_attempt_width: None,
             #[cfg(test)]
@@ -1104,6 +1108,28 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Counters for the bounded model and proof search before ordinary fallback.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HybridEvidence {
+    /// Native conclusions admitted during output assembly, including a discarded assembly.
+    pub assembly: usize,
+    pub literals: usize,
+    pub propagations: usize,
+    pub model_checks: usize,
+    pub abandoned: bool,
+    pub variables: usize,
+    pub clauses: usize,
+    pub decisions: usize,
+    pub conflicts: usize,
+    pub resolutions: usize,
+    pub models: usize,
+    pub refutations: usize,
+    /// Rows settled in a single model with empty proper roles.
+    pub isolated_rows: usize,
+    /// Outstanding (source, target) in IRI order, with Thing and Nothing first, followed by classes and named individuals.
+    pub pending: Option<(usize, usize)>,
+}
 
 /// What a run did and how long its steps took.
 #[derive(Clone, Debug, Default)]
@@ -1187,6 +1213,12 @@ pub struct Stats {
     /// a run that counts one unit for every 16 candidate entries that its scans for
     /// blockers and its Pred rule read
     pub dl_work: usize,
+    /// Work and evidence produced by the optional certificate route, including abandoned attempts.
+    pub hybrid_evidence: HybridEvidence,
+    /// Work consumed by finite search, unrestricted proofs and their verification, including abandoned attempts.
+    pub hybrid_work: usize,
+    /// The taxonomy and realization were settled by the hybrid certificate checker.
+    pub hybrid_certified: bool,
     /// Original logical rows in the certified DL component, zero on the ordinary route.
     pub locality_rows: usize,
     /// Source-module posting checks, including planning attempts that declined.
@@ -2612,6 +2644,8 @@ pub struct Saturation {
     accepted_peak: usize,
     locality_rows: Option<certified::Rows>,
     module_work: Option<std::sync::Arc<AtomicUsize>>,
+    /// One remaining-conclusion counter shared by all rounds assembling certified named rows.
+    assembly_work: Option<AtomicUsize>,
 }
 
 /// Payload transferred from a winning `Stop::Merge` out of `run_once` into `run_merging`.
@@ -5067,6 +5101,8 @@ fn interchangeable<'a>(
 
 #[derive(Default, Clone, Copy)]
 struct RouteShapes {
+    palette: bool,
+    counted: bool,
     covers: bool,
     island: bool,
 }
@@ -5095,6 +5131,18 @@ fn interchangeable_scan<'a>(
             poll(limits)?;
         }
         shapes.island |= locality::trigger(k);
+        shapes.palette |= matches!(k, AxiomKind::ObjectPropertyRange(_, ClassExpression::ObjectOneOf(ns)) if ns.len() >= 2)
+            || matches!(k, AxiomKind::EquivalentClasses(es) if es.len()==2 && matches!(es.last(),Some(ClassExpression::ObjectOneOf(ns)) if ns.len()>=2));
+        shapes.counted |= matches!(
+            k,
+            AxiomKind::FunctionalObjectProperty(_)
+                | AxiomKind::InverseFunctionalObjectProperty(_)
+                | AxiomKind::SubClassOf(
+                    _,
+                    ClassExpression::ObjectMaxCardinality(..)
+                        | ClassExpression::ObjectExactCardinality(..)
+                )
+        );
         shapes.covers |= matches!(
             k,
             AxiomKind::SubClassOf(_, ClassExpression::ObjectExactCardinality(2, _, Some(_)))
@@ -5922,6 +5970,7 @@ impl Saturation {
             accepted_peak: 0,
             locality_rows: None,
             module_work: None,
+            assembly_work: None,
         }
     }
 
@@ -6544,6 +6593,7 @@ impl Saturation {
                     with_taxonomy,
                     RouteShapes {
                         island: false,
+                        palette: false,
                         ..shapes
                     },
                 );
@@ -10154,6 +10204,55 @@ impl Saturation {
                 }
             }
         }
+        let mut hybrid_work = 0;
+        let mut hybrid_evidence = HybridEvidence::default();
+        if limits.hybrid
+            && shapes.palette
+            && shapes.counted
+            && with_taxonomy
+            && !limits.el_only
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && module_dl_work == 0
+            && locality_work == 0
+            && !shapes.covers
+        {
+            let session = certified::Session {
+                limits,
+                admitted: &admitted,
+                peak: std::cell::Cell::new(call_peak),
+                held: held_bytes,
+            };
+            let answer = dl_core::classify(
+                self,
+                axioms,
+                &session,
+                &mut hybrid_work,
+                &mut hybrid_evidence,
+            );
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((ok, tax, mut stats))) => {
+                    if let Some(edit) = changes {
+                        stats.added = edit.added.len();
+                        stats.removed = edit.removed.len();
+                    }
+                    return Ok((ok, Some(tax), stats));
+                }
+                Ok(None) => {
+                    if self.reduced {
+                        self.reset_empty();
+                        self.dirty = true;
+                        changes = None;
+                    }
+                }
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
         let pre_attempt_peak = call_peak;
         let mut r = self.run_attempt(
             axioms,
@@ -10553,6 +10652,8 @@ impl Saturation {
         }
         if let Ok((_, _, stats)) = &mut r {
             stats.peak_memory = stats.peak_memory.max(call_peak);
+            stats.hybrid_work = hybrid_work;
+            stats.hybrid_evidence = hybrid_evidence;
             stats.locality_work = locality_work;
             stats.locality_discarded_dl_work = module_dl_work;
         }
@@ -15894,6 +15995,7 @@ impl Saturation {
             &diff_seeds,
             &kept_universal,
             &bounds,
+            self.assembly_work.as_ref(),
             if track_el || phase1_mod_slice.is_some() || phase1_track_admitted {
                 Some(saturate::ElTrack {
                     real_parent: (!real_parent_atomics.is_empty())
@@ -16121,6 +16223,7 @@ impl Saturation {
                     seeds,
                     &[],
                     &b,
+                    self.assembly_work.as_ref(),
                     test_mod_slice.map(|m| saturate::ElTrack {
                         real_parent: None,
                         modified: Some(m),
@@ -17046,6 +17149,7 @@ impl Saturation {
                     &woken,
                     &universal,
                     &round,
+                    self.assembly_work.as_ref(),
                     if track_el || phase2_mod_slice.is_some() || phase2_track_admitted {
                         Some(saturate::ElTrack {
                             real_parent: (track_el && !real_parent_atomics.is_empty())

@@ -44,6 +44,13 @@ A bottom-locality module checks any remaining disputed subsumptions. The
 certificate shares the run’s memory allowance, deadline and cancellation
 callback. An inconclusive certificate returns control to ordinary classification.
 
+For counted ontologies with enumerated classes or ranges, the classifier can
+check a finite countermodel against the original axioms. Positive answers
+require a forward derivation or a resolution proof valid over arbitrary
+domains. Classification publishes the checked result once every class pair and
+named type is decided. The [F24 finite-model rules](../specs/F24-owl-classification/SPEC.md#checked-finite-models-for-counted-frontiers)
+describe the work allowance and fallback.
+
 A complete rooted run without counting normally has an allowance of at least
 524,288 conclusions, or 32 per visible named class when larger. With a memory
 limit and the deterministic driver, it can use one conclusion per 256 configured

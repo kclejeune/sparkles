@@ -1721,6 +1721,7 @@ pub(super) const STEP_CALLER: u8 = 3;
 pub(super) const STEP_HELPER: u8 = 4;
 
 struct Run<'a> {
+    assembly_work: Option<&'a AtomicUsize>,
     ix: &'a Index,
     ctx: &'a Contexts,
     /// the subsumers that every context has beyond the index's: the facts of universal
@@ -2581,11 +2582,12 @@ pub fn saturate_counted(
     universal: &[Ex],
     bounds: &Bounds<'_>,
 ) -> (Totals, Option<Stop>) {
-    saturate_counted_tracked(ix, ctx, roots, seeds, universal, bounds, None)
+    saturate_counted_tracked(ix, ctx, roots, seeds, universal, bounds, None, None)
 }
 
 /// Saturates `roots` and every context they reach, returning the totals of the work done
 /// with any stop reason and optional incremental EL dependency tracking hooks.
+#[allow(clippy::too_many_arguments)]
 pub fn saturate_counted_tracked(
     ix: &Index,
     ctx: &Contexts,
@@ -2593,6 +2595,7 @@ pub fn saturate_counted_tracked(
     seeds: &[Ex],
     universal: &[Ex],
     bounds: &Bounds<'_>,
+    assembly_work: Option<&AtomicUsize>,
     track: Option<ElTrack<'_>>,
 ) -> (Totals, Option<Stop>) {
     let initial_batch = bounds.threads > 1;
@@ -2611,6 +2614,7 @@ pub fn saturate_counted_tracked(
     let track = track
         .filter(|t| t.real_parent.is_some() || t.modified.is_some() || t.any_newly_real.is_some());
     let run = Run {
+        assembly_work,
         ix,
         ctx,
         universal,
@@ -5947,6 +5951,14 @@ impl<'a> Run<'a> {
                         }
                         None => break,
                     };
+                    if let Some(left) = self.assembly_work
+                        && left
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                            .is_err()
+                    {
+                        self.halt(STOP_WORK);
+                        break 'outer;
+                    }
                     let (stored, prepaid) = if top_chain && matches!(c, Concl::TopChainSub(_)) {
                         self.apply_top_chain::<R>(me, &mut st, c, &mut out)
                     } else {
@@ -6946,6 +6958,7 @@ pub(super) fn test_concurrent_commit_dl_no_double_count() -> (bool, usize, usize
         steps: false,
     };
     let run = Run {
+        assembly_work: None,
         ix: &ix,
         ctx: &ctx,
         universal: &[],
@@ -7740,6 +7753,7 @@ mod horn_accounting_tests {
             bounds.max_memory.is_some() || bounds.charge.is_some() || bounds.dl.is_some();
         let init_live = live_memory(bounds.base_memory, 1, bounds.dynamic, bounds.dl);
         Run {
+            assembly_work: None,
             ix,
             ctx,
             universal: &[],
