@@ -13,6 +13,17 @@
 //! that the row's own handler makes would find no premise of the partner, and it hands the
 //! rows it keeps to that handler in the order of `by_body` with the arriving premise
 //! unchanged. A stopped lookup stops the dispatch as a stopped handler does.
+//!
+//! The directory is optional. Its build admits the boxed header, the lists and the
+//! scratch before it allocates them, and a refused admission leaves the index with the
+//! plain postings. A run that kept the directory and then stopped on memory starts again
+//! without it (`Saturation::retry_plain`), so the memory it retains never costs an answer
+//! that the plain postings give under the same limit.
+//!
+//! The entries that a lookup and its merge read are charged to the run's work bound, a
+//! conclusion for every [`super::dl_rules::WORK_READS`] of them, in a ledger of their own
+//! ([`super::dl_rules::Bill::Guard`]). The reads that one lookup leaves short of a
+//! conclusion wait for the next, so many short lookups are charged as one long one is.
 
 use super::dl_rules::{AxClause, sort_polled};
 use super::index::{BOTTOM, Ex, Halt, TOP};
@@ -60,6 +71,22 @@ pub(super) fn process_mode() -> u8 {
             .and_then(|v| v.parse::<u8>().ok())
             .map_or(DEFAULT, |bits| bits & (LOCAL | GROUND | ROLE | FORCE))
     })
+}
+
+/// Whether two lists of at most [`PRESENT`] groups hold the same groups in any order,
+/// for a debug build's comparison of the two sides of a lookup. It sorts copies on the
+/// stack, so a check allocates nothing that the run's memory count would miss.
+#[cfg(debug_assertions)]
+pub(super) fn same_groups(a: &[u32], b: &[u32]) -> bool {
+    if a.len() != b.len() || a.len() > PRESENT {
+        return false;
+    }
+    let (mut x, mut y) = ([0u32; PRESENT], [0u32; PRESENT]);
+    x[..a.len()].copy_from_slice(a);
+    y[..b.len()].copy_from_slice(b);
+    x[..a.len()].sort_unstable();
+    y[..b.len()].sort_unstable();
+    x == y
 }
 
 /// The other body atom of row `id` for a premise of `d`, when the row is guarded: a
@@ -119,6 +146,9 @@ impl GuardIx {
     ) -> Result<bool, Halt> {
         let min_rows = if force { 1 } else { MIN_ROWS };
         for (&d, ids) in by_body {
+            // an entry counts before its length is read, so a map of nothing but short
+            // postings is polled as often as one long posting is
+            tick(1)?;
             if ids.len() < min_rows {
                 continue;
             }
@@ -137,16 +167,18 @@ impl GuardIx {
     }
 
     /// Builds the directory of `by_body`, `None` when no atom has enough guarded rows.
-    /// The first pass sizes the lists, `admit(bytes, true)` takes them with the scratch of
-    /// the widest atom before anything is allocated, and `admit(bytes, false)` gives the
-    /// scratch back. The retained bytes are [`GuardIx::bytes`].
+    /// The first pass sizes the lists, `admit(bytes, true)` takes them with the boxed
+    /// header and the scratch of the widest atom before anything is allocated, and
+    /// `admit(bytes, false)` gives the scratch back. The retained bytes are
+    /// [`GuardIx::bytes`]. A refused admission allocates nothing, and the caller then
+    /// keeps the plain postings.
     pub(super) fn build(
         clauses: &[AxClause],
         by_body: &FxHashMap<Ex, Vec<u32>>,
         force: bool,
         tick: &mut impl FnMut(usize) -> Result<(), Halt>,
         admit: &mut impl FnMut(usize, bool) -> Result<(), Halt>,
-    ) -> Result<Option<GuardIx>, Halt> {
+    ) -> Result<Option<Box<GuardIx>>, Halt> {
         let min_rows = if force { 1 } else { MIN_ROWS };
         let over = || Halt::Memory(usize::MAX);
         let guarded = |d: Ex, ids: &[u32], tick: &mut dyn FnMut(usize) -> Result<(), Halt>| {
@@ -161,6 +193,10 @@ impl GuardIx {
         };
         let (mut atoms_n, mut rows_n, mut rest_n, mut widest) = (0usize, 0usize, 0usize, 0usize);
         for (&d, ids) in by_body {
+            tick(1)?;
+            if ids.len() < min_rows {
+                continue;
+            }
             let n = guarded(d, ids, tick)?;
             if n >= min_rows {
                 atoms_n += 1;
@@ -175,8 +211,9 @@ impl GuardIx {
         let bytes = |n: usize, size: usize| n.checked_mul(size).ok_or_else(over);
         let atoms_cap = atoms_n.checked_add(1).ok_or_else(over)?;
         let groups_cap = rows_n.checked_add(1).ok_or_else(over)?;
-        let retained = bytes(atoms_cap, size_of::<(Ex, u32, u32)>())?
-            .checked_add(bytes(groups_cap, size_of::<(Ex, u32)>())?)
+        let retained = size_of::<GuardIx>()
+            .checked_add(bytes(atoms_cap, size_of::<(Ex, u32, u32)>())?)
+            .and_then(|b| b.checked_add(bytes(groups_cap, size_of::<(Ex, u32)>()).ok()?))
             .and_then(|b| b.checked_add(bytes(rows_n, size_of::<u32>()).ok()?))
             .and_then(|b| b.checked_add(bytes(rest_n, size_of::<u32>()).ok()?))
             .ok_or_else(over)?;
@@ -185,14 +222,15 @@ impl GuardIx {
             return Err(over());
         }
         admit(retained.checked_add(scratch).ok_or_else(over)?, true)?;
-        let mut g = GuardIx {
+        let mut g = Box::new(GuardIx {
             atoms: Vec::with_capacity(atoms_cap),
             groups: Vec::with_capacity(groups_cap),
             rows: Vec::with_capacity(rows_n),
             rest: Vec::with_capacity(rest_n),
-        };
+        });
         for (&d, ids) in by_body {
-            if guarded(d, ids, tick)? >= min_rows {
+            tick(1)?;
+            if ids.len() >= min_rows && guarded(d, ids, tick)? >= min_rows {
                 g.atoms.push((d, 0, 0));
             }
         }
@@ -248,17 +286,20 @@ impl GuardIx {
         })
     }
 
-    /// The bytes the lists hold, at their capacity.
+    /// The bytes the directory holds: its header, which the index keeps in a box, and the
+    /// lists at their capacity.
     pub(super) fn bytes(&self) -> usize {
-        self.atoms.capacity() * size_of::<(Ex, u32, u32)>()
+        size_of::<Self>()
+            + self.atoms.capacity() * size_of::<(Ex, u32, u32)>()
             + self.groups.capacity() * size_of::<(Ex, u32)>()
             + self.rows.capacity() * size_of::<u32>()
             + self.rest.capacity() * size_of::<u32>()
     }
 
-    /// The bytes the lists' entries take.
+    /// The bytes the header and the lists' entries take.
     pub(super) fn logical_bytes(&self) -> usize {
-        self.atoms.len() * size_of::<(Ex, u32, u32)>()
+        size_of::<Self>()
+            + self.atoms.len() * size_of::<(Ex, u32, u32)>()
             + self.groups.len() * size_of::<(Ex, u32)>()
             + self.rows.len() * size_of::<u32>()
             + self.rest.len() * size_of::<u32>()
@@ -298,39 +339,61 @@ impl<'a> View<'a> {
         self.rest
     }
 
-    /// Visits the postings that are not guarded and the rows of the groups `present`, at
-    /// most [`PRESENT`] of them in any order, in ascending order of id, which is the order
-    /// of the atom's posting in `by_body`. False once `f` answers false.
-    pub(super) fn merge(&self, present: &[u32], mut f: impl FnMut(u32) -> bool) -> bool {
+    /// The merge of the postings that are not guarded with the rows of the groups
+    /// `present`, at most [`PRESENT`] of them in any order. Its steps give the ids in
+    /// ascending order, which is the order of the atom's posting in `by_body`.
+    pub(super) fn merging(&self, present: &[u32]) -> Merge<'a> {
         debug_assert!(present.len() <= PRESENT);
-        let mut lists: [&[u32]; PRESENT] = [&[]; PRESENT];
+        let mut lists: [&'a [u32]; PRESENT] = [&[]; PRESENT];
         for (slot, &g) in lists.iter_mut().zip(present) {
             *slot = self.rows_of(g as usize);
         }
-        let lists = &mut lists[..present.len()];
-        let mut rest = self.rest;
-        loop {
-            // the least next id of the plain postings and the present groups
-            let mut best: Option<(u32, usize)> = rest.first().map(|&id| (id, usize::MAX));
-            for (k, list) in lists.iter().enumerate() {
-                if let Some(&id) = list.first()
-                    && best.is_none_or(|(b, _)| id < b)
-                {
-                    best = Some((id, k));
-                }
-            }
-            let Some((id, k)) = best else {
-                return true;
-            };
-            if k == usize::MAX {
-                rest = &rest[1..];
-            } else {
-                lists[k] = &lists[k][1..];
-            }
-            if !f(id) {
-                return false;
+        Merge {
+            lists,
+            n: present.len().min(PRESENT),
+            rest: self.rest,
+        }
+    }
+}
+
+/// A merge in progress ([`View::merging`]). The caller counts [`Merge::reads`] on its
+/// meter before each [`Merge::step`], so that the heads a step compares are metered as
+/// the reads of a lookup are.
+pub(super) struct Merge<'a> {
+    /// what is left of the rows of each present group
+    lists: [&'a [u32]; PRESENT],
+    /// the present groups
+    n: usize,
+    /// what is left of the postings that are not guarded
+    rest: &'a [u32],
+}
+
+impl Merge<'_> {
+    /// The entries that the next step reads: the head of each present group and of the
+    /// plain postings.
+    #[inline]
+    pub(super) fn reads(&self) -> usize {
+        self.n + 1
+    }
+
+    /// Takes the least id not given yet, `None` once every list is empty.
+    #[inline]
+    pub(super) fn step(&mut self) -> Option<u32> {
+        let mut best: Option<(u32, usize)> = self.rest.first().map(|&id| (id, usize::MAX));
+        for (k, list) in self.lists[..self.n].iter().enumerate() {
+            if let Some(&id) = list.first()
+                && best.is_none_or(|(b, _)| id < b)
+            {
+                best = Some((id, k));
             }
         }
+        let (id, k) = best?;
+        if k == usize::MAX {
+            self.rest = &self.rest[1..];
+        } else {
+            self.lists[k] = &self.lists[k][1..];
+        }
+        Some(id)
     }
 }
 
@@ -359,7 +422,7 @@ mod tests {
         clauses: &[AxClause],
         by_body: &FxHashMap<Ex, Vec<u32>>,
         force: bool,
-    ) -> Option<GuardIx> {
+    ) -> Option<Box<GuardIx>> {
         GuardIx::build(clauses, by_body, force, &mut |_| Ok(()), &mut |_, _| Ok(())).unwrap()
     }
 
@@ -370,11 +433,13 @@ mod tests {
             .iter()
             .filter_map(|&p| view.find(p).map(|i| i as u32))
             .collect();
+        let mut merge = view.merging(&present);
+        assert_eq!(merge.reads(), present.len() + 1);
         let mut out = Vec::new();
-        assert!(view.merge(&present, |id| {
+        while let Some(id) = merge.step() {
             out.push(id);
-            true
-        }));
+        }
+        assert_eq!(merge.step(), None);
         out
     }
 
@@ -461,6 +526,9 @@ mod tests {
         assert_eq!(grown - released, g.bytes());
         assert_eq!(released, MIN_ROWS * size_of::<(Ex, u32)>());
         assert!(g.logical_bytes() <= g.bytes());
+        // the header that the index boxes is part of what the build admits and retains
+        assert!(g.bytes() >= size_of::<GuardIx>() + g.rows.capacity() * size_of::<u32>());
+        assert!(g.logical_bytes() >= size_of::<GuardIx>());
         clauses.pop();
         let by_body = postings(&clauses, &[]);
         assert!(build(&clauses, &by_body, false).is_none());
@@ -494,6 +562,64 @@ mod tests {
         assert!(matches!(stopped, Err(Halt::Stopped)));
     }
 
+    /// Binary rows over distinct atom pairs give every atom a posting of one row, which
+    /// is below the threshold. The preflight and the build still count each entry of the
+    /// map, so a stop reaches them however many such postings there are.
+    #[test]
+    fn singleton_postings_are_polled_and_a_stop_ends_the_preflight() {
+        let n = 4096;
+        let clauses: Vec<AxClause> = (0..n)
+            .map(|i| clause(&[1000 + 2 * i, 1001 + 2 * i], &[200, 201]))
+            .collect();
+        let by_body = postings(&clauses, &[]);
+        assert_eq!(by_body.len(), 2 * n as usize);
+        assert!(by_body.values().all(|ids| ids.len() == 1));
+        let mut ticks = 0usize;
+        let wanted = GuardIx::wanted(&clauses, &by_body, false, &mut |k| {
+            ticks += k;
+            Ok(())
+        });
+        assert!(matches!(wanted, Ok(false)));
+        assert!(ticks >= by_body.len(), "{ticks} ticks");
+        let mut ticks = 0usize;
+        let built = GuardIx::build(
+            &clauses,
+            &by_body,
+            false,
+            &mut |k| {
+                ticks += k;
+                Ok(())
+            },
+            &mut |_, _| Ok(()),
+        );
+        assert!(matches!(built, Ok(None)));
+        assert!(ticks >= by_body.len(), "{ticks} ticks");
+        for limit in [0usize, 1, 100, by_body.len() - 1] {
+            let mut ticks = 0usize;
+            let mut stop = |k: usize| {
+                ticks += k;
+                if ticks > limit {
+                    Err(Halt::Stopped)
+                } else {
+                    Ok(())
+                }
+            };
+            let wanted = GuardIx::wanted(&clauses, &by_body, false, &mut stop);
+            assert!(matches!(wanted, Err(Halt::Stopped)), "limit {limit}");
+            let mut ticks = 0usize;
+            let mut stop = |k: usize| {
+                ticks += k;
+                if ticks > limit {
+                    Err(Halt::Stopped)
+                } else {
+                    Ok(())
+                }
+            };
+            let built = GuardIx::build(&clauses, &by_body, false, &mut stop, &mut |_, _| Ok(()));
+            assert!(matches!(built, Err(Halt::Stopped)), "limit {limit}");
+        }
+    }
+
     #[test]
     fn the_merge_is_the_posting_order_for_any_order_of_the_present_groups() {
         // 40 partners with interleaved rows, of which a context holds up to PRESENT
@@ -519,13 +645,11 @@ mod tests {
         let mut reversed = held.clone();
         reversed.reverse();
         assert_eq!(visited(&g, 10, &reversed), want);
-        // a visit that answers false ends the merge at that row
+        // a merge is a stepper: a caller that a row's handler stops takes no further step
         let view = g.of(10).unwrap();
-        let mut seen = 0usize;
-        assert!(!view.merge(&[], |_| {
-            seen += 1;
-            seen < 2
-        }));
-        assert_eq!(seen, 2);
+        let mut merge = view.merging(&[]);
+        assert_eq!(merge.reads(), 1);
+        assert_eq!(merge.step(), Some(40));
+        assert_eq!(merge.step(), Some(81));
     }
 }

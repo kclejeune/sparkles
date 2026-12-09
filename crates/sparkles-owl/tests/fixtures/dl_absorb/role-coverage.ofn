@@ -1,0 +1,9 @@
+Prefix(:=<urn:t:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(
+SubClassOf(owl:Thing ObjectUnionOf(:B :C ObjectAllValuesFrom(:r ObjectComplementOf(:A))))
+SubClassOf(ObjectAllValuesFrom(ObjectInverseOf(:r) ObjectHasSelf(:r)) :H)
+SubClassOf(ObjectComplementOf(ObjectOneOf(:a)) ObjectIntersectionOf(ObjectOneOf(:b) :F))
+SubClassOf(ObjectComplementOf(:G) ObjectOneOf(:a))
+SubClassOf(:G :D)
+SubClassOf(ObjectIntersectionOf(:D :H) ObjectHasSelf(:r))
+)

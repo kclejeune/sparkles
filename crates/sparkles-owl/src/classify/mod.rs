@@ -1194,10 +1194,15 @@ pub struct Stats {
     pub dl_contexts: usize,
     /// the clauses that the contexts of Tier D stored, those deleted as subsumed included
     pub dl_stored: usize,
-    /// the work that Tier D's bound counts: the conclusions it derived, kept or not, and in
-    /// a run that counts one unit for every 16 candidate entries that its scans for
-    /// blockers and its Pred rule read
+    /// the work that Tier D's bound counts: the conclusions it derived, kept or not, in a
+    /// run that counts one unit for every 16 candidate entries that its scans for blockers
+    /// and its Pred rule read, and one unit for every 16 entries that the lookups of the
+    /// guarded dispatch read in the directory of inclusions with two classes on the left
     pub dl_work: usize,
+    /// the part of [`Stats::dl_work`] that the guarded dispatch charged for the reads of
+    /// its lookups and merges, so that the rest is the conclusions the run derived
+    #[cfg(test)]
+    pub(crate) dl_guard_work: usize,
     /// prefix conclusions spent across merge restarts of the answering rooted attempt
     #[doc(hidden)]
     pub dl_rooted_spent: usize,
@@ -2479,6 +2484,14 @@ pub struct Saturation {
     /// set by a rooted run that withdrew its answer (item 1231), which classifies again
     /// without the rooted rules
     rooted_declined: bool,
+    /// whether the last index that the run built kept a directory of guarded rows
+    /// ([`dl_absorb`]), which a run that then stops on memory reads to start again with
+    /// the plain postings
+    dl_guards: bool,
+    /// set once a run that kept the directory of guarded rows stopped on memory, for the
+    /// rest of the call: its runs keep the plain postings, as a run without the directory
+    /// does, so that the optional directory never costs an answer
+    no_guards: bool,
     /// set while a run classifies the axioms that item 805's reductions made, so that the
     /// classes they made up stay out of the taxonomy
     hide_internal: bool,
@@ -5865,6 +5878,8 @@ impl Saturation {
             no_counting: false,
             no_per_holder: false,
             no_rooted: false,
+            dl_guards: false,
+            no_guards: false,
             rooted_declined: false,
             hide_internal: false,
             chain_ranged: Vec::new(),
@@ -10039,6 +10054,8 @@ impl Saturation {
         let force_no_track = false;
         self.el_no_track = force_no_track;
         self.el_track_memory_stop = None;
+        self.dl_guards = false;
+        self.no_guards = false;
         self.active_hub = None;
         #[cfg(test)]
         {
@@ -10194,6 +10211,21 @@ impl Saturation {
             self.el_no_track = false;
         }
         self.el_track_memory_stop = None;
+        // a run that kept the optional directory of guarded rows and stopped on memory
+        // starts again with the plain postings, here and after each run below that can
+        // build the directory again
+        self.retry_plain(
+            &mut r,
+            pre_attempt_peak,
+            axioms,
+            held_bytes,
+            limits,
+            &admitted,
+            &mut call_peak,
+            with_taxonomy,
+            attempt,
+            true,
+        );
         // a rooted run that withdrew its answer starts again without the rooted rules, here
         // and after each retry below that can run the rooted rules again
         let mut declined = None;
@@ -10242,6 +10274,7 @@ impl Saturation {
             }
             self.dl_worked.store(false, Ordering::Relaxed);
             self.no_per_holder = true;
+            let floor = call_peak;
             r = self.run_attempt(
                 axioms,
                 None,
@@ -10251,6 +10284,18 @@ impl Saturation {
                 &mut call_peak,
                 with_taxonomy,
                 AttemptProvenance::Ineligible,
+            );
+            self.retry_plain(
+                &mut r,
+                floor,
+                axioms,
+                held_bytes,
+                limits,
+                &admitted,
+                &mut call_peak,
+                with_taxonomy,
+                AttemptProvenance::Ineligible,
+                true,
             );
             self.restart_declined(
                 &mut r,
@@ -10324,6 +10369,7 @@ impl Saturation {
                     return Err(e);
                 }
             }
+            let floor = call_peak;
             r = self.run_attempt(
                 axioms,
                 None,
@@ -10333,6 +10379,18 @@ impl Saturation {
                 &mut call_peak,
                 with_taxonomy,
                 AttemptProvenance::Ineligible,
+            );
+            self.retry_plain(
+                &mut r,
+                floor,
+                axioms,
+                held_bytes,
+                limits,
+                &admitted,
+                &mut call_peak,
+                with_taxonomy,
+                AttemptProvenance::Ineligible,
+                true,
             );
             // the run without counting can be rooted and withdraw its answer, and its
             // restart counts no more than it did
@@ -10373,6 +10431,7 @@ impl Saturation {
             self.reset_empty();
             self.dl_worked.store(false, Ordering::Relaxed);
             self.no_rooted = true;
+            let floor = call_peak;
             r = self.run(
                 axioms,
                 None,
@@ -10382,6 +10441,18 @@ impl Saturation {
                 &mut call_peak,
                 with_taxonomy,
                 AttemptProvenance::Ineligible,
+            );
+            self.retry_plain(
+                &mut r,
+                floor,
+                axioms,
+                held_bytes,
+                limits,
+                &admitted,
+                &mut call_peak,
+                with_taxonomy,
+                AttemptProvenance::Ineligible,
+                false,
             );
             self.no_rooted = false;
             rooted_over = Some(used);
@@ -10759,6 +10830,106 @@ impl Saturation {
         let _ = oracle_queue;
     }
 
+    /// The bits of [`dl_absorb`] that the run takes: the limits', without the guarded
+    /// dispatch once a run of this call that kept the directory stopped on memory. The
+    /// role schema's bit stays, since it names the run's normal form and keeps no memory.
+    fn dl_absorb_mode(&self, limits: &Limits) -> u8 {
+        let mode = limits.dl_absorb();
+        if self.no_guards {
+            mode & !(dl_absorb::LOCAL | dl_absorb::GROUND | dl_absorb::FORCE)
+        } else {
+            mode
+        }
+    }
+
+    /// After a run of Tier D that kept the directory of guarded rows ([`dl_absorb`]) and
+    /// stopped on memory, starts the same run again in full with the plain postings,
+    /// before a lower tier takes over. The directory is optional: it changes which rows a
+    /// dispatch visits and never what the run derives, so a run that the memory it
+    /// retains stopped is one that the plain postings may finish under the same limit and
+    /// the same pool. `no_guards` stays set for the fallbacks that follow, and the next
+    /// call clears it. A run that passed a bound on derived conclusions, withdrew a
+    /// rooted answer or stopped on the budget of exact numeric values is not such a run
+    /// and keeps its own fallback.
+    ///
+    /// `floor` is the call's peak before the run that stopped. The new run's peak starts
+    /// from it and from the highest estimate that the budget accepted, and never from
+    /// the request that the limit refused. Its charges draw first on what the pool
+    /// admitted. `whole` takes the driver of a first attempt ([`Saturation::run_attempt`])
+    /// and otherwise the single run that a fallback takes.
+    #[allow(clippy::too_many_arguments)]
+    fn retry_plain(
+        &mut self,
+        r: &mut Result<(bool, Option<Taxonomy>, Stats), Error>,
+        floor: usize,
+        axioms: &[&AxiomKind],
+        held_bytes: usize,
+        limits: &Limits,
+        admitted: &std::sync::Arc<AtomicUsize>,
+        call_peak: &mut usize,
+        with_taxonomy: bool,
+        attempt: AttemptProvenance,
+        whole: bool,
+    ) {
+        let kept = std::mem::take(&mut self.dl_guards);
+        if !(matches!(r, Err(Error::Memory { .. }))
+            && kept
+            && !self.no_guards
+            && self.dl_tried
+            && !limits.el_only
+            && !self.partial_over
+            && !self.numeric_halt
+            && !self.rooted_declined
+            && !self.dl_worked.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        // the experimental constant merge of the differential tests keeps state across
+        // its restarts that this retry does not rebuild
+        #[cfg(test)]
+        if limits.rooted_merge() && !self.merge_disabled {
+            return;
+        }
+        #[cfg(test)]
+        admission_test::hit(admission_test::Point::GuardPlainRetry);
+        #[cfg(test)]
+        {
+            self.merge.clear();
+            self.canon_want = None;
+            self.merge_stop = None;
+        }
+        self.reset_empty();
+        self.el_track_memory_stop = None;
+        *call_peak = floor.max(self.accepted_peak);
+        if limits.charge.is_some() {
+            *call_peak = (*call_peak).max(admitted.load(Ordering::Relaxed));
+        }
+        self.no_guards = true;
+        *r = if whole {
+            self.run_attempt(
+                axioms,
+                None,
+                held_bytes,
+                limits,
+                admitted,
+                call_peak,
+                with_taxonomy,
+                attempt,
+            )
+        } else {
+            self.run(
+                axioms,
+                None,
+                held_bytes,
+                limits,
+                admitted,
+                call_peak,
+                with_taxonomy,
+                attempt,
+            )
+        };
+    }
+
     /// After a rooted run that withdrew its answer (item 1231), which `rooted_declined`
     /// records, starts the run again without the rooted rules, as past the rooted bound, so
     /// that the ontology takes the paths it takes without the option and the axioms outside
@@ -10795,6 +10966,7 @@ impl Saturation {
         self.reset_empty();
         self.dl_worked.store(false, Ordering::Relaxed);
         self.no_rooted = true;
+        let floor = *call_peak;
         *r = self.run(
             axioms,
             None,
@@ -10804,6 +10976,18 @@ impl Saturation {
             call_peak,
             with_taxonomy,
             AttemptProvenance::Ineligible,
+        );
+        self.retry_plain(
+            r,
+            floor,
+            axioms,
+            held_bytes,
+            limits,
+            admitted,
+            call_peak,
+            with_taxonomy,
+            AttemptProvenance::Ineligible,
+            false,
         );
         declined.get_or_insert(used);
     }
@@ -12404,6 +12588,7 @@ impl Saturation {
                 .as_ref()
                 .map_or(candidates.as_slice(), |(keys, _)| keys.as_slice());
             let stopped = std::cell::OnceCell::new();
+            let absorb = self.dl_absorb_mode(limits);
             let normalized = dl_norm::normalize(
                 selected,
                 &mut self.interner,
@@ -12418,7 +12603,7 @@ impl Saturation {
                     automata: limits.dl_automata_level(),
                     data: data_attempt,
                     algebraic: counts,
-                    absorb: limits.dl_absorb(),
+                    absorb,
                 },
             );
             if let Some(err) = stopped.into_inner() {
@@ -12815,14 +13000,15 @@ impl Saturation {
                             }
                             p.state.flatten_subs(&mut ax.subs, limits)?;
                         }
-                        Index::build_counted(
+                        let built = Index::build_counted(
                             &mut ax,
                             &mut self.interner,
                             limits.max_memory,
                             &stop,
                             true,
-                        )
-                        .map_err(halt)?
+                        );
+                        self.dl_guards = self.interner.guards_built;
+                        built.map_err(halt)?
                     }
                 }
             }
@@ -12853,14 +13039,17 @@ impl Saturation {
                 // tests that turn the kept state off keep no counts either
                 #[cfg(test)]
                 let retainable = retainable && !retained_norm::OFF.with(|c| c.get());
-                Index::build_counted(
+                let built = Index::build_counted(
                     &mut ax,
                     &mut self.interner,
                     limits.max_memory,
                     &stop,
                     retainable || (patched_ref.is_some() && el_only_kept),
-                )
-                .map_err(halt)?
+                );
+                // read before the error leaves, so that a build that kept the directory
+                // and then stopped on memory still starts again with the plain postings
+                self.dl_guards = self.interner.guards_built;
+                built.map_err(halt)?
             }
         };
         if let Some(n) = self.dl_data_atoms.take()
@@ -13199,6 +13388,7 @@ impl Saturation {
         attempt: AttemptProvenance,
     ) -> Result<(bool, Option<Taxonomy>, Stats), Error> {
         // every run starts with the probe, and only the passes below change it
+        self.dl_guards = false;
         self.dl_data = DataMode::Probe;
         self.dl_data_last = false;
         let mut discarded_peak = 0usize;
@@ -19123,6 +19313,10 @@ impl Saturation {
                 }
             }
             stats.dl_work = d.work();
+            #[cfg(test)]
+            {
+                stats.dl_guard_work = d.guard_work();
+            }
             // the closure check of item 1229's lemma, for the tests that observe it, after
             // a saturation that finished, replayed in a copy of the run so that the check
             // leaves the run's work, memory and tables as the saturation left them

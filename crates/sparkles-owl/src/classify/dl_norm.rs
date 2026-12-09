@@ -2773,13 +2773,26 @@ impl Norm<'_, '_> {
     /// A run that counts keeps the plain form, since its cardinality index records the
     /// universal, and so does a schema with a second universal, a filler or a disjunct
     /// that is no class name, or the filler `owl:Nothing`, which makes a tautology.
+    ///
+    /// A rooted run keeps the plain form too. The two forms are equivalent, but the
+    /// rooted rules search them differently: the existential restriction in the body is
+    /// a premise over a successor, which nominals, inverse roles and self restrictions
+    /// let the root derive in many more ways than the universal in the head, and an
+    /// ontology of six such axioms then passes the rooted bound on derived conclusions
+    /// that the plain form stays far within. The rewriting is an optimization, so it
+    /// applies only where it cannot cost a complete answer under the same bound.
     fn role_guard<'e>(
         &self,
         left_empty: bool,
         right: &[SubRhs<'e>],
     ) -> Option<(usize, &'e ObjectPropertyExpression, &'e ClassExpression)> {
         use ClassExpression as C;
-        if !self.role_schema || self.counting || self.card_atoms.is_some() || !left_empty {
+        if !self.role_schema
+            || self.rooted
+            || self.counting
+            || self.card_atoms.is_some()
+            || !left_empty
+        {
             return None;
         }
         let mut found = None;

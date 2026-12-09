@@ -1,7 +1,9 @@
 //! Tests of the guarded dispatch of Tier D's static rows and of the role schema's
 //! normalization ([`super::dl_absorb`]). Every case compares the arms of one build: the
 //! plain posting is the reference, and the guarded dispatch must give its answer and, on
-//! one thread, its count of derived conclusions.
+//! one thread, its count of derived conclusions. The dispatch charges the reads of its
+//! lookups to the work bound in a ledger of their own ([`derived`]), so the conclusions
+//! a run derived stay comparable between the arms.
 
 use super::dl_absorb::{FORCE, FROM_CONTEXT, FROM_VIEW, GROUND, LOCAL, ONE_WAY, ROLE};
 use super::{Classification, Classifier, Error, Expansion, Limits, Saturation};
@@ -74,6 +76,51 @@ fn run_in_order(axioms: &[Axiom], l: &Limits) -> Classification {
         .expect("classify")
 }
 
+/// The conclusions that a run derived: the work that its bound counts, less what the
+/// guarded dispatch charged for the reads of its lookups and merges.
+fn derived(out: &Classification) -> usize {
+    assert!(out.stats.dl_guard_work <= out.stats.dl_work);
+    out.stats.dl_work - out.stats.dl_guard_work
+}
+
+/// A run as the `el_classify` example makes it, over the logical axioms in the order
+/// of the file, so that a memory limit meets the estimates that the example reports.
+fn classify_file(text: &str, l: &Limits) -> Result<Classification, Error> {
+    let doc = ofn_read::parse(text).unwrap();
+    let kinds: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
+    Saturation::new().classify(&kinds, None, l)
+}
+
+/// What the build of the directory and the classifier's retry did in a run: the
+/// directories built, the admissions refused in favour of the plain postings, and the
+/// runs started again with the plain postings.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct Directory {
+    built: usize,
+    refused: usize,
+    retried: usize,
+}
+
+fn watching<T>(run: impl FnOnce() -> T) -> (T, Directory) {
+    use super::admission_test::{self, Point};
+    let seen = Arc::new(parking_lot::Mutex::new(Directory::default()));
+    let put = seen.clone();
+    let out = admission_test::with_hook(
+        move |pt| {
+            let mut d = put.lock();
+            match pt {
+                Point::GuardDirectory { .. } => d.built += 1,
+                Point::GuardRefused => d.refused += 1,
+                Point::GuardPlainRetry => d.retried += 1,
+                _ => {}
+            }
+        },
+        run,
+    );
+    let d = *seen.lock();
+    (out, d)
+}
+
 fn below(a: &Answer, sub: &str, sup: &str) -> bool {
     a.supers[sub].contains(sup)
 }
@@ -114,8 +161,14 @@ fn same_everywhere(body: &str) -> Answer {
                 );
                 if threads == 1 && mode & ROLE == 0 {
                     assert_eq!(
-                        out.stats.dl_work, plain.stats.dl_work,
+                        derived(&out),
+                        plain.stats.dl_work,
                         "a dispatch arm changed the derived conclusions: mode {mode} \
+                         {expansion:?}\n{body}"
+                    );
+                    assert_eq!(
+                        out.stats.conclusions, plain.stats.conclusions,
+                        "a dispatch arm changed the applied conclusions: mode {mode} \
                          {expansion:?}\n{body}"
                     );
                 }
@@ -563,7 +616,8 @@ fn the_directory_is_admitted_under_the_memory_limit() {
 /// only after the build, so a build that admitted the directory's bytes alone would
 /// allocate it under a limit that the index with the directory then exceeds. Under each
 /// limit and each pool allowance of a sweep, a build that allocates the directory holds
-/// room for the whole index.
+/// room for the whole index, and a build that has no such room allocates none and keeps
+/// the plain postings.
 #[test]
 fn the_directory_is_allocated_only_with_room_for_the_index() {
     use super::admission_test::{self, Point};
@@ -622,8 +676,14 @@ fn the_directory_is_allocated_only_with_room_for_the_index() {
                 );
             }
             None => {
+                // a build that admits no directory keeps the plain postings, and the
+                // limit then decides the run as it decides one without the directory
                 refused_before += 1;
-                assert!(matches!(out, Err(Error::Memory { .. })), "cap {cap}");
+                match out {
+                    Ok(o) if o.complete => assert_eq!(answer(&o), answer(&free), "cap {cap}"),
+                    Ok(_) | Err(Error::Memory { .. }) => {}
+                    Err(e) => panic!("cap {cap}: {e:?}"),
+                }
             }
         }
     }
@@ -672,10 +732,13 @@ fn the_directory_is_allocated_only_with_room_for_the_index() {
             }
             None => {
                 refused_before += 1;
-                assert!(
-                    matches!(out, Err(Error::Memory { .. })),
-                    "allowance {allowance}"
-                );
+                match out {
+                    Ok(o) if o.complete => {
+                        assert_eq!(answer(&o), answer(&free), "allowance {allowance}");
+                    }
+                    Ok(_) | Err(Error::Memory { .. }) => {}
+                    Err(e) => panic!("allowance {allowance}: {e:?}"),
+                }
             }
         }
     }
@@ -787,7 +850,7 @@ fn cancelled_at_each_step(axioms: &[Axiom], mode: u8) {
 /// run's, and no stretch between two checks passes the meter's cadence.
 #[test]
 fn a_cancelled_run_publishes_nothing_and_a_retry_matches_cold() {
-    use super::dl_rules::{METER_CHECK, meter_probe};
+    use super::dl_rules::{METER_CHECK, WORK_READS, meter_probe};
     let mut body = rare_rows(200);
     for j in 0..64 {
         body.push_str(&format!("SubClassOf(:X{j} :Common)\n"));
@@ -814,7 +877,16 @@ fn a_cancelled_run_publishes_nothing_and_a_retry_matches_cold() {
     let guarded = run(&wide, &limits(mode, 1, Expansion::Cautious));
     let (reads, checks, most) = meter_probe::take();
     assert_eq!(answer(&guarded), answer(&plain));
-    assert_eq!(guarded.stats.dl_work, plain.stats.dl_work);
+    assert_eq!(derived(&guarded), plain.stats.dl_work);
+    assert_eq!(guarded.stats.conclusions, plain.stats.conclusions);
+    // the reads of those lookups are charged to the work bound, a conclusion for every
+    // sixteen, where the plain posting charges nothing for the rows it visits in vain
+    assert!(
+        guarded.stats.dl_guard_work >= holders * groups / WORK_READS,
+        "{} conclusions charged for the lookups",
+        guarded.stats.dl_guard_work
+    );
+    assert_eq!(plain.stats.dl_guard_work, 0);
     // each class that holds the common atom reads every group of the directory once
     assert!(
         reads >= plain_reads + holders * groups,
@@ -829,10 +901,13 @@ fn a_cancelled_run_publishes_nothing_and_a_retry_matches_cold() {
     cancelled_at_each_step(&wide, mode);
 }
 
-/// A tight bound on derived conclusions: the dispatch arms pass or miss it exactly where
-/// the plain posting does, since they derive the same conclusions.
+/// A tight bound on derived conclusions. The dispatch arms derive the conclusions of the
+/// plain posting and charge the reads of their lookups on top, so they miss every bound
+/// that the plain posting misses, pass the bound that their own work reaches with the
+/// plain posting's answer, and fall back in between, where only the charge of the
+/// lookups passes the bound.
 #[test]
-fn a_tight_work_bound_falls_back_exactly_where_the_plain_posting_does() {
+fn a_tight_work_bound_counts_the_lookups_with_the_conclusions() {
     let mut body = rare_rows(24);
     for j in 0..24 {
         body.push_str(&format!(
@@ -842,24 +917,145 @@ fn a_tight_work_bound_falls_back_exactly_where_the_plain_posting_does() {
     let axioms = parse(&body);
     let full = run(&axioms, &limits(0, 1, Expansion::Cautious));
     assert!(full.complete && full.stats.dl_work > 8);
-    for bound in [
-        1,
-        full.stats.dl_work / 2,
-        full.stats.dl_work,
-        full.stats.dl_work * 2,
-    ] {
-        let at = |mode| {
-            let l = Limits {
-                dl_attempt_work: Some(bound),
-                dl_work: Some(bound),
-                ..limits(mode, 1, Expansion::Cautious)
-            };
-            let out = run(&axioms, &l);
-            (answer(&out), out.stats.dl_attempt_over, out.stats.dl_work)
+    let at = |mode, bound| {
+        let l = Limits {
+            dl_attempt_work: Some(bound),
+            dl_work: Some(bound),
+            ..limits(mode, 1, Expansion::Cautious)
         };
-        let plain = at(0);
-        for mode in DISPATCH {
-            assert_eq!(at(mode), plain, "bound {bound} mode {mode}");
+        run(&axioms, &l)
+    };
+    let seen = |out: &Classification| (answer(out), out.stats.dl_attempt_over, derived(out));
+    for mode in DISPATCH {
+        let free = run(&axioms, &limits(mode, 1, Expansion::Cautious));
+        assert_eq!(derived(&free), full.stats.dl_work, "mode {mode}");
+        let charged = free.stats.dl_guard_work;
+        assert!(charged > 0, "mode {mode} charges its lookups");
+        // below the plain posting's work both arms fall back alike
+        for bound in [1, full.stats.dl_work / 2] {
+            assert_eq!(
+                seen(&at(mode, bound)),
+                seen(&at(0, bound)),
+                "bound {bound} mode {mode}"
+            );
+        }
+        // at its own work, and above it, the arm answers as the plain posting does
+        for bound in [free.stats.dl_work, free.stats.dl_work * 2] {
+            let out = at(mode, bound);
+            assert_eq!(answer(&out), answer(&full), "bound {bound} mode {mode}");
+            assert!(!out.stats.dl_attempt_over, "bound {bound} mode {mode}");
+            assert_eq!(
+                out.stats.dl_work, free.stats.dl_work,
+                "bound {bound} mode {mode}"
+            );
+        }
+        // at the plain posting's own work only the charge of the lookups can pass the
+        // bound: the arm falls back and claims nothing wrong, or it finished before a
+        // check of the bound came, with the plain posting's answer
+        let between = at(mode, full.stats.dl_work);
+        if between.stats.dl_attempt_over {
+            assert!(!between.complete, "mode {mode}");
+            let got = answer(&between);
+            for (c, up) in &got.supers {
+                assert!(
+                    up.is_subset(&answer(&full).supers[c]),
+                    "mode {mode} class {c}"
+                );
+            }
+        } else {
+            assert_eq!(answer(&between), answer(&full), "mode {mode}");
+        }
+        assert!(at(0, full.stats.dl_work).complete, "mode {mode}");
+    }
+}
+
+/// A context that reads a wide directory and holds few of its partners does many reads
+/// for little derived work. The reads are charged, so a bound on derived conclusions that
+/// the plain posting stays within ends the run once the lookups alone have passed it,
+/// and the run falls back as it does past any work bound.
+#[test]
+fn unproductive_lookups_are_bounded_by_the_work_bound() {
+    use super::dl_rules::WORK_READS;
+    let groups = 1200;
+    let holders = 32;
+    let mut body = rare_rows(groups);
+    for j in 0..holders {
+        body.push_str(&format!("SubClassOf(:X{j} :Common)\n"));
+    }
+    let axioms = parse(&body);
+    let mode = LOCAL | GROUND | FROM_VIEW;
+    let plain = run(&axioms, &limits(0, 1, Expansion::Cautious));
+    let free = run(&axioms, &limits(mode, 1, Expansion::Cautious));
+    assert!(plain.complete);
+    assert_eq!(answer(&free), answer(&plain));
+    assert_eq!(derived(&free), plain.stats.dl_work);
+    let charged = free.stats.dl_guard_work;
+    // no holder has a partner, so every read of the lookups is in vain
+    assert!(charged >= holders * groups / WORK_READS, "{charged}");
+    let bound = plain.stats.dl_work + charged / 2;
+    let at = |mode| {
+        let l = Limits {
+            dl_attempt_work: Some(bound),
+            dl_work: Some(bound),
+            ..limits(mode, 1, Expansion::Cautious)
+        };
+        run(&axioms, &l)
+    };
+    let kept = at(0);
+    assert!(kept.complete && !kept.stats.dl_attempt_over);
+    let over = at(mode);
+    assert!(over.stats.dl_attempt_over, "the lookups pass the bound");
+    assert!(!over.complete);
+    let want = answer(&plain);
+    for (c, up) in &answer(&over).supers {
+        assert!(up.is_subset(&want.supers[c]), "class {c}");
+    }
+}
+
+/// Lookups of a few reads each are charged as one long lookup of as many reads is. Each
+/// class that holds the common atom reads a directory of eight groups, half of a
+/// conclusion's reads, and the reads that one lookup leaves short of a conclusion wait for
+/// the next, across the contexts' activations and on one thread and on four.
+#[test]
+fn short_lookups_carry_their_reads_to_the_next() {
+    use super::dl_rules::WORK_READS;
+    let groups = 8;
+    let holders = 96;
+    let mut body = rare_rows(groups);
+    for j in 0..holders {
+        body.push_str(&format!("SubClassOf(:X{j} :Common)\n"));
+    }
+    let axioms = parse(&body);
+    assert!(groups < WORK_READS);
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        let plain = run(&axioms, &limits(0, 1, expansion));
+        assert!(plain.complete);
+        let mut charged = Vec::new();
+        for threads in [1, 4] {
+            let out = run(
+                &axioms,
+                &limits(LOCAL | GROUND | FROM_VIEW, threads, expansion),
+            );
+            assert_eq!(
+                answer(&out),
+                answer(&plain),
+                "{threads} threads {expansion:?}"
+            );
+            // every holder reads the eight groups, and no lookup alone makes a conclusion
+            assert!(
+                out.stats.dl_guard_work >= holders * groups / WORK_READS,
+                "{} conclusions for {holders} lookups of {groups} groups, {threads} threads \
+                 {expansion:?}",
+                out.stats.dl_guard_work
+            );
+            if threads == 1 {
+                assert_eq!(derived(&out), plain.stats.dl_work, "{expansion:?}");
+            }
+            charged.push(out.stats.dl_guard_work);
+        }
+        // a run in steps charges the same on every schedule
+        if limits(0, 4, expansion).dl_steps() {
+            assert_eq!(charged[0], charged[1], "{expansion:?}");
         }
     }
 }
@@ -1150,4 +1346,386 @@ fn the_role_schema_is_declined_in_a_counting_run() {
     let plain = run(&axioms, &limits(0, 1, Expansion::Cautious));
     let role = run(&axioms, &limits(ROLE, 1, Expansion::Cautious));
     assert_eq!(role.stats.dl_work, plain.stats.dl_work);
+}
+
+/// A rooted run keeps the plain normalization of the schema too. The rooted rules search
+/// the existential form differently, and on some ontologies with nominals, inverse roles
+/// and self restrictions they pass the rooted bound that the plain form stays within.
+/// Both arms then normalize the same clauses and derive the same conclusions.
+#[test]
+fn the_role_schema_is_declined_in_a_rooted_run() {
+    let body = "\
+        SubClassOf(owl:Thing ObjectUnionOf(:H :K ObjectAllValuesFrom(:r ObjectComplementOf(:A))))\n\
+        SubClassOf(:H :Hit) SubClassOf(:K :Hit)\n\
+        ObjectPropertyAssertion(:r :a :b) ClassAssertion(:A :b)\n\
+        ObjectPropertyAssertion(:r :g :h)\n\
+        EquivalentClasses(:Na ObjectOneOf(:a)) EquivalentClasses(:Ng ObjectOneOf(:g))";
+    let a = same_everywhere(body);
+    assert!(below(&a, "Na", "Hit") && !below(&a, "Ng", "Hit"));
+    let axioms = parse(body);
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        let plain = run_in_order(&axioms, &limits(0, 1, expansion));
+        let role = run_in_order(&axioms, &limits(ROLE, 1, expansion));
+        assert_eq!(role.stats.dl_work, plain.stats.dl_work, "{expansion:?}");
+        assert_eq!(
+            role.stats.conclusions, plain.stats.conclusions,
+            "{expansion:?}"
+        );
+        assert_eq!(role.stats.clauses, plain.stats.clauses, "{expansion:?}");
+    }
+}
+
+/// The review's fixture of six axioms with nominals, an inverse role and a self
+/// restriction. With the role schema in its existential form the rooted run passed its
+/// default bound on derived conclusions, left two axioms out and answered unknown, where
+/// the plain form completes. Every arm now completes it without excluding an axiom, on
+/// one thread and on four and under both expansion strategies, with the answer and the
+/// work of the plain form.
+#[test]
+fn role_coverage_completes_rooted_in_every_arm() {
+    let text = include_str!("../../tests/fixtures/dl_absorb/role-coverage.ofn");
+    let reference = classify_file(text, &limits(0, 1, Expansion::Cautious)).unwrap();
+    assert!(reference.complete && reference.consistent);
+    let want = answer(&reference);
+    for threads in [1, 4] {
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            let plain = classify_file(text, &limits(0, threads, expansion)).unwrap();
+            for mode in [
+                0,
+                ROLE,
+                LOCAL | GROUND,
+                super::dl_absorb::DEFAULT,
+                super::dl_absorb::DEFAULT | FORCE,
+            ] {
+                let at = format!("mode {mode} threads {threads} {expansion:?}");
+                // the default limits, as the caller of the example takes them
+                let l = Limits {
+                    dl_absorb: Some(mode),
+                    threads,
+                    expansion,
+                    ..Limits::default()
+                };
+                let out = classify_file(text, &l).unwrap();
+                assert!(out.complete && out.complete_for_taken, "{at}");
+                assert!(out.consistent, "{at}");
+                assert_eq!(out.consistency, plain.consistency, "{at}");
+                assert!(out.incomplete.is_empty(), "{at}: {:?}", out.incomplete);
+                assert!(!out.stats.dl_rooted_over, "{at}");
+                assert!(!out.stats.dl_over_budget, "{at}");
+                assert!(!out.stats.dl_attempt_over, "{at}");
+                assert_eq!(out.stats.clauses, plain.stats.clauses, "{at}");
+                assert_eq!(answer(&out), want, "{at}");
+                // the schema keeps its plain form at the root, so the arm with only the
+                // schema's bit runs the plain arm's clauses
+                if mode == ROLE {
+                    assert_eq!(out.stats.dl_work, plain.stats.dl_work, "{at}");
+                    assert_eq!(out.stats.dl_guard_work, 0, "{at}");
+                }
+            }
+            // the kept classifier takes the same path
+            let doc = ofn_read::parse(text).unwrap();
+            let kept = Classifier::of(&doc.axioms)
+                .classify(&Limits {
+                    threads,
+                    expansion,
+                    ..Limits::default()
+                })
+                .unwrap();
+            assert!(kept.complete && !kept.stats.dl_rooted_over);
+            assert_eq!(answer(&kept), want, "kept threads {threads} {expansion:?}");
+        }
+    }
+}
+
+/// The review's fixture of 512 guarded rows under a memory limit of 1,530,000 bytes,
+/// which the plain postings finish within and the directory's admission passed. The
+/// directory is optional: a refused admission keeps the plain postings, so every arm
+/// completes under the limit with the plain arm's answer and peak.
+#[test]
+fn guard_memory_completes_under_the_cap_of_the_plain_postings() {
+    let text = include_str!("../../tests/fixtures/dl_absorb/guard-memory.ofn");
+    const CAP: usize = 1_530_000;
+    let capped = |mode: u8| Limits {
+        max_memory: Some(CAP),
+        ..limits(mode, 1, Expansion::Cautious)
+    };
+    let (plain, none) = watching(|| classify_file(text, &capped(0)));
+    let plain = plain.expect("the plain postings finish under the cap");
+    assert_eq!(none, Directory::default());
+    assert!(plain.complete && plain.stats.peak_memory <= CAP);
+    let want = answer(&plain);
+    // without a limit the default arm builds the directory, which the cap has no room for
+    let (free, built) =
+        watching(|| classify_file(text, &limits(LOCAL | GROUND, 1, Expansion::Cautious)));
+    let free = free.unwrap();
+    assert_eq!(built.built, 1);
+    assert!(free.stats.peak_memory > CAP, "{}", free.stats.peak_memory);
+    for mode in [
+        LOCAL,
+        GROUND,
+        LOCAL | GROUND,
+        super::dl_absorb::DEFAULT,
+        super::dl_absorb::DEFAULT | FORCE,
+    ] {
+        let (out, seen) = watching(|| classify_file(text, &capped(mode)));
+        let out = out.unwrap_or_else(|e| panic!("mode {mode} under the cap: {e:?}"));
+        assert!(out.complete, "mode {mode}");
+        assert_eq!(answer(&out), want, "mode {mode}");
+        assert!(
+            out.stats.peak_memory <= CAP,
+            "mode {mode}: {}",
+            out.stats.peak_memory
+        );
+        assert!(!out.stats.dl_over_budget, "mode {mode}");
+        // the directory was refused or given up, and the answer is the plain postings'
+        assert!(seen.refused + seen.retried > 0, "mode {mode}: {seen:?}");
+        assert_eq!(derived(&out), plain.stats.dl_work, "mode {mode}");
+    }
+    // on four threads and under the eager strategy too
+    for (threads, expansion) in [
+        (4, Expansion::Cautious),
+        (1, Expansion::Eager),
+        (4, Expansion::Eager),
+    ] {
+        let l = |mode: u8| Limits {
+            max_memory: Some(CAP),
+            ..limits(mode, threads, expansion)
+        };
+        if let Ok(p) = classify_file(text, &l(0)) {
+            let out = classify_file(text, &l(super::dl_absorb::DEFAULT))
+                .unwrap_or_else(|e| panic!("{threads} threads {expansion:?}: {e:?}"));
+            assert_eq!(answer(&out), answer(&p), "{threads} threads {expansion:?}");
+            assert_eq!(out.complete, p.complete, "{threads} threads {expansion:?}");
+        }
+    }
+}
+
+/// The directory never costs an answer. Under every memory limit of a sweep across the
+/// room that the directory needs, and under every allowance of a parent pool, a run that
+/// takes the guarded dispatch answers whenever the plain postings answer under the same
+/// bound, with the same answer. The fixture's peak comes after the index is built, so the
+/// sweep meets the directory that was admitted and whose memory then stopped a later
+/// phase, after which the run starts again with the plain postings. The admission that
+/// is refused before anything is allocated is in
+/// [`a_refused_directory_keeps_the_plain_postings_and_the_answer`].
+#[test]
+fn the_directory_never_costs_an_answer_under_a_cap_or_a_pool() {
+    let text = include_str!("../../tests/fixtures/dl_absorb/guard-memory.ofn");
+    let mode = LOCAL | GROUND;
+    let plain_free = classify_file(text, &limits(0, 1, Expansion::Cautious)).unwrap();
+    let guarded_free = classify_file(text, &limits(mode, 1, Expansion::Cautious)).unwrap();
+    let want = answer(&plain_free);
+    assert_eq!(answer(&guarded_free), want);
+    let (low, high) = (plain_free.stats.peak_memory, guarded_free.stats.peak_memory);
+    assert!(high > low);
+    let room = high - low;
+    let mut total = Directory::default();
+    let (mut both, mut kept) = (0, 0);
+    let steps = 96;
+    for step in 0..=steps {
+        // from below the plain postings' peak to above the directory's
+        let cap = low - room / 4 + (room + room / 2) * step / steps;
+        let capped = |mode: u8| Limits {
+            max_memory: Some(cap),
+            ..limits(mode, 1, Expansion::Cautious)
+        };
+        let plain = classify_file(text, &capped(0));
+        let (guarded, seen) = watching(|| classify_file(text, &capped(mode)));
+        total.built += seen.built;
+        total.refused += seen.refused;
+        total.retried += seen.retried;
+        match (&plain, &guarded) {
+            (Ok(p), Ok(g)) => {
+                both += 1;
+                assert_eq!(answer(g), answer(p), "cap {cap}");
+                assert_eq!(g.complete, p.complete, "cap {cap}");
+                assert!(
+                    g.stats.peak_memory <= cap,
+                    "cap {cap}: {}",
+                    g.stats.peak_memory
+                );
+                if seen.built > 0 && seen.retried == 0 {
+                    kept += 1;
+                }
+            }
+            (Ok(p), Err(e)) => panic!(
+                "cap {cap}: the plain postings answer (complete {}) and the directory's arm \
+                 stops with {e:?} after {seen:?}",
+                p.complete
+            ),
+            (Err(Error::Memory { .. }), Ok(g)) => {
+                // the directory's arm may only answer more: nothing wrong, and within the cap
+                for (c, up) in &answer(g).supers {
+                    assert!(up.is_subset(&want.supers[c]), "cap {cap} class {c}");
+                }
+                assert!(g.stats.peak_memory <= cap, "cap {cap}");
+            }
+            (Err(Error::Memory { .. }), Err(Error::Memory { .. })) => {}
+            (p, g) => panic!(
+                "cap {cap}: {:?} and {:?}",
+                p.as_ref().err(),
+                g.as_ref().err()
+            ),
+        }
+    }
+    assert!(
+        both > 0 && kept > 0,
+        "{both} answered, {kept} with the directory"
+    );
+    // the fixture's peak comes after the build, so its caps give the directory up there
+    assert!(total.retried > 0, "no cap gave the directory up: {total:?}");
+
+    // the parent pool: every allowance between the two runs' grants
+    let grants = |mode: u8| {
+        let granted = Arc::new(AtomicUsize::new(0));
+        let count = granted.clone();
+        let l = Limits {
+            charge: Some(Arc::new(move |b| {
+                count.fetch_add(b, Ordering::Relaxed);
+                true
+            })),
+            ..limits(mode, 1, Expansion::Cautious)
+        };
+        let out = classify_file(text, &l).unwrap();
+        assert_eq!(answer(&out), want, "mode {mode} under a pool that grants");
+        granted.load(Ordering::Relaxed)
+    };
+    let (low, high) = (grants(0), grants(mode));
+    assert!(high >= low && low > 0, "{low} and {high}");
+    let room = (high - low).max(4096);
+    let pooled = |mode: u8, allowance: usize| {
+        let held = Arc::new(AtomicUsize::new(0));
+        let pool = held.clone();
+        Limits {
+            charge: Some(Arc::new(move |b| {
+                // a refused grant is not counted as given
+                let had = pool.load(Ordering::Relaxed);
+                let fits = had + b <= allowance;
+                if fits {
+                    pool.store(had + b, Ordering::Relaxed);
+                }
+                fits
+            })),
+            ..limits(mode, 1, Expansion::Cautious)
+        }
+    };
+    let mut pool_total = Directory::default();
+    let mut both = 0;
+    for step in 0..=steps {
+        let allowance = low - room / 4 + (room + room / 2) * step / steps;
+        let plain = classify_file(text, &pooled(0, allowance));
+        let (guarded, seen) = watching(|| classify_file(text, &pooled(mode, allowance)));
+        pool_total.built += seen.built;
+        pool_total.refused += seen.refused;
+        pool_total.retried += seen.retried;
+        match (&plain, &guarded) {
+            (Ok(p), Ok(g)) => {
+                both += 1;
+                assert_eq!(answer(g), answer(p), "allowance {allowance}");
+                assert_eq!(g.complete, p.complete, "allowance {allowance}");
+            }
+            (Ok(p), Err(e)) => panic!(
+                "allowance {allowance}: the plain postings answer (complete {}) and the \
+                 directory's arm stops with {e:?} after {seen:?}",
+                p.complete
+            ),
+            (Err(Error::Memory { .. }), Ok(g)) => {
+                for (c, up) in &answer(g).supers {
+                    assert!(
+                        up.is_subset(&want.supers[c]),
+                        "allowance {allowance} class {c}"
+                    );
+                }
+            }
+            (Err(Error::Memory { .. }), Err(Error::Memory { .. })) => {}
+            (p, g) => panic!(
+                "allowance {allowance}: {:?} and {:?}",
+                p.as_ref().err(),
+                g.as_ref().err()
+            ),
+        }
+    }
+    assert!(both > 0, "no allowance answered");
+    assert!(
+        pool_total.refused + pool_total.retried > 0,
+        "no allowance gave the directory up: {pool_total:?}"
+    );
+}
+
+/// A refused admission of the directory is no refusal of the run. A pool that refuses
+/// one grant and gives every other one is asked, in turn, to refuse each grant that the
+/// build asks before it has the directory. Where the refused grant is the directory's
+/// own, or the admission of the index that only the directory asked for ahead of the
+/// caller, the build allocates no directory and the run answers in full with the plain
+/// postings. No refusal gives a wrong answer.
+#[test]
+fn a_refused_directory_keeps_the_plain_postings_and_the_answer() {
+    use super::admission_test::{self, Point};
+    let mut body = rare_rows(96);
+    for j in 0..24 {
+        body.push_str(&format!(
+            "SubClassOf(:X{j} :Common) SubClassOf(:X{j} :Rare{j})\n"
+        ));
+    }
+    let axioms = parse(&body);
+    let mode = LOCAL | GROUND;
+    let plain = run(&axioms, &limits(0, 1, Expansion::Cautious));
+    let want = answer(&plain);
+    // the grants that the run asks before the directory is built
+    let calls = Arc::new(AtomicUsize::new(0));
+    let at_build = Arc::new(AtomicUsize::new(usize::MAX));
+    let (count, mark, read) = (calls.clone(), at_build.clone(), calls.clone());
+    let giving = Limits {
+        charge: Some(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        })),
+        ..limits(mode, 1, Expansion::Cautious)
+    };
+    let out = admission_test::with_hook(
+        move |pt| {
+            if let Point::GuardDirectory { .. } = pt {
+                mark.store(read.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        },
+        || Classifier::of(&axioms).classify(&giving),
+    );
+    assert_eq!(answer(&out.unwrap()), want);
+    let before = at_build.load(Ordering::Relaxed);
+    assert!(before != usize::MAX && before > 0, "{before}");
+    let mut kept_plain = 0;
+    for k in 0..before {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let l = Limits {
+            charge: Some(Arc::new(move |_| {
+                asked.fetch_add(1, Ordering::Relaxed) != k
+            })),
+            ..limits(mode, 1, Expansion::Cautious)
+        };
+        let (out, seen) = watching(|| Classifier::of(&axioms).classify(&l));
+        match out {
+            Ok(o) if o.complete => {
+                assert_eq!(answer(&o), want, "grant {k}");
+                if seen.refused > 0 {
+                    // the build kept the plain postings and the run went on with them
+                    assert_eq!((seen.built, seen.retried), (0, 0), "grant {k}");
+                    assert_eq!(derived(&o), plain.stats.dl_work, "grant {k}");
+                    assert_eq!(o.stats.dl_guard_work, 0, "grant {k}");
+                    kept_plain += 1;
+                }
+            }
+            // a grant that the run cannot do without: it falls back or stops
+            Ok(o) => {
+                for (c, up) in &answer(&o).supers {
+                    assert!(up.is_subset(&want.supers[c]), "grant {k} class {c}");
+                }
+            }
+            Err(Error::Memory { .. }) => {}
+            Err(e) => panic!("grant {k}: {e:?}"),
+        }
+    }
+    assert!(
+        kept_plain > 0,
+        "no refused grant of {before} left the run with the plain postings"
+    );
 }

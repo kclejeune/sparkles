@@ -3061,24 +3061,45 @@ pub(super) fn hyper_at<S: Sink>(
         let meter = Meter::checks();
         let mut present = [0u32; super::dl_absorb::PRESENT];
         // the guarded rows of the atom whose partner has a premise at the constant, when
-        // the atom has a directory and one dispatch can merge them
+        // the atom has a directory and one dispatch can merge them. The reads of the
+        // lookup and of the merge are charged to the work bound on a meter of their own,
+        // and the rows' handler keeps the meter that only checks the bounds.
         let mut narrowed = None;
         if let Some(view) = dx.guard_view(super::dl_absorb::GROUND, d) {
-            match present_partners_at(ix, st, &*out, &meter, &view, u, &mut present) {
+            let lookup = Meter::new(super::dl_rules::Bill::Guard);
+            match present_partners_at(ix, st, out, &lookup, &view, u, &mut present) {
                 // a check of the bounds stopped the lookup, as it stops a row's handler
                 None => {
+                    super::dl_rules::finish_guard_meter(lookup, out);
                     mark_interrupted(st);
                     return false;
                 }
-                Some(n) if n <= present.len() && n < view.len() => narrowed = Some((view, n)),
+                Some(n) if n <= present.len() && n < view.len() => {
+                    narrowed = Some((view, n, lookup));
+                }
                 // the constant holds every partner, or more than one dispatch merges
-                Some(_) => {}
+                Some(_) => {
+                    if !super::dl_rules::finish_guard_meter(lookup, out) {
+                        mark_interrupted(st);
+                        return false;
+                    }
+                }
             }
         }
         let done = match narrowed {
-            Some((view, n)) => {
-                let done = view.merge(&present[..n], |id| {
-                    super::dl_rules::with_hyper_rows(
+            Some((view, n, lookup)) => {
+                let mut merge = view.merging(&present[..n]);
+                let mut done = true;
+                loop {
+                    // the heads that the step compares count before it reads them
+                    if !lookup.read_mut(merge.reads(), out) {
+                        done = false;
+                        break;
+                    }
+                    let Some(id) = merge.step() else {
+                        break;
+                    };
+                    if !super::dl_rules::with_hyper_rows(
                         ix,
                         st,
                         std::slice::from_ref(&id),
@@ -3092,13 +3113,16 @@ pub(super) fn hyper_at<S: Sink>(
                                 &meter,
                             )
                         },
-                    )
-                });
+                    ) {
+                        done = false;
+                        break;
+                    }
+                }
                 #[cfg(debug_assertions)]
                 if done {
-                    same_present_at(ix, st, &*out, &view, u, &present[..n]);
+                    same_present_at(ix, st, out, &view, u, &present[..n]);
                 }
-                done
+                super::dl_rules::finish_guard_meter(lookup, out) && done
             }
             None => super::dl_rules::with_hyper_rows(
                 ix,
@@ -3150,11 +3174,13 @@ pub(super) fn hyper_at<S: Sink>(
 /// A view with many more groups than the store has processed clauses over `u` is read
 /// from the constant's side, through the store's index of clauses by term. Any other view
 /// is read from its own side, with one probe of the store for each group. A debug build
-/// checks that the two sides find the same groups.
+/// checks that the two sides find the same groups. The reads of the side taken go to
+/// `meter`, which charges them as its bill says, and the debug build's second lookup
+/// charges nothing.
 fn present_partners_at<S: Sink>(
     ix: &Index,
     st: &State,
-    out: &S,
+    out: &mut S,
     meter: &Meter,
     view: &super::dl_absorb::View<'_>,
     u: u32,
@@ -3193,15 +3219,15 @@ fn present_partners_at<S: Sink>(
         let mut other = [0u32; super::dl_absorb::PRESENT];
         if let Some(m) = present_from_view_at(ix, d, out, &check, view, u, &mut other) {
             let room = present.len();
-            let (mut a, mut b) = (
-                present[..n.min(room)].to_vec(),
-                other[..m.min(room)].to_vec(),
-            );
-            a.sort_unstable();
-            b.sort_unstable();
             debug_assert!(
-                (n > room && m > room) || a == b,
-                "the two sides of the ground lookup differ at constant {u}: {a:?} against {b:?}"
+                (n > room && m > room)
+                    || super::dl_absorb::same_groups(
+                        &present[..n.min(room)],
+                        &other[..m.min(room)]
+                    ),
+                "the two sides of the ground lookup differ at constant {u}: {:?} against {:?}",
+                &present[..n.min(room)],
+                &other[..m.min(room)]
             );
         }
     }
@@ -3211,12 +3237,12 @@ fn present_partners_at<S: Sink>(
 /// A debug build's check that a ground dispatch left the premises of the partners at the
 /// constant as the lookup found them. The rows are chosen before the first of them runs,
 /// so a premise that a row's handler added to the store would be one the plain posting
-/// reads and the dispatch does not.
+/// reads and the dispatch does not. The check charges nothing and compares on the stack.
 #[cfg(debug_assertions)]
 fn same_present_at<S: Sink>(
     ix: &Index,
     st: &State,
-    out: &S,
+    out: &mut S,
     view: &super::dl_absorb::View<'_>,
     u: u32,
     before: &[u32],
@@ -3232,12 +3258,10 @@ fn same_present_at<S: Sink>(
     let Some(m) = present_from_view_at(ix, d, out, &Meter::checks(), view, u, &mut after) else {
         return;
     };
-    let (mut a, mut b) = (before.to_vec(), after[..m.min(after.len())].to_vec());
-    a.sort_unstable();
-    b.sort_unstable();
     debug_assert!(
-        m <= after.len() && a == b,
-        "a ground dispatch changed the partners held at constant {u}: {a:?} became {b:?}"
+        m <= after.len() && super::dl_absorb::same_groups(before, &after[..m.min(after.len())]),
+        "a ground dispatch changed the partners held at constant {u}: {before:?} became {:?}",
+        &after[..m.min(after.len())]
     );
 }
 
@@ -3246,7 +3270,7 @@ fn same_present_at<S: Sink>(
 fn present_from_view_at<S: Sink>(
     ix: &Index,
     d: &DlSt,
-    out: &S,
+    out: &mut S,
     meter: &Meter,
     view: &super::dl_absorb::View<'_>,
     u: u32,
@@ -3255,7 +3279,7 @@ fn present_from_view_at<S: Sink>(
     let mut n = 0usize;
     let inv = inv_of(ix, dix(ix));
     for g in 0..view.len() {
-        if !meter.read(1, out) {
+        if !meter.read_mut(1, out) {
             return None;
         }
         let Some(l) = out
@@ -3267,7 +3291,7 @@ fn present_from_view_at<S: Sink>(
         };
         let mut live = false;
         for &i in d.store.by_xl.get(&l).into_iter().flatten() {
-            if !meter.read(1, out) {
+            if !meter.read_mut(1, out) {
                 return None;
             }
             if !d.store.clauses[i as usize].dead {
@@ -3296,7 +3320,7 @@ fn present_from_view_at<S: Sink>(
 fn present_from_constant_at<S: Sink>(
     ix: &Index,
     d: &DlSt,
-    out: &S,
+    out: &mut S,
     meter: &Meter,
     view: &super::dl_absorb::View<'_>,
     u: u32,
@@ -3306,14 +3330,14 @@ fn present_from_constant_at<S: Sink>(
     let mut n = 0usize;
     let inv = inv_of(ix, dix(ix));
     for &i in list {
-        if !meter.read(1, out) {
+        if !meter.read_mut(1, out) {
             return None;
         }
         if d.store.clauses[i as usize].dead {
             continue;
         }
         for l in d.store.maxes(i) {
-            if !meter.read(1, out) {
+            if !meter.read_mut(1, out) {
                 return None;
             }
             let XLit::Atom(a, RTerm::C(v)) = out.dl().lits.view(l, inv) else {

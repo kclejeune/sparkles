@@ -947,8 +947,10 @@ impl DlIx {
 
     /// Builds the directory of guarded rows ([`super::dl_absorb::GuardIx`]) when the run
     /// takes a guarded dispatch and some atom has enough guarded rows. The directory's
-    /// lists and its scratch are admitted before they are allocated, and the answer is
-    /// the bytes retained, zero without a directory.
+    /// boxed header, its lists and its scratch are admitted before they are allocated,
+    /// and the answer is the bytes retained, zero without a directory. A refused
+    /// admission leaves the index without a directory, which the caller may take as the
+    /// plain postings.
     pub(super) fn build_guards(
         &mut self,
         tick: &mut impl FnMut(usize) -> Result<(), super::index::Halt>,
@@ -960,9 +962,14 @@ impl DlIx {
         }
         let force = self.absorb & FORCE != 0;
         let built = GuardIx::build(&self.clauses, &self.by_body, force, tick, admit)?;
-        let bytes = built.as_ref().map_or(0, GuardIx::bytes);
-        self.guards = built.map(Box::new);
+        let bytes = built.as_deref().map_or(0, GuardIx::bytes);
+        self.guards = built;
         Ok(bytes)
+    }
+
+    /// Whether the index holds a directory of guarded rows.
+    pub(super) fn has_guards(&self) -> bool {
+        self.guards.is_some()
     }
 
     /// The directory of atom `d` for the dispatch that `bit` of [`super::dl_absorb`]
@@ -2424,6 +2431,14 @@ pub struct DlRun {
     /// Carried cumulative read count across algebraic cardinality solves so repeated small
     /// solves bill whole conclusions (`WORK_READS` reads each) to the Tier D attempt meter.
     pub(super) card_reads: AtomicUsize,
+    /// The reads of the guarded dispatch's lookups and merges that the activations left
+    /// short of a conclusion, so that many short lookups charge whole conclusions
+    /// ([`finish_guard_meter`], [`DlRun::fold_guard_reads`]).
+    pub(super) guard_reads: AtomicUsize,
+    /// The ledger of the guarded dispatch: the conclusions that its lookups and merges
+    /// charged to the work bound for their reads. They are part of [`DlRun::work`], and
+    /// the conclusions the run derived are the work less this count.
+    guard_work: AtomicUsize,
 }
 
 /// [`DlRun::mrepair`]: M-send and M-return are on.
@@ -2734,6 +2749,8 @@ impl DlRun {
         *self.exhausted.get_mut() = false;
         *self.root_empty.get_mut() = false;
         *self.card_reads.get_mut() = 0;
+        *self.guard_reads.get_mut() = 0;
+        *self.guard_work.get_mut() = 0;
         for c in &mut self.mcount {
             *c.get_mut() = 0;
         }
@@ -2866,6 +2883,33 @@ impl DlRun {
         if let Some(a) = self.adaptive.as_deref() {
             a.root_work.fetch_add(n, Ordering::Relaxed);
         }
+    }
+    /// Counts `n` conclusions that the guarded dispatch charged for its reads, which the
+    /// caller also counts as work.
+    #[inline]
+    pub(super) fn count_guard(&self, n: usize) {
+        if n > 0 {
+            self.guard_work.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+    /// Adds the reads that an activation's lookups left short of a conclusion to the
+    /// run's, and charges a conclusion to the work bound and to the dispatch's ledger for
+    /// every [`WORK_READS`] that the sum passes. The sum is the same on every schedule.
+    pub(super) fn fold_guard_reads(&self, reads: usize) {
+        if reads == 0 {
+            return;
+        }
+        let prev = self.guard_reads.fetch_add(reads, Ordering::Relaxed);
+        let billed = (prev.saturating_add(reads) / WORK_READS).saturating_sub(prev / WORK_READS);
+        if billed > 0 {
+            self.count_guard(billed);
+            self.count(billed);
+        }
+    }
+    /// The conclusions that the guarded dispatch charged for its reads so far.
+    #[cfg(test)]
+    pub(super) fn guard_work(&self) -> usize {
+        self.guard_work.load(Ordering::Relaxed)
     }
     /// Counts `n` direct marker-repair work units when diagnostic mode is active.
     #[inline]
@@ -8449,6 +8493,11 @@ pub(super) enum Bill {
     /// as `Work`, and the same count in the repair's statistics, as the repair's scans
     /// count
     Repair,
+    /// as `Work`, and the same count in the run's ledger of the guarded dispatch
+    /// ([`DlRun::guard_work`]), so that the conclusions a run derived are its work less
+    /// that ledger. A meter of this kind ends through [`finish_guard_meter`], which
+    /// carries the reads short of a conclusion to the next lookup.
+    Guard,
 }
 
 /// Roadmap item 1280's meter of the reads of Tier D's rooted rules and of item 1231's
@@ -8698,6 +8747,10 @@ impl Meter {
                 out.dl().count_mrepair(w);
                 out.worked(w);
             }
+            Bill::Guard => {
+                out.dl().count_guard(w);
+                out.worked(w);
+            }
         }
     }
 
@@ -8849,34 +8902,56 @@ fn hyper_x<S: Sink>(
     let dx = dix(ix);
     if let Some(view) = dx.guard_view(super::dl_absorb::LOCAL, d) {
         found.rule = "hyper";
+        // the reads of the lookup and of the merge are charged to the work bound
+        let meter = Meter::new(Bill::Guard);
         let mut present = [0u32; super::dl_absorb::PRESENT];
-        match present_partners_x(dx, st, &view, &mut present, &*out) {
+        let narrowed = match present_partners_x(dx, st, &view, &mut present, out, &meter) {
             // a check of the bounds stopped the lookup, as it stops a row's handler
-            None => return false,
-            // a context that holds every partner visits the whole posting
-            Some(n) if n <= present.len() && n < view.len() => {
-                let done = view.merge(&present[..n], |id| {
-                    with_hyper_rows(
-                        ix,
-                        st,
-                        std::slice::from_ref(&id),
-                        d,
-                        None,
-                        found,
-                        out,
-                        |st, out, found, body, head| {
-                            hyper_clause(ix, st, body, head, d, prem, found, out)
-                        },
-                    )
-                });
-                #[cfg(debug_assertions)]
-                if done {
-                    same_present_x(dx, st, &view, &present[..n], &*out);
-                }
-                return done;
+            None => {
+                finish_guard_meter(meter, out);
+                return false;
             }
-            // the context holds every partner, or more than one dispatch merges
-            Some(_) => {}
+            Some(n) if n <= present.len() && n < view.len() => Some(n),
+            // the context holds every partner, or more than one dispatch merges, and
+            // visits the whole posting
+            Some(_) => None,
+        };
+        if let Some(n) = narrowed {
+            let mut merge = view.merging(&present[..n]);
+            let mut done = true;
+            loop {
+                // the heads that the step compares count before it reads them
+                if !meter.read_mut(merge.reads(), out) {
+                    done = false;
+                    break;
+                }
+                let Some(id) = merge.step() else {
+                    break;
+                };
+                if !with_hyper_rows(
+                    ix,
+                    st,
+                    std::slice::from_ref(&id),
+                    d,
+                    None,
+                    found,
+                    out,
+                    |st, out, found, body, head| {
+                        hyper_clause(ix, st, body, head, d, prem, found, out)
+                    },
+                ) {
+                    done = false;
+                    break;
+                }
+            }
+            #[cfg(debug_assertions)]
+            if done {
+                same_present_x(dx, st, &view, &present[..n], out);
+            }
+            return finish_guard_meter(meter, out) && done;
+        }
+        if !finish_guard_meter(meter, out) {
+            return false;
         }
     }
     with_hyper_rows(
@@ -8896,7 +8971,7 @@ fn hyper_x<S: Sink>(
 /// atom, under the same policy for selected clauses as [`for_each_partner_x`]. Each stored
 /// entry it passes is a read of `meter`. `None` once a check of the bounds stopped it.
 #[inline]
-fn holds_partner_x<S: Sink + ?Sized>(st: &State, out: &S, meter: &Meter, a: Ex) -> Option<bool> {
+fn holds_partner_x<S: Sink>(st: &State, out: &mut S, meter: &Meter, a: Ex) -> Option<bool> {
     if st.subs.contains(&a) {
         return Some(true);
     }
@@ -8906,7 +8981,7 @@ fn holds_partner_x<S: Sink + ?Sized>(st: &State, out: &S, meter: &Meter, a: Ex) 
     let (d, entries) = entries;
     let allow_sel = sel_partners_x();
     for &i in entries {
-        if !meter.read(1, out) {
+        if !meter.read_mut(1, out) {
             return None;
         }
         let s = &d.store.clauses[i as usize];
@@ -8926,13 +9001,16 @@ fn holds_partner_x<S: Sink + ?Sized>(st: &State, out: &S, meter: &Meter, a: Ex) 
 /// side, with one search of the view for each atom the context holds. Any other view is
 /// read from its own side, with one probe of the context for each group. Both read the
 /// same test, [`holds_partner_x`], and a debug build checks that they find the same groups.
+/// The reads of the side taken go to `meter`, which charges them as its [`Bill`] says. The
+/// debug build's second lookup charges nothing.
 #[cfg_attr(not(test), allow(unused_variables))]
-fn present_partners_x<S: Sink + ?Sized>(
+fn present_partners_x<S: Sink>(
     dx: &DlIx,
     st: &State,
     view: &super::dl_absorb::View<'_>,
     present: &mut [u32; super::dl_absorb::PRESENT],
-    out: &S,
+    out: &mut S,
+    meter: &Meter,
 ) -> Option<usize> {
     #[cfg(test)]
     if dx.absorb & super::dl_absorb::ONE_WAY != 0 {
@@ -8940,7 +9018,6 @@ fn present_partners_x<S: Sink + ?Sized>(
         // looks for its partners, so a row fires only when its rare atom arrives last
         return Some(0);
     }
-    let meter = Meter::checks();
     let held = st.subs.len() + dl(st).map_or(0, |d| d.store.by_x.len());
     let from_context = view.len() / 2 > held;
     #[cfg(test)]
@@ -8953,24 +9030,24 @@ fn present_partners_x<S: Sink + ?Sized>(
         }
     };
     if !from_context {
-        return present_from_view_x(st, view, present, out, &meter);
+        return present_from_view_x(st, view, present, out, meter);
     }
-    let n = present_from_context_x(st, view, present, out, &meter)?;
+    let n = present_from_context_x(st, view, present, out, meter)?;
     #[cfg(debug_assertions)]
     {
         let check = Meter::checks();
         let mut other = [0u32; super::dl_absorb::PRESENT];
         if let Some(m) = present_from_view_x(st, view, &mut other, out, &check) {
             let room = present.len();
-            let (mut a, mut b) = (
-                present[..n.min(room)].to_vec(),
-                other[..m.min(room)].to_vec(),
-            );
-            a.sort_unstable();
-            b.sort_unstable();
             debug_assert!(
-                (n > room && m > room) || a == b,
-                "the two sides of the lookup over x differ: {a:?} against {b:?}"
+                (n > room && m > room)
+                    || super::dl_absorb::same_groups(
+                        &present[..n.min(room)],
+                        &other[..m.min(room)]
+                    ),
+                "the two sides of the lookup over x differ: {:?} against {:?}",
+                &present[..n.min(room)],
+                &other[..m.min(room)]
             );
         }
     }
@@ -8980,15 +9057,15 @@ fn present_partners_x<S: Sink + ?Sized>(
 /// A debug build's check that a dispatch left the context's premises of the partners as
 /// the lookup found them. The rows are chosen before the first of them runs, so a premise
 /// that a row's handler added to the context would be one the plain posting reads and
-/// the dispatch does not.
+/// the dispatch does not. The check charges nothing and compares on the stack.
 #[cfg(debug_assertions)]
 #[cfg_attr(not(test), allow(unused_variables))]
-fn same_present_x<S: Sink + ?Sized>(
+fn same_present_x<S: Sink>(
     dx: &DlIx,
     st: &State,
     view: &super::dl_absorb::View<'_>,
     before: &[u32],
-    out: &S,
+    out: &mut S,
 ) {
     #[cfg(test)]
     if dx.absorb & super::dl_absorb::ONE_WAY != 0 {
@@ -8998,12 +9075,10 @@ fn same_present_x<S: Sink + ?Sized>(
     let Some(m) = present_from_view_x(st, view, &mut after, out, &Meter::checks()) else {
         return;
     };
-    let (mut a, mut b) = (before.to_vec(), after[..m.min(after.len())].to_vec());
-    a.sort_unstable();
-    b.sort_unstable();
     debug_assert!(
-        m <= after.len() && a == b,
-        "a dispatch changed the partners that the context holds: {a:?} became {b:?}"
+        m <= after.len() && super::dl_absorb::same_groups(before, &after[..m.min(after.len())]),
+        "a dispatch changed the partners that the context holds: {before:?} became {:?}",
+        &after[..m.min(after.len())]
     );
 }
 
@@ -9018,16 +9093,16 @@ fn put_present(present: &mut [u32; super::dl_absorb::PRESENT], n: &mut usize, g:
 }
 
 /// [`present_partners_x`] from the directory's side.
-fn present_from_view_x<S: Sink + ?Sized>(
+fn present_from_view_x<S: Sink>(
     st: &State,
     view: &super::dl_absorb::View<'_>,
     present: &mut [u32; super::dl_absorb::PRESENT],
-    out: &S,
+    out: &mut S,
     meter: &Meter,
 ) -> Option<usize> {
     let mut n = 0usize;
     for g in 0..view.len() {
-        if !meter.read(1, out) {
+        if !meter.read_mut(1, out) {
             return None;
         }
         if holds_partner_x(st, out, meter, view.partner(g))? && !put_present(present, &mut n, g) {
@@ -9039,16 +9114,16 @@ fn present_from_view_x<S: Sink + ?Sized>(
 
 /// [`present_partners_x`] from the context's side: its units, and the atoms that its
 /// store indexes a processed clause under.
-fn present_from_context_x<S: Sink + ?Sized>(
+fn present_from_context_x<S: Sink>(
     st: &State,
     view: &super::dl_absorb::View<'_>,
     present: &mut [u32; super::dl_absorb::PRESENT],
-    out: &S,
+    out: &mut S,
     meter: &Meter,
 ) -> Option<usize> {
     let mut n = 0usize;
     for &a in st.subs.iter() {
-        if !meter.read(1, out) {
+        if !meter.read_mut(1, out) {
             return None;
         }
         if let Some(g) = view.find(a)
@@ -9058,7 +9133,7 @@ fn present_from_context_x<S: Sink + ?Sized>(
         }
     }
     for &a in dl(st).into_iter().flat_map(|d| d.store.by_x.keys()) {
-        if !meter.read(1, out) {
+        if !meter.read_mut(1, out) {
             return None;
         }
         // a unit of the atom gave its group above
@@ -11048,6 +11123,39 @@ fn finish_card_meter<S: Sink>(meter: Meter, guard: &mut Guard<'_, S>) -> bool {
         }
     }
     !guard.stopped()
+}
+
+/// Ends the meter of a guarded dispatch ([`Bill::Guard`]): the reads that its checks did
+/// not charge yet join the reads that earlier lookups left short of a conclusion, and
+/// every [`WORK_READS`] of the sum charge one conclusion to the work bound and to the
+/// dispatch's ledger. The rest waits for the next lookup in the activation's count
+/// ([`Sink::guard_reads`]), which the saturation folds into the run's as the activation or
+/// its step ends, and in the run's count for a sink that keeps none. Lookups of a few
+/// reads each are so charged as one long lookup of as many reads is.
+///
+/// The end of a meter checks no bound of its own. The meter checks the bounds at every
+/// [`METER_CHECK`] reads of the activation, which is where a run that the charge took past
+/// its work bound stops, so a short lookup pays for no check. False once a check of the
+/// bounds stopped the meter.
+pub(super) fn finish_guard_meter<S: Sink>(meter: Meter, out: &mut S) -> bool {
+    debug_assert_eq!(meter.bill, Bill::Guard);
+    let stopped = meter.stopped();
+    let carry = meter.unbilled.replace(0);
+    if carry > 0 {
+        let billed = if let Some(cell) = out.guard_reads() {
+            let total = cell.get().saturating_add(carry);
+            cell.set(total % WORK_READS);
+            total / WORK_READS
+        } else {
+            let prev = out.dl().guard_reads.fetch_add(carry, Ordering::Relaxed);
+            (prev.saturating_add(carry) / WORK_READS).saturating_sub(prev / WORK_READS)
+        };
+        if billed > 0 {
+            out.dl().count_guard(billed);
+            out.worked(billed);
+        }
+    }
+    !stopped
 }
 
 /// Whether the indexed algebraic background carries intrinsic upper bounds or filler/role

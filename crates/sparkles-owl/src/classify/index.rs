@@ -350,6 +350,10 @@ pub struct Interner {
     /// ([`Interner::made_universal`]) and no normalization has named since, which a
     /// later run over the same interner does not unfold again
     made_universals: FxHashSet<Ex>,
+    /// whether the last build of an index over this interner kept a directory of guarded
+    /// rows ([`super::dl_absorb::GuardIx`]), which a run that then stops on memory reads to
+    /// start again with the plain postings
+    pub(super) guards_built: bool,
     /// whether this is the interner of a chunk of a parallel normalization, which keeps
     /// intersections whole as [`Node::And`]
     chunk: bool,
@@ -3918,6 +3922,7 @@ impl Index {
         counted: bool,
     ) -> Result<Index, Halt> {
         super::saturate::pin_page_layout();
+        it.guards_built = false;
         let counted = counted && ax.horn.is_none() && ax.dl.is_none() && it.dt_run.is_none();
         let interner_before = if counted { it.bytes() } else { 0 };
         let mut ix = Index {
@@ -4355,6 +4360,12 @@ impl Index {
                 let mut pair_budget = super::horn::PairBudget::new(limit, ax);
                 // The side tables and the directory of guarded rows are admitted on top
                 // of the index built so far, which the caller admits only after the build.
+                // The directory is optional. When it alone asks for this admission, a
+                // refusal here is no refusal of the index: the caller's own admission
+                // decides that, as it does for a run without a directory, and the run
+                // keeps the plain postings.
+                let directory_only = !needs_top && !needs_card;
+                let mut directory_refused = false;
                 #[cfg(test)]
                 let mut index_charged = 0usize;
                 if charge.is_some() || limit.is_some() {
@@ -4362,12 +4373,17 @@ impl Index {
                         .bytes_poll(&mut tick)?
                         .checked_add(dx.bytes_poll(&mut tick)?)
                         .ok_or(Halt::Memory(usize::MAX))?;
-                    if let Some(g) = &mut charge {
-                        g.grow(base_index).map_err(halt)?;
+                    let admitted = if let Some(g) = &mut charge {
+                        g.grow(base_index).map_err(halt)
                     } else {
                         pair_budget.init_baseline_poll(it, &mut tick)?;
                         pair_budget.set_fixed(base_index);
-                        pair_budget.check(it, 0)?;
+                        pair_budget.check(it, 0)
+                    };
+                    match admitted {
+                        Ok(()) => {}
+                        Err(Halt::Memory(_)) if directory_only => directory_refused = true,
+                        Err(e) => return Err(e),
                     }
                     #[cfg(test)]
                     {
@@ -4380,14 +4396,16 @@ impl Index {
                         return Ok(());
                     }
                     if grow {
-                        live_scratch = live_scratch
+                        // a refused grant leaves the count of live scratch as it was
+                        let grown = live_scratch
                             .checked_add(bytes)
                             .ok_or(Halt::Memory(usize::MAX))?;
                         if let Some(g) = &mut charge {
                             g.grow(bytes).map_err(halt)?;
                         } else if pair_budget.is_bounded() {
-                            pair_budget.check(it, live_scratch)?;
+                            pair_budget.check(it, grown)?;
                         }
+                        live_scratch = grown;
                     } else {
                         let drop_bytes = bytes.min(live_scratch);
                         live_scratch -= drop_bytes;
@@ -4413,21 +4431,39 @@ impl Index {
                         .checked_add(card_bytes)
                         .ok_or(Halt::Memory(usize::MAX))?;
                 }
-                if needs_guards {
-                    let guard_bytes = dx.build_guards(&mut tick, &mut admit)?;
-                    #[cfg(test)]
-                    super::admission_test::hit(super::admission_test::Point::GuardDirectory {
-                        charged: index_charged,
-                        directory: guard_bytes,
-                        index: ix.bytes().saturating_add(
-                            dx.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
-                                .unwrap_or_else(|e| match e {}),
-                        ),
-                    });
-                    retained = retained
-                        .checked_add(guard_bytes)
-                        .ok_or(Halt::Memory(usize::MAX))?;
+                if needs_guards && !directory_refused {
+                    // A refused admission allocates nothing, and the run keeps the plain
+                    // postings, which give the same answer. A stop still ends the build.
+                    match dx.build_guards(&mut tick, &mut admit) {
+                        Ok(guard_bytes) => {
+                            #[cfg(test)]
+                            super::admission_test::hit(
+                                super::admission_test::Point::GuardDirectory {
+                                    charged: index_charged,
+                                    directory: guard_bytes,
+                                    index: ix.bytes().saturating_add(
+                                        dx.bytes_poll(&mut |_| {
+                                            Ok::<(), std::convert::Infallible>(())
+                                        })
+                                        .unwrap_or_else(|e| match e {}),
+                                    ),
+                                },
+                            );
+                            retained = retained
+                                .checked_add(guard_bytes)
+                                .ok_or(Halt::Memory(usize::MAX))?;
+                        }
+                        Err(Halt::Memory(_)) => directory_refused = true,
+                        Err(e) => return Err(e),
+                    }
                 }
+                #[cfg(test)]
+                if directory_refused {
+                    super::admission_test::hit(super::admission_test::Point::GuardRefused);
+                }
+                #[cfg(not(test))]
+                let _ = directory_refused;
+                it.guards_built = dx.has_guards();
                 if let Some(g) = charge {
                     g.commit_retained(retained).map_err(halt)?;
                     dl_committed = retained;
