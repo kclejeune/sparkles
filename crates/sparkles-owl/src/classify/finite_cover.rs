@@ -484,28 +484,9 @@ fn intersect<'a>(
     Ok(true)
 }
 
-struct Proof<'l> {
-    limits: &'l Limits,
-    admitted: &'l std::sync::Arc<AtomicUsize>,
-    peak: Cell<usize>,
-    held: usize,
-}
-impl Proof<'_> {
-    fn accept(&self, used: usize) -> bool {
-        let mut paid = self.admitted.load(Ordering::Relaxed);
-        let f = self
-            .limits
-            .charge
-            .as_deref()
-            .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
-        if !cover_memory(used, self.limits.max_memory, f, &mut paid) {
-            return false;
-        }
-        self.admitted.store(paid, Ordering::Relaxed);
-        self.peak.set(self.peak.get().max(used));
-        true
-    }
+use super::certified::Session as Proof;
 
+impl Proof<'_> {
     fn run(
         &self,
         sat: &mut Saturation,
@@ -513,36 +494,9 @@ impl Proof<'_> {
         beside: usize,
         horn: bool,
     ) -> Result<Option<(Taxonomy, Stats)>, Error> {
-        let mut peak = self.peak.get();
-        sat.skip_dl = horn;
-        let r = sat.run(
-            rows,
-            None,
-            self.held.saturating_add(beside),
-            self.limits,
-            self.admitted,
-            &mut peak,
-            true,
-            AttemptProvenance::Ineligible,
-        );
-        sat.skip_dl = false;
-        self.peak.set(peak);
-        let outcome = match r {
-            Err(Error::Incomplete(_)) => return Ok(None),
-            other => other?,
-        };
-        match outcome {
-            (true, Some(t), stats)
-                if sat.excluded.is_empty()
-                    && sat.partial.is_none()
-                    && !sat.rooted_declined
-                    && (!horn || stats.dl_work == 0) =>
-            {
-                self.peak.set(self.peak.get().max(stats.peak_memory));
-                Ok(Some((t, stats)))
-            }
-            _ => Ok(None),
-        }
+        Ok(self
+            .exact(sat, rows, None, beside, horn)?
+            .and_then(|(consistent, tax, stats)| consistent.then_some((tax, stats))))
     }
 
     fn horn(
@@ -702,23 +656,9 @@ impl Proof<'_> {
         drop(pending);
         // Only the cover plan, lower taxonomy and its saturation survive the proof.
         meter.settle(lower_mark, 0, 0);
-        let mut paid = self.admitted.load(Ordering::Relaxed);
-        let mut peak = self.peak.get();
-        let mut scratch = PostRunScratch {
-            base: self.held.saturating_add(meter.mark()),
-            peak: &mut peak,
-            paid: &mut paid,
-            limits,
-            charge: limits.charge.as_deref().map(|f| f as _),
-            check_stop: true,
-            scratch: 0,
-        };
-        let outside = dl_reduce::Reduction::outside_el(rows, &[], &mut scratch);
-        self.admitted.store(paid, Ordering::Relaxed);
-        self.peak.set(peak);
-        stats.outside_el = outside?;
+        stats.outside_el = self.outside(rows, meter.mark())?;
         stats.tier = stats.outside_el.tier();
-        stats.peak_memory = peak;
+        stats.peak_memory = self.peak.get();
         stats.added = sat.source_len.unwrap_or(rows.len());
         Ok(Some((lower, stats)))
     }

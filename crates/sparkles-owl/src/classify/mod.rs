@@ -74,6 +74,7 @@
 
 #[cfg(test)]
 mod admission_test;
+mod certified;
 mod copy;
 #[cfg(test)]
 mod coverage_memory_tests;
@@ -88,6 +89,7 @@ mod dl_norm;
 pub use copy::copy_axiom_checked;
 mod dl_reduce;
 mod finite_cover;
+mod locality;
 pub(crate) use dl_clause::{hash_table_bytes as hash_table_size, next_hash_table_bytes};
 pub(crate) use dl_reduce::{axiom_retained_heap_bytes, btree_map_bytes, btree_set_bytes};
 #[cfg(test)]
@@ -894,6 +896,9 @@ pub struct Limits {
     // Differential controls are private to the classifier tests.
     #[cfg(test)]
     pub(crate) counting: bool,
+    /// Disable module routing in tests that exercise the ordinary Tier D contexts.
+    #[cfg(test)]
+    pub(crate) locality: bool,
     #[cfg(test)]
     pub(crate) rooted: bool,
     #[cfg(test)]
@@ -1031,6 +1036,8 @@ impl Default for Limits {
             dl_attempt_width: None,
             #[cfg(test)]
             counting: true,
+            #[cfg(test)]
+            locality: true,
             #[cfg(test)]
             rooted: true,
             #[cfg(test)]
@@ -1180,6 +1187,12 @@ pub struct Stats {
     /// a run that counts one unit for every 16 candidate entries that its scans for
     /// blockers and its Pred rule read
     pub dl_work: usize,
+    /// Original logical rows in the certified DL component, zero on the ordinary route.
+    pub locality_rows: usize,
+    /// Source-module posting checks, including planning attempts that declined.
+    pub locality_work: usize,
+    /// Tier D work spent in speculative module runs before fallback.
+    pub locality_discarded_dl_work: usize,
     /// prefix conclusions spent across merge restarts of the answering rooted attempt
     #[doc(hidden)]
     pub dl_rooted_spent: usize,
@@ -2597,6 +2610,8 @@ pub struct Saturation {
     /// (never including refused pre-allocation requests), so cap-only retries report the
     /// genuine accepted peak rather than `max_memory`
     accepted_peak: usize,
+    locality_rows: Option<certified::Rows>,
+    module_work: Option<std::sync::Arc<AtomicUsize>>,
 }
 
 /// Payload transferred from a winning `Stop::Merge` out of `run_once` into `run_merging`.
@@ -5047,14 +5062,20 @@ fn interchangeable<'a>(
     held: usize,
     limits: &Limits,
 ) -> Result<(Option<Vec<&'a AxiomKind>>, usize), Error> {
-    interchangeable_scan(axioms, held, limits, &mut false)
+    interchangeable_scan(axioms, held, limits, &mut RouteShapes::default())
+}
+
+#[derive(Default, Clone, Copy)]
+struct RouteShapes {
+    covers: bool,
+    island: bool,
 }
 
 fn interchangeable_scan<'a>(
     axioms: &[&'a AxiomKind],
     held: usize,
     limits: &Limits,
-    covers: &mut bool,
+    shapes: &mut RouteShapes,
 ) -> Result<(Option<Vec<&'a AxiomKind>>, usize), Error> {
     fn candidate(k: &AxiomKind) -> Option<(&Class, &str)> {
         match k {
@@ -5073,7 +5094,8 @@ fn interchangeable_scan<'a>(
         if i % POLL_AXIOMS == 0 {
             poll(limits)?;
         }
-        *covers |= matches!(
+        shapes.island |= locality::trigger(k);
+        shapes.covers |= matches!(
             k,
             AxiomKind::SubClassOf(_, ClassExpression::ObjectExactCardinality(2, _, Some(_)))
         );
@@ -5898,6 +5920,8 @@ impl Saturation {
             cold_norm_attempted: false,
             cold_norm_disabled: false,
             accepted_peak: 0,
+            locality_rows: None,
+            module_work: None,
         }
     }
 
@@ -6448,12 +6472,18 @@ impl Saturation {
         // the class assertions that another one stands for add nothing (roadmap item
         // 1281), and the run reads the other axioms, whose list it holds beside the
         // caller's
-        let mut covers = false;
+        let mut shapes = RouteShapes::default();
         let (kept, scratch) = match interchangeable_scan(
             axioms,
-            held_bytes.saturating_add(reused_credit),
+            held_bytes.saturating_add(
+                reused_credit.max(
+                    self.locality_rows
+                        .as_ref()
+                        .map_or(0, certified::Rows::bytes),
+                ),
+            ),
             limits,
-            &mut covers,
+            &mut shapes,
         ) {
             Ok(k) => k,
             Err(e) => {
@@ -6499,7 +6529,7 @@ impl Saturation {
                 reused_credit,
                 limits,
                 with_taxonomy,
-                covers,
+                shapes,
             ),
             Some(kept) => {
                 let kept_bytes = kept.capacity() * std::mem::size_of::<&AxiomKind>();
@@ -6512,7 +6542,10 @@ impl Saturation {
                     reused_credit,
                     limits,
                     with_taxonomy,
-                    covers,
+                    RouteShapes {
+                        island: false,
+                        ..shapes
+                    },
                 );
                 self.source_len = None;
                 r
@@ -10003,7 +10036,7 @@ impl Saturation {
         reused_credit: usize,
         limits: &Limits,
         with_taxonomy: bool,
-        covers: bool,
+        shapes: RouteShapes,
     ) -> Result<(bool, Option<Taxonomy>, Stats), Error> {
         // what a pool admitted for a run that may fall back or start again, so that the
         // later run charges only what it needs beyond that
@@ -10039,8 +10072,57 @@ impl Saturation {
             AttemptProvenance::OriginalDefault
         };
         let mut changes = changes;
+        let previous = self.locality_rows.take();
+        let mut locality_work = 0;
+        let mut module_dl_work = 0;
+        if (shapes.island || (previous.is_some() && changes.is_some() && self.source_len.is_none()))
+            && with_taxonomy
+            && !limits.el_only
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && locality::enabled(limits)
+        {
+            let session = certified::Session {
+                limits,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+            };
+            let answer = if shapes.island {
+                locality::classify(
+                    self,
+                    axioms,
+                    changes,
+                    previous.as_ref(),
+                    &session,
+                    &mut locality_work,
+                    &mut module_dl_work,
+                )
+            } else if let (Some(old), Some(edit)) = (&previous, changes) {
+                locality::return_to_el(self, axioms, edit, old, &session)
+            } else {
+                Ok(None)
+            };
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((consistent, tax, stats))) => return Ok((consistent, Some(tax), stats)),
+                Ok(None) | Err(Error::Memory { .. }) => (),
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
+        if previous.is_some() {
+            self.reset_empty();
+            self.dirty = true;
+            changes = None;
+        }
+        drop(previous);
+
         if with_taxonomy
-            && covers
+            && shapes.covers
             && !limits.el_only
             && !limits.partial
             && limits.counting()
@@ -10054,7 +10136,11 @@ impl Saturation {
                 &admitted,
                 &mut call_peak,
             ) {
-                Ok(Some((tax, stats))) => return Ok((true, Some(tax), stats)),
+                Ok(Some((tax, mut stats))) => {
+                    stats.locality_work = locality_work;
+                    stats.locality_discarded_dl_work = module_dl_work;
+                    return Ok((true, Some(tax), stats));
+                }
                 Ok(None) | Err(Error::Memory { .. }) => {
                     if self.reduced {
                         self.reset_empty();
@@ -10467,6 +10553,8 @@ impl Saturation {
         }
         if let Ok((_, _, stats)) = &mut r {
             stats.peak_memory = stats.peak_memory.max(call_peak);
+            stats.locality_work = locality_work;
+            stats.locality_discarded_dl_work = module_dl_work;
         }
         if let Some(used) = per_holder_over
             && let Ok((_, _, stats)) = &mut r
@@ -14482,12 +14570,17 @@ impl Saturation {
             }
             _ => dl_rules::DlRun::new(limits.expansion == Expansion::Eager, self.dl_worked.clone()),
         });
-        let mut dl_run = dl_run.map(|mut d| {
+        let dl_run = dl_run.map(|mut d| {
             d.mrepair = dl_root::marker_repair(limits.rooted_marker_repair());
             d.weight_clause_heads = ix.dl.as_deref().is_some_and(|index| index.root.is_some())
                 && dl_rules::weight_rooted_clause_heads();
             d
         });
+        let mut observed = certified::Attempt {
+            run: dl_run,
+            spent: self.module_work.clone(),
+        };
+        let dl_run = &mut observed.run;
         let dynamic = if reuse {
             match self.dynamic.take() {
                 Some(mut d) => {
@@ -15321,7 +15414,7 @@ impl Saturation {
                 roots[..=at].rotate_right(1);
             }
         }
-        if let Some(d) = &mut dl_run {
+        if let Some(d) = dl_run.as_mut() {
             // a run that counts has the bound of the limits, and the run that starts again
             // without counting after it passed that bound has the bound of an attempt, as
             // any other run without counting does; a rooted run without counting has its
@@ -15679,7 +15772,7 @@ impl Saturation {
             }
         }
         if let Some((policy, enforce, diag_on, policy_name, effective_cap)) = pending_adaptive
-            && let Some(d) = &mut dl_run
+            && let Some(d) = dl_run.as_mut()
         {
             if diag_on && self.adaptive_run_id == 0 {
                 self.adaptive_run_id = next_adaptive_run_id();
@@ -15838,7 +15931,7 @@ impl Saturation {
             (_, Some(Stop::Merge { used })) => {
                 // Disable merge and split discovery outside the main round and inspect the
                 // winning payload after all workers have joined.
-                if let Some(d) = &dl_run {
+                if let Some(d) = dl_run.as_ref() {
                     d.set_merge(false);
                     d.set_split_mode(dl_rules::SplitMode::Disabled);
                     let _ = d.take_winning_split();
@@ -15874,7 +15967,7 @@ impl Saturation {
             }
             #[cfg(test)]
             (_, Some(Stop::Split { used })) => {
-                if let Some(d) = &dl_run {
+                if let Some(d) = dl_run.as_ref() {
                     let allow_top = d.split_mode().allows_top();
                     d.set_merge(false);
                     d.set_split_mode(dl_rules::SplitMode::Disabled);
@@ -15938,7 +16031,7 @@ impl Saturation {
                     return Err(stopped(s));
                 }
                 #[cfg(test)]
-                if let Some(d) = &dl_run {
+                if let Some(d) = dl_run.as_ref() {
                     let _ = d.take_merged();
                     let _ = d.take_winning_split();
                 }
@@ -15960,7 +16053,7 @@ impl Saturation {
                         .max(t.paid);
                 }
                 #[cfg(test)]
-                if let Some(d) = &dl_run {
+                if let Some(d) = dl_run.as_ref() {
                     let _ = d.take_merged();
                     let _ = d.take_winning_split();
                 }
@@ -15974,7 +16067,7 @@ impl Saturation {
             }
         };
         #[cfg(test)]
-        if let Some(d) = &dl_run {
+        if let Some(d) = dl_run.as_ref() {
             // Never trigger merge or split discovery in later marking/test rounds.
             d.set_merge(false);
             d.set_split_mode(dl_rules::SplitMode::Disabled);
@@ -19080,7 +19173,7 @@ impl Saturation {
             dynamic: kept.map_or(dynamic.as_ref().map_or(0, |d| d.len()), |k| k.dynamic),
             table: kept.map_or(dl_run.as_ref().map_or(0, |d| d.table.len()), |k| k.table),
         });
-        if let Some(d) = &dl_run {
+        if let Some(d) = dl_run.as_ref() {
             // the contexts made during the run, the tests and the keyed hypothetical
             // successors, count with the index's
             let base = self.ctx.len() as Ex;
@@ -19416,7 +19509,9 @@ impl Saturation {
         }
         // the next run may keep the contexts of a run of Tier D, and with them the table
         // of the clauses they sent one another
-        self.dl_run = dl_run.filter(|_| kept_now.is_some_and(|k| k.tier == KeptTier::Disj));
+        self.dl_run = observed
+            .take()
+            .filter(|_| kept_now.is_some_and(|k| k.tier == KeptTier::Disj));
         if let Some(d) = &dynamic {
             totals.memory =
                 totals
@@ -29698,6 +29793,7 @@ Ontology(
         for name in ["s1-g1-002", "s2-g2-298"] {
             let (ax, classes, want) = read(name);
             let base = Limits {
+                locality: false,
                 threads: 1,
                 rooted: true,
                 rooted_merge: true,
@@ -29802,6 +29898,7 @@ Ontology(
         for name in ["s1-g1-002-count", "s2-g2-298-count"] {
             let (ax, classes, want) = read(name);
             let counting = Limits {
+                locality: false,
                 threads: 1,
                 rooted: true,
                 rooted_merge: true,
@@ -32554,6 +32651,7 @@ Ontology(
     #[test]
     fn invalidate_changed_polls_chain_and_high_fan_in_and_recovers() {
         let eager = Limits {
+            locality: false,
             threads: 1,
             expansion: Expansion::Eager,
             ..Limits::default()
@@ -32763,6 +32861,7 @@ Ontology(
         }
 
         let eager = Limits {
+            locality: false,
             threads: 1,
             expansion: Expansion::Eager,
             ..Limits::default()
@@ -32915,6 +33014,7 @@ Ontology(
     #[test]
     fn tier_d_eager_equal_length_index_lists_stay_within_comparison_reservation() {
         let eager = Limits {
+            locality: false,
             threads: 1,
             expansion: Expansion::Eager,
             ..Limits::default()
@@ -33376,6 +33476,7 @@ Ontology(
     #[test]
     fn invalidate_changed_polls_large_core_and_disjoint_rebuild_and_recovers() {
         let eager = Limits {
+            locality: false,
             threads: 1,
             expansion: Expansion::Eager,
             ..Limits::default()
@@ -33717,6 +33818,7 @@ Ontology(
     #[test]
     fn tier_d_comparison_scratch_polls_before_admission() {
         let eager = Limits {
+            locality: false,
             threads: 1,
             expansion: Expansion::Eager,
             ..Limits::default()
@@ -33795,6 +33897,7 @@ Ontology(
     #[test]
     fn eager_renumbered_disjoint_growth_preadmission_and_parity() {
         let eager = Limits {
+            locality: false,
             threads: 1,
             expansion: Expansion::Eager,
             ..Limits::default()
@@ -34469,6 +34572,7 @@ Ontology(
         let inv_base = parse(&inv_body);
         let inv_edit = parse("SubClassOf(:C4500 :Target)");
         let eager_1t = Limits {
+            locality: false,
             threads: 1,
             expansion: Expansion::Eager,
             ..Limits::default()
@@ -34536,6 +34640,7 @@ Ontology(
 
         for threads in [1usize, 4] {
             let lim = Limits {
+                locality: false,
                 threads,
                 expansion: Expansion::Eager,
                 ..Limits::default()

@@ -11592,6 +11592,7 @@ pub(super) mod tests {
             lits: &d.run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let fork = [atom, XLit::Eq(b, f).canon(inv), XLit::Eq(c, f).canon(inv)];
         let mut stage = d.clauses();

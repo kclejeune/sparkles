@@ -535,6 +535,9 @@ fn measures(
         "dlTests": s.dl_tests,
         "dlStored": s.dl_stored,
         "dlWork": s.dl_work,
+        "localityRows": s.locality_rows,
+        "localityWork": s.locality_work,
+        "localityDiscardedDlWork": s.locality_discarded_dl_work,
         "dlRootedSpent": s.dl_rooted_spent,
         "dlRootedRestarts": s.dl_rooted_restarts,
         "dlRootedMerged": s.dl_rooted_merged,
@@ -622,7 +625,7 @@ fn answer(
 mod tests {
     use super::*;
 
-    /// The report keeps every field it had, and adds `dlRootedDeclined`.
+    /// Keep the diagnostic report schema explicit.
     #[test]
     fn the_report_has_every_field() {
         let doc = ofn_read::parse_with(
@@ -677,6 +680,9 @@ mod tests {
             "incomplete",
             "indexMs",
             "input",
+            "localityDiscardedDlWork",
+            "localityRows",
+            "localityWork",
             "nodes",
             "outside",
             "outsideDisjunctive",
