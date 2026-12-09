@@ -31,6 +31,26 @@ with the unbounded run on 300 generated ALCHOIQ ontologies under two budgets. A 
 whose bounds decline pays for their Horn runs, which took the 49 such inputs from 150 s
 to 198 s in total on that shared host.
 
+### Bounds for literals, datatypes and patterns outside the datatype checker
+
+The datatype checker leaves out an axiom with a literal of a datatype outside the OWL 2
+datatype map, with a datatype that is neither in the map nor defined, or with a
+`pattern` facet, and the classification was then incomplete. The classifier now tries to
+settle such an ontology from a lower and an upper bound that the checker reads in full.
+A datatype without a definition is a set of values that no axiom fixes, as the Direct
+Semantics reads it, and a literal of a datatype outside the map denotes some value, the
+same for the same lexical form and datatype. The lower bound widens or empties such a
+datatype by the polarity of each occurrence, reads an assertion of such a literal as
+some value of its property and drops a pattern. The upper bound gives each datatype and
+each literal one reading for every axiom and replaces a pattern by one string that it
+matches. When complete runs of both give the same taxonomy and the same types, that is
+the ontology's answer, and an ontology whose two bounds are the same axioms takes one
+run. The new `Stats::shape_certified` and `Stats::shape_runs` report it, and
+`Limits::bounds` turns the step off with the Horn bounds. The bounds run before the
+ontology's own run and take at most half of the time a deadline leaves. An ontology
+whose bounds decline pays for their runs before its own, which
+[roadmap item 1750](docs/ROADMAP.md) tracks with the cases that decline.
+
 ### Named data values are checked without the search over counts
 
 The datatype checker decided every local problem by a search over counts of values by

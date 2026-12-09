@@ -8905,7 +8905,9 @@ RDF requires, so the range `a` matches no tag and keeps nothing, while `en-a` ma
 `en-a-bb`. The `pattern` facet needs an automaton for an XML Schema
 regular expression, which the first phases do not build. Until a later item builds it, a
 range with a pattern, like an unknown datatype, is not passed to the checker, and its
-axiom is left out and reported as used in part.
+axiom is left out and reported as used in part, unless the
+[bounds for constructs outside the checker](#bounds-for-constructs-outside-the-datatype-checker)
+settle the ontology.
 
 **Sizes.** Every range has a size, the number of its values saturating at 2^63, given as
 a lower and an upper bound. The model's cardinalities are 32-bit numbers, so their sums
@@ -12195,6 +12197,104 @@ GO's axioms, which the default finds in a median of 8.74 s and the terminology a
 leaves `unknown`. The repeat cost and the higher memory of a store with logical
 assertions are the price of the complete answer, and item 590 records recovering the
 repeat cost by keeping such a run.
+
+### Bounds for constructs outside the datatype checker
+
+The datatype checker leaves out an axiom with a literal of a datatype outside the OWL 2
+datatype map, with a datatype that is neither in the map nor defined, or with a
+`pattern` facet. The classifier settles many ontologies with such an axiom from two
+ontologies that bound it and that the checker reads in full. The work was built from
+the OWL 2 Structural Specification §5.2, §5.7 and §7.5, the Direct Semantics §2.1 and
+§2.2, and XML Schema 1.1 Part 2 appendix G. The scheme of a lower and an upper bound
+whose equal answers are the ontology's is that of the
+[Horn bounds](#horn-bounds-after-a-fallback), with rewrites of data ranges in place of
+rewrites of disjunctions.
+
+**The readings.** The Direct Semantics gives a datatype outside the map a set of data
+values that no axiom fixes, so every statement about it holds for whatever set an
+interpretation chooses, the empty set and the whole data domain among them. A literal
+of a datatype outside the map is not in the vocabulary of the Direct Semantics and has
+no value there. The bounds read such a literal in the weakest way that gives it one. It
+denotes some data value, and two such literals with the same lexical form and the same
+datatype denote the same value. A literal of `rdfs:Literal` and a literal whose
+datatype IRI is a prefixed name that the document left unexpanded, such as
+`"2010-10-21T19:15:25Z"^^<xsd:dateTime>`, are literals of this kind. A literal of a
+datatype of the map with a lexical form outside its lexical space stays out of the
+checker and out of the bounds, as before.
+
+**The rewrites.** Let `O` be the ontology and `S` its axioms with such a construct.
+Both bounds keep the axioms outside `S` and rewrite those of `S` by the polarity of
+each data range. In the lower bound a range grows where a larger range makes the axiom
+weaker and shrinks elsewhere. A larger range makes an axiom weaker in an existential
+restriction, a universal restriction, a minimum or a property range in a positive
+position, and in the range of a maximum in a negative one. A complement of a data range
+exchanges the two directions, and the upper bound exchanges them everywhere.
+
+| Construct | Where the range grows | Where the range shrinks |
+|---|---|---|
+| Undefined datatype, lower bound | `rdfs:Literal` | The empty range |
+| Enumeration with a literal without a value, lower bound | `rdfs:Literal` | The enumeration without the literal |
+| `DataHasValue` of such a literal, lower bound | Some value of the property | `owl:Nothing` |
+| Restriction of a string datatype with `pattern`, both bounds | The restriction without its patterns | One string that the pattern matches, or the empty range |
+
+The lower bound reads an assertion of a literal without a value as the assertion that
+the individual has some value of the property, and leaves a negative assertion of one
+out. The upper bound gives each undefined datatype and each literal without a value one
+reading for every axiom. An undefined datatype is `rdfs:Literal` when the lower bound
+widened one of its occurrences or read a literal of it, and the empty range otherwise.
+A literal without a value is the literal of the map datatype with the same local name
+when the lexical form is in that datatype's lexical space, so the example above becomes
+an `xsd:dateTime`, and the string of its lexical form otherwise. A model of the upper
+bound with those readings is a model of `O`, and every axiom of the lower bound follows
+from `O` under every reading.
+
+An equivalence whose two readings of a class differ is read as a cycle of inclusions,
+and an exact cardinality as its minimum and its maximum. A datatype definition with
+such a construct, a restriction of an undefined datatype and a pattern on a datatype
+that does not take the facet are not rewritten, and the bounds then decline.
+
+**A string for a pattern.** The upper bound needs one string of the language of a
+pattern. A reader of the grammar of appendix G gives one only when the whole expression
+parses and the string is certainly in its language: a character or the first member of
+a group, a fixed member of each multi-character escape, the least number of repetitions
+of a quantifier and the first branch of an alternation that has a string. A negated
+group takes the first of the ASCII letters, digits and the space that no part of the
+group holds. It gives no string for a category escape `\p{…}` that a string must pass
+through, a class subtraction, an escape of a letter or digit outside the grammar, or an
+expression that does not parse, and the range is then empty in the upper bound, which
+only makes the bound decline. An escaped punctuation character that the grammar does
+not list, such as `\~`, is read as the character, which is how `ore_ont_9600` writes a
+tilde.
+
+**The sandwich.** Every subsumption between named classes, every named type and the
+inconsistency of the lower bound `L` hold in `O`, and those of `O` hold in the upper
+bound `U`. When complete runs of both give the same taxonomy and the same types, that
+answer is the answer of `O`, and an inconsistent `L` shows `O` inconsistent. An
+ontology whose undefined datatypes occur only where the range grows, such as one that
+uses them as property ranges, gives `L` and `U` the same axioms, and one run settles
+it. The bounds decline when a run leaves an axiom out, when `U` is inconsistent beside
+a consistent `L`, or when the two answers differ. A functional property with two
+literals without a value, a pattern whose language is empty and two patterns on one
+functional property are such cases, since the picks of the upper bound decide what the
+ontology leaves open or the other way round.
+
+**The runs.** The bounds run before the run of the ontology itself, when some axiom may
+hold such a construct, the run builds a taxonomy from nothing, and `Limits::bounds` is
+on. Each bound is classified as an ontology of its own in a new saturation, with the
+tiers, the fallbacks and the Horn bounds that a run of those axioms takes, and that
+saturation tries no bounds of this kind again. On an answer the classifier's saturation
+keeps the state of the lower bound's run, so class descriptions and the realization
+read the bound's contexts, and the statistics report `shape_certified` with the number
+of runs in `shape_runs`. The bounds take at most half of the time a deadline leaves,
+and the ordinary run follows when they decline, are refused memory or meet that
+deadline. The scans, the rewritten axioms, the taxonomies and the types of both bounds
+are admitted against the run's memory limit and pool grant, the state of the lower
+bound's saturation stays counted while the upper bound runs beside it, and the scans
+and comparisons poll the deadline and cancellation. An ontology that the bounds settle
+with one run takes the time and memory of that run. One that needs both takes two runs
+and holds the lower bound's state beside the upper bound's, and one whose bounds
+decline pays for their runs before its own, which is the cost of the complete answers.
+An edit of a kept ontology with such a construct classifies again from nothing.
 
 ### Roadmap follow-ups
 

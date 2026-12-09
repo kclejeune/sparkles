@@ -1195,8 +1195,17 @@ fn opaque_literals_are_used_in_part() {
         c("C"),
         dvalue("d", Literal::typed("x", "http://ex.org/dt")),
     )]);
-    k.classify(&Limits::default()).unwrap();
+    // the run of the ontology itself, without the bounds that read such a literal
+    k.classify(&Limits {
+        bounds: false,
+        ..Limits::default()
+    })
+    .unwrap();
     assert_eq!(partial_reasons(&k).len(), 1, "{:#?}", k.excluded());
+    // the bounds read the literal as some value and as one string, and the two agree
+    let out = k.classify(&Limits::default()).unwrap();
+    assert!(out.complete && out.stats.shape_certified);
+    assert!(k.excluded().is_empty());
 }
 
 #[test]
@@ -2936,7 +2945,12 @@ fn standalone_pattern_projection_matches_fresh_classification_after_edits() {
     assert!(neutral.kind < pattern.kind);
     let mut owned = Classifier::of(&base);
     let mut borrowed = Saturation::new();
-    let limits = Limits::default();
+    // The projection is the answer of the ontology's own run, which the bounds for a
+    // pattern replace where they settle the ontology, so the runs are taken without them.
+    let limits = Limits {
+        bounds: false,
+        ..Limits::default()
+    };
     let base_refs: Vec<_> = base.iter().map(|a| &a.kind).collect();
     borrowed.classify(&base_refs, None, &limits).unwrap();
     owned.classify(&limits).unwrap();
@@ -3043,7 +3057,12 @@ fn standalone_pattern_projection_keeps_the_full_ontology_consistency_contract() 
             Consistency::Consistent,
         ),
     ];
-    let limits = Limits::default();
+    // The projection is the answer of the ontology's own run, which the bounds for a
+    // pattern replace where they settle the ontology, so the run is taken without them.
+    let limits = Limits {
+        bounds: false,
+        ..Limits::default()
+    };
     let pattern = &ofn(UNSUPPORTED_STRING_PATTERN)[0].kind;
     for (tail, consistency) in cases {
         let full = ofn(&format!("{base}\n{tail}"));
@@ -3112,5 +3131,65 @@ fn standalone_pattern_projection_keeps_the_full_ontology_consistency_contract() 
             ..limits.clone()
         };
         assert!(matches!(cold.classify(&strict), Err(Error::Incomplete(gaps)) if gaps == excluded));
+    }
+}
+
+/// With the bounds for constructs outside the datatype checker, on by default, the
+/// ontologies of the projection's contract are settled in full: the pattern `a*` matches
+/// the empty string, and a string under a range of integers has no model.
+#[test]
+fn standalone_pattern_is_settled_by_its_bounds() {
+    let base = format!(
+        r#"{UNSUPPORTED_STRING_PATTERN}
+        SubClassOf(:X ObjectUnionOf(:Y :Z))
+        SubClassOf(:Y :U)
+        SubClassOf(:Z :U)
+        SubClassOf(:A DataSomeValuesFrom(:e xsd:boolean))"#
+    );
+    let cases = [
+        ("", Consistency::Consistent, 2),
+        (
+            "SubClassOf(owl:Thing :Pattern) DataPropertyRange(:d xsd:integer)",
+            Consistency::Inconsistent,
+            1,
+        ),
+        (
+            r#"FunctionalDataProperty(:v)
+            SubClassOf(owl:Thing DataHasValue(:v "1"^^xsd:integer))
+            SubClassOf(owl:Thing DataHasValue(:v "2"^^xsd:integer))"#,
+            Consistency::Inconsistent,
+            1,
+        ),
+        (
+            r#"FunctionalDataProperty(:v)
+            SubClassOf(owl:Thing DataHasValue(:v "1"^^xsd:integer))"#,
+            Consistency::Consistent,
+            2,
+        ),
+    ];
+    for (tail, consistency, runs) in cases {
+        let full = ofn(&format!("{base}\n{tail}"));
+        let held: Vec<_> = full.iter().map(|a| &a.kind).collect();
+        let strict = Limits {
+            strict: true,
+            ..Limits::default()
+        };
+        // the owned classifier, which reads its axioms as changes, and a run from nothing
+        let mut owned = Classifier::of(&full);
+        let want = owned.classify(&strict).unwrap();
+        let mut borrowed = Saturation::new();
+        let got = borrowed.classify(&held, None, &strict).unwrap();
+        for out in [&want, &got] {
+            assert_eq!(out.consistency, consistency, "{tail}");
+            assert!(out.complete && out.incomplete.is_empty(), "{tail}");
+            assert!(out.stats.shape_certified, "{tail}");
+            assert_eq!(out.stats.shape_runs, runs, "{tail}");
+        }
+        assert!(owned.excluded().is_empty() && borrowed.excluded().is_empty());
+        assert_eq!(got.taxonomy, want.taxonomy);
+        if consistency == Consistency::Consistent {
+            assert!(want.taxonomy.is_subclass(&c("X"), &c("U")));
+            assert!(!want.taxonomy.is_unsatisfiable(&c("Pattern")));
+        }
     }
 }
