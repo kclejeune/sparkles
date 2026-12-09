@@ -16,6 +16,9 @@
 //! literals over successor terms are above every literal over x, ordered by function symbol,
 //! with `RF` above `F` within one symbol, and `F` literals by atom.
 
+mod subsumption;
+use subsumption::{HotPosting, RetirementPlan, Scan};
+
 use super::index::{Ex, Index, Node, Role};
 use super::saturate::Sink;
 #[cfg(test)]
@@ -957,11 +960,13 @@ impl Clause {
     }
     /// A signature of the literals: one bit for each, by a hash, so that a clause whose
     /// signature has a bit that another's lacks does not subsume it.
+    #[cfg(test)]
     pub fn sig(&self) -> u64 {
         self.lits.iter().fold(0, |s, l| s | l.sig_bit())
     }
     /// Whether this clause subsumes `other`: its body and its head are subsets of
     /// `other`'s.
+    #[cfg(test)]
     pub fn subsumes(&self, other: &Clause) -> bool {
         subset(self.body(), other.body()) && subset(self.head(), other.head())
     }
@@ -1698,8 +1703,19 @@ pub(super) struct Cand {
 const _: () = assert!(std::mem::size_of::<Cand>() == 16);
 
 impl Cand {
+    fn new(c: &Clause, sig: u64, id: u32) -> Self {
+        Self {
+            sig,
+            id,
+            dead: false,
+            body_len: c.body().len().min(255) as u8,
+            head_len: c.head().len().min(255) as u8,
+        }
+    }
+
     /// Whether the entry's clause may subsume a clause whose signature is `sig`.
     #[inline]
+    #[cfg(test)]
     fn may_subsume(self, sig: u64) -> bool {
         !self.dead && self.sig & !sig == 0
     }
@@ -1970,6 +1986,8 @@ pub struct Store {
     /// every clause by the last literal of its head, which is the most specific, for
     /// whether a new one is subsumed
     by_last: FxHashMap<Lit, Vec<Cand>>,
+    hot: Option<Box<HotPosting>>,
+    subsumption_reads: u8,
     /// the clauses with an empty head that [`Store::by_anchor`] does not hold: those with
     /// an empty body too, and every clause with an empty head that a store inserted while
     /// [`anchor_contradictions`] was off
@@ -2011,6 +2029,8 @@ impl Clone for Store {
             by_ground: self.by_ground.clone(),
             by_lit: self.by_lit.clone(),
             by_last: self.by_last.clone(),
+            hot: self.hot.clone(),
+            subsumption_reads: self.subsumption_reads,
             empty: self.empty.clone(),
             by_anchor: self.by_anchor.clone(),
             owned_bytes: 0,
@@ -2046,6 +2066,7 @@ impl Store {
             + map_vec_bytes(&self.by_cert)
             + map_vec_bytes(&self.by_eq)
             + map_vec_bytes(&self.by_lit)
+            + self.hot.as_deref().map_or(0, HotPosting::bytes)
             + map_vec_bytes(&self.by_last)
             + map_vec_bytes(&self.by_anchor)
             + hash_table_bytes(
@@ -2159,6 +2180,7 @@ impl Store {
     /// Whether a clause of the store that is not dead subsumes `(body, head)`, whose
     /// signature is `sig`: a clause that does has an empty head and an empty body, or an
     /// empty head and its anchor in `body`, or its last head literal in `head`.
+    #[cfg(test)]
     fn subsumed_parts(&self, body: &[Lit], head: &[Lit], sig: u64) -> bool {
         let found = self.subsumed_indexed(body, head, sig);
         #[cfg(test)]
@@ -2220,6 +2242,7 @@ impl Store {
     }
 
     /// [`Store::subsumed_parts`] by the indexes.
+    #[cfg(test)]
     fn subsumed_indexed(&self, body: &[Lit], head: &[Lit], sig: u64) -> bool {
         let check = |ids: &[Cand]| {
             ids.iter().any(|&e| {
@@ -2274,6 +2297,7 @@ impl Store {
     /// `sig`, as [`Store::subsumed_parts`] searches for one: a clause that does has an
     /// empty head and an empty body, or an empty head and its anchor in `c`'s body, or its
     /// last head literal in `c`'s head.
+    #[cfg(test)]
     pub(super) fn subsumed(&self, c: &Clause, sig: u64) -> bool {
         self.subsumed_parts(c.body(), c.head(), sig)
     }
@@ -2311,27 +2335,36 @@ impl Store {
         sig: u64,
         read: &mut dyn FnMut(usize) -> bool,
     ) -> Option<bool> {
-        let check = |ids: &[Cand], read: &mut dyn FnMut(usize) -> bool| -> Option<bool> {
-            for &e in ids {
-                if !read(1) {
-                    return None;
+        let check = |key, ids: &[Cand], read: &mut dyn FnMut(usize) -> bool| -> Option<bool> {
+            for (block, group) in self.groups(key, ids) {
+                if let Some(b) = block {
+                    if !read(1) {
+                        return None;
+                    }
+                    if !b.forward(sig, body.len(), head.len()) {
+                        continue;
+                    }
                 }
-                if !e.may_subsume(sig) {
-                    continue;
-                }
-                let s = &self.clauses[e.id as usize];
-                if !s.dead
-                    && subset_with(s.c.body(), body, read)?
-                    && subset_with(s.c.head(), head, read)?
-                {
-                    return Some(true);
+                for &e in group {
+                    if !read(1) {
+                        return None;
+                    }
+                    if e.may_subsume_len(sig, body.len(), head.len()) {
+                        let s = &self.clauses[e.id as usize];
+                        if !s.dead
+                            && subset_with(s.c.body(), body, read)?
+                            && subset_with(s.c.head(), head, read)?
+                        {
+                            return Some(true);
+                        }
+                    }
                 }
             }
             Some(false)
         };
         #[cfg(test)]
         anchor_probe::read(self.empty.len());
-        if check(&self.empty, read)? {
+        if check(None, &self.empty, read)? {
             return Some(true);
         }
         if !self.by_anchor.is_empty() {
@@ -2342,7 +2375,7 @@ impl Store {
                 if let Some(ids) = self.by_anchor.get(l) {
                     #[cfg(test)]
                     anchor_probe::read(ids.len());
-                    if check(ids, read)? {
+                    if check(None, ids, read)? {
                         #[cfg(test)]
                         anchor_probe::anchored_hit();
                         return Some(true);
@@ -2355,7 +2388,7 @@ impl Store {
                 return None;
             }
             if let Some(ids) = self.by_last.get(l)
-                && check(ids, read)?
+                && check(Some(*l), ids, read)?
             {
                 return Some(true);
             }
@@ -2384,11 +2417,25 @@ impl Store {
         F: FnMut(&Stored, &super::dl_rules::Meter, &S, &mut usize) -> Option<bool>,
     {
         let mut reads = 0usize;
-        let check =
-            |ids: &[Cand], head_prefix: &[Lit], ok: &mut F, reads: &mut usize| -> Option<bool> {
-                let max_b = body.len();
-                let max_h = head_prefix.len();
-                for &e in ids.iter().rev() {
+        let check = |key,
+                     ids: &[Cand],
+                     head_prefix: &[Lit],
+                     ok: &mut F,
+                     reads: &mut usize|
+         -> Option<bool> {
+            let max_b = body.len();
+            let max_h = head_prefix.len();
+            for (block, group) in self.groups(key, ids).rev() {
+                if let Some(b) = block {
+                    if !meter.read(1, out) {
+                        return None;
+                    }
+                    *reads += 1;
+                    if !b.forward(sig, max_b, max_h) {
+                        continue;
+                    }
+                }
+                for &e in group.iter().rev() {
                     if !meter.read(1, out) {
                         return None;
                     }
@@ -2413,12 +2460,13 @@ impl Store {
                         }
                     }
                 }
-                Some(false)
-            };
+            }
+            Some(false)
+        };
         let mut empty_reads = 0usize;
         #[cfg(test)]
         anchor_probe::read(self.empty.len());
-        if check(&self.empty, &[], &mut ok, &mut empty_reads)? {
+        if check(None, &self.empty, &[], &mut ok, &mut empty_reads)? {
             return Some((true, 1));
         }
         if !self.by_anchor.is_empty() {
@@ -2429,7 +2477,7 @@ impl Store {
                 if let Some(ids) = self.by_anchor.get(l) {
                     #[cfg(test)]
                     anchor_probe::read(ids.len());
-                    if check(ids, &[], &mut ok, &mut empty_reads)? {
+                    if check(None, ids, &[], &mut ok, &mut empty_reads)? {
                         #[cfg(test)]
                         anchor_probe::anchored_hit();
                         return Some((true, 1));
@@ -2479,7 +2527,7 @@ impl Store {
                         continue;
                     }
                 }
-                if check(ids, &head[..=k], &mut ok, &mut reads)? {
+                if check(Some(*l), ids, &head[..=k], &mut ok, &mut reads)? {
                     return Some((true, reads));
                 }
             }
@@ -2491,28 +2539,41 @@ impl Store {
     /// `→ head` with signature `sig`. Returns `Some(Some(id))` with a live subsumer (either
     /// a strict subsumer or the unique live exact duplicate), `Some(None)` if no live clause
     /// subsumes `→ head`, or `None` once `meter` stops on cancellation or run bounds.
-    fn subsumer_empty_body_metered<S: Sink + ?Sized>(
+    fn subsumer_empty_body_metered(
         &self,
         head: &[Lit],
         sig: u64,
-        meter: &super::dl_rules::Meter,
-        out: &S,
+        read: &mut dyn FnMut(usize) -> bool,
     ) -> Option<Option<u32>> {
-        let find_in = |ids: &[Cand], head_prefix: &[Lit]| -> Option<Option<u32>> {
+        let find_in = |key,
+                       ids: &[Cand],
+                       head_prefix: &[Lit],
+                       read: &mut dyn FnMut(usize) -> bool|
+         -> Option<Option<u32>> {
             let max_h = head_prefix.len();
-            for &e in ids.iter().rev() {
-                if !meter.read(1, out) {
-                    return None;
+            for (block, group) in self.groups(key, ids).rev() {
+                if let Some(b) = block {
+                    if !read(1) {
+                        return None;
+                    }
+                    if !b.forward(sig, 0, max_h) {
+                        continue;
+                    }
                 }
-                if !e.may_subsume_len(sig, 0, max_h) {
-                    continue;
-                }
-                let s = &self.clauses[e.id as usize];
-                if !s.dead
-                    && s.c.body().is_empty()
-                    && subset_with(s.c.head(), head_prefix, &mut |n| meter.read(n, out))?
-                {
-                    return Some(Some(e.id));
+                for &e in group.iter().rev() {
+                    if !read(1) {
+                        return None;
+                    }
+                    if !e.may_subsume_len(sig, 0, max_h) {
+                        continue;
+                    }
+                    let s = &self.clauses[e.id as usize];
+                    if !s.dead
+                        && s.c.body().is_empty()
+                        && subset_with(s.c.head(), head_prefix, read)?
+                    {
+                        return Some(Some(e.id));
+                    }
                 }
             }
             Some(None)
@@ -2520,12 +2581,12 @@ impl Store {
         #[cfg(test)]
         anchor_probe::read(self.empty.len());
         let found = (|| -> Option<Option<u32>> {
-            if let Some(id) = find_in(&self.empty, &[])? {
+            if let Some(id) = find_in(None, &self.empty, &[], read)? {
                 return Some(Some(id));
             }
             // Fast O(|head|) unit check: a live unit `→ l` is always the tail of `by_last[l]`.
             for &l in head {
-                if !meter.read(1, out) {
+                if !read(1) {
                     return None;
                 }
                 if let Some(&e) = self.by_last.get(&l).and_then(|ids| ids.last())
@@ -2547,11 +2608,11 @@ impl Store {
             // Multi-head subsumers with empty body have head length `2..=k + 1` in
             // `by_last[head[k]]` for `k >= 1` (`k == 0` can only hold a unit, checked above).
             for k in 1..head.len() {
-                if !meter.read(1, out) {
+                if !read(1) {
                     return None;
                 }
                 if let Some(ids) = self.by_last.get(&head[k])
-                    && let Some(id) = find_in(ids, &head[..=k])?
+                    && let Some(id) = find_in(Some(head[k]), ids, &head[..=k], read)?
                 {
                     return Some(Some(id));
                 }
@@ -2640,6 +2701,7 @@ impl Store {
 
     /// Inserts an unsubsumed clause `c` with signature `sig`, marking backward-subsumed
     /// clauses dead, and returns the exact retained byte increase.
+    #[cfg(test)]
     fn add_unchecked(
         &mut self,
         c: Clause,
@@ -2693,15 +2755,20 @@ impl Store {
                 }
             }
         }
+        self.insert(c, sig, fact, from_root, weight_heads)
+    }
+
+    fn insert(
+        &mut self,
+        c: Clause,
+        sig: u64,
+        fact: bool,
+        from_root: bool,
+        weight_heads: bool,
+    ) -> usize {
         let id = self.clauses.len() as u32;
         let mut delta = c.lits.len() * std::mem::size_of::<Lit>();
-        let cand = Cand {
-            sig,
-            id,
-            dead: false,
-            body_len: c.body().len().min(u8::MAX as usize) as u8,
-            head_len: c.head().len().min(u8::MAX as usize) as u8,
-        };
+        let cand = Cand::new(&c, sig, id);
         match c.head().last() {
             None => match self.anchor(c.body()) {
                 None => delta += vec_push_delta(&mut self.empty, cand),
@@ -2770,27 +2837,68 @@ impl Store {
         Some(self.add_unchecked(c, sig, false, false, false))
     }
 
-    /// Pre-admits peak growth against `out`, then adds `c` if not subsumed and commits its
-    /// exact retained growth. Returns `false` and marks `interrupted` without mutating or
-    /// allocating when `out` refuses the growth.
+    /// Inserts an already constructed clause after admitting the retirement
+    /// journal and all retained growth.
     pub fn add_admitted<S: Sink>(&mut self, c: Clause, out: &mut S) -> bool {
-        let sig = c.sig();
-        if self.subsumed(&c, sig) {
-            return true;
-        }
-        let Some(bound) = self.add_growth_bound(&c) else {
-            out.speculative_overflow();
+        self.insertion_scan(false, |store, scan| store.add_scanned(c, out, scan))
+    }
+
+    fn add_scanned<S: Sink>(&mut self, c: Clause, out: &mut S, scan: &mut Scan) -> bool {
+        let Some(sig) = scan.signature(c.body(), c.head(), out) else {
             self.interrupted = true;
             return false;
         };
-        if !out.admit_dl(bound) {
+        let Some(found) = self.subsumed_with(c.body(), c.head(), sig, &mut |n| scan.read(n, out))
+        else {
             self.interrupted = true;
             return false;
+        };
+        if found {
+            return true;
         }
-        let delta = self.add_unchecked(c, sig, false, false, out.dl().weight_clause_heads);
-        out.commit_dl(bound, delta);
+        let Some(mut plan) = RetirementPlan::prepare(self, c.body(), c.head(), sig, scan, out)
+        else {
+            self.interrupted = true;
+            return false;
+        };
+        let bound = self.add_growth_bound(&c);
+        let ok = if let Some(bound) = bound {
+            if !out.admit_dl(bound) {
+                false
+            } else if plan.retire(self, scan, out) {
+                self.publish(c, sig, (false, false, None), &mut plan, bound, out);
+                true
+            } else {
+                out.commit_dl(bound, 0);
+                false
+            }
+        } else {
+            out.speculative_overflow();
+            false
+        };
+        plan.release(out);
+        self.interrupted |= !ok;
+        ok
+    }
+
+    fn publish<S: Sink>(
+        &mut self,
+        c: Clause,
+        sig: u64,
+        provenance: (bool, bool, Option<u32>),
+        plan: &mut RetirementPlan,
+        bound: usize,
+        out: &mut S,
+    ) {
+        let (fact, from_root, root_id) = provenance;
+        let delta = self.insert(c, sig, fact, from_root, out.dl().weight_clause_heads);
+        let extra = plan.publish(self, bound - delta);
+        self.owned_bytes += extra;
+        if fact {
+            self.clauses.last_mut().unwrap().sent = root_id;
+        }
+        out.commit_dl(bound, delta + extra);
         out.dl().on_queue_push();
-        true
     }
 
     /// Pre-admits clause construction copy/shrink scratch and store index growth before
@@ -2828,27 +2936,50 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     fn add_parts_admitted_covered_with_fact<S: Sink>(
         &mut self,
-        mut body: Vec<Lit>,
-        mut head: Vec<Lit>,
+        body: Vec<Lit>,
+        head: Vec<Lit>,
         covered_payload: usize,
         is_fact: bool,
         is_from_root: bool,
         root_id: Option<u32>,
         out: &mut S,
     ) -> (bool, bool) {
-        body.sort_unstable();
-        body.dedup();
-        head.sort_unstable();
-        head.dedup();
+        self.insertion_scan(true, |store, scan| {
+            store.add_parts_scanned(
+                body,
+                head,
+                covered_payload,
+                (is_fact, is_from_root, root_id),
+                out,
+                scan,
+            )
+        })
+    }
+
+    fn add_parts_scanned<S: Sink>(
+        &mut self,
+        mut body: Vec<Lit>,
+        mut head: Vec<Lit>,
+        covered_payload: usize,
+        provenance: (bool, bool, Option<u32>),
+        out: &mut S,
+        scan: &mut Scan,
+    ) -> (bool, bool) {
+        let (is_fact, is_from_root, root_id) = provenance;
+        if !scan.normalize(&mut body, out) || !scan.normalize(&mut head, out) {
+            self.interrupted = true;
+            return (false, false);
+        }
         let unit_fact = is_fact && body.is_empty() && head.len() == 1;
         let from_root = (is_from_root || unit_fact) && body.is_empty() && !head.is_empty();
-        let sig = body
-            .iter()
-            .chain(head.iter())
-            .fold(0u64, |s, l| s | l.sig_bit());
+        let Some(sig) = scan.signature(&body, &head, out) else {
+            self.interrupted = true;
+            return (false, false);
+        };
         if unit_fact || from_root {
-            let meter = super::dl_rules::Meter::checks();
-            let Some(found) = self.subsumer_empty_body_metered(&head, sig, &meter, out) else {
+            let Some(found) =
+                self.subsumer_empty_body_metered(&head, sig, &mut |n| scan.read(n, out))
+            else {
                 self.interrupted = true;
                 return (false, false);
             };
@@ -2870,9 +3001,20 @@ impl Store {
                 }
                 return (true, false);
             }
-        } else if self.subsumed_parts(&body, &head, sig) {
-            return (true, false);
+        } else {
+            match self.subsumed_with(&body, &head, sig, &mut |n| scan.read(n, out)) {
+                Some(true) => return (true, false),
+                None => {
+                    self.interrupted = true;
+                    return (false, false);
+                }
+                Some(false) => {}
+            }
         }
+        let Some(mut plan) = RetirementPlan::prepare(self, &body, &head, sig, scan, out) else {
+            self.interrupted = true;
+            return (false, false);
+        };
         let Some((total_need, extra_need)) = (|| {
             let payload = body
                 .len()
@@ -2887,26 +3029,40 @@ impl Store {
             Some((total, extra))
         })() else {
             out.speculative_overflow();
+            plan.release(out);
             self.interrupted = true;
             return (false, false);
         };
         if extra_need > 0 && !out.admit_dl(extra_need) {
+            plan.release(out);
             self.interrupted = true;
             return (false, false);
         }
         if extra_need == 0 && out.stopped() {
+            plan.release(out);
+            self.interrupted = true;
+            return (false, false);
+        }
+        if !plan.retire(self, scan, out) {
+            if extra_need != 0 {
+                out.commit_dl(extra_need, 0);
+            }
+            plan.release(out);
             self.interrupted = true;
             return (false, false);
         }
         let c = Clause::from_sorted(body, head);
-        let delta = self.add_unchecked(c, sig, unit_fact, from_root, out.dl().weight_clause_heads);
-        if unit_fact && let Some(s) = self.clauses.last_mut() {
-            s.sent = root_id;
-        }
-        let committed_bound = covered_payload + extra_need;
-        debug_assert!(committed_bound >= total_need);
-        out.commit_dl(committed_bound, delta);
-        out.dl().on_queue_push();
+        let bound = covered_payload + extra_need;
+        debug_assert!(bound >= total_need);
+        self.publish(
+            c,
+            sig,
+            (unit_fact, from_root, root_id),
+            &mut plan,
+            bound,
+            out,
+        );
+        plan.release(out);
         (true, true)
     }
 

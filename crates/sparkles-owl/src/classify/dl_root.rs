@@ -7716,6 +7716,7 @@ pub(super) mod tests {
         run: &'a DlRun,
         go: bool,
         polls: std::cell::Cell<usize>,
+        reads: std::cell::Cell<usize>,
         held: usize,
         peak: usize,
     }
@@ -7725,6 +7726,9 @@ pub(super) mod tests {
         fn me(&mut self, _: Concl) {}
         fn dl(&self) -> &DlRun {
             self.run
+        }
+        fn meter_reads(&self) -> Option<&std::cell::Cell<usize>> {
+            Some(&self.reads)
         }
         fn go_on(&self) -> bool {
             self.polls.set(self.polls.get() + 1);
@@ -7751,7 +7755,9 @@ pub(super) mod tests {
         polls: usize,
         /// whether the store was interrupted then
         interrupted: bool,
-        /// the conclusions derived in all
+        /// Distinct resolvents published by this fixture.
+        conclusions: usize,
+        /// Billed work, including insertion scans.
         work: usize,
         /// the most bytes reserved at once, and the bytes still reserved at the end
         peak: usize,
@@ -7807,6 +7813,7 @@ pub(super) mod tests {
             run: &run,
             go,
             polls: std::cell::Cell::new(0),
+            reads: Default::default(),
             held: 0,
             peak: 0,
         };
@@ -7814,6 +7821,7 @@ pub(super) mod tests {
         m.mheld.insert(la);
         m.rets.insert(la, ids);
         drop(m);
+        let stored = ds(&mut st).store.clauses.len();
         let work = run.work();
         let premise = Clause::new(vec![Lit::x(k)], vec![la]);
         let prem = side(&premise, la);
@@ -7838,6 +7846,7 @@ pub(super) mod tests {
             polls,
             interrupted,
             work: run.work() - work,
+            conclusions: ds(&mut st).store.clauses.len() - stored,
             peak: out.peak,
             held: out.held,
         }
@@ -7852,13 +7861,17 @@ pub(super) mod tests {
         for mode in [MREPAIR_ON, MREPAIR_ON | MREPAIR_CF] {
             let (rets, partners) = (4 * M_POLL + 5, 3);
             let all = late_replay(mode, rets, partners, true);
-            assert_eq!(all.work, rets * partners, "mode {mode}: {all:?}");
+            assert_eq!(all.conclusions, rets * partners, "mode {mode}: {all:?}");
             assert!(
                 !all.interrupted && all.peak > 0 && all.held == 0,
                 "mode {mode}: {all:?}"
             );
             let more = late_replay(mode, 4 * rets, partners, true);
-            assert_eq!(more.work, 4 * rets * partners, "mode {mode}: {more:?}");
+            assert_eq!(
+                more.conclusions,
+                4 * rets * partners,
+                "mode {mode}: {more:?}"
+            );
             assert_eq!(more.peak, all.peak, "mode {mode}: one batch at a time");
             for rets in [rets, 4 * rets] {
                 let cut = late_replay(mode, rets, partners, false);
@@ -7886,14 +7899,18 @@ pub(super) mod tests {
             );
             let rets = M_POLL - 1;
             let all = late_replay(mode, rets, partners, true);
-            assert_eq!(all.work, rets * partners, "mode {mode}: {all:?}");
+            assert_eq!(all.conclusions, rets * partners, "mode {mode}: {all:?}");
             assert!(
                 all.peak <= 2 * RECORD_SLACK,
                 "mode {mode}: {all:?}, one {one}"
             );
             assert!(2 * all.peak < rets * one, "mode {mode}: {all:?}, one {one}");
             let more = late_replay(mode, 4 * rets, partners, true);
-            assert_eq!(more.work, 4 * rets * partners, "mode {mode}: {more:?}");
+            assert_eq!(
+                more.conclusions,
+                4 * rets * partners,
+                "mode {mode}: {more:?}"
+            );
             assert!(
                 more.peak <= 2 * RECORD_SLACK,
                 "mode {mode}: {more:?}, {all:?}"
@@ -11592,6 +11609,7 @@ pub(super) mod tests {
             lits: &d.run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let fork = [atom, XLit::Eq(b, f).canon(inv), XLit::Eq(c, f).canon(inv)];
         let mut stage = d.clauses();

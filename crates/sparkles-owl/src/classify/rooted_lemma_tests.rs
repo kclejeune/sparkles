@@ -1156,6 +1156,7 @@ mod rule_cases {
             lits: &run.lits,
             inv: &inv,
             ground_total: true,
+            total_named: false,
         };
         let eq = |a, b| lit(&ix, &run, XLit::Eq(RTerm::C(a), RTerm::C(b)));
         let step = eq(0, 1);

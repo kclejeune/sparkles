@@ -155,7 +155,9 @@ fn outcome(out: &Classification) -> Outcome {
             st.clauses,
             st.dl_contexts,
             st.dl_stored,
-            st.dl_work,
+            // Anchoring changes the physical reads billed to dl_work.
+            // Both paths must still derive the same conclusions.
+            st.conclusions,
             st.dl_tests,
             st.dl_tests_held,
             st.dl_rooted_spent,
@@ -402,10 +404,11 @@ fn census_of_a_development_directory() {
                         })
                     });
                     let ms = started.elapsed().as_secs_f64() * 1000.0;
-                    (out.ok().map(|o| outcome(&o)), seen, ms)
+                    let work = out.as_ref().ok().map(|o| o.stats.dl_work);
+                    (out.ok().map(|o| outcome(&o)), seen, ms, work)
                 })
             };
-            let (a, sa, ma) = arm(true);
+            let (a, sa, ma, work) = arm(true);
             // a file whose first run took no clause of Tier D and stored none has no store
             // to search
             if config == "ordinary"
@@ -418,13 +421,16 @@ fn census_of_a_development_directory() {
                 );
                 break;
             }
-            let (b, sb, mb) = arm(false);
+            let (b, sb, mb, _) = arm(false);
             let same = a == b;
             // a run that met the deadline stops where its timing put it
             if !same && ma < 18_000.0 && mb < 18_000.0 {
                 differ.push(format!("{} {config}", path.display()));
             }
-            let st = a.as_ref().map(|o| (o.complete, o.counts[2], o.counts[3]));
+            let st = a
+                .as_ref()
+                .zip(work)
+                .map(|(o, w)| (o.complete, o.counts[2], w));
             println!(
                 "{{\"file\":{:?},\"config\":\"{config}\",\"same\":{same},\"complete_stored_work\":\"{st:?}\",\
                  \"anchored_ms\":{ma:.1},\"scan_ms\":{mb:.1},\"anchored_read\":{},\"scan_read\":{},\

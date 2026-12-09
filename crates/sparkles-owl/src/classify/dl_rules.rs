@@ -2306,6 +2306,8 @@ pub struct DlRun {
     pub(super) rooted_subsumed: bool,
     /// Give head literals extra weight in the rooted clause queue.
     pub(super) weight_clause_heads: bool,
+    /// Build block summaries for long subsumption postings in this run.
+    pub(super) subsumption_blocks: bool,
     /// whether Eq scans every partner of `x ≈ u` instead of the ones the blocking admits,
     /// item 1521's test oracle
     pub(super) full_eq_scan: bool,
@@ -2404,6 +2406,8 @@ impl DlRun {
             eq_units: super::dl_eq::eq_units_switch(),
             rooted_subsumed: rooted_subsumed_switch(),
             weight_clause_heads: false,
+            subsumption_blocks: std::env::var_os("SPARKLES_DL_SUBSUMPTION_BLOCKS").as_deref()
+                != Some(std::ffi::OsStr::new("0")),
             full_eq_scan: !super::dl_eq::prescan_switch(),
             ..DlRun::default()
         }
@@ -2436,6 +2440,7 @@ impl DlRun {
             eq_units: self.eq_units,
             rooted_subsumed: self.rooted_subsumed,
             weight_clause_heads: self.weight_clause_heads,
+            subsumption_blocks: self.subsumption_blocks,
             full_eq_scan: self.full_eq_scan,
             merge: std::sync::atomic::AtomicBool::new(self.merge.load(Ordering::Relaxed)),
             merge_skip: self.merge_skip,
