@@ -13,7 +13,7 @@ pub(super) fn run_test(f: impl FnOnce(&mut Budget)) {
     };
     f(&mut b);
 }
-fn ontology(text: &str) -> Vec<Axiom> {
+pub(super) fn ontology(text: &str) -> Vec<Axiom> {
     crate::ofn_read::parse(&format!(
         "Prefix(:=<urn:palette:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>) Ontology({text})"
     ))
@@ -369,4 +369,116 @@ fn nested_witnesses_and_superproperty_domains_survive_a_large_abox_signature() {
         assert!(!answers.proved(a, 1));
         assert!(b.evidence.models > 1);
     });
+}
+
+fn role_chain() -> Vec<Axiom> {
+    use std::fmt::Write;
+    let mut src = String::from(
+        "ObjectPropertyRange(:p ObjectOneOf(:red :blue)) FunctionalObjectProperty(:p)",
+    );
+    for i in 0..800 {
+        write!(src, " SubObjectPropertyOf(:r{i} :r{})", i + 1).unwrap();
+    }
+    ontology(&src)
+}
+
+fn hybrid_attempt(
+    rows: &[&K],
+    limits: &Limits,
+) -> (Option<Taxonomy>, usize, HybridEvidence, usize) {
+    let paid = Arc::new(AtomicUsize::new(0));
+    let session = certified::Session {
+        limits,
+        admitted: &paid,
+        held: 0,
+        peak: 0.into(),
+    };
+    let mut work = 0;
+    let mut evidence = HybridEvidence::default();
+    let answer = classify(
+        &mut Saturation::new(),
+        rows,
+        &session,
+        &mut work,
+        &mut evidence,
+    )
+    .unwrap();
+    (
+        answer.map(|(_, t, _)| t),
+        work,
+        evidence,
+        session.peak.get(),
+    )
+}
+
+#[test]
+fn long_role_chain_exhausts_assembly_work() {
+    let ax = role_chain();
+    let rows: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+    let (answer, work, evidence, _) = hybrid_attempt(
+        &rows,
+        &Limits {
+            threads: 1,
+            dl_work: Some(4343),
+            ..Limits::default()
+        },
+    );
+    assert!(answer.is_none());
+    assert!(evidence.assembly > 0);
+    assert!(work + evidence.assembly <= 4343);
+}
+
+#[test]
+fn long_role_chain_refuses_unadmitted_closure() {
+    let ax = role_chain();
+    let rows: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+    let (answer, _, _, peak) = hybrid_attempt(
+        &rows,
+        &Limits {
+            threads: 1,
+            max_memory: Some(1_500_000),
+            dl_work: Some(524_288),
+            ..Limits::default()
+        },
+    );
+    assert!(answer.is_none());
+    assert!(peak <= 1_500_000);
+}
+
+#[test]
+fn exact_palette_budget_is_invariant_under_reordering() {
+    let ax = ontology(
+        "ObjectPropertyRange(:p ObjectOneOf(:v000 :v001 :v002 :v003 :v004))
+        FunctionalObjectProperty(:p) ClassAssertion(:C0 :v000) ClassAssertion(:C1 :v001)
+        ClassAssertion(:C2 :v002) ClassAssertion(:C3 :v003) ClassAssertion(:C4 :v004)",
+    );
+    let mut rows: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+    for cap in [54, 4096] {
+        let mut first = None;
+        for threads in [1, 4] {
+            for expansion in [Expansion::Cautious, Expansion::Eager] {
+                for _ in 0..2 {
+                    let limits = Limits {
+                        threads,
+                        expansion,
+                        dl_work: Some(cap),
+                        ..Limits::default()
+                    };
+                    let out = Saturation::new().classify(&rows, None, &limits).unwrap();
+                    if cap == 4096 {
+                        assert!(out.stats.hybrid_certified);
+                    }
+                    let result = (
+                        out.complete,
+                        out.stats.hybrid_certified,
+                        out.stats.hybrid_work,
+                        out.stats.hybrid_evidence.assembly,
+                        out.taxonomy,
+                    );
+                    assert_eq!(&result, first.get_or_insert_with(|| result.clone()));
+                    rows.reverse();
+                }
+            }
+        }
+    }
 }

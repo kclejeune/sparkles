@@ -8,6 +8,8 @@ use super::{
     sat::{Lit, Sat},
     *,
 };
+mod replay;
+
 pub(super) const SLOTS: usize = 32;
 type Values = [Lit; SLOTS];
 const YES: Lit = 1;
@@ -28,6 +30,7 @@ struct Table<'s, 'a> {
     names: Vec<Values>,
     edges: Vec<Values>,
     enumerated_roles: Vec<&'a P>,
+    source_starts: Vec<usize>,
 }
 impl Table<'_, '_> {
     fn pair(&mut self, l: Lit, r: Lit, and: bool, b: &mut Budget) -> Result<Lit> {
@@ -452,6 +455,7 @@ impl<'s, 'a> Table<'s, 'a> {
             names: vec![],
             edges: vec![],
             enumerated_roles: vec![],
+            source_starts: vec![],
         };
         if t.db.var(b)? != YES {
             return Err(Stop::Invalid);
@@ -525,6 +529,9 @@ impl<'s, 'a> Table<'s, 'a> {
         }
         for ax in rows {
             b.read()?;
+            if domain == Domain::Unrestricted {
+                b.push(&mut t.source_starts, t.db.clause_count())?;
+            }
             if domain != Domain::Component {
                 t.row(ax, b)?;
             }
@@ -538,7 +545,11 @@ pub(super) fn refuted(sig: &Signature, rows: &[&K], q: Query, b: &mut Budget) ->
         return Ok(false);
     }
     let mut t = Table::build(Domain::Unrestricted, n, sig, rows, q, b)?;
+    let initial = t.db.clause_count();
     let refuted = !t.db.solve(b)?;
+    if refuted {
+        replay::premises(&t, rows, q, initial, b)?;
+    }
     b.evidence.refutations += usize::from(refuted);
     Ok(refuted)
 }
@@ -673,5 +684,70 @@ fn decoded(
         }
         b.evidence.models += 1;
         return Ok(Some(m));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replays_unrestricted_source_forms_and_query_assumptions() {
+        let axioms = super::super::tests::ontology(
+            "
+            ObjectPropertyRange(:p ObjectOneOf(:a :b))
+            ObjectPropertyDomain(:p ObjectIntersectionOf(:A ObjectComplementOf(:B)))
+            EquivalentClasses(:U ObjectUnionOf(:A :B))
+            DisjointClasses(:A :B :C)
+            SubClassOf(:A ObjectSomeValuesFrom(:p :B))
+            SubClassOf(:B ObjectAllValuesFrom(:open :C))
+            SubClassOf(:C ObjectHasValue(ObjectInverseOf(:p) :a))
+            ClassAssertion(ObjectExactCardinality(1 :open :B) :b)
+            SubClassOf(:U ObjectMinCardinality(4 :open))
+            SubClassOf(:U ObjectMaxCardinality(1 :open ObjectOneOf(:b)))
+            SameIndividual(:a :b) DifferentIndividuals(:a :b)
+            ObjectPropertyAssertion(:p :a :b) NegativeObjectPropertyAssertion(:open :a :b)
+            FunctionalObjectProperty(:p) InverseFunctionalObjectProperty(:open)
+            SymmetricObjectProperty(:s) IrreflexiveObjectProperty(:s) TransitiveObjectProperty(:t)
+            SubObjectPropertyOf(ObjectPropertyChain(:s :p) :t)
+            SubObjectPropertyOf(:s :open) EquivalentObjectProperties(:p :q)
+            InverseObjectProperties(:q :s)",
+        );
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        super::super::tests::run_test(|b| {
+            let sig = Signature::read(&rows, b).unwrap();
+            for q in [
+                Query::Counter(Source::Class(2), 3),
+                Query::Counter(Source::Name(1), 1),
+            ] {
+                let t = Table::build(Domain::Unrestricted, 3, &sig, &rows, q, b).unwrap();
+                replay::premises(&t, &rows, q, t.db.clause_count(), b).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn rejects_a_corrupted_source_linked_initial_clause() {
+        let axioms = super::super::tests::ontology(
+            "ClassAssertion(:C :a) ClassAssertion(ObjectComplementOf(:C) :a)",
+        );
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        super::super::tests::run_test(|b| {
+            let sig = Signature::read(&rows, b).unwrap();
+            let q = Query::Consistent;
+            let mut t = Table::build(Domain::Unrestricted, 2, &sig, &rows, q, b).unwrap();
+            let initial = t.db.clause_count();
+            assert!(!t.db.solve(b).unwrap());
+            replay::premises(&t, &rows, q, initial, b).unwrap();
+            let substituted = [rows[0], rows[0]];
+            assert!(matches!(
+                replay::premises(&t, &substituted, q, initial, b),
+                Err(Stop::Invalid)
+            ));
+            t.db.flip_first_literal(t.source_starts[1]);
+            assert!(matches!(
+                replay::premises(&t, &rows, q, initial, b),
+                Err(Stop::Invalid)
+            ));
+        });
     }
 }

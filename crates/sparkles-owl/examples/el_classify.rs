@@ -633,6 +633,58 @@ fn answer(
 mod tests {
     use super::*;
 
+    /// The example's counting allocator measures exactly the same interval as
+    /// `--heap`. Run this single test in a child so parallel harness allocations
+    /// cannot contribute to its process-wide peak.
+    #[test]
+    fn dl_core_role_chain_respects_physical_heap_limit() {
+        const CHILD: &str = "SPARKLES_TEST_HYBRID_HEAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::dl_core_role_chain_respects_physical_heap_limit",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        use std::fmt::Write;
+        let mut src = String::from(
+            "Prefix(:=<urn:palette:>) Ontology(ObjectPropertyRange(:p ObjectOneOf(:red :blue)) FunctionalObjectProperty(:p)",
+        );
+        for i in 0..800 {
+            write!(src, " SubObjectPropertyOf(:r{i} :r{})", i + 1).unwrap();
+        }
+        src.push(')');
+        let doc = ofn_read::parse(&src).unwrap();
+        let cap = 3_000_000;
+        let limits = Limits {
+            threads: 1,
+            max_memory: Some(cap),
+            dl_work: Some(524_288),
+            ..Limits::default()
+        };
+        PEAK.store(0, Ordering::Relaxed);
+        HELD.store(0, Ordering::Relaxed);
+        COUNT.store(true, Ordering::Relaxed);
+        let rows: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        let answer = sat.classify(&rows, None, &limits);
+        COUNT.store(false, Ordering::Relaxed);
+        let peak = PEAK.load(Ordering::Relaxed);
+        assert!(peak <= cap as isize, "physical peak {peak}, cap {cap}");
+        match answer {
+            Ok(out) => assert!(out.stats.peak_memory <= cap),
+            Err(sparkles_owl::classify::Error::Memory { .. }) => (),
+            Err(e) => panic!("{e}"),
+        }
+        eprintln!("800-inclusion classification heap peak: {peak} bytes");
+    }
+
     /// Keep the diagnostic report schema explicit.
     #[test]
     fn the_report_has_every_field() {

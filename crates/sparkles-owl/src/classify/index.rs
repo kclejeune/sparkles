@@ -3881,7 +3881,7 @@ impl Index {
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Index, Halt> {
-        let mut ix = Self::build_tables(ax, it, limit, stop, false)?;
+        let mut ix = Self::build_tables(ax, it, limit, stop, false, None)?;
         if let (Some(d), Some(dx)) = (&ax.dl, &mut ix.dl) {
             dx.theory = d.theory.clone();
         }
@@ -3891,6 +3891,7 @@ impl Index {
     /// [`Index::build`], which with `counted` also keeps the occurrence counts that let
     /// a kept OWL 2 EL run patch the index (roadmap item 1365), when the index has no
     /// rules of the Horn tier, Tier D or the datatype checker and no universal role.
+    #[cfg(test)]
     pub fn build_counted(
         ax: &mut Axioms,
         it: &mut Interner,
@@ -3898,9 +3899,20 @@ impl Index {
         stop: &dyn Fn() -> bool,
         counted: bool,
     ) -> Result<Index, Halt> {
+        Self::build_for_run(ax, it, limit, stop, counted, None)
+    }
+
+    pub fn build_for_run(
+        ax: &mut Axioms,
+        it: &mut Interner,
+        limit: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        counted: bool,
+        assembly: Option<(&super::AtomicUsize, &Cell<bool>)>,
+    ) -> Result<Index, Halt> {
         // The normalized axioms pay for the theory during every build admission.
         // Transfer it only after success so the returned index owns its charge.
-        let mut ix = Self::build_tables(ax, it, limit, stop, counted)?;
+        let mut ix = Self::build_tables(ax, it, limit, stop, counted, assembly)?;
         if let (Some(d), Some(dx)) = (&mut ax.dl, &mut ix.dl) {
             dx.theory = d.theory.take();
         }
@@ -3916,12 +3928,13 @@ impl Index {
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
         counted: bool,
+        assembly: Option<(&super::AtomicUsize, &Cell<bool>)>,
     ) -> Result<Index, Halt> {
         super::saturate::pin_page_layout();
         let counted = counted && ax.horn.is_none() && ax.dl.is_none() && it.dt_run.is_none();
         let interner_before = if counted { it.bytes() } else { 0 };
         let mut ix = Index {
-            roles: roles(ax, it, limit, stop)?,
+            roles: roles(ax, it, limit, stop, assembly)?,
             ..Index::default()
         };
         let mut b = Builder::default();
@@ -6481,6 +6494,7 @@ fn roles(
     it: &mut Interner,
     limit: Option<usize>,
     stop: &dyn Fn() -> bool,
+    assembly: Option<(&super::AtomicUsize, &Cell<bool>)>,
 ) -> Result<Roles, Halt> {
     let bytes = Cell::new(0usize);
     let grow = |b: usize| -> Result<(), Halt> {
@@ -6493,8 +6507,25 @@ fn roles(
     let work = Cell::new(0usize);
     let tick = |w: usize| -> Result<(), Halt> {
         let before = work.get();
-        work.set(before + w);
-        if before / POLL_WORK != (before + w) / POLL_WORK && stop() {
+        let after = before.saturating_add(w);
+        work.set(after);
+        if let Some((left, exhausted)) = assembly {
+            let units = after.div_ceil(16) - before.div_ceil(16);
+            if units != 0 {
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                let available = left.load(super::Ordering::Relaxed);
+                // Role construction is serial and precedes saturation workers.
+                left.store(available.saturating_sub(units), super::Ordering::Relaxed);
+                if units > available {
+                    exhausted.set(true);
+                    return Err(Halt::Stopped);
+                }
+            }
+            return Ok(());
+        }
+        if before / POLL_WORK != after / POLL_WORK && stop() {
             return Err(Halt::Stopped);
         }
         Ok(())
@@ -6505,7 +6536,7 @@ fn roles(
     // with the Horn rules, a chain holds in its mirror image too, r1⁻ ∘ … ∘ rn⁻ ⊑ s⁻ for
     // r1 ∘ … ∘ rn ⊑ s reversed, which composes the links a told chain over inverses gives
     let mirrors: Vec<(Vec<Role>, Role)> = match &ax.horn {
-        Some(_) => {
+        Some(_) if !ax.chains.is_empty() => {
             let told: FxHashSet<&(Vec<Role>, Role)> = ax.chains.iter().collect();
             let inv = super::horn::inverses(it);
             let inv = |r: Role| Some(inv[r as usize]).filter(|&i| i != NO_ROLE);
@@ -6522,7 +6553,7 @@ fn roles(
             m.dedup();
             m
         }
-        None => Vec::new(),
+        _ => Vec::new(),
     };
     for (rs, s) in ax.chains.iter().chain(&mirrors) {
         let mut left = rs[0];
@@ -6543,55 +6574,107 @@ fn roles(
         }
     }
     let n = it.roles.len();
+    // Temporary closure rows and the reverse postings coexist with the interner
+    // and normalized axioms. Use the build's aggregate grant and charge moving
+    // vector growth at its old-plus-new peak.
+    let reservation = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+    let reservation = std::cell::RefCell::new(reservation);
+    let refused = Cell::new(Halt::Memory(usize::MAX));
+    let admit = |total: usize| {
+        let mut guard = reservation.borrow_mut();
+        if let Some(g) = guard.as_mut() {
+            let more = total.saturating_sub(g.bytes());
+            if let Err(e) = g.grow(more) {
+                refused.set(match e {
+                    super::Error::Memory { used, .. } => Halt::Memory(used),
+                    _ => Halt::Stopped,
+                });
+                return false;
+            }
+        }
+        true
+    };
+    let memory = crate::transform::Meter::new(Some(&admit));
+    let check = |ok: bool| ok.then_some(()).ok_or_else(|| refused.get());
+    // A generation stamp marks a role when it enters the frontier. A role
+    // appears at most once per root even in cyclic or diamond hierarchies.
+    let directions = if binary.is_empty() { 1 } else { 2 };
+    check(memory.grow(
+        n.saturating_mul((1 + directions) * size_of::<Vec<Role>>() + 2 * size_of::<Role>()),
+    ))?;
     let mut direct: Vec<Vec<Role>> = vec![Vec::new(); n];
     for &(r, s) in &ax.role_subs {
-        direct[r as usize].push(s);
+        tick(1)?;
+        check(memory.push(&mut direct[r as usize], s))?;
     }
-    // every object property is a subproperty of the top object property, and every
-    // data property of the top data property
-    if let Some(top) = it.role_id(&RoleName::Object(ObjectProperty::top())) {
-        for (r, name) in it.roles.iter().enumerate() {
-            if matches!(name, RoleName::Object(_)) && r as Role != top {
-                direct[r].push(top);
-            }
+    let object_top = it.role_id(&RoleName::Object(ObjectProperty::top()));
+    let data_top = it.role_id(&RoleName::Data(DataProperty::top()));
+    for (r, name) in it.roles.iter().enumerate() {
+        tick(1)?;
+        let top = match name {
+            RoleName::Object(_) => object_top,
+            RoleName::Data(_) => data_top,
+            _ => None,
+        };
+        if let Some(top) = top
+            && r as Role != top
+        {
+            check(memory.push(&mut direct[r], top))?;
         }
     }
-    if let Some(top) = it.role_id(&RoleName::Data(DataProperty::top())) {
-        for (r, name) in it.roles.iter().enumerate() {
-            if matches!(name, RoleName::Data(_)) && r as Role != top {
-                direct[r].push(top);
-            }
-        }
-    }
-    let mut sup: Vec<Vec<Role>> = Vec::with_capacity(n);
+    let mut sup = Vec::with_capacity(n);
+    let mut seen = vec![NO_ROLE; n];
+    let mut frontier = Vec::with_capacity(n);
+    // Only a binary chain reads the inverse postings.
+    let mut sub: Vec<Vec<Role>> = if binary.is_empty() {
+        Vec::new()
+    } else {
+        vec![Vec::new(); n]
+    };
     for r in 0..n as Role {
-        let mut seen: BTreeSet<Role> = BTreeSet::new();
-        let mut stack = vec![r];
-        while let Some(x) = stack.pop() {
+        frontier.clear();
+        frontier.push(r);
+        seen[r as usize] = r;
+        let mut i = 0;
+        while i < frontier.len() {
             tick(1)?;
-            if seen.insert(x) {
-                stack.extend(direct[x as usize].iter().copied());
+            for &s in &direct[frontier[i] as usize] {
+                tick(1)?;
+                if seen[s as usize] != r {
+                    seen[s as usize] = r;
+                    frontier.push(s);
+                }
+            }
+            i += 1;
+        }
+        if assembly.is_some() {
+            super::dl_rules::sort_polled(&mut frontier, &mut &tick)?;
+        } else {
+            frontier.sort_unstable();
+        }
+        grow(directions * (size_of::<Vec<Role>>() + frontier.len() * size_of::<Role>()))?;
+        check(memory.grow(frontier.len() * size_of::<Role>()))?;
+        let mut row = Vec::with_capacity(frontier.len());
+        for &s in &frontier {
+            tick(1)?;
+            row.push(s);
+            if let Some(postings) = sub.get_mut(s as usize) {
+                check(memory.push(postings, r))?;
             }
         }
-        // the closure and its inverse, which the chains read
-        grow(48 + seen.len() * 8)?;
-        sup.push(seen.into_iter().collect());
+        sup.push(row);
     }
-    let mut sub: Vec<Vec<Role>> = vec![Vec::new(); n];
-    for (r, ss) in sup.iter().enumerate() {
-        tick(1 + ss.len())?;
-        for &s in ss {
-            sub[s as usize].push(r as Role);
-        }
-    }
+    drop((direct, frontier, seen));
     let mut comp: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
     let mut left = vec![false; n];
     let mut right = vec![false; n];
     for &(s1, s2, t) in &binary {
         for &r1 in &sub[s1 as usize] {
+            tick(1)?;
             left[r1 as usize] = true;
             let mut b = 0;
             for &r2 in &sub[s2 as usize] {
+                tick(1)?;
                 right[r2 as usize] = true;
                 let v = comp.entry((r1, r2)).or_insert_with(|| {
                     b += 40;
@@ -6601,7 +6684,6 @@ fn roles(
                 b += 4;
             }
             grow(b)?;
-            tick(1 + sub[s2 as usize].len())?;
         }
     }
     for v in comp.values_mut() {
@@ -6618,11 +6700,14 @@ fn roles(
     }
     let mut range = vec![None; n];
     for r in 0..n {
-        tick(1 + sup[r].len())?;
-        let mut cs: Vec<Ex> = sup[r]
-            .iter()
-            .flat_map(|&s| direct_ranges[s as usize].iter().copied())
-            .collect();
+        let mut cs = Vec::new();
+        for &s in &sup[r] {
+            tick(1)?;
+            for &c in &direct_ranges[s as usize] {
+                tick(1)?;
+                cs.push(c);
+            }
+        }
         cs.sort_unstable();
         cs.dedup();
         cs.retain(|&c| c != TOP);
@@ -8656,6 +8741,11 @@ mod horn_subsumers_index_tests {
                  ObjectPropertyRange(:p{k} :R{k})\n\
                  ObjectPropertyAssertion(:q{k} :a :b)\n"
             ));
+            // Make range-dedup scratch exceed role closure's independent peak
+            // without adding any roles to the hierarchy.
+            for j in 0..8 {
+                body.push_str(&format!("ObjectPropertyDomain(:q{k} :D{k}_{j})\n"));
+            }
         }
 
         let uncap = Budget::new(&Limits::default(), 0, None);
@@ -8709,18 +8799,19 @@ mod horn_subsumers_index_tests {
             err.err()
         );
 
-        // With empty ranges, level 6 skips preparation and needs zero range-dedup scratch,
-        // so the same tight cap succeeds.
+        // With empty ranges, role closure still uses scratch. Level 6 must
+        // make no lookups and the same tight cap must succeed.
         let uncap_empty = Budget::new(&Limits::default(), 0, None);
         let (mut ax_no_ranges, mut it_empty) = normalize_horn(&body);
         ax_no_ranges.ranges.clear();
         it_empty.ranges.begin(uncap_empty.clone());
+        reset_range_lookup_visits();
         assert!(Index::build(&ax_no_ranges, &mut it_empty, None, &|| false).is_ok());
         it_empty.ranges.end();
-        assert_eq!(
-            uncap_empty.peak(),
-            0,
-            "empty ax.ranges must skip level 6 scratch preparation"
+        assert_eq!(range_lookup_visits(), 0);
+        assert!(
+            uncap_empty.peak() < peak,
+            "range-dedup scratch must exceed the role closure peak on this fixture"
         );
 
         let under_empty = Budget::new(

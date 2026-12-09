@@ -10,6 +10,7 @@ mod encode;
 mod isolated;
 mod lower;
 mod model;
+mod output;
 mod sat;
 mod syntax;
 
@@ -69,6 +70,127 @@ impl Budget<'_> {
         Ok(v)
     }
 }
+/// Bottom-up merge sort reads one slot per output on every pass. Both the
+/// work debit and the scratch capacity are independent of the permutation.
+fn canonical_rows<'a>(input: &[&'a K], b: &mut Budget) -> Result<Vec<&'a K>> {
+    use polled::PolledKey;
+    use std::hash::Hasher;
+    let Some(&first) = input.first() else {
+        return Ok(Vec::new());
+    };
+    let mut rows = b.zeros(input.len(), (("", 0u64), first))?;
+    for (dst, &ax) in rows.iter_mut().zip(input) {
+        b.read()?;
+        // Validate recursive expressions before any structural comparison or
+        // hashing. A bounded IRI prefix keeps related names near one another.
+        if logical(ax) && !index::top_inclusion(ax) {
+            syntax::axiom(ax, b)?;
+        }
+        let first_iri = visit_axiom_entities(ax, &mut |e| {
+            let iri = match e {
+                EntityRef::Class(c) => c.as_str(),
+                EntityRef::NamedIndividual(i) => i.as_str(),
+                EntityRef::ObjectProperty(p) => p.as_str(),
+                _ => "",
+            };
+            Err::<(), _>(iri.get(..iri.len().min(512)).unwrap_or(""))
+        })
+        .err()
+        .unwrap_or("");
+        let mut hash = rustc_hash::FxHasher::default();
+        ax.hash_polled(
+            &mut hash,
+            &mut 0,
+            &Diagnostics(std::cell::RefCell::new(&mut *b)),
+        )
+        .map_err(diagnostic_stop)?;
+        *dst = ((first_iri, hash.finish()), ax);
+    }
+    let mut scratch = b.zeros(rows.len(), (("", 0), first))?;
+    let mut width = 1usize;
+    while width < rows.len() {
+        for (chunk, out) in rows
+            .chunks(width.saturating_mul(2))
+            .zip(scratch.chunks_mut(width.saturating_mul(2)))
+        {
+            let (left, right) = chunk.split_at(width.min(chunk.len()));
+            let (mut i, mut j) = (0, 0);
+            for dst in out {
+                b.read()?;
+                if j == right.len() || (i < left.len() && left[i].0 <= right[j].0) {
+                    *dst = left[i];
+                    i += 1;
+                } else {
+                    *dst = right[j];
+                    j += 1;
+                }
+            }
+        }
+        std::mem::swap(&mut rows, &mut scratch);
+        width = width.saturating_mul(2);
+    }
+    let mut sorted = b.zeros(rows.len(), first)?;
+    for (i, &(key, ax)) in rows.iter().enumerate() {
+        b.read()?;
+        // A hash collision cannot choose the order of unequal premises.
+        if i != 0
+            && rows[i - 1].0 == key
+            && !ax
+                .eq_polled(
+                    rows[i - 1].1,
+                    &mut 0,
+                    &Diagnostics(std::cell::RefCell::new(&mut *b)),
+                )
+                .map_err(diagnostic_stop)?
+        {
+            return Err(Stop::Limit);
+        }
+        sorted[i] = ax;
+    }
+    let bytes = vec_bytes(&scratch) + vec_bytes(&rows);
+    drop((scratch, rows));
+    b.memory.free(bytes);
+    Ok(sorted)
+}
+
+/// The original-profile report walks the same source rows as the solver.
+struct Diagnostics<'a, 'b>(std::cell::RefCell<&'a mut Budget<'b>>);
+
+fn diagnostic_stop(error: Error) -> Stop {
+    match error {
+        Error::Incomplete(_) => Stop::Limit,
+        other => Stop::Caller(other),
+    }
+}
+
+impl ScratchBudget for Diagnostics<'_, '_> {
+    const POLL_EVERY: usize = 1;
+
+    fn poll(&self) -> std::result::Result<(), Error> {
+        self.0.borrow_mut().read().map_err(|stop| match stop {
+            Stop::Caller(e) => e,
+            _ => Error::Incomplete(Vec::new()),
+        })
+    }
+    fn grow(&mut self, bytes: usize) -> std::result::Result<(), Error> {
+        self.0
+            .get_mut()
+            .memory
+            .grow(bytes)
+            .then_some(())
+            .ok_or_else(|| self.overflow())
+    }
+    fn release(&mut self, bytes: usize) {
+        self.0.get_mut().memory.free(bytes);
+    }
+    fn overflow(&self) -> Error {
+        Error::Memory {
+            limit: self.0.borrow().limits.max_memory.unwrap_or(usize::MAX),
+            used: usize::MAX,
+        }
+    }
+}
+
 struct Signature<'a> {
     classes: Vec<&'a Class>,
     roles: Vec<&'a ObjectProperty>,
@@ -99,7 +221,6 @@ impl<'a> Signature<'a> {
             if index::top_inclusion(ax) {
                 continue;
             }
-            syntax::axiom(ax, b)?;
             visit_axiom_entities(ax, &mut |e| {
                 b.read()?;
                 if e.iri_str()
@@ -435,12 +556,14 @@ impl Answers {
         }
         for &ax in rows {
             b.read()?;
+            // The query surface reads the told unary role hierarchy. All named
+            // types are already certified, and these synthetic rows contain
+            // no role assertions on which a chain or transitivity could fire.
             if matches!(
                 ax,
                 K::Declaration(_)
-                    | K::TransitiveObjectProperty(_)
                     | K::SymmetricObjectProperty(_)
-                    | K::SubObjectPropertyOf(..)
+                    | K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(_), _)
                     | K::InverseObjectProperties(..)
                     | K::EquivalentObjectProperties(_)
             ) {
@@ -499,12 +622,14 @@ impl Answers {
         for ax in &owned {
             b.push(&mut kept, ax)?
         }
-        let live = sat.pre_plan_live_bytes_poll(session.held, session.limits)?;
-        let outside = session.outside(
-            rows,
-            live.saturating_sub(session.held)
-                .saturating_add(b.memory.mark()),
-        )?;
+        let outside = {
+            let mut diagnostics = Diagnostics(std::cell::RefCell::new(&mut *b));
+            dl_reduce::Reduction::outside_el(rows, &[], &mut diagnostics)
+                .map_err(diagnostic_stop)?
+        };
+        let mark = b.memory.mark();
+        let tax = self.taxonomy(s, b)?;
+        b.memory.settle(mark, 0, tax.estimated_bytes());
         sat.reset_empty();
         sat.dirty = true;
         sat.excluded = vec![];
@@ -513,7 +638,7 @@ impl Answers {
         let beside = b.memory.mark();
         let allowance = b.bound - b.spent;
         sat.assembly_work = Some(AtomicUsize::new(allowance));
-        let result = session.exact(sat, &kept, None, beside, true);
+        let result = session.component(sat, &kept, None, beside, true, Some(tax));
         let native = allowance - sat.assembly_work.take().unwrap().into_inner();
         b.evidence.assembly = native;
         sat.distinct_axioms = distinct;
@@ -528,7 +653,11 @@ impl Answers {
         stats.outside_el = outside;
         stats.tier = stats.outside_el.tier();
         stats.added = rows.len();
-        stats.memory = stats.memory.saturating_sub(beside);
+        stats.taxonomy_memory = tax.estimated_bytes();
+        stats.memory = stats
+            .memory
+            .saturating_sub(beside)
+            .saturating_add(stats.taxonomy_memory);
         stats.peak_memory = session.peak.get();
         Ok((ok, tax, stats))
     }
@@ -559,6 +688,8 @@ pub(super) fn classify(
         if !b.memory.grow(256 * 1024) {
             return Err(Stop::Limit);
         }
+        let sorted = canonical_rows(rows, &mut b)?;
+        let rows = sorted.as_slice();
         let s = Signature::read(rows, &mut b)?;
         syntax::simple_roles(rows, &s, &mut b)?;
         let answers = Answers::classify(&s, rows, &mut b)?;

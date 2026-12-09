@@ -10582,7 +10582,10 @@ the named denotations and a query witness. Names can coincide. An unrepresented
 successor can satisfy an existential or violate a universal unless the filler
 or a range axiom proves that every qualifying successor is represented.
 The resolution checker builds each learned clause from its parents and its
-signed pivot. Only a derivation of the empty clause settles a positive query.
+signed pivot. A separate premise checker binds the ground atoms and replays
+each original axiom against its interval of initial clauses. It also checks
+the representation constraints and query assumptions. A derivation of the
+empty clause settles a positive query after its premises pass replay.
 
 A separate finite search assigns classes, roles and individual denotations.
 The model checker evaluates the original class expressions, role axioms,
@@ -10602,9 +10605,12 @@ exhaustion leaves the query open. An unfinished attempt returns to the
 ordinary classifier on the original axioms. The optional search shares one
 allowance across all bounds and queries. It charges for new clauses, decisions,
 resolution steps and each group of 16 elementary visits. The remaining
-allowance caps the conclusions processed during assembly. The example
-reports optional search work in `hybridWork` and assembly conclusions in
-`hybridEvidence.assembly`. Both contribute to the 524,288 acceptance ceiling.
+allowance pays for the original profile diagnostics, the taxonomy built from
+the certified rows, the native role hierarchy and saturation of the named
+results. The classifier orders borrowed source rows before collecting its
+signature. The example reports certificate work in `hybridWork` and native
+role-table work and assembly conclusions in `hybridEvidence.assembly`. Both
+contribute to the 524,288 acceptance ceiling.
 Search scratch and decoded models use the caller's memory admission.
 
 At 524,288 work units the search validated five models for ablated

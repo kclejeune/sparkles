@@ -162,6 +162,20 @@ impl Sat {
         }
         Ok(None)
     }
+    pub(super) fn clause_count(&self) -> usize {
+        self.clauses.len()
+    }
+
+    pub(super) fn premise(&self, id: usize) -> Option<&[Lit]> {
+        let c = self.clauses.get(id)?;
+        self.lits.get(c.start..c.start.checked_add(c.len)?)
+    }
+
+    #[cfg(test)]
+    pub(super) fn flip_first_literal(&mut self, id: usize) {
+        self.lits[self.clauses[id].start] *= -1;
+    }
+
     fn parent(&self, id: usize) -> &[Lit] {
         let c = self.clauses[id];
         &self.lits[c.start..c.start + c.len]

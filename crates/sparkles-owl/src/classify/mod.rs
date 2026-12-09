@@ -1112,7 +1112,7 @@ impl std::error::Error for Error {}
 /// Counters for the bounded model and proof search before ordinary fallback.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HybridEvidence {
-    /// Native conclusions admitted during output assembly, including a discarded assembly.
+    /// Native role-table work and conclusions admitted during assembly, including discarded attempts.
     pub assembly: usize,
     pub literals: usize,
     pub propagations: usize,
@@ -1215,7 +1215,7 @@ pub struct Stats {
     pub dl_work: usize,
     /// Work and evidence produced by the optional certificate route, including abandoned attempts.
     pub hybrid_evidence: HybridEvidence,
-    /// Work consumed by finite search, unrestricted proofs and their verification, including abandoned attempts.
+    /// Work consumed by certificate search, verification, diagnostics and taxonomy construction, including abandoned attempts.
     pub hybrid_work: usize,
     /// The taxonomy and realization were settled by the hybrid certificate checker.
     pub hybrid_certified: bool,
@@ -5064,11 +5064,14 @@ fn scan_outside_el_admitted(
 }
 
 /// Allocation-free, cooperatively polled equivalent of `el_break(ax).is_some()`.
-pub(super) fn el_breaks_polled(ax: &AxiomKind, budget: &impl ScratchBudget) -> Result<bool, Error> {
+pub(super) fn el_breaks_polled<B: ScratchBudget>(
+    ax: &AxiomKind,
+    budget: &B,
+) -> Result<bool, Error> {
     if index::top_inclusion(ax) {
         return Ok(false);
     }
-    profiles::el_breaks_with_anonymous_polled(ax, RANGE_POLL_STEP, &mut || budget.poll())
+    profiles::el_breaks_with_anonymous_polled(ax, B::POLL_EVERY, &mut || budget.poll())
 }
 
 /// The bytes of scratch that [`interchangeable`] counts for each class assertion it
@@ -12206,7 +12209,9 @@ impl Saturation {
         let mut taken: FxHashSet<&AxiomKind> = FxHashSet::default();
         let mut projected_profile_bytes = 0;
         let stop = || poll(limits).is_err();
+        let assembly_exhausted = std::cell::Cell::new(false);
         let halt = |h: index::Halt| match h {
+            index::Halt::Stopped if assembly_exhausted.get() => Error::Incomplete(Vec::new()),
             index::Halt::Memory(used) => Error::Memory {
                 limit: limits.max_memory.unwrap_or(usize::MAX),
                 used,
@@ -12982,12 +12987,15 @@ impl Saturation {
                             }
                             p.state.flatten_subs(&mut ax.subs, limits)?;
                         }
-                        Index::build_counted(
+                        Index::build_for_run(
                             &mut ax,
                             &mut self.interner,
                             limits.max_memory,
                             &stop,
                             true,
+                            self.assembly_work
+                                .as_ref()
+                                .map(|left| (left, &assembly_exhausted)),
                         )
                         .map_err(halt)?
                     }
@@ -13020,12 +13028,15 @@ impl Saturation {
                 // tests that turn the kept state off keep no counts either
                 #[cfg(test)]
                 let retainable = retainable && !retained_norm::OFF.with(|c| c.get());
-                Index::build_counted(
+                Index::build_for_run(
                     &mut ax,
                     &mut self.interner,
                     limits.max_memory,
                     &stop,
                     retainable || (patched_ref.is_some() && el_only_kept),
+                    self.assembly_work
+                        .as_ref()
+                        .map(|left| (left, &assembly_exhausted)),
                 )
                 .map_err(halt)?
             }
@@ -23819,6 +23830,8 @@ fn render_missing_range_polled(
 }
 
 impl<B: ScratchBudget + ?Sized> ScratchBudget for ScopedScratch<'_, B> {
+    const POLL_EVERY: usize = B::POLL_EVERY;
+
     fn poll(&self) -> Result<(), Error> {
         self.inner.poll()
     }
@@ -23937,10 +23950,10 @@ pub(super) fn set_admit<K: Eq + std::hash::Hash>(
 
 /// In-place, zero-allocation heapsort on `(last, sup, idx)` entries that polls `budget`
 /// every [`RANGE_POLL_STEP`] sift iterations.
-fn sort_entries_polled<'a>(
+fn sort_entries_polled<'a, B: ScratchBudget>(
     entries: &mut [(&'a str, &'a str, usize)],
     steps: &mut usize,
-    budget: &impl ScratchBudget,
+    budget: &B,
 ) -> Result<(), Error> {
     let n = entries.len();
     if n <= 1 {
@@ -23959,7 +23972,7 @@ fn sort_entries_polled<'a>(
                 break;
             }
             *steps += 1;
-            if (*steps).is_multiple_of(RANGE_POLL_STEP) {
+            if (*steps).is_multiple_of(B::POLL_EVERY) {
                 budget.poll()?;
             }
             let mut swap = root;
@@ -24122,12 +24135,12 @@ fn chain_ranges_hold(
 /// When `need_first` is true, each violating chain gets its lexicographically first
 /// missing range expression (matching `BTreeSet` iteration order); when false, the
 /// search stops at the first missing range encountered.
-pub(super) fn check_chain_ranges<'a>(
+pub(super) fn check_chain_ranges<'a, B: ScratchBudget>(
     axioms: &[&'a AxiomKind],
     is_outside: impl Fn(usize, &'a AxiomKind) -> bool,
     chains: &[&'a AxiomKind],
     need_first: bool,
-    budget: &mut impl ScratchBudget,
+    budget: &mut B,
 ) -> Result<Vec<Option<MissingRange<'a>>>, Error> {
     budget.poll()?;
     let mut out: Vec<Option<MissingRange<'a>>> = Vec::new();
@@ -24139,7 +24152,7 @@ pub(super) fn check_chain_ranges<'a>(
     // Collect only the (last, sup, chain_index) triples that can fail §2.2.6.
     let mut entries: Vec<(&'a str, &'a str, usize)> = Vec::new();
     for (idx, &k) in chains.iter().enumerate() {
-        if idx.is_multiple_of(RANGE_POLL_STEP) {
+        if idx.is_multiple_of(B::POLL_EVERY) {
             work.poll()?;
         }
         let AxiomKind::SubObjectPropertyOf(
@@ -24163,7 +24176,7 @@ pub(super) fn check_chain_ranges<'a>(
     let mut sup_edges: FxHashMap<&'a str, Targets<'a>> = FxHashMap::default();
     let mut has_any_range = false;
     for (i, &k) in axioms.iter().enumerate() {
-        if i.is_multiple_of(RANGE_POLL_STEP) {
+        if i.is_multiple_of(B::POLL_EVERY) {
             work.poll()?;
         }
         if is_outside(i, k) {
@@ -24184,7 +24197,7 @@ pub(super) fn check_chain_ranges<'a>(
                     let first_s = first.named().as_str();
                     let mut prev_s = first_s;
                     for (j, cur) in iter.enumerate() {
-                        if j.is_multiple_of(RANGE_POLL_STEP) {
+                        if j.is_multiple_of(B::POLL_EVERY) {
                             work.poll()?;
                         }
                         let cur_s = cur.named().as_str();
@@ -24220,7 +24233,7 @@ pub(super) fn check_chain_ranges<'a>(
     let mut steps = 0usize;
     for &(last, sup, _) in &entries {
         steps += 1;
-        if steps.is_multiple_of(RANGE_POLL_STEP) {
+        if steps.is_multiple_of(B::POLL_EVERY) {
             work.poll()?;
         }
         for seed in [last, sup] {
@@ -24233,13 +24246,13 @@ pub(super) fn check_chain_ranges<'a>(
         }
         while let Some(q) = stack.pop() {
             steps += 1;
-            if steps.is_multiple_of(RANGE_POLL_STEP) {
+            if steps.is_multiple_of(B::POLL_EVERY) {
                 work.poll()?;
             }
             if let Some(targets) = sup_edges.get(q) {
                 for &t in targets.as_slice() {
                     steps += 1;
-                    if steps.is_multiple_of(RANGE_POLL_STEP) {
+                    if steps.is_multiple_of(B::POLL_EVERY) {
                         work.poll()?;
                     }
                     if !needed.contains(t) {
@@ -24256,7 +24269,7 @@ pub(super) fn check_chain_ranges<'a>(
     // Collect direct EL ranges only for properties in `needed`, borrowing expressions.
     let mut direct: FxHashMap<&'a str, DirectRanges<'a>> = FxHashMap::default();
     for (i, &k) in axioms.iter().enumerate() {
-        if i.is_multiple_of(RANGE_POLL_STEP) {
+        if i.is_multiple_of(B::POLL_EVERY) {
             work.poll()?;
         }
         if let AxiomKind::ObjectPropertyRange(ObjectPropertyExpression::Property(p), c) = k
@@ -24298,7 +24311,7 @@ pub(super) fn check_chain_ranges<'a>(
         let mut last_end = pos + 1;
         while last_end < entries.len() && entries[last_end].0 == last {
             steps += 1;
-            if steps.is_multiple_of(RANGE_POLL_STEP) {
+            if steps.is_multiple_of(B::POLL_EVERY) {
                 work.poll()?;
             }
             last_end += 1;
@@ -24315,13 +24328,13 @@ pub(super) fn check_chain_ranges<'a>(
         stack.push(last);
         while let Some(q) = stack.pop() {
             steps += 1;
-            if steps.is_multiple_of(RANGE_POLL_STEP) {
+            if steps.is_multiple_of(B::POLL_EVERY) {
                 work.poll()?;
             }
             if let Some(rs) = direct.get(q) {
                 for &c in rs.as_slice() {
                     steps += 1;
-                    if steps.is_multiple_of(RANGE_POLL_STEP) {
+                    if steps.is_multiple_of(B::POLL_EVERY) {
                         work.poll()?;
                     }
                     have_ranges.insert_polled(c, &mut steps, &mut work)?;
@@ -24330,7 +24343,7 @@ pub(super) fn check_chain_ranges<'a>(
             if let Some(targets) = sup_edges.get(q) {
                 for &t in targets.as_slice() {
                     steps += 1;
-                    if steps.is_multiple_of(RANGE_POLL_STEP) {
+                    if steps.is_multiple_of(B::POLL_EVERY) {
                         work.poll()?;
                     }
                     if !last_supers.contains(t) {
@@ -24352,7 +24365,7 @@ pub(super) fn check_chain_ranges<'a>(
             let mut sub_end = sub + 1;
             while sub_end < last_end && entries[sub_end].1 == sup {
                 steps += 1;
-                if steps.is_multiple_of(RANGE_POLL_STEP) {
+                if steps.is_multiple_of(B::POLL_EVERY) {
                     work.poll()?;
                 }
                 sub_end += 1;
@@ -24370,13 +24383,13 @@ pub(super) fn check_chain_ranges<'a>(
                 stack.push(sup);
                 'walk: while let Some(q) = stack.pop() {
                     steps += 1;
-                    if steps.is_multiple_of(RANGE_POLL_STEP) {
+                    if steps.is_multiple_of(B::POLL_EVERY) {
                         work.poll()?;
                     }
                     if let Some(rs) = direct.get(q) {
                         for &c in rs.as_slice() {
                             steps += 1;
-                            if steps.is_multiple_of(RANGE_POLL_STEP) {
+                            if steps.is_multiple_of(B::POLL_EVERY) {
                                 work.poll()?;
                             }
                             if !have_ranges.contains_polled(c, &mut steps, &work)? {
@@ -24402,7 +24415,7 @@ pub(super) fn check_chain_ranges<'a>(
                     if let Some(targets) = sup_edges.get(q) {
                         for &t in targets.as_slice() {
                             steps += 1;
-                            if steps.is_multiple_of(RANGE_POLL_STEP) {
+                            if steps.is_multiple_of(B::POLL_EVERY) {
                                 work.poll()?;
                             }
                             if !last_supers.contains(t) && !sup_seen.contains(t) {
@@ -24421,7 +24434,7 @@ pub(super) fn check_chain_ranges<'a>(
                 admission_test::hit(admission_test::Point::OriginalRangeFill);
                 for &(_, _, idx) in &entries[sub..sub_end] {
                     steps += 1;
-                    if steps.is_multiple_of(RANGE_POLL_STEP) {
+                    if steps.is_multiple_of(B::POLL_EVERY) {
                         work.poll()?;
                     }
                     out[idx] = Some((c, sup, last));
