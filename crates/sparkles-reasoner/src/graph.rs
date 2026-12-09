@@ -167,6 +167,15 @@ impl Default for Graph {
     }
 }
 
+/// The bound of the facts of declared relations that a run with `max_inferred` as its
+/// limit of inferred triples may derive: four rows for each triple of the limit. Relation
+/// facts are internal rows that no output holds, such as the cells and suffix paths of
+/// property chains and the datatype tables of `owl-rl`, so the public limit counts only
+/// triples, and the rows are charged to the memory budget as they arrive.
+pub(crate) fn relation_row_bound(max_inferred: usize) -> usize {
+    max_inferred.saturating_mul(4)
+}
+
 impl Graph {
     /// Hide the facts with these predicates from atoms and `noValue` builtins whose
     /// predicate is a variable.
@@ -1677,9 +1686,25 @@ impl Graph {
         h.iter().map(|&p| self.tier.count_p(p, lo, len)).sum()
     }
 
-    /// The facts inferred from id `lo` on, without the hidden ones.
+    /// The derived facts of declared relations from id `lo` on, dead ones included and
+    /// hidden ones left out. They are internal rows, which the limit of inferred triples
+    /// does not count and [`relation_row_bound`] bounds instead.
+    pub fn relation_rows(&self, lo: u32) -> usize {
+        if !self.relations {
+            return 0;
+        }
+        let hidden = self.hidden.as_deref();
+        self.tier.count_where(lo, self.len(), |p| {
+            crate::ir::lower::is_key(p) && !hidden.is_some_and(|h| h.contains(&p))
+        })
+    }
+
+    /// The triples inferred from id `lo` on, without the hidden facts and the facts of
+    /// declared relations.
     pub fn inferred_since(&self, lo: u32) -> usize {
-        (self.len() - lo) as usize - self.hidden_rows(lo)
+        ((self.len() - lo) as usize)
+            .saturating_sub(self.hidden_rows(lo))
+            .saturating_sub(self.relation_rows(lo))
     }
 
     /// (distinct subjects, distinct objects) of predicate `p`

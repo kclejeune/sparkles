@@ -294,6 +294,8 @@ fn datatype_ranges_entail_their_supertypes_and_intersections() {
          ex:meetP rdfs:range xsd:short , xsd:unsignedInt .
          ex:zeroP rdfs:range xsd:nonNegativeInteger , xsd:nonPositiveInteger .
          ex:nameP rdfs:range xsd:NCName .
+         ex:langP rdfs:range xsd:language .
+         ex:tokenNameP rdfs:range xsd:Name .
          ex:emptyP rdfs:range xsd:positiveInteger , xsd:negativeInteger .",
     );
     materialize(&s, &Profile::OwlRl, &ReasonOptions::default()).unwrap();
@@ -301,7 +303,10 @@ fn datatype_ranges_entail_their_supertypes_and_intersections() {
         "ex:byteP rdfs:range xsd:short , xsd:int , xsd:long , xsd:integer , xsd:decimal",
         "ex:meetP rdfs:range xsd:unsignedShort , xsd:int , xsd:unsignedLong , xsd:nonNegativeInteger",
         "ex:zeroP rdfs:range xsd:short , xsd:byte , xsd:unsignedByte , xsd:unsignedShort , xsd:int",
-        "ex:nameP rdfs:range xsd:Name , xsd:token , xsd:normalizedString , xsd:string",
+        "ex:nameP rdfs:range xsd:Name , xsd:NMTOKEN , xsd:token , xsd:normalizedString , xsd:string",
+        // a language tag is an NCName, and so a Name and an NMTOKEN
+        "ex:langP rdfs:range xsd:NCName , xsd:Name , xsd:NMTOKEN , xsd:token , xsd:normalizedString , xsd:string",
+        "ex:tokenNameP rdfs:range xsd:NMTOKEN , xsd:token",
         // the two ranges meet in no value, and the empty set is in every datatype: the
         // ranges they contain meet in 0
         "ex:emptyP rdfs:range xsd:nonNegativeInteger , xsd:nonPositiveInteger , xsd:byte",
@@ -313,7 +318,9 @@ fn datatype_ranges_entail_their_supertypes_and_intersections() {
         "ex:meetP rdfs:range xsd:byte",
         "ex:meetP rdfs:range xsd:unsignedByte",
         "ex:zeroP rdfs:range xsd:positiveInteger",
-        "ex:nameP rdfs:range xsd:NMTOKEN",
+        "ex:nameP rdfs:range xsd:language",
+        "ex:tokenNameP rdfs:range xsd:NCName",
+        "ex:tokenNameP rdfs:range xsd:language",
         // the datatypes themselves gain no axioms, since the tables are relations
         "xsd:byte rdfs:subClassOf xsd:short",
     ] {
@@ -502,6 +509,39 @@ fn the_datatype_tables_match_the_integer_bounds() {
     assert_eq!(facts("dtMeet"), want);
 }
 
+/// The string rows of `dtSub` are exactly the proper inclusions of the chain of the string
+/// types' value spaces, `xsd:language` in `xsd:NCName` in `xsd:Name` in `xsd:NMTOKEN` in
+/// `xsd:token` in `xsd:normalizedString` in `xsd:string` (XML Schema 1.1 Part 2, §3.4),
+/// and the only other row outside the integers is `xsd:dateTimeStamp` in `xsd:dateTime`.
+#[test]
+fn the_datatype_table_holds_the_string_chain() {
+    const CHAIN: [&str; 7] = [
+        "language",
+        "NCName",
+        "Name",
+        "NMTOKEN",
+        "token",
+        "normalizedString",
+        "string",
+    ];
+    let ints: BTreeSet<&str> = INTEGERS.iter().copied().chain(["decimal"]).collect();
+    let rest: BTreeSet<Vec<String>> = facts("dtSub")
+        .into_iter()
+        .filter(|f| !(ints.contains(f[0].as_str()) && ints.contains(f[1].as_str())))
+        .collect();
+    let mut want: BTreeSet<Vec<String>> = CHAIN
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| {
+            CHAIN[i + 1..]
+                .iter()
+                .map(|b| vec![a.to_string(), b.to_string()])
+        })
+        .collect();
+    want.insert(vec!["dateTimeStamp".to_string(), "dateTime".to_string()]);
+    assert_eq!(rest, want);
+}
+
 /// Without equality the schema pass closes the chain cells and the datatype tables, so a
 /// session that reads the cached schema, with its relation rows and their tails, proves
 /// the same relations complete and stores that proof, and a third session reads the proof.
@@ -535,4 +575,106 @@ fn sessions_of_a_cached_schema_and_proof_answer_chains() {
             "{q}"
         );
     }
+}
+
+/// A rule text that includes `owl-rl` beside a Jena rule that reads a list and calls
+/// `makeTemp`. The OWL relations keep the Jena path's order of list reads, so the program
+/// does not read lists again when their cells arrive, and both materialization and
+/// query-time reasoning accept the rule, as they did before the relations.
+const TEMP_OVER_LIST: &str = "@include <owl-rl> .
+[r: (?x <http://ex.org/list> ?l), listMember(?l, ?m), makeTemp(?t) -> (?t <http://ex.org/member> ?m)]";
+
+#[test]
+fn materialization_accepts_make_temp_over_a_list_beside_owl_rl() {
+    let s = store("ex:a ex:list ( ex:m1 ex:m2 ) .");
+    let profile = Profile::Rules(TEMP_OVER_LIST.into());
+    let (derived, _) = infer(s.snapshot(), &profile, &ReasonOptions::default())
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let members: BTreeSet<String> = derived
+        .iter()
+        .filter(|t| t.predicate.as_str() == "http://ex.org/member")
+        .map(|t| t.object.to_string())
+        .collect();
+    assert_eq!(
+        members,
+        BTreeSet::from([
+            "<http://ex.org/m1>".to_string(),
+            "<http://ex.org/m2>".to_string()
+        ])
+    );
+    materialize(&s, &profile, &ReasonOptions::default()).unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(ask(&s, "?t ex:member ex:m1 , ex:m2"));
+}
+
+#[test]
+fn query_compilation_accepts_make_temp_over_a_list_beside_owl_rl() {
+    let s = store("ex:a ex:list ( ex:m1 ex:m2 ) . ex:p rdfs:subPropertyOf ex:q . ex:x ex:p ex:y .");
+    let r = QueryReasoner::new(
+        Profile::Rules(TEMP_OVER_LIST.into()),
+        &Extras::default(),
+        Inputs::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let o = QueryOptions {
+        reasoning: Some(r.provider()),
+        ..Default::default()
+    };
+    let q = format!("{SPARQL_PREFIXES}SELECT ?y {{ ex:x ex:q ?y }}");
+    assert_eq!(
+        rows(&query(s.snapshot(), &q, &o).unwrap_or_else(|e| panic!("{e:#}"))),
+        vec!["<http://ex.org/y>".to_string()]
+    );
+}
+
+/// The limit of inferred triples counts triples only: the relation rows of `owl-rl`, its
+/// datatype tables among them, do not count against it, so one triple of data stays
+/// within a limit of 450 as it did before the relations.
+#[test]
+fn relation_rows_do_not_count_against_the_limit_of_inferred_triples() {
+    let s = store("ex:a ex:p ex:b .");
+    let opts = ReasonOptions {
+        max_inferred: 450,
+        ..ReasonOptions::default()
+    };
+    let (derived, _) =
+        infer(s.snapshot(), &Profile::OwlRl, &opts).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(derived.len(), 401);
+    let joins = ReasonOptions {
+        closure_operators: false,
+        same_as_compression: false,
+        ..opts.clone()
+    };
+    let (derived, _) =
+        infer(s.snapshot(), &Profile::OwlRl, &joins).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(derived.len(), 401);
+    let report = materialize(&s, &Profile::OwlRl, &opts).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(report.inferred, 401);
+    // the limit still holds for the triples
+    let tight = ReasonOptions {
+        max_inferred: 400,
+        ..ReasonOptions::default()
+    };
+    let e = infer(s.snapshot(), &Profile::OwlRl, &tight).unwrap_err();
+    assert!(
+        e.downcast_ref::<sparkles_reasoner::InferredLimitExceeded>()
+            .is_some(),
+        "{e:#}"
+    );
+}
+
+/// A program with a relation of its own reads lists again when their cells arrive, so a
+/// rule that reads a list and calls `makeTemp` is still refused there.
+#[test]
+fn make_temp_over_a_list_is_refused_where_lists_are_read_again() {
+    let s = store("ex:a ex:list ( ex:m1 ex:m2 ) .");
+    let text = ".decl seen(x)
+[s: (?x <http://ex.org/list> ?l) -> seen(?x)]
+[r: (?x <http://ex.org/list> ?l), seen(?x), listMember(?l, ?m), makeTemp(?t) -> (?t <http://ex.org/member> ?m)]";
+    let e = infer(
+        s.snapshot(),
+        &Profile::Rules(text.into()),
+        &ReasonOptions::default(),
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("makeTemp"), "{e:#}");
 }

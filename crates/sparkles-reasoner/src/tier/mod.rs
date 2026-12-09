@@ -645,6 +645,20 @@ impl Tier {
         }
     }
 
+    /// Facts whose predicate satisfies `keep` and whose id is in `[lo, hi)`, dead ones
+    /// included.
+    pub fn count_where(&self, lo: u32, hi: u32, mut keep: impl FnMut(u64) -> bool) -> usize {
+        let lo = lo.max(self.offset);
+        if lo >= hi {
+            return 0;
+        }
+        self.rels
+            .iter()
+            .filter(|r| keep(r.p))
+            .map(|r| r.ids_in(lo, hi).len())
+            .sum()
+    }
+
     /// Facts with predicate `p` and an id in `[lo, hi)`, dead ones included.
     pub fn count_p(&self, p: u64, lo: u32, hi: u32) -> usize {
         let lo = lo.max(self.offset);

@@ -766,17 +766,27 @@ fn program_rules(
             .map_err(|e| memory_error(e, "the rule program"))?;
     let jena_held = match (split, jena) {
         (Some(s), Some(jena)) => {
-            let (jrules, mut jinfos, jheld) = jena.into_parts();
+            let (jrules, mut jinfos, mut jheld) = jena.into_parts();
             for i in &mut infos {
                 i.parsed = s.relations_index[i.parsed];
             }
             for i in &mut jinfos {
                 i.parsed = s.jena_index[i.parsed];
             }
-            // merge the two in the text's order, each already in it; the charges of both
-            // parts already cover a slot for every rule and info
-            let mut merged_rules = Vec::with_capacity(rules.len() + jrules.len());
-            let mut merged_infos = Vec::with_capacity(rules.len() + jrules.len());
+            // merge the two in the text's order, each already in it. The merged buffers
+            // are charged before they are allocated, since the four input buffers stay
+            // allocated in their iterators until the merge ends; then the input buffers'
+            // slots, which the charges of both parts hold, are given back
+            let n = rules.len() + jrules.len();
+            let slots =
+                |r: usize, i: usize| r * size_of::<CRule>() + i * size_of::<engine::RuleInfo>();
+            let program_slots = slots(rules.capacity(), infos.capacity());
+            let (jena_rule_slots, jena_info_slots) =
+                (slots(jrules.capacity(), 0), slots(0, jinfos.capacity()));
+            held.try_grow(slots(n, n))
+                .map_err(|e| memory_error(e, "the rule program"))?;
+            let mut merged_rules = Vec::with_capacity(n);
+            let mut merged_infos = Vec::with_capacity(n);
             let mut a = rules.into_iter().zip(infos).peekable();
             let mut b = jrules.into_iter().zip(jinfos).peekable();
             // the origins of the builtins as the whole program numbers them: the
@@ -806,6 +816,11 @@ fn program_rules(
                 merged_rules.push(r);
                 merged_infos.push(i);
             }
+            drop(a);
+            drop(b);
+            held.shrink(program_slots);
+            jheld.0.shrink(jena_rule_slots);
+            jheld.1.shrink(jena_info_slots);
             rules = merged_rules;
             infos = merged_infos;
             Some(jheld)

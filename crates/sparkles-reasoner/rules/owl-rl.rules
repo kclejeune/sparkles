@@ -139,9 +139,13 @@
 # Datatype subsumption (Sparkles, roadmap item 1740). The OWL 2 RL/RDF rules relate no
 # two datatypes, so a range of xsd:byte entails no range of xsd:short. dtSub(?d, ?e)
 # holds when the value space of ?d is a proper subset of that of ?e: the integer types
-# by their bounds, the string types by their derivation and xsd:dateTimeStamp in
-# xsd:dateTime. rdf:PlainLiteral and rdfs:Literal are left out: every literal is in
-# them already, and each range more types every literal value of the property again.
+# by their bounds, the string types by their value spaces and xsd:dateTimeStamp in
+# xsd:dateTime. The string types form one chain, xsd:language in xsd:NCName in
+# xsd:Name in xsd:NMTOKEN in xsd:token in xsd:normalizedString in xsd:string (XML
+# Schema 1.1 Part 2, §3.4): a language tag starts with a letter and holds only letters,
+# digits and hyphens, and every name start character is a name character.
+# rdf:PlainLiteral and rdfs:Literal are left out: every literal is in them already,
+# and each range more types every literal value of the property again.
 # dtMeet(?d, ?e, ?f) holds when the intersection of the value spaces of
 # two integer types is a nonempty subset of ?f, ?f contains neither, and no smaller
 # integer type that contains the intersection does. A test checks both tables against
@@ -176,15 +180,17 @@
     dtSub(xsd:unsignedShort, xsd:nonNegativeInteger),
     dtSub(xsd:unsignedShort, xsd:unsignedInt), dtSub(xsd:unsignedShort, xsd:unsignedLong)]
 [dt-sub-strings: ->
-    dtSub(xsd:NCName, xsd:Name), dtSub(xsd:NCName, xsd:normalizedString),
-    dtSub(xsd:NCName, xsd:string), dtSub(xsd:NCName, xsd:token),
+    dtSub(xsd:language, xsd:NCName), dtSub(xsd:language, xsd:Name),
+    dtSub(xsd:language, xsd:NMTOKEN), dtSub(xsd:language, xsd:token),
+    dtSub(xsd:language, xsd:normalizedString), dtSub(xsd:language, xsd:string),
+    dtSub(xsd:NCName, xsd:Name), dtSub(xsd:NCName, xsd:NMTOKEN),
+    dtSub(xsd:NCName, xsd:token), dtSub(xsd:NCName, xsd:normalizedString),
+    dtSub(xsd:NCName, xsd:string), dtSub(xsd:Name, xsd:NMTOKEN),
+    dtSub(xsd:Name, xsd:token), dtSub(xsd:Name, xsd:normalizedString),
+    dtSub(xsd:Name, xsd:string), dtSub(xsd:NMTOKEN, xsd:token),
     dtSub(xsd:NMTOKEN, xsd:normalizedString), dtSub(xsd:NMTOKEN, xsd:string),
-    dtSub(xsd:NMTOKEN, xsd:token), dtSub(xsd:Name, xsd:normalizedString),
-    dtSub(xsd:Name, xsd:string), dtSub(xsd:Name, xsd:token),
-    dtSub(xsd:dateTimeStamp, xsd:dateTime), dtSub(xsd:language, xsd:normalizedString),
-    dtSub(xsd:language, xsd:string), dtSub(xsd:language, xsd:token),
-    dtSub(xsd:normalizedString, xsd:string), dtSub(xsd:token, xsd:normalizedString),
-    dtSub(xsd:token, xsd:string)]
+    dtSub(xsd:token, xsd:normalizedString), dtSub(xsd:token, xsd:string),
+    dtSub(xsd:normalizedString, xsd:string), dtSub(xsd:dateTimeStamp, xsd:dateTime)]
 [dt-meet: ->
     dtMeet(xsd:long, xsd:nonNegativeInteger, xsd:unsignedLong),
     dtMeet(xsd:long, xsd:positiveInteger, xsd:unsignedLong),

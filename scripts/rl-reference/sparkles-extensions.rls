@@ -142,23 +142,28 @@ dtSub(xsd:unsignedShort, xsd:long) .
 dtSub(xsd:unsignedShort, xsd:nonNegativeInteger) .
 dtSub(xsd:unsignedShort, xsd:unsignedInt) .
 dtSub(xsd:unsignedShort, xsd:unsignedLong) .
-dtSub(xsd:NCName, xsd:Name) .
-dtSub(xsd:NCName, xsd:normalizedString) .
-dtSub(xsd:NCName, xsd:string) .
-dtSub(xsd:NCName, xsd:token) .
-dtSub(xsd:NMTOKEN, xsd:normalizedString) .
-dtSub(xsd:NMTOKEN, xsd:string) .
-dtSub(xsd:NMTOKEN, xsd:token) .
-dtSub(xsd:Name, xsd:normalizedString) .
-dtSub(xsd:Name, xsd:string) .
-dtSub(xsd:Name, xsd:token) .
-dtSub(xsd:dateTimeStamp, xsd:dateTime) .
+dtSub(xsd:language, xsd:NCName) .
+dtSub(xsd:language, xsd:Name) .
+dtSub(xsd:language, xsd:NMTOKEN) .
+dtSub(xsd:language, xsd:token) .
 dtSub(xsd:language, xsd:normalizedString) .
 dtSub(xsd:language, xsd:string) .
-dtSub(xsd:language, xsd:token) .
-dtSub(xsd:normalizedString, xsd:string) .
+dtSub(xsd:NCName, xsd:Name) .
+dtSub(xsd:NCName, xsd:NMTOKEN) .
+dtSub(xsd:NCName, xsd:token) .
+dtSub(xsd:NCName, xsd:normalizedString) .
+dtSub(xsd:NCName, xsd:string) .
+dtSub(xsd:Name, xsd:NMTOKEN) .
+dtSub(xsd:Name, xsd:token) .
+dtSub(xsd:Name, xsd:normalizedString) .
+dtSub(xsd:Name, xsd:string) .
+dtSub(xsd:NMTOKEN, xsd:token) .
+dtSub(xsd:NMTOKEN, xsd:normalizedString) .
+dtSub(xsd:NMTOKEN, xsd:string) .
 dtSub(xsd:token, xsd:normalizedString) .
 dtSub(xsd:token, xsd:string) .
+dtSub(xsd:normalizedString, xsd:string) .
+dtSub(xsd:dateTimeStamp, xsd:dateTime) .
 dtMeet(xsd:long, xsd:nonNegativeInteger, xsd:unsignedLong) .
 dtMeet(xsd:long, xsd:positiveInteger, xsd:unsignedLong) .
 dtMeet(xsd:int, xsd:nonNegativeInteger, xsd:unsignedInt) .

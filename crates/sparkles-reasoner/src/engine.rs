@@ -3297,11 +3297,15 @@ pub(crate) fn run_from_with_dirty(
         let budget = limits
             .max_inferred
             .saturating_sub(gr.inferred_since(base_len));
+        // the relation rows the run may still add under their own bound
+        let relation_budget = crate::graph::relation_row_bound(limits.max_inferred)
+            .saturating_sub(gr.relation_rows(base_len));
         // the candidates an evaluation may produce for the limit of inferred triples, with
-        // room for the magic facts of a demand program, which the limit does not count;
-        // memory is checked by the charges as the candidates arrive
+        // room for the magic facts of a demand program and the relation rows, which the
+        // limit does not count; memory is checked by the charges as the candidates arrive
         let max_out = budget
             .saturating_add(gr.hidden_rows(0))
+            .saturating_add(relation_budget)
             .saturating_mul(4)
             .saturating_add(1 << 20);
         let timed = tracing::enabled!(tracing::Level::TRACE);
@@ -3596,6 +3600,17 @@ pub(crate) fn run_from_with_dirty(
             return Err(crate::InferredLimitExceeded {
                 limit: limits.max_inferred,
                 context: overflow,
+            }
+            .into());
+        }
+        let relation_bound = crate::graph::relation_row_bound(limits.max_inferred);
+        let relation_rows = g.relation_rows(base_len);
+        if relation_rows > relation_bound {
+            return Err(crate::InferredLimitExceeded {
+                limit: limits.max_inferred,
+                context: format!(
+                    " (the rules derived {relation_rows} relation rows, past their bound of {relation_bound}, four for each inferred triple of the limit){overflow}"
+                ),
             }
             .into());
         }

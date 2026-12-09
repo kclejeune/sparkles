@@ -56,7 +56,7 @@ Select modes via HTTP `reasoning`, CLI `--reasoning`, MCP, Rust `ReasoningMode`,
 
 ![Query page Options menu with Demand RDFS reasoning and a 322-derived-facts badge](../images/query-reasoning.png)
 
-Rule files support declared Datalog relations (`.decl`), stratified `not` negation, `head :- body.` clauses, and wildcards ([C24 §6.2](../specs/C24-json-query-languages.md#62-syntax)). Relations stay internal and work across materialization, demand derivation, and explanations; negation-free programs maintain incrementally.
+Rule files support declared Datalog relations (`.decl`), stratified `not` negation, `head :- body.` clauses, and wildcards ([C24 §6.2](../specs/C24-json-query-languages.md#62-syntax)). Relations stay internal and work across materialization, demand derivation, and explanations; negation-free programs maintain incrementally. The limit of inferred triples does not count relation facts, which have a bound of four for each triple of the limit and are charged to the run's memory.
 
 ```text
 .decl chain(x, h, rest, y)

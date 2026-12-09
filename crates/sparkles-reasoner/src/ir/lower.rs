@@ -167,6 +167,9 @@ impl Program {
     /// each is built and while they live.
     pub fn lower(&self, budget: &Arc<Budget>) -> Result<Lowered, LowerError> {
         let shape = self.shape();
+        // the lowered rules read their lists again when list cells arrive, unless the
+        // program keeps the Jena path's order of list reads ([`Program::ordered`])
+        let replays = shape != Shape::Jena && !self.ordered;
         let mut held = Held::new(budget);
         for r in &self.rules {
             if !r.exists.is_empty() {
@@ -209,7 +212,7 @@ impl Program {
                     let n = r.head.len() * size_of::<usize>();
                     held.try_grow(n)?;
                     let heads: Vec<usize> = (0..r.head.len()).collect();
-                    let rule = lower_charged(self, &mut held, i, &heads, shape, origins[i]);
+                    let rule = lower_charged(self, &mut held, i, &heads, replays, origins[i]);
                     drop(heads);
                     held.shrink(n);
                     strata[0].push(rule?);
@@ -218,7 +221,8 @@ impl Program {
             Shape::Strata => {
                 for part in &self.strata.parts {
                     let ri = part.rule;
-                    let rule = lower_charged(self, &mut held, ri, &part.heads, shape, origins[ri]);
+                    let rule =
+                        lower_charged(self, &mut held, ri, &part.heads, replays, origins[ri]);
                     strata[part.stratum as usize].push(rule?);
                 }
             }
@@ -246,12 +250,12 @@ fn lower_charged(
     held: &mut Held,
     ri: usize,
     heads: &[usize],
-    shape: Shape,
+    replays: bool,
     origin: usize,
 ) -> Result<CRule, LowerError> {
     let bound = lowered_bound(&p.rules[ri], heads);
     held.try_grow(bound)?;
-    match lower_rule(p, ri, heads, shape, origin) {
+    match lower_rule(p, ri, heads, replays, origin) {
         Ok(rule) => {
             let kept = crule_bytes(&rule);
             debug_assert!(kept <= bound, "{kept} > {bound}");
@@ -388,12 +392,14 @@ fn builtin(kind: BuiltinKind, args: Vec<Slot>, origin: usize) -> CBuiltin {
     }
 }
 
-/// Rule `ri` with the heads `heads`, in evaluation form.
+/// Rule `ri` with the heads `heads`, in evaluation form. With `replays` set, the program
+/// reads lists again when their cells arrive, and a rule that reads lists and calls
+/// `makeTemp` is refused.
 fn lower_rule(
     p: &Program,
     ri: usize,
     heads: &[usize],
-    shape: Shape,
+    replays: bool,
     first_origin: usize,
 ) -> Result<CRule, LowerError> {
     let r: &Rule = &p.rules[ri];
@@ -488,7 +494,7 @@ fn lower_rule(
         builtins,
         head,
     };
-    if shape != Shape::Jena
+    if replays
         && reads_lists(&rule)
         && rule
             .builtins

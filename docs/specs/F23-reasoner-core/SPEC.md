@@ -855,9 +855,11 @@ RL label is an error of the suite.
 datatypes or the intersection of two value spaces, which no OWL 2 RL/RDF rule relates
 (item 1740). `rules/owl-rl.rules` holds two tables of the RL datatypes as axioms.
 `dtSub(d, e)` holds when the value space of `d` is contained in that of `e`: the integer
-types by their bounds, every integer type below `xsd:decimal`, the derivation chain of the
-string types from `xsd:string` to `xsd:NCName` and `xsd:dateTimeStamp` below
-`xsd:dateTime`. `rdf:PlainLiteral` and `rdfs:Literal` are left out, since every literal is
+types by their bounds, every integer type below `xsd:decimal`, the string types by their
+value spaces and `xsd:dateTimeStamp` below `xsd:dateTime`. The string types form one chain,
+`xsd:string ⊃ normalizedString ⊃ token ⊃ NMTOKEN ⊃ Name ⊃ NCName ⊃ language`, since every
+name start character is a name character and a language tag starts with a letter and holds
+only letters, digits and hyphens, so `dtSub` holds every pair of the chain. `rdf:PlainLiteral` and `rdfs:Literal` are left out, since every literal is
 in them and each range a property gains makes `prp-rng` type every literal value of the
 property again. `dtMeet(d, e, f)` holds for two integer types that overlap without either containing the
 other, with `f` each least integer type that contains their intersection. `dt-rng-sub`

@@ -14,8 +14,15 @@ cells of their lists, keeps the demand tables across commits that touch no chain
 and caches the cells with the schema. A chain of four or more properties stores the paths
 of its suffixes, and a key of three or more the pairs of instances that agree on its first
 two properties. An XSD datatype range now entails the ranges of the datatypes that
-contain it, and two integer ranges entail the least integer types that contain their
-intersection, which the W3C cases `WebOnt-I5.8-006`, `-008` and `-009` check. The rule
+contain it, the string types by their value spaces from `xsd:language` through
+`xsd:NCName`, `xsd:Name` and `xsd:NMTOKEN` to `xsd:string`, and two integer ranges entail
+the least integer types that contain their intersection, which the W3C cases
+`WebOnt-I5.8-006`, `-008` and `-009` check. The limit of inferred triples counts triples
+only, and relation facts have a bound of their own, four for each triple of the limit,
+so the relations of `owl-rl` leave a run's count against `--max-inferred` as it was. The
+closure kept for the incremental cache rebuilds its relation facts under the run's cancel
+flag and within what the cache's limit leaves, and a rule text that includes `owl-rl`
+may still read a list and call `makeTemp` in a Jena rule. The rule
 parser now resolves the relation declarations of an included rule set, and a rule text may
 include `owl-rl` beside Jena rules. A query session compiles the Jena rules of the OWL 2
 RL program as the profile path does and only its rules with relations as a program, and a

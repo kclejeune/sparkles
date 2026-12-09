@@ -853,8 +853,9 @@ fn a_blank_node_in_a_tuple_head_blocks_maintenance() {
     assert!(super::super::rebuild::makes_terms(seed, &t));
 }
 
-/// The inferred facts of the rebuild and of the insertion count against one limit, so a
-/// read-back update is refused where the kept and the full run are.
+/// The inferred triples of the rebuild and of the insertion count against one limit, and
+/// their relation rows against one bound, so a read-back update is refused where the kept
+/// and the full run are. The insertion derives one relation row and one triple.
 #[test]
 fn a_rebuild_and_its_insertion_share_the_limit_of_inferred_facts() {
     let v = TV::new();
@@ -881,7 +882,7 @@ fn a_rebuild_and_its_insertion_share_the_limit_of_inferred_facts() {
     let base: FxHashSet<Triple> = [a].into_iter().collect();
     // the limits of inferred facts, refused and accepted, and a limit of iterations that
     // the full run, the kept update and the read-back update all meet
-    for (max, iterations, ok) in [(1usize, 10_000, false), (2, 10_000, true), (2, 3, true)] {
+    for (max, iterations, ok) in [(0usize, 10_000, false), (1, 10_000, true), (1, 3, true)] {
         let lim = Limits {
             max_inferred: max,
             max_iterations: iterations,
