@@ -463,3 +463,63 @@ fn repeated_disjointness_locality_counts_occurrences() {
     assert!(!bottom_local(&k[2], &Sig(&only_d)));
     assert!(!top_local(&k[2], &Sig(&only_b)));
 }
+
+#[test]
+fn star_module_refs_narrows_below_bottom_and_respects_stop_and_memory() {
+    // :Unrelated is a top-local tautology once outside the seed, whereas :A -> :B -> :C
+    // and the nominal assertion :a in :C stay in the star module for {:A, :C}.
+    let (k, _) = read(
+        "SubClassOf(:A :B)
+         SubClassOf(:B :C)
+         SubClassOf(:C ObjectOneOf(:a :b))
+         ClassAssertion(:C :a)
+         SubClassOf(:TopSub owl:Thing)
+         SubClassOf(owl:Thing :UnrelatedTop)
+         SubClassOf(:UnrelatedLeaf :UnrelatedTop)",
+    );
+    let kinds: Vec<&AxiomKind> = k.iter().collect();
+    let c_a = Class::new("http://e/#A");
+    let c_c = Class::new("http://e/#C");
+    let seed = [&c_a, &c_c];
+    let never = || false;
+    let open = Meter::new(None);
+
+    let bottom = bottom_module_refs(&kinds, &seed, &never, &open)
+        .unwrap()
+        .unwrap();
+    let star = star_module_refs(&kinds, &seed, &never, &open)
+        .unwrap()
+        .unwrap();
+
+    // Every axiom in the star module is in the bottom module, and the star module drops
+    // top-local axioms like SubClassOf(owl:Thing :UnrelatedTop) that bottom locality keeps.
+    assert!(
+        star.len() < bottom.len(),
+        "star ({}) should narrow bottom ({})",
+        star.len(),
+        bottom.len()
+    );
+    for ax in &star {
+        assert!(bottom.contains(ax));
+    }
+    // The axioms connecting :A, :B, :C and :a remain in the star module.
+    assert!(star.contains(&&k[0]));
+    assert!(star.contains(&&k[1]));
+    assert!(star.contains(&&k[2]));
+    assert!(star.contains(&&k[3]));
+    assert!(!star.contains(&&k[5]));
+
+    // Cancellation and memory refusal stop extraction.
+    let always = || true;
+    let refuse = |_: usize| false;
+    let tight = Meter::new(Some(&refuse));
+    assert_eq!(
+        star_module_refs(&kinds, &seed, &never, &tight),
+        Err(Stopped::Memory)
+    );
+    let many: Vec<&AxiomKind> = std::iter::repeat_n(&k[0], 10_000).collect();
+    assert_eq!(
+        star_module_refs(&many, &seed, &always, &open),
+        Err(Stopped::Caller)
+    );
+}

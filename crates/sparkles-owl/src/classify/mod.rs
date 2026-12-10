@@ -2539,6 +2539,10 @@ pub struct Saturation {
     /// whether the kept contexts are those of a data attempt, which only a later attempt
     /// may keep (roadmap item 1387)
     dl_data_kept: bool,
+    /// whether the last data attempt added a synthetic anonymous root individual because
+    /// the ontology had no individuals and needed a rooted attempt for self restrictions
+    /// or reflexive properties (roadmap item 1751)
+    dl_synthetic_root: bool,
     /// whether the current pass is an attempt that starts without a probe, to keep the
     /// contexts of the last attempt
     dl_data_direct: bool,
@@ -6011,6 +6015,7 @@ impl Saturation {
             dl_data_declined: false,
             dl_data_cause: DeclineCause::Other,
             dl_data_kept: false,
+            dl_synthetic_root: false,
             dl_data_direct: false,
             dl_data_declined_counting: false,
             dl_data_declined_rooted: false,
@@ -10954,21 +10959,46 @@ impl Saturation {
             && !old.horn_over_budget
         {
             let fallback_consistent = *fallback_consistent;
-            let held = fallback.estimated_bytes();
+            let mut held = fallback.estimated_bytes();
             let (over, attempt) = (old.dl_over_budget, old.dl_attempt_over);
+            let old_peak = old.peak_memory;
+            let fallback_time = old.index + old.saturation + old.marking + old.taxonomy;
             // The bounds take at most half of the time the deadline leaves, so that the
             // modules' pass of the fallback's answer keeps the rest when they stop. They
-            // run beside the fallback's state, so they hold no more than the larger of
-            // the least Horn budget and the peak the call already reached, which keeps a
-            // run without a memory limit from growing past its attempt of Tier D.
+            // hold no more than the larger of the least Horn budget and the peak the call
+            // already reached, which keeps a run without a memory limit from growing past
+            // its attempt of Tier D.
             let now = Instant::now();
             let ceiling = call_peak.max(HORN_MEMORY_FLOOR);
+            let bounds_limit = limits.max_memory.map_or(ceiling, |m| m.min(ceiling));
+            let fallback_live =
+                self.pre_plan_live_bytes_poll(held_bytes.saturating_add(held), limits)?;
+            // When the Horn fallback state already occupies a large fraction of the
+            // bounds ceiling, drop it before running the bounds so the bounds can use the
+            // full ceiling without raising the cap. Re-run the fallback only if the
+            // bounds decline.
+            let can_shed = (dl_over.is_some() || rooted_over.is_some())
+                && fallback_consistent
+                && fallback_live > bounds_limit / 4
+                && limits.deadline.is_none_or(|d| {
+                    d.saturating_duration_since(now) >= fallback_time.saturating_mul(4)
+                });
             let bounded = Limits {
                 deadline: limits
                     .deadline
                     .map(|d| now + d.saturating_duration_since(now) / 2),
-                max_memory: Some(limits.max_memory.map_or(ceiling, |m| m.min(ceiling))),
+                max_memory: Some(bounds_limit),
                 ..limits.clone()
+            };
+            let source = self.source_len;
+            let shed = if can_shed {
+                r = Err(Error::Cancelled);
+                self.kept = None;
+                self.reset_empty();
+                held = 0;
+                true
+            } else {
+                false
             };
             let session = certified::Session {
                 limits: &bounded,
@@ -10976,7 +11006,6 @@ impl Saturation {
                 held: held_bytes,
                 peak: std::cell::Cell::new(call_peak),
             };
-            let source = self.source_len;
             let answer = bounds::classify(
                 self,
                 axioms,
@@ -10995,7 +11024,60 @@ impl Saturation {
                     stats.bounds_certified = true;
                     r = Ok((consistent, Some(tax), stats));
                 }
-                Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => (),
+                Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => {
+                    if shed {
+                        self.kept = None;
+                        self.reset_empty();
+                        if dl_over.is_some() {
+                            self.skip_dl = true;
+                            r = self.run(
+                                axioms,
+                                None,
+                                held_bytes,
+                                limits,
+                                &admitted,
+                                &mut call_peak,
+                                with_taxonomy,
+                                AttemptProvenance::Ineligible,
+                            );
+                            self.skip_dl = false;
+                        } else {
+                            self.dl_worked.store(false, Ordering::Relaxed);
+                            self.no_rooted = true;
+                            let floor = call_peak;
+                            r = self.run(
+                                axioms,
+                                None,
+                                held_bytes,
+                                limits,
+                                &admitted,
+                                &mut call_peak,
+                                with_taxonomy,
+                                AttemptProvenance::Ineligible,
+                            );
+                            self.retry_plain(
+                                &mut r,
+                                floor,
+                                axioms,
+                                held_bytes,
+                                limits,
+                                &admitted,
+                                &mut call_peak,
+                                with_taxonomy,
+                                AttemptProvenance::Ineligible,
+                                false,
+                            );
+                            self.no_rooted = false;
+                        }
+                        self.source_len = source;
+                        r = r.map(|(consistent, taxonomy, mut stats)| {
+                            stats.dl_over_budget = over;
+                            stats.dl_attempt_over = attempt;
+                            stats.peak_memory = stats.peak_memory.max(old_peak);
+                            (consistent, taxonomy, stats)
+                        });
+                    }
+                }
                 Err(e) => {
                     self.invalidate_for_error();
                     return Err(e);
@@ -11588,6 +11670,7 @@ impl Saturation {
         self.patch_ix = None;
         self.patch_changed = None;
         self.patch_back = None;
+        self.dl_synthetic_root = false;
     }
 
     /// Drops the state of a run that stopped part way, since the next run starts again.
@@ -12748,11 +12831,27 @@ impl Saturation {
             && !limits.el_only
             && !self.skip_dl;
         // Whether a data attempt from this pass would be rooted, given that the pass has
-        // data. Disjointness of data properties counts only for an unrooted attempt.
+        // data. An ontology without individuals that holds a self restriction or a
+        // reflexive property still qualifies through one synthetic anonymous root
+        // individual asserted in `owl:Thing`, which is omitted from realization answers
+        // (roadmap item 1751).
+        let has_ind =
+            horn_share::has_individual(&candidates, &self.interner, &stop).map_err(halt)?;
+        let needs_synthetic_root = !has_ind
+            && self.interner.individuals.is_empty()
+            && (!ax.reflexive.is_empty()
+                || self
+                    .interner
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n, index::Node::SelfLoop(_)))
+                || candidates
+                    .iter()
+                    .any(|k| Self::axiom_has_self_or_reflexive(k)));
         let rooted_capable = allow_rooted
             && (data_attempt || probe_data)
             && ax.keys.is_empty()
-            && horn_share::has_individual(&candidates, &self.interner, &stop).map_err(halt)?;
+            && (has_ind || needs_synthetic_root);
         // A datatype definition outside OWL 2 EL can ask for either kind of data attempt.
         // The attempt must have data property components, and its checker must read this
         // definition and convert its range. A probe without a checker component of its
@@ -12870,6 +12969,17 @@ impl Saturation {
             };
             self.decline_data(why);
             return self.declined_build(limits);
+        }
+        // An individual-free data attempt with self restrictions or reflexive properties
+        // runs rooted through one synthetic anonymous individual in `owl:Thing`, which is
+        // conservative (every OWL 2 interpretation has a non-empty domain) and omitted
+        // from all realization queries (roadmap item 1751).
+        if data_attempt && rooted && needs_synthetic_root && self.interner.individuals.is_empty() {
+            let synth = NamedIndividual::new("_:sparkles:root");
+            let n = self.interner.nominal(&synth);
+            ax.individuals.push(n);
+            ax.subs.push((n, index::TOP));
+            self.dl_synthetic_root = true;
         }
         // An attempt that starts without a probe, to keep the last attempt's contexts,
         // declines where a probe would not have asked for it, so that it answers as a
@@ -13742,6 +13852,47 @@ impl Saturation {
     /// [`Saturation::run`] declined them. The check holds for the individuals of the EL
     /// part and for those that only the axioms outside it hold, anonymous ones among them
     /// (roadmap items 1265 and 1281).
+    fn expr_has_self(c: &ClassExpression, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match c {
+            ClassExpression::ObjectHasSelf(_) => true,
+            ClassExpression::ObjectIntersectionOf(cs) | ClassExpression::ObjectUnionOf(cs) => {
+                cs.iter().any(|x| Self::expr_has_self(x, depth - 1))
+            }
+            ClassExpression::ObjectComplementOf(f)
+            | ClassExpression::ObjectSomeValuesFrom(_, f)
+            | ClassExpression::ObjectAllValuesFrom(_, f) => Self::expr_has_self(f, depth - 1),
+            ClassExpression::ObjectMinCardinality(_, _, f)
+            | ClassExpression::ObjectMaxCardinality(_, _, f)
+            | ClassExpression::ObjectExactCardinality(_, _, f) => f
+                .as_deref()
+                .is_some_and(|x| Self::expr_has_self(x, depth - 1)),
+            _ => false,
+        }
+    }
+
+    fn axiom_has_self_or_reflexive(ax: &AxiomKind) -> bool {
+        const MAX_DEPTH: usize = 64;
+        match ax {
+            AxiomKind::ReflexiveObjectProperty(_) => true,
+            AxiomKind::SubClassOf(a, b) => {
+                Self::expr_has_self(a, MAX_DEPTH) || Self::expr_has_self(b, MAX_DEPTH)
+            }
+            AxiomKind::EquivalentClasses(cs) => {
+                cs.iter().any(|c| Self::expr_has_self(c, MAX_DEPTH))
+            }
+            AxiomKind::DisjointClasses(cs) => cs.iter().any(|c| Self::expr_has_self(c, MAX_DEPTH)),
+            AxiomKind::DisjointUnion(_, cs) => cs.iter().any(|c| Self::expr_has_self(c, MAX_DEPTH)),
+            AxiomKind::ObjectPropertyDomain(_, c)
+            | AxiomKind::ObjectPropertyRange(_, c)
+            | AxiomKind::DataPropertyDomain(_, c)
+            | AxiomKind::ClassAssertion(c, _) => Self::expr_has_self(c, MAX_DEPTH),
+            _ => false,
+        }
+    }
+
     fn rooted_allowed(&self, ax: &Axioms) -> bool {
         let it = &self.interner;
         ax.functional.is_empty()
@@ -13914,11 +14065,16 @@ impl Saturation {
         #[cfg(not(test))]
         let probe_on = true;
         let attempt_kept = std::mem::take(&mut self.dl_data_kept);
+        let synthetic_was = std::mem::take(&mut self.dl_synthetic_root);
         let direct = attempt_kept
+            && !synthetic_was
             && probe_on
             && limits.tierd_data()
             && changes.is_some_and(|c| c.added.iter().chain(c.removed).all(|k| tier_neutral(k)));
-        if attempt_kept && !direct {
+        if synthetic_was {
+            self.kept = None;
+            self.reset_empty();
+        } else if attempt_kept && !direct {
             self.kept = None;
         }
         #[cfg(test)]

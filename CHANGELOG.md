@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Horn bounds refinements and synthetic root for individual-free data attempts
+
+The Horn bounds now settle seven more of the held-out and final ORE 2015 DL inputs:
+`ore_ont_5107` (closing roadmap item 1752), `ore_ont_2313`, `ore_ont_15682`,
+`ore_ont_16666`, `ore_ont_2792`, `ore_ont_3917` and `ore_ont_7729`. Classes with no
+individual type and no descendant of a different profile assert their profile directly
+without allocating probe classes, keeping large terminologies such as `ore_ont_7729`
+(152,127 classes) within the 1 GiB ceiling. Guarded bounds now also split `ObjectOneOf`
+enumerations into singleton nominal disjuncts, simplify double negations, derive
+universal, local-functional and cardinality refutations and lower-bound lemmas closed
+under `SameIndividual`, specialize existential and multi-successor at-least restrictions
+against universal restrictions, emit complement site disjointness, enforce singleton
+nominal coherence, scope shunning to affected profiles, retry deterministic mixed picks
+when initial bounds are inconsistent, and fall back to syntactic `⊤⊥*` star-locality
+modules when the terminology-only module of open classes names an individual. An
+individual-free ontology with a reflexive object property or self restriction now enters
+the rooted data attempt through an anonymous synthetic root individual omitted from
+realization output. All seven newly settled answers match across one and four threads
+under both cautious and eager expansion, and agree with Konclude 0.7.0-1138 on `atlas`
+(with `ore_ont_15682` matching exactly once its 23 `DatatypeDefinition` axioms over
+`xsd:double` intervals, which Konclude ignores, are expanded in place).
+
 ### Automatic execution always streams
 
 `ExecutionMode::Auto` now opens a cursor for every query, as `Streaming` does, and

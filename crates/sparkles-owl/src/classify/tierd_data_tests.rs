@@ -5095,3 +5095,49 @@ fn data_attempts_leave_out_the_check_for_checker_components() {
         "a build that left the check out leaves no record for the next run"
     );
 }
+
+/// Roadmap item 1751: an ontology without individuals that holds a reflexive property or
+/// a self restriction alongside a functional data property enters a rooted data attempt
+/// through an anonymous synthetic root that never appears in realization output and resets
+/// cleanly when the ontology is cleared.
+#[test]
+fn synthetic_root_runs_rooted_data_attempt_without_individuals() {
+    let body = "ReflexiveObjectProperty(:self_rel)\n\
+         FunctionalDataProperty(:d)\n\
+         SubClassOf(:SelfThing ObjectHasSelf(:self_rel))\n\
+         SubClassOf(:A ObjectUnionOf(:B :C))\n\
+         SubClassOf(:B :D)\n\
+         SubClassOf(:C :D)\n\
+         SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))";
+    let ax = axioms(body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let lim = Limits {
+        threads: 1,
+        counting: true,
+        rooted: true,
+        ..Limits::default()
+    };
+    let mut sat = Saturation::new();
+    let out = sat.classify(&all, None, &lim).unwrap();
+    assert!(out.complete, "incomplete: {:?}", out.incomplete);
+    assert_eq!(out.consistency, Consistency::Consistent);
+    assert!(sat.excluded().is_empty(), "{:?}", sat.excluded());
+    assert!(sat.dl_data_last, "why: {:?}", sat.dl_data_why);
+    assert!(sat.dl_synthetic_root, "synthetic root should be active");
+    assert!(
+        out.taxonomy
+            .is_subclass(&Class::new("urn:dt:A"), &Class::new("urn:dt:D")),
+        "disjunctive entailment A <= D must hold"
+    );
+    // The synthetic root is anonymous and must never leak into realization output.
+    let real = sat.realization().unwrap();
+    assert!(
+        real.types.is_empty(),
+        "no named individuals exist, got {:?}",
+        real.types
+    );
+    // Clearing to an empty ontology resets the synthetic root flag cleanly.
+    let empty_out = sat.classify(&[], None, &lim).unwrap();
+    assert!(empty_out.complete);
+    assert!(!sat.dl_synthetic_root);
+}
