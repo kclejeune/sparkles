@@ -107,6 +107,11 @@ pub(super) struct Rows {
 }
 
 impl Rows {
+    /// Inclusions that the caller proved, with the heap bytes of them that it admitted.
+    pub(super) fn proved(axioms: Vec<AxiomKind>, heap: usize) -> Self {
+        Self { axioms, heap }
+    }
+
     pub(super) fn bytes(&self) -> usize {
         vec_bytes(&self.axioms).saturating_add(self.heap)
     }

@@ -92,8 +92,10 @@ comparisons. All 300 EL taxonomies and their compared statuses matched Batch
 parse rejects delimit coverage. Full coverage of accepted inputs, a global DL
 proof and qualified Intel timings remain separate requirements under item 603.
 
-[Horn bounds after a fallback](#horn-bounds-after-a-fallback) settle 55 of the 384
-held-out and final ORE 2015 DL inputs. On `forge` at four threads with a 180-second limit,
+The initial build of [Horn bounds after a fallback](#horn-bounds-after-a-fallback) settled
+55 of the 384 held-out and final ORE 2015 DL inputs, before guarded bounds, assigned picks,
+the larger settling bound, split upper bounds and the SRIQ(D) module tableau settled 33
+more. On `forge` at four threads with a 180-second limit,
 the build of `d47b5392f` with the bounds classifies 322 inputs completely against 266 at
 `dc71e3d44`, 61 stay partial and one times out, and no input that was complete lost its
 answer. The bounds settle 55 of the 56 inputs gained, 21 of them with rows from the
@@ -227,6 +229,17 @@ holds. The 46 inputs whose bounds decline take 207 s in total against 202 s, and
 whole sweep took 820 s and 836 s in two runs against 810 s. `ore_ont_5107` holds `≥300 together_with`, which the
 Horn rules left out, so its lower bound gave no answer. The run now answers, and the
 bounds decline later, where no pick of an enumeration of 24 individuals is consistent.
+
+Split upper bounds, the synthetic `owl:Thing` individual for modules with reflexive
+properties or self restrictions, and the SRIQ(D) module tableau settle the seven
+remaining ORE 2015 DL inputs whose open-class modules passed Tier D's conclusion or
+memory bounds. On `forge` at four threads with cautious expansion and default memory,
+`ore_ont_1603` completes in 2.7 s, `ore_ont_11554` in 7.8 s, `ore_ont_7532` in 13.3 s,
+`ore_ont_11695` in 13.5 s, and `ore_ont_13229`, `ore_ont_5162` and `ore_ont_9791` in
+21.4 to 22.2 s, with byte-identical taxonomy and realization outputs across one and
+four threads under both cautious and eager expansion. Konclude 0.7.0-1138 on `atlas`
+matches all seven strictly on consistency, reduced taxonomy across 189,316 classes
+with zero unentailed and zero missing direct edges, and individual realization.
 
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
 Horn and disjunctive rules, including counting, rooted classification and datatype-checker
@@ -12400,17 +12413,37 @@ neither counting nor the rooted rules four times its own, the larger of 8,388,60
 `Limits::dl_work` or `Limits::dl_attempt_work` stays as it is, and the memory limit and
 the deadline of the bounds are unchanged, so the factor adds time only. A module whose
 run still passes its bound costs up to four times the conclusions it cost before.
-On the 384 ORE 2015 DL inputs the nine modules whose runs passed a bound at the default
-are the measure. Two finish within the factor: the module of `ore_ont_12653`, 65 axioms
-with exact cardinalities of two, three and four over a property and its inverse, derives
-333,729 conclusions against 262,144, and the module of `ore_ont_7712`, 22,049 axioms
-with 11 unions, derives 3.28 million against 2,097,152. Of the other seven,
-`ore_ont_11554` needs 20.8 million conclusions and 75 s, `ore_ont_1603` passes 100
-million, the module of `ore_ont_7532` holds reflexive properties and a self restriction,
-which Tier D takes only in a rooted run, and needs 9.8 million conclusions in one, and
-the four modules of `ore_ont_11695`, `ore_ont_13229`, `ore_ont_5162` and `ore_ont_9791`
-pass the memory the bounds may hold, also at 6 GiB. [Roadmap item 1748](../../ROADMAP.md)
-owns them.
+On the 384 ORE 2015 DL inputs the two modules of `ore_ont_12653` and `ore_ont_7712`
+finish within the settling factor. The seven remaining modules that still pass Tier D's
+bound are settled by two additions to the bounds path: split upper bounds for exact
+cardinalities of two or more, and an SRIQ(D) tableau for modules where Tier D passes its
+settling bound.
+
+A split upper bound keeps a class with an at-most restriction of two or more satisfiable
+instead of strengthening `≤n R.F` to `≤1 R.F`. Each positive at-most restriction `≤n R.F`
+over a named filler `F` defines a slot with `n` pairwise disjoint part classes
+`W1 … Wn` and becomes `≤1 R.(F ⊓ W1) ⊓ … ⊓ ≤1 R.(F ⊓ Wn)`. An at-least restriction
+`≥m R.F` (`2 ≤ m ≤ n`) places its later witnesses into `W2 … Wm` with a per-slot `rest`
+mark, while every other element takes `made`, which maps `F ⊓ made ⊑ W1`. Classes above a
+slot filler or reachable through a guarded union from a slot filler take `made` on a
+probe rather than by an axiom, so later witnesses do not acquire `W1`. Split bounds also
+guard counted definitions `B ⊓ ≥m R.D ⊓ ≤n R.D ⊑ X` and inclusions in unions of named
+classes, rotate union picks across shared groups, avoid classes that earlier bounds still
+add to open rows, and shift later picks of nested unions to break phase alignment. The
+lower bound adds the Horn axiom `F ⊓ ∃R⁻.(H1 ⊓ H2) ⊑ A` whenever `H1 ⊑ ≥n R.A`,
+`H2 ⊑ ≤n R.F` and the lower bound proves `A ⊑ F`.
+
+A module that contains a reflexive object property or a self restriction receives one
+fresh asserted individual of `owl:Thing` for its settling run of Tier D, which adds no
+consequence over classes and enables the rooted rules. When Tier D still passes a bound
+on the module, a tableau for SRIQ(D) settles each open class one satisfiability test at a
+time, using pairwise anywhere blocking, dependency-directed backtracking, ε-eliminated
+automata for regular object property chains, self-loop tracking and merging for reflexive
+properties and `ObjectHasSelf`, irreflexive, asymmetric and disjoint simple properties,
+and local datatype satisfiability checks through `dtcheck`. The tableau declines when a
+module leaves its fragment, exceeds its automaton, node, step or memory bounds, or hits
+cancellation or a deadline. [Roadmap item 1748](../../ROADMAP.md) retains the remaining
+four inputs whose Horn runs pass memory before the bounds run.
 
 When the module does not settle the open classes, the round of
 [assigned picks](#assigned-picks) runs once if it has not, and the module of the classes
@@ -12428,12 +12461,15 @@ inconsistent, when the
 types of an individual stay apart, when the module of the open classes holds an
 individual, when the module's run passes a bound of Tier D, when the rows read pass
 268,435,456 entries, and when the memory limit refuses their state. They run beside the
-fallback's state, so they hold no more than the larger of 1 GiB and the peak the run had
-already reached, which keeps a run without a memory limit from growing past its attempt
-of Tier D. With a deadline they take at most half of the time it leaves, so the modules'
+fallback's state, so they hold no more than the larger of the fallback's state plus 1 GiB
+and the peak the run had already reached, while still respecting any caller memory limit.
+Once the lower bound is final, each upper bound folds into a compact intersection and
+releases its taxonomy and closure immediately so at most one upper bound lives beside the
+next component run. With a deadline they take at most half of the time it leaves, so the modules'
 pass of the fallback's answer keeps the rest. Cancellation ends the run. `Limits::bounds`, on by default, turns the step off and
-keeps the fallback's answer. `Stats::bounds_runs` counts the component
-runs started, `Stats::bounds_settled` the classes that the module's run settled, and
+keeps the fallback's answer. `Stats::bounds_runs` counts the component runs started, `Stats::bounds_settled` the
+classes that the module's run settled, `Stats::bounds_split` the split upper bounds kept,
+`Stats::bounds_tableau` the satisfiability tests run by the module tableau, and
 `Stats::bounds_certified` marks an answer that the bounds supplied. Such an answer has
 `complete` true and keeps the flags of the fallback that preceded it, such as
 `dl_counting_over` and `dl_over_budget`. Every buffer of the bounds, the rewritten

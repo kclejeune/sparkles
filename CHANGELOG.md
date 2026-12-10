@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+### Split upper bounds and an SRIQ(D) module tableau settle Tier D module blowups
+
+The Horn bounds path now closes all seven ORE 2015 DL inputs whose open-class modules
+previously passed Tier D's conclusion or memory bounds (`ore_ont_11554`, `ore_ont_1603`,
+`ore_ont_7532`, `ore_ont_11695`, `ore_ont_13229`, `ore_ont_5162` and `ore_ont_9791`).
+
+Split upper bounds (`classify::bounds::split`) keep classes with at-most restrictions of
+two or more satisfiable by splitting each positive restriction `≤n R.F` over a named
+filler `F` into `n` pairwise disjoint part classes `W1 … Wn` with `≤1 R.(F ⊓ Wk)`, placing
+later witnesses of matching at-least restrictions into `W2 … Wm` and marking all other
+elements with `made` (`F ⊓ made ⊑ W1`). Classes above a slot filler or reachable from one
+through guarded unions take `made` on probes rather than axioms so later witnesses stay
+satisfiable. Split bounds guard counted definitions and unions of named classes, run an
+avoiding pass over extra superclasses left by earlier bounds, and shift later picks of
+nested unions to break phase alignment. The lower bound adds the Horn axiom
+`F ⊓ ∃R⁻.(H1 ⊓ H2) ⊑ A` whenever `H1 ⊑ ≥n R.A`, `H2 ⊑ ≤n R.F` and `A ⊑ F` holds in the
+lower bound. Once the lower bound is final, upper bounds fold into a compact streaming
+intersection and release their taxonomies and closures immediately, and the discretionary
+bounds ceiling adds the 1 GiB Horn floor on top of the live fallback state so one-thread
+and four-thread runs share the same headroom.
+
+Modules with reflexive object properties or self restrictions receive one fresh asserted
+individual of `owl:Thing` for their Tier D settling run. When Tier D still passes a bound
+on the module, a metered SRIQ(D) tableau (`classify::bounds::tableau`) settles open rows
+one satisfiability test at a time with pairwise anywhere blocking, dependency-directed
+backtracking, ε-eliminated automata for regular object property chains, self-loop tracking
+and merging for reflexive properties and `ObjectHasSelf`, irreflexive, asymmetric and
+disjoint simple properties, and local datatype satisfiability checks through `dtcheck`.
+`Stats::bounds_split` and `Stats::bounds_tableau` report the split bounds kept and
+tableau tests run for a certified answer.
+
+On `forge` at four threads, all seven inputs classify completely within default memory
+(`ore_ont_1603` in 2.7 s, `ore_ont_11554` in 7.8 s, `ore_ont_7532` in 13.3 s,
+`ore_ont_11695` in 13.5 s, and `ore_ont_13229`, `ore_ont_5162` and `ore_ont_9791` in
+21.4–22.2 s) with byte-identical taxonomy and realization outputs across one and four
+threads under both cautious and eager expansion. Konclude 0.7.0-1138 on `atlas` matches
+all seven strictly on consistency, reduced taxonomy (0 unentailed, 0 missing across all
+189,316 classes) and realization. Roadmap item 1748 retains the remaining four Horn-rule
+memory blowups.
+
 ### Automatic execution always streams
 
 `ExecutionMode::Auto` now opens a cursor for every query, as `Streaming` does, and
