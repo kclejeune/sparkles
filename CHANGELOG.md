@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Deferred automaton states keep large Horn runs within budget
+
+When a Horn saturation passes its memory budget, the classifier now retries with eligible
+unfolded automaton states deferred instead of falling back immediately to the EL rules,
+leaving eager Horn and EL saturation unchanged and setting `Stats::horn_deferred` when the
+retry finishes within budget. Contexts publish compact sorted profiles separating upward
+need tokens, zig-capable return markers, downward need tokens that flow only into
+zig-capable successors, and existential-trigger role tokens closed under right-composition.
+Small disjointness groups defer both sides without self-wakes via peer tokens and per-link
+conflict tags, while conjunction conflicts and larger disjointness sets resolve through a
+linear-time hyperedge greedy independent-set pass. Disjunctive worlds wake reachable lazy
+global contexts when a context becomes world-real. On `forge` at four threads under default
+budgets, `ore_ont_9835` now classifies completely through the bounds in 10.8 s and 17,312
+conjunctions (down from 45.1 s and 345,668 unrestricted, verified strictly against Konclude
+0.7.0-1138 across one and four threads under both expansion strategies), and `ore_ont_11196`
+and `ore_ont_11553` finish their Horn runs inside the default 1 GiB budget in 16.3 s and
+15.7 s with byte-identical taxonomies and realizations to unrestricted eager Horn runs.
+On `ore_ont_9724` (former roadmap item 1292), eager Horn saturation already fits within
+the default memory budget on `main` without invoking deferred retry or falling back to EL.
+
 ### Split upper bounds and an SRIQ(D) module tableau settle Tier D module blowups
 
 The Horn bounds path now closes all seven ORE 2015 DL inputs whose open-class modules

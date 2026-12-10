@@ -2697,7 +2697,16 @@ pub fn saturate_counted_tracked(
             run.pending.fetch_add(q.len(), Ordering::SeqCst);
         }
         let threads = bounds.threads.max(1);
-        if run.horn && run.plain {
+        // a run defers the states of the automata when its index has their tables and
+        // its table of conjunctions the profiles
+        let defer = run.horn
+            && ix.horn.as_ref().is_some_and(|h| h.defer.is_some())
+            && bounds.dynamic.is_some_and(|d| d.profiles().is_some());
+        if defer && run.plain {
+            run.workers::<HornDefer>(threads);
+        } else if defer {
+            run.workers::<HornFullDefer>(threads);
+        } else if run.horn && run.plain {
             run.workers::<Horn>(threads);
         } else if run.horn {
             run.workers::<HornFull>(threads);
@@ -3203,6 +3212,18 @@ pub trait Sink {
         let _ = core;
         unreachable!("the Horn rules run only in a saturation")
     }
+    /// the profile that the context `e` last published, in a run that defers the states
+    /// of the automata, and none in any other
+    fn profile(&self, e: Ex) -> &[u64] {
+        let _ = e;
+        &[]
+    }
+    /// publishes the sorted tokens as the profile of the context the rules run in, and
+    /// says whether the profile changed, or `None` when the run's memory refuses it
+    fn publish_profile(&mut self, me: Ex, tokens: &[u64]) -> Option<bool> {
+        let _ = (me, tokens);
+        Some(false)
+    }
     /// The reads that Tier D's meters counted since the run's bounds were last checked in
     /// this activation, which every [`super::dl_rules::Meter`] of the activation shares,
     /// or `None` for a sink that keeps no such count (roadmap item 1280).
@@ -3699,6 +3720,18 @@ impl Sink for Out<'_, '_> {
         d.intern_with_budget(core, self)
     }
 
+    fn profile(&self, e: Ex) -> &[u64] {
+        self.run
+            .dynamic
+            .and_then(Dynamic::profiles)
+            .map_or(&[], |p| p.get(e))
+    }
+
+    fn publish_profile(&mut self, me: Ex, tokens: &[u64]) -> Option<bool> {
+        let d = self.run.dynamic.expect("a run with the Horn rules");
+        d.publish_profile(me, tokens, self)
+    }
+
     fn dl(&self) -> &super::dl_rules::DlRun {
         self.run.bounds.dl.expect("a run with Tier D")
     }
@@ -3926,6 +3959,202 @@ pub struct Dynamic {
     segs: Box<[OnceLock<Box<[Slot]>>]>,
     bytes: AtomicUsize,
     unadmitted_bytes: AtomicUsize,
+    /// the profiles that the contexts of a run that defers the states of the automata
+    /// publish, which only such a run has ([`Dynamic::with_profiles`])
+    profiles: Option<Box<Profiles>>,
+}
+
+type ProfileSeg = Box<[OnceLock<Box<[u64]>>]>;
+
+/// The profiles of a run that defers the states of the automata (F24, "Deferred states
+/// of the Horn rules"): for each context, the id of the sorted tokens it last published,
+/// and an append-only table of the token lists, whose entries never move, so that a
+/// worker reads the profile of another context without a lock. A context's own worker
+/// is the only writer of its id.
+pub struct Profiles {
+    /// the first id of the contexts of conjunctions
+    base: Ex,
+    /// the ids of the profiles of the index's contexts, 0 for the empty profile
+    index: Box<[AtomicU32]>,
+    /// those of the contexts of conjunctions, in segments as [`Dynamic`] keeps its slots
+    conj: Box<[OnceLock<Box<[AtomicU32]>>]>,
+    /// the token lists, by one less than their id
+    sets: Box<[OnceLock<ProfileSeg>]>,
+    ids: Mutex<FxHashMap<Box<[u64]>, u32>>,
+}
+
+/// The bytes of a profile's entry in [`Profiles`] beside its two copies of the tokens:
+/// the boxes, the id and the entry's share of the hash table.
+const PROFILE_BYTES: usize = 64;
+
+/// The segment of an offset in a table whose first segment has [`SEG0`] entries and whose
+/// further ones double, and the place in it.
+#[inline]
+fn seg_of(off: usize) -> (usize, usize) {
+    let k = (off / SEG0 + 1).ilog2() as usize;
+    (k, off - SEG0 * ((1 << k) - 1))
+}
+
+impl Profiles {
+    fn new(base: Ex) -> Profiles {
+        Profiles {
+            base,
+            index: (0..base).map(|_| AtomicU32::new(0)).collect(),
+            conj: (0..32).map(|_| OnceLock::new()).collect(),
+            sets: (0..32).map(|_| OnceLock::new()).collect(),
+            ids: Mutex::new(FxHashMap::default()),
+        }
+    }
+
+    /// The bytes of the table before any context publishes.
+    fn initial_bytes(&self) -> usize {
+        self.index.len() * 4
+            + self.conj.len() * std::mem::size_of::<OnceLock<Box<[AtomicU32]>>>()
+            + self.sets.len() * std::mem::size_of::<OnceLock<Box<[OnceLock<Box<[u64]>>]>>>()
+    }
+
+    fn slot(&self, e: Ex) -> Option<&AtomicU32> {
+        if e < self.base {
+            return self.index.get(e as usize);
+        }
+        let (k, at) = seg_of((e - self.base) as usize);
+        self.conj.get(k)?.get().map(|s| &s[at])
+    }
+
+    fn set(&self, id: u32) -> &[u64] {
+        if id == 0 {
+            return &[];
+        }
+        let (k, at) = seg_of(id as usize - 1);
+        self.sets
+            .get(k)
+            .and_then(|s| s.get())
+            .and_then(|s| s[at].get())
+            .map_or(&[], |b| b)
+    }
+
+    /// The tokens the context last published, sorted.
+    pub fn get(&self, e: Ex) -> &[u64] {
+        self.set(self.slot(e).map_or(0, |a| a.load(Ordering::Acquire)))
+    }
+
+    /// Publishes the sorted tokens as the profile of `e`, which its own worker calls.
+    /// The answer is whether the profile changed, or `None` when the run's memory
+    /// refuses the entry, which is admitted before it is allocated and outside the
+    /// table's lock. The bytes kept go to `kept`.
+    fn publish<B: DynamicBudget>(
+        &self,
+        e: Ex,
+        tokens: &[u64],
+        budget: &mut B,
+        kept: &AtomicUsize,
+    ) -> Option<bool> {
+        debug_assert!(tokens.is_sorted());
+        if self.get(e) == tokens {
+            return Some(false);
+        }
+        enum Step {
+            Have(u32),
+            New(u32, usize),
+            Need(usize),
+            Overflow,
+        }
+        let set_slot = std::mem::size_of::<OnceLock<Box<[u64]>>>();
+        // the bytes admitted and not yet kept go back to the budget on every way out,
+        // a panic included
+        let mut guard = DynamicCredit { held: 0, budget };
+        let id = if tokens.is_empty() {
+            0
+        } else {
+            loop {
+                let step = {
+                    let mut ids = self.ids.lock();
+                    if let Some(&id) = ids.get(tokens) {
+                        Step::Have(id)
+                    } else {
+                        let id = ids.len() + 1;
+                        let (k, at) = seg_of(id - 1);
+                        let total = tokens
+                            .len()
+                            .checked_mul(16)
+                            .and_then(|n| n.checked_add(PROFILE_BYTES))
+                            .filter(|_| k < self.sets.len() && id < u32::MAX as usize)
+                            .and_then(|n| {
+                                if self.sets[k].get().is_some() {
+                                    Some(n)
+                                } else {
+                                    SEG0.checked_shl(k as u32)?
+                                        .checked_mul(set_slot)?
+                                        .checked_add(n)
+                                }
+                            });
+                        match total {
+                            None => Step::Overflow,
+                            Some(total) if total <= guard.held => {
+                                let seg = self.sets[k].get_or_init(|| {
+                                    (0..SEG0 << k).map(|_| OnceLock::new()).collect()
+                                });
+                                let _ = seg[at].set(tokens.into());
+                                ids.insert(tokens.into(), id as u32);
+                                Step::New(id as u32, total)
+                            }
+                            Some(total) => Step::Need(total - guard.held),
+                        }
+                    }
+                };
+                match step {
+                    Step::Have(id) => break id,
+                    Step::New(id, used) => {
+                        kept.fetch_add(used, Ordering::Relaxed);
+                        guard.held -= used;
+                        break id;
+                    }
+                    Step::Need(more) => {
+                        if !guard.budget.admit(more) {
+                            return None;
+                        }
+                        guard.held += more;
+                    }
+                    Step::Overflow => {
+                        guard.budget.on_overflow();
+                        return None;
+                    }
+                }
+            }
+        };
+        // the place of the context's id, whose segment a conjunction's first profile makes
+        let slot = match self.slot(e) {
+            Some(slot) => slot,
+            None => {
+                let (k, at) = seg_of((e - self.base) as usize);
+                let bytes = (k < self.conj.len())
+                    .then(|| SEG0.checked_shl(k as u32)?.checked_mul(4))
+                    .flatten();
+                let Some(bytes) = bytes else {
+                    guard.budget.on_overflow();
+                    return None;
+                };
+                if guard.held < bytes {
+                    if !guard.budget.admit(bytes - guard.held) {
+                        return None;
+                    }
+                    guard.held = bytes;
+                }
+                let mut made = false;
+                let seg = self.conj[k].get_or_init(|| {
+                    made = true;
+                    (0..SEG0 << k).map(|_| AtomicU32::new(0)).collect()
+                });
+                if made {
+                    kept.fetch_add(bytes, Ordering::Relaxed);
+                    guard.held -= bytes;
+                }
+                &seg[at]
+            }
+        };
+        slot.store(id, Ordering::Release);
+        Some(true)
+    }
 }
 
 /// One shard of [`Dynamic`]'s table from conjunctions to ids.
@@ -3990,7 +4219,40 @@ impl Dynamic {
             segs: (0..32).map(|_| OnceLock::new()).collect(),
             bytes: AtomicUsize::new(0),
             unadmitted_bytes: AtomicUsize::new(0),
+            profiles: None,
         }
+    }
+
+    /// The table of a run that defers the states of the automata, with the profiles its
+    /// contexts publish. The profiles' first table counts as bytes that the run has still
+    /// to admit, as a segment of the conjunctions does.
+    pub fn with_profiles(base: Ex) -> Dynamic {
+        let mut d = Dynamic::new(base);
+        let profiles = Profiles::new(base);
+        let bytes = profiles.initial_bytes();
+        d.profiles = Some(Box::new(profiles));
+        *d.bytes.get_mut() = bytes;
+        *d.unadmitted_bytes.get_mut() = bytes;
+        d
+    }
+
+    /// The profiles of a run that defers the states of the automata.
+    #[inline]
+    pub fn profiles(&self) -> Option<&Profiles> {
+        self.profiles.as_deref()
+    }
+
+    /// Publishes a context's profile ([`Profiles::publish`]).
+    pub(super) fn publish_profile<B: DynamicBudget>(
+        &self,
+        e: Ex,
+        tokens: &[u64],
+        budget: &mut B,
+    ) -> Option<bool> {
+        self.profiles
+            .as_ref()
+            .expect("a run that defers the states of the automata")
+            .publish(e, tokens, budget, &self.bytes)
     }
 
     fn next_seg_bytes(&self, off: usize) -> Option<usize> {
@@ -5917,6 +6179,9 @@ impl<'a> Run<'a> {
         };
         let mut skip = false;
         let mut ctx_changed = false;
+        if R::DEFER {
+            horn_rules::profile_begin();
+        }
         if !st.init {
             ctx_changed = true;
             tally.stored += CONTEXT_BYTES / CONCLUSION_BYTES;
@@ -6102,8 +6367,17 @@ impl<'a> Run<'a> {
                     if !out.local.is_empty() {
                         continue;
                     }
-                    // R3 of the Horn rules waits for the activation's universals
-                    if R::HORN && horn_rules::flush(self.ix, me, &mut st, &mut out) {
+                    // R3 of the Horn rules waits for the activation's universals, and a
+                    // run that defers the states of the automata publishes the context's
+                    // profile once the activation has nothing left for the context
+                    if R::DEFER {
+                        if horn_rules::flush_defer(self.ix, me, &mut st, &mut out) {
+                            continue;
+                        }
+                        if horn_rules::publish(self.ix, me, &st, &mut out) {
+                            continue;
+                        }
+                    } else if R::HORN && horn_rules::flush(self.ix, me, &mut st, &mut out) {
                         continue;
                     }
                     // Tier D's clauses wait for the units, which the EL rules take first
@@ -6297,6 +6571,10 @@ trait Rules: Sized {
     const HORN: bool = false;
     /// the rules of Tier D (roadmap item 603)
     const DISJ: bool = false;
+    /// whether the Horn rules defer the states of the automata (F24, "Deferred states of
+    /// the Horn rules"), which only the run that starts again after the Horn rules
+    /// passed their memory budget does
+    const DEFER: bool = false;
     /// Dispatches the worker into the EL/Horn hot section or the ordinary text section.
     fn run_worker(run: &Run<'_>, others: Option<Others<'_>>) {
         run.worker_sat::<Self>(others);
@@ -6347,6 +6625,31 @@ struct HornFull;
 impl Rules for HornFull {
     const FULL: bool = true;
     const HORN: bool = true;
+}
+
+/// [`Horn`] with the states of the automata deferred. Its worker stays out of the hot
+/// section, so that the workers of the other rules keep their place.
+struct HornDefer;
+
+impl Rules for HornDefer {
+    const FULL: bool = false;
+    const HORN: bool = true;
+    const DEFER: bool = true;
+    fn run_worker(run: &Run<'_>, others: Option<Others<'_>>) {
+        run.worker_disj::<Self>(others);
+    }
+}
+
+/// [`HornFull`] with the states of the automata deferred.
+struct HornFullDefer;
+
+impl Rules for HornFullDefer {
+    const FULL: bool = true;
+    const HORN: bool = true;
+    const DEFER: bool = true;
+    fn run_worker(run: &Run<'_>, others: Option<Others<'_>>) {
+        run.worker_disj::<Self>(others);
+    }
 }
 
 /// The rules of an index without individuals, universal roles or functional data roles.
@@ -6441,6 +6744,9 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                         let new = horn_rules::succ(ix, me, st, r, succ, true, out);
                         if R::FULL && new {
                             horn_rules::succ_full(ix, me, st, r, succ, out);
+                        }
+                        if R::DEFER && new {
+                            horn_rules::profile_succ(ix, r, succ);
                         }
                     }
                 }
@@ -6547,6 +6853,9 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             if R::DISJ {
                 dl_rules::sub(ix, me, st, d, out);
             }
+            if R::DEFER {
+                horn_rules::profile_sub(ix, d);
+            }
             true
         }
         Concl::Back(e, r) => {
@@ -6594,6 +6903,9 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                 horn_rules::back(ix, me, st, e, r, out);
                 if R::FULL {
                     horn_rules::back_full(ix, me, st, e, r, out);
+                }
+                if R::DEFER {
+                    horn_rules::profile_back(ix, me, e, r, out);
                 }
             }
             if R::DISJ {
@@ -6662,6 +6974,9 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                 if R::FULL {
                     horn_rules::loop_full(ix, me, st, r, out);
                 }
+                if R::DEFER {
+                    horn_rules::profile_loop(ix, r);
+                }
             }
             true
         }
@@ -6671,7 +6986,12 @@ fn apply_rules_owned<S: Sink, R: Rules>(
         Concl::Nom(_) | Concl::Real(_) | Concl::LinkTo(..) => {
             unreachable!("a conclusion of individuals in a saturation without them")
         }
+        // a successor never tells that it holds `owl:Thing`, which every context holds, so
+        // in a run that defers the states of the automata the message says that the
+        // successor published a profile
+        Concl::SuccIn(n, b) if R::DEFER && b == TOP => horn_rules::profile_changed(n),
         Concl::SuccIn(n, b) if R::HORN => horn_rules::succ_in(ix, me, st, n, b, out),
+        Concl::PredIn(m, b) if R::DEFER && b == TOP => horn_rules::pred_profile_changed(m),
         Concl::PredIn(m, b) if R::HORN => {
             let new = horn_rules::pred_in(ix, me, st, m, b, out);
             if R::FULL && new {
@@ -6684,6 +7004,9 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             let new = horn_rules::succ(ix, me, st, r, n, false, out);
             if R::FULL && new {
                 horn_rules::succ_full(ix, me, st, r, n, out);
+            }
+            if R::DEFER && new {
+                horn_rules::profile_succ(ix, r, n);
             }
             new
         }

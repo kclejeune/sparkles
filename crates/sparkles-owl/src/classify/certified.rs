@@ -7,6 +7,9 @@ pub(super) struct Session<'l> {
     pub(super) admitted: &'l std::sync::Arc<AtomicUsize>,
     pub(super) peak: Cell<usize>,
     pub(super) held: usize,
+    /// whether a Horn run of the call passed its memory budget and classified again with
+    /// the states of the automata deferred, so that the session's Horn runs start so
+    pub(super) defer: Cell<bool>,
 }
 impl Session<'_> {
     pub(super) fn accept(&self, used: usize) -> bool {
@@ -49,7 +52,14 @@ impl Session<'_> {
     ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
         let mut peak = self.peak.get();
         sat.skip_dl = horn;
-        let r = sat.run(
+        // A Horn run of a session whose earlier Horn run passed its memory budget starts
+        // with the states of the automata deferred, and one that passes the budget
+        // starts again with them deferred, as the classification's own Horn run does
+        // (F24, "Deferred states of the Horn rules"). A run that finds no state to defer
+        // stops before its saturation, and the component runs without deferring.
+        let first = horn && self.defer.get() && horn::defer_retries();
+        sat.horn_defer = first;
+        let mut r = sat.run(
             rows,
             changes,
             self.held.saturating_add(beside),
@@ -59,16 +69,60 @@ impl Session<'_> {
             certified_taxonomy.is_none(),
             AttemptProvenance::Ineligible,
         );
+        sat.horn_defer = false;
+        let again = match &r {
+            Err(Error::Memory { .. }) if first && sat.defer_found_none => Some(false),
+            Err(Error::Memory { .. })
+                if horn
+                    && !first
+                    && sat.horn_tried
+                    && !sat.partial_over
+                    && !sat.numeric_halt
+                    && horn::defer_retries() =>
+            {
+                Some(true)
+            }
+            _ => None,
+        };
+        // whether the run whose answer the component keeps deferred the states
+        let mut deferred = first;
+        if let Some(defer) = again {
+            sat.reset_empty();
+            sat.horn_defer = defer;
+            let next = sat.run(
+                rows,
+                None,
+                self.held.saturating_add(beside),
+                self.limits,
+                self.admitted,
+                &mut peak,
+                certified_taxonomy.is_none(),
+                AttemptProvenance::Ineligible,
+            );
+            sat.horn_defer = false;
+            match next {
+                // the run that found no state to defer leaves the first run's error
+                Err(Error::Memory { .. }) if defer => {}
+                next => {
+                    if defer && next.is_ok() {
+                        self.defer.set(true);
+                    }
+                    deferred = defer;
+                    r = next;
+                }
+            }
+        }
         sat.skip_dl = false;
         self.peak.set(peak.max(sat.accepted_peak));
         match r {
-            Ok((consistent, t, stats))
+            Ok((consistent, t, mut stats))
                 if sat.excluded.is_empty()
                     && sat.partial.is_none()
                     && !sat.rooted_declined
                     && (!horn || stats.dl_work == 0) =>
             {
                 self.peak.set(self.peak.get().max(stats.peak_memory));
+                stats.horn_deferred |= deferred;
                 Ok(t.or(certified_taxonomy).map(|t| (consistent, t, stats)))
             }
             Ok(_) | Err(Error::Incomplete(_)) => Ok(None),

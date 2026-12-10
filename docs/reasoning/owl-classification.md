@@ -25,7 +25,7 @@ OWL 2 Functional-Style Syntax (`.ofn`, `text/owl-functional`) streams into tripl
 | Tier | Covered constructs | Defaults and fallback |
 |---|---|---|
 | **OWL 2 EL** | Intersections, existentials, `owl:Thing`/`owl:Nothing`, individuals, property hierarchy, chains, transitivity, reflexivity, domains, ranges, disjointness, `ObjectHasSelf`, EL datatypes and keys, negative assertions, and anonymous individuals. | Always active. `--el-only`, `elOnly`, or `--reasoner ELK` restricts runs to EL alone. |
-| **Horn-SHIQ** | Inverses, universals, positive `≤1` maxima, simple-role object minima of two or more beside individuals, property characteristics, dualizable complements, and OWL 2 DL datatypes. | Active by default (64× input budget, 1 GiB floor). Overflow falls back to EL (`horn_over_budget`). |
+| **Horn-SHIQ** | Inverses, universals, positive `≤1` maxima, simple-role object minima of two or more beside individuals, property characteristics, dualizable complements, and OWL 2 DL datatypes. | Active by default (64× input budget, 1 GiB floor). Overflow retries with deferred automaton states (`horn_deferred`) before falling back to EL (`horn_over_budget`). |
 | **Disjunctive Tier D** | Unions, complements, left-hand universals, self restrictions, reflexive properties, data restrictions, functionality, datatype definitions, plus bounded counting and rooted runs for nominals, assertions, and keys. | Active by default under bounded work and width limits. Overflow falls back to Horn (`dl_over_budget`; roadmap [item 1011](../ROADMAP.md)). |
 
 Tier D checks large datatype components as their premises meet at one subject. Conflicts preserve premise conditions, and a cover can supply several alternative data values.
@@ -34,7 +34,7 @@ Tier D keeps an inclusion with two classes on its left, such as `A ⊓ B ⊑ C �
 
 An inclusion of the form `⊤ ⊑ ∀r.¬A ⊔ H`, where `A` is a named class and `H` is a union of named classes, is read as `∃r.A ⊑ H`. It then fires where an `r` edge reaches an `A` and no longer adds a universal restriction to every context. A run that counts successors keeps the first reading, since its cardinality rules use the universal restriction. A run over an ontology with individuals or nominals keeps the first reading too, since its rules for individuals can pass their work bound on the second reading where they finish on the first.
 
-Horn and disjunctive rules activate only when the ontology requires them. Any tier exceeding its budget falls back to the tier below and records overflow and omitted axioms in its coverage report.
+Horn and disjunctive rules activate only when the ontology requires them. When Horn saturation exceeds its memory budget, the classifier retries with eligible unfolded automaton states deferred and sets `Stats::horn_deferred` when the retry completes within budget ([F24 deferred states](../specs/F24-owl-classification/SPEC.md#deferred-states-of-the-horn-rules)). Any tier that still exceeds its budget falls back to the tier below and records overflow and omitted axioms in its coverage report.
 
 A complete Horn run can also classify certain ontologies with finite enumerations
 and union domains or ranges. The classifier checks that the reduced ontology

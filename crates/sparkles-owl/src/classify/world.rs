@@ -23,7 +23,7 @@
 //! the classes it needs are found by the same closure over links.
 
 use super::data::Value;
-use super::index::{BOTTOM, Ex, Halt, Index, Node, Role};
+use super::index::{BOTTOM, Ex, Halt, Index, Node, Role, TOP};
 use super::saturate::{
     CONCLUSION_BYTES, CONTEXT_BYTES, Concl, Contexts, Dynamic, REAL_ROOT, Sink, State, apply,
     flatten, init, init_conjunction,
@@ -2549,6 +2549,9 @@ pub struct World<'a> {
     global_real: &'a [Ex],
     slots: FxHashMap<Ex, Slot>,
     queue: Vec<Ex>,
+    /// the real contexts of the global state whose backward links a world walked to wake
+    /// the lazy contexts of a run that deferred the states of the automata
+    defer_seen: FxHashSet<Ex>,
     pending: Vec<(Ex, Concl)>,
     /// the facts of universal roles that hold in this world alone
     universal: Vec<Ex>,
@@ -2569,6 +2572,8 @@ pub struct World<'a> {
 const CHECK_EVERY: usize = 1024;
 /// The bytes counted for a slot.
 const SLOT_BYTES: usize = 64;
+/// The bytes counted for one visited context in [`World::defer_seen`].
+const DEFER_SEEN_BYTES: usize = 8;
 
 struct WorldSink<'b> {
     me: Ex,
@@ -3094,6 +3099,7 @@ impl<'a> World<'a> {
             global_real,
             slots: FxHashMap::default(),
             queue: Vec::new(),
+            defer_seen: FxHashSet::default(),
             pending: Vec::new(),
             universal: Vec::new(),
             held: Cell::new(0),
@@ -3141,7 +3147,7 @@ impl<'a> World<'a> {
     fn deliver(&mut self) {
         while let Some((to, c)) = self.pending.pop() {
             self.deliver_one(to, c);
-            if self.ix.top_chain.is_some() && self.halted {
+            if self.halted {
                 break;
             }
         }
@@ -3189,6 +3195,32 @@ impl<'a> World<'a> {
         );
     }
 
+    /// Activates a context of the global state in the world although no conclusion it
+    /// lacks arrives, which [`World::deliver_one`] would drop: a lazy context of a run
+    /// that deferred the states of the automata then extends its successors again with
+    /// every state ([`super::horn_rules::undefer`]).
+    fn wake(&mut self, to: Ex) {
+        if !self.slots.contains_key(&to) {
+            if self.ix.top_chain.is_some() {
+                self.admit_slot(to);
+                if self.halted {
+                    return;
+                }
+            } else {
+                let real = self.global_real(to);
+                self.held.set(self.held.get() + SLOT_BYTES);
+                self.insert_slot(to, real);
+            }
+        }
+        let slot = self.slots.get_mut(&to).expect("slot");
+        slot.todo.push(Concl::Sub(TOP));
+        self.waiting += 1;
+        if slot.real && !slot.queued {
+            slot.queued = true;
+            self.queue.push(to);
+        }
+    }
+
     fn deliver_one(&mut self, to: Ex, c: Concl) {
         if !self.slots.contains_key(&to) {
             let top_chain = self.ix.top_chain.is_some();
@@ -3224,6 +3256,85 @@ impl<'a> World<'a> {
         }
     }
 
+    /// Walks the `deferring_sources` graph through world-real contexts that have no local
+    /// copy yet, charging each visited context to `defer_seen` and waking every lazy one.
+    fn wake_deferring_sources(&mut self, mut stack: Vec<Ex>) {
+        if stack.is_empty() {
+            return;
+        }
+        let ix = self.ix;
+        let global = GlobalAll {
+            ctx: self.ctx,
+            dynamic: self.dynamic,
+        };
+        let mut wake: Vec<Ex> = Vec::new();
+        let mut work = 0usize;
+        while let Some(src) = stack.pop() {
+            work += 1;
+            if work >= super::horn_rules::POLL {
+                work = 0;
+                if !self.debit.reporter.tell(0) {
+                    self.halted = true;
+                    return;
+                }
+            }
+            if self.defer_seen.contains(&src)
+                || self.slots.get(&src).is_some_and(|s| s.st.is_some())
+            {
+                continue;
+            }
+            let slot_real = self.slots.get(&src).is_some_and(|s| s.real);
+            let mut world_real = false;
+            let mut lazy = false;
+            let mut next = Vec::new();
+            global.with(src, &mut |s, real| {
+                world_real = real || slot_real;
+                if world_real {
+                    lazy = super::horn_rules::is_lazy(s);
+                    next = super::horn_rules::deferring_sources(ix, src, s);
+                }
+            });
+            if !world_real {
+                continue;
+            }
+            let (Some(held), Some(reported)) = (
+                self.held.get().checked_add(DEFER_SEEN_BYTES),
+                self.debit
+                    .reported
+                    .get()
+                    .checked_add(DEFER_SEEN_BYTES)
+                    .filter(|&total| isize::try_from(total).is_ok()),
+            ) else {
+                self.halt_reason = Some(Halt::Memory(usize::MAX));
+                self.halted = true;
+                return;
+            };
+            if !self
+                .debit
+                .reporter
+                .tell_owned(DEFER_SEEN_BYTES as isize, || {
+                    self.debit.reported.set(reported)
+                })
+            {
+                self.halted = true;
+                return;
+            }
+            self.held.set(held);
+            self.defer_seen.insert(src);
+            if lazy {
+                wake.push(src);
+            }
+            work += next.len();
+            stack.extend(next);
+        }
+        for src in wake {
+            self.wake(src);
+            if self.halted {
+                return;
+            }
+        }
+    }
+
     /// Makes a context real in the world: its successors become real, and it gives its
     /// individuals what it knows. A context without a copy does this from the global
     /// state, which it reads in place.
@@ -3239,14 +3350,21 @@ impl<'a> World<'a> {
         } else {
             let ix = self.ix;
             let mut init = false;
+            let mut lazy = false;
+            let mut defer_srcs: Vec<Ex> = Vec::new();
             let mut out: Vec<(Ex, Concl)> = Vec::new();
             let global = GlobalAll {
                 ctx: self.ctx,
                 dynamic: self.dynamic,
             };
             let horn = ix.horn.is_some();
+            let defer = ix.horn.as_ref().is_some_and(|h| h.defer.is_some());
             global.with(e, &mut |st, _| {
                 init = true;
+                lazy = horn && super::horn_rules::is_lazy(st);
+                if defer {
+                    defer_srcs = super::horn_rules::deferring_sources(ix, e, st);
+                }
                 for &s in &st.subs {
                     if let Node::Exist(r, _) = ix.head(s).node {
                         out.push((ix.head(s).succ, Concl::Real(REAL_ROOT)));
@@ -3289,8 +3407,24 @@ impl<'a> World<'a> {
                 // a context that the global saturation never reached
                 slot.todo.push(Concl::Real(REAL_ROOT));
                 self.waiting += 1;
+            } else if lazy {
+                // a lazy context of a deferring run that becomes real in this world
+                // extends its successors again with every state, even if a successor
+                // was already copied before this context became real
+                slot.todo.push(Concl::Sub(TOP));
+                self.waiting += 1;
             }
             self.pending.extend(out);
+            if init && defer {
+                // even a non-lazy context that becomes real in this world may have been
+                // skipped by an earlier wake walk before it became real and can now
+                // bridge to a globally-real lazy context along `reads_pred` or
+                // `reads_succ`
+                self.wake_deferring_sources(defer_srcs);
+                if self.halted {
+                    return;
+                }
+            }
         }
         for &x in &self.universal {
             self.pending.push((e, Concl::Sub(x)));
@@ -3364,6 +3498,19 @@ impl<'a> World<'a> {
                     st.real |= real && st.init;
                     if !copied {
                         self.held.set(self.held.get() + CONTEXT_BYTES);
+                    }
+                    // a real context of the global state or this world that a run deferring
+                    // the states of the automata left lazy is activated in no world unless
+                    // woken, so a state it left out of a successor would never reach this
+                    // context here, which can lie further along real contexts that never
+                    // held the state: the world walks the backward links through the real
+                    // contexts and wakes the lazy ones, each world-real context once
+                    if copied {
+                        let stack = super::horn_rules::deferring_sources(ix, e, &st);
+                        self.wake_deferring_sources(stack);
+                        if self.halted {
+                            return;
+                        }
                     }
                     self.checkpoint(todo.len());
                     st
@@ -3462,11 +3609,13 @@ impl<'a> World<'a> {
                     }
                     // R3 and R5 of the Horn rules wait for the activation's universals
                     // and at-most restrictions, as in the saturation (roadmap item 692)
-                    if data_halted.get()
-                        || self.halted
-                        || !horn
-                        || !super::horn_rules::flush(ix, e, &mut st, &mut sink)
-                    {
+                    if data_halted.get() || self.halted || !horn {
+                        break;
+                    }
+                    // a world defers no state of an automaton, so a context that the
+                    // saturation left one out of a successor of extends them all again
+                    super::horn_rules::undefer(&mut st);
+                    if !super::horn_rules::flush(ix, e, &mut st, &mut sink) {
                         break;
                     }
                 }

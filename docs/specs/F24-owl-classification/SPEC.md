@@ -241,6 +241,25 @@ four threads under both cautious and eager expansion. Konclude 0.7.0-1138 on `at
 matches all seven strictly on consistency, reduced taxonomy across 189,316 classes
 with zero unentailed and zero missing direct edges, and individual realization.
 
+[Deferred states of the Horn rules](#deferred-states-of-the-horn-rules) keep large Horn
+saturations within budget by retrying with eligible unfolded automaton states deferred before
+falling back to OWL 2 EL (`Stats::horn_deferred`). On `forge` at four threads under default
+budgets, `ore_ont_9835` drops from 345,668 conjunctions and 4.98 GiB estimated memory (45.1 s
+unrestricted) to 17,312 conjunctions and 1.40 GiB estimated memory (10.8 s), classifying
+completely through the Horn bounds and matching Konclude 0.7.0-1138 strictly across one and
+four threads under both expansion strategies. `ore_ont_11196` and `ore_ont_11553` drop from
+492,340 and 471,707 conjunctions (7.68 and 6.71 GiB estimated memory) to 44,054 and 36,064
+within the default 1 GiB Horn budget (16.3 and 15.7 s) with byte-identical taxonomies and
+realizations against unrestricted eager Horn runs. `ore_ont_1194` defers 7,420 unfolding
+nodes while 9,559 self-existential unfoldings remain eager, so it still exceeds its 3.4 GiB
+Horn budget. `ore_ont_9724` (former roadmap item 1292) already completes eager Horn
+saturation within the default budget on `main` without triggering deferred retry or
+`horn_over_budget` (23,136 classes and 4,130,952 conclusions in
+[2026-11-21-horn-ranges-atlas-27471426](../../benchmarks/el-classification/runs/2026-11-21-horn-ranges-atlas-27471426/record.json)
+and `overBudget=False` in 21.8 s in
+[2026-11-28-disjunctive-bound-form-boat-e45808db](../../benchmarks/el-classification/runs/2026-11-28-disjunctive-bound-form-boat-e45808db/triage-final-horn.tsv)),
+closing item 1292.
+
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
 Horn and disjunctive rules, including counting, rooted classification and datatype-checker
 attempts. Tier D uses the entailment order for number restrictions where its encoding
@@ -5261,9 +5280,12 @@ eight threads, and GO's taxonomy is the same before and after item 693.
 
 A run with the Horn rules has a memory budget of its own. The budget is 64 times the
 estimated bytes of the run's index and axioms, at least 1 GiB, and never more than the
-caller's `Limits::max_memory`. A run that passes it classifies again by the EL rules
-alone, as the ELK mode does, leaves the axioms outside OWL 2 EL out and reports them,
-and sets `Stats::horn_over_budget`. The rules of phase 3 needed it on two ontologies of
+caller's `Limits::max_memory`. A run that passes it starts again with the states of the
+unfolded automata deferred, as [Deferred states of the Horn rules](#deferred-states-of-the-horn-rules)
+describes, and sets `Stats::horn_deferred` when that retry completes within the budget.
+When the index has no state to defer or the deferred retry also passes the budget, the run
+classifies again by the EL rules alone, as the ELK mode does, leaves the axioms outside
+OWL 2 EL out and reports them, and sets `Stats::horn_over_budget`. The rules of phase 3 needed it on two ontologies of
 the ORE 2015 DL sample derived from Uberon, ore_ont_9663 and ore_ont_14817. Their
 transitive parthood properties are each other's inverses, and the contexts of
 conjunctions composed the parthood chains again until the run passed 10 GiB, with most
@@ -5913,6 +5935,87 @@ second equivalence follows from the first, so Konclude's answer stands for both.
 The functional-syntax reader refuses a document with a SWRL rule. A read with
 `ofn_read::Options::skip_rules` passes over the rules and counts them, which the
 classification comparison uses to report them as left out.
+
+### Deferred states of the Horn rules
+
+Unfolding negative existential restrictions over properties with inverses or chains gives
+every filler a universal restriction on the first state of an automaton. On ontologies with
+symmetric transitive parthood or wide taxon disjointness hierarchies, R3 extends successors
+with hundreds of automaton states that the successor and its descendants never read, creating
+hundreds of thousands of dynamic conjunction contexts that exceed the Horn memory budget.
+
+When an eager Horn saturation exceeds its memory budget, the classifier retries the run with
+eligible automaton states deferred, keeping the hot eager saturation code in
+`.text.sparkles_sat` unchanged. If the deferred retry completes within the budget, it sets
+`Stats::horn_deferred`. If no states qualify for deferral or the deferred retry also exceeds
+the budget, the classifier falls back to the EL rules and sets `Stats::horn_over_budget`.
+
+An unfolding of `∃t.Z ⊑ G` qualifies for deferral when its fresh automaton states carry only
+automaton transitions and the final node `e = ∃t.Z`, every outside holder of a state or
+universal onto a state is the filler `Z`, and every class in the told closure of `e` (within
+the closure bound) is a named class that is not an at-most filler, a universal-role endpoint,
+or a key class. Told subsumers of `e` or its closure may still trigger existential rules
+(`ix.exist_of`), conjunctions, or disjointness axioms.
+
+Two deferred unfoldings conflict when one owns a conjunction operand needed by the other, or
+when their closures own distinct members of the same disjointness set. Small disjointness
+conflict groups (at most eight unfoldings per set and degree at most 32) defer both sides:
+each side's states and filler publish UP-need tokens that wake its conflicting peers from
+predecessors, and both sides share a conflict tag so R3 keeps both whenever a single link
+offers both. Disjointness sets emit separate wake tokens excluding the waiting node's own
+member so a node never wakes itself. Conjunction conflicts and larger disjointness sets are
+resolved by a linear-time hyperedge greedy independent-set pass ordered by states divided by
+one plus conflict degree, keeping hub conjunction operands eager instead of broadcasting
+UP-need tokens across consistent partners.
+
+Each surviving unfolding belongs to a key determined by its transition labels, state-changing
+return roles (`zig`), and state-changing loop roles. Contexts publish sorted 64-bit profile
+tokens of three kinds:
+
+- UP-need tokens (bits 63 and 62 clear) identify conjunction partners, disjointness
+  counterparts, conflicting deferred peers, and existential-trigger roles (`exist_of`). They
+  flow backward along links whose role passes the key (`pass[r]`) and never flow forward.
+- ZIG markers (bit 62 set) mark contexts with a link or loop that can send a state out and
+  return a different state. They flow backward along reversible roles
+  (`pass[r] && pass[inv(r)]`) without waking states unconditionally.
+- DOWN-need tokens (bit 63 set) flow forward along `pass[inv(r)]` into zig-capable
+  successors only, never backward to another predecessor.
+
+During R3 on a link `P --r--> N` that carries deferred states (neither `r` nor `r⁻` is under
+an at-most restriction), a deferred state `q` is omitted unless `N`'s profile holds an UP-need
+token for `q` (including `token(key, owl:Thing)`), `r` directly triggers or right-composes
+into an `exist_of` role watched by `q`, `N` carries a ZIG marker for `q`'s key while `P`'s
+profile holds an UP-need or DOWN-need token for `q`, or another state in the same link
+shares a conflict tag with `q`. Any direct one-hop R4 universal `∀l.p` on a skipped state
+whose inverse matches `r⁻ ⊑ l` is applied to `P` immediately. A context that can share an
+element with another context (nominals, members, R7 `same`, singular, or counted contexts)
+publishes `token(key, owl:Thing)` for every key. When a disjunctive `World` copies a context
+or marks a lazy global context world-real, it walks backward along `reads_succ` and forward
+along `reads_pred` links to wake reachable lazy contexts inside the world, charging the
+visited set to the world's memory budget and polling cancellation.
+
+Completeness holds because every derivation in the eager Horn run that reads a deferred state
+`q` or a class in its closure either uses a conjunction partner, disjointness counterpart, or
+`exist_of` trigger on `N` or a descendant reachable along `pass` roles (delivering an UP-need
+token to `N` or matching `link_exist` directly), bounces through a zig link or loop back to an
+ancestor holding the partner (marking `N` with a ZIG marker and delivering a DOWN-need token
+from the ancestor), occurs on a shared-element context (which publishes `token(key, owl:Thing)`),
+or occurs inside a disjunctive `World` (which wakes every reachable lazy source).
+
+On `forge` with four threads under default memory budgets, deferred states reduce `ore_ont_9835`
+from 345,668 conjunctions and 4.98 GiB estimated memory (45.1 s unrestricted) to 17,312
+conjunctions and 1.40 GiB estimated memory (10.8 s), classifying completely through the Horn
+bounds and matching Konclude 0.7.0-1138 strictly across one and four threads under both
+expansion strategies. On `ore_ont_11196` and `ore_ont_11553`, deferred states cut conjunctions
+from 492,340 and 471,707 (7.68 and 6.71 GiB estimated memory, 10.1 and 10.8 GiB RSS) to 44,054
+and 36,064 within the default 1 GiB Horn budget (16.3 and 15.7 s, 1.98 and 1.90 GiB RSS), with
+byte-identical taxonomies and realizations against unrestricted eager Horn saturation. On
+`ore_ont_1194`, `exist_of` deferral defers 7,420 unfolding nodes, while 86,484 literal
+`X ⊑ ∃r.X` self-existential axioms keep 9,559 unfolding nodes eager because their closures
+create real links participating in property chains and inverses, so `ore_ont_1194` still passes
+its 3.4 GiB Horn budget. On `ore_ont_9724` (former roadmap item 1292), eager Horn saturation
+already finishes within the default Horn memory budget on `main` without invoking deferred
+retry or `horn_over_budget`, so item 1292 is resolved.
 
 ### The Horn rules with individuals
 

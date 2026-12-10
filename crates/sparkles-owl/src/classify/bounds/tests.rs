@@ -289,6 +289,7 @@ fn bounds_after(
         admitted: &admitted,
         held: 0,
         peak: Cell::new(0),
+        defer: Cell::new(false),
     };
     let mut effort = Effort::default();
     let answer = super::classify(sat, rows, &session, 0, fallback_consistent, &mut effort).unwrap();
@@ -1659,6 +1660,7 @@ fn a_value_of_an_enumerated_data_range_keeps_its_pick_in_every_bound() {
         admitted: &admitted,
         held: 0,
         peak: Cell::new(0),
+        defer: Cell::new(false),
     };
     let mut base: Vec<&K> = Vec::new();
     let mut triggers: Vec<&K> = Vec::new();

@@ -6314,6 +6314,7 @@ fn horn_index(
         dead,
         uncounted,
         top_atmost: Vec::new(),
+        defer: None,
     })
 }
 

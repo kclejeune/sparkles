@@ -1993,6 +1993,7 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
         tier,
         conjunctions,
         horn_over_budget: (stats_flags & (1 << 2)) != 0,
+        horn_deferred: false,
         horn_ranges_left_out,
         shape_runs: 0,
         shape_certified: false,
