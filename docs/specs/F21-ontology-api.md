@@ -628,6 +628,19 @@ first-order or SMT export to items 1731, 1733 and 1734.
 Phase 1 is delivered as roadmap item 71, Phase 2 as roadmap item 537 and Phase 3 as
 roadmap item 538.
 
+### DL-safe SWRL rule axioms
+
+Item 970 adds a typed `DlSafeRule` (aliased as `DLSafeRule`) axiom with `SwrlAtom`
+variants covering `ClassAtom`, `DataRangeAtom`, `ObjectPropertyAtom`,
+`DataPropertyAtom`, `SameIndividualAtom`, `DifferentIndividualsAtom` and `BuiltInAtom`
+across `sparkles-ontology` and `sparkles-owl`. The functional-style syntax, RDF/XML,
+Turtle, OWL/XML and JSON codecs parse and round-trip `DLSafeRule` axioms together with
+their annotations while keeping `swrl:Variable` and `swrl:AtomList` triples out of
+individual assertions and entity signatures. Malformed or unsupported RDF `swrl:Imp`
+rules emit a `malformed-swrl-rule` warning and leave their triples unmapped, non-DL-safe
+rules emit an `unsafe-rule` diagnostic and violate the OWL 2 DL profile, and
+`DLSafeRule` axioms remain outside the OWL 2 EL, QL and RL profiles.
+
 ### Strict materialized browser reads
 
 The hierarchy, individual and JSON term reads accept an exact commit and optional source

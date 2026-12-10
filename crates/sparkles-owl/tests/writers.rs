@@ -295,6 +295,41 @@ fn full_owl_document() -> Document {
             ap("note"),
             iri(vocab::XSD_STRING),
         )),
+        Axiom::new(AxiomKind::DlSafeRule(DlSafeRule::new(
+            vec![
+                SwrlAtom::ClassAtom(cls("A").into(), SwrlVariable::new(ex("x")).into()),
+                SwrlAtom::ObjectPropertyAtom(
+                    op("p").into(),
+                    SwrlVariable::new(ex("x")).into(),
+                    SwrlVariable::new(ex("y")).into(),
+                ),
+                SwrlAtom::DataPropertyAtom(
+                    dp("age"),
+                    SwrlVariable::new(ex("x")).into(),
+                    SwrlVariable::new(ex("v")).into(),
+                ),
+                SwrlAtom::DataRangeAtom(
+                    DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+                    SwrlVariable::new(ex("v")).into(),
+                ),
+                SwrlAtom::BuiltInAtom(
+                    iri("http://www.w3.org/2003/11/swrlb#greaterThan"),
+                    vec![
+                        SwrlVariable::new(ex("v")).into(),
+                        Literal::typed("18", vocab::XSD_INTEGER).into(),
+                    ],
+                ),
+                SwrlAtom::DifferentIndividualsAtom(
+                    SwrlVariable::new(ex("x")).into(),
+                    SwrlVariable::new(ex("y")).into(),
+                ),
+            ],
+            vec![
+                SwrlAtom::ClassAtom(cls("B").into(), SwrlVariable::new(ex("y")).into()),
+                SwrlAtom::SameIndividualAtom(SwrlVariable::new(ex("x")).into(), ind("i1").into()),
+            ],
+        )))
+        .annotated(Annotation::comment("dl-safe rule")),
     ];
 
     Document::new(header, axioms)
@@ -377,15 +412,16 @@ fn owx_escaping_control_char_refusal_and_nesting_bound() {
 
 #[test]
 fn manchester_full_document_round_trip_and_determinism() {
-    // Filter out only the single n-ary DataAllValuesFrom([age, score], ...) axiom from
-    // full_owl_document, since Manchester does not support n-ary data restrictions.
+    // Filter out n-ary DataAllValuesFrom([age, score], ...) and DLSafeRule axioms from
+    // full_owl_document, since Manchester does not represent them.
     let mut doc = full_owl_document();
     doc.axioms.retain(|ax| {
-        !matches!(
-            &ax.kind,
-            AxiomKind::SubClassOf(_, ClassExpression::ObjectIntersectionOf(cs))
-                if cs.iter().any(|c| matches!(c, ClassExpression::DataAllValuesFrom(ps, _) if ps.len() > 1))
-        )
+        !matches!(&ax.kind, AxiomKind::DlSafeRule(_))
+            && !matches!(
+                &ax.kind,
+                AxiomKind::SubClassOf(_, ClassExpression::ObjectIntersectionOf(cs))
+                    if cs.iter().any(|c| matches!(c, ClassExpression::DataAllValuesFrom(ps, _) if ps.len() > 1))
+            )
     });
     // Add a single-property DataAllValuesFrom so that expression is still tested
     doc.axioms.insert(Axiom::sub_class_of(

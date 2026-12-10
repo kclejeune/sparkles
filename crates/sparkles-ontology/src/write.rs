@@ -570,7 +570,145 @@ impl<'f> Writer<'f> {
             K::AnnotationPropertyRange(p, i) => {
                 self.main(p.0.clone(), vocab::RDFS_RANGE, i.clone(), ann)
             }
+            K::DlSafeRule(rule) => {
+                let mut vars = std::collections::BTreeSet::new();
+                for atom in rule.body.iter().chain(rule.head.iter()) {
+                    Self::collect_swrl_vars(atom, &mut vars);
+                }
+                for v in vars {
+                    self.add(v.0, vocab::RDF_TYPE, nn(vocab::SWRL_VARIABLE));
+                }
+                let imp = self.typed(vocab::SWRL_IMP);
+                let body = self.swrl_atom_list(&rule.body);
+                let head = self.swrl_atom_list(&rule.head);
+                self.add(imp.clone(), vocab::SWRL_BODY, body);
+                self.add(imp.clone(), vocab::SWRL_HEAD, head);
+                let imp_node: NamedOrBlankNode = imp.into();
+                for a in ann {
+                    self.annotation(a, &imp_node);
+                }
+            }
         }
+    }
+
+    fn collect_swrl_vars(atom: &SwrlAtom, out: &mut std::collections::BTreeSet<SwrlVariable>) {
+        fn add_i(a: &SwrlIArg, out: &mut std::collections::BTreeSet<SwrlVariable>) {
+            if let SwrlIArg::Variable(v) = a {
+                out.insert(v.clone());
+            }
+        }
+        fn add_d(a: &SwrlDArg, out: &mut std::collections::BTreeSet<SwrlVariable>) {
+            if let SwrlDArg::Variable(v) = a {
+                out.insert(v.clone());
+            }
+        }
+        match atom {
+            SwrlAtom::ClassAtom(_, a) => add_i(a, out),
+            SwrlAtom::DataRangeAtom(_, a) => add_d(a, out),
+            SwrlAtom::ObjectPropertyAtom(_, a, b)
+            | SwrlAtom::SameIndividualAtom(a, b)
+            | SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                add_i(a, out);
+                add_i(b, out);
+            }
+            SwrlAtom::DataPropertyAtom(_, a, b) => {
+                add_i(a, out);
+                add_d(b, out);
+            }
+            SwrlAtom::BuiltInAtom(_, args) => {
+                for a in args {
+                    add_d(a, out);
+                }
+            }
+        }
+    }
+
+    fn swrl_iarg_term(a: &SwrlIArg) -> Term {
+        match a {
+            SwrlIArg::Variable(v) => v.0.clone().into(),
+            SwrlIArg::Individual(i) => individual_term(i).into(),
+        }
+    }
+
+    fn swrl_darg_term(a: &SwrlDArg) -> Term {
+        match a {
+            SwrlDArg::Variable(v) => v.0.clone().into(),
+            SwrlDArg::Literal(l) => l.0.clone().into(),
+        }
+    }
+
+    fn swrl_atom(&mut self, atom: &SwrlAtom) -> BlankNode {
+        match atom {
+            SwrlAtom::ClassAtom(c, arg) => {
+                let cn = self.class_expression(c);
+                let x = self.typed(vocab::SWRL_CLASS_ATOM);
+                self.add(x.clone(), vocab::SWRL_CLASS_PREDICATE, cn);
+                self.add(x.clone(), vocab::SWRL_ARGUMENT1, Self::swrl_iarg_term(arg));
+                x
+            }
+            SwrlAtom::DataRangeAtom(r, arg) => {
+                let rn = self.data_range(r);
+                let x = self.typed(vocab::SWRL_DATA_RANGE_ATOM);
+                self.add(x.clone(), vocab::SWRL_DATA_RANGE, rn);
+                self.add(x.clone(), vocab::SWRL_ARGUMENT1, Self::swrl_darg_term(arg));
+                x
+            }
+            SwrlAtom::ObjectPropertyAtom(p, a1, a2) => {
+                let pn = self.ope(p);
+                let x = self.typed(vocab::SWRL_INDIVIDUAL_PROPERTY_ATOM);
+                self.add(x.clone(), vocab::SWRL_PROPERTY_PREDICATE, pn);
+                self.add(x.clone(), vocab::SWRL_ARGUMENT1, Self::swrl_iarg_term(a1));
+                self.add(x.clone(), vocab::SWRL_ARGUMENT2, Self::swrl_iarg_term(a2));
+                x
+            }
+            SwrlAtom::DataPropertyAtom(p, a1, a2) => {
+                let x = self.typed(vocab::SWRL_DATAVALUED_PROPERTY_ATOM);
+                self.add(x.clone(), vocab::SWRL_PROPERTY_PREDICATE, p.0.clone());
+                self.add(x.clone(), vocab::SWRL_ARGUMENT1, Self::swrl_iarg_term(a1));
+                self.add(x.clone(), vocab::SWRL_ARGUMENT2, Self::swrl_darg_term(a2));
+                x
+            }
+            SwrlAtom::BuiltInAtom(bi, args) => {
+                let items: Vec<Term> = args.iter().map(Self::swrl_darg_term).collect();
+                let list = self.list(items);
+                let x = self.typed(vocab::SWRL_BUILTIN_ATOM);
+                self.add(x.clone(), vocab::SWRL_BUILTIN, bi.clone());
+                self.add(x.clone(), vocab::SWRL_ARGUMENTS, list);
+                x
+            }
+            SwrlAtom::SameIndividualAtom(a1, a2) => {
+                let x = self.typed(vocab::SWRL_SAME_INDIVIDUAL_ATOM);
+                self.add(x.clone(), vocab::SWRL_ARGUMENT1, Self::swrl_iarg_term(a1));
+                self.add(x.clone(), vocab::SWRL_ARGUMENT2, Self::swrl_iarg_term(a2));
+                x
+            }
+            SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
+                let x = self.typed(vocab::SWRL_DIFFERENT_INDIVIDUALS_ATOM);
+                self.add(x.clone(), vocab::SWRL_ARGUMENT1, Self::swrl_iarg_term(a1));
+                self.add(x.clone(), vocab::SWRL_ARGUMENT2, Self::swrl_iarg_term(a2));
+                x
+            }
+        }
+    }
+
+    fn swrl_atom_list(&mut self, atoms: &[SwrlAtom]) -> Term {
+        if atoms.is_empty() {
+            return nn(vocab::RDF_NIL).into();
+        }
+        let atom_nodes: Vec<Term> = atoms.iter().map(|a| self.swrl_atom(a).into()).collect();
+        let cells: Vec<BlankNode> = atom_nodes
+            .iter()
+            .map(|_| self.typed(vocab::SWRL_ATOM_LIST))
+            .collect();
+        for (i, item) in atom_nodes.into_iter().enumerate() {
+            self.add(cells[i].clone(), vocab::RDF_FIRST, item);
+            let rest: Term = match cells.get(i + 1) {
+                Some(next) => next.clone().into(),
+                None => nn(vocab::RDF_NIL).into(),
+            };
+            self.add(cells[i].clone(), vocab::RDF_REST, rest);
+        }
+        cells[0].clone().into()
     }
 
     fn characteristic(
@@ -1069,6 +1207,70 @@ pub fn axiom_projection_cost(ax: &Axiom) -> (usize, usize) {
         }
         K::AnnotationPropertyDomain(p, i) | K::AnnotationPropertyRange(p, i) => {
             c.main(p.as_str().len().saturating_add(i.as_str().len()), ann);
+        }
+        K::DlSafeRule(rule) => {
+            let mut vars = std::collections::BTreeSet::new();
+            for atom in rule.body.iter().chain(rule.head.iter()) {
+                Writer::collect_swrl_vars(atom, &mut vars);
+            }
+            for v in &vars {
+                c.add(1, v.as_str().len());
+            }
+            // imp rdf:type swrl:Imp, imp swrl:body ..., imp swrl:head ...
+            c.add(3, 0);
+            for list in [&rule.body, &rule.head] {
+                // each atom cell has rdf:type swrl:AtomList, rdf:first, rdf:rest
+                c.add(list.len().saturating_mul(3), 0);
+                for atom in list {
+                    let iarg_bytes = |a: &SwrlIArg| match a {
+                        SwrlIArg::Variable(v) => v.as_str().len(),
+                        SwrlIArg::Individual(i) => Counter::ind_bytes(i),
+                    };
+                    let darg_bytes = |a: &SwrlDArg| match a {
+                        SwrlDArg::Variable(v) => v.as_str().len(),
+                        SwrlDArg::Literal(l) => Counter::lit_bytes(l),
+                    };
+                    match atom {
+                        SwrlAtom::ClassAtom(ce, a) => {
+                            let nb = c.class_expression(ce).saturating_add(iarg_bytes(a));
+                            c.add(3, nb);
+                        }
+                        SwrlAtom::DataRangeAtom(dr, a) => {
+                            let nb = c.data_range(dr).saturating_add(darg_bytes(a));
+                            c.add(3, nb);
+                        }
+                        SwrlAtom::ObjectPropertyAtom(p, a1, a2) => {
+                            let nb = c
+                                .ope(p)
+                                .saturating_add(iarg_bytes(a1))
+                                .saturating_add(iarg_bytes(a2));
+                            c.add(4, nb);
+                        }
+                        SwrlAtom::DataPropertyAtom(p, a1, a2) => {
+                            let nb = p
+                                .as_str()
+                                .len()
+                                .saturating_add(iarg_bytes(a1))
+                                .saturating_add(darg_bytes(a2));
+                            c.add(4, nb);
+                        }
+                        SwrlAtom::BuiltInAtom(bi, args) => {
+                            let arg_bytes: usize = args.iter().map(darg_bytes).sum();
+                            c.add(
+                                3usize.saturating_add(args.len().saturating_mul(2)),
+                                bi.as_str().len().saturating_add(arg_bytes),
+                            );
+                        }
+                        SwrlAtom::SameIndividualAtom(a1, a2)
+                        | SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
+                            c.add(3, iarg_bytes(a1).saturating_add(iarg_bytes(a2)));
+                        }
+                    }
+                }
+            }
+            let (at, ab) = Counter::annotations_cost(ann);
+            c.triples = c.triples.saturating_add(at);
+            c.bytes = c.bytes.saturating_add(ab);
         }
     }
     (c.triples, c.bytes)

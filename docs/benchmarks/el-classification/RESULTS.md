@@ -275,6 +275,20 @@ the nine inputs the change set out to settle, `ore_ont_2526` waits for SWRL rule
 1751) and `ore_ont_5107` for a minimum of 300 successors in the Horn bounds (item
 1752). Konclude classifies the last two in 0.19 s and 0.03 s.
 
+### DL-safe SWRL rule evaluation (items 970 and 971)
+
+Adding typed `DLSafeRule` parsing (item 970) and sound four-stage DL-safe SWRL
+classification (item 971) settles the two remaining SWRL inputs from the ORE 2015 DL
+corpus (`ore_ont_2526` and `ore_ont_10860`) alongside `ore_ont_2669`. On `forge`, all
+three ontologies produce byte-identical taxonomies and realizations across one and four
+threads under both cautious and eager expansion.
+
+| Input | Rules | Outcome | `forge` wall time | Reference comparison |
+|---|---:|---|---:|---|
+| `ore_ont_2526` | 3 cyclic rules | Consistent, complete (64 classes, 16 individuals, 55 assertions) | 1.77 to 1.99 s | Matches Konclude 0.7.0-1138 on `atlas` strictly on reduced taxonomy (66 nodes, 68 edges) and realization (55 assertions). |
+| `ore_ont_10860` | 17 rules (1 with Stanford SWRLTab built-ins) | Inconsistent, complete (176 unsatisfiable classes) | 1.32 to 1.38 s | Built-in-free rule derives an object-property assertion from disjoint department and clinic classes that contradicts `ObjectExactCardinality(0)`; Konclude segfaults on this input. |
+| `ore_ont_2669` | 8 rules | Inconsistent, complete (89 unsatisfiable classes) | 0.23 to 0.24 s | Inconsistent from its OWL lower bound and confirmed inconsistent by Konclude without rules. |
+
 ## Incremental native DL classification
 
 The item 753 development comparison runs the release `incremental_classify`

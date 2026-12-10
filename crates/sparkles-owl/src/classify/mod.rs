@@ -157,6 +157,7 @@ mod scratch_admission_tests;
 mod shapes;
 #[cfg(test)]
 mod shared_world_found_row_tests;
+mod swrl;
 mod taxonomy;
 #[cfg(test)]
 mod tierd_data_tests;
@@ -2757,6 +2758,7 @@ pub struct Saturation {
     /// The run classifies a bound of [`shapes`], whose axioms hold nothing that the
     /// bounds rewrite, so it tries no bound of its own.
     no_shapes: bool,
+    no_swrl: bool,
     module_work: Option<std::sync::Arc<AtomicUsize>>,
     /// The run gives a certificate its rows and has no fallback of its own, as the run of
     /// Tier D on the module of the classes that the Horn bounds leave open. A run of
@@ -5238,6 +5240,7 @@ struct RouteShapes {
     island: bool,
     named_assertions: usize,
     individual_choice: bool,
+    has_swrl: bool,
 }
 
 fn interchangeable_scan<'a>(
@@ -5256,6 +5259,7 @@ fn interchangeable_scan<'a>(
     }
     #[cfg(test)]
     if retained_norm::NO_INTERCHANGE.with(|c| c.get()) {
+        shapes.has_swrl = axioms.iter().any(|k| matches!(k, AxiomKind::DlSafeRule(_)));
         return Ok((None, 0));
     }
     let mut n = 0usize;
@@ -5263,6 +5267,7 @@ fn interchangeable_scan<'a>(
         if i % POLL_AXIOMS == 0 {
             poll(limits)?;
         }
+        shapes.has_swrl |= matches!(k, AxiomKind::DlSafeRule(_));
         shapes.island |= locality::trigger(k);
         shapes.named_assertions += usize::from(matches!(
             k,
@@ -5287,7 +5292,7 @@ fn interchangeable_scan<'a>(
         );
         n += candidate(k).is_some() as usize;
     }
-    if n < 2 {
+    if shapes.has_swrl || n < 2 {
         return Ok((None, 0));
     }
     let scratch = n.saturating_mul(LABEL_BYTES).saturating_add(
@@ -6116,6 +6121,7 @@ impl Saturation {
             type_copies: individuals::Copies::default(),
             projected: false,
             no_shapes: false,
+            no_swrl: false,
             module_work: None,
             settling: false,
             module_work_limit: None,
@@ -10291,9 +10297,41 @@ impl Saturation {
         };
         let mut changes = changes;
         let previous = self.locality_rows.take();
+        if shapes.has_swrl && !self.no_swrl && !limits.el_only && !limits.partial {
+            let session = certified::Session {
+                limits,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(false),
+            };
+            let source = self.source_len;
+            let answer = swrl::classify(self, axioms, &session, with_taxonomy);
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((consistent, tax, mut stats))) => {
+                    drop(previous);
+                    self.source_len = source;
+                    stats.added = source.unwrap_or(axioms.len());
+                    stats.peak_memory = stats.peak_memory.max(call_peak);
+                    return Ok((consistent, tax, stats));
+                }
+                Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => {
+                    self.reset_empty();
+                    self.dirty = true;
+                    changes = None;
+                }
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
         let mut locality_work = 0;
         let mut module_dl_work = 0;
-        if (shapes.island || (previous.is_some() && changes.is_some() && self.source_len.is_none()))
+        if !shapes.has_swrl
+            && (shapes.island
+                || (previous.is_some() && changes.is_some() && self.source_len.is_none()))
             && with_taxonomy
             && !limits.el_only
             && !limits.partial
@@ -10340,7 +10378,8 @@ impl Saturation {
         }
         drop(previous);
 
-        if with_taxonomy
+        if !shapes.has_swrl
+            && with_taxonomy
             && shapes.covers
             && !limits.el_only
             && !limits.partial
@@ -10374,7 +10413,8 @@ impl Saturation {
             }
         }
         let mut abox_effort = individuals::Effort::default();
-        if shapes.named_assertions >= 8
+        if !shapes.has_swrl
+            && shapes.named_assertions >= 8
             && shapes.individual_choice
             && self.source_len.is_none()
             && with_taxonomy
@@ -10408,7 +10448,8 @@ impl Saturation {
         }
         let mut hybrid_work = 0;
         let mut hybrid_evidence = HybridEvidence::default();
-        if limits.hybrid
+        if !shapes.has_swrl
+            && limits.hybrid
             && shapes.palette
             && shapes.counted
             && with_taxonomy
@@ -10468,7 +10509,8 @@ impl Saturation {
         // that reads changes against kept contexts tries the bounds too, so that it
         // answers as a run from nothing does, and keeps its contexts when they decline.
         let mut shape_effort = shapes::Effort::default();
-        if !self.no_shapes
+        if !shapes.has_swrl
+            && !self.no_shapes
             && with_taxonomy
             && !limits.el_only
             && !limits.partial

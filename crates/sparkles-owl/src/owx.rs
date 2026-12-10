@@ -699,9 +699,106 @@ impl<'a> OwxWriter<'a> {
                 self.write_entity_tag(2, "AnnotationProperty", p.as_str())?;
                 self.write_iri_elem(2, i.as_str())?;
             }
+            K::DlSafeRule(rule) => {
+                self.indent(2)?;
+                self.w.write_all(b"<Body>\n")?;
+                for atom in &rule.body {
+                    self.write_swrl_atom(3, atom)?;
+                }
+                self.indent(2)?;
+                self.w.write_all(b"</Body>\n")?;
+                self.indent(2)?;
+                self.w.write_all(b"<Head>\n")?;
+                for atom in &rule.head {
+                    self.write_swrl_atom(3, atom)?;
+                }
+                self.indent(2)?;
+                self.w.write_all(b"</Head>\n")?;
+            }
         }
         self.indent(1)?;
         writeln!(self.w, "</{tag}>")?;
+        Ok(())
+    }
+
+    fn write_swrl_iarg(&mut self, indent: usize, a: &SwrlIArg) -> Result<(), WriteError> {
+        match a {
+            SwrlIArg::Variable(v) => self.write_entity_tag(indent, "Variable", v.as_str()),
+            SwrlIArg::Individual(i) => self.write_individual(indent, i),
+        }
+    }
+
+    fn write_swrl_darg(&mut self, indent: usize, a: &SwrlDArg) -> Result<(), WriteError> {
+        match a {
+            SwrlDArg::Variable(v) => self.write_entity_tag(indent, "Variable", v.as_str()),
+            SwrlDArg::Literal(l) => self.write_literal(indent, l),
+        }
+    }
+
+    fn write_swrl_atom(&mut self, indent: usize, atom: &SwrlAtom) -> Result<(), WriteError> {
+        match atom {
+            SwrlAtom::ClassAtom(c, a) => {
+                self.indent(indent)?;
+                self.w.write_all(b"<ClassAtom>\n")?;
+                self.write_class_expression(indent + 1, c)?;
+                self.write_swrl_iarg(indent + 1, a)?;
+                self.indent(indent)?;
+                self.w.write_all(b"</ClassAtom>\n")?;
+            }
+            SwrlAtom::DataRangeAtom(r, a) => {
+                self.indent(indent)?;
+                self.w.write_all(b"<DataRangeAtom>\n")?;
+                self.write_data_range(indent + 1, r)?;
+                self.write_swrl_darg(indent + 1, a)?;
+                self.indent(indent)?;
+                self.w.write_all(b"</DataRangeAtom>\n")?;
+            }
+            SwrlAtom::ObjectPropertyAtom(p, a1, a2) => {
+                self.indent(indent)?;
+                self.w.write_all(b"<ObjectPropertyAtom>\n")?;
+                self.write_ope(indent + 1, p)?;
+                self.write_swrl_iarg(indent + 1, a1)?;
+                self.write_swrl_iarg(indent + 1, a2)?;
+                self.indent(indent)?;
+                self.w.write_all(b"</ObjectPropertyAtom>\n")?;
+            }
+            SwrlAtom::DataPropertyAtom(p, a1, a2) => {
+                self.indent(indent)?;
+                self.w.write_all(b"<DataPropertyAtom>\n")?;
+                self.write_entity_tag(indent + 1, "DataProperty", p.as_str())?;
+                self.write_swrl_iarg(indent + 1, a1)?;
+                self.write_swrl_darg(indent + 1, a2)?;
+                self.indent(indent)?;
+                self.w.write_all(b"</DataPropertyAtom>\n")?;
+            }
+            SwrlAtom::BuiltInAtom(bi, args) => {
+                self.indent(indent)?;
+                self.w.write_all(b"<BuiltInAtom IRI=\"")?;
+                write_xml_attr(self.w, bi.as_str())?;
+                self.w.write_all(b"\">\n")?;
+                for a in args {
+                    self.write_swrl_darg(indent + 1, a)?;
+                }
+                self.indent(indent)?;
+                self.w.write_all(b"</BuiltInAtom>\n")?;
+            }
+            SwrlAtom::SameIndividualAtom(a1, a2) => {
+                self.indent(indent)?;
+                self.w.write_all(b"<SameIndividualAtom>\n")?;
+                self.write_swrl_iarg(indent + 1, a1)?;
+                self.write_swrl_iarg(indent + 1, a2)?;
+                self.indent(indent)?;
+                self.w.write_all(b"</SameIndividualAtom>\n")?;
+            }
+            SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
+                self.indent(indent)?;
+                self.w.write_all(b"<DifferentIndividualsAtom>\n")?;
+                self.write_swrl_iarg(indent + 1, a1)?;
+                self.write_swrl_iarg(indent + 1, a2)?;
+                self.indent(indent)?;
+                self.w.write_all(b"</DifferentIndividualsAtom>\n")?;
+            }
+        }
         Ok(())
     }
 }
@@ -2315,9 +2412,171 @@ impl<'a> XmlReader<'a> {
                     K::AnnotationPropertyRange(p, iri)
                 }
             }
+            "DLSafeRule" => {
+                let (n1, _a1, e1) = next_start(self, first)?;
+                if n1 != "Body" {
+                    return Err(self.err(format!("expected <Body>, got <{n1}>")));
+                }
+                let body = if e1 {
+                    Vec::new()
+                } else {
+                    self.parse_swrl_atoms("Body")?
+                };
+                let ev2 = self.next_non_ws_event()?;
+                let (n2, _a2, e2) = next_start(self, ev2)?;
+                if n2 != "Head" {
+                    return Err(self.err(format!("expected <Head>, got <{n2}>")));
+                }
+                let head = if e2 {
+                    Vec::new()
+                } else {
+                    self.parse_swrl_atoms("Head")?
+                };
+                self.expect_end(tag)?;
+                K::DlSafeRule(DlSafeRule { body, head })
+            }
             _ => return Err(self.err(format!("unknown OWL/XML axiom <{tag}>"))),
         };
         Ok(Axiom { kind, annotations })
+    }
+
+    fn parse_swrl_atoms(&mut self, parent: &str) -> Result<Vec<SwrlAtom>, ParseError> {
+        let mut atoms = Vec::new();
+        loop {
+            match self.next_non_ws_event()? {
+                Event::End(n) if n == parent => return Ok(atoms),
+                Event::Start { name, attrs, empty } => {
+                    atoms.push(self.parse_swrl_atom(&name, &attrs, empty)?);
+                }
+                ev => return Err(self.err(format!("unexpected {ev:?} in <{parent}>"))),
+            }
+        }
+    }
+
+    fn parse_swrl_iarg(
+        &mut self,
+        name: &str,
+        attrs: &[(String, String)],
+        empty: bool,
+    ) -> Result<SwrlIArg, ParseError> {
+        if name == "Variable" {
+            if !empty {
+                self.expect_end("Variable")?;
+            }
+            Ok(SwrlIArg::Variable(SwrlVariable(
+                self.iri_from_attrs(attrs)?,
+            )))
+        } else {
+            Ok(SwrlIArg::Individual(
+                self.parse_individual(name, attrs, empty)?,
+            ))
+        }
+    }
+
+    fn parse_swrl_darg(
+        &mut self,
+        name: &str,
+        attrs: &[(String, String)],
+        empty: bool,
+    ) -> Result<SwrlDArg, ParseError> {
+        if name == "Variable" {
+            if !empty {
+                self.expect_end("Variable")?;
+            }
+            Ok(SwrlDArg::Variable(SwrlVariable(
+                self.iri_from_attrs(attrs)?,
+            )))
+        } else if name == "Literal" {
+            Ok(SwrlDArg::Literal(self.parse_literal(attrs, empty)?))
+        } else {
+            Err(self.err(format!("expected <Variable> or <Literal>, got <{name}>")))
+        }
+    }
+
+    fn parse_swrl_atom(
+        &mut self,
+        name: &str,
+        attrs: &[(String, String)],
+        empty: bool,
+    ) -> Result<SwrlAtom, ParseError> {
+        if empty {
+            return Err(self.err(format!("empty <{name}>")));
+        }
+        type StartElem = (String, Vec<(String, String)>, bool);
+        let next_child = |r: &mut Self| -> Result<StartElem, ParseError> {
+            match r.next_non_ws_event()? {
+                Event::Start { name, attrs, empty } => Ok((name, attrs, empty)),
+                ev => Err(r.err(format!("expected child element in <{name}>, got {ev:?}"))),
+            }
+        };
+        let atom = match name {
+            "ClassAtom" => {
+                let (n1, a1, e1) = next_child(self)?;
+                let c = self.parse_class_expression(&n1, &a1, e1)?;
+                let (n2, a2, e2) = next_child(self)?;
+                let arg = self.parse_swrl_iarg(&n2, &a2, e2)?;
+                self.expect_end(name)?;
+                SwrlAtom::ClassAtom(c, arg)
+            }
+            "DataRangeAtom" => {
+                let (n1, a1, e1) = next_child(self)?;
+                let r = self.parse_data_range(&n1, &a1, e1)?;
+                let (n2, a2, e2) = next_child(self)?;
+                let arg = self.parse_swrl_darg(&n2, &a2, e2)?;
+                self.expect_end(name)?;
+                SwrlAtom::DataRangeAtom(r, arg)
+            }
+            "ObjectPropertyAtom" => {
+                let (n1, a1, e1) = next_child(self)?;
+                let p = self.parse_ope(&n1, &a1, e1)?;
+                let (n2, a2, e2) = next_child(self)?;
+                let arg1 = self.parse_swrl_iarg(&n2, &a2, e2)?;
+                let (n3, a3, e3) = next_child(self)?;
+                let arg2 = self.parse_swrl_iarg(&n3, &a3, e3)?;
+                self.expect_end(name)?;
+                SwrlAtom::ObjectPropertyAtom(p, arg1, arg2)
+            }
+            "DataPropertyAtom" => {
+                let (n1, a1, e1) = next_child(self)?;
+                let p = self.parse_data_property(&n1, &a1, e1)?;
+                let (n2, a2, e2) = next_child(self)?;
+                let arg1 = self.parse_swrl_iarg(&n2, &a2, e2)?;
+                let (n3, a3, e3) = next_child(self)?;
+                let arg2 = self.parse_swrl_darg(&n3, &a3, e3)?;
+                self.expect_end(name)?;
+                SwrlAtom::DataPropertyAtom(p, arg1, arg2)
+            }
+            "BuiltInAtom" => {
+                let bi = self.iri_from_attrs(attrs)?;
+                let mut args = Vec::new();
+                loop {
+                    match self.next_non_ws_event()? {
+                        Event::End(n) if n == name => break,
+                        Event::Start {
+                            name: cn,
+                            attrs: ca,
+                            empty: ce,
+                        } => args.push(self.parse_swrl_darg(&cn, &ca, ce)?),
+                        ev => return Err(self.err(format!("unexpected {ev:?} in <{name}>"))),
+                    }
+                }
+                SwrlAtom::BuiltInAtom(bi, args)
+            }
+            "SameIndividualAtom" | "DifferentIndividualsAtom" => {
+                let (n1, a1, e1) = next_child(self)?;
+                let arg1 = self.parse_swrl_iarg(&n1, &a1, e1)?;
+                let (n2, a2, e2) = next_child(self)?;
+                let arg2 = self.parse_swrl_iarg(&n2, &a2, e2)?;
+                self.expect_end(name)?;
+                if name == "SameIndividualAtom" {
+                    SwrlAtom::SameIndividualAtom(arg1, arg2)
+                } else {
+                    SwrlAtom::DifferentIndividualsAtom(arg1, arg2)
+                }
+            }
+            _ => return Err(self.err(format!("unknown SWRL atom <{name}>"))),
+        };
+        Ok(atom)
     }
 
     fn parse_data_property(

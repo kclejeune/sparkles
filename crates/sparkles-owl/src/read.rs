@@ -1322,6 +1322,10 @@ impl<'a> Parser<'a> {
         if self.refused.get() {
             return;
         }
+        self.swrl_rules();
+        if self.refused.get() {
+            return;
+        }
         self.plain_axioms();
         if self.refused.get() {
             return;
@@ -1653,7 +1657,7 @@ impl<'a> Parser<'a> {
             }
             let tr = &self.idx.t[i];
             let p = tr.predicate.as_str();
-            if v::is_reserved(p) || !self.typing.kinds(p).is_empty() {
+            if v::is_reserved(p) || p.starts_with(v::SWRL) || !self.typing.kinds(p).is_empty() {
                 continue;
             }
             let e = stats.entry(p).or_default();
@@ -1724,6 +1728,7 @@ impl<'a> Parser<'a> {
                 v::OWL_ALL_DISJOINT_PROPERTIES,
                 v::OWL_ALL_DIFFERENT,
                 v::OWL_NEGATIVE_PROPERTY_ASSERTION,
+                v::SWRL_IMP,
             ]
             .iter()
             .any(|t| self.idx.has_type(s, t).is_some()),
@@ -1821,8 +1826,31 @@ impl<'a> Parser<'a> {
             v::RDF_TYPE => {
                 if let TermRef::NamedNode(n) = o
                     && !v::is_reserved(n.as_str())
+                    && !n.as_str().starts_with(v::SWRL)
                 {
                     c |= self.infer_iri(o, EntityKind::Class);
+                }
+            }
+            v::SWRL_CLASS_PREDICATE => {
+                c |= self.infer_iri(o, EntityKind::Class);
+            }
+            v::SWRL_DATA_RANGE => {
+                c |= self.infer_iri(o, EntityKind::Datatype);
+            }
+            v::SWRL_PROPERTY_PREDICATE => {
+                let k = tr.subject.as_ref();
+                if self
+                    .idx
+                    .has_type(k, v::SWRL_INDIVIDUAL_PROPERTY_ATOM)
+                    .is_some()
+                {
+                    c |= self.infer_iri(o, EntityKind::ObjectProperty);
+                } else if self
+                    .idx
+                    .has_type(k, v::SWRL_DATAVALUED_PROPERTY_ATOM)
+                    .is_some()
+                {
+                    c |= self.infer_iri(o, EntityKind::DataProperty);
                 }
             }
             v::OWL_INTERSECTION_OF | v::OWL_UNION_OF => {
@@ -3417,6 +3445,261 @@ impl<'a> Parser<'a> {
             AxiomKind::NegativeDataPropertyAssertion(d, source, Literal(l.clone())),
             ts,
         ))
+    }
+
+    /// SWRL `swrl:Imp` rules in RDF (item 970).
+    fn swrl_rules(&mut self) {
+        let mut var_triples: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
+        let mut imps: Vec<(usize, KeyRef<'a>)> = Vec::new();
+        for &i in self.idx.pred(v::RDF_TYPE) {
+            if self.used[i] {
+                continue;
+            }
+            let tr = &self.idx.t[i];
+            if let Term::NamedNode(o) = &tr.object {
+                match o.as_str() {
+                    v::SWRL_VARIABLE => {
+                        if let NamedOrBlankNode::NamedNode(n) = &tr.subject {
+                            var_triples.entry(n.as_str()).or_default().push(i);
+                        }
+                    }
+                    v::SWRL_IMP => {
+                        imps.push((i, tr.subject.as_ref()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if imps.is_empty() {
+            return;
+        }
+        for (ti, xk) in imps {
+            if self.refused.get() {
+                return;
+            }
+            if self.used[ti] {
+                continue;
+            }
+            let Some((bi, body_head)) = self.idx.one(xk, v::SWRL_BODY) else {
+                self.warn(
+                    "malformed-swrl-rule",
+                    "SWRL rule is missing swrl:body and was left unmapped".into(),
+                    vec![ti],
+                );
+                continue;
+            };
+            let Some((hi, head_head)) = self.idx.one(xk, v::SWRL_HEAD) else {
+                self.warn(
+                    "malformed-swrl-rule",
+                    "SWRL rule is missing swrl:head and was left unmapped".into(),
+                    vec![ti],
+                );
+                continue;
+            };
+            let mut ts = vec![ti, bi, hi];
+            let mut used_vars: Vec<&'a str> = Vec::new();
+            let Some(body) =
+                self.swrl_atom_list(body_head.as_ref(), &var_triples, &mut ts, &mut used_vars)
+            else {
+                self.warn(
+                    "malformed-swrl-rule",
+                    "SWRL rule body contains a malformed or unsupported atom and was left unmapped"
+                        .into(),
+                    vec![ti, bi],
+                );
+                continue;
+            };
+            let Some(head) =
+                self.swrl_atom_list(head_head.as_ref(), &var_triples, &mut ts, &mut used_vars)
+            else {
+                self.warn(
+                    "malformed-swrl-rule",
+                    "SWRL rule head contains a malformed or unsupported atom and was left unmapped"
+                        .into(),
+                    vec![ti, hi],
+                );
+                continue;
+            };
+            let rule = DlSafeRule { body, head };
+            let dl_safe = rule.is_dl_safe();
+            let (anns, ats) = self.take_annotations(xk);
+            ts.extend(ats);
+            for v_iri in used_vars {
+                if let Some(vis) = var_triples.get(v_iri) {
+                    for &vi in vis {
+                        if !self.used[vi] {
+                            ts.push(vi);
+                        }
+                    }
+                }
+            }
+            if !dl_safe {
+                self.warn("unsafe-rule", "SWRL rule is not DL-safe".into(), vec![ti]);
+            }
+            let kind = AxiomKind::DlSafeRule(rule);
+            self.account(ti, &kind);
+            self.commit(kind, anns, ts, None);
+        }
+    }
+
+    fn swrl_atom_list(
+        &mut self,
+        head: TermRef<'a>,
+        var_triples: &FxHashMap<&'a str, Vec<usize>>,
+        ts: &mut Vec<usize>,
+        used_vars: &mut Vec<&'a str>,
+    ) -> Option<Vec<SwrlAtom>> {
+        let mut atoms = Vec::new();
+        let mut cur = head;
+        let mut seen: FxHashSet<KeyRef<'a>> = FxHashSet::default();
+        loop {
+            if matches!(cur, TermRef::NamedNode(n) if n.as_str() == v::RDF_NIL) {
+                return Some(atoms);
+            }
+            let cell = match cur {
+                TermRef::BlankNode(b) => KeyRef::BlankNode(b),
+                TermRef::NamedNode(n) => KeyRef::NamedNode(n),
+                _ => return None,
+            };
+            if !seen.insert(cell) || seen.len() > 65536 {
+                return None;
+            }
+            let (fi, first) = self.idx.one(cell, v::RDF_FIRST)?;
+            let (ri, rest) = self.idx.one(cell, v::RDF_REST)?;
+            ts.push(fi);
+            ts.push(ri);
+            if let Some(ati) = self.idx.has_type(cell, v::SWRL_ATOM_LIST) {
+                ts.push(ati);
+            }
+            if let Some(lti) = self.idx.has_type(cell, v::RDF_LIST) {
+                ts.push(lti);
+            }
+            let atom = self.swrl_atom(first.as_ref(), var_triples, ts, used_vars)?;
+            atoms.push(atom);
+            cur = rest.as_ref();
+        }
+    }
+
+    fn swrl_iarg(
+        &mut self,
+        t: TermRef<'a>,
+        var_triples: &FxHashMap<&'a str, Vec<usize>>,
+        used_vars: &mut Vec<&'a str>,
+    ) -> Option<SwrlIArg> {
+        if let TermRef::NamedNode(n) = t
+            && var_triples.contains_key(n.as_str())
+        {
+            used_vars.push(n.as_str());
+            return Some(SwrlIArg::Variable(SwrlVariable(n.into_owned())));
+        }
+        Some(SwrlIArg::Individual(self.individual(t)?))
+    }
+
+    fn swrl_darg(
+        &mut self,
+        t: TermRef<'a>,
+        var_triples: &FxHashMap<&'a str, Vec<usize>>,
+        used_vars: &mut Vec<&'a str>,
+    ) -> Option<SwrlDArg> {
+        match t {
+            TermRef::NamedNode(n) if var_triples.contains_key(n.as_str()) => {
+                used_vars.push(n.as_str());
+                Some(SwrlDArg::Variable(SwrlVariable(n.into_owned())))
+            }
+            TermRef::NamedNode(n) if !self.strict => {
+                Some(SwrlDArg::Variable(SwrlVariable(n.into_owned())))
+            }
+            TermRef::Literal(l) => Some(SwrlDArg::Literal(Literal(l.into_owned()))),
+            _ => None,
+        }
+    }
+
+    fn swrl_atom(
+        &mut self,
+        t: TermRef<'a>,
+        var_triples: &FxHashMap<&'a str, Vec<usize>>,
+        ts: &mut Vec<usize>,
+        used_vars: &mut Vec<&'a str>,
+    ) -> Option<SwrlAtom> {
+        let ak = match t {
+            TermRef::BlankNode(b) => KeyRef::BlankNode(b),
+            TermRef::NamedNode(n) => KeyRef::NamedNode(n),
+            _ => return None,
+        };
+        if let Some(ti) = self.idx.has_type(ak, v::SWRL_CLASS_ATOM) {
+            let (pi, c_term) = self.idx.one(ak, v::SWRL_CLASS_PREDICATE)?;
+            let (a1i, a1_term) = self.idx.one(ak, v::SWRL_ARGUMENT1)?;
+            let ce = self.class_expression(c_term.as_ref())?;
+            let arg = self.swrl_iarg(a1_term.as_ref(), var_triples, used_vars)?;
+            ts.extend([ti, pi, a1i]);
+            ts.extend(ce.triples);
+            return Some(SwrlAtom::ClassAtom(ce.value, arg));
+        }
+        if let Some(ti) = self.idx.has_type(ak, v::SWRL_DATA_RANGE_ATOM) {
+            let (pi, r_term) = self.idx.one(ak, v::SWRL_DATA_RANGE)?;
+            let (a1i, a1_term) = self.idx.one(ak, v::SWRL_ARGUMENT1)?;
+            let dr = self.data_range(r_term.as_ref())?;
+            let arg = self.swrl_darg(a1_term.as_ref(), var_triples, used_vars)?;
+            ts.extend([ti, pi, a1i]);
+            ts.extend(dr.triples);
+            return Some(SwrlAtom::DataRangeAtom(dr.value, arg));
+        }
+        if let Some(ti) = self.idx.has_type(ak, v::SWRL_INDIVIDUAL_PROPERTY_ATOM) {
+            let (pi, p_term) = self.idx.one(ak, v::SWRL_PROPERTY_PREDICATE)?;
+            let (a1i, a1_term) = self.idx.one(ak, v::SWRL_ARGUMENT1)?;
+            let (a2i, a2_term) = self.idx.one(ak, v::SWRL_ARGUMENT2)?;
+            let ope = self.ope(p_term.as_ref())?;
+            let a1 = self.swrl_iarg(a1_term.as_ref(), var_triples, used_vars)?;
+            let a2 = self.swrl_iarg(a2_term.as_ref(), var_triples, used_vars)?;
+            ts.extend([ti, pi, a1i, a2i]);
+            ts.extend(ope.triples);
+            return Some(SwrlAtom::ObjectPropertyAtom(ope.value, a1, a2));
+        }
+        if let Some(ti) = self.idx.has_type(ak, v::SWRL_DATAVALUED_PROPERTY_ATOM) {
+            let (pi, p_term) = self.idx.one(ak, v::SWRL_PROPERTY_PREDICATE)?;
+            let (a1i, a1_term) = self.idx.one(ak, v::SWRL_ARGUMENT1)?;
+            let (a2i, a2_term) = self.idx.one(ak, v::SWRL_ARGUMENT2)?;
+            let dp = self.dpe(p_term.as_ref())?;
+            let a1 = self.swrl_iarg(a1_term.as_ref(), var_triples, used_vars)?;
+            let a2 = self.swrl_darg(a2_term.as_ref(), var_triples, used_vars)?;
+            ts.extend([ti, pi, a1i, a2i]);
+            return Some(SwrlAtom::DataPropertyAtom(dp, a1, a2));
+        }
+        if let Some(ti) = self.idx.has_type(ak, v::SWRL_SAME_INDIVIDUAL_ATOM) {
+            let (a1i, a1_term) = self.idx.one(ak, v::SWRL_ARGUMENT1)?;
+            let (a2i, a2_term) = self.idx.one(ak, v::SWRL_ARGUMENT2)?;
+            let a1 = self.swrl_iarg(a1_term.as_ref(), var_triples, used_vars)?;
+            let a2 = self.swrl_iarg(a2_term.as_ref(), var_triples, used_vars)?;
+            ts.extend([ti, a1i, a2i]);
+            return Some(SwrlAtom::SameIndividualAtom(a1, a2));
+        }
+        if let Some(ti) = self.idx.has_type(ak, v::SWRL_DIFFERENT_INDIVIDUALS_ATOM) {
+            let (a1i, a1_term) = self.idx.one(ak, v::SWRL_ARGUMENT1)?;
+            let (a2i, a2_term) = self.idx.one(ak, v::SWRL_ARGUMENT2)?;
+            let a1 = self.swrl_iarg(a1_term.as_ref(), var_triples, used_vars)?;
+            let a2 = self.swrl_iarg(a2_term.as_ref(), var_triples, used_vars)?;
+            ts.extend([ti, a1i, a2i]);
+            return Some(SwrlAtom::DifferentIndividualsAtom(a1, a2));
+        }
+        if let Some(ti) = self.idx.has_type(ak, v::SWRL_BUILTIN_ATOM) {
+            let (bi, b_term) = self.idx.one(ak, v::SWRL_BUILTIN)?;
+            let Term::NamedNode(b_iri) = b_term else {
+                return None;
+            };
+            let (ai, args_head) = self.idx.one(ak, v::SWRL_ARGUMENTS)?;
+            let list = self.list(args_head.as_ref())?;
+            if list.value.is_empty() {
+                return None;
+            }
+            let mut args = Vec::with_capacity(list.value.len());
+            for item in list.value {
+                args.push(self.swrl_darg(item, var_triples, used_vars)?);
+            }
+            ts.extend([ti, bi, ai]);
+            ts.extend(list.triples);
+            return Some(SwrlAtom::BuiltInAtom(b_iri.clone(), args));
+        }
+        None
     }
 
     /// Table 16 for the triples left.

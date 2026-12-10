@@ -484,6 +484,7 @@ fn clauses<E>(
             let n = class(c, state)?.neg;
             (add(1, add(n, n)), false)
         }
+        K::DlSafeRule(_) => (2, false),
         _ => (0, false),
     })
 }

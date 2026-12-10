@@ -704,8 +704,120 @@ impl Renderer {
                 w.write_char_polled(' ')?;
                 self.write_iri_polled(i.as_str(), w)?;
             }
+            K::DlSafeRule(rule) => {
+                sep(&mut || w.write_char_polled(' '))?;
+                w.write_str_polled("Body(")?;
+                for (i, atom) in rule.body.iter().enumerate() {
+                    if i > 0 {
+                        w.write_char_polled(' ')?;
+                    }
+                    self.write_swrl_atom_polled(atom, w)?;
+                }
+                w.write_str_polled(") Head(")?;
+                for (i, atom) in rule.head.iter().enumerate() {
+                    if i > 0 {
+                        w.write_char_polled(' ')?;
+                    }
+                    self.write_swrl_atom_polled(atom, w)?;
+                }
+                w.write_char_polled(')')?;
+            }
         }
         w.write_char_polled(')')
+    }
+
+    fn write_swrl_iarg_polled<E>(
+        &self,
+        a: &SwrlIArg,
+        w: &mut impl PolledWrite<E>,
+    ) -> Result<(), E> {
+        match a {
+            SwrlIArg::Variable(v) => {
+                w.write_str_polled("Variable(")?;
+                self.write_iri_polled(v.as_str(), w)?;
+                w.write_char_polled(')')
+            }
+            SwrlIArg::Individual(i) => self.write_individual_polled(i, w),
+        }
+    }
+
+    fn write_swrl_darg_polled<E>(
+        &self,
+        a: &SwrlDArg,
+        w: &mut impl PolledWrite<E>,
+    ) -> Result<(), E> {
+        match a {
+            SwrlDArg::Variable(v) => {
+                w.write_str_polled("Variable(")?;
+                self.write_iri_polled(v.as_str(), w)?;
+                w.write_char_polled(')')
+            }
+            SwrlDArg::Literal(l) => self.write_literal_polled(l, w),
+        }
+    }
+
+    fn write_swrl_atom_polled<E>(
+        &self,
+        a: &SwrlAtom,
+        w: &mut impl PolledWrite<E>,
+    ) -> Result<(), E> {
+        match a {
+            SwrlAtom::ClassAtom(c, arg) => {
+                w.write_str_polled("ClassAtom(")?;
+                self.write_class_expression_polled(c, w)?;
+                w.write_char_polled(' ')?;
+                self.write_swrl_iarg_polled(arg, w)?;
+                w.write_char_polled(')')
+            }
+            SwrlAtom::DataRangeAtom(r, arg) => {
+                w.write_str_polled("DataRangeAtom(")?;
+                self.write_data_range_polled(r, w)?;
+                w.write_char_polled(' ')?;
+                self.write_swrl_darg_polled(arg, w)?;
+                w.write_char_polled(')')
+            }
+            SwrlAtom::ObjectPropertyAtom(p, a1, a2) => {
+                w.write_str_polled("ObjectPropertyAtom(")?;
+                self.write_ope_polled(p, w)?;
+                w.write_char_polled(' ')?;
+                self.write_swrl_iarg_polled(a1, w)?;
+                w.write_char_polled(' ')?;
+                self.write_swrl_iarg_polled(a2, w)?;
+                w.write_char_polled(')')
+            }
+            SwrlAtom::DataPropertyAtom(p, a1, a2) => {
+                w.write_str_polled("DataPropertyAtom(")?;
+                self.write_iri_polled(p.as_str(), w)?;
+                w.write_char_polled(' ')?;
+                self.write_swrl_iarg_polled(a1, w)?;
+                w.write_char_polled(' ')?;
+                self.write_swrl_darg_polled(a2, w)?;
+                w.write_char_polled(')')
+            }
+            SwrlAtom::BuiltInAtom(bi, args) => {
+                w.write_str_polled("BuiltInAtom(")?;
+                self.write_iri_polled(bi.as_str(), w)?;
+                for arg in args {
+                    w.write_char_polled(' ')?;
+                    self.write_swrl_darg_polled(arg, w)?;
+                }
+                w.write_char_polled(')')
+            }
+            SwrlAtom::SameIndividualAtom(a1, a2) => {
+                w.write_str_polled("SameIndividualAtom(")?;
+                self.write_swrl_iarg_polled(a1, w)?;
+                w.write_char_polled(' ')?;
+                self.write_swrl_iarg_polled(a2, w)?;
+                w.write_char_polled(')')
+            }
+            SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
+                w.write_str_polled("DifferentIndividualsAtom(")?;
+                self.write_swrl_iarg_polled(a1, w)?;
+                w.write_char_polled(' ')?;
+                self.write_swrl_iarg_polled(a2, w)?;
+                w.write_char_polled(')')
+            }
+        }
     }
 
     /// Render `e` into functional-style syntax if it fits within `max_bytes`, returning
@@ -1047,8 +1159,73 @@ impl Renderer {
                 args.push(self.iri(p.as_str()));
                 args.push(self.iri(i.as_str()));
             }
+            K::DlSafeRule(rule) => {
+                args.push(self.call("Body", rule.body.iter().map(|a| self.swrl_atom(a))));
+                args.push(self.call("Head", rule.head.iter().map(|a| self.swrl_atom(a))));
+            }
         }
         format!("{}({})", ax.axiom_type().name(), args.join(" "))
+    }
+
+    fn swrl_iarg(&self, a: &SwrlIArg) -> String {
+        match a {
+            SwrlIArg::Variable(v) => format!("Variable({})", self.iri(v.as_str())),
+            SwrlIArg::Individual(i) => self.individual(i),
+        }
+    }
+
+    fn swrl_darg(&self, a: &SwrlDArg) -> String {
+        match a {
+            SwrlDArg::Variable(v) => format!("Variable({})", self.iri(v.as_str())),
+            SwrlDArg::Literal(l) => self.literal(l),
+        }
+    }
+
+    fn swrl_atom(&self, a: &SwrlAtom) -> String {
+        match a {
+            SwrlAtom::ClassAtom(c, arg) => format!(
+                "ClassAtom({} {})",
+                self.class_expression(c),
+                self.swrl_iarg(arg)
+            ),
+            SwrlAtom::DataRangeAtom(r, arg) => {
+                format!(
+                    "DataRangeAtom({} {})",
+                    self.data_range(r),
+                    self.swrl_darg(arg)
+                )
+            }
+            SwrlAtom::ObjectPropertyAtom(p, a1, a2) => format!(
+                "ObjectPropertyAtom({} {} {})",
+                self.ope(p),
+                self.swrl_iarg(a1),
+                self.swrl_iarg(a2)
+            ),
+            SwrlAtom::DataPropertyAtom(p, a1, a2) => format!(
+                "DataPropertyAtom({} {} {})",
+                self.iri(p.as_str()),
+                self.swrl_iarg(a1),
+                self.swrl_darg(a2)
+            ),
+            SwrlAtom::BuiltInAtom(bi, args) => {
+                let mut parts = Vec::with_capacity(args.len() + 1);
+                parts.push(self.iri(bi.as_str()));
+                parts.extend(args.iter().map(|a| self.swrl_darg(a)));
+                format!("BuiltInAtom({})", parts.join(" "))
+            }
+            SwrlAtom::SameIndividualAtom(a1, a2) => {
+                format!(
+                    "SameIndividualAtom({} {})",
+                    self.swrl_iarg(a1),
+                    self.swrl_iarg(a2)
+                )
+            }
+            SwrlAtom::DifferentIndividualsAtom(a1, a2) => format!(
+                "DifferentIndividualsAtom({} {})",
+                self.swrl_iarg(a1),
+                self.swrl_iarg(a2)
+            ),
+        }
     }
 
     fn call(&self, name: &str, args: impl Iterator<Item = String>) -> String {

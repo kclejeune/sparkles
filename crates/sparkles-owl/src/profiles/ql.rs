@@ -120,7 +120,8 @@ pub(super) fn axiom(ax: &Axiom) -> Vec<Broken> {
         | K::HasKey(..)
         | K::SameIndividual(_)
         | K::NegativeObjectPropertyAssertion(..)
-        | K::NegativeDataPropertyAssertion(..) => out.push(broken(
+        | K::NegativeDataPropertyAssertion(..)
+        | K::DlSafeRule(_) => out.push(broken(
             AXIOMS,
             format!("{} is not allowed", ax.axiom_type().name()),
         )),

@@ -48,16 +48,16 @@ pub struct Document {
     pub header: Header,
     /// the axioms in document order; an axiom written twice is listed twice
     pub axioms: Vec<Axiom>,
-    /// the SWRL rules (`DLSafeRule`) passed over, which are outside OWL 2 and which a
-    /// read with [`Options::skip_rules`] counts and every other read refuses
+    /// the SWRL rules (`DLSafeRule`) passed over when [`Options::skip_rules`] is set;
+    /// otherwise `DLSafeRule` axioms are parsed into [`Document::axioms`]
     pub rules: usize,
 }
 
 /// What a read accepts beyond the default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    /// pass over SWRL rules and count them in [`Document::rules`], where a read without
-    /// it refuses the document at the first one
+    /// pass over SWRL rules and count them in [`Document::rules`] instead of parsing them
+    /// into [`AxiomKind::DlSafeRule`] axioms
     pub skip_rules: bool,
 }
 
@@ -1301,12 +1301,100 @@ impl<'a> Reader<'a> {
                 let p = self.annotation_property()?;
                 K::AnnotationPropertyRange(p, self.iri()?)
             }
+            "DLSafeRule" => {
+                let bkw = self.keyword()?;
+                if bkw != "Body" {
+                    return Err(self.error(format!("expected 'Body', found '{bkw}'")));
+                }
+                let mut body = Vec::new();
+                while !self.at_close()? {
+                    body.push(self.swrl_atom()?);
+                }
+                self.close()?;
+                let hkw = self.keyword()?;
+                if hkw != "Head" {
+                    return Err(self.error(format!("expected 'Head', found '{hkw}'")));
+                }
+                let mut head = Vec::new();
+                while !self.at_close()? {
+                    head.push(self.swrl_atom()?);
+                }
+                self.close()?;
+                K::DlSafeRule(DlSafeRule { body, head })
+            }
             k => return Err(self.error(format!("'{k}' is not an axiom"))),
         };
         self.close()?;
         let ax = Axiom { kind, annotations };
         crate::validate::axiom(&ax).map_err(|e| self.error_at(start, e.0))?;
         Ok(ax)
+    }
+
+    fn swrl_iarg(&mut self) -> Result<SwrlIArg, ParseError> {
+        if self.at_keyword("Variable")? {
+            self.take()?;
+            self.open()?;
+            let v = SwrlVariable(self.iri()?);
+            self.close()?;
+            Ok(SwrlIArg::Variable(v))
+        } else {
+            Ok(SwrlIArg::Individual(self.individual()?))
+        }
+    }
+
+    fn swrl_darg(&mut self) -> Result<SwrlDArg, ParseError> {
+        if self.at_keyword("Variable")? {
+            self.take()?;
+            self.open()?;
+            let v = SwrlVariable(self.iri()?);
+            self.close()?;
+            Ok(SwrlDArg::Variable(v))
+        } else {
+            Ok(SwrlDArg::Literal(self.literal()?))
+        }
+    }
+
+    fn swrl_atom(&mut self) -> Result<SwrlAtom, ParseError> {
+        let k = self.keyword()?;
+        let atom = match k {
+            "ClassAtom" => {
+                let c = self.class_expression()?;
+                SwrlAtom::ClassAtom(c, self.swrl_iarg()?)
+            }
+            "DataRangeAtom" => {
+                let r = self.data_range()?;
+                SwrlAtom::DataRangeAtom(r, self.swrl_darg()?)
+            }
+            "ObjectPropertyAtom" => {
+                let p = self.ope()?;
+                let a = self.swrl_iarg()?;
+                SwrlAtom::ObjectPropertyAtom(p, a, self.swrl_iarg()?)
+            }
+            "DataPropertyAtom" => {
+                let p = self.data_property()?;
+                let a = self.swrl_iarg()?;
+                SwrlAtom::DataPropertyAtom(p, a, self.swrl_darg()?)
+            }
+            "BuiltInAtom" => {
+                let bi = self.iri()?;
+                let mut args = Vec::new();
+                while !self.at_close()? {
+                    args.push(self.swrl_darg()?);
+                }
+                SwrlAtom::BuiltInAtom(bi, args)
+            }
+            "SameIndividualAtom" => {
+                let a = self.swrl_iarg()?;
+                SwrlAtom::SameIndividualAtom(a, self.swrl_iarg()?)
+            }
+            "DifferentIndividualsAtom" => {
+                let a = self.swrl_iarg()?;
+                SwrlAtom::DifferentIndividualsAtom(a, self.swrl_iarg()?)
+            }
+            k => return Err(self.error(format!("'{k}' is not a SWRL atom"))),
+        };
+        self.close()?;
+        Ok(atom)
     }
 
     /// The next axiom, or `None` at the ontology's closing parenthesis.
@@ -1424,25 +1512,36 @@ mod tests {
     }
 
     #[test]
-    fn swrl_rules_are_refused_or_passed_over_and_counted() {
+    fn swrl_rules_are_parsed_or_passed_over_and_counted() {
         let rule = "DLSafeRule(Annotation(rdfs:comment \"a (rule)\") \
                     Body(ClassAtom(:A Variable(:x)) ObjectPropertyAtom(:r Variable(:x) Variable(:y))) \
                     Head(ClassAtom(:B Variable(:y))))";
         let d = format!(
             "Prefix(:=<http://ex.org/>)\nOntology(\n{rule}\nSubClassOf(:A :B)\n{rule}\n{rule}\nSubClassOf(:B :C)\n)"
         );
-        // a read without the option refuses the document, as it did before rules were
-        // read at all
-        assert!(parse(&d).is_err());
-        assert!(parse_parallel(&d, 4).is_err());
+        // default reads parse DLSafeRule into typed axioms
+        let parsed = parse(&d).unwrap();
+        assert_eq!(parsed.axioms.len(), 5);
+        assert_eq!(parsed.rules, 0);
+        assert_eq!(
+            parsed
+                .axioms
+                .iter()
+                .filter(|a| a.axiom_type() == AxiomType::DlSafeRule)
+                .count(),
+            3
+        );
+        assert_eq!(parse_parallel(&d, 4).unwrap(), parsed);
+        // Options { skip_rules: true } skips and counts them
         let skip = Options { skip_rules: true };
         let doc = parse_with(&d, skip).unwrap();
         assert_eq!(doc.axioms.len(), 2);
         assert_eq!(doc.rules, 3);
         // a rule that is not closed is an error
         let open = "Prefix(:=<http://ex.org/>)\nOntology(\nDLSafeRule(Body(\n";
+        assert!(parse(open).is_err());
         assert!(parse_with(open, skip).is_err());
-        // the chunks of a parallel read count the rules they pass over
+        // the chunks of a parallel read count the rules they pass over and parse them by default
         let big: String = (0..3000)
             .map(|i| format!("SubClassOf(:A{i} :B{i})\n{rule}\n"))
             .collect();
@@ -1451,7 +1550,11 @@ mod tests {
         assert_eq!(want.rules, 3000);
         let got = chunked(&d, 4, skip).expect("the chunks answer");
         assert_eq!(got, want);
-        assert!(chunked(&d, 4, Options::default()).is_none());
+        let want_parsed = parse(&d).unwrap();
+        assert_eq!(want_parsed.axioms.len(), 6000);
+        assert_eq!(want_parsed.rules, 0);
+        let got_parsed = chunked(&d, 4, Options::default()).expect("the chunks parse rules");
+        assert_eq!(got_parsed, want_parsed);
         // rules one after another are passed over in a loop, not a call for each
         let many: String = (0..50_000).map(|_| format!("{rule}\n")).collect();
         let d = format!("Prefix(:=<http://ex.org/>)\nOntology(\n{many}SubClassOf(:A :B)\n)\n");
@@ -1463,6 +1566,136 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((doc.rules, doc.axioms.len()), (50_000, 1));
+    }
+
+    #[test]
+    fn swrl_all_atom_kinds_round_trip_ofn_and_dl_safety() {
+        let ofn = r#"Prefix(:=<http://ex.org/>)
+Prefix(swrlb:=<http://www.w3.org/2003/11/swrlb#>)
+Ontology(<http://ex.org/o>
+DLSafeRule(Annotation(rdfs:label "r1") Body(ClassAtom(:A Variable(:x)) DataRangeAtom(xsd:integer Variable(:v)) ObjectPropertyAtom(ObjectInverseOf(:p) Variable(:x) :i1) DataPropertyAtom(:age Variable(:x) Variable(:v)) BuiltInAtom(swrlb:greaterThan Variable(:v) "18"^^xsd:integer) SameIndividualAtom(Variable(:x) Variable(:y)) DifferentIndividualsAtom(Variable(:y) :i2)) Head(ClassAtom(:Adult Variable(:x)) ObjectPropertyAtom(:knows Variable(:x) Variable(:y))))
+)"#;
+        let doc = parse(ofn).expect("parse SWRL OFN");
+        assert_eq!(doc.axioms.len(), 1);
+        let AxiomKind::DlSafeRule(ref rule) = doc.axioms[0].kind else {
+            panic!("expected DlSafeRule");
+        };
+        assert_eq!(rule.body.len(), 7);
+        assert_eq!(rule.head.len(), 2);
+        assert!(rule.is_dl_safe());
+        assert_eq!(doc.axioms[0].annotations.len(), 1);
+        // SWRL variables must not appear as NamedIndividual in the signature.
+        let sig = doc.axioms[0].signature();
+        assert!(!sig.contains(&Entity::NamedIndividual(NamedIndividual::new(
+            "http://ex.org/x"
+        ))));
+        assert!(!sig.contains(&Entity::NamedIndividual(NamedIndividual::new(
+            "http://ex.org/y"
+        ))));
+        assert!(sig.contains(&Entity::NamedIndividual(NamedIndividual::new(
+            "http://ex.org/i1"
+        ))));
+        assert!(sig.contains(&Entity::NamedIndividual(NamedIndividual::new(
+            "http://ex.org/i2"
+        ))));
+        // Round-trip through OFN renderer
+        let renderer = crate::ofn::Renderer::new(doc.prefixes.clone());
+        let rendered = crate::ofn::document(&renderer, &doc.header, doc.axioms.iter());
+        let doc2 = parse(&rendered).expect("re-parse rendered SWRL OFN");
+        assert_eq!(doc2.axioms, doc.axioms);
+
+        // Unsafe rules: unbound head variable, built-in in head, anonymous individual in rule
+        let unsafe_head_var = DlSafeRule::new(
+            vec![SwrlAtom::ClassAtom(
+                Class::new("http://ex.org/A").into(),
+                SwrlVariable::new("http://ex.org/x").into(),
+            )],
+            vec![SwrlAtom::ClassAtom(
+                Class::new("http://ex.org/B").into(),
+                SwrlVariable::new("http://ex.org/z").into(),
+            )],
+        );
+        assert!(!unsafe_head_var.is_dl_safe());
+
+        let unsafe_head_builtin = DlSafeRule::new(
+            vec![SwrlAtom::ClassAtom(
+                Class::new("http://ex.org/A").into(),
+                SwrlVariable::new("http://ex.org/x").into(),
+            )],
+            vec![SwrlAtom::BuiltInAtom(
+                iri("http://www.w3.org/2003/11/swrlb#equal"),
+                vec![Literal::simple("a").into(), Literal::simple("a").into()],
+            )],
+        );
+        assert!(!unsafe_head_builtin.is_dl_safe());
+
+        // Built-in-only unbound variable must NOT count as bound.
+        let unsafe_builtin_only_var = DlSafeRule::new(
+            vec![
+                SwrlAtom::ClassAtom(
+                    Class::new("http://ex.org/A").into(),
+                    SwrlVariable::new("http://ex.org/x").into(),
+                ),
+                SwrlAtom::BuiltInAtom(
+                    iri("http://www.w3.org/2003/11/swrlb#greaterThan"),
+                    vec![
+                        SwrlVariable::new("http://ex.org/y").into(),
+                        Literal::typed("1", crate::vocab::XSD_INTEGER).into(),
+                    ],
+                ),
+            ],
+            vec![SwrlAtom::ClassAtom(
+                Class::new("http://ex.org/B").into(),
+                SwrlVariable::new("http://ex.org/x").into(),
+            )],
+        );
+        assert!(!unsafe_builtin_only_var.is_dl_safe());
+
+        // Variable used as both individual variable and built-in data argument is NOT DL-safe.
+        let unsafe_mixed_var = DlSafeRule::new(
+            vec![
+                SwrlAtom::ClassAtom(
+                    Class::new("http://ex.org/A").into(),
+                    SwrlVariable::new("http://ex.org/x").into(),
+                ),
+                SwrlAtom::BuiltInAtom(
+                    iri("http://www.w3.org/2003/11/swrlb#greaterThan"),
+                    vec![
+                        SwrlVariable::new("http://ex.org/x").into(),
+                        Literal::typed("1", crate::vocab::XSD_INTEGER).into(),
+                    ],
+                ),
+            ],
+            vec![SwrlAtom::ClassAtom(
+                Class::new("http://ex.org/B").into(),
+                SwrlVariable::new("http://ex.org/x").into(),
+            )],
+        );
+        assert!(!unsafe_mixed_var.is_dl_safe());
+
+        // Functional swrlb output variable computed from bound inputs IS DL-safe.
+        let safe_functional_builtin_out = DlSafeRule::new(
+            vec![
+                SwrlAtom::ClassAtom(
+                    Class::new("http://ex.org/A").into(),
+                    SwrlVariable::new("http://ex.org/x").into(),
+                ),
+                SwrlAtom::BuiltInAtom(
+                    iri("http://www.w3.org/2003/11/swrlb#add"),
+                    vec![
+                        SwrlVariable::new("http://ex.org/z").into(),
+                        Literal::typed("0.1", crate::vocab::XSD_DECIMAL).into(),
+                        Literal::typed("0.2", crate::vocab::XSD_DECIMAL).into(),
+                    ],
+                ),
+            ],
+            vec![SwrlAtom::DataPropertyAtom(
+                DataProperty::new("http://ex.org/val"),
+                SwrlVariable::new("http://ex.org/x").into(),
+                SwrlVariable::new("http://ex.org/z").into(),
+            )],
+        );
+        assert!(safe_functional_builtin_out.is_dl_safe());
     }
 
     #[test]

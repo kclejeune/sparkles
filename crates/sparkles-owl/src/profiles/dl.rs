@@ -532,6 +532,9 @@ impl Dl {
                     self.simple(p, "DisjointObjectProperties", &mut out);
                 }
             }
+            K::DlSafeRule(rule) if !rule.is_dl_safe() => {
+                out.push(broken(GLOBAL, "SWRL rule is not DL-safe"));
+            }
             _ => {}
         }
         if self.irregular.contains(ax) {

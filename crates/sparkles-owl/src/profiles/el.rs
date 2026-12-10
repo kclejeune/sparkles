@@ -116,7 +116,8 @@ pub(super) fn axiom_kind_with(kind: &AxiomKind, anonymous: bool) -> Vec<Broken> 
         | K::IrreflexiveObjectProperty(_)
         | K::SymmetricObjectProperty(_)
         | K::AsymmetricObjectProperty(_)
-        | K::DisjointDataProperties(_) => out.push(broken(
+        | K::DisjointDataProperties(_)
+        | K::DlSafeRule(_) => out.push(broken(
             AXIOMS,
             format!("{} is not allowed", kind.axiom_type().name()),
         )),
@@ -367,7 +368,8 @@ pub(super) fn breaks_with_anonymous_polled<E>(
         | K::IrreflexiveObjectProperty(_)
         | K::SymmetricObjectProperty(_)
         | K::AsymmetricObjectProperty(_)
-        | K::DisjointDataProperties(_) => Ok(true),
+        | K::DisjointDataProperties(_)
+        | K::DlSafeRule(_) => Ok(true),
         _ => Ok(false),
     }
 }
@@ -615,7 +617,8 @@ pub(super) fn first_with_anonymous_polled<'a, E>(
         | K::IrreflexiveObjectProperty(_)
         | K::SymmetricObjectProperty(_)
         | K::AsymmetricObjectProperty(_)
-        | K::DisjointDataProperties(_) => Some(BrokenRef {
+        | K::DisjointDataProperties(_)
+        | K::DlSafeRule(_) => Some(BrokenRef {
             rule: AXIOMS,
             msg: BrokenMsg::NotAllowed(kind.axiom_type().name()),
         }),
@@ -1063,7 +1066,7 @@ pub(super) fn breaks_and_top_with_anonymous_polled<E>(
         } else {
             ElTopScan::InEl
         }),
-        K::DisjointDataProperties(_) => Ok(ElTopScan::OutsideEl),
+        K::DisjointDataProperties(_) | K::DlSafeRule(_) => Ok(ElTopScan::OutsideEl),
         _ => Ok(ElTopScan::InEl),
     }
 }

@@ -346,6 +346,52 @@ impl<E> Copier<'_, E> {
             AnnotationPropertyRange(p, r) => {
                 AnnotationPropertyRange(AnnotationProperty(self.iri(&p.0)?), self.iri(r)?)
             }
+            DlSafeRule(rule) => DlSafeRule(crate::model::DlSafeRule {
+                body: self.vec(&rule.body, Self::swrl_atom)?,
+                head: self.vec(&rule.head, Self::swrl_atom)?,
+            }),
+        })
+    }
+
+    fn swrl_iarg(&mut self, a: &SwrlIArg) -> Result<SwrlIArg, E> {
+        match a {
+            SwrlIArg::Variable(v) => Ok(SwrlIArg::Variable(SwrlVariable(self.iri(&v.0)?))),
+            SwrlIArg::Individual(i) => Ok(SwrlIArg::Individual(self.individual(i)?)),
+        }
+    }
+
+    fn swrl_darg(&mut self, a: &SwrlDArg) -> Result<SwrlDArg, E> {
+        match a {
+            SwrlDArg::Variable(v) => Ok(SwrlDArg::Variable(SwrlVariable(self.iri(&v.0)?))),
+            SwrlDArg::Literal(l) => Ok(SwrlDArg::Literal(self.literal(l)?)),
+        }
+    }
+
+    fn swrl_atom(&mut self, atom: &SwrlAtom) -> Result<SwrlAtom, E> {
+        Ok(match atom {
+            SwrlAtom::ClassAtom(c, a) => SwrlAtom::ClassAtom(self.class(c)?, self.swrl_iarg(a)?),
+            SwrlAtom::DataRangeAtom(r, a) => {
+                SwrlAtom::DataRangeAtom(self.range(r)?, self.swrl_darg(a)?)
+            }
+            SwrlAtom::ObjectPropertyAtom(p, a1, a2) => SwrlAtom::ObjectPropertyAtom(
+                self.object_property(p)?,
+                self.swrl_iarg(a1)?,
+                self.swrl_iarg(a2)?,
+            ),
+            SwrlAtom::DataPropertyAtom(p, a1, a2) => SwrlAtom::DataPropertyAtom(
+                self.data_property(p)?,
+                self.swrl_iarg(a1)?,
+                self.swrl_darg(a2)?,
+            ),
+            SwrlAtom::BuiltInAtom(bi, args) => {
+                SwrlAtom::BuiltInAtom(self.iri(bi)?, self.vec(args, Self::swrl_darg)?)
+            }
+            SwrlAtom::SameIndividualAtom(a1, a2) => {
+                SwrlAtom::SameIndividualAtom(self.swrl_iarg(a1)?, self.swrl_iarg(a2)?)
+            }
+            SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
+                SwrlAtom::DifferentIndividualsAtom(self.swrl_iarg(a1)?, self.swrl_iarg(a2)?)
+            }
         })
     }
 }

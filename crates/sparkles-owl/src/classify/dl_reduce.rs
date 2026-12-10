@@ -1180,6 +1180,57 @@ pub(crate) fn axiom_retained_heap_bytes_poll<E>(
         K::AnnotationPropertyDomain(p, d) | K::AnnotationPropertyRange(p, d) => {
             p.as_str().len().saturating_add(d.as_str().len())
         }
+        K::DlSafeRule(rule) => {
+            let iarg_bytes = |a: &SwrlIArg| match a {
+                SwrlIArg::Variable(v) => v.as_str().len(),
+                SwrlIArg::Individual(i) => ind_retained_bytes(i),
+            };
+            let darg_bytes = |a: &SwrlDArg| match a {
+                SwrlDArg::Variable(v) => v.as_str().len(),
+                SwrlDArg::Literal(l) => lit_retained_bytes(l),
+            };
+            let mut total = (rule.body.capacity() + rule.head.capacity())
+                .saturating_mul(std::mem::size_of::<SwrlAtom>());
+            for atom in rule.body.iter().chain(rule.head.iter()) {
+                tick(1)?;
+                let n = match atom {
+                    SwrlAtom::ClassAtom(c, a) => {
+                        ce_retained_bytes_poll(c, tick)?.saturating_add(iarg_bytes(a))
+                    }
+                    SwrlAtom::DataRangeAtom(r, a) => {
+                        dr_retained_bytes_poll(r, tick)?.saturating_add(darg_bytes(a))
+                    }
+                    SwrlAtom::ObjectPropertyAtom(p, a1, a2) => p
+                        .named()
+                        .as_str()
+                        .len()
+                        .saturating_add(iarg_bytes(a1))
+                        .saturating_add(iarg_bytes(a2)),
+                    SwrlAtom::DataPropertyAtom(p, a1, a2) => p
+                        .as_str()
+                        .len()
+                        .saturating_add(iarg_bytes(a1))
+                        .saturating_add(darg_bytes(a2)),
+                    SwrlAtom::BuiltInAtom(bi, args) => {
+                        let mut b = bi.as_str().len().saturating_add(
+                            args.capacity()
+                                .saturating_mul(std::mem::size_of::<SwrlDArg>()),
+                        );
+                        for a in args {
+                            tick(1)?;
+                            b = b.saturating_add(darg_bytes(a));
+                        }
+                        b
+                    }
+                    SwrlAtom::SameIndividualAtom(a1, a2)
+                    | SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
+                        iarg_bytes(a1).saturating_add(iarg_bytes(a2))
+                    }
+                };
+                total = total.saturating_add(n);
+            }
+            total
+        }
     })
 }
 

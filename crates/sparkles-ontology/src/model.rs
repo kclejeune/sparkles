@@ -922,6 +922,271 @@ impl Annotation {
     }
 }
 
+/// A SWRL variable (`Variable(iri)` in functional syntax, `swrl:Variable` in RDF).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SwrlVariable(pub Iri);
+
+impl SwrlVariable {
+    /// The variable with this IRI, which the caller vouches for. [`Self::parse`] checks it.
+    pub fn new(iri: impl Into<String>) -> Self {
+        Self(iri_unchecked(iri.into()))
+    }
+
+    /// The variable with this IRI, checked for syntax.
+    pub fn parse(iri: &str) -> Result<Self, ModelError> {
+        parse_iri(iri).map(Self)
+    }
+
+    pub fn iri(&self) -> &Iri {
+        &self.0
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<Iri> for SwrlVariable {
+    fn from(i: Iri) -> Self {
+        Self(i)
+    }
+}
+
+/// An individual argument of a SWRL atom: a variable or an individual.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SwrlIArg {
+    Variable(SwrlVariable),
+    Individual(Individual),
+}
+
+impl From<SwrlVariable> for SwrlIArg {
+    fn from(v: SwrlVariable) -> Self {
+        Self::Variable(v)
+    }
+}
+
+impl From<Individual> for SwrlIArg {
+    fn from(i: Individual) -> Self {
+        Self::Individual(i)
+    }
+}
+
+impl From<NamedIndividual> for SwrlIArg {
+    fn from(i: NamedIndividual) -> Self {
+        Self::Individual(Individual::Named(i))
+    }
+}
+
+/// A data argument of a SWRL atom: a variable or a literal.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SwrlDArg {
+    Variable(SwrlVariable),
+    Literal(Literal),
+}
+
+impl From<SwrlVariable> for SwrlDArg {
+    fn from(v: SwrlVariable) -> Self {
+        Self::Variable(v)
+    }
+}
+
+impl From<Literal> for SwrlDArg {
+    fn from(l: Literal) -> Self {
+        Self::Literal(l)
+    }
+}
+
+/// An atom in the body or head of a SWRL `DLSafeRule`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SwrlAtom {
+    ClassAtom(ClassExpression, SwrlIArg),
+    DataRangeAtom(DataRange, SwrlDArg),
+    ObjectPropertyAtom(ObjectPropertyExpression, SwrlIArg, SwrlIArg),
+    DataPropertyAtom(DataProperty, SwrlIArg, SwrlDArg),
+    BuiltInAtom(Iri, Vec<SwrlDArg>),
+    SameIndividualAtom(SwrlIArg, SwrlIArg),
+    DifferentIndividualsAtom(SwrlIArg, SwrlIArg),
+}
+
+/// A SWRL `DLSafeRule` axiom (`DLSafeRule(Body(...) Head(...))`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DlSafeRule {
+    pub body: Vec<SwrlAtom>,
+    pub head: Vec<SwrlAtom>,
+}
+
+/// Alias matching the OWL 2 Functional-Style Syntax keyword `DLSafeRule`.
+pub type DLSafeRule = DlSafeRule;
+
+impl DlSafeRule {
+    pub fn new(body: Vec<SwrlAtom>, head: Vec<SwrlAtom>) -> Self {
+        Self { body, head }
+    }
+
+    /// Whether the rule satisfies DL-safety and SWRL range-restriction:
+    /// every head individual variable is bound by a non-built-in body atom, every head
+    /// data variable and every built-in body variable is bound by a non-built-in body data
+    /// atom or as the output argument (`args[0]`) of a functional `swrlb:*` built-in whose
+    /// inputs (`args[1..]`) are bound, no built-in appears in the head, no anonymous
+    /// individual occurs in the rule, and no variable is typed as both an individual
+    /// variable and a data/built-in variable.
+    pub fn is_dl_safe(&self) -> bool {
+        let mut body_ind_vars: BTreeSet<&str> = BTreeSet::new();
+        let mut body_data_vars: BTreeSet<&str> = BTreeSet::new();
+        let mut ind_vars: BTreeSet<&str> = BTreeSet::new();
+        let mut data_vars: BTreeSet<&str> = BTreeSet::new();
+        let mut body_builtins: Vec<(&str, &[SwrlDArg])> = Vec::new();
+
+        fn is_binding_swrlb(iri: &str, arity: usize) -> bool {
+            let Some(local) = iri.strip_prefix(crate::vocab::SWRLB) else {
+                return false;
+            };
+            match local {
+                "unaryPlus" | "unaryMinus" | "abs" | "ceiling" | "floor" | "round"
+                | "stringLength" | "upperCase" | "lowerCase" | "normalizeSpace" | "booleanNot" => {
+                    arity == 2
+                }
+                "subtract" | "divide" | "integerDivide" | "mod" => arity == 3,
+                "add" | "multiply" => arity >= 3,
+                "stringConcat" => arity >= 2,
+                "substring" => arity == 3 || arity == 4,
+                _ => false,
+            }
+        }
+
+        fn check_iarg<'a>(
+            arg: &'a SwrlIArg,
+            in_body: bool,
+            body_ind_vars: &mut BTreeSet<&'a str>,
+            ind_vars: &mut BTreeSet<&'a str>,
+        ) -> bool {
+            match arg {
+                SwrlIArg::Variable(v) => {
+                    ind_vars.insert(v.as_str());
+                    if in_body {
+                        body_ind_vars.insert(v.as_str());
+                        true
+                    } else {
+                        body_ind_vars.contains(v.as_str())
+                    }
+                }
+                SwrlIArg::Individual(Individual::Named(_)) => true,
+                SwrlIArg::Individual(Individual::Anonymous(_)) => false,
+            }
+        }
+
+        fn check_darg<'a>(
+            arg: &'a SwrlDArg,
+            in_body: bool,
+            body_data_vars: &mut BTreeSet<&'a str>,
+            data_vars: &mut BTreeSet<&'a str>,
+        ) -> bool {
+            if let SwrlDArg::Variable(v) = arg {
+                data_vars.insert(v.as_str());
+                if in_body {
+                    body_data_vars.insert(v.as_str());
+                    true
+                } else {
+                    body_data_vars.contains(v.as_str())
+                }
+            } else {
+                true
+            }
+        }
+
+        for atom in &self.body {
+            let ok = match atom {
+                SwrlAtom::ClassAtom(_, a) => check_iarg(a, true, &mut body_ind_vars, &mut ind_vars),
+                SwrlAtom::DataRangeAtom(_, a) => {
+                    check_darg(a, true, &mut body_data_vars, &mut data_vars)
+                }
+                SwrlAtom::ObjectPropertyAtom(_, a, b)
+                | SwrlAtom::SameIndividualAtom(a, b)
+                | SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                    check_iarg(a, true, &mut body_ind_vars, &mut ind_vars)
+                        && check_iarg(b, true, &mut body_ind_vars, &mut ind_vars)
+                }
+                SwrlAtom::DataPropertyAtom(_, a, b) => {
+                    check_iarg(a, true, &mut body_ind_vars, &mut ind_vars)
+                        && check_darg(b, true, &mut body_data_vars, &mut data_vars)
+                }
+                SwrlAtom::BuiltInAtom(bi, args) => {
+                    for a in args {
+                        if let SwrlDArg::Variable(v) = a {
+                            data_vars.insert(v.as_str());
+                        }
+                    }
+                    body_builtins.push((bi.as_str(), args.as_slice()));
+                    true
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+
+        // Propagate variables functionally bound as args[0] of functional swrlb:* built-ins
+        // whose input arguments (args[1..]) are all literals or already bound data variables.
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for &(bi, args) in &body_builtins {
+                if !is_binding_swrlb(bi, args.len()) {
+                    continue;
+                }
+                let inputs_bound = args[1..].iter().all(|a| match a {
+                    SwrlDArg::Literal(_) => true,
+                    SwrlDArg::Variable(v) => body_data_vars.contains(v.as_str()),
+                });
+                if inputs_bound
+                    && let Some(SwrlDArg::Variable(v0)) = args.first()
+                    && body_data_vars.insert(v0.as_str())
+                {
+                    progress = true;
+                }
+            }
+        }
+
+        // Reject any built-in-only variable that was never bound by a non-built-in data atom
+        // or a functional swrlb:* output binding.
+        for &(_, args) in &body_builtins {
+            for a in args {
+                if let SwrlDArg::Variable(v) = a
+                    && !body_data_vars.contains(v.as_str())
+                {
+                    return false;
+                }
+            }
+        }
+
+        for atom in &self.head {
+            let ok = match atom {
+                SwrlAtom::ClassAtom(_, a) => {
+                    check_iarg(a, false, &mut body_ind_vars, &mut ind_vars)
+                }
+                SwrlAtom::DataRangeAtom(_, a) => {
+                    check_darg(a, false, &mut body_data_vars, &mut data_vars)
+                }
+                SwrlAtom::ObjectPropertyAtom(_, a, b)
+                | SwrlAtom::SameIndividualAtom(a, b)
+                | SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                    check_iarg(a, false, &mut body_ind_vars, &mut ind_vars)
+                        && check_iarg(b, false, &mut body_ind_vars, &mut ind_vars)
+                }
+                SwrlAtom::DataPropertyAtom(_, a, b) => {
+                    check_iarg(a, false, &mut body_ind_vars, &mut ind_vars)
+                        && check_darg(b, false, &mut body_data_vars, &mut data_vars)
+                }
+                SwrlAtom::BuiltInAtom(..) => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        ind_vars.is_disjoint(&data_vars)
+    }
+}
+
 /// The kind and operands of an axiom (§9), without its annotations.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AxiomKind {
@@ -972,6 +1237,8 @@ pub enum AxiomKind {
     SubAnnotationPropertyOf(AnnotationProperty, AnnotationProperty),
     AnnotationPropertyDomain(AnnotationProperty, Iri),
     AnnotationPropertyRange(AnnotationProperty, Iri),
+
+    DlSafeRule(DlSafeRule),
 }
 
 /// The type of an axiom, as its functional-style name gives it.
@@ -1014,10 +1281,11 @@ pub enum AxiomType {
     SubAnnotationPropertyOf,
     AnnotationPropertyDomain,
     AnnotationPropertyRange,
+    DlSafeRule,
 }
 
 impl AxiomType {
-    pub const ALL: [AxiomType; 37] = [
+    pub const ALL: [AxiomType; 38] = [
         AxiomType::Declaration,
         AxiomType::SubClassOf,
         AxiomType::EquivalentClasses,
@@ -1055,6 +1323,7 @@ impl AxiomType {
         AxiomType::SubAnnotationPropertyOf,
         AxiomType::AnnotationPropertyDomain,
         AxiomType::AnnotationPropertyRange,
+        AxiomType::DlSafeRule,
     ];
 
     pub fn name(self) -> &'static str {
@@ -1096,6 +1365,7 @@ impl AxiomType {
             AxiomType::SubAnnotationPropertyOf => "SubAnnotationPropertyOf",
             AxiomType::AnnotationPropertyDomain => "AnnotationPropertyDomain",
             AxiomType::AnnotationPropertyRange => "AnnotationPropertyRange",
+            AxiomType::DlSafeRule => "DLSafeRule",
         }
     }
 
@@ -1160,6 +1430,7 @@ impl AxiomKind {
             K::SubAnnotationPropertyOf(..) => AxiomType::SubAnnotationPropertyOf,
             K::AnnotationPropertyDomain(..) => AxiomType::AnnotationPropertyDomain,
             K::AnnotationPropertyRange(..) => AxiomType::AnnotationPropertyRange,
+            K::DlSafeRule(_) => AxiomType::DlSafeRule,
         }
     }
 }
@@ -1581,6 +1852,58 @@ impl Axiom {
                     K::AnnotationPropertyDomain(p, d) | K::AnnotationPropertyRange(p, d) => {
                         Ok(self.iri(p.as_str())? || self.iri(d.as_str())?)
                     }
+                    K::DlSafeRule(rule) => {
+                        for atom in rule.body.iter().chain(rule.head.iter()) {
+                            let hit = match atom {
+                                SwrlAtom::ClassAtom(c, a) => self.ce(c)? || self.swrl_iarg(a)?,
+                                SwrlAtom::DataRangeAtom(r, a) => {
+                                    self.dr(r)? || self.swrl_darg(a)?
+                                }
+                                SwrlAtom::ObjectPropertyAtom(p, a, b) => {
+                                    self.ope(p)? || self.swrl_iarg(a)? || self.swrl_iarg(b)?
+                                }
+                                SwrlAtom::DataPropertyAtom(p, a, b) => {
+                                    self.dp(p)? || self.swrl_iarg(a)? || self.swrl_darg(b)?
+                                }
+                                SwrlAtom::BuiltInAtom(bi, args) => {
+                                    if self.iri(bi.as_str())? {
+                                        true
+                                    } else {
+                                        let mut found = false;
+                                        for a in args {
+                                            if self.swrl_darg(a)? {
+                                                found = true;
+                                                break;
+                                            }
+                                        }
+                                        found
+                                    }
+                                }
+                                SwrlAtom::SameIndividualAtom(a, b)
+                                | SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                                    self.swrl_iarg(a)? || self.swrl_iarg(b)?
+                                }
+                            };
+                            if hit {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                }
+            }
+
+            fn swrl_iarg(&mut self, a: &SwrlIArg) -> Result<bool, E> {
+                match a {
+                    SwrlIArg::Variable(v) => self.iri(v.as_str()),
+                    SwrlIArg::Individual(i) => self.ind(i),
+                }
+            }
+
+            fn swrl_darg(&mut self, a: &SwrlDArg) -> Result<bool, E> {
+                match a {
+                    SwrlDArg::Variable(v) => self.iri(v.as_str()),
+                    SwrlDArg::Literal(l) => self.lit(l),
                 }
             }
         }
@@ -1975,6 +2298,58 @@ impl Signature {
             K::AnnotationPropertyDomain(p, _) | K::AnnotationPropertyRange(p, _) => {
                 self.0.insert(Entity::AnnotationProperty(p.clone()));
             }
+            K::DlSafeRule(rule) => {
+                for atom in rule.body.iter().chain(rule.head.iter()) {
+                    match atom {
+                        SwrlAtom::ClassAtom(c, a) => {
+                            self.ce(c);
+                            if let SwrlIArg::Individual(i) = a {
+                                self.ind(i);
+                            }
+                        }
+                        SwrlAtom::DataRangeAtom(r, a) => {
+                            self.dr(r);
+                            if let SwrlDArg::Literal(l) = a {
+                                self.lit(l);
+                            }
+                        }
+                        SwrlAtom::ObjectPropertyAtom(p, a, b) => {
+                            self.ope(p);
+                            if let SwrlIArg::Individual(i) = a {
+                                self.ind(i);
+                            }
+                            if let SwrlIArg::Individual(i) = b {
+                                self.ind(i);
+                            }
+                        }
+                        SwrlAtom::DataPropertyAtom(p, a, b) => {
+                            self.dp(p);
+                            if let SwrlIArg::Individual(i) = a {
+                                self.ind(i);
+                            }
+                            if let SwrlDArg::Literal(l) = b {
+                                self.lit(l);
+                            }
+                        }
+                        SwrlAtom::BuiltInAtom(_, args) => {
+                            for a in args {
+                                if let SwrlDArg::Literal(l) = a {
+                                    self.lit(l);
+                                }
+                            }
+                        }
+                        SwrlAtom::SameIndividualAtom(a, b)
+                        | SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                            if let SwrlIArg::Individual(i) = a {
+                                self.ind(i);
+                            }
+                            if let SwrlIArg::Individual(i) = b {
+                                self.ind(i);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2126,6 +2501,34 @@ impl Signature {
             | K::SubAnnotationPropertyOf(_, _)
             | K::AnnotationPropertyDomain(_, _)
             | K::AnnotationPropertyRange(_, _) => {}
+            K::DlSafeRule(rule) => {
+                for atom in rule.body.iter().chain(rule.head.iter()) {
+                    match atom {
+                        SwrlAtom::ClassAtom(c, a) => {
+                            visit_ce(c, on_class, on_ind)?;
+                            if let SwrlIArg::Individual(i) = a {
+                                visit_ind(i, on_ind)?;
+                            }
+                        }
+                        SwrlAtom::ObjectPropertyAtom(_, a, b)
+                        | SwrlAtom::SameIndividualAtom(a, b)
+                        | SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                            if let SwrlIArg::Individual(i) = a {
+                                visit_ind(i, on_ind)?;
+                            }
+                            if let SwrlIArg::Individual(i) = b {
+                                visit_ind(i, on_ind)?;
+                            }
+                        }
+                        SwrlAtom::DataPropertyAtom(_, a, _) => {
+                            if let SwrlIArg::Individual(i) = a {
+                                visit_ind(i, on_ind)?;
+                            }
+                        }
+                        SwrlAtom::DataRangeAtom(..) | SwrlAtom::BuiltInAtom(..) => {}
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2444,6 +2847,72 @@ pub fn visit_axiom_entities<'a, E>(
         }
         K::AnnotationPropertyDomain(p, _) | K::AnnotationPropertyRange(p, _) => {
             f(EntityRef::AnnotationProperty(p))
+        }
+        K::DlSafeRule(rule) => {
+            for atom in rule.body.iter().chain(rule.head.iter()) {
+                match atom {
+                    SwrlAtom::ClassAtom(c, a) => {
+                        visit_ce(c, f)?;
+                        if let SwrlIArg::Individual(i) = a {
+                            visit_ind(i, f)?;
+                        } else {
+                            f(EntityRef::OtherLeaf)?;
+                        }
+                    }
+                    SwrlAtom::DataRangeAtom(r, a) => {
+                        visit_dr(r, f)?;
+                        if let SwrlDArg::Literal(l) = a {
+                            visit_lit(l, f)?;
+                        } else {
+                            f(EntityRef::OtherLeaf)?;
+                        }
+                    }
+                    SwrlAtom::ObjectPropertyAtom(p, a, b) => {
+                        f(EntityRef::ObjectProperty(p.named()))?;
+                        for arg in [a, b] {
+                            if let SwrlIArg::Individual(i) = arg {
+                                visit_ind(i, f)?;
+                            } else {
+                                f(EntityRef::OtherLeaf)?;
+                            }
+                        }
+                    }
+                    SwrlAtom::DataPropertyAtom(p, a, b) => {
+                        f(EntityRef::DataProperty(p))?;
+                        if let SwrlIArg::Individual(i) = a {
+                            visit_ind(i, f)?;
+                        } else {
+                            f(EntityRef::OtherLeaf)?;
+                        }
+                        if let SwrlDArg::Literal(l) = b {
+                            visit_lit(l, f)?;
+                        } else {
+                            f(EntityRef::OtherLeaf)?;
+                        }
+                    }
+                    SwrlAtom::BuiltInAtom(_, args) => {
+                        f(EntityRef::OtherLeaf)?;
+                        for a in args {
+                            if let SwrlDArg::Literal(l) = a {
+                                visit_lit(l, f)?;
+                            } else {
+                                f(EntityRef::OtherLeaf)?;
+                            }
+                        }
+                    }
+                    SwrlAtom::SameIndividualAtom(a, b)
+                    | SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                        for arg in [a, b] {
+                            if let SwrlIArg::Individual(i) = arg {
+                                visit_ind(i, f)?;
+                            } else {
+                                f(EntityRef::OtherLeaf)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -2846,6 +3315,12 @@ impl AxiomKind {
             | (K::AnnotationPropertyRange(pa, da), K::AnnotationPropertyRange(pb, db)) => {
                 Ok(pa == pb && da == db)
             }
+            (K::DlSafeRule(a), K::DlSafeRule(b)) => {
+                if !try_eq_iter(a.body.iter(), b.body.iter(), check, SwrlAtom::try_eq)? {
+                    return Ok(false);
+                }
+                try_eq_iter(a.head.iter(), b.head.iter(), check, SwrlAtom::try_eq)
+            }
             _ => Ok(false),
         }
     }
@@ -3004,6 +3479,96 @@ impl AxiomKind {
             K::AnnotationPropertyDomain(p, d) | K::AnnotationPropertyRange(p, d) => {
                 p.hash(state);
                 d.hash(state);
+                Ok(())
+            }
+            K::DlSafeRule(rule) => {
+                try_hash_iter(rule.body.iter(), state, check, SwrlAtom::try_hash)?;
+                try_hash_iter(rule.head.iter(), state, check, SwrlAtom::try_hash)
+            }
+        }
+    }
+}
+
+impl SwrlAtom {
+    fn try_eq<E>(
+        &self,
+        other: &Self,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        check()?;
+        match (self, other) {
+            (SwrlAtom::ClassAtom(ca, aa), SwrlAtom::ClassAtom(cb, ab)) => {
+                Ok(aa == ab && ca.try_eq(cb, check)?)
+            }
+            (SwrlAtom::DataRangeAtom(ra, aa), SwrlAtom::DataRangeAtom(rb, ab)) => {
+                Ok(aa == ab && ra.try_eq(rb, check)?)
+            }
+            (
+                SwrlAtom::ObjectPropertyAtom(pa, a1, a2),
+                SwrlAtom::ObjectPropertyAtom(pb, b1, b2),
+            ) => Ok(pa == pb && a1 == b1 && a2 == b2),
+            (SwrlAtom::DataPropertyAtom(pa, a1, a2), SwrlAtom::DataPropertyAtom(pb, b1, b2)) => {
+                Ok(pa == pb && a1 == b1 && a2 == b2)
+            }
+            (SwrlAtom::BuiltInAtom(ba, aa), SwrlAtom::BuiltInAtom(bb, ab)) => {
+                if ba != bb {
+                    return Ok(false);
+                }
+                try_eq_iter(aa.iter(), ab.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            (SwrlAtom::SameIndividualAtom(a1, a2), SwrlAtom::SameIndividualAtom(b1, b2))
+            | (
+                SwrlAtom::DifferentIndividualsAtom(a1, a2),
+                SwrlAtom::DifferentIndividualsAtom(b1, b2),
+            ) => Ok(a1 == b1 && a2 == b2),
+            _ => Ok(false),
+        }
+    }
+
+    fn try_hash<H: Hasher, E>(
+        &self,
+        state: &mut H,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        check()?;
+        std::mem::discriminant(self).hash(state);
+        match self {
+            SwrlAtom::ClassAtom(c, a) => {
+                c.try_hash(state, check)?;
+                a.hash(state);
+                Ok(())
+            }
+            SwrlAtom::DataRangeAtom(r, a) => {
+                r.try_hash(state, check)?;
+                a.hash(state);
+                Ok(())
+            }
+            SwrlAtom::ObjectPropertyAtom(p, a, b) => {
+                p.hash(state);
+                a.hash(state);
+                b.hash(state);
+                Ok(())
+            }
+            SwrlAtom::DataPropertyAtom(p, a, b) => {
+                p.hash(state);
+                a.hash(state);
+                b.hash(state);
+                Ok(())
+            }
+            SwrlAtom::BuiltInAtom(bi, args) => {
+                bi.hash(state);
+                try_hash_iter(args.iter(), state, check, |x, s, c| {
+                    c()?;
+                    x.hash(s);
+                    Ok(())
+                })
+            }
+            SwrlAtom::SameIndividualAtom(a, b) | SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                a.hash(state);
+                b.hash(state);
                 Ok(())
             }
         }
