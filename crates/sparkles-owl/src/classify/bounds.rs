@@ -752,9 +752,115 @@ struct Held<'m> {
     bytes: usize,
 }
 
+impl<'m> Held<'m> {
+    fn new(meter: &'m Meter<'m>) -> Self {
+        Self { meter, bytes: 0 }
+    }
+
+    fn grow(&mut self, bytes: usize, s: &Scratch<'_>) -> Result<(), Error> {
+        s.grow(bytes)?;
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn push_vec<T>(&mut self, v: &mut Vec<T>, x: T, s: &Scratch<'_>) -> Result<(), Error> {
+        let old = vec_bytes(v);
+        s.push(v, x)?;
+        let new = vec_bytes(v);
+        self.bytes = self.bytes.saturating_add(new.saturating_sub(old));
+        Ok(())
+    }
+
+    fn reserve_vec<T>(
+        &mut self,
+        v: &mut Vec<T>,
+        additional: usize,
+        s: &Scratch<'_>,
+    ) -> Result<(), Error> {
+        let old = vec_bytes(v);
+        s.reserve(v, additional)?;
+        let new = vec_bytes(v);
+        self.bytes = self.bytes.saturating_add(new.saturating_sub(old));
+        Ok(())
+    }
+}
+
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         self.meter.free(self.bytes);
+    }
+}
+
+/// Owned axioms whose retained heap bytes and backing vector capacity stay charged to
+/// `meter` until dropped or transferred.
+struct MeteredAxioms<'m> {
+    meter: &'m Meter<'m>,
+    axioms: Vec<K>,
+    heap: usize,
+}
+
+impl<'m> MeteredAxioms<'m> {
+    fn new(meter: &'m Meter<'m>) -> Self {
+        Self {
+            meter,
+            axioms: Vec::new(),
+            heap: 0,
+        }
+    }
+
+    fn with_capacity(cap: usize, s: &Scratch<'m>) -> Result<Self, Error> {
+        let mut axioms = Vec::new();
+        s.reserve(&mut axioms, cap)?;
+        Ok(Self {
+            meter: s.meter,
+            axioms,
+            heap: 0,
+        })
+    }
+
+    fn push(&mut self, k: K, s: &Scratch<'_>) -> Result<(), Error> {
+        let h = dl_reduce::axiom_retained_heap_bytes(&k);
+        s.grow(h)?;
+        if let Err(e) = s.push(&mut self.axioms, k) {
+            self.meter.free(h);
+            return Err(e);
+        }
+        self.heap = self.heap.saturating_add(h);
+        Ok(())
+    }
+
+    fn as_slice(&self) -> &[K] {
+        &self.axioms
+    }
+
+    fn len(&self) -> usize {
+        self.axioms.len()
+    }
+
+    fn sort_and_dedup(&mut self, limits: &Limits) -> Result<(), Error> {
+        sort(&mut self.axioms, limits)?;
+        self.axioms.dedup();
+        let kept = heap(&self.axioms);
+        let freed = self.heap.saturating_sub(kept);
+        self.meter.free(freed);
+        self.heap = kept;
+        Ok(())
+    }
+
+    fn transfer_into(mut self, dst: &mut Vec<K>, s: &Scratch<'_>) -> Result<(), Error> {
+        for k in self.axioms.drain(..) {
+            let h = dl_reduce::axiom_retained_heap_bytes(&k);
+            s.push(dst, k)?;
+            self.heap = self.heap.saturating_sub(h);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MeteredAxioms<'_> {
+    fn drop(&mut self) {
+        self.meter
+            .free(self.heap.saturating_add(vec_bytes(&self.axioms)));
     }
 }
 
@@ -1546,6 +1652,9 @@ pub(super) fn classify(
     fallback_consistent: bool,
     effort: &mut Effort,
 ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
+    if let Some(ans) = complement::classify(sat, rows, session, held, 1, effort)? {
+        return Ok(Some(ans));
+    }
     let limits = session.limits;
     let start = Instant::now();
     let retained = sat.pre_plan_live_bytes_poll(session.held.saturating_add(held), limits)?;
@@ -1838,9 +1947,14 @@ pub(super) fn classify(
         return Ok(None);
     };
 
-    // the upper bounds, one for each pick until the picks repeat
+    // the upper bounds, one for each pick until the picks repeat. Skip plain upper
+    // bounds when the ontology is guardable and carries a positive at-most restriction
+    // of two or more alongside an exact or at-least restriction of two or more on the
+    // same property, since plain bounds (`≤n` → `≤1`) collapse those classes and split
+    // bounds below handle them directly.
     let mut uppers: Vec<Upper> = Vec::new();
-    let mut picks = 1;
+    let skip_plain_uppers = guardable && split::has_counted_pair(&triggers);
+    let mut picks = usize::from(!skip_plain_uppers);
     let mut pick = 0;
     while pick < picks {
         let Some((owned, width)) = variant(&triggers, true, pick, None, &s)? else {
@@ -1929,17 +2043,15 @@ pub(super) fn classify(
                 }
             }
             let mut lemma_axioms: Vec<&K> = Vec::new();
-            s.reserve(&mut lemma_axioms, base.len() + lower.len())?;
+            let mut lemma_axioms_held = Held::new(&meter);
+            lemma_axioms_held.reserve_vec(&mut lemma_axioms, base.len() + lower.len(), &s)?;
             lemma_axioms.extend(base.iter().copied());
             lemma_axioms.extend(lower.iter());
-            let lemmas = guarded::lemmas(read, &lemma_axioms, &triggers, &common, &s);
-            let lemma_axioms_bytes = vec_bytes(&lemma_axioms);
+            let lemmas = guarded::lemmas(read, &lemma_axioms, &triggers, &common, &s)?;
             drop(lemma_axioms);
-            meter.free(lemma_axioms_bytes);
-            if let Some(lemmas) = lemmas? {
-                for k in lemmas {
-                    s.push(&mut refined, k)?;
-                }
+            drop(lemma_axioms_held);
+            if let Some(lemmas) = lemmas {
+                lemmas.transfer_into(&mut refined, &s)?;
             }
         }
         // a lower bound keeps what the earlier ones held, so that the bounds only grow
@@ -1992,6 +2104,10 @@ pub(super) fn classify(
         let Some(rows) = closure(&tax, false, &s)? else {
             return Ok(None);
         };
+        let prev_nodes = low_tax.nodes().len();
+        let prev_edges: usize = low_rows.above.iter().map(|r| r.len()).sum();
+        let prev_types = low_types.len();
+        let next_edges: usize = rows.above.iter().map(|r| r.len()).sum();
         meter.free(
             low_tax
                 .estimated_bytes()
@@ -2005,6 +2121,12 @@ pub(super) fn classify(
         low_rows = rows;
         low_types = next_types;
         if uppers.is_empty() {
+            let grew = low_tax.nodes().len() != prev_nodes
+                || next_edges != prev_edges
+                || low_types.len() != prev_types;
+            if !grew {
+                break;
+            }
             continue;
         }
         let Some((now_open, now_apart)) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s)?
@@ -2049,15 +2171,12 @@ pub(super) fn classify(
             let Some(slots) = split::slots(&triggers, &s)? else {
                 return Ok(None);
             };
-            let Some(heads) = split::heads(&triggers, &s)? else {
+            let Some(heads) = split::heads(&triggers, !slots.is_empty(), &s)? else {
                 return Ok(None);
             };
             if slots.is_empty() && heads.is_empty() {
                 return Ok(None);
             }
-            let Some(plain) = split::plain(&slots, &heads, &low_tax, &low_rows, &s)? else {
-                return Ok(None);
-            };
 
             // The bound holds the last lower bound, as a guarded bound does, so that a
             // class that the lower bound proves below the head of a guarded inclusion
@@ -2066,6 +2185,21 @@ pub(super) fn classify(
             let mut held: Vec<&K> = Vec::with_capacity(base.len() + lower.len());
             held.extend(base.iter().copied());
             held.extend(lower.iter());
+            let Some(plain) = split::plain(
+                &slots,
+                &heads,
+                &held,
+                base.len(),
+                &triggers,
+                &low_tax,
+                &low_rows,
+                &individuals,
+                &low_types,
+                &s,
+            )?
+            else {
+                return Ok(None);
+            };
             // a guarded union takes a disjunct by an order that each bound moves
             let orders = if split::covers(&heads) {
                 split::COVERS
@@ -2155,23 +2289,30 @@ pub(super) fn classify(
                 cap.split += 1;
                 Ok(Some(width))
             };
+            let closed =
+                |cap: &Cap| cap.count > 0 && !cap.apart() && !cap.has_open(&low_tax, &low_rows);
             let mut picks = 1;
             let mut pick = 0;
-            while pick < picks {
+            let initial_picks = if split::covers(&heads) { 2 } else { UPPERS };
+            while pick < picks.min(initial_picks) {
                 let Some(width) = run_split(pick, None, cap, runs)? else {
                     break;
                 };
                 picks = width.clamp(1, UPPERS).max(orders);
                 pick += 1;
+                if closed(cap) {
+                    break;
+                }
             }
             // Bounds whose guarded unions avoid the classes that the bounds in hand still
-            // add to a row or to the types of an individual.
-            if split::covers(&heads) && cap.count > 0 {
+            // add to a row or to the types of an individual. Run before extra unshunned
+            // cover picks so binary unions close in 2-3 split runs.
+            if split::covers(&heads) && cap.count > 0 && !closed(cap) {
                 let words = low_tax.nodes().len().div_ceil(64);
                 let mut prev_extra: Vec<u32> = Vec::new();
                 let mut single_idx = 0usize;
                 for turn in 0..4 {
-                    if !cap.apart() && !cap.has_open(&low_tax, &low_rows) {
+                    if closed(cap) {
                         break;
                     }
                     let Some(extra) = cap.extra(&low_tax, &low_rows, &s)? else {
@@ -2207,6 +2348,13 @@ pub(super) fn classify(
                     }
                 }
                 meter.free(vec_bytes(&prev_extra));
+            }
+            while pick < picks && !closed(cap) {
+                let Some(width) = run_split(pick, None, cap, runs)? else {
+                    break;
+                };
+                picks = width.clamp(1, UPPERS).max(orders);
+                pick += 1;
             }
             Ok(Some(()))
         };
@@ -3455,6 +3603,7 @@ pub(super) fn classify(
     finish(sat, answer, true, tax, stats, with)
 }
 
+pub(super) mod complement;
 mod guarded;
 mod split;
 mod tableau;

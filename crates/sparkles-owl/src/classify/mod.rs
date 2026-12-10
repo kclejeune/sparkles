@@ -5389,6 +5389,7 @@ struct RouteShapes {
     individual_choice: bool,
     has_swrl: bool,
     def_projection_candidates: usize,
+    pure_complements: usize,
 }
 
 fn interchangeable_scan<'a>(
@@ -5408,6 +5409,10 @@ fn interchangeable_scan<'a>(
     #[cfg(test)]
     if retained_norm::NO_INTERCHANGE.with(|c| c.get()) {
         shapes.has_swrl = axioms.iter().any(|k| matches!(k, AxiomKind::DlSafeRule(_)));
+        shapes.pure_complements = axioms
+            .iter()
+            .filter(|k| bounds::complement::is_pure_complement_def(k))
+            .count();
         return Ok((None, 0));
     }
     let mut n = 0usize;
@@ -5417,6 +5422,7 @@ fn interchangeable_scan<'a>(
         }
         shapes.has_swrl |= matches!(k, AxiomKind::DlSafeRule(_));
         shapes.def_projection_candidates += usize::from(definition_projection::trigger(k));
+        shapes.pure_complements += usize::from(bounds::complement::is_pure_complement_def(k));
         shapes.island |= locality::trigger(k);
         shapes.named_assertions += usize::from(matches!(
             k,
@@ -10735,6 +10741,78 @@ impl Saturation {
                         stats.added = source.unwrap_or(axioms.len());
                         stats.shape_certified = true;
                         stats.shape_runs = shape_effort.runs;
+                        stats.peak_memory = stats.peak_memory.max(call_peak);
+                        stats.locality_work = locality_work;
+                        stats.locality_discarded_dl_work = module_dl_work;
+                        stats.abox_work = abox_effort.planning;
+                        stats.abox_discarded_dl_work = abox_effort.discarded;
+                        stats.hybrid_work = hybrid_work;
+                        stats.hybrid_evidence = hybrid_evidence;
+                        return Ok((consistent, Some(tax), stats));
+                    }
+                    Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => (),
+                    Err(e) => {
+                        self.invalidate_for_error();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        // Large ontologies whose only non-Horn axioms are pure complement definitions
+        // `D_i ≡ ¬E_i` beside a Horn, individual-free, nominal-free core settle directly
+        // via dualized Horn classification and group-tested clash isolation, avoiding
+        // disjunctive blowup in Tier D.
+        const PRE_DL_PURE_COMPLEMENTS: usize = 64;
+        if !shapes.has_swrl
+            && shapes.pure_complements >= PRE_DL_PURE_COMPLEMENTS
+            && with_taxonomy
+            && !limits.el_only
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && bounds::enabled(limits)
+        {
+            let applies = match bounds::complement::applies(axioms, PRE_DL_PURE_COMPLEMENTS, limits)
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            };
+            if applies {
+                let now = Instant::now();
+                let bounded = Limits {
+                    deadline: limits
+                        .deadline
+                        .map(|d| now + d.saturating_duration_since(now) / 2),
+                    ..limits.clone()
+                };
+                let session = certified::Session {
+                    limits: &bounded,
+                    admitted: &admitted,
+                    held: held_bytes,
+                    peak: std::cell::Cell::new(call_peak),
+                    defer: std::cell::Cell::new(false),
+                };
+                let source = self.source_len;
+                let mut comp_effort = bounds::Effort::default();
+                let answer = bounds::complement::classify(
+                    self,
+                    axioms,
+                    &session,
+                    0,
+                    PRE_DL_PURE_COMPLEMENTS,
+                    &mut comp_effort,
+                );
+                call_peak = session.peak.get();
+                match answer {
+                    Ok(Some((consistent, tax, mut stats))) => {
+                        self.source_len = source;
+                        stats.added = source.unwrap_or(axioms.len());
+                        stats.bounds_certified = true;
+                        stats.bounds_runs = comp_effort.runs;
+                        stats.horn_deferred |= session.defer.get();
                         stats.peak_memory = stats.peak_memory.max(call_peak);
                         stats.locality_work = locality_work;
                         stats.locality_discarded_dl_work = module_dl_work;
