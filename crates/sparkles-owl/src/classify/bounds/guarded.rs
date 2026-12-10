@@ -659,6 +659,7 @@ pub(super) fn witnesses(clauses: &mut Clauses, s: &Scratch<'_>) -> Result<Option
                 common: None,
                 left: EXPR_NODES,
                 width: 0,
+                unions: 0,
             };
             let below = rw.expr(d, false);
             if !s.spend(1 + EXPR_NODES - rw.left)? {
@@ -1505,6 +1506,7 @@ fn strengthened(
         common: None,
         left: EXPR_NODES,
         width: 0,
+        unions: 0,
     };
     let of = clause.of();
     let mut left = Vec::new();
@@ -1808,6 +1810,7 @@ pub(super) fn picked(
             common: None,
             left: EXPR_NODES,
             width: 0,
+            unions: 0,
         };
         made.clear();
         let covered = rw.axiom(triggers[i], &mut made).is_some();
@@ -1942,6 +1945,7 @@ impl Sites {
                 common: None,
                 left: EXPR_NODES,
                 width: 0,
+                unions: 0,
             };
             let mut made = Vec::new();
             let covered = rw.sub(&class, filler, &mut made).is_some();
@@ -2360,6 +2364,7 @@ pub(super) fn lemmas<'a>(
                 common: None,
                 left: EXPR_NODES,
                 width: 0,
+                unions: 0,
             };
             made.clear();
             let covered = rw.axiom(&lemma, &mut made).is_some();
@@ -2637,6 +2642,7 @@ pub(super) fn assigned(
             common: None,
             left: EXPR_NODES,
             width: 0,
+            unions: 0,
         };
         made.clear();
         let covered = rw.axiom(triggers[i], &mut made).is_some();
@@ -2720,6 +2726,7 @@ pub(super) fn assigned(
                 common: None,
                 left: EXPR_NODES,
                 width: 0,
+                unions: 0,
             };
             let below = rw.expr(d, true);
             if !s.spend(1 + EXPR_NODES - rw.left)? {

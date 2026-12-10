@@ -1291,6 +1291,12 @@ pub struct Stats {
     /// The guarded upper bounds among the Horn bounds that settled the answer, which
     /// apply a pick only to the elements that are not known to satisfy an axiom.
     pub bounds_guarded: usize,
+    /// The split upper bounds among the Horn bounds that settled the answer, which keep
+    /// a class with an at-most restriction of two or more satisfiable.
+    pub bounds_split: usize,
+    /// The satisfiability tests of the tableau that settled the classes the Horn bounds
+    /// left open, after the run of Tier D on their module passed a bound.
+    pub bounds_tableau: usize,
     /// Horn lower and upper bounds settled the taxonomy and the realization after Tier D
     /// fell back, so the answer is complete although the flags of the fallback are set.
     pub bounds_certified: bool,
@@ -10959,10 +10965,11 @@ impl Saturation {
             // The bounds take at most half of the time the deadline leaves, so that the
             // modules' pass of the fallback's answer keeps the rest when they stop. They
             // run beside the fallback's state, so they hold no more than the larger of
-            // the least Horn budget and the peak the call already reached, which keeps a
-            // run without a memory limit from growing past its attempt of Tier D.
+            // the fallback's state plus the least Horn budget and the peak the call
+            // already reached, which keeps a run without a memory limit bounded while
+            // leaving each Horn bound the least Horn budget beside the fallback.
             let now = Instant::now();
-            let ceiling = call_peak.max(HORN_MEMORY_FLOOR);
+            let ceiling = call_peak.max(old.memory.saturating_add(HORN_MEMORY_FLOOR));
             let bounded = Limits {
                 deadline: limits
                     .deadline
@@ -11024,6 +11031,16 @@ impl Saturation {
             };
             stats.bounds_guarded = if stats.bounds_certified {
                 bounds_effort.guarded
+            } else {
+                0
+            };
+            stats.bounds_split = if stats.bounds_certified {
+                bounds_effort.split
+            } else {
+                0
+            };
+            stats.bounds_tableau = if stats.bounds_certified {
+                bounds_effort.tableau
             } else {
                 0
             };

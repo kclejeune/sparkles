@@ -5846,13 +5846,15 @@ fn partial_answer_and_budget_contracts() {
             &mut counters,
         );
 
-        // Standalone `dl_attempt_work = Some(1)` (with `dl_attempt_width = Some(0)` disabled)
+        // Standalone `dl_attempt_work = Some(1)` (with `dl_attempt_width = Some(0)` disabled);
+        // keep Horn bounds off so the test reads the fallback's partial answer directly.
         let mut k_aw = Classifier::of(&width_base);
         let out_aw = k_aw
             .classify(&Limits {
                 threads: 1,
                 dl_attempt_work: Some(1),
                 dl_attempt_width: Some(0),
+                bounds: false,
                 ..Limits::default()
             })
             .unwrap();
@@ -5878,6 +5880,7 @@ fn partial_answer_and_budget_contracts() {
                 threads: 1,
                 dl_attempt_work: Some(0),
                 dl_attempt_width: Some(1),
+                bounds: false,
                 ..Limits::default()
             })
             .unwrap();
@@ -5917,6 +5920,7 @@ fn partial_answer_and_budget_contracts() {
                 dl_work: Some(1),
                 dl_attempt_work: Some(0),
                 dl_attempt_width: Some(1),
+                bounds: false,
                 ..Limits::default()
             })
             .unwrap();

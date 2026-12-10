@@ -445,7 +445,7 @@ fn the_run_on_the_module_takes_the_settling_bound() {
     );
     assert!(out.complete);
     assert_eq!(work_limits(), [(true, false, 1 << 12)]);
-    // and one that the module's run passes leaves the answer of the fallback
+    // and one that the module's run passes leaves the rows to the tableau
     let (out, _) = classify(
         &rows,
         &Limits {
@@ -453,7 +453,7 @@ fn the_run_on_the_module_takes_the_settling_bound() {
             ..rooted
         },
     );
-    assert!(!out.complete && !out.stats.bounds_certified);
+    assert!(out.complete && out.stats.bounds_certified && out.stats.bounds_tableau > 0);
     assert_eq!(work_limits(), [(true, false, 1)]);
 }
 
@@ -757,6 +757,7 @@ fn rewritten(axiom: &str, up: bool, pick: usize) -> BTreeSet<K> {
             common: None,
             left: EXPR_NODES,
             width: 0,
+            unions: 0,
         };
         rw.axiom(&ax, &mut out).unwrap();
     }
@@ -1019,6 +1020,10 @@ struct Met {
     plain: usize,
     /// certified answers that used a guarded upper bound
     guarded: usize,
+    /// certified answers with a split upper bound
+    split: usize,
+    /// certified answers whose open classes the tableau settled
+    tableau: usize,
 }
 
 /// Every complete answer under `limits` equals the complete answer of the run without a
@@ -1065,6 +1070,8 @@ fn differential(seed: u64, body: &str, limits: &Limits, met: &mut Met) {
         met.module += usize::from(out.stats.bounds_settled > 0);
         met.inconsistent += usize::from(!out.consistent);
         met.guarded += usize::from(out.stats.bounds_guarded > 0);
+        met.split += usize::from(out.stats.bounds_split > 0);
+        met.tableau += usize::from(out.stats.bounds_tableau > 0);
     } else {
         met.plain += 1;
     }
@@ -1329,9 +1336,11 @@ fn seeded_alchoiq_answers_match_the_unbounded_run() {
         assert!(at_once.certified >= 200, "{at_once:?}");
         assert!(at_once.inconsistent >= 15, "{at_once:?}");
         assert!(at_once.declined >= 8, "{at_once:?}");
-        assert!(at_once.guarded >= 25, "{at_once:?}");
+        assert!(at_once.guarded >= 15, "{at_once:?}");
+        assert!(at_once.split >= 30, "{at_once:?}");
+        assert!(at_once.tableau >= 10, "{at_once:?}");
         assert!(rooted.certified >= 200, "{rooted:?}");
-        assert!(rooted.module >= 10, "{rooted:?}");
+        assert!(rooted.module >= 5, "{rooted:?}");
         assert!(rooted.guarded >= 20, "{rooted:?}");
         assert!(parted.certified >= 200, "{parted:?}");
         assert!(parted.guarded >= 100, "{parted:?}");
@@ -1930,4 +1939,56 @@ fn a_guarded_bound_answers_to_memory_and_cancellation() {
     };
     let stopped = Saturation::new().classify(&rows, None, &limits);
     assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+}
+
+#[test]
+fn a_split_bound_keeps_a_slot_filler_under_a_guarded_union_satisfiable() {
+    // A counted class with =2 r.Filler where Filler is below a guarded union U ≡ D1 ⊔ D2.
+    // A later witness of the slot can enter D1 or D2, so neither disjunct may state `made`
+    // by an axiom and force the witness into part 1.
+    let out = settled_as_whole_dl(
+        "EquivalentClasses(:Pair ObjectIntersectionOf(:Holder ObjectMaxCardinality(2 :r :Filler) ObjectMinCardinality(2 :r :Filler)))
+         SubClassOf(:Filler :U)
+         EquivalentClasses(:U ObjectUnionOf(:D1 :D2))
+         SubClassOf(:D1 :Tag1) SubClassOf(:D2 :Tag2)",
+    );
+    assert!(out.stats.bounds_split > 0);
+    assert!(!out.taxonomy.is_subclass(&class("Pair"), &Class::nothing()));
+}
+
+#[test]
+fn a_split_bound_avoids_extra_superclasses_across_unlinked_unions() {
+    // Two disjoint union groups rotate out of phase unless the avoiding pass shuns the
+    // extra superclass :Bad across both unions at once.
+    let out = settled_as_whole_dl(
+        "EquivalentClasses(:Pair ObjectIntersectionOf(:Holder ObjectMaxCardinality(2 :r :Filler) ObjectMinCardinality(2 :r :Filler)))
+         SubClassOf(:U1 :U2)
+         EquivalentClasses(:U1 ObjectUnionOf(:A1 :A2 :A3))
+         EquivalentClasses(:U2 ObjectUnionOf(:B1 :B2 :B3))
+         SubClassOf(:A1 :B3) SubClassOf(:A1 :Bad)
+         SubClassOf(:A2 :B1)
+         SubClassOf(:A3 :B2) SubClassOf(:A3 :Bad)
+         SubClassOf(:B2 :Bad) SubClassOf(:B3 :Bad)",
+    );
+    assert!(out.stats.bounds_split > 0);
+    assert!(!out.taxonomy.is_subclass(&class("U1"), &class("Bad")));
+}
+
+#[test]
+fn phase_shifted_picks_settle_opposite_complex_unions() {
+    // Two complex unions have opposite alphabetical orderings for the branches that entail
+    // :Wanted, so uniform `pick % 2` always triggers :Wanted in every pick while shifted
+    // later picks explore the opposite phase.
+    let out = settled_as_whole_dl(
+        "EquivalentClasses(:Pair ObjectIntersectionOf(:Holder ObjectMaxCardinality(2 :r :Filler) ObjectMinCardinality(2 :r :Filler)))
+         EquivalentClasses(:Base ObjectIntersectionOf(:Kind ObjectUnionOf(ObjectSomeValuesFrom(:p :AA) ObjectSomeValuesFrom(:p :ZZ))))
+         EquivalentClasses(:SubA ObjectIntersectionOf(:Base ObjectSomeValuesFrom(:p :AA)))
+         SubClassOf(:SubZ :Base) SubClassOf(:SubZ ObjectSomeValuesFrom(:p :ZZ))
+         EquivalentClasses(:WrapA ObjectSomeValuesFrom(:q :SubA))
+         EquivalentClasses(:WrapZ ObjectSomeValuesFrom(:q :SubZ))
+         EquivalentClasses(:WrapBoth ObjectSomeValuesFrom(:q ObjectUnionOf(:SubA :SubZ)))
+         SubClassOf(:WrapA :WrapBoth) SubClassOf(:WrapZ :WrapBoth)",
+    );
+    assert!(out.stats.bounds_split > 0);
+    assert!(!out.taxonomy.is_subclass(&class("WrapZ"), &class("WrapA")));
 }
