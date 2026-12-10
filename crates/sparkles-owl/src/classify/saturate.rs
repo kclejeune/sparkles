@@ -3964,13 +3964,13 @@ pub struct Dynamic {
     profiles: Option<Box<Profiles>>,
 }
 
+type ProfileSeg = Box<[OnceLock<Box<[u64]>>]>;
+
 /// The profiles of a run that defers the states of the automata (F24, "Deferred states
 /// of the Horn rules"): for each context, the id of the sorted tokens it last published,
 /// and an append-only table of the token lists, whose entries never move, so that a
 /// worker reads the profile of another context without a lock. A context's own worker
 /// is the only writer of its id.
-type ProfileSeg = Box<[OnceLock<Box<[u64]>>]>;
-
 pub struct Profiles {
     /// the first id of the contexts of conjunctions
     base: Ex,

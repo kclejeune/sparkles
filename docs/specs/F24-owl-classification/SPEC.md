@@ -190,6 +190,25 @@ whole sweep took 820 s and 836 s in two runs against 810 s. `ore_ont_5107` holds
 Horn rules left out, so its lower bound gave no answer. The run now answers, and the
 bounds decline later, where no pick of an enumeration of 24 individuals is consistent.
 
+[Deferred states of the Horn rules](#deferred-states-of-the-horn-rules) keep large Horn
+saturations within budget by retrying with eligible unfolded automaton states deferred before
+falling back to OWL 2 EL (`Stats::horn_deferred`). On `forge` at four threads under default
+budgets, `ore_ont_9835` drops from 345,668 conjunctions and 4.98 GiB estimated memory (45.1 s
+unrestricted) to 17,312 conjunctions and 1.40 GiB estimated memory (10.8 s), classifying
+completely through the Horn bounds and matching Konclude 0.7.0-1138 strictly across one and
+four threads under both expansion strategies. `ore_ont_11196` and `ore_ont_11553` drop from
+492,340 and 471,707 conjunctions (7.68 and 6.71 GiB estimated memory) to 44,054 and 36,064
+within the default 1 GiB Horn budget (16.3 and 15.7 s) with byte-identical taxonomies and
+realizations against unrestricted eager Horn runs. `ore_ont_1194` defers 7,420 unfolding
+nodes while 9,559 self-existential unfoldings remain eager, so it still exceeds its 3.4 GiB
+Horn budget. `ore_ont_9724` (former roadmap item 1292) already completes eager Horn
+saturation within the default budget on `main` without triggering deferred retry or
+`horn_over_budget` (23,136 classes and 4,130,952 conclusions in
+[2026-11-21-horn-ranges-atlas-27471426](../../benchmarks/el-classification/runs/2026-11-21-horn-ranges-atlas-27471426/record.json)
+and `overBudget=False` in 21.8 s in
+[2026-11-28-disjunctive-bound-form-boat-e45808db](../../benchmarks/el-classification/runs/2026-11-28-disjunctive-bound-form-boat-e45808db/triage-final-horn.tsv)),
+closing item 1292.
+
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
 Horn and disjunctive rules, including counting, rooted classification and datatype-checker
 attempts. Tier D uses the entailment order for number restrictions where its encoding
@@ -5943,7 +5962,9 @@ byte-identical taxonomies and realizations against unrestricted eager Horn satur
 `ore_ont_1194`, `exist_of` deferral defers 7,420 unfolding nodes, while 86,484 literal
 `X ⊑ ∃r.X` self-existential axioms keep 9,559 unfolding nodes eager because their closures
 create real links participating in property chains and inverses, so `ore_ont_1194` still passes
-its 3.4 GiB Horn budget.
+its 3.4 GiB Horn budget. On `ore_ont_9724` (former roadmap item 1292), eager Horn saturation
+already finishes within the default Horn memory budget on `main` without invoking deferred
+retry or `horn_over_budget`, so item 1292 is resolved.
 
 ### The Horn rules with individuals
 

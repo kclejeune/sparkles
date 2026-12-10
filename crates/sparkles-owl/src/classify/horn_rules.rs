@@ -1162,7 +1162,7 @@ fn deferred<S: Sink>(
     gave: &mut bool,
 ) -> Option<Vec<Ex>> {
     let d = defer(ix)?;
-    if !d.carries(r) {
+    if !d.carries(r) || !fs.iter().any(|&a| d.state(a).is_some()) {
         return None;
     }
     let roles = &ix.roles;

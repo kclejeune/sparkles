@@ -19,6 +19,8 @@ conjunctions (down from 45.1 s and 345,668 unrestricted, verified strictly again
 0.7.0-1138 across one and four threads under both expansion strategies), and `ore_ont_11196`
 and `ore_ont_11553` finish their Horn runs inside the default 1 GiB budget in 16.3 s and
 15.7 s with byte-identical taxonomies and realizations to unrestricted eager Horn runs.
+On `ore_ont_9724` (former roadmap item 1292), eager Horn saturation already fits within
+the default memory budget on `main` without invoking deferred retry or falling back to EL.
 
 ### Guarded Horn bounds settle individuals that split a union
 

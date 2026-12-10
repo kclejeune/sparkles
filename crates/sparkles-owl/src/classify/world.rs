@@ -3147,7 +3147,7 @@ impl<'a> World<'a> {
     fn deliver(&mut self) {
         while let Some((to, c)) = self.pending.pop() {
             self.deliver_one(to, c);
-            if self.ix.top_chain.is_some() && self.halted {
+            if self.halted {
                 break;
             }
         }
@@ -3256,6 +3256,85 @@ impl<'a> World<'a> {
         }
     }
 
+    /// Walks the `deferring_sources` graph through world-real contexts that have no local
+    /// copy yet, charging each visited context to `defer_seen` and waking every lazy one.
+    fn wake_deferring_sources(&mut self, mut stack: Vec<Ex>) {
+        if stack.is_empty() {
+            return;
+        }
+        let ix = self.ix;
+        let global = GlobalAll {
+            ctx: self.ctx,
+            dynamic: self.dynamic,
+        };
+        let mut wake: Vec<Ex> = Vec::new();
+        let mut work = 0usize;
+        while let Some(src) = stack.pop() {
+            work += 1;
+            if work >= super::horn_rules::POLL {
+                work = 0;
+                if !self.debit.reporter.tell(0) {
+                    self.halted = true;
+                    return;
+                }
+            }
+            if self.defer_seen.contains(&src)
+                || self.slots.get(&src).is_some_and(|s| s.st.is_some())
+            {
+                continue;
+            }
+            let slot_real = self.slots.get(&src).is_some_and(|s| s.real);
+            let mut world_real = false;
+            let mut lazy = false;
+            let mut next = Vec::new();
+            global.with(src, &mut |s, real| {
+                world_real = real || slot_real;
+                if world_real {
+                    lazy = super::horn_rules::is_lazy(s);
+                    next = super::horn_rules::deferring_sources(ix, src, s);
+                }
+            });
+            if !world_real {
+                continue;
+            }
+            let (Some(held), Some(reported)) = (
+                self.held.get().checked_add(DEFER_SEEN_BYTES),
+                self.debit
+                    .reported
+                    .get()
+                    .checked_add(DEFER_SEEN_BYTES)
+                    .filter(|&total| isize::try_from(total).is_ok()),
+            ) else {
+                self.halt_reason = Some(Halt::Memory(usize::MAX));
+                self.halted = true;
+                return;
+            };
+            if !self
+                .debit
+                .reporter
+                .tell_owned(DEFER_SEEN_BYTES as isize, || {
+                    self.debit.reported.set(reported)
+                })
+            {
+                self.halted = true;
+                return;
+            }
+            self.held.set(held);
+            self.defer_seen.insert(src);
+            if lazy {
+                wake.push(src);
+            }
+            work += next.len();
+            stack.extend(next);
+        }
+        for src in wake {
+            self.wake(src);
+            if self.halted {
+                return;
+            }
+        }
+    }
+
     /// Makes a context real in the world: its successors become real, and it gives its
     /// individuals what it knows. A context without a copy does this from the global
     /// state, which it reads in place.
@@ -3272,15 +3351,20 @@ impl<'a> World<'a> {
             let ix = self.ix;
             let mut init = false;
             let mut lazy = false;
+            let mut defer_srcs: Vec<Ex> = Vec::new();
             let mut out: Vec<(Ex, Concl)> = Vec::new();
             let global = GlobalAll {
                 ctx: self.ctx,
                 dynamic: self.dynamic,
             };
             let horn = ix.horn.is_some();
+            let defer = ix.horn.as_ref().is_some_and(|h| h.defer.is_some());
             global.with(e, &mut |st, _| {
                 init = true;
                 lazy = horn && super::horn_rules::is_lazy(st);
+                if defer {
+                    defer_srcs = super::horn_rules::deferring_sources(ix, e, st);
+                }
                 for &s in &st.subs {
                     if let Node::Exist(r, _) = ix.head(s).node {
                         out.push((ix.head(s).succ, Concl::Real(REAL_ROOT)));
@@ -3331,6 +3415,16 @@ impl<'a> World<'a> {
                 self.waiting += 1;
             }
             self.pending.extend(out);
+            if init && defer {
+                // even a non-lazy context that becomes real in this world may have been
+                // skipped by an earlier wake walk before it became real and can now
+                // bridge to a globally-real lazy context along `reads_pred` or
+                // `reads_succ`
+                self.wake_deferring_sources(defer_srcs);
+                if self.halted {
+                    return;
+                }
+            }
         }
         for &x in &self.universal {
             self.pending.push((e, Concl::Sub(x)));
@@ -3412,72 +3506,10 @@ impl<'a> World<'a> {
                     // held the state: the world walks the backward links through the real
                     // contexts and wakes the lazy ones, each world-real context once
                     if copied {
-                        let mut stack = super::horn_rules::deferring_sources(ix, e, &st);
-                        let mut wake: Vec<Ex> = Vec::new();
-                        let mut work = 0usize;
-                        while let Some(src) = stack.pop() {
-                            work += 1;
-                            if work >= super::horn_rules::POLL {
-                                work = 0;
-                                if !self.debit.reporter.tell(0) {
-                                    self.halted = true;
-                                    return;
-                                }
-                            }
-                            if self.defer_seen.contains(&src)
-                                || self.slots.get(&src).is_some_and(|s| s.st.is_some())
-                            {
-                                continue;
-                            }
-                            let slot_real = self.slots.get(&src).is_some_and(|s| s.real);
-                            let mut world_real = false;
-                            let mut lazy = false;
-                            let mut next = Vec::new();
-                            global.with(src, &mut |s, real| {
-                                world_real = real || slot_real;
-                                if world_real {
-                                    lazy = super::horn_rules::is_lazy(s);
-                                    next = super::horn_rules::deferring_sources(ix, src, s);
-                                }
-                            });
-                            if !world_real {
-                                continue;
-                            }
-                            let (Some(held), Some(reported)) = (
-                                self.held.get().checked_add(DEFER_SEEN_BYTES),
-                                self.debit
-                                    .reported
-                                    .get()
-                                    .checked_add(DEFER_SEEN_BYTES)
-                                    .filter(|&total| isize::try_from(total).is_ok()),
-                            ) else {
-                                self.halt_reason = Some(Halt::Memory(usize::MAX));
-                                self.halted = true;
-                                return;
-                            };
-                            if !self
-                                .debit
-                                .reporter
-                                .tell_owned(DEFER_SEEN_BYTES as isize, || {
-                                    self.debit.reported.set(reported)
-                                })
-                            {
-                                self.halted = true;
-                                return;
-                            }
-                            self.held.set(held);
-                            self.defer_seen.insert(src);
-                            if lazy {
-                                wake.push(src);
-                            }
-                            work += next.len();
-                            stack.extend(next);
-                        }
-                        for src in wake {
-                            self.wake(src);
-                            if self.halted {
-                                return;
-                            }
+                        let stack = super::horn_rules::deferring_sources(ix, e, &st);
+                        self.wake_deferring_sources(stack);
+                        if self.halted {
+                            return;
                         }
                     }
                     self.checkpoint(todo.len());

@@ -516,6 +516,76 @@ fn the_review_repros_answer_the_same_with_the_states_deferred() {
     }
 }
 
+/// A world copies `:Y` before non-lazy intermediate `:X` becomes world-real (so the
+/// initial wake walk skips `:X` without poisoning `defer_seen`). Once `:Y` makes `:X`
+/// real without copying `:X`, `World::make_real` must still walk `deferring_sources`
+/// from `:X` across `reads_pred` (`:X --hp--> :P`) to wake globally-real lazy `:P`.
+#[test]
+fn make_real_wakes_lazy_successor_through_non_lazy_intermediate() {
+    let axioms = doc("InverseObjectProperties(:po :hp)
+InverseObjectProperties(:a :ainv)
+InverseObjectProperties(:b :binv)
+SubObjectPropertyOf(ObjectPropertyChain(:a :b) :ab)
+SubObjectPropertyOf(ObjectPropertyChain(:binv :ainv) :bainv)
+SubObjectPropertyOf(ObjectPropertyChain(:ab :bainv) :bounce)
+SubObjectPropertyOf(ObjectPropertyChain(:hp :bounce) :mid)
+SubObjectPropertyOf(ObjectPropertyChain(:po :mid) :ov)
+InverseObjectProperties(:r :rinv)
+ClassAssertion(:SeedY :y)
+SubClassOf(:SeedY ObjectSomeValuesFrom(:u :Y))
+ClassAssertion(:SeedP :p)
+SubClassOf(:SeedP ObjectSomeValuesFrom(:u :P))
+ClassAssertion(owl:Thing :o)
+SubClassOf(:P :Z)
+SubClassOf(:P ObjectSomeValuesFrom(:a :A))
+SubClassOf(:A ObjectSomeValuesFrom(:b :B))
+SubClassOf(:X ObjectSomeValuesFrom(:hp :P))
+SubClassOf(:X ObjectSomeValuesFrom(:hp :Y))
+SubClassOf(:Y ObjectSomeValuesFrom(:r ObjectOneOf(:o)))
+SubClassOf(:C ObjectOneOf(:o))
+SubClassOf(:C ObjectAllValuesFrom(:rinv :W))
+SubClassOf(:W ObjectSomeValuesFrom(:m2 :D))
+SubClassOf(:D ObjectSomeValuesFrom(:m :X))
+SubClassOf(ObjectIntersectionOf(:W ObjectSomeValuesFrom(:ov :Z)) owl:Nothing)");
+    let (out, states) = same_answers(
+        "make-real-non-lazy-intermediate",
+        &axioms,
+        &Limits::default(),
+    );
+    assert!(states > 0, "expected deferred states");
+    assert!(
+        out.taxonomy.is_subclass(
+            &ex("C"),
+            &Class::new("http://www.w3.org/2002/07/owl#Nothing".to_string())
+        ),
+        "C ⊑ owl:Nothing"
+    );
+}
+
+#[test]
+fn defer_scratch_accounts_for_role_hierarchy_edges() {
+    use super::horn::defer_scratch;
+    use super::index::{Role, Roles};
+    let empty = Roles {
+        sup: vec![Vec::new(); 64],
+        ..Roles::default()
+    };
+    let base = defer_scratch(128, &empty);
+
+    let mut dense = empty;
+    for r in 0..64 as Role {
+        dense.sup[r as usize] = (r..64 as Role).collect();
+    }
+    dense.comp.insert((0, 1), (0..32 as Role).collect());
+    let expected_edges: usize = dense.sup.iter().map(Vec::len).sum::<usize>() + 32;
+    let grown = defer_scratch(128, &dense);
+    assert_eq!(
+        grown - base,
+        expected_edges * 2 * std::mem::size_of::<Role>(),
+        "defer_scratch must account for sub_of and comp_into edge buffers"
+    );
+}
+
 /// A family whose conjunctions grow with the product of its wholes and its parts when
 /// every state goes to every successor: each of `wholes` classes is part of a chain of
 /// its own and has the same `parts` parts, and only the first part reads a state.

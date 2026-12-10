@@ -532,13 +532,23 @@ impl HornIx {
 }
 
 /// The bytes that [`defer_states`] holds at most for an index of `nodes` expressions and
-/// `roles` roles, beside the lists of the states, the transitions and the watched
-/// expressions, which are no longer than the told subsumers and the conjunctions that
-/// the index holds already.
-pub fn defer_scratch(nodes: usize, roles: usize) -> usize {
-    nodes.saturating_mul(10 * 4 + 3).saturating_add(
-        roles.saturating_mul(3 + 4 * size_of::<Vec<u32>>() + 4 * size_of::<Vec<u64>>()),
-    )
+/// `roles`, beside the lists of the states, the transitions and the watched expressions,
+/// which are no longer than the told subsumers and the conjunctions that the index holds
+/// already.
+pub fn defer_scratch(nodes: usize, roles: &super::index::Roles) -> usize {
+    let role_count = roles.sup.len();
+    let sup_edges: usize = roles.sup.iter().map(Vec::len).sum();
+    let comp_edges: usize = roles.comp.values().map(Vec::len).sum();
+    nodes
+        .saturating_mul(10 * 4 + 3)
+        .saturating_add(role_count.saturating_mul(
+            4 + 4 * size_of::<Role>() + 4 * size_of::<Vec<u32>>() + 4 * size_of::<Vec<u64>>(),
+        ))
+        .saturating_add(
+            sup_edges
+                .saturating_add(comp_edges)
+                .saturating_mul(2 * size_of::<Role>()),
+        )
 }
 
 /// Builds the tables of a run that defers the states of the automata
@@ -1355,7 +1365,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     let mut succ_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
     let mut loop_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
     let mut back_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
-    watched_exist.sort_unstable();
+    watched_exist.sort_unstable_by_key(|&(k, s)| (s, k));
     watched_exist.dedup();
     if !watched_exist.is_empty() {
         let mut sub_of: Vec<Vec<Role>> = vec![Vec::new(); count];
@@ -1381,55 +1391,68 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             v.sort_unstable();
             v.dedup();
         }
-        let mut right_cache: FxHashMap<Role, Vec<Role>> = FxHashMap::default();
-        for &(k, s) in &watched_exist {
-            if tick(1) {
-                return;
+        let mut seen = vec![false; count];
+        let mut stack: Vec<Role> = Vec::new();
+        let mut reached: Vec<Role> = Vec::new();
+        let mut i = 0usize;
+        while i < watched_exist.len() {
+            let s = watched_exist[i].1;
+            let mut j = i + 1;
+            while j < watched_exist.len() && watched_exist[j].1 == s {
+                j += 1;
             }
-            if let std::collections::hash_map::Entry::Vacant(entry) = right_cache.entry(s) {
-                let mut seen = vec![false; count];
-                let mut stack = vec![s];
-                let mut reached: Vec<Role> = Vec::new();
-                while let Some(x) = stack.pop() {
-                    if seen[x as usize] {
-                        continue;
+            seen[s as usize] = true;
+            stack.push(s);
+            while let Some(x) = stack.pop() {
+                reached.push(x);
+                let subs = &sub_of[x as usize];
+                let comps = &comp_into[x as usize];
+                if tick(1 + subs.len() + comps.len()) {
+                    return;
+                }
+                for &r in subs {
+                    if !seen[r as usize] {
+                        seen[r as usize] = true;
+                        stack.push(r);
                     }
-                    seen[x as usize] = true;
-                    reached.push(x);
-                    let subs = &sub_of[x as usize];
-                    let comps = &comp_into[x as usize];
-                    if tick(1 + subs.len() + comps.len()) {
+                }
+                for &r in comps {
+                    if !seen[r as usize] {
+                        seen[r as usize] = true;
+                        stack.push(r);
+                    }
+                }
+            }
+            reached.sort_unstable();
+            for &(k, _) in &watched_exist[i..j] {
+                if tick(1 + reached.len()) {
+                    return;
+                }
+                let tok = exist_token(k, s);
+                let key_ref = &keys[k as usize];
+                for &r in &reached {
+                    link_exist[r as usize].push(tok);
+                    loop_exist[r as usize].push(tok);
+                    if key_ref.pass[r as usize] {
+                        succ_exist[r as usize].push(tok);
+                    }
+                }
+                if key_ref.has_zig {
+                    let down_tok = DOWN_BIT | tok;
+                    let subs = &sub_of[s as usize];
+                    if tick(subs.len()) {
                         return;
                     }
                     for &r in subs {
-                        if !seen[r as usize] {
-                            stack.push(r);
-                        }
-                    }
-                    for &r in comps {
-                        if !seen[r as usize] {
-                            stack.push(r);
-                        }
+                        back_exist[r as usize].push(down_tok);
                     }
                 }
-                reached.sort_unstable();
-                entry.insert(reached);
             }
-            let tok = exist_token(k, s);
-            let key_ref = &keys[k as usize];
-            for &r in &right_cache[&s] {
-                link_exist[r as usize].push(tok);
-                loop_exist[r as usize].push(tok);
-                if key_ref.pass[r as usize] {
-                    succ_exist[r as usize].push(tok);
-                }
+            for &x in &reached {
+                seen[x as usize] = false;
             }
-            if key_ref.has_zig {
-                let down_tok = DOWN_BIT | tok;
-                for &r in &sub_of[s as usize] {
-                    back_exist[r as usize].push(down_tok);
-                }
-            }
+            reached.clear();
+            i = j;
         }
         for table in [
             &mut link_exist,

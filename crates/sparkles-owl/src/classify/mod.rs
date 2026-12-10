@@ -15244,7 +15244,7 @@ impl Saturation {
             }
             if horn_defer {
                 // the tables' scratch is admitted beside the index before it is made
-                let scratch = horn::defer_scratch(n, ix.roles.sup.len());
+                let scratch = horn::defer_scratch(n, &ix.roles);
                 let stopped = std::cell::RefCell::new(None);
                 let admitted_scratch = limits.max_memory.is_none_or(|m| {
                     self.index_bytes(&ix)
