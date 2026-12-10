@@ -1565,11 +1565,13 @@ pub fn defer_retries() -> bool {
 /// Marks the expressions that [`HornIx::ABSORBED`] describes, as the greatest set
 /// closed under its definition, or marks none when `stop` says the run's deadline or
 /// cancellation came. The work is linear in the told subsumptions: a rejected candidate
-/// rejects the candidates whose told subsumers it is. A run with individuals marks none,
-/// since a successor that R3 would extend can stand for an individual, which then takes
-/// the filler as a subsumer of its own (F24, "The Horn rules with individuals").
+/// rejects the candidates whose told subsumers it is. A run with individuals marks none
+/// unless [`super::index::Index::individuals_are_roots_only`] holds on the normalized
+/// index, since otherwise a successor that R3 would extend can stand for an individual,
+/// which then takes the filler as a subsumer of its own (F24, "The Horn rules with
+/// individuals").
 pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
-    if ix.has_individuals() {
+    if !ix.individuals_are_roots_only(stop) {
         return;
     }
     let n = ix

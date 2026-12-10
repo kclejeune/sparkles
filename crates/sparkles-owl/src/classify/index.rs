@@ -3294,6 +3294,143 @@ impl Index {
         !self.nominals.is_empty() || !self.universal.is_empty()
     }
 
+    /// Whether the normalized index guarantees that no individual context can ever appear
+    /// as a link successor, be merged with another context, or be derived by another
+    /// context, polling `stop` every [`POLL_WORK`] units of inner-loop work (and returning
+    /// `false` if stopped so callers conservatively skip absorption).
+    ///
+    /// Specifically, this holds when [`Index::has_individuals`] is false, or when all of
+    /// the following hold on the normalized index:
+    /// - there are no universal roles, `HasKey` rules, nominal self-loops, functional
+    ///   object roles, top object/data properties, top-role chains, DL/SWRL rule tables
+    ///   (`self.dl`), datatype-checker state (`self.dt`), or top-level `AtMost1`
+    ///   restrictions;
+    /// - no `Node::Nominal(_)` appears as the filler of any `Node::Exist` or `Node::Forall`
+    ///   (ruling out `ObjectPropertyAssertion`, `ObjectHasValue`, and nominal fillers), as
+    ///   an operand of any `Node::Conj` (ruling out `NegativeDataPropertyAssertion` and
+    ///   nominal conjunctions), as a told subsumer of any distinct expression (ruling out
+    ///   `SameIndividual` and `C ⊑ {a}`), or with non-empty `conj_of`, `exist_of`, or
+    ///   `disjoint_of` (ruling out `DifferentIndividuals` and nominal premises);
+    /// - no `Node::AtMost1(s, _)` can merge a nominal via a positive existential `∃r._`
+    ///   with `inv(r) ⊑ s`.
+    ///
+    /// Under this invariant, individuals appear only as root contexts of unary told
+    /// subsumers (such as `ClassAssertion` and datatype-checker-free
+    /// `DataPropertyAssertion` normalized to `Nominal(a) ⊑ DataSome(d, v)`), so R3 never
+    /// extends an individual context and [`super::horn::absorb`] stays sound even when
+    /// [`Index::has_individuals`] is true.
+    pub fn individuals_are_roots_only(&self, stop: &dyn Fn() -> bool) -> bool {
+        if !self.has_individuals() {
+            return true;
+        }
+        if !self.universal.is_empty()
+            || !self.keys.is_empty()
+            || self.nominal_selfs
+            || self.roles.any_functional
+            || self.tops.iter().any(Option::is_some)
+            || self.dl.is_some()
+            || self.dt.is_some()
+            || self.top_chain.is_some()
+            || self.horn.as_ref().is_some_and(|h| !h.top_atmost.is_empty())
+        {
+            return false;
+        }
+        if stop() {
+            return false;
+        }
+        let mut work = 0usize;
+        let mut tick = |w: usize| {
+            let before = work;
+            work = work.saturating_add(w);
+            before / POLL_WORK != work / POLL_WORK && stop()
+        };
+        let mut has_atmost = false;
+        for e in 0..self.heads.len() as Ex {
+            let h = self.head(e);
+            let told = self.told_of(h);
+            if tick(1) {
+                return false;
+            }
+            match h.node {
+                Node::AtMost1(..) => has_atmost = true,
+                Node::Exist(_, f) | Node::Forall(_, f)
+                    if matches!(self.head(f).node, Node::Nominal(_)) =>
+                {
+                    return false;
+                }
+                Node::Conj(a, b)
+                    if matches!(self.head(a).node, Node::Nominal(_))
+                        || matches!(self.head(b).node, Node::Nominal(_)) =>
+                {
+                    return false;
+                }
+                Node::Nominal(_)
+                    if !self.conj_of(h).is_empty()
+                        || !self.exist_of(h).is_empty()
+                        || !self.disjoint_of(h).is_empty() =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            for &t in told {
+                if tick(1) {
+                    return false;
+                }
+                if t != e && matches!(self.head(t).node, Node::Nominal(_)) {
+                    return false;
+                }
+            }
+        }
+        if has_atmost {
+            // An `AtMost1(s, _)` can merge a nominal into another context only if some
+            // positive existential `∃r._` can link a nominal to a predecessor along `r`
+            // with `inv(r) ⊑ s` (since `Exist(_, Nominal)` was already ruled out above).
+            let mut pos_exist_roles = vec![false; self.roles.sup.len()];
+            for u in 0..self.heads.len() as Ex {
+                let told = self.told_of(self.head(u));
+                if tick(1) {
+                    return false;
+                }
+                for &t in told {
+                    if tick(1) {
+                        return false;
+                    }
+                    if let Node::Exist(r, _) = self.head(t).node
+                        && (r as usize) < pos_exist_roles.len()
+                    {
+                        pos_exist_roles[r as usize] = true;
+                    }
+                }
+            }
+            let mut pos_roles: Vec<Role> = Vec::new();
+            for (r, &has) in pos_exist_roles.iter().enumerate() {
+                if tick(1) {
+                    return false;
+                }
+                if has {
+                    pos_roles.push(r as Role);
+                }
+            }
+            for e in 0..self.heads.len() as Ex {
+                if tick(1) {
+                    return false;
+                }
+                if let Node::AtMost1(s, _) = self.head(e).node {
+                    for &r in &pos_roles {
+                        if tick(1) {
+                            return false;
+                        }
+                        if self.roles.inv(r).is_some_and(|i| self.roles.sub(i, s)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// The negative data restrictions that a data value in `v` by a role under `r` meets.
     pub fn data_matches(&self, r: Role, v: &DataVal, mut f: impl FnMut(Ex)) {
         for &g in self

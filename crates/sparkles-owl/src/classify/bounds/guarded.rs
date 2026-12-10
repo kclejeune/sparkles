@@ -3643,15 +3643,78 @@ enum AllSubj {
 
 /// Universal (`subj ⊑ ∀p.f`, including via `FunctionalObjectProperty`) and existential
 /// (`subj ⊑ ∃p.g`) constraints indexed by property `p`.
-struct PropConstraints {
+struct PropConstraints<'m> {
     all_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
     ex_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
+    held: Held<'m>,
+}
+
+impl<'m> PropConstraints<'m> {
+    fn empty(meter: &'m Meter<'m>) -> Self {
+        Self {
+            all_by_prop: BTreeMap::new(),
+            ex_by_prop: BTreeMap::new(),
+            held: Held::new(meter),
+        }
+    }
+
+    fn push_into(
+        map: &mut BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
+        held: &mut Held<'_>,
+        p: &ObjectPropertyExpression,
+        subj: AllSubj,
+        f: C,
+        s: &Scratch<'_>,
+    ) -> Result<(), Error> {
+        if !map.contains_key(p) {
+            let entry_bytes = (size_of::<ObjectPropertyExpression>()
+                + size_of::<Vec<(AllSubj, C)>>())
+            .saturating_mul(2)
+            .saturating_add(p.named().as_str().len());
+            held.grow(entry_bytes, s)?;
+            map.insert(p.clone(), Vec::new());
+        }
+        let ce_bytes = dl_reduce::ce_retained_bytes(&f);
+        let entry = map.get_mut(p).expect("just inserted");
+        s.grow(ce_bytes)?;
+        let old = vec_bytes(entry);
+        if let Err(e) = s.push(entry, (subj, f)) {
+            s.meter.free(ce_bytes);
+            return Err(e);
+        }
+        let new = vec_bytes(entry);
+        held.bytes = held
+            .bytes
+            .saturating_add(ce_bytes)
+            .saturating_add(new.saturating_sub(old));
+        Ok(())
+    }
+
+    fn push_all(
+        &mut self,
+        p: &ObjectPropertyExpression,
+        subj: AllSubj,
+        f: C,
+        s: &Scratch<'_>,
+    ) -> Result<(), Error> {
+        Self::push_into(&mut self.all_by_prop, &mut self.held, p, subj, f, s)
+    }
+
+    fn push_ex(
+        &mut self,
+        p: &ObjectPropertyExpression,
+        subj: AllSubj,
+        f: C,
+        s: &Scratch<'_>,
+    ) -> Result<(), Error> {
+        Self::push_into(&mut self.ex_by_prop, &mut self.held, p, subj, f, s)
+    }
 }
 
 /// Collects universal (`subj ⊑ ∀p.f`, including those implied by `FunctionalObjectProperty(p)`
 /// with `∃p.f`, `∃p.{b}`, or `p(a, b)`) and existential (`subj ⊑ ∃p.g`) constraints indexed by `p`.
 #[allow(clippy::too_many_arguments)]
-fn universal_constraints<'a>(
+fn universal_constraints<'a, 'm>(
     axioms: &[&'a K],
     beside: &'a [K],
     horn: &'a [K],
@@ -3659,20 +3722,22 @@ fn universal_constraints<'a>(
     tax: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
-    s: &Scratch<'_>,
-) -> Result<Option<PropConstraints>, Error> {
+    s: &Scratch<'m>,
+) -> Result<Option<PropConstraints<'m>>, Error> {
     let mut functional: BTreeSet<&ObjectPropertyExpression> = BTreeSet::new();
+    let mut func_held = Held::new(s.meter);
     for &ax in axioms.iter().chain(triggers.iter()) {
         if !s.spend(1)? {
             return Ok(None);
         }
-        if let K::FunctionalObjectProperty(p) = ax {
-            functional.insert(p);
+        if let K::FunctionalObjectProperty(p) = ax
+            && functional.insert(p)
+        {
+            func_held.grow(size_of::<&ObjectPropertyExpression>().saturating_mul(2), s)?;
         }
     }
-    let mut all_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>> = BTreeMap::new();
-    let mut ex_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>> = BTreeMap::new();
-    let add_one = |map: &mut BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
+    let mut props = PropConstraints::empty(s.meter);
+    let add_all = |props: &mut PropConstraints<'m>,
                    subj: AllSubj,
                    p: &ObjectPropertyExpression,
                    f: C|
@@ -3680,13 +3745,21 @@ fn universal_constraints<'a>(
         if !s.spend(1)? {
             return Ok(false);
         }
-        let entry = map.entry(p.clone()).or_default();
-        s.grow(size_of::<(AllSubj, C)>() + dl_reduce::ce_retained_bytes(&f))?;
-        entry.push((subj, f));
+        props.push_all(p, subj, f, s)?;
         Ok(true)
     };
-    let visit_rhs = |all_by_prop: &mut BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
-                     ex_by_prop: &mut BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
+    let add_ex = |props: &mut PropConstraints<'m>,
+                  subj: AllSubj,
+                  p: &ObjectPropertyExpression,
+                  f: C|
+     -> Result<bool, Error> {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        props.push_ex(p, subj, f, s)?;
+        Ok(true)
+    };
+    let visit_rhs = |props: &mut PropConstraints<'m>,
                      subj: AllSubj,
                      rhs: &C|
      -> Result<bool, Error> {
@@ -3704,22 +3777,20 @@ fn universal_constraints<'a>(
                     }
                 }
                 C::ObjectAllValuesFrom(p, f) => {
-                    if !add_one(all_by_prop, subj, p, (**f).clone())? {
+                    if !add_all(props, subj, p, (**f).clone())? {
                         return Ok(false);
                     }
                 }
                 C::ObjectMaxCardinality(0, p, None) => {
-                    if !add_one(all_by_prop, subj, p, nothing())? {
+                    if !add_all(props, subj, p, nothing())? {
                         return Ok(false);
                     }
                 }
                 C::ObjectSomeValuesFrom(p, f) => {
-                    if !is(f, crate::vocab::OWL_THING)
-                        && !add_one(ex_by_prop, subj, p, (**f).clone())?
-                    {
+                    if !is(f, crate::vocab::OWL_THING) && !add_ex(props, subj, p, (**f).clone())? {
                         return Ok(false);
                     }
-                    if functional.contains(p) && !add_one(all_by_prop, subj, p, (**f).clone())? {
+                    if functional.contains(p) && !add_all(props, subj, p, (**f).clone())? {
                         return Ok(false);
                     }
                 }
@@ -3727,21 +3798,19 @@ fn universal_constraints<'a>(
                 | C::ObjectExactCardinality(m, p, Some(f))
                     if *m >= 1 =>
                 {
-                    if !is(f, crate::vocab::OWL_THING)
-                        && !add_one(ex_by_prop, subj, p, (**f).clone())?
-                    {
+                    if !is(f, crate::vocab::OWL_THING) && !add_ex(props, subj, p, (**f).clone())? {
                         return Ok(false);
                     }
-                    if functional.contains(p) && !add_one(all_by_prop, subj, p, (**f).clone())? {
+                    if functional.contains(p) && !add_all(props, subj, p, (**f).clone())? {
                         return Ok(false);
                     }
                 }
                 C::ObjectHasValue(p, i) => {
                     let filler = C::ObjectOneOf([i.clone()].into_iter().collect());
-                    if !add_one(ex_by_prop, subj, p, filler.clone())? {
+                    if !add_ex(props, subj, p, filler.clone())? {
                         return Ok(false);
                     }
-                    if functional.contains(p) && !add_one(all_by_prop, subj, p, filler)? {
+                    if functional.contains(p) && !add_all(props, subj, p, filler)? {
                         return Ok(false);
                     }
                 }
@@ -3768,7 +3837,7 @@ fn universal_constraints<'a>(
         match ax {
             K::ObjectPropertyRange(p, r) => {
                 if !is(r, crate::vocab::OWL_THING)
-                    && !add_one(&mut all_by_prop, AllSubj::Node(rows.top), p, r.clone())?
+                    && !add_all(&mut props, AllSubj::Node(rows.top), p, r.clone())?
                 {
                     return Ok(None);
                 }
@@ -3780,7 +3849,7 @@ fn universal_constraints<'a>(
                     node_of(k)
                 };
                 if let Some(n) = subj
-                    && !visit_rhs(&mut all_by_prop, &mut ex_by_prop, AllSubj::Node(n), r)?
+                    && !visit_rhs(&mut props, AllSubj::Node(n), r)?
                 {
                     return Ok(None);
                 }
@@ -3792,12 +3861,7 @@ fn universal_constraints<'a>(
                     {
                         for other in cs {
                             if !std::ptr::eq(c, other)
-                                && !visit_rhs(
-                                    &mut all_by_prop,
-                                    &mut ex_by_prop,
-                                    AllSubj::Node(n),
-                                    other,
-                                )?
+                                && !visit_rhs(&mut props, AllSubj::Node(n), other)?
                             {
                                 return Ok(None);
                             }
@@ -3807,12 +3871,7 @@ fn universal_constraints<'a>(
             }
             K::ClassAssertion(r, Individual::Named(name)) => {
                 if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(name.as_str()))
-                    && !visit_rhs(
-                        &mut all_by_prop,
-                        &mut ex_by_prop,
-                        AllSubj::Ind(idx as u32),
-                        r,
-                    )?
+                    && !visit_rhs(&mut props, AllSubj::Ind(idx as u32), r)?
                 {
                     return Ok(None);
                 }
@@ -3820,11 +3879,11 @@ fn universal_constraints<'a>(
             K::ObjectPropertyAssertion(p, Individual::Named(a), b @ Individual::Named(_)) => {
                 if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(a.as_str())) {
                     let filler = C::ObjectOneOf([b.clone()].into_iter().collect());
-                    if !add_one(&mut ex_by_prop, AllSubj::Ind(idx as u32), p, filler.clone())? {
+                    if !add_ex(&mut props, AllSubj::Ind(idx as u32), p, filler.clone())? {
                         return Ok(None);
                     }
                     if functional.contains(p)
-                        && !add_one(&mut all_by_prop, AllSubj::Ind(idx as u32), p, filler)?
+                        && !add_all(&mut props, AllSubj::Ind(idx as u32), p, filler)?
                     {
                         return Ok(None);
                     }
@@ -3833,18 +3892,15 @@ fn universal_constraints<'a>(
             _ => {}
         }
     }
-    Ok(Some(PropConstraints {
-        all_by_prop,
-        ex_by_prop,
-    }))
+    Ok(Some(props))
 }
 
 /// Extends `all_by_prop` with universal constraints implied by local functionality: if a
 /// subject has `≤1 p.⊤` (directly or via a superclass/type in `rows`/`types`) and `∃p.G`,
 /// then `O ⊨ subj ⊑ ∀p.G`.
 fn add_local_functional_universals(
-    props: &mut PropConstraints,
-    cards: &CardConstraints,
+    props: &mut PropConstraints<'_>,
+    cards: &CardConstraints<'_>,
     rows: &Closure,
     types: &[u64],
     s: &Scratch<'_>,
@@ -3852,18 +3908,20 @@ fn add_local_functional_universals(
     if cards.max_by_prop.is_empty() || props.ex_by_prop.is_empty() {
         return Ok(true);
     }
+    let mut scratch_held = Held::new(s.meter);
     let mut to_add: Vec<(ObjectPropertyExpression, AllSubj, C)> = Vec::new();
     for (p, maxs) in &cards.max_by_prop {
         let Some(exs) = props.ex_by_prop.get(p) else {
             continue;
         };
+        let mut func_held = Held::new(s.meter);
         let mut func_nodes: Vec<u32> = Vec::new();
         let mut func_inds: Vec<u32> = Vec::new();
         for (subj, n, f) in maxs {
             if *n <= 1 && f.as_ref().is_none_or(|c| is(c, crate::vocab::OWL_THING)) {
                 match *subj {
-                    AllSubj::Node(node) => s.push(&mut func_nodes, node)?,
-                    AllSubj::Ind(idx) => s.push(&mut func_inds, idx)?,
+                    AllSubj::Node(node) => func_held.push_vec(&mut func_nodes, node, s)?,
+                    AllSubj::Ind(idx) => func_held.push_vec(&mut func_inds, idx, s)?,
                 }
             }
         }
@@ -3898,16 +3956,18 @@ fn add_local_functional_universals(
                 }
             };
             if is_func {
-                s.grow(
-                    size_of::<(ObjectPropertyExpression, AllSubj, C)>()
-                        + dl_reduce::ce_retained_bytes(g),
-                )?;
-                s.push(&mut to_add, (p.clone(), *subj, g.clone()))?;
+                let extra = p
+                    .named()
+                    .as_str()
+                    .len()
+                    .saturating_add(dl_reduce::ce_retained_bytes(g));
+                scratch_held.grow(extra, s)?;
+                scratch_held.push_vec(&mut to_add, (p.clone(), *subj, g.clone()), s)?;
             }
         }
     }
     for (p, subj, g) in to_add {
-        props.all_by_prop.entry(p).or_default().push((subj, g));
+        props.push_all(&p, subj, g, s)?;
     }
     Ok(true)
 }
@@ -3918,8 +3978,8 @@ fn add_local_functional_universals(
 /// `m > n` and `G ⊑ F`.
 #[allow(clippy::too_many_arguments)]
 fn derive_prop_disjointness(
-    props: &PropConstraints,
-    cards: &CardConstraints,
+    props: &PropConstraints<'_>,
+    cards: &CardConstraints<'_>,
     tax: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
@@ -4049,19 +4109,61 @@ fn derive_prop_disjointness(
 }
 
 /// Cardinality constraints collected per object property from the ontology.
-#[derive(Default)]
-struct CardConstraints {
+struct CardConstraints<'m> {
     /// `subj ⊑ ≤n p.f` (`None` filler means `owl:Thing`).
     max_by_prop: CardMap,
     /// `subj ⊑ ≥m p.g` (`None` filler means `owl:Thing`).
     min_by_prop: CardMap,
     /// Object properties declared `FunctionalObjectProperty(p)` (`⊤ ⊑ ≤1 p.⊤`).
     functional: BTreeSet<ObjectPropertyExpression>,
+    held: Held<'m>,
 }
 
-impl CardConstraints {
+impl<'m> CardConstraints<'m> {
+    fn empty(meter: &'m Meter<'m>) -> Self {
+        Self {
+            max_by_prop: BTreeMap::new(),
+            min_by_prop: BTreeMap::new(),
+            functional: BTreeSet::new(),
+            held: Held::new(meter),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.max_by_prop.is_empty() && self.min_by_prop.is_empty() && self.functional.is_empty()
+    }
+
+    fn push_into(
+        map: &mut CardMap,
+        held: &mut Held<'_>,
+        p: &ObjectPropertyExpression,
+        subj: AllSubj,
+        n: u32,
+        f: Option<C>,
+        s: &Scratch<'_>,
+    ) -> Result<(), Error> {
+        if !map.contains_key(p) {
+            let entry_bytes = (size_of::<ObjectPropertyExpression>()
+                + size_of::<Vec<(AllSubj, u32, Option<C>)>>())
+            .saturating_mul(2)
+            .saturating_add(p.named().as_str().len());
+            held.grow(entry_bytes, s)?;
+            map.insert(p.clone(), Vec::new());
+        }
+        let ce_bytes = f.as_ref().map_or(0, dl_reduce::ce_retained_bytes);
+        let entry = map.get_mut(p).expect("just inserted");
+        s.grow(ce_bytes)?;
+        let old = vec_bytes(entry);
+        if let Err(e) = s.push(entry, (subj, n, f)) {
+            s.meter.free(ce_bytes);
+            return Err(e);
+        }
+        let new = vec_bytes(entry);
+        held.bytes = held
+            .bytes
+            .saturating_add(ce_bytes)
+            .saturating_add(new.saturating_sub(old));
+        Ok(())
     }
 }
 
@@ -4103,7 +4205,7 @@ fn disjunct_needs_prop_constraints(e: &C) -> (bool, bool) {
 /// Collects cardinality constraints `subj ⊑ ≤n p.f`, `subj ⊑ ≥m p.g`, and
 /// `FunctionalObjectProperty(p)` from `axioms`, `beside`, `horn`, and `triggers`.
 #[allow(clippy::too_many_arguments)]
-fn cardinality_constraints<'a>(
+fn cardinality_constraints<'a, 'm>(
     axioms: &[&'a K],
     beside: &'a [K],
     horn: &'a [K],
@@ -4111,79 +4213,90 @@ fn cardinality_constraints<'a>(
     tax: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
-    s: &Scratch<'_>,
-) -> Result<Option<CardConstraints>, Error> {
-    let mut out = CardConstraints::default();
-    let add_entry = |map: &mut CardMap,
-                     subj: AllSubj,
-                     p: &ObjectPropertyExpression,
-                     n: u32,
-                     f: Option<C>|
+    s: &Scratch<'m>,
+) -> Result<Option<CardConstraints<'m>>, Error> {
+    let mut out = CardConstraints::empty(s.meter);
+    let add_max = |out: &mut CardConstraints<'m>,
+                   subj: AllSubj,
+                   p: &ObjectPropertyExpression,
+                   n: u32,
+                   f: Option<C>|
      -> Result<bool, Error> {
         if !s.spend(1)? {
             return Ok(false);
         }
-        let extra = f.as_ref().map_or(0, dl_reduce::ce_retained_bytes);
-        s.grow(size_of::<(AllSubj, u32, Option<C>)>() + extra)?;
-        map.entry(p.clone()).or_default().push((subj, n, f));
+        CardConstraints::push_into(&mut out.max_by_prop, &mut out.held, p, subj, n, f, s)?;
         Ok(true)
     };
-    let visit_rhs = |out: &mut CardConstraints, subj: AllSubj, rhs: &C| -> Result<bool, Error> {
-        let mut stack = vec![rhs];
-        let mut steps = 0usize;
-        while let Some(e) = stack.pop() {
-            steps += 1;
-            if steps > 64 {
-                break;
-            }
-            match e {
-                C::ObjectIntersectionOf(cs) => {
-                    for c in cs {
-                        stack.push(c);
-                    }
-                }
-                C::ObjectMaxCardinality(n, p, f) => {
-                    if !add_entry(&mut out.max_by_prop, subj, p, *n, f.as_deref().cloned())? {
-                        return Ok(false);
-                    }
-                }
-                C::ObjectMinCardinality(m, p, g) if *m >= 1 => {
-                    if !add_entry(&mut out.min_by_prop, subj, p, *m, g.as_deref().cloned())? {
-                        return Ok(false);
-                    }
-                }
-                C::ObjectExactCardinality(k, p, fg) => {
-                    let fg = fg.as_deref().cloned();
-                    if !add_entry(&mut out.max_by_prop, subj, p, *k, fg.clone())? {
-                        return Ok(false);
-                    }
-                    if *k >= 1 && !add_entry(&mut out.min_by_prop, subj, p, *k, fg)? {
-                        return Ok(false);
-                    }
-                }
-                C::ObjectSomeValuesFrom(p, g) => {
-                    if !add_entry(&mut out.min_by_prop, subj, p, 1, Some((**g).clone()))? {
-                        return Ok(false);
-                    }
-                }
-                C::ObjectHasValue(p, i) => {
-                    let filler = C::ObjectOneOf([i.clone()].into_iter().collect());
-                    if !add_entry(&mut out.min_by_prop, subj, p, 1, Some(filler))? {
-                        return Ok(false);
-                    }
-                }
-                C::ObjectComplementOf(inner) => {
-                    if let C::ObjectSomeValuesFrom(p, f) = inner.as_ref()
-                        && !add_entry(&mut out.max_by_prop, subj, p, 0, Some((**f).clone()))?
-                    {
-                        return Ok(false);
-                    }
-                }
-                _ => {}
-            }
+    let add_min = |out: &mut CardConstraints<'m>,
+                   subj: AllSubj,
+                   p: &ObjectPropertyExpression,
+                   n: u32,
+                   f: Option<C>|
+     -> Result<bool, Error> {
+        if !s.spend(1)? {
+            return Ok(false);
         }
+        CardConstraints::push_into(&mut out.min_by_prop, &mut out.held, p, subj, n, f, s)?;
         Ok(true)
     };
+    let visit_rhs =
+        |out: &mut CardConstraints<'m>, subj: AllSubj, rhs: &C| -> Result<bool, Error> {
+            let mut stack = vec![rhs];
+            let mut steps = 0usize;
+            while let Some(e) = stack.pop() {
+                steps += 1;
+                if steps > 64 {
+                    break;
+                }
+                match e {
+                    C::ObjectIntersectionOf(cs) => {
+                        for c in cs {
+                            stack.push(c);
+                        }
+                    }
+                    C::ObjectMaxCardinality(n, p, f) => {
+                        if !add_max(out, subj, p, *n, f.as_deref().cloned())? {
+                            return Ok(false);
+                        }
+                    }
+                    C::ObjectMinCardinality(m, p, g) if *m >= 1 => {
+                        if !add_min(out, subj, p, *m, g.as_deref().cloned())? {
+                            return Ok(false);
+                        }
+                    }
+                    C::ObjectExactCardinality(k, p, fg) => {
+                        let fg = fg.as_deref().cloned();
+                        if !add_max(out, subj, p, *k, fg.clone())? {
+                            return Ok(false);
+                        }
+                        if *k >= 1 && !add_min(out, subj, p, *k, fg)? {
+                            return Ok(false);
+                        }
+                    }
+                    C::ObjectSomeValuesFrom(p, g) => {
+                        if !add_min(out, subj, p, 1, Some((**g).clone()))? {
+                            return Ok(false);
+                        }
+                    }
+                    C::ObjectHasValue(p, i) => {
+                        let filler = C::ObjectOneOf([i.clone()].into_iter().collect());
+                        if !add_min(out, subj, p, 1, Some(filler))? {
+                            return Ok(false);
+                        }
+                    }
+                    C::ObjectComplementOf(inner) => {
+                        if let C::ObjectSomeValuesFrom(p, f) = inner.as_ref()
+                            && !add_max(out, subj, p, 0, Some((**f).clone()))?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(true)
+        };
     let node_of = |k: &Class| {
         tax.node_of(k)
             .map(|n| n as u32)
@@ -4201,8 +4314,14 @@ fn cardinality_constraints<'a>(
         }
         match ax {
             K::FunctionalObjectProperty(p) => {
-                if out.functional.insert(p.clone()) {
-                    s.grow(size_of::<ObjectPropertyExpression>())?;
+                if !out.functional.contains(p) {
+                    out.held.grow(
+                        size_of::<ObjectPropertyExpression>()
+                            .saturating_mul(2)
+                            .saturating_add(p.named().as_str().len()),
+                        s,
+                    )?;
+                    out.functional.insert(p.clone());
                 }
             }
             K::SubClassOf(C::Class(k), r) => {
@@ -4237,13 +4356,7 @@ fn cardinality_constraints<'a>(
             K::ObjectPropertyAssertion(p, Individual::Named(a), b @ Individual::Named(_)) => {
                 if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(a.as_str())) {
                     let filler = C::ObjectOneOf([b.clone()].into_iter().collect());
-                    if !add_entry(
-                        &mut out.min_by_prop,
-                        AllSubj::Ind(idx as u32),
-                        p,
-                        1,
-                        Some(filler),
-                    )? {
+                    if !add_min(&mut out, AllSubj::Ind(idx as u32), p, 1, Some(filler))? {
                         return Ok(None);
                     }
                 }
@@ -4261,7 +4374,7 @@ fn cardinality_constraints<'a>(
 fn refute_cardinality(
     k: &C,
     tag: u32,
-    cards: &CardConstraints,
+    cards: &CardConstraints<'_>,
     tax: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
@@ -4430,10 +4543,7 @@ pub(super) fn refutations<'a>(
         };
         m
     } else {
-        PropConstraints {
-            all_by_prop: BTreeMap::new(),
-            ex_by_prop: BTreeMap::new(),
-        }
+        PropConstraints::empty(s.meter)
     };
     let cards = if has_card_disjunct || need_props {
         let Some(c) = cardinality_constraints(
@@ -4451,7 +4561,7 @@ pub(super) fn refutations<'a>(
         };
         c
     } else {
-        CardConstraints::default()
+        CardConstraints::empty(s.meter)
     };
     if !add_local_functional_universals(&mut props, &cards, rows, types, s)? {
         return Ok(None);
@@ -4681,20 +4791,60 @@ const LEMMAS: usize = 1 << 14;
 /// `B`. Each lemma is weakened to a Horn axiom as a lower bound weakens an axiom, and
 /// one that stays outside Horn is left out. `None` past [`LEMMAS`] and past the call's
 /// bound on rows.
-pub(super) fn lemmas<'a>(
+pub(super) fn lemmas<'a, 'm>(
     clauses: &Clauses,
     axioms: &[&'a K],
     triggers: &[&'a K],
     common: &Common<'_>,
-    s: &Scratch<'_>,
-) -> Result<Option<Vec<K>>, Error> {
+    s: &Scratch<'m>,
+) -> Result<Option<MeteredAxioms<'m>>, Error> {
+    struct VecDrop<'m, T> {
+        meter: &'m Meter<'m>,
+        vec: Vec<T>,
+    }
+    impl<T> Drop for VecDrop<'_, T> {
+        fn drop(&mut self) {
+            self.meter.free(vec_bytes(&self.vec));
+        }
+    }
     let (tax, rows) = (common.tax, common.rows);
-    let Some(mut pairs) = told(axioms.iter().copied(), &clauses.horn, tax, rows, s)? else {
+    let pairs_mark = s.meter.mark();
+    let pairs_res = told(axioms.iter().copied(), &clauses.horn, tax, rows, s);
+    let Some(pairs) = (match pairs_res {
+        Ok(Some(p)) => Some(p),
+        Ok(None) => {
+            s.meter.free(s.meter.mark().saturating_sub(pairs_mark));
+            None
+        }
+        Err(e) => {
+            s.meter.free(s.meter.mark().saturating_sub(pairs_mark));
+            return Err(e);
+        }
+    }) else {
         return Ok(None);
     };
-    let Some((diff, same_rep)) = different_individuals(axioms.iter().copied(), common.names, s)?
-    else {
+    let mut pairs = VecDrop {
+        meter: s.meter,
+        vec: pairs,
+    };
+    let diff_mark = s.meter.mark();
+    let diff_res = different_individuals(axioms.iter().copied(), common.names, s);
+    let Some((diff, same_rep)) = (match diff_res {
+        Ok(Some(v)) => Some(v),
+        Ok(None) => {
+            s.meter.free(s.meter.mark().saturating_sub(diff_mark));
+            None
+        }
+        Err(e) => {
+            s.meter.free(s.meter.mark().saturating_sub(diff_mark));
+            return Err(e);
+        }
+    }) else {
         return Ok(None);
+    };
+    let _diff_held = Held {
+        meter: s.meter,
+        bytes: s.meter.mark().saturating_sub(diff_mark),
     };
     let mut has_exist_disjunct = false;
     let mut has_card_disjunct = false;
@@ -4710,7 +4860,8 @@ pub(super) fn lemmas<'a>(
         }
     }
     let need_props = has_exist_disjunct
-        || (has_multi_right && (!diff.is_empty() || (!pairs.is_empty() && axioms.len() <= 20_000)));
+        || (has_multi_right
+            && (!diff.is_empty() || (!pairs.vec.is_empty() && axioms.len() <= 20_000)));
     let mut props = if need_props {
         let Some(m) = universal_constraints(
             axioms,
@@ -4727,10 +4878,7 @@ pub(super) fn lemmas<'a>(
         };
         m
     } else {
-        PropConstraints {
-            all_by_prop: BTreeMap::new(),
-            ex_by_prop: BTreeMap::new(),
-        }
+        PropConstraints::empty(s.meter)
     };
     let cards = if has_card_disjunct || need_props {
         let Some(c) = cardinality_constraints(
@@ -4748,7 +4896,7 @@ pub(super) fn lemmas<'a>(
         };
         c
     } else {
-        CardConstraints::default()
+        CardConstraints::empty(s.meter)
     };
     if !add_local_functional_universals(&mut props, &cards, rows, common.types, s)? {
         return Ok(None);
@@ -4762,27 +4910,30 @@ pub(super) fn lemmas<'a>(
         common.types,
         &same_rep,
         &diff,
-        &mut pairs,
+        &mut pairs.vec,
         None,
         s,
     )? {
         return Ok(None);
     }
-    let all_by_prop = props.all_by_prop;
-    if pairs.is_empty() && all_by_prop.is_empty() && diff.is_empty() && cards.is_empty() {
-        return Ok(Some(Vec::new()));
+    if pairs.vec.is_empty() && props.all_by_prop.is_empty() && diff.is_empty() && cards.is_empty() {
+        return Ok(Some(MeteredAxioms::new(s.meter)));
     }
     // for each right side, the classes that rule disjuncts out (or `rows.top` for global
     // refutations) and what the rest gives
+    let mut found_held = Held::new(s.meter);
     let mut found: Vec<Vec<(u32, C)>> = Vec::new();
-    s.reserve(&mut found, clauses.rights.len())?;
-    let mut ruled: Vec<(u32, u32)> = Vec::new();
+    found_held.reserve_vec(&mut found, clauses.rights.len(), s)?;
+    let mut ruled = VecDrop {
+        meter: s.meter,
+        vec: Vec::<(u32, u32)>::new(),
+    };
     let check_lemma_univ = |p: &ObjectPropertyExpression,
                             filler: &C,
                             i: u32,
                             ruled: &mut Vec<(u32, u32)>|
      -> Result<bool, Error> {
-        if let Some(list) = all_by_prop.get(p) {
+        if let Some(list) = props.all_by_prop.get(p) {
             for (subj, f) in list {
                 let AllSubj::Node(n) = *subj else {
                     continue;
@@ -4808,7 +4959,7 @@ pub(super) fn lemmas<'a>(
                         rows,
                         common.names,
                         common.types,
-                        &pairs,
+                        &pairs.vec,
                         &diff,
                     ),
                 };
@@ -4848,69 +4999,92 @@ pub(super) fn lemmas<'a>(
                 {
                     check_lemma_univ(p, filler, i, ruled)
                 }
-                _ => ruled_out(k, i, &pairs, tax, rows, ruled, s),
+                _ => ruled_out(k, i, &pairs.vec, tax, rows, ruled, s),
             }
         };
     for right in &clauses.rights {
         let mut mine: Vec<(u32, C)> = Vec::new();
         if (2..=LEMMA_WIDTH).contains(&right.len()) {
-            ruled.clear();
+            ruled.vec.clear();
             for (i, d) in right.iter().enumerate() {
                 let within = match d {
                     C::ObjectIntersectionOf(cs) => {
                         let mut within = true;
                         for k in cs {
-                            within = within && check_lemma_disjunct(k, i as u32, &mut ruled)?;
+                            within = within && check_lemma_disjunct(k, i as u32, &mut ruled.vec)?;
                         }
                         within
                     }
-                    d => check_lemma_disjunct(d, i as u32, &mut ruled)?,
+                    d => check_lemma_disjunct(d, i as u32, &mut ruled.vec)?,
                 };
                 if !within {
                     return Ok(None);
                 }
             }
-            sort(&mut ruled, s.limits)?;
-            ruled.dedup();
-            let top_lo = ruled.partition_point(|&(n, _)| n < rows.top);
-            let top_hi = top_lo + ruled[top_lo..].partition_point(|&(n, _)| n == rows.top);
-            let top_out = &ruled[top_lo..top_hi];
+            sort(&mut ruled.vec, s.limits)?;
+            ruled.vec.dedup();
+            let top_lo = ruled.vec.partition_point(|&(n, _)| n < rows.top);
+            let top_hi = top_lo + ruled.vec[top_lo..].partition_point(|&(n, _)| n == rows.top);
+            let top_out = &ruled.vec[top_lo..top_hi];
             let mut from = 0;
-            while from < ruled.len() {
-                let b = ruled[from].0;
-                let to = from + ruled[from..].partition_point(|&(n, _)| n == b);
-                let out = &ruled[from..to];
+            while from < ruled.vec.len() {
+                let b = ruled.vec[from].0;
+                let to = from + ruled.vec[from..].partition_point(|&(n, _)| n == b);
+                let out = &ruled.vec[from..to];
                 from = to;
                 if !s.spend(right.len())? {
                     return Ok(None);
                 }
-                let rest: BTreeSet<C> = right
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| {
-                        out.binary_search(&(b, *i as u32)).is_err()
-                            && top_out.binary_search(&(rows.top, *i as u32)).is_err()
-                    })
-                    .map(|(_, d)| d.clone())
-                    .collect();
+                let mut rest_held = Held::new(s.meter);
+                let mut rest: BTreeSet<C> = BTreeSet::new();
+                for (i, d) in right.iter().enumerate() {
+                    if out.binary_search(&(b, i as u32)).is_err()
+                        && top_out.binary_search(&(rows.top, i as u32)).is_err()
+                    {
+                        rest_held.grow(
+                            size_of::<C>()
+                                .saturating_mul(2)
+                                .saturating_add(dl_reduce::ce_retained_bytes(d)),
+                            s,
+                        )?;
+                        rest.insert(d.clone());
+                    }
+                }
                 let gives = match rest.len() {
                     0 => Some(nothing()),
                     1 => rest.into_iter().next(),
                     _ => common.of(&rest),
                 };
+                drop(rest_held);
                 if let Some(e) = common.stopped.borrow_mut().take() {
                     return Err(e);
                 }
                 if let Some(gives) = gives {
-                    s.grow(size_of::<C>() + dl_reduce::ce_retained_bytes(&gives))?;
-                    s.push(&mut mine, (b, gives))?;
+                    let ce_bytes = dl_reduce::ce_retained_bytes(&gives);
+                    s.grow(ce_bytes)?;
+                    let old = vec_bytes(&mine);
+                    if let Err(e) = s.push(&mut mine, (b, gives)) {
+                        s.meter.free(ce_bytes);
+                        return Err(e);
+                    }
+                    let new = vec_bytes(&mine);
+                    found_held.bytes = found_held
+                        .bytes
+                        .saturating_add(ce_bytes)
+                        .saturating_add(new.saturating_sub(old));
                 }
             }
         }
-        found.push(mine);
+        found_held.push_vec(&mut found, mine, s)?;
     }
-    let mut out = Vec::new();
+    drop(ruled);
+    drop(cards);
+    drop(props);
+    drop(_diff_held);
+    drop(pairs);
+    let mut out = MeteredAxioms::new(s.meter);
     let mut made = Vec::new();
+    let mut made_held = Held::new(s.meter);
     'lemmas: for clause in &clauses.open {
         for (b, gives) in &found[clause.right as usize] {
             if !s.spend(1)? {
@@ -4965,8 +5139,16 @@ pub(super) fn lemmas<'a>(
                 width: 0,
                 unions: 0,
             };
+            let old_cap = vec_bytes(&made);
             made.clear();
             let covered = rw.axiom(&lemma, &mut made).is_some();
+            let new_cap = vec_bytes(&made);
+            if new_cap > old_cap {
+                made_held.grow(new_cap - old_cap, s)?;
+            }
+            let mut made_ax_held = Held::new(s.meter);
+            let made_heap: usize = made.iter().map(dl_reduce::axiom_retained_heap_bytes).sum();
+            made_ax_held.grow(made_heap, s)?;
             if !s.spend(1 + EXPR_NODES - rw.left)? {
                 return Ok(None);
             }
@@ -4975,9 +5157,10 @@ pub(super) fn lemmas<'a>(
             }
             for k in made.drain(..) {
                 if horn(&k, s)? {
-                    keep(&mut out, k, s)?;
+                    out.push(k, s)?;
                 }
             }
+            drop(made_ax_held);
         }
     }
     Ok(Some(out))

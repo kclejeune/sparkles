@@ -2437,3 +2437,730 @@ fn multi_target_inverse_shortcut_does_not_drop_unexempt_clause() {
             .is_subclass(&class("A"), &Class::new(crate::vocab::OWL_NOTHING))
     );
 }
+
+#[test]
+fn pure_complement_definitions_match_whole_dl_including_functional_clashes() {
+    // Pure complement definitions D_i ≡ ¬∃has_part.X_i beside a Horn core with
+    // direct DisjointClasses, transitive/inverse properties, functional-property clashes,
+    // an unsatisfiable filler (D_unsat ≡ ⊤), and a universal filler (D_top ≡ ⊥).
+    let body = "TransitiveObjectProperty(:has_part)
+         InverseObjectProperties(:part_of :has_part)
+         FunctionalObjectProperty(:has_color)
+         DisjointClasses(:Red :Blue)
+         DisjointClasses(:Plant :Animal)
+         SubClassOf(:Rose :Plant)
+         SubClassOf(:Dog :Animal)
+         SubClassOf(:RedDog :Dog)
+         SubClassOf(:RedDog ObjectSomeValuesFrom(:has_color :Red))
+         SubClassOf(:BlueCarrier ObjectSomeValuesFrom(:has_color :Blue))
+         SubClassOf(ObjectSomeValuesFrom(:has_part :BlueBit) :BlueCarrier)
+         SubClassOf(:RootCarrier :Animal)
+         SubClassOf(:SubRoot :RootCarrier)
+         SubClassOf(ObjectSomeValuesFrom(:has_part :PlantBit) :Plant)
+         SubClassOf(:Leaf :Part)
+         SubClassOf(:Impossible :Red)
+         SubClassOf(:Impossible :Blue)
+         SubClassOf(owl:Thing ObjectSomeValuesFrom(:has_part :Ubiquitous))
+         EquivalentClasses(:NotHasLeaf ObjectComplementOf(ObjectSomeValuesFrom(:has_part :Leaf)))
+         EquivalentClasses(:NotHasPart2 ObjectComplementOf(ObjectSomeValuesFrom(:has_part :Part)))
+         EquivalentClasses(:NotHasPlantBit ObjectComplementOf(ObjectSomeValuesFrom(:has_part :PlantBit)))
+         EquivalentClasses(:NotHasBlueBit ObjectComplementOf(ObjectSomeValuesFrom(:has_part :BlueBit)))
+         EquivalentClasses(:NotHasImpossible ObjectComplementOf(ObjectSomeValuesFrom(:has_part :Impossible)))
+         EquivalentClasses(:NotHasUbiquitous ObjectComplementOf(ObjectSomeValuesFrom(:has_part :Ubiquitous)))";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.stats.bounds_certified);
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("NotHasPart2"), &class("NotHasLeaf"))
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("Animal"), &class("NotHasPlantBit"))
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("RedDog"), &class("NotHasBlueBit"))
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&Class::thing(), &class("NotHasImpossible"))
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("NotHasUbiquitous"), &Class::nothing())
+    );
+}
+
+#[test]
+fn pure_complement_transitive_existential_sweep_matches_whole_dl() {
+    // Exercises the positive-only existential preorder fast path and the global `O_pb`
+    // witness sweep beside a transitive role, direct disjointness, conjunctive definitions
+    // that would clash if core leaves were merged, and an indirect functional clash.
+    let body = "TransitiveObjectProperty(:hasPart)
+         InverseObjectProperties(:partOf :hasPart)
+         TransitiveObjectProperty(:partOf)
+         FunctionalObjectProperty(:inheresIn)
+         DisjointClasses(:CatA :CatB)
+         DisjointClasses(:Mode1 :Mode2)
+         SubClassOf(:SubA :CatA)
+         SubClassOf(:SubB :CatB)
+         EquivalentClasses(:Mode1 ObjectIntersectionOf(:X1 :Y1))
+         EquivalentClasses(:Mode2 ObjectIntersectionOf(:X2 :Y2))
+         SubClassOf(:Leaf1 :X1)
+         SubClassOf(:Leaf2 :Y1)
+         SubClassOf(:Leaf3 :X2)
+         SubClassOf(:Leaf4 :Y2)
+         SubClassOf(:BearingA ObjectSomeValuesFrom(:inheresIn :CatA))
+         SubClassOf(:BearingB ObjectSomeValuesFrom(:inheresIn :CatB))
+         SubClassOf(ObjectSomeValuesFrom(:hasPart :PartB) :BearingB)
+         SubClassOf(:PartSub :PartMid)
+         SubClassOf(:PartMid ObjectSomeValuesFrom(:hasPart :PartTop))
+         EquivalentClasses(:NotHasPartSub ObjectComplementOf(ObjectSomeValuesFrom(:hasPart :PartSub)))
+         EquivalentClasses(:NotHasPartMid ObjectComplementOf(ObjectSomeValuesFrom(:hasPart :PartMid)))
+         EquivalentClasses(:NotHasPartTop ObjectComplementOf(ObjectSomeValuesFrom(:hasPart :PartTop)))
+         EquivalentClasses(:NotHasPartB ObjectComplementOf(ObjectSomeValuesFrom(:hasPart :PartB)))
+         EquivalentClasses(:NotHasAnyPart ObjectComplementOf(ObjectSomeValuesFrom(:hasPart owl:Thing)))
+         EquivalentClasses(:Mode1PartB ObjectIntersectionOf(:PartB ObjectSomeValuesFrom(:partOf :CatA)))
+         SubClassOf(:Mode1PartB owl:Nothing)";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.stats.bounds_certified);
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("NotHasPartTop"), &class("NotHasPartMid"))
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("NotHasPartMid"), &class("NotHasPartSub"))
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("NotHasAnyPart"), &class("NotHasPartTop"))
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("BearingA"), &class("NotHasPartB"))
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("CatA"), &class("NotHasPartB"))
+    );
+}
+
+#[test]
+fn pure_complement_handles_bottom_property_clash_and_rejects_swrl() {
+    let body = "SubClassOf(ObjectIntersectionOf(:A :B) ObjectSomeValuesFrom(owl:bottomObjectProperty owl:Thing))
+         EquivalentClasses(:NotB ObjectComplementOf(:B))";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.stats.bounds_certified);
+    assert!(out.taxonomy.is_subclass(&class("A"), &class("NotB")));
+    assert!(!out.taxonomy.is_subclass(&class("B"), &class("NotB")));
+
+    let swrl_body = "EquivalentClasses(:NotB ObjectComplementOf(:B))
+         DLSafeRule(Body(ClassAtom(:A Variable(:x))) Head(ClassAtom(:B Variable(:x))))";
+    let swrl_axioms = ontology(swrl_body);
+    let swrl_rows: Vec<_> = swrl_axioms.iter().map(|a| &a.kind).collect();
+    assert!(!complement::applies(&swrl_rows, 1, &tight()).unwrap());
+}
+
+#[test]
+fn split_multi_existentials_under_exact2_keep_disjoint_fillers_satisfiable() {
+    // Regression for ore_ont_11553 (UBERON_0010867): a class under `<=2 p.Base` with two
+    // separate `exists p.F1` and `exists p.F2` conjuncts where F1, F2 <= Base are disjoint.
+    let body = "DisjointClasses(:F1 :F2)
+         SubClassOf(:F1 :Base)
+         SubClassOf(:F2 :Base)
+         SubClassOf(:Holder ObjectIntersectionOf(
+             ObjectMinCardinality(2 :p :Base)
+             ObjectMaxCardinality(2 :p :Base)
+         ))
+         EquivalentClasses(:PairHolder ObjectIntersectionOf(
+             :Holder
+             ObjectSomeValuesFrom(:p :F1)
+             ObjectSomeValuesFrom(:p :F2)
+         ))";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.stats.bounds_certified);
+    assert!(out.stats.bounds_split > 0);
+    assert!(
+        !out.taxonomy
+            .is_subclass(&class("PairHolder"), &Class::nothing())
+    );
+}
+
+#[test]
+fn split_guarded_enumeration_with_exact2_matches_whole_dl() {
+    // Regression for ore_ont_7646: an ontology carrying both `=2 R.F` slots and
+    // `C ≡ ObjectOneOf(i1, i2, i3)` with `DifferentIndividuals(i1, i2, i3)` must keep
+    // split bounds consistent by guarding the enumeration.
+    let body = "SubClassOf(:Holder ObjectExactCardinality(2 :p :Base))
+         SubClassOf(:SubBase :Base)
+         SubClassOf(:Holder ObjectSomeValuesFrom(:p :SubBase))
+         EquivalentClasses(:Status ObjectOneOf(:s1 :s2 :s3))
+         DifferentIndividuals(:s1 :s2 :s3)
+         ClassAssertion(:Tag :s1)
+         ClassAssertion(:Tag :s2)
+         ClassAssertion(:Tag :s3)
+         SubClassOf(:Item ObjectSomeValuesFrom(:hasStatus :Status))
+         SubClassOf(ObjectSomeValuesFrom(:hasStatus :Tag) :Tagged)
+         ClassAssertion(:Item :i1)";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.stats.bounds_certified);
+    assert!(out.stats.bounds_split > 0);
+    assert!(out.taxonomy.is_subclass(&class("Status"), &class("Tag")));
+    assert!(out.taxonomy.is_subclass(&class("Item"), &class("Tagged")));
+}
+
+#[test]
+fn split_forward_only_made_roles_and_domain_range_mixed_union_match_whole_dl() {
+    // Exercises role-scoped `made_roles` (including safe rejection when an ABox
+    // ObjectPropertyAssertion uses the slot property) and guarded domain/range mixed unions.
+    let body = "SubClassOf(:Holder ObjectIntersectionOf(
+             ObjectMinCardinality(2 :p :Base)
+             ObjectMaxCardinality(2 :p :Base)
+         ))
+         SubClassOf(:SubBase :Base)
+         SubClassOf(:OtherHolder ObjectSomeValuesFrom(:p :SubBase))
+         ObjectPropertyRange(:rel ObjectUnionOf(:OptA ObjectSomeValuesFrom(:sub :OptB)))
+         SubClassOf(:OptA :Common)
+         SubClassOf(ObjectSomeValuesFrom(:sub :OptB) :Common)
+         SubClassOf(:Source ObjectSomeValuesFrom(:rel owl:Thing))
+         ClassAssertion(:Holder :h1)
+         ClassAssertion(:Base :b1)
+         ClassAssertion(:Base :b2)
+         ClassAssertion(:Base :b3)
+         DifferentIndividuals(:b1 :b2 :b3)
+         ObjectPropertyAssertion(:p :h1 :b1)
+         ObjectPropertyAssertion(:p :h1 :b2)
+         ObjectPropertyAssertion(:p :h1 :b3)";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (with, _) = classify(&rows, &tight());
+    let (whole, _) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(with.complete && whole.complete);
+    assert_eq!(with.consistent, whole.consistent);
+    assert!(
+        !with.consistent,
+        "h1 with 3 distinct p-Base targets must be inconsistent"
+    );
+}
+
+#[test]
+fn roots_only_individuals_absorb_soundly_and_guard_non_root_individuals() {
+    // Roots-only individuals (ClassAssertions only, no nominal targets/functional roles)
+    // must match full classification with individuals, while an ObjectPropertyAssertion
+    // targeting an individual must disable `individuals_are_roots_only`.
+    let roots_only = "TransitiveObjectProperty(:po)
+         InverseObjectProperties(:po :hp)
+         SubClassOf(:Part ObjectSomeValuesFrom(:po :Whole))
+         SubClassOf(ObjectSomeValuesFrom(:hp :Part) :HasPart)
+         SubClassOf(:Whole ObjectSomeValuesFrom(:hp :Part))
+         SubClassOf(:Special :Whole)
+         ClassAssertion(:Special :ind1)
+         ClassAssertion(:Part :ind2)";
+    let ax1 = ontology(roots_only);
+    let r1: Vec<_> = ax1.iter().map(|a| &a.kind).collect();
+    let mut s1 = Saturation::new();
+    let out1 = s1.classify(&r1, None, &Limits::default()).unwrap();
+    assert!(out1.complete && out1.consistent);
+    assert!(
+        s1.index
+            .as_ref()
+            .unwrap()
+            .individuals_are_roots_only(&|| false)
+    );
+    assert!(
+        out1.taxonomy
+            .is_subclass(&class("Special"), &class("HasPart"))
+    );
+
+    let linked = "InverseObjectProperties(:po :hp)
+         SubClassOf(:A ObjectAllValuesFrom(:po :Target))
+         ClassAssertion(:A :ind1)
+         ObjectPropertyAssertion(:po :ind1 :ind2)";
+    let ax2 = ontology(linked);
+    let r2: Vec<_> = ax2.iter().map(|a| &a.kind).collect();
+    let mut s2 = Saturation::new();
+    let out2 = s2.classify(&r2, None, &Limits::default()).unwrap();
+    assert!(out2.complete && out2.consistent);
+    assert!(
+        !s2.index
+            .as_ref()
+            .unwrap()
+            .individuals_are_roots_only(&|| false)
+    );
+    let ind2 = NamedIndividual::new("urn:bounds:ind2");
+    assert!(
+        s2.realization()
+            .unwrap()
+            .types
+            .iter()
+            .find(|(ind, _)| ind == &ind2)
+            .is_some_and(|(_, cs)| cs.iter().any(|c| c == &class("Target")))
+    );
+}
+
+#[test]
+fn split_domain_union_unfolds_through_inverse_role_chain() {
+    // Regression for ore_ont_7646 (FBbt_00004225 <= UBERON_0000470): a guarded domain
+    // mixed union `Domain(r, (exists po.N) or N)` must stay a top-level domain/range
+    // axiom via `dom_proxy` so Horn unfolds it through `r^- o po <= r^-` onto `po`-successors.
+    let body = "TransitiveObjectProperty(:po)
+         InverseObjectProperties(:r :rinv)
+         SubObjectPropertyOf(ObjectPropertyChain(:rinv :po) :rinv)
+         ObjectPropertyDomain(:r ObjectUnionOf(ObjectSomeValuesFrom(:po :Neuron) :Neuron))
+         SubClassOf(:Neuron :Cell)
+         SubClassOf(:Src ObjectSomeValuesFrom(:r :Target))
+         SubClassOf(:Src ObjectSomeValuesFrom(:po :Mid))
+         SubClassOf(:Src :Struct)
+         EquivalentClasses(:CellPart ObjectIntersectionOf(
+             ObjectSomeValuesFrom(:po :Cell)
+             :Struct
+         ))
+         SubClassOf(:Dummy ObjectExactCardinality(2 :p :Base))";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.stats.bounds_certified);
+    assert!(out.stats.bounds_split > 0);
+    assert!(out.taxonomy.is_subclass(&class("Src"), &class("CellPart")));
+}
+
+#[test]
+fn split_mirrored_inverse_role_inclusion_detects_inconsistency() {
+    // P1-1: `s ⊑ r⁻` implies `s⁻ ⊑ r`, so `s(b1..b3, a)` feeds three distinct `r`-successors
+    // in `F` to `a: H`, contradicting `H ⊑ ≤2 r.F`.
+    let body = "SubObjectPropertyOf(:s ObjectInverseOf(:r))
+         SubClassOf(:H ObjectMaxCardinality(2 :r :F))
+         SubClassOf(:OtherHolder ObjectExactCardinality(2 :r :F))
+         ClassAssertion(:H :a)
+         ClassAssertion(:F :b1)
+         ClassAssertion(:F :b2)
+         ClassAssertion(:F :b3)
+         DifferentIndividuals(:b1 :b2 :b3)
+         ObjectPropertyAssertion(:s :b1 :a)
+         ObjectPropertyAssertion(:s :b2 :a)
+         ObjectPropertyAssertion(:s :b3 :a)";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (with, _) = classify(&rows, &tight());
+    let (whole, _) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(with.complete && whole.complete);
+    assert_eq!(with.consistent, whole.consistent);
+    assert!(
+        !with.consistent,
+        "mirrored s <= inv(r) with 3 distinct s(bi, a) must be inconsistent"
+    );
+
+    // Also cover EquivalentObjectProperties with ObjectInverseOf, inverse Self, and inverse
+    // role-chain heads feeding a slot property.
+    let equiv_body = "EquivalentObjectProperties(:s ObjectInverseOf(:r))
+         SubClassOf(:H ObjectMaxCardinality(2 :r :F))
+         SubClassOf(:OtherHolder ObjectExactCardinality(2 :r :F))
+         ClassAssertion(:H :a)
+         ClassAssertion(:F :b1)
+         ClassAssertion(:F :b2)
+         ClassAssertion(:F :b3)
+         DifferentIndividuals(:b1 :b2 :b3)
+         ObjectPropertyAssertion(:s :b1 :a)
+         ObjectPropertyAssertion(:s :b2 :a)
+         ObjectPropertyAssertion(:s :b3 :a)";
+    let equiv_axioms = ontology(equiv_body);
+    let equiv_rows: Vec<_> = equiv_axioms.iter().map(|a| &a.kind).collect();
+    let (equiv_with, _) = classify(&equiv_rows, &tight());
+    assert!(equiv_with.complete && !equiv_with.consistent);
+
+    let self_body = "SubClassOf(:H ObjectMaxCardinality(2 :r :F))
+         SubClassOf(:H ObjectIntersectionOf(ObjectHasSelf(ObjectInverseOf(:r)) :F))
+         ClassAssertion(:H :a)
+         ClassAssertion(:F :b1)
+         ClassAssertion(:F :b2)
+         DifferentIndividuals(:a :b1 :b2)
+         ObjectPropertyAssertion(:r :a :b1)
+         ObjectPropertyAssertion(:r :a :b2)";
+    let self_axioms = ontology(self_body);
+    let self_rows: Vec<_> = self_axioms.iter().map(|a| &a.kind).collect();
+    let (self_with, _) = classify(&self_rows, &tight());
+    assert!(self_with.complete && !self_with.consistent);
+
+    let chain_head_body = "SubObjectPropertyOf(ObjectPropertyChain(:p :q) ObjectInverseOf(:r))
+         SubClassOf(:H ObjectMaxCardinality(2 :r :F))
+         SubClassOf(:OtherHolder ObjectExactCardinality(2 :r :F))
+         ClassAssertion(:H :a)
+         ClassAssertion(:F :b1)
+         ClassAssertion(:F :b2)
+         ClassAssertion(:F :b3)
+         DifferentIndividuals(:b1 :b2 :b3)
+         ObjectPropertyAssertion(:p :b1 :m1)
+         ObjectPropertyAssertion(:q :m1 :a)
+         ObjectPropertyAssertion(:p :b2 :m2)
+         ObjectPropertyAssertion(:q :m2 :a)
+         ObjectPropertyAssertion(:p :b3 :m3)
+         ObjectPropertyAssertion(:q :m3 :a)";
+    let chain_axioms = ontology(chain_head_body);
+    let chain_rows: Vec<_> = chain_axioms.iter().map(|a| &a.kind).collect();
+    let (chain_with, _) = classify(&chain_rows, &tight());
+    let (chain_whole, _) = classify(
+        &chain_rows,
+        &Limits {
+            bounds: false,
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(chain_with.consistent, chain_whole.consistent);
+}
+
+#[test]
+fn pure_complement_fast_existential_preorder_preserves_absorbed_filler_label() {
+    // P1-2: `∃r.B ⊑ ∀r.A`, `D_B ≡ ¬∃r.B`, `D_A ≡ ¬∃r.A` must keep `A` unabsorbed in the
+    // positive-only fast path so R3 adds `A` to `B`'s witness, entailing `D_A ⊑ D_B`.
+    let body = "SubClassOf(ObjectSomeValuesFrom(:r :B) ObjectAllValuesFrom(:r :A))
+         EquivalentClasses(:DB ObjectComplementOf(ObjectSomeValuesFrom(:r :B)))
+         EquivalentClasses(:DA ObjectComplementOf(ObjectSomeValuesFrom(:r :A)))";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.stats.bounds_certified);
+    assert!(
+        out.taxonomy.is_subclass(&class("DA"), &class("DB")),
+        "DA <= DB must be entailed when exists r.B <= forall r.A"
+    );
+}
+
+#[test]
+fn pure_complement_exact_cardinality_zero_triggers_clash_testing() {
+    // P1-3: both unqualified and qualified `ObjectExactCardinality(0, ...)` act as negative
+    // constraints and must trigger Phase 3 clash testing.
+    let unqual = "SubClassOf(:A ObjectExactCardinality(0 :r))
+         EquivalentClasses(:D ObjectComplementOf(ObjectSomeValuesFrom(:r owl:Thing)))";
+    let out_unqual = assert_bounds_matches_whole_dl(unqual, tight());
+    assert!(out_unqual.stats.bounds_certified);
+    assert!(
+        out_unqual.taxonomy.is_subclass(&class("A"), &class("D")),
+        "unqualified ObjectExactCardinality(0 :r) must entail A <= D"
+    );
+
+    let qual = "SubClassOf(:A ObjectExactCardinality(0 :r :C))
+         EquivalentClasses(:D ObjectComplementOf(ObjectSomeValuesFrom(:r :C)))";
+    let out_qual = assert_bounds_matches_whole_dl(qual, tight());
+    assert!(out_qual.stats.bounds_certified);
+    assert!(
+        out_qual.taxonomy.is_subclass(&class("A"), &class("D")),
+        "qualified ObjectExactCardinality(0 :r :C) must entail A <= D"
+    );
+}
+
+#[test]
+fn pure_complement_global_sweep_preserves_uncovered_ancestor_clash() {
+    // P1-4: `(B, D)` is covered early by Step 3a-extended because `B` is in `disj_nodes`,
+    // while `A` is not. The global sweep must not drop uncovered ancestor `A` in favor of `B`.
+    let body = "SubClassOf(:B :A)
+         SubClassOf(:A ObjectAllValuesFrom(:r :W))
+         DisjointClasses(:V :W)
+         DisjointClasses(:B :Z)
+         EquivalentClasses(:D ObjectComplementOf(ObjectSomeValuesFrom(:r :V)))";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.stats.bounds_certified);
+    assert!(out.taxonomy.is_subclass(&class("B"), &class("D")));
+    assert!(
+        out.taxonomy.is_subclass(&class("A"), &class("D")),
+        "uncovered ancestor A must still be tested and entail A <= D"
+    );
+
+    // Multi-parent DAG: `B` has parents `A` and `C`; discovering `(C, D)` first via `C2 <= C`
+    // must not strand uncovered parent `A`.
+    let dag_body = "SubClassOf(:B :A)
+         SubClassOf(:B :C)
+         SubClassOf(:C2 :C)
+         SubClassOf(:A ObjectAllValuesFrom(:r :W))
+         SubClassOf(:C ObjectAllValuesFrom(:r :W))
+         DisjointClasses(:V :W)
+         EquivalentClasses(:D ObjectComplementOf(ObjectSomeValuesFrom(:r :V)))";
+    let dag_out = assert_bounds_matches_whole_dl(dag_body, tight());
+    assert!(dag_out.stats.bounds_certified);
+    assert!(dag_out.taxonomy.is_subclass(&class("A"), &class("D")));
+    assert!(dag_out.taxonomy.is_subclass(&class("C"), &class("D")));
+    assert!(dag_out.taxonomy.is_subclass(&class("B"), &class("D")));
+    assert!(dag_out.taxonomy.is_subclass(&class("C2"), &class("D")));
+}
+
+#[test]
+fn pure_complement_declines_boolean_datatype_has_value() {
+    // P1-5: fixed OWL datatypes (such as xsd:boolean) break the Horn direct-product argument
+    // for `D <= A`, so `complement` must decline and standard DL classification must entail
+    // `D <= A`.
+    let body = "SubClassOf(owl:Thing DataSomeValuesFrom(:p xsd:boolean))
+         EquivalentClasses(:A DataHasValue(:p \"false\"^^xsd:boolean))
+         EquivalentClasses(:D ObjectComplementOf(DataHasValue(:p \"true\"^^xsd:boolean)))";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    assert!(
+        !complement::applies(&rows, 1, &tight()).unwrap(),
+        "datatype-bearing pure complement ontology must decline complement reduction"
+    );
+    let (whole, _) = classify(
+        &rows,
+        &Limits {
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(whole.complete && whole.consistent);
+    assert!(
+        whole.taxonomy.is_subclass(&class("D"), &class("A")),
+        "boolean DataHasValue ontology must entail D <= A"
+    );
+}
+
+#[test]
+fn pure_complement_large_disjoint_set_stays_bounded_and_leaks_zero_meter_bytes() {
+    // P1-6: large DisjointClasses set must not materialize O(N^2) ordered pairs, and
+    // complement::classify must leak zero meter bytes on decline/memory refusal (checked by
+    // the debug_assert_eq!(meter.mark(), 0) inside complement::classify).
+    use std::fmt::Write;
+    let n = 1500usize;
+    let mut body = String::from("DisjointClasses(");
+    for i in 0..n {
+        let _ = write!(body, ":C{i} ");
+    }
+    body.push_str(")\nSubClassOf(:C0 :P)\n");
+    body.push_str("EquivalentClasses(:D ObjectComplementOf(ObjectSomeValuesFrom(:r :X)))\n");
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+
+    // 1. Tight refusal budget: must return cleanly without panicking on meter leak.
+    let tiny_limits = Limits {
+        max_memory: Some(8 * 1024),
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut sat = Saturation::new();
+    let res = sat.classify(&rows, None, &tiny_limits);
+    assert!(matches!(res, Err(Error::Memory { .. })));
+
+    // 2. Reasonable budget (well below O(N^2) = 36+ MiB): must succeed cleanly.
+    let bounded_limits = Limits {
+        max_memory: Some(32 * 1024 * 1024),
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut sat2 = Saturation::new();
+    let out = sat2.classify(&rows, None, &bounded_limits).unwrap();
+    assert!(out.complete && out.consistent);
+    // Also test a pure-complement ontology under tight refusal budgets where `complement`
+    // is entered via `bounds::classify` (min_defs = 1) and must leave meter.mark() == 0.
+    let mut sat3 = Saturation::new();
+    let mid_limits = Limits {
+        max_memory: Some(256 * 1024),
+        threads: 1,
+        ..tight()
+    };
+    let _ = sat3.classify(&rows, None, &mid_limits);
+}
+
+#[test]
+fn roots_only_individuals_covers_data_same_diff_nominals_haskey_and_swrl() {
+    // P3 + P2-1: cover DataPropertyAssertion (plain vs datatype-checker/negative),
+    // SameIndividual, DifferentIndividuals, nominals, HasKey, SWRL-generated assertions,
+    // and cancellation polling of `individuals_are_roots_only`.
+    let plain_data = "TransitiveObjectProperty(:po)
+         InverseObjectProperties(:po :hp)
+         SubClassOf(:Part ObjectSomeValuesFrom(:po :Whole))
+         SubClassOf(ObjectSomeValuesFrom(:hp :Part) :HasPart)
+         SubClassOf(:Whole ObjectSomeValuesFrom(:hp :Part))
+         ClassAssertion(:Whole :ind1)
+         DataPropertyAssertion(:label :ind1 \"alpha\"^^xsd:string)";
+    let ax_pd = ontology(plain_data);
+    let r_pd: Vec<_> = ax_pd.iter().map(|a| &a.kind).collect();
+    let mut s_pd = Saturation::new();
+    let out_pd = s_pd.classify(&r_pd, None, &Limits::default()).unwrap();
+    assert!(out_pd.complete && out_pd.consistent);
+    assert!(
+        s_pd.index
+            .as_ref()
+            .unwrap()
+            .individuals_are_roots_only(&|| false),
+        "plain DataPropertyAssertion normalizes to a unary told subsumer and stays roots-only"
+    );
+    assert!(
+        !s_pd
+            .index
+            .as_ref()
+            .unwrap()
+            .individuals_are_roots_only(&|| true),
+        "cancellation callback must conservatively decline roots-only absorption"
+    );
+
+    // NegativeDataPropertyAssertion introduces `Conj(Nominal, DataSome)` -> not roots-only.
+    let neg_data = "ClassAssertion(:A :ind1)
+         NegativeDataPropertyAssertion(:label :ind1 \"alpha\"^^xsd:string)";
+    let ax_nd = ontology(neg_data);
+    let r_nd: Vec<_> = ax_nd.iter().map(|a| &a.kind).collect();
+    let mut s_nd = Saturation::new();
+    let out_nd = s_nd.classify(&r_nd, None, &Limits::default()).unwrap();
+    assert!(out_nd.complete && out_nd.consistent);
+    assert!(
+        !s_nd
+            .index
+            .as_ref()
+            .unwrap()
+            .individuals_are_roots_only(&|| false)
+    );
+
+    // SameIndividual -> Nominal(ind1) has told subsumer Nominal(ind2) -> not roots-only.
+    let same_ind = "ClassAssertion(:A :ind1)
+         SameIndividual(:ind1 :ind2)";
+    let ax_si = ontology(same_ind);
+    let r_si: Vec<_> = ax_si.iter().map(|a| &a.kind).collect();
+    let mut s_si = Saturation::new();
+    let out_si = s_si.classify(&r_si, None, &Limits::default()).unwrap();
+    assert!(out_si.complete && out_si.consistent);
+    assert!(
+        !s_si
+            .index
+            .as_ref()
+            .unwrap()
+            .individuals_are_roots_only(&|| false)
+    );
+
+    // DifferentIndividuals -> disjoint_of(Nominal) is non-empty -> not roots-only.
+    let diff_ind = "ClassAssertion(:A :ind1)
+         ClassAssertion(:A :ind2)
+         DifferentIndividuals(:ind1 :ind2)";
+    let ax_di = ontology(diff_ind);
+    let r_di: Vec<_> = ax_di.iter().map(|a| &a.kind).collect();
+    let mut s_di = Saturation::new();
+    let out_di = s_di.classify(&r_di, None, &Limits::default()).unwrap();
+    assert!(out_di.complete && out_di.consistent);
+    assert!(
+        !s_di
+            .index
+            .as_ref()
+            .unwrap()
+            .individuals_are_roots_only(&|| false)
+    );
+
+    // Nominal in class expression (`ObjectHasValue`) -> Exist(_, Nominal) -> not roots-only.
+    let nominal = "SubClassOf(:A ObjectHasValue(:r :ind1))
+         ClassAssertion(:B :ind1)";
+    let ax_nom = ontology(nominal);
+    let r_nom: Vec<_> = ax_nom.iter().map(|a| &a.kind).collect();
+    let mut s_nom = Saturation::new();
+    let out_nom = s_nom.classify(&r_nom, None, &Limits::default()).unwrap();
+    assert!(out_nom.complete && out_nom.consistent);
+    assert!(
+        !s_nom
+            .index
+            .as_ref()
+            .unwrap()
+            .individuals_are_roots_only(&|| false)
+    );
+
+    // HasKey -> keys non-empty -> not roots-only.
+    let has_key = "HasKey(:A (:r) ())
+         ClassAssertion(:A :ind1)";
+    let ax_hk = ontology(has_key);
+    let r_hk: Vec<_> = ax_hk.iter().map(|a| &a.kind).collect();
+    let mut s_hk = Saturation::new();
+    let out_hk = s_hk.classify(&r_hk, None, &Limits::default()).unwrap();
+    assert!(out_hk.complete && out_hk.consistent);
+    assert!(
+        !s_hk
+            .index
+            .as_ref()
+            .unwrap()
+            .individuals_are_roots_only(&|| false)
+    );
+
+    // SWRL rule generating an ObjectPropertyAssertion must derive the universal target on
+    // the linked individual and disable `individuals_are_roots_only`.
+    let swrl = "SubClassOf(:A ObjectAllValuesFrom(:po :Target))
+         ClassAssertion(:A :ind1)
+         ClassAssertion(:B :ind2)
+         DLSafeRule(
+             Body(ClassAtom(:A Variable(:x)) ClassAtom(:B Variable(:y)))
+             Head(ObjectPropertyAtom(:po Variable(:x) Variable(:y)))
+         )";
+    let ax_swrl = ontology(swrl);
+    let r_swrl: Vec<_> = ax_swrl.iter().map(|a| &a.kind).collect();
+    let mut s_swrl = Saturation::new();
+    let out_swrl = s_swrl.classify(&r_swrl, None, &Limits::default()).unwrap();
+    assert!(out_swrl.complete && out_swrl.consistent);
+    let ind2 = NamedIndividual::new("urn:bounds:ind2");
+    assert!(
+        s_swrl
+            .realization()
+            .unwrap()
+            .types
+            .iter()
+            .find(|(ind, _)| ind == &ind2)
+            .is_some_and(|(_, cs)| cs.iter().any(|c| c == &class("Target"))),
+        "SWRL-generated ObjectPropertyAssertion must propagate universal filler to ind2"
+    );
+}
+
+#[test]
+fn pure_complement_prune_by_clash_work_exhaustion_declines_cleanly() {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            complement::TEST_EXHAUST_PRUNE_WORK.with(|c| c.set(false));
+        }
+    }
+
+    let body = "SubClassOf(:B :A)
+         SubClassOf(:A ObjectAllValuesFrom(:r :W))
+         DisjointClasses(:V :W)
+         EquivalentClasses(:D ObjectComplementOf(ObjectSomeValuesFrom(:r :V)))";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = tight();
+
+    // Baseline: without work exhaustion, complement::classify certifies the full taxonomy.
+    let admitted = std::sync::Arc::new(AtomicUsize::new(0));
+    let session = Session {
+        limits: &limits,
+        admitted: &admitted,
+        held: 0,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    let mut sat = Saturation::new();
+    let mut effort = Effort::default();
+    let baseline = complement::classify(&mut sat, &rows, &session, 0, 1, &mut effort)
+        .unwrap()
+        .expect("baseline pure-complement ontology should certify");
+    assert!(baseline.0);
+    assert!(baseline.1.is_subclass(&class("A"), &class("D")));
+    assert!(baseline.1.is_subclass(&class("B"), &class("D")));
+
+    // Work exhaustion inside prune_by_clash must decline (`Ok(None)`) rather than
+    // silently discarding remaining queued items and certifying an incomplete taxonomy.
+    let _guard = ResetGuard;
+    complement::TEST_EXHAUST_PRUNE_WORK.with(|c| c.set(true));
+    let admitted2 = std::sync::Arc::new(AtomicUsize::new(0));
+    let session2 = Session {
+        limits: &limits,
+        admitted: &admitted2,
+        held: 0,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    let mut sat2 = Saturation::new();
+    let mut effort2 = Effort::default();
+    let exhausted = complement::classify(&mut sat2, &rows, &session2, 0, 1, &mut effort2).unwrap();
+    assert!(
+        exhausted.is_none(),
+        "work exhaustion during prune_by_clash must decline complement classification"
+    );
+}
