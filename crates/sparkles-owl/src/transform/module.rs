@@ -2097,6 +2097,22 @@ fn entity_refs(k: &AxiomKind) -> usize {
         | K::NegativeDataPropertyAssertion(..) => 3,
         K::AnnotationAssertion(..) | K::SubAnnotationPropertyOf(..) => 2,
         K::AnnotationPropertyDomain(..) | K::AnnotationPropertyRange(..) => 1,
+        K::DlSafeRule(rule) => {
+            rule.body
+                .iter()
+                .chain(rule.head.iter())
+                .fold(0usize, |acc, atom| {
+                    let n = match atom {
+                        SwrlAtom::ClassAtom(c, _) => ce_refs(c).saturating_add(1),
+                        SwrlAtom::DataRangeAtom(r, _) => dr_refs(r).saturating_add(1),
+                        SwrlAtom::ObjectPropertyAtom(..) | SwrlAtom::DataPropertyAtom(..) => 3,
+                        SwrlAtom::BuiltInAtom(_, args) => args.len().saturating_add(1),
+                        SwrlAtom::SameIndividualAtom(..)
+                        | SwrlAtom::DifferentIndividualsAtom(..) => 2,
+                    };
+                    acc.saturating_add(n)
+                })
+        }
     }
 }
 
@@ -2152,6 +2168,32 @@ fn literal_scratch(k: &AxiomKind) -> usize {
         K::DataPropertyAssertion(_, _, l) | K::NegativeDataPropertyAssertion(_, _, l) => {
             lit_scratch(l)
         }
+        K::DlSafeRule(rule) => rule
+            .body
+            .iter()
+            .chain(rule.head.iter())
+            .map(|atom| match atom {
+                SwrlAtom::ClassAtom(c, _) => ce_literal_scratch(c),
+                SwrlAtom::DataRangeAtom(r, a) => {
+                    let s = dr_literal_scratch(r);
+                    match a {
+                        SwrlDArg::Literal(l) => s.max(lit_scratch(l)),
+                        SwrlDArg::Variable(_) => s,
+                    }
+                }
+                SwrlAtom::DataPropertyAtom(_, _, SwrlDArg::Literal(l)) => lit_scratch(l),
+                SwrlAtom::BuiltInAtom(_, args) => args
+                    .iter()
+                    .filter_map(|a| match a {
+                        SwrlDArg::Literal(l) => Some(lit_scratch(l)),
+                        SwrlDArg::Variable(_) => None,
+                    })
+                    .max()
+                    .unwrap_or(0),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0),
         _ => 0,
     }
 }
@@ -2300,6 +2342,21 @@ fn ill_literal(k: &AxiomKind) -> bool {
         K::DataPropertyAssertion(_, _, l) | K::NegativeDataPropertyAssertion(_, _, l) => {
             ill_typed(l)
         }
+        K::DlSafeRule(rule) => rule
+            .body
+            .iter()
+            .chain(rule.head.iter())
+            .any(|atom| match atom {
+                SwrlAtom::ClassAtom(c, _) => ill_class(c),
+                SwrlAtom::DataRangeAtom(r, a) => {
+                    ill_range(r) || matches!(a, SwrlDArg::Literal(l) if ill_typed(l))
+                }
+                SwrlAtom::DataPropertyAtom(_, _, SwrlDArg::Literal(l)) => ill_typed(l),
+                SwrlAtom::BuiltInAtom(_, args) => args
+                    .iter()
+                    .any(|a| matches!(a, SwrlDArg::Literal(l) if ill_typed(l))),
+                _ => false,
+            }),
         _ => false,
     }
 }

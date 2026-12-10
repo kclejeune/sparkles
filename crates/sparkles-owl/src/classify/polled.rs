@@ -1460,6 +1460,87 @@ fn hash_axiom_polled(
             hash_str_polled(p.as_str(), h, steps, budget)?;
             hash_str_polled(i.as_str(), h, steps, budget)
         }
+        K::DlSafeRule(rule) => {
+            rule.body.len().hash(h);
+            for atom in &rule.body {
+                hash_swrl_atom_polled(atom, h, steps, budget)?;
+            }
+            rule.head.len().hash(h);
+            for atom in &rule.head {
+                hash_swrl_atom_polled(atom, h, steps, budget)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn hash_swrl_iarg_polled(
+    a: &SwrlIArg,
+    h: &mut FxHasher,
+    steps: &mut usize,
+    budget: &impl ScratchBudget,
+) -> Result<(), Error> {
+    tick(steps, budget)?;
+    std::mem::discriminant(a).hash(h);
+    match a {
+        SwrlIArg::Variable(v) => hash_str_polled(v.as_str(), h, steps, budget),
+        SwrlIArg::Individual(i) => hash_ind_polled(i, h, steps, budget),
+    }
+}
+
+fn hash_swrl_darg_polled(
+    a: &SwrlDArg,
+    h: &mut FxHasher,
+    steps: &mut usize,
+    budget: &impl ScratchBudget,
+) -> Result<(), Error> {
+    tick(steps, budget)?;
+    std::mem::discriminant(a).hash(h);
+    match a {
+        SwrlDArg::Variable(v) => hash_str_polled(v.as_str(), h, steps, budget),
+        SwrlDArg::Literal(l) => hash_lit_polled(l, h, steps, budget),
+    }
+}
+
+fn hash_swrl_atom_polled(
+    atom: &SwrlAtom,
+    h: &mut FxHasher,
+    steps: &mut usize,
+    budget: &impl ScratchBudget,
+) -> Result<(), Error> {
+    tick(steps, budget)?;
+    std::mem::discriminant(atom).hash(h);
+    match atom {
+        SwrlAtom::ClassAtom(c, a) => {
+            hash_ce_polled(c, h, steps, budget)?;
+            hash_swrl_iarg_polled(a, h, steps, budget)
+        }
+        SwrlAtom::DataRangeAtom(r, a) => {
+            hash_dr_polled(r, h, steps, budget)?;
+            hash_swrl_darg_polled(a, h, steps, budget)
+        }
+        SwrlAtom::ObjectPropertyAtom(p, a1, a2) => {
+            hash_ope_polled(p, h, steps, budget)?;
+            hash_swrl_iarg_polled(a1, h, steps, budget)?;
+            hash_swrl_iarg_polled(a2, h, steps, budget)
+        }
+        SwrlAtom::DataPropertyAtom(p, a1, a2) => {
+            hash_str_polled(p.as_str(), h, steps, budget)?;
+            hash_swrl_iarg_polled(a1, h, steps, budget)?;
+            hash_swrl_darg_polled(a2, h, steps, budget)
+        }
+        SwrlAtom::BuiltInAtom(bi, args) => {
+            hash_str_polled(bi.as_str(), h, steps, budget)?;
+            args.len().hash(h);
+            for arg in args {
+                hash_swrl_darg_polled(arg, h, steps, budget)?;
+            }
+            Ok(())
+        }
+        SwrlAtom::SameIndividualAtom(a1, a2) | SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
+            hash_swrl_iarg_polled(a1, h, steps, budget)?;
+            hash_swrl_iarg_polled(a2, h, steps, budget)
+        }
     }
 }
 
@@ -1578,6 +1659,97 @@ fn eq_axiom_polled(
             Ok(eq_str_polled(p1.as_str(), p2.as_str(), steps, budget)?
                 && eq_str_polled(i1.as_str(), i2.as_str(), steps, budget)?)
         }
+        (K::DlSafeRule(r1), K::DlSafeRule(r2)) => Ok(eq_ordered_polled(
+            r1.body.iter(),
+            r2.body.iter(),
+            steps,
+            budget,
+            eq_swrl_atom_polled,
+        )? && eq_ordered_polled(
+            r1.head.iter(),
+            r2.head.iter(),
+            steps,
+            budget,
+            eq_swrl_atom_polled,
+        )?),
+        _ => Ok(false),
+    }
+}
+
+fn eq_swrl_iarg_polled(
+    a: &SwrlIArg,
+    b: &SwrlIArg,
+    steps: &mut usize,
+    budget: &impl ScratchBudget,
+) -> Result<bool, Error> {
+    tick(steps, budget)?;
+    match (a, b) {
+        (SwrlIArg::Variable(v1), SwrlIArg::Variable(v2)) => {
+            eq_str_polled(v1.as_str(), v2.as_str(), steps, budget)
+        }
+        (SwrlIArg::Individual(i1), SwrlIArg::Individual(i2)) => {
+            eq_ind_polled(i1, i2, steps, budget)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn eq_swrl_darg_polled(
+    a: &SwrlDArg,
+    b: &SwrlDArg,
+    steps: &mut usize,
+    budget: &impl ScratchBudget,
+) -> Result<bool, Error> {
+    tick(steps, budget)?;
+    match (a, b) {
+        (SwrlDArg::Variable(v1), SwrlDArg::Variable(v2)) => {
+            eq_str_polled(v1.as_str(), v2.as_str(), steps, budget)
+        }
+        (SwrlDArg::Literal(l1), SwrlDArg::Literal(l2)) => eq_lit_polled(l1, l2, steps, budget),
+        _ => Ok(false),
+    }
+}
+
+fn eq_swrl_atom_polled(
+    a: &SwrlAtom,
+    b: &SwrlAtom,
+    steps: &mut usize,
+    budget: &impl ScratchBudget,
+) -> Result<bool, Error> {
+    tick(steps, budget)?;
+    match (a, b) {
+        (SwrlAtom::ClassAtom(c1, a1), SwrlAtom::ClassAtom(c2, a2)) => {
+            Ok(eq_ce_polled(c1, c2, steps, budget)? && eq_swrl_iarg_polled(a1, a2, steps, budget)?)
+        }
+        (SwrlAtom::DataRangeAtom(r1, a1), SwrlAtom::DataRangeAtom(r2, a2)) => {
+            Ok(eq_dr_polled(r1, r2, steps, budget)? && eq_swrl_darg_polled(a1, a2, steps, budget)?)
+        }
+        (SwrlAtom::ObjectPropertyAtom(p1, a1, b1), SwrlAtom::ObjectPropertyAtom(p2, a2, b2)) => {
+            Ok(eq_ope_polled(p1, p2, steps, budget)?
+                && eq_swrl_iarg_polled(a1, a2, steps, budget)?
+                && eq_swrl_iarg_polled(b1, b2, steps, budget)?)
+        }
+        (SwrlAtom::DataPropertyAtom(p1, a1, b1), SwrlAtom::DataPropertyAtom(p2, a2, b2)) => {
+            Ok(eq_dp_polled(p1, p2, steps, budget)?
+                && eq_swrl_iarg_polled(a1, a2, steps, budget)?
+                && eq_swrl_darg_polled(b1, b2, steps, budget)?)
+        }
+        (SwrlAtom::BuiltInAtom(bi1, args1), SwrlAtom::BuiltInAtom(bi2, args2)) => {
+            Ok(eq_str_polled(bi1.as_str(), bi2.as_str(), steps, budget)?
+                && eq_ordered_polled(
+                    args1.iter(),
+                    args2.iter(),
+                    steps,
+                    budget,
+                    eq_swrl_darg_polled,
+                )?)
+        }
+        (SwrlAtom::SameIndividualAtom(a1, b1), SwrlAtom::SameIndividualAtom(a2, b2))
+        | (
+            SwrlAtom::DifferentIndividualsAtom(a1, b1),
+            SwrlAtom::DifferentIndividualsAtom(a2, b2),
+        ) => Ok(eq_swrl_iarg_polled(a1, a2, steps, budget)?
+            && eq_swrl_iarg_polled(b1, b2, steps, budget)?),
         _ => Ok(false),
     }
 }

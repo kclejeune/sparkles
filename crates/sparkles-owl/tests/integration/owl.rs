@@ -506,6 +506,20 @@ fn writes_and_reads_every_axiom_type() {
             AnnotationProperty::new(ex("note")),
             iri(ex("B")),
         )),
+        Axiom::new(AxiomKind::DlSafeRule(DlSafeRule::new(
+            vec![
+                SwrlAtom::ClassAtom(class("A"), SwrlVariable::new(ex("x")).into()),
+                SwrlAtom::ObjectPropertyAtom(
+                    op("p").into(),
+                    SwrlVariable::new(ex("x")).into(),
+                    SwrlVariable::new(ex("y")).into(),
+                ),
+            ],
+            vec![SwrlAtom::ClassAtom(
+                class("B"),
+                SwrlVariable::new(ex("y")).into(),
+            )],
+        ))),
     ];
     let types: BTreeSet<AxiomType> = axioms.iter().map(|a| a.axiom_type()).collect();
     assert_eq!(
@@ -1886,4 +1900,206 @@ fn xml_literal_namespace_fixes_report_section57() {
             );
         }
     }
+}
+
+#[test]
+fn reads_swrl_dl_safe_rule_from_turtle_and_keeps_variables_out_of_assertions() {
+    let body = decl(
+        "@prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+         @prefix swrlb: <http://www.w3.org/2003/11/swrlb#> .
+         :x a swrl:Variable .
+         :y a swrl:Variable .
+         :v a swrl:Variable .
+         [] a swrl:Imp ;
+            rdfs:label \"adult-rule\" ;
+            swrl:body [ a swrl:AtomList ;
+                        rdf:first [ a swrl:ClassAtom ; swrl:classPredicate :A ; swrl:argument1 :x ] ;
+                        rdf:rest [ a swrl:AtomList ;
+                                   rdf:first [ a swrl:IndividualPropertyAtom ;
+                                               swrl:propertyPredicate :p ;
+                                               swrl:argument1 :x ;
+                                               swrl:argument2 :y ] ;
+                                   rdf:rest [ a swrl:AtomList ;
+                                              rdf:first [ a swrl:DatavaluedPropertyAtom ;
+                                                          swrl:propertyPredicate :d ;
+                                                          swrl:argument1 :x ;
+                                                          swrl:argument2 :v ] ;
+                                              rdf:rest [ a swrl:AtomList ;
+                                                         rdf:first [ a swrl:DataRangeAtom ;
+                                                                     swrl:dataRange xsd:integer ;
+                                                                     swrl:argument1 :v ] ;
+                                                         rdf:rest [ a swrl:AtomList ;
+                                                                    rdf:first [ a swrl:BuiltinAtom ;
+                                                                                swrl:builtin swrlb:greaterThan ;
+                                                                                swrl:arguments ( :v 18 ) ] ;
+                                                                    rdf:rest [ a swrl:AtomList ;
+                                                                               rdf:first [ a swrl:DifferentIndividualsAtom ;
+                                                                                           swrl:argument1 :x ;
+                                                                                           swrl:argument2 :y ] ;
+                                                                               rdf:rest rdf:nil ] ] ] ] ] ] ;
+            swrl:head [ a swrl:AtomList ;
+                        rdf:first [ a swrl:ClassAtom ; swrl:classPredicate :B ; swrl:argument1 :x ] ;
+                        rdf:rest [ a swrl:AtomList ;
+                                   rdf:first [ a swrl:SameIndividualAtom ;
+                                               swrl:argument1 :y ;
+                                               swrl:argument2 :b ] ;
+                                   rdf:rest rdf:nil ] ] .",
+    );
+    let o = strict(&body);
+    assert!(o.unmapped.is_empty(), "unmapped: {:?}", o.unmapped);
+    assert!(
+        o.errors().next().is_none(),
+        "diagnostics: {:?}",
+        o.diagnostics
+    );
+    let rules: Vec<&Axiom> = o
+        .axiom_set()
+        .filter(|a| a.axiom_type() == AxiomType::DlSafeRule)
+        .collect();
+    assert_eq!(rules.len(), 1, "axioms: {:?}", ofn(&o));
+    let AxiomKind::DlSafeRule(rule) = &rules[0].kind else {
+        unreachable!();
+    };
+    assert!(rule.is_dl_safe());
+    assert_eq!(rule.body.len(), 6);
+    assert_eq!(rule.head.len(), 2);
+    assert_eq!(rules[0].annotations.len(), 1);
+    // Variables and swrl:AtomList must NOT become assertions or named individuals.
+    for ax in o.axiom_set() {
+        assert!(
+            !matches!(
+                &ax.kind,
+                AxiomKind::ClassAssertion(_, _)
+                    | AxiomKind::ObjectPropertyAssertion(_, _, _)
+                    | AxiomKind::DataPropertyAssertion(_, _, _)
+            ),
+            "unexpected assertion from SWRL rule: {ax}"
+        );
+    }
+    assert!(
+        report(&o, Profile::Dl).conforms,
+        "{:?}",
+        report(&o, Profile::Dl).violations
+    );
+    assert!(!report(&o, Profile::El).conforms);
+    assert!(!report(&o, Profile::Ql).conforms);
+    assert!(!report(&o, Profile::Rl).conforms);
+
+    // Round-trip through RDF triples and OFN.
+    let mut fresh = write::counter("swrl");
+    let triples = write::ontology_triples(&o.header, o.axiom_set(), &mut fresh);
+    let o2 = read::read_graph(
+        triples,
+        ReadOptions {
+            mode: Mode::Strict,
+            ..Default::default()
+        },
+    );
+    assert!(
+        o2.unmapped.is_empty(),
+        "round-trip unmapped: {:?}",
+        o2.unmapped
+    );
+    assert!(o2.contains(rules[0]), "missing rule after RDF round-trip");
+}
+
+#[test]
+fn reads_swrl_rule_from_rdf_xml_and_reports_non_dl_safe_rule() {
+    let rdf_xml = r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xmlns:swrl="http://www.w3.org/2003/11/swrl#"
+         xmlns:ex="http://example.org/">
+  <owl:Ontology rdf:about="http://example.org/onto"/>
+  <owl:Class rdf:about="http://example.org/A"/>
+  <owl:Class rdf:about="http://example.org/B"/>
+  <swrl:Variable rdf:about="http://example.org/x"/>
+  <swrl:Variable rdf:about="http://example.org/y"/>
+  <swrl:Imp>
+    <swrl:body>
+      <swrl:AtomList>
+        <rdf:first>
+          <swrl:ClassAtom>
+            <swrl:classPredicate rdf:resource="http://example.org/A"/>
+            <swrl:argument1 rdf:resource="http://example.org/x"/>
+          </swrl:ClassAtom>
+        </rdf:first>
+        <rdf:rest rdf:resource="http://www.w3.org/1999/02/22-rdf-syntax-ns#nil"/>
+      </swrl:AtomList>
+    </swrl:body>
+    <swrl:head>
+      <swrl:AtomList>
+        <rdf:first>
+          <swrl:ClassAtom>
+            <swrl:classPredicate rdf:resource="http://example.org/B"/>
+            <swrl:argument1 rdf:resource="http://example.org/y"/>
+          </swrl:ClassAtom>
+        </rdf:first>
+        <rdf:rest rdf:resource="http://www.w3.org/1999/02/22-rdf-syntax-ns#nil"/>
+      </swrl:AtomList>
+    </swrl:head>
+  </swrl:Imp>
+</rdf:RDF>"#;
+    let triples: Vec<Triple> = RdfParser::from_format(RdfFormat::RdfXml)
+        .for_reader(rdf_xml.as_bytes())
+        .map(|q| q.expect("rdf/xml").into())
+        .collect();
+    let o = read::read_graph(
+        triples,
+        ReadOptions {
+            mode: Mode::Strict,
+            ..Default::default()
+        },
+    );
+    assert!(o.unmapped.is_empty(), "unmapped: {:?}", o.unmapped);
+    assert!(
+        o.diagnostics.iter().any(|d| d.code == "unsafe-rule"),
+        "expected unsafe-rule diagnostic, got {:?}",
+        o.diagnostics
+    );
+    let dl = report(&o, Profile::Dl);
+    assert!(
+        !dl.conforms,
+        "non-DL-safe rule must violate OWL 2 DL profile"
+    );
+}
+
+#[test]
+fn swrl_malformed_rdf_rule_emits_warning_and_stays_unmapped() {
+    let body = format!(
+        "{PREFIXES}\n\
+         @prefix swrl: <http://www.w3.org/2003/11/swrl#> .\n\
+         :onto a owl:Ontology .\n\
+         :A a owl:Class .\n\
+         :x a swrl:Variable .\n\
+         _:r1 a swrl:Imp ;\n\
+              swrl:body [ a swrl:AtomList ;\n\
+                          rdf:first [ a swrl:ClassAtom ; swrl:classPredicate :A ; swrl:argument1 :x ] ;\n\
+                          rdf:rest rdf:nil ] .\n\
+         _:r2 a swrl:Imp ;\n\
+              swrl:body [ a swrl:AtomList ;\n\
+                          rdf:first [ a :UnknownAtomType ] ;\n\
+                          rdf:rest rdf:nil ] ;\n\
+              swrl:head rdf:nil ."
+    );
+    let o = strict(&body);
+    let warn_count = o
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "malformed-swrl-rule")
+        .count();
+    assert_eq!(
+        warn_count, 2,
+        "expected two malformed-swrl-rule warnings, got {:?}",
+        o.diagnostics
+    );
+    assert!(
+        !o.unmapped.is_empty(),
+        "leftover triples from malformed SWRL rules must remain unmapped"
+    );
+    assert!(
+        o.axiom_set()
+            .all(|a| a.axiom_type() != AxiomType::DlSafeRule),
+        "malformed SWRL rules must not produce DlSafeRule axioms"
+    );
 }

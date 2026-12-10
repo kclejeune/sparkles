@@ -12843,6 +12843,65 @@ rules, which it does not parse, are taken out. The
 holds each comparison, and [roadmap item 1750](../../ROADMAP.md) owns the cases that
 decline.
 
+#### DL-safe SWRL rule parsing and classification
+
+Roadmap item 970 adds a typed `DlSafeRule` (aliased as `DLSafeRule`) axiom with
+`SwrlAtom` variants for class, data-range, object-property, data-property,
+same-individual, different-individuals and built-in atoms across `sparkles-ontology`
+and `sparkles-owl`. The functional-style syntax, RDF/XML, Turtle, OWL/XML and JSON
+codecs parse and round-trip `DLSafeRule` axioms with their annotations, keep
+`swrl:Variable` and `swrl:AtomList` triples out of individual assertions and entity
+signatures, emit an `unsafe-rule` diagnostic on non-DL-safe rules, and classify
+`DLSafeRule` outside OWL 2 EL, QL and RL while validating DL-safety under OWL 2 DL.
+
+For roadmap item 971's classification scope, `sparkles-owl` evaluates `DLSafeRule`
+axioms under sound OWL 2 DL-safe semantics (Motik, Sattler and Studer 2005), restricting
+every individual variable to the named individuals explicitly occurring in the ontology
+so unnamed existential witnesses never fire a rule. Data variables follow open-world
+OWL 2 value-space semantics rather than closed-world literal enumeration. Forward
+chaining binds data variables from entailed concrete data-property assertions and
+functional `swrlb` built-in outputs as a sound lower bound, while Stage 4 folds unary
+data variables with `DataRangeAtom` constraints losslessly into `DataSomeValuesFrom`
+expressions and grounds multi-variable data built-ins or head data variables only when
+each introducing property is a `FunctionalDataProperty` with a concrete entailed value
+on every surviving candidate individual or when functional `swrlb` built-ins determine
+the value from literals alone. Any other open-world data-variable pattern, numeric
+comparison over non-functional properties where floating-point promotion could apply,
+or undecidable datatype/built-in evaluation declines cleanly and leaves the rule in
+`excluded` rather than dropping a ground clause. Literal value identity and
+`DataRangeAtom` membership reuse the classifier's `dtcheck` OWL 2 value-space checker
+(including `DatatypeDefinition` axioms, string and date-time subtype chains, and strict
+disjointness between `owl:real`/`xsd:decimal`/`xsd:integer` and `xsd:float`/`xsd:double`),
+while `swrlb` arithmetic performs exact integer and decimal computation with XPath
+numeric type promotion and half-toward-positive-infinity rounding.
+
+Evaluation runs in four metered and cancellable stages isolated from non-SWRL runs and
+`.text.sparkles_sat`: a sound lower bound over the OWL axioms alone, a fast rolled-up
+upper-bound sandwich over tree-shaped strengthenings, a sound forward-chaining fixpoint
+over entailed ABox facts including `SameIndividual`, `DifferentIndividuals`,
+`DisjointClasses`, property hierarchies and standard `swrlb` built-ins, and an exact
+conservative OWL 2 DL grounding using a fresh auxiliary linking property outside
+`dl_reduce`'s internal prefix so Stage 4b remains eligible for reductions, projection
+and locality. Rules that are not DL-safe, use unsupported built-ins while the lower
+bound remains consistent, or exceed grounding budgets decline cleanly and remain in
+`excluded`. An inconsistent sound lower bound certifies the full ontology inconsistent
+and complete by monotonicity even beside excluded axioms or unsupported built-ins.
+
+On `forge` across one and four threads under both cautious and eager expansion, all
+four arms produce byte-identical taxonomies and realizations for the three SWRL
+ontologies in the ORE 2015 DL set. `ore_ont_2526.owl` (three cyclic `DLSafeRule`
+axioms) certifies consistent and complete in 1.77 to 1.99 s (64 classes, 16
+individuals, 55 class assertions, 64 to 68 MiB peak RSS) and matches Konclude
+0.7.0-1138 on `atlas` strictly on both reduced taxonomy (66 nodes, 68 edges, zero
+differences) and realization (55 assertions, zero differences). `ore_ont_10860.owl`
+(17 `DLSafeRule` axioms including two non-standard Stanford SWRLTab built-ins in one
+rule) certifies inconsistent and complete in 1.32 to 1.38 s (176 unsatisfiable classes,
+73 to 81 MiB peak RSS) when its built-in-free rule derives an object-property assertion
+from disjoint department and clinic classes that contradicts `ObjectExactCardinality(0)`.
+`ore_ont_2669.owl` (eight `DLSafeRule` axioms) certifies inconsistent and complete in
+0.23 to 0.24 s (89 unsatisfiable classes). Materialization and query-time execution of
+DL-safe SWRL rules remain under [roadmap item 971](../../ROADMAP.md).
+
 ### Roadmap follow-ups
 
 #### Incremental native DL classification

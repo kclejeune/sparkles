@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### DL-safe SWRL rule parsing and OWL 2 DL classification
+
+`sparkles-ontology` and `sparkles-owl` now parse and round-trip SWRL `DLSafeRule`
+axioms across functional-style syntax, RDF/XML, Turtle, OWL/XML and JSON as a typed
+`DlSafeRule` (`DLSafeRule`) AST covering `ClassAtom`, `DataRangeAtom`,
+`ObjectPropertyAtom`, `DataPropertyAtom`, `SameIndividualAtom`,
+`DifferentIndividualsAtom` and `BuiltInAtom` (closing roadmap item 970). SWRL
+variables and `swrl:AtomList` nodes remain out of individual assertions and entity
+signatures, non-DL-safe rules emit an `unsafe-rule` diagnostic and fail OWL 2 DL
+profile checks, and `DLSafeRule` axioms are excluded from the OWL 2 EL, QL and RL
+profiles.
+
+`sparkles-owl`'s classifier now evaluates `DLSafeRule` axioms under sound OWL 2 DL-safe
+semantics (advancing roadmap item 971), binding individual variables strictly to named
+individuals so unnamed existential witnesses never trigger rules. A four-stage metered
+evaluator combines an OWL-only lower bound, a rolled-up upper-bound sandwich, a sound
+forward-chaining fixpoint with `swrlb` built-ins and `DisjointClasses`-entailed
+inequalities, and exact conservative OWL 2 DL grounding via a fresh auxiliary linking
+property, declining cleanly on non-DL-safe rules or unsupported built-ins whenever the
+lower bound remains consistent. On `forge`, `ore_ont_2526.owl` now classifies
+completely and consistently in 1.77 to 1.99 s with strict Konclude 0.7.0-1138 agreement
+on `atlas` across taxonomy and realization, `ore_ont_10860.owl` certifies completely
+inconsistent in 1.32 to 1.38 s, and `ore_ont_2669.owl` certifies completely
+inconsistent in 0.23 to 0.24 s, each byte-identical across one and four threads under
+both cautious and eager expansion.
+
 ### Horn bounds refinements and synthetic root for individual-free data attempts
 
 The Horn bounds now settle seven more of the held-out and final ORE 2015 DL inputs:

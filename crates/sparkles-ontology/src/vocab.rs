@@ -5,6 +5,8 @@ pub const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 pub const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 pub const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 pub const OWL: &str = "http://www.w3.org/2002/07/owl#";
+pub const SWRL: &str = "http://www.w3.org/2003/11/swrl#";
+pub const SWRLB: &str = "http://www.w3.org/2003/11/swrlb#";
 
 macro_rules! iris {
     ($($name:ident = $ns:ident $local:literal;)*) => {
@@ -24,6 +26,9 @@ macro_rules! concat_ns {
     };
     (OWL, $l:literal) => {
         concat!("http://www.w3.org/2002/07/owl#", $l)
+    };
+    (SWRL, $l:literal) => {
+        concat!("http://www.w3.org/2003/11/swrl#", $l)
     };
 }
 
@@ -140,6 +145,26 @@ iris! {
     OWL_ANNOTATED_SOURCE = OWL "annotatedSource";
     OWL_ANNOTATED_PROPERTY = OWL "annotatedProperty";
     OWL_ANNOTATED_TARGET = OWL "annotatedTarget";
+
+    SWRL_IMP = SWRL "Imp";
+    SWRL_VARIABLE = SWRL "Variable";
+    SWRL_ATOM_LIST = SWRL "AtomList";
+    SWRL_BODY = SWRL "body";
+    SWRL_HEAD = SWRL "head";
+    SWRL_CLASS_ATOM = SWRL "ClassAtom";
+    SWRL_CLASS_PREDICATE = SWRL "classPredicate";
+    SWRL_DATA_RANGE_ATOM = SWRL "DataRangeAtom";
+    SWRL_DATA_RANGE = SWRL "dataRange";
+    SWRL_INDIVIDUAL_PROPERTY_ATOM = SWRL "IndividualPropertyAtom";
+    SWRL_DATAVALUED_PROPERTY_ATOM = SWRL "DatavaluedPropertyAtom";
+    SWRL_PROPERTY_PREDICATE = SWRL "propertyPredicate";
+    SWRL_SAME_INDIVIDUAL_ATOM = SWRL "SameIndividualAtom";
+    SWRL_DIFFERENT_INDIVIDUALS_ATOM = SWRL "DifferentIndividualsAtom";
+    SWRL_BUILTIN_ATOM = SWRL "BuiltinAtom";
+    SWRL_BUILTIN = SWRL "builtin";
+    SWRL_ARGUMENTS = SWRL "arguments";
+    SWRL_ARGUMENT1 = SWRL "argument1";
+    SWRL_ARGUMENT2 = SWRL "argument2";
 }
 
 /// The built-in annotation properties of the structural specification's §5.5.

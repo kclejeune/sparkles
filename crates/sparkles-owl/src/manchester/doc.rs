@@ -1278,6 +1278,14 @@ pub fn write_document<'a>(
                     .push((&ax.annotations, i));
                 report.written_axioms += 1;
             }
+            K::DlSafeRule(_) => {
+                report.skip_or_err(
+                    options,
+                    ofn,
+                    ax,
+                    "Manchester syntax does not represent DLSafeRule axioms",
+                )?;
+            }
         }
         if report.written_axioms > written_before {
             collect_axiom_entity_refs(&ax.kind, &mut written_refs);

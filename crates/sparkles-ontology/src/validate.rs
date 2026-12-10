@@ -136,6 +136,21 @@ pub fn axiom_checked(
         }
         K::SameIndividual(is) => need(is.len(), 1, name),
         K::DifferentIndividuals(is) => need(is.len(), 2, name),
+        K::DlSafeRule(rule) => {
+            for atom in rule.body.iter().chain(rule.head.iter()) {
+                poll()?;
+                match atom {
+                    SwrlAtom::ClassAtom(c, _) => class_expression_checked(c, poll)?,
+                    SwrlAtom::DataRangeAtom(r, _) => data_range_checked(r, poll)?,
+                    SwrlAtom::BuiltInAtom(_, args) => need(args.len(), 1, "BuiltInAtom")?,
+                    SwrlAtom::ObjectPropertyAtom(..)
+                    | SwrlAtom::DataPropertyAtom(..)
+                    | SwrlAtom::SameIndividualAtom(..)
+                    | SwrlAtom::DifferentIndividualsAtom(..) => {}
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

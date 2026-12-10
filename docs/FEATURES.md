@@ -76,7 +76,9 @@ QL rewriting and cached demand derivation. Explanations produce derivation trees
 why-not hypotheses, entailment diffs and minimal supports.
 
 The native [OWL 2 ontology API and classifier](reasoning/owl-classification.md#owl-2-ontologies)
-reads, edits and classifies OWL 2 EL, Horn-SHIQ and bounded counting DL ontologies.
+reads, edits and classifies OWL 2 EL, Horn-SHIQ and bounded counting DL ontologies,
+including DL-safe SWRL `DLSafeRule` axioms parsed from functional-style syntax, RDF/XML,
+Turtle, OWL/XML and JSON.
 When a Horn-SHIQ run exceeds its memory budget, it retries with deferred automaton states before falling back to OWL 2 EL. It checks large datatype components on demand. Checked models and proofs can establish class and instance answers for enumerated fillers with counting, and Horn countermodels with bounded locality can certify finite unions with qualified counts. Horn lower and upper bounds can settle an ontology after a bounded disjunctive run falls back, including one whose named individuals take different disjuncts of a union. The ontology API supports the OWL form of [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models).
 Validation covers [SHACL 1.2](reasoning/validation.md#shacl),
 [ShEx 2.2](reasoning/validation.md#shex), combined write guards and

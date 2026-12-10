@@ -133,10 +133,9 @@ pub(super) fn axiom(ax: &Axiom) -> Vec<Broken> {
         K::DataPropertyRange(_, r) | K::DatatypeDefinition(_, r) => dr(r, &mut out),
         K::HasKey(c, ..) => sub(c, &mut out),
         K::ClassAssertion(c, _) => sup(c, &mut out),
-        K::DisjointUnion(..) | K::ReflexiveObjectProperty(_) => out.push(broken(
-            AXIOMS,
-            format!("{} is not allowed", ax.axiom_type().name()),
-        )),
+        K::DisjointUnion(..) | K::ReflexiveObjectProperty(_) | K::DlSafeRule(_) => out.push(
+            broken(AXIOMS, format!("{} is not allowed", ax.axiom_type().name())),
+        ),
         _ => {}
     }
     for d in datatypes(&ax.kind) {

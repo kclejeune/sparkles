@@ -335,6 +335,67 @@ pub fn axiom_fits_bytes(ax: &Axiom, max_bytes: usize) -> bool {
         K::AnnotationPropertyDomain(p, i) | K::AnnotationPropertyRange(p, i) => {
             c.add(22) && c.iri(p.as_str()) && c.iri(i.as_str())
         }
+        K::DlSafeRule(rule) => {
+            c.add(24)
+                && rule
+                    .body
+                    .iter()
+                    .chain(rule.head.iter())
+                    .all(|atom| match atom {
+                        SwrlAtom::ClassAtom(ce, a) => {
+                            c.add(24)
+                                && c.ce(ce)
+                                && match a {
+                                    SwrlIArg::Variable(v) => c.add(24) && c.iri(v.as_str()),
+                                    SwrlIArg::Individual(i) => c.ind(i),
+                                }
+                        }
+                        SwrlAtom::DataRangeAtom(dr, a) => {
+                            c.add(24)
+                                && c.dr(dr)
+                                && match a {
+                                    SwrlDArg::Variable(v) => c.add(24) && c.iri(v.as_str()),
+                                    SwrlDArg::Literal(l) => c.lit(l),
+                                }
+                        }
+                        SwrlAtom::ObjectPropertyAtom(p, a1, a2) => {
+                            c.add(32)
+                                && c.ope(p)
+                                && [a1, a2].iter().all(|a| match a {
+                                    SwrlIArg::Variable(v) => c.add(24) && c.iri(v.as_str()),
+                                    SwrlIArg::Individual(i) => c.ind(i),
+                                })
+                        }
+                        SwrlAtom::DataPropertyAtom(p, a1, a2) => {
+                            c.add(32)
+                                && c.iri(p.as_str())
+                                && match a1 {
+                                    SwrlIArg::Variable(v) => c.add(24) && c.iri(v.as_str()),
+                                    SwrlIArg::Individual(i) => c.ind(i),
+                                }
+                                && match a2 {
+                                    SwrlDArg::Variable(v) => c.add(24) && c.iri(v.as_str()),
+                                    SwrlDArg::Literal(l) => c.lit(l),
+                                }
+                        }
+                        SwrlAtom::BuiltInAtom(bi, args) => {
+                            c.add(28)
+                                && c.iri(bi.as_str())
+                                && args.iter().all(|a| match a {
+                                    SwrlDArg::Variable(v) => c.add(24) && c.iri(v.as_str()),
+                                    SwrlDArg::Literal(l) => c.lit(l),
+                                })
+                        }
+                        SwrlAtom::SameIndividualAtom(a1, a2)
+                        | SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
+                            c.add(28)
+                                && [a1, a2].iter().all(|a| match a {
+                                    SwrlIArg::Variable(v) => c.add(24) && c.iri(v.as_str()),
+                                    SwrlIArg::Individual(i) => c.ind(i),
+                                })
+                        }
+                    })
+        }
     };
     if !body_ok {
         return false;
@@ -505,6 +566,10 @@ pub fn axiom(ax: &Axiom) -> Value {
             put("property", iri_v(&p.0));
             put("range", iri_v(i));
         }
+        K::DlSafeRule(rule) => {
+            put("body", rule.body.iter().map(swrl_atom).collect());
+            put("head", rule.head.iter().map(swrl_atom).collect());
+        }
     }
     if !ax.annotations.is_empty() {
         m.insert(
@@ -513,6 +578,62 @@ pub fn axiom(ax: &Axiom) -> Value {
         );
     }
     Value::Object(m)
+}
+
+fn swrl_iarg(a: &SwrlIArg) -> Value {
+    match a {
+        SwrlIArg::Variable(v) => json!({ "variable": v.as_str() }),
+        SwrlIArg::Individual(i) => individual(i),
+    }
+}
+
+fn swrl_darg(a: &SwrlDArg) -> Value {
+    match a {
+        SwrlDArg::Variable(v) => json!({ "variable": v.as_str() }),
+        SwrlDArg::Literal(l) => literal(l),
+    }
+}
+
+fn swrl_atom(a: &SwrlAtom) -> Value {
+    match a {
+        SwrlAtom::ClassAtom(c, arg) => json!({
+            "type": "ClassAtom",
+            "class": class_expression(c),
+            "arg": swrl_iarg(arg),
+        }),
+        SwrlAtom::DataRangeAtom(r, arg) => json!({
+            "type": "DataRangeAtom",
+            "range": data_range(r),
+            "arg": swrl_darg(arg),
+        }),
+        SwrlAtom::ObjectPropertyAtom(p, a1, a2) => json!({
+            "type": "ObjectPropertyAtom",
+            "property": ope(p),
+            "arg1": swrl_iarg(a1),
+            "arg2": swrl_iarg(a2),
+        }),
+        SwrlAtom::DataPropertyAtom(p, a1, a2) => json!({
+            "type": "DataPropertyAtom",
+            "property": iri_v(&p.0),
+            "arg1": swrl_iarg(a1),
+            "arg2": swrl_darg(a2),
+        }),
+        SwrlAtom::BuiltInAtom(bi, args) => json!({
+            "type": "BuiltInAtom",
+            "builtin": iri_v(bi),
+            "args": args.iter().map(swrl_darg).collect::<Vec<_>>(),
+        }),
+        SwrlAtom::SameIndividualAtom(a1, a2) => json!({
+            "type": "SameIndividualAtom",
+            "arg1": swrl_iarg(a1),
+            "arg2": swrl_iarg(a2),
+        }),
+        SwrlAtom::DifferentIndividualsAtom(a1, a2) => json!({
+            "type": "DifferentIndividualsAtom",
+            "arg1": swrl_iarg(a1),
+            "arg2": swrl_iarg(a2),
+        }),
+    }
 }
 
 // ------------------------------------------------------------------ reading ------
@@ -1047,6 +1168,23 @@ impl Reader<'_> {
             "AnnotationPropertyRange" => {
                 K::AnnotationPropertyRange(ap("property")?, self.read_iri(field(m, "range")?)?)
             }
+            "DLSafeRule" => {
+                let body_arr = field(m, "body")?
+                    .as_array()
+                    .ok_or_else(|| ModelError("'body' must be an array".into()))?;
+                let head_arr = field(m, "head")?
+                    .as_array()
+                    .ok_or_else(|| ModelError("'head' must be an array".into()))?;
+                let mut body = Vec::with_capacity(body_arr.len());
+                for item in body_arr {
+                    body.push(self.read_swrl_atom(item)?);
+                }
+                let mut head = Vec::with_capacity(head_arr.len());
+                for item in head_arr {
+                    head.push(self.read_swrl_atom(item)?);
+                }
+                K::DlSafeRule(DlSafeRule { body, head })
+            }
             t => return self.unknown_type("axiom", t),
         };
         let annotations = match m.get("annotations") {
@@ -1064,6 +1202,71 @@ impl Reader<'_> {
             crate::validate::axiom(&ax)?;
         }
         Ok(ax)
+    }
+
+    fn read_swrl_iarg(&self, v: &Value) -> R<SwrlIArg> {
+        self.step(0)?;
+        if let Some(m) = v.as_object()
+            && let Some(var) = m.get("variable")
+        {
+            return Ok(SwrlIArg::Variable(SwrlVariable(self.read_iri(var)?)));
+        }
+        Ok(SwrlIArg::Individual(self.read_individual(v)?))
+    }
+
+    fn read_swrl_darg(&self, v: &Value) -> R<SwrlDArg> {
+        self.step(0)?;
+        if let Some(m) = v.as_object()
+            && let Some(var) = m.get("variable")
+        {
+            return Ok(SwrlDArg::Variable(SwrlVariable(self.read_iri(var)?)));
+        }
+        Ok(SwrlDArg::Literal(self.read_literal(v)?))
+    }
+
+    fn read_swrl_atom(&self, v: &Value) -> R<SwrlAtom> {
+        self.step(0)?;
+        let m = self.object(v)?;
+        match Self::type_of(m)? {
+            "ClassAtom" => Ok(SwrlAtom::ClassAtom(
+                self.read_class_expression(field(m, "class")?)?,
+                self.read_swrl_iarg(field(m, "arg")?)?,
+            )),
+            "DataRangeAtom" => Ok(SwrlAtom::DataRangeAtom(
+                self.read_data_range(field(m, "range")?)?,
+                self.read_swrl_darg(field(m, "arg")?)?,
+            )),
+            "ObjectPropertyAtom" => Ok(SwrlAtom::ObjectPropertyAtom(
+                self.read_ope(field(m, "property")?)?,
+                self.read_swrl_iarg(field(m, "arg1")?)?,
+                self.read_swrl_iarg(field(m, "arg2")?)?,
+            )),
+            "DataPropertyAtom" => Ok(SwrlAtom::DataPropertyAtom(
+                DataProperty(self.read_iri(field(m, "property")?)?),
+                self.read_swrl_iarg(field(m, "arg1")?)?,
+                self.read_swrl_darg(field(m, "arg2")?)?,
+            )),
+            "BuiltInAtom" => {
+                let bi = self.read_iri(field(m, "builtin")?)?;
+                let arr = field(m, "args")?
+                    .as_array()
+                    .ok_or_else(|| ModelError("'args' must be an array".into()))?;
+                let mut args = Vec::with_capacity(arr.len());
+                for item in arr {
+                    args.push(self.read_swrl_darg(item)?);
+                }
+                Ok(SwrlAtom::BuiltInAtom(bi, args))
+            }
+            "SameIndividualAtom" => Ok(SwrlAtom::SameIndividualAtom(
+                self.read_swrl_iarg(field(m, "arg1")?)?,
+                self.read_swrl_iarg(field(m, "arg2")?)?,
+            )),
+            "DifferentIndividualsAtom" => Ok(SwrlAtom::DifferentIndividualsAtom(
+                self.read_swrl_iarg(field(m, "arg1")?)?,
+                self.read_swrl_iarg(field(m, "arg2")?)?,
+            )),
+            t => self.unknown_type("SWRL atom", t),
+        }
     }
 }
 
