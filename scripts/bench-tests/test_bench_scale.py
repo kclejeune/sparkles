@@ -1,0 +1,615 @@
+"""Offline unit tests for the massive-scale benchmark harnesses (scripts/bench-scale/)."""
+
+import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+SCALE_DIR = ROOT / "scripts" / "bench-scale"
+if str(SCALE_DIR) not in sys.path:
+    sys.path.insert(0, str(SCALE_DIR))
+
+import bench_scale  # noqa: E402
+import common  # noqa: E402
+import ldbc_snb  # noqa: E402
+import osm_rdf  # noqa: E402
+import scale_classic  # noqa: E402
+import uniprot  # noqa: E402
+import wdbench  # noqa: E402
+import yago45  # noqa: E402
+
+
+class BenchScaleTests(unittest.TestCase):
+    def test_dry_run_all_six_harnesses(self):
+        self.assertEqual(wdbench.main(["all", "--slice", "100m", "--engine", "sparkles,qlever", "--clean-after", "--dry-run"]), 0)
+        self.assertEqual(ldbc_snb.main(["all", "--sf", "10", "--engine", "sparkles,qlever", "--clean-after", "--dry-run"]), 0)
+        self.assertEqual(uniprot.main(["all", "--scale", "swissprot", "--engine", "sparkles,qlever", "--clean-after", "--dry-run"]), 0)
+        self.assertEqual(osm_rdf.main(["all", "--region", "switzerland", "--engine", "sparkles,qlever", "--clean-after", "--dry-run"]), 0)
+        self.assertEqual(yago45.main(["all", "--scale", "full", "--query-mode", "both", "--engine", "sparkles,qlever", "--clean-after", "--dry-run"]), 0)
+        self.assertEqual(scale_classic.main(["all", "--suite", "all", "--scales", "10m,100m,1b", "--engine", "sparkles,qlever", "--clean-after", "--dry-run"]), 0)
+        self.assertEqual(bench_scale.main(["sequential", "--profile", "tier1", "--dry-run"]), 0)
+
+    def test_checksum_record_verify_and_clean_preserves_results(self):
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            (wd / "download").mkdir()
+            (wd / "data").mkdir()
+            (wd / "sparkles.db").mkdir()
+            (wd / "results").mkdir()
+            sample = wd / "data" / "sample.nt"
+            sample.write_text("<urn:s> <urn:p> <urn:o> .\n")
+            rec = wd / "results" / "record.json"
+            rec.write_text(json.dumps({"record": 3, "suite": "smoke", "scale": "1", "manifest": {}, "settings": {}, "results": []}))
+
+            digest = common.sha256_file(sample)
+            common.record_checksums(wd, {"data/sample.nt": digest})
+            n, errs = common.verify_checksums(wd)
+            self.assertEqual((n, errs), (1, []))
+
+            archived = common.write_immutable_catalog_entry(wd / "results", rec)
+            self.assertTrue(archived.exists())
+            runs = json.loads((wd / "results" / "RUNS.json").read_text())
+            self.assertEqual(runs["catalog_version"], 1)
+            self.assertEqual(len(runs["sources"]), 1)
+
+            common.clean_workdir(wd, scope="all", purge_results=False, dry_run=False)
+            self.assertFalse((wd / "download").exists())
+            self.assertFalse((wd / "data").exists())
+            self.assertFalse((wd / "sparkles.db").exists())
+            self.assertTrue(rec.exists())
+            self.assertTrue(archived.exists())
+
+    def test_wdbench_navigational_expansion(self):
+        self.assertEqual(wdbench.expand_query_sets("navigational"), ["paths", "c2rpqs"])
+        self.assertEqual(len(wdbench.expand_query_sets("all")), 5)
+
+    def test_ldbc_graphdb_path_rewrite(self):
+        sample = (
+            "PREFIX path: <http://www.ontotext.com/path#>\n"
+            "SELECT * WHERE {\n"
+            "  SERVICE <http://www.ontotext.com/path#search> {\n"
+            "    <urn:path> path:sourceNode ?src ;\n"
+            "               path:destinationNode ?dst ;\n"
+            "               path:distance ?dist .\n"
+            "    SERVICE <urn:path> { ?start snvoc:directKnows ?fr. }\n"
+            "  }\n"
+            "}\n"
+        )
+        rewritten = ldbc_snb._rewrite_graphdb_extensions(sample, qname="interactive-complex-1")
+        self.assertIsNotNone(rewritten)
+        assert rewritten is not None
+        self.assertNotIn("ontotext.com/path", rewritten)
+        self.assertIn("MIN(?_ldbc_d) AS ?dist", rewritten)
+        self.assertIn("GROUP BY ?src ?dst", rewritten)
+        self.assertIn("snvoc:directKnows/snvoc:directKnows", rewritten)
+
+        # Proprietary edge-binding / shortest-path queries must be skipped cleanly rather than altered silently.
+        ic14 = (
+            "PREFIX path: <http://www.ontotext.com/path#>\n"
+            "SELECT * WHERE {\n"
+            "  SERVICE <http://www.ontotext.com/path#search> {\n"
+            "    <urn:path> path:pathIndex ?idx ; path:resultBinding ?edge .\n"
+            "    SERVICE <urn:path> { ?a snvoc:directKnows ?b . }\n"
+            "  }\n"
+            "}\n"
+        )
+        self.assertIsNone(ldbc_snb._rewrite_graphdb_extensions(ic14, qname="interactive-complex-14"))
+        self.assertIsNone(ldbc_snb._rewrite_graphdb_extensions(sample, qname="interactive-complex-13"))
+
+    def test_ldbc_params_substitution_no_timestamp_fallback(self):
+        rq = "VALUES (?p1 ?p2) { (sn:pers%person1Id% sn:pers%person2Id%) }"
+        rendered = ldbc_snb.substitute_params(rq, {"person1Id": "42", "person2Id": "99"}, qname="ic13")
+        self.assertEqual(rendered, "VALUES (?p1 ?p2) { (sn:pers42 sn:pers99) }")
+        self.assertNotIn("2012-01-01", rendered)
+        with self.assertRaises(ValueError):
+            ldbc_snb.substitute_params("SELECT * WHERE { ?s ?p %unknownParam% }", {}, qname="bad")
+
+    def test_osm_render_all_14_queries_and_uom_metre(self):
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            queries = osm_rdf.materialize_queries(wd, "switzerland", dry_run=False)
+            self.assertEqual(len(queries), 14)
+            dist_calls = 0
+            for qname, qpath in queries:
+                text = qpath.read_text()
+                self.assertIn("PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/>", text)
+                for ph in ("{bbox_wkt}", "{center_lon}", "{center_lat}", "{city_name}"):
+                    self.assertNotIn(ph, text, f"unreplaced placeholder {ph} in {qname}")
+                for m in re.finditer(r"geof:distance\(((?:[^()\"']|\"[^\"]*\"|\([^()]*\))+)\)", text):
+                    dist_calls += 1
+                    args = [a.strip() for a in m.group(1).split(",")]
+                    self.assertEqual(len(args), 3, f"geof:distance in {qname} must take 3 args: {m.group(0)}")
+                    self.assertEqual(args[2], "uom:metre")
+            self.assertGreaterEqual(dist_calls, 4)
+
+    def test_cleanup_refuses_symlink_escape_and_protects_results(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir()
+            sentinel = outside / "keep.txt"
+            sentinel.write_text("do not delete")
+
+            wd = root / "staging"
+            wd.mkdir()
+            (wd / "results").mkdir()
+            (wd / "results" / "record.json").write_text("{}")
+            (wd / "data").symlink_to(outside)
+
+            with self.assertRaises(SystemExit):
+                common.clean_workdir(wd, scope="data", purge_results=False, dry_run=False)
+            self.assertTrue(sentinel.exists())
+
+            # Refusal on protected results/ path
+            with self.assertRaises(SystemExit):
+                common.safe_remove_path(wd, wd / "results" / "record.json", allow_results=False, dry_run=False)
+            self.assertTrue((wd / "results" / "record.json").exists())
+
+        # Refusal on symlinked intermediate component in scale_classic
+            base = root / "classic"
+            base.mkdir()
+            (base / "watdiv").symlink_to(outside)
+            with self.assertRaises(SystemExit):
+                scale_classic.clean_classic_point(base / "watdiv" / "10m", "all", False, False, base_workdir=base)
+            self.assertTrue(sentinel.exists())
+
+            # P1-1: symlink at or above staging root must be caught BEFORE resolve()
+            wd_link = root / "wd-link"
+            wd_link.symlink_to(outside)
+            with self.assertRaises(SystemExit):
+                common.resolve_workdir("wdbench", "smoke", str(wd_link))
+            with self.assertRaises(SystemExit):
+                common.clean_workdir(wd_link, scope="all", purge_results=False, dry_run=False)
+            with self.assertRaises(SystemExit):
+                common.resolve_workdir("wdbench", "smoke", str(wd_link / "nested"))
+            with self.assertRaises(SystemExit):
+                common.clean_workdir(wd_link / "nested", scope="all", purge_results=False, dry_run=False)
+            self.assertTrue(sentinel.exists())
+
+    def test_scale_classic_sparkles_quoting_and_staging(self):
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            point_dir = wd / "watdiv" / "10m"
+            point_dir.mkdir(parents=True)
+            parser = scale_classic.build_parser()
+
+            # Reject shell metacharacters
+            bad_args = parser.parse_args(["run", "--sparkles", "/tmp/sparkles;touch /tmp/pwned"])
+            with self.assertRaises(SystemExit):
+                scale_classic.build_runner_command("watdiv", "10m", point_dir, "sparkles", bad_args)
+
+            # Stage executable with spaces in path into a shell-safe path
+            spaced_dir = wd / "my binaries"
+            spaced_dir.mkdir()
+            fake_bin = spaced_dir / "sparkles"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_bin.chmod(0o755)
+            ok_args = parser.parse_args(["run", "--sparkles", str(fake_bin)])
+            _, env = scale_classic.build_runner_command("watdiv", "10m", point_dir, "sparkles", ok_args)
+            self.assertNotIn(" ", env["SPARKLES"])
+            self.assertTrue(Path(env["SPARKLES"]).is_file())
+
+            # P1-2: reject metacharacters in point_dir and verify bench-watdiv.sh quotes binary paths
+            bad_point = wd / "watdiv;touch" / "10m"
+            with self.assertRaises(SystemExit):
+                scale_classic.build_runner_command("watdiv", "10m", bad_point, "sparkles", ok_args)
+            watdiv_sh = (ROOT / "scripts" / "bench-watdiv.sh").read_text()
+            self.assertIn("sh_quote()", watdiv_sh)
+            self.assertIn('$(sh_quote "$SPARKLES") load --loc sparkles.db data.nt', watdiv_sh)
+
+    def test_engine_server_stop_never_kills_by_port(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        srv = common.EngineServer(engine="sparkles", port=29999, endpoint_url="", ready_url="", proc=proc)
+        with mock.patch.object(common, "pid_on_port", side_effect=AssertionError("stop() must not inspect/kill by port")):
+            srv.stop()
+        self.assertIsNotNone(proc.poll())
+
+    def test_engine_server_stop_escalates_process_group_after_leader_exits(self):
+        # P1-3: leader spawns a SIGTERM-ignoring descendant and exits; stop() must still kill the process group.
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "child.pid"
+            leader_code = (
+                "import os, signal, subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+                f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+            )
+            proc = subprocess.Popen([sys.executable, "-c", leader_code], start_new_session=True)
+            proc.wait(timeout=10)
+            self.assertIsNotNone(proc.poll())
+            child_pid = int(pid_file.read_text().strip())
+            # Child is still alive in the leader's process group
+            os.kill(child_pid, 0)
+            srv = common.EngineServer(engine="sparkles", port=29998, endpoint_url="", ready_url="", proc=proc)
+            srv.stop(timeout_s=0.3)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(proc.pid, 0)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+    def test_wdbench_truncation_and_figshare_rejection(self):
+        self.assertTrue(wdbench._upstream_exit_ok(0, allow_early_stop=False))
+        self.assertFalse(wdbench._upstream_exit_ok(-signal.SIGPIPE, allow_early_stop=False))
+        self.assertTrue(wdbench._upstream_exit_ok(-signal.SIGPIPE, allow_early_stop=True))
+        self.assertTrue(wdbench._upstream_exit_ok(23, allow_early_stop=True))
+        self.assertFalse(wdbench._upstream_exit_ok(23, allow_early_stop=False))
+
+        with self.assertRaises(SystemExit) as cm:
+            wdbench.main(["fetch", "--source", "figshare", "--slice", "smoke"])
+        self.assertEqual(cm.exception.code, 2)
+        with self.assertRaises(SystemExit) as cm:
+            wdbench.main(["run", "--source", "figshare", "--slice", "smoke"])
+        self.assertEqual(cm.exception.code, 2)
+
+        # Truncated prefix slice must fail and leave no output file
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            dest = wd / "data" / "wikidata-truthy-smoke.nt.zst"
+
+            class FakeProc:
+                def __init__(self, lines=None, rc=0):
+                    self.stdout = iter(lines or [])
+                    self.stdin = open(os.devnull, "wb")
+                    self._rc = rc
+                    self.terminated = False
+
+                def poll(self):
+                    return self._rc
+
+                def terminate(self):
+                    self.terminated = True
+
+                def wait(self, timeout=None):
+                    return self._rc
+
+            class FakeStdout:
+                def __init__(self, lines):
+                    self._it = iter(lines)
+
+                def __iter__(self):
+                    return self._it
+
+                def close(self):
+                    pass
+
+            curl_p = FakeProc(rc=0)
+            curl_p.stdout = FakeStdout([])
+            bzip_p = FakeProc(rc=0)
+            bzip_p.stdout = FakeStdout([b"<urn:s1> <urn:p> <urn:o> .\n", b"<urn:s2> <urn:p> <urn:o> .\n"])
+            zstd_p = FakeProc(rc=0)
+
+            with mock.patch.object(wdbench.subprocess, "Popen", side_effect=[curl_p, bzip_p, zstd_p]):
+                with self.assertRaises(SystemExit):
+                    wdbench.stream_wikidata_slice(
+                        "https://example.invalid/dump.nt.bz2",
+                        dest,
+                        target_triples=5,
+                        sample_mode="prefix",
+                        workdir=wd,
+                        stream_http=True,
+                        dry_run=False,
+                    )
+            zstd_p.stdin.close()
+            self.assertFalse(dest.exists())
+
+    def test_yago45_defaults_reifier_grouping_and_license(self):
+        args = yago45.build_parser().parse_args([])
+        self.assertEqual(args.query_mode, "base")
+
+        # QLever-only rdf12 must be rejected cleanly
+        with self.assertRaises(SystemExit) as cm:
+            yago45.main(["run", "--scale", "tiny", "--query-mode", "rdf12", "--engine", "qlever", "--dry-run"])
+        self.assertEqual(cm.exception.code, 2)
+
+        lines = [
+            "@prefix yago: <http://yago-knowledge.org/resource/> .",
+            "@prefix schema: <http://schema.org/> .",
+            "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .",
+            '<< yago:Alice schema:memberOf yago:OrgA >> schema:startDate "2010-01-01T00:00:00Z"^^xsd:dateTime .',
+            '<< yago:Alice schema:memberOf yago:OrgA >> schema:endDate "2015-01-01T00:00:00Z"^^xsd:dateTime .',
+            '<< yago:Bob schema:memberOf yago:OrgA >> schema:startDate "2012-01-01T00:00:00Z"^^xsd:dateTime .',
+        ]
+        seen: set[str] = set()
+        emitted = list(yago45.iter_ntx_reifications(lines, seen))
+        nt_lines = [line for line, _ in emitted]
+        # 2 distinct reified triples + 3 qualifier statements = 5 triples
+        self.assertEqual(len(nt_lines), 5)
+        self.assertEqual(len(seen), 2)
+        start_line = [l for l in nt_lines if "startDate" in l and "2010-01-01" in l][0]
+        end_line = [l for l in nt_lines if "endDate" in l and "2015-01-01" in l][0]
+        self.assertEqual(start_line.split()[0], end_line.split()[0])
+        self.assertIn("CC-BY-SA-3.0", Path(yago45.__file__).read_text())
+        self.assertNotIn("CC-BY-SA-4.0", Path(yago45.__file__).read_text())
+
+    def test_index_stamp_and_run_stage_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            f1 = wd / "data.nt"
+            f1.write_text("<urn:s> <urn:p> <urn:o1> .\n")
+            fake_loader = wd / "sparkles"
+            fake_loader.write_text("#!/bin/sh\necho v1\n")
+            spec_base = common.SuiteRunSpec(
+                suite="yago45", scale="tiny", dataset_name="yago45",
+                data_files=[f1], data_format="nt", data_license="CC-BY-SA-3.0",
+                data_params="query_mode=base", queries=[],
+            )
+            spec_r12 = common.SuiteRunSpec(
+                suite="yago45", scale="tiny", dataset_name="yago45",
+                data_files=[f1], data_format="nt", data_license="CC-BY-SA-3.0",
+                data_params="query_mode=rdf12", queries=[],
+            )
+            s1 = common.compute_index_stamp(spec_base, "sparkles", loader_bin=fake_loader)
+            s2 = common.compute_index_stamp(spec_r12, "sparkles", loader_bin=fake_loader)
+            self.assertNotEqual(s1, s2)
+            # P1-8: changing loader binary must invalidate index stamp
+            fake_loader.write_text("#!/bin/sh\necho v2-changed\n")
+            s_bin = common.compute_index_stamp(spec_base, "sparkles", loader_bin=fake_loader)
+            self.assertNotEqual(s1, s_bin)
+            f1.write_text("<urn:s> <urn:p> <urn:o2> .\n")
+            s3 = common.compute_index_stamp(spec_base, "sparkles", loader_bin=fake_loader)
+            self.assertNotEqual(s_bin, s3)
+
+            # P1-8: unique per-invocation staging dirs filter unselected engines and never share .current-run
+            res = wd / "results"
+            res.mkdir()
+            (res / "load.json").write_text(json.dumps({"results": [{"command": "sparkles"}, {"command": "qlever"}]}))
+            (res / "load-details.json").write_text(json.dumps({"sparkles": {"seconds": 1}, "qlever": {"seconds": 2}}))
+            stage1 = common._prepare_run_stage(res, ["sparkles"])
+            (stage1 / "q1.json").write_text("{}")
+            stage2 = common._prepare_run_stage(res, ["sparkles"])
+            self.assertNotEqual(stage1, stage2)
+            self.assertTrue(stage1.name.startswith("run-"))
+            self.assertTrue(stage2.name.startswith("run-"))
+            self.assertFalse((stage2 / "q1.json").exists())
+            load_filtered = json.loads((stage2 / "load.json").read_text())
+            self.assertEqual([r["command"] for r in load_filtered["results"]], ["sparkles"])
+
+    def test_verify_fails_on_missing_runs_json_and_fingerprint_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            res = wd / "results"
+            res.mkdir()
+            rec_path = res / "record.json"
+            rec_path.write_text(json.dumps({"record": 3, "suite": "smoke", "scale": "1", "manifest": {}, "settings": {}, "results": []}))
+
+            # Missing RUNS.json must fail verify_workdir
+            self.assertFalse(common.has_archived_record(res))
+            with mock.patch.object(common.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                with self.assertRaises(SystemExit):
+                    common.verify_workdir(wd, dry_run=False)
+
+            # 2-engine mismatch where agrees=None and status='ok' must fail agreement check
+            mismatch_rec = {
+                "record": 3,
+                "results": [
+                    {"query": "q1", "mode": "warm", "engine": "sparkles", "status": "ok", "answer": {"rows": 10, "hash": "aaa", "agrees": None}},
+                    {"query": "q1", "mode": "warm", "engine": "qlever", "status": "ok", "answer": {"rows": 10, "hash": "bbb", "agrees": None}},
+                ],
+            }
+            errs = common._check_record_answer_agreement(mismatch_rec)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("fingerprint mismatch", errs[0])
+
+            # Matching 2-engine fingerprints pass
+            match_rec = {
+                "record": 3,
+                "results": [
+                    {"query": "q1", "mode": "warm", "engine": "sparkles", "status": "ok", "answer": {"rows": 10, "hash": "aaa", "agrees": True}},
+                    {"query": "q1", "mode": "warm", "engine": "qlever", "status": "ok", "answer": {"rows": 10, "hash": "aaa", "agrees": True}},
+                ],
+            }
+            self.assertEqual(common._check_record_answer_agreement(match_rec), [])
+
+    def test_sequential_preserves_inherited_server_mem_max(self):
+        # Default sequential run should not inject --server-mem-max unless explicitly passed
+        captured: list[list[str]] = []
+
+        def fake_main(argv):
+            captured.append(list(argv))
+            return 0
+
+        with mock.patch.dict(bench_scale.SUITES, {k: mock.Mock(main=fake_main) for k in bench_scale.SUITES}):
+            rc = bench_scale.main(["sequential", "--profile", "smoke", "--dry-run"])
+        self.assertEqual(rc, 0)
+        for argv in captured:
+            self.assertNotIn("--server-mem-max", argv)
+
+    def test_yago45_ntx_regex_and_prefix_expansion(self):
+        prefixes = {
+            "yago": "http://yago-knowledge.org/resource/",
+            "schema": "http://schema.org/",
+            "xsd": "http://www.w3.org/2001/XMLSchema#",
+        }
+        line = '<< yago:Belgium yago:populationNumber "+11584008"^^xsd:decimal >> schema:startDate "2022-01-01T00:00:00Z"^^xsd:dateTime'
+        m = yago45.NTX_STAR_RE.match(line)
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertEqual(yago45._expand_prefixed(m.group(1), prefixes), "<http://yago-knowledge.org/resource/Belgium>")
+        self.assertEqual(
+            yago45._expand_literal_dt(m.group(3), prefixes),
+            '"+11584008"^^<http://www.w3.org/2001/XMLSchema#decimal>',
+        )
+
+    def test_scale_classic_maps_10m_100m_1b(self):
+        for suite in scale_classic.CLASSIC_SUITES:
+            for sc in ("10m", "100m", "1b"):
+                self.assertIn(sc, scale_classic.SCALE_MAP[suite])
+
+    def _assert_balanced_sparql_braces(self, sparql: str) -> None:
+        depth = 0
+        for ch in sparql:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                self.assertGreaterEqual(depth, 0, f"unmatched closing brace in:\n{sparql}")
+        self.assertEqual(depth, 0, f"unbalanced braces (depth={depth}) in:\n{sparql}")
+
+    def test_ldbc_upstream_ic1_ic5_ic10_ic11_rewrites(self):
+        # Realistic upstream IC1: path:shortestPath + path:distanceBinding + path:maxPathLength 3 + nested SERVICE <urn:path>
+        ic1 = (
+            "PREFIX sn: <http://www.ldbc.eu/ldbc_socialnet/1.0/data/>\n"
+            "PREFIX snvoc: <http://www.ldbc.eu/ldbc_socialnet/1.0/vocabulary/>\n"
+            "PREFIX path: <http://www.ontotext.com/path#>\n"
+            "SELECT ?friend ?dist WHERE {\n"
+            "  SERVICE <http://www.ontotext.com/path#search> {\n"
+            "    <urn:path> path:findPath path:shortestPath ;\n"
+            "               path:sourceNode sn:pers%personId% ;\n"
+            "               path:destinationNode ?friend ;\n"
+            "               path:distanceBinding ?dist ;\n"
+            "               path:maxPathLength 3 ;\n"
+            "               path:startNode ?s ;\n"
+            "               path:endNode ?e .\n"
+            "    SERVICE <urn:path> {\n"
+            "      ?s snvoc:knows ?knows .\n"
+            "      ?knows snvoc:hasPerson ?e .\n"
+            "    }\n"
+            "  }\n"
+            "  ?friend snvoc:firstName \"%firstName%\" .\n"
+            "}\n"
+        )
+        rw1 = ldbc_snb._rewrite_graphdb_extensions(ic1, qname="interactive-complex-1")
+        self.assertIsNotNone(rw1)
+        assert rw1 is not None
+        self.assertNotIn("ontotext.com/path", rw1)
+        self.assertIn("MIN(?_ldbc_d) AS ?dist", rw1)
+        self._assert_balanced_sparql_braces(rw1)
+        sub1 = ldbc_snb.substitute_params(rw1, {}, qname="interactive-complex-1")
+        self.assertEqual(re.findall(r"%[A-Za-z0-9_]+%", sub1), [])
+
+        # Realistic upstream IC5: unused PREFIX path: + %personId% + %minDate%
+        ic5 = (
+            "PREFIX sn: <http://www.ldbc.eu/ldbc_socialnet/1.0/data/>\n"
+            "PREFIX snvoc: <http://www.ldbc.eu/ldbc_socialnet/1.0/vocabulary/>\n"
+            "PREFIX path: <http://www.ontotext.com/path#>\n"
+            "SELECT ?forum WHERE {\n"
+            "  sn:pers%personId% snvoc:directKnows ?friend .\n"
+            "  ?forum snvoc:hasMember ?m .\n"
+            "  ?m snvoc:hasPerson ?friend ; snvoc:joinDate ?jd .\n"
+            "  FILTER(?jd > \"%minDate%\"^^<http://www.w3.org/2001/XMLSchema#dateTime>)\n"
+            "}\n"
+        )
+        rw5 = ldbc_snb._rewrite_graphdb_extensions(ic5, qname="interactive-complex-5")
+        self.assertIsNotNone(rw5)
+        assert rw5 is not None
+        self.assertNotIn("ontotext.com/path", rw5)
+        self._assert_balanced_sparql_braces(rw5)
+        sub5 = ldbc_snb.substitute_params(rw5, {}, qname="interactive-complex-5")
+        self.assertEqual(re.findall(r"%[A-Za-z0-9_]+%", sub5), [])
+
+        # Realistic upstream IC10: unused PREFIX path: + %personId% + %month%
+        ic10 = (
+            "PREFIX sn: <http://www.ldbc.eu/ldbc_socialnet/1.0/data/>\n"
+            "PREFIX snvoc: <http://www.ldbc.eu/ldbc_socialnet/1.0/vocabulary/>\n"
+            "PREFIX path: <http://www.ontotext.com/path#>\n"
+            "SELECT ?friend WHERE {\n"
+            "  sn:pers%personId% snvoc:directKnows/snvoc:directKnows ?friend .\n"
+            "  ?friend snvoc:birthday ?bday .\n"
+            "  FILTER(MONTH(?bday) = %month%)\n"
+            "}\n"
+        )
+        rw10 = ldbc_snb._rewrite_graphdb_extensions(ic10, qname="interactive-complex-10")
+        self.assertIsNotNone(rw10)
+        assert rw10 is not None
+        self.assertNotIn("ontotext.com/path", rw10)
+        self._assert_balanced_sparql_braces(rw10)
+        sub10 = ldbc_snb.substitute_params(rw10, {}, qname="interactive-complex-10")
+        self.assertEqual(re.findall(r"%[A-Za-z0-9_]+%", sub10), [])
+        self.assertIn("MONTH(?bday) = 5", sub10)
+
+        # Realistic upstream IC11: bounded 2-hop SERVICE without distanceBinding + %countryName% + %workFromYear%
+        ic11 = (
+            "PREFIX sn: <http://www.ldbc.eu/ldbc_socialnet/1.0/data/>\n"
+            "PREFIX snvoc: <http://www.ldbc.eu/ldbc_socialnet/1.0/vocabulary/>\n"
+            "PREFIX path: <http://www.ontotext.com/path#>\n"
+            "SELECT ?friend ?org WHERE {\n"
+            "  SERVICE <http://www.ontotext.com/path#search> {\n"
+            "    <urn:path> path:findPath path:allPaths ;\n"
+            "               path:sourceNode sn:pers%personId% ;\n"
+            "               path:destinationNode ?friend ;\n"
+            "               path:maxPathLength 2 ;\n"
+            "               path:startNode ?s ;\n"
+            "               path:endNode ?e .\n"
+            "    SERVICE <urn:path> {\n"
+            "      { ?s snvoc:knows ?k . ?k snvoc:hasPerson ?e . }\n"
+            "    }\n"
+            "  }\n"
+            "  ?friend snvoc:workAt ?w .\n"
+            "  ?w snvoc:hasOrganisation ?org ; snvoc:workFrom ?wf .\n"
+            "  ?org snvoc:isLocatedIn ?c . ?c <http://xmlns.com/foaf/0.1/name> \"%countryName%\" .\n"
+            "  FILTER(?wf < %workFromYear%)\n"
+            "}\n"
+        )
+        rw11 = ldbc_snb._rewrite_graphdb_extensions(ic11, qname="interactive-complex-11")
+        self.assertIsNotNone(rw11)
+        assert rw11 is not None
+        self.assertNotIn("ontotext.com/path", rw11)
+        self.assertIn("snvoc:directKnows/snvoc:directKnows", rw11)
+        self.assertNotIn("snvoc:directKnows/snvoc:directKnows/snvoc:directKnows", rw11)
+        self._assert_balanced_sparql_braces(rw11)
+        sub11 = ldbc_snb.substitute_params(rw11, {}, qname="interactive-complex-11")
+        self.assertEqual(re.findall(r"%[A-Za-z0-9_]+%", sub11), [])
+
+    def test_wdbench_cache_validation_and_mode_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            dest = wd / "data" / "wikidata-truthy-smoke-prefix.nt.zst"
+            dest.parent.mkdir(parents=True)
+            dest.write_bytes(b"fake-zst-bytes")
+            digest = common.sha256_file(dest)
+            meta = wdbench._slice_meta_path(dest)
+
+            # Missing metadata fails validation
+            ok, _ = wdbench._validate_cached_slice(dest, target_triples=10, sample_mode="prefix")
+            self.assertFalse(ok)
+
+            # Valid metadata passes
+            meta.write_text(json.dumps({"sample_mode": "prefix", "target_triples": 10, "triples": 10, "sha256": digest}))
+            ok, _ = wdbench._validate_cached_slice(dest, target_triples=10, sample_mode="prefix")
+            self.assertTrue(ok)
+
+            # Wrong sample_mode fails
+            ok, _ = wdbench._validate_cached_slice(dest, target_triples=10, sample_mode="subject-hash")
+            self.assertFalse(ok)
+
+            # Too few triples fails
+            meta.write_text(json.dumps({"sample_mode": "prefix", "target_triples": 10, "triples": 5, "sha256": digest}))
+            ok, _ = wdbench._validate_cached_slice(dest, target_triples=10, sample_mode="prefix")
+            self.assertFalse(ok)
+
+    def test_scale_classic_clean_after_requires_fresh_archived_record(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            pdir = base / "sp2b" / "smoke"
+            res = pdir / "results"
+            res.mkdir(parents=True)
+            data_nt = pdir / "data.nt"
+            data_nt.write_text("<urn:s> <urn:p> <urn:o> .\n")
+            # Pre-existing stale record from an earlier run that is already in RUNS.json
+            stale = res / "record.json"
+            stale.write_text(json.dumps({"record": 3, "suite": "sp2b", "scale": "smoke", "manifest": {}, "settings": {}, "results": []}))
+            common.write_immutable_catalog_entry(res, stale)
+            self.assertTrue(common.has_archived_record(res))
+            self.assertFalse(common.has_archived_record(res, expected_sha256="0" * 64))
+
+            # Runner exits 0 without writing a fresh record.json -> --clean-after must refuse and keep data.nt
+            with mock.patch.object(scale_classic.subprocess, "run", return_value=mock.Mock(returncode=0)):
+                with self.assertRaises(SystemExit):
+                    scale_classic.main(
+                        ["run", "--suite", "sp2b", "--scales", "smoke", "--workdir", str(base), "--clean-after"]
+                    )
+            self.assertTrue(data_nt.exists())
+            self.assertFalse((res / "record.json").exists())
+            self.assertTrue((res / "record.prev.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

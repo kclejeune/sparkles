@@ -175,19 +175,23 @@ merge() {
   rm -f "$1"
 }
 
+sh_quote() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
 # ----------------------------------------------------------------------------- load
 # the same commands as scripts/bench.sh
 if [ -z "${SKIP_LOAD:-}" ]; then
   LOAD=()
-  if has sparkles; then LOAD+=(--prepare 'rm -rf sparkles.db' --command-name sparkles "$SPARKLES load --loc sparkles.db data.nt"); fi
-  if has jena; then LOAD+=(--prepare 'rm -rf jena.db' --command-name jena-tdb2 "env -u JAVA_HOME $TDBLOADER --loc jena.db data.nt"); fi
+  if has sparkles; then LOAD+=(--prepare 'rm -rf sparkles.db' --command-name sparkles "$(sh_quote "$SPARKLES") load --loc sparkles.db data.nt"); fi
+  if has jena; then LOAD+=(--prepare 'rm -rf jena.db' --command-name jena-tdb2 "env -u JAVA_HOME $(sh_quote "$TDBLOADER") --loc jena.db data.nt"); fi
   if has qlever; then
     mkdir -p qlever-index
     echo '{"num-triples-per-batch": 1000000}' > qlever-index/settings.json
-    LOAD+=(--prepare 'rm -f qlever-index/bench.*' --command-name qlever "cd qlever-index && $QINDEX -i bench -F nt -f ../data.nt -p true -s settings.json")
+    LOAD+=(--prepare 'rm -f qlever-index/bench.*' --command-name qlever "cd qlever-index && $(sh_quote "$QINDEX") -i bench -F nt -f ../data.nt -p true -s settings.json")
   fi
-  if has fluree; then LOAD+=(--prepare 'rm -rf fluree' --command-name fluree "mkdir -p fluree && cd fluree && $FLUREE init -q && $FLUREE --memory-budget-mb 8192 create bench --from ../data.nt --chunk-size-mb 16"); fi
-  if has oxigraph; then LOAD+=(--prepare 'rm -rf oxigraph.db' --command-name oxigraph "$OXIGRAPH load --location oxigraph.db --format nt < data.nt && $OXIGRAPH optimize --location oxigraph.db"); fi
+  if has fluree; then LOAD+=(--prepare 'rm -rf fluree' --command-name fluree "mkdir -p fluree && cd fluree && $(sh_quote "$FLUREE") init -q && $(sh_quote "$FLUREE") --memory-budget-mb 8192 create bench --from ../data.nt --chunk-size-mb 16"); fi
+  if has oxigraph; then LOAD+=(--prepare 'rm -rf oxigraph.db' --command-name oxigraph "$(sh_quote "$OXIGRAPH") load --location oxigraph.db --format nt < data.nt && $(sh_quote "$OXIGRAPH") optimize --location oxigraph.db"); fi
   hyperfine --shell=sh --runs 1 --style basic "${LOAD[@]}" --export-json results/load.new.json
   merge results/load.new.json results/load.json
 fi
