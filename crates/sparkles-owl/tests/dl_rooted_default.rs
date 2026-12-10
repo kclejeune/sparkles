@@ -59,6 +59,7 @@ fn a_default_rooted_attempt_past_its_bound_answers_as_unrooted() {
         .classify(&Limits {
             threads: 1,
             dl_work: Some(1),
+            bounds: false,
             ..Limits::default()
         })
         .unwrap();
@@ -66,6 +67,24 @@ fn a_default_rooted_attempt_past_its_bound_answers_as_unrooted() {
     assert!(!out.complete);
     assert!(!k.excluded().is_empty());
     assert!(!out.taxonomy.is_subclass(&c("K"), &c("Ans")));
+}
+
+/// The Horn bounds and SROIQ(D) tableau settle the answer after a rooted attempt passed
+/// its bound even when an individual's types stay apart between lower and upper bounds.
+#[test]
+fn horn_bounds_settle_a_rooted_attempt_past_its_bound() {
+    let ax = axioms(NOMINAL_UNION);
+    let mut k = Classifier::of(&ax);
+    let out = k
+        .classify(&Limits {
+            threads: 1,
+            dl_work: Some(1),
+            ..Limits::default()
+        })
+        .unwrap();
+    assert!(out.stats.dl_rooted_over && out.stats.bounds_certified);
+    assert!(out.complete && k.excluded().is_empty());
+    assert!(out.taxonomy.is_subclass(&c("K"), &c("Ans")));
 }
 
 #[test]

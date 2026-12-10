@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### SROIQ(D) tableau and coalesced inverse-aware guarded bounds
+
+The Horn bounds tableau (`classify::bounds::tableau`) now covers SROIQ(D) with nominals
+(`ObjectOneOf`, `ObjectHasValue`), positive and negative object and data ABox assertions,
+`SameIndividual`, `DifferentIndividuals`, anonymous individuals, nominal-safe pairwise
+anywhere blocking, the `o`-rule and `NN`-rule for at-most cardinalities on nominals,
+linear wide-disjointness indexing, simple-role universal absorption (`IfAtom` and
+`IfSome`), recursive definition unfolding, an O(1) undo trail, model-cache candidate
+filtering and a full-ontology realization fallback (`settle_full`). Medium open-class
+modules (`32..=2500` axioms, up to 512 open seed classes) route directly to the SROIQ(D)
+tableau before Tier D module saturation, speeding up previously settled inputs on `forge`
+at four threads (`ore_ont_11554` 2.56 s, `ore_ont_1603` 2.16 s, `ore_ont_7532` 5.31 s,
+`ore_ont_5107` 1.22 s).
+
+Guarded bounds now include `ObjectPropertyRange` in global universal refutations and
+lemmas, coalesce unconditional complement existentials `⊤ ⊑ … ⊔ ∃p.¬B` per
+`(profile, property)` with target-profile refinement, multi-target `∀p.F` exemption union,
+functional `ObjectHasValue` witnesses and inverse back-witness skip profiles, guard
+non-leaf existential specializations, and keep probes on named `∀p.F` fillers when inverse
+or symmetric properties are present.
+
+Eight more ORE 2015 DL inputs now classify completely on `forge` at four threads under
+default budgets with byte-identical taxonomies and realizations across one and four
+threads under both cautious and eager expansion: `ore_ont_5964` (1.53 s), `ore_ont_10702`
+(5.46 s), `ore_ont_3262` (1.69 s), `ore_ont_9899` (3.59 s), `ore_ont_9429` (8.36 s),
+`ore_ont_15526` (5.31 s, closing roadmap item 1751), `ore_ont_7499` (5.54 s) and
+`ore_ont_5548` (20.20 s). Konclude 0.7.0-1138 on `atlas` matches the first seven strictly
+with zero taxonomy or realization differences (and exhausts 12 GiB during precomputation on
+`ore_ont_5548`).
+
 ### DL-safe SWRL rule parsing and OWL 2 DL classification
 
 `sparkles-ontology` and `sparkles-owl` now parse and round-trip SWRL `DLSafeRule`

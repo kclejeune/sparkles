@@ -222,6 +222,37 @@ inferred sugar types; expanding those 23 definitions into equivalent `DatatypeRe
 expressions yields exact agreement on all 179 classes, 199 direct edges and 808 named
 individual types.
 
+Extending `classify::bounds::tableau` from SRIQ(D) to SROIQ(D) and refining guarded
+complement coalescing settles eight more ORE 2015 DL inputs: `ore_ont_5964`,
+`ore_ont_10702`, `ore_ont_3262`, `ore_ont_9899`, `ore_ont_9429`, `ore_ont_15526` (closing
+roadmap item 1751), `ore_ont_7499` and `ore_ont_5548`. The SROIQ(D) tableau supports
+nominals (`ObjectOneOf`, `ObjectHasValue`), positive and negative object and data ABox
+assertions, `SameIndividual`, `DifferentIndividuals`, anonymous individuals, nominal-safe
+pairwise anywhere blocking, the Horrocks–Kutz–Sattler `o`-rule and `NN`-rule for at-most
+restrictions on nominals, linear disjoint-group indexing, universal-to-existential
+absorption (`IfAtom` and `IfSome`), recursive definition unfolding, an O(1) undo trail,
+model-cache harvesting and a full-ontology realization fallback (`settle_full`). Routing
+medium modules (`32..=2500` axioms, `<= 512` open seed classes) directly to the SROIQ(D)
+tableau before Tier D module saturation also cuts four-thread `forge` wall times on
+previously settled reference inputs (`ore_ont_11554` to 2.56 s, `ore_ont_1603` to 2.16 s,
+`ore_ont_7532` to 5.31 s and `ore_ont_5107` to 1.22 s). On the guarded-bounds side,
+`ObjectPropertyRange` participates in global universal refutation and lemmas, unconditional
+complement existentials `⊤ ⊑ … ⊔ ∃p.¬B` coalesce per `(profile, property)` with
+target-profile refinement, multi-target `∀p.F` exemption union, functional `ObjectHasValue`
+handling and inverse back-witness skip profiles, and named `∀p.F` fillers keep probes when
+inverse or symmetric properties are present. On `forge` at four threads under default
+budgets, all eight inputs classify completely (`ore_ont_5964` in 1.53 s, `ore_ont_10702` in
+5.46 s, `ore_ont_3262` in 1.69 s, `ore_ont_9899` in 3.59 s, `ore_ont_9429` in 8.36 s,
+`ore_ont_15526` in 5.31 s, `ore_ont_7499` in 5.54 s and `ore_ont_5548` in 20.20 s), with
+byte-identical taxonomies and realizations across one and four threads under both cautious
+and eager expansion. Konclude 0.7.0-1138 on `atlas` matches `ore_ont_5964`, `ore_ont_10702`,
+`ore_ont_3262`, `ore_ont_9899`, `ore_ont_9429`, `ore_ont_15526` and `ore_ont_7499` strictly
+with zero taxonomy or realization differences; Konclude 0.7.0-1138 exhausts a 12 GiB memory
+limit during precomputation on `ore_ont_5548` (both multi-threaded and single-threaded),
+while Sparkles certifies all 8,221 classes (23 multi-class equivalences including
+`owl:Thing ≡ enzyme ≡ enzyme_catalyzed_reaction`) and all 661 named individuals via a
+consistent guarded upper bound.
+
 On the first build, of the 63 partial inputs, 33 had no consistent upper bound, 3 left
 the types of an individual apart, 10 had a module whose run of Tier D passed a bound, 2
 held a top or bottom object property beside open classes, 2 had a Horn lower bound that

@@ -161,11 +161,10 @@ fn constructs_outside_the_fragment_decline() {
         "TransitiveObjectProperty(:r) SubClassOf(:A ObjectHasSelf(:r))",
         "SubObjectPropertyOf(ObjectPropertyChain(:r :s :r) :s) SubClassOf(:A :B)",
         "SubObjectPropertyOf(ObjectPropertyChain(:p :q) :r) SubObjectPropertyOf(ObjectPropertyChain(:r :q) :p) SubClassOf(:A :B)",
-        "SubClassOf(:A ObjectOneOf(:i))",
         "TransitiveObjectProperty(:r) SubClassOf(:A ObjectMaxCardinality(1 :r))",
         "SubObjectPropertyOf(ObjectPropertyChain(:p :q) :r) SubClassOf(:A ObjectMaxCardinality(1 :r))",
         "SubClassOf(:A ObjectSomeValuesFrom(owl:topObjectProperty :B))",
-        "ClassAssertion(:A :i)",
+        "HasKey(:A (:r) ())",
     ] {
         assert_eq!(satisfiable(body, "A"), None, "{body}");
     }
@@ -310,7 +309,7 @@ fn settle_frees_meter_on_early_return_and_accounts_proved_once() {
         let rows = closure(&empty_tax, false, s).unwrap().unwrap();
         let mark = s.meter.live();
         assert!(
-            settle(&unsat_rows, &[], true, &empty_tax, &rows, s)
+            settle(&unsat_rows, &[], true, &empty_tax, &rows, None, s)
                 .unwrap()
                 .is_none()
         );
@@ -338,7 +337,7 @@ fn settle_frees_meter_on_early_return_and_accounts_proved_once() {
     scratch(|s| {
         let rows = closure(&low_tax, false, s).unwrap().unwrap();
         let mark = s.meter.live();
-        let (proved, _) = settle(&mod_rows, &seed, false, &low_tax, &rows, s)
+        let (proved, _) = settle(&mod_rows, &seed, false, &low_tax, &rows, None, s)
             .unwrap()
             .expect("settled");
         assert!(!proved.is_empty());
@@ -760,4 +759,1055 @@ fn seeded_sriq_d_tests_match_the_classifier() {
         assert!(held >= 150, "{held}");
         assert!(over <= 20, "{over}");
     }
+}
+
+fn consistent(body: &str) -> Option<bool> {
+    let axioms = ontology(body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap()?;
+        let mut work = WORK;
+        let mut atoms = Vec::new();
+        let res = test(&mut kb, &[], &mut atoms, &mut work, &mut 0, s).unwrap();
+        kb.mem.free(s);
+        res
+    })
+}
+
+fn instance_of(body: &str, ind: &str, cls: &str) -> Option<bool> {
+    let axioms = ontology(body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap()?;
+        let ind_id = *kb
+            .ind_of
+            .get(&Individual::Named(NamedIndividual::new(format!(
+                "urn:t:{ind}"
+            ))))?;
+        let atom = *kb.atom_of.get(&class(cls))?;
+        let not_c = kb.intern(Con::Not(atom), s).unwrap();
+        let mut work = WORK;
+        let mut atoms = Vec::new();
+        let sat = run_test(
+            &mut kb,
+            &[],
+            false,
+            Some((ind_id, not_c)),
+            &mut atoms,
+            None,
+            None,
+            &mut work,
+            &mut 0,
+            s,
+        )
+        .unwrap()?;
+        kb.mem.free(s);
+        Some(!sat)
+    })
+}
+
+#[test]
+fn sroiq_nominals_and_o_rule_merges() {
+    let body = "SubClassOf(:A ObjectOneOf(:a :b))
+        SubClassOf(:B ObjectHasValue(:r :a))
+        SubClassOf(ObjectSomeValuesFrom(:r :P) :HasP)
+        ClassAssertion(:P :a)
+        ClassAssertion(:Q :b)
+        DifferentIndividuals(:a :b)
+        SubClassOf(:OnlyA ObjectIntersectionOf(:A ObjectComplementOf(:Q)))
+        SubClassOf(:Both ObjectIntersectionOf(ObjectOneOf(:a) ObjectOneOf(:b)))
+        SameIndividual(:c :a)
+        SubClassOf(:FromC ObjectOneOf(:c))";
+    assert_eq!(consistent(body), Some(true));
+    assert_eq!(entails(body, "B", "HasP"), Some(true));
+    assert_eq!(entails(body, "OnlyA", "P"), Some(true));
+    assert_eq!(satisfiable(body, "Both"), Some(false));
+    assert_eq!(entails(body, "FromC", "P"), Some(true));
+    assert_eq!(instance_of(body, "c", "P"), Some(true));
+    assert_eq!(instance_of(body, "b", "P"), Some(false));
+
+    // o-rule merges two nodes carrying the same nominal and transfers labels back.
+    let o_rule = "SubClassOf(:X ObjectIntersectionOf(
+            ObjectSomeValuesFrom(:r ObjectIntersectionOf(ObjectOneOf(:a) :P))
+            ObjectSomeValuesFrom(:s ObjectIntersectionOf(ObjectOneOf(:a) :Q))))
+        SubClassOf(ObjectSomeValuesFrom(:r ObjectIntersectionOf(:P :Q)) :Merged)";
+    assert_eq!(entails(o_rule, "X", "Merged"), Some(true));
+
+    // Self-contradictory DifferentIndividuals(a, a) is inconsistent.
+    let self_diff = "DifferentIndividuals(:a :a) ClassAssertion(:A :a)";
+    assert_eq!(consistent(self_diff), Some(false));
+}
+
+#[test]
+fn sroiq_abox_positive_and_negative_assertions() {
+    // NegativeObjectPropertyAssertion clashes through subproperties, inverses, and chains.
+    let neg_obj_chain = "TransitiveObjectProperty(:part)
+        SubObjectPropertyOf(:direct :part)
+        ObjectPropertyAssertion(:direct :a :b)
+        ObjectPropertyAssertion(:direct :b :c)
+        NegativeObjectPropertyAssertion(:part :a :c)";
+    assert_eq!(consistent(neg_obj_chain), Some(false));
+
+    let neg_obj_inv = "InverseObjectProperties(:p :q)
+        ObjectPropertyAssertion(:p :a :b)
+        NegativeObjectPropertyAssertion(:q :b :a)";
+    assert_eq!(consistent(neg_obj_inv), Some(false));
+
+    // NegativeDataPropertyAssertion and FunctionalDataProperty clash after nominal merge.
+    let neg_data = "DataPropertyAssertion(:age :a \"42\"^^xsd:integer)
+        NegativeDataPropertyAssertion(:age :a \"42\"^^xsd:integer)";
+    assert_eq!(consistent(neg_data), Some(false));
+
+    let func_data_merge = "FunctionalDataProperty(:code)
+        FunctionalObjectProperty(:has)
+        DataPropertyAssertion(:code :a \"1\"^^xsd:string)
+        DataPropertyAssertion(:code :b \"2\"^^xsd:string)
+        ObjectPropertyAssertion(:has :x :a)
+        ObjectPropertyAssertion(:has :x :b)";
+    assert_eq!(consistent(func_data_merge), Some(false));
+
+    // Anonymous individuals participate soundly in realization and consistency.
+    let anon = "ClassAssertion(:A _:n1)
+        ObjectPropertyAssertion(:r _:n1 :b)
+        SubClassOf(:A ObjectAllValuesFrom(:r :B))
+        ClassAssertion(:C :b)";
+    assert_eq!(consistent(anon), Some(true));
+    assert_eq!(instance_of(anon, "b", "B"), Some(true));
+    assert_eq!(instance_of(anon, "b", "A"), Some(false));
+}
+
+#[test]
+fn sroiq_nn_rule_termination_and_completeness() {
+    // Classic NN-rule case: nominal :o has <=1 inv(r) and a blockable r-predecessor;
+    // the NN-rule must generate a fresh nominal for the <=1 slot to terminate and
+    // preserve completeness with nominals and inverses.
+    let body = "InverseObjectProperties(:r :invR)
+        ClassAssertion(ObjectMaxCardinality(1 :invR) :o)
+        SubClassOf(:A ObjectSomeValuesFrom(:r ObjectOneOf(:o)))
+        SubClassOf(:A ObjectSomeValuesFrom(:s :A))
+        SubClassOf(:B ObjectIntersectionOf(:A :C))
+        SubClassOf(:D ObjectIntersectionOf(:A ObjectComplementOf(:C)))
+        SubClassOf(:Both ObjectIntersectionOf(ObjectSomeValuesFrom(:t :B) ObjectSomeValuesFrom(:t :D)))
+        SubClassOf(:E ObjectSomeValuesFrom(:t :A))";
+    assert_eq!(consistent(body), Some(true));
+    // Two distinct A-elements (B and D) cannot both point via :r to :o under <=1 inv(r)!
+    assert_eq!(satisfiable(body, "Both"), Some(false));
+    assert_eq!(satisfiable(body, "E"), Some(true));
+
+    // With <=2 inv(r), two distinct A-elements (B and D) ARE jointly satisfiable,
+    // while three mutually disjoint A-elements are unsatisfiable.
+    let body2 = "InverseObjectProperties(:r :invR)
+        ClassAssertion(ObjectMaxCardinality(2 :invR) :o)
+        SubClassOf(:A ObjectSomeValuesFrom(:r ObjectOneOf(:o)))
+        DisjointClasses(:C1 :C2 :C3)
+        SubClassOf(:A1 ObjectIntersectionOf(:A :C1))
+        SubClassOf(:A2 ObjectIntersectionOf(:A :C2))
+        SubClassOf(:A3 ObjectIntersectionOf(:A :C3))
+        SubClassOf(:Two ObjectIntersectionOf(ObjectSomeValuesFrom(:t :A1) ObjectSomeValuesFrom(:t :A2)))
+        SubClassOf(:Three ObjectIntersectionOf(
+            ObjectSomeValuesFrom(:t :A1)
+            ObjectSomeValuesFrom(:t :A2)
+            ObjectSomeValuesFrom(:t :A3)))";
+    assert_eq!(satisfiable(body2, "Two"), Some(true));
+    assert_eq!(satisfiable(body2, "Three"), Some(false));
+}
+
+#[test]
+fn sroiq_wide_disjoint_if_some_and_exact_cardinalities() {
+    // Wide 24-class DisjointClasses (tests linear atom_disj_groups), exact-2/exact-8
+    // cardinalities, and IfSome universal absorption over atoms and nominals.
+    let mut body = String::from("DisjointClasses(");
+    for i in 0..24 {
+        body.push_str(&format!(":K{i} "));
+    }
+    body.push_str(
+        ")
+        SubClassOf(:E2 ObjectExactCardinality(2 :r :K0))
+        SubClassOf(:E2Sub ObjectIntersectionOf(:E2 ObjectMaxCardinality(1 :r :K0)))
+        SubClassOf(:E8 ObjectExactCardinality(8 :r :K1))
+        SubClassOf(:E8Clash ObjectIntersectionOf(:E8 ObjectMaxCardinality(7 :r :K1)))
+        EquivalentClasses(:OnlyK0 ObjectAllValuesFrom(:r :K0))
+        SubClassOf(:HasK1 ObjectSomeValuesFrom(:r :K1))
+        SubClassOf(:CheckDisj ObjectIntersectionOf(:OnlyK0 :HasK1))
+        EquivalentClasses(:OnlyNom ObjectAllValuesFrom(:r ObjectOneOf(:n1)))
+        DifferentIndividuals(:n1 :n2)
+        SubClassOf(:HasN2 ObjectHasValue(:r :n2))
+        SubClassOf(:CheckNom ObjectIntersectionOf(:OnlyNom :HasN2))",
+    );
+    assert_eq!(satisfiable(&body, "E2"), Some(true));
+    assert_eq!(satisfiable(&body, "E2Sub"), Some(false));
+    assert_eq!(satisfiable(&body, "E8"), Some(true));
+    assert_eq!(satisfiable(&body, "E8Clash"), Some(false));
+    assert_eq!(satisfiable(&body, "CheckDisj"), Some(false));
+    assert_eq!(satisfiable(&body, "CheckNom"), Some(false));
+}
+
+#[test]
+fn sroiq_settle_full_and_limits() {
+    // Consistent SROIQ(D) ontology settled via settle_full (taxonomy + realization).
+    let body = "SubClassOf(:A ObjectUnionOf(:B :C))
+        SubClassOf(:B :D) SubClassOf(:C :D)
+        ClassAssertion(:A :ind1)
+        ObjectPropertyAssertion(:r :ind1 :ind2)
+        SubClassOf(:D ObjectAllValuesFrom(:r :E))";
+    let axioms = ontology(body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    let low = sat
+        .classify(
+            &rows,
+            None,
+            &Limits {
+                bounds: false,
+                threads: 1,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    let ind1 = NamedIndividual::new("urn:t:ind1");
+    let ind2 = NamedIndividual::new("urn:t:ind2");
+    let inds: Vec<&NamedIndividual> = vec![&ind1, &ind2];
+    scratch(|s| {
+        let mark = s.meter.mark();
+        let low_rows = closure(&low.taxonomy, false, s).unwrap().unwrap();
+        let low_types = super::super::types(&sat, &low.taxonomy, &inds, false, s)
+            .unwrap()
+            .unwrap();
+        let ans = settle_full(
+            &rows,
+            &low.taxonomy,
+            &low_rows,
+            &inds,
+            &low_types,
+            None,
+            None,
+            s,
+        )
+        .unwrap()
+        .expect("settle_full should succeed");
+        assert!(matches!(ans, FullAnswer::Consistent(_, _)));
+        drop(low_types);
+        drop(low_rows);
+        assert!(s.meter.mark() >= mark);
+    });
+
+    // Inconsistent ABox detected by settle_full.
+    let bad = "DisjointClasses(:A :B) ClassAssertion(:A :x) ClassAssertion(:B :x)";
+    let bad_axioms = ontology(bad);
+    let bad_rows: Vec<&K> = bad_axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let low_rows = closure(&low.taxonomy, false, s).unwrap().unwrap();
+        let x = NamedIndividual::new("urn:t:x");
+        let ans = settle_full(
+            &bad_rows,
+            &low.taxonomy,
+            &low_rows,
+            &[&x],
+            &[],
+            None,
+            None,
+            s,
+        )
+        .unwrap()
+        .expect("inconsistent");
+        assert!(matches!(ans, FullAnswer::Inconsistent(_)));
+    });
+
+    // Tight memory limit declines cleanly without leaking metered bytes.
+    let limits = Limits::default();
+    let admit = |n: usize| n <= 512;
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mark = s.meter.mark();
+    let res = Kb::read(&rows, &s);
+    assert!(matches!(res, Err(Error::Memory { .. }) | Ok(None)));
+    assert_eq!(s.meter.mark(), mark);
+}
+
+fn sroiq_d_ontology(seed: u64) -> String {
+    use std::fmt::Write;
+    let mut state = seed ^ 0x517c_c1b7_2722_0a95;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 32
+    };
+    const N_CLS: usize = 4;
+    const N_IND: usize = 3;
+    let mut body = String::new();
+    for i in 0..N_CLS {
+        write!(body, "Declaration(Class(:C{i})) ").unwrap();
+    }
+    for i in 0..N_IND {
+        write!(body, "Declaration(NamedIndividual(:i{i})) ").unwrap();
+    }
+    if next().is_multiple_of(2) {
+        body.push_str("InverseObjectProperties(:r0 :r1) ");
+    }
+    if next().is_multiple_of(3) {
+        body.push_str("FunctionalObjectProperty(:r0) ");
+    }
+    if next().is_multiple_of(3) {
+        body.push_str("DifferentIndividuals(:i0 :i1) ");
+    }
+    if next().is_multiple_of(5) {
+        body.push_str("SameIndividual(:i1 :i2) ");
+    }
+    let expr = |next: &mut dyn FnMut() -> u64| -> String {
+        let c = next() as usize % N_CLS;
+        let d = next() as usize % N_CLS;
+        let r = next() as usize % 2;
+        let i = next() as usize % N_IND;
+        let j = next() as usize % N_IND;
+        match next() % 11 {
+            0 => format!(":C{c}"),
+            1 => format!("ObjectComplementOf(:C{c})"),
+            2 => format!("ObjectUnionOf(:C{c} :C{d})"),
+            3 => format!("ObjectIntersectionOf(:C{c} :C{d})"),
+            4 => format!("ObjectSomeValuesFrom(:r{r} :C{c})"),
+            5 => format!("ObjectAllValuesFrom(:r{r} :C{c})"),
+            6 => format!("ObjectOneOf(:i{i})"),
+            7 => format!("ObjectOneOf(:i{i} :i{j})"),
+            8 => format!("ObjectHasValue(:r{r} :i{i})"),
+            9 => format!("ObjectMaxCardinality(1 :r{r} :C{c})"),
+            _ => format!("ObjectMinCardinality(2 :r{r} :C{c})"),
+        }
+    };
+    let n_tbox = 3 + (next() as usize % 5);
+    for _ in 0..n_tbox {
+        let l = expr(&mut next);
+        let r = expr(&mut next);
+        write!(body, "SubClassOf({l} {r}) ").unwrap();
+    }
+    let n_abox = 2 + (next() as usize % 5);
+    for _ in 0..n_abox {
+        let i = next() as usize % N_IND;
+        let j = next() as usize % N_IND;
+        let r = next() as usize % 2;
+        let c = next() as usize % N_CLS;
+        match next() % 4 {
+            0 => write!(body, "ClassAssertion(:C{c} :i{i}) ").unwrap(),
+            1 => write!(body, "ObjectPropertyAssertion(:r{r} :i{i} :i{j}) ").unwrap(),
+            2 => write!(body, "NegativeObjectPropertyAssertion(:r{r} :i{i} :i{j}) ").unwrap(),
+            _ => {
+                let e = expr(&mut next);
+                write!(body, "ClassAssertion({e} :i{i}) ").unwrap();
+            }
+        }
+    }
+    body
+}
+
+#[test]
+fn seeded_sroiq_d_tests_match_the_classifier() {
+    let seeds: u64 = std::env::var("SPARKLES_TABLEAU_SROIQ_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(150);
+    let mut compared_cons = 0usize;
+    let mut compared_sub = 0usize;
+    let mut compared_inst = 0usize;
+    let mut over = 0usize;
+    for seed in 0..seeds {
+        let body = sroiq_d_ontology(seed);
+        let axioms = ontology(&body);
+        let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        let reference = sat
+            .classify(
+                &rows,
+                None,
+                &Limits {
+                    bounds: false,
+                    threads: 1,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+        if !reference.complete {
+            continue;
+        }
+        let ref_consistent = reference.consistency == crate::classify::Consistency::Consistent;
+        let ref_real = sat.realization();
+        scratch(|s| {
+            let Some(mut kb) = Kb::read(&rows, s).unwrap() else {
+                return;
+            };
+            let mut work = 1 << 19;
+            let mut atoms = Vec::new();
+            let base_sat = match test(&mut kb, &[], &mut atoms, &mut work, &mut 0, s) {
+                Ok(Some(v)) => v,
+                Ok(None) | Err(Error::Memory { .. }) => {
+                    over += 1;
+                    kb.mem.free(s);
+                    return;
+                }
+                Err(e) => panic!("seed {seed}: {e:?}"),
+            };
+            assert_eq!(
+                base_sat, ref_consistent,
+                "seed {seed}: consistency mismatch in {body}"
+            );
+            compared_cons += 1;
+            if !base_sat {
+                kb.mem.free(s);
+                return;
+            }
+            for i in 0..4 {
+                for j in 0..4 {
+                    if i == j {
+                        continue;
+                    }
+                    let (sub, sup) = (class(&format!("C{i}")), class(&format!("C{j}")));
+                    let a = kb.intern(Con::Atom(kb.atom_of[&sub]), s).unwrap();
+                    let b = kb.intern(Con::Not(kb.atom_of[&sup]), s).unwrap();
+                    let model = match test(&mut kb, &[a, b], &mut atoms, &mut work, &mut 0, s) {
+                        Ok(Some(m)) => m,
+                        Ok(None) | Err(Error::Memory { .. }) => {
+                            over += 1;
+                            kb.mem.free(s);
+                            return;
+                        }
+                        Err(e) => panic!("seed {seed}: {e:?}"),
+                    };
+                    let expected = reference.taxonomy.is_subclass(&sub, &sup);
+                    assert_eq!(!model, expected, "seed {seed}: C{i} ⊑ C{j} in {body}");
+                    compared_sub += 1;
+                }
+            }
+            for idx in 0..3 {
+                let ind = NamedIndividual::new(format!("urn:t:i{idx}"));
+                let Some(&ind_id) = kb.ind_of.get(&Individual::Named(ind.clone())) else {
+                    continue;
+                };
+                for c_idx in 0..4 {
+                    let cls = class(&format!("C{c_idx}"));
+                    let not_c = kb.intern(Con::Not(kb.atom_of[&cls]), s).unwrap();
+                    let model = match run_test(
+                        &mut kb,
+                        &[],
+                        false,
+                        Some((ind_id, not_c)),
+                        &mut atoms,
+                        None,
+                        None,
+                        &mut work,
+                        &mut 0,
+                        s,
+                    ) {
+                        Ok(Some(m)) => m,
+                        Ok(None) | Err(Error::Memory { .. }) => {
+                            over += 1;
+                            kb.mem.free(s);
+                            return;
+                        }
+                        Err(e) => panic!("seed {seed}: {e:?}"),
+                    };
+                    let mut ref_expected = ref_real
+                        .as_ref()
+                        .and_then(|r| r.types.iter().find(|(n, _)| n == &ind))
+                        .is_some_and(|(_, cs)| {
+                            cs.iter().any(|t| reference.taxonomy.is_subclass(t, &cls))
+                        });
+                    if !model != ref_expected {
+                        // Cross-check via refutation consistency in case the individual
+                        // only appeared in ObjectOneOf without a positive ABox assertion.
+                        let neg = K::ClassAssertion(
+                            C::ObjectComplementOf(Box::new(C::Class(cls.clone()))),
+                            Individual::Named(ind.clone()),
+                        );
+                        let mut probe_rows = rows.clone();
+                        probe_rows.push(&neg);
+                        let mut probe_sat = Saturation::new();
+                        let probe = probe_sat
+                            .classify(
+                                &probe_rows,
+                                None,
+                                &Limits {
+                                    bounds: false,
+                                    threads: 1,
+                                    ..Limits::default()
+                                },
+                            )
+                            .unwrap();
+                        if !probe.complete {
+                            continue;
+                        }
+                        ref_expected =
+                            probe.consistency == crate::classify::Consistency::Inconsistent;
+                    }
+                    assert_eq!(
+                        !model, ref_expected,
+                        "seed {seed}: C{c_idx}(i{idx}) in {body}"
+                    );
+                    compared_inst += 1;
+                }
+            }
+            kb.mem.free(s);
+        });
+    }
+    if seeds >= 150 {
+        assert!(compared_cons >= 80, "{compared_cons}");
+        assert!(compared_sub >= 400, "{compared_sub}");
+        assert!(compared_inst >= 400, "{compared_inst}");
+        assert!(over <= 25, "{over}");
+    }
+}
+
+#[test]
+fn global_singleton_nominal_does_not_panic_during_startup() {
+    // P1-1: `owl:Thing ⊑ {a}` puts `Nom(a)` in `kb.global`; nominal roots must all be
+    // allocated and indexed before global labels are applied.
+    let single = "
+        SubClassOf(owl:Thing ObjectOneOf(:a))
+        ClassAssertion(:A :a)
+        Declaration(Class(:B))
+    ";
+    assert_eq!(consistent(single), Some(true));
+    assert_eq!(entails(single, "B", "A"), Some(true));
+
+    let unsat = "
+        SubClassOf(owl:Thing ObjectOneOf(:a))
+        DifferentIndividuals(:a :b)
+    ";
+    assert_eq!(consistent(unsat), Some(false));
+
+    // Global label naming a later nominal root (`:c` when `:a` and `:b` are indexed earlier).
+    let later = "
+        ClassAssertion(:A :a)
+        ClassAssertion(:B :b)
+        ClassAssertion(:C :c)
+        SubClassOf(owl:Thing ObjectOneOf(:c))
+    ";
+    assert_eq!(consistent(later), Some(true));
+    assert_eq!(instance_of(later, "a", "C"), Some(true));
+    assert_eq!(entails(later, "A", "C"), Some(true));
+}
+
+#[test]
+fn if_some_with_bottom_consequent_rejects_inconsistent_targets() {
+    // P1-2: `IfSome` with bottom consequent must negate the target concept ID via `kb.not`,
+    // covering atom, `owl:Thing` (`TOP`), and nominal targets.
+    let atom_unsat = "
+        SubClassOf(
+            ObjectIntersectionOf(:A ObjectSomeValuesFrom(:r :B) ObjectSomeValuesFrom(:s :C))
+            owl:Nothing
+        )
+        ClassAssertion(:A :a)
+        ClassAssertion(:B :b)
+        ClassAssertion(:C :c)
+        ObjectPropertyAssertion(:r :a :b)
+        ObjectPropertyAssertion(:s :a :c)
+    ";
+    assert_eq!(consistent(atom_unsat), Some(false));
+
+    let atom_sat = "
+        SubClassOf(
+            ObjectIntersectionOf(:A ObjectSomeValuesFrom(:r :B) ObjectSomeValuesFrom(:s :C))
+            owl:Nothing
+        )
+        ClassAssertion(:A :a)
+        ClassAssertion(:B :b)
+        Declaration(Class(:C))
+        ObjectPropertyAssertion(:r :a :b)
+        ObjectPropertyAssertion(:s :a :c)
+    ";
+    assert_eq!(consistent(atom_sat), Some(true));
+
+    let top_unsat = "
+        SubClassOf(
+            ObjectIntersectionOf(:A ObjectSomeValuesFrom(:r :B) ObjectSomeValuesFrom(:s owl:Thing))
+            owl:Nothing
+        )
+        ClassAssertion(:A :a)
+        ClassAssertion(:B :b)
+        ObjectPropertyAssertion(:r :a :b)
+        ObjectPropertyAssertion(:s :a :c)
+    ";
+    assert_eq!(consistent(top_unsat), Some(false));
+
+    let nom_unsat = "
+        SubClassOf(
+            ObjectIntersectionOf(:A ObjectSomeValuesFrom(:r :B) ObjectHasValue(:s :c))
+            owl:Nothing
+        )
+        ClassAssertion(:A :a)
+        ClassAssertion(:B :b)
+        ObjectPropertyAssertion(:r :a :b)
+        ObjectPropertyAssertion(:s :a :c)
+    ";
+    assert_eq!(consistent(nom_unsat), Some(false));
+
+    let nom_sat = "
+        SubClassOf(
+            ObjectIntersectionOf(:A ObjectSomeValuesFrom(:r :B) ObjectHasValue(:s :c))
+            owl:Nothing
+        )
+        ClassAssertion(:A :a)
+        ClassAssertion(:B :b)
+        DifferentIndividuals(:c :d)
+        ObjectPropertyAssertion(:r :a :b)
+        ObjectPropertyAssertion(:s :a :d)
+    ";
+    assert_eq!(consistent(nom_sat), Some(true));
+}
+
+#[test]
+fn nested_guard_inside_universal_does_not_falsely_clash() {
+    // P1-3: `∃r.A ⊓ ∃s.B ⊑ C` absorbs into `A ⊑ ∀r⁻.IfSome(s, B, C)` (or the symmetric
+    // order). Both orders are satisfiable with separate `r` and `s` predecessors and `C` empty.
+    for body in [
+        "
+            SubClassOf(
+                ObjectIntersectionOf(ObjectSomeValuesFrom(:r :A) ObjectSomeValuesFrom(:s :B))
+                :C
+            )
+            SubClassOf(:A ObjectSomeValuesFrom(ObjectInverseOf(:r) owl:Thing))
+            SubClassOf(:B ObjectSomeValuesFrom(ObjectInverseOf(:s) owl:Thing))
+            ClassAssertion(:A :x)
+            ClassAssertion(:B :x)
+        ",
+        "
+            SubClassOf(
+                ObjectIntersectionOf(ObjectSomeValuesFrom(:s :B) ObjectSomeValuesFrom(:r :A))
+                :C
+            )
+            SubClassOf(:A ObjectSomeValuesFrom(ObjectInverseOf(:r) owl:Thing))
+            SubClassOf(:B ObjectSomeValuesFrom(ObjectInverseOf(:s) owl:Thing))
+            ClassAssertion(:A :x)
+            ClassAssertion(:B :x)
+        ",
+    ] {
+        assert_eq!(consistent(body), Some(true), "body: {body}");
+        assert_eq!(instance_of(body, "x", "C"), Some(false), "body: {body}");
+        assert_eq!(entails(body, "A", "C"), Some(false), "body: {body}");
+        assert_eq!(entails(body, "B", "C"), Some(false), "body: {body}");
+    }
+}
+
+#[test]
+fn model_cache_harvest_skips_indirectly_blocked_witness() {
+    // P1-4: Late blocking indirectly blocks an `A` witness before it expands `∃u.U` for `D`.
+    // `Start` creates two branches `x_p1` (`P ⊓ T`) and `x_p2` (`P ⊓ ∀s.Z`), which create
+    // `s`-successors `x_k1` and `x_k2` (`K ⊓ Z`) and `t`-successors `w1` and `w2` (`A`).
+    // When `w1` adds `j -> n`, `∃j⁻.A ⊑ ∀v⁻.T` adds `T` to `x_p2`, making `x_k2` directly
+    // blocked by `x_k1` and `w2` indirectly blocked before `w2` expands `∃u.U` for `D`.
+    // `ModelCache::harvest` must only harvest unblocked nodes so `A ⊑ D` is never pruned.
+    let body = "
+        Declaration(Class(:Start))
+        Declaration(Class(:P))
+        Declaration(Class(:K))
+        Declaration(Class(:T))
+        Declaration(Class(:Z))
+        Declaration(Class(:A))
+        Declaration(Class(:B))
+        Declaration(Class(:U))
+        Declaration(Class(:D))
+        Declaration(NamedIndividual(:n))
+        SubClassOf(:Start ObjectSomeValuesFrom(:e1 :P))
+        SubClassOf(:Start ObjectAllValuesFrom(:e1 :T))
+        SubClassOf(:Start ObjectSomeValuesFrom(:e2 :P))
+        SubClassOf(:Start ObjectAllValuesFrom(:e2 ObjectAllValuesFrom(:s :Z)))
+        SubClassOf(:P ObjectSomeValuesFrom(:s :K))
+        SubClassOf(:P ObjectHasValue(:v :n))
+        SubClassOf(:T ObjectAllValuesFrom(:s :Z))
+        SubClassOf(:Z ObjectSomeValuesFrom(:t :A))
+        SubClassOf(:A ObjectSomeValuesFrom(:j2 :B))
+        SubClassOf(:B ObjectHasValue(:j :n))
+        SubClassOf(
+            ObjectSomeValuesFrom(ObjectInverseOf(:j) :B)
+            ObjectAllValuesFrom(ObjectInverseOf(:v) :T)
+        )
+        SubClassOf(:A ObjectSomeValuesFrom(:u :U))
+        SubClassOf(ObjectSomeValuesFrom(:u :U) :D)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    // Build a trivial lower bound where `A ⊑ D` is still open.
+    let mut sat = Saturation::new();
+    let low = sat
+        .classify(
+            &[
+                &K::Declaration(Entity::Class(class("Start"))),
+                &K::Declaration(Entity::Class(class("P"))),
+                &K::Declaration(Entity::Class(class("K"))),
+                &K::Declaration(Entity::Class(class("T"))),
+                &K::Declaration(Entity::Class(class("Z"))),
+                &K::Declaration(Entity::Class(class("A"))),
+                &K::Declaration(Entity::Class(class("U"))),
+                &K::Declaration(Entity::Class(class("D"))),
+            ],
+            None,
+            &Limits::default(),
+        )
+        .unwrap();
+    scratch(|s| {
+        let low_rows = closure(&low.taxonomy, false, s).unwrap().unwrap();
+        let seed_start = class("Start");
+        let seed_a = class("A");
+        let (proved, _) = settle(
+            &rows,
+            &[&seed_start, &seed_a],
+            false,
+            &low.taxonomy,
+            &low_rows,
+            None,
+            s,
+        )
+        .unwrap()
+        .expect("tableau should settle");
+        let target = K::SubClassOf(C::Class(class("A")), C::Class(class("D")));
+        assert!(
+            proved.contains(&target),
+            "A ⊑ D was pruned by model cache harvest: {proved:?}"
+        );
+        // Also verify directly that harvesting a model of `Start` triggers late blocking
+        // (producing a blocked node with `A` and without `D`) yet `ModelCache::harvest`
+        // skips that blocked witness.
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let start_atom = kb
+            .intern(Con::Atom(kb.atom_of[&class("Start")]), s)
+            .unwrap();
+        let a_id = kb.atom_of[&class("A")];
+        let d_id = kb.atom_of[&class("D")];
+        let a_con = kb.intern(Con::Atom(a_id), s).unwrap();
+        let d_con = kb.intern(Con::Atom(d_id), s).unwrap();
+        let mut work = WORK;
+        let mut search = Search {
+            kb: &mut kb,
+            s,
+            st: State {
+                test_root: u32::MAX,
+                ..State::default()
+            },
+            deps: Deps::new(),
+            stack: Vec::new(),
+            next_epoch: 0,
+            cur_epoch: 0,
+            node_stamp: Vec::new(),
+            node_trail: Vec::new(),
+            or_trail: Vec::new(),
+            dirty_trail: Vec::new(),
+            least_trail: Vec::new(),
+            mem: Ledger::new(s.meter),
+            work: &mut work,
+        };
+        assert_eq!(search.run(&[start_atom], true, None).unwrap(), Some(true));
+        let blocked = search.blocking().ok().expect("blocking should succeed");
+        let has_blocked_incomplete = search.st.nodes.iter().enumerate().any(|(i, n)| {
+            !n.pruned
+                && n.merged_into == u32::MAX
+                && blocked[i]
+                && search.has(i as u32, a_con)
+                && !search.has(i as u32, d_con)
+        });
+        let summary: Vec<_> = search
+            .st
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                (
+                    i,
+                    n.parent,
+                    n.pruned,
+                    n.is_nominal,
+                    blocked[i],
+                    search.has(i as u32, a_con),
+                    search.has(i as u32, d_con),
+                    n.label.len(),
+                    n.links.len(),
+                )
+            })
+            .collect();
+        assert!(
+            has_blocked_incomplete,
+            "counterexample should produce an indirectly blocked A witness without D; nodes={summary:?}"
+        );
+        let mut cache = ModelCache::new();
+        cache.harvest(&search, &blocked, s).unwrap();
+        drop(search);
+        for lbl in &cache.labels {
+            if lbl.binary_search(&a_id).is_ok() {
+                assert!(
+                    lbl.binary_search(&d_id).is_ok(),
+                    "harvested incomplete blocked witness with A but without D"
+                );
+            }
+        }
+        cache.free(s.meter);
+        kb.mem.free(s);
+    });
+}
+
+#[test]
+fn high_degree_at_most_stays_bounded_and_respects_cancellation() {
+    // P1-6: High-degree `≤2 r.⊤` with 1,000 `r`-neighbours must only inspect an `n+1 = 3`
+    // witness subset rather than allocating `C(1000, 2)` pairs before admission/polling.
+    use std::fmt::Write;
+    let mut body = String::from(
+        "Declaration(ObjectProperty(:r)) \
+         ClassAssertion(ObjectMaxCardinality(2 :r owl:Thing) :hub) ",
+    );
+    for i in 0..1000 {
+        write!(body, "ObjectPropertyAssertion(:r :hub :n{i}) ").unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    // Tight 8 MiB budget: collecting all ~500k pairs would spike far past this in `most`.
+    let admit = |bytes: usize| bytes <= 8 * 1024 * 1024;
+    let limits = Limits::default();
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
+    let mut work = WORK;
+    let mut atoms = Vec::new();
+    let res = run_test(
+        &mut kb,
+        &[],
+        false,
+        None,
+        &mut atoms,
+        None,
+        None,
+        &mut work,
+        &mut 0,
+        &s,
+    );
+    // Either completes cleanly as consistent or stops cleanly within the step/memory cap
+    // without panicking or leaking meter reservations.
+    match res {
+        Ok(Some(true)) | Ok(None) | Err(Error::Memory { .. }) => {}
+        other => panic!("unexpected high-degree at-most outcome: {other:?}"),
+    }
+    kb.mem.free(&s);
+    assert_eq!(meter.live(), 0);
+
+    // Pre-cancelled run must abort immediately with `Error::Cancelled` and zero meter leak.
+    let cancelled_limits = Limits {
+        cancelled: Some(Arc::new(|| true)),
+        ..Limits::default()
+    };
+    let meter2 = Meter::new(None);
+    let s2 = Scratch {
+        meter: &meter2,
+        limits: &cancelled_limits,
+        work: Cell::new(0),
+    };
+    if let Ok(Some(mut kb2)) = Kb::read(&rows, &s2) {
+        let mut work2 = WORK;
+        let err = run_test(
+            &mut kb2,
+            &[],
+            false,
+            None,
+            &mut atoms,
+            None,
+            None,
+            &mut work2,
+            &mut 0,
+            &s2,
+        );
+        kb2.mem.free(&s2);
+        assert!(matches!(err, Err(Error::Cancelled)), "got {err:?}");
+    }
+    assert_eq!(meter2.live(), 0);
+}
+
+#[test]
+fn failed_model_harvest_does_not_leak_search_reservation() {
+    // P1-7: Refusing memory or cancelling during `ModelCache::harvest` after a satisfiable
+    // search must still release `search.mem` cleanly via RAII (`Drop`).
+    let body = "
+        SubClassOf(:A :B)
+        SubClassOf(:B ObjectSomeValuesFrom(:r :C))
+        SubClassOf(:C :D)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+
+    // Case 1: memory refusal during `harvest`'s `s.grow(add)` call.
+    // First count how many `admit` calls happen during `run_test` without harvest.
+    let grow_calls = Cell::new(0usize);
+    let count_admit = |_bytes: usize| {
+        grow_calls.set(grow_calls.get() + 1);
+        true
+    };
+    let limits = Limits::default();
+    let meter = Meter::new(Some(&count_admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
+    let a = kb.intern(Con::Atom(kb.atom_of[&class("A")]), &s).unwrap();
+    let before_calls = grow_calls.get();
+    let mut atoms = Vec::new();
+    let mut work = WORK;
+    assert_eq!(
+        run_test(
+            &mut kb,
+            &[a],
+            true,
+            None,
+            &mut atoms,
+            None,
+            None,
+            &mut work,
+            &mut 0,
+            &s
+        )
+        .unwrap(),
+        Some(true)
+    );
+    let search_grows = grow_calls.get() - before_calls;
+    kb.mem.free(&s);
+    assert_eq!(meter.live(), 0);
+
+    // Now fail on the very first `grow` inside `harvest` (right after `search_grows` + blocking).
+    let calls2 = Cell::new(0usize);
+    let fail_at = Cell::new(usize::MAX);
+    let reject_harvest = |_bytes: usize| {
+        let n = calls2.get() + 1;
+        calls2.set(n);
+        n < fail_at.get()
+    };
+    let meter2 = Meter::new(Some(&reject_harvest));
+    let s2 = Scratch {
+        meter: &meter2,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut kb2 = Kb::read(&rows, &s2).unwrap().unwrap();
+    let a2 = kb2
+        .intern(Con::Atom(kb2.atom_of[&class("A")]), &s2)
+        .unwrap();
+    let mut cache = ModelCache::new();
+    let before_live = meter2.live();
+    // Allow `search_grows` plus any blocking reservation, then reject the next grow (harvest).
+    fail_at.set(calls2.get() + search_grows + 1);
+    let mut work2 = WORK;
+    let res = run_test(
+        &mut kb2,
+        &[a2],
+        true,
+        None,
+        &mut atoms,
+        Some(&mut cache),
+        None,
+        &mut work2,
+        &mut 0,
+        &s2,
+    );
+    assert!(
+        matches!(res, Err(Error::Memory { .. })),
+        "expected memory refusal during harvest, got {res:?}"
+    );
+    cache.free(&meter2);
+    assert_eq!(
+        meter2.live(),
+        before_live,
+        "search reservation leaked on harvest memory error"
+    );
+    kb2.mem.free(&s2);
+    assert_eq!(meter2.live(), 0);
+
+    // Case 2: cancellation triggered once `harvest` starts polling.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel_now = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::clone(&cancel_now);
+    let cancel_limits = Limits {
+        cancelled: Some(Arc::new(move || cancel_flag.load(Ordering::Relaxed))),
+        ..Limits::default()
+    };
+    let calls3 = Cell::new(0usize);
+    let trigger_at = Cell::new(usize::MAX);
+    let flip_cancel = |_bytes: usize| {
+        let n = calls3.get() + 1;
+        calls3.set(n);
+        if n >= trigger_at.get() {
+            cancel_now.store(true, Ordering::Relaxed);
+        }
+        true
+    };
+    let meter3 = Meter::new(Some(&flip_cancel));
+    let s3 = Scratch {
+        meter: &meter3,
+        limits: &cancel_limits,
+        work: Cell::new(0),
+    };
+    let mut kb3 = Kb::read(&rows, &s3).unwrap().unwrap();
+    let a3 = kb3
+        .intern(Con::Atom(kb3.atom_of[&class("A")]), &s3)
+        .unwrap();
+    let mut cache3 = ModelCache::new();
+    let before_live3 = meter3.live();
+    // Flip cancel on the last search/blocking allocation so `harvest` hits `poll` -> `Cancelled`.
+    trigger_at.set(calls3.get() + search_grows);
+    let mut work3 = WORK;
+    let res3 = run_test(
+        &mut kb3,
+        &[a3],
+        true,
+        None,
+        &mut atoms,
+        Some(&mut cache3),
+        None,
+        &mut work3,
+        &mut 0,
+        &s3,
+    );
+    assert!(
+        matches!(res3, Err(Error::Cancelled)),
+        "expected cancellation during harvest, got {res3:?}"
+    );
+    cache3.free(&meter3);
+    assert_eq!(
+        meter3.live(),
+        before_live3,
+        "search reservation leaked on harvest cancellation"
+    );
+    kb3.mem.free(&s3);
+    assert_eq!(meter3.live(), 0);
+}
+
+#[test]
+fn nominal_lower_bound_is_not_retired_by_blocked_predecessor() {
+    // P2-1: A nominal `:n` with `∃j⁻.A` whose only `j⁻`-neighbour becomes indirectly
+    // blocked must still generate a safe `j⁻`-successor (detecting clashes on that successor).
+    let body = "
+        Declaration(Class(:Start))
+        Declaration(Class(:P))
+        Declaration(Class(:K))
+        Declaration(Class(:T))
+        Declaration(Class(:Z))
+        Declaration(Class(:A))
+        Declaration(Class(:Bad))
+        Declaration(NamedIndividual(:n))
+        SubClassOf(:Start ObjectSomeValuesFrom(:e ObjectIntersectionOf(:K :T :Z)))
+        SubClassOf(:P ObjectSomeValuesFrom(:s :K))
+        SubClassOf(:P ObjectHasValue(:v :n))
+        SubClassOf(:K :P)
+        SubClassOf(:T ObjectAllValuesFrom(:s :Z))
+        SubClassOf(:Z ObjectSomeValuesFrom(:t :A))
+        SubClassOf(:A ObjectHasValue(:j :n))
+        SubClassOf(
+            ObjectSomeValuesFrom(ObjectInverseOf(:j) :A)
+            ObjectAllValuesFrom(ObjectInverseOf(:v) :T)
+        )
+        ClassAssertion(ObjectSomeValuesFrom(ObjectInverseOf(:j) :A) :n)
+        ClassAssertion(ObjectAllValuesFrom(ObjectInverseOf(:j) :Bad) :n)
+        DisjointClasses(:A :Bad)
+    ";
+    assert_eq!(consistent(body), Some(false));
 }

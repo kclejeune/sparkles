@@ -2286,6 +2286,8 @@ pub(super) fn classify(
                     &mut clauses,
                     &low_tax,
                     &low_rows,
+                    &individuals,
+                    &low_types,
                     &s,
                 )? {
                     spec_horn = eh;
@@ -2394,6 +2396,8 @@ pub(super) fn classify(
                 || (individuals.is_empty() && nameless.is_empty()))
                 && (assign || nameless.is_empty());
             let Some(profiles) = guarded::profiles(
+                &plain,
+                &triggers,
                 &plus_tax,
                 &plus_rows,
                 &plus_types,
@@ -2517,6 +2521,7 @@ pub(super) fn classify(
             while pick < picks {
                 let made = if let Some(plus_rows) = &plus_rows {
                     guarded::assigned(
+                        &plain,
                         &triggers,
                         &clauses,
                         &profiles,
@@ -2560,7 +2565,7 @@ pub(super) fn classify(
                     None => return Ok(None),
                     Some(true) => {
                         base_pick.get_or_insert(cur_pick);
-                        if pick >= GUARDED {
+                        if pick >= GUARDED || (!cap.apart() && !cap.has_open(&low_tax, &low_rows)) {
                             break;
                         }
                     }
@@ -2628,6 +2633,7 @@ pub(super) fn classify(
                     let ind_mask = apart_ind_profiles(cap)?;
                     if ind_mask.iter().any(|&b| b)
                         && let Some((owned, _)) = guarded::assigned(
+                            &plain,
                             &triggers,
                             &clauses,
                             &profiles,
@@ -2658,6 +2664,7 @@ pub(super) fn classify(
                     let all_ok = if !still_apart {
                         true
                     } else if let Some((owned, _)) = guarded::assigned(
+                        &plain,
                         &triggers,
                         &clauses,
                         &profiles,
@@ -2693,6 +2700,7 @@ pub(super) fn classify(
                             let mask_ref =
                                 ind_mask.iter().any(|&b| b).then_some(ind_mask.as_slice());
                             let made = guarded::assigned(
+                                &plain,
                                 &triggers,
                                 &clauses,
                                 &profiles,
@@ -2761,6 +2769,7 @@ pub(super) fn classify(
                         let mut ran_any = false;
                         for offset in 0..2 {
                             if let Some((owned, _)) = guarded::assigned(
+                                &plain,
                                 &triggers,
                                 &clauses,
                                 &profiles,
@@ -2790,6 +2799,7 @@ pub(super) fn classify(
                     }
                 }
                 let made = guarded::assigned(
+                    &plain,
                     &triggers,
                     &clauses,
                     &profiles,
@@ -2824,6 +2834,7 @@ pub(super) fn classify(
                     for &l in extra.iter().take(AVOIDING) {
                         let shun = make_shun(&[l])?;
                         let made = guarded::assigned(
+                            &plain,
                             &triggers,
                             &clauses,
                             &profiles,
@@ -2955,10 +2966,34 @@ pub(super) fn classify(
         // subsumption `x ⊑ d` for classes `x` satisfiable in at least one upper bound,
         // and preserves unsatisfiability `u ⊑ ⊥` for any `unsat_in_all` class `u`.
         // A full `⊥`-module preserves every subsumption unconditionally when small.
+        struct HeldVec<'m, T> {
+            meter: &'m Meter<'m>,
+            vec: Vec<T>,
+            bytes: usize,
+        }
+        impl<'m, T> HeldVec<'m, T> {
+            fn new(meter: &'m Meter<'m>, vec: Vec<T>) -> Self {
+                let bytes = vec_bytes(&vec);
+                HeldVec { meter, vec, bytes }
+            }
+            fn into_vec(mut self) -> Vec<T> {
+                self.bytes = 0;
+                std::mem::take(&mut self.vec)
+            }
+        }
+        impl<T> Drop for HeldVec<'_, T> {
+            fn drop(&mut self) {
+                if self.bytes > 0 {
+                    self.meter.free(self.bytes);
+                    self.bytes = 0;
+                }
+            }
+        }
         const FULL_MODULE_CAP: usize = 3500;
         let mut unsat_open: Vec<&Class> = Vec::new();
         let mut star_mode = false;
         let mut full_fallback = false;
+        let mut m_full_backup: Option<HeldVec<'_, &K>> = None;
         if module.is_none() && allow_full {
             let Some(extra_nodes) = cap.extra(&low_tax, &low_rows, &s)? else {
                 return Ok(None);
@@ -2995,6 +3030,30 @@ pub(super) fn classify(
                     s.push(&mut logical_rows, ax)?;
                 }
             }
+            // Prefer the full bottom module directly when `unsat_open` is non-empty and
+            // fits in `FULL_MODULE_CAP` (so satisfiable `unsat_open` classes still settle
+            // soundly); otherwise try the smaller `⊤⊥*` star module first.
+            let extract_bottom = || -> Result<Option<Vec<&K>>, Error> {
+                let stopped = OnceCell::new();
+                let stop = || record_stop(limits, &stopped);
+                match bottom_module_refs(&logical_rows, &seed, &stop, &meter) {
+                    Ok(Some(m)) => {
+                        if m.len() <= FULL_MODULE_CAP {
+                            Ok(Some(m))
+                        } else {
+                            meter.free(vec_bytes(&m));
+                            Ok(None)
+                        }
+                    }
+                    Ok(None) | Err(Stopped::Memory) => Ok(None),
+                    Err(Stopped::Caller) => Err(stopped.into_inner().unwrap_or(Error::Cancelled)),
+                }
+            };
+            if !unsat_open.is_empty()
+                && let Some(m) = extract_bottom()?
+            {
+                m_full_backup = Some(HeldVec::new(&meter, m));
+            }
             let stopped = OnceCell::new();
             let stop = || record_stop(limits, &stopped);
             let m_star = match crate::transform::star_module_refs(
@@ -3019,36 +3078,94 @@ pub(super) fn classify(
                 }
             }
             if module.is_none() {
-                let stopped = OnceCell::new();
-                let stop = || record_stop(limits, &stopped);
-                let m_full = match bottom_module_refs(&logical_rows, &seed, &stop, &meter) {
-                    Ok(Some(m)) => Some(m),
-                    Ok(None) | Err(Stopped::Memory) => None,
-                    Err(Stopped::Caller) => {
-                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
-                    }
-                };
-                if let Some(m) = m_full {
-                    if m.len() <= FULL_MODULE_CAP {
-                        module = Some(m);
-                        star_mode = false;
-                        full_fallback = true;
-                    } else {
-                        meter.free(vec_bytes(&m));
-                    }
+                if let Some(m) = m_full_backup.take() {
+                    module = Some(m.into_vec());
+                    star_mode = false;
+                    full_fallback = true;
+                } else if let Some(m) = extract_bottom()? {
+                    module = Some(m);
+                    star_mode = false;
+                    full_fallback = true;
                 }
             }
             meter.free(vec_bytes(&logical_rows) + vec_bytes(&star_seed));
             drop(logical_rows);
             drop(star_seed);
         }
-        if free_cap {
+        // Only free `cap` before settling when it holds substantial memory; otherwise keep
+        // `cap.extras` so the SROIQ(D) tableau tests only upper-bound-surviving candidates.
+        const CAP_KEEP_BYTES: usize = 16 * 1024 * 1024;
+        if free_cap && cap.bytes > CAP_KEEP_BYTES {
             cap.free(&meter);
         }
         let Some(module) = module else {
             return Ok(None);
         };
         *settled = seed.len();
+        // Try the SROIQ(D) tableau directly on small/medium modules before running Tier D
+        // saturation on the module, avoiding doomed Tier D conclusion/memory blowups while
+        // falling back to Tier D whenever the tableau declines (e.g. outside SROIQ(D)).
+        const DIRECT_TABLEAU_MODULE_MIN: usize = 32;
+        const DIRECT_TABLEAU_MODULE_CAP: usize = 2500;
+        const DIRECT_TABLEAU_SEED_CAP: usize = 512;
+        let candidates = (!cap.extras.is_empty()).then_some(cap.extras.as_slice());
+        let mut tried_backup_tableau = false;
+        let settle_with_tableau = |m: &[&K]| -> Result<Option<(Vec<K>, usize)>, Error> {
+            match tableau::settle(m, &seed, top_open, &low_tax, &low_rows, candidates, &s) {
+                Ok(found) => Ok(found),
+                Err(Error::Memory { .. }) => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        let mut run_tableau =
+            |m: &[&K], backup: Option<&[&K]>| -> Result<Option<(Vec<K>, usize)>, Error> {
+                let mut found = settle_with_tableau(m)?;
+                let mut needs_backup = false;
+                if star_mode {
+                    match &found {
+                        None => needs_backup = true,
+                        Some((proved, _)) if !unsat_open.is_empty() => {
+                            let all_unsat = unsat_open.iter().all(|c| {
+                                let target = K::SubClassOf(C::Class((*c).clone()), nothing());
+                                proved.contains(&target)
+                            });
+                            if !all_unsat {
+                                if let Some((proved, _)) = found.take() {
+                                    meter.free(vec_bytes(&proved).saturating_add(heap(&proved)));
+                                }
+                                needs_backup = true;
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if needs_backup
+                    && !tried_backup_tableau
+                    && let Some(m_full) = backup
+                {
+                    tried_backup_tableau = true;
+                    found = settle_with_tableau(m_full)?;
+                }
+                Ok(found)
+            };
+        let tried_tableau_first = limits.dl_attempt_work.is_none()
+            && (DIRECT_TABLEAU_MODULE_MIN..=DIRECT_TABLEAU_MODULE_CAP).contains(&module.len())
+            && seed.len() <= DIRECT_TABLEAU_SEED_CAP;
+        if tried_tableau_first {
+            let direct = run_tableau(&module, m_full_backup.as_ref().map(|b| b.vec.as_slice()))?;
+            if let Some((mut proved, tests)) = direct {
+                drop(m_full_backup);
+                drop((module, seed));
+                drop(halves);
+                *tableau = tests;
+                let before_heap = heap(&proved);
+                sort(&mut proved, limits)?;
+                proved.dedup();
+                let after_heap = heap(&proved);
+                meter.free(before_heap.saturating_sub(after_heap));
+                return Ok(Some(Rows::proved(proved, after_heap)));
+            }
+        }
         // Tier D takes a reflexive property and a self restriction only in a rooted run,
         // and a terminology module holds no individual. An interpretation is not empty,
         // so one individual of `owl:Thing` with a name of its own adds no consequence
@@ -3086,35 +3203,87 @@ pub(super) fn classify(
         };
         match settled_run {
             Some((_, true, hierarchy, _)) => {
-                drop((rooted, module, seed));
-                drop(halves);
                 // For a star module, every `unsat_open` class must actually be proved
                 // unsatisfiable by the module (otherwise its superclasses outside `star_seed`
-                // were not preserved by the top-locality pass).
+                // were not preserved by the top-locality pass). Route consistent-but-open
+                // star outcomes through the retained bottom-module backup before declining.
                 if star_mode && !unsat_open.is_empty() {
                     let bot = hierarchy.node_of_iri(crate::vocab::OWL_NOTHING);
                     let all_unsat = unsat_open
                         .iter()
                         .all(|c| hierarchy.node_of(c).is_some() && hierarchy.node_of(c) == bot);
                     if !all_unsat {
+                        drop(hierarchy);
+                        if let Some(ref m_full) = m_full_backup {
+                            s.grow(Interner::EMPTY_INIT_BYTES + size_of::<Saturation>())?;
+                            let backup_run = match component(
+                                session,
+                                &m_full.vec,
+                                beside(&meter),
+                                false,
+                                true,
+                                runs,
+                            )? {
+                                Some(ans) => Some(ans),
+                                None => component(
+                                    session,
+                                    &m_full.vec,
+                                    beside(&meter),
+                                    false,
+                                    false,
+                                    runs,
+                                )?,
+                            };
+                            match backup_run {
+                                Some((_, true, h2, _)) => {
+                                    drop(m_full_backup);
+                                    drop((rooted, module, seed));
+                                    drop(halves);
+                                    s.grow(h2.estimated_bytes())?;
+                                    return Ok(Some(Rows::from_taxonomy(&h2, &meter, limits)?));
+                                }
+                                Some(_) => return Ok(None),
+                                None => {
+                                    if !tried_backup_tableau
+                                        && let Some((mut proved, tests)) =
+                                            settle_with_tableau(&m_full.vec)?
+                                    {
+                                        drop(m_full_backup);
+                                        drop((rooted, module, seed));
+                                        drop(halves);
+                                        *tableau = tests;
+                                        let before_heap = heap(&proved);
+                                        sort(&mut proved, limits)?;
+                                        proved.dedup();
+                                        let after_heap = heap(&proved);
+                                        meter.free(before_heap.saturating_sub(after_heap));
+                                        return Ok(Some(Rows::proved(proved, after_heap)));
+                                    }
+                                    return Ok(None);
+                                }
+                            }
+                        }
                         return Ok(None);
                     }
                 }
+                drop(m_full_backup);
+                drop((rooted, module, seed));
+                drop(halves);
                 s.grow(hierarchy.estimated_bytes())?;
                 Ok(Some(Rows::from_taxonomy(&hierarchy, &meter, limits)?))
             }
             // a consistent upper bound and an inconsistent module contradict each other
             Some(_) => Ok(None),
-            // The run passed a bound of Tier D. A tableau decides the rows of the open
-            // classes one satisfiability test at a time, where the module is in its
-            // fragment.
-            None if !full_fallback => {
-                let found = match tableau::settle(&module, &seed, top_open, &low_tax, &low_rows, &s)
-                {
-                    Ok(found) => found,
-                    Err(Error::Memory { .. }) => None,
-                    Err(e) => return Err(e),
+            // The run passed a bound of Tier D. The SROIQ(D) tableau decides the rows of
+            // the open classes one satisfiability test at a time, for both individual-free
+            // terminology modules and full-ontology star/bottom modules with nominals/ABox.
+            None => {
+                let found = if tried_tableau_first {
+                    None
+                } else {
+                    run_tableau(&module, m_full_backup.as_ref().map(|b| b.vec.as_slice()))?
                 };
+                drop(m_full_backup);
                 let Some((mut proved, tests)) = found else {
                     return Ok(None);
                 };
@@ -3128,7 +3297,6 @@ pub(super) fn classify(
                 meter.free(before_heap.saturating_sub(after_heap));
                 Ok(Some(Rows::proved(proved, after_heap)))
             }
-            None => Ok(None),
         }
     };
 
@@ -3151,7 +3319,73 @@ pub(super) fn classify(
             }
         }
         if cap.count == 0 || cap.apart() {
-            return Ok(None);
+            // When Horn upper bounds leave consistency or individual types unsettled, try
+            // settling the full logical ontology directly via the SROIQ(D) tableau if small.
+            const FULL_TABLEAU_CAP: usize = 3500;
+            let mut logical_rows: Vec<&K> = Vec::new();
+            for (i, &ax) in rows.iter().enumerate() {
+                if i.is_multiple_of(RANGE_POLL_STEP) {
+                    poll(limits)?;
+                }
+                if logical(ax) {
+                    s.push(&mut logical_rows, ax)?;
+                }
+            }
+            let full_ans = if logical_rows.len() <= FULL_TABLEAU_CAP {
+                match tableau::settle_full(
+                    &logical_rows,
+                    &low_tax,
+                    &low_rows,
+                    &individuals,
+                    &low_types,
+                    (cap.count > 0).then_some(cap.extras.as_slice()),
+                    cap.extra_types.as_deref(),
+                    &s,
+                ) {
+                    Ok(ans) => ans,
+                    Err(Error::Memory { .. }) => None,
+                    Err(e) => {
+                        meter.free(vec_bytes(&logical_rows));
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
+            meter.free(vec_bytes(&logical_rows));
+            drop(logical_rows);
+            match full_ans {
+                Some(tableau::FullAnswer::Inconsistent(tests)) => {
+                    effort.tableau = tests;
+                    effort.guarded = cap.guarded;
+                    cap.free(&meter);
+                    meter.free(
+                        low_tax
+                            .estimated_bytes()
+                            .saturating_add(closure_bytes(&low_rows))
+                            .saturating_add(vec_bytes(&low_types)),
+                    );
+                    drop((cap, low_tax, low_rows, low_types));
+                    let unsat_ax = [K::SubClassOf(thing(), nothing())];
+                    let Some((answer, false, tax, stats, with)) =
+                        run(&lower, &unsat_ax, true, &mut effort.runs)?
+                    else {
+                        return Ok(None);
+                    };
+                    return finish(sat, answer, false, tax, stats, with);
+                }
+                Some(tableau::FullAnswer::Consistent(mut proved, tests)) => {
+                    effort.tableau = tests;
+                    let before_heap = heap(&proved);
+                    sort(&mut proved, limits)?;
+                    proved.dedup();
+                    let after_heap = heap(&proved);
+                    meter.free(before_heap.saturating_sub(after_heap));
+                    generators = Rows::proved(proved, after_heap);
+                    break;
+                }
+                None => return Ok(None),
+            }
         }
         let open = cap.open(&low_tax, &low_rows, &s)?;
         if open.is_empty() {

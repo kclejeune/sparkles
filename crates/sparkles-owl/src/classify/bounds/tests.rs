@@ -758,9 +758,10 @@ fn a_module_beside_the_top_object_property_is_read_where_a_union_keeps_it() {
 }
 
 #[test]
-fn types_that_the_bounds_leave_apart_decline() {
+fn types_that_the_bounds_leave_apart_settle_via_sroiq_tableau() {
     // i is a Q or an R, and only case analysis gives it S: every upper bound has i in
-    // S, no lower bound does, and the module of P settles no type of an individual
+    // S, no lower bound does; the SROIQ(D) full-ontology tableau settles S(i) and
+    // matches whole-ontology DL saturation.
     let axioms = ontology(
         "SubClassOf(:P ObjectUnionOf(:Q :R)) SubClassOf(ObjectIntersectionOf(:P :Q) :S)
          SubClassOf(ObjectIntersectionOf(:P :R) :S) ClassAssertion(:P :i)",
@@ -781,9 +782,10 @@ fn types_that_the_bounds_leave_apart_decline() {
         .unwrap();
     assert!(of_i.contains(&class("S")));
     for threads in [1, 4] {
-        let (out, _) = classify(&rows, &Limits { threads, ..tight() });
-        assert!(!out.complete && !out.stats.bounds_certified);
-        assert!(out.stats.bounds_runs > 0);
+        let (out, sat) = classify(&rows, &Limits { threads, ..tight() });
+        assert!(out.complete && out.stats.bounds_certified && out.stats.bounds_tableau > 0);
+        assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy));
+        assert_eq!(sat.realization(), whole.realization());
     }
 }
 
@@ -1380,9 +1382,9 @@ fn seeded_alchoiq_answers_match_the_unbounded_run() {
     }
     // the floors keep the comparison from passing on nothing
     if seeds >= 300 {
-        assert!(at_once.certified >= 200, "{at_once:?}");
+        assert!(at_once.certified >= 240, "{at_once:?}");
         assert!(at_once.inconsistent >= 15, "{at_once:?}");
-        assert!(at_once.declined >= 8, "{at_once:?}");
+        assert!(at_once.declined <= 10, "{at_once:?}");
         assert!(at_once.guarded >= 15, "{at_once:?}");
         assert!(at_once.split >= 30, "{at_once:?}");
         assert!(at_once.tableau >= 10, "{at_once:?}");
@@ -1755,6 +1757,8 @@ fn a_value_of_an_enumerated_data_range_keeps_its_pick_in_every_bound() {
     let found = types(&sat, &tax, &individuals, false, &s).unwrap().unwrap();
     let rows = closure(&tax, false, &s).unwrap().unwrap();
     let profiles = guarded::profiles(
+        &plain,
+        &triggers,
         &tax,
         &rows,
         &found,
@@ -1787,6 +1791,7 @@ fn a_value_of_an_enumerated_data_range_keeps_its_pick_in_every_bound() {
     .unwrap();
     for pick in 0..GUARDED + AVOIDING {
         let (owned, width) = guarded::assigned(
+            &plain,
             &triggers,
             &clauses,
             &profiles,
@@ -2235,6 +2240,7 @@ fn bounds_decline_preserves_fallback_answer() {
          DisjointClasses(:B :C)
          ClassAssertion(:A :x) ClassAssertion(:B :x)
          ClassAssertion(:A :y) ClassAssertion(:C :y)
+         HasKey(:A () (:k))
          SubClassOf(<urn:sparkles:bounds:p0> :A)";
     let axioms = ontology(body);
     let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
@@ -2253,4 +2259,181 @@ fn bounds_decline_preserves_fallback_answer() {
         lines(&without_bounds.taxonomy)
     );
     assert_eq!(sat_with.realization(), sat_without.realization());
+}
+
+#[test]
+fn coalesced_complements_inverse_back_witness_and_range_refutation_match_whole_dl() {
+    // Exercises ObjectPropertyRange global refutation (⊤ ⊑ Enzyme ≡ Reaction),
+    // coalesced unconditional complement existentials on inverse properties under
+    // exact-1 cardinality, functional ObjectHasValue, and multi-target ∀p.F_i
+    // intersection, matching whole-ontology DL saturation with bounds certified.
+    let body = "InverseObjectProperties(:cat :hasCat)
+        ObjectPropertyRange(:cat :Rxn)
+        ObjectPropertyRange(:hasCat :Enz)
+        EquivalentClasses(:Enz ObjectAllValuesFrom(:cat :Rxn))
+        EquivalentClasses(:Rxn ObjectAllValuesFrom(:hasCat :Enz))
+        SubClassOf(:EnzByEc ObjectExactCardinality(1 :cat))
+        SubClassOf(:RxnByEc ObjectMinCardinality(1 :hasCat))
+        SubClassOf(:EnzByCazy ObjectAllValuesFrom(:hasCat :EnzByEc))
+        SubClassOf(:EnzByCazy ObjectExactCardinality(1 :cat))
+        SubClassOf(:E1 :EnzByEc) SubClassOf(:E1 :EnzByCazy)
+        SubClassOf(:E2 :EnzByEc)
+        SubClassOf(:E1a :E1) SubClassOf(:E1b :E1) SubClassOf(:E2a :E2)
+        SubClassOf(:R1 :RxnByEc) SubClassOf(:R2 :RxnByEc)
+        SubClassOf(:R1a :R1) SubClassOf(:R1b :R1) SubClassOf(:R2a :R2)
+        EquivalentClasses(:E1 ObjectAllValuesFrom(:cat :R1))
+        EquivalentClasses(:E2 ObjectAllValuesFrom(:cat :R2))
+        EquivalentClasses(:E1a ObjectAllValuesFrom(:cat :R1a))
+        EquivalentClasses(:R1 ObjectAllValuesFrom(:hasCat :E1))
+        EquivalentClasses(:R2 ObjectAllValuesFrom(:hasCat :E2))
+        EquivalentClasses(:R1a ObjectAllValuesFrom(:hasCat :E1a))
+        EquivalentClasses(:R1b ObjectAllValuesFrom(:hasCat :E1b))
+        EquivalentClasses(:R2a ObjectAllValuesFrom(:hasCat :E2a))
+        EquivalentClasses(:R1b :R2a)
+        SubClassOf(:E1a ObjectHasValue(:cat :r1a_ind))
+        ClassAssertion(:E1a :e1a_ind)
+        ClassAssertion(:R1a :r1a_ind)";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (out, sat) = classify(&rows, &tight());
+    assert!(out.complete && out.stats.bounds_certified);
+    assert!(out.stats.bounds_guarded > 0);
+    assert_eq!(out.consistency, crate::classify::Consistency::Consistent);
+    assert!(
+        out.taxonomy
+            .is_subclass(&Class::new(crate::vocab::OWL_THING), &class("Enz"))
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&Class::new(crate::vocab::OWL_THING), &class("Rxn"))
+    );
+    assert!(out.taxonomy.is_subclass(&class("R1b"), &class("R2a")));
+    assert!(out.taxonomy.is_subclass(&class("R2a"), &class("R1b")));
+    assert!(!out.taxonomy.is_subclass(&class("E1a"), &class("E2a")));
+    assert!(!out.taxonomy.is_subclass(&class("R1a"), &class("R2a")));
+    assert_eq!(out.taxonomy.unsatisfiable().count(), 0);
+    let real = sat.realization().unwrap();
+    assert!(real.consistent);
+    let e1a_types = &real
+        .types
+        .iter()
+        .find(|(i, _)| i.as_str() == "urn:bounds:e1a_ind")
+        .unwrap()
+        .1;
+    assert!(
+        e1a_types
+            .iter()
+            .any(|c| out.taxonomy.is_subclass(c, &class("E1a")))
+    );
+    let r1a_types = &real
+        .types
+        .iter()
+        .find(|(i, _)| i.as_str() == "urn:bounds:r1a_ind")
+        .unwrap()
+        .1;
+    assert!(
+        r1a_types
+            .iter()
+            .any(|c| out.taxonomy.is_subclass(c, &class("R1a")))
+    );
+    // Cross-check the exact taxonomy and realization against the independent SROIQ(D) tableau.
+    let limits = Limits::default();
+    let admit = |n: usize| n <= 1 << 28;
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let low_rows = closure(&out.taxonomy, false, &s).unwrap().unwrap();
+    let ind_e = NamedIndividual::new("urn:bounds:e1a_ind");
+    let ind_r = NamedIndividual::new("urn:bounds:r1a_ind");
+    let inds = [&ind_e, &ind_r];
+    let low_types = types(&sat, &out.taxonomy, &inds, false, &s)
+        .unwrap()
+        .unwrap();
+    let ans = tableau::settle_full(
+        &rows,
+        &out.taxonomy,
+        &low_rows,
+        &inds,
+        &low_types,
+        None,
+        None,
+        &s,
+    )
+    .unwrap()
+    .expect("SROIQ(D) tableau should settle the ontology");
+    match ans {
+        tableau::FullAnswer::Consistent(extra, _) => {
+            assert!(
+                extra.is_empty(),
+                "guarded bounds missed entailments found by tableau: {extra:?}"
+            );
+        }
+        tableau::FullAnswer::Inconsistent(_) => panic!("ontology is consistent"),
+    }
+}
+
+#[test]
+fn multi_target_inverse_shortcut_does_not_drop_unexempt_clause() {
+    // P1-5: Unconditional `⊤ ⊑ D ⊔ ∃q.¬B` with functional `q = inv(p)` where `F1` picks
+    // `∃q.¬B` and `F2` picks `D` (neither exempt), while both coalesce `∃q.¬E` and `∃q.¬F`.
+    // Because `A ⊑ B ⊓ ∀p.F1 ⊓ ∀p.F2 ⊓ ∃p.⊤`, any `p`-successor of `A` must satisfy `D`;
+    // with `DisjointClasses(:F1 :D)`, `A` is unsatisfiable. Individuals force unguarded
+    // global picks to conflict so `guarded::assigned` runs the multi-target inverse shortcut.
+    let body = "
+        InverseObjectProperties(:p :q)
+        FunctionalObjectProperty(:q)
+        SubClassOf(owl:Thing ObjectUnionOf(:D ObjectSomeValuesFrom(:q ObjectComplementOf(:B))))
+        SubClassOf(owl:Thing ObjectUnionOf(:G1 ObjectSomeValuesFrom(:q ObjectComplementOf(:E))))
+        SubClassOf(owl:Thing ObjectUnionOf(:G2 ObjectSomeValuesFrom(:q ObjectComplementOf(:F))))
+        SubClassOf(owl:Thing ObjectUnionOf(:H1 ObjectSomeValuesFrom(:p ObjectComplementOf(:X))))
+        SubClassOf(owl:Thing ObjectUnionOf(:H2 ObjectSomeValuesFrom(:p ObjectComplementOf(:Y))))
+        SubClassOf(owl:Thing ObjectUnionOf(:M1 :M2))
+        DisjointClasses(:M1 :M2)
+        ClassAssertion(:M1 :m1_ind)
+        ClassAssertion(:M2 :m2_ind)
+        DisjointClasses(:F1 :D)
+        DisjointClasses(:F1 :G1)
+        DisjointClasses(:F1 :G2)
+        DisjointClasses(:F2 :G1)
+        DisjointClasses(:F2 :G2)
+        DisjointClasses(:A :H1)
+        DisjointClasses(:A :H2)
+        DisjointClasses(:A :E)
+        DisjointClasses(:A :F)
+        SubClassOf(:A :B)
+        SubClassOf(:A ObjectAllValuesFrom(:p :F1))
+        SubClassOf(:A ObjectAllValuesFrom(:p :F2))
+        SubClassOf(:A ObjectSomeValuesFrom(:p owl:Thing))
+        ClassAssertion(:F1 :f1_ind)
+        ClassAssertion(:F2 :f2_ind)
+        ClassAssertion(ObjectIntersectionOf(:B ObjectAllValuesFrom(:q :B)) :b_ind)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (out, _) = classify(&rows, &tight());
+    assert!(out.complete && out.stats.bounds_certified);
+    assert!(out.stats.bounds_guarded > 0);
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("A"), &Class::new(crate::vocab::OWL_NOTHING)),
+        "A must be unsatisfiable under functional q and Disjoint(F1, D)"
+    );
+    // Cross-check against full DL without bounds.
+    let (ref_out, _) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(ref_out.complete);
+    assert!(
+        ref_out
+            .taxonomy
+            .is_subclass(&class("A"), &Class::new(crate::vocab::OWL_NOTHING))
+    );
 }

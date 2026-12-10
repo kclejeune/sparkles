@@ -142,6 +142,16 @@ fn complement(n: u32) -> Class {
     Class::new(format!("{OURS}n{n}"))
 }
 
+/// The class that coalesces multiple complement fillers over one object property.
+fn coalesced(n: u32) -> Class {
+    Class::new(format!("{OURS}u{n}"))
+}
+
+/// The profile class for a coalesced successor whose parent already witnesses one inverse role.
+fn skip_profile(n: u32) -> Class {
+    Class::new(format!("{OURS}q{n}"))
+}
+
 /// The index `n` of a complement class made by [`complement`].
 fn complement_id(iri: &str) -> Option<usize> {
     iri.strip_prefix(OURS)
@@ -731,6 +741,8 @@ pub(super) struct Profiles {
 /// rule out and no exemption. `None` past the call's bound on rows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn profiles(
+    plain: &[&K],
+    triggers: &[&K],
     tax: &Taxonomy,
     rows: &Closure,
     types: &[u64],
@@ -743,6 +755,7 @@ pub(super) fn profiles(
     valued: &[(u32, u32)],
     s: &Scratch<'_>,
 ) -> Result<Option<Profiles>, Error> {
+    let horn_axioms = clauses.horn.as_slice();
     let hints = clauses.hints.len();
     let refutable = clauses.refutable.as_slice();
     let clauses = clauses.rights.len();
@@ -1031,6 +1044,87 @@ pub(super) fn profiles(
             for &a in above.iter() {
                 if node[a as usize] != py {
                     direct[a as usize] = false;
+                }
+            }
+        }
+        // When inverse/symmetric object properties are present, keep probes on named fillers
+        // of `∀p.F` (and their ancestors) so `skip_profile` successors that receive `F` via
+        // `∀p.F` do not inherit the full un-skipped `profile(F)` directly from `F ⊑ P_F`.
+        let has_inv = plain
+            .iter()
+            .copied()
+            .chain(triggers.iter().copied())
+            .chain(horn_axioms.iter())
+            .any(|ax| {
+                matches!(
+                    ax,
+                    K::InverseObjectProperties(_, _) | K::SymmetricObjectProperty(_)
+                )
+            });
+        if has_inv {
+            let clear_node = |fk: &Class, direct: &mut [bool]| -> Result<bool, Error> {
+                if let Some(nf) = tax.node_of(fk)
+                    && nf < nodes
+                    && nf != rows.bottom as usize
+                    && nf != rows.top as usize
+                    && direct[nf]
+                {
+                    direct[nf] = false;
+                    let above = &rows.above[nf];
+                    if !s.spend(1 + above.len())? {
+                        return Ok(false);
+                    }
+                    for &a in above.iter() {
+                        direct[a as usize] = false;
+                    }
+                }
+                Ok(true)
+            };
+            let visit = |rhs: &C, direct: &mut [bool]| -> Result<bool, Error> {
+                let mut stack = vec![rhs];
+                let mut steps = 0usize;
+                while let Some(cur) = stack.pop() {
+                    steps += 1;
+                    if steps > 32 {
+                        break;
+                    }
+                    match cur {
+                        C::ObjectIntersectionOf(cs) => stack.extend(cs.iter()),
+                        C::ObjectAllValuesFrom(_, f) => {
+                            if let C::Class(fk) = f.as_ref()
+                                && !clear_node(fk, direct)?
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(true)
+            };
+            for ax in plain
+                .iter()
+                .copied()
+                .chain(triggers.iter().copied())
+                .chain(horn_axioms.iter())
+            {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                match ax {
+                    K::SubClassOf(_, r) => {
+                        if !visit(r, &mut direct)? {
+                            return Ok(None);
+                        }
+                    }
+                    K::EquivalentClasses(cs) => {
+                        for c in cs {
+                            if !visit(c, &mut direct)? {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1703,15 +1797,41 @@ type DiffInds = (Vec<(u32, u32)>, Vec<u32>);
 type CardEntry = (AllSubj, u32, Option<C>);
 type CardMap = BTreeMap<ObjectPropertyExpression, Vec<CardEntry>>;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn specialize_existentials(
     plain: &[&K],
     triggers: &[&K],
     clauses: &mut Clauses,
     low_tax: &Taxonomy,
     low_rows: &Closure,
+    individuals: &[&NamedIndividual],
+    low_types: &[u64],
     s: &Scratch<'_>,
 ) -> Result<Option<SpecializeOut>, Error> {
     const MAX_SPECS: usize = 2048;
+    // Properties with `>= 2` unconditional `⊤ ⊑ … ⊔ ∃p.¬B` clauses are coalesced in
+    // `assigned` with target-profile refinement and inverse back-witnesses; skipping un-guarded
+    // `extra_horn` specialization of `L ⊑ ∃p.owl:Thing` on those properties prevents duplicate
+    // existentials from bypassing `skip_profile`.
+    let mut uncond_comp_counts: BTreeMap<ObjectPropertyExpression, usize> = BTreeMap::new();
+    for clause in &clauses.open {
+        if clause.left.is_empty() && clause.of().is_none() {
+            for d in &clauses.rights[clause.right as usize] {
+                if let C::ObjectSomeValuesFrom(p, inner) = d
+                    && let C::ObjectComplementOf(e) = inner.as_ref()
+                    && !matches!(e.as_ref(), C::ObjectComplementOf(_))
+                {
+                    *uncond_comp_counts.entry(p.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut coalesced_props: BTreeSet<ObjectPropertyExpression> = BTreeSet::new();
+    for (p, cnt) in uncond_comp_counts {
+        if cnt >= 2 {
+            coalesced_props.insert(p);
+        }
+    }
     // Collect elected existential clauses `L ⊑ ∃p.F` where `L` is a named class.
     let mut exists_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(u32, usize, C)>> =
         BTreeMap::new();
@@ -1734,8 +1854,9 @@ pub(super) fn specialize_existentials(
     if exists_by_prop.is_empty() {
         return Ok(Some((Vec::new(), Vec::new())));
     }
-    // Collect `A ⊑ ∀p.G` on properties that have an elected existential clause.
+    // Collect `A ⊑ ∀p.G` and `A ⊑ ∃p.{ind}` on properties that have an elected existential clause.
     let mut univ_by_ap: BTreeMap<(u32, ObjectPropertyExpression), Vec<C>> = BTreeMap::new();
+    let mut has_val_by_p: BTreeMap<ObjectPropertyExpression, Vec<(u32, u32)>> = BTreeMap::new();
     let mut collect_rhs = |a: u32, rhs: &C| -> Result<bool, Error> {
         let mut stack = vec![rhs];
         let mut steps = 0usize;
@@ -1761,6 +1882,19 @@ pub(super) fn specialize_existentials(
                         .entry((a, p.clone()))
                         .or_default()
                         .push((**g).clone());
+                }
+                C::ObjectHasValue(p, Individual::Named(ind)) if exists_by_prop.contains_key(p) => {
+                    if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(ind.as_str()))
+                    {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        s.grow(size_of::<(u32, u32)>())?;
+                        has_val_by_p
+                            .entry(p.clone())
+                            .or_default()
+                            .push((a, idx as u32));
+                    }
                 }
                 _ => {}
             }
@@ -1811,6 +1945,17 @@ pub(super) fn specialize_existentials(
     }
     let mut extra_horn: Vec<K> = Vec::new();
     let mut extra_witness: Vec<K> = Vec::new();
+    struct HornSpec {
+        a_node: u32,
+        a_class: Class,
+        p: ObjectPropertyExpression,
+        l_node: u32,
+        c_orig: usize,
+        f: C,
+        horn_gs: Vec<C>,
+        ex: C,
+    }
+    let mut horn_specs: Vec<HornSpec> = Vec::new();
     let mut specs = 0usize;
     for ((a_node, p), gs) in univ_by_ap {
         if specs >= MAX_SPECS {
@@ -1908,6 +2053,9 @@ pub(super) fn specialize_existentials(
                     specs += 1;
                 }
             } else if !horn_gs.is_empty() {
+                if coalesced_props.contains(&p) && is(f, crate::vocab::OWL_THING) {
+                    continue;
+                }
                 // Skip if `f` already implies every `g` in `horn_gs`.
                 let redundant = horn_gs.iter().all(|g| {
                     if g == f {
@@ -1924,15 +2072,170 @@ pub(super) fn specialize_existentials(
                     continue;
                 }
                 let mut parts = Vec::with_capacity(1 + horn_gs.len());
-                parts.push(f.clone());
+                if !is(f, crate::vocab::OWL_THING) {
+                    parts.push(f.clone());
+                }
                 parts.extend(horn_gs.iter().cloned());
-                let ax = K::SubClassOf(
-                    C::Class(a_class.clone()),
-                    C::ObjectSomeValuesFrom(p.clone(), Box::new(and(parts))),
-                );
+                let ex = C::ObjectSomeValuesFrom(p.clone(), Box::new(and(parts)));
+                let ax = K::SubClassOf(C::Class(a_class.clone()), ex.clone());
                 if horn(&ax, s)? {
-                    keep(&mut extra_horn, ax, s)?;
+                    s.grow(size_of::<HornSpec>() + dl_reduce::ce_retained_bytes(&ex))?;
+                    horn_specs.push(HornSpec {
+                        a_node,
+                        a_class: a_class.clone(),
+                        p: p.clone(),
+                        l_node: *l_node,
+                        c_orig: *c_orig,
+                        f: f.clone(),
+                        horn_gs: horn_gs.clone(),
+                        ex,
+                    });
                     specs += 1;
+                }
+            }
+        }
+    }
+    if !horn_specs.is_empty() {
+        let implies_all = |sub_gs: &[C], sup_gs: &[C]| -> bool {
+            sup_gs.iter().all(|ga| {
+                sub_gs.iter().any(|gb| {
+                    if gb == ga {
+                        return true;
+                    }
+                    if let (C::Class(kb), C::Class(ka)) = (gb, ga)
+                        && let (Some(nb), Some(na)) = (low_tax.node_of(kb), low_tax.node_of(ka))
+                    {
+                        return low_rows.has(nb as u32, na as u32);
+                    }
+                    false
+                })
+            })
+        };
+        let mut by_key: BTreeMap<(u32, &ObjectPropertyExpression), Vec<usize>> = BTreeMap::new();
+        for (idx, hs) in horn_specs.iter().enumerate() {
+            by_key.entry((hs.l_node, &hs.p)).or_default().push(idx);
+        }
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); horn_specs.len()];
+        for group in by_key.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            for &i in group {
+                let a = &horn_specs[i];
+                for &j in group {
+                    if i == j {
+                        continue;
+                    }
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    let b = &horn_specs[j];
+                    if b.a_node != a.a_node
+                        && b.f == a.f
+                        && low_rows.has(b.a_node, a.a_node)
+                        && implies_all(&b.horn_gs, &a.horn_gs)
+                    {
+                        children[i].push(j);
+                    }
+                }
+            }
+        }
+        let ind_satisfies = |ind_idx: u32, e: &C| -> bool {
+            if is(e, crate::vocab::OWL_THING) {
+                return true;
+            }
+            if let C::Class(k) = e
+                && let Some(n) = low_tax.node_of(k)
+            {
+                let pair = (ind_idx as u64) << 32 | n as u64;
+                return low_types.binary_search(&pair).is_ok();
+            }
+            false
+        };
+        let mut hv_children: Vec<Vec<u32>> = vec![Vec::new(); horn_specs.len()];
+        for (i, hs) in horn_specs.iter().enumerate() {
+            if let Some(hvs) = has_val_by_p.get(&hs.p) {
+                for &(a_hv, ind_idx) in hvs {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    if a_hv != hs.a_node
+                        && low_rows.has(a_hv, hs.a_node)
+                        && ind_satisfies(ind_idx, &hs.f)
+                        && hs.horn_gs.iter().all(|g| ind_satisfies(ind_idx, g))
+                    {
+                        hv_children[i].push(a_hv);
+                    }
+                }
+                hv_children[i].sort_unstable();
+                hv_children[i].dedup();
+            }
+        }
+        for (i, hs) in horn_specs.iter().enumerate() {
+            if children[i].is_empty() && hv_children[i].is_empty() {
+                keep(
+                    &mut extra_horn,
+                    K::SubClassOf(C::Class(hs.a_class.clone()), hs.ex.clone()),
+                    s,
+                )?;
+            } else {
+                if !clauses.open(vec![C::Class(hs.a_class.clone())], vec![hs.ex.clone()], s)? {
+                    return Ok(None);
+                }
+                let c_new = clauses.open.last().expect("just pushed").right as usize;
+                keep(
+                    &mut extra_witness,
+                    K::SubClassOf(C::Class(hs.a_class.clone()), C::Class(witness(hs.c_orig))),
+                    s,
+                )?;
+                for &j in &children[i] {
+                    keep(
+                        &mut extra_witness,
+                        K::SubClassOf(
+                            C::Class(horn_specs[j].a_class.clone()),
+                            C::Class(witness(c_new)),
+                        ),
+                        s,
+                    )?;
+                }
+                for &a_hv in &hv_children[i] {
+                    if let Some(cls) = low_tax.node(a_hv as usize).classes.first() {
+                        keep(
+                            &mut extra_witness,
+                            K::SubClassOf(C::Class(cls.clone()), C::Class(witness(c_new))),
+                            s,
+                        )?;
+                        keep(
+                            &mut extra_witness,
+                            K::SubClassOf(C::Class(cls.clone()), C::Class(witness(hs.c_orig))),
+                            s,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    // For `coalesced_props`, still exempt classes with `ObjectHasValue(p, ind)` from any
+    // elected `L ⊑ ∃p.owl:Thing` so functional `ObjectHasValue` classes keep their own profile.
+    for p in &coalesced_props {
+        if let (Some(ex_list), Some(hvs)) = (exists_by_prop.get(p), has_val_by_p.get(p)) {
+            for (l_node, c_orig, f) in ex_list {
+                if !is(f, crate::vocab::OWL_THING) {
+                    continue;
+                }
+                for &(a_hv, _) in hvs {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    if low_rows.has(a_hv, *l_node)
+                        && let Some(cls) = low_tax.node(a_hv as usize).classes.first()
+                    {
+                        keep(
+                            &mut extra_witness,
+                            K::SubClassOf(C::Class(cls.clone()), C::Class(witness(*c_orig))),
+                            s,
+                        )?;
+                    }
                 }
             }
         }
@@ -3463,8 +3766,20 @@ fn universal_constraints<'a>(
             return Ok(None);
         }
         match ax {
+            K::ObjectPropertyRange(p, r) => {
+                if !is(r, crate::vocab::OWL_THING)
+                    && !add_one(&mut all_by_prop, AllSubj::Node(rows.top), p, r.clone())?
+                {
+                    return Ok(None);
+                }
+            }
             K::SubClassOf(C::Class(k), r) => {
-                if let Some(n) = node_of(k)
+                let subj = if k.as_str() == crate::vocab::OWL_THING {
+                    Some(rows.top)
+                } else {
+                    node_of(k)
+                };
+                if let Some(n) = subj
                     && !visit_rhs(&mut all_by_prop, &mut ex_by_prop, AllSubj::Node(n), r)?
                 {
                     return Ok(None);
@@ -3632,6 +3947,8 @@ fn derive_prop_disjointness(
                     match (*sa, *sb) {
                         (AllSubj::Node(na), AllSubj::Node(nb)) => {
                             if na != nb
+                                && na != rows.top
+                                && nb != rows.top
                                 && fillers_disjoint(
                                     fa,
                                     gb,
@@ -3649,7 +3966,8 @@ fn derive_prop_disjointness(
                         }
                         (AllSubj::Ind(ia), AllSubj::Node(nb))
                         | (AllSubj::Node(nb), AllSubj::Ind(ia)) => {
-                            if let Some(id) = ind_disj.as_deref_mut()
+                            if nb != rows.top
+                                && let Some(id) = ind_disj.as_deref_mut()
                                 && fillers_disjoint(
                                     fa,
                                     gb,
@@ -4593,10 +4911,13 @@ pub(super) fn lemmas<'a>(
     }
     let mut out = Vec::new();
     let mut made = Vec::new();
-    for clause in &clauses.open {
+    'lemmas: for clause in &clauses.open {
         for (b, gives) in &found[clause.right as usize] {
-            if !s.spend(1)? || out.len() >= LEMMAS {
+            if !s.spend(1)? {
                 return Ok(None);
+            }
+            if out.len() >= LEMMAS {
+                break 'lemmas;
             }
             let lemma = match clause.of() {
                 Some(name) => {
@@ -4617,6 +4938,13 @@ pub(super) fn lemmas<'a>(
                     K::ClassAssertion(gives.clone(), Individual::Named(name.clone()))
                 }
                 None => {
+                    if clause.left.is_empty()
+                        && let C::Class(gk) = gives
+                        && let Some(gn) = tax.node_of(gk)
+                        && rows.has(*b, gn as u32)
+                    {
+                        continue;
+                    }
                     if *b == rows.top {
                         K::SubClassOf(and(clause.left.clone()), gives.clone())
                     } else {
@@ -4934,6 +5262,47 @@ struct Marks {
 /// call's bounds.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assigned(
+    plain: &[&K],
+    triggers: &[&K],
+    clauses: &Clauses,
+    profiles: &Profiles,
+    tax: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
+    sites: Option<&Sites>,
+    pick: usize,
+    shun: Option<&[u64]>,
+    shun_profiles: Option<&[bool]>,
+    s: &Scratch<'_>,
+) -> Result<Option<(Vec<K>, usize)>, Error> {
+    let mark = s.meter.mark();
+    let res = assigned_inner(
+        plain,
+        triggers,
+        clauses,
+        profiles,
+        tax,
+        rows,
+        individuals,
+        types,
+        sites,
+        pick,
+        shun,
+        shun_profiles,
+        s,
+    );
+    let kept = match &res {
+        Ok(Some((owned, _))) => vec_bytes(owned).saturating_add(heap(owned)),
+        _ => 0,
+    };
+    s.meter.settle(mark, 0, kept);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assigned_inner(
+    plain: &[&K],
     triggers: &[&K],
     clauses: &Clauses,
     profiles: &Profiles,
@@ -5154,6 +5523,780 @@ pub(super) fn assigned(
             return Ok(None);
         }
         choice.extend_from_slice(&cur);
+    }
+    // Coalesce unconditional `⊤ ⊑ … ⊔ ∃p.¬B_i` complement picks on the same property `p`
+    // per profile into a single existential `P_k ⊑ ∃p.(U_id ⊓ P_target)` with `U_id ⊑ N_i`.
+    // This preserves soundness (a single `p`-successor in `U_id` avoids every `B_i`) while
+    // preventing hundreds of separate `∃p.N_i` axioms from blowing up functional merges.
+    s.grow(n)?;
+    let mut uncond_right = vec![true; n];
+    for clause in &clauses.open {
+        if !clause.left.is_empty() || clause.of().is_some() {
+            uncond_right[clause.right as usize] = false;
+        }
+    }
+    let mut comp_exist: Vec<Option<(ObjectPropertyExpression, &C)>> = Vec::new();
+    let total_disj: usize = live.iter().map(|&c| clauses.rights[c as usize].len()).sum();
+    if uncond_right.iter().any(|&u| u) && total_disj > 0 {
+        let total_all = named.len();
+        s.grow(total_all * size_of::<Option<(ObjectPropertyExpression, &C)>>())?;
+        comp_exist.resize(total_all, None);
+        for &c in &live {
+            if !uncond_right[c as usize] {
+                continue;
+            }
+            let from = at[c as usize] as usize;
+            for (j, d) in clauses.rights[c as usize].iter().enumerate() {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if let C::ObjectSomeValuesFrom(p, inner) = d
+                    && let C::ObjectComplementOf(e) = inner.as_ref()
+                    && !matches!(e.as_ref(), C::ObjectComplementOf(_))
+                {
+                    comp_exist[from + j] = Some((p.clone(), e.as_ref()));
+                }
+            }
+        }
+    }
+    if !comp_exist.is_empty() {
+        // Collect `A ⊑ ∀p.F` (named `A` and named `F`) and `InverseObjectProperties` from
+        // plain axioms, triggers and Horn clauses so a coalesced `p`-successor of a profile
+        // whose every holder provably satisfies `A` can soundly inherit `profile(F)`, and so
+        // a parent that avoids every `B_c` of `inv(p)` can directly witness `inv(p)` for its
+        // coalesced `p`-successor without forcing a fresh `inv(p)` existential back onto it.
+        let mut univ_named: BTreeMap<ObjectPropertyExpression, Vec<(u32, u32)>> = BTreeMap::new();
+        let mut inv_map: BTreeMap<ObjectPropertyExpression, ObjectPropertyExpression> =
+            BTreeMap::new();
+        let mut func_subj: BTreeMap<ObjectPropertyExpression, Vec<u32>> = BTreeMap::new();
+        let mut hv_subj: BTreeMap<ObjectPropertyExpression, Vec<u32>> = BTreeMap::new();
+        let mut global_func_props: Vec<ObjectPropertyExpression> = Vec::new();
+        let mut record_univ = |a: &Class, rhs: &C| -> Result<bool, Error> {
+            let Some(na) = tax
+                .node_of(a)
+                .map(|v| v as u32)
+                .filter(|&v| v != rows.top && v != rows.bottom)
+            else {
+                return Ok(true);
+            };
+            let mut stack = vec![rhs];
+            let mut steps = 0usize;
+            while let Some(cur) = stack.pop() {
+                steps += 1;
+                if steps > 32 {
+                    break;
+                }
+                match cur {
+                    C::ObjectIntersectionOf(cs) => stack.extend(cs.iter()),
+                    C::ObjectAllValuesFrom(p, f) => {
+                        if let C::Class(fk) = f.as_ref()
+                            && let Some(nf) = tax
+                                .node_of(fk)
+                                .map(|v| v as u32)
+                                .filter(|&v| v != rows.top && v != rows.bottom)
+                        {
+                            if !s.spend(1)? {
+                                return Ok(false);
+                            }
+                            s.grow(size_of::<(u32, u32)>())?;
+                            univ_named.entry(p.clone()).or_default().push((na, nf));
+                        }
+                    }
+                    C::ObjectMaxCardinality(1, p, f) | C::ObjectExactCardinality(1, p, f)
+                        if f.as_deref().is_none_or(|e| is(e, crate::vocab::OWL_THING)) =>
+                    {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        s.grow(size_of::<u32>())?;
+                        func_subj.entry(p.clone()).or_default().push(na);
+                    }
+                    C::ObjectHasValue(p, Individual::Named(_)) => {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        s.grow(size_of::<u32>())?;
+                        hv_subj.entry(p.clone()).or_default().push(na);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(true)
+        };
+        for ax in plain
+            .iter()
+            .copied()
+            .chain(triggers.iter().copied())
+            .chain(clauses.horn.iter())
+        {
+            match ax {
+                K::FunctionalObjectProperty(p) => {
+                    s.grow(size_of::<ObjectPropertyExpression>())?;
+                    global_func_props.push(p.clone());
+                }
+                K::InverseObjectProperties(a, b) => {
+                    inv_map.entry(a.clone()).or_insert_with(|| b.clone());
+                    inv_map.entry(b.clone()).or_insert_with(|| a.clone());
+                }
+                K::SymmetricObjectProperty(a) => {
+                    inv_map.entry(a.clone()).or_insert_with(|| a.clone());
+                }
+                K::SubClassOf(C::Class(a), r) => {
+                    if !record_univ(a, r)? {
+                        return Ok(None);
+                    }
+                }
+                K::EquivalentClasses(cs) => {
+                    for c in cs {
+                        if let C::Class(a) = c {
+                            for other in cs {
+                                if !std::ptr::eq(c, other) && !record_univ(a, other)? {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(record_univ);
+        for p in global_func_props {
+            s.grow(size_of::<u32>())?;
+            func_subj.entry(p).or_default().push(rows.top);
+        }
+        let mut func_hv_nodes: BTreeMap<ObjectPropertyExpression, Vec<u32>> = BTreeMap::new();
+        for (p, hvs) in hv_subj {
+            if let Some(funcs) = func_subj.get(&p) {
+                let mut kept_na = Vec::new();
+                for na in hvs {
+                    if funcs.iter().any(|&nf| nf == rows.top || rows.has(na, nf)) {
+                        kept_na.push(na);
+                    }
+                }
+                kept_na.sort_unstable();
+                kept_na.dedup();
+                if !kept_na.is_empty() {
+                    func_hv_nodes.insert(p, kept_na);
+                }
+            }
+        }
+        // Index holders of each profile `k > 0` for sound target-profile refinement and
+        // inverse back-witness checks.
+        s.grow(count.saturating_mul(2 * size_of::<Vec<u32>>() + size_of::<bool>()))?;
+        let mut prof_nodes: Vec<Vec<u32>> = vec![Vec::new(); count];
+        let mut prof_inds: Vec<Vec<u32>> = vec![Vec::new(); count];
+        let mut prof_has_nameless = vec![false; count];
+        if !univ_named.is_empty() || !inv_map.is_empty() || !func_hv_nodes.is_empty() {
+            for (x, &k) in profiles.node.iter().enumerate() {
+                if x.is_multiple_of(64) && !s.spend(64)? {
+                    return Ok(None);
+                }
+                if k > 0 && x != rows.bottom as usize {
+                    let is_holder = tax.node(x).classes.iter().any(|c| {
+                        let s = c.as_str();
+                        (!ours(s) && s != crate::vocab::OWL_THING)
+                            || s.strip_prefix(OURS).is_some_and(|r| r.starts_with('s'))
+                    });
+                    if is_holder {
+                        s.push(&mut prof_nodes[k as usize], x as u32)?;
+                    }
+                }
+            }
+            for (i, &k) in profiles.individual.iter().enumerate() {
+                if i.is_multiple_of(64) && !s.spend(64)? {
+                    return Ok(None);
+                }
+                if k > 0 {
+                    s.push(&mut prof_inds[k as usize], i as u32)?;
+                }
+            }
+            for (idx, &k) in profiles.nameless.iter().enumerate() {
+                if idx.is_multiple_of(64) && !s.spend(64)? {
+                    return Ok(None);
+                }
+                if k > 0 {
+                    prof_has_nameless[k as usize] = true;
+                }
+            }
+        }
+        let target_profile =
+            |k: usize, p: &ObjectPropertyExpression| -> Result<Option<u32>, Error> {
+                if k == 0 || prof_has_nameless[k] {
+                    return Ok(Some(0));
+                }
+                let Some(list) = univ_named.get(p) else {
+                    return Ok(Some(0));
+                };
+                let nodes_k = &prof_nodes[k];
+                let inds_k = &prof_inds[k];
+                if nodes_k.is_empty() && inds_k.is_empty() {
+                    return Ok(Some(0));
+                }
+                let ind_has = |idx: u32, a: u32| -> bool {
+                    let pair = (idx as u64) << 32 | a as u64;
+                    types.binary_search(&pair).is_ok()
+                };
+                let mut best: u32 = 0;
+                for &(na, nf) in list {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    let ok_first = if let Some(&n0) = nodes_k.first() {
+                        rows.has(n0, na)
+                    } else {
+                        ind_has(inds_k[0], na)
+                    };
+                    if !ok_first {
+                        continue;
+                    }
+                    let pf = profiles.node[nf as usize];
+                    if profiles.sets[pf as usize].len() <= profiles.sets[best as usize].len() {
+                        continue;
+                    }
+                    if !s.spend(nodes_k.len() + inds_k.len())? {
+                        return Ok(None);
+                    }
+                    if nodes_k.iter().all(|&n| rows.has(n, na))
+                        && inds_k.iter().all(|&i| ind_has(i, na))
+                    {
+                        best = pf;
+                    }
+                }
+                Ok(Some(best))
+            };
+        let mut coalesced_map: BTreeMap<(ObjectPropertyExpression, Vec<Class>), u32> =
+            BTreeMap::new();
+        // Named-class nodes avoided by each coalesced `u_id` (or `None` if any filler is complex).
+        let mut coalesced_nodes: Vec<Option<Vec<u32>>> = Vec::new();
+        let mut by_prop: BTreeMap<&ObjectPropertyExpression, Vec<(usize, &C)>> = BTreeMap::new();
+        let mut profile_exist: Vec<(usize, ObjectPropertyExpression, u32, u32)> = Vec::new();
+        type CoalEntry = (usize, u32, Class, Option<u32>);
+        let mut by_prof_coal: BTreeMap<(usize, ObjectPropertyExpression), Vec<CoalEntry>> =
+            BTreeMap::new();
+        for k in 0..count {
+            if !s.spend(live.len().max(1))? {
+                return Ok(None);
+            }
+            by_prop.clear();
+            for (x, &c) in live.iter().enumerate() {
+                if !uncond_right[c as usize] {
+                    continue;
+                }
+                let j = choice[k * each + x];
+                if j == NONE {
+                    continue;
+                }
+                let rlen = clauses.rights[c as usize].len();
+                if rlen == 0 {
+                    continue;
+                }
+                let slot = at[c as usize] as usize + (j as usize % rlen);
+                if let Some(Some((p, e))) = comp_exist.get(slot) {
+                    by_prop.entry(p).or_default().push((x, *e));
+                }
+            }
+            for (p, entries) in &by_prop {
+                if entries.len() < 2 {
+                    continue;
+                }
+                if !s.spend(entries.len())? {
+                    return Ok(None);
+                }
+                s.grow(entries.len().saturating_mul(
+                    size_of::<Class>()
+                        + size_of::<usize>()
+                        + size_of::<u32>()
+                        + size_of::<(usize, u32, Class, Option<u32>)>(),
+                ))?;
+                let mut comps: Vec<Class> = Vec::with_capacity(entries.len());
+                let mut kept_xs: Vec<usize> = Vec::with_capacity(entries.len());
+                let mut avoided_nodes: Option<Vec<u32>> = Some(Vec::with_capacity(entries.len()));
+                let mut coal_entries: Vec<(usize, u32, Class, Option<u32>)> =
+                    Vec::with_capacity(entries.len());
+                for &(x, e) in entries {
+                    if let Some(C::Class(comp_cls)) = complements.class(e, s)? {
+                        let avoided_node = match e {
+                            C::Class(ck) => tax.node_of(ck).map(|cn| cn as u32),
+                            _ => None,
+                        };
+                        coal_entries.push((x, live[x], comp_cls.clone(), avoided_node));
+                        comps.push(comp_cls);
+                        kept_xs.push(x);
+                        if let Some(ref mut ns) = avoided_nodes {
+                            if let Some(cn) = avoided_node {
+                                ns.push(cn);
+                            } else {
+                                avoided_nodes = None;
+                            }
+                        }
+                    }
+                }
+                if kept_xs.len() < 2 {
+                    continue;
+                }
+                comps.sort();
+                comps.dedup();
+                if let Some(ref mut ns) = avoided_nodes {
+                    ns.sort_unstable();
+                    ns.dedup();
+                }
+                let key = ((*p).clone(), comps);
+                let u_id = if let Some(&id) = coalesced_map.get(&key) {
+                    id
+                } else {
+                    let id = coalesced_map.len() as u32;
+                    let u_cls = coalesced(id);
+                    for comp_cls in &key.1 {
+                        keep(
+                            &mut owned,
+                            K::SubClassOf(C::Class(u_cls.clone()), C::Class(comp_cls.clone())),
+                            s,
+                        )?;
+                    }
+                    s.grow(
+                        size_of::<(ObjectPropertyExpression, Vec<Class>)>()
+                            + key.1.len() * size_of::<Class>()
+                            + avoided_nodes
+                                .as_ref()
+                                .map_or(0, |ns| ns.len() * size_of::<u32>())
+                            + 64,
+                    )?;
+                    coalesced_map.insert(key, id);
+                    coalesced_nodes.push(avoided_nodes);
+                    id
+                };
+                for x in kept_xs {
+                    choice[k * each + x] = NONE;
+                }
+                let Some(p_target) = target_profile(k, p)? else {
+                    return Ok(None);
+                };
+                s.grow(
+                    size_of::<(usize, ObjectPropertyExpression)>()
+                        + coal_entries.len() * size_of::<(usize, u32, Class, Option<u32>)>()
+                        + 48,
+                )?;
+                by_prof_coal.insert((k, (*p).clone()), coal_entries);
+                s.push(&mut profile_exist, (k, (*p).clone(), u_id, p_target))?;
+            }
+        }
+        // When `p` has an inverse `q` and every holder of profile `k > 0` avoids all `B_c`
+        // of `p_target`'s coalesced `q`-existential `u_q_id`, assert `P_k ⊑ U_{u_q_id}` so
+        // `P_k` itself witnesses `q` for its `p`-successor, letting that successor take a
+        // skip-profile without `∃q.(U_{u_q_id} ⊓ …)` (preventing inverse-functional merges
+        // from pulling `P_0` back onto `P_k`).
+        let mut by_prof_prop: BTreeMap<(usize, ObjectPropertyExpression), (u32, u32)> =
+            BTreeMap::new();
+        for &(k, ref p, u_id, pt) in &profile_exist {
+            by_prof_prop.insert((k, p.clone()), (u_id, pt));
+        }
+        // Any profile `k` that already emits a coalesced `∃p.(…)` existential satisfies
+        // `∃p.owl:Thing` / `≥1 p.owl:Thing` directly, so omit redundant guards for those
+        // clauses on `k` (preserving soundness while avoiding un-skipped `p`-successors).
+        for k in 0..count {
+            for (x, &c) in live.iter().enumerate() {
+                let j = choice[k * each + x];
+                if j == NONE {
+                    continue;
+                }
+                let right = &clauses.rights[c as usize];
+                if right.is_empty() {
+                    continue;
+                }
+                let covered_by_coal = match &right[j as usize % right.len()] {
+                    C::ObjectSomeValuesFrom(p, f) if is(f, crate::vocab::OWL_THING) => {
+                        by_prof_prop.contains_key(&(k, p.clone()))
+                    }
+                    C::ObjectMinCardinality(1, p, f)
+                        if f.as_deref().is_none_or(|e| is(e, crate::vocab::OWL_THING)) =>
+                    {
+                        by_prof_prop.contains_key(&(k, p.clone()))
+                    }
+                    _ => false,
+                };
+                if covered_by_coal {
+                    choice[k * each + x] = NONE;
+                }
+            }
+        }
+        type SkipKey = (u32, ObjectPropertyExpression, Vec<(u32, u32)>);
+        type SkipWork = (u32, ObjectPropertyExpression, Vec<(u32, u32)>, u32);
+        let mut skip_map: BTreeMap<SkipKey, u32> = BTreeMap::new();
+        let mut skip_queue: Vec<SkipWork> = Vec::new();
+        let mut emitted_pk_u: BTreeSet<(usize, u32)> = BTreeSet::new();
+        s.grow(count.saturating_mul(size_of::<Vec<(ObjectPropertyExpression, u32, u32)>>()))?;
+        let mut by_prof_list: Vec<Vec<(ObjectPropertyExpression, u32, u32)>> =
+            vec![Vec::new(); count];
+        for &(k, ref p, u_id, pt) in &profile_exist {
+            s.push(&mut by_prof_list[k], (p.clone(), u_id, pt))?;
+        }
+        let prof_avoids = |k: usize, avoid_ns: &[u32]| -> Result<Option<bool>, Error> {
+            if k == 0 || prof_has_nameless[k] {
+                return Ok(Some(false));
+            }
+            let nodes_k = &prof_nodes[k];
+            let inds_k = &prof_inds[k];
+            if !s.spend(nodes_k.len().max(1))? {
+                return Ok(None);
+            }
+            let has_named_holder = !inds_k.is_empty()
+                || nodes_k.iter().any(|&n| {
+                    tax.node(n as usize)
+                        .classes
+                        .iter()
+                        .any(|c| !ours(c.as_str()))
+                });
+            if !has_named_holder {
+                return Ok(Some(false));
+            }
+            let ind_has = |idx: u32, a: u32| -> bool {
+                let pair = (idx as u64) << 32 | a as u64;
+                types.binary_search(&pair).is_ok()
+            };
+            for &nb in avoid_ns {
+                if !s.spend(1 + nodes_k.len() + inds_k.len())? {
+                    return Ok(None);
+                }
+                if nodes_k.iter().any(|&n| rows.has(n, nb))
+                    || inds_k.iter().any(|&i| ind_has(i, nb))
+                {
+                    return Ok(Some(false));
+                }
+            }
+            Ok(Some(true))
+        };
+        let prof_is_func_hv =
+            |k: usize, p: &ObjectPropertyExpression| -> Result<Option<bool>, Error> {
+                if k == 0 || prof_has_nameless[k] {
+                    return Ok(Some(false));
+                }
+                let Some(fhvs) = func_hv_nodes.get(p) else {
+                    return Ok(Some(false));
+                };
+                let nodes_k = &prof_nodes[k];
+                let inds_k = &prof_inds[k];
+                if nodes_k.is_empty() && inds_k.is_empty() {
+                    return Ok(Some(false));
+                }
+                let ind_has = |idx: u32, a: u32| -> bool {
+                    let pair = (idx as u64) << 32 | a as u64;
+                    types.binary_search(&pair).is_ok()
+                };
+                for &n in nodes_k {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    if !fhvs.iter().any(|&na| rows.has(n, na)) {
+                        return Ok(Some(false));
+                    }
+                }
+                for &i in inds_k {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    if !fhvs.iter().any(|&na| ind_has(i, na)) {
+                        return Ok(Some(false));
+                    }
+                }
+                Ok(Some(true))
+            };
+        for (k, p, u_id, p_target) in profile_exist {
+            // When every holder of `P_k` is functional on `p` and already has a named
+            // `ObjectHasValue(p, ind)` successor, that named individual already carries its
+            // own profile, so `P_k ⊑ ∃p.U_id` creates no fresh anonymous element.
+            let Some(is_fhv) = prof_is_func_hv(k, &p)? else {
+                return Ok(None);
+            };
+            if is_fhv {
+                keep(
+                    &mut owned,
+                    K::SubClassOf(
+                        C::Class(profile(k as u32)),
+                        C::ObjectSomeValuesFrom(p, Box::new(C::Class(coalesced(u_id)))),
+                    ),
+                    s,
+                )?;
+                continue;
+            }
+            let mut target_cls = profile(p_target);
+            if let Some(q) = inv_map.get(&p)
+                && let Some(&(u_q_id, _)) = by_prof_prop.get(&(p_target as usize, q.clone()))
+            {
+                let mut can_skip = false;
+                let mut witness_u: Option<u32> = None;
+                let mut extra_guards: Vec<(u32, u32)> = Vec::new();
+                if let Some(Some(avoid_ns)) = coalesced_nodes.get(u_q_id as usize) {
+                    let Some(avoids) = prof_avoids(k, avoid_ns)? else {
+                        return Ok(None);
+                    };
+                    if avoids {
+                        can_skip = true;
+                        witness_u = Some(u_q_id);
+                    }
+                }
+                // When every holder of `P_k` satisfies multiple `A_i ⊑ ∀p.F_i` whose targets
+                // carry distinct profiles `pf_i`, any `p`-successor lies in `⋂ F_i`. Track
+                // coverage by right-side ID: omit a coalesced `q`-clause only when some `pf_i`
+                // is genuinely exempt from it or `P_k` avoids its complement filler; otherwise
+                // retain an explicit guard from a covering `pf_i` or fall back to `profile(p_target)`.
+                if !can_skip
+                    && k > 0
+                    && !prof_has_nameless[k]
+                    && let Some(list) = univ_named.get(&p)
+                    && let Some(coal_entries) = by_prof_coal.get(&(p_target as usize, q.clone()))
+                {
+                    let nodes_k = &prof_nodes[k];
+                    let inds_k = &prof_inds[k];
+                    if !nodes_k.is_empty() || !inds_k.is_empty() {
+                        let ind_has = |idx: u32, a: u32| -> bool {
+                            let pair = (idx as u64) << 32 | a as u64;
+                            types.binary_search(&pair).is_ok()
+                        };
+                        let mut pfs: Vec<u32> = Vec::new();
+                        for &(na, nf) in list {
+                            if !s.spend(1)? {
+                                return Ok(None);
+                            }
+                            let ok_first = if let Some(&n0) = nodes_k.first() {
+                                rows.has(n0, na)
+                            } else {
+                                ind_has(inds_k[0], na)
+                            };
+                            if !ok_first {
+                                continue;
+                            }
+                            let pf = profiles.node[nf as usize];
+                            if pf > 0 && !pfs.contains(&pf) {
+                                if !s.spend(nodes_k.len() + inds_k.len())? {
+                                    return Ok(None);
+                                }
+                                if nodes_k.iter().all(|&n| rows.has(n, na))
+                                    && inds_k.iter().all(|&i| ind_has(i, na))
+                                {
+                                    s.push(&mut pfs, pf)?;
+                                }
+                            }
+                        }
+                        if pfs.len() >= 2 {
+                            let mut needed_ns: Vec<u32> = Vec::new();
+                            let mut needed_cs: Vec<Class> = Vec::new();
+                            let mut all_covered = true;
+                            for (cx, c_id, comp_cls, avoided_node) in coal_entries {
+                                if !s.spend(1)? {
+                                    return Ok(None);
+                                }
+                                if pfs.iter().any(|&pf| profiles.exempt(pf, *c_id as usize)) {
+                                    continue;
+                                }
+                                if let Some(nb) = avoided_node {
+                                    let Some(av) = prof_avoids(k, &[*nb])? else {
+                                        return Ok(None);
+                                    };
+                                    if av {
+                                        s.push(&mut needed_ns, *nb)?;
+                                        s.grow(size_of::<Class>())?;
+                                        needed_cs.push(comp_cls.clone());
+                                        continue;
+                                    }
+                                }
+                                if let Some(j) = pfs.iter().find_map(|&pf| {
+                                    let j = choice[pf as usize * each + *cx];
+                                    (j != NONE).then_some(j)
+                                }) {
+                                    s.push(&mut extra_guards, (*c_id, j))?;
+                                } else {
+                                    all_covered = false;
+                                    break;
+                                }
+                            }
+                            if all_covered {
+                                if !needed_cs.is_empty() {
+                                    needed_ns.sort_unstable();
+                                    needed_ns.dedup();
+                                    needed_cs.sort();
+                                    needed_cs.dedup();
+                                    let key = (q.clone(), needed_cs);
+                                    let uid = if let Some(&id) = coalesced_map.get(&key) {
+                                        id
+                                    } else {
+                                        let id = coalesced_map.len() as u32;
+                                        let u_cls = coalesced(id);
+                                        for comp_cls in &key.1 {
+                                            keep(
+                                                &mut owned,
+                                                K::SubClassOf(
+                                                    C::Class(u_cls.clone()),
+                                                    C::Class(comp_cls.clone()),
+                                                ),
+                                                s,
+                                            )?;
+                                        }
+                                        s.grow(
+                                            size_of::<(ObjectPropertyExpression, Vec<Class>)>()
+                                                + key.1.len() * size_of::<Class>()
+                                                + needed_ns.len() * size_of::<u32>()
+                                                + 64,
+                                        )?;
+                                        coalesced_map.insert(key, id);
+                                        coalesced_nodes.push(Some(needed_ns));
+                                        id
+                                    };
+                                    witness_u = Some(uid);
+                                }
+                                extra_guards.sort_unstable();
+                                extra_guards.dedup();
+                                can_skip = true;
+                            }
+                        }
+                    }
+                }
+                if can_skip {
+                    if let Some(w_u) = witness_u
+                        && emitted_pk_u.insert((k, w_u))
+                    {
+                        keep(
+                            &mut owned,
+                            K::SubClassOf(C::Class(profile(k as u32)), C::Class(coalesced(w_u))),
+                            s,
+                        )?;
+                    }
+                    let skey = (p_target, q.clone(), extra_guards);
+                    let sid = if let Some(&id) = skip_map.get(&skey) {
+                        id
+                    } else {
+                        let id = skip_map.len() as u32;
+                        s.grow(
+                            size_of::<(u32, ObjectPropertyExpression, Vec<(u32, u32)>)>()
+                                + 2 * skey.2.len() * size_of::<(u32, u32)>()
+                                + 64,
+                        )?;
+                        let eg_clone = skey.2.clone();
+                        skip_map.insert(skey, id);
+                        s.push(&mut skip_queue, (p_target, q.clone(), eg_clone, id))?;
+                        id
+                    };
+                    target_cls = skip_profile(sid);
+                }
+            }
+            let filler = and(vec![C::Class(coalesced(u_id)), C::Class(target_cls)]);
+            keep(
+                &mut owned,
+                K::SubClassOf(
+                    C::Class(profile(k as u32)),
+                    C::ObjectSomeValuesFrom(p, Box::new(filler)),
+                ),
+                s,
+            )?;
+        }
+        let mut sq_head = 0usize;
+        while sq_head < skip_queue.len() {
+            let (pt, q, extra_guards, sid) = skip_queue[sq_head].clone();
+            sq_head += 1;
+            let scls = skip_profile(sid);
+            for (c_id, j) in extra_guards {
+                keep(
+                    &mut owned,
+                    K::SubClassOf(C::Class(scls.clone()), C::Class(guard_of(c_id as usize, j))),
+                    s,
+                )?;
+            }
+            for (x, &c) in live.iter().enumerate() {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                let j = choice[pt as usize * each + x];
+                if j != NONE {
+                    // The parent already witnesses `∃q.owl:Thing` for this
+                    // `p`-successor when `q = inv(p)`, so omit guards for
+                    // `∃q.owl:Thing` / `≥1 q.owl:Thing`.
+                    let right = &clauses.rights[c as usize];
+                    let back_witnessed =
+                        (!right.is_empty()).then(|| match &right[j as usize % right.len()] {
+                            C::ObjectSomeValuesFrom(p2, f) => {
+                                p2 == &q && is(f, crate::vocab::OWL_THING)
+                            }
+                            C::ObjectMinCardinality(1, p2, f) => {
+                                p2 == &q
+                                    && f.as_deref().is_none_or(|e| is(e, crate::vocab::OWL_THING))
+                            }
+                            _ => false,
+                        }) == Some(true);
+                    if !back_witnessed {
+                        keep(
+                            &mut owned,
+                            K::SubClassOf(
+                                C::Class(scls.clone()),
+                                C::Class(guard_of(c as usize, j)),
+                            ),
+                            s,
+                        )?;
+                    }
+                }
+            }
+            for (p2, u2, pt2) in &by_prof_list[pt as usize] {
+                if p2 == &q {
+                    continue;
+                }
+                let Some(is_fhv2) = prof_is_func_hv(pt as usize, p2)? else {
+                    return Ok(None);
+                };
+                if is_fhv2 {
+                    keep(
+                        &mut owned,
+                        K::SubClassOf(
+                            C::Class(scls.clone()),
+                            C::ObjectSomeValuesFrom(p2.clone(), Box::new(C::Class(coalesced(*u2)))),
+                        ),
+                        s,
+                    )?;
+                    continue;
+                }
+                let mut target2 = profile(*pt2);
+                if let Some(q2) = inv_map.get(p2)
+                    && let Some(&(u_q2_id, _)) = by_prof_prop.get(&(*pt2 as usize, q2.clone()))
+                    && let Some(Some(avoid_ns2)) = coalesced_nodes.get(u_q2_id as usize)
+                {
+                    let ok2 = if pt == 0 && q2 == &q {
+                        true
+                    } else {
+                        let Some(av) = prof_avoids(pt as usize, avoid_ns2)? else {
+                            return Ok(None);
+                        };
+                        av
+                    };
+                    if ok2 {
+                        keep(
+                            &mut owned,
+                            K::SubClassOf(C::Class(scls.clone()), C::Class(coalesced(u_q2_id))),
+                            s,
+                        )?;
+                        let skey2 = (*pt2, q2.clone(), Vec::new());
+                        let sid2 = if let Some(&id) = skip_map.get(&skey2) {
+                            id
+                        } else {
+                            let id = skip_map.len() as u32;
+                            s.grow(
+                                size_of::<(u32, ObjectPropertyExpression, Vec<(u32, u32)>)>() + 64,
+                            )?;
+                            skip_map.insert(skey2, id);
+                            s.push(&mut skip_queue, (*pt2, q2.clone(), Vec::new(), id))?;
+                            id
+                        };
+                        target2 = skip_profile(sid2);
+                    }
+                }
+                let f2 = and(vec![C::Class(coalesced(*u2)), C::Class(target2)]);
+                keep(
+                    &mut owned,
+                    K::SubClassOf(
+                        C::Class(scls.clone()),
+                        C::ObjectSomeValuesFrom(p2.clone(), Box::new(f2)),
+                    ),
+                    s,
+                )?;
+            }
+        }
     }
     // the guard of each disjunct that a profile chose
     let mut chosen: Vec<(u32, u32)> = Vec::new();
