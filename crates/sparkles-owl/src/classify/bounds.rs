@@ -2889,6 +2889,7 @@ pub(super) fn classify(
                     return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
                 }
             };
+            meter.free(vec_bytes(&terminology));
             drop(terminology);
             if let Some(m) = m {
                 let mut has_ind = false;
@@ -2903,6 +2904,8 @@ pub(super) fn classify(
                 }
                 if !has_ind {
                     module = Some(m);
+                } else {
+                    meter.free(vec_bytes(&m));
                 }
             }
         }
@@ -2967,12 +2970,14 @@ pub(super) fn classify(
                     return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
                 }
             };
-            if let Some(m) = m_star
-                && m.len() <= FULL_MODULE_CAP
-            {
-                module = Some(m);
-                star_mode = true;
-                full_fallback = true;
+            if let Some(m) = m_star {
+                if m.len() <= FULL_MODULE_CAP {
+                    module = Some(m);
+                    star_mode = true;
+                    full_fallback = true;
+                } else {
+                    meter.free(vec_bytes(&m));
+                }
             }
             if module.is_none() {
                 let stopped = OnceCell::new();
@@ -2984,14 +2989,17 @@ pub(super) fn classify(
                         return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
                     }
                 };
-                if let Some(m) = m_full
-                    && m.len() <= FULL_MODULE_CAP
-                {
-                    module = Some(m);
-                    star_mode = false;
-                    full_fallback = true;
+                if let Some(m) = m_full {
+                    if m.len() <= FULL_MODULE_CAP {
+                        module = Some(m);
+                        star_mode = false;
+                        full_fallback = true;
+                    } else {
+                        meter.free(vec_bytes(&m));
+                    }
                 }
             }
+            meter.free(vec_bytes(&logical_rows) + vec_bytes(&star_seed));
             drop(logical_rows);
             drop(star_seed);
         }
@@ -3034,9 +3042,7 @@ pub(super) fn classify(
         s.grow(Interner::EMPTY_INIT_BYTES + size_of::<Saturation>())?;
         let settled_run = match component(session, taken, beside(&meter), false, true, runs)? {
             Some(ans) => Some(ans),
-            None if full_fallback => {
-                component(session, taken, beside(&meter), false, false, runs)?
-            }
+            None if full_fallback => component(session, taken, beside(&meter), false, false, runs)?,
             None => None,
         };
         match settled_run {

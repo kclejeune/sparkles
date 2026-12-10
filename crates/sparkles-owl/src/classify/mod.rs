@@ -11054,18 +11054,29 @@ impl Saturation {
             let now = Instant::now();
             let ceiling = call_peak.max(old.memory.saturating_add(HORN_MEMORY_FLOOR));
             let bounds_limit = limits.max_memory.map_or(ceiling, |m| m.min(ceiling));
-            let fallback_live =
-                self.pre_plan_live_bytes_poll(held_bytes.saturating_add(held), limits)?;
             // When the Horn fallback state already occupies a large fraction of the
             // bounds ceiling, drop it before running the bounds so the bounds can use the
             // full ceiling without raising the cap. Re-run the fallback only if the
-            // bounds decline.
-            let can_shed = (dl_over.is_some() || rooted_over.is_some())
+            // bounds decline. Check the cheap eligibility guards before polling live
+            // memory, treat Timeout/Memory from the poll as "do not shed" so a finished
+            // fallback is preserved, and route Cancelled through `invalidate_for_error`.
+            let shed_eligible = (dl_over.is_some() || rooted_over.is_some())
                 && fallback_consistent
-                && fallback_live > bounds_limit / 4
                 && limits.deadline.is_none_or(|d| {
                     d.saturating_duration_since(now) >= fallback_time.saturating_mul(4)
                 });
+            let can_shed = if shed_eligible {
+                match self.pre_plan_live_bytes_poll(held_bytes.saturating_add(held), limits) {
+                    Ok(fallback_live) => fallback_live > bounds_limit / 4,
+                    Err(Error::Memory { .. } | Error::Timeout) => false,
+                    Err(e) => {
+                        self.invalidate_for_error();
+                        return Err(e);
+                    }
+                }
+            } else {
+                false
+            };
             let bounded = Limits {
                 deadline: limits
                     .deadline
@@ -13943,12 +13954,6 @@ impl Saturation {
         Ok((ax, ix, peak, outside_el, visible_named_classes))
     }
 
-    /// Whether a run of Tier D may be rooted: when the EL part has no keys, top
-    /// properties or functional data roles. A key over object properties and the
-    /// universal object property reach this check only when item 805's rewriting in
-    /// [`Saturation::run`] declined them. The check holds for the individuals of the EL
-    /// part and for those that only the axioms outside it hold, anonymous ones among them
-    /// (roadmap items 1265 and 1281).
     fn expr_has_self(c: &ClassExpression, depth: usize) -> bool {
         if depth == 0 {
             return false;
@@ -13990,6 +13995,12 @@ impl Saturation {
         }
     }
 
+    /// Whether a run of Tier D may be rooted: when the EL part has no keys, top
+    /// properties or functional data roles. A key over object properties and the
+    /// universal object property reach this check only when item 805's rewriting in
+    /// [`Saturation::run`] declined them. The check holds for the individuals of the EL
+    /// part and for those that only the axioms outside it hold, anonymous ones among them
+    /// (roadmap items 1265 and 1281).
     fn rooted_allowed(&self, ax: &Axioms) -> bool {
         let it = &self.interner;
         ax.functional.is_empty()

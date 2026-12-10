@@ -12496,12 +12496,15 @@ bounds are made this way. Up to eight more each read the classes that the bounds
 still add to a row or to the types of an individual, and prefer a disjunct that is below
 none of them.
 
-The bounds also apply six further sound refinements to the guarded and assigned rounds.
-First, nodes with no named or anonymous individual type and no descendant carrying a
-different profile assert `X ⊑ P_k` directly without allocating a probe class `X°`; because
-every member of `X` and every member of its subclasses shares profile `P_k`, the direct
-inclusion is equivalent to guarding through a probe while keeping large terminologies
-within the 1 GiB memory ceiling. Second, `ObjectOneOf` enumerations of up to 64
+The bounds also apply five further sound refinements to the guarded and assigned rounds.
+First, when direct profiles are enabled (for ontologies with more than 2048
+witness-taxonomy nodes or no individuals, provided the round assigns picks or the ontology
+holds no anonymous individuals), nodes with no named or anonymous individual type and no
+descendant carrying a different profile assert `X ⊑ P_k` directly without allocating a
+probe class `X°`. Because every member of `X` and every member of its subclasses shares
+profile `P_k`, the direct inclusion is a sound strengthening of the upper bound (rather
+than an equivalence with probing) that keeps large terminologies within the 1 GiB memory
+ceiling. Second, `ObjectOneOf` enumerations of up to 64
 individuals split into singleton nominal disjuncts, and double negations `¬¬C` simplify to
 `C`. Third, universal restrictions, local functionality (`≤1 p.⊤` with `∃p.G` implying
 `∀p.G`), global functionality against `≥2 p`, cardinality clashes (`≤n p.F` against
@@ -12542,12 +12545,16 @@ locality rule bases on an inhabited nominal, so the union is a model of `O` that
 any element of `C` outside `D`. So `O(C) = M(C)` for each `C` of `G`, and a complete run
 of Tier D on `M`, which holds no assertion, gives those rows. When the terminology-only
 bottom module names an individual or cannot run after the assigned round, the settling
-step extracts a syntactic `⊤⊥*` star-locality module over the full ontology `O` for the
-open signature `G` (falling back to a full-ontology bottom module when star extraction
-declines) and runs Tier D on it, first with counting and then without counting if needed.
-Because every `⊤⊥*` module is a model-conservative extension of `O` over the signature of
-`G` even when `M` contains individuals and assertions, every subsumption among classes of
-`G` derived on that module holds in `O`.
+step extracts a syntactic `⊤⊥*` star-locality module over the full ontology `O` seeded
+with `G` together with the candidate superclasses still added by the upper bounds (falling
+back to a full-ontology bottom module for `G` when star extraction declines) and runs Tier
+D on it, first with counting and then without counting if needed. Because `O` is a
+model-conservative extension of a `⊤⊥*` module over the seed signature even when the
+module contains individuals and assertions, every subsumption among classes of the seed
+signature holds in `O` if and only if it holds in the module. Any open class that was
+unsatisfiable in every upper bound is additionally verified unsatisfiable in the star
+module before accepting the result, because top-locality does not preserve superclasses
+outside the seed for classes that turn out satisfiable.
 
 The top object property relates every two elements of the union, so a restriction over
 it reads across the two parts. An existential or an at-least restriction over it only
