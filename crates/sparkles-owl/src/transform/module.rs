@@ -147,6 +147,109 @@ pub(crate) fn bottom_module_refs<'a>(
     Ok(Some(out))
 }
 
+/// Extract a syntactic `⊤⊥*` (star) locality module, borrowing its original rows.
+///
+/// Alternating `Mode::Top` and `Mode::Bottom` extractions on the same index strictly shrinks
+/// the axiom mask until a fixpoint. Every model of the returned module extends to a model of
+/// `given` that agrees on `seed` and on every symbol remaining in the module, including when
+/// the module mentions named individuals, nominals or ABox assertions.
+pub(crate) fn star_module_refs<'a>(
+    given: &[&'a AxiomKind],
+    seed: &[&Class],
+    stop: &dyn Fn() -> bool,
+    meter: &Meter<'_>,
+) -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
+    let mark = meter.mark();
+    let ix = Index::build(given, Some(meter), stop).map_err(|h| match h {
+        Halt::Stopped => Stopped::Caller,
+        _ => Stopped::Memory,
+    })?;
+    let work = Work {
+        done: Cell::new(0),
+        budget: given.len().saturating_mul(256),
+        stop,
+        halted: Cell::new(None),
+        meter,
+    };
+    let mut ids = Vec::new();
+    for c in seed {
+        if let Some(id) = ix.id(c.as_str())
+            && !meter.push(&mut ids, id)
+        {
+            return Err(Stopped::Memory);
+        }
+    }
+    let n = ix.axioms.len();
+    if !meter.grow(n.saturating_mul(2)) {
+        return Err(Stopped::Memory);
+    }
+    let mut mask = vec![true; n];
+    let mut next_mask = vec![false; n];
+    let mut prev_count = n;
+    let mut mode = Mode::Top;
+    let mut final_sig: Vec<bool> = Vec::new();
+    for _ in 0..16 {
+        let mut x = Extraction::new(&ix, mode, Some(&mask), &work);
+        x.extend(&ids, &mut |_| Step::Go, &mut |_| Step::Go);
+        match work.halted.get() {
+            Some(Halt::Budget) => {
+                meter.settle(mark, 0, 0);
+                return Ok(None);
+            }
+            Some(Halt::Stopped) => return Err(Stopped::Caller),
+            Some(Halt::Memory) => return Err(Stopped::Memory),
+            None => {}
+        }
+        let mut count = 0usize;
+        for (j, kept_out) in next_mask.iter_mut().enumerate() {
+            let kept = mask[j] && x.in_module(j);
+            *kept_out = kept;
+            if kept {
+                count += 1;
+            }
+        }
+        let stopped_shrinking = count == prev_count;
+        prev_count = count;
+        if stopped_shrinking {
+            if !meter.grow(ix.names.len()) {
+                return Err(Stopped::Memory);
+            }
+            final_sig = (0..ix.names.len() as u32).map(|id| x.has_id(id)).collect();
+            meter.free(x.bytes());
+            drop(x);
+            std::mem::swap(&mut mask, &mut next_mask);
+            break;
+        }
+        meter.free(x.bytes());
+        drop(x);
+        std::mem::swap(&mut mask, &mut next_mask);
+        mode = match mode {
+            Mode::Top => Mode::Bottom,
+            Mode::Bottom => Mode::Top,
+        };
+    }
+    if final_sig.is_empty() {
+        if !meter.grow(ix.names.len()) {
+            return Err(Stopped::Memory);
+        }
+        final_sig = vec![true; ix.names.len()];
+    }
+    let mut out = Vec::new();
+    for (i, &ax) in given.iter().enumerate() {
+        if polled(i, stop) {
+            return Err(Stopped::Caller);
+        }
+        let declared = matches!(ax, AxiomKind::Declaration(e)
+            if ix.id(e.iri().as_str()).is_some_and(|id| final_sig[id as usize])
+            || seed.iter().any(|c| c.as_str() == e.iri().as_str()));
+        if (declared || ix.axiom_of(i).is_some_and(|j| mask[j])) && !meter.push(&mut out, ax) {
+            return Err(Stopped::Memory);
+        }
+    }
+    meter.settle(mark, 0, out.capacity() * size_of::<&AxiomKind>());
+    Ok(Some(out))
+}
+
 pub(crate) struct SourceModuleLimits {
     pub(crate) work: usize,
     pub(crate) rows: usize,

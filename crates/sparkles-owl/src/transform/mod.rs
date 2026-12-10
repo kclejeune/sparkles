@@ -29,7 +29,7 @@ pub(crate) use module::{CERTIFIED, COLD_DONE, NARROWED, SEED_READS};
 pub use module::{Coverage, Dropped, bottom_module};
 pub(crate) use module::{
     Meter, RetainedCoverage, SourceModuleLimits, Stopped, bottom_module_refs, coverage_refs,
-    source_modules,
+    source_modules, star_module_refs,
 };
 pub use reason::{
     EquivalentClasses, Generator, NewOntology, ReasonOptions, Tautologies, is_tautology, reason,

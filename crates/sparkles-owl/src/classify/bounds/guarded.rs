@@ -142,10 +142,11 @@ fn complement(n: u32) -> Class {
     Class::new(format!("{OURS}n{n}"))
 }
 
-/// Whether a class is one of [`complement`].
-fn complements(iri: &str) -> bool {
+/// The index `n` of a complement class made by [`complement`].
+fn complement_id(iri: &str) -> Option<usize> {
     iri.strip_prefix(OURS)
-        .is_some_and(|rest| rest.starts_with('n'))
+        .and_then(|rest| rest.strip_prefix('n'))
+        .and_then(|id| id.parse().ok())
 }
 
 /// The probe of a named class, and of `owl:Thing` the profile of no exemption.
@@ -366,10 +367,16 @@ impl Split<'_> {
                             | C::ObjectExactCardinality(..)
                             | C::DataExactCardinality(..)
                     )
+                    || matches!(c, C::ObjectOneOf(is) if (2..=64).contains(&is.len()))
             });
             if let Some(at) = at {
                 match r.swap_remove(at) {
                     C::ObjectUnionOf(cs) => r.extend(cs),
+                    C::ObjectOneOf(is) => {
+                        for i in is {
+                            r.push(C::ObjectOneOf([i].into_iter().collect()));
+                        }
+                    }
                     C::ObjectComplementOf(e) => l.push(*e),
                     C::ObjectExactCardinality(n, p, f) => r.push(and(vec![
                         C::ObjectMinCardinality(n, p.clone(), f.clone()),
@@ -709,6 +716,10 @@ pub(super) struct Profiles {
     nameless: Vec<u32>,
     /// the clauses whose witness holds everywhere
     settled: Vec<bool>,
+    /// nodes of `L⁺` whose classes take `X ⊑ P_k` directly in `U` instead of allocating a
+    /// probe class `X°`, because no individual or descendant with a different profile sits
+    /// below them in `L⁺`
+    pub(super) direct: Vec<bool>,
 }
 
 /// Reads the exemptions from the run of `L⁺`: its taxonomy, the rows of its nodes and
@@ -724,8 +735,10 @@ pub(super) fn profiles(
     rows: &Closure,
     types: &[u64],
     individuals: usize,
+    allow_direct: bool,
     clauses: &Clauses,
     refute: &[(u32, u32)],
+    refute_ind: &[(u32, u32)],
     asserted: &[(u32, u32)],
     valued: &[(u32, u32)],
     s: &Scratch<'_>,
@@ -741,6 +754,7 @@ pub(super) fn profiles(
     let nodes = tax.nodes().len();
     // the witnesses at each node, as pairs of a node and a clause
     let mut at: Vec<(u32, u32)> = Vec::new();
+    let mut global_refute: Vec<u32> = Vec::new();
     let mut settled = Vec::new();
     s.reserve(&mut settled, clauses)?;
     s.grow(nodes)?;
@@ -775,11 +789,15 @@ pub(super) fn profiles(
         if !s.spend(1)? {
             return Ok(None);
         }
-        if n != rows.top && n != rows.bottom {
+        if n == rows.top {
+            s.push(&mut global_refute, (base + r as usize) as u32)?;
+        } else if n != rows.bottom {
             s.push(&mut at, (n, (base + r as usize) as u32))?;
             holds[n as usize] = true;
         }
     }
+    sort(&mut global_refute, s.limits)?;
+    global_refute.dedup();
     sort(&mut at, s.limits)?;
     let of = |n: u32, out: &mut Vec<u32>| -> Result<(), Error> {
         let from = at.partition_point(|&(m, _)| m < n);
@@ -793,10 +811,15 @@ pub(super) fn profiles(
     };
     let mut index: BTreeMap<Box<[u32]>, u32> = BTreeMap::new();
     let mut sets: Vec<Box<[u32]>> = Vec::new();
-    s.push(&mut sets, Box::default())?;
-    index.insert(Box::default(), 0);
+    let base_profile: Box<[u32]> = global_refute.as_slice().into();
+    s.grow(2 * (base_profile.len() * size_of::<u32>() + 4 * size_of::<usize>()))?;
+    s.push(&mut sets, base_profile.clone())?;
+    index.insert(base_profile, 0);
     let mut intern =
         |set: &mut Vec<u32>, sets: &mut Vec<Box<[u32]>>| -> Result<Option<u32>, Error> {
+            for &code in &global_refute {
+                s.push(set, code)?;
+            }
             sort(set, s.limits)?;
             set.dedup();
             // a disjunct that is ruled out says nothing of a right side that the
@@ -815,7 +838,7 @@ pub(super) fn profiles(
                 }
                 set.truncate(to);
             }
-            if set.is_empty() {
+            if set.as_slice() == sets[0].as_ref() {
                 return Ok(Some(0));
             }
             if let Some(&k) = index.get(set.as_slice()) {
@@ -856,6 +879,7 @@ pub(super) fn profiles(
     s.reserve(&mut individual, individuals)?;
     let mut next = 0;
     let mut value = 0;
+    let mut ri = 0;
     for i in 0..individuals as u64 {
         set.clear();
         while let Some(&pair) = types.get(next) {
@@ -870,6 +894,16 @@ pub(super) fn profiles(
             if holds[n as usize] {
                 of(n, &mut set)?;
             }
+        }
+        while let Some(&(at, r)) = refute_ind.get(ri) {
+            if at as u64 != i {
+                break;
+            }
+            ri += 1;
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            s.push(&mut set, (base + r as usize) as u32)?;
         }
         // What the individual is as the value of a restriction rules disjuncts out for
         // its picks. It gives no exemption, since the restriction may have no element.
@@ -937,16 +971,93 @@ pub(super) fn profiles(
         }
         s.push(&mut nameless, k)?;
     }
+    s.grow(nodes)?;
+    let mut direct = vec![allow_direct; nodes];
+    if allow_direct {
+        direct[rows.bottom as usize] = false;
+        direct[rows.top as usize] = false;
+        for (x, n) in tax.nodes().iter().enumerate() {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            if n.classes.is_empty()
+                || n.classes
+                    .iter()
+                    .any(|c| ours(c.as_str()) || c.as_str() == crate::vocab::OWL_THING)
+            {
+                direct[x] = false;
+            }
+        }
+        // Any node (or ancestor) that is a type of an individual keeps probes so it never
+        // pulls extra guards onto an individual.
+        for &p in types {
+            let x = (p & u32::MAX as u64) as usize;
+            if x >= nodes || x == rows.bottom as usize {
+                continue;
+            }
+            direct[x] = false;
+            let above = &rows.above[x];
+            if !s.spend(1 + above.len())? {
+                return Ok(None);
+            }
+            for &a in above.iter() {
+                direct[a as usize] = false;
+            }
+        }
+        for &(_, x) in asserted {
+            let x = x as usize;
+            if x >= nodes || x == rows.bottom as usize {
+                continue;
+            }
+            direct[x] = false;
+            let above = &rows.above[x];
+            if !s.spend(1 + above.len())? {
+                return Ok(None);
+            }
+            for &a in above.iter() {
+                direct[a as usize] = false;
+            }
+        }
+        // Any node with a subclass (including `site(s)`) that has a different profile
+        // keeps probes so it never forces extra guards onto that subclass.
+        for (y, &py) in node.iter().enumerate() {
+            if y == rows.bottom as usize {
+                continue;
+            }
+            let above = &rows.above[y];
+            if !s.spend(1 + above.len())? {
+                return Ok(None);
+            }
+            for &a in above.iter() {
+                if node[a as usize] != py {
+                    direct[a as usize] = false;
+                }
+            }
+        }
+    }
     Ok(Some(Profiles {
         sets,
         node,
         individual,
         nameless,
         settled,
+        direct,
     }))
 }
 
 impl Profiles {
+    pub(super) fn count(&self) -> usize {
+        self.sets.len()
+    }
+
+    pub(super) fn of_node(&self, n: usize) -> u32 {
+        self.node[n]
+    }
+
+    pub(super) fn of_individual(&self, i: usize) -> u32 {
+        self.individual[i]
+    }
+
     fn exempt(&self, k: u32, c: usize) -> bool {
         self.settled[c] || self.sets[k as usize].binary_search(&(c as u32)).is_ok()
     }
@@ -1021,6 +1132,8 @@ struct Fill<'a> {
     left: usize,
     /// the restrictions whose successors have a profile of their own
     sites: Option<&'a Sites>,
+    /// the `ObjectComplementOf(E)` expression that each complement class stands for
+    comp_origins: &'a [C],
 }
 
 impl Fill<'_> {
@@ -1046,23 +1159,39 @@ impl Fill<'_> {
         if !nominal
             && !is(&f, crate::vocab::OWL_NOTHING)
             && let Some(sites) = self.sites
-            && let Some(n) = sites.of(p, was)
-            && let Some(node) = self.tax.node_of(&site(n))
         {
-            // a restriction whose class the witness run proved empty makes no element
-            if node == self.bottom {
-                return f;
+            let site_id = sites.of(p, was).or_else(|| {
+                if let C::Class(k) = was
+                    && let Some(id) = complement_id(k.as_str())
+                    && let Some(orig) = self.comp_origins.get(id)
+                {
+                    sites.of(p, orig)
+                } else {
+                    None
+                }
+            });
+            if let Some(n) = site_id
+                && let Some(node) = self.tax.node_of(&site(n))
+            {
+                // a restriction whose class the witness run proved empty makes no element
+                if node == self.bottom {
+                    return f;
+                }
+                return and(vec![f, C::Class(profile(self.profiles.node[node]))]);
             }
-            return and(vec![f, C::Class(profile(self.profiles.node[node]))]);
         }
         match &f {
             C::Class(k) if k.as_str() == crate::vocab::OWL_THING => C::Class(profile(0)),
             // the class of a complement has no exemption, and its elements take every pick
-            C::Class(k) if complements(k.as_str()) => and(vec![f, C::Class(profile(0))]),
+            C::Class(k) if complement_id(k.as_str()).is_some() => {
+                and(vec![f, C::Class(profile(0))])
+            }
             C::Class(k) if k.as_str() == crate::vocab::OWL_NOTHING || ours(k.as_str()) => f,
             C::Class(k) => match self.tax.node_of(k) {
                 // a class that the lower bound proved empty makes no element
                 Some(n) if n == self.bottom => f,
+                // a probe-free class carries its profile directly via `X ⊑ P_k`
+                Some(n) if self.profiles.direct[n] => f,
                 Some(_) => C::Class(Class::new(probe(k.as_str()))),
                 None => and(vec![f, C::Class(profile(0))]),
             },
@@ -1432,6 +1561,9 @@ pub(super) fn elect<'a>(
 #[derive(Default)]
 struct Complements {
     index: BTreeMap<C, u32>,
+    /// `ObjectComplementOf(E)` for each complement class id, so [`Fill::made`] can look
+    /// up the witness site registered for `∃p.¬E`
+    origins: Vec<C>,
     /// the axioms `N ⊓ E ⊑ owl:Nothing` of the classes made so far
     stated: Vec<K>,
 }
@@ -1448,9 +1580,13 @@ impl Complements {
         if !horn(&apart, s)? {
             return Ok(None);
         }
-        // the index holds the expression and a node of its map
-        s.grow(size_of::<C>() + dl_reduce::ce_retained_bytes(e) + 4 * size_of::<[usize; 2]>())?;
+        // the index and origins hold the expression and a node of its map
+        let orig = C::ObjectComplementOf(Box::new(e.clone()));
+        s.grow(
+            2 * (size_of::<C>() + dl_reduce::ce_retained_bytes(e)) + 4 * size_of::<[usize; 2]>(),
+        )?;
         self.index.insert(e.clone(), n);
+        s.push(&mut self.origins, orig)?;
         keep(&mut self.stated, apart, s)?;
         Ok(Some(class))
     }
@@ -1464,10 +1600,15 @@ impl Complements {
         };
         *left = rest;
         Ok(match e {
-            C::ObjectComplementOf(c) if inside => match self.class(&c, s)? {
-                Some(class) => class,
-                None => C::ObjectComplementOf(c),
-            },
+            C::ObjectComplementOf(c) if inside => {
+                if let C::ObjectComplementOf(inner) = c.as_ref() {
+                    return self.below((**inner).clone(), inside, left, s);
+                }
+                match self.class(&c, s)? {
+                    Some(class) => class,
+                    None => C::ObjectComplementOf(c),
+                }
+            }
             C::ObjectIntersectionOf(cs) => {
                 let mut out = BTreeSet::new();
                 for c in cs {
@@ -1546,6 +1687,580 @@ fn strengthened(
     Ok(horn(&k, s)?.then_some((k, width)))
 }
 
+/// Specializes guarded existential clauses `L ⊑ ∃p.F` for subclasses `A ⊑ L` that also
+/// carry universal restrictions `A ⊑ ∀p.G`:
+/// - When `G` is Horn, `O ⊨ A ⊑ ∃p.(F ⊓ G)` is emitted as a Horn axiom for `L⁺` and `U`,
+///   giving `A`'s successor its own witness site under `F ⊓ G` and exempting `A` from
+///   `L ⊑ ∃p.F`.
+/// - When `G` is an enumeration `ObjectOneOf({a_1, …, a_k})` or union `D_1 ⊔ … ⊔ D_k`
+///   (`2 <= k <= 16`) with Horn members, `O ⊨ A ⊑ ∃p.(F ⊓ D_1) ⊔ … ⊔ ∃p.(F ⊓ D_k)` is
+///   added as a guarded clause, together with `A ⊑ W_{orig}` in `extra_witness` so `A` is
+///   exempt from the parent `L ⊑ ∃p.F` clause (since any element of `A` satisfies the
+///   stronger specialized clause and hence `∃p.F`).
+pub(super) type SpecializeOut = (Vec<K>, Vec<K>);
+pub(super) type RefutationTables = (Vec<(u32, u32)>, Vec<(u32, u32)>);
+type DiffInds = (Vec<(u32, u32)>, Vec<u32>);
+type CardEntry = (AllSubj, u32, Option<C>);
+type CardMap = BTreeMap<ObjectPropertyExpression, Vec<CardEntry>>;
+
+pub(super) fn specialize_existentials(
+    plain: &[&K],
+    triggers: &[&K],
+    clauses: &mut Clauses,
+    low_tax: &Taxonomy,
+    low_rows: &Closure,
+    s: &Scratch<'_>,
+) -> Result<Option<SpecializeOut>, Error> {
+    const MAX_SPECS: usize = 2048;
+    // Collect elected existential clauses `L ⊑ ∃p.F` where `L` is a named class.
+    let mut exists_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(u32, usize, C)>> =
+        BTreeMap::new();
+    for clause in &clauses.open {
+        let c = clause.right as usize;
+        if let [C::Class(lk)] = clause.left.as_slice()
+            && let [C::ObjectSomeValuesFrom(p, f)] = clauses.rights[c].as_slice()
+            && let Some(ln) = low_tax.node_of(lk)
+        {
+            let ln = ln as u32;
+            if ln != low_rows.bottom {
+                s.grow(size_of::<(u32, usize, C)>() + dl_reduce::ce_retained_bytes(f))?;
+                exists_by_prop
+                    .entry(p.clone())
+                    .or_default()
+                    .push((ln, c, (**f).clone()));
+            }
+        }
+    }
+    if exists_by_prop.is_empty() {
+        return Ok(Some((Vec::new(), Vec::new())));
+    }
+    // Collect `A ⊑ ∀p.G` on properties that have an elected existential clause.
+    let mut univ_by_ap: BTreeMap<(u32, ObjectPropertyExpression), Vec<C>> = BTreeMap::new();
+    let mut collect_rhs = |a: u32, rhs: &C| -> Result<bool, Error> {
+        let mut stack = vec![rhs];
+        let mut steps = 0usize;
+        while let Some(e) = stack.pop() {
+            steps += 1;
+            if steps > 64 {
+                break;
+            }
+            match e {
+                C::ObjectIntersectionOf(cs) => {
+                    for c in cs {
+                        stack.push(c);
+                    }
+                }
+                C::ObjectAllValuesFrom(p, g)
+                    if exists_by_prop.contains_key(p) && !is(g, crate::vocab::OWL_THING) =>
+                {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    s.grow(size_of::<C>() + dl_reduce::ce_retained_bytes(g))?;
+                    univ_by_ap
+                        .entry((a, p.clone()))
+                        .or_default()
+                        .push((**g).clone());
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    };
+    let node_of = |k: &Class| {
+        low_tax
+            .node_of(k)
+            .map(|n| n as u32)
+            .filter(|&n| n != low_rows.top && n != low_rows.bottom)
+    };
+    for ax in plain
+        .iter()
+        .copied()
+        .chain(clauses.horn.iter())
+        .chain(triggers.iter().copied())
+    {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        match ax {
+            K::SubClassOf(C::Class(k), r) => {
+                if let Some(a) = node_of(k)
+                    && !collect_rhs(a, r)?
+                {
+                    return Ok(None);
+                }
+            }
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    if let C::Class(k) = c
+                        && let Some(a) = node_of(k)
+                    {
+                        for other in cs {
+                            if !std::ptr::eq(c, other) && !collect_rhs(a, other)? {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if univ_by_ap.is_empty() {
+        return Ok(Some((Vec::new(), Vec::new())));
+    }
+    let mut extra_horn: Vec<K> = Vec::new();
+    let mut extra_witness: Vec<K> = Vec::new();
+    let mut specs = 0usize;
+    for ((a_node, p), gs) in univ_by_ap {
+        if specs >= MAX_SPECS {
+            break;
+        }
+        let Some(a_class) = low_tax.node(a_node as usize).classes.first() else {
+            continue;
+        };
+        let Some(ex_list) = exists_by_prop.get(&p) else {
+            continue;
+        };
+        // Partition `gs` into Horn conjuncts and at most one finite disjunction/enumeration
+        // (intersecting multiple `ObjectOneOf`s into one).
+        let mut horn_gs: Vec<C> = Vec::new();
+        let mut one_of: Option<BTreeSet<Individual>> = None;
+        let mut union_gs: Option<Vec<C>> = None;
+        let mut usable = true;
+        for g in gs {
+            match g {
+                C::ObjectOneOf(is) if !is.is_empty() => {
+                    one_of = Some(match one_of {
+                        None => is,
+                        Some(prev) => prev.intersection(&is).cloned().collect(),
+                    });
+                }
+                C::ObjectUnionOf(ds) if (2..=16).contains(&ds.len()) => {
+                    if union_gs.is_some() {
+                        usable = false;
+                        break;
+                    }
+                    union_gs = Some(ds.into_iter().collect());
+                }
+                other => {
+                    if horn(&K::SubClassOf(C::Class(a_class.clone()), other.clone()), s)? {
+                        horn_gs.push(other);
+                    } else {
+                        usable = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !usable {
+            continue;
+        }
+        let disj: Option<Vec<C>> = match (one_of, union_gs) {
+            (Some(is), None) if is.is_empty() => continue,
+            (Some(is), None) if is.len() == 1 => {
+                horn_gs.push(C::ObjectOneOf(is));
+                None
+            }
+            (Some(is), None) if is.len() <= 16 => Some(
+                is.into_iter()
+                    .map(|i| C::ObjectOneOf([i].into_iter().collect()))
+                    .collect(),
+            ),
+            (Some(_), _) => continue,
+            (None, Some(ds)) => Some(ds),
+            (None, None) => None,
+        };
+        for (l_node, c_orig, f) in ex_list {
+            if specs >= MAX_SPECS {
+                break;
+            }
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            if !low_rows.has(a_node, *l_node) {
+                continue;
+            }
+            if let Some(ds) = &disj {
+                let mut right_disjuncts: Vec<C> = Vec::with_capacity(ds.len());
+                let mut all_horn = true;
+                for d in ds {
+                    let mut parts = Vec::with_capacity(2 + horn_gs.len());
+                    parts.push(f.clone());
+                    parts.extend(horn_gs.iter().cloned());
+                    parts.push(d.clone());
+                    let ex = C::ObjectSomeValuesFrom(p.clone(), Box::new(and(parts)));
+                    if !horn(&K::SubClassOf(C::Class(a_class.clone()), ex.clone()), s)? {
+                        all_horn = false;
+                        break;
+                    }
+                    right_disjuncts.push(ex);
+                }
+                if all_horn && right_disjuncts.len() >= 2 {
+                    if !clauses.open(vec![C::Class(a_class.clone())], right_disjuncts, s)? {
+                        return Ok(None);
+                    }
+                    keep(
+                        &mut extra_witness,
+                        K::SubClassOf(C::Class(a_class.clone()), C::Class(witness(*c_orig))),
+                        s,
+                    )?;
+                    specs += 1;
+                }
+            } else if !horn_gs.is_empty() {
+                // Skip if `f` already implies every `g` in `horn_gs`.
+                let redundant = horn_gs.iter().all(|g| {
+                    if g == f {
+                        return true;
+                    }
+                    if let (C::Class(kf), C::Class(kg)) = (f, g)
+                        && let (Some(nf), Some(ng)) = (low_tax.node_of(kf), low_tax.node_of(kg))
+                    {
+                        return low_rows.has(nf as u32, ng as u32);
+                    }
+                    false
+                });
+                if redundant {
+                    continue;
+                }
+                let mut parts = Vec::with_capacity(1 + horn_gs.len());
+                parts.push(f.clone());
+                parts.extend(horn_gs.iter().cloned());
+                let ax = K::SubClassOf(
+                    C::Class(a_class.clone()),
+                    C::ObjectSomeValuesFrom(p.clone(), Box::new(and(parts))),
+                );
+                if horn(&ax, s)? {
+                    keep(&mut extra_horn, ax, s)?;
+                    specs += 1;
+                }
+            }
+        }
+    }
+    Ok(Some((extra_horn, extra_witness)))
+}
+
+/// An upper-bound specialization of `A ⊑ ≥m p.F` under `A ⊑ ∀p.{g_1, …, g_k}` (`2 ≤ m ≤ k`).
+/// In an upper bound `U`, replacing `A ⊑ ≥m p.F` with `A ⊑ ∃p.{g_{i_1}} ⊓ … ⊓ ∃p.{g_{i_m}}`
+/// and `DifferentIndividuals(g_{i_1}, …, g_{i_m})` entails `A ⊑ ≥m p.F` whenever every `g_j`
+/// is in `F`, while letting each successor take a distinct nominal from `{g_1, …, g_k}`.
+pub(super) struct MinCardSpec {
+    class: Class,
+    prop: ObjectPropertyExpression,
+    min: u32,
+    filler: Option<C>,
+    individuals: Vec<Individual>,
+}
+
+impl MinCardSpec {
+    fn strip_expr(&self, e: &C) -> Option<C> {
+        match e {
+            C::ObjectMinCardinality(m, p, f)
+                if *m == self.min && p == &self.prop && f.as_deref() == self.filler.as_ref() =>
+            {
+                Some(thing())
+            }
+            C::ObjectIntersectionOf(cs) => {
+                let mut changed = false;
+                let mut parts: Vec<C> = Vec::with_capacity(cs.len());
+                for c in cs {
+                    if let Some(rep) = self.strip_expr(c) {
+                        changed = true;
+                        if !is(&rep, crate::vocab::OWL_THING) {
+                            parts.push(rep);
+                        }
+                    } else {
+                        parts.push(c.clone());
+                    }
+                }
+                changed.then(|| and(parts))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Collects [`MinCardSpec`] entries from `plain`, `clauses.horn`, and `triggers`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn min_card_specs(
+    plain: &[&K],
+    clauses: &Clauses,
+    triggers: &[&K],
+    low_tax: &Taxonomy,
+    low_rows: &Closure,
+    individuals: &[&NamedIndividual],
+    low_types: &[u64],
+    s: &Scratch<'_>,
+) -> Result<Option<Vec<MinCardSpec>>, Error> {
+    let node_of = |k: &Class| {
+        low_tax
+            .node_of(k)
+            .map(|n| n as u32)
+            .filter(|&n| n != low_rows.top && n != low_rows.bottom)
+    };
+    // Collect `A ⊑ ≥m p.F` with `2 <= m <= 4`.
+    let mut mins: Vec<(u32, Class, ObjectPropertyExpression, u32, Option<C>)> = Vec::new();
+    let mut visit_min = |a_node: u32, a_class: &Class, rhs: &C| -> Result<bool, Error> {
+        let mut stack = vec![rhs];
+        let mut steps = 0usize;
+        while let Some(e) = stack.pop() {
+            steps += 1;
+            if steps > 64 {
+                break;
+            }
+            match e {
+                C::ObjectIntersectionOf(cs) => {
+                    for c in cs {
+                        stack.push(c);
+                    }
+                }
+                C::ObjectMinCardinality(m, p, f) if (2..=4).contains(m) => {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    let filler = f.as_deref().cloned();
+                    s.grow(
+                        size_of::<(u32, Class, ObjectPropertyExpression, u32, Option<C>)>()
+                            + filler.as_ref().map_or(0, dl_reduce::ce_retained_bytes),
+                    )?;
+                    mins.push((a_node, a_class.clone(), p.clone(), *m, filler));
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    };
+    for ax in plain.iter().copied().chain(clauses.horn.iter()) {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if let K::SubClassOf(C::Class(k), r) = ax
+            && let Some(n) = node_of(k)
+            && !visit_min(n, k, r)?
+        {
+            return Ok(None);
+        }
+    }
+    if mins.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    // Collect `B ⊑ ∀p.ObjectOneOf(gs)` with `2 <= gs.len() <= 16`.
+    let mut univ_oneof: BTreeMap<ObjectPropertyExpression, Vec<(u32, BTreeSet<Individual>)>> =
+        BTreeMap::new();
+    let mut visit_univ = |b_node: u32, rhs: &C| -> Result<bool, Error> {
+        let mut stack = vec![rhs];
+        let mut steps = 0usize;
+        while let Some(e) = stack.pop() {
+            steps += 1;
+            if steps > 64 {
+                break;
+            }
+            match e {
+                C::ObjectIntersectionOf(cs) => {
+                    for c in cs {
+                        stack.push(c);
+                    }
+                }
+                C::ObjectAllValuesFrom(p, f) => {
+                    if let C::ObjectOneOf(is) = f.as_ref()
+                        && (2..=16).contains(&is.len())
+                        && is.iter().all(|i| matches!(i, Individual::Named(_)))
+                    {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        univ_oneof
+                            .entry(p.clone())
+                            .or_default()
+                            .push((b_node, is.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    };
+    for ax in plain
+        .iter()
+        .copied()
+        .chain(clauses.horn.iter())
+        .chain(triggers.iter().copied())
+    {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        match ax {
+            K::SubClassOf(C::Class(k), r) => {
+                if let Some(n) = node_of(k)
+                    && !visit_univ(n, r)?
+                {
+                    return Ok(None);
+                }
+            }
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    if let C::Class(k) = c
+                        && let Some(n) = node_of(k)
+                    {
+                        for other in cs {
+                            if !std::ptr::eq(c, other) && !visit_univ(n, other)? {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut specs: Vec<MinCardSpec> = Vec::new();
+    let mut seen: BTreeSet<(Class, ObjectPropertyExpression, u32, Option<C>)> = BTreeSet::new();
+    for (a_node, a_class, p, m, filler) in mins {
+        let Some(cands) = univ_oneof.get(&p) else {
+            continue;
+        };
+        let mut allowed: Option<BTreeSet<Individual>> = None;
+        for (b_node, gs) in cands {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            if low_rows.has(a_node, *b_node) {
+                allowed = Some(match allowed {
+                    None => gs.clone(),
+                    Some(prev) => prev.intersection(gs).cloned().collect(),
+                });
+            }
+        }
+        let Some(allowed) = allowed else {
+            continue;
+        };
+        if allowed.len() < m as usize {
+            continue;
+        }
+        // Verify every candidate individual is provably in `filler` (when qualified).
+        let filler_ok = match &filler {
+            None => true,
+            Some(f) if is(f, crate::vocab::OWL_THING) => true,
+            Some(C::Class(kf)) => {
+                if let Some(nf) = low_tax.node_of(kf) {
+                    allowed.iter().all(|ind| {
+                        let Individual::Named(name) = ind else {
+                            return false;
+                        };
+                        let Ok(idx) =
+                            individuals.binary_search_by(|x| x.as_str().cmp(name.as_str()))
+                        else {
+                            return false;
+                        };
+                        let pair = (idx as u64) << 32 | nf as u64;
+                        low_types.binary_search(&pair).is_ok()
+                    })
+                } else {
+                    false
+                }
+            }
+            Some(_) => false,
+        };
+        if !filler_ok {
+            continue;
+        }
+        if seen.insert((a_class.clone(), p.clone(), m, filler.clone())) {
+            let inds: Vec<Individual> = allowed.into_iter().collect();
+            s.grow(inds.len() * size_of::<Individual>() + size_of::<MinCardSpec>())?;
+            s.push(
+                &mut specs,
+                MinCardSpec {
+                    class: a_class,
+                    prop: p,
+                    min: m,
+                    filler,
+                    individuals: inds,
+                },
+            )?;
+        }
+    }
+    Ok(Some(specs))
+}
+
+/// Emits witness exemptions `A ⊑ W_c` for each [`MinCardSpec`] and each right side `c`
+/// containing a disjunct `≥m' p.f'` implied by `A ⊑ ≥m p.f` (`m' <= m` and `f' = None` or
+/// `f' == f`).
+pub(super) fn min_card_witnesses(
+    specs: &[MinCardSpec],
+    clauses: &Clauses,
+    out: &mut Vec<K>,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    if specs.is_empty() {
+        return Ok(true);
+    }
+    for (c, right) in clauses.rights.iter().enumerate() {
+        for d in right {
+            if let C::ObjectMinCardinality(m2, p2, f2) = d {
+                for spec in specs {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    if p2 == &spec.prop
+                        && *m2 <= spec.min
+                        && (f2.is_none()
+                            || f2
+                                .as_deref()
+                                .is_some_and(|x| is(x, crate::vocab::OWL_THING))
+                            || f2.as_deref() == spec.filler.as_ref())
+                    {
+                        keep(
+                            out,
+                            K::SubClassOf(C::Class(spec.class.clone()), C::Class(witness(c))),
+                            s,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Emits the upper-bound axioms for `min_specs` at `pick`: `A ⊑ ∃p.{g_{i_1}}`, …,
+/// `A ⊑ ∃p.{g_{i_m}}` and `DifferentIndividuals(g_{i_1}, …, g_{i_m})`.
+pub(super) fn min_card_pick_axioms(
+    specs: &[MinCardSpec],
+    pick: usize,
+    out: &mut Vec<K>,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    for spec in specs {
+        let k = spec.individuals.len();
+        let m = spec.min as usize;
+        if k < m || m < 2 {
+            continue;
+        }
+        let mut chosen: Vec<Individual> = Vec::with_capacity(m);
+        for r in 0..m {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            let ind = spec.individuals[(pick + r) % k].clone();
+            keep(
+                out,
+                K::SubClassOf(
+                    C::Class(spec.class.clone()),
+                    C::ObjectHasValue(spec.prop.clone(), ind.clone()),
+                ),
+                s,
+            )?;
+            chosen.push(ind);
+        }
+        keep(
+            out,
+            K::DifferentIndividuals(chosen.into_iter().collect()),
+            s,
+        )?;
+    }
+    Ok(true)
+}
+
 /// The axioms that every pick shares: the filled axioms of `base`, the witness axioms,
 /// the Horn clauses, the guarded clauses under the picks that hints name, the profiles
 /// below the guards, the probes and the profile of each individual. `None` when the
@@ -1563,6 +2278,7 @@ pub(super) fn fixed<'a>(
     individuals: &[&NamedIndividual],
     nameless: &[&Individual],
     sites: Option<&Sites>,
+    min_specs: &[MinCardSpec],
     assign: bool,
     s: &Scratch<'_>,
 ) -> Result<Option<Fixed<'a>>, Error> {
@@ -1575,12 +2291,47 @@ pub(super) fn fixed<'a>(
             bottom,
             left: 0,
             sites,
+            comp_origins: &[],
         },
         s,
         made: Vec::new(),
         split: Vec::new(),
     };
+    let strip_min = |ax: &K| -> Option<Option<K>> {
+        if min_specs.is_empty() {
+            return None;
+        }
+        let K::SubClassOf(C::Class(k), rhs) = ax else {
+            return None;
+        };
+        let mut cur: Option<C> = None;
+        for spec in min_specs {
+            if &spec.class == k {
+                let target = cur.as_ref().unwrap_or(rhs);
+                if let Some(next) = spec.strip_expr(target) {
+                    cur = Some(next);
+                }
+            }
+        }
+        cur.map(|rhs| {
+            if is(&rhs, crate::vocab::OWL_THING) {
+                None
+            } else {
+                Some(K::SubClassOf(C::Class(k.clone()), rhs))
+            }
+        })
+    };
     for &ax in base {
+        if let Some(stripped) = strip_min(ax) {
+            if let Some(ax2) = stripped {
+                match filler.axiom(&ax2, &mut owned)? {
+                    Some(false) => keep(&mut owned, ax2, s)?,
+                    Some(true) => {}
+                    None => return Ok(None),
+                }
+            }
+            continue;
+        }
         match filler.axiom(ax, &mut owned)? {
             Some(false) => s.push(&mut kept, ax)?,
             Some(true) => {}
@@ -1591,6 +2342,16 @@ pub(super) fn fixed<'a>(
         s.push(&mut kept, ax)?;
     }
     for ax in &clauses.horn {
+        if let Some(stripped) = strip_min(ax) {
+            if let Some(ax2) = stripped {
+                match filler.axiom(&ax2, &mut owned)? {
+                    Some(false) => keep(&mut owned, ax2, s)?,
+                    Some(true) => {}
+                    None => return Ok(None),
+                }
+            }
+            continue;
+        }
         match filler.axiom(ax, &mut owned)? {
             Some(false) => keep(&mut owned, ax.clone(), s)?,
             Some(true) => {}
@@ -1717,11 +2478,13 @@ pub(super) fn fixed<'a>(
             }
         }
     }
-    // the probe of each named class that the lower bound leaves satisfiable
+    // the probe (or direct profile inclusion) of each named class that the lower bound
+    // leaves satisfiable
     for (x, node) in tax.nodes().iter().enumerate() {
         if x == bottom {
             continue;
         }
+        let is_direct = profiles.direct[x];
         for class in &node.classes {
             if !s.spend(1)? {
                 return Ok(None);
@@ -1729,17 +2492,25 @@ pub(super) fn fixed<'a>(
             if ours(class.as_str()) || class.as_str() == crate::vocab::OWL_THING {
                 continue;
             }
-            let probe = C::Class(Class::new(probe(class.as_str())));
-            keep(
-                &mut owned,
-                K::SubClassOf(probe.clone(), C::Class(class.clone())),
-                s,
-            )?;
-            keep(
-                &mut owned,
-                K::SubClassOf(probe, C::Class(profile(profiles.node[x]))),
-                s,
-            )?;
+            if is_direct {
+                keep(
+                    &mut owned,
+                    K::SubClassOf(C::Class(class.clone()), C::Class(profile(profiles.node[x]))),
+                    s,
+                )?;
+            } else {
+                let probe = C::Class(Class::new(probe(class.as_str())));
+                keep(
+                    &mut owned,
+                    K::SubClassOf(probe.clone(), C::Class(class.clone())),
+                    s,
+                )?;
+                keep(
+                    &mut owned,
+                    K::SubClassOf(probe, C::Class(profile(profiles.node[x]))),
+                    s,
+                )?;
+            }
         }
     }
     for (i, &name) in individuals.iter().enumerate() {
@@ -1797,6 +2568,7 @@ pub(super) fn picked(
             bottom,
             left: 0,
             sites,
+            comp_origins: &[],
         },
         s,
         made: Vec::new(),
@@ -1937,6 +2709,35 @@ impl Sites {
             keep(out, reached, s)?;
         }
         if !is(filler, crate::vocab::OWL_THING) {
+            if let C::ObjectComplementOf(inner) = filler {
+                match inner.as_ref() {
+                    C::ObjectOneOf(is) if is.len() <= DISJOINT => {
+                        for ind in is {
+                            if !s.spend(1)? {
+                                return Ok(false);
+                            }
+                            let apart = K::SubClassOf(
+                                and(vec![
+                                    class.clone(),
+                                    C::ObjectOneOf([ind.clone()].into_iter().collect()),
+                                ]),
+                                nothing(),
+                            );
+                            if horn(&apart, s)? {
+                                keep(out, apart, s)?;
+                            }
+                        }
+                    }
+                    C::Class(_) => {
+                        let apart =
+                            K::SubClassOf(and(vec![class.clone(), (**inner).clone()]), nothing());
+                        if horn(&apart, s)? {
+                            keep(out, apart, s)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             // the class is below the filler as a lower bound states it, which holds
             // of every element of the filler
             let mut rw = Rewrite {
@@ -2137,7 +2938,14 @@ fn told<'a>(
                     two(a, b, pairs)?;
                 }
             }
-            K::SubClassOf(a, C::ObjectComplementOf(b)) => two(a, b, pairs)?,
+            K::SubClassOf(a, C::ObjectComplementOf(b)) => match b.as_ref() {
+                C::ObjectUnionOf(bs) if bs.len() <= DISJOINT => {
+                    for b in bs {
+                        two(a, b, pairs)?;
+                    }
+                }
+                b => two(a, b, pairs)?,
+            },
             _ => {}
         }
         Ok(true)
@@ -2155,6 +2963,35 @@ fn told<'a>(
     sort(&mut pairs, s.limits)?;
     pairs.dedup();
     Ok(Some(pairs))
+}
+
+fn ruled_out_node(
+    n: u32,
+    tag: u32,
+    pairs: &[(u32, u32)],
+    rows: &Closure,
+    out: &mut Vec<(u32, u32)>,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    if n == rows.top || n == rows.bottom {
+        return Ok(true);
+    }
+    for &m in std::iter::once(&n).chain(rows.above[n as usize].iter()) {
+        let lo = pairs.partition_point(|&(a, _)| a < m);
+        for &(a, b) in &pairs[lo..] {
+            if a != m {
+                break;
+            }
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            s.push(out, (b, tag))?;
+        }
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The nodes of `tax` whose elements are in no element of the named class `k`, pushed
@@ -2177,69 +3014,1338 @@ fn ruled_out(
     else {
         return Ok(true);
     };
-    for &m in std::iter::once(&n).chain(rows.above[n as usize].iter()) {
-        let lo = pairs.partition_point(|&(a, _)| a < m);
-        for &(a, b) in &pairs[lo..] {
-            if a != m {
-                break;
-            }
-            if !s.spend(1)? {
-                return Ok(false);
-            }
-            s.push(out, (b, tag))?;
+    ruled_out_node(n, tag, pairs, rows, out, s)
+}
+
+/// Pairs of named individual indices that `DifferentIndividuals` states distinct (closed
+/// under `SameIndividual`), each way and sorted, together with the canonical `SameIndividual`
+/// representative of each named individual. `None` past the call's bound on rows.
+fn different_individuals<'a>(
+    axioms: impl Iterator<Item = &'a K>,
+    individuals: &[&NamedIndividual],
+    s: &Scratch<'_>,
+) -> Result<Option<DiffInds>, Error> {
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut same_edges: Vec<(u32, u32)> = Vec::new();
+    for ax in axioms {
+        if !s.spend(1)? {
+            return Ok(None);
         }
+        match ax {
+            K::DifferentIndividuals(is) if is.len() <= DISJOINT => {
+                let slice = is.as_slice();
+                if !s.spend(slice.len() * slice.len())? {
+                    return Ok(None);
+                }
+                for (i, a) in slice.iter().enumerate() {
+                    let Individual::Named(na) = a else { continue };
+                    let Ok(ia) = individuals.binary_search_by(|x| x.as_str().cmp(na.as_str()))
+                    else {
+                        continue;
+                    };
+                    for b in &slice[i + 1..] {
+                        let Individual::Named(nb) = b else { continue };
+                        let Ok(ib) = individuals.binary_search_by(|x| x.as_str().cmp(nb.as_str()))
+                        else {
+                            continue;
+                        };
+                        if ia != ib {
+                            s.push(&mut pairs, (ia as u32, ib as u32))?;
+                            s.push(&mut pairs, (ib as u32, ia as u32))?;
+                        }
+                    }
+                }
+            }
+            K::SameIndividual(is) if is.len() >= 2 && is.len() <= DISJOINT => {
+                let mut first: Option<u32> = None;
+                for a in is {
+                    let Individual::Named(na) = a else { continue };
+                    let Ok(ia) = individuals.binary_search_by(|x| x.as_str().cmp(na.as_str()))
+                    else {
+                        continue;
+                    };
+                    let ia = ia as u32;
+                    match first {
+                        None => first = Some(ia),
+                        Some(f) if f != ia => s.push(&mut same_edges, (f, ia))?,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut same_rep: Vec<u32> = Vec::new();
+    if !same_edges.is_empty() {
+        let n = individuals.len();
+        s.grow(n * size_of::<u32>())?;
+        let mut parent: Vec<u32> = (0..n as u32).collect();
+        let find = |parent: &mut [u32], mut x: u32| -> u32 {
+            while parent[x as usize] != x {
+                let p = parent[x as usize];
+                parent[x as usize] = parent[p as usize];
+                x = p;
+            }
+            x
+        };
+        for &(a, b) in &same_edges {
+            let ra = find(&mut parent, a);
+            let rb = find(&mut parent, b);
+            if ra != rb {
+                let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+                parent[hi as usize] = lo;
+            }
+        }
+        let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for i in 0..n as u32 {
+            let r = find(&mut parent, i);
+            parent[i as usize] = r;
+            if r != i {
+                groups.entry(r).or_insert_with(|| vec![r]).push(i);
+            }
+        }
+        if !groups.is_empty() && !pairs.is_empty() {
+            let orig = pairs.clone();
+            for (a, b) in orig {
+                let ra = parent[a as usize];
+                let rb = parent[b as usize];
+                let ga = groups
+                    .get(&ra)
+                    .map(|v| v.as_slice())
+                    .unwrap_or(std::slice::from_ref(&a));
+                let gb = groups
+                    .get(&rb)
+                    .map(|v| v.as_slice())
+                    .unwrap_or(std::slice::from_ref(&b));
+                if ga.len() == 1 && gb.len() == 1 {
+                    continue;
+                }
+                if !s.spend(ga.len() * gb.len())? {
+                    return Ok(None);
+                }
+                for &x in ga {
+                    for &y in gb {
+                        if x != y {
+                            s.push(&mut pairs, (x, y))?;
+                        }
+                    }
+                }
+            }
+        }
+        same_rep = parent;
+    }
+    sort(&mut pairs, s.limits)?;
+    pairs.dedup();
+    Ok(Some((pairs, same_rep)))
+}
+
+/// Whether every element of `f` is provably in `target` given `tax`/`rows`/`types` and
+/// `SameIndividual` representatives `same_rep`.
+#[allow(clippy::too_many_arguments)]
+fn filler_implies(
+    f: &C,
+    target: &C,
+    tax: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
+    same_rep: &[u32],
+    depth: usize,
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    if f == target || is(f, crate::vocab::OWL_NOTHING) || is(target, crate::vocab::OWL_THING) {
+        return true;
+    }
+    if let C::ObjectIntersectionOf(fs) = f {
+        return fs.iter().any(|x| {
+            filler_implies(
+                x,
+                target,
+                tax,
+                rows,
+                individuals,
+                types,
+                same_rep,
+                depth - 1,
+            )
+        });
+    }
+    if let C::ObjectUnionOf(fs) = f {
+        return !fs.is_empty()
+            && fs.iter().all(|x| {
+                filler_implies(
+                    x,
+                    target,
+                    tax,
+                    rows,
+                    individuals,
+                    types,
+                    same_rep,
+                    depth - 1,
+                )
+            });
+    }
+    if let C::ObjectUnionOf(ts) = target {
+        return ts
+            .iter()
+            .any(|t| filler_implies(f, t, tax, rows, individuals, types, same_rep, depth - 1));
+    }
+    if let C::ObjectIntersectionOf(ts) = target {
+        return ts
+            .iter()
+            .all(|t| filler_implies(f, t, tax, rows, individuals, types, same_rep, depth - 1));
+    }
+    match (f, target) {
+        (C::Class(kf), C::Class(kt)) => {
+            let (Some(nf), Some(nt)) = (tax.node_of(kf), tax.node_of(kt)) else {
+                return false;
+            };
+            nf as u32 == rows.bottom || rows.has(nf as u32, nt as u32)
+        }
+        (C::ObjectOneOf(fs), C::ObjectOneOf(ts)) => {
+            if fs.is_subset(ts) {
+                return true;
+            }
+            if same_rep.is_empty() || fs.len() * ts.len() > 64 {
+                return false;
+            }
+            let rep_of = |ind: &Individual| -> Option<u32> {
+                let Individual::Named(name) = ind else {
+                    return None;
+                };
+                let idx = individuals
+                    .binary_search_by(|x| x.as_str().cmp(name.as_str()))
+                    .ok()?;
+                same_rep.get(idx).copied()
+            };
+            fs.iter().all(|a| {
+                ts.contains(a)
+                    || rep_of(a).is_some_and(|ra| ts.iter().any(|b| rep_of(b) == Some(ra)))
+            })
+        }
+        (C::ObjectOneOf(fs), C::Class(kt)) => {
+            let Some(nt) = tax.node_of(kt) else {
+                return false;
+            };
+            let nt = nt as u32;
+            !fs.is_empty()
+                && fs.iter().all(|ind| {
+                    let Individual::Named(name) = ind else {
+                        return false;
+                    };
+                    let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(name.as_str()))
+                    else {
+                        return false;
+                    };
+                    let pair = (idx as u64) << 32 | nt as u64;
+                    types.binary_search(&pair).is_ok()
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `f` and `g` are provably disjoint given `pairs` (told/derived disjointness) and
+/// `diff` (`DifferentIndividuals` closed under `SameIndividual`).
+#[allow(clippy::too_many_arguments)]
+fn fillers_disjoint(
+    f: &C,
+    g: &C,
+    tax: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
+    pairs: &[(u32, u32)],
+    diff: &[(u32, u32)],
+) -> bool {
+    let class_disjoint = |a: u32, b: u32| -> bool {
+        if a == rows.top || a == rows.bottom || b == rows.top || b == rows.bottom {
+            return false;
+        }
+        for &ma in std::iter::once(&a).chain(rows.above[a as usize].iter()) {
+            let lo = pairs.partition_point(|&(x, _)| x < ma);
+            for &(x, y) in &pairs[lo..] {
+                if x != ma {
+                    break;
+                }
+                if rows.has(b, y) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    match (f, g) {
+        (C::Class(kf), C::Class(kg)) => {
+            let (Some(nf), Some(ng)) = (tax.node_of(kf), tax.node_of(kg)) else {
+                return false;
+            };
+            class_disjoint(nf as u32, ng as u32)
+        }
+        (C::ObjectOneOf(fs), C::ObjectOneOf(gs))
+            if !fs.is_empty() && !gs.is_empty() && fs.len() * gs.len() <= 64 =>
+        {
+            fs.iter().all(|a| {
+                let Individual::Named(na) = a else {
+                    return false;
+                };
+                let Ok(ia) = individuals.binary_search_by(|x| x.as_str().cmp(na.as_str())) else {
+                    return false;
+                };
+                gs.iter().all(|b| {
+                    let Individual::Named(nb) = b else {
+                        return false;
+                    };
+                    let Ok(ib) = individuals.binary_search_by(|x| x.as_str().cmp(nb.as_str()))
+                    else {
+                        return false;
+                    };
+                    diff.binary_search(&(ia as u32, ib as u32)).is_ok()
+                })
+            })
+        }
+        (C::ObjectOneOf(fs), C::Class(kg)) | (C::Class(kg), C::ObjectOneOf(fs))
+            if !fs.is_empty() && fs.len() <= 16 =>
+        {
+            let Some(ng) = tax.node_of(kg) else {
+                return false;
+            };
+            fs.iter().all(|a| {
+                let Individual::Named(nf) = a else {
+                    return false;
+                };
+                let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(nf.as_str())) else {
+                    return false;
+                };
+                let key = idx as u64;
+                let from = types.partition_point(|&p| p >> 32 < key);
+                let to = types.partition_point(|&p| p >> 32 <= key);
+                types[from..to]
+                    .iter()
+                    .any(|&p| class_disjoint((p & u32::MAX as u64) as u32, ng as u32))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Subject of a property restriction (a class node or a named individual index).
+#[derive(Clone, Copy)]
+enum AllSubj {
+    Node(u32),
+    Ind(u32),
+}
+
+/// Universal (`subj ⊑ ∀p.f`, including via `FunctionalObjectProperty`) and existential
+/// (`subj ⊑ ∃p.g`) constraints indexed by property `p`.
+struct PropConstraints {
+    all_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
+    ex_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
+}
+
+/// Collects universal (`subj ⊑ ∀p.f`, including those implied by `FunctionalObjectProperty(p)`
+/// with `∃p.f`, `∃p.{b}`, or `p(a, b)`) and existential (`subj ⊑ ∃p.g`) constraints indexed by `p`.
+#[allow(clippy::too_many_arguments)]
+fn universal_constraints<'a>(
+    axioms: &[&'a K],
+    beside: &'a [K],
+    horn: &'a [K],
+    triggers: &[&'a K],
+    tax: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    s: &Scratch<'_>,
+) -> Result<Option<PropConstraints>, Error> {
+    let mut functional: BTreeSet<&ObjectPropertyExpression> = BTreeSet::new();
+    for &ax in axioms.iter().chain(triggers.iter()) {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if let K::FunctionalObjectProperty(p) = ax {
+            functional.insert(p);
+        }
+    }
+    let mut all_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>> = BTreeMap::new();
+    let mut ex_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>> = BTreeMap::new();
+    let add_one = |map: &mut BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
+                   subj: AllSubj,
+                   p: &ObjectPropertyExpression,
+                   f: C|
+     -> Result<bool, Error> {
         if !s.spend(1)? {
             return Ok(false);
         }
+        let entry = map.entry(p.clone()).or_default();
+        s.grow(size_of::<(AllSubj, C)>() + dl_reduce::ce_retained_bytes(&f))?;
+        entry.push((subj, f));
+        Ok(true)
+    };
+    let visit_rhs = |all_by_prop: &mut BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
+                     ex_by_prop: &mut BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
+                     subj: AllSubj,
+                     rhs: &C|
+     -> Result<bool, Error> {
+        let mut stack = vec![rhs];
+        let mut steps = 0usize;
+        while let Some(e) = stack.pop() {
+            steps += 1;
+            if steps > 64 {
+                break;
+            }
+            match e {
+                C::ObjectIntersectionOf(cs) => {
+                    for c in cs {
+                        stack.push(c);
+                    }
+                }
+                C::ObjectAllValuesFrom(p, f) => {
+                    if !add_one(all_by_prop, subj, p, (**f).clone())? {
+                        return Ok(false);
+                    }
+                }
+                C::ObjectMaxCardinality(0, p, None) => {
+                    if !add_one(all_by_prop, subj, p, nothing())? {
+                        return Ok(false);
+                    }
+                }
+                C::ObjectSomeValuesFrom(p, f) => {
+                    if !is(f, crate::vocab::OWL_THING)
+                        && !add_one(ex_by_prop, subj, p, (**f).clone())?
+                    {
+                        return Ok(false);
+                    }
+                    if functional.contains(p) && !add_one(all_by_prop, subj, p, (**f).clone())? {
+                        return Ok(false);
+                    }
+                }
+                C::ObjectMinCardinality(m, p, Some(f))
+                | C::ObjectExactCardinality(m, p, Some(f))
+                    if *m >= 1 =>
+                {
+                    if !is(f, crate::vocab::OWL_THING)
+                        && !add_one(ex_by_prop, subj, p, (**f).clone())?
+                    {
+                        return Ok(false);
+                    }
+                    if functional.contains(p) && !add_one(all_by_prop, subj, p, (**f).clone())? {
+                        return Ok(false);
+                    }
+                }
+                C::ObjectHasValue(p, i) => {
+                    let filler = C::ObjectOneOf([i.clone()].into_iter().collect());
+                    if !add_one(ex_by_prop, subj, p, filler.clone())? {
+                        return Ok(false);
+                    }
+                    if functional.contains(p) && !add_one(all_by_prop, subj, p, filler)? {
+                        return Ok(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    };
+    let node_of = |k: &Class| {
+        tax.node_of(k)
+            .map(|n| n as u32)
+            .filter(|&n| n != rows.top && n != rows.bottom)
+    };
+    for ax in axioms
+        .iter()
+        .copied()
+        .chain(beside.iter())
+        .chain(horn.iter())
+        .chain(triggers.iter().copied())
+    {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        match ax {
+            K::SubClassOf(C::Class(k), r) => {
+                if let Some(n) = node_of(k)
+                    && !visit_rhs(&mut all_by_prop, &mut ex_by_prop, AllSubj::Node(n), r)?
+                {
+                    return Ok(None);
+                }
+            }
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    if let C::Class(k) = c
+                        && let Some(n) = node_of(k)
+                    {
+                        for other in cs {
+                            if !std::ptr::eq(c, other)
+                                && !visit_rhs(
+                                    &mut all_by_prop,
+                                    &mut ex_by_prop,
+                                    AllSubj::Node(n),
+                                    other,
+                                )?
+                            {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+            K::ClassAssertion(r, Individual::Named(name)) => {
+                if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(name.as_str()))
+                    && !visit_rhs(
+                        &mut all_by_prop,
+                        &mut ex_by_prop,
+                        AllSubj::Ind(idx as u32),
+                        r,
+                    )?
+                {
+                    return Ok(None);
+                }
+            }
+            K::ObjectPropertyAssertion(p, Individual::Named(a), b @ Individual::Named(_)) => {
+                if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(a.as_str())) {
+                    let filler = C::ObjectOneOf([b.clone()].into_iter().collect());
+                    if !add_one(&mut ex_by_prop, AllSubj::Ind(idx as u32), p, filler.clone())? {
+                        return Ok(None);
+                    }
+                    if functional.contains(p)
+                        && !add_one(&mut all_by_prop, AllSubj::Ind(idx as u32), p, filler)?
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(PropConstraints {
+        all_by_prop,
+        ex_by_prop,
+    }))
+}
+
+/// Extends `all_by_prop` with universal constraints implied by local functionality: if a
+/// subject has `≤1 p.⊤` (directly or via a superclass/type in `rows`/`types`) and `∃p.G`,
+/// then `O ⊨ subj ⊑ ∀p.G`.
+fn add_local_functional_universals(
+    props: &mut PropConstraints,
+    cards: &CardConstraints,
+    rows: &Closure,
+    types: &[u64],
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    if cards.max_by_prop.is_empty() || props.ex_by_prop.is_empty() {
+        return Ok(true);
+    }
+    let mut to_add: Vec<(ObjectPropertyExpression, AllSubj, C)> = Vec::new();
+    for (p, maxs) in &cards.max_by_prop {
+        let Some(exs) = props.ex_by_prop.get(p) else {
+            continue;
+        };
+        let mut func_nodes: Vec<u32> = Vec::new();
+        let mut func_inds: Vec<u32> = Vec::new();
+        for (subj, n, f) in maxs {
+            if *n <= 1 && f.as_ref().is_none_or(|c| is(c, crate::vocab::OWL_THING)) {
+                match *subj {
+                    AllSubj::Node(node) => s.push(&mut func_nodes, node)?,
+                    AllSubj::Ind(idx) => s.push(&mut func_inds, idx)?,
+                }
+            }
+        }
+        if func_nodes.is_empty() && func_inds.is_empty() {
+            continue;
+        }
+        sort(&mut func_nodes, s.limits)?;
+        func_nodes.dedup();
+        sort(&mut func_inds, s.limits)?;
+        func_inds.dedup();
+        let node_is_func = |n: u32| -> bool {
+            func_nodes.binary_search(&n).is_ok()
+                || rows.above[n as usize]
+                    .iter()
+                    .any(|m| func_nodes.binary_search(m).is_ok())
+        };
+        for (subj, g) in exs {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            let is_func = match *subj {
+                AllSubj::Node(n) => node_is_func(n),
+                AllSubj::Ind(idx) => {
+                    func_inds.binary_search(&idx).is_ok() || {
+                        let key = idx as u64;
+                        let from = types.partition_point(|&pair| pair >> 32 < key);
+                        let to = types.partition_point(|&pair| pair >> 32 <= key);
+                        types[from..to]
+                            .iter()
+                            .any(|&pair| node_is_func((pair & u32::MAX as u64) as u32))
+                    }
+                }
+            };
+            if is_func {
+                s.grow(
+                    size_of::<(ObjectPropertyExpression, AllSubj, C)>()
+                        + dl_reduce::ce_retained_bytes(g),
+                )?;
+                s.push(&mut to_add, (p.clone(), *subj, g.clone()))?;
+            }
+        }
+    }
+    for (p, subj, g) in to_add {
+        props.all_by_prop.entry(p).or_default().push((subj, g));
     }
     Ok(true)
 }
 
-/// The disjuncts that a told disjointness of named classes rules out. An axiom of
-/// `axioms` or a Horn clause that states two named classes disjoint rules a disjunct out
-/// of every element of one of them when the other is the disjunct, or a named conjunct
-/// of it, or above one in the witness run. The pairs give a node of `tax` and the number
-/// of a right side and a disjunct in [`Clauses::refutable`], which the call fills. The
-/// reading chooses among picks and proves nothing. `None` past the call's bound on rows.
-pub(super) fn refutations<'a>(
-    axioms: impl Iterator<Item = &'a K>,
+/// Extends `pairs` (node-node disjointness) and `ind_disj` (individual-node disjointness,
+/// when `Some`) with sound disjointness derived from `A ⊑ ∀p.F` and `B ⊑ ∃p.G` whenever
+/// `fillers_disjoint(F, G)` holds, and from `A ⊑ ≤n p.F` and `B ⊑ ≥m p.G` whenever
+/// `m > n` and `G ⊑ F`.
+#[allow(clippy::too_many_arguments)]
+fn derive_prop_disjointness(
+    props: &PropConstraints,
+    cards: &CardConstraints,
     tax: &Taxonomy,
     rows: &Closure,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
+    same_rep: &[u32],
+    diff: &[(u32, u32)],
+    pairs: &mut Vec<(u32, u32)>,
+    mut ind_disj: Option<&mut Vec<(u32, u32)>>,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    let mut added: Vec<(u32, u32)> = Vec::new();
+    if !props.all_by_prop.is_empty() && !props.ex_by_prop.is_empty() {
+        for (p, alls) in &props.all_by_prop {
+            let Some(exs) = props.ex_by_prop.get(p) else {
+                continue;
+            };
+            if alls.len().saturating_mul(exs.len()) > 16384 {
+                continue;
+            }
+            for (sa, fa) in alls {
+                for (sb, gb) in exs {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    match (*sa, *sb) {
+                        (AllSubj::Node(na), AllSubj::Node(nb)) => {
+                            if na != nb
+                                && fillers_disjoint(
+                                    fa,
+                                    gb,
+                                    tax,
+                                    rows,
+                                    individuals,
+                                    types,
+                                    pairs,
+                                    diff,
+                                )
+                            {
+                                s.push(&mut added, (na, nb))?;
+                                s.push(&mut added, (nb, na))?;
+                            }
+                        }
+                        (AllSubj::Ind(ia), AllSubj::Node(nb))
+                        | (AllSubj::Node(nb), AllSubj::Ind(ia)) => {
+                            if let Some(id) = ind_disj.as_deref_mut()
+                                && fillers_disjoint(
+                                    fa,
+                                    gb,
+                                    tax,
+                                    rows,
+                                    individuals,
+                                    types,
+                                    pairs,
+                                    diff,
+                                )
+                            {
+                                s.push(id, (nb, ia))?;
+                            }
+                        }
+                        (AllSubj::Ind(_), AllSubj::Ind(_)) => {}
+                    }
+                }
+            }
+        }
+    }
+    if !cards.max_by_prop.is_empty() && !cards.min_by_prop.is_empty() {
+        let opt_implies = |g: Option<&C>, f: Option<&C>| -> bool {
+            match (g, f) {
+                (_, None) => true,
+                (None, Some(f)) => is(f, crate::vocab::OWL_THING),
+                (Some(g), Some(f)) => {
+                    filler_implies(g, f, tax, rows, individuals, types, same_rep, 16)
+                }
+            }
+        };
+        for (p, maxs) in &cards.max_by_prop {
+            let Some(mins) = cards.min_by_prop.get(p) else {
+                continue;
+            };
+            if maxs.len().saturating_mul(mins.len()) > 16384 {
+                continue;
+            }
+            for (sa, n, f) in maxs {
+                for (sb, m, g) in mins {
+                    if *m <= *n {
+                        continue;
+                    }
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    match (*sa, *sb) {
+                        (AllSubj::Node(na), AllSubj::Node(nb)) => {
+                            if na != nb && opt_implies(g.as_ref(), f.as_ref()) {
+                                s.push(&mut added, (na, nb))?;
+                                s.push(&mut added, (nb, na))?;
+                            }
+                        }
+                        (AllSubj::Ind(ia), AllSubj::Node(nb))
+                        | (AllSubj::Node(nb), AllSubj::Ind(ia)) => {
+                            if let Some(id) = ind_disj.as_deref_mut()
+                                && opt_implies(g.as_ref(), f.as_ref())
+                            {
+                                s.push(id, (nb, ia))?;
+                            }
+                        }
+                        (AllSubj::Ind(_), AllSubj::Ind(_)) => {}
+                    }
+                }
+            }
+        }
+    }
+    if !added.is_empty() {
+        for pair in added {
+            s.push(pairs, pair)?;
+        }
+        sort(pairs, s.limits)?;
+        pairs.dedup();
+    }
+    if let Some(id) = ind_disj {
+        sort(id, s.limits)?;
+        id.dedup();
+    }
+    Ok(true)
+}
+
+/// Cardinality constraints collected per object property from the ontology.
+#[derive(Default)]
+struct CardConstraints {
+    /// `subj ⊑ ≤n p.f` (`None` filler means `owl:Thing`).
+    max_by_prop: CardMap,
+    /// `subj ⊑ ≥m p.g` (`None` filler means `owl:Thing`).
+    min_by_prop: CardMap,
+    /// Object properties declared `FunctionalObjectProperty(p)` (`⊤ ⊑ ≤1 p.⊤`).
+    functional: BTreeSet<ObjectPropertyExpression>,
+}
+
+impl CardConstraints {
+    fn is_empty(&self) -> bool {
+        self.max_by_prop.is_empty() && self.min_by_prop.is_empty() && self.functional.is_empty()
+    }
+}
+
+/// Checks whether a disjunct expression (or one of its conjuncts) contains an existential
+/// restriction (for universal-constraint refutation) or a cardinality restriction.
+fn disjunct_needs_prop_constraints(e: &C) -> (bool, bool) {
+    let mut has_exist = false;
+    let mut has_card = false;
+    let mut check = |c: &C| match c {
+        C::ObjectSomeValuesFrom(..) | C::ObjectHasValue(..) => {
+            has_exist = true;
+            has_card = true;
+        }
+        C::ObjectMinCardinality(m, ..) | C::ObjectExactCardinality(m, ..) => {
+            if *m >= 1 {
+                has_exist = true;
+            }
+            has_card = true;
+        }
+        C::ObjectMaxCardinality(..) => {
+            has_card = true;
+        }
+        C::ObjectComplementOf(inner) if matches!(inner.as_ref(), C::ObjectSomeValuesFrom(..)) => {
+            has_card = true;
+        }
+        _ => {}
+    };
+    match e {
+        C::ObjectIntersectionOf(cs) => {
+            for c in cs {
+                check(c);
+            }
+        }
+        other => check(other),
+    }
+    (has_exist, has_card)
+}
+
+/// Collects cardinality constraints `subj ⊑ ≤n p.f`, `subj ⊑ ≥m p.g`, and
+/// `FunctionalObjectProperty(p)` from `axioms`, `beside`, `horn`, and `triggers`.
+#[allow(clippy::too_many_arguments)]
+fn cardinality_constraints<'a>(
+    axioms: &[&'a K],
+    beside: &'a [K],
+    horn: &'a [K],
+    triggers: &[&'a K],
+    tax: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    s: &Scratch<'_>,
+) -> Result<Option<CardConstraints>, Error> {
+    let mut out = CardConstraints::default();
+    let add_entry = |map: &mut CardMap,
+                     subj: AllSubj,
+                     p: &ObjectPropertyExpression,
+                     n: u32,
+                     f: Option<C>|
+     -> Result<bool, Error> {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        let extra = f.as_ref().map_or(0, dl_reduce::ce_retained_bytes);
+        s.grow(size_of::<(AllSubj, u32, Option<C>)>() + extra)?;
+        map.entry(p.clone()).or_default().push((subj, n, f));
+        Ok(true)
+    };
+    let visit_rhs = |out: &mut CardConstraints, subj: AllSubj, rhs: &C| -> Result<bool, Error> {
+        let mut stack = vec![rhs];
+        let mut steps = 0usize;
+        while let Some(e) = stack.pop() {
+            steps += 1;
+            if steps > 64 {
+                break;
+            }
+            match e {
+                C::ObjectIntersectionOf(cs) => {
+                    for c in cs {
+                        stack.push(c);
+                    }
+                }
+                C::ObjectMaxCardinality(n, p, f) => {
+                    if !add_entry(&mut out.max_by_prop, subj, p, *n, f.as_deref().cloned())? {
+                        return Ok(false);
+                    }
+                }
+                C::ObjectMinCardinality(m, p, g) if *m >= 1 => {
+                    if !add_entry(&mut out.min_by_prop, subj, p, *m, g.as_deref().cloned())? {
+                        return Ok(false);
+                    }
+                }
+                C::ObjectExactCardinality(k, p, fg) => {
+                    let fg = fg.as_deref().cloned();
+                    if !add_entry(&mut out.max_by_prop, subj, p, *k, fg.clone())? {
+                        return Ok(false);
+                    }
+                    if *k >= 1 && !add_entry(&mut out.min_by_prop, subj, p, *k, fg)? {
+                        return Ok(false);
+                    }
+                }
+                C::ObjectSomeValuesFrom(p, g) => {
+                    if !add_entry(&mut out.min_by_prop, subj, p, 1, Some((**g).clone()))? {
+                        return Ok(false);
+                    }
+                }
+                C::ObjectHasValue(p, i) => {
+                    let filler = C::ObjectOneOf([i.clone()].into_iter().collect());
+                    if !add_entry(&mut out.min_by_prop, subj, p, 1, Some(filler))? {
+                        return Ok(false);
+                    }
+                }
+                C::ObjectComplementOf(inner) => {
+                    if let C::ObjectSomeValuesFrom(p, f) = inner.as_ref()
+                        && !add_entry(&mut out.max_by_prop, subj, p, 0, Some((**f).clone()))?
+                    {
+                        return Ok(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    };
+    let node_of = |k: &Class| {
+        tax.node_of(k)
+            .map(|n| n as u32)
+            .filter(|&n| n != rows.top && n != rows.bottom)
+    };
+    for ax in axioms
+        .iter()
+        .copied()
+        .chain(beside.iter())
+        .chain(horn.iter())
+        .chain(triggers.iter().copied())
+    {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        match ax {
+            K::FunctionalObjectProperty(p) => {
+                if out.functional.insert(p.clone()) {
+                    s.grow(size_of::<ObjectPropertyExpression>())?;
+                }
+            }
+            K::SubClassOf(C::Class(k), r) => {
+                if let Some(n) = node_of(k)
+                    && !visit_rhs(&mut out, AllSubj::Node(n), r)?
+                {
+                    return Ok(None);
+                }
+            }
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    if let C::Class(k) = c
+                        && let Some(n) = node_of(k)
+                    {
+                        for other in cs {
+                            if !std::ptr::eq(c, other)
+                                && !visit_rhs(&mut out, AllSubj::Node(n), other)?
+                            {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+            K::ClassAssertion(r, Individual::Named(name)) => {
+                if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(name.as_str()))
+                    && !visit_rhs(&mut out, AllSubj::Ind(idx as u32), r)?
+                {
+                    return Ok(None);
+                }
+            }
+            K::ObjectPropertyAssertion(p, Individual::Named(a), b @ Individual::Named(_)) => {
+                if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(a.as_str())) {
+                    let filler = C::ObjectOneOf([b.clone()].into_iter().collect());
+                    if !add_entry(
+                        &mut out.min_by_prop,
+                        AllSubj::Ind(idx as u32),
+                        p,
+                        1,
+                        Some(filler),
+                    )? {
+                        return Ok(None);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Checks whether a disjunct `k` contradicts `cards` (cardinality constraints) and appends
+/// refuting subjects to `out` (class nodes, including `rows.top` for global refutation by
+/// `FunctionalObjectProperty`) and `ind_out` (when `Some`). `false` past the work bound.
+#[allow(clippy::too_many_arguments)]
+fn refute_cardinality(
+    k: &C,
+    tag: u32,
+    cards: &CardConstraints,
+    tax: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
+    same_rep: &[u32],
+    out: &mut Vec<(u32, u32)>,
+    mut ind_out: Option<&mut Vec<(u32, u32)>>,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    if cards.is_empty() {
+        return Ok(true);
+    }
+    let opt_implies = |g: Option<&C>, f: Option<&C>| -> bool {
+        match (g, f) {
+            (_, None) => true,
+            (None, Some(f)) => is(f, crate::vocab::OWL_THING),
+            (Some(g), Some(f)) => filler_implies(g, f, tax, rows, individuals, types, same_rep, 16),
+        }
+    };
+    let check_min = |m: u32,
+                     p: &ObjectPropertyExpression,
+                     g: Option<&C>,
+                     out: &mut Vec<(u32, u32)>,
+                     ind_out: &mut Option<&mut Vec<(u32, u32)>>|
+     -> Result<bool, Error> {
+        if m == 0 {
+            return Ok(true);
+        }
+        if m >= 2 && cards.functional.contains(p) {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            s.push(out, (rows.top, tag))?;
+            return Ok(true);
+        }
+        if let Some(list) = cards.max_by_prop.get(p) {
+            for (subj, n, f) in list {
+                if *n >= m {
+                    continue;
+                }
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                if opt_implies(g, f.as_ref()) {
+                    match *subj {
+                        AllSubj::Node(node) => s.push(out, (node, tag))?,
+                        AllSubj::Ind(idx) => {
+                            if let Some(io) = ind_out.as_deref_mut() {
+                                s.push(io, (idx, tag))?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
+    };
+    let check_max = |n: u32,
+                     p: &ObjectPropertyExpression,
+                     f: Option<&C>,
+                     out: &mut Vec<(u32, u32)>,
+                     ind_out: &mut Option<&mut Vec<(u32, u32)>>|
+     -> Result<bool, Error> {
+        if let Some(list) = cards.min_by_prop.get(p) {
+            for (subj, m, g) in list {
+                if *m <= n {
+                    continue;
+                }
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                if opt_implies(g.as_ref(), f) {
+                    match *subj {
+                        AllSubj::Node(node) => s.push(out, (node, tag))?,
+                        AllSubj::Ind(idx) => {
+                            if let Some(io) = ind_out.as_deref_mut() {
+                                s.push(io, (idx, tag))?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
+    };
+    match k {
+        C::ObjectMinCardinality(m, p, g) => check_min(*m, p, g.as_deref(), out, &mut ind_out),
+        C::ObjectMaxCardinality(n, p, f) => check_max(*n, p, f.as_deref(), out, &mut ind_out),
+        C::ObjectExactCardinality(n, p, fg) => {
+            Ok(check_min(*n, p, fg.as_deref(), out, &mut ind_out)?
+                && check_max(*n, p, fg.as_deref(), out, &mut ind_out)?)
+        }
+        C::ObjectSomeValuesFrom(p, g) => check_min(1, p, Some(g.as_ref()), out, &mut ind_out),
+        C::ObjectHasValue(p, i) => {
+            let filler = C::ObjectOneOf([i.clone()].into_iter().collect());
+            check_min(1, p, Some(&filler), out, &mut ind_out)
+        }
+        C::ObjectComplementOf(inner) => {
+            if let C::ObjectSomeValuesFrom(p, f) = inner.as_ref() {
+                check_max(0, p, Some(f.as_ref()), out, &mut ind_out)
+            } else {
+                Ok(true)
+            }
+        }
+        _ => Ok(true),
+    }
+}
+
+/// The disjuncts that a told disjointness of named classes, `DifferentIndividuals`, a
+/// universal/functional restriction, or a cardinality restriction rules out. Returns
+/// `(node_refute, ind_refute)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn refutations<'a>(
+    axioms: &[&'a K],
+    beside: &'a [K],
+    triggers: &[&'a K],
+    tax: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
     clauses: &mut Clauses,
     s: &Scratch<'_>,
-) -> Result<Option<Vec<(u32, u32)>>, Error> {
-    let Some(pairs) = told(axioms, &clauses.horn, tax, rows, s)? else {
+) -> Result<Option<RefutationTables>, Error> {
+    let Some(mut pairs) = told(
+        axioms.iter().copied().chain(beside.iter()),
+        &clauses.horn,
+        tax,
+        rows,
+        s,
+    )?
+    else {
         return Ok(None);
     };
+    let Some((diff, same_rep)) = different_individuals(axioms.iter().copied(), individuals, s)?
+    else {
+        return Ok(None);
+    };
+    let mut has_exist_disjunct = false;
+    let mut has_card_disjunct = false;
+    let mut has_multi_right = false;
+    for right in &clauses.rights {
+        if right.len() >= 2 {
+            has_multi_right = true;
+            for d in right {
+                let (e, c) = disjunct_needs_prop_constraints(d);
+                has_exist_disjunct |= e;
+                has_card_disjunct |= c;
+            }
+        }
+    }
+    let need_props = has_exist_disjunct
+        || (has_multi_right && (!diff.is_empty() || (!pairs.is_empty() && axioms.len() <= 20_000)));
+    let mut props = if need_props {
+        let Some(m) = universal_constraints(
+            axioms,
+            beside,
+            &clauses.horn,
+            triggers,
+            tax,
+            rows,
+            individuals,
+            s,
+        )?
+        else {
+            return Ok(None);
+        };
+        m
+    } else {
+        PropConstraints {
+            all_by_prop: BTreeMap::new(),
+            ex_by_prop: BTreeMap::new(),
+        }
+    };
+    let cards = if has_card_disjunct || need_props {
+        let Some(c) = cardinality_constraints(
+            axioms,
+            beside,
+            &clauses.horn,
+            triggers,
+            tax,
+            rows,
+            individuals,
+            s,
+        )?
+        else {
+            return Ok(None);
+        };
+        c
+    } else {
+        CardConstraints::default()
+    };
+    if !add_local_functional_universals(&mut props, &cards, rows, types, s)? {
+        return Ok(None);
+    }
+    let mut ind_disj: Vec<(u32, u32)> = Vec::new();
+    let mut site_disj_ind: Vec<(u32, u32)> = Vec::new();
+    for ax in beside {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if let K::SubClassOf(C::ObjectIntersectionOf(cs), r) = ax
+            && cs.len() == 2
+            && is(r, crate::vocab::OWL_NOTHING)
+        {
+            let mut it = cs.iter();
+            if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                let pair = match (a, b) {
+                    (C::Class(k), C::ObjectOneOf(is)) | (C::ObjectOneOf(is), C::Class(k))
+                        if is.len() == 1 =>
+                    {
+                        Some((k, is.first()))
+                    }
+                    _ => None,
+                };
+                if let Some((k, Some(Individual::Named(name)))) = pair
+                    && let Some(n) = tax
+                        .node_of(k)
+                        .map(|n| n as u32)
+                        .filter(|&n| n != rows.top && n != rows.bottom)
+                    && let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(name.as_str()))
+                {
+                    s.push(&mut site_disj_ind, (idx as u32, n))?;
+                }
+            }
+        }
+    }
+    sort(&mut site_disj_ind, s.limits)?;
+    site_disj_ind.dedup();
+    if !derive_prop_disjointness(
+        &props,
+        &cards,
+        tax,
+        rows,
+        individuals,
+        types,
+        &same_rep,
+        &diff,
+        &mut pairs,
+        Some(&mut ind_disj),
+        s,
+    )? {
+        return Ok(None);
+    }
+    let all_by_prop = props.all_by_prop;
     let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut ind_out: Vec<(u32, u32)> = Vec::new();
     let mut refutable: Vec<(u32, u32)> = Vec::new();
+    let check_univ = |p: &ObjectPropertyExpression,
+                      filler: &C,
+                      r: u32,
+                      out: &mut Vec<(u32, u32)>,
+                      ind_out: &mut Vec<(u32, u32)>|
+     -> Result<bool, Error> {
+        if let Some(list) = all_by_prop.get(p) {
+            for (subj, f) in list {
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                let refuted = match filler {
+                    C::ObjectComplementOf(target) => {
+                        filler_implies(f, target, tax, rows, individuals, types, &same_rep, 16)
+                    }
+                    other => {
+                        fillers_disjoint(f, other, tax, rows, individuals, types, &pairs, &diff)
+                    }
+                };
+                if refuted {
+                    match *subj {
+                        AllSubj::Node(n) => s.push(out, (n, r))?,
+                        AllSubj::Ind(i) => s.push(ind_out, (i, r))?,
+                    }
+                }
+            }
+        }
+        Ok(true)
+    };
+    let check_one = |k: &C,
+                     r: u32,
+                     out: &mut Vec<(u32, u32)>,
+                     ind_out: &mut Vec<(u32, u32)>|
+     -> Result<bool, Error> {
+        if !refute_cardinality(
+            k,
+            r,
+            &cards,
+            tax,
+            rows,
+            individuals,
+            types,
+            &same_rep,
+            out,
+            Some(ind_out),
+            s,
+        )? {
+            return Ok(false);
+        }
+        match k {
+            C::ObjectOneOf(is) if is.len() == 1 => {
+                if let Some(Individual::Named(name)) = is.first()
+                    && let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(name.as_str()))
+                {
+                    let key = idx as u64;
+                    let from = types.partition_point(|&p| p >> 32 < key);
+                    let to = types.partition_point(|&p| p >> 32 <= key);
+                    for &p in &types[from..to] {
+                        let n = (p & u32::MAX as u64) as u32;
+                        if !ruled_out_node(n, r, &pairs, rows, out, s)? {
+                            return Ok(false);
+                        }
+                    }
+                    let lo = diff.partition_point(|&(a, _)| a < idx as u32);
+                    for &(a, b) in &diff[lo..] {
+                        if a != idx as u32 {
+                            break;
+                        }
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        s.push(ind_out, (b, r))?;
+                    }
+                    let lo_s = site_disj_ind.partition_point(|&(i, _)| i < idx as u32);
+                    for &(i, node) in &site_disj_ind[lo_s..] {
+                        if i != idx as u32 {
+                            break;
+                        }
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        s.push(out, (node, r))?;
+                    }
+                }
+                Ok(true)
+            }
+            C::ObjectSomeValuesFrom(p, filler) => check_univ(p, filler, r, out, ind_out),
+            C::ObjectHasValue(p, i) => {
+                let filler = C::ObjectOneOf([i.clone()].into_iter().collect());
+                check_univ(p, &filler, r, out, ind_out)
+            }
+            C::ObjectMinCardinality(m, p, Some(filler))
+            | C::ObjectExactCardinality(m, p, Some(filler))
+                if *m >= 1 =>
+            {
+                check_univ(p, filler, r, out, ind_out)
+            }
+            C::Class(ck) => {
+                if !ruled_out(k, r, &pairs, tax, rows, out, s)? {
+                    return Ok(false);
+                }
+                if !ind_disj.is_empty()
+                    && let Some(n) = tax
+                        .node_of(ck)
+                        .map(|n| n as u32)
+                        .filter(|&n| n != rows.top && n != rows.bottom)
+                {
+                    for &m in std::iter::once(&n).chain(rows.above[n as usize].iter()) {
+                        let lo = ind_disj.partition_point(|&(node, _)| node < m);
+                        for &(node, ia) in &ind_disj[lo..] {
+                            if node != m {
+                                break;
+                            }
+                            if !s.spend(1)? {
+                                return Ok(false);
+                            }
+                            s.push(ind_out, (ia, r))?;
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            _ => ruled_out(k, r, &pairs, tax, rows, out, s),
+        }
+    };
     for (c, right) in clauses.rights.iter().enumerate() {
         if right.len() < 2 {
             continue;
         }
         for (i, d) in right.iter().enumerate() {
             let r = refutable.len() as u32;
-            let from = out.len();
+            let from_n = out.len();
+            let from_i = ind_out.len();
             let within = match d {
                 C::ObjectIntersectionOf(cs) => {
                     let mut within = true;
                     for k in cs {
-                        within = within && ruled_out(k, r, &pairs, tax, rows, &mut out, s)?;
+                        within = within && check_one(k, r, &mut out, &mut ind_out)?;
                     }
                     within
                 }
-                d => ruled_out(d, r, &pairs, tax, rows, &mut out, s)?,
+                d => check_one(d, r, &mut out, &mut ind_out)?,
             };
             if !within {
                 return Ok(None);
             }
-            if out.len() > from {
+            if out.len() > from_n || ind_out.len() > from_i {
                 s.push(&mut refutable, (c as u32, i as u32))?;
             }
         }
     }
+    sort(&mut ind_out, s.limits)?;
+    ind_out.dedup();
     clauses.refutable = refutable;
-    Ok(Some(out))
+    Ok(Some((out, ind_out)))
 }
 
 /// The most disjuncts of a right side that lemmas are made for.
@@ -2259,21 +4365,174 @@ const LEMMAS: usize = 1 << 14;
 /// bound on rows.
 pub(super) fn lemmas<'a>(
     clauses: &Clauses,
-    axioms: impl Iterator<Item = &'a K>,
+    axioms: &[&'a K],
+    triggers: &[&'a K],
     common: &Common<'_>,
     s: &Scratch<'_>,
 ) -> Result<Option<Vec<K>>, Error> {
     let (tax, rows) = (common.tax, common.rows);
-    let Some(pairs) = told(axioms, &clauses.horn, tax, rows, s)? else {
+    let Some(mut pairs) = told(axioms.iter().copied(), &clauses.horn, tax, rows, s)? else {
         return Ok(None);
     };
-    if pairs.is_empty() {
+    let Some((diff, same_rep)) = different_individuals(axioms.iter().copied(), common.names, s)?
+    else {
+        return Ok(None);
+    };
+    let mut has_exist_disjunct = false;
+    let mut has_card_disjunct = false;
+    let mut has_multi_right = false;
+    for right in &clauses.rights {
+        if (2..=LEMMA_WIDTH).contains(&right.len()) {
+            has_multi_right = true;
+            for d in right {
+                let (e, c) = disjunct_needs_prop_constraints(d);
+                has_exist_disjunct |= e;
+                has_card_disjunct |= c;
+            }
+        }
+    }
+    let need_props = has_exist_disjunct
+        || (has_multi_right && (!diff.is_empty() || (!pairs.is_empty() && axioms.len() <= 20_000)));
+    let mut props = if need_props {
+        let Some(m) = universal_constraints(
+            axioms,
+            &[],
+            &clauses.horn,
+            triggers,
+            tax,
+            rows,
+            common.names,
+            s,
+        )?
+        else {
+            return Ok(None);
+        };
+        m
+    } else {
+        PropConstraints {
+            all_by_prop: BTreeMap::new(),
+            ex_by_prop: BTreeMap::new(),
+        }
+    };
+    let cards = if has_card_disjunct || need_props {
+        let Some(c) = cardinality_constraints(
+            axioms,
+            &[],
+            &clauses.horn,
+            triggers,
+            tax,
+            rows,
+            common.names,
+            s,
+        )?
+        else {
+            return Ok(None);
+        };
+        c
+    } else {
+        CardConstraints::default()
+    };
+    if !add_local_functional_universals(&mut props, &cards, rows, common.types, s)? {
+        return Ok(None);
+    }
+    if !derive_prop_disjointness(
+        &props,
+        &cards,
+        tax,
+        rows,
+        common.names,
+        common.types,
+        &same_rep,
+        &diff,
+        &mut pairs,
+        None,
+        s,
+    )? {
+        return Ok(None);
+    }
+    let all_by_prop = props.all_by_prop;
+    if pairs.is_empty() && all_by_prop.is_empty() && diff.is_empty() && cards.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    // for each right side, the classes that rule disjuncts out and what the rest gives
+    // for each right side, the classes that rule disjuncts out (or `rows.top` for global
+    // refutations) and what the rest gives
     let mut found: Vec<Vec<(u32, C)>> = Vec::new();
     s.reserve(&mut found, clauses.rights.len())?;
     let mut ruled: Vec<(u32, u32)> = Vec::new();
+    let check_lemma_univ = |p: &ObjectPropertyExpression,
+                            filler: &C,
+                            i: u32,
+                            ruled: &mut Vec<(u32, u32)>|
+     -> Result<bool, Error> {
+        if let Some(list) = all_by_prop.get(p) {
+            for (subj, f) in list {
+                let AllSubj::Node(n) = *subj else {
+                    continue;
+                };
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                let refuted = match filler {
+                    C::ObjectComplementOf(target) => filler_implies(
+                        f,
+                        target,
+                        tax,
+                        rows,
+                        common.names,
+                        common.types,
+                        &same_rep,
+                        16,
+                    ),
+                    other => fillers_disjoint(
+                        f,
+                        other,
+                        tax,
+                        rows,
+                        common.names,
+                        common.types,
+                        &pairs,
+                        &diff,
+                    ),
+                };
+                if refuted {
+                    s.push(ruled, (n, i))?;
+                }
+            }
+        }
+        Ok(true)
+    };
+    let check_lemma_disjunct =
+        |k: &C, i: u32, ruled: &mut Vec<(u32, u32)>| -> Result<bool, Error> {
+            if !refute_cardinality(
+                k,
+                i,
+                &cards,
+                tax,
+                rows,
+                common.names,
+                common.types,
+                &same_rep,
+                ruled,
+                None,
+                s,
+            )? {
+                return Ok(false);
+            }
+            match k {
+                C::ObjectSomeValuesFrom(p, filler) => check_lemma_univ(p, filler, i, ruled),
+                C::ObjectHasValue(p, ind) => {
+                    let filler = C::ObjectOneOf([ind.clone()].into_iter().collect());
+                    check_lemma_univ(p, &filler, i, ruled)
+                }
+                C::ObjectMinCardinality(m, p, Some(filler))
+                | C::ObjectExactCardinality(m, p, Some(filler))
+                    if *m >= 1 =>
+                {
+                    check_lemma_univ(p, filler, i, ruled)
+                }
+                _ => ruled_out(k, i, &pairs, tax, rows, ruled, s),
+            }
+        };
     for right in &clauses.rights {
         let mut mine: Vec<(u32, C)> = Vec::new();
         if (2..=LEMMA_WIDTH).contains(&right.len()) {
@@ -2283,12 +4542,11 @@ pub(super) fn lemmas<'a>(
                     C::ObjectIntersectionOf(cs) => {
                         let mut within = true;
                         for k in cs {
-                            within =
-                                within && ruled_out(k, i as u32, &pairs, tax, rows, &mut ruled, s)?;
+                            within = within && check_lemma_disjunct(k, i as u32, &mut ruled)?;
                         }
                         within
                     }
-                    d => ruled_out(d, i as u32, &pairs, tax, rows, &mut ruled, s)?,
+                    d => check_lemma_disjunct(d, i as u32, &mut ruled)?,
                 };
                 if !within {
                     return Ok(None);
@@ -2296,6 +4554,9 @@ pub(super) fn lemmas<'a>(
             }
             sort(&mut ruled, s.limits)?;
             ruled.dedup();
+            let top_lo = ruled.partition_point(|&(n, _)| n < rows.top);
+            let top_hi = top_lo + ruled[top_lo..].partition_point(|&(n, _)| n == rows.top);
+            let top_out = &ruled[top_lo..top_hi];
             let mut from = 0;
             while from < ruled.len() {
                 let b = ruled[from].0;
@@ -2308,7 +4569,10 @@ pub(super) fn lemmas<'a>(
                 let rest: BTreeSet<C> = right
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| out.binary_search(&(b, *i as u32)).is_err())
+                    .filter(|(i, _)| {
+                        out.binary_search(&(b, *i as u32)).is_err()
+                            && top_out.binary_search(&(rows.top, *i as u32)).is_err()
+                    })
                     .map(|(_, d)| d.clone())
                     .collect();
                 let gives = match rest.len() {
@@ -2337,25 +4601,32 @@ pub(super) fn lemmas<'a>(
             let lemma = match clause.of() {
                 Some(name) => {
                     // the individual has the class when the lower bound gave it the type
-                    let Ok(i) = common
-                        .names
-                        .binary_search_by(|n| n.as_str().cmp(name.as_str()))
-                    else {
-                        continue;
-                    };
-                    let pair = (i as u64) << 32 | *b as u64;
-                    if common.types.binary_search(&pair).is_err() {
-                        continue;
+                    // (or when `b == rows.top`, meaning the disjunct is globally refuted)
+                    if *b != rows.top {
+                        let Ok(i) = common
+                            .names
+                            .binary_search_by(|n| n.as_str().cmp(name.as_str()))
+                        else {
+                            continue;
+                        };
+                        let pair = (i as u64) << 32 | *b as u64;
+                        if common.types.binary_search(&pair).is_err() {
+                            continue;
+                        }
                     }
                     K::ClassAssertion(gives.clone(), Individual::Named(name.clone()))
                 }
                 None => {
-                    let Some(class) = tax.node(*b as usize).classes.first() else {
-                        continue;
-                    };
-                    let mut left = clause.left.clone();
-                    left.push(C::Class(class.clone()));
-                    K::SubClassOf(and(left), gives.clone())
+                    if *b == rows.top {
+                        K::SubClassOf(and(clause.left.clone()), gives.clone())
+                    } else {
+                        let Some(class) = tax.node(*b as usize).classes.first() else {
+                            continue;
+                        };
+                        let mut left = clause.left.clone();
+                        left.push(C::Class(class.clone()));
+                        K::SubClassOf(and(left), gives.clone())
+                    }
                 }
             };
             let mut rw = Rewrite {
@@ -2395,10 +4666,15 @@ struct Picks<'a> {
     at: &'a [u32],
     /// the node of each disjunct that is a named class, and else [`NONE`]
     named: &'a [u32],
+    /// the named individual index of each singleton nominal disjunct, and else [`NONE`]
+    nominal: &'a [u32],
     /// the disjuncts of each right side, up to 64, that a pick can strengthen a clause to
     usable: &'a [u64],
     /// the disjuncts of each right side, up to 64, that are below a class to avoid
     shunned: &'a [u64],
+    /// when `Some`, only profiles with `true` apply `shunned`; all others keep their
+    /// unshunned picks
+    shun_profiles: Option<&'a [bool]>,
     /// the first code of a disjunct that is ruled out
     base: usize,
     pick: usize,
@@ -2424,8 +4700,11 @@ impl Picks<'_> {
         }
     }
 
-    fn shunned(&self, c: u32, j: usize) -> bool {
-        j < 64 && self.shunned[c as usize] >> j & 1 == 1
+    fn shunned(&self, profile: u32, c: u32, j: usize) -> bool {
+        self.shun_profiles
+            .is_none_or(|mask| mask.get(profile as usize).copied().unwrap_or(false))
+            && j < 64
+            && self.shunned[c as usize] >> j & 1 == 1
     }
 
     /// Whether the bits of `ruled` rule disjunct `j` of right side `c` out.
@@ -2441,7 +4720,7 @@ impl Picks<'_> {
     /// below no class to avoid, else among those without the test of `also`, else
     /// among those that `set` does not rule out, and else among those that a pick can
     /// strengthen to. The bounds of a round then take each such disjunct in turn.
-    fn first(&self, set: &[u32], also: &[u64], c: u32) -> u32 {
+    fn first(&self, profile: u32, set: &[u32], also: &[u64], c: u32) -> u32 {
         let k = self.width(c);
         if k < 2 {
             return 0;
@@ -2450,14 +4729,23 @@ impl Picks<'_> {
             let fits = |j: &usize| {
                 self.usable(c, *j)
                     && (stage == 3 || !self.refuted(set, c, *j))
-                    && (stage >= 2 || !self.shunned(c, *j))
+                    && (stage >= 2 || !self.shunned(profile, c, *j))
                     && (stage >= 1 || !self.ruled(also, c, *j))
             };
             let count = (0..k).filter(fits).count();
-            if count > 0
-                && let Some(j) = (0..k).filter(fits).nth(self.pick % count)
-            {
-                return j as u32;
+            if count > 0 {
+                // Keep picks 0..4 uniform across right sides, then mix by right-side index
+                // on retry picks so equal-width enumerations do not move in lockstep.
+                let slot = if self.pick < 4 {
+                    self.pick % count
+                } else {
+                    let h = (self.pick as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ (c as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    ((h ^ (h >> 30)) as usize) % count
+                };
+                if let Some(j) = (0..k).filter(fits).nth(slot) {
+                    return j as u32;
+                }
             }
         }
         (self.pick % k) as u32
@@ -2488,6 +4776,8 @@ impl Picks<'_> {
         let Marks {
             above,
             nodes,
+            chosen_inds,
+            ind_list,
             ruled,
             codes: marked,
         } = marks;
@@ -2510,15 +4800,18 @@ impl Picks<'_> {
             } else {
                 let met = (0..k.min(64)).find(|&i| {
                     let d = self.named[from + i];
-                    d != NONE
-                        && above[d as usize / 64] >> (d % 64) & 1 == 1
+                    let ind = self.nominal[from + i];
+                    let already = (d != NONE && above[d as usize / 64] >> (d % 64) & 1 == 1)
+                        || (ind != NONE && chosen_inds[ind as usize / 64] >> (ind % 64) & 1 == 1);
+                    already
                         && self.usable(c, i)
                         && !self.refuted(set, c, i)
-                        && !self.shunned(c, i)
+                        && !self.shunned(profile, c, i)
+                        && (!self.follow || !self.ruled(ruled, c, i))
                 });
                 match met {
                     Some(i) => i as u32,
-                    None => self.first(set, ruled, c),
+                    None => self.first(profile, set, ruled, c),
                 }
             };
             s.push(cur, j)?;
@@ -2527,6 +4820,34 @@ impl Picks<'_> {
             }
             // the pick of a right side of one disjunct names no other disjunct
             let chosen = if k < 2 { 0 } else { j as usize };
+            if let Some(&ind) = self.nominal[from..from + k].get(chosen)
+                && ind != NONE
+            {
+                let word = &mut chosen_inds[ind as usize / 64];
+                if *word >> (ind % 64) & 1 == 0 {
+                    *word |= 1 << (ind % 64);
+                    s.push(ind_list, ind)?;
+                }
+                if self.follow
+                    && let Some(&prof) = self.profiles.individual.get(ind as usize)
+                {
+                    let codes = &self.profiles.sets[prof as usize];
+                    let start = codes.partition_point(|&code| (code as usize) < self.base);
+                    if !s.spend(codes.len() - start)? {
+                        within = false;
+                        break;
+                    }
+                    for &code in &codes[start..] {
+                        let r = code as usize - self.base;
+                        let word = &mut ruled[r / 64];
+                        if *word >> (r % 64) & 1 == 0 {
+                            *word |= 1 << (r % 64);
+                            s.push(marked, r as u32)?;
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(&d) = self.named[from..from + k].get(chosen) else {
                 continue;
             };
@@ -2567,6 +4888,9 @@ impl Picks<'_> {
         for m in nodes.drain(..) {
             above[m as usize / 64] &= !(1 << (m % 64));
         }
+        for ind in ind_list.drain(..) {
+            chosen_inds[ind as usize / 64] &= !(1 << (ind % 64));
+        }
         for r in marked.drain(..) {
             ruled[r as usize / 64] &= !(1 << (r % 64));
         }
@@ -2592,6 +4916,8 @@ fn turn(j: u32, k: usize, pick: usize) -> usize {
 struct Marks {
     above: Vec<u64>,
     nodes: Vec<u32>,
+    chosen_inds: Vec<u64>,
+    ind_list: Vec<u32>,
     ruled: Vec<u64>,
     codes: Vec<u32>,
 }
@@ -2614,9 +4940,11 @@ pub(super) fn assigned(
     tax: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
+    types: &[u64],
     sites: Option<&Sites>,
     pick: usize,
     shun: Option<&[u64]>,
+    shun_profiles: Option<&[bool]>,
     s: &Scratch<'_>,
 ) -> Result<Option<(Vec<K>, usize)>, Error> {
     let bottom = rows.bottom as usize;
@@ -2629,6 +4957,7 @@ pub(super) fn assigned(
             bottom,
             left: 0,
             sites,
+            comp_origins: &[],
         },
         s,
         made: Vec::new(),
@@ -2674,6 +5003,7 @@ pub(super) fn assigned(
     let mut live: Vec<u32> = Vec::new();
     let mut at: Vec<u32> = Vec::new();
     let mut named: Vec<u32> = Vec::new();
+    let mut nominal: Vec<u32> = Vec::new();
     let mut usable = vec![0u64; n];
     // the disjuncts that are below a class to avoid
     let mut shunned = vec![0u64; n];
@@ -2700,7 +5030,18 @@ pub(super) fn assigned(
                     .filter(|&x| x != rows.top && x != rows.bottom),
                 _ => None,
             };
+            let nom = match d {
+                C::ObjectOneOf(is) if is.len() == 1 => match is.first() {
+                    Some(Individual::Named(name)) => individuals
+                        .binary_search_by(|x| x.as_str().cmp(name.as_str()))
+                        .ok()
+                        .map(|idx| idx as u32),
+                    _ => None,
+                },
+                _ => None,
+            };
             s.push(&mut named, node.unwrap_or(NONE))?;
+            s.push(&mut nominal, nom.unwrap_or(NONE))?;
             // every disjunct is charged, the ones past the bits of a right side too
             if !s.spend(1)? {
                 return Ok(None);
@@ -2708,14 +5049,42 @@ pub(super) fn assigned(
             if j >= 64 {
                 continue;
             }
-            if let Some(x) = node
-                && shun.is_some()
-            {
-                let above = &rows.above[x as usize];
-                if !s.spend(1 + above.len())? {
-                    return Ok(None);
+            if shun.is_some() {
+                let mut is_shunned = false;
+                if let Some(x) = node {
+                    let above = &rows.above[x as usize];
+                    if !s.spend(1 + above.len())? {
+                        return Ok(None);
+                    }
+                    is_shunned = marked(x) || above.iter().any(|&m| marked(m));
+                } else if let C::ObjectOneOf(is) = d
+                    && is.len() == 1
+                    && let Some(Individual::Named(name)) = is.first()
+                    && let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(name.as_str()))
+                {
+                    let key = idx as u64;
+                    let from = types.partition_point(|&p| p >> 32 < key);
+                    let to = types.partition_point(|&p| p >> 32 <= key);
+                    if !s.spend(1 + (to - from))? {
+                        return Ok(None);
+                    }
+                    is_shunned = types[from..to]
+                        .iter()
+                        .any(|&p| marked((p & u32::MAX as u64) as u32));
+                } else if let C::ObjectAllValuesFrom(_, f) = d
+                    && let C::Class(k) = f.as_ref()
+                    && let Some(x) = tax
+                        .node_of(k)
+                        .map(|x| x as u32)
+                        .filter(|&x| x != rows.top && x != rows.bottom)
+                {
+                    let above = &rows.above[x as usize];
+                    if !s.spend(1 + above.len())? {
+                        return Ok(None);
+                    }
+                    is_shunned = marked(x) || above.iter().any(|&m| marked(m));
                 }
-                if marked(x) || above.iter().any(|&m| marked(m)) {
+                if is_shunned {
                     shunned[c] |= 1 << j;
                 }
             }
@@ -2751,8 +5120,10 @@ pub(super) fn assigned(
         live: &live,
         at: &at,
         named: &named,
+        nominal: &nominal,
         usable: &usable,
         shunned: &shunned,
+        shun_profiles,
         base: n + clauses.hints.len(),
         pick,
         follow: pick % 2 == 1,
@@ -2765,10 +5136,15 @@ pub(super) fn assigned(
     let mut choice: Vec<u32> = Vec::new();
     s.reserve(&mut choice, count * each)?;
     let words = |n: usize| n.div_ceil(64);
-    s.grow((words(tax.nodes().len()) + words(clauses.refutable.len())) * size_of::<u64>())?;
+    s.grow(
+        (words(tax.nodes().len()) + words(individuals.len()) + words(clauses.refutable.len()))
+            * size_of::<u64>(),
+    )?;
     let mut marks = Marks {
         above: vec![0u64; words(tax.nodes().len())],
         nodes: Vec::new(),
+        chosen_inds: vec![0u64; words(individuals.len())],
+        ind_list: Vec::new(),
         ruled: vec![0u64; words(clauses.refutable.len())],
         codes: Vec::new(),
     };
@@ -2844,7 +5220,7 @@ pub(super) fn assigned(
                         if !s.spend(1 + k)? {
                             return Ok(None);
                         }
-                        picks.first(&profiles.sets[profile as usize], &[], c)
+                        picks.first(profile, &profiles.sets[profile as usize], &[], c)
                     }
                 },
             };
@@ -2860,7 +5236,20 @@ pub(super) fn assigned(
                 return Ok(None);
             };
             width = width.max(picks);
-            match filler.axiom(&ax, &mut owned)? {
+            let mut cf = Filler {
+                fill: Fill {
+                    tax,
+                    profiles,
+                    bottom,
+                    left: 0,
+                    sites,
+                    comp_origins: &complements.origins,
+                },
+                s,
+                made: Vec::new(),
+                split: Vec::new(),
+            };
+            match cf.axiom(&ax, &mut owned)? {
                 Some(false) => keep(&mut owned, ax, s)?,
                 Some(true) => {}
                 None => return Ok(None),
@@ -2884,7 +5273,20 @@ pub(super) fn assigned(
                 return Ok(None);
             };
             width = width.max(picks);
-            match filler.axiom(&ax, &mut owned)? {
+            let mut cf = Filler {
+                fill: Fill {
+                    tax,
+                    profiles,
+                    bottom,
+                    left: 0,
+                    sites,
+                    comp_origins: &complements.origins,
+                },
+                s,
+                made: Vec::new(),
+                split: Vec::new(),
+            };
+            match cf.axiom(&ax, &mut owned)? {
                 Some(false) => keep(&mut owned, ax, s)?,
                 Some(true) => {}
                 None => return Ok(None),

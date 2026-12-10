@@ -194,6 +194,34 @@ axioms out, 2 have a bound whose Horn run gives no answer, 4 pass the budget of 
 rules themselves, 6 never run Tier D, and 3 stop on the memory the bounds may hold or
 before the bounds.
 
+Further refinements to the Horn bounds and the rooted data-attempt probe settle seven more
+of those partial inputs: `ore_ont_5107` (closing roadmap item 1752), `ore_ont_2313`,
+`ore_ont_15682`, `ore_ont_16666`, `ore_ont_2792`, `ore_ont_3917` and `ore_ont_7729`.
+Probe-free direct classes keep the guarded upper bounds of `ore_ont_7729` (152,127
+classes) under the 1 GiB ceiling without allocating probes for classes outside the
+individual-typed or split sub-hierarchies. Splitting `ObjectOneOf` enumerations into
+singleton nominal disjuncts, eliminating double negations, deriving universal,
+local-functional and cardinality refutations and lemmas closed under `SameIndividual`,
+specializing existential and multi-successor at-least restrictions against universal
+restrictions, asserting complement site disjointness, enforcing singleton nominal
+coherence, scoping shunning to affected profiles and adding a syntactic `⊤⊥*`
+star-locality module fallback settle the other six inputs. An individual-free ontology
+with a reflexive object property or self restriction now also enters the rooted data
+attempt through an anonymous synthetic root individual omitted from realization output, so
+`ore_ont_15526` enters Tier D and reports `consistent` (remaining counted-bound work stays
+on roadmap item 1751). All seven newly settled answers are bit-for-bit identical at one
+and four threads under both cautious and eager expansion. Konclude 0.7.0-1138 on `atlas`
+agrees on every class, equivalence class, direct edge and named individual type on
+`ore_ont_5107` (51 classes, 24 individuals), `ore_ont_2313` (1,690 classes, 363
+individuals), `ore_ont_16666` (3,791 classes, 2,319 individuals), `ore_ont_2792` (3,830
+classes, 2,423 individuals), `ore_ont_3917` (5,385 classes, 4,892 individuals) and
+`ore_ont_7729` (152,127 classes, 18 individuals). On `ore_ont_15682` (179 classes, 138
+individuals), Konclude 0.7.0-1138 ignores 23 `DatatypeDefinition` axioms over `xsd:double`
+intervals, missing the resulting equivalences among the price and UWS classes and the
+inferred sugar types; expanding those 23 definitions into equivalent `DatatypeRestriction`
+expressions yields exact agreement on all 179 classes, 199 direct edges and 808 named
+individual types.
+
 On the first build, of the 63 partial inputs, 33 had no consistent upper bound, 3 left
 the types of an individual apart, 10 had a module whose run of Tier D passed a bound, 2
 held a top or bottom object property beside open classes, 2 had a Horn lower bound that
@@ -12468,12 +12496,32 @@ bounds are made this way. Up to eight more each read the classes that the bounds
 still add to a row or to the types of an individual, and prefer a disjunct that is below
 none of them.
 
-The bounds still decline when only reasoning over a functional property or an individual
-rules a disjunct out for an element, when two successors of one at-least restriction
-need different picks of one union, when a named individual has two or more successors
-under a positive at-most restriction of two or more, and when an individual holds two
-values of one enumerated data range. [Roadmap item 1745](../../ROADMAP.md) owns these
-cases.
+The bounds also apply six further sound refinements to the guarded and assigned rounds.
+First, nodes with no named or anonymous individual type and no descendant carrying a
+different profile assert `X ⊑ P_k` directly without allocating a probe class `X°`; because
+every member of `X` and every member of its subclasses shares profile `P_k`, the direct
+inclusion is equivalent to guarding through a probe while keeping large terminologies
+within the 1 GiB memory ceiling. Second, `ObjectOneOf` enumerations of up to 64
+individuals split into singleton nominal disjuncts, and double negations `¬¬C` simplify to
+`C`. Third, universal restrictions, local functionality (`≤1 p.⊤` with `∃p.G` implying
+`∀p.G`), global functionality against `≥2 p`, cardinality clashes (`≤n p.F` against
+`≥m p.G` when `m > n` and `G ⊑ F`), and property-derived class disjointness, all closed
+under `SameIndividual`, feed both refutations and lower-bound lemmas, with global
+refutations at `owl:Thing` combining with per-class refutations. Fourth, existential
+restrictions `A ⊑ ∃p.F` beside `A ⊑ ∀p.G` specialize to `A ⊑ ∃p.(F ⊓ G)` for Horn `G` or
+to a disjunctive clause for finite union or enumeration `G`, and at-least restrictions
+`A ⊑ ≥m p.F` beside `A ⊑ ∀p.{g_1, …, g_k}` (for `2 ≤ m ≤ 4` and `m ≤ k ≤ 16`) pick `m`
+distinct nominals in upper bounds with witness exemptions for matching clauses. Fifth,
+sites holding `ObjectComplementOf` of an enumeration or named class emit disjointness
+axioms paired with individual refutations, picks enforce singleton nominal coherence
+across clauses, shunning scopes to the profiles of the still-open individuals or classes,
+and when the first four assigned bounds are all inconsistent the round retries up to
+sixteen deterministic mixed picks.
+
+The bounds still decline when simultaneous cross-enumeration picks must be coordinated
+across several properties, when a named individual has two or more successors under a
+positive at-most restriction of two or more, and when an individual holds two values of
+one enumerated data range. [Roadmap item 1745](../../ROADMAP.md) owns these cases.
 
 #### Open classes and the answer
 
@@ -12492,7 +12540,14 @@ each part the extension it has there, with every nominal empty on the second par
 axioms of `M` hold no nominal and the axioms outside `M` are bottom-local, which no
 locality rule bases on an inhabited nominal, so the union is a model of `O` that keeps
 any element of `C` outside `D`. So `O(C) = M(C)` for each `C` of `G`, and a complete run
-of Tier D on `M`, which holds no assertion, gives those rows.
+of Tier D on `M`, which holds no assertion, gives those rows. When the terminology-only
+bottom module names an individual or cannot run after the assigned round, the settling
+step extracts a syntactic `⊤⊥*` star-locality module over the full ontology `O` for the
+open signature `G` (falling back to a full-ontology bottom module when star extraction
+declines) and runs Tier D on it, first with counting and then without counting if needed.
+Because every `⊤⊥*` module is a model-conservative extension of `O` over the signature of
+`G` even when `M` contains individuals and assertions, every subsumption among classes of
+`G` derived on that module holds in `O`.
 
 The top object property relates every two elements of the union, so a restriction over
 it reads across the two parts. An existential or an at-least restriction over it only

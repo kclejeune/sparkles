@@ -1713,7 +1713,9 @@ fn a_value_of_an_enumerated_data_range_keeps_its_pick_in_every_bound() {
         &rows,
         &found,
         individuals.len(),
+        true,
         &clauses,
+        &[],
         &[],
         &[],
         &[],
@@ -1731,6 +1733,7 @@ fn a_value_of_an_enumerated_data_range_keeps_its_pick_in_every_bound() {
         &individuals,
         &[],
         None,
+        &[],
         true,
         &s,
     )
@@ -1744,8 +1747,10 @@ fn a_value_of_an_enumerated_data_range_keeps_its_pick_in_every_bound() {
             &tax,
             &rows,
             &individuals,
+            &found,
             None,
             pick,
+            None,
             None,
             &s,
         )
@@ -1993,4 +1998,213 @@ fn phase_shifted_picks_settle_opposite_complex_unions() {
     );
     assert!(out.stats.bounds_split > 0);
     assert!(!out.taxonomy.is_subclass(&class("WrapZ"), &class("WrapA")));
+}
+
+/// Checks that bounds-certified classification matches unbounded whole DL across
+/// 1T/4T and cautious/eager expansion strategies.
+fn assert_bounds_matches_whole_dl(body: &str, bounds_limits: Limits) -> Classification {
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (reference, whole) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(
+        reference.complete,
+        "reference incomplete: {:?}",
+        reference.incomplete
+    );
+    let mut first = None;
+    for threads in [1, 4] {
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            let (out, sat) = classify(
+                &rows,
+                &Limits {
+                    threads,
+                    expansion,
+                    strict: true,
+                    ..bounds_limits.clone()
+                },
+            );
+            assert!(
+                out.complete && out.incomplete.is_empty(),
+                "threads={threads} exp={expansion:?} incomplete={:?}",
+                out.incomplete
+            );
+            assert!(
+                out.stats.bounds_certified,
+                "threads={threads} exp={expansion:?} not bounds_certified"
+            );
+            assert_eq!(out.consistency, reference.consistency);
+            assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy));
+            assert_eq!(sat.realization(), whole.realization());
+            if first.is_none() {
+                first = Some(out);
+            }
+        }
+    }
+    first.unwrap()
+}
+
+#[test]
+fn probe_free_direct_classes_reduce_probes_and_match_whole_dl() {
+    // :D1, :D2, :D3 form an individual-free branch with identical profile (probe-free S_direct),
+    // while :Person has individuals split across :Male and :Female.
+    let body = "SubClassOf(:Person ObjectUnionOf(:Male :Female))
+         DisjointClasses(:Male :Female)
+         SubClassOf(:Male :Human) SubClassOf(:Female :Human)
+         ClassAssertion(:Person :p1) ClassAssertion(:Male :p1)
+         ClassAssertion(:Person :p2) ClassAssertion(:Female :p2)
+         SubClassOf(:D1 :D2) SubClassOf(:D2 :D3) SubClassOf(:D3 :Person)
+         SubClassOf(:D1 :Marker)";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.stats.bounds_guarded > 0);
+}
+
+#[test]
+fn object_one_of_splits_and_double_negation_simplifies() {
+    // ObjectOneOf(:i1 :i2) splits into singleton nominal disjuncts in Split::clause,
+    // and double negation ObjectComplementOf(ObjectComplementOf(:Target)) simplifies to :Target.
+    let body = "SubClassOf(:A ObjectOneOf(:i1 :i2))
+         SubClassOf(:B ObjectComplementOf(ObjectComplementOf(:Target)))
+         DifferentIndividuals(:i1 :i2)
+         ClassAssertion(:A :i1) ClassAssertion(:A :i2)
+         ClassAssertion(:M1 :i1) ClassAssertion(:M2 :i2)
+         DisjointClasses(:M1 :M2)
+         SubClassOf(:M1 :Common) SubClassOf(:M2 :Common)";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.taxonomy.is_subclass(&class("B"), &class("Target")));
+    assert!(out.taxonomy.is_subclass(&class("A"), &class("Common")));
+}
+
+#[test]
+fn universal_local_functionality_and_cardinality_refutations_and_lemmas() {
+    // Local functionality (<=1 p.Thing + exists p.{a} => forall p.{a}) plus SameIndividual-closed
+    // DifferentIndividuals rules out disjuncts in both refutations() and lemmas().
+    // Also exercises FunctionalObjectProperty vs >=2 p global refutation and <=1 p.F vs >=2 p.G.
+    let body = "FunctionalObjectProperty(:f)
+         DifferentIndividuals(:a :b)
+         SameIndividual(:a :a_alias)
+         SubClassOf(:X ObjectMaxCardinality(1 :p owl:Thing))
+         SubClassOf(:X ObjectSomeValuesFrom(:p ObjectOneOf(:a_alias)))
+         SubClassOf(:X ObjectUnionOf(
+             ObjectSomeValuesFrom(:p ObjectOneOf(:b))
+             ObjectMinCardinality(2 :f owl:Thing)
+             :Good
+         ))
+         SubClassOf(:Y ObjectMaxCardinality(1 :q :Base))
+         SubClassOf(:Sub :Base)
+         SubClassOf(:Y ObjectUnionOf(
+             ObjectMinCardinality(2 :q :Sub)
+             :Keep
+         ))
+         ClassAssertion(:X :ix)
+         ClassAssertion(:Y :iy)";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.taxonomy.is_subclass(&class("X"), &class("Good")));
+    assert!(out.taxonomy.is_subclass(&class("Y"), &class("Keep")));
+}
+
+#[test]
+fn specialize_existentials_and_min_card_specs_settle_wine_core() {
+    // Wine StEmilion + Meritage core: >=2 madeFromGrape.WineGrape alongside
+    // forall madeFromGrape.{CabernetSauvignonGrape, MerlotGrape} and DifferentIndividuals,
+    // plus Horn universal specialization (forall hasRegion.Bordeaux).
+    let body = "FunctionalObjectProperty(:hasColor)
+         DifferentIndividuals(:CabernetSauvignonGrape :MerlotGrape :Red :White)
+         ClassAssertion(:WineGrape :CabernetSauvignonGrape)
+         ClassAssertion(:WineGrape :MerlotGrape)
+         SubClassOf(:Meritage ObjectMinCardinality(2 :madeFromGrape :WineGrape))
+         SubClassOf(:Meritage ObjectAllValuesFrom(:madeFromGrape ObjectOneOf(:CabernetSauvignonGrape :MerlotGrape)))
+         SubClassOf(:Meritage ObjectSomeValuesFrom(:madeFromGrape :WineGrape))
+         SubClassOf(:Meritage ObjectAllValuesFrom(:hasRegion :Bordeaux))
+         SubClassOf(:Meritage ObjectSomeValuesFrom(:hasRegion :Region))
+         SubClassOf(ObjectSomeValuesFrom(:hasRegion ObjectIntersectionOf(:Region :Bordeaux)) :FrenchWine)
+         SubClassOf(:StEmilion :Meritage)
+         SubClassOf(:StEmilion ObjectHasValue(:madeFromGrape :CabernetSauvignonGrape))
+         SubClassOf(:StEmilion ObjectHasValue(:hasColor :Red))
+         SubClassOf(:StEmilion ObjectUnionOf(ObjectHasValue(:hasColor :White) :BordeauxRed))
+         ClassAssertion(:StEmilion :chateau)";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("Meritage"), &class("FrenchWine"))
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("StEmilion"), &class("BordeauxRed"))
+    );
+}
+
+#[test]
+fn sites_complement_disjointness_and_profile_scoped_shunning_settle_individuals() {
+    // Existential fillers with ObjectComplementOf(ObjectOneOf(...)) and
+    // ObjectComplementOf(Class(...)) emit site disjointness axioms in Sites::add so the
+    // successor profiles refute incompatible disjuncts, while profile-scoped shunning
+    // closes individual types without disturbing other profiles.
+    let body = "DifferentIndividuals(:a :b :c)
+         SubClassOf(:Owner ObjectSomeValuesFrom(:has ObjectComplementOf(ObjectOneOf(:a :b))))
+         ObjectPropertyRange(:has :Target)
+         SubClassOf(:Target ObjectUnionOf(ObjectOneOf(:a) :Opt2))
+         SubClassOf(:Owner2 ObjectSomeValuesFrom(:has2 ObjectComplementOf(:Blocked)))
+         ObjectPropertyRange(:has2 :Target2)
+         SubClassOf(:Target2 ObjectUnionOf(:Blocked :Opt3))
+         SubClassOf(:Box ObjectUnionOf(:OptA :OptB))
+         SubClassOf(:OptA :Ok) SubClassOf(:OptB :Ok)
+         ClassAssertion(:Owner :o1)
+         ClassAssertion(:Owner2 :o2)
+         ClassAssertion(:Target :a)
+         ClassAssertion(:Target2 :c)
+         ClassAssertion(:Blocked :c)
+         ClassAssertion(:Box :c)";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.taxonomy.is_subclass(&class("Box"), &class("Ok")));
+}
+
+#[test]
+fn star_module_fallback_settles_open_classes_naming_an_individual() {
+    // Open class :Open refers to nominal :n1 in its module, so the terminology-only
+    // bottom module step declines; the star-module fallback settles :Open completely.
+    let body = "SubClassOf(:Open ObjectUnionOf(:BranchA :BranchB))
+         SubClassOf(:BranchA ObjectHasValue(:rel :n1))
+         SubClassOf(:BranchB ObjectHasValue(:rel :n1))
+         SubClassOf(ObjectHasValue(:rel :n1) :Target)
+         SubClassOf(:Open ObjectUnionOf(:C1 :C2))
+         SubClassOf(:C1 :Target) SubClassOf(:C2 :Target)
+         ClassAssertion(:Extra :n1)
+         ClassAssertion(:Other :n2)";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(out.taxonomy.is_subclass(&class("Open"), &class("Target")));
+}
+
+#[test]
+fn bounds_decline_preserves_fallback_answer() {
+    // When bounds decline (e.g. via a conflicting bounds-prefix class name), the
+    // classifier preserves the fallback's answer and realization unchanged.
+    let body = "SubClassOf(:A ObjectUnionOf(:B :C))
+         DisjointClasses(:B :C)
+         ClassAssertion(:A :x) ClassAssertion(:B :x)
+         ClassAssertion(:A :y) ClassAssertion(:C :y)
+         SubClassOf(<urn:sparkles:bounds:p0> :A)";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (without_bounds, sat_without) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            ..tight()
+        },
+    );
+    let (with_bounds, sat_with) = classify(&rows, &tight());
+    assert!(!with_bounds.stats.bounds_certified);
+    assert_eq!(with_bounds.consistency, without_bounds.consistency);
+    assert_eq!(
+        lines(&with_bounds.taxonomy),
+        lines(&without_bounds.taxonomy)
+    );
+    assert_eq!(sat_with.realization(), sat_without.realization());
 }
