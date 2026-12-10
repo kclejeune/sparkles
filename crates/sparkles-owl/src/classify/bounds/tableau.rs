@@ -1312,7 +1312,12 @@ impl Kb {
             if !self.simple(a) || !self.simple(b) {
                 return Ok(None);
             }
-            if a == b {
+            if self.reflexive[a as usize] && self.reflexive[b as usize] {
+                // Every element has both self-loops, including elements for which
+                // neither loop is stored as an explicit edge.
+                self.mem.need(3 * size_of::<u32>(), s)?;
+                self.global.push(BOT);
+            } else if a == b {
                 // a property disjoint with itself is empty
                 let empty = self.all(a, BOT, s)?;
                 let not_self = self.intern(Con::NotSelfRole(a), s)?;

@@ -193,6 +193,7 @@ pub(super) enum Point {
         peak_entries: usize,
     },
     HornPhase2Memory,
+    BoundsFallbackShed,
     InvalidateScratch {
         slots: usize,
         affected_len: usize,

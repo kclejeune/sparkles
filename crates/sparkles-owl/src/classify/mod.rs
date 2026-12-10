@@ -11128,6 +11128,8 @@ impl Saturation {
             };
             let source = self.source_len;
             let shed = if can_shed {
+                #[cfg(test)]
+                admission_test::hit(admission_test::Point::BoundsFallbackShed);
                 r = Err(Error::Cancelled);
                 self.kept = None;
                 self.reset_empty();
@@ -11168,8 +11170,11 @@ impl Saturation {
                     if shed {
                         self.kept = None;
                         self.reset_empty();
-                        if dl_over.is_some() {
+                        if old_horn_deferred || dl_over.is_some() {
+                            // The deferred retry skips Tier D, even if the preceding
+                            // eager Horn run came from a fallback without rooted rules.
                             self.skip_dl = true;
+                            self.horn_defer = old_horn_deferred;
                             r = self.run(
                                 axioms,
                                 None,
@@ -11180,6 +11185,7 @@ impl Saturation {
                                 with_taxonomy,
                                 AttemptProvenance::Ineligible,
                             );
+                            self.horn_defer = false;
                             self.skip_dl = false;
                         } else {
                             self.dl_worked.store(false, Ordering::Relaxed);
@@ -11213,6 +11219,7 @@ impl Saturation {
                         r = r.map(|(consistent, taxonomy, mut stats)| {
                             stats.dl_over_budget = over;
                             stats.dl_attempt_over = attempt;
+                            stats.horn_deferred = old_horn_deferred;
                             stats.peak_memory = stats.peak_memory.max(old_peak);
                             (consistent, taxonomy, stats)
                         });

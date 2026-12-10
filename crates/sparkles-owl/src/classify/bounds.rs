@@ -746,7 +746,7 @@ fn heap(owned: &[K]) -> usize {
         .sum::<usize>()
 }
 
-/// Bytes that the meter holds for a saturation, given back when the saturation drops.
+/// Bytes given back to the meter when their owner drops.
 struct Held<'m> {
     meter: &'m Meter<'m>,
     bytes: usize,
@@ -940,13 +940,16 @@ fn against(up: &Upper, low: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Against
                 }
                 return Ok(None);
             };
-            row.push(l as u32);
+            s.push(&mut row, l as u32)?;
         }
         row.sort_unstable();
         row.dedup();
         s.grow(row.len() * size_of::<u32>())?;
         lower_of[m] = row.as_slice().into();
     }
+    let row_bytes = vec_bytes(&row);
+    drop(row);
+    s.meter.free(row_bytes);
     Ok(Some(Against {
         node_of,
         class_of,
@@ -957,6 +960,23 @@ fn against(up: &Upper, low: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Against
 /// The nodes of the lower bound whose rows the upper bounds do not close, and whether
 /// the bounds leave the types of some individual apart. `None` past the work bound.
 fn gaps(
+    low: &Taxonomy,
+    rows: &Closure,
+    low_types: &[u64],
+    uppers: &[Upper],
+    s: &Scratch<'_>,
+) -> Result<Option<(Vec<u32>, bool)>, Error> {
+    let mark = s.meter.mark();
+    let found = read_gaps(low, rows, low_types, uppers, s);
+    let kept = match &found {
+        Ok(Some((open, _))) => vec_bytes(open),
+        _ => 0,
+    };
+    s.meter.settle(mark, 0, kept);
+    found
+}
+
+fn read_gaps(
     low: &Taxonomy,
     rows: &Closure,
     low_types: &[u64],
@@ -981,7 +1001,7 @@ fn gaps(
         for (k, up) in uppers.iter().enumerate() {
             let m = read[k].node_of[x as usize];
             if m != up.rows.bottom {
-                usable.push((k, m));
+                s.push(&mut usable, (k, m))?;
             }
         }
         let Some(&(first, at)) = usable.first() else {
@@ -1013,6 +1033,9 @@ fn gaps(
             s.push(&mut open, x)?;
         }
     }
+    let usable_bytes = vec_bytes(&usable);
+    drop(usable);
+    s.meter.free(usable_bytes);
     // the types that every upper bound gives an individual, as nodes of the lower bound
     let mut shared: Option<Vec<u64>> = None;
     for (k, up) in uppers.iter().enumerate() {
@@ -1038,6 +1061,9 @@ fn gaps(
             None => mine,
             Some(mut v) => {
                 v.retain(|p| mine.binary_search(p).is_ok());
+                let mine_bytes = vec_bytes(&mine);
+                drop(mine);
+                s.meter.free(mine_bytes);
                 v
             }
         });
@@ -1106,9 +1132,21 @@ impl Cap {
     ) -> Result<bool, Error> {
         let mark = s.meter.mark();
         let before = self.bytes;
+        let folded = self.fold_rows(up, low, rows, low_types, s);
+        self.settle_meter(mark, before, s.meter);
+        folded
+    }
+
+    fn fold_rows(
+        &mut self,
+        up: &Upper,
+        low: &Taxonomy,
+        rows: &Closure,
+        low_types: &[u64],
+        s: &Scratch<'_>,
+    ) -> Result<bool, Error> {
         let Some(a) = against(up, low, s)? else {
             self.broken = true;
-            self.settle_meter(mark, before, s.meter);
             return Ok(false);
         };
         let mut mine = Vec::new();
@@ -1116,7 +1154,6 @@ impl Cap {
             for &l in a.lower_of[(pair & u32::MAX as u64) as usize].iter() {
                 if !s.spend(1)? {
                     self.broken = true;
-                    self.settle_meter(mark, before, s.meter);
                     return Ok(false);
                 }
                 s.push(&mut mine, pair & !(u32::MAX as u64) | l as u64)?;
@@ -1127,12 +1164,10 @@ impl Cap {
         // a lower bound's type that an upper bound lacks breaks the order of the bounds
         if !s.spend(low_types.len())? {
             self.broken = true;
-            self.settle_meter(mark, before, s.meter);
             return Ok(false);
         }
         if low_types.iter().any(|p| mine.binary_search(p).is_err()) {
             self.broken = true;
-            self.settle_meter(mark, before, s.meter);
             return Ok(false);
         }
         let next_extra_types = match &self.extra_types {
@@ -1141,7 +1176,6 @@ impl Cap {
                 for &p in &mine {
                     if !s.spend(1)? {
                         self.broken = true;
-                        self.settle_meter(mark, before, s.meter);
                         return Ok(false);
                     }
                     if low_types.binary_search(&p).is_err() {
@@ -1156,7 +1190,6 @@ impl Cap {
                 for &p in cur {
                     if !s.spend(1)? {
                         self.broken = true;
-                        self.settle_meter(mark, before, s.meter);
                         return Ok(false);
                     }
                     if mine.binary_search(&p).is_ok() {
@@ -1167,7 +1200,9 @@ impl Cap {
                 v
             }
         };
+        let mine_bytes = vec_bytes(&mine);
         drop(mine);
+        s.meter.free(mine_bytes);
 
         for (x, node) in low.nodes().iter().enumerate() {
             let x = x as u32;
@@ -1186,7 +1221,6 @@ impl Cap {
                         for &l in a.lower_of[u as usize].iter() {
                             if !s.spend(1)? {
                                 self.broken = true;
-                                self.settle_meter(mark, before, s.meter);
                                 return Ok(false);
                             }
                             if !rows.has(x, l) {
@@ -1206,7 +1240,6 @@ impl Cap {
                     }
                     if !s.spend(cur.len())? {
                         self.broken = true;
-                        self.settle_meter(mark, before, s.meter);
                         return Ok(false);
                     }
                     cur.retain(|&l| {
@@ -1227,8 +1260,6 @@ impl Cap {
         self.bytes = self.bytes.saturating_sub(old_et).saturating_add(new_et);
         self.extra_types = Some(next_extra_types);
         self.count += 1;
-        drop(a);
-        self.settle_meter(mark, before, s.meter);
         Ok(true)
     }
 
@@ -1860,7 +1891,7 @@ pub(super) fn classify(
         found
     };
     // the axioms that are not Horn, read as clauses once for the lower bounds
-    let mut read: Option<guarded::Clauses> = None;
+    let mut read: Option<(guarded::Clauses, Held<'_>)> = None;
     for round in 0..ROUNDS {
         if open.is_empty() && !apart {
             break;
@@ -1882,9 +1913,15 @@ pub(super) fn classify(
         // The clauses that are Horn, which the ontology entails as it entails the axioms
         // they were read from, and the lemmas of the clauses that are not.
         if round == 0 {
-            read = guarded::clauses(&triggers, guarded::Deep::Nested, &s)?;
+            let mark = meter.mark();
+            let clauses = guarded::clauses(&triggers, guarded::Deep::Nested, &s);
+            let held = Held {
+                meter: &meter,
+                bytes: meter.mark() - mark,
+            };
+            read = clauses?.map(|clauses| (clauses, held));
         }
-        if let Some(read) = &read {
+        if let Some((read, _)) = &read {
             if round == 0 {
                 for k in &read.horn {
                     s.grow(dl_reduce::axiom_retained_heap_bytes(k))?;
@@ -1895,9 +1932,11 @@ pub(super) fn classify(
             s.reserve(&mut lemma_axioms, base.len() + lower.len())?;
             lemma_axioms.extend(base.iter().copied());
             lemma_axioms.extend(lower.iter());
-            let lemmas = guarded::lemmas(read, &lemma_axioms, &triggers, &common, &s)?;
+            let lemmas = guarded::lemmas(read, &lemma_axioms, &triggers, &common, &s);
+            let lemma_axioms_bytes = vec_bytes(&lemma_axioms);
             drop(lemma_axioms);
-            if let Some(lemmas) = lemmas {
+            meter.free(lemma_axioms_bytes);
+            if let Some(lemmas) = lemmas? {
                 for k in lemmas {
                     s.push(&mut refined, k)?;
                 }

@@ -61,6 +61,52 @@ const COVER: &str = "EquivalentClasses(:Nucleon ObjectUnionOf(:Neutron :Proton))
     ObjectPropertyAssertion(:has :a1 :n1) ObjectPropertyAssertion(:near :p1 :n1)";
 
 #[test]
+fn reading_gaps_leaves_only_the_open_rows_charged() {
+    let tax = |body| {
+        let axioms = ontology(body);
+        let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        classify(&refs, &Limits::default()).0.taxonomy
+    };
+    let low = tax("Declaration(Class(:A)) Declaration(Class(:B))");
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let low_rows = closure(&low, false, &s).unwrap().unwrap();
+    let uppers: Vec<_> = (0..2)
+        .map(|_| {
+            let tax = tax("SubClassOf(:A :B)");
+            let types = vec![tax.node_of(&class("A")).unwrap() as u64];
+            let rows = closure(&tax, false, &s).unwrap().unwrap();
+            Upper {
+                tax,
+                rows,
+                types,
+                probed: false,
+                own: false,
+                direct: Box::default(),
+                bytes: 0,
+            }
+        })
+        .collect();
+    let before = meter.live();
+    let (open, apart) = gaps(&low, &low_rows, &[], &uppers, &s).unwrap().unwrap();
+    assert_eq!(open, [low.node_of(&class("A")).unwrap() as u32]);
+    assert!(apart);
+    assert_eq!(meter.live(), before + vec_bytes(&open));
+    let before = meter.live();
+    assert!(
+        gaps(&low, &low_rows, &[u64::MAX], &uppers, &s)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(meter.live(), before);
+}
+
+#[test]
 fn a_cover_over_assertions_matches_whole_dl() {
     let axioms = ontology(COVER);
     let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();

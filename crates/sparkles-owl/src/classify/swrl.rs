@@ -118,6 +118,12 @@ impl<'m> Held<'m> {
         self.bytes = self.bytes.saturating_add(after.saturating_sub(before));
         Ok(())
     }
+
+    fn trim_to(&mut self, bytes: usize) {
+        debug_assert!(bytes <= self.bytes);
+        self.meter.free(self.bytes.saturating_sub(bytes));
+        self.bytes = bytes;
+    }
 }
 
 impl Drop for Held<'_> {
@@ -309,6 +315,33 @@ mod builtins {
             "substring" => arity == 3 || arity == 4,
             _ => false,
         }
+    }
+
+    pub(super) fn binds_first(iri: &str) -> bool {
+        matches!(
+            iri.strip_prefix(SWRLB),
+            Some(
+                "add"
+                    | "multiply"
+                    | "subtract"
+                    | "divide"
+                    | "integerDivide"
+                    | "mod"
+                    | "unaryPlus"
+                    | "unaryMinus"
+                    | "abs"
+                    | "ceiling"
+                    | "floor"
+                    | "round"
+                    | "stringConcat"
+                    | "stringLength"
+                    | "upperCase"
+                    | "lowerCase"
+                    | "normalizeSpace"
+                    | "substring"
+                    | "booleanNot"
+            )
+        )
     }
 
     /// Exact finite decimal `mantissa * 10^(-scale)` in canonical reduced form.
@@ -927,7 +960,15 @@ mod builtins {
         }
         let ord = match (&va, &vb) {
             (DVal::Real(qa), DVal::Real(qb)) => Some(qa.cmp(qb)),
+            (
+                DVal::Real(_) | DVal::Float(_) | DVal::Double(_),
+                DVal::Real(_) | DVal::Float(_) | DVal::Double(_),
+            ) => {
+                // A numeric operand (such as an owl:rational) could not be promoted.
+                return EvalResult::Unknown;
+            }
             (DVal::Str(sa), DVal::Str(sb)) => Some(sa.cmp(sb)),
+            (DVal::Lang(sa, ta), DVal::Lang(sb, tb)) if ta == tb => Some(sa.cmp(sb)),
             (DVal::Bool(ba), DVal::Bool(bb)) => Some(ba.cmp(bb)),
             (DVal::Time(qa, oa), DVal::Time(qb, ob)) => {
                 if oa.is_some() == ob.is_some() {
@@ -936,47 +977,23 @@ mod builtins {
                     return EvalResult::Unknown;
                 }
             }
-            (DVal::Lang(..), DVal::Lang(..))
-            | (DVal::Uri(..), DVal::Uri(..))
-            | (DVal::Hex(..), DVal::Hex(..))
-            | (DVal::B64(..), DVal::B64(..))
-            | (DVal::Xml(..), DVal::Xml(..)) => {
-                return match op {
-                    "equal" => {
-                        if va == vb {
-                            EvalResult::True
-                        } else {
-                            EvalResult::False
-                        }
-                    }
-                    "notEqual" => {
-                        if va != vb {
-                            EvalResult::True
-                        } else {
-                            EvalResult::False
-                        }
-                    }
-                    _ => EvalResult::False,
-                };
-            }
-            _ => {
-                return match op {
-                    "equal" => EvalResult::False,
-                    "notEqual" => EvalResult::Unknown,
-                    _ => EvalResult::False,
-                };
-            }
-        };
-        let Some(ord) = ord else {
-            return EvalResult::Unknown;
+            _ => None,
         };
         let holds = match op {
-            "equal" => ord == CmpOrdering::Equal,
-            "notEqual" => ord != CmpOrdering::Equal,
-            "lessThan" => ord == CmpOrdering::Less,
-            "lessThanOrEqual" => matches!(ord, CmpOrdering::Less | CmpOrdering::Equal),
-            "greaterThan" => ord == CmpOrdering::Greater,
-            "greaterThanOrEqual" => matches!(ord, CmpOrdering::Greater | CmpOrdering::Equal),
+            "equal" => ord.map_or(va == vb, |o| o == CmpOrdering::Equal),
+            "notEqual" => ord.map_or(va != vb, |o| o != CmpOrdering::Equal),
+            "lessThanOrEqual" | "greaterThanOrEqual" if va == vb => true,
+            _ if matches!(
+                (&va, &vb),
+                (DVal::Lang(..), DVal::Lang(..) | DVal::Str(_)) | (DVal::Str(_), DVal::Lang(..))
+            ) && ord.is_none() =>
+            {
+                return EvalResult::Unknown;
+            }
+            "lessThan" => ord == Some(CmpOrdering::Less),
+            "lessThanOrEqual" => matches!(ord, Some(CmpOrdering::Less | CmpOrdering::Equal)),
+            "greaterThan" => ord == Some(CmpOrdering::Greater),
+            "greaterThanOrEqual" => matches!(ord, Some(CmpOrdering::Greater | CmpOrdering::Equal)),
             _ => return EvalResult::Unknown,
         };
         if holds {
@@ -1616,35 +1633,17 @@ mod builtins {
         constant: &Literal,
     ) -> Option<DataRange> {
         let local = iri.strip_prefix(SWRLB)?;
-        let val = dtval::of_literal(constant).ok()?;
+        if !matches!(
+            dtval::of_literal(constant).ok()?,
+            DVal::Str(_) | DVal::Bool(_)
+        ) {
+            return None;
+        }
         match local {
-            "equal" => match val {
-                DVal::Str(_) | DVal::Bool(_) => {
-                    let mut set = BTreeSet::new();
-                    set.insert(constant.clone());
-                    Some(R::OneOf(set))
-                }
-                _ => None,
-            },
-            "notEqual" => match val {
-                DVal::Str(_) => {
-                    let mut set = BTreeSet::new();
-                    set.insert(constant.clone());
-                    Some(intersect_drs(vec![
-                        R::Datatype(Datatype::new(crate::vocab::XSD_STRING)),
-                        R::ComplementOf(Box::new(R::OneOf(set))),
-                    ]))
-                }
-                DVal::Bool(_) => {
-                    let mut set = BTreeSet::new();
-                    set.insert(constant.clone());
-                    Some(intersect_drs(vec![
-                        R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)),
-                        R::ComplementOf(Box::new(R::OneOf(set))),
-                    ]))
-                }
-                _ => None,
-            },
+            "equal" => Some(R::OneOf(BTreeSet::from([constant.clone()]))),
+            "notEqual" => Some(R::ComplementOf(Box::new(R::OneOf(BTreeSet::from([
+                constant.clone(),
+            ]))))),
             _ => None,
         }
     }
@@ -1767,101 +1766,129 @@ fn rule_has_ind_var(rule: &DlSafeRule) -> bool {
 /// built-ins, or inequality atoms strictly strengthens the implication). When `guard` is
 /// `Some(inds)`, the root of each inclusion is intersected with `ObjectOneOf(inds)` so
 /// unnamed existential witnesses do not fire the upper bound.
-fn rollup_rules(rules: &[&DlSafeRule], guard: Option<&[NamedIndividual]>) -> Option<Vec<K>> {
+fn rollup_rules<'m>(
+    rules: &[&DlSafeRule],
+    guard: Option<&[NamedIndividual]>,
+    s: &Scratch<'m>,
+) -> Result<Option<(Vec<K>, Held<'m>)>, Error> {
+    let mut guard_held = Held::new(s.meter);
+    if let Some(inds) = guard {
+        let bytes = inds.iter().fold(
+            dl_reduce::btree_set_bytes::<Individual>(inds.len()),
+            |sum, ind| sum.saturating_add(ind.as_str().len()),
+        );
+        guard_held.grow(bytes, s.limits)?;
+    }
     let guard_ce =
         guard.map(|inds| C::ObjectOneOf(inds.iter().cloned().map(Individual::Named).collect()));
+    let mut held = Held::new(s.meter);
     let mut out = Vec::new();
     for rule in rules {
         if rule.head.is_empty() {
-            return None;
+            return Ok(None);
         }
         // Collect body constraints per variable.
+        let mut body_held = Held::new(s.meter);
         let mut class_atoms: BTreeMap<&str, Vec<C>> = BTreeMap::new();
         let mut edges: BTreeMap<&str, Vec<(ObjectPropertyExpression, &str)>> = BTreeMap::new();
-        let mut data_ranges: BTreeMap<&str, Vec<R>> = BTreeMap::new();
+        let mut data_held = Held::new(s.meter);
+        let mut data_ranges: BTreeMap<&str, Vec<&R>> = BTreeMap::new();
         let mut data_props: Vec<(&str, &DataProperty, &SwrlDArg)> = Vec::new();
         for atom in &rule.body {
-            match atom {
+            let (var, ce) = match atom {
                 SwrlAtom::ClassAtom(ce, SwrlIArg::Variable(v)) => {
-                    class_atoms.entry(v.as_str()).or_default().push(ce.clone());
+                    body_held.grow(dl_reduce::ce_retained_bytes(ce), s.limits)?;
+                    (v, ce.clone())
                 }
                 SwrlAtom::ObjectPropertyAtom(p, SwrlIArg::Variable(a), SwrlIArg::Variable(b)) => {
                     if a == b {
-                        class_atoms
-                            .entry(a.as_str())
-                            .or_default()
-                            .push(C::ObjectHasSelf(p.clone()));
+                        body_held.grow(p.named().as_str().len(), s.limits)?;
+                        (a, C::ObjectHasSelf(p.clone()))
                     } else {
-                        edges
-                            .entry(a.as_str())
-                            .or_default()
-                            .push((p.clone(), b.as_str()));
-                        edges
-                            .entry(b.as_str())
-                            .or_default()
-                            .push((p.inverse(), a.as_str()));
+                        body_held.grow(p.named().as_str().len().saturating_mul(2), s.limits)?;
+                        rollup_push(
+                            &mut edges,
+                            a.as_str(),
+                            (p.clone(), b.as_str()),
+                            &mut body_held,
+                            s,
+                        )?;
+                        rollup_push(
+                            &mut edges,
+                            b.as_str(),
+                            (p.inverse(), a.as_str()),
+                            &mut body_held,
+                            s,
+                        )?;
+                        continue;
                     }
                 }
                 SwrlAtom::ObjectPropertyAtom(p, SwrlIArg::Variable(a), SwrlIArg::Individual(b)) => {
-                    class_atoms
-                        .entry(a.as_str())
-                        .or_default()
-                        .push(C::ObjectHasValue(p.clone(), b.clone()));
+                    body_held.grow(has_value_heap(p, b), s.limits)?;
+                    (a, C::ObjectHasValue(p.clone(), b.clone()))
                 }
                 SwrlAtom::ObjectPropertyAtom(p, SwrlIArg::Individual(a), SwrlIArg::Variable(b)) => {
-                    class_atoms
-                        .entry(b.as_str())
-                        .or_default()
-                        .push(C::ObjectHasValue(p.inverse(), a.clone()));
+                    body_held.grow(has_value_heap(p, a), s.limits)?;
+                    (b, C::ObjectHasValue(p.inverse(), a.clone()))
                 }
                 SwrlAtom::DataPropertyAtom(dp, SwrlIArg::Variable(a), darg) => {
-                    data_props.push((a.as_str(), dp, darg));
+                    data_held.push(&mut data_props, (a.as_str(), dp, darg), s.limits)?;
+                    continue;
                 }
                 SwrlAtom::DataRangeAtom(dr, SwrlDArg::Variable(v)) => {
-                    data_ranges.entry(v.as_str()).or_default().push(dr.clone());
+                    rollup_push(&mut data_ranges, v.as_str(), dr, &mut data_held, s)?;
+                    continue;
                 }
                 SwrlAtom::SameIndividualAtom(SwrlIArg::Variable(v), SwrlIArg::Individual(i))
                 | SwrlAtom::SameIndividualAtom(SwrlIArg::Individual(i), SwrlIArg::Variable(v)) => {
-                    let mut set = BTreeSet::new();
-                    set.insert(i.clone());
-                    class_atoms
-                        .entry(v.as_str())
-                        .or_default()
-                        .push(C::ObjectOneOf(set));
+                    body_held.grow(nominal_heap(i), s.limits)?;
+                    (v, C::ObjectOneOf(BTreeSet::from([i.clone()])))
                 }
                 // Ground body atoms, DifferentIndividualsAtom, BuiltInAtom, etc. are dropped
                 // (dropping a body conjunct strictly strengthens the rule, preserving upper-bound soundness).
-                _ => {}
-            }
+                _ => continue,
+            };
+            rollup_push(&mut class_atoms, var.as_str(), ce, &mut body_held, s)?;
         }
         for (a, dp, darg) in data_props {
             let ce = match darg {
-                SwrlDArg::Literal(lit) => C::DataHasValue(dp.clone(), lit.clone()),
+                SwrlDArg::Literal(lit) => {
+                    body_held.grow(data_value_heap(dp, lit), s.limits)?;
+                    C::DataHasValue(dp.clone(), lit.clone())
+                }
                 SwrlDArg::Variable(dv) => {
-                    let dr = match data_ranges.get(dv.as_str()) {
-                        Some(rs) => intersect_drs(rs.clone()),
-                        None => R::Datatype(Datatype::literal()),
-                    };
+                    let rs = data_ranges.get(dv.as_str()).map_or(&[][..], Vec::as_slice);
+                    let dr = rollup_data_range(rs, &mut body_held, s)?;
+                    body_held.grow(size_of::<DataProperty>() + dp.as_str().len(), s.limits)?;
                     C::DataSomeValuesFrom(vec![dp.clone()], dr)
                 }
             };
-            class_atoms.entry(a).or_default().push(ce);
+            rollup_push(&mut class_atoms, a, ce, &mut body_held, s)?;
         }
+        drop((data_ranges, data_held));
 
         for head_atom in &rule.head {
+            let before = held.bytes;
             let (root_var, rhs) = match head_atom {
-                SwrlAtom::ClassAtom(ce, SwrlIArg::Variable(v)) => (v.as_str(), ce.clone()),
+                SwrlAtom::ClassAtom(ce, SwrlIArg::Variable(v)) => {
+                    held.grow(dl_reduce::ce_retained_bytes(ce), s.limits)?;
+                    (v.as_str(), ce.clone())
+                }
                 SwrlAtom::ObjectPropertyAtom(p, SwrlIArg::Variable(v), SwrlIArg::Individual(b)) => {
+                    held.grow(has_value_heap(p, b), s.limits)?;
                     (v.as_str(), C::ObjectHasValue(p.clone(), b.clone()))
                 }
                 SwrlAtom::ObjectPropertyAtom(p, SwrlIArg::Individual(a), SwrlIArg::Variable(v)) => {
+                    held.grow(has_value_heap(p, a), s.limits)?;
                     (v.as_str(), C::ObjectHasValue(p.inverse(), a.clone()))
                 }
                 SwrlAtom::DataPropertyAtom(dp, SwrlIArg::Variable(v), SwrlDArg::Literal(l)) => {
+                    held.grow(data_value_heap(dp, l), s.limits)?;
                     (v.as_str(), C::DataHasValue(dp.clone(), l.clone()))
                 }
                 SwrlAtom::SameIndividualAtom(SwrlIArg::Variable(v), SwrlIArg::Individual(b))
                 | SwrlAtom::SameIndividualAtom(SwrlIArg::Individual(b), SwrlIArg::Variable(v)) => {
+                    held.grow(nominal_heap(b), s.limits)?;
                     let mut set = BTreeSet::new();
                     set.insert(b.clone());
                     (v.as_str(), C::ObjectOneOf(set))
@@ -1874,6 +1901,7 @@ fn rollup_rules(rules: &[&DlSafeRule], guard: Option<&[NamedIndividual]>) -> Opt
                     SwrlIArg::Individual(b),
                     SwrlIArg::Variable(v),
                 ) => {
+                    held.grow(nominal_heap(b).saturating_add(size_of::<C>()), s.limits)?;
                     let mut set = BTreeSet::new();
                     set.insert(b.clone());
                     (
@@ -1882,18 +1910,103 @@ fn rollup_rules(rules: &[&DlSafeRule], guard: Option<&[NamedIndividual]>) -> Opt
                     )
                 }
                 // Ground head or 2-variable property head cannot be rolled up into a single unary SubClassOf.
-                _ => return None,
+                _ => return Ok(None),
             };
 
+            let mut visited_held = Held::new(s.meter);
             let mut visited = BTreeSet::new();
-            let mut lhs = rollup_tree(root_var, &class_atoms, &edges, &mut visited);
+            let mut lhs = rollup_tree(
+                root_var,
+                &class_atoms,
+                &edges,
+                &mut visited,
+                &mut visited_held,
+                &mut held,
+                s,
+            )?;
+            drop((visited, visited_held));
             if let Some(g) = &guard_ce {
-                lhs = intersect_ces(vec![g.clone(), lhs]);
+                held.grow(dl_reduce::ce_retained_bytes(g), s.limits)?;
+                let mut parts_held = Held::new(s.meter);
+                parts_held.grow(2 * size_of::<C>(), s.limits)?;
+                lhs = rollup_intersection(vec![g.clone(), lhs], &mut held, s)?;
             }
-            out.push(K::SubClassOf(lhs, rhs));
+            let ax = K::SubClassOf(lhs, rhs);
+            let kept = before.saturating_add(dl_reduce::axiom_retained_heap_bytes(&ax));
+            held.trim_to(kept);
+            held.push(&mut out, ax, s.limits)?;
         }
     }
-    Some(out)
+    Ok(Some((out, held)))
+}
+
+fn rollup_push<K: Ord, V>(
+    map: &mut BTreeMap<K, Vec<V>>,
+    key: K,
+    value: V,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<(), Error> {
+    let len = map.len();
+    if !map.contains_key(&key) {
+        let bytes = dl_reduce::btree_map_bytes::<K, Vec<V>>(len + 1)
+            - dl_reduce::btree_map_bytes::<K, Vec<V>>(len);
+        held.grow(bytes, s.limits)?;
+    }
+    held.push(map.entry(key).or_default(), value, s.limits)
+}
+
+fn nominal_heap(ind: &Individual) -> usize {
+    dl_reduce::btree_set_bytes::<Individual>(1).saturating_add(dl_reduce::ind_retained_bytes(ind))
+}
+
+fn has_value_heap(prop: &ObjectPropertyExpression, ind: &Individual) -> usize {
+    prop.named()
+        .as_str()
+        .len()
+        .saturating_add(dl_reduce::ind_retained_bytes(ind))
+}
+
+fn data_value_heap(prop: &DataProperty, lit: &Literal) -> usize {
+    prop.as_str()
+        .len()
+        .saturating_add(dl_reduce::lit_retained_bytes(lit))
+}
+
+fn rollup_data_range(parts: &[&R], held: &mut Held<'_>, s: &Scratch<'_>) -> Result<R, Error> {
+    let before = held.bytes;
+    let mut entries = 0usize;
+    let mut bytes = parts.len().saturating_mul(size_of::<R>());
+    for &part in parts {
+        entries = entries.saturating_add(match part {
+            R::IntersectionOf(rs) => rs.len(),
+            _ => 1,
+        });
+        bytes = bytes.saturating_add(dl_reduce::dr_retained_bytes(part));
+    }
+    held.grow(
+        bytes.saturating_add(
+            dl_reduce::btree_set_bytes::<R>(entries).max(crate::vocab::RDFS_LITERAL.len()),
+        ),
+        s.limits,
+    )?;
+    let range = intersect_drs(parts.iter().map(|&r| r.clone()).collect());
+    held.trim_to(before.saturating_add(dl_reduce::dr_retained_bytes(&range)));
+    Ok(range)
+}
+
+fn rollup_intersection(parts: Vec<C>, held: &mut Held<'_>, s: &Scratch<'_>) -> Result<C, Error> {
+    let entries = parts.iter().fold(0usize, |n, part| {
+        n.saturating_add(match part {
+            C::ObjectIntersectionOf(cs) => cs.len(),
+            _ => 1,
+        })
+    });
+    held.grow(
+        dl_reduce::btree_set_bytes::<C>(entries).max(crate::vocab::OWL_THING.len()),
+        s.limits,
+    )?;
+    Ok(intersect_ces(parts))
 }
 
 fn rollup_tree<'a>(
@@ -1901,18 +2014,33 @@ fn rollup_tree<'a>(
     class_atoms: &BTreeMap<&'a str, Vec<C>>,
     edges: &BTreeMap<&'a str, Vec<(ObjectPropertyExpression, &'a str)>>,
     visited: &mut BTreeSet<&'a str>,
-) -> C {
+    visited_held: &mut Held<'_>,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<C, Error> {
+    visited_held.grow(dl_reduce::btree_set_bytes::<&str>(1), s.limits)?;
     visited.insert(node);
-    let mut parts = class_atoms.get(node).cloned().unwrap_or_default();
-    if let Some(adj) = edges.get(node) {
-        for (prop, next) in adj {
-            if !visited.contains(next) {
-                let child = rollup_tree(next, class_atoms, edges, visited);
-                parts.push(C::ObjectSomeValuesFrom(prop.clone(), Box::new(child)));
-            }
+    let mut parts_held = Held::new(s.meter);
+    let mut parts = Vec::new();
+    for ce in class_atoms.get(node).into_iter().flatten() {
+        held.grow(dl_reduce::ce_retained_bytes(ce), s.limits)?;
+        parts_held.push(&mut parts, ce.clone(), s.limits)?;
+    }
+    for (prop, next) in edges.get(node).into_iter().flatten() {
+        if !visited.contains(next) {
+            let child = rollup_tree(next, class_atoms, edges, visited, visited_held, held, s)?;
+            held.grow(
+                prop.named().as_str().len().saturating_add(size_of::<C>()),
+                s.limits,
+            )?;
+            parts_held.push(
+                &mut parts,
+                C::ObjectSomeValuesFrom(prop.clone(), Box::new(child)),
+                s.limits,
+            )?;
         }
     }
-    intersect_ces(parts)
+    rollup_intersection(parts, held, s)
 }
 
 // ------------------------------------------------------------------ Stage 3: entailed ABox facts ------
@@ -3298,8 +3426,11 @@ fn atom_priority(atom: &SwrlAtom, binding: &Binding<'_>, facts: &Facts<'_, '_>) 
         SwrlAtom::DataRangeAtom(_, a) if d_bound(a) => (0, 4),
         SwrlAtom::BuiltInAtom(_, args) if args.iter().all(d_bound) => (0, 5),
         // Built-in whose inputs (args[1..]) are all bound can bind args[0] uniquely!
-        SwrlAtom::BuiltInAtom(_, args)
-            if args.len() >= 2 && !d_bound(&args[0]) && args[1..].iter().all(d_bound) =>
+        SwrlAtom::BuiltInAtom(bi, args)
+            if args.len() >= 2
+                && !d_bound(&args[0])
+                && args[1..].iter().all(d_bound)
+                && builtins::binds_first(bi.as_str()) =>
         {
             (1, 0)
         }
@@ -4241,16 +4372,16 @@ fn fresh_aux_property(rows: &[&K]) -> ObjectProperty {
     }
 }
 
+type IndividualDomains<'m> = (Vec<Vec<usize>>, Held<'m>);
+
 /// Computes sound candidate named-individual domains for each individual variable of `rule`.
-fn candidate_domains<'a>(
+fn candidate_domains<'a, 'm>(
     vars: &[&'a str],
     body: &[FoldedBodyAtom<'a>],
     facts: &Facts<'_, '_>,
-    s: &Scratch<'_>,
-) -> Result<Option<Vec<Vec<usize>>>, Error> {
-    let n = facts.inds.len();
-    let all: Vec<usize> = (0..n).collect();
-    let mut doms: Vec<Vec<usize>> = vec![all; vars.len()];
+    s: &Scratch<'m>,
+) -> Result<Option<IndividualDomains<'m>>, Error> {
+    let (mut doms, held) = all_domains(vars.len(), facts.inds.len(), s)?;
     let var_pos: FxHashMap<&str, usize> = vars.iter().enumerate().map(|(i, &v)| (v, i)).collect();
 
     fn filter_by_class(
@@ -4422,7 +4553,20 @@ fn candidate_domains<'a>(
             _ => {}
         }
     }
-    Ok(Some(doms))
+    Ok(Some((doms, held)))
+}
+
+fn all_domains<'m>(
+    vars: usize,
+    individuals: usize,
+    s: &Scratch<'m>,
+) -> Result<IndividualDomains<'m>, Error> {
+    let mut held = Held::new(s.meter);
+    let per_var =
+        size_of::<Vec<usize>>().saturating_add(individuals.saturating_mul(size_of::<usize>()));
+    held.grow(vars.saturating_mul(per_var), s.limits)?;
+    let domains = (0..vars).map(|_| (0..individuals).collect()).collect();
+    Ok((domains, held))
 }
 
 /// Encodes all supported rules into exact, sound and complete pure OWL 2 DL axioms.
@@ -4483,7 +4627,7 @@ fn ground_rules_exact<'m>(
             }
         }
         let vars: Vec<&str> = var_set.into_iter().collect();
-        let Some(doms) = candidate_domains(&vars, &folded_body, facts, s)? else {
+        let Some((doms, _domains_held)) = candidate_domains(&vars, &folded_body, facts, s)? else {
             return Ok(None);
         };
         if doms.iter().any(Vec::is_empty) {
@@ -5009,8 +5153,7 @@ fn ground_functional_data_rule<'m>(
     // Check that every individual in the domain of those functional data properties has
     // a concrete value, otherwise an open-world model could invent arbitrary values.
     let vars: Vec<&str> = ind_vars.into_iter().collect();
-    let n = facts.inds.len();
-    let mut doms: Vec<Vec<usize>> = vec![(0..n).collect(); vars.len()];
+    let (mut doms, _domains_held) = all_domains(vars.len(), facts.inds.len(), s)?;
     for (i, &v) in vars.iter().enumerate() {
         for atom in &rule.body {
             if let SwrlAtom::ClassAtom(C::Class(c), SwrlIArg::Variable(av)) = atom
@@ -5039,23 +5182,21 @@ fn ground_functional_data_rule<'m>(
     }
     // Verify every candidate in every dp_source subject has a concrete literal.
     for (_, dp, subj) in &dp_sources {
-        let subjects: Vec<usize> = match subj {
+        let subjects: &[usize] = match subj {
             SwrlIArg::Variable(v) => {
                 let pos = vars.iter().position(|&x| x == v.as_str()).unwrap();
-                doms[pos].clone()
+                &doms[pos]
             }
             SwrlIArg::Individual(Individual::Named(ni)) => facts
                 .ind_idx
                 .get(ni.as_str())
-                .copied()
-                .into_iter()
-                .collect(),
+                .map_or(&[], std::slice::from_ref),
             _ => return Ok(None),
         };
         let Some(edges) = facts.data_edges.get(dp.as_str()) else {
             return Ok(None);
         };
-        for u in subjects {
+        for &u in subjects {
             if !s.spend(1)? {
                 return Ok(None);
             }
@@ -5519,14 +5660,14 @@ pub(super) fn classify(
         && unsupported_rules.is_empty()
         && with_taxonomy
         && let Some(ref lt) = low_tax
-        && let Some(upper_axioms) = rollup_rules(&supported_rules, None)
+        && let Some((upper_axioms, upper_held)) = rollup_rules(&supported_rules, None, &s)?
         && let Some(((up, true, Some(up_tax), _, _), true)) = run(&upper_axioms, false)?
         && same_taxonomy(lt, &up_tax, &s)? == Some(true)
         && let Some(low_types) = named_types(&low.sat, lt, &individuals, &s)?
         && let Some(up_types) = named_types(&up.sat, &up_tax, &individuals, &s)?
         && low_types == up_types
     {
-        drop((up, up_tax, low_types, up_types));
+        drop((up, up_tax, low_types, up_types, upper_axioms, upper_held));
         return finish(sat, low, true, low_tax, low_stats, low_with);
     }
 
@@ -5625,14 +5766,9 @@ pub(super) fn classify(
     if with_taxonomy
         && let Some(ref lt) = low_tax
         && !individuals.is_empty()
-        && let Some(mut upper_axioms) = rollup_rules(&supported_rules, Some(&individuals))
+        && let Some((mut upper_axioms, mut upper_held)) =
+            rollup_rules(&supported_rules, Some(&individuals), &s)?
     {
-        let mut upper_held = Held::new(s.meter);
-        let upper_bytes: usize = upper_axioms
-            .iter()
-            .map(|ax| size_of::<K>() + dl_reduce::axiom_retained_heap_bytes(ax))
-            .sum();
-        upper_held.grow(upper_bytes, s.limits)?;
         for ax in &derived {
             upper_held.grow(dl_reduce::axiom_retained_heap_bytes(ax), s.limits)?;
             upper_held.push(&mut upper_axioms, ax.clone(), s.limits)?;
@@ -5753,6 +5889,59 @@ mod tests {
 
     fn cls(local: &str) -> Class {
         Class::new(ex(local))
+    }
+
+    #[test]
+    fn swrl_rollup_and_domains_obey_the_memory_meter() {
+        let doc = ofn_read::parse(
+            "Prefix(:=<urn:test:>) Ontology(
+                DLSafeRule(
+                    Body(ClassAtom(:A Variable(:x)) ClassAtom(:B Variable(:y))
+                         ObjectPropertyAtom(:p Variable(:x) Variable(:y)))
+                    Head(ClassAtom(:C Variable(:x)) ClassAtom(:D Variable(:y)))
+                )
+            )",
+        )
+        .unwrap();
+        let K::DlSafeRule(rule) = &doc.axioms[0].kind else {
+            panic!("expected a rule");
+        };
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: std::cell::Cell::new(0),
+        };
+        let (axioms, held) = super::rollup_rules(&[rule], None, &s).unwrap().unwrap();
+        assert_eq!(axioms.len(), 2);
+        assert_eq!(
+            meter.live(),
+            super::vec_bytes(&axioms)
+                + axioms
+                    .iter()
+                    .map(dl_reduce::axiom_retained_heap_bytes)
+                    .sum::<usize>()
+        );
+        drop((axioms, held));
+        assert_eq!(meter.live(), 0);
+
+        let cap = meter.peak() / 2;
+        let admit = |bytes| bytes <= cap;
+        let limited = super::Meter::new(Some(&admit));
+        let s = super::Scratch {
+            meter: &limited,
+            ..s
+        };
+        assert!(matches!(
+            super::rollup_rules(&[rule], None, &s),
+            Err(super::Error::Memory { .. })
+        ));
+        assert!(matches!(
+            super::all_domains(32, cap, &s),
+            Err(super::Error::Memory { .. })
+        ));
+        assert_eq!(limited.live(), 0);
     }
 
     #[test]
@@ -6345,6 +6534,67 @@ mod tests {
         let (c, _sat) = run_ofn(body, Limits::default());
         assert!(c.complete, "expected complete classification");
         assert_eq!(c.consistency, Consistency::Consistent);
+    }
+
+    #[test]
+    fn swrl_orders_literals_with_the_same_language_tag() {
+        for (op, constant) in [
+            ("lessThanOrEqual", r#""a"@EN"#),
+            ("lessThan", r#""b"@en"#),
+            ("greaterThanOrEqual", r#""a"@en"#),
+        ] {
+            let body = format!(
+                r#"DataPropertyAssertion(:p :a "a"@en)
+                   DLSafeRule(
+                       Body(DataPropertyAtom(:p Variable(:x) Variable(:v))
+                            BuiltInAtom(swrlb:{op} Variable(:v) {constant}))
+                       Head()
+                   )"#
+            );
+            let (c, _) = run_ofn(&body, Limits::default());
+            assert!(!c.consistent && c.complete, "{op} {constant}");
+            assert_eq!(c.consistency, Consistency::Inconsistent);
+        }
+    }
+
+    #[test]
+    fn swrl_declines_ordering_incomparable_language_tags() {
+        for constant in [r#""a"@fr"#, r#""b""#] {
+            let body = format!(
+                r#"FunctionalDataProperty(:p)
+                   DataPropertyAssertion(:p :a "a"@en)
+                   DLSafeRule(
+                       Body(DataPropertyAtom(:p Variable(:x) Variable(:v))
+                            BuiltInAtom(swrlb:lessThanOrEqual Variable(:v) {constant}))
+                       Head()
+                   )"#
+            );
+            let (c, _) = run_ofn(&body, Limits::default());
+            assert!(!c.complete, "{constant}");
+            assert_eq!(c.consistency, Consistency::Unknown);
+        }
+    }
+
+    #[test]
+    fn swrl_not_equal_includes_values_outside_the_constant_datatype() {
+        for assertion in [
+            r#"DataPropertyAssertion(:p :a "5"^^xsd:integer)"#,
+            "ClassAssertion(DataSomeValuesFrom(:p xsd:integer) :a)",
+        ] {
+            for constant in [r#""green""#, r#""true"^^xsd:boolean"#] {
+                let body = format!(
+                    r#"{assertion}
+                       DLSafeRule(
+                           Body(DataPropertyAtom(:p Variable(:x) Variable(:d))
+                                BuiltInAtom(swrlb:notEqual Variable(:d) {constant}))
+                           Head()
+                       )"#
+                );
+                let (c, _) = run_ofn(&body, Limits::default());
+                assert!(!c.consistent && c.complete, "{assertion} {constant}");
+                assert_eq!(c.consistency, Consistency::Inconsistent);
+            }
+        }
     }
 
     #[test]

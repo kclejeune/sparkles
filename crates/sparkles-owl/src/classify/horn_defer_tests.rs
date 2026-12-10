@@ -707,6 +707,60 @@ fn a_run_past_its_budget_classifies_again_with_the_states_deferred() {
     }
 }
 
+#[test]
+fn an_unsuccessful_bound_rebuilds_a_deferred_horn_fallback() {
+    let axioms = doc(&format!(
+        "{} SubClassOf(:P ObjectUnionOf(:Q :R))
+        SubClassOf(ObjectIntersectionOf(:P :Q) :S)
+        SubClassOf(ObjectIntersectionOf(:P :R) :S)
+        SubClassOf(:S ObjectHasValue(:next :a))
+        ClassAssertion(:W0 :a)",
+        family(48, 8, 8)
+    ));
+    let limits = Limits {
+        threads: 1,
+        dl_work: Some(1),
+        dl_attempt_work: Some(1),
+        ..Limits::default()
+    };
+    let (lazy, _, _) = run(&axioms, &limits, DeferStates::Always);
+    let limits = Limits {
+        max_memory: Some(lazy.stats.peak_memory + lazy.stats.peak_memory / 8),
+        ..limits
+    };
+    let mut kept = Classifier::of(&axioms);
+    let expected = kept.classify(&limits).unwrap();
+    assert!(expected.consistent && !expected.complete);
+    assert!(expected.stats.horn_deferred && expected.stats.dl_over_budget);
+    assert!(!kept.excluded().is_empty());
+    assert!(kept.realization().is_some());
+
+    let mut rebuilt = Classifier::of(&axioms);
+    let shed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observed = shed.clone();
+    let actual = super::admission_test::with_point_hook(
+        move |point| {
+            if point == super::admission_test::Point::BoundsFallbackShed {
+                observed.set(true);
+            }
+        },
+        || {
+            rebuilt.classify(&Limits {
+                bounds: true,
+                ..limits
+            })
+        },
+    );
+    assert!(shed.get(), "the bounds must shed the fallback");
+    let actual = actual.unwrap();
+    assert!(!actual.stats.bounds_certified && actual.stats.horn_deferred);
+    assert_eq!(actual.consistency, expected.consistency);
+    assert_eq!(actual.complete, expected.complete);
+    assert!(actual.taxonomy == expected.taxonomy);
+    assert_eq!(rebuilt.excluded(), kept.excluded());
+    assert_eq!(rebuilt.realization(), kept.realization());
+}
+
 /// An ontology without a state to defer keeps its fallback: the run that starts again
 /// finds none and the EL rules answer, as before.
 #[test]

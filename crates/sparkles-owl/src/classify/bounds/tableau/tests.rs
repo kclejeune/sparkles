@@ -202,6 +202,17 @@ fn sriq_reflexive_irreflexive_asymmetric_self_and_chains() {
 }
 
 #[test]
+fn disjoint_reflexive_roles_make_the_module_unsatisfiable() {
+    for reflexivity in [
+        "ReflexiveObjectProperty(:r) ReflexiveObjectProperty(:s)",
+        "ReflexiveObjectProperty(:p) SubObjectPropertyOf(:p :r) SubObjectPropertyOf(:p :s)",
+    ] {
+        let body = format!("{reflexivity} DisjointObjectProperties(:r :s) SubClassOf(:A :B)");
+        assert_eq!(satisfiable(&body, "A"), Some(false));
+    }
+}
+
+#[test]
 fn transitive_subproperty_under_chain_component_propagates() {
     let body = "
         TransitiveObjectProperty(:q)
