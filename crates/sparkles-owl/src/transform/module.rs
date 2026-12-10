@@ -101,6 +101,26 @@ pub(crate) fn bottom_module_refs<'a>(
     stop: &dyn Fn() -> bool,
     meter: &Meter<'_>,
 ) -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
+    bottom_module_iter_refs(given, seed.iter().map(|c| c.as_str()), stop, meter)
+}
+
+/// Extract one bottom module seeded by arbitrary entity IRIs (classes and properties),
+/// borrowing its original rows. The caller supplies its seed IRIs and scratch meter.
+pub(crate) fn bottom_module_iris_refs<'a>(
+    given: &[&'a AxiomKind],
+    seed_iris: &[&str],
+    stop: &dyn Fn() -> bool,
+    meter: &Meter<'_>,
+) -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
+    bottom_module_iter_refs(given, seed_iris.iter().copied(), stop, meter)
+}
+
+fn bottom_module_iter_refs<'a, 's>(
+    given: &[&'a AxiomKind],
+    seed_iris: impl ExactSizeIterator<Item = &'s str> + Clone,
+    stop: &dyn Fn() -> bool,
+    meter: &Meter<'_>,
+) -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
     let mark = meter.mark();
     let result = (|| -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
         let ix = Index::build(given, Some(meter), stop).map_err(|h| match h {
@@ -116,8 +136,8 @@ pub(crate) fn bottom_module_refs<'a>(
         };
         let mut x = Extraction::new(&ix, Mode::Bottom, None, &work);
         let mut ids = Vec::new();
-        for c in seed {
-            if let Some(id) = ix.id(c.as_str())
+        for iri in seed_iris.clone() {
+            if let Some(id) = ix.id(iri)
                 && !meter.push(&mut ids, id)
             {
                 return Err(Stopped::Memory);
@@ -130,6 +150,18 @@ pub(crate) fn bottom_module_refs<'a>(
             Some(Halt::Memory) => return Err(Stopped::Memory),
             None => {}
         }
+        let mut seed_set: FxHashSet<&str> = FxHashSet::default();
+        let seed_len = seed_iris.len();
+        if seed_len > 0 {
+            let set_bytes = crate::classify::hash_table_size(seed_len, size_of::<&str>());
+            if !meter.grow(set_bytes) {
+                return Err(Stopped::Memory);
+            }
+            seed_set = FxHashSet::with_capacity_and_hasher(seed_len, Default::default());
+            for iri in seed_iris {
+                seed_set.insert(iri);
+            }
+        }
         let mut out = Vec::new();
         for (i, &ax) in given.iter().enumerate() {
             if polled(i, stop) {
@@ -137,7 +169,7 @@ pub(crate) fn bottom_module_refs<'a>(
             }
             let declared = matches!(ax, AxiomKind::Declaration(e)
                 if ix.id(e.iri().as_str()).is_some_and(|id| x.has_id(id))
-                || seed.iter().any(|c| c.as_str() == e.iri().as_str()));
+                || seed_set.contains(e.iri().as_str()));
             if (declared || ix.axiom_of(i).is_some_and(|j| x.in_module(j)))
                 && !meter.push(&mut out, ax)
             {

@@ -1401,7 +1401,6 @@ const THING: u32 = u32::MAX - 1;
 const NOTHING: u32 = u32::MAX - 2;
 /// Maximum number of classes representable in a [`Taxonomy`] without colliding with
 /// `NOTHING` (`u32::MAX - 2`), `THING` (`u32::MAX - 1`), or `NONE` (`u32::MAX`).
-#[cfg(test)]
 pub(super) const MAX_CLASS_COUNT: usize = NOTHING as usize;
 
 /// The estimated bytes of a taxonomy and of what building it holds before its links: the
@@ -1664,13 +1663,11 @@ fn direct_parents(
 
 /// RAII delta-debit tracker against a synchronized single-ledger budget callback.
 /// Releases all remaining `bytes` on drop unless [`Self::transfer`] moves ownership.
-#[cfg(test)]
 struct BudgetDebit<'a> {
     budget: &'a (dyn Fn(isize) -> Result<(), usize> + Sync),
     bytes: usize,
 }
 
-#[cfg(test)]
 impl<'a> BudgetDebit<'a> {
     fn new(budget: &'a (dyn Fn(isize) -> Result<(), usize> + Sync)) -> Self {
         Self { budget, bytes: 0 }
@@ -1707,7 +1704,6 @@ impl<'a> BudgetDebit<'a> {
     }
 }
 
-#[cfg(test)]
 impl Drop for BudgetDebit<'_> {
     fn drop(&mut self) {
         if self.bytes > 0 {
@@ -1720,7 +1716,6 @@ impl Drop for BudgetDebit<'_> {
 }
 
 /// Computes the exact length of the sorted deduplicated union of sorted slices `a` and `b`.
-#[cfg(test)]
 fn sorted_union_len(a: &[u32], b: &[u32]) -> usize {
     let (mut i, mut j, mut len) = (0, 0, 0);
     while i < a.len() && j < b.len() {
@@ -1743,7 +1738,6 @@ fn sorted_union_len(a: &[u32], b: &[u32]) -> usize {
 
 /// Writes the sorted deduplicated union of sorted `a` and `b` into `out`, which must
 /// already have capacity `>= sorted_union_len(a, b)`.
-#[cfg(test)]
 fn write_sorted_union(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
     out.clear();
     let (mut i, mut j) = (0, 0);
@@ -1770,7 +1764,6 @@ fn write_sorted_union(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
 
 /// Merges sorted `a` and `b` into `scratch`, strictly pre-admitting the full replacement
 /// buffer while the old `scratch` buffer is still live and charged whenever growth is needed.
-#[cfg(test)]
 fn merge_into_admitted(
     a: &[u32],
     b: &[u32],
@@ -1813,7 +1806,6 @@ fn merge_into_admitted(
 /// `top`), `subs[i].0` reflects unsatisfiability through any reached class or `top`, and
 /// the returned `Vec<u32>` is the closed row of `owl:Thing`. Net capacity growth on `subs`
 /// and the capacity of the returned `top` vector remain charged in `budget` on return.
-#[cfg(test)]
 pub(super) fn close_rows_admitted(
     subs: &mut [(bool, Vec<u32>)],
     top: &[u32],
@@ -2051,7 +2043,6 @@ pub(super) fn close_rows_admitted(
 
 /// Builds an inconsistent [`Taxonomy`] from sorted original classes with full upfront
 /// pre-admission against `budget`.
-#[cfg(test)]
 pub(super) fn build_inconsistent(
     classes: &[Class],
     threads: usize,
@@ -2150,7 +2141,6 @@ pub(super) fn build_inconsistent(
 }
 
 /// Exact retained heap bytes of a built [`Taxonomy`].
-#[cfg(test)]
 pub(super) fn taxonomy_owned_bytes(t: &Taxonomy) -> usize {
     let mut bytes = t.inner.nodes.capacity() * std::mem::size_of::<Node>()
         + t.inner.at.capacity() * std::mem::size_of::<(u32, u32)>();
@@ -2169,7 +2159,6 @@ pub(super) fn taxonomy_owned_bytes(t: &Taxonomy) -> usize {
 /// Builds a consistent [`Taxonomy`] from sorted original classes and closed subsumer rows
 /// (`subs[0..n]`, `top`), pre-admitting every working buffer, hash table growth, parent
 /// vector, and child link against `budget` before allocation.
-#[cfg(test)]
 pub(super) fn build_from_rows(
     classes: &[Class],
     subs: &[(bool, Vec<u32>)],

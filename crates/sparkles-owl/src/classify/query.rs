@@ -780,6 +780,12 @@ impl Saturation {
         if self.dirty {
             return None;
         }
+        if let Some(split) = &self.split_answer {
+            if let Some(roles) = &split.role_hierarchy {
+                return Some(roles.visit(object, visit));
+            }
+            return Some(true);
+        }
         let roles = &self.index.as_ref()?.roles;
         let names = &self.interner.roles;
         let keep = |s: &str| !self.reduced || !s.starts_with(super::dl_reduce::PREFIX);
@@ -812,6 +818,9 @@ impl Saturation {
     /// indexes and the two cached root closures.
     #[doc(hidden)]
     pub fn description_memory(&self) -> usize {
+        if let Some(split) = &self.split_answer {
+            return split.description_memory();
+        }
         let interner = &self.interner;
         1024usize
             .saturating_add(interner.classes.name_bytes().saturating_mul(8))
@@ -884,7 +893,6 @@ impl Saturation {
         if self.dirty {
             return None;
         }
-        #[cfg(test)]
         if let Some(split) = &self.split_answer {
             return Some(split.realization());
         }
@@ -970,15 +978,8 @@ impl Saturation {
         if self.dirty {
             return None;
         }
-        #[cfg(test)]
         if let Some(split) = &self.split_answer {
-            let r = split.realization();
-            for (i, cs) in &r.types {
-                if !visit(i.as_str(), &mut cs.iter().map(|c| c.as_str())) {
-                    return Some(None);
-                }
-            }
-            return Some(Some(r.consistent));
+            return Some(split.visit_realization(visit));
         }
         let _ = self.index.as_ref()?;
         let keep_name = |s: &str| !self.reduced || !s.starts_with(super::dl_reduce::PREFIX);
@@ -1129,7 +1130,6 @@ impl Saturation {
         if self.dirty {
             return None;
         }
-        #[cfg(test)]
         if let Some(split) = &self.split_answer {
             return split.describe(c);
         }

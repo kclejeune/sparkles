@@ -80,6 +80,7 @@ mod copy;
 #[cfg(test)]
 mod coverage_memory_tests;
 mod data;
+mod definition_projection;
 mod diff_el;
 mod dl;
 mod dl_absorb;
@@ -923,6 +924,12 @@ pub struct Limits {
     /// Disable module routing in tests that exercise the ordinary Tier D contexts.
     #[cfg(test)]
     pub(crate) locality: bool,
+    /// Lower the cold definition-projection threshold in unit and differential tests.
+    #[cfg(test)]
+    pub(crate) force_projection: bool,
+    /// Disable cold definition projection in differential baselines.
+    #[cfg(test)]
+    pub(crate) no_projection: bool,
     #[cfg(test)]
     pub(crate) individual_abstraction: bool,
     #[cfg(test)]
@@ -1079,6 +1086,10 @@ impl Default for Limits {
             counting: true,
             #[cfg(test)]
             locality: true,
+            #[cfg(test)]
+            force_projection: false,
+            #[cfg(test)]
+            no_projection: false,
             #[cfg(test)]
             individual_abstraction: true,
             #[cfg(test)]
@@ -2693,8 +2704,8 @@ pub struct Saturation {
     /// set for the remainder of a call when `collect_same` declines on memory refusal
     #[cfg(test)]
     merge_disabled: bool,
-    /// retained self-contained answer published by a completed item 1075 split tree
-    #[cfg(test)]
+    /// retained self-contained answer published by a completed split tree or certified
+    /// definition projection
     pub(super) split_answer: Option<Box<SplitAnswer>>,
     /// winning split-stop payload returned from `run_once` to the split driver
     #[cfg(test)]
@@ -2759,6 +2770,7 @@ pub struct Saturation {
     /// bounds rewrite, so it tries no bound of its own.
     no_shapes: bool,
     no_swrl: bool,
+    no_projection: bool,
     module_work: Option<std::sync::Arc<AtomicUsize>>,
     /// The run gives a certificate its rows and has no fallback of its own, as the run of
     /// Tier D on the module of the classes that the Horn bounds leave open. A run of
@@ -3194,8 +3206,7 @@ fn remap_split_neq(
 }
 
 /// Self-contained classification & `describe` answer published by a completed item 1075
-/// split tree (`0`, `1`, or `>= 2` consistent leaves).
-#[cfg(test)]
+/// split tree (`0`, `1`, or `>= 2` consistent leaves) or a certified definition projection.
 pub(super) struct SplitAnswer {
     pub(super) consistent: bool,
     pub(super) taxonomy: Taxonomy,
@@ -3206,9 +3217,11 @@ pub(super) struct SplitAnswer {
     /// instances of that node's classes in every consistent leaf. `TOP_NODE` and
     /// `BOTTOM_NODE` stay empty and are served directly by `describe`.
     pub(super) node_insts: Vec<Vec<u32>>,
+    /// Optional told role hierarchy snapshot retained for `visit_property_hierarchy` when
+    /// no full core `Index` is retained beside `SplitAnswer`.
+    pub(super) role_hierarchy: Option<definition_projection::RoleHierarchySnapshot>,
 }
 
-#[cfg(test)]
 impl SplitAnswer {
     pub(super) fn owned_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<SplitAnswer>()
@@ -3230,6 +3243,9 @@ impl SplitAnswer {
             bytes =
                 bytes.saturating_add(insts.capacity().saturating_mul(std::mem::size_of::<u32>()));
         }
+        if let Some(roles) = &self.role_hierarchy {
+            bytes = bytes.saturating_add(roles.owned_bytes());
+        }
         bytes
     }
 
@@ -3240,47 +3256,33 @@ impl SplitAnswer {
             v.dedup();
             v
         };
+        let eq_of = |classes: &[Class]| -> Vec<Class> {
+            let mut out = Vec::with_capacity(classes.len().saturating_sub(1));
+            out.extend(classes.iter().filter(|&k| k != c).cloned());
+            sorted(out)
+        };
         if !self.consistent {
-            let eq: Vec<Class> = self
-                .taxonomy
-                .bottom()
-                .classes
-                .iter()
-                .filter(|&k| k != c)
-                .cloned()
-                .collect();
             return Some(Description {
                 satisfiable: false,
-                equivalents: sorted(eq),
+                equivalents: eq_of(&self.taxonomy.bottom().classes),
                 instances: self.individuals.clone(),
                 ..Default::default()
             });
         }
         if node == taxonomy::BOTTOM_NODE {
-            let eq: Vec<Class> = self
-                .taxonomy
-                .bottom()
-                .classes
-                .iter()
-                .filter(|&k| k != c)
-                .cloned()
-                .collect();
             return Some(Description {
                 satisfiable: false,
-                equivalents: sorted(eq),
+                equivalents: eq_of(&self.taxonomy.bottom().classes),
                 ..Default::default()
             });
         }
-        let equivalents: Vec<Class> = self
-            .taxonomy
-            .node(node)
-            .classes
-            .iter()
-            .filter(|&k| k != c)
-            .cloned()
-            .collect();
+        let equivalents = eq_of(&self.taxonomy.node(node).classes);
         let classes_of = |nodes: &[usize]| -> Vec<Class> {
-            let mut out = Vec::new();
+            let total: usize = nodes
+                .iter()
+                .map(|&ni| self.taxonomy.node(ni).classes.len())
+                .sum();
+            let mut out = Vec::with_capacity(total);
             for &ni in nodes {
                 out.extend(self.taxonomy.node(ni).classes.iter().cloned());
             }
@@ -3354,6 +3356,151 @@ impl SplitAnswer {
             consistent: true,
             types,
         }
+    }
+
+    /// Bounded scratch heap bytes needed by [`SplitAnswer::visit_realization`]:
+    /// the borrowed `owl:Thing`-equivalent slice, one min-heap entry per non-empty
+    /// taxonomy node, and the reusable per-individual node scratch buffer.
+    pub(super) fn visit_realization_scratch_bytes(&self) -> usize {
+        if !self.consistent {
+            return 0;
+        }
+        let top_bytes = self
+            .taxonomy
+            .top()
+            .classes
+            .len()
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<&str>());
+        let active_nodes = self
+            .node_insts
+            .iter()
+            .enumerate()
+            .filter(|(idx, insts)| {
+                *idx != taxonomy::TOP_NODE && *idx != taxonomy::BOTTOM_NODE && !insts.is_empty()
+            })
+            .count();
+        let heap_bytes = active_nodes
+            .saturating_mul(std::mem::size_of::<std::cmp::Reverse<(u32, usize, usize)>>());
+        let ind_nodes_cap = if active_nodes == 0 {
+            0
+        } else {
+            active_nodes.next_power_of_two().max(4)
+        };
+        let ind_nodes_bytes = ind_nodes_cap.saturating_mul(std::mem::size_of::<usize>());
+        top_bytes
+            .saturating_add(heap_bytes)
+            .saturating_add(ind_nodes_bytes)
+    }
+
+    /// Bounded memory estimate covering both [`SplitAnswer::describe`] and streaming
+    /// [`SplitAnswer::visit_realization`] (linear in classes and individuals, never
+    /// `individuals × classes`).
+    pub(super) fn description_memory(&self) -> usize {
+        let mut class_count = 0usize;
+        let mut class_name_bytes = 0usize;
+        for node in self.taxonomy.nodes() {
+            class_count = class_count.saturating_add(node.classes.len());
+            for c in &node.classes {
+                class_name_bytes = class_name_bytes.saturating_add(c.as_str().len());
+            }
+        }
+        let mut ind_name_bytes = 0usize;
+        for ind in &self.individuals {
+            ind_name_bytes = ind_name_bytes.saturating_add(ind.as_str().len());
+        }
+        let describe_bytes = std::mem::size_of::<Description>()
+            .saturating_add(
+                class_count
+                    .saturating_mul(2)
+                    .saturating_mul(std::mem::size_of::<Class>()),
+            )
+            .saturating_add(class_name_bytes.saturating_mul(2))
+            .saturating_add(self.taxonomy.nodes().len().saturating_mul(128))
+            .saturating_add(
+                self.individuals
+                    .len()
+                    .saturating_mul(std::mem::size_of::<NamedIndividual>()),
+            )
+            .saturating_add(ind_name_bytes);
+        let visit_bytes = self.visit_realization_scratch_bytes();
+        1024usize.saturating_add(describe_bytes.max(visit_bytes))
+    }
+
+    /// Streams borrowed realized types one individual at a time using bounded
+    /// `O(active_nodes + top_classes)` scratch and zero `Class` clones, stopping
+    /// immediately when `visit` returns `false`.
+    pub(super) fn visit_realization(
+        &self,
+        visit: &mut dyn FnMut(&str, &mut dyn Iterator<Item = &str>) -> bool,
+    ) -> Option<bool> {
+        if !self.consistent {
+            for ind in &self.individuals {
+                if !visit(ind.as_str(), &mut std::iter::empty()) {
+                    return None;
+                }
+            }
+            return Some(false);
+        }
+        let mut top_names: Vec<&str> = Vec::with_capacity(self.taxonomy.top().classes.len() + 1);
+        top_names.extend(self.taxonomy.top().classes.iter().map(Class::as_str));
+        top_names.push(crate::vocab::OWL_THING);
+        top_names.sort_unstable();
+        top_names.dedup();
+        if self.node_insts.is_empty() {
+            for ind in &self.individuals {
+                if !visit(ind.as_str(), &mut top_names.iter().copied()) {
+                    return None;
+                }
+            }
+            return Some(true);
+        }
+        let active_nodes = self
+            .node_insts
+            .iter()
+            .enumerate()
+            .filter(|(idx, insts)| {
+                *idx != taxonomy::TOP_NODE && *idx != taxonomy::BOTTOM_NODE && !insts.is_empty()
+            })
+            .count();
+        let mut heap_entries: Vec<std::cmp::Reverse<(u32, usize, usize)>> =
+            Vec::with_capacity(active_nodes);
+        for (node_idx, insts) in self.node_insts.iter().enumerate() {
+            if node_idx == taxonomy::TOP_NODE || node_idx == taxonomy::BOTTOM_NODE {
+                continue;
+            }
+            if let Some(&first) = insts.first() {
+                heap_entries.push(std::cmp::Reverse((first, node_idx, 0)));
+            }
+        }
+        let mut heap = std::collections::BinaryHeap::from(heap_entries);
+        let mut ind_nodes: Vec<usize> = Vec::new();
+        for (j, ind) in self.individuals.iter().enumerate() {
+            let j32 = j as u32;
+            ind_nodes.clear();
+            while let Some(&std::cmp::Reverse((next_ind, _, _))) = heap.peek() {
+                if next_ind > j32 {
+                    break;
+                }
+                let std::cmp::Reverse((ni, node_idx, pos)) = heap.pop().expect("peeked");
+                if ni == j32 {
+                    ind_nodes.push(node_idx);
+                }
+                let next_pos = pos + 1;
+                if let Some(&nxt) = self.node_insts[node_idx].get(next_pos) {
+                    heap.push(std::cmp::Reverse((nxt, node_idx, next_pos)));
+                }
+            }
+            let mut iter = top_names.iter().copied().chain(
+                ind_nodes
+                    .iter()
+                    .flat_map(|&n| self.taxonomy.node(n).classes.iter().map(Class::as_str)),
+            );
+            if !visit(ind.as_str(), &mut iter) {
+                return None;
+            }
+        }
+        Some(true)
     }
 }
 
@@ -5241,6 +5388,7 @@ struct RouteShapes {
     named_assertions: usize,
     individual_choice: bool,
     has_swrl: bool,
+    def_projection_candidates: usize,
 }
 
 fn interchangeable_scan<'a>(
@@ -5268,6 +5416,7 @@ fn interchangeable_scan<'a>(
             poll(limits)?;
         }
         shapes.has_swrl |= matches!(k, AxiomKind::DlSafeRule(_));
+        shapes.def_projection_candidates += usize::from(definition_projection::trigger(k));
         shapes.island |= locality::trigger(k);
         shapes.named_assertions += usize::from(matches!(
             k,
@@ -6095,7 +6244,6 @@ impl Saturation {
             merge_stop: None,
             #[cfg(test)]
             merge_disabled: false,
-            #[cfg(test)]
             split_answer: None,
             #[cfg(test)]
             split_stop: None,
@@ -6122,6 +6270,7 @@ impl Saturation {
             projected: false,
             no_shapes: false,
             no_swrl: false,
+            no_projection: false,
             module_work: None,
             settling: false,
             module_work_limit: None,
@@ -6145,10 +6294,7 @@ impl Saturation {
         self.query_budget = query::QueryBudget::disabled();
         self.retained_taxonomy = None;
         self.retained_coverage = None;
-        #[cfg(test)]
-        {
-            self.split_answer = None;
-        }
+        self.split_answer = None;
     }
 
     /// The axioms of the last run that it left out or used only in part, in order.
@@ -6661,12 +6807,9 @@ impl Saturation {
         LAST_ADAPTIVE_OUTCOME.with(|c| *c.borrow_mut() = None);
         #[cfg(test)]
         LAST_ADAPTIVE_PREADMIT.with(|c| c.set(None));
-        // Drop any retained split answer without forcing `self.dirty = true`, so ordinary
-        // switch-off incremental runs keep their contexts untouched.
-        #[cfg(test)]
-        {
-            self.split_answer = None;
-        }
+        // Drop any retained split/projected answer without forcing `self.dirty = true`,
+        // so ordinary switch-off incremental runs keep their contexts untouched.
+        self.split_answer = None;
         // Clear any prior query cache and retire its budget before `interchangeable` and
         // reduction planning run, without disturbing `self.dirty` for incremental reuse.
         self.clear_query_cache();
@@ -9328,6 +9471,7 @@ impl Saturation {
             taxonomy: retained_tax,
             individuals: retained_ind_names,
             node_insts,
+            role_hierarchy: None,
         });
         drop(acc);
         drop((orig_classes, orig_ind_names_arc));
@@ -10320,6 +10464,48 @@ impl Saturation {
                     self.reset_empty();
                     self.dirty = true;
                     changes = None;
+                }
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
+        if !shapes.has_swrl
+            && definition_projection::should_attempt(shapes.def_projection_candidates, limits)
+            && !self.no_projection
+            && with_taxonomy
+            && !limits.el_only
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && definition_projection::enabled(limits)
+        {
+            let session = certified::Session {
+                limits,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(false),
+            };
+            let source = self.source_len;
+            let answer = definition_projection::classify(self, axioms, changes, &session);
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((consistent, tax, mut stats))) => {
+                    drop(previous);
+                    self.source_len = source;
+                    stats.added = changes.map_or(source.unwrap_or(axioms.len()), |c| c.added.len());
+                    stats.removed = changes.map_or(0, |c| c.removed.len());
+                    stats.peak_memory = stats.peak_memory.max(call_peak);
+                    return Ok((consistent, Some(tax), stats));
+                }
+                Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => {
+                    if self.projected {
+                        self.reset_empty();
+                        self.dirty = true;
+                        changes = None;
+                    }
                 }
                 Err(e) => {
                     self.invalidate_for_error();
@@ -11813,10 +11999,7 @@ impl Saturation {
         self.dynamic = None;
         self.dl_run = None;
         self.last_roots = Vec::new();
-        #[cfg(test)]
-        {
-            self.split_answer = None;
-        }
+        self.split_answer = None;
         #[cfg(test)]
         {
             self.leaf_individuals = Vec::new();
@@ -21221,7 +21404,6 @@ impl Saturation {
             // tight memory caps (roadmap item 1254)
             let kept = self.retained_norm.take();
             let counts = self.index.as_mut().and_then(|ix| ix.counts.take());
-            #[cfg(test)]
             let kept = kept.filter(|_| self.split_answer.is_none());
             let freed_norm = kept
                 .map_or(0, |r| r.bytes())
@@ -22023,8 +22205,14 @@ impl Saturation {
             .saturating_mul(std::mem::size_of::<usize>())
     }
 
-    #[cfg(test)]
     fn residual_outer_bytes(&self) -> usize {
+        #[cfg(test)]
+        let leaf_bytes = self
+            .leaf_individuals
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Ex>());
+        #[cfg(not(test))]
+        let leaf_bytes = 0;
         self.ctx
             .capacity()
             .saturating_mul(std::mem::size_of::<OnceLock<Box<saturate::Ctx>>>())
@@ -22039,11 +22227,7 @@ impl Saturation {
             .saturating_add(self.el_deps.bytes())
             .saturating_add(excluded_copy_bytes(&self.excluded))
             .saturating_add(self.chain_ranged_bytes())
-            .saturating_add(
-                self.leaf_individuals
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Ex>()),
-            )
+            .saturating_add(leaf_bytes)
             .saturating_add(self.interner.bytes())
     }
 
@@ -22079,7 +22263,6 @@ impl Saturation {
     }
 
     fn retained_bytes(&self, held_bytes: usize, root_bytes: usize, world_bytes: usize) -> usize {
-        #[cfg(test)]
         if let Some(split) = &self.split_answer {
             return held_bytes
                 .saturating_add(split.owned_bytes())
