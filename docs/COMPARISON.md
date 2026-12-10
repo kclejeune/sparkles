@@ -10,13 +10,7 @@ Sparkles is an unreleased development build. Comparisons reflect documented scop
 
 ## Positioning overview
 
-```mermaid
-flowchart LR
-    jena["Apache Jena and Fuseki · Protocols, semantics and CLI"] --> spk["Sparkles · Single-writer Rust RDF store with async read replicas"]
-    qlever["QLever · Columnar permutations and fast joins"] --> spk
-    fluree["Fluree · Commits, history, branches and search"] --> spk
-    oxigraph["Oxigraph · Shared RDF and SPARQL parser crates"] --> spk
-```
+![Sparkles positioning overview combining Apache Jena and Fuseki compatibility, QLever-style columnar indexes, Fluree-inspired commits and branches, and shared Oxigraph parser crates](images/sparkles-positioning.svg)
 
 | Engine | Core strength | Storage and runtime | Best fit |
 |---|---|---|---|

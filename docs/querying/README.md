@@ -14,17 +14,7 @@ Sparkles evaluates SPARQL 1.0, 1.1, and 1.2 queries and updates over compressed 
 
 Every query compiles through one planner to a single physical plan shape that executes eagerly in memory or streams in batches with optional disk spill before serializing directly to the wire.
 
-```mermaid
-flowchart LR
-    input["SPARQL, GraphQL, and Property Paths"] --> planner["Planner and Cost Estimator"]
-    planner -->|"small plan"| eager["Eager Columnar Tables"]
-    planner -->|"large scan, grouping, or ASK"| cursor["Streaming Cursor Batches"]
-    eager -->|"over budget, spill on"| cursor
-    cursor -->|"exceeds memory"| spill["CRC-Checked Disk Spill"]
-    spill --> cursor
-    eager --> wire["Direct Wire Serialization"]
-    cursor --> wire
-```
+![Querying overview from SPARQL, GraphQL, and property paths through one planner to eager tables or streaming cursor batches with CRC-checked disk spill and direct wire serialization](../images/querying-overview.svg)
 
 ## Standards conformance
 

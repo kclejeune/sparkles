@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 326" role="img" aria-label="Querying overview: SPARQL 1.0–1.2, GraphQL, and Property Paths compile through one Planner and Cost Estimator into Eager Columnar Tables for small plans or Streaming Cursor Batches for large scans, groupings, and ASK queries, with CRC-checked disk spill when memory budgets fill, before direct wire serialization.">
+  <style>
+    :root {
+      --sp-card: #ffffff;
+      --sp-muted: #f7f7f7;
+      --sp-accent: #f0f0f0;
+      --sp-fg: #181818;
+      --sp-muted-fg: #666666;
+      --sp-border: #e5e5e5;
+      --sp-border-strong: #cfcfcf;
+      --sp-brand: #985c00;
+      --sp-brand-wash: #fdf6ea;
+      --sp-warning: #b45309;
+      --sp-warning-wash: #fef6ec;
+      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sp-card: #0f0f0f;
+        --sp-muted: #060606;
+        --sp-accent: #1c1c1c;
+        --sp-fg: #f5f5f5;
+        --sp-muted-fg: #a1a1a1;
+        --sp-border: #262626;
+        --sp-border-strong: #404040;
+        --sp-brand: #f5c761;
+        --sp-brand-wash: #241e12;
+        --sp-warning: #f59e0b;
+        --sp-warning-wash: #291c0d;
+      }
+    }
+    text { font-family: var(--sp-sans); }
+    .mono { font-family: var(--sp-mono); }
+  </style>
+
+  <!-- Outer frame -->
+  <rect x="8" y="8" width="944" height="310" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+
+  <!-- Stage 1: Query Inputs -->
+  <rect x="28" y="30" width="186" height="196" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="42" y="51" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">QUERY FRONTENDS</text>
+
+  <rect x="40" y="62" width="162" height="44" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="52" y="81" fill="var(--sp-fg)" font-size="11.5" font-weight="600">SPARQL 1.0–1.2</text>
+  <text x="52" y="97" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">Query · Update · ARQ</text>
+
+  <rect x="40" y="114" width="162" height="44" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="52" y="133" fill="var(--sp-fg)" font-size="11.5" font-weight="600">GraphQL</text>
+  <text x="52" y="149" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">batched SPARQL algebra</text>
+
+  <rect x="40" y="166" width="162" height="44" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="52" y="185" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Paths &amp; Federation</text>
+  <text x="52" y="201" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">p*/p+ · SERVICE · views</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="214" y1="128" x2="238" y2="128" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="236,122 246,128 236,134" fill="var(--sp-brand)" />
+
+  <!-- Stage 2: Planner & Cost Estimator -->
+  <rect x="248" y="48" width="172" height="160" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <rect x="262" y="62" width="122" height="20" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="323" y="76" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">SINGLE PLANNER</text>
+  <text x="262" y="105" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Cost Estimator</text>
+  <text x="262" y="126" fill="var(--sp-muted-fg)" font-size="10">Pruned DP join order</text>
+  <text x="262" y="144" fill="var(--sp-muted-fg)" font-size="10">Leapfrog WCOJ · stars</text>
+  <text x="262" y="162" fill="var(--sp-muted-fg)" font-size="10">Characteristic-set stats</text>
+  <text x="262" y="184" fill="var(--sp-brand)" font-size="9.5" class="mono">access views · budgets</text>
+
+  <!-- Branches from Planner -> Eager & Streaming Cursor -->
+  <path d="M 420 96 L 458 96 L 458 66 L 494 66" fill="none" stroke="var(--sp-border-strong)" stroke-width="1.8" />
+  <polygon points="492,61 501,66 492,71" fill="var(--sp-border-strong)" />
+  <text x="460" y="55" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9" class="mono">small plan</text>
+
+  <path d="M 420 160 L 458 160 L 458 176 L 494 176" fill="none" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="492,171 501,176 492,181" fill="var(--sp-brand)" />
+  <text x="460" y="194" text-anchor="middle" fill="var(--sp-brand)" font-size="9" font-weight="600" class="mono">auto / stream</text>
+
+  <!-- Stage 3A: Eager Columnar Tables -->
+  <rect x="502" y="30" width="218" height="70" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="516" y="54" fill="var(--sp-fg)" font-size="12" font-weight="600">Eager Columnar Tables</text>
+  <text x="516" y="72" fill="var(--sp-muted-fg)" font-size="10">In-memory 64-bit ID columns</text>
+  <text x="516" y="88" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">explicit eager or initial bindings</text>
+
+  <!-- Fallback arrow: Eager -> Streaming Cursor -->
+  <line x1="611" y1="100" x2="611" y2="128" stroke="var(--sp-warning)" stroke-width="1.6" stroke-dasharray="4 3" />
+  <polygon points="606,126 611,135 616,126" fill="var(--sp-warning)" />
+  <text x="621" y="121" fill="var(--sp-warning)" font-size="9" font-weight="600" class="mono">over budget, spill on</text>
+
+  <!-- Stage 3B: Streaming Cursor Batches -->
+  <rect x="502" y="136" width="218" height="72" rx="10" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.5" />
+  <text x="516" y="160" fill="var(--sp-fg)" font-size="12" font-weight="600">Streaming Cursor Batches</text>
+  <text x="516" y="178" fill="var(--sp-muted-fg)" font-size="10">Large scans, grouping &amp; ASK</text>
+  <text x="516" y="194" fill="var(--sp-brand)" font-size="9.5" class="mono">bounded batches · shared cols</text>
+
+  <!-- Bidirectional spill arrow -->
+  <line x1="611" y1="216" x2="611" y2="238" stroke="var(--sp-warning)" stroke-width="1.8" stroke-dasharray="4 3" />
+  <polygon points="606,218 611,209 616,218" fill="var(--sp-warning)" />
+  <polygon points="606,236 611,245 616,236" fill="var(--sp-warning)" />
+  <text x="621" y="231" fill="var(--sp-warning)" font-size="9" font-weight="600" class="mono">exceeds memory</text>
+
+  <!-- Stage 3C: CRC-Checked Disk Spill -->
+  <rect x="502" y="246" width="218" height="52" rx="10" fill="var(--sp-muted)" stroke="var(--sp-warning)" stroke-width="1.4" stroke-dasharray="5 3" />
+  <text x="516" y="268" fill="var(--sp-fg)" font-size="11.5" font-weight="600">CRC-Checked Disk Spill</text>
+  <text x="516" y="286" fill="var(--sp-muted-fg)" font-size="9" class="mono">sort · group · DISTINCT · joins</text>
+
+  <!-- Converging arrows -> Direct Wire Serialization -->
+  <path d="M 720 65 L 742 65 L 742 110 L 756 110" fill="none" stroke="var(--sp-border-strong)" stroke-width="1.8" />
+  <polygon points="754,105 763,110 754,115" fill="var(--sp-border-strong)" />
+  <path d="M 720 172 L 742 172 L 742 146 L 756 146" fill="none" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="754,141 763,146 754,151" fill="var(--sp-brand)" />
+
+  <!-- Stage 4: Direct Wire Serialization -->
+  <rect x="764" y="56" width="168" height="144" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.5" />
+  <text x="848" y="88" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Direct Wire</text>
+  <text x="848" y="106" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Serialization</text>
+  <text x="848" y="132" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="10">JSON · XML · CSV/TSV</text>
+  <text x="848" y="150" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="10">Thrift · RDF 1.2</text>
+  <text x="848" y="176" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" class="mono">backpressure · cancel</text>
+</svg>

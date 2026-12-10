@@ -36,15 +36,7 @@ Each persistent dataset carries a durable UUID and its own directory protected b
 
 Every RDF term maps to a 64-bit ID, turning each quad into four IDs stored across seven sorted, compressed permutations. Any triple or quad pattern resolves through a range scan on the permutation matching its bound positions.
 
-```mermaid
-flowchart LR
-    term["RDF term"] --> canonical{"Canonical literal within 60 bits?"}
-    canonical -->|"yes"| inline["Inline ID · 4-bit tag, 60-bit value"]
-    canonical -->|"no"| vocab["Vocabulary ID · Sorted dictionary"]
-    inline --> quad["Quad · 4 IDs"]
-    vocab --> quad
-    quad --> perms["Seven Permutations · SPO, SOP, PSO, POS, OSP, OPS, GSPO"]
-```
+![RDF term encoding into 64-bit inline or vocabulary IDs, forming 4-ID quads indexed across seven sorted permutations](images/term-id-encoding.svg)
 
 | Representation | Stored terms | Identity behavior |
 |---|---|---|

@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 404" role="img" aria-label="History (AS OF), Branches and Merges, and Backups converging on Immutable Generation Holds: point-in-time snapshot pins, linked branch forks, and backup commit leases each hold immutable gen-NNNN base files against reclamation until released.">
+  <style>
+    :root {
+      --sp-card: #ffffff;
+      --sp-muted: #f7f7f7;
+      --sp-accent: #f0f0f0;
+      --sp-fg: #181818;
+      --sp-muted-fg: #666666;
+      --sp-border: #e5e5e5;
+      --sp-border-strong: #cfcfcf;
+      --sp-brand: #985c00;
+      --sp-brand-wash: #fdf6ea;
+      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sp-card: #0f0f0f;
+        --sp-muted: #060606;
+        --sp-accent: #1c1c1c;
+        --sp-fg: #f5f5f5;
+        --sp-muted-fg: #a1a1a1;
+        --sp-border: #262626;
+        --sp-border-strong: #404040;
+        --sp-brand: #f5c761;
+        --sp-brand-wash: #241e12;
+      }
+    }
+    text { font-family: var(--sp-sans); }
+    .mono { font-family: var(--sp-mono); }
+  </style>
+
+  <!-- Outer frame -->
+  <rect x="8" y="8" width="944" height="388" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+
+  <!-- ================================================================ -->
+  <!-- LANE 1: HISTORY (AS OF)                                          -->
+  <!-- ================================================================ -->
+  <rect x="28" y="24" width="288" height="252" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="44" y="45" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">HISTORY · AS OF</text>
+
+  <rect x="42" y="56" width="260" height="44" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="54" y="75" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Dataset Identity &amp; Commits</text>
+  <text x="54" y="91" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">durable UUID · monotonic sequence</text>
+
+  <!-- Split arrows from Identity -->
+  <line x1="106" y1="100" x2="106" y2="115" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="101,113 106,121 111,113" fill="var(--sp-border-strong)" />
+  <path d="M 238 100 L 238 179" fill="none" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="233,177 238,185 243,177" fill="var(--sp-border-strong)" />
+
+  <rect x="42" y="122" width="166" height="44" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="54" y="141" fill="var(--sp-fg)" font-size="11" font-weight="600">Generations &amp; WAL</text>
+  <text x="54" y="157" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">forward &amp; undo replay</text>
+
+  <line x1="106" y1="166" x2="106" y2="179" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <polygon points="101,177 106,185 111,177" fill="var(--sp-brand)" />
+
+  <rect x="42" y="186" width="128" height="76" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.3" />
+  <text x="54" y="206" fill="var(--sp-fg)" font-size="11" font-weight="600">Point-in-Time</text>
+  <text x="54" y="222" fill="var(--sp-fg)" font-size="11" font-weight="600">&amp; Snapshots</text>
+  <text x="54" y="241" fill="var(--sp-brand)" font-size="9" class="mono">commit:N · time:</text>
+  <text x="54" y="254" fill="var(--sp-brand)" font-size="9" class="mono">snapshot:NAME</text>
+
+  <rect x="180" y="186" width="122" height="76" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="192" y="206" fill="var(--sp-fg)" font-size="11" font-weight="600">Diffs &amp; Feed</text>
+  <text x="192" y="226" fill="var(--sp-muted-fg)" font-size="9.5">RDF Patch diffs</text>
+  <text x="192" y="242" fill="var(--sp-muted-fg)" font-size="9.5">SSE change feed</text>
+  <text x="192" y="256" fill="var(--sp-muted-fg)" font-size="9" class="mono">SPARQL history</text>
+
+  <!-- ================================================================ -->
+  <!-- LANE 2: BRANCHES & MERGES                                        -->
+  <!-- ================================================================ -->
+  <rect x="336" y="24" width="288" height="252" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="352" y="45" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">BRANCHES &amp; MERGES</text>
+
+  <rect x="350" y="56" width="260" height="40" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="480" y="74" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Upstream Generation at Fork</text>
+  <text x="480" y="89" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">shared immutable base files</text>
+
+  <!-- Fork arrows -->
+  <line x1="412" y1="96" x2="412" y2="111" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="407,109 412,117 417,109" fill="var(--sp-border-strong)" />
+  <line x1="548" y1="96" x2="548" y2="111" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <polygon points="543,109 548,117 553,109" fill="var(--sp-brand)" />
+
+  <rect x="350" y="118" width="124" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="412" y="139" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Main</text>
+  <text x="412" y="156" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">later commits</text>
+
+  <rect x="486" y="118" width="124" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.3" />
+  <text x="548" y="139" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Branch</text>
+  <text x="548" y="156" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" class="mono">own delta &amp; WAL</text>
+
+  <!-- Merge arrows -->
+  <line x1="412" y1="166" x2="412" y2="180" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="407,178 412,186 417,178" fill="var(--sp-border-strong)" />
+  <line x1="532" y1="166" x2="532" y2="180" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="527,178 532,186 537,178" fill="var(--sp-border-strong)" />
+
+  <rect x="350" y="187" width="236" height="32" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="468" y="207" text-anchor="middle" fill="var(--sp-fg)" font-size="11" font-weight="600">Three-Way or Replay Merge</text>
+
+  <line x1="468" y1="219" x2="468" y2="229" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="463,227 468,234 473,227" fill="var(--sp-border-strong)" />
+
+  <rect x="350" y="235" width="236" height="28" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="468" y="253" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="10" class="mono">Guarded merge transaction</text>
+
+  <!-- ================================================================ -->
+  <!-- LANE 3: BACKUPS                                                  -->
+  <!-- ================================================================ -->
+  <rect x="644" y="24" width="288" height="252" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="660" y="45" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">BACKUPS</text>
+
+  <rect x="658" y="56" width="260" height="68" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.3" />
+  <text x="672" y="79" fill="var(--sp-fg)" font-size="12" font-weight="600">Capture at Commit Boundary</text>
+  <text x="672" y="98" fill="var(--sp-muted-fg)" font-size="10">Records commit + exact file bounds</text>
+  <text x="672" y="114" fill="var(--sp-brand)" font-size="9.5" class="mono">holds generation lease during upload</text>
+
+  <line x1="788" y1="124" x2="788" y2="147" stroke="var(--sp-border-strong)" stroke-width="1.8" />
+  <polygon points="783,145 788,154 793,145" fill="var(--sp-border-strong)" />
+
+  <rect x="658" y="156" width="260" height="106" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="672" y="180" fill="var(--sp-fg)" font-size="12" font-weight="600">Deduplicated Repository</text>
+  <text x="672" y="200" fill="var(--sp-muted-fg)" font-size="10">Content-addressed chunks &amp; manifests</text>
+  <text x="672" y="218" fill="var(--sp-muted-fg)" font-size="10">Filesystem &amp; S3 · optional encryption</text>
+  <text x="672" y="240" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">staged &amp; verified restore · GC</text>
+
+  <!-- ================================================================ -->
+  <!-- CONVERGENCE ARROWS -> GENERATION HOLDS                           -->
+  <!-- ================================================================ -->
+  <!-- From Point-in-Time & Snapshots -->
+  <line x1="106" y1="262" x2="106" y2="307" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="101,305 106,315 111,305" fill="var(--sp-brand)" />
+  <text x="116" y="298" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">snapshot pins</text>
+
+  <!-- From Branch (right edge rail inside Lane 2 down to holds) -->
+  <path d="M 600 166 L 600 307" fill="none" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="595,305 600,315 605,305" fill="var(--sp-brand)" />
+  <text x="590" y="298" text-anchor="end" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">linked fork</text>
+
+  <!-- From Capture at Commit Boundary (right edge rail inside Lane 3 down to holds) -->
+  <path d="M 918 90 L 924 90 L 924 294 L 788 294 L 788 307" fill="none" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="783,305 788,315 793,305" fill="var(--sp-brand)" />
+  <text x="778" y="298" text-anchor="end" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">backup lease</text>
+
+  <!-- ================================================================ -->
+  <!-- BOTTOM CONVERGENCE BAR: IMMUTABLE GENERATION HOLDS               -->
+  <!-- ================================================================ -->
+  <rect x="28" y="316" width="904" height="62" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <rect x="44" y="328" width="212" height="20" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="150" y="342" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">IMMUTABLE GENERATION HOLDS</text>
+  <text x="270" y="342" fill="var(--sp-fg)" font-size="12" font-weight="600">Shared gen-NNNN Lifecycle</text>
+  <text x="44" y="365" fill="var(--sp-muted-fg)" font-size="10.5">Immutable generations remain on disk while held by any reader, snapshot pin, retention window, branch, or backup lease.</text>
+</svg>
