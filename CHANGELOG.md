@@ -16,11 +16,12 @@ elements with `made` (`F ⊓ made ⊑ W1`). Classes above a slot filler or reach
 through guarded unions take `made` on probes rather than axioms so later witnesses stay
 satisfiable. Split bounds guard counted definitions and unions of named classes, run an
 avoiding pass over extra superclasses left by earlier bounds, and shift later picks of
-nested unions to break phase alignment. The lower bound adds the Horn axiom `F ⊓ ∃R⁻.(H1 ⊓ H2) ⊑ A` whenever `H1 ⊑ ≥n R.A`,
-`H2 ⊑ ≤n R.F` and `A ⊑ F` holds in the lower bound. Once the lower bound is final, upper
-bounds fold into a compact streaming intersection and release their taxonomies and
-closures immediately, and the discretionary bounds ceiling adds the 1 GiB Horn floor on
-top of the live fallback state so one-thread and four-thread runs share the same headroom.
+nested unions to break phase alignment. The lower bound adds the Horn axiom
+`F ⊓ ∃R⁻.(H1 ⊓ H2) ⊑ A` whenever `H1 ⊑ ≥n R.A`, `H2 ⊑ ≤n R.F` and `A ⊑ F` holds in the
+lower bound. Once the lower bound is final, upper bounds fold into a compact streaming
+intersection and release their taxonomies and closures immediately, and the discretionary
+bounds ceiling adds the 1 GiB Horn floor on top of the live fallback state so one-thread
+and four-thread runs share the same headroom.
 
 Modules with reflexive object properties or self restrictions receive one fresh asserted
 individual of `owl:Thing` for their Tier D settling run. When Tier D still passes a bound

@@ -92,8 +92,10 @@ comparisons. All 300 EL taxonomies and their compared statuses matched Batch
 parse rejects delimit coverage. Full coverage of accepted inputs, a global DL
 proof and qualified Intel timings remain separate requirements under item 603.
 
-[Horn bounds after a fallback](#horn-bounds-after-a-fallback) settle 55 of the 384
-held-out and final ORE 2015 DL inputs. On `forge` at four threads with a 180-second limit,
+The initial build of [Horn bounds after a fallback](#horn-bounds-after-a-fallback) settled
+55 of the 384 held-out and final ORE 2015 DL inputs, before guarded bounds, assigned picks,
+the larger settling bound, split upper bounds and the SRIQ(D) module tableau settled 33
+more. On `forge` at four threads with a 180-second limit,
 the build of `d47b5392f` with the bounds classifies 322 inputs completely against 266 at
 `dc71e3d44`, 61 stay partial and one times out, and no input that was complete lost its
 answer. The bounds settle 55 of the 56 inputs gained, 21 of them with rows from the
@@ -227,6 +229,17 @@ holds. The 46 inputs whose bounds decline take 207 s in total against 202 s, and
 whole sweep took 820 s and 836 s in two runs against 810 s. `ore_ont_5107` holds `≥300 together_with`, which the
 Horn rules left out, so its lower bound gave no answer. The run now answers, and the
 bounds decline later, where no pick of an enumeration of 24 individuals is consistent.
+
+Split upper bounds, the synthetic `owl:Thing` individual for modules with reflexive
+properties or self restrictions, and the SRIQ(D) module tableau settle the seven
+remaining ORE 2015 DL inputs whose open-class modules passed Tier D's conclusion or
+memory bounds. On `forge` at four threads with cautious expansion and default memory,
+`ore_ont_1603` completes in 2.7 s, `ore_ont_11554` in 7.8 s, `ore_ont_7532` in 13.3 s,
+`ore_ont_11695` in 13.5 s, and `ore_ont_13229`, `ore_ont_5162` and `ore_ont_9791` in
+21.4 to 22.2 s, with byte-identical taxonomy and realization outputs across one and
+four threads under both cautious and eager expansion. Konclude 0.7.0-1138 on `atlas`
+matches all seven strictly on consistency, reduced taxonomy across 189,316 classes
+with zero unentailed and zero missing direct edges, and individual realization.
 
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
 Horn and disjunctive rules, including counting, rooted classification and datatype-checker

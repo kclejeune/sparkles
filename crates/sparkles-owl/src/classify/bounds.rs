@@ -2557,10 +2557,12 @@ pub(super) fn classify(
                 };
                 drop((rooted, module, seed));
                 *tableau = tests;
+                let before_heap = heap(&proved);
                 sort(&mut proved, limits)?;
                 proved.dedup();
-                let heap = heap(&proved);
-                Ok(Some(Rows::proved(proved, heap)))
+                let after_heap = heap(&proved);
+                meter.free(before_heap.saturating_sub(after_heap));
+                Ok(Some(Rows::proved(proved, after_heap)))
             }
         }
     };

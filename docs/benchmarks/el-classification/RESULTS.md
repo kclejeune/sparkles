@@ -194,16 +194,30 @@ The 46 inputs whose bounds decline take 207 s in total against 202 s. The whole 
 took 836 s against 810 s, and 820 s in an earlier run of the same code, so the host's
 variation between sweeps is of the size of the difference. Among the inputs that the
 change reaches, `ore_ont_9791`, `ore_ont_11695` and `ore_ont_13229`, whose modules pass
-the memory the bounds may hold, take 1.8 to 2.4 s more, and `ore_ont_7712` 1.8 s more. Measured with bounds that the caller set,
-the modules that still decline need the work below, which
-[roadmap item 1748](../../ROADMAP.md) owns.
+the memory the bounds may hold, take 1.8 to 2.4 s more, and `ore_ont_7712` 1.8 s more.
 
-| Module of | Axioms | What its run of Tier D needs |
-|---|---:|---|
-| `ore_ont_11554` | 668 | 20.8 million conclusions with counting, 75 s |
-| `ore_ont_1603` | 1,086 | More than 100 million conclusions with counting |
-| `ore_ont_7532` | 3,228 | A rooted run, for its reflexive properties and self restriction, and 9.8 million conclusions, 12 s |
-| `ore_ont_11695`, `ore_ont_13229`, `ore_ont_5162`, `ore_ont_9791` | 43,592 to 43,991 | More than 6 GiB with counting, where the bounds hold 1 to 1.6 GiB |
+### Split upper bounds and the SRIQ(D) module tableau
+
+The seven modules that still declined under Tier D's conclusion or memory bounds are
+settled by split upper bounds, a fresh synthetic `owl:Thing` individual for modules with
+reflexive properties or self restrictions, and the SRIQ(D) module tableau. On `forge`,
+the release `el_classify` example classifies all seven inputs completely at four threads
+with cautious expansion within default memory.
+
+| Input | Module axioms | Previous Tier D bottleneck | Forge 4-thread cautious time |
+|---|---:|---|---:|
+| `ore_ont_1603` | 1,086 | More than 100 million conclusions with counting | 2.7 s |
+| `ore_ont_11554` | 668 | 20.8 million conclusions with counting | 7.8 s |
+| `ore_ont_7532` | 3,228 | Rooted run and 9.8 million conclusions | 13.3 s |
+| `ore_ont_11695` | 43,592 to 43,991 | More than 6 GiB with counting | 13.5 s |
+| `ore_ont_13229`, `ore_ont_5162`, `ore_ont_9791` | 43,592 to 43,991 | More than 6 GiB with counting | 21.4 to 22.2 s |
+
+All seven inputs give byte-identical taxonomy and realization outputs across one and
+four threads under both cautious and eager expansion. Konclude 0.7.0-1138 on `atlas`
+matches all seven strictly on consistency, reduced taxonomy across 189,316 classes with
+zero unentailed and zero missing direct edges, and individual realization.
+[Roadmap item 1748](../../ROADMAP.md) retains the remaining four inputs whose Horn runs
+pass memory before the bounds run.
 
 ## Constructs outside the datatype checker and named data values on the ORE 2015 DL set
 

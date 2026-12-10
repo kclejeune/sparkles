@@ -3,20 +3,29 @@
 //! The run of Tier D on a module derives every consequence of every class at once, and
 //! on a module with universal restrictions over inverse properties beside disjunctions
 //! it passes its bound on conclusions. This module decides the same rows one
-//! satisfiability test at a time, with the tableau algorithm for SHIQ of Horrocks,
+//! satisfiability test at a time, with a tableau for SRIQ(D) following Horrocks,
 //! Sattler and Tobies ("Practical reasoning for very expressive description logics",
-//! Logic Journal of the IGPL 8(3), 2000): the expansion rules for conjunctions,
-//! disjunctions, universal restrictions, transitive properties and at-least and at-most
-//! restrictions with the choose rule, pairwise blocking between ancestors, and
-//! dependency-directed backtracking. It was built from that paper and from the lazy
-//! unfolding and absorption of Horrocks ("Implementation and optimisation techniques",
-//! chapter 9 of the Description Logic Handbook, 2003).
+//! Logic Journal of the IGPL 8(3), 2000), Horrocks, Kutz and Sattler ("The Even More
+//! Irresistible SROIQ", KR 2006) and Motik, Shearer and Horrocks ("Hypertableau
+//! reasoning for description logics", JAIR 36, 2009): expansion rules for conjunctions,
+//! disjunctions, universal restrictions over transitive properties and ε-eliminated
+//! automata for regular property chains, at-least and at-most restrictions with the
+//! choose rule, reflexive, irreflexive, asymmetric and disjoint simple properties,
+//! `ObjectHasSelf` loop tracking and merging, local datatype satisfiability checks
+//! through `dtcheck`, pairwise anywhere blocking, and dependency-directed backtracking.
+//! It also uses the lazy unfolding and absorption of Horrocks ("Implementation and
+//! optimisation techniques", chapter 9 of the Description Logic Handbook, 2003).
 //!
-//! *The fragment.* The module must hold only class axioms and the hierarchy, inverses,
-//! symmetry, transitivity and functionality of object properties, with domains and
-//! ranges. Class expressions are built from named classes with intersections, unions,
-//! complements and existential, universal and number restrictions. A number restriction
-//! over a property with a transitive property below it, and any other construct, makes
+//! *The fragment.* The module must hold only class axioms, object property axioms
+//! (hierarchy, inverses, symmetry, transitivity, regular property chains, reflexivity,
+//! irreflexivity, asymmetry, disjointness, functionality, domains and ranges), data
+//! property axioms (hierarchy, ranges, disjointness, functionality and domains), and
+//! datatype definitions. Class expressions are built from named classes with
+//! intersections, unions, complements, existential, universal, number, self
+//! (`ObjectHasSelf`) and data restrictions. Non-simple properties (transitive, chain
+//! super-properties, or above one) in number restrictions, self restrictions, or
+//! irreflexive, asymmetric, disjoint or functional axioms, non-regular chains,
+//! individuals or nominals, top or bottom properties, and any other construct make
 //! [`Kb::read`] decline, and the caller keeps what it had.
 //!
 //! *The axioms.* Every inclusion `C ⊑ D` is read as the disjunction `¬C ⊔ D` in negation
@@ -34,8 +43,8 @@
 //! every named class outside that label false at the root, or to a clash under every
 //! choice, which shows it unsatisfiable. Each concept carries the choices it depends
 //! on, and a clash returns to the latest choice among its dependencies. A rule that
-//! makes a node runs only when no other rule applies and only at a node that no
-//! ancestor pair blocks.
+//! makes a node runs only when no other rule applies and only at a node that no earlier
+//! unblocked pair blocks (pairwise anywhere blocking).
 //!
 //! *The rows.* For a class `C` of the open classes the first test is `C` alone. Its
 //! model leaves as candidates the classes in the root's label that the lower bound does
@@ -125,13 +134,23 @@ struct Reserve {
 
 impl Reserve {
     fn need(&mut self, bytes: usize, s: &Scratch<'_>) -> Result<(), Error> {
-        self.used = self.used.saturating_add(bytes);
-        if self.used > self.reserved {
-            let more = (self.used - self.reserved).max(CHUNK);
+        let used = self.used.saturating_add(bytes);
+        if used > self.reserved {
+            let more = (used - self.reserved).max(CHUNK);
             s.grow(more)?;
             self.reserved += more;
         }
+        self.used = used;
         Ok(())
+    }
+
+    fn release(&mut self, bytes: usize, s: &Scratch<'_>) {
+        self.used = self.used.saturating_sub(bytes);
+        let keep = self.used.saturating_add(CHUNK);
+        if self.reserved > keep {
+            s.meter.free(self.reserved - keep);
+            self.reserved = keep;
+        }
     }
 
     fn free(&mut self, s: &Scratch<'_>) {
@@ -1391,41 +1410,71 @@ impl Kb {
         };
         // Property-name equivalence classes (r and inv(r) share one rank).
         // Edge p -> q iff some orientation of p is below some orientation of q.
-        let mut p_reach: Vec<Vec<bool>> = vec![vec![false; props]; props];
+        let Some(p_reach_bytes) = props.checked_mul(props) else {
+            return Ok(None);
+        };
+        self.mem.need(p_reach_bytes, s)?;
+        let mut p_reach: Vec<bool> = vec![false; p_reach_bytes];
         for r in 0..roles {
+            if !s.spend(1 + self.sup[r].len())? {
+                return Ok(None);
+            }
             let p = r / 2;
             for &u in self.sup[r].iter() {
-                p_reach[p][u as usize / 2] = true;
+                p_reach[p * props + u as usize / 2] = true;
             }
         }
         // Group property names into SCCs under p_reach
+        let rank_of_bytes = props.saturating_mul(size_of::<usize>());
+        self.mem.need(rank_of_bytes, s)?;
         let mut rank_of = vec![usize::MAX; props];
         let mut ranks = 0usize;
         for p in 0..props {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             if rank_of[p] != usize::MAX {
                 continue;
             }
+            if !s.spend(props - p)? {
+                return Ok(None);
+            }
             for q in p..props {
-                if p_reach[p][q] && p_reach[q][p] {
+                if p_reach[p * props + q] && p_reach[q * props + p] {
                     rank_of[q] = ranks;
                 }
             }
             ranks += 1;
         }
+        drop(p_reach);
+        self.mem.release(p_reach_bytes, s);
+
         // Directed edges of the strict partial order `≺` on ranks
+        let mut prec_bytes = ranks.saturating_mul(size_of::<Vec<usize>>());
+        self.mem.need(prec_bytes, s)?;
         let mut prec: Vec<Vec<usize>> = vec![Vec::new(); ranks];
         for r in 0..roles {
+            if !s.spend(1 + self.sup[r].len())? {
+                return Ok(None);
+            }
             let a = rank_of[r / 2];
             for &u in self.sup[r].iter() {
                 let b = rank_of[u as usize / 2];
                 if a != b {
+                    let add = 2 * size_of::<usize>();
+                    self.mem.need(add, s)?;
+                    prec_bytes = prec_bytes.saturating_add(add);
                     prec[a].push(b);
                 }
             }
         }
         // Validate every chain against the 4 regular forms
+        let mut reg_chains_bytes = 0usize;
         let mut reg_chains: Vec<(usize, u8, Vec<u32>, u32)> = Vec::new();
         for (w, r) in chains {
+            if !s.spend(1 + w.len())? {
+                return Ok(None);
+            }
             let r = *r;
             let rr = rank_of[r as usize / 2];
             if w.len() == 2 && dir_equiv(&self.sup, w[0], r) && dir_equiv(&self.sup, w[1], r) {
@@ -1433,34 +1482,42 @@ impl Kb {
                 self.transitive[inv(r) as usize] = true;
                 continue;
             }
-            if dir_equiv(&self.sup, w[0], r)
+            let (kind, sub_slice): (u8, &[u32]) = if dir_equiv(&self.sup, w[0], r)
                 && w[1..].iter().all(|&x| rank_of[x as usize / 2] != rr)
             {
-                for &x in &w[1..] {
-                    prec[rank_of[x as usize / 2]].push(rr);
-                }
-                reg_chains.push((rr, 1, w[1..].to_vec(), r));
+                (1, &w[1..])
             } else if dir_equiv(&self.sup, *w.last().unwrap(), r)
                 && w[..w.len() - 1]
                     .iter()
                     .all(|&x| rank_of[x as usize / 2] != rr)
             {
-                for &x in &w[..w.len() - 1] {
-                    prec[rank_of[x as usize / 2]].push(rr);
-                }
-                reg_chains.push((rr, 2, w[..w.len() - 1].to_vec(), r));
+                (2, &w[..w.len() - 1])
             } else if w.iter().all(|&x| rank_of[x as usize / 2] != rr) {
-                for &x in w {
-                    prec[rank_of[x as usize / 2]].push(rr);
-                }
-                reg_chains.push((rr, 0, w.clone(), r));
+                (0, w.as_slice())
             } else {
                 return Ok(None);
+            };
+            let prec_add = sub_slice.len().saturating_mul(2 * size_of::<usize>());
+            let chain_add = size_of::<(usize, u8, Vec<u32>, u32)>()
+                .saturating_add(sub_slice.len().saturating_mul(size_of::<u32>()));
+            self.mem.need(prec_add.saturating_add(chain_add), s)?;
+            prec_bytes = prec_bytes.saturating_add(prec_add);
+            reg_chains_bytes = reg_chains_bytes.saturating_add(chain_add);
+            for &x in sub_slice {
+                prec[rank_of[x as usize / 2]].push(rr);
             }
+            reg_chains.push((rr, kind, sub_slice.to_vec(), r));
         }
         // Topological sort of ranks (Kahn's algorithm)
+        let topo_tmp_bytes = 2 * ranks.saturating_mul(size_of::<usize>());
+        let order_bytes = ranks.saturating_mul(size_of::<usize>());
+        self.mem
+            .need(topo_tmp_bytes.saturating_add(order_bytes), s)?;
         let mut indeg = vec![0usize; ranks];
         for list in &mut prec {
+            if !s.spend(1 + list.len())? {
+                return Ok(None);
+            }
             list.sort_unstable();
             list.dedup();
             for &b in list.iter() {
@@ -1470,6 +1527,9 @@ impl Kb {
         let mut order: Vec<usize> = Vec::with_capacity(ranks);
         let mut q: Vec<usize> = (0..ranks).filter(|&i| indeg[i] == 0).collect();
         while let Some(u) = q.pop() {
+            if !s.spend(1 + prec[u].len())? {
+                return Ok(None);
+            }
             order.push(u);
             for &v in &prec[u] {
                 indeg[v] -= 1;
@@ -1478,41 +1538,81 @@ impl Kb {
                 }
             }
         }
+        drop((prec, indeg, q));
+        self.mem
+            .release(prec_bytes.saturating_add(topo_tmp_bytes), s);
         if order.len() != ranks {
             return Ok(None);
         }
         // Mark `has_chain[r]` for any role that has a non-trivial chain at or below it
         for &(_, _, _, r) in &reg_chains {
+            if !s.spend(1 + self.sup[r as usize].len())? {
+                return Ok(None);
+            }
             for &u in self.sup[r as usize].iter() {
                 self.has_chain[u as usize] = true;
             }
         }
-        // Propagate `has_chain` upward along the hierarchy (already done via sup above)
-        // and collect roles that need an ε-NFA (chained roles + any transitive role they depend on)
-        let mut needed = self.has_chain.clone();
-        for &rank in order.iter().rev() {
-            // If any role in `rank` is needed, mark roles in its chains and transitive subroles
-            let mut rank_needed = false;
-            for r in 0..roles {
-                if rank_of[r / 2] == rank && needed[r] {
-                    rank_needed = true;
-                    break;
+        // Mark non-simple roles (transitive or chained, closed upward) so that a chain
+        // component with a transitive or chained sub-property also builds a sub-automaton.
+        let needed_bytes = 2 * roles;
+        let group_bytes = ranks
+            .saturating_mul(2 * size_of::<Vec<u32>>())
+            .saturating_add(roles.saturating_mul(size_of::<u32>()))
+            .saturating_add(reg_chains.len().saturating_mul(size_of::<usize>()));
+        self.mem.need(needed_bytes.saturating_add(group_bytes), s)?;
+        let mut non_simple = vec![false; roles];
+        for r in 0..roles {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            if self.transitive[r] || self.has_chain[r] {
+                if !s.spend(self.sup[r].len())? {
+                    return Ok(None);
+                }
+                for &up in self.sup[r].iter() {
+                    non_simple[up as usize] = true;
                 }
             }
-            if !rank_needed {
+        }
+        let mut roles_in_rank: Vec<Vec<u32>> = vec![Vec::new(); ranks];
+        for r in 0..roles as u32 {
+            roles_in_rank[rank_of[r as usize / 2]].push(r);
+        }
+        let mut chains_in_rank: Vec<Vec<usize>> = vec![Vec::new(); ranks];
+        for (idx, &(rr, ..)) in reg_chains.iter().enumerate() {
+            chains_in_rank[rr].push(idx);
+        }
+        // Collect roles that need an ε-NFA (chained roles + any non-simple role they depend on)
+        let mut needed = self.has_chain.clone();
+        for &rank in order.iter().rev() {
+            if !s.spend(1 + roles_in_rank[rank].len())? {
+                return Ok(None);
+            }
+            if !roles_in_rank[rank].iter().any(|&r| needed[r as usize]) {
                 continue;
             }
-            for &(_, _, ref sub, r) in &reg_chains {
-                if rank_of[r as usize / 2] == rank && needed[r as usize] {
+            for &ci in &chains_in_rank[rank] {
+                let &(_, _, ref sub, r) = &reg_chains[ci];
+                if !s.spend(1 + sub.len())? {
+                    return Ok(None);
+                }
+                if needed[r as usize] {
                     for &w in sub {
-                        if self.transitive[w as usize] || self.has_chain[w as usize] {
+                        if non_simple[w as usize] {
                             needed[w as usize] = true;
                         }
                     }
                 }
             }
             for sub in 0..roles {
-                if self.transitive[sub] || self.has_chain[sub] {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if non_simple[sub] {
+                    if !s.spend(self.sup[sub].len())? {
+                        return Ok(None);
+                    }
                     for &u in self.sup[sub].iter() {
                         if rank_of[u as usize / 2] == rank && needed[u as usize] {
                             needed[sub] = true;
@@ -1522,29 +1622,63 @@ impl Kb {
             }
         }
         // Build ε-NFAs in topological order of ranks
+        let sub_auto_bytes = roles.saturating_mul(size_of::<Option<(usize, usize)>>());
+        self.mem.need(sub_auto_bytes, s)?;
+        let mut build_tmp_bytes = rank_of_bytes
+            .saturating_add(reg_chains_bytes)
+            .saturating_add(order_bytes)
+            .saturating_add(needed_bytes)
+            .saturating_add(group_bytes)
+            .saturating_add(sub_auto_bytes);
         let mut eps: Vec<Vec<usize>> = Vec::new();
         let mut trans: Vec<Vec<(u32, usize)>> = Vec::new();
         let mut sub_auto: Vec<Option<(usize, usize)>> = vec![None; roles];
-        let new_state = |eps: &mut Vec<Vec<usize>>, trans: &mut Vec<Vec<(u32, usize)>>| {
+        let new_state = |eps: &mut Vec<Vec<usize>>,
+                         trans: &mut Vec<Vec<(u32, usize)>>,
+                         mem: &mut Reserve,
+                         tmp: &mut usize,
+                         s: &Scratch<'_>|
+         -> Result<Option<usize>, Error> {
             if eps.len() >= MAX_NFA_STATES {
-                return None;
+                return Ok(None);
             }
+            let add = 2 * (size_of::<Vec<usize>>() + size_of::<Vec<(u32, usize)>>());
+            mem.need(add, s)?;
+            *tmp = tmp.saturating_add(add);
             let id = eps.len();
             eps.push(Vec::new());
             trans.push(Vec::new());
-            Some(id)
+            Ok(Some(id))
         };
         let copy_sub = |eps: &mut Vec<Vec<usize>>,
                         trans: &mut Vec<Vec<(u32, usize)>>,
                         lo: usize,
                         hi: usize,
                         from: usize,
-                        to: usize|
-         -> Option<()> {
+                        to: usize,
+                        mem: &mut Reserve,
+                        tmp: &mut usize,
+                        s: &Scratch<'_>|
+         -> Result<Option<()>, Error> {
             let count = hi - lo;
             if eps.len() + count > MAX_NFA_STATES {
-                return None;
+                return Ok(None);
             }
+            let mut edges_e = 2usize;
+            let mut edges_t = 0usize;
+            for st in lo..hi {
+                edges_e = edges_e.saturating_add(eps[st].len());
+                edges_t = edges_t.saturating_add(trans[st].len());
+            }
+            if !s.spend(count.saturating_add(edges_e).saturating_add(edges_t))? {
+                return Ok(None);
+            }
+            let add = count
+                .saturating_mul(2 * (size_of::<Vec<usize>>() + size_of::<Vec<(u32, usize)>>()))
+                .saturating_add(edges_e.saturating_mul(2 * size_of::<usize>()))
+                .saturating_add(edges_t.saturating_mul(2 * size_of::<(u32, usize)>()));
+            mem.need(add, s)?;
+            *tmp = tmp.saturating_add(add);
             let base = eps.len();
             for st in lo..hi {
                 let e: Vec<usize> = eps[st].iter().map(|&t| base + (t - lo)).collect();
@@ -1557,18 +1691,25 @@ impl Kb {
             }
             eps[from].push(base);
             eps[base + 1].push(to);
-            Some(())
+            Ok(Some(()))
         };
         // Group roles of each rank into directed SCCs
         let mut dir_sccs: Vec<Vec<u32>> = Vec::new();
         for &rank in &order {
-            let mut in_rank: Vec<u32> = (0..roles as u32)
-                .filter(|&r| rank_of[r as usize / 2] == rank)
-                .collect();
+            let in_rank = &roles_in_rank[rank];
+            if !s.spend(1 + in_rank.len())? {
+                return Ok(None);
+            }
             let mut used = vec![false; in_rank.len()];
             for i in 0..in_rank.len() {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
                 if used[i] {
                     continue;
+                }
+                if !s.spend(in_rank.len() - i)? {
+                    return Ok(None);
                 }
                 let mut d = Vec::new();
                 for j in i..in_rank.len() {
@@ -1580,12 +1721,22 @@ impl Kb {
                 if !d.iter().any(|&r| needed[r as usize]) {
                     continue;
                 }
-                let Some(s_d) = new_state(&mut eps, &mut trans) else {
+                let Some(s_d) =
+                    new_state(&mut eps, &mut trans, &mut self.mem, &mut build_tmp_bytes, s)?
+                else {
                     return Ok(None);
                 };
-                let Some(f_d) = new_state(&mut eps, &mut trans) else {
+                let Some(f_d) =
+                    new_state(&mut eps, &mut trans, &mut self.mem, &mut build_tmp_bytes, s)?
+                else {
                     return Ok(None);
                 };
+                let add = d
+                    .len()
+                    .saturating_mul(2 * size_of::<(u32, usize)>())
+                    .saturating_add(2 * size_of::<usize>());
+                self.mem.need(add, s)?;
+                build_tmp_bytes = build_tmp_bytes.saturating_add(add);
                 for &r in &d {
                     trans[s_d].push((r, f_d));
                 }
@@ -1595,16 +1746,34 @@ impl Kb {
                 // Embed sub-automata of strict subroles (already built in earlier ranks)
                 let rep = d[0];
                 for sub in 0..roles as u32 {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
                     if !d.contains(&sub)
                         && self.sup[sub as usize].binary_search(&rep).is_ok()
                         && let Some((lo, hi)) = sub_auto[sub as usize]
-                        && copy_sub(&mut eps, &mut trans, lo, hi, s_d, f_d).is_none()
+                        && copy_sub(
+                            &mut eps,
+                            &mut trans,
+                            lo,
+                            hi,
+                            s_d,
+                            f_d,
+                            &mut self.mem,
+                            &mut build_tmp_bytes,
+                            s,
+                        )?
+                        .is_none()
                     {
                         return Ok(None);
                     }
                 }
                 // Embed chains whose RHS is in `d`
-                for &(_, kind, ref seq, r) in &reg_chains {
+                for &ci in &chains_in_rank[rank] {
+                    let &(_, kind, ref seq, r) = &reg_chains[ci];
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
                     if !d.contains(&r) {
                         continue;
                     }
@@ -1615,19 +1784,44 @@ impl Kb {
                     };
                     let mut cur = start;
                     for (idx, &w) in seq.iter().enumerate() {
+                        if !s.spend(1)? {
+                            return Ok(None);
+                        }
                         let next = if idx + 1 == seq.len() {
                             end
                         } else {
-                            let Some(st) = new_state(&mut eps, &mut trans) else {
+                            let Some(st) = new_state(
+                                &mut eps,
+                                &mut trans,
+                                &mut self.mem,
+                                &mut build_tmp_bytes,
+                                s,
+                            )?
+                            else {
                                 return Ok(None);
                             };
                             st
                         };
                         if let Some((lo, hi)) = sub_auto[w as usize] {
-                            if copy_sub(&mut eps, &mut trans, lo, hi, cur, next).is_none() {
+                            if copy_sub(
+                                &mut eps,
+                                &mut trans,
+                                lo,
+                                hi,
+                                cur,
+                                next,
+                                &mut self.mem,
+                                &mut build_tmp_bytes,
+                                s,
+                            )?
+                            .is_none()
+                            {
                                 return Ok(None);
                             }
                         } else {
+                            let edge_add = 2 * size_of::<(u32, usize)>();
+                            self.mem.need(edge_add, s)?;
+                            build_tmp_bytes = build_tmp_bytes.saturating_add(edge_add);
                             trans[cur].push((w, next));
                         }
                         cur = next;
@@ -1638,10 +1832,12 @@ impl Kb {
                     sub_auto[r as usize] = Some((s_d, hi));
                 }
                 if d.iter().any(|&r| self.has_chain[r as usize]) {
+                    let d_add = size_of::<Vec<u32>>().saturating_add(d.len() * size_of::<u32>());
+                    self.mem.need(d_add, s)?;
+                    build_tmp_bytes = build_tmp_bytes.saturating_add(d_add);
                     dir_sccs.push(d);
                 }
             }
-            in_rank.clear();
         }
         // ε-elimination for every directed SCC with `has_chain`
         for d in dir_sccs {
@@ -1651,13 +1847,27 @@ impl Kb {
             let accept_state = lo + 1;
             let local_n = hi - lo;
             // ε-closure of each state in `lo..hi`
+            let mut elim_bytes =
+                local_n.saturating_mul(size_of::<Vec<usize>>() + 1 + size_of::<usize>());
+            self.mem.need(elim_bytes, s)?;
             let mut closures: Vec<Vec<usize>> = vec![Vec::new(); local_n];
             for i in 0..local_n {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
                 let mut vis = vec![false; local_n];
                 let mut st = vec![lo + i];
                 vis[i] = true;
                 let mut cl = Vec::new();
                 while let Some(u) = st.pop() {
+                    if !s.spend(1 + eps[u].len())? {
+                        return Ok(None);
+                    }
+                    if cl.len() == cl.capacity() {
+                        let grow = cl.capacity().max(4).saturating_mul(size_of::<usize>());
+                        self.mem.need(grow, s)?;
+                        elim_bytes = elim_bytes.saturating_add(grow);
+                    }
                     cl.push(u);
                     for &v in &eps[u] {
                         if (lo..hi).contains(&v) && !vis[v - lo] {
@@ -1672,11 +1882,16 @@ impl Kb {
             // BFS reachable states from `lo` (deduping identical ε-closures)
             let mut id_of: HashMap<Vec<usize>, u32> = HashMap::new();
             let mut work: Vec<(Vec<usize>, u32)> = Vec::new();
-            let start_cl = closures[0].clone();
             let start_id = self.nfa_accept.len() as u32;
             if start_id as usize >= MAX_NFA_STATES {
                 return Ok(None);
             }
+            let start_entry = 2 * (size_of::<Vec<usize>>() + size_of::<u32>())
+                + size_of::<(Vec<usize>, u32)>()
+                + 2 * closures[0].len().saturating_mul(size_of::<usize>());
+            self.mem.need(start_entry, s)?;
+            elim_bytes = elim_bytes.saturating_add(start_entry);
+            let start_cl = closures[0].clone();
             self.mem
                 .need(size_of::<bool>() + 2 * size_of::<Box<[(u32, u32)]>>(), s)?;
             self.nfa_accept
@@ -1689,10 +1904,15 @@ impl Kb {
                 if !s.spend(1)? {
                     return Ok(None);
                 }
-                let (cl, cur_id) = work[head].clone();
+                let cl = std::mem::take(&mut work[head].0);
+                let cur_id = work[head].1;
                 head += 1;
                 let mut out: Vec<(u32, u32)> = Vec::new();
+                let mut out_tmp = 0usize;
                 for &u in &cl {
+                    if !s.spend(1 + trans[u].len())? {
+                        return Ok(None);
+                    }
                     for &(role, dst) in &trans[u] {
                         if !(lo..hi).contains(&dst) {
                             continue;
@@ -1705,6 +1925,11 @@ impl Kb {
                             if id as usize >= MAX_NFA_STATES {
                                 return Ok(None);
                             }
+                            let entry_bytes = 2 * (size_of::<Vec<usize>>() + size_of::<u32>())
+                                + size_of::<(Vec<usize>, u32)>()
+                                + 2 * dst_cl.len().saturating_mul(size_of::<usize>());
+                            self.mem.need(entry_bytes, s)?;
+                            elim_bytes = elim_bytes.saturating_add(entry_bytes);
                             self.mem
                                 .need(size_of::<bool>() + 2 * size_of::<Box<[(u32, u32)]>>(), s)?;
                             self.nfa_accept
@@ -1714,6 +1939,14 @@ impl Kb {
                             work.push((dst_cl.clone(), id));
                             id
                         };
+                        if out.len() == out.capacity() {
+                            let grow = out
+                                .capacity()
+                                .max(4)
+                                .saturating_mul(size_of::<(u32, u32)>());
+                            self.mem.need(grow, s)?;
+                            out_tmp = out_tmp.saturating_add(grow);
+                        }
                         out.push((role, dst_id));
                     }
                 }
@@ -1721,11 +1954,27 @@ impl Kb {
                 out.dedup();
                 self.mem.need(2 * out.len() * size_of::<(u32, u32)>(), s)?;
                 self.nfa_trans[cur_id as usize] = out.into();
+                self.mem.release(out_tmp, s);
             }
+            drop((closures, id_of, work));
+            self.mem.release(elim_bytes, s);
             for r in d {
                 self.nfa_start[r as usize] = start_id;
             }
         }
+        drop((
+            eps,
+            trans,
+            sub_auto,
+            roles_in_rank,
+            chains_in_rank,
+            rank_of,
+            reg_chains,
+            order,
+            non_simple,
+            needed,
+        ));
+        self.mem.release(build_tmp_bytes, s);
         Ok(Some(()))
     }
 
@@ -2846,7 +3095,7 @@ impl Search<'_, '_, '_> {
     }
 
     /// Whether `x` has the successors that an at-least restriction asks for.
-    fn satisfied(&self, x: u32, n: u32, r: u32, q: u32) -> bool {
+    fn satisfied(&mut self, x: u32, n: u32, r: u32, q: u32) -> Result<bool, Stop> {
         let with: Vec<u32> = self
             .neighbours(x, r)
             .into_iter()
@@ -2854,23 +3103,32 @@ impl Search<'_, '_, '_> {
             .filter(|&y| self.has(y, q))
             .collect();
         if n == 1 {
-            return !with.is_empty();
+            return Ok(!with.is_empty());
         }
         // some `n` of them differ pairwise
-        fn pick(search: &Search<'_, '_, '_>, with: &[u32], taken: &mut Vec<u32>, n: usize) -> bool {
+        fn pick(
+            search: &mut Search<'_, '_, '_>,
+            with: &[u32],
+            taken: &mut Vec<u32>,
+            n: usize,
+        ) -> Result<bool, Stop> {
+            search.tick()?;
             if taken.len() == n {
-                return true;
+                return Ok(true);
+            }
+            if taken.len() + with.len() < n {
+                return Ok(false);
             }
             for (i, &y) in with.iter().enumerate() {
                 if taken.iter().all(|&t| search.differ(t, y).is_some()) {
                     taken.push(y);
-                    if pick(search, &with[i + 1..], taken, n) {
-                        return true;
+                    if pick(search, &with[i + 1..], taken, n)? {
+                        return Ok(true);
                     }
                     taken.pop();
                 }
             }
-            false
+            Ok(false)
         }
         pick(self, &with, &mut Vec::new(), n as usize)
     }
@@ -2993,7 +3251,7 @@ impl Search<'_, '_, '_> {
                 continue;
             };
             self.tick()?;
-            if self.st.nodes[x as usize].pruned || self.satisfied(x, n, r, q) {
+            if self.st.nodes[x as usize].pruned || self.satisfied(x, n, r, q)? {
                 continue;
             }
             if blocked.is_none() {
@@ -3114,11 +3372,25 @@ pub(super) fn settle(
     rows: &Closure,
     s: &Scratch<'_>,
 ) -> Result<Option<(Vec<K>, usize)>, Error> {
+    let mark = s.meter.mark();
     let Some(mut kb) = Kb::read(module, s)? else {
+        debug_assert_eq!(s.meter.mark(), mark);
         return Ok(None);
     };
     let found = rows_of(&mut kb, seed, top, low, rows, s);
     kb.mem.free(s);
+    match &found {
+        Ok(Some((out, _))) => {
+            debug_assert_eq!(
+                s.meter.mark(),
+                mark.saturating_add(vec_bytes(out))
+                    .saturating_add(heap(out))
+            );
+        }
+        Ok(None) | Err(_) => {
+            debug_assert_eq!(s.meter.mark(), mark);
+        }
+    }
     found
 }
 
@@ -3130,11 +3402,54 @@ fn rows_of(
     rows: &Closure,
     s: &Scratch<'_>,
 ) -> Result<Option<(Vec<K>, usize)>, Error> {
-    let mut out: Vec<K> = Vec::new();
+    struct MeterFree<'a> {
+        meter: &'a Meter<'a>,
+        bytes: usize,
+    }
+    impl Drop for MeterFree<'_> {
+        fn drop(&mut self) {
+            self.meter.free(self.bytes);
+        }
+    }
+    struct OwnedAxioms<'a> {
+        meter: &'a Meter<'a>,
+        axioms: Vec<K>,
+        heap: usize,
+    }
+    impl OwnedAxioms<'_> {
+        fn push(&mut self, k: K, s: &Scratch<'_>) -> Result<(), Error> {
+            let h = dl_reduce::axiom_retained_heap_bytes(&k);
+            s.grow(h)?;
+            self.heap = self.heap.saturating_add(h);
+            s.push(&mut self.axioms, k)
+        }
+
+        fn into_vec(mut self) -> Vec<K> {
+            self.heap = 0;
+            std::mem::take(&mut self.axioms)
+        }
+    }
+    impl Drop for OwnedAxioms<'_> {
+        fn drop(&mut self) {
+            self.meter
+                .free(self.heap.saturating_add(vec_bytes(&self.axioms)));
+        }
+    }
+
+    let mut out = OwnedAxioms {
+        meter: s.meter,
+        axioms: Vec::new(),
+        heap: 0,
+    };
     let mut work = WORK;
     let mut tests = 0usize;
     // the lower bound's node of each named class of the module
-    s.grow(kb.atoms.len() * size_of::<u32>())?;
+    let node_bytes = kb.atoms.len().saturating_mul(size_of::<u32>());
+    s.grow(node_bytes)?;
+    let _node_guard = MeterFree {
+        meter: s.meter,
+        bytes: node_bytes,
+    };
     let mut node_of: Vec<u32> = Vec::with_capacity(kb.atoms.len());
     for class in &kb.atoms {
         node_of.push(low.node_of(class).map_or(u32::MAX, |n| n as u32));
@@ -3168,17 +3483,12 @@ fn rows_of(
         let Some(sat) = test(kb, &root, &mut atoms, &mut work, &mut tests, s)? else {
             return Ok(None);
         };
-        let keep = |out: &mut Vec<K>, above: C| -> Result<(), Error> {
-            let k = K::SubClassOf(below.clone(), above);
-            s.grow(dl_reduce::axiom_retained_heap_bytes(&k))?;
-            s.push(out, k)
-        };
         if !sat {
             // a module without a model contradicts the upper bound that had one
             if me.is_none() {
                 return Ok(None);
             }
-            keep(&mut out, nothing())?;
+            out.push(K::SubClassOf(below.clone(), nothing()), s)?;
             continue;
         }
         // the classes that the lower bound already proves above this one are settled
@@ -3214,14 +3524,16 @@ fn rows_of(
                 open.retain(|c| atoms.binary_search(c).is_ok());
                 open.retain(|&c| c != d);
             } else {
-                keep(&mut out, C::Class(kb.atoms[d as usize].clone()))?;
+                out.push(
+                    K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                    s,
+                )?;
                 proved.push(d);
                 open.remove(0);
             }
         }
     }
-    s.meter.free(kb.atoms.len() * size_of::<u32>());
-    Ok(Some((out, tests)))
+    Ok(Some((out.into_vec(), tests)))
 }
 
 #[cfg(test)]

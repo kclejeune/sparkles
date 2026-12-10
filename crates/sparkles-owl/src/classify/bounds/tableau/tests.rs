@@ -202,6 +202,140 @@ fn sriq_reflexive_irreflexive_asymmetric_self_and_chains() {
 }
 
 #[test]
+fn transitive_subproperty_under_chain_component_propagates() {
+    let body = "
+        TransitiveObjectProperty(:q)
+        SubObjectPropertyOf(:q :s)
+        SubObjectPropertyOf(ObjectPropertyChain(:s :t) :r)
+        SubClassOf(:A ObjectSomeValuesFrom(:q ObjectSomeValuesFrom(:q ObjectSomeValuesFrom(:t :D))))
+        SubClassOf(ObjectSomeValuesFrom(:r :D) :E)
+        SubClassOf(:A2 ObjectSomeValuesFrom(:q ObjectSomeValuesFrom(:t :D)))
+    ";
+    assert_eq!(entails(body, "A2", "E"), Some(true));
+    assert_eq!(entails(body, "A", "E"), Some(true));
+}
+
+#[test]
+fn build_nfas_respects_memory_and_work_limits() {
+    use std::fmt::Write;
+    let mut plain_body = String::new();
+    for i in 0..800 {
+        write!(plain_body, "Declaration(ObjectProperty(:p{i})) ").unwrap();
+    }
+    let plain_axioms = ontology(&plain_body);
+    let plain_rows: Vec<&K> = plain_axioms.iter().map(|a| &a.kind).collect();
+    let plain_peak = {
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let mut kb = Kb::read(&plain_rows, &s).unwrap().expect("plain read");
+        kb.mem.free(&s);
+        assert_eq!(meter.live(), 0);
+        meter.peak()
+    };
+
+    let chained_body =
+        format!("{plain_body} SubObjectPropertyOf(ObjectPropertyChain(:p0 :p1) :p2)");
+    let chained_axioms = ontology(&chained_body);
+    let chained_rows: Vec<&K> = chained_axioms.iter().map(|a| &a.kind).collect();
+
+    // Tight memory limit: enough for entity/hierarchy collection, too small for `p_reach`
+    // (`800 * 800 = 640_000` bytes) in `build_nfas`.
+    let cap = plain_peak + 128 * 1024;
+    {
+        let limits = Limits::default();
+        let admit = |n: usize| n <= cap;
+        let meter = Meter::new(Some(&admit));
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let err = Kb::read(&chained_rows, &s).err();
+        assert!(
+            matches!(err, Some(Error::Memory { .. })),
+            "expected Memory decline in build_nfas, got {err:?}"
+        );
+        assert_eq!(meter.live(), 0);
+        assert!(meter.peak() <= cap);
+    }
+
+    // Tight work budget: passes entity/property collection, trips `s.spend` in `build_nfas`.
+    {
+        let limits = Limits::default();
+        let admit = |n: usize| n <= 1 << 28;
+        let meter = Meter::new(Some(&admit));
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(ROW_WORK.saturating_sub(4_000)),
+        };
+        assert!(Kb::read(&chained_rows, &s).unwrap().is_none());
+        assert_eq!(meter.live(), 0);
+    }
+}
+
+#[test]
+fn settle_frees_meter_on_early_return_and_accounts_proved_once() {
+    // Module proves `A ⊑ B`, while `C` is unsatisfiable; an inconsistent module with
+    // `top = true` exits early with `Ok(None)`.
+    let unsat_body = "
+        Declaration(Class(:A)) Declaration(Class(:B))
+        SubClassOf(owl:Thing :A)
+        SubClassOf(:A :B)
+        DisjointClasses(:A :B)
+    ";
+    let unsat_axioms = ontology(unsat_body);
+    let unsat_rows: Vec<&K> = unsat_axioms.iter().map(|a| &a.kind).collect();
+    let empty_tax = Saturation::new()
+        .classify(&[], None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    scratch(|s| {
+        let rows = closure(&empty_tax, false, s).unwrap().unwrap();
+        let mark = s.meter.live();
+        assert!(
+            settle(&unsat_rows, &[], true, &empty_tax, &rows, s)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(s.meter.live(), mark);
+    });
+
+    // Normal settle proves `A ⊑ D` and leaves exactly `vec_bytes + heap` on the meter.
+    let body = "
+        SubClassOf(:A ObjectUnionOf(:B :C))
+        SubClassOf(:B :D)
+        SubClassOf(:C :D)
+    ";
+    let axioms = ontology(body);
+    let mod_rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    let decls = ontology(
+        "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C)) Declaration(Class(:D))",
+    );
+    let decl_rows: Vec<&K> = decls.iter().map(|a| &a.kind).collect();
+    let low_tax = Saturation::new()
+        .classify(&decl_rows, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let a = class("A");
+    let seed = [&a];
+    scratch(|s| {
+        let rows = closure(&low_tax, false, s).unwrap().unwrap();
+        let mark = s.meter.live();
+        let (proved, _) = settle(&mod_rows, &seed, false, &low_tax, &rows, s)
+            .unwrap()
+            .expect("settled");
+        assert!(!proved.is_empty());
+        assert_eq!(s.meter.live(), mark + vec_bytes(&proved) + heap(&proved));
+    });
+}
+
+#[test]
 fn sriq_datatypes_clash_and_entail() {
     let body = "
         FunctionalDataProperty(:val)
@@ -458,6 +592,7 @@ fn sriq_d_terminology(seed: u64) -> String {
     let mut body = String::from(
         "Declaration(ObjectProperty(:p)) Declaration(ObjectProperty(:q)) \
          Declaration(ObjectProperty(:r)) Declaration(ObjectProperty(:s)) \
+         Declaration(ObjectProperty(:t)) \
          Declaration(DataProperty(:d1)) Declaration(DataProperty(:d2)) ",
     );
     for i in 0..CLASSES {
@@ -465,6 +600,12 @@ fn sriq_d_terminology(seed: u64) -> String {
     }
     if rng.chance(40) {
         body.push_str("SubObjectPropertyOf(:p :q) ");
+    }
+    if rng.chance(45) {
+        body.push_str("TransitiveObjectProperty(:t) ");
+    }
+    if rng.chance(55) {
+        body.push_str("SubObjectPropertyOf(:t :q) ");
     }
     if rng.chance(35) {
         body.push_str("ReflexiveObjectProperty(:r) ");
@@ -509,12 +650,12 @@ fn sriq_d_terminology(seed: u64) -> String {
             1 | 2 => data_expr(rng),
             3 => format!(
                 "ObjectAllValuesFrom({} {})",
-                [":p", ":q", ":r", ":s"][rng.below(4)],
+                [":p", ":q", ":r", ":s", ":t"][rng.below(5)],
                 name(rng)
             ),
             4 => format!(
                 "ObjectSomeValuesFrom({} {})",
-                [":p", ":q", ":r", ":s"][rng.below(4)],
+                [":p", ":q", ":r", ":s", ":t"][rng.below(5)],
                 name(rng)
             ),
             5 => format!("ObjectUnionOf({} {})", name(rng), name(rng)),
