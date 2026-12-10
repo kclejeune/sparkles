@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" role="img" aria-label="Access control, Ask, and ingestion flow in parallel lanes: authenticated callers pass through dataset, branch, and endpoint grants, MCP tools and HTTP adapters, and engine views and budgets into Transactions and RDF Storage; Ask and Document Ingestion consume effective layered settings and model providers, with Ask executing through caller-scoped tools and Ingestion extracting cited facts onto a review branch for guarded merge.">
+  <style>
+    :root {
+      --sp-card: #ffffff;
+      --sp-muted: #f7f7f7;
+      --sp-accent: #f0f0f0;
+      --sp-fg: #181818;
+      --sp-muted-fg: #666666;
+      --sp-border: #e5e5e5;
+      --sp-border-strong: #cfcfcf;
+      --sp-brand: #985c00;
+      --sp-brand-wash: #fdf6ea;
+      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sp-card: #0f0f0f;
+        --sp-muted: #060606;
+        --sp-accent: #1c1c1c;
+        --sp-fg: #f5f5f5;
+        --sp-muted-fg: #a1a1a1;
+        --sp-border: #262626;
+        --sp-border-strong: #404040;
+        --sp-brand: #f5c761;
+        --sp-brand-wash: #241e12;
+      }
+    }
+    text { font-family: var(--sp-sans); }
+    .mono { font-family: var(--sp-mono); }
+  </style>
+
+  <!-- Outer frame -->
+  <rect x="8" y="8" width="944" height="432" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+
+  <!-- ================================================================ -->
+  <!-- LANE 1 (LEFT): ACCESS CONTROL & TOOLS                            -->
+  <!-- ================================================================ -->
+  <rect x="28" y="24" width="286" height="316" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="44" y="44" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">ACCESS CONTROL &amp; TOOLS</text>
+
+  <rect x="42" y="56" width="258" height="44" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="54" y="75" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Authenticated Caller</text>
+  <text x="54" y="91" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">Basic · token · OIDC · proxy</text>
+
+  <line x1="171" y1="100" x2="171" y2="115" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="166,113 171,121 176,113" fill="var(--sp-border-strong)" />
+
+  <rect x="42" y="122" width="258" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="54" y="142" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Dataset, Branch &amp; Endpoint Grants</text>
+  <text x="54" y="159" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">principal &amp; scope authorization</text>
+
+  <line x1="171" y1="170" x2="171" y2="185" stroke="var(--sp-brand)" stroke-width="1.8" />
+  <polygon points="166,183 171,191 176,183" fill="var(--sp-brand)" />
+
+  <rect x="42" y="192" width="258" height="54" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.4" />
+  <text x="54" y="214" fill="var(--sp-fg)" font-size="11.5" font-weight="600">MCP Tools &amp; HTTP Adapters</text>
+  <text x="54" y="232" fill="var(--sp-brand)" font-size="9.5" class="mono">SPARQL · GSP · stored queries · recall</text>
+
+  <line x1="171" y1="246" x2="171" y2="261" stroke="var(--sp-brand)" stroke-width="1.8" />
+  <polygon points="166,259 171,267 176,259" fill="var(--sp-brand)" />
+
+  <rect x="42" y="268" width="258" height="58" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.4" />
+  <text x="54" y="290" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Engine View &amp; Budgets</text>
+  <text x="54" y="307" fill="var(--sp-muted-fg)" font-size="9.5">Graph &amp; triple masks · masked snapshots</text>
+  <text x="54" y="320" fill="var(--sp-brand)" font-size="9" class="mono">memory, row &amp; work limits</text>
+
+  <!-- ================================================================ -->
+  <!-- TOP SHARED STRIP ABOVE LANES 2 & 3: SETTINGS & MODEL PROVIDERS   -->
+  <!-- ================================================================ -->
+  <rect x="336" y="24" width="596" height="66" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+
+  <rect x="350" y="34" width="284" height="46" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="362" y="53" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Layered Settings → Effective Locks</text>
+  <text x="362" y="70" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">built-in · operator · dataset · runtime</text>
+
+  <rect x="646" y="34" width="272" height="46" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="658" y="53" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Model Providers</text>
+  <text x="658" y="70" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">external endpoints · local Candle</text>
+
+  <!-- Vertical drops from Shared Strip to Ask and Ingestion -->
+  <line x1="480" y1="90" x2="480" y2="107" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="475,105 480,113 485,105" fill="var(--sp-border-strong)" />
+  <line x1="788" y1="90" x2="788" y2="107" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="783,105 788,113 793,105" fill="var(--sp-border-strong)" />
+
+  <!-- ================================================================ -->
+  <!-- LANE 2 (CENTER): ASK (NL -> SPARQL)                              -->
+  <!-- ================================================================ -->
+  <rect x="336" y="114" width="288" height="226" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="352" y="135" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">ASK · NL TO SPARQL</text>
+
+  <rect x="350" y="146" width="260" height="42" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="362" y="165" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Question</text>
+  <text x="362" y="180" fill="var(--sp-muted-fg)" font-size="9.5">Natural language in caller scope</text>
+
+  <line x1="480" y1="188" x2="480" y2="203" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <polygon points="475,201 480,209 485,201" fill="var(--sp-brand)" />
+
+  <rect x="350" y="210" width="260" height="116" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.4" />
+  <text x="362" y="232" fill="var(--sp-fg)" font-size="12" font-weight="600">Ask Orchestrator</text>
+  <text x="362" y="252" fill="var(--sp-muted-fg)" font-size="10">1. Ground in caller schema &amp; entities</text>
+  <text x="362" y="270" fill="var(--sp-muted-fg)" font-size="10">2. Draft &amp; validate read-only SPARQL</text>
+  <text x="362" y="288" fill="var(--sp-muted-fg)" font-size="10">3. Execute via caller-scoped tools</text>
+  <text x="362" y="309" fill="var(--sp-brand)" font-size="9.5" class="mono">verify citations against returned rows</text>
+
+  <!-- Horizontal arrow: Ask -> MCP Tools & HTTP Adapters -->
+  <line x1="350" y1="219" x2="309" y2="219" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="311,213 301,219 311,225" fill="var(--sp-brand)" />
+
+  <!-- ================================================================ -->
+  <!-- LANE 3 (RIGHT): DOCUMENT INGESTION                               -->
+  <!-- ================================================================ -->
+  <rect x="644" y="114" width="288" height="226" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="660" y="135" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">INGESTION &amp; REVIEW</text>
+
+  <rect x="658" y="146" width="260" height="42" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="670" y="165" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Documents &amp; Transcripts</text>
+  <text x="670" y="180" fill="var(--sp-muted-fg)" font-size="9.5">Office files, notes &amp; memory imports</text>
+
+  <line x1="788" y1="188" x2="788" y2="201" stroke="var(--sp-border-strong)" stroke-width="1.6" />
+  <polygon points="783,199 788,207 793,199" fill="var(--sp-border-strong)" />
+
+  <rect x="658" y="208" width="260" height="46" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="670" y="227" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Extract with Source Spans</text>
+  <text x="670" y="244" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">cited RDF facts · deduplication</text>
+
+  <line x1="788" y1="254" x2="788" y2="267" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <polygon points="783,265 788,273 793,265" fill="var(--sp-brand)" />
+
+  <rect x="658" y="274" width="260" height="52" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.3" />
+  <text x="670" y="294" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Review Branch → Guarded Merge</text>
+  <text x="670" y="313" fill="var(--sp-brand)" font-size="9.5" class="mono">provenance · SHACL/ShEx write guard</text>
+
+  <!-- ================================================================ -->
+  <!-- CONVERGENCE ARROWS -> TRANSACTIONS & RDF STORAGE                 -->
+  <!-- ================================================================ -->
+  <line x1="171" y1="340" x2="171" y2="358" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="166,356 171,365 176,356" fill="var(--sp-brand)" />
+  <text x="181" y="356" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">scoped reads &amp; writes</text>
+
+  <line x1="788" y1="340" x2="788" y2="358" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="783,356 788,365 793,356" fill="var(--sp-brand)" />
+  <text x="778" y="356" text-anchor="end" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">promoted commits</text>
+
+  <!-- ================================================================ -->
+  <!-- BOTTOM FOUNDATION BAR: TRANSACTIONS & RDF STORAGE                -->
+  <!-- ================================================================ -->
+  <rect x="28" y="366" width="904" height="56" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <text x="44" y="390" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Transactions &amp; RDF Storage</text>
+  <text x="916" y="390" text-anchor="end" fill="var(--sp-brand)" font-size="10.5" font-weight="600" class="mono">sparkles-core</text>
+  <text x="44" y="410" fill="var(--sp-muted-fg)" font-size="10.5">Engine-enforced graph and triple visibility · guarded MVCC commits · commit receipts · audit logs</text>
+</svg>

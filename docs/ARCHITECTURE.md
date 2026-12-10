@@ -8,43 +8,7 @@ Sparkles is an embeddable, single-writer RDF database with optional single-datas
 
 Each section links design decisions to their [design specs](specs/README.md), where the Outcome section records what shipped. See [FEATURES.md](FEATURES.md) for current capabilities, [API.md](API.md) for the HTTP contract, [internals/OPTIMIZATIONS.md](internals/OPTIMIZATIONS.md) for operator fast paths, and [BENCHMARKS.md](BENCHMARKS.md) for performance evidence.
 
-```mermaid
-flowchart TD
-    subgraph server_stack["Split server stack and clients"]
-        bin["Binary, CLI and UI · sparkles-server, ui/"]
-        http["HTTP and OpenAPI · sparkles-http, sparkles-openapi"]
-        agents["MCP, Assist and LSP · sparkles-mcp, sparkles-assist, sparkles-lsp"]
-        runtime["Server Runtime · sparkles-runtime"]
-        clients["Clients and Bindings · sparkles-client, py, ffi, node"]
-    end
-    subgraph facade_exec["Facade, planning and execution"]
-        rust["Rust Facade · sparkles"]
-        views["Access Views and Budgets · sparkles-core, sparkles-budget"]
-        planner["Cost Planner and Executor · Eager, Cursor, Spill, WCOJ"]
-    end
-    subgraph subsystems["Storage and extracted domain crates"]
-        storage["Columnar Storage, MVCC and I/O · sparkles-core, sparkles-io, sparkles-alloc"]
-        search["Search and Graph · sparkles-text, sparkles-geometry, sparkles-graph"]
-        reason["Reasoning and Validation · reasoner, owl, ontology, shacl, shaclc, shex"]
-        data["Views, Schema, Mappings and Tools · incremental, schema, mapping, evidence, graphql, backup, fmt, embed, office, memory-import"]
-    end
-    bin --> http
-    bin --> agents
-    bin --> runtime
-    http --> runtime
-    agents --> runtime
-    runtime --> rust
-    clients --> rust
-    rust --> views
-    views --> planner
-    planner --> storage
-    planner --> search
-    planner --> reason
-    planner --> data
-    search --> storage
-    reason --> storage
-    data --> storage
-```
+![Sparkles layered architecture: Access and Interfaces, engine-enforced access views and budgets, collaborating Engine subsystems, and the Storage and Transaction Core](images/architecture-overview.svg)
 
 | Layer | Primary crates | Responsibility |
 |---|---|---|
@@ -79,36 +43,7 @@ This split lets applications keep standard RDF protocols while changing the stor
 
 ## Library boundaries and entry points
 
-```mermaid
-flowchart TB
-    subgraph embedded["Embedded callers"]
-        rust["Rust application"]
-        py["Python · rdflib"]
-        java["Java · Kotlin · Jena"]
-        node["Node.js · RDF-JS"]
-    end
-    subgraph served["Server callers"]
-        ui["Web UI · SvelteKit"]
-        remote["SPARQL, GSP and admin clients"]
-        agents["Agents · MCP stdio or HTTP"]
-    end
-    py --> pyo["sparkles-py · PyO3"]
-    java --> ffi["sparkles-jena and sparkles-ffi"]
-    node --> napi["sparkles-node · napi-rs"]
-    ui --> server
-    remote --> server
-    agents --> server
-    server["Server stack · server, http, runtime, mcp, assist, openapi, lsp"]
-    rust --> lib
-    pyo --> lib
-    ffi --> lib
-    napi --> lib
-    server --> lib
-    lib["sparkles · Dataset, Catalog"] --> core
-    lib --> satellites
-    satellites["Extracted domain crates · reasoner, owl, shacl, shex, text, geometry, graph, incremental"] --> core
-    core["sparkles-core · storage, execution"] --> io["sparkles-io and Oxigraph crates · terms, codecs, parsers"]
-```
+![Multi-caller crate boundaries from embedded and server callers through the sparkles Rust facade to extracted domain crates, sparkles-core, and sparkles-io](images/crate-boundaries.svg)
 
 Arrows indicate integration boundaries rather than an exhaustive Cargo dependency graph. Some satellites operate directly on core snapshots, while the formatter operates on syntax alone without a live store. The server also invokes satellite crates and lower-level APIs where process orchestration requires them.
 
@@ -138,22 +73,7 @@ Primary implementations and specifications live in [facade](../crates/sparkles/s
 
 ## Storage: immutable indexes with transactional overlays
 
-```mermaid
-flowchart LR
-    subgraph writes["Transactional write path"]
-        write["Write"] --> wal["Checksummed WAL"]
-        wal --> gc["Group Commit"]
-        gc --> delta["Delta Overlay · Inserts and Deletes"]
-    end
-    subgraph base["Immutable generation"]
-        bulk["Parallel Bulk Build"] --> gen["Segmented Permutations and Vocabulary"]
-        delta --> compact["Partial or Full Compaction"]
-        compact --> gen
-    end
-    delta --> snap["MVCC Snapshot · ArcSwap"]
-    gen --> snap
-    snap --> readers["Concurrent Readers and Cursors"]
-```
+![Storage and write path: incoming writes pass through write guards, a checksummed WAL, and an in-memory delta overlay before atomic ArcSwap MVCC commit publication to concurrent readers, while online compaction folds deltas into immutable gen-NNNN base generations in the background](images/storage-write-path.svg)
 
 ### Terms stay compact without losing RDF identity
 
@@ -183,18 +103,7 @@ Primary implementations live in [IDs](../crates/sparkles-core/src/id.rs), [vocab
 
 ## Query execution and where optimizations live
 
-```mermaid
-flowchart LR
-    ast["SPARQL AST · spargebra"] --> planner["Cost Planner · Rewrites and Join Order"]
-    ctx["Access View, Stats and Budgets"] --> planner
-    planner --> router{"Execution Mode Router"}
-    router -->|"execution=eager or initial bindings"| eager["Eager · Columnar Tables"]
-    router -->|"auto or streaming"| cursor["Streaming Cursor · Batches"]
-    cursor -->|"Exceeds memory budget"| spill["Disk-Spill Execution"]
-    eager --> out["Resolve Terms and Serialize"]
-    cursor --> out
-    spill --> out
-```
+![Query execution pipeline from SPARQL AST and query context through the cost planner, mode router, eager tables or streaming cursor with disk spill, and columnar scans to term resolution and serialization](images/query-execution-pipeline.svg)
 
 The `spargebra` parser produces syntax and SPARQL algebra, after which Sparkles chooses physical operators using its own statistics and cost model. Pruned dynamic programming searches connected join groups while preserving useful sort orders, bounded by a greedy plan or bounded rounds on larger groups. Estimates combine distinct-value counts, predicate multiplicities, characteristic sets and sampled filter selectivity so planning cost stays bounded.
 
@@ -304,28 +213,7 @@ sequenceDiagram
 
 Compaction prevents growing deltas from dominating scan cost without blocking writers during the rebuild. The compactor translates IDs into the new generation's vocabulary and replays concurrent commits into the replacement WAL under their original sequence numbers, so physical compaction never mints a logical data commit. Automatic policies trigger from delta size, WAL size, age or idle time, with the server handling scheduling and the engine owning the build, catch-up, atomic switch and generation reclamation governed by active snapshots and history holds.
 
-```mermaid
-flowchart TB
-    subgraph history["History"]
-        identity["Dataset identity and commits"] --> historical["Generations and WAL replay"]
-        historical --> pins["Point-in-time reads, snapshots"]
-        identity --> changes["Diffs, change feed, history"]
-    end
-    subgraph branching["Branches and merges"]
-        base["Upstream generation at fork"] --> main["Main · later commits"]
-        base --> branch["Branch · own delta and WAL"]
-        main --> merge["Three-way or replay merge"]
-        branch --> merge
-        merge --> commit["Guarded merge transaction"]
-    end
-    subgraph backups["Backups"]
-        capture["Capture at commit boundary"] --> repo["Deduplicated repository"]
-    end
-    holds["Generation holds"]
-    pins --> holds
-    branch --> holds
-    capture --> holds
-```
+![History (AS OF), Branches and Merges, and Backups converging on immutable generation holds](images/generations-branches-backups.svg)
 
 ### History, diffs and change feeds
 
@@ -370,26 +258,7 @@ Primary implementations and specifications live in [text lifecycle](../crates/sp
 
 ## Server policy, agents and tooling reuse the engine
 
-```mermaid
-flowchart TB
-    caller["Authenticated caller"] --> grants["Dataset, branch, endpoint grants"]
-    grants --> tools["MCP tools and HTTP adapters"]
-    tools --> view["Engine view and budgets"]
-    question["Question"] --> ask["Ask · ground, draft, check, cite"]
-    model["Model providers"] --> ask
-    ask --> model
-    ask --> tools
-    docs["Documents and transcripts"] --> ingest["Extract with source spans"]
-    model --> ingest
-    ingest --> model
-    ingest --> review["Review branch and provenance"]
-    review --> guarded["Promotion or guarded merge"]
-    guarded --> engine["Transactions and RDF storage"]
-    view --> engine
-    settings["Layered settings sources"] --> effective["Effective settings and locks"]
-    effective --> ask
-    effective --> ingest
-```
+![Access control, Ask, and ingestion flow in parallel lanes passing through caller-scoped tools, engine views, and review branches into Transactions and RDF Storage](images/access-ask-ingestion-flow.svg)
 
 ### Engine-enforced access control
 

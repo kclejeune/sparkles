@@ -8,16 +8,7 @@ Sparkles stores RDF quads in sorted, compressed permutation files paired with an
 
 Writes enter through transactional WAL commits or bulk generation builds, compact online into immutable permutation files, and feed the change log and WAL anchors that power [versioning, snapshots, and branches](versioning.md).
 
-```mermaid
-flowchart LR
-    write["Write Txn or Bulk Load"] --> wal["WAL and Group Commit"]
-    wal --> perms["Segmented Permutations and Delta"]
-    perms -->|"partial or full"| compact["Online Compaction (gen-NNNN)"]
-    compact --> current["Atomic CURRENT Switch"]
-    wal --> anchors["Change Log and WAL Anchors"]
-    current --> history["Point-in-Time Snapshots, Branches, and Retention"]
-    anchors --> history
-```
+![Storage and write path: incoming writes pass through write guards, a checksummed WAL, and an in-memory delta overlay before atomic ArcSwap MVCC commit publication to concurrent readers, while online compaction folds deltas into immutable gen-NNNN base generations in the background](../images/storage-write-path.svg)
 
 ## Storage and indexes
 

@@ -93,22 +93,7 @@ bytes, up to 4,194,304, when that increases the allowance. Root-derivation and
 clause-queue guards bound the extension. An explicit `Limits::dl_work` takes
 precedence. Every allocation still needs memory admission.
 
-```mermaid
-flowchart TD
-    input["Ontology and assertions"] --> el["OWL 2 EL rules · always on"]
-    el --> needsHorn{"Horn constructs present?"}
-    needsHorn -->|"no, or EL-only"| result["Taxonomy and consistency"]
-    needsHorn -->|"yes"| horn["Horn-SHIQ rules · budgeted"]
-    horn -->|"over budget"| elFallback["EL result · horn_over_budget"]
-    horn --> needsD{"Disjunctive constructs present?"}
-    needsD -->|"no"| result
-    needsD -->|"yes"| tierD["Tier D attempt · bounded work"]
-    tierD -->|"over budget"| hornFallback["Horn result · dl_over_budget"]
-    tierD --> result
-    elFallback --> report["Coverage and completeness report"]
-    hornFallback --> report
-    result --> report
-```
+![OWL 2 classification flow across Tier E (OWL 2 EL), Tier H (Horn-SHIQ), and Tier D (Disjunctive, Counting, Rooted), with budget-gate fallbacks into Horn bounds and datatype bounds certification producing complete or partial taxonomies](../images/owl-classification-tiers.svg)
 
 ### Completeness, partial results, and benchmarks
 

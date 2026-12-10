@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 332" role="img" aria-label="Sparkles positioning overview: combines Apache Jena and Fuseki protocols, semantics and CLI, QLever-style columnar permutations and fast joins, Fluree-inspired commits, history, branches and search, and shared Oxigraph RDF and SPARQL parser crates into a single-writer Rust RDF store with optional async read replicas.">
+  <style>
+    :root {
+      --sp-card: #ffffff;
+      --sp-muted: #f7f7f7;
+      --sp-accent: #f0f0f0;
+      --sp-fg: #181818;
+      --sp-muted-fg: #666666;
+      --sp-border: #e5e5e5;
+      --sp-border-strong: #cfcfcf;
+      --sp-brand: #985c00;
+      --sp-brand-wash: #fdf6ea;
+      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sp-card: #0f0f0f;
+        --sp-muted: #060606;
+        --sp-accent: #1c1c1c;
+        --sp-fg: #f5f5f5;
+        --sp-muted-fg: #a1a1a1;
+        --sp-border: #262626;
+        --sp-border-strong: #404040;
+        --sp-brand: #f5c761;
+        --sp-brand-wash: #241e12;
+      }
+    }
+    text { font-family: var(--sp-sans); }
+    .mono { font-family: var(--sp-mono); }
+  </style>
+
+  <!-- Outer frame -->
+  <rect x="8" y="8" width="944" height="316" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+
+  <!-- ================================================================ -->
+  <!-- LEFT COLUMN: FOUR DESIGN INFLUENCES                              -->
+  <!-- ================================================================ -->
+  <rect x="28" y="28" width="346" height="58" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="44" y="51" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Apache Jena &amp; Fuseki</text>
+  <text x="44" y="71" fill="var(--sp-muted-fg)" font-size="10.5">Protocols, RDF/SPARQL semantics, ARQ &amp; CLI</text>
+
+  <rect x="28" y="98" width="346" height="58" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="44" y="121" fill="var(--sp-fg)" font-size="12.5" font-weight="600">QLever</text>
+  <text x="44" y="141" fill="var(--sp-muted-fg)" font-size="10.5">Columnar permutations, sorted IDs &amp; fast joins</text>
+
+  <rect x="28" y="168" width="346" height="58" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="44" y="191" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Fluree</text>
+  <text x="44" y="211" fill="var(--sp-muted-fg)" font-size="10.5">Commits, point-in-time history, branches &amp; search</text>
+
+  <rect x="28" y="238" width="346" height="58" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="44" y="261" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Oxigraph Crates</text>
+  <text x="44" y="281" fill="var(--sp-muted-fg)" font-size="10.5" class="mono">oxrdf · spargebra · sparesults parsers</text>
+
+  <!-- Converging bus arrows -->
+  <path d="M 374 57 L 404 57 L 404 166" fill="none" stroke="var(--sp-border-strong)" stroke-width="1.8" />
+  <path d="M 374 127 L 404 127" fill="none" stroke="var(--sp-border-strong)" stroke-width="1.8" />
+  <path d="M 374 197 L 404 197" fill="none" stroke="var(--sp-border-strong)" stroke-width="1.8" />
+  <path d="M 374 267 L 404 267 L 404 166" fill="none" stroke="var(--sp-border-strong)" stroke-width="1.8" />
+
+  <line x1="404" y1="166" x2="438" y2="166" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <polygon points="436,160 448,166 436,172" fill="var(--sp-brand)" />
+
+  <!-- ================================================================ -->
+  <!-- RIGHT HERO PANEL: SPARKLES                                       -->
+  <!-- ================================================================ -->
+  <rect x="450" y="28" width="482" height="268" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <rect x="466" y="42" width="84" height="20" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="508" y="56" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">SPARKLES</text>
+  <text x="562" y="57" fill="var(--sp-fg)" font-size="13" font-weight="600">Single-Writer Rust RDF Store</text>
+  <text x="466" y="79" fill="var(--sp-muted-fg)" font-size="10" class="mono">embeddable library · single binary · optional async read replicas</text>
+
+  <rect x="466" y="94" width="450" height="54" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.1" />
+  <text x="480" y="116" fill="var(--sp-fg)" font-size="12" font-weight="600">Fuseki-Compatible Protocols, CLI &amp; Bindings</text>
+  <text x="480" y="135" fill="var(--sp-muted-fg)" font-size="10" class="mono">SPARQL 1.0–1.2 · GSP · GraphQL · Rust / Python / JVM / Node</text>
+
+  <rect x="466" y="160" width="450" height="54" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.1" />
+  <text x="480" y="182" fill="var(--sp-fg)" font-size="12" font-weight="600">QLever-Style Columnar Engine &amp; MVCC Core</text>
+  <text x="480" y="201" fill="var(--sp-brand)" font-size="10" class="mono">7 LZ4 permutations · exact 64-bit IDs · WAL · AS OF · branches</text>
+
+  <rect x="466" y="226" width="450" height="54" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.1" />
+  <text x="480" y="248" fill="var(--sp-fg)" font-size="12" font-weight="600">Integrated Reasoning, Validation, Search &amp; AI</text>
+  <text x="480" y="267" fill="var(--sp-muted-fg)" font-size="10" class="mono">OWL 2 EL/RL/DL · SHACL/ShEx · BM25 · HNSW · GeoSPARQL · Ask</text>
+</svg>

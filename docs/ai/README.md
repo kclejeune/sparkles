@@ -30,19 +30,7 @@ flowchart LR
 
 `sparkles ask`, `POST /{ds}/ask`, MCP `ask`, and the web UI [Ask thread](#the-ask-thread) turn natural-language questions into schema-checked SPARQL queries ([C18](../specs/C18-natural-language-questions-and-ingest/README.md), [API.md](../API.md#natural-language-questions)). On DBpedia's billion-quad graph, an Ask finishes in roughly two seconds under 512 MiB of anonymous memory.
 
-```mermaid
-flowchart TB
-    question["Question and page context"] --> ground["Ground schema, predicates, and entities"]
-    ground --> draft["Model drafts SPARQL"]
-    draft --> check["check_query (schema and prefixes)"]
-    check -->|"accepted"| run["Run the query"]
-    check -->|"rejected"| repair["Repair (why_empty and explore)"]
-    run -->|"rows"| answer["Answer citing result rows"]
-    run -->|"empty or failed"| repair
-    repair -->|"re-draft"| draft
-    repair -->|"verified signal"| escalate["Stronger model role"]
-    escalate --> draft
-```
+![Ask verification and repair flow: LLM Draft turns a question and grounded schema into candidate SPARQL, crosses the verification gate running check_query, why_empty diagnostics, and grant and budget checks with a repair loop on failure, and executes on a commit-pinned read-only snapshot to return cited answers](../images/ask-verify-repair.svg)
 
 ### Model providers, grounding, and repair
 

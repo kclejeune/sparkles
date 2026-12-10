@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 416" role="img" aria-label="64-bit Term ID layout and MVCC history timeline: canonical literals such as 1^^xsd:integer fit inline in a 4-bit tag plus 60-bit payload while non-canonical forms such as 01^^xsd:integer keep a distinct sorted vocabulary ID; below, commits progress across compacted gen-0001 and gen-0002 generations with named snapshot pins and zero-copy branches.">
+  <style>
+    :root {
+      --sp-card: #ffffff;
+      --sp-muted: #f7f7f7;
+      --sp-accent: #f0f0f0;
+      --sp-fg: #181818;
+      --sp-muted-fg: #666666;
+      --sp-border: #e5e5e5;
+      --sp-border-strong: #cfcfcf;
+      --sp-brand: #985c00;
+      --sp-brand-wash: #fdf6ea;
+      --sp-danger: #c10007;
+      --sp-danger-wash: #fdf2f2;
+      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sp-card: #0f0f0f;
+        --sp-muted: #060606;
+        --sp-accent: #1c1c1c;
+        --sp-fg: #f5f5f5;
+        --sp-muted-fg: #a1a1a1;
+        --sp-border: #262626;
+        --sp-border-strong: #404040;
+        --sp-brand: #f5c761;
+        --sp-brand-wash: #241e12;
+        --sp-danger: #ff6467;
+        --sp-danger-wash: #291617;
+      }
+    }
+    text { font-family: var(--sp-sans); }
+    .mono { font-family: var(--sp-mono); }
+  </style>
+
+  <rect x="8" y="8" width="944" height="400" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+
+  <!-- Top Panel: 64-bit Term ID Bit Layout -->
+  <rect x="28" y="26" width="904" height="172" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" />
+  <text x="46" y="52" fill="var(--sp-fg)" font-size="13.5" font-weight="600">64-bit Term ID Layout</text>
+  <text x="914" y="52" text-anchor="end" fill="var(--sp-muted-fg)" font-size="10.5" class="mono">exact lexical identity · no lossy literal folding</text>
+
+  <!-- Row 1: Inline Literal ID -->
+  <rect x="46" y="68" width="448" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.4" />
+  <path d="M 54 68 L 146 68 L 146 116 L 54 116 A 8 8 0 0 1 46 108 L 46 76 A 8 8 0 0 1 54 68 Z" fill="var(--sp-brand-wash)" />
+  <line x1="146" y1="68" x2="146" y2="116" stroke="var(--sp-brand)" stroke-width="1.2" />
+  <text x="96" y="89" text-anchor="middle" fill="var(--sp-brand)" font-size="11" font-weight="600" class="mono">4-bit tag</text>
+  <text x="96" y="106" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">bits 63..60</text>
+  <text x="320" y="89" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600">60-bit inline literal payload</text>
+  <text x="320" y="106" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="10" class="mono">bits 59..0 · int, dec, double, bool, date</text>
+
+  <!-- Arrow 1 -->
+  <line x1="498" y1="92" x2="528" y2="92" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="526,86 537,92 526,98" fill="var(--sp-brand)" />
+
+  <!-- Example 1 -->
+  <rect x="540" y="68" width="374" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.2" />
+  <text x="556" y="89" fill="var(--sp-brand)" font-size="11.5" font-weight="600" class="mono">&quot;1&quot;^^xsd:integer</text>
+  <text x="556" y="107" fill="var(--sp-muted-fg)" font-size="10.5">Canonical form stored inline · dictionary-free math</text>
+
+  <!-- Row 2: Sorted Vocabulary ID -->
+  <rect x="46" y="130" width="448" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <path d="M 54 130 L 146 130 L 146 178 L 54 178 A 8 8 0 0 1 46 170 L 46 138 A 8 8 0 0 1 54 130 Z" fill="var(--sp-accent)" />
+  <line x1="146" y1="130" x2="146" y2="178" stroke="var(--sp-border-strong)" stroke-width="1.2" />
+  <text x="96" y="151" text-anchor="middle" fill="var(--sp-fg)" font-size="11" font-weight="600" class="mono">4-bit tag</text>
+  <text x="96" y="168" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">vocab domain</text>
+  <text x="320" y="151" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600">60-bit sorted dictionary ID</text>
+  <text x="320" y="168" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="10" class="mono">IRIs, strings, triple terms, wide / non-canonical</text>
+
+  <!-- Arrow 2 -->
+  <line x1="498" y1="154" x2="528" y2="154" stroke="var(--sp-border-strong)" stroke-width="2" />
+  <polygon points="526,148 537,154 526,160" fill="var(--sp-border-strong)" />
+
+  <!-- Example 2 -->
+  <rect x="540" y="130" width="374" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.2" />
+  <text x="556" y="151" fill="var(--sp-fg)" font-size="11.5" font-weight="600" class="mono">&quot;01&quot;^^xsd:integer</text>
+  <text x="556" y="169" fill="var(--sp-muted-fg)" font-size="10.5">Kept in vocabulary · numerically equal, distinct RDF term</text>
+
+  <!-- Bottom Panel: MVCC Generation, Branch & Snapshot Timeline -->
+  <rect x="28" y="214" width="904" height="176" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" />
+  <text x="46" y="239" fill="var(--sp-fg)" font-size="13.5" font-weight="600">MVCC Generations, Branches &amp; Snapshots</text>
+  <text x="914" y="239" text-anchor="end" fill="var(--sp-muted-fg)" font-size="10.5" class="mono">AS OF commit:N · snapshot:NAME · zero-copy fork</text>
+
+  <!-- Generation 1 box -->
+  <rect x="46" y="254" width="322" height="64" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.2" />
+  <text x="58" y="271" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">gen-0001</text>
+  <text x="356" y="271" text-anchor="end" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">retained by pin</text>
+
+  <!-- Compaction transition -->
+  <line x1="372" y1="296" x2="424" y2="296" stroke="var(--sp-brand)" stroke-width="1.8" stroke-dasharray="4 3" />
+  <polygon points="422,290 432,296 422,302" fill="var(--sp-brand)" />
+  <text x="401" y="285" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">compact</text>
+
+  <!-- Generation 2 box -->
+  <rect x="434" y="254" width="480" height="64" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.4" />
+  <text x="448" y="271" fill="var(--sp-brand)" font-size="10" font-weight="600" class="mono">gen-0002 (active)</text>
+  <text x="900" y="271" text-anchor="end" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">main branch</text>
+
+  <!-- Main commit line inside gen-0001 -->
+  <line x1="88" y1="296" x2="326" y2="296" stroke="var(--sp-border-strong)" stroke-width="2" />
+  <!-- Main commit line inside gen-0002 -->
+  <line x1="484" y1="296" x2="862" y2="296" stroke="var(--sp-brand)" stroke-width="2.2" />
+
+  <!-- Commit nodes: c1, c2, c3 -->
+  <circle cx="88" cy="296" r="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="2" />
+  <text x="88" y="313" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">c1</text>
+
+  <circle cx="206" cy="296" r="6.5" fill="var(--sp-brand)" />
+  <text x="206" y="285" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">c2</text>
+
+  <circle cx="326" cy="296" r="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="2" />
+  <text x="326" y="313" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">c3</text>
+
+  <!-- Snapshot pin under c2 -->
+  <line x1="206" y1="304" x2="206" y2="339" stroke="var(--sp-brand)" stroke-width="1.6" stroke-dasharray="3 2" />
+  <rect x="92" y="341" width="228" height="24" rx="12" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="206" y="357" text-anchor="middle" fill="var(--sp-brand)" font-size="10" font-weight="600" class="mono">snapshot:v1 (pins gen-0001)</text>
+
+  <!-- Commit nodes: c4, c5, c6 -->
+  <circle cx="484" cy="296" r="6.5" fill="var(--sp-brand)" />
+  <text x="484" y="285" text-anchor="middle" fill="var(--sp-fg)" font-size="9.5" font-weight="600" class="mono">c4</text>
+
+  <circle cx="654" cy="296" r="6" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="2" />
+  <text x="654" y="285" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">c5</text>
+
+  <circle cx="862" cy="296" r="7" fill="var(--sp-brand)" />
+  <text x="862" y="285" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">c6 (HEAD)</text>
+
+  <!-- Branch fork from c4 and 3-way merge into c6 -->
+  <path d="M 484 303 L 484 352 L 748 352" fill="none" stroke="var(--sp-border-strong)" stroke-width="2" />
+  <path d="M 748 352 L 862 352 L 862 312" fill="none" stroke="var(--sp-brand)" stroke-width="1.8" stroke-dasharray="4 3" />
+  <polygon points="857,314 862,304 867,314" fill="var(--sp-brand)" />
+
+  <circle cx="576" cy="352" r="5.5" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="2" />
+  <text x="576" y="342" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">b1</text>
+
+  <circle cx="672" cy="352" r="5.5" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="2" />
+  <text x="672" y="342" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">b2</text>
+
+  <text x="615" y="376" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">branch:review (shared gen-0002 + WAL)</text>
+
+  <text x="808" y="343" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">3-way merge</text>
+</svg>

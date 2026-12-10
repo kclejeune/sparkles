@@ -13,6 +13,8 @@ The standard server includes local embeddings, OCR support and encrypted backup
 repositories, each enabled through runtime configuration. The [roadmap](ROADMAP.md) orders
 remaining phases, and the [design specs](specs/README.md) record contracts and decisions.
 
+![Capabilities map showing how the nine capability areas compose across delivery surfaces, execution and indexing engines, and the shared store and runtime foundation](images/capabilities-map.svg)
+
 * [Querying](#querying)
 * [Storage and history](#storage-and-history)
 * [Search and graph analysis](#search-and-graph-analysis)

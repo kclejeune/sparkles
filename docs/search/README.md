@@ -8,18 +8,7 @@ Sparkles runs BM25 full-text search, HNSW vector search, hybrid reciprocal rank 
 
 Specialized indexes and in-memory projections read from the same MVCC snapshot as the quad store and fuse back into SPARQL execution or dedicated HTTP responses under caller access controls.
 
-```mermaid
-flowchart LR
-    store["RDF Store (MVCC Snapshot)"] --> bm25["BM25 Full-Text (Tantivy)"]
-    store --> hnsw["HNSW Vector Index"]
-    store --> geo["GeoSPARQL Spatial R-Tree"]
-    store --> csr["CSR Graph Projection"]
-    bm25 --> fusion["RRF and SPARQL Service Fusion"]
-    hnsw --> fusion
-    geo --> fusion
-    csr --> fusion
-    fusion --> out["Caller-Filtered SPARQL and HTTP Results"]
-```
+![Search and graph analysis overview fanning out from the MVCC snapshot to Tantivy BM25, HNSW vector, GeoSPARQL spatial R-tree, and CSR graph projections before RRF and SPARQL service fusion](../images/search-graph-overview.svg)
 
 ## Search
 

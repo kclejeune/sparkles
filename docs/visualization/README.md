@@ -12,22 +12,7 @@ Sparkles embeds a SvelteKit browser workbench at `/ui/` that pairs ontology and 
 | [Ontology and shape workbench](ontology-workbench.md) | OWL 2 Editor, DL Query, OLS-style Browse, SKOS Thesaurus, Visual SHACL Shape Editor, and nested editing forms. |
 | [Explore, query, maps, and history](explore-and-query.md) | Query Editor, Pattern Pane, Graph Explorer, lenses, Why derivations, GeoSPARQL Maps, Embedding Map, Time Slider, branches, and AI views. |
 
-```mermaid
-flowchart LR
-    subgraph browser["Browser SvelteKit UI (/ui/)"]
-        query["Query, Pattern Pane, and Ask"]
-        explore["Explore, Linked Views, Maps, and Embeddings"]
-        workbench["Browse and Ontology, SKOS, SHACL Workbench"]
-        forms["Shape Forms, Memory, and Admin"]
-    end
-    api["Sparkles HTTP and SSE APIs (SPARQL, /$/ontology, /$/schema, /$/coedit, /$/asks)"]
-    engine["Dataset Storage, Reasoning, Validation, and Search Engine"]
-    query <--> api
-    explore <--> api
-    workbench <--> api
-    forms <--> api
-    api <--> engine
-```
+![Embedded SvelteKit browser workbench overview showing the four workspace groups communicating over Sparkles HTTP and SSE APIs with the dataset engine](../images/workbench-overview.svg)
 
 ## Web UI tour
 
