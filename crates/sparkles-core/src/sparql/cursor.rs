@@ -4550,11 +4550,19 @@ impl Operator {
             // child's variables, certainty and estimates there, with the order that
             // its operator guarantees in place of the planner's claim.
             let mut children = Vec::with_capacity(built.len());
+            node.children.reserve_exact(built.len());
             for ((vars, certain, est, cost), op) in built {
-                let mut shell = Node::leaf(Kind::Empty, vars, est, String::new());
-                shell.certain = certain;
-                shell.cost = cost;
-                shell.sorted = op.order.clone();
+                let shell = Node {
+                    kind: Kind::Empty,
+                    children: Vec::new(),
+                    vars,
+                    certain,
+                    sorted: op.order.clone(),
+                    est,
+                    cost,
+                    dist: Default::default(),
+                    desc: String::new(),
+                };
                 node.children.push(shell);
                 children.push(op);
             }
@@ -5874,8 +5882,8 @@ impl Operator {
                 }
                 State::PathSearch(ps) => {
                     let b = ps.next(ctx, &mut self.children, options, cap);
-                    if let Some(counters) = &ps.counters {
-                        self.info.counters = Some(counters.clone());
+                    if let Some(counters) = ps.counters.take() {
+                        self.info.counters = Some(counters);
                     }
                     let b = b?;
                     self.done = ps.done();

@@ -2520,18 +2520,40 @@ graphs = ["{g_pub}"]
 
     // (3) r2 P1.2 & r3 P3.3 (Side B): revocation arriving AFTER the publish hook enters
     // `metadata_publish_gate.read()` and checks membership MUST block before entering
-    // the table-save path (`update_branch_scratch_id` closure) until the merge finishes
-    // publishing. We observe `entered_table_save` and lock-free `snapshot().commit` directly
-    // inside the table-save closure (plus `branch_name_and_scratch_by_id` directly on `table`)
-    // rather than relying on `branch_info()`'s writer-blocked head read.
+    // the table-save path (`update_branch_scratch_id` closure) until the merge passes its
+    // durable WAL commit point (`merge-recorded` and `group-written`) and releases
+    // `metadata_publish_gate.read()`. On the persistent solo WAL path (`drive_sealed`),
+    // `solo_fences` drops right after `write_prefix` and before `publish_group_prefix`
+    // appends to the in-memory commit catalog and swaps `current`, so observing the
+    // commit catalog inside the table-save closure would race with post-gate publication.
     let entered_table_save = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen_snap_in_save = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let merge_recorded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wal_written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_durable_in_save = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mr = merge_recorded.clone();
+        ds.store.set_failpoint(
+            "merge-recorded",
+            Some(std::sync::Arc::new(move |_| {
+                mr.store(true, std::sync::atomic::Ordering::Release);
+            })),
+        );
+        let ww = wal_written.clone();
+        ds.store.set_failpoint(
+            "group-written",
+            Some(std::sync::Arc::new(move |_| {
+                ww.store(true, std::sync::atomic::Ordering::Release);
+            })),
+        );
+    }
     let side_b_handle: std::sync::Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>> =
         std::sync::Arc::new(parking_lot::Mutex::new(None));
     let _merge_hook_guard = {
         let ds_for_hook = ds.clone();
         let entered_hook = entered_table_save.clone();
-        let snap_hook = seen_snap_in_save.clone();
+        let mr_hook = merge_recorded.clone();
+        let ww_hook = wal_written.clone();
+        let durable_hook = seen_durable_in_save.clone();
         let handle_slot = side_b_handle.clone();
         crate::mcp::branches::install_before_merge_publish(
             ds.store.owner_dataset_id(),
@@ -2540,25 +2562,24 @@ graphs = ["{g_pub}"]
                 let (started_tx, started_rx) = std::sync::mpsc::channel();
                 let ds_rev = ds_for_hook.clone();
                 let entered = entered_hook.clone();
-                let snap_out = snap_hook.clone();
+                let mr = mr_hook.clone();
+                let ww = ww_hook.clone();
+                let durable_out = durable_hook.clone();
                 let h = std::thread::spawn(move || {
                     let _ = started_tx.send(());
                     ds_rev
                         .store
                         .update_branch_scratch_id("scratch-rev", sid, None, |sc| {
                             // Runs strictly AFTER `metadata_publish_gate.write()` is acquired
-                            // and BEFORE `branch_info` readback. `commit(head_before + 1)`
-                            // reads the durable commit catalog (populated before the merge
-                            // releases `metadata_publish_gate`, never blocking on `writer`
-                            // and never racing with the post-gate lock-free `current` swap).
-                            if ds_rev.store.commit(head_before + 1).is_some() {
-                                snap_out
-                                    .store(head_before + 1, std::sync::atomic::Ordering::Release);
-                            } else {
-                                snap_out.store(
-                                    ds_rev.store.snapshot().commit,
-                                    std::sync::atomic::Ordering::Release,
-                                );
+                            // and BEFORE `branch_info` readback. Both `merge-recorded` and
+                            // `group-written` fire strictly before `drive_sealed` drops
+                            // `metadata_publish_gate.read()`, proving the merge is already
+                            // durable on disk without racing with post-gate catalog/snapshot
+                            // publication.
+                            if mr.load(std::sync::atomic::Ordering::Acquire)
+                                && ww.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                durable_out.store(true, std::sync::atomic::Ordering::Release);
                             }
                             entered.store(true, std::sync::atomic::Ordering::Release);
                             if let Some(s) = sc.as_mut() {
@@ -2606,6 +2627,8 @@ graphs = ["{g_pub}"]
     )
     .await;
     drop(_merge_hook_guard);
+    ds.store.set_failpoint("merge-recorded", None);
+    ds.store.set_failpoint("group-written", None);
     if let Some(h) = side_b_handle.lock().take() {
         h.join().expect("side B revoker thread should finish");
     }
@@ -2617,10 +2640,18 @@ graphs = ["{g_pub}"]
         entered_table_save.load(std::sync::atomic::Ordering::Acquire),
         "revoker must enter table save once merge releases publish gate"
     );
+    assert!(
+        seen_durable_in_save.load(std::sync::atomic::Ordering::Acquire),
+        "merge must reach its durable commit point before revoker enters table save"
+    );
     assert_eq!(
-        seen_snap_in_save.load(std::sync::atomic::Ordering::Acquire),
+        ds.store.head_commit().seq,
         head_before + 1,
-        "commit catalog observed inside table save must already contain committed merge head"
+        "committed merge must advance main head"
+    );
+    assert!(
+        ds.store.commit(head_before + 1).is_some(),
+        "commit catalog must contain committed merge head once merge finishes"
     );
 }
 

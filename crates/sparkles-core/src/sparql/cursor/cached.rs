@@ -94,11 +94,11 @@ pub(super) fn open(ctx: &Arc<Ctx>, node: &Node, bound: bool) -> Result<Lookup> {
     }
 }
 
-/// Whether `node` is a projection or a slice from the start of one scan, the plans a
-/// SELECT cursor reads in place from the index.
+/// Whether `node` is a projection or a slice from the start of one scan or range scan,
+/// the plans a SELECT cursor reads in place from the index without caching.
 fn over_one_scan(node: &Node) -> bool {
     match &node.kind {
-        Kind::Scan(_) => true,
+        Kind::Scan(_) | Kind::RangeScan(..) => true,
         Kind::Project(_) | Kind::Slice { offset: 0, .. } if node.children.len() == 1 => {
             over_one_scan(&node.children[0])
         }

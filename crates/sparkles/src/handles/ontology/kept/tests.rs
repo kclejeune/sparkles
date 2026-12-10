@@ -1023,7 +1023,7 @@ fn the_outcome_counts_the_triples_that_map_to_no_axiom() {
 #[test]
 fn bounded_exclusions_have_typed_gaps_and_preserve_legacy_shape() {
     let ds = ds(
-        ":A a owl:Class . :Opaque a rdfs:Datatype . :p a owl:DatatypeProperty ; rdfs:range :Opaque .",
+        ":A a owl:Class . :r a owl:ObjectProperty . :t a owl:ObjectProperty ; owl:propertyChainAxiom ( :r owl:topObjectProperty ) .",
     );
     let frame = super::super::wire::call(
         &ds,

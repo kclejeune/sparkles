@@ -278,13 +278,16 @@ fn sample(text: &str, series: &str) -> Option<f64> {
 }
 
 /// The metrics once `series` reads `want`, for a report that a request's producer
-/// thread makes when it notices that the body is gone. Fails after ten seconds.
+/// thread makes when it notices that the body is gone. Returns a fresh scrape once
+/// `series` reaches `want` so earlier metric families rendered in the same lock-free
+/// scrape pass cannot precede the `Metrics::record` call that updated `series`. Fails
+/// after ten seconds.
 async fn metrics_once(app: &Router, series: &str, want: f64) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let m = metrics(app).await;
         if sample(&m, series) == Some(want) {
-            return m;
+            return metrics(app).await;
         }
         assert!(std::time::Instant::now() < deadline, "{series}: {m}");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -2172,14 +2175,11 @@ async fn client_disconnect_cancels_the_query() {
     task.abort();
     let cancelled =
         r#"sparkles_requests_total{dataset="chain",operation="query",outcome="cancelled"}"#;
+    let active = r#"sparkles_requests_active{operation="query"}"#;
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
         let m = metrics(&s.app).await;
-        if sample(&m, cancelled) == Some(1.0) {
-            assert_eq!(
-                sample(&m, r#"sparkles_requests_active{operation="query"}"#),
-                Some(0.0)
-            );
+        if sample(&m, cancelled) == Some(1.0) && sample(&m, active) == Some(0.0) {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "{m}");
@@ -3064,18 +3064,12 @@ async fn head_of_a_streamed_eager_answer_is_recorded_as_ok() {
         assert!(r.body.is_empty(), "{execution}");
     }
     // the producer reports once it notices the dropped body
-    let mut m = String::new();
-    for _ in 0..200 {
-        m = metrics(&s.app).await;
-        if sample(
-            &m,
-            r#"sparkles_request_duration_seconds_count{dataset="ds",operation="query"}"#,
-        ) == Some(2.0)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let m = metrics_once(
+        &s.app,
+        r#"sparkles_request_duration_seconds_count{dataset="ds",operation="query"}"#,
+        2.0,
+    )
+    .await;
     assert_eq!(
         sample(
             &m,

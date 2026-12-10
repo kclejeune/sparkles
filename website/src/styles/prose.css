@@ -542,6 +542,20 @@
   color: var(--nb-muted-foreground);
 }
 
+/* Docs images: responsive by default, centered, and capped at natural SVG width
+   so mobile-friendly vertical diagrams stay crisp and balanced on desktop. */
+.docs-content :where(img:not([class])) {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+
+.docs-content :where(img[src$=".svg"]:not([class])) {
+  width: auto;
+  max-width: 100%;
+}
+
 /* Footnotes: set apart below a rule, in small secondary text. */
 .docs-content :where([data-footnotes]) {
   margin-top: 3rem;

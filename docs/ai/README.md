@@ -7,7 +7,7 @@ description: Scoped MCP server profiles, grounded plain-language Ask queries, ci
 Sparkles exposes RDF datasets to AI agents through a grant-checked MCP server, grounded plain-language Ask queries, cited agent memory, `sparql_update` approval queues, and scratch-branch handoffs. Document ingestion, Leiden GraphRAG community reports, and evidence profiles live in [Document ingestion, GraphRAG, and evidence](graphrag-and-ingestion.md), and the [capability matrix](../CAPABILITIES.md#capability-status) records delivery status.
 
 ```mermaid
-flowchart LR
+flowchart TD
     inputs["Documents and Agents"] --> intake["MCP Tools, Claim Proposals, and Evidence"]
     intake --> index["GraphRAG Community Index and Hybrid Retrieval"]
     index --> ask["Grounded Ask and Repair"]

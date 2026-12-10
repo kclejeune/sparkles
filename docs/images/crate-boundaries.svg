@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 510" role="img" aria-label="Sparkles multi-caller crate boundaries: Embedded callers (Rust, Python via sparkles-py, Java/Kotlin via sparkles-jena and sparkles-ffi, Node.js via sparkles-node) and Server callers (Web UI, HTTP clients, MCP agents via the seven-crate server stack) all converge on the sparkles Rust facade (Dataset and Catalog), which coordinates extracted domain crates and sparkles-core over sparkles-io and Oxigraph crates.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 736" width="640" height="736" role="img" aria-label="Sparkles multi-caller crate boundaries: Embedded callers (Rust, Python via sparkles-py, Java/Kotlin via sparkles-jena and sparkles-ffi, Node.js via sparkles-node) and Server callers (Web UI, HTTP clients, MCP agents via the seven-crate server stack) all converge on the sparkles Rust facade (Dataset and Catalog), which coordinates extracted domain crates and sparkles-core over sparkles-io and Oxigraph crates.">
   <style>
     :root {
       --sp-card: #ffffff;
@@ -31,140 +31,75 @@
   </style>
 
   <!-- Outer frame -->
-  <rect x="8" y="8" width="944" height="494" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <rect x="8" y="8" width="624" height="720" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
 
-  <!-- ================================================================ -->
-  <!-- TIER 1: EMBEDDED CALLERS & SERVER CALLERS                        -->
-  <!-- ================================================================ -->
-  <rect x="28" y="24" width="540" height="96" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
-  <text x="42" y="43" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">EMBEDDED CALLERS</text>
+  <!-- Tier 1A: Embedded Callers & Bindings -->
+  <rect x="24" y="24" width="592" height="162" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="40" y="48" fill="var(--sp-muted-fg)" font-size="12" font-weight="600" class="mono">EMBEDDED CALLERS &amp; BINDINGS</text>
 
-  <rect x="42" y="52" width="116" height="56" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="100" y="75" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Rust app</text>
-  <text x="100" y="94" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">direct facade</text>
+  <rect x="40" y="60" width="272" height="52" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.3" />
+  <text x="54" y="83" fill="var(--sp-fg)" font-size="14" font-weight="600">Rust app</text>
+  <text x="54" y="102" fill="var(--sp-brand)" font-size="11.5" class="mono">direct facade · no runtime</text>
 
-  <rect x="170" y="52" width="122" height="56" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="231" y="75" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Python</text>
-  <text x="231" y="94" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">rdflib</text>
+  <rect x="328" y="60" width="272" height="52" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="342" y="83" fill="var(--sp-fg)" font-size="14" font-weight="600">Python · rdflib</text>
+  <text x="342" y="102" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">sparkles-py (PyO3)</text>
 
-  <rect x="304" y="52" width="126" height="56" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="367" y="75" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Java / Kotlin</text>
-  <text x="367" y="94" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">Apache Jena</text>
+  <rect x="40" y="122" width="272" height="52" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="54" y="145" fill="var(--sp-fg)" font-size="14" font-weight="600">Java / Kotlin · Jena</text>
+  <text x="54" y="164" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">sparkles-jena + sparkles-ffi</text>
 
-  <rect x="442" y="52" width="112" height="56" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="498" y="75" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Node.js</text>
-  <text x="498" y="94" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">RDF-JS</text>
+  <rect x="328" y="122" width="272" height="52" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="342" y="145" fill="var(--sp-fg)" font-size="14" font-weight="600">Node.js · RDF-JS</text>
+  <text x="342" y="164" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">sparkles-node (napi-rs)</text>
 
-  <rect x="584" y="24" width="348" height="96" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
-  <text x="598" y="43" fill="var(--sp-muted-fg)" font-size="10" font-weight="600" class="mono">SERVER CALLERS</text>
+  <!-- Tier 1B: Server Callers & Stack -->
+  <rect x="24" y="200" width="592" height="106" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="40" y="224" fill="var(--sp-muted-fg)" font-size="12" font-weight="600" class="mono">SERVER CALLERS → SEVEN-CRATE SERVER STACK</text>
+  <text x="600" y="224" text-anchor="end" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">Web UI · HTTP · MCP</text>
 
-  <rect x="598" y="52" width="96" height="56" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="646" y="75" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Web UI</text>
-  <text x="646" y="94" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">SvelteKit</text>
+  <rect x="40" y="236" width="560" height="56" rx="8" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.1" />
+  <text x="54" y="260" fill="var(--sp-fg)" font-size="14.5" font-weight="600">Server &amp; Protocol Crates</text>
+  <text x="54" y="281" fill="var(--sp-muted-fg)" font-size="12" class="mono">server · http · runtime · mcp · assist · openapi · lsp</text>
 
-  <rect x="704" y="52" width="118" height="56" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="763" y="75" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">HTTP Clients</text>
-  <text x="763" y="94" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">SPARQL · GSP</text>
+  <!-- Connector -> Rust Facade -->
+  <line x1="320" y1="306" x2="320" y2="328" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <polygon points="314,326 320,336 326,326" fill="var(--sp-brand)" />
 
-  <rect x="832" y="52" width="86" height="56" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="875" y="75" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Agents</text>
-  <text x="875" y="94" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">MCP</text>
+  <!-- Tier 3: Rust Facade (sparkles) -->
+  <rect x="24" y="338" width="592" height="94" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <rect x="40" y="352" width="124" height="24" rx="12" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="102" y="368" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">RUST FACADE</text>
+  <text x="178" y="369" fill="var(--sp-fg)" font-size="16" font-weight="600" class="mono">sparkles</text>
+  <text x="40" y="399" fill="var(--sp-muted-fg)" font-size="13">Dataset · Catalog · write guards · persisted settings · admin</text>
+  <text x="40" y="421" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">no default Cargo features · zero HTTP/async overhead embedded</text>
 
-  <!-- Connectors: Tier 1 -> Tier 2 (and Rust direct -> Tier 3) -->
-  <!-- Rust direct line down to sparkles facade -->
-  <line x1="100" y1="108" x2="100" y2="227" stroke="var(--sp-brand)" stroke-width="1.8" />
-  <polygon points="95,225 100,234 105,225" fill="var(--sp-brand)" />
+  <!-- Connector -> Domain & Core -->
+  <line x1="320" y1="432" x2="320" y2="454" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <polygon points="314,452 320,462 326,452" fill="var(--sp-brand)" />
 
-  <!-- Python -> sparkles-py -->
-  <line x1="231" y1="108" x2="231" y2="140" stroke="var(--sp-border-strong)" stroke-width="1.6" />
-  <polygon points="226,138 231,146 236,138" fill="var(--sp-border-strong)" />
+  <!-- Tier 4A: Extracted Domain Crates -->
+  <rect x="24" y="464" width="592" height="74" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="40" y="490" fill="var(--sp-fg)" font-size="15" font-weight="600">Extracted Domain Crates</text>
+  <text x="40" y="512" fill="var(--sp-muted-fg)" font-size="12" class="mono">reasoner · owl · ontology · shacl · shaclc · shex</text>
+  <text x="40" y="530" fill="var(--sp-muted-fg)" font-size="12" class="mono">text · geometry · graph · incremental · schema · mapping</text>
 
-  <!-- Java -> sparkles-jena/ffi -->
-  <line x1="367" y1="108" x2="367" y2="140" stroke="var(--sp-border-strong)" stroke-width="1.6" />
-  <polygon points="362,138 367,146 372,138" fill="var(--sp-border-strong)" />
+  <!-- Connector Domain -> sparkles-core -->
+  <line x1="320" y1="538" x2="320" y2="554" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="314,552 320,562 326,552" fill="var(--sp-brand)" />
 
-  <!-- Node -> sparkles-node -->
-  <line x1="498" y1="108" x2="498" y2="140" stroke="var(--sp-border-strong)" stroke-width="1.6" />
-  <polygon points="493,138 498,146 503,138" fill="var(--sp-border-strong)" />
+  <!-- Tier 4B: sparkles-core -->
+  <rect x="24" y="564" width="592" height="74" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <text x="40" y="590" fill="var(--sp-fg)" font-size="15.5" font-weight="600" class="mono">sparkles-core</text>
+  <text x="40" y="612" fill="var(--sp-muted-fg)" font-size="13">64-bit IDs · 7 permutations · MVCC &amp; WAL · access views</text>
+  <text x="40" y="631" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">cost planner · streaming &amp; spill executor · guards</text>
 
-  <!-- Server callers -> Server stack -->
-  <line x1="646" y1="108" x2="646" y2="140" stroke="var(--sp-border-strong)" stroke-width="1.6" />
-  <polygon points="641,138 646,146 651,138" fill="var(--sp-border-strong)" />
-  <line x1="763" y1="108" x2="763" y2="140" stroke="var(--sp-border-strong)" stroke-width="1.6" />
-  <polygon points="758,138 763,146 768,138" fill="var(--sp-border-strong)" />
-  <line x1="875" y1="108" x2="875" y2="140" stroke="var(--sp-border-strong)" stroke-width="1.6" />
-  <polygon points="870,138 875,146 880,138" fill="var(--sp-border-strong)" />
+  <!-- Connector -> Tier 5 -->
+  <line x1="320" y1="638" x2="320" y2="652" stroke="var(--sp-border-strong)" stroke-width="2" />
+  <polygon points="314,650 320,660 326,650" fill="var(--sp-border-strong)" />
 
-  <!-- ================================================================ -->
-  <!-- TIER 2: LANGUAGE BINDINGS & SERVER STACK                         -->
-  <!-- ================================================================ -->
-  <rect x="170" y="148" width="122" height="56" rx="8" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
-  <text x="231" y="172" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600" class="mono">sparkles-py</text>
-  <text x="231" y="190" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5">PyO3 adapter</text>
-
-  <rect x="304" y="148" width="126" height="56" rx="8" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
-  <text x="367" y="172" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600" class="mono">sparkles-jena</text>
-  <text x="367" y="190" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5">+ sparkles-ffi</text>
-
-  <rect x="442" y="148" width="112" height="56" rx="8" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
-  <text x="498" y="172" text-anchor="middle" fill="var(--sp-fg)" font-size="11.5" font-weight="600" class="mono">sparkles-node</text>
-  <text x="498" y="190" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5">napi-rs</text>
-
-  <rect x="584" y="148" width="348" height="56" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
-  <text x="758" y="171" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600">Seven-Crate Server Stack</text>
-  <text x="758" y="191" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">server · http · runtime · mcp · assist · openapi · lsp</text>
-
-  <!-- Connectors: Tier 2 -> Tier 3 -->
-  <line x1="231" y1="204" x2="231" y2="227" stroke="var(--sp-border-strong)" stroke-width="1.6" />
-  <polygon points="226,225 231,234 236,225" fill="var(--sp-border-strong)" />
-  <line x1="367" y1="204" x2="367" y2="227" stroke="var(--sp-border-strong)" stroke-width="1.6" />
-  <polygon points="362,225 367,234 372,225" fill="var(--sp-border-strong)" />
-  <line x1="498" y1="204" x2="498" y2="227" stroke="var(--sp-border-strong)" stroke-width="1.6" />
-  <polygon points="493,225 498,234 503,225" fill="var(--sp-border-strong)" />
-  <line x1="758" y1="204" x2="758" y2="227" stroke="var(--sp-brand)" stroke-width="1.8" />
-  <polygon points="753,225 758,234 763,225" fill="var(--sp-brand)" />
-
-  <!-- ================================================================ -->
-  <!-- TIER 3: RUST FACADE (sparkles)                                   -->
-  <!-- ================================================================ -->
-  <rect x="28" y="236" width="904" height="68" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
-  <rect x="44" y="248" width="96" height="20" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
-  <text x="92" y="262" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">RUST FACADE</text>
-  <text x="152" y="263" fill="var(--sp-fg)" font-size="13.5" font-weight="600" class="mono">sparkles</text>
-  <text x="234" y="263" fill="var(--sp-muted-fg)" font-size="11">Dataset · Catalog · write guards · persisted settings · admin handles</text>
-  <text x="44" y="290" fill="var(--sp-muted-fg)" font-size="10" class="mono">no default Cargo features · requires neither HTTP server nor async runtime for embedded use</text>
-
-  <!-- Connectors: Tier 3 -> Tier 4 -->
-  <line x1="254" y1="304" x2="254" y2="326" stroke="var(--sp-border-strong)" stroke-width="1.8" />
-  <polygon points="249,324 254,333 259,324" fill="var(--sp-border-strong)" />
-  <line x1="725" y1="304" x2="725" y2="326" stroke="var(--sp-brand)" stroke-width="2" />
-  <polygon points="720,324 725,333 730,324" fill="var(--sp-brand)" />
-
-  <!-- ================================================================ -->
-  <!-- TIER 4: EXTRACTED DOMAIN CRATES -> sparkles-core                 -->
-  <!-- ================================================================ -->
-  <rect x="28" y="334" width="452" height="80" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
-  <text x="44" y="357" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Extracted Domain Crates</text>
-  <text x="44" y="378" fill="var(--sp-muted-fg)" font-size="10" class="mono">reasoner · owl · ontology · shacl · shaclc · shex</text>
-  <text x="44" y="397" fill="var(--sp-muted-fg)" font-size="10" class="mono">text · geometry · graph · incremental · schema · mapping</text>
-
-  <!-- Horizontal arrow: Domain crates -> sparkles-core -->
-  <line x1="482" y1="374" x2="510" y2="374" stroke="var(--sp-brand)" stroke-width="2" />
-  <polygon points="508,368 518,374 508,380" fill="var(--sp-brand)" />
-
-  <rect x="520" y="334" width="412" height="80" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.5" />
-  <text x="536" y="357" fill="var(--sp-fg)" font-size="12.5" font-weight="600" class="mono">sparkles-core</text>
-  <text x="536" y="378" fill="var(--sp-muted-fg)" font-size="10.5">64-bit IDs · 7 permutations · MVCC &amp; WAL · access views</text>
-  <text x="536" y="397" fill="var(--sp-brand)" font-size="10" class="mono">cost planner · streaming &amp; spill executor · guards</text>
-
-  <!-- Connector: sparkles-core -> Tier 5 -->
-  <line x1="725" y1="414" x2="725" y2="434" stroke="var(--sp-border-strong)" stroke-width="1.8" />
-  <polygon points="720,432 725,441 730,432" fill="var(--sp-border-strong)" />
-
-  <!-- ================================================================ -->
-  <!-- TIER 5: CORE I/O, BUDGETS, ALLOCATOR & OXIGRAPH CRATES           -->
-  <!-- ================================================================ -->
-  <rect x="28" y="442" width="904" height="44" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
-  <text x="44" y="468" fill="var(--sp-fg)" font-size="11.5" font-weight="600" class="mono">sparkles-io · sparkles-budget · sparkles-alloc · Oxigraph crates</text>
-  <text x="916" y="468" text-anchor="end" fill="var(--sp-muted-fg)" font-size="10">oxrdf terms · RDF/SPARQL codecs · spargebra · sparesults</text>
+  <!-- Tier 5: Core I/O, Budgets, Allocator & Oxigraph Crates -->
+  <rect x="24" y="662" width="592" height="50" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
+  <text x="40" y="684" fill="var(--sp-fg)" font-size="12.5" font-weight="600" class="mono">sparkles-io · sparkles-budget · sparkles-alloc · Oxigraph</text>
+  <text x="40" y="703" fill="var(--sp-muted-fg)" font-size="12">oxrdf terms · RDF/SPARQL codecs · spargebra · sparesults</text>
 </svg>

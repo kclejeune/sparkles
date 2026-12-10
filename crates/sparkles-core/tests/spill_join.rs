@@ -11,13 +11,22 @@ use sparkles_core::store::{Store, StoreOptions};
 use sparkles_core::{BudgetKind, Error};
 use std::sync::Arc;
 
+/// A store without the full-result cache, so that every run of a query in these tests
+/// exercises its operators, whichever run came before it.
+fn uncached() -> StoreOptions {
+    StoreOptions {
+        result_cache_bytes: 0,
+        ..Default::default()
+    }
+}
+
 /// `n` subjects `a` and `n` subjects `b`. Each `a` has a value `v` and, unless it is one
 /// of every twenty, a key `p`. Each `b` has a value `w`, a label `l` and, unless it is
 /// one of every twenty, a key `q`. With `heavy`, all keys are bound and exactly nine
 /// keys in ten are one key on both sides; otherwise each key has about three subjects
 /// on each side.
 fn store(n: usize, heavy: bool) -> Store {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let key = |i: usize| {
         if heavy {
             if i.is_multiple_of(10) { i + 1 } else { 0 }
@@ -177,7 +186,7 @@ const MEMORY: u64 = 1 << 20;
 /// but speculative output buffers of nested merges used to exhaust 1 MiB.
 #[test]
 fn nested_optional_with_a_named_graph_fits_a_small_budget_at_large_batch_caps() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(uncached());
     let data = r#"
         @prefix foaf: <http://xmlns.com/foaf/0.1/> .
         @prefix ex: <http://example.org/things#> .

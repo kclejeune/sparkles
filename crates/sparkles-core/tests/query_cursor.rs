@@ -10305,6 +10305,7 @@ fn a_cursor_over_one_scan_skips_the_cache() {
     for text in [
         "SELECT ?s ?o WHERE { ?s <urn:p> ?o }",
         "SELECT ?o WHERE { ?s <urn:p> ?o } LIMIT 10",
+        "SELECT ?s ?o WHERE { ?s <urn:p> ?o . FILTER(?o = 0) }",
     ] {
         for _ in 0..2 {
             let c = cache_cursor(&s, text, &QueryOptions::default(), 8);

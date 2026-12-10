@@ -23,7 +23,7 @@ pub(super) fn eligible(node: &Node) -> bool {
 pub(super) struct PathSearch {
     node: Node,
     opened: bool,
-    reader: Option<Reader>,
+    reader: Option<Box<Reader>>,
     pub(super) counters: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
@@ -92,7 +92,6 @@ impl PathSearch {
                 pattern.finish(ctx)?;
             }
             let reader = Reader::open(ctx, spec, &self.node.vars, input, pattern, charge)?;
-            self.counters = Some(reader.counters(spec));
             self.reader = Some(reader);
         }
         let Some(reader) = &mut self.reader else {

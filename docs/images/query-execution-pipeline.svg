@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 348" role="img" aria-label="Query execution pipeline: SPARQL AST from spargebra and query context (access view, stats, budgets) enter the Cost Planner, which feeds directly into Streaming Cursor bounded column batches with disk-spill runs when memory budgets fill, reading from columnar scans and caches before resolving terms and serializing.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 612" width="640" height="612" role="img" aria-label="Query execution pipeline: SPARQL AST from spargebra and query context (access view, stats, budgets) enter the Cost Planner, which feeds directly into Streaming Cursor bounded column batches with disk-spill runs when memory budgets fill, reading from columnar scans and caches before resolving terms and serializing.">
   <style>
     :root {
       --sp-card: #ffffff;
@@ -35,75 +35,76 @@
   </style>
 
   <!-- Outer frame -->
-  <rect x="8" y="8" width="944" height="332" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <rect x="8" y="8" width="624" height="596" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
 
-  <!-- Input 1: SPARQL AST -->
-  <rect x="28" y="32" width="176" height="68" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
-  <text x="42" y="56" fill="var(--sp-fg)" font-size="12.5" font-weight="600">SPARQL AST</text>
-  <text x="42" y="74" fill="var(--sp-muted-fg)" font-size="10" class="mono">spargebra algebra</text>
-  <text x="42" y="90" fill="var(--sp-muted-fg)" font-size="9.5">SPARQL 1.0–1.2 · ARQ</text>
+  <!-- Top row: Inputs -->
+  <rect x="24" y="24" width="288" height="84" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="40" y="51" fill="var(--sp-fg)" font-size="15.5" font-weight="600">SPARQL AST</text>
+  <text x="40" y="73" fill="var(--sp-muted-fg)" font-size="12.5" class="mono">spargebra algebra</text>
+  <text x="40" y="94" fill="var(--sp-muted-fg)" font-size="12.5">SPARQL 1.0–1.2 · ARQ</text>
 
-  <!-- Input 2: Access View, Stats & Budgets -->
-  <rect x="28" y="118" width="176" height="68" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
-  <text x="42" y="142" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Query Context</text>
-  <text x="42" y="160" fill="var(--sp-muted-fg)" font-size="10">Access view &amp; masks</text>
-  <text x="42" y="176" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">stats · memory budgets</text>
+  <rect x="328" y="24" width="288" height="84" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="344" y="51" fill="var(--sp-fg)" font-size="15.5" font-weight="600">Query Context</text>
+  <text x="344" y="73" fill="var(--sp-muted-fg)" font-size="13">Access view &amp; masks</text>
+  <text x="344" y="94" fill="var(--sp-muted-fg)" font-size="12" class="mono">stats · memory budgets</text>
 
   <!-- Converging arrows -> Cost Planner -->
-  <path d="M 204 66 L 222 66 L 222 96 L 236 96" fill="none" stroke="var(--sp-brand)" stroke-width="1.8" />
-  <polygon points="234,91 243,96 234,101" fill="var(--sp-brand)" />
-  <path d="M 204 152 L 222 152 L 222 122 L 236 122" fill="none" stroke="var(--sp-border-strong)" stroke-width="1.8" />
-  <polygon points="234,117 243,122 234,127" fill="var(--sp-border-strong)" />
+  <line x1="168" y1="108" x2="168" y2="128" stroke="var(--sp-brand)" stroke-width="2" />
+  <polygon points="162,126 168,136 174,126" fill="var(--sp-brand)" />
+  <line x1="472" y1="108" x2="472" y2="128" stroke="var(--sp-border-strong)" stroke-width="2" />
+  <polygon points="466,126 472,136 478,126" fill="var(--sp-border-strong)" />
 
   <!-- Stage 2: Cost Planner -->
-  <rect x="244" y="42" width="206" height="134" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
-  <rect x="258" y="54" width="108" height="20" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
-  <text x="312" y="68" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">COST PLANNER</text>
-  <text x="258" y="96" fill="var(--sp-fg)" font-size="12" font-weight="600">Rewrites &amp; Join Order</text>
-  <text x="258" y="116" fill="var(--sp-muted-fg)" font-size="10">Pruned DP · sampled stats</text>
-  <text x="258" y="134" fill="var(--sp-muted-fg)" font-size="10">Leapfrog WCOJ · star fusion</text>
-  <text x="258" y="154" fill="var(--sp-brand)" font-size="9.5" class="mono">ID ranges · bound SERVICE</text>
+  <rect x="24" y="138" width="592" height="106" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <rect x="40" y="152" width="134" height="24" rx="12" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="107" y="168" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">COST PLANNER</text>
+  <text x="188" y="169" fill="var(--sp-fg)" font-size="16" font-weight="600">Rewrites &amp; Join Order</text>
+  <text x="40" y="201" fill="var(--sp-muted-fg)" font-size="13.5">Pruned DP · sampled stats · Leapfrog WCOJ · star fusion</text>
+  <text x="40" y="226" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">ID ranges · bound SERVICE · cardinality bounds</text>
 
-  <!-- Direct arrow: Cost Planner -> Streaming Cursor -->
-  <line x1="450" y1="109" x2="480" y2="109" stroke="var(--sp-brand)" stroke-width="2" />
-  <polygon points="478,103 488,109 478,115" fill="var(--sp-brand)" />
+  <!-- Arrow 2 -> 3 -->
+  <line x1="186" y1="244" x2="186" y2="264" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <polygon points="180,262 186,272 192,262" fill="var(--sp-brand)" />
 
-  <!-- Stage 3: Streaming Cursor -->
-  <rect x="490" y="54" width="222" height="110" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
-  <rect x="504" y="66" width="84" height="20" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
-  <text x="546" y="80" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" font-weight="600" class="mono">STREAMING</text>
-  <text x="504" y="108" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Streaming Cursor</text>
-  <text x="504" y="128" fill="var(--sp-muted-fg)" font-size="10">Bounded column batches</text>
-  <text x="504" y="148" fill="var(--sp-brand)" font-size="9.5" class="mono">backpressure · 64-bit IDs</text>
+  <!-- Stage 3: Streaming Cursor + Disk-Spill Runs -->
+  <rect x="24" y="274" width="324" height="110" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <rect x="40" y="288" width="106" height="24" rx="12" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="93" y="304" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">STREAMING</text>
+  <text x="40" y="335" fill="var(--sp-fg)" font-size="15.5" font-weight="600">Streaming Cursor</text>
+  <text x="40" y="356" fill="var(--sp-muted-fg)" font-size="13">Bounded column batches</text>
+  <text x="40" y="374" fill="var(--sp-brand)" font-size="12" class="mono">backpressure · 64-bit IDs</text>
 
-  <!-- Spill connector: Streaming Cursor <-> Disk-Spill Runs -->
-  <line x1="601" y1="172" x2="601" y2="196" stroke="var(--sp-warning)" stroke-width="1.8" stroke-dasharray="4 3" />
-  <polygon points="596,174 601,165 606,174" fill="var(--sp-warning)" />
-  <polygon points="596,194 601,203 606,194" fill="var(--sp-warning)" />
-  <text x="612" y="188" fill="var(--sp-warning)" font-size="9" font-weight="600" class="mono">over budget</text>
+  <!-- Bidirectional spill connector -->
+  <line x1="358" y1="329" x2="394" y2="329" stroke="var(--sp-warning)" stroke-width="1.8" stroke-dasharray="4 3" />
+  <polygon points="360,324 350,329 360,334" fill="var(--sp-warning)" />
+  <polygon points="392,324 402,329 392,334" fill="var(--sp-warning)" />
+  <text x="376" y="317" text-anchor="middle" fill="var(--sp-warning)" font-size="11.5" font-weight="600" class="mono">spill</text>
 
-  <!-- Disk-Spill Execution -->
-  <rect x="490" y="204" width="222" height="56" rx="10" fill="var(--sp-muted)" stroke="var(--sp-warning)" stroke-width="1.4" stroke-dasharray="5 3" />
-  <text x="504" y="226" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Disk-Spill Runs</text>
-  <text x="504" y="245" fill="var(--sp-muted-fg)" font-size="9" class="mono">sort · group · DISTINCT · joins</text>
+  <!-- Disk-Spill Runs -->
+  <rect x="404" y="274" width="212" height="110" rx="12" fill="var(--sp-muted)" stroke="var(--sp-warning)" stroke-width="1.5" stroke-dasharray="5 3" />
+  <rect x="420" y="288" width="118" height="24" rx="12" fill="var(--sp-warning-wash)" stroke="var(--sp-warning)" stroke-width="1" />
+  <text x="479" y="304" text-anchor="middle" fill="var(--sp-warning)" font-size="11.5" font-weight="600" class="mono">OVER BUDGET</text>
+  <text x="420" y="335" fill="var(--sp-fg)" font-size="15" font-weight="600">Disk-Spill Runs</text>
+  <text x="420" y="356" fill="var(--sp-muted-fg)" font-size="12.5">sort · group · joins</text>
+  <text x="420" y="374" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">DISTINCT · CRC frames</text>
 
-  <!-- Direct arrow: Streaming Cursor -> Resolve & Serialize -->
-  <line x1="712" y1="109" x2="742" y2="109" stroke="var(--sp-brand)" stroke-width="2" />
-  <polygon points="740,103 750,109 740,115" fill="var(--sp-brand)" />
+  <!-- Arrow 3 -> 4 -->
+  <line x1="186" y1="384" x2="186" y2="404" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <polygon points="180,402 186,412 192,402" fill="var(--sp-brand)" />
 
-  <!-- Output: Resolve Terms & Serialize -->
-  <rect x="752" y="54" width="180" height="110" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.5" />
-  <text x="842" y="84" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Resolve &amp;</text>
-  <text x="842" y="102" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Serialize</text>
-  <text x="842" y="125" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="10">ID → RDF term</text>
-  <text x="842" y="144" text-anchor="middle" fill="var(--sp-brand)" font-size="9.5" class="mono">wire stream</text>
+  <!-- Stage 4: Resolve & Serialize -->
+  <rect x="24" y="414" width="592" height="72" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.5" />
+  <text x="40" y="442" fill="var(--sp-fg)" font-size="15.5" font-weight="600">Resolve &amp; Serialize</text>
+  <text x="600" y="442" text-anchor="end" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">wire stream</text>
+  <text x="40" y="468" fill="var(--sp-muted-fg)" font-size="13.5">64-bit ID → RDF term resolution · direct response framing</text>
+
+  <!-- Dashed upward connector from Storage Scans -->
+  <line x1="320" y1="510" x2="320" y2="494" stroke="var(--sp-border-strong)" stroke-width="1.8" stroke-dasharray="4 3" />
+  <polygon points="314,496 320,486 326,496" fill="var(--sp-border-strong)" />
 
   <!-- Bottom foundation bar: Columnar Scans & Caches -->
-  <line x1="347" y1="278" x2="347" y2="184" stroke="var(--sp-border-strong)" stroke-width="1.5" stroke-dasharray="4 3" />
-  <polygon points="342,186 347,177 352,186" fill="var(--sp-border-strong)" />
-  <text x="357" y="232" fill="var(--sp-muted-fg)" font-size="9.5" class="mono">cardinality &amp; bounds</text>
-
-  <rect x="28" y="278" width="904" height="42" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
-  <text x="44" y="303" fill="var(--sp-fg)" font-size="11.5" font-weight="600">Columnar Scans &amp; Caches</text>
-  <text x="916" y="303" text-anchor="end" fill="var(--sp-muted-fg)" font-size="10" class="mono">7 sorted permutations · 2K-row frame decoding · decoded-block &amp; subtree caches</text>
+  <rect x="24" y="512" width="592" height="76" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
+  <text x="40" y="540" fill="var(--sp-fg)" font-size="15" font-weight="600">Columnar Scans &amp; Caches</text>
+  <text x="600" y="540" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">7 sorted permutations</text>
+  <text x="40" y="566" fill="var(--sp-muted-fg)" font-size="12.5" class="mono">2K-row frame decoding · decoded-block &amp; subtree caches</text>
 </svg>

@@ -247,6 +247,12 @@ pre.mermaid[data-processed]:not([data-error]) {
 	border-color: var(--nb-border) !important;
 }
 
+@media (max-width: 47.999rem) {
+	pre.mermaid[data-processed]:not([data-error]) {
+		padding: 0.75rem;
+	}
+}
+
 pre.mermaid[data-error] {
 	visibility: visible;
 	line-height: 1.5;

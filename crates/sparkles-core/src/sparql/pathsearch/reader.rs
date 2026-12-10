@@ -203,7 +203,7 @@ impl Reader {
         input: Option<(Table, super::super::ctx::OwnedCharge)>,
         pattern: ChargedPatternEdges,
         mut charge: super::super::ctx::OwnedCharge,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         let cols = RowCols::new(spec, vars);
         let search = SearchContext::open(ctx, spec, pattern, &mut charge)?;
         let mut forward: Vec<ForwardJob> = Vec::new();
@@ -432,7 +432,7 @@ impl Reader {
             charge,
         };
         reader.update_charge()?;
-        Ok(reader)
+        Ok(Box::new(reader))
     }
 
     pub(crate) fn counters(
@@ -466,9 +466,8 @@ impl Reader {
 
     /// Bytes on `self.charge` excluding `self.search` and `self.active`.
     fn fixed_bytes_excluding_active(&self) -> u64 {
-        self.input
-            .as_ref()
-            .map_or(0, InputState::index_bytes)
+        (size_of::<Self>() as u64)
+            .saturating_add(self.input.as_ref().map_or(0, InputState::index_bytes))
             .saturating_add(self.jobs_bytes())
             .saturating_add(self.current_bytes())
             .saturating_add(self.terms_bytes())

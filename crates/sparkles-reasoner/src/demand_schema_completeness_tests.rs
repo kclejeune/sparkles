@@ -1223,3 +1223,112 @@ fn refine_schema_indexed_bounds_excluded_graph_raw_scans_and_honors_cancel() {
         .unwrap()
     );
 }
+
+#[test]
+fn refine_schema_keeps_schema_closed_under_individual_same_as_and_opens_on_predicate_or_class_same_as()
+ {
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+
+    let run = |ttl: &str| {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                format!(
+                    "@prefix ex: <http://ex.org/> .
+                     @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                     @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                     {ttl}"
+                )
+                .into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let terms = Terms::new(snap.clone());
+        let base = Arc::new(
+            crate::facts::Base::new(snap.clone(), &[sparkles_core::id::Id::DEFAULT_GRAPH]).unwrap(),
+        );
+        let graph = crate::graph::Graph::with_base(base);
+        let parsed =
+            crate::profile_rules(&crate::Profile::OwlRl, &crate::Extras::default()).unwrap();
+        let budget = Budget::new(None);
+        let mut warnings = crate::WorkingWarnings::new(&budget);
+        let compiled =
+            crate::engine::frontend::compile(&parsed, &terms, &mut warnings, true).unwrap();
+        let mut lowered = compiled.program.lower(&budget).unwrap();
+        let mut held = crate::budget::Held::new(&budget);
+        let (rules, _) =
+            crate::explain::flat_rules(&compiled.program, &mut lowered, &mut held, &compiled.lines)
+                .unwrap();
+        let vocab = Vocab::of(&rules, &terms);
+        let rdf_type = terms
+            .id_for(&oxrdf::Term::NamedNode(
+                oxrdf::vocab::rdf::TYPE.into_owned(),
+            ))
+            .unwrap();
+        let same_as = terms
+            .id_for(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                "http://www.w3.org/2002/07/owl#sameAs",
+            )))
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut closed = complete_schema(&rules, &vocab, rdf_type, same_as, &budget, &cancel)
+            .unwrap()
+            .unwrap()
+            .closed;
+        refine_schema(
+            &rules,
+            &vocab,
+            &terms,
+            &graph,
+            &mut closed,
+            &budget,
+            &cancel,
+        )
+        .unwrap();
+        let id = |iri: &str| {
+            terms
+                .id_for(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                    iri,
+                )))
+                .unwrap()
+        };
+        (
+            closed
+                .preds
+                .contains(&id("http://www.w3.org/2002/07/owl#propertyChainAxiom")),
+            closed
+                .classes
+                .contains(&id("http://www.w3.org/2002/07/owl#FunctionalProperty")),
+        )
+    };
+
+    // Ordinary individual equality cannot trigger `eq-rep-p` on predicates or equate classes
+    // to OWL meta-classes, so schema predicates and meta-classes stay closed.
+    assert_eq!(
+        run("ex:a owl:sameAs ex:b . ex:a a ex:C . ex:a ex:p ex:b ."),
+        (true, true)
+    );
+    // Equating an active predicate to `owl:propertyChainAxiom` (even transitively through an
+    // ordinary term `ex:mid`) must leave `owl:propertyChainAxiom` open.
+    assert!(
+        !run(
+            "ex:a ex:p ex:b . ex:p owl:sameAs ex:mid . ex:mid owl:sameAs owl:propertyChainAxiom ."
+        )
+        .0
+    );
+    // Equating an asserted class to `owl:FunctionalProperty` must leave it open.
+    assert_eq!(
+        run("ex:a a ex:C . ex:C owl:sameAs owl:FunctionalProperty ."),
+        (true, false)
+    );
+    // Equating a list cell derives new `rdf:first`/`rdf:rest` facts, keeping schema open so
+    // list-reading rules do not freeze incomplete lists during specialization.
+    assert_eq!(
+        run("ex:c owl:sameAs ex:l . ex:l rdf:first ex:x ; rdf:rest rdf:nil ."),
+        (false, false)
+    );
+}

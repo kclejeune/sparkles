@@ -2141,12 +2141,15 @@ pub fn render_prometheus(st: &AppState) -> String {
     };
     let gauges = gauges(st);
     let series = st.metrics.snapshot();
-    let seen = |m: &DsMetrics| -> Vec<Op> {
-        Op::ALL
-            .into_iter()
-            .filter(|op| m.ops[op.index()].seen.load(Ordering::Relaxed))
-            .collect()
-    };
+    let seen: Vec<Vec<Op>> = series
+        .iter()
+        .map(|(_, m)| {
+            Op::ALL
+                .into_iter()
+                .filter(|op| m.ops[op.index()].seen.load(Ordering::Relaxed))
+                .collect()
+        })
+        .collect();
 
     family(&mut o, "sparkles_build_info", "gauge", "Sparkles version.");
     let _ = writeln!(
@@ -2193,9 +2196,9 @@ pub fn render_prometheus(st: &AppState) -> String {
         "counter",
         "Completed requests by dataset, operation and outcome.",
     );
-    for (ds, m) in &series {
+    for ((ds, m), ops) in series.iter().zip(&seen) {
         let ds = escape_label(ds);
-        for op in seen(m) {
+        for &op in ops {
             for oc in Outcome::ALL {
                 let _ = writeln!(
                     o,
@@ -2213,9 +2216,9 @@ pub fn render_prometheus(st: &AppState) -> String {
         "histogram",
         "Request duration in seconds.",
     );
-    for (ds, m) in &series {
+    for ((ds, m), ops) in series.iter().zip(&seen) {
         let ds = escape_label(ds);
-        for op in seen(m) {
+        for &op in ops {
             let h = &m.ops[op.index()].duration;
             let cum = h.cumulative();
             for (le, n) in BUCKET_LABELS.iter().zip(cum) {
@@ -2258,9 +2261,9 @@ pub fn render_prometheus(st: &AppState) -> String {
         "counter",
         "Uncompressed bytes of response bodies whose size is known.",
     );
-    for (ds, m) in &series {
+    for ((ds, m), ops) in series.iter().zip(&seen) {
         let ds = escape_label(ds);
-        for op in seen(m) {
+        for &op in ops {
             let _ = writeln!(
                 o,
                 "sparkles_response_bytes_total{{dataset=\"{ds}\",operation=\"{}\"}} {}",

@@ -7,7 +7,7 @@ description: Packaging, layered configuration, notifications, memory pools and q
 Sparkles runs as a single binary packaged for NixOS, Home Manager, Docker, and Kubernetes (Helm), with layered configuration, outbound notifications, shared memory pools and quotas, Prometheus and OpenTelemetry observability, incremental encrypted backups, asynchronous read replicas, and degraded-safe startup and migration. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status.
 
 ```mermaid
-flowchart LR
+flowchart TD
     primary["Primary Server (Single Binary)"]
     primary -->|"incremental chunks"| backups["Snapshot Backup Repo (Local or S3 + Encryption)"]
     primary -->|"commit stream + mTLS"| replicas["Replication Followers (Read Replicas)"]

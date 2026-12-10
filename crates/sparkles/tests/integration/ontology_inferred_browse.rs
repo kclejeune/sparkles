@@ -447,7 +447,7 @@ fn inferred_browse_kept_roots_report_empty_bottom_inconsistent_and_incomplete_ou
             Some(3),
         ),
         (
-            "<urn:A> a <http://www.w3.org/2002/07/owl#Class> . <urn:Opaque> a <http://www.w3.org/2000/01/rdf-schema#Datatype> . <urn:p> a <http://www.w3.org/2002/07/owl#DatatypeProperty>; <http://www.w3.org/2000/01/rdf-schema#range> <urn:Opaque> .",
+            "<urn:A> a <http://www.w3.org/2002/07/owl#Class> . <urn:r> a <http://www.w3.org/2002/07/owl#ObjectProperty> . <urn:t> a <http://www.w3.org/2002/07/owl#ObjectProperty>; <http://www.w3.org/2002/07/owl#propertyChainAxiom> ( <urn:r> <http://www.w3.org/2002/07/owl#topObjectProperty> ) .",
             "consistent",
             false,
             None,

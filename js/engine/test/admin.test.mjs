@@ -1062,9 +1062,8 @@ test('kept classifications read immutable pages and native frame defaults', asyn
 test('kept and projected native exclusions carry typed gaps and legacy source identity', async (t) => {
   const ds = t.resource(await Dataset.open(join(await temp(), 'kept-excluded-db')));
   await ds.update(`PREFIX : <http://ex.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
-    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-    INSERT DATA { :A a owl:Class . :Opaque a rdfs:Datatype .
-      :p a owl:DatatypeProperty; rdfs:range :Opaque . }`);
+    INSERT DATA { :A a owl:Class . :r a owl:ObjectProperty .
+      :t a owl:ObjectProperty; owl:propertyChainAxiom ( :r owl:topObjectProperty ) . }`);
   const projection = await ds.ontology.classify({
     projection: 'frame',
     about: 'http://ex.org/A',

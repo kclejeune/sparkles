@@ -20,7 +20,7 @@ Sparkles pairs Apache Jena's dataset model and Fuseki's HTTP interface with QLev
 ## Datasets and graphs
 
 ```mermaid
-flowchart LR
+flowchart TD
     ds["Dataset · Durable UUID"] --> br["Branches · Main and forks"]
     br --> cm["Commits · Monotonic sequence"]
     cm --> gr["Default and Named Graphs"]
@@ -93,7 +93,7 @@ Branches fork from any readable commit, share immutable base files with their pa
 Every query binds one snapshot through the caller's access view, plans once with statistics and runs under explicit budgets, pulling from derived indexes and stored inferences where applicable.
 
 ```mermaid
-flowchart LR
+flowchart TD
     sparql["SPARQL query"] --> snap["MVCC snapshot"]
     snap --> access["Access view"]
     access --> planner["Cost planner"]

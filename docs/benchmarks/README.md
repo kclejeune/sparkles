@@ -7,7 +7,7 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 This directory collects the methodology pages, result reports, charts, and immutable run catalogs for Sparkles. Start with the [benchmark summary](../BENCHMARKS.md) for executive takeaways, measurement coverage, and [known tradeoffs](../BENCHMARKS.md#known-tradeoffs), or inspect the [reference setup](reference/README.md) for shared hardware, engine versions, timing contracts, and answer verification rules.
 
 ```mermaid
-flowchart LR
+flowchart TD
     runs["Raw Run Records (runs/<id>/record.json)"] --> catalog["Immutable SHA-256 Catalog (RUNS.json)"]
     catalog --> check["bench-docs.py --check Verification"]
     check --> generated["Generated Record Tables and Charts (RECORDS.md)"]

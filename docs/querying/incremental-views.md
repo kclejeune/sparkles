@@ -7,7 +7,7 @@ description: Incremental materialized views (IVM), SSE live queries, maintained 
 Sparkles maintains incremental materialized table views and Server-Sent Events (SSE) live queries across commits so repeated queries and subscribers receive updates without re-scanning the dataset ([API.md](../API.md#incremental-views), [F13](../specs/F13-incremental-views-and-provenance.md)). Return to the [Querying overview](README.md) for general SPARQL execution.
 
 ```mermaid
-flowchart LR
+flowchart TD
     commit["Commit Net Changes"] --> filter["Affected Pattern Filter"]
     filter -->|"unrelated commit"| skip["Skip View Pass"]
     filter -->|"matching predicates"| circuit["Z-Set and Path Fixpoint Circuit"]

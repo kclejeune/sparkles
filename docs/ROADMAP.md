@@ -531,7 +531,7 @@ not to every extension in a spec or to phases that have already shipped.
 The workstreams depend on each other and on existing items as follows.
 
 ```mermaid
-flowchart LR
+flowchart TD
     G["452 · Benchmark gates"] --> XM["453 · Executor merge"]
     S1["474–478 · Cheap deletions"] --> XM
     FC["479 · Format cutoff"] --> XM
@@ -565,7 +565,7 @@ proceed in parallel, including full recomputation of maintained analyses before 
 incremental execution exists.
 
 ```mermaid
-flowchart LR
+flowchart TD
     E["81 · Shared evidence"] --> A["340 · Maintained analyses"]
     J["339 · Delivered durable jobs"] --> A
     L3["416 · Reasoner witnesses"] --> V["18 · F18 Phase 3 supported visibility"]

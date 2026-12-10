@@ -7,7 +7,7 @@ description: Build or deploy Sparkles, load and query a dataset, curate an OWL 2
 > Sparkles is experimental with no released packages, and its on-disk format, HTTP API, CLI and library APIs can change between commits without a migration path. Keep original source data and the pipeline to regenerate it, as backups restore within a compatible build without guaranteeing forward compatibility.
 
 ```mermaid
-flowchart LR
+flowchart TD
     install["1. Install · Source, Docker or Nix"] --> open["2. Open Store or Start Server"]
     open --> query["3. Load and Query · SPARQL and Update"]
     query --> explore["4. Explore · Web UI, MCP and Bindings"]

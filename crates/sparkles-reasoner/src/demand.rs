@@ -906,9 +906,22 @@ fn sip(
             // a relation atom with a bound variable in its tail is asked for by its
             // value (item 1102), so it is estimated as with its object bound. A constant
             // of the tail is bound whatever the order, so it does not move the atom.
-            if let Some(&c) = tail_slots(rule, a.p, a.o, BuiltinKind::RelTail)
-                .iter()
-                .find(|s| matches!(s, Slot::Var(v) if bound[*v]))
+            // When the first column is already bound and another tail column is still
+            // free, keep the object unbound so the estimator still sees a free column
+            // instead of treating the atom as ground (`unknown = 1.0`).
+            let tail = tail_slots(rule, a.p, a.o, BuiltinKind::RelTail);
+            let s_bound = match a.s {
+                Slot::Const(_) => true,
+                Slot::Var(v) => bound[v],
+                Slot::Any => false,
+            };
+            let tail_all_bound = tail.iter().all(|s| match s {
+                Slot::Const(_) => true,
+                Slot::Var(v) => bound[*v],
+                Slot::Any => false,
+            });
+            if (!s_bound || tail_all_bound)
+                && let Some(&c) = tail.iter().find(|s| matches!(s, Slot::Var(v) if bound[*v]))
             {
                 a.o = c;
             }
@@ -2003,6 +2016,7 @@ pub(crate) fn complete_schema(
 /// with a wildcard predicate is a candidate of every atom, and a type with a wildcard
 /// class of every type atom. Those facts are listed once, beside the buckets, so that the
 /// index stays linear in the facts, within the workspace the refinement admits.
+#[cfg(test)]
 struct AbstractIndex {
     by_pred: FxHashMap<u64, Vec<usize>>,
     by_class: FxHashMap<u64, Vec<usize>>,
@@ -2012,6 +2026,7 @@ struct AbstractIndex {
     rdf_type: u64,
 }
 
+#[cfg(test)]
 impl AbstractIndex {
     fn new(facts: &[[Option<u64>; 3]], rdf_type: u64) -> Self {
         let mut ix = AbstractIndex {
@@ -2069,15 +2084,159 @@ impl AbstractIndex {
     }
 }
 
+/// Abstract term value used in [`refine_schema`]'s bounded fixpoint.
+///
+/// Concretization relative to `critical`:
+/// - `Exact(x)` denotes `{x}`.
+/// - `NonCritical` denotes `U \ critical` (disjoint from `Exact(c)` whenever `c ∈ critical`).
+/// - `Any` denotes `U` (every term, including `critical` terms), used for unbound variables
+///   and unmodeled builtin outputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Abs {
+    Exact(u64),
+    NonCritical,
+    Any,
+}
+
+impl Abs {
+    fn from_pass2(opt: Option<u64>) -> Self {
+        match opt {
+            Some(c) => Abs::Exact(c),
+            None => Abs::NonCritical,
+        }
+    }
+
+    fn exact(self) -> Option<u64> {
+        match self {
+            Abs::Exact(c) => Some(c),
+            Abs::NonCritical | Abs::Any => None,
+        }
+    }
+}
+
+/// Exact greatest lower bound in `{Exact(x), NonCritical, Any}` relative to `critical`.
+#[inline]
+fn abs_meet(a: Abs, b: Abs, critical: &FxHashSet<u64>) -> Option<Abs> {
+    match (a, b) {
+        (Abs::Any, x) | (x, Abs::Any) => Some(x),
+        (Abs::Exact(x), Abs::Exact(y)) => (x == y).then_some(Abs::Exact(x)),
+        (Abs::NonCritical, Abs::NonCritical) => Some(Abs::NonCritical),
+        (Abs::Exact(x), Abs::NonCritical) | (Abs::NonCritical, Abs::Exact(x)) => {
+            (!critical.contains(&x)).then_some(Abs::Exact(x))
+        }
+    }
+}
+
+/// Index over [`refine_schema`]'s `[Abs; 3]` facts by predicate and `rdf:type` class.
+struct AbsIndex {
+    by_pred: FxHashMap<u64, Vec<usize>>,
+    non_crit_exact_preds: Vec<usize>,
+    non_crit_pred: Vec<usize>,
+    any_pred: Vec<usize>,
+    by_class: FxHashMap<u64, Vec<usize>>,
+    non_crit_exact_classes: Vec<usize>,
+    non_crit_class: Vec<usize>,
+    any_class: Vec<usize>,
+    all: Vec<usize>,
+    rdf_type: u64,
+}
+
+impl AbsIndex {
+    fn new(facts: &[[Abs; 3]], rdf_type: u64, critical: &FxHashSet<u64>) -> Self {
+        let mut ix = AbsIndex {
+            by_pred: FxHashMap::default(),
+            non_crit_exact_preds: Vec::new(),
+            non_crit_pred: Vec::new(),
+            any_pred: Vec::new(),
+            by_class: FxHashMap::default(),
+            non_crit_exact_classes: Vec::new(),
+            non_crit_class: Vec::new(),
+            any_class: Vec::new(),
+            all: (0..facts.len()).collect(),
+            rdf_type,
+        };
+        for (i, f) in facts.iter().enumerate() {
+            match f[1] {
+                Abs::Any => ix.any_pred.push(i),
+                Abs::NonCritical => ix.non_crit_pred.push(i),
+                Abs::Exact(p) => {
+                    ix.by_pred.entry(p).or_default().push(i);
+                    if !critical.contains(&p) {
+                        ix.non_crit_exact_preds.push(i);
+                    }
+                    if p == rdf_type {
+                        match f[2] {
+                            Abs::Exact(c) => {
+                                ix.by_class.entry(c).or_default().push(i);
+                                if !critical.contains(&c) {
+                                    ix.non_crit_exact_classes.push(i);
+                                }
+                            }
+                            Abs::NonCritical => ix.non_crit_class.push(i),
+                            Abs::Any => ix.any_class.push(i),
+                        }
+                    }
+                }
+            }
+        }
+        ix.any_class.extend_from_slice(&ix.any_pred);
+        ix
+    }
+
+    fn candidates(
+        &self,
+        p: Abs,
+        o: Abs,
+        critical: &FxHashSet<u64>,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let (a, b, c): (&[usize], &[usize], &[usize]) = match (p, o) {
+            (Abs::Exact(p), Abs::Exact(cls)) if p == self.rdf_type => (
+                self.by_class.get(&cls).map_or(&[], Vec::as_slice),
+                &self.any_class,
+                if critical.contains(&cls) {
+                    &[]
+                } else {
+                    &self.non_crit_class
+                },
+            ),
+            (Abs::Exact(p), Abs::NonCritical) if p == self.rdf_type => (
+                &self.non_crit_exact_classes,
+                &self.non_crit_class,
+                &self.any_class,
+            ),
+            (Abs::Exact(p), _) if crate::ir::lower::is_key(p) => {
+                (self.by_pred.get(&p).map_or(&[], Vec::as_slice), &[], &[])
+            }
+            (Abs::Exact(p), _) => (
+                self.by_pred.get(&p).map_or(&[], Vec::as_slice),
+                &self.any_pred,
+                if critical.contains(&p) {
+                    &[]
+                } else {
+                    &self.non_crit_pred
+                },
+            ),
+            (Abs::NonCritical, _) => (
+                &self.non_crit_exact_preds,
+                &self.non_crit_pred,
+                &self.any_pred,
+            ),
+            (Abs::Any, _) => (&self.all, &[], &[]),
+        };
+        a.iter().chain(b).chain(c).copied()
+    }
+}
+
 /// The members of the abstract list whose head is `head`, followed through its
-/// `rdf:rest` links, or `None` when a link leads to a wildcard node, so that the caller
+/// `rdf:rest` links, or `None` when a link leads to a non-exact node, so that the caller
 /// takes the members of every list instead.
-fn list_members(
-    facts: &[[Option<u64>; 3]],
-    index: &AbstractIndex,
+fn abs_list_members(
+    facts: &[[Abs; 3]],
+    index: &AbsIndex,
     head: u64,
     terms: &Terms,
-) -> Option<Vec<Option<u64>>> {
+    critical: &FxHashSet<u64>,
+) -> Option<Vec<Abs>> {
     let mut members = Vec::new();
     let mut seen = FxHashSet::default();
     let mut nodes = vec![head];
@@ -2086,15 +2245,15 @@ fn list_members(
             continue;
         }
         for p in [terms.rdf_first, terms.rdf_rest] {
-            for i in index.candidates(Some(p), None) {
+            for i in index.candidates(Abs::Exact(p), Abs::Any, critical) {
                 let f = facts[i];
-                if f[0] != Some(node) || f[1] != Some(p) {
+                if f[0] != Abs::Exact(node) || f[1] != Abs::Exact(p) {
                     continue;
                 }
                 if p == terms.rdf_first {
                     members.push(f[2]);
                 } else {
-                    nodes.push(f[2]?);
+                    nodes.push(f[2].exact()?);
                 }
             }
         }
@@ -2347,6 +2506,7 @@ fn collect_pass1_full_scan(
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
+        critical.insert(t[1]);
         if full.closes(&Atom {
             s: Slot::Const(t[0]),
             p: Slot::Const(t[1]),
@@ -2363,6 +2523,34 @@ fn collect_pass1_full_scan(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn record_pass1_triple(
+    t: Triple,
+    full: &Closed,
+    terms: &Terms,
+    facts_cap: usize,
+    cancel: &AtomicBool,
+    critical: &mut FxHashSet<u64>,
+    schema_seen: &mut FxHashSet<Triple>,
+) -> bool {
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    critical.insert(t[1]);
+    if full.closes(&Atom {
+        s: Slot::Const(t[0]),
+        p: Slot::Const(t[1]),
+        o: Slot::Const(t[2]),
+    }) {
+        schema_seen.insert(t);
+        critical.extend(t);
+    }
+    if t[1] == terms.rdf_first || t[1] == terms.rdf_rest {
+        critical.extend(t);
+    }
+    critical.len() <= facts_cap && schema_seen.len() <= facts_cap
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_pass1_indexed(
     graph: &crate::graph::Graph,
     vocab: &Vocab,
@@ -2374,24 +2562,6 @@ fn collect_pass1_indexed(
     critical: &mut FxHashSet<u64>,
     schema_seen: &mut FxHashSet<Triple>,
 ) -> anyhow::Result<PassOutcome> {
-    let mut handle = |t: Triple| -> bool {
-        if cancel.load(Ordering::Relaxed) {
-            return false;
-        }
-        if full.closes(&Atom {
-            s: Slot::Const(t[0]),
-            p: Slot::Const(t[1]),
-            o: Slot::Const(t[2]),
-        }) {
-            schema_seen.insert(t);
-            critical.extend(t);
-        }
-        if t[1] == terms.rdf_first || t[1] == terms.rdf_rest {
-            critical.extend(t);
-        }
-        critical.len() <= facts_cap && schema_seen.len() <= facts_cap
-    };
-
     if let Some(base) = graph.base()
         && base.len() > 0
     {
@@ -2424,7 +2594,7 @@ fn collect_pass1_indexed(
                 &mut total_raw,
                 total_raw_limit,
                 None,
-                &mut handle,
+                |t| record_pass1_triple(t, full, terms, facts_cap, cancel, critical, schema_seen),
             )? {
                 ProbeResult::Completed => {}
                 ProbeResult::Stopped | ProbeResult::Cancelled => {
@@ -2456,7 +2626,17 @@ fn collect_pass1_indexed(
                     &mut total_raw,
                     total_raw_limit,
                     None,
-                    &mut handle,
+                    |t| {
+                        record_pass1_triple(
+                            t,
+                            full,
+                            terms,
+                            facts_cap,
+                            cancel,
+                            critical,
+                            schema_seen,
+                        )
+                    },
                 )? {
                     ProbeResult::Completed => {}
                     ProbeResult::Stopped | ProbeResult::Cancelled => {
@@ -2470,6 +2650,70 @@ fn collect_pass1_indexed(
                 }
             }
         }
+        // Record every visible predicate occurring in the base so `NonCritical` in
+        // `refine_schema` is disjoint from every predicate in the graph.
+        let mut pred_probes = 0usize;
+        let mut from_p = 0u64;
+        while let Some(p) = next_col0(&base.snap, sparkles_core::index::Perm::Pso, from_p)? {
+            if cancel.load(Ordering::Relaxed) {
+                base.add_scans(memo.scans);
+                return Ok(PassOutcome::Aborted);
+            }
+            pred_probes += 1;
+            if pred_probes > MAX_INDEXED_PROBES {
+                base.add_scans(memo.scans);
+                return Ok(PassOutcome::FallbackScan);
+            }
+            if !graph.hides_pred(p) && !critical.contains(&p) {
+                let mut found = false;
+                let mut cancelled = false;
+                let res = probe_base_metered(
+                    base,
+                    &mut memo,
+                    None,
+                    Some(p),
+                    None,
+                    cancel,
+                    &mut total_raw,
+                    total_raw_limit,
+                    Some(WITNESS_RAW_LIMIT),
+                    |_| {
+                        if cancel.load(Ordering::Relaxed) {
+                            cancelled = true;
+                            return false;
+                        }
+                        found = true;
+                        false
+                    },
+                )?;
+                match res {
+                    ProbeResult::Cancelled => {
+                        base.add_scans(memo.scans);
+                        return Ok(PassOutcome::Aborted);
+                    }
+                    ProbeResult::TotalRawLimit | ProbeResult::ProbeRawLimit => {
+                        base.add_scans(memo.scans);
+                        return Ok(PassOutcome::FallbackScan);
+                    }
+                    ProbeResult::Completed | ProbeResult::Stopped => {}
+                }
+                if cancelled {
+                    base.add_scans(memo.scans);
+                    return Ok(PassOutcome::Aborted);
+                }
+                if found {
+                    critical.insert(p);
+                    if critical.len() > facts_cap {
+                        base.add_scans(memo.scans);
+                        return Ok(PassOutcome::Aborted);
+                    }
+                }
+            }
+            let Some(next) = p.checked_add(1) else {
+                break;
+            };
+            from_p = next;
+        }
         base.add_scans(memo.scans);
     }
 
@@ -2478,7 +2722,10 @@ fn collect_pass1_indexed(
             return Ok(PassOutcome::Aborted);
         }
         let t = graph.triple(row);
-        if graph.alive(row) && !graph.hides_pred(t[1]) && !handle(t) {
+        if graph.alive(row)
+            && !graph.hides_pred(t[1])
+            && !record_pass1_triple(t, full, terms, facts_cap, cancel, critical, schema_seen)
+        {
             return Ok(PassOutcome::Aborted);
         }
     }
@@ -2882,6 +3129,16 @@ pub(crate) fn refine_schema(
     let full = crate::specialize::closed(vocab, rdf_type);
     let mut critical = FxHashSet::default();
     let mut schema_seen = FxHashSet::default();
+    // Every schema predicate, meta-class, `rdf:type`, and list predicate is critical so
+    // `Abs::NonCritical` (`U \ critical`) can never stand for any of them.
+    critical.insert(rdf_type);
+    critical.insert(terms.rdf_first);
+    critical.insert(terms.rdf_rest);
+    critical.extend(vocab.schema.iter().copied());
+    critical.extend(vocab.meta.iter().copied());
+    if critical.len() > FACTS {
+        return Ok(());
+    }
     for r in rules {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
@@ -2977,59 +3234,78 @@ pub(crate) fn refine_schema(
             }
         }
     }
+    let mut abs_facts: Vec<[Abs; 3]> = facts
+        .into_iter()
+        .map(|f| {
+            [
+                Abs::from_pass2(f[0]),
+                Abs::from_pass2(f[1]),
+                Abs::from_pass2(f[2]),
+            ]
+        })
+        .collect();
+    let base_lists: FxHashSet<[Abs; 3]> = abs_facts
+        .iter()
+        .copied()
+        .filter(|f| matches!(f[1], Abs::Exact(p) if p == terms.rdf_first || p == terms.rdf_rest))
+        .collect();
+    let mut abs_seen: FxHashSet<[Abs; 3]> = abs_facts.iter().copied().collect();
+    drop(seen);
     loop {
-        let before = facts.len();
+        let before = abs_facts.len();
         // The facts by predicate, and the types by class, so that an atom whose predicate
-        // or class is known visits only the facts it can match. A fact with a wildcard
-        // predicate or class matches every such atom, so it is listed with all of them.
-        let index = AbstractIndex::new(&facts, rdf_type);
+        // or class is known visits only the facts it can match.
+        let index = AbsIndex::new(&abs_facts, rdf_type, &critical);
         // whether every list link has a known node, so that a list's members can be
         // followed from its head rather than taken from every list
-        let concrete_lists = facts.iter().all(|f| match f[1] {
-            None => false,
-            Some(p) if p == terms.rdf_first || p == terms.rdf_rest => f[0].is_some(),
-            Some(_) => true,
+        let concrete_lists = abs_facts.iter().all(|f| match f[1] {
+            Abs::Any => false,
+            Abs::NonCritical => true,
+            Abs::Exact(p) if p == terms.rdf_first || p == terms.rdf_rest => {
+                matches!(f[0], Abs::Exact(_))
+            }
+            Abs::Exact(_) => true,
         });
         for r in rules {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let mut bindings = vec![vec![None; r.nvars]];
+            let mut bindings = vec![vec![Abs::Any; r.nvars]];
             for a in &r.atoms {
                 let mut next = Vec::new();
                 let mut unique = FxHashSet::default();
                 for binding in &bindings {
                     let known = |s: Slot| match s {
-                        Slot::Const(c) => Some(c),
+                        Slot::Const(c) => Abs::Exact(c),
                         Slot::Var(v) => binding[v],
-                        Slot::Any => None,
+                        Slot::Any => Abs::Any,
                     };
-                    for i in index.candidates(known(a.p), known(a.o)) {
-                        let fact = &facts[i];
+                    for i in index.candidates(known(a.p), known(a.o), &critical) {
+                        let fact = &abs_facts[i];
                         if cancel.load(Ordering::Relaxed) {
                             return Ok(());
                         }
                         // an atom with a variable predicate reads no relation row, as
                         // in evaluation (item 839)
                         if matches!(a.p, Slot::Var(_))
-                            && fact[1].is_some_and(crate::ir::lower::is_key)
+                            && fact[1].exact().is_some_and(crate::ir::lower::is_key)
                         {
                             continue;
                         }
                         let mut candidate = binding.clone();
                         let mut matches = true;
                         for (slot, value) in [a.s, a.p, a.o].into_iter().zip(*fact) {
-                            let known = match slot {
-                                Slot::Const(c) => Some(c),
+                            let cur = match slot {
+                                Slot::Const(c) => Abs::Exact(c),
                                 Slot::Var(v) => candidate[v],
-                                Slot::Any => None,
+                                Slot::Any => Abs::Any,
                             };
-                            if known.zip(value).is_some_and(|(x, y)| x != y) {
+                            let Some(refined) = abs_meet(cur, value, &critical) else {
                                 matches = false;
                                 break;
-                            }
+                            };
                             if let Slot::Var(v) = slot {
-                                candidate[v] = known.or(value);
+                                candidate[v] = refined;
                             }
                         }
                         if matches && unique.insert(candidate.clone()) {
@@ -3065,41 +3341,45 @@ pub(crate) fn refine_schema(
                 for binding in &bindings {
                     let head = match builtin.args.first() {
                         Some(Slot::Const(c)) => Some(*c),
-                        Some(Slot::Var(v)) => binding[*v],
+                        Some(Slot::Var(v)) => binding[*v].exact(),
                         _ => None,
                     };
                     let members = head
                         .filter(|_| concrete_lists)
-                        .and_then(|h| list_members(&facts, &index, h, terms));
-                    let candidates: Box<dyn Iterator<Item = Option<u64>>> = match &members {
+                        .and_then(|h| abs_list_members(&abs_facts, &index, h, terms, &critical));
+                    let candidates: Box<dyn Iterator<Item = Abs>> = match &members {
                         Some(m) => Box::new(m.iter().copied()),
                         None => Box::new(
-                            facts
+                            abs_facts
                                 .iter()
-                                .filter(|f| f[1].is_none_or(|p| p == terms.rdf_first))
+                                .filter(|f| match f[1] {
+                                    Abs::Any => true,
+                                    Abs::Exact(p) => p == terms.rdf_first,
+                                    Abs::NonCritical => false,
+                                })
                                 .map(|f| f[2]),
                         ),
                     };
                     for member in candidates {
-                        let fact = [None, Some(terms.rdf_first), member];
                         if cancel.load(Ordering::Relaxed) {
                             return Ok(());
                         }
                         let slot = builtin.args[output];
                         let known = match slot {
-                            Slot::Const(c) => Some(c),
+                            Slot::Const(c) => Abs::Exact(c),
                             Slot::Var(v) => binding[v],
-                            Slot::Any => None,
+                            Slot::Any => Abs::Any,
                         };
-                        if known
-                            .zip(fact[2])
-                            .is_some_and(|(a, b)| !crate::builtins::same_value(terms, a, b))
+                        if let (Some(a), Some(b)) = (known.exact(), member.exact())
+                            && !crate::builtins::same_value(terms, a, b)
                         {
                             continue;
                         }
                         let mut candidate = binding.clone();
-                        if let Slot::Var(v) = slot {
-                            candidate[v] = known.or(fact[2]);
+                        if let Slot::Var(v) = slot
+                            && candidate[v] == Abs::Any
+                        {
+                            candidate[v] = member;
                         }
                         if unique.insert(candidate.clone()) {
                             next.push(candidate);
@@ -3119,9 +3399,9 @@ pub(crate) fn refine_schema(
                     continue;
                 }
                 for binding in &mut bindings {
-                    let value = |s: Slot, binding: &[Option<u64>]| match s {
+                    let value = |s: Slot, binding: &[Abs]| match s {
                         Slot::Const(c) => Some(c),
-                        Slot::Var(v) => binding[v],
+                        Slot::Var(v) => binding[v].exact(),
                         Slot::Any => None,
                     };
                     let key = builtin.args.get(1).and_then(|&s| value(s, binding));
@@ -3135,43 +3415,50 @@ pub(crate) fn refine_schema(
                             .map(|(_, cols)| cols.collect());
                         for (j, &slot) in builtin.args.iter().enumerate().skip(2) {
                             if let Slot::Var(v) = slot
-                                && binding[v].is_none()
+                                && binding[v] == Abs::Any
+                                && let Some(c) = cols.as_ref().and_then(|c| c.get(j - 2).copied())
                             {
-                                binding[v] = cols.as_ref().and_then(|c| c.get(j - 2).copied());
+                                binding[v] = Abs::Exact(c);
                             }
                         }
                     } else if let Some(Slot::Var(v)) = builtin.args.first().copied()
-                        && binding[v].is_none()
+                        && binding[v] == Abs::Any
                     {
                         let cols: Option<Vec<u64>> = builtin.args[2..]
                             .iter()
                             .map(|&c| value(c, binding))
                             .collect();
-                        binding[v] = key
+                        if let Some(h) = key
                             .zip(cols)
-                            .and_then(|(k, cols)| terms.find_tail(k, &cols));
+                            .and_then(|(k, cols)| terms.find_tail(k, &cols))
+                        {
+                            binding[v] = Abs::Exact(h);
+                        }
                     }
                 }
             }
             for binding in bindings {
                 let value = |s: Slot| match s {
-                    Slot::Const(c) => Some(c),
+                    Slot::Const(c) => Abs::Exact(c),
                     Slot::Var(v) => binding[v],
-                    Slot::Any => None,
+                    Slot::Any => Abs::Any,
                 };
                 let impossible = r
                     .builtins
                     .iter()
                     .any(|b| match (b.kind, b.args.as_slice()) {
                         (BuiltinKind::NotEqual, [a, b]) => value(*a)
-                            .zip(value(*b))
+                            .exact()
+                            .zip(value(*b).exact())
                             .is_some_and(|(a, b)| crate::builtins::same_value(terms, a, b)),
                         (BuiltinKind::Equal, [a, b]) => value(*a)
-                            .zip(value(*b))
+                            .exact()
+                            .zip(value(*b).exact())
                             .is_some_and(|(a, b)| !crate::builtins::same_value(terms, a, b)),
                         // a constant pattern that a known text does not match
                         (BuiltinKind::Regex, [x, ..]) => b.regex.as_ref().is_some_and(|re| {
                             value(*x)
+                                .exact()
                                 .and_then(|x| terms.lexical(x))
                                 .is_some_and(|text| !re.is_match(&text))
                         }),
@@ -3183,16 +3470,16 @@ pub(crate) fn refine_schema(
                 for h in &r.head {
                     let (s, p, o) = head_slots(h);
                     let fact = [value(s), value(p), value(o)];
-                    if seen.insert(fact) {
-                        facts.push(fact);
-                        if facts.len() >= FACTS {
+                    if abs_seen.insert(fact) {
+                        abs_facts.push(fact);
+                        if abs_facts.len() >= FACTS {
                             return Ok(());
                         }
                     }
                 }
             }
         }
-        if before == facts.len() {
+        if before == abs_facts.len() {
             break;
         }
     }
@@ -3200,28 +3487,40 @@ pub(crate) fn refine_schema(
     // checked against the same visible graph; missing facts keep the relation open.
     let mut preds = full.preds;
     let mut classes = full.classes;
-    for fact in facts {
+    for fact in abs_facts {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
         let present = match fact {
-            [Some(s), Some(p), Some(o)] => schema_seen.contains(&[s, p, o]),
+            [Abs::Exact(s), Abs::Exact(p), Abs::Exact(o)] => schema_seen.contains(&[s, p, o]),
             _ => false,
         };
         if present {
             continue;
         }
+        // If rules can derive new RDF list cells (`rdf:first`/`rdf:rest`), list-reading
+        // schema rules must not freeze the stored list during specialization.
+        if matches!(fact[1], Abs::Exact(p) if p == terms.rdf_first || p == terms.rdf_rest)
+            && !base_lists.contains(&fact)
+        {
+            preds.clear();
+            classes.clear();
+            break;
+        }
         match fact[1] {
-            Some(p) if p == rdf_type => match fact[2] {
-                Some(c) => {
+            Abs::Exact(p) if p == rdf_type => match fact[2] {
+                Abs::Exact(c) => {
                     classes.remove(&c);
                 }
-                None => classes.clear(),
+                Abs::NonCritical => {
+                    classes.retain(|c| critical.contains(c));
+                }
+                Abs::Any => classes.clear(),
             },
-            Some(p) => {
+            Abs::Exact(p) => {
                 preds.remove(&p);
             }
-            None => {
+            Abs::NonCritical | Abs::Any => {
                 preds.clear();
                 classes.clear();
             }
