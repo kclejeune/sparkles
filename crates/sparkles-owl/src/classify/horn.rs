@@ -126,69 +126,128 @@ pub struct DeferState {
     /// the roles of the transitions of the state's unfolding, as their place in
     /// [`Defer::keys`]
     pub key: u32,
+    /// the unfolding's id (0..unfoldings), so `deferred` can tell whether two states
+    /// belong to distinct conflicting unfoldings
+    pub group: u32,
     /// where the tokens that make the state needed start and end in [`Defer::needs`]
     pub need: (u32, u32),
+    /// where the conflict tags shared with other deferred unfoldings start and end in
+    /// [`Defer::conflict_tags`]
+    pub tags: (u32, u32),
 }
 
-/// What the unfoldings of one shape share: the roles of their transitions, and the roles
-/// of the links along which a state can go to a successor and come back as another.
+/// What the unfoldings of one shape share: the roles of their transitions between states,
+/// and the roles along which a link or loop can turn a state into a different state.
 struct DeferKey {
     /// the roles of the transitions between the states, sorted
     labels: Vec<Role>,
     /// for each role, whether it is under one of `labels`
     pass: Vec<bool>,
-    /// for each role `r`, whether two transitions `a → b` by a role above `r` and
-    /// `b → c` by a role above the inverse of `r` lead from a state to another one, so
-    /// that a context with a link by `r` holds states that the link's source did not
-    /// give it
-    zig: Vec<bool>,
+    /// whether any link or loop can turn a state of this key into a different state
+    has_zig: bool,
 }
 
 /// The tables of a run that defers the states of the automata. R3 leaves a state out of
 /// the conjunction of a successor that cannot use it. A context publishes what makes a
-/// state of use to it as tokens, each a key with an expression, and a predecessor reads
-/// them. The token of an expression says that the context, or one it reaches through
-/// links under the key's roles, holds an expression that the restriction of a state is
-/// in a conjunction with. The token of `owl:Thing` says that such a context needs every
-/// state of the key.
+/// state of use to it as tokens, each a key with an expression:
+/// - UP-need tokens (bits 63..62 clear) flow backward along R3 (`pass[r]`), never forward.
+/// - ZIG markers (bit 62 set) mark contexts that can bounce a state into a different state
+///   and flow backward along reversible roles (`pass[r] && pass[inv(r)]`).
+/// - DOWN-need tokens (bit 63 set) flow forward along R4 (`pass[inv(r)]`) into zig-capable
+///   successors only, and never flow backward to another predecessor.
 pub struct Defer {
     /// for each expression, one more than the place in `states` of the state it is, or 0
     state: Vec<u32>,
     states: Vec<DeferState>,
-    /// for each expression, where its keys start in `watch`, with the end past the last
+    /// for each expression, where its tokens start in `watch`, with the end past the last
     watch_at: Vec<u32>,
-    /// the tokens that each expression publishes: those of the states whose node, or a
-    /// class of the node's told closure, is in a conjunction or a set of disjoint classes
-    /// with the expression
+    /// the UP-need tokens that each expression publishes
     watch: Vec<u64>,
-    /// for each unfolding, the tokens of which the profile of a context that needs its
-    /// states holds one, beside the token of `owl:Thing`
+    /// for each unfolding, the UP-need tokens of which the profile of a context that needs
+    /// its states holds one, beside the token of `owl:Thing`
     needs: Vec<u64>,
+    /// conflict tags (conjunction or disjointness group ids) shared between deferred
+    /// unfoldings, so `deferred` keeps both when a single link offers both
+    conflict_tags: Vec<u32>,
     keys: Vec<DeferKey>,
-    /// for each role, the keys whose states a link by the role turns into other states
+    /// for each role, the keys whose states a link by the role turns into a different state
     zig_keys: Vec<Vec<u32>>,
-    /// for each role, the keys whose roles a loop by the role is under
-    loop_keys: Vec<Vec<u32>>,
-    /// for each role, whether a link by it can leave a state out: it is under the role of
-    /// a universal whose filler is a state, and neither it nor its inverse is under the
-    /// role of an at-most restriction, whose rules read the conjunctions of the
-    /// successors they count
+    /// for each role, the keys whose states a loop by the role turns into a different state
+    loop_zig_keys: Vec<Vec<u32>>,
+    /// for each role, the `exist_token(key, s)` tokens triggered directly when a link by
+    /// the role creates a successor (either `r ⊑ s` or `r` right-composes into `s`)
+    link_exist: Vec<Vec<u64>>,
+    /// for each role, the UP `exist_token(key, s)` tokens published on the source of a
+    /// successor link by the role (subset of `link_exist` where `passes(key, r)`)
+    succ_exist: Vec<Vec<u64>>,
+    /// for each role, the UP `exist_token(key, s)` tokens published on a context with a
+    /// loop by the role
+    loop_exist: Vec<Vec<u64>>,
+    /// for each role, the DOWN `exist_token(key, s)` tokens published on the target of a
+    /// backward link by the role (for zig-capable keys only)
+    back_exist: Vec<Vec<u64>>,
+    /// for each role, whether a link by it can leave a state out
     carry: Vec<bool>,
-    /// for each role, whether it is under the role of a universal whose filler is a
-    /// state, so that the source of a link by it reads the profile of the link's target
-    under: Vec<bool>,
+    /// for each role, whether the source of a link by it reads the profile of the link's
+    /// target (to re-flush deferred states or pull UP-need / ZIG tokens backward)
+    read_succ: Vec<bool>,
+    /// for each role, whether a zig-capable target of a link by it pulls DOWN-need tokens
+    /// forward from the link's source
+    read_pred: Vec<bool>,
 }
 
-/// The token of an expression that the states of `key` wait for.
+/// Bit 63 marks a DOWN-need token (flows forward into zig-capable successors only, never
+/// backward to another predecessor).
+pub const DOWN_BIT: u64 = 1u64 << 63;
+/// Bit 62 marks a ZIG-capable marker token `zig_token(key)`.
+pub const ZIG_BIT: u64 = 1u64 << 62;
+/// Bit 61 marks an existential-trigger (`exist_of`) role token `exist_token(key, role)`.
+const EXIST_BIT: u64 = 1u64 << 61;
+/// Bit 60 marks a multi-member disjointness-set token `disj_token(key, id)`.
+const DISJ_BIT: u64 = 1u64 << 60;
+const KEY_MASK: u64 = !(DOWN_BIT | ZIG_BIT | EXIST_BIT | DISJ_BIT);
+
+/// The UP-need token of an expression that the states of `key` wait for.
 #[inline]
 pub fn token(key: u32, y: Ex) -> u64 {
     (key as u64) << 32 | y as u64
 }
 
-/// The key of a token.
+/// The ZIG-capable marker token for `key`.
+#[inline]
+pub fn zig_token(key: u32) -> u64 {
+    ZIG_BIT | ((key as u64) << 32)
+}
+
+/// The UP-need token for an `exist_of` trigger role `s` needed by states of `key`.
+#[inline]
+fn exist_token(key: u32, s: Role) -> u64 {
+    EXIST_BIT | ((key as u64) << 32) | s as u64
+}
+
+/// The UP-need token for a multi-member disjointness set (excluding the waiting node's
+/// own member so a node never wakes itself).
+#[inline]
+fn disj_token(key: u32, id: u32) -> u64 {
+    DISJ_BIT | ((key as u64) << 32) | id as u64
+}
+
+/// Whether `t` is a DOWN-need token.
+#[inline]
+pub fn is_down(t: u64) -> bool {
+    t & DOWN_BIT != 0
+}
+
+/// Whether `t` is a ZIG marker token.
+#[inline]
+pub fn is_zig(t: u64) -> bool {
+    t & ZIG_BIT != 0
+}
+
+/// The key of any token (UP-need, DOWN-need, or ZIG marker).
 #[inline]
 pub fn token_key(t: u64) -> u32 {
-    (t >> 32) as u32
+    ((t & KEY_MASK) >> 32) as u32
 }
 
 impl Defer {
@@ -234,17 +293,57 @@ impl Defer {
             .unwrap_or(false)
     }
 
-    /// The keys whose states go to the target of a link by `r` and come back as other
-    /// states, so that a context with such a link needs every state of them.
+    /// The keys whose states a link by `r` turns into a different state.
     #[inline]
     pub fn turns(&self, r: Role) -> &[u32] {
         self.zig_keys.get(r as usize).map_or(&[], Vec::as_slice)
     }
 
-    /// The keys whose states pass a loop by `r`, which a context with the loop needs.
+    /// The keys whose states a loop by `r` turns into a different state.
     #[inline]
-    pub fn loops(&self, r: Role) -> &[u32] {
-        self.loop_keys.get(r as usize).map_or(&[], Vec::as_slice)
+    pub fn loop_turns(&self, r: Role) -> &[u32] {
+        self.loop_zig_keys
+            .get(r as usize)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The `exist_of` tokens triggered directly when a link by `r` creates a successor.
+    #[inline]
+    pub fn link_exist(&self, r: Role) -> &[u64] {
+        self.link_exist.get(r as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// The UP `exist_of` tokens published on the source of a link by `r`.
+    #[inline]
+    pub fn succ_exist(&self, r: Role) -> &[u64] {
+        self.succ_exist.get(r as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// The UP `exist_of` tokens published on a context with a loop by `r`.
+    #[inline]
+    pub fn loop_exist(&self, r: Role) -> &[u64] {
+        self.loop_exist.get(r as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// The DOWN `exist_of` tokens published on the target of a backward link by `r`.
+    #[inline]
+    pub fn back_exist(&self, r: Role) -> &[u64] {
+        self.back_exist.get(r as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether key `k` has any zig-capable link or loop.
+    #[inline]
+    pub fn key_has_zig(&self, key: u32) -> bool {
+        self.keys.get(key as usize).is_some_and(|k| k.has_zig)
+    }
+
+    /// The conflict tags shared with other deferred unfoldings for `s`.
+    #[inline]
+    pub fn state_tags(&self, s: DeferState) -> &[u32] {
+        let (a, b) = s.tags;
+        self.conflict_tags
+            .get(a as usize..b as usize)
+            .unwrap_or(&[])
     }
 
     /// Whether a link by `r` can leave a state out of its target's conjunction.
@@ -255,14 +354,18 @@ impl Defer {
 
     /// Whether the source of a link by `r` reads the profile of the link's target.
     #[inline]
-    pub fn reads(&self, r: Role) -> bool {
-        self.under.get(r as usize).copied().unwrap_or(false)
+    pub fn reads_succ(&self, r: Role) -> bool {
+        self.read_succ.get(r as usize).copied().unwrap_or(false)
     }
 
-    /// Whether a context with the profile `prof` needs the state: the profile holds the
-    /// token of `owl:Thing` for the state's key, or a token of an expression that the
-    /// state's restriction or a class of its told closure is in a conjunction or a set of
-    /// disjoint classes with.
+    /// Whether a zig-capable target of a link by `r` reads the profile of the link's source.
+    #[inline]
+    pub fn reads_pred(&self, r: Role) -> bool {
+        self.read_pred.get(r as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether a context with the profile `prof` needs the state via an UP-need token:
+    /// the profile holds `token(key, TOP)` or an UP-need token in `s.need`.
     pub fn needed(&self, s: DeferState, prof: &[u64]) -> bool {
         if prof.is_empty() {
             return false;
@@ -276,48 +379,82 @@ impl Defer {
                 .is_some_and(|ts| ts.iter().any(|&t| has(t)))
     }
 
+    /// Whether a context with the profile `prof` needs the state via either an UP-need
+    /// or a DOWN-need token (used when extending a zig-capable successor that can bounce
+    /// a state back to this context).
+    pub fn needed_any(&self, s: DeferState, prof: &[u64]) -> bool {
+        if prof.is_empty() {
+            return false;
+        }
+        let has = |t: u64| prof.binary_search(&t).is_ok();
+        let top = token(s.key, TOP);
+        if has(top) || has(DOWN_BIT | top) {
+            return true;
+        }
+        let (a, b) = s.need;
+        self.needs
+            .get(a as usize..b as usize)
+            .is_some_and(|ts| ts.iter().any(|&t| has(t) || has(DOWN_BIT | t)))
+    }
+
     pub fn bytes(&self) -> usize {
         let lists = |v: &Vec<Vec<u32>>| {
             v.capacity() * size_of::<Vec<u32>>() + v.iter().map(|k| k.capacity() * 4).sum::<usize>()
+        };
+        let lists64 = |v: &Vec<Vec<u64>>| {
+            v.capacity() * size_of::<Vec<u64>>() + v.iter().map(|k| k.capacity() * 8).sum::<usize>()
         };
         self.state.capacity() * 4
             + self.states.capacity() * size_of::<DeferState>()
             + self.watch_at.capacity() * 4
             + self.watch.capacity() * 8
             + self.needs.capacity() * 8
+            + self.conflict_tags.capacity() * 4
             + self.keys.capacity() * size_of::<DeferKey>()
             + self
                 .keys
                 .iter()
-                .map(|k| {
-                    k.labels.capacity() * size_of::<Role>() + k.pass.capacity() + k.zig.capacity()
-                })
+                .map(|k| k.labels.capacity() * size_of::<Role>() + k.pass.capacity())
                 .sum::<usize>()
             + lists(&self.zig_keys)
-            + lists(&self.loop_keys)
+            + lists(&self.loop_zig_keys)
+            + lists64(&self.link_exist)
+            + lists64(&self.succ_exist)
+            + lists64(&self.loop_exist)
+            + lists64(&self.back_exist)
             + self.carry.capacity()
-            + self.under.capacity()
+            + self.read_succ.capacity()
+            + self.read_pred.capacity()
     }
 
     pub fn logical_bytes(&self) -> usize {
         let lists = |v: &Vec<Vec<u32>>| {
             v.len() * size_of::<Vec<u32>>() + v.iter().map(|k| k.len() * 4).sum::<usize>()
         };
+        let lists64 = |v: &Vec<Vec<u64>>| {
+            v.len() * size_of::<Vec<u64>>() + v.iter().map(|k| k.len() * 8).sum::<usize>()
+        };
         self.state.len() * 4
             + self.states.len() * size_of::<DeferState>()
             + self.watch_at.len() * 4
             + self.watch.len() * 8
             + self.needs.len() * 8
+            + self.conflict_tags.len() * 4
             + self.keys.len() * size_of::<DeferKey>()
             + self
                 .keys
                 .iter()
-                .map(|k| k.labels.len() * size_of::<Role>() + k.pass.len() + k.zig.len())
+                .map(|k| k.labels.len() * size_of::<Role>() + k.pass.len())
                 .sum::<usize>()
             + lists(&self.zig_keys)
-            + lists(&self.loop_keys)
+            + lists(&self.loop_zig_keys)
+            + lists64(&self.link_exist)
+            + lists64(&self.succ_exist)
+            + lists64(&self.loop_exist)
+            + lists64(&self.back_exist)
             + self.carry.len()
-            + self.under.len()
+            + self.read_succ.len()
+            + self.read_pred.len()
     }
 }
 
@@ -399,9 +536,9 @@ impl HornIx {
 /// expressions, which are no longer than the told subsumers and the conjunctions that
 /// the index holds already.
 pub fn defer_scratch(nodes: usize, roles: usize) -> usize {
-    nodes
-        .saturating_mul(6 * 4)
-        .saturating_add(roles.saturating_mul(2 + 2 * size_of::<Vec<u32>>()))
+    nodes.saturating_mul(10 * 4 + 3).saturating_add(
+        roles.saturating_mul(3 + 4 * size_of::<Vec<u32>>() + 4 * size_of::<Vec<u64>>()),
+    )
 }
 
 /// Builds the tables of a run that defers the states of the automata
@@ -597,12 +734,8 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     // node again, as `X ≡ ∃t.Z` gives, is no other consequence.
     let fills_universal: FxHashSet<Ex> = ix.universal.iter().flat_map(|&(a, b)| [a, b]).collect();
     let keyed: FxHashSet<Ex> = ix.keys.iter().map(|k| k.class).collect();
-    let quiet = |x: Ex| {
-        ix.exist_of(ix.head(x)).is_empty()
-            && !flag(x, HornIx::FILLER)
-            && !fills_universal.contains(&x)
-            && !keyed.contains(&x)
-    };
+    let quiet =
+        |x: Ex| !flag(x, HornIx::FILLER) && !fills_universal.contains(&x) && !keyed.contains(&x);
     let mut closure: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
     for (&e, &root) in &owner {
         if tick(1) {
@@ -682,22 +815,244 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     // the partners of each node: the operands beside the node or a class of its closure
     // in a conjunction, and the disjointness sets that they are in. A partner or a set
     // member that is the node or in its closure refuses the node, since only the node's
-    // states would give a context what the profile watches. One in the closure of
-    // another node joins the two, and of joined nodes only one defers its states, so
-    // that the other is derived wherever it holds and its tokens reach the profiles: a
-    // greedy independent set that prefers the node with more states.
-    let mut clo_owner: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
+    // states would give a context what the profile watches. Two nodes conflict when one's
+    // closure holds a conjunction operand (or atom inside a nested conjunction) needed by
+    // the other, or when their closures hold two distinct members of one disjointness set.
+    // Small disjointness groups (<= MAX_CONFLICT_GROUP nodes) defer both sides: each side's
+    // states and filler publish an UP-need token waking the other from predecessors (Case
+    // B), and both share a conflict tag so `deferred` keeps both when one link offers both
+    // (Case C). Conjunction conflicts and larger disjointness cliques are resolved by a
+    // linear-time hyperedge greedy independent-set pass ordered by states / (degree + 1),
+    // keeping hub conjunction operands eager instead of flooding UP-need tokens across
+    // consistent conjunction partners.
+    const MAX_CONFLICT_GROUP: usize = 8;
+    const MAX_CONFLICT_DEG: usize = 32;
+    type NodePartners = (Vec<Ex>, Vec<Ex>, Vec<(u32, Ex)>);
+    let mut partners: FxHashMap<Ex, NodePartners> = FxHashMap::default();
     for (&e, clo) in &closure {
-        if bad[owner[&e] as usize] {
+        let root = owner[&e] as usize;
+        if bad[root] {
             continue;
         }
-        for &x in std::iter::once(&e).chain(clo) {
-            clo_owner.entry(x).or_default().push(e);
+        if tick(1 + clo.len()) {
+            return;
+        }
+        let own = |x: Ex| x == e || clo.contains(&x);
+        let mut conj: Vec<Ex> = Vec::new();
+        let mut atoms: Vec<Ex> = Vec::new();
+        let mut disj: Vec<(u32, Ex)> = Vec::new();
+        let mut ok = true;
+        'all: for &y in std::iter::once(&e).chain(clo) {
+            let hd = ix.head(y);
+            let conjs = ix.conj_of(hd);
+            if tick(1 + conjs.len()) {
+                return;
+            }
+            for &(p, _) in conjs {
+                let mut stack = vec![p];
+                let mut steps = 0usize;
+                while let Some(x) = stack.pop() {
+                    steps += 1;
+                    if steps > 64 || own(x) {
+                        ok = false;
+                        break 'all;
+                    }
+                    atoms.push(x);
+                    if let Node::Conj(a, b) = ix.head(x).node {
+                        stack.push(a);
+                        stack.push(b);
+                    }
+                }
+                if tick(steps) {
+                    return;
+                }
+                conj.push(p);
+            }
+            let dsets = ix.disjoint_of(hd);
+            if tick(dsets.len()) {
+                return;
+            }
+            for &set in dsets {
+                disj.push((set, y));
+            }
+        }
+        if ok {
+            conj.sort_unstable();
+            conj.dedup();
+            atoms.sort_unstable();
+            atoms.dedup();
+            disj.sort_unstable();
+            disj.dedup();
+            if disj.windows(2).any(|w| w[0].0 == w[1].0) {
+                bad[root] = true;
+            } else {
+                partners.insert(e, (conj, atoms, disj));
+            }
+        } else {
+            bad[root] = true;
+        }
+    }
+    let mut peer_of: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
+    let mut node_tags: FxHashMap<Ex, Vec<u32>> = FxHashMap::default();
+    if !partners.is_empty() {
+        let mut clo_occ: FxHashMap<Ex, usize> = FxHashMap::default();
+        let mut atom_occ: FxHashMap<Ex, usize> = FxHashMap::default();
+        let mut set_nodes: FxHashMap<u32, Vec<(Ex, Ex)>> = FxHashMap::default();
+        for (&e, (_, atoms, disj)) in &partners {
+            let clo = &closure[&e];
+            if tick(1 + clo.len() + atoms.len() + disj.len()) {
+                return;
+            }
+            for &x in std::iter::once(&e).chain(clo) {
+                *clo_occ.entry(x).or_default() += 1;
+            }
+            for &x in atoms {
+                *atom_occ.entry(x).or_default() += 1;
+            }
+            for &(set, y) in disj {
+                set_nodes.entry(set).or_default().push((e, y));
+            }
+        }
+        let mut heavy_sets: FxHashSet<u32> = FxHashSet::default();
+        let mut conflict_pairs: Vec<(Ex, Ex)> = Vec::new();
+        for (&set, list) in &set_nodes {
+            if tick(1 + list.len()) {
+                return;
+            }
+            if list.len() <= 1 {
+                continue;
+            }
+            if list.len() > MAX_CONFLICT_GROUP {
+                let first_y = list[0].1;
+                if list.iter().any(|&(_, y)| y != first_y) {
+                    heavy_sets.insert(set);
+                }
+                continue;
+            }
+            for i in 0..list.len() {
+                for j in (i + 1)..list.len() {
+                    let (ei, yi) = list[i];
+                    let (ej, yj) = list[j];
+                    if yi != yj && ei != ej {
+                        conflict_pairs.push((ei.min(ej), ei.max(ej)));
+                    }
+                }
+            }
+        }
+        conflict_pairs.sort_unstable();
+        conflict_pairs.dedup();
+        for (idx, &(a, b)) in conflict_pairs.iter().enumerate() {
+            if tick(1) {
+                return;
+            }
+            peer_of.entry(a).or_default().push(b);
+            peer_of.entry(b).or_default().push(a);
+            let tag = idx as u32;
+            node_tags.entry(a).or_default().push(tag);
+            node_tags.entry(b).or_default().push(tag);
+        }
+        for (&e, peers) in &peer_of {
+            if peers.len() > MAX_CONFLICT_DEG {
+                bad[owner[&e] as usize] = true;
+            }
+        }
+        let mut has_conj_conflict = false;
+        for x in atom_occ.keys() {
+            if tick(1) {
+                return;
+            }
+            if clo_occ.contains_key(x) {
+                has_conj_conflict = true;
+                break;
+            }
+        }
+        if has_conj_conflict || !heavy_sets.is_empty() {
+            let mut size: FxHashMap<u32, usize> = FxHashMap::default();
+            for &q in &members {
+                if tick(1) {
+                    return;
+                }
+                *size.entry(find(&mut part, q)).or_default() += 1;
+            }
+            let mut order: Vec<(usize, usize, Ex)> = Vec::with_capacity(partners.len());
+            for (&e, (_, atoms, disj)) in &partners {
+                let clo = &closure[&e];
+                if tick(1 + clo.len() + atoms.len() + disj.len()) {
+                    return;
+                }
+                if !bad[owner[&e] as usize] {
+                    let w = size.get(&owner[&e]).copied().unwrap_or(0) + 1;
+                    let mut deg = 0usize;
+                    for &x in atoms {
+                        deg += clo_occ.get(&x).copied().unwrap_or(0);
+                    }
+                    for &x in std::iter::once(&e).chain(clo) {
+                        deg += atom_occ.get(&x).copied().unwrap_or(0);
+                    }
+                    for &(set, _) in disj {
+                        if heavy_sets.contains(&set) {
+                            deg += set_nodes.get(&set).map_or(0, Vec::len);
+                        }
+                    }
+                    order.push((w, deg, e));
+                }
+            }
+            // GWMIN ordering: largest `w / (deg + 1)` first, breaking ties by `w` then `e`
+            order.sort_unstable_by(|&(wa, da, ea), &(wb, db, eb)| {
+                let lhs = (wb as u128) * ((da as u128) + 1);
+                let rhs = (wa as u128) * ((db as u128) + 1);
+                lhs.cmp(&rhs)
+                    .then_with(|| wb.cmp(&wa))
+                    .then_with(|| eb.cmp(&ea))
+            });
+            let mut withheld = vec![false; n];
+            let mut required = vec![false; n];
+            let mut set_owner: FxHashMap<u32, Ex> = FxHashMap::default();
+            for (_, _, e) in order {
+                let root = owner[&e] as usize;
+                if bad[root] {
+                    continue;
+                }
+                let clo = &closure[&e];
+                let (_, atoms, disj) = &partners[&e];
+                if tick(1 + clo.len() + atoms.len() + disj.len()) {
+                    return;
+                }
+                let conflict = atoms.iter().any(|&x| withheld[x as usize])
+                    || std::iter::once(&e)
+                        .chain(clo)
+                        .any(|&x| required[x as usize])
+                    || disj.iter().any(|&(set, y)| {
+                        heavy_sets.contains(&set)
+                            && set_owner.get(&set).is_some_and(|&prev| prev != y)
+                    });
+                if conflict {
+                    bad[root] = true;
+                } else {
+                    for &x in std::iter::once(&e).chain(clo) {
+                        withheld[x as usize] = true;
+                    }
+                    for &x in atoms {
+                        required[x as usize] = true;
+                    }
+                    for &(set, y) in disj {
+                        if heavy_sets.contains(&set) {
+                            set_owner.insert(set, y);
+                        }
+                    }
+                }
+            }
         }
     }
     let mut set_members: FxHashMap<u32, Vec<Ex>> = FxHashMap::default();
-    for &x in clo_owner.keys() {
-        for &set in ix.disjoint_of(ix.head(x)) {
+    for (&e, (_, _, disj)) in &partners {
+        if bad[owner[&e] as usize] {
+            continue;
+        }
+        if tick(1 + disj.len()) {
+            return;
+        }
+        for &(set, _) in disj {
             set_members.entry(set).or_default();
         }
     }
@@ -714,103 +1069,8 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             }
         }
     }
-    let mut partners: FxHashMap<Ex, (Vec<Ex>, Vec<u32>)> = FxHashMap::default();
-    let mut joined: Vec<(Ex, Ex)> = Vec::new();
-    for (&e, clo) in &closure {
-        let root = owner[&e] as usize;
-        if bad[root] {
-            continue;
-        }
-        let own = |x: Ex| x == e || clo.contains(&x);
-        let join = |x: Ex, joined: &mut Vec<(Ex, Ex)>| {
-            if let Some(fs) = clo_owner.get(&x) {
-                joined.extend(fs.iter().filter(|&&f| f != e).map(|&f| (e, f)));
-            }
-        };
-        let mut conj: Vec<Ex> = Vec::new();
-        let mut sets: Vec<u32> = Vec::new();
-        let mut ok = true;
-        'all: for &y in std::iter::once(&e).chain(clo) {
-            let hd = ix.head(y);
-            for &(p, _) in ix.conj_of(hd) {
-                let mut stack = vec![p];
-                let mut steps = 0usize;
-                while let Some(x) = stack.pop() {
-                    steps += 1;
-                    if steps > 64 || own(x) {
-                        ok = false;
-                        break 'all;
-                    }
-                    join(x, &mut joined);
-                    if let Node::Conj(a, b) = ix.head(x).node {
-                        stack.push(a);
-                        stack.push(b);
-                    }
-                }
-                if tick(steps) {
-                    return;
-                }
-                conj.push(p);
-            }
-            for &set in ix.disjoint_of(hd) {
-                let members = set_members.get(&set).map_or(&[][..], Vec::as_slice);
-                if tick(1 + members.len()) {
-                    return;
-                }
-                for &m in members {
-                    if m == y {
-                        continue;
-                    }
-                    if own(m) {
-                        ok = false;
-                        break 'all;
-                    }
-                    join(m, &mut joined);
-                }
-                sets.push(set);
-            }
-        }
-        if ok {
-            conj.sort_unstable();
-            conj.dedup();
-            sets.sort_unstable();
-            sets.dedup();
-            partners.insert(e, (conj, sets));
-        } else {
-            bad[root] = true;
-        }
-    }
-    if !joined.is_empty() {
-        let mut size: FxHashMap<u32, usize> = FxHashMap::default();
-        for &q in &members {
-            *size.entry(find(&mut part, q)).or_default() += 1;
-        }
-        let mut adj: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
-        for &(a, b) in &joined {
-            adj.entry(a).or_default().push(b);
-            adj.entry(b).or_default().push(a);
-        }
-        let mut order: Vec<(usize, Ex)> = adj
-            .keys()
-            .filter(|e| partners.contains_key(e))
-            .map(|&e| (size.get(&owner[&e]).copied().unwrap_or(0), e))
-            .collect();
-        order.sort_unstable_by(|a, b| b.cmp(a));
-        let mut chosen: FxHashSet<Ex> = FxHashSet::default();
-        for (_, e) in order {
-            let root = owner[&e] as usize;
-            if bad[root] {
-                continue;
-            }
-            if adj[&e].iter().any(|f| chosen.contains(f)) {
-                bad[root] = true;
-            } else {
-                chosen.insert(e);
-            }
-        }
-    }
     // the states the run defers, and the roles of each unfolding's transitions with the
-    // roles whose links turn a state into another
+    // roles whose links or loops turn a state into a different state
     let count = roles.sup.len();
     let mut by_root: FxHashMap<u32, Vec<(Ex, Role, Ex)>> = FxHashMap::default();
     for &(q, l, x) in &trans {
@@ -819,31 +1079,36 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             by_root.entry(root).or_default().push((q, l, x));
         }
     }
-    // for each pair of roles of transitions, the roles under the first whose inverse is
-    // under the second
     let mut turn: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
     let mut keys: Vec<DeferKey> = Vec::new();
-    let mut key_of: FxHashMap<(Vec<Role>, Vec<Role>), u32> = FxHashMap::default();
-    let mut state = vec![0u32; n];
-    let mut states: Vec<DeferState> = Vec::new();
-    let mut pairs: Vec<(Ex, u64)> = Vec::new();
-    let mut needs: Vec<u64> = Vec::new();
+    let mut key_zigs: Vec<(Vec<Role>, Vec<Role>)> = Vec::new();
+    type KeyShape = (Vec<Role>, Vec<Role>, Vec<Role>);
+    let mut key_of: FxHashMap<KeyShape, u32> = FxHashMap::default();
     let mut roots: Vec<u32> = owner.values().copied().collect();
     roots.sort_unstable();
     roots.dedup();
-    let mut key_at: FxHashMap<u32, (u32, (u32, u32))> = FxHashMap::default();
+    // Pass 1: assign a DeferKey to each surviving unfolding
+    let mut root_key: FxHashMap<u32, u32> = FxHashMap::default();
     for &root in &roots {
         if bad[root as usize] {
             continue;
+        }
+        if tick(1) {
+            return;
         }
         let ts = by_root.get(&root).map_or(&[][..], Vec::as_slice);
         let mut labels: Vec<Role> = ts.iter().map(|t| t.1).collect();
         labels.sort_unstable();
         labels.dedup();
-        // the roles of the links by which a state goes to a successor and comes back as
-        // another state
+        // roles of links along which a state goes to a successor and returns as a
+        // different state
         let mut zig: Vec<Role> = Vec::new();
+        // transition labels that change a state to a different state (for loops)
+        let mut loop_labels: Vec<Role> = Vec::new();
         for &(a, l, b) in ts {
+            if b != a {
+                loop_labels.push(l);
+            }
             for &(b2, l2, c) in ts {
                 if tick(1) {
                     return;
@@ -866,63 +1131,183 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         }
         zig.sort_unstable();
         zig.dedup();
-        let key = match key_of.get(&(labels.clone(), zig.clone())) {
+        loop_labels.sort_unstable();
+        loop_labels.dedup();
+        let key = match key_of.get(&(labels.clone(), zig.clone(), loop_labels.clone())) {
             Some(&k) => k,
             None => {
-                if tick(count * (1 + labels.len())) {
+                if tick(count * (1 + labels.len() + loop_labels.len())) {
                     return;
                 }
                 let k = keys.len() as u32;
-                let mut turns = vec![false; count];
-                for &r in &zig {
-                    turns[r as usize] = true;
-                }
+                let loop_roles: Vec<Role> = (0..count as Role)
+                    .filter(|&r| {
+                        loop_labels.iter().any(|&l| {
+                            roles.sub(r, l) || roles.inv(r).is_some_and(|i| roles.sub(i, l))
+                        })
+                    })
+                    .collect();
+                let has_zig = !zig.is_empty() || !loop_roles.is_empty();
                 keys.push(DeferKey {
                     pass: (0..count as Role)
                         .map(|r| labels.iter().any(|&l| roles.sub(r, l)))
                         .collect(),
-                    zig: turns,
                     labels: labels.clone(),
+                    has_zig,
                 });
-                key_of.insert((labels, zig), k);
+                key_zigs.push((zig.clone(), loop_roles));
+                key_of.insert((labels, zig, loop_labels), k);
                 k
             }
         };
+        root_key.insert(root, key);
+    }
+    // Pass 2: build needs, watch pairs, exist_of triggers, and conflict tags
+    let mut state = vec![0u32; n];
+    let mut states: Vec<DeferState> = Vec::new();
+    let mut pairs: Vec<(Ex, u64)> = Vec::new();
+    let mut needs: Vec<u64> = Vec::new();
+    let mut conflict_tags: Vec<u32> = Vec::new();
+    type RootInfo = (u32, u32, (u32, u32), (u32, u32));
+    let mut root_info: FxHashMap<u32, RootInfo> = FxHashMap::default();
+    let mut root_peer_tokens: FxHashMap<u32, Vec<u64>> = FxHashMap::default();
+    let mut emitted_disj: FxHashMap<(u32, u32, Ex), u32> = FxHashMap::default();
+    let mut next_disj_id = 0u32;
+    let mut watched_exist: Vec<(u32, Role)> = Vec::new();
+    let mut next_group = 0u32;
+    for &root in &roots {
+        let Some(&key) = root_key.get(&root) else {
+            continue;
+        };
+        if tick(1) {
+            return;
+        }
+        let group = next_group;
+        next_group += 1;
         let e = node_of[root as usize];
-        // the tokens that make the states of the unfolding needed: one for each partner
-        // in a conjunction, and one for each disjointness set, which every member of the
-        // set publishes, so that a check of a profile is one search for each
-        let (conj, sets) = partners
+        let (conj, disj) = partners
             .get(&e)
-            .map_or((&[][..], &[][..]), |(c, s)| (c.as_slice(), s.as_slice()));
-        let mut mine: Vec<u64> = Vec::with_capacity(conj.len() + sets.len());
+            .map_or((&[][..], &[][..]), |(c, _, d)| (c.as_slice(), d.as_slice()));
+        let peers = peer_of.get(&e).map_or(&[][..], Vec::as_slice);
+        let mut mine: Vec<u64> = Vec::with_capacity(conj.len() + disj.len() + peers.len());
+        if tick(conj.len() + disj.len() + peers.len()) {
+            return;
+        }
         for &p in conj {
             let t = token(key, p);
             mine.push(t);
             pairs.push((p, t));
         }
-        for set in sets {
-            let members = set_members.get(set).map_or(&[][..], Vec::as_slice);
-            let Some(&rep) = members.iter().min() else {
+        for &(set, own_y) in disj {
+            let members = set_members.get(&set).map_or(&[][..], Vec::as_slice);
+            if members.len() <= 1 {
                 continue;
-            };
-            let t = token(key, rep);
-            mine.push(t);
-            pairs.extend(members.iter().map(|&m| (m, t)));
+            }
+            if members.len() == 2 {
+                let other = if members[0] == own_y {
+                    members[1]
+                } else {
+                    members[0]
+                };
+                if other != own_y {
+                    let t = token(key, other);
+                    mine.push(t);
+                    pairs.push((other, t));
+                }
+            } else {
+                let id = match emitted_disj.entry((key, set, own_y)) {
+                    std::collections::hash_map::Entry::Occupied(o) => *o.get(),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let id = next_disj_id;
+                        next_disj_id += 1;
+                        v.insert(id);
+                        let t = disj_token(key, id);
+                        if tick(members.len()) {
+                            return;
+                        }
+                        for &m in members {
+                            if m != own_y {
+                                pairs.push((m, t));
+                            }
+                        }
+                        id
+                    }
+                };
+                mine.push(disj_token(key, id));
+            }
         }
+        if let Some(clo) = closure.get(&e) {
+            for &y in std::iter::once(&e).chain(clo) {
+                let exs = ix.exist_of(ix.head(y));
+                if !exs.is_empty() {
+                    if tick(exs.len()) {
+                        return;
+                    }
+                    for &(s, _) in exs {
+                        mine.push(exist_token(key, s));
+                        watched_exist.push((key, s));
+                    }
+                }
+            }
+        }
+        let mut pub_for_peers: Vec<u64> = Vec::new();
+        for &f in peers {
+            if let Some(&kf) = root_key.get(&owner[&f]) {
+                // when another context holds a state or filler of `f`, it publishes
+                // `token(key, f)` to wake `e` from predecessors; symmetrically, `e`'s
+                // states and filler publish `token(kf, e)` to wake `f`
+                mine.push(token(key, f));
+                pub_for_peers.push(token(kf, e));
+            }
+        }
+        if !pub_for_peers.is_empty() {
+            pub_for_peers.sort_unstable();
+            pub_for_peers.dedup();
+            let z = filler_of(e);
+            for &t in &pub_for_peers {
+                pairs.push((e, t));
+                if z != NONE {
+                    pairs.push((z, t));
+                }
+            }
+            root_peer_tokens.insert(root, pub_for_peers);
+        }
+        let tags = if let Some(ts) = node_tags.get(&e) {
+            let a = conflict_tags.len() as u32;
+            conflict_tags.extend_from_slice(ts);
+            (a, conflict_tags.len() as u32)
+        } else {
+            (0, 0)
+        };
         mine.sort_unstable();
         mine.dedup();
         let need = (needs.len() as u32, (needs.len() + mine.len()) as u32);
         needs.extend(mine);
-        key_at.insert(root, (key, need));
-        states.push(DeferState { key, need });
+        root_info.insert(root, (key, group, need, tags));
+        states.push(DeferState {
+            key,
+            group,
+            need,
+            tags,
+        });
         state[e as usize] = states.len() as u32;
     }
     for &q in &members {
+        if tick(1) {
+            return;
+        }
         let root = find(&mut part, q);
-        if let Some(&(key, need)) = key_at.get(&root) {
-            states.push(DeferState { key, need });
+        if let Some(&(key, group, need, tags)) = root_info.get(&root) {
+            states.push(DeferState {
+                key,
+                group,
+                need,
+                tags,
+            });
             state[q as usize] = states.len() as u32;
+            if let Some(pt) = root_peer_tokens.get(&root) {
+                pairs.extend(pt.iter().map(|&t| (q, t)));
+            }
         }
     }
     if states.is_empty() {
@@ -943,6 +1328,9 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     let mut offered: Vec<Role> = Vec::new();
     let mut most: Vec<Role> = Vec::new();
     for e in 0..n as Ex {
+        if tick(1) {
+            return;
+        }
         match ix.head(e).node {
             Node::Forall(s, q) if state[q as usize] != 0 => offered.push(s),
             Node::AtMost1(s, _) => most.push(s),
@@ -953,27 +1341,122 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     offered.dedup();
     most.sort_unstable();
     most.dedup();
-    let mut carry = vec![false; count];
-    let mut under = vec![false; count];
     let mut zig_keys: Vec<Vec<u32>> = vec![Vec::new(); count];
-    let mut loop_keys: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut loop_zig_keys: Vec<Vec<u32>> = vec![Vec::new(); count];
+    for (k, (zig, lzig)) in key_zigs.iter().enumerate() {
+        for &r in zig {
+            zig_keys[r as usize].push(k as u32);
+        }
+        for &r in lzig {
+            loop_zig_keys[r as usize].push(k as u32);
+        }
+    }
+    let mut link_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
+    let mut succ_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
+    let mut loop_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
+    let mut back_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
+    watched_exist.sort_unstable();
+    watched_exist.dedup();
+    if !watched_exist.is_empty() {
+        let mut sub_of: Vec<Vec<Role>> = vec![Vec::new(); count];
+        for r in 0..count as Role {
+            let sups = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+            if tick(1 + sups.len()) {
+                return;
+            }
+            for &s in sups {
+                sub_of[s as usize].push(r);
+            }
+        }
+        let mut comp_into: Vec<Vec<Role>> = vec![Vec::new(); count];
+        for (&(_, r2), ts) in &roles.comp {
+            if tick(1 + ts.len()) {
+                return;
+            }
+            for &t in ts {
+                comp_into[t as usize].push(r2);
+            }
+        }
+        for v in &mut comp_into {
+            v.sort_unstable();
+            v.dedup();
+        }
+        let mut right_cache: FxHashMap<Role, Vec<Role>> = FxHashMap::default();
+        for &(k, s) in &watched_exist {
+            if tick(1) {
+                return;
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = right_cache.entry(s) {
+                let mut seen = vec![false; count];
+                let mut stack = vec![s];
+                let mut reached: Vec<Role> = Vec::new();
+                while let Some(x) = stack.pop() {
+                    if seen[x as usize] {
+                        continue;
+                    }
+                    seen[x as usize] = true;
+                    reached.push(x);
+                    let subs = &sub_of[x as usize];
+                    let comps = &comp_into[x as usize];
+                    if tick(1 + subs.len() + comps.len()) {
+                        return;
+                    }
+                    for &r in subs {
+                        if !seen[r as usize] {
+                            stack.push(r);
+                        }
+                    }
+                    for &r in comps {
+                        if !seen[r as usize] {
+                            stack.push(r);
+                        }
+                    }
+                }
+                reached.sort_unstable();
+                entry.insert(reached);
+            }
+            let tok = exist_token(k, s);
+            let key_ref = &keys[k as usize];
+            for &r in &right_cache[&s] {
+                link_exist[r as usize].push(tok);
+                loop_exist[r as usize].push(tok);
+                if key_ref.pass[r as usize] {
+                    succ_exist[r as usize].push(tok);
+                }
+            }
+            if key_ref.has_zig {
+                let down_tok = DOWN_BIT | tok;
+                for &r in &sub_of[s as usize] {
+                    back_exist[r as usize].push(down_tok);
+                }
+            }
+        }
+        for table in [
+            &mut link_exist,
+            &mut succ_exist,
+            &mut loop_exist,
+            &mut back_exist,
+        ] {
+            for v in table.iter_mut() {
+                v.sort_unstable();
+                v.dedup();
+            }
+        }
+    }
+    let mut carry = vec![false; count];
+    let mut read_succ = vec![false; count];
+    let mut read_pred = vec![false; count];
     for r in 0..count as Role {
         if tick(1 + offered.len() + most.len() + keys.len()) {
             return;
         }
         let below = |r: Role, of: &[Role]| of.iter().any(|&s| roles.sub(r, s));
-        under[r as usize] = below(r, &offered);
-        carry[r as usize] =
-            under[r as usize] && !below(r, &most) && !roles.inv(r).is_some_and(|i| below(i, &most));
-        for (k, key) in keys.iter().enumerate() {
-            if key.zig[r as usize] {
-                zig_keys[r as usize].push(k as u32);
-            }
-            // a loop by a role is one by its inverse too
-            if key.pass[r as usize] || roles.inv(r).is_some_and(|i| key.pass[i as usize]) {
-                loop_keys[r as usize].push(k as u32);
-            }
-        }
+        let under = below(r, &offered);
+        let inv = roles.inv(r);
+        carry[r as usize] = under && !below(r, &most) && !inv.is_some_and(|i| below(i, &most));
+        read_succ[r as usize] = under;
+        read_pred[r as usize] =
+            inv.is_some_and(|i| keys.iter().any(|k| k.has_zig && k.pass[i as usize]));
     }
     let h = ix.horn.as_mut().expect("a run with the Horn rules");
     h.defer = Some(Box::new(Defer {
@@ -982,11 +1465,17 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         watch_at,
         watch,
         needs,
+        conflict_tags,
         keys,
         zig_keys,
-        loop_keys,
+        loop_zig_keys,
+        link_exist,
+        succ_exist,
+        loop_exist,
+        back_exist,
         carry,
-        under,
+        read_succ,
+        read_pred,
     }));
 }
 

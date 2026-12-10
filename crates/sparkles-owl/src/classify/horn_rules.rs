@@ -29,7 +29,7 @@
 //! used only to send a conclusion to its source, and two links into one context are never
 //! composed.
 
-use super::horn::{Defer, HornIx, token, token_key};
+use super::horn::{DOWN_BIT, Defer, HornIx, is_down, is_zig, token, token_key, zig_token};
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
 use super::saturate::{Concl, Out, Sink, Small, State};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -809,6 +809,12 @@ thread_local! {
     /// The successors that told the activation on this thread of a new profile, whose
     /// profiles [`publish`] reads and whose links [`flush_defer`] extends again.
     static PROFILE_SUCC: std::cell::RefCell<Vec<Ex>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The predecessors that linked to this context in this activation, whose profiles
+    /// [`publish`] reads.
+    static PROFILE_NEW_PRED: std::cell::RefCell<Vec<Ex>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The predecessors that told the activation on this thread of a new profile, whose
+    /// profiles [`publish`] reads.
+    static PROFILE_PRED: std::cell::RefCell<Vec<Ex>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The entries of `PROFILE_SUCC` that a flush of the activation has read.
     static PROFILE_DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether the flush on this thread left a state out of a successor's conjunction.
@@ -827,6 +833,8 @@ pub fn profile_begin() {
     PROFILE_LOCAL.with(|v| v.borrow_mut().clear());
     PROFILE_NEW.with(|v| v.borrow_mut().clear());
     PROFILE_SUCC.with(|v| v.borrow_mut().clear());
+    PROFILE_NEW_PRED.with(|v| v.borrow_mut().clear());
+    PROFILE_PRED.with(|v| v.borrow_mut().clear());
     PROFILE_DONE.with(|c| c.set(0));
 }
 
@@ -840,26 +848,36 @@ pub fn profile_sub(ix: &Index, d: Ex) {
 }
 
 /// The context links to `n` by `r`, so the profile of `n` joins its own, and R3 extends
-/// the new link at the end of the activation as it extends every new link. A link by
-/// which a state goes to the successor and comes back as another state makes the context
-/// need every state of that key, since the context then holds states that its
-/// predecessor did not give it.
+/// the new link at the end of the activation as it extends every new link. A link along
+/// which a state can go to `n` and come back as a different state marks this context with
+/// `zig_token(k)` (not `token(k, TOP)`).
 pub fn profile_succ(ix: &Index, r: Role, n: Ex) {
     PROFILE_NEW.with(|v| v.borrow_mut().push(n));
     let Some(d) = defer(ix) else { return };
     let turns = d.turns(r);
-    if !turns.is_empty() {
-        PROFILE_LOCAL.with(|v| v.borrow_mut().extend(turns.iter().map(|&k| token(k, TOP))));
+    let ex = d.succ_exist(r);
+    if !turns.is_empty() || !ex.is_empty() {
+        PROFILE_LOCAL.with(|v| {
+            let mut v = v.borrow_mut();
+            v.extend(turns.iter().map(|&k| zig_token(k)));
+            v.extend_from_slice(ex);
+        });
     }
 }
 
-/// The context has a loop by `r`, along which a state becomes another at the context
-/// itself, so the context needs every state of the keys whose roles the loop is under.
+/// The context has a loop by `r`: a loop that turns a state of key `k` into a different
+/// state marks this context with `zig_token(k)`, and a loop that can trigger an
+/// `exist_of` rule emits its `exist_token`.
 pub fn profile_loop(ix: &Index, r: Role) {
     let Some(d) = defer(ix) else { return };
-    let loops = d.loops(r);
-    if !loops.is_empty() {
-        PROFILE_LOCAL.with(|v| v.borrow_mut().extend(loops.iter().map(|&k| token(k, TOP))));
+    let turns = d.loop_turns(r);
+    let ex = d.loop_exist(r);
+    if !turns.is_empty() || !ex.is_empty() {
+        PROFILE_LOCAL.with(|v| {
+            let mut v = v.borrow_mut();
+            v.extend(turns.iter().map(|&k| zig_token(k)));
+            v.extend_from_slice(ex);
+        });
     }
 }
 
@@ -870,12 +888,27 @@ pub fn profile_changed(n: Ex) -> bool {
     false
 }
 
-/// A backward link from `e` by `r`: the source reads this context's profile, when it has
-/// published one.
+/// The predecessor `m` published a profile, which this context reads at the end of its
+/// activation. The message stores nothing.
+pub fn pred_profile_changed(m: Ex) -> bool {
+    PROFILE_PRED.with(|v| v.borrow_mut().push(m));
+    false
+}
+
+/// A backward link from `e` by `r`: the source reads this context's profile when it has
+/// published one, and this context reads the source's profile when tokens flow forward
+/// along `r`.
 pub fn profile_back<S: Sink>(ix: &Index, me: Ex, e: Ex, r: Role, out: &mut S) {
     let Some(d) = defer(ix) else { return };
-    if e != me && d.reads(r) && !out.profile(me).is_empty() {
+    let bex = d.back_exist(r);
+    if !bex.is_empty() {
+        PROFILE_LOCAL.with(|v| v.borrow_mut().extend_from_slice(bex));
+    }
+    if e != me && d.reads_succ(r) && !out.profile(me).is_empty() {
         out.send(e, Concl::SuccIn(me, TOP));
+    }
+    if e != me && d.reads_pred(r) {
+        PROFILE_NEW_PRED.with(|v| v.borrow_mut().push(e));
     }
 }
 
@@ -929,20 +962,25 @@ fn shares_element(ix: &Index, me: Ex, st: &State) -> bool {
 }
 
 /// Publishes the context's profile at the end of its activation, in a run that defers
-/// the states of the automata: the tokens of the watched expressions it holds, and the
-/// tokens of each successor's profile whose role the link is under, so that a token
-/// reaches every context from which links under its role lead to the expression. A
-/// profile only grows. The predecessors that read it are told when it changed. A link
-/// from the context to itself makes it its own predecessor, which hears of the new
-/// profile through `PROFILE_SUCC` and extends the link again: the call then returns
-/// true, and the activation goes on to flush.
+/// the states of the automata: the tokens of the watched expressions it holds, the
+/// tokens pulled from successors along `r` (need tokens backward along R3, reachability
+/// tokens backward along R4), and the tokens pulled from predecessors along `r` (need
+/// tokens forward along R4, reachability tokens forward along R3). A new reachability
+/// token also adds the need tokens of its conflicting deferred partners. A profile only
+/// grows. The neighbours that read it are told when it changed. A link from the context
+/// to itself makes it its own predecessor, which hears of the new profile through
+/// `PROFILE_SUCC` and extends the link again: the call then returns true, and the
+/// activation goes on to flush.
 #[inline(never)]
 pub fn publish<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) -> bool {
     let Some(d) = defer(ix) else { return false };
     let mut add = PROFILE_LOCAL.with(|v| std::mem::take(&mut *v.borrow_mut()));
     let mut changed = PROFILE_SUCC.with(|v| std::mem::take(&mut *v.borrow_mut()));
     PROFILE_NEW.with(|v| changed.append(&mut v.borrow_mut()));
+    let mut pred_changed = PROFILE_PRED.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    PROFILE_NEW_PRED.with(|v| pred_changed.append(&mut v.borrow_mut()));
     PROFILE_DONE.with(|c| c.set(0));
+    let roles = &ix.roles;
     if !changed.is_empty()
         && let Some(x) = &st.extra
     {
@@ -950,7 +988,7 @@ pub fn publish<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) -> bool {
         changed.dedup();
         let mut work = 0usize;
         for &(r, n) in &x.horn.succ.list {
-            if !d.reads(r) || changed.binary_search(&n).is_err() {
+            if !d.reads_succ(r) || changed.binary_search(&n).is_err() {
                 continue;
             }
             let theirs = out.profile(n);
@@ -961,12 +999,76 @@ pub fn publish<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) -> bool {
                     return false;
                 }
             }
-            add.extend(
-                theirs
-                    .iter()
-                    .copied()
-                    .filter(|&t| d.passes(token_key(t), r)),
-            );
+            let inv = roles.inv(r);
+            add.extend(theirs.iter().copied().filter(|&t| {
+                if is_down(t) {
+                    return false;
+                }
+                let k = token_key(t);
+                if is_zig(t) {
+                    d.passes(k, r) && inv.is_some_and(|i| d.passes(k, i))
+                } else {
+                    d.passes(k, r)
+                }
+            }));
+        }
+    }
+    let mine = out.profile(me);
+    // collect any zig keys this context holds (existing or newly arrived)
+    let mut new_zig_keys: Vec<u32> = Vec::new();
+    for &t in &add {
+        if is_zig(t) && mine.binary_search(&t).is_err() {
+            new_zig_keys.push(token_key(t));
+        }
+    }
+    new_zig_keys.sort_unstable();
+    new_zig_keys.dedup();
+    let mine_has_any_zig = mine.iter().any(|&t| is_zig(t));
+    if !st.back.is_empty()
+        && (!new_zig_keys.is_empty() || (mine_has_any_zig && !pred_changed.is_empty()))
+    {
+        pred_changed.sort_unstable();
+        pred_changed.dedup();
+        let mut work = 0usize;
+        for (r, srcs) in &st.back {
+            if !d.reads_pred(*r) {
+                continue;
+            }
+            let Some(inv) = roles.inv(*r) else {
+                continue;
+            };
+            for &e in &srcs.list {
+                let pred_is_new = pred_changed.binary_search(&e).is_ok();
+                if !pred_is_new && new_zig_keys.is_empty() {
+                    continue;
+                }
+                let theirs = out.profile(e);
+                work += 1 + theirs.len();
+                if work >= POLL {
+                    work = 0;
+                    if !out.go_on() {
+                        return false;
+                    }
+                }
+                for &t in theirs {
+                    if is_zig(t) {
+                        continue;
+                    }
+                    let k = token_key(t);
+                    if !d.passes(k, inv) {
+                        continue;
+                    }
+                    let want = if pred_is_new {
+                        mine.binary_search(&zig_token(k)).is_ok()
+                            || new_zig_keys.binary_search(&k).is_ok()
+                    } else {
+                        new_zig_keys.binary_search(&k).is_ok()
+                    };
+                    if want {
+                        add.push(DOWN_BIT | t);
+                    }
+                }
+            }
         }
     }
     if shares_element(ix, me, st) {
@@ -975,13 +1077,24 @@ pub fn publish<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) -> bool {
     if add.is_empty() {
         return false;
     }
-    let mine = out.profile(me);
     add.sort_unstable();
     add.dedup();
     add.retain(|t| mine.binary_search(t).is_err());
     if add.is_empty() {
         return false;
     }
+    let gained_up_or_zig = add.iter().any(|&t| !is_down(t));
+    let mut gained_zig_need_keys: Vec<u32> = Vec::new();
+    for &t in &add {
+        if !is_zig(t) {
+            let k = token_key(t);
+            if d.key_has_zig(k) {
+                gained_zig_need_keys.push(k);
+            }
+        }
+    }
+    gained_zig_need_keys.sort_unstable();
+    gained_zig_need_keys.dedup();
     let mut all = Vec::with_capacity(mine.len() + add.len());
     all.extend_from_slice(mine);
     all.extend_from_slice(&add);
@@ -989,31 +1102,55 @@ pub fn publish<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) -> bool {
     if out.publish_profile(me, &all) != Some(true) {
         return false;
     }
-    let mut own = false;
-    for (r, srcs) in &st.back {
-        if d.reads(*r) {
-            for &e in &srcs.list {
-                if e != me {
-                    out.send(e, Concl::SuccIn(me, TOP));
-                } else {
-                    own = true;
+    let mut self_link = false;
+    if gained_up_or_zig {
+        for (r, srcs) in &st.back {
+            if d.reads_succ(*r) {
+                for &e in &srcs.list {
+                    if e != me {
+                        out.send(e, Concl::SuccIn(me, TOP));
+                    } else {
+                        self_link = true;
+                    }
                 }
             }
         }
     }
-    if own {
+    let mut re_flush = false;
+    if !gained_zig_need_keys.is_empty()
+        && let Some(x) = &st.extra
+    {
+        for &(r, n) in &x.horn.succ.list {
+            if n != me && d.reads_pred(r) {
+                out.send(n, Concl::PredIn(me, TOP));
+            }
+            if d.carries(r) {
+                let nprof = out.profile(n);
+                if gained_zig_need_keys
+                    .iter()
+                    .any(|&k| nprof.binary_search(&zig_token(k)).is_ok())
+                {
+                    profile_changed(n);
+                    re_flush = true;
+                }
+            }
+        }
+    }
+    if self_link {
         profile_changed(me);
     }
-    own
+    self_link || re_flush
 }
 
 /// The fillers of `fs` that R3 gives the successor by `r` in `n` in a run that defers
 /// the states of the automata, or `None` when it gives them all. A state stays out when
-/// the link can leave one out and the successor's profile says that the successor does
-/// not need it ([`Defer::needed`]). A universal `∀l.p` among the told subsumers of a
-/// state that the successor would hold applies to the context itself when the inverse of
-/// the link's role is under `l`, so the context takes `p` here, which the successor would
-/// send it by R4 if it held the state. `gave` says whether the context took one.
+/// the link can leave one out and neither the successor's UP-need profile nor (for a
+/// zig-capable successor) this context's UP/DOWN-need profile needs it, and no other
+/// state in `fs` belongs to a conflicting deferred unfolding. A universal `∀l.p` among
+/// the told subsumers of a state that the successor would hold applies to the context
+/// itself when the inverse of the link's role is under `l`, so the context takes `p`
+/// here, which the successor would send it by R4 if it held the state. `gave` says
+/// whether the context took one.
 #[inline(never)]
 fn deferred<S: Sink>(
     ix: &Index,
@@ -1030,13 +1167,21 @@ fn deferred<S: Sink>(
     }
     let roles = &ix.roles;
     let inv = roles.inv(r);
-    let mut kept = Vec::with_capacity(fs.len());
+    let link_ex = d.link_exist(r);
+    let mut kept_flag = vec![false; fs.len()];
+    let mut kept_count = 0usize;
     let mut back: Vec<Ex> = Vec::new();
+    let mut tagged: Vec<(u32, u32, usize)> = Vec::new();
+    let mut skipped_tagged = false;
     {
         let prof = out.profile(n);
-        for &a in fs {
+        let my_prof = out.profile(sends.me);
+        for (idx, &a) in fs.iter().enumerate() {
             match d.state(a) {
-                None => kept.push(a),
+                None => {
+                    kept_flag[idx] = true;
+                    kept_count += 1;
+                }
                 Some(s) => {
                     if let Some(i) = inv
                         && d.passes(s.key, i)
@@ -1049,29 +1194,74 @@ fn deferred<S: Sink>(
                             }
                         }
                     }
-                    if d.needed(s, prof) {
-                        kept.push(a);
+                    let keep = d.needed(s, prof)
+                        || (!link_ex.is_empty() && d.needed(s, link_ex))
+                        || (prof.binary_search(&zig_token(s.key)).is_ok()
+                            && d.needed_any(s, my_prof));
+                    if keep {
+                        kept_flag[idx] = true;
+                        kept_count += 1;
+                    }
+                    let tags = d.state_tags(s);
+                    if !tags.is_empty() {
+                        if !keep {
+                            skipped_tagged = true;
+                        }
+                        for &tag in tags {
+                            tagged.push((tag, s.group, idx));
+                        }
                     }
                 }
             }
+        }
+    }
+    if skipped_tagged && tagged.len() >= 2 {
+        tagged.sort_unstable();
+        let mut i = 0usize;
+        while i < tagged.len() {
+            let tag = tagged[i].0;
+            let mut j = i + 1;
+            let mut distinct = false;
+            while j < tagged.len() && tagged[j].0 == tag {
+                if tagged[j].1 != tagged[i].1 {
+                    distinct = true;
+                }
+                j += 1;
+            }
+            if distinct {
+                for &(_, _, idx) in &tagged[i..j] {
+                    if !kept_flag[idx] {
+                        kept_flag[idx] = true;
+                        kept_count += 1;
+                    }
+                }
+            }
+            i = j;
         }
     }
     for a in back {
         sends.me(Concl::Sub(a), out);
         *gave = true;
     }
-    if kept.len() == fs.len() {
+    if kept_count == fs.len() {
         return None;
+    }
+    let mut kept = Vec::with_capacity(kept_count);
+    for (idx, &a) in fs.iter().enumerate() {
+        if kept_flag[idx] {
+            kept.push(a);
+        }
     }
     DEFER_SKIPPED.with(|c| c.set(true));
     Some(kept)
 }
 
-/// The sources of the context's backward links along which a run that defers the
-/// states of the automata can have left a state out of this context. A world that takes
-/// a copy of the context wakes those of them that are lazy and real, since it activates
-/// no other context of the global state and a state that such a source left out would
-/// otherwise never reach this context there.
+/// The neighbours of the context along which a run that defers the states of the automata
+/// can have left a state out of this context, forwarded one from an earlier lazy context,
+/// or returned one by R4. A world that takes a copy of the context wakes those reachable
+/// along these edges that are lazy and real, since it activates no other context of the
+/// global state and a state that such a context left out would otherwise never reach this
+/// context there.
 pub fn deferring_sources(ix: &Index, me: Ex, st: &State) -> Vec<Ex> {
     let Some(d) = defer(ix) else {
         return Vec::new();
@@ -1079,10 +1269,20 @@ pub fn deferring_sources(ix: &Index, me: Ex, st: &State) -> Vec<Ex> {
     let mut srcs: Vec<Ex> = st
         .back
         .iter()
-        .filter(|(r, _)| d.carries(*r))
+        .filter(|(r, _)| d.reads_succ(*r))
         .flat_map(|(_, s)| s.list.iter().copied())
         .filter(|&e| e != me)
         .collect();
+    if let Some(x) = &st.extra {
+        srcs.extend(
+            x.horn
+                .succ
+                .list
+                .iter()
+                .filter(|&&(r, n)| n != me && d.reads_pred(r))
+                .map(|&(_, n)| n),
+        );
+    }
     srcs.sort_unstable();
     srcs.dedup();
     srcs
@@ -1838,7 +2038,7 @@ pub fn spread<S: Sink>(st: &State, c: Concl, noms: bool, members: bool, out: &mu
 
 /// The messages or scanned pairs between two polls of the run's bounds in the rules of
 /// individuals, whose one inference can send many messages.
-const POLL: usize = 256;
+pub(super) const POLL: usize = 256;
 
 /// A new subsumer goes to the partners R7 identified; the rules of individuals give it
 /// to the context's individuals and the contexts that stand for them.

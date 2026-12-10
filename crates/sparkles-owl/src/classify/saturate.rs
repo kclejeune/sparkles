@@ -3969,6 +3969,8 @@ pub struct Dynamic {
 /// and an append-only table of the token lists, whose entries never move, so that a
 /// worker reads the profile of another context without a lock. A context's own worker
 /// is the only writer of its id.
+type ProfileSeg = Box<[OnceLock<Box<[u64]>>]>;
+
 pub struct Profiles {
     /// the first id of the contexts of conjunctions
     base: Ex,
@@ -3977,7 +3979,7 @@ pub struct Profiles {
     /// those of the contexts of conjunctions, in segments as [`Dynamic`] keeps its slots
     conj: Box<[OnceLock<Box<[AtomicU32]>>]>,
     /// the token lists, by one less than their id
-    sets: Box<[OnceLock<Box<[OnceLock<Box<[u64]>>]>>]>,
+    sets: Box<[OnceLock<ProfileSeg>]>,
     ids: Mutex<FxHashMap<Box<[u64]>, u32>>,
 }
 
@@ -6989,6 +6991,7 @@ fn apply_rules_owned<S: Sink, R: Rules>(
         // successor published a profile
         Concl::SuccIn(n, b) if R::DEFER && b == TOP => horn_rules::profile_changed(n),
         Concl::SuccIn(n, b) if R::HORN => horn_rules::succ_in(ix, me, st, n, b, out),
+        Concl::PredIn(m, b) if R::DEFER && b == TOP => horn_rules::pred_profile_changed(m),
         Concl::PredIn(m, b) if R::HORN => {
             let new = horn_rules::pred_in(ix, me, st, m, b, out);
             if R::FULL && new {

@@ -203,7 +203,8 @@ EquivalentClasses(:W ObjectSomeValuesFrom(:hp ObjectIntersectionOf(:TcellNucleus
         want: &[("Tcell", "W")],
         defers: true,
     },
-    // a restriction with a told subsumer keeps its state in every conjunction
+    // a restriction with a told subsumer that triggers an existential rule (`exist_of`):
+    // deferred via `link_exist` / `succ_exist` / `loop_exist` / `back_exist`
     Case {
         name: "a-told-subsumer",
         body: "TransitiveObjectProperty(:po)
@@ -212,7 +213,50 @@ SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
 SubClassOf(ObjectSomeValuesFrom(:po :Tcell) :InTcell)
 EquivalentClasses(:W ObjectSomeValuesFrom(:hp :InTcell))",
         want: &[("Tcell", "W")],
-        defers: false,
+        defers: true,
+    },
+    // `exist_of` triggered through a property chain composing into the existential role
+    Case {
+        name: "exist-of-through-role-composition",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubObjectPropertyOf(ObjectPropertyChain(:lead :hp) :reach)
+SubClassOf(:Outer ObjectSomeValuesFrom(:lead :Tcell))
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+SubClassOf(ObjectSomeValuesFrom(:po :Tcell) :InTcell)
+EquivalentClasses(:W ObjectSomeValuesFrom(:reach :InTcell))",
+        want: &[("Outer", "W")],
+        defers: true,
+    },
+    // `exist_of` triggered by a loop on a context holding a deferred state
+    Case {
+        name: "exist-of-through-loop",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+SubClassOf(:Nucleus ObjectHasSelf(:inheres))
+SubClassOf(ObjectSomeValuesFrom(:po :Tcell) :InTcell)
+EquivalentClasses(:W ObjectSomeValuesFrom(:inheres :InTcell))
+EquivalentClasses(:Hit ObjectSomeValuesFrom(:hp :W))",
+        want: &[("Tcell", "Hit")],
+        defers: true,
+    },
+    // `exist_of` on an unrelated role (`:inheres`) triggered when a context receives the
+    // deferred state via a zig bounce back along `:po`
+    Case {
+        name: "exist-of-through-zig-bounce",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubObjectPropertyOf(ObjectPropertyChain(:hp :po) :ov)
+SubObjectPropertyOf(ObjectPropertyChain(:ov :po) :ov)
+SubClassOf(:Q ObjectSomeValuesFrom(:inheres :P))
+SubClassOf(:P :Z)
+SubClassOf(:P ObjectSomeValuesFrom(:hp :A))
+SubClassOf(:A ObjectSomeValuesFrom(:hp :B))
+SubClassOf(ObjectSomeValuesFrom(:ov :Z) :OvZ)
+EquivalentClasses(:Hit ObjectSomeValuesFrom(:inheres :OvZ))",
+        want: &[("Q", "Hit")],
+        defers: true,
     },
     // a told subsumer of the restriction whose only use is a conjunction: the profile
     // watches the conjunction's other operand
@@ -227,7 +271,7 @@ EquivalentClasses(:W ObjectSomeValuesFrom(:hp :TcellNucleus))",
         want: &[("Tcell", "W")],
         defers: true,
     },
-    // a conjunction of two restrictions: one defers its states, the other is derived
+    // a conjunction of two restrictions: both defer their states via reachability tokens
     Case {
         name: "two-restrictions-in-a-conjunction",
         body: "TransitiveObjectProperty(:po)
@@ -237,6 +281,59 @@ SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
 EquivalentClasses(:Both ObjectIntersectionOf(ObjectSomeValuesFrom(:po :Tcell) ObjectSomeValuesFrom(:po :Organ)))
 EquivalentClasses(:W ObjectSomeValuesFrom(:hp ObjectSomeValuesFrom(:hp :Both)))",
         want: &[("Organ", "W")],
+        defers: true,
+    },
+    // two disjoint restrictions: both defer their states via reachability tokens
+    Case {
+        name: "two-disjoint-restrictions",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Organ ObjectSomeValuesFrom(:hp :Tcell))
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+DisjointClasses(ObjectSomeValuesFrom(:po :Tcell) ObjectSomeValuesFrom(:po :Organ))",
+        want: &[("Organ", "http://www.w3.org/2002/07/owl#Nothing")],
+        defers: true,
+    },
+    // three-way nested conjunction of deferred restrictions
+    Case {
+        name: "three-restrictions-in-a-nested-conjunction",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:Body ObjectSomeValuesFrom(:hp :Organ))
+SubClassOf(:Organ ObjectSomeValuesFrom(:hp :Tcell))
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :Nucleus))
+EquivalentClasses(:All3 ObjectIntersectionOf(ObjectSomeValuesFrom(:po :Body) ObjectSomeValuesFrom(:po :Organ) ObjectSomeValuesFrom(:po :Tcell)))
+EquivalentClasses(:W ObjectSomeValuesFrom(:hp ObjectSomeValuesFrom(:hp ObjectSomeValuesFrom(:hp :All3))))",
+        want: &[("Body", "W")],
+        defers: true,
+    },
+    // bidirectional need flow across a zig bounce: a state crosses a link and returns
+    // along its inverse as another state back to an ancestor holding the watched partner
+    Case {
+        name: "zig-bounce-bidirectional-need",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubObjectPropertyOf(ObjectPropertyChain(:hp :po) :ov)
+SubObjectPropertyOf(ObjectPropertyChain(:ov :po) :ov)
+SubClassOf(:P :W)
+SubClassOf(:P :Z)
+SubClassOf(:P ObjectSomeValuesFrom(:hp :A))
+SubClassOf(:A ObjectSomeValuesFrom(:hp :B))
+EquivalentClasses(:Hit ObjectIntersectionOf(:W ObjectSomeValuesFrom(:ov :Z)))",
+        want: &[("P", "Hit")],
+        defers: true,
+    },
+    // a loop on a context whose profile needs a deferred state
+    Case {
+        name: "loop-with-deferred-state",
+        body: "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubClassOf(:A ObjectHasSelf(:po))
+SubClassOf(:A ObjectSomeValuesFrom(:hp :B))
+SubClassOf(:A :Tcell)
+SubClassOf(:A :W)
+EquivalentClasses(:Hit ObjectIntersectionOf(:W ObjectSomeValuesFrom(:po :Tcell)))",
+        want: &[("A", "Hit")],
         defers: true,
     },
     // a restriction disjoint with a class: every member of the set publishes the token
@@ -341,6 +438,65 @@ SubClassOf(:B2 ObjectSomeValuesFrom(:r ObjectOneOf(:o)))
 SubClassOf(:C ObjectOneOf(:o))
 SubClassOf(:C ObjectAllValuesFrom(:rinv :Part))
 SubClassOf(ObjectIntersectionOf(:Part ObjectSomeValuesFrom(:po :Tcell)) owl:Nothing)",
+        "C",
+        "http://www.w3.org/2002/07/owl#Nothing",
+    ),
+    // a world wakes a lazy context that became real in this world rather than globally,
+    // without poisoning defer_seen before it becomes real
+    (
+        "a-world-wakes-a-world-real-lazy-context",
+        "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+InverseObjectProperties(:r :rinv)
+ClassAssertion(owl:Thing :o)
+SubClassOf(:C :Tcell)
+SubClassOf(:C ObjectSomeValuesFrom(:hp :B))
+SubClassOf(:B ObjectSomeValuesFrom(:r ObjectOneOf(:o)))
+SubClassOf(:C ObjectSomeValuesFrom(:k ObjectOneOf(:o)))
+SubClassOf(:C ObjectAllValuesFrom(:k :GivePart))
+SubClassOf(:GivePart ObjectAllValuesFrom(:rinv :Part))
+SubClassOf(ObjectIntersectionOf(:Part ObjectSomeValuesFrom(:po :Tcell)) owl:Nothing)",
+        "C",
+        "http://www.w3.org/2002/07/owl#Nothing",
+    ),
+    // the backward wake walk crosses a link whose subrole is under an at-most
+    // restriction (reads(r) is true even though carries(r) is false)
+    (
+        "a-world-wake-crosses-an-at-most-subrole",
+        "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+InverseObjectProperties(:r :rinv)
+SubObjectPropertyOf(:hp_func :hp)
+SubClassOf(:Unrelated ObjectMaxCardinality(1 :hp_func :OtherClass))
+ClassAssertion(:Tcell :a)
+ClassAssertion(owl:Thing :o)
+SubClassOf(:Tcell ObjectSomeValuesFrom(:hp :B))
+SubClassOf(:B ObjectSomeValuesFrom(:hp_func :B2))
+SubClassOf(:B2 ObjectSomeValuesFrom(:r ObjectOneOf(:o)))
+SubClassOf(:C ObjectOneOf(:o))
+SubClassOf(:C ObjectAllValuesFrom(:rinv :Part))
+SubClassOf(ObjectIntersectionOf(:Part ObjectSomeValuesFrom(:po :Tcell)) owl:Nothing)",
+        "C",
+        "http://www.w3.org/2002/07/owl#Nothing",
+    ),
+    // a world copies a predecessor X that links to a lazy successor P; the bidirectional
+    // wake walk crosses X --r--> P to wake P so a bounced state returns to X via R4
+    (
+        "a-world-wake-crosses-forward-link-for-r4-return",
+        "TransitiveObjectProperty(:po)
+InverseObjectProperties(:po :hp)
+SubObjectPropertyOf(ObjectPropertyChain(:hp :po) :ov)
+SubObjectPropertyOf(ObjectPropertyChain(:ov :po) :ov)
+InverseObjectProperties(:r :rinv)
+ClassAssertion(:X :x)
+ClassAssertion(owl:Thing :o)
+SubClassOf(:X ObjectSomeValuesFrom(:hp :P))
+SubClassOf(:P :Z)
+SubClassOf(:P ObjectSomeValuesFrom(:hp :A))
+SubClassOf(:X ObjectSomeValuesFrom(:r ObjectOneOf(:o)))
+SubClassOf(:C ObjectOneOf(:o))
+SubClassOf(:C ObjectAllValuesFrom(:rinv :W))
+SubClassOf(ObjectIntersectionOf(:W ObjectSomeValuesFrom(:ov :Z)) owl:Nothing)",
         "C",
         "http://www.w3.org/2002/07/owl#Nothing",
     ),
