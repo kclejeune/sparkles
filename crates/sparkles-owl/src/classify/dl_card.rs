@@ -10915,10 +10915,19 @@ where
         pstack.clear();
 
         // Mark clauses active for this role mask.
+        let mut act_steps = 0usize;
         for slot in &mut clause_active[..n_told_clauses] {
+            act_steps += 1;
+            if act_steps.is_multiple_of(32) && hooks.poll(1) {
+                return Err(RegionEnumStatus::Stopped);
+            }
             *slot = true;
         }
         for (ri, rc) in interface.role_clauses.iter().enumerate() {
+            act_steps += 1;
+            if act_steps.is_multiple_of(32) && hooks.poll(1) {
+                return Err(RegionEnumStatus::Stopped);
+            }
             clause_active[n_told_clauses + ri] = roles_bits.get(rc.role);
         }
 
@@ -11440,7 +11449,10 @@ pub(crate) fn solve_count_plan(
             return false;
         }
         let mut terms = Vec::with_capacity(vars.len());
-        for &v in vars {
+        for (idx, &v) in vars.iter().enumerate() {
+            if idx > 0 && idx.is_multiple_of(32) && tr.poll(1) {
+                return false;
+            }
             terms.push((v, 1i64));
         }
         cons.push(LinConstraint { terms, sense, rhs });
@@ -13951,7 +13963,7 @@ mod tests {
             })
             .collect();
         let problem = CountProblem {
-            columns: vec![col],
+            columns: vec![col.clone()],
             rows: vec![CountRow {
                 role: 0,
                 filler: None,
@@ -13970,5 +13982,112 @@ mod tests {
         assert_eq!(st2, CountSolveStatus::Stopped);
         assert_eq!(cancel_anchor.poll_calls, 3);
         assert_eq!(cancel_anchor.live, 0);
+
+        // 3. Trigger cancellation inside `run_pred_dfs`'s clause-activation scan over many
+        // told + role clauses (polling every 32 clauses).
+        let n_act_clauses = 256usize;
+        let act_told = CountTold {
+            implies: vec![vec![]; 2],
+            implied_by: vec![vec![]; 2],
+            disjoint: vec![vec![]; 2],
+            pred_disj_groups: vec![vec![]; 2],
+            disj_group_members: vec![],
+            unsat: vec![false; 2],
+            clauses: vec![vec![(0, true), (1, true)]; n_act_clauses],
+        };
+        let act_iface = CountInterface {
+            roles: vec![0],
+            role_sup: vec![vec![0]],
+            role_disjoint: vec![vec![]],
+            preds: vec![0, 1],
+            rows: vec![],
+            observers: vec![],
+            role_clauses: vec![
+                CountRoleClause {
+                    role: 0,
+                    literals: vec![(0, true), (1, false)],
+                };
+                n_act_clauses
+            ],
+            forced_false_anon: vec![],
+            forced_true_anon: vec![],
+            anchors: vec![],
+        };
+        let mut probe_act = CancelAfterHooks {
+            cancel_on_call: usize::MAX,
+            poll_calls: 0,
+            live: 0,
+        };
+        let _ =
+            enumerate_regions_pruned(&act_iface, &act_told, tiny_budget, &mut probe_act, |_| true);
+        assert!(
+            probe_act.poll_calls >= 45,
+            "expected polls across setup + 512 clause activations + init, got {}",
+            probe_act.poll_calls
+        );
+        assert_eq!(probe_act.live, 0);
+        // Setup iterates 1024 literals (~32 polls); clause activation adds 16 more polls
+        // across told and role clauses before init runs. Cancel mid-activation!
+        let act_cut = 38usize;
+        let mut cancel_act = CancelAfterHooks {
+            cancel_on_call: act_cut,
+            poll_calls: 0,
+            live: 0,
+        };
+        let st3 =
+            enumerate_regions_pruned(&act_iface, &act_told, tiny_budget, &mut cancel_act, |_| {
+                true
+            });
+        assert_eq!(st3, RegionEnumStatus::Stopped);
+        assert_eq!(cancel_act.poll_calls, act_cut);
+        assert_eq!(cancel_act.live, 0);
+
+        // 4. Trigger cancellation inside `solve_count_plan`'s `terms` column-copy loop when
+        // one row matches many columns (`push_unit_con` polls every 32 columns).
+        let many_cols = vec![col; 256];
+        let wide_row_problem = CountProblem {
+            columns: many_cols,
+            rows: vec![CountRow {
+                role: 0,
+                filler: None,
+                min: 1,
+                max: Some(10),
+            }],
+            anchor_choices: vec![],
+        };
+        let mut probe_wide = CancelAfterHooks {
+            cancel_on_call: usize::MAX,
+            poll_calls: 0,
+            live: 0,
+        };
+        let _ = solve_count_plan(
+            &wide_row_problem,
+            &[],
+            SolveBudget::default(),
+            &mut probe_wide,
+        );
+        // Entry(1) + col_to_var(8) + positive-scan(8) + row0(1) + col-match(8) = 26 polls
+        // before `push_unit_con` copies 256 terms (7 polls per Ge/Le row copy).
+        assert!(
+            probe_wide.poll_calls >= 38,
+            "expected polls inside ILP row terms copy loop, got {}",
+            probe_wide.poll_calls
+        );
+        assert_eq!(probe_wide.live, 0);
+        let terms_cut = 30usize;
+        let mut cancel_terms = CancelAfterHooks {
+            cancel_on_call: terms_cut,
+            poll_calls: 0,
+            live: 0,
+        };
+        let st4 = solve_count_plan(
+            &wide_row_problem,
+            &[],
+            SolveBudget::default(),
+            &mut cancel_terms,
+        );
+        assert_eq!(st4, CountSolveStatus::Stopped);
+        assert_eq!(cancel_terms.poll_calls, terms_cut);
+        assert_eq!(cancel_terms.live, 0);
     }
 }

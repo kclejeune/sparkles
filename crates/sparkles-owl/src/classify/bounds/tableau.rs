@@ -3416,6 +3416,22 @@ impl<'m> Ledger<'m> {
         self.nodes.set(self.nodes.get().saturating_add(bytes));
         Ok(Rc::clone(&self.nodes))
     }
+
+    /// Moves `transferred` already-admitted `other` bytes into the RAII-tracked live counter
+    /// (`nodes`) and reserves any additional `total_bytes.saturating_sub(transferred)` bytes,
+    /// keeping live credit continuous without double-charging.
+    fn transfer_to_live(
+        &mut self,
+        total_bytes: usize,
+        transferred: usize,
+        s: &Scratch<'_>,
+    ) -> Result<Rc<Cell<usize>>, Error> {
+        let extra = total_bytes.saturating_sub(transferred);
+        self.room(extra, s)?;
+        self.other = self.other.saturating_sub(transferred);
+        self.nodes.set(self.nodes.get().saturating_add(total_bytes));
+        Ok(Rc::clone(&self.nodes))
+    }
 }
 
 impl Drop for Ledger<'_> {
@@ -5617,15 +5633,29 @@ impl Search<'_, '_, '_> {
                 self.push_count_dirty(src, comp)?;
                 Ok(())
             }
-            Alt::InstallCountPlan { source, comp, plan } => self.install_count_plan(
-                source,
-                comp,
-                &plan.shared,
-                &plan.anchor_slots,
-                plan.enum_complete,
-                plan.interface_sig,
-                dep,
-            ),
+            Alt::InstallCountPlan { source, comp, plan } => {
+                let src = self.rep(source);
+                if self.st.nodes[src as usize].pruned {
+                    return Ok(());
+                }
+                let clone_bytes = plan
+                    .anchor_slots
+                    .len()
+                    .saturating_mul(size_of::<AnchorSlot>())
+                    .saturating_add(plan.anchor_slots.iter().map(AnchorSlot::heap_bytes).sum());
+                self.mem.take(clone_bytes, self.s)?;
+                let slots = plan.anchor_slots.clone();
+                self.install_count_plan(
+                    src,
+                    comp,
+                    &plan.shared,
+                    slots,
+                    clone_bytes,
+                    plan.enum_complete,
+                    plan.interface_sig,
+                    dep,
+                )
+            }
             Alt::CountSupportCut {
                 source,
                 comp,
@@ -6937,8 +6967,20 @@ impl Search<'_, '_, '_> {
             if steps.is_multiple_of(32) {
                 self.poll_counted_step()?;
             }
-            match self.kb.cons[ci as usize].clone() {
-                Con::Atom(a) => {
+            enum ToldConKind {
+                Atom(u32),
+                And(usize),
+                Or(usize),
+                Other,
+            }
+            let kind = match &self.kb.cons[ci as usize] {
+                Con::Atom(a) => ToldConKind::Atom(*a),
+                Con::And(cs) => ToldConKind::And(cs.len()),
+                Con::Or(ds) => ToldConKind::Or(ds.len()),
+                _ => ToldConKind::Other,
+            };
+            match kind {
+                ToldConKind::Atom(a) => {
                     let au = a as usize;
                     if au < self.kb.counted.told_types.unsat.len()
                         && self.kb.counted.told_types.unsat[au]
@@ -6963,20 +7005,23 @@ impl Search<'_, '_, '_> {
                         }
                     }
                 }
-                Con::And(cs) => {
-                    let map_bytes =
-                        cs.len()
-                            .saturating_add(1)
-                            .saturating_mul(size_of::<(usize, bool)>());
+                ToldConKind::And(n_ops) => {
+                    let map_bytes = n_ops
+                        .saturating_add(1)
+                        .saturating_mul(size_of::<(usize, bool)>());
                     self.mem.take(map_bytes, self.s)?;
                     *held = held.saturating_add(map_bytes);
-                    let mut all_mapped = Vec::with_capacity(cs.len() + 1);
+                    let mut all_mapped = Vec::with_capacity(n_ops + 1);
                     let mut complete = true;
-                    for &d in cs.iter() {
+                    for di in 0..n_ops {
                         steps += 1;
                         if steps.is_multiple_of(32) {
                             self.poll_counted_step()?;
                         }
+                        let Con::And(cs) = &self.kb.cons[ci as usize] else {
+                            unreachable!("interned concept at ci is immutable Con::And");
+                        };
+                        let d = cs[di];
                         if let Some((canon, pos)) = self.canonical_pred(d)?
                             && let Some(&j) = pred_of.get(&canon)
                         {
@@ -7022,20 +7067,23 @@ impl Search<'_, '_, '_> {
                         *held = held.saturating_sub(map_bytes);
                     }
                 }
-                Con::Or(ds) => {
-                    let map_bytes =
-                        ds.len()
-                            .saturating_add(1)
-                            .saturating_mul(size_of::<(usize, bool)>());
+                ToldConKind::Or(n_ops) => {
+                    let map_bytes = n_ops
+                        .saturating_add(1)
+                        .saturating_mul(size_of::<(usize, bool)>());
                     self.mem.take(map_bytes, self.s)?;
                     *held = held.saturating_add(map_bytes);
-                    let mut all_mapped = Vec::with_capacity(ds.len() + 1);
+                    let mut all_mapped = Vec::with_capacity(n_ops + 1);
                     let mut complete = true;
-                    for &d in ds.iter() {
+                    for di in 0..n_ops {
                         steps += 1;
                         if steps.is_multiple_of(32) {
                             self.poll_counted_step()?;
                         }
+                        let Con::Or(ds) = &self.kb.cons[ci as usize] else {
+                            unreachable!("interned concept at ci is immutable Con::Or");
+                        };
+                        let d = ds[di];
                         if let Some((canon, pos)) = self.canonical_pred(d)?
                             && let Some(&j) = pred_of.get(&canon)
                         {
@@ -7081,7 +7129,7 @@ impl Search<'_, '_, '_> {
                         *held = held.saturating_sub(map_bytes);
                     }
                 }
-                _ => {}
+                ToldConKind::Other => {}
             }
         }
 
@@ -7101,6 +7149,10 @@ impl Search<'_, '_, '_> {
                 let u = super_hits[idx].0;
                 let start = idx;
                 while idx < super_hits.len() && super_hits[idx].0 == u {
+                    steps += 1;
+                    if steps.is_multiple_of(32) {
+                        self.poll_counted_step()?;
+                    }
                     idx += 1;
                 }
                 Self::admit_vec_push_ledger(
@@ -7251,19 +7303,25 @@ impl Search<'_, '_, '_> {
                 let g = wide_group_hits[idx].0;
                 let g_start = idx;
                 while idx < wide_group_hits.len() && wide_group_hits[idx].0 == g {
+                    steps += 1;
+                    if steps.is_multiple_of(32) {
+                        self.poll_counted_step()?;
+                    }
                     idx += 1;
                 }
                 if idx - g_start < 2 {
                     continue;
                 }
                 let lg = told.disj_group_members.len();
-                let total_members: usize = wide_group_hits[g_start..idx]
-                    .iter()
-                    .map(|&(_, ui)| {
-                        let (_, s, e) = unique_supers[ui];
-                        e - s
-                    })
-                    .sum();
+                let mut total_members = 0usize;
+                for &(_, ui) in &wide_group_hits[g_start..idx] {
+                    steps += 1;
+                    if steps.is_multiple_of(32) {
+                        self.poll_counted_step()?;
+                    }
+                    let (_, s, e) = unique_supers[ui];
+                    total_members = total_members.saturating_add(e - s);
+                }
                 let mem_bytes = total_members.saturating_mul(size_of::<(usize, u32)>());
                 self.mem.take(mem_bytes, self.s)?;
                 *held = held.saturating_add(mem_bytes);
@@ -7396,10 +7454,40 @@ impl Search<'_, '_, '_> {
         source: u32,
         comp: u32,
         shared: &Rc<SharedCountPlanData>,
-        anchor_slots: &[AnchorSlot],
+        anchor_slots: Vec<AnchorSlot>,
+        anchor_slots_credit: usize,
         enum_complete: bool,
         interface_sig: u64,
         dep: u32,
+    ) -> Result<(), Stop> {
+        let mut held = anchor_slots_credit;
+        let res = self.install_count_plan_inner(
+            source,
+            comp,
+            shared,
+            anchor_slots,
+            enum_complete,
+            interface_sig,
+            dep,
+            &mut held,
+        );
+        if held > 0 {
+            self.mem.give(held);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_count_plan_inner(
+        &mut self,
+        source: u32,
+        comp: u32,
+        shared: &Rc<SharedCountPlanData>,
+        anchor_slots: Vec<AnchorSlot>,
+        enum_complete: bool,
+        interface_sig: u64,
+        dep: u32,
+        held: &mut usize,
     ) -> Result<(), Stop> {
         let source = self.rep(source);
         if self.st.nodes[source as usize].pruned {
@@ -7407,7 +7495,12 @@ impl Search<'_, '_, '_> {
         }
         self.prune_count_plan(source, comp)?;
 
-        let mut children: Vec<(usize, u32)> = Vec::new();
+        // Pre-admit `CountPlanState.children` capacity before allocating/pushing proxy children.
+        let occupied = shared.counts.iter().filter(|&&mult| mult > 0).count();
+        let children_bytes = occupied.saturating_mul(size_of::<(usize, u32)>());
+        self.mem.take(children_bytes, self.s)?;
+        *held = held.saturating_add(children_bytes);
+        let mut children: Vec<(usize, u32)> = Vec::with_capacity(occupied);
         for (ci, &mult) in shared.counts.iter().enumerate() {
             if mult == 0 {
                 continue;
@@ -7454,14 +7547,22 @@ impl Search<'_, '_, '_> {
                     .capacity()
                     .saturating_mul(size_of::<(usize, u32)>()),
             )
-            .saturating_add(anchor_slots.len().saturating_mul(size_of::<AnchorSlot>()))
+            .saturating_add(
+                anchor_slots
+                    .capacity()
+                    .saturating_mul(size_of::<AnchorSlot>()),
+            )
             .saturating_add(anchor_slots.iter().map(AnchorSlot::heap_bytes).sum());
-        let live = self.mem.track_live(state_bytes, self.s)?;
+        let transferred = *held;
+        let live = self
+            .mem
+            .transfer_to_live(state_bytes, transferred, self.s)?;
+        *held = 0;
         let state = Rc::new(CountPlanState {
             comp,
             shared: Rc::clone(shared),
             children,
-            anchor_slots: anchor_slots.to_vec(),
+            anchor_slots,
             enum_complete,
             plan_dep: dep,
             interface_sig,
@@ -8031,6 +8132,26 @@ impl Search<'_, '_, '_> {
         }
 
         // Resolve all interface predicates lazily on every required anchor `a ∈ req_anchors`.
+        // Pre-admit `anchor_slots` (outer buffer + boxed slices) BEFORE allocating so both
+        // direct installation and branched `PendingCountPlan` paths stay continuously budgeted.
+        let anchor_slots_credit = req_anchors
+            .len()
+            .saturating_mul(size_of::<AnchorSlot>())
+            .saturating_add(
+                req_anchors
+                    .iter()
+                    .map(|(_, req_roles, _)| {
+                        req_roles
+                            .len()
+                            .saturating_mul(2)
+                            .saturating_mul(size_of::<u32>())
+                            .saturating_add(preds.len().saturating_mul(size_of::<(u32, bool)>()))
+                    })
+                    .sum::<usize>(),
+            );
+        self.mem.take(anchor_slots_credit, self.s)?;
+        *temp_credit = temp_credit.saturating_add(anchor_slots_credit);
+
         let mut anchor_choices: Vec<AnchorChoice> = Vec::with_capacity(req_anchors.len());
         let mut anchor_slots: Vec<AnchorSlot> = Vec::with_capacity(req_anchors.len());
         for (rep, req_roles, edge_dep) in &req_anchors {
@@ -8256,7 +8377,9 @@ impl Search<'_, '_, '_> {
         match solve_status {
             CountSolveStatus::Budget | CountSolveStatus::Stopped => Err(Stop::Over),
             CountSolveStatus::ProvedInfeasible => {
-                drop((solved_columns, sem_keys, interface));
+                drop((solved_columns, sem_keys, interface, anchor_slots));
+                self.mem.give(anchor_slots_credit);
+                *temp_credit = temp_credit.saturating_sub(anchor_slots_credit);
                 let live = self.live_choice_dep()?;
                 let live_dep = self.union(base_dep, live)?;
 
@@ -8399,11 +8522,15 @@ impl Search<'_, '_, '_> {
                     drop(sem_keys);
                     self.mem.give(sem_vec_credit);
                     *temp_credit = temp_credit.saturating_sub(sem_vec_credit);
+                    // Move `anchor_slots` and transfer its pre-admitted credit directly into
+                    // `install_count_plan` so no duplicate copy is allocated while live.
+                    *temp_credit = temp_credit.saturating_sub(anchor_slots_credit);
                     self.install_count_plan(
                         source,
                         comp,
                         &shared,
-                        &anchor_slots,
+                        anchor_slots,
+                        anchor_slots_credit,
                         true,
                         interface_sig,
                         live_dep,
@@ -8448,7 +8575,10 @@ impl Search<'_, '_, '_> {
                             .saturating_mul(size_of::<AnchorSlot>()),
                     )
                     .saturating_add(anchor_slots.iter().map(AnchorSlot::heap_bytes).sum());
-                let pending_live = self.mem.track_live(pending_bytes, self.s)?;
+                let pending_live =
+                    self.mem
+                        .transfer_to_live(pending_bytes, anchor_slots_credit, self.s)?;
+                *temp_credit = temp_credit.saturating_sub(anchor_slots_credit);
                 let pending = Rc::new(PendingCountPlan {
                     shared,
                     anchor_slots,
